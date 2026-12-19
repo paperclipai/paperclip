@@ -11,6 +11,7 @@ import { agents, authUsers, companies, companyMemberships, createDb, executionWo
 import { executionWorkspaceRepositoryService } from "../services/execution-workspace-repositories.js";
 import { runRetainsIssueIdentity } from "../services/task-repository-acquisition.js";
 import { authorizationService, type AuthorizationActor } from "../services/authorization.js";
+import { clearMembershipReadCacheForDb } from "../services/membership-read-cache.js";
 import { mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -41,7 +42,7 @@ beforeAll(async () => {
     status: "succeeded", contextSnapshot: { issueId }, resultJson: { unusedPayload: "x".repeat(65536) } })));
   const rootKey = createHash("sha256").update(cwd).digest("hex");
   await db.insert(executionWorkspaceRepositoryAccess).values(runIds.map(scopeId => ({ companyId, rootKey,
-    canonicalCwd: cwd, kind: "reader", scopeId, issueId, agentId, responsibleUserId: userId })));
+    canonicalCwd: cwd, kind: "reader" as const, scopeId, issueId, agentId, responsibleUserId: userId })));
 }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
 afterAll(async () => {
@@ -62,11 +63,12 @@ it("does no historical reader work and keeps query/path counts constant as peer 
     await service.assertPublicationAllowed(input());
     const smallQueries = queries.length, smallPaths = paths.mock.calls.length;
     queries.length = 0; paths.mockClear();
+    clearMembershipReadCacheForDb(recorded);
     const sourceIds = Array.from({ length: 1200 }, () => randomUUID());
     await db.insert(executionWorkspaces).values(sourceIds.map(id => ({ id, companyId, projectId, cwd,
       sourceIssueId: issueId, name: "Historical source", mode: "shared_workspace", strategyType: "operator_directory" })));
     await db.insert(executionWorkspaceRepositoryAccess).values(sourceIds.map(scopeId => ({ companyId,
-      canonicalCwd: cwd, rootKey: createHash("sha256").update(cwd).digest("hex"), kind: "reader", scopeId,
+      canonicalCwd: cwd, rootKey: createHash("sha256").update(cwd).digest("hex"), kind: "reader" as const, scopeId,
       issueId: randomUUID(), agentId: randomUUID(), responsibleUserId: "deleted-user" })));
     await service.assertPublicationAllowed(input());
     expect(queries).toHaveLength(smallQueries);

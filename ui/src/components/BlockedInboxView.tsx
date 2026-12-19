@@ -1,12 +1,18 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { AgentIdentity } from "@/components/AgentIdentity";
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, CheckCircle2 } from "lucide-react";
 import type { Issue } from "@paperclipai/shared";
+import { describeError } from "../api/errors";
 import { issuesApi } from "../api/issues";
 import { queryKeys } from "../lib/queryKeys";
 import { cn } from "../lib/utils";
-import { applyIssueFilters, type IssueFilterState, type IssueFilterWorkspaceContext } from "../lib/issue-filters";
+import { applyIssueFilters, countActiveIssueFilters, type IssueFilterState, type IssueFilterWorkspaceContext } from "../lib/issue-filters";
+import { useIssueListPages } from "../hooks/useIssueListPages";
+import { usePageContentReady } from "../hooks/usePageContentReady";
+import { TaskListPagination } from "./TaskListPagination";
+import { useIssueUpdatedFilterNow } from "../hooks/useIssueUpdatedFilterNow";
 import { resolveInboxIssueBlockerAttention } from "../lib/inbox-live-descendants";
 import {
   blockedRowMatchesSearch,
@@ -19,12 +25,14 @@ import {
   type BlockedInboxSort,
 } from "../lib/blockedInbox";
 import { BlockedReasonChip } from "./BlockedReasonChip";
+import { useQueryView } from "./QueryView";
 import { IssueGroupHeader } from "./IssueGroupHeader";
 import { IssueRow, type IssueRowPresentation } from "./IssueRow";
 import { Identity } from "./Identity";
 import { StatusIcon } from "./StatusIcon";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
 interface BlockedInboxViewProps {
   companyId: string;
@@ -69,32 +77,29 @@ export function BlockedInboxView({
 }: BlockedInboxViewProps) {
   const [collapsedVariants, setCollapsedVariants] = useState<Set<string>>(() => new Set());
 
-  const {
-    data: issues = [] as Issue[],
-    isLoading,
-    isFetching,
-    error,
-    refetch,
-  } = useQuery({
-    queryKey: [...queryKeys.issues.listBlockedAttention(companyId), "live-descendant-summary", issueFilters.showAgentCreatedTasks],
-    queryFn: () =>
-      issuesApi.list(companyId, {
-        attention: "blocked",
-        includeRoutineExecutions: true,
-        includeAgentCreatedTasks: issueFilters.showAgentCreatedTasks,
-        includeParticipatedTasks: true,
-        includeBlockedInboxAttention: true,
-        includeBlockedBy: true,
-        includeLiveDescendantSummary: true,
-        limit: BLOCKED_LIST_LIMIT,
-      }),
-  });
+  const queryKey = useMemo(() => [...queryKeys.issues.listBlockedAttention(companyId), "live-descendant-summary", issueFilters.showAgentCreatedTasks, BLOCKED_LIST_LIMIT], [companyId, issueFilters.showAgentCreatedTasks]);
+  const fetchPage = useCallback((offset: number, signal: AbortSignal) => issuesApi.list(companyId, {
+    attention: "blocked", includeRoutineExecutions: true,
+    includeAgentCreatedTasks: issueFilters.showAgentCreatedTasks, includeParticipatedTasks: true,
+    includeBlockedInboxAttention: true, includeBlockedBy: true, includeLiveDescendantSummary: true,
+    sortField: "updated", sortDir: "desc", limit: BLOCKED_LIST_LIMIT, offset,
+  }, { signal }), [companyId, issueFilters.showAgentCreatedTasks]);
+  const blockedQuery = useQuery({ queryKey, queryFn: ({ signal }) => fetchPage(0, signal) });
+  const pages = useIssueListPages({ queryKey, query: blockedQuery, fetchPage, pageSize: BLOCKED_LIST_LIMIT });
+  const { isLoading } = blockedQuery;
+  const blockedIssues = pages.issues;
+  const pagination = <TaskListPagination hasMore={pages.hasMore} isLoadingMore={pages.isLoadingMore}
+    error={pages.loadMoreError} loadMore={pages.loadMore}
+    autoLoad={!searchQuery.trim() && countActiveIssueFilters(issueFilters, true) === 0} />;
+  const blockedView = useQueryView(blockedQuery);
+  usePageContentReady(!isLoading && blockedView.kind !== "reconnecting");
 
-  const allRows = useMemo(() => buildBlockedInboxRows(issues), [issues]);
+  const allRows = useMemo(() => buildBlockedInboxRows(blockedIssues), [blockedIssues]);
   const filteredRows = useMemo(
     () => allRows.filter((row) => blockedRowMatchesSearch(row, searchQuery)),
     [allRows, searchQuery],
   );
+  const updatedFilterNow = useIssueUpdatedFilterNow(blockedIssues, issueFilters.updatedWithin);
   const issueFilteredRows = useMemo(() => {
     const visibleIssueIds = new Set(
       applyIssueFilters(
@@ -104,10 +109,11 @@ export function BlockedInboxView({
         false,
         liveIssueIds,
         workspaceFilterContext,
+        updatedFilterNow,
       ).map((issue) => issue.id),
     );
     return filteredRows.filter((row) => visibleIssueIds.has(row.issue.id));
-  }, [currentUserId, filteredRows, issueFilters, liveIssueIds, workspaceFilterContext]);
+  }, [currentUserId, filteredRows, issueFilters, liveIssueIds, workspaceFilterContext, updatedFilterNow]);
   const sortedRows = useMemo(() => sortBlockedInboxRows(issueFilteredRows, sortBy), [issueFilteredRows, sortBy]);
   const groups = useMemo(
     () => groupBlockedInboxRows(issueFilteredRows, sortBy),
@@ -123,7 +129,9 @@ export function BlockedInboxView({
     });
   };
 
-  if (isLoading) {
+  // A loaded list stays on screen through a failed refetch; an outage before
+  // the first load shows the skeleton, and only a real failure shows copy.
+  if (isLoading || blockedView.kind === "reconnecting") {
     return (
       <div data-testid="blocked-inbox-loading" className="space-y-3" aria-busy="true">
         {Array.from({ length: 3 }).map((_, groupIdx) => (
@@ -150,32 +158,30 @@ export function BlockedInboxView({
     );
   }
 
-  if (error) {
-    const message =
-      error instanceof Error ? error.message : "Couldn't load the Blocked tab.";
+  if (blockedView.kind === "error") {
     return (
       <div
         data-testid="blocked-inbox-error"
         role="alert"
-        className="flex flex-col gap-2 rounded-md border border-amber-300/70 bg-amber-50/90 p-4 text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-200"
+        className={`flex flex-col gap-2 rounded-md border ${uiStyle("border-amber-300/70 bg-amber-50/90 p-4 text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-200", "border-warning/50 bg-warning-surface p-4 text-warning")}`}
       >
         <div className="flex items-start gap-2">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
           <div className="flex-1 space-y-1">
             <p className="text-sm font-medium">Couldn't load the Blocked tab.</p>
             <p className="text-xs opacity-80">
-              Other Inbox tabs still work. {message}
+              Other Inbox tabs still work. {describeError(blockedView.error, { action: "load the Blocked tab" }).body}
             </p>
           </div>
           <Button
             type="button"
             variant="outline"
             size="sm"
-            className="h-7 shrink-0 border-amber-400/70 bg-white/40 text-amber-900 hover:bg-white/70 dark:bg-amber-500/20 dark:text-amber-100"
-            onClick={() => void refetch()}
-            disabled={isFetching}
+            className={uiStyle("h-7 shrink-0 border-amber-400/70 bg-white/40 text-amber-900 hover:bg-white/70 dark:bg-amber-500/20 dark:text-amber-100", "h-7 shrink-0 border-warning/50 bg-background text-warning hover:bg-warning/10")}
+            onClick={blockedView.retry}
+            disabled={blockedView.isFetching}
           >
-            {isFetching ? "Trying…" : "Try again"}
+            {blockedView.isFetching ? "Trying…" : "Try again"}
           </Button>
         </div>
       </div>
@@ -184,11 +190,11 @@ export function BlockedInboxView({
 
   if (allRows.length === 0) {
     return (
-      <Card
+      <div className="space-y-3"><Card
         data-testid="blocked-inbox-empty"
         className="items-center gap-3 border-border/70 bg-card/40 px-6 py-10 text-center"
       >
-        <span className="inline-flex h-10 w-10 items-center justify-center rounded-full bg-emerald-100 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+        <span className={`inline-flex h-10 w-10 items-center justify-center rounded-full ${uiStyle("bg-emerald-100 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300", "bg-success-surface text-success")}`}>
           <CheckCircle2 className="h-5 w-5" aria-hidden="true" />
         </span>
         <div className="space-y-1">
@@ -197,7 +203,7 @@ export function BlockedInboxView({
             Tasks that need a decision, recovery, or external action will appear here.
           </p>
         </div>
-      </Card>
+      </Card>{pagination}</div>
     );
   }
 
@@ -210,6 +216,7 @@ export function BlockedInboxView({
         >
           No stopped items match your search.
         </Card>
+        {pagination}
       </div>
     );
   }
@@ -270,6 +277,7 @@ export function BlockedInboxView({
           })
         )}
       </div>
+      {pagination}
     </div>
   );
 }
@@ -376,7 +384,7 @@ function BlockedInboxRow({
       showDivider={presentation === "legacy"}
       statusSlot={presentation === "task"
         ? showStatusColumn
-          ? <StatusIcon status={row.issue.status} blockerAttention={blockerAttention} />
+          ? <StatusIcon {...taskStatusIconProps(row.issue)} blockerAttention={blockerAttention} />
           : <span className="inline-flex size-4" aria-hidden="true" />
         : undefined}
       showIdentifier={presentation === "task" ? showIdentifierColumn : undefined}
@@ -390,7 +398,7 @@ function BlockedInboxRow({
       ) : undefined}
       mobileLeading={
         <span className="flex shrink-0 items-center gap-1.5 pt-px">
-          <StatusIcon status={row.issue.status} blockerAttention={blockerAttention} />
+          <StatusIcon {...taskStatusIconProps(row.issue)} blockerAttention={blockerAttention} />
         </span>
       }
       titleSuffix={
@@ -422,7 +430,7 @@ function BlockedRowDesktopMeta({
   const identifier = row.issue.identifier ?? row.issue.id.slice(0, 8);
   return (
     <span className="hidden shrink-0 items-center gap-2 sm:inline-flex">
-      {showStatusColumn ? <StatusIcon status={row.issue.status} blockerAttention={blockerAttention} /> : null}
+      {showStatusColumn ? <StatusIcon {...taskStatusIconProps(row.issue)} blockerAttention={blockerAttention} /> : null}
       {showIdentifierColumn ? <span className="font-mono text-xs text-muted-foreground">{identifier}</span> : null}
     </span>
   );

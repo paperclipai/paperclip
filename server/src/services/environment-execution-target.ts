@@ -3,6 +3,10 @@ import type { Db } from "@paperclipai/db";
 import type { Environment, EnvironmentLease } from "@paperclipai/shared";
 import { adapterSupportsRemoteManagedEnvironments } from "@paperclipai/shared";
 import {
+  resolveDefaultPaperclipRunnerIdleTimeoutMs,
+  resolvePaperclipRunnerIdleTimeoutMs,
+} from "@paperclipai/adapter-utils";
+import {
   adapterExecutionTargetToRemoteSpec,
   type AdapterExecutionTarget,
   type SandboxLeaseAcquisition,
@@ -237,6 +241,9 @@ export async function resolveEnvironmentExecutionTarget(input: {
   leaseMetadata: Record<string, unknown> | null;
   lease?: EnvironmentLease | null;
   environmentRuntime?: EnvironmentRuntimeService | null;
+  /** Pre-verified result of `environmentRuntime.supportsTasks({ lease })` from the caller. */
+  supportsTasks?: boolean;
+  signal?: AbortSignal;
   // The startup tracer for the provider-exec span. Defaults to the endpoint-
   // gated server tracer, which is a no-op when tracing is off. Tests inject a
   // recording tracer.
@@ -259,7 +266,13 @@ export async function resolveEnvironmentExecutionTarget(input: {
     const lease = input.lease;
     const runtime = input.environmentRuntime;
     if (!lease || !runtime || lease.companyId !== input.companyId ||
-        lease.environmentId !== input.environment.id || !await runtime.supportsTasks({ lease })) {
+        lease.environmentId !== input.environment.id) {
+      throw new Error("Plugin environment does not provide native Runner task execution");
+    }
+    const tasksSupported = typeof input.supportsTasks === "boolean"
+      ? input.supportsTasks
+      : await runtime.supportsTasks({ lease });
+    if (!tasksSupported) {
       throw new Error("Plugin environment does not provide native Runner task execution");
     }
     // The Runner resolves its workspace locally; this is only a relative scope marker.
@@ -274,9 +287,12 @@ export async function resolveEnvironmentExecutionTarget(input: {
         concurrentSyncOperations: false, duplexCommandStream: false, runnerWebSocketIngress: true },
       sandboxLeaseAcquisition:acquisition,
       ...(lease.metadata?.runnerTaskProbe ? { runnerTaskProbe: lease.metadata.runnerTaskProbe as { runId: string; sessionId: string } } : {}),
-      runnerTask: async operation => {
+      runnerTask: async (operation, context) => {
         const result = await runtime.task({ companyId: input.companyId, leaseId: lease.id,
-          operation: environmentTaskOperationSchema.parse(operation) });
+          operation: environmentTaskOperationSchema.parse(operation),
+          ...(context?.executionContext ? { executionContext: context.executionContext } : {}),
+          ...(input.signal ? { ownershipSignal: input.signal } : {}),
+          ...(context?.expectedTaskId !== undefined ? { expectedTaskId: context.expectedTaskId } : {}) });
         if (result.kind === "description" && result.taskId !== acquisition.providerLeaseId) {
           acquisition.outcome = "replacement";
           acquisition.providerLeaseId = result.taskId;
@@ -406,14 +422,15 @@ export async function resolveEnvironmentExecutionTarget(input: {
         parsed.config.runnerLifecycleMode === "warm"
           ? {
               mode: "warm",
-              idleTimeoutMs:
-                typeof parsed.config.runnerIdleTimeoutMs === "number"
-                  ? parsed.config.runnerIdleTimeoutMs
-                  : 300_000,
+              idleTimeoutMs: resolvePaperclipRunnerIdleTimeoutMs(
+                parsed.config.runnerIdleTimeoutMs,
+                resolveDefaultPaperclipRunnerIdleTimeoutMs(),
+              ),
             }
           : parsed.config.runnerLifecycleMode === "per_turn"
             ? { mode: "per_turn", idleTimeoutMs: null }
             : null,
+      ...(typeof parsed.config.runnerIdleTimeoutMs === "number" ? { runnerIdleTimeoutMs: parsed.config.runnerIdleTimeoutMs } : {}),
       reusableLeaseConfigured: parsed.config.reuseLease === true,
       sandboxLeaseAcquisition: sandboxLeaseAcquisitionFromMetadata(
         input.lease?.metadata?.sandboxLeaseAcquisition,
@@ -629,17 +646,19 @@ export async function resolveEnvironmentExecutionTarget(input: {
               lease: input.lease,
             })
               ? {
-                  syncIn: (operations) =>
+                  syncIn: (operations, options) =>
                     input.environmentRuntime!.syncIn({
                       environment: input.environment as Environment,
                       lease: input.lease!,
                       operations,
+                      ...(options?.minimumTimeoutMs === undefined ? {} : { minimumTimeoutMs: options.minimumTimeoutMs }),
                     }),
-                  syncOut: (operations) =>
+                  syncOut: (operations, options) =>
                     input.environmentRuntime!.syncOut({
                       environment: input.environment as Environment,
                       lease: input.lease!,
                       operations,
+                      ...(options?.minimumTimeoutMs === undefined ? {} : { minimumTimeoutMs: options.minimumTimeoutMs }),
                     }),
                 }
               : {}),
@@ -684,14 +703,25 @@ export async function resolveEnvironmentExecutionTarget(input: {
     typeof input.leaseMetadata?.remoteCwd === "string" && input.leaseMetadata.remoteCwd.trim().length > 0
       ? input.leaseMetadata.remoteCwd.trim()
       : parsed.config.remoteWorkspacePath;
+  const lease = input.lease;
+  const saved = lease?.metadata;
+  const sshLeaseBinding = lease?.companyId === input.companyId && lease.environmentId === input.environment.id
+    && lease.id === input.leaseId && lease.provider === "ssh" && typeof lease.providerLeaseId === "string"
+    && saved?.driver === "ssh" && typeof saved.host === "string" && typeof saved.port === "number"
+    && typeof saved.username === "string" && typeof saved.remoteWorkspacePath === "string"
+    ? { providerLeaseId: lease.providerLeaseId, host: saved.host, port: saved.port,
+        username: saved.username, remoteWorkspacePath: saved.remoteWorkspacePath }
+    : undefined;
 
   return {
     kind: "remote",
     transport: "ssh",
     environmentId: input.environment.id ?? null,
     leaseId: input.leaseId ?? null,
+    ...(sshLeaseBinding ? { sshLeaseBinding } : {}),
     remoteCwd,
     spec: {
+      useHostAuth: parsed.config.useHostAuth !== false,
       host: parsed.config.host,
       port: parsed.config.port,
       username: parsed.config.username,
@@ -699,6 +729,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
       privateKey: parsed.config.privateKey,
       knownHosts: parsed.config.knownHosts,
       strictHostKeyChecking: parsed.config.strictHostKeyChecking,
+      ...(parsed.config.tailscaleSocket ? { tailscaleSocket: parsed.config.tailscaleSocket, tailscaleIdentity: parsed.config.tailscaleIdentity } : {}),
       remoteCwd,
     },
   };

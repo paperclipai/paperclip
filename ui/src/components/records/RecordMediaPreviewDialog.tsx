@@ -1,0 +1,375 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  ExternalLink,
+  FileText,
+  Film,
+  Music,
+  Paperclip,
+  Play,
+  Trash2,
+} from "lucide-react";
+import type { RecordHydratedAttachment } from "@paperclipai/shared";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { cn, formatDateTime } from "@/lib/utils";
+import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
+import { formatRecordByteSize } from "./record-utils";
+
+export interface RecordMediaPreviewDialogProps {
+  attachment?: RecordHydratedAttachment | null;
+  attachments?: readonly RecordHydratedAttachment[];
+  initialIndex?: number;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onRemove?: (attachment: RecordHydratedAttachment) => void;
+  removeDisabled?: boolean;
+  contextLabel?: string;
+}
+
+function clampIndex(index: number, length: number): number {
+  if (length <= 0) return 0;
+  return Math.min(Math.max(index, 0), length - 1);
+}
+
+function formatAttachmentTimestamp(createdAt: string | undefined): string | null {
+  if (!createdAt) return null;
+  const parsed = new Date(createdAt);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return formatDateTime(parsed);
+}
+
+function MediaKindThumbIcon({
+  attachment,
+  className,
+}: {
+  attachment: RecordHydratedAttachment;
+  className?: string;
+}) {
+  const cls = cn("size-4 shrink-0 text-muted-foreground", className);
+  switch (attachment.mediaKind) {
+    case "video":
+      return <Film className={cls} aria-hidden="true" />;
+    case "audio":
+      return <Music className={cls} aria-hidden="true" />;
+    case "document":
+      return <FileText className={cls} aria-hidden="true" />;
+    default:
+      return <Paperclip className={cls} aria-hidden="true" />;
+  }
+}
+
+export function RecordMediaPreviewDialog({
+  attachment = null,
+  attachments,
+  initialIndex = 0,
+  open,
+  onOpenChange,
+  onRemove,
+  removeDisabled = false,
+  contextLabel,
+}: RecordMediaPreviewDialogProps) {
+  const items = useMemo<readonly RecordHydratedAttachment[]>(() => {
+    if (attachments && attachments.length > 0) return attachments;
+    return attachment ? [attachment] : [];
+  }, [attachments, attachment]);
+
+  const [currentIndex, setCurrentIndex] = useState(() =>
+    clampIndex(initialIndex, items.length),
+  );
+
+  useEffect(() => {
+    if (open) {
+      setCurrentIndex(clampIndex(initialIndex, items.length));
+    }
+    // Intentionally sync only when opening or when the caller changes initialIndex.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, initialIndex]);
+
+  useEffect(() => {
+    setCurrentIndex((prev) => clampIndex(prev, items.length));
+  }, [items.length]);
+
+  const hasMultiple = items.length > 1;
+  const safeIndex = clampIndex(currentIndex, items.length);
+  const current = items[safeIndex] ?? null;
+
+  const goPrev = useCallback(() => {
+    if (items.length < 2) return;
+    setCurrentIndex((prev) => (prev - 1 + items.length) % items.length);
+  }, [items.length]);
+
+  const goNext = useCallback(() => {
+    if (items.length < 2) return;
+    setCurrentIndex((prev) => (prev + 1) % items.length);
+  }, [items.length]);
+
+  useEffect(() => {
+    if (!open || !hasMultiple) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target;
+      if (
+        target instanceof Element &&
+        target.closest("input, textarea, select, video, audio, [contenteditable='true']")
+      ) {
+        return;
+      }
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        goPrev();
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        goNext();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [open, hasMultiple, goPrev, goNext]);
+
+  if (!current) return null;
+
+  const formattedSize = formatRecordByteSize(current.byteSize);
+  const formattedCreatedAt = formatAttachmentTimestamp(current.createdAt);
+  const metadataParts = [
+    contextLabel?.trim() || null,
+    current.contentType || null,
+    formattedSize || null,
+    formattedCreatedAt,
+  ].filter((part): part is string => Boolean(part));
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        className={cn(
+          "flex max-h-(--agent-detail-dialog-max-h) flex-col gap-4 overflow-y-auto sm:max-w-4xl",
+          ANALYTICS_WORK_CONTENT_CLASS,
+        )}
+        aria-describedby={undefined}
+      >
+        <DialogHeader className="shrink-0 gap-1.5 pr-8 text-left">
+          <div className="flex flex-wrap items-center gap-2">
+            <DialogTitle
+              className="min-w-0 truncate text-base font-semibold text-foreground"
+              title={current.filename}
+            >
+              {current.filename}
+            </DialogTitle>
+            {hasMultiple ? (
+              <span
+                data-gallery-counter
+                className="shrink-0 rounded-md border border-border bg-muted/60 px-2 py-0.5 font-mono text-xs tabular-nums text-muted-foreground"
+              >
+                {safeIndex + 1} / {items.length}
+              </span>
+            ) : null}
+          </div>
+
+          {metadataParts.length > 0 ? (
+            <div
+              data-gallery-metadata
+              className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-muted-foreground"
+            >
+              {metadataParts.map((part, idx) => (
+                <span key={`${idx}-${part}`} className="inline-flex items-center gap-2">
+                  {idx > 0 ? <span aria-hidden="true">·</span> : null}
+                  <span>{part}</span>
+                </span>
+              ))}
+            </div>
+          ) : null}
+        </DialogHeader>
+
+        <div className="flex min-h-48 flex-1 items-center justify-center gap-2 overflow-hidden rounded-lg border border-border bg-muted/20 p-3">
+          {hasMultiple ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="icon"
+              onClick={goPrev}
+              aria-label="Previous file"
+              title="Previous file (←)"
+              className="shrink-0 rounded-full bg-background/80"
+            >
+              <ChevronLeft className="size-4" />
+            </Button>
+          ) : null}
+
+          <div className="flex h-full min-h-0 min-w-0 flex-1 items-center justify-center">
+            {current.mediaKind === "image" ? (
+              <img
+                key={current.assetId}
+                src={current.contentPath}
+                alt={current.filename}
+                className="max-h-full w-auto max-w-full rounded-md object-contain"
+              />
+            ) : current.mediaKind === "video" ? (
+              <video
+                key={current.assetId}
+                src={current.contentPath}
+                controls
+                playsInline
+                preload="auto"
+                onLoadedMetadata={(e) => {
+                  try {
+                    if (e.currentTarget.currentTime === 0) {
+                      e.currentTarget.currentTime = 0.25;
+                    }
+                  } catch {
+                    // Ignore seek errors on synthetic test streams.
+                  }
+                }}
+                aria-label={`Video player for ${current.filename}`}
+                className="max-h-full w-full rounded-md bg-muted/40"
+              />
+            ) : current.mediaKind === "audio" ? (
+              <audio
+                key={current.assetId}
+                src={current.contentPath}
+                controls
+                aria-label={`Audio player for ${current.filename}`}
+                className="w-full"
+              />
+            ) : (
+              <div className="flex flex-col items-center gap-2 py-8 text-center">
+                {current.mediaKind === "document" ? (
+                  <FileText className="size-8 text-muted-foreground" aria-hidden="true" />
+                ) : (
+                  <Paperclip className="size-8 text-muted-foreground" aria-hidden="true" />
+                )}
+                <div className="space-y-0.5">
+                  <p className="text-sm font-medium text-foreground">{current.filename}</p>
+                  <p className="font-mono text-xs text-muted-foreground">
+                    {[current.contentType, formattedSize].filter(Boolean).join(" · ")}
+                  </p>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {hasMultiple ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="icon"
+              onClick={goNext}
+              aria-label="Next file"
+              title="Next file (→)"
+              className="shrink-0 rounded-full bg-background/80"
+            >
+              <ChevronRight className="size-4" />
+            </Button>
+          ) : null}
+        </div>
+
+        {hasMultiple ? (
+          <div
+            aria-label="Gallery files"
+            className="shrink-0 overflow-x-auto px-1 py-1"
+          >
+            <div className="mx-auto flex w-max items-center gap-2">
+              {items.map((item, idx) => {
+                const isActive = idx === safeIndex;
+                return (
+                  <button
+                    key={`${item.assetId}-${idx}`}
+                    type="button"
+                    onClick={() => setCurrentIndex(idx)}
+                    aria-label={`View ${item.filename}`}
+                    aria-current={isActive ? "true" : undefined}
+                    title={item.filename}
+                    className={cn(
+                      "relative flex h-12 w-16 shrink-0 items-center justify-center overflow-hidden rounded-md border bg-muted/30 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      isActive
+                        ? "border-foreground/50 opacity-100 ring-2 ring-ring"
+                        : "border-border opacity-60 hover:opacity-100",
+                    )}
+                  >
+                    {item.mediaKind === "image" ? (
+                      <img
+                        src={withArtifactThumbnailSize(item.contentPath, 128) ?? item.contentPath}
+                        alt=""
+                        loading="lazy"
+                        decoding="async"
+                        className="size-full object-cover"
+                      />
+                    ) : item.mediaKind === "video" ? (
+                      <span className="flex flex-col items-center justify-center gap-0.5 text-foreground">
+                        <Play className="size-3.5" aria-hidden="true" />
+                      </span>
+                    ) : (
+                      <MediaKindThumbIcon attachment={item} />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
+
+        <DialogFooter className="shrink-0 flex-row items-center justify-between gap-3 border-t border-border pt-4 sm:flex-row sm:justify-between">
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => onOpenChange(false)}
+            >
+              Close
+            </Button>
+            {onRemove && !removeDisabled ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  onRemove(current);
+                  if (items.length <= 1) {
+                    onOpenChange(false);
+                  }
+                }}
+                className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+              >
+                <Trash2 className="size-3.5" />
+                Remove
+              </Button>
+            ) : null}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <Button asChild variant="outline" size="sm">
+              <a
+                href={current.contentPath}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <ExternalLink className="size-3.5" />
+                Open
+              </a>
+            </Button>
+            <Button asChild size="sm">
+              <a
+                href={current.contentPath}
+                download={current.filename}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <Download className="size-3.5" />
+                Download
+              </a>
+            </Button>
+          </div>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

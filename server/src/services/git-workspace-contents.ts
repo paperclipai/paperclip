@@ -1,3 +1,5 @@
+import { ifGitFails } from "@paperclipai/adapter-utils/server-git";
+import { assertRepositorySourceAllowed } from "./managed-sandbox-host-floor.js";
 import fs from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";
@@ -10,8 +12,9 @@ import type { GitRemoteAuthProvider } from "./git-credentials.js";
 import { localRepositoryPath } from "./local-repository-path.js";
 import { managedProjectCheckoutName } from "./managed-project-checkout-name.js";
 import { materializeManagedProjectWorkspace } from "./managed-repository-checkout.js";
-import { ensureSavedGitCommit, gitCacheCommand, GitCacheRestorationFailure } from "./git-workspace-restoration.js";
+import { ensureSavedGitCommit, gitCacheCommand, GitCacheRestorationFailure, restorationFailureAt } from "./git-workspace-restoration.js";
 import { applyGitRestorePointToWorktree, ensureGitRestorePointCommit, loadGitRestorePoint, type GitRestorePointRef } from "./git-restore-point-storage.js";
+import { copyVerifiedGitExcludes } from "./git-repository-excludes.js";
 import { importRestorePoint } from "./git-restore-point.js";
 import { isNestedWorktreeBranchName, isVerifiedNestedRepositoryBase, nestedRepositoryBaseCandidates, readLinkedNestedCheckout, recordedNestedRepositoryBase, restoreNestedRepositoryWorktree, withNestedRepositoryBaseLock } from "./nested-repository-worktrees.js";
 import { getStorageService } from "../storage/index.js";
@@ -33,6 +36,13 @@ export type GitWorkspaceContents = {
   settings: Settings;
   checkouts: Array<ManagedCheckoutContents & { settings: Settings }>;
 };
+
+async function ensureCheckoutPrerequisites(cwd: string, checkout: ManagedCheckoutContents,
+  manifest: { prerequisites: readonly string[] }, resolveGitAuth: GitRemoteAuthProvider) {
+  const commits = new Set(manifest.prerequisites);
+  if (checkout.restorePoint?.headOnRemote) commits.add(checkout.commit);
+  for (const commit of commits) await ensureSavedGitCommit(cwd, checkout.source.repoUrl, commit, resolveGitAuth);
+}
 
 async function entry(target: string) {
   return fs.lstat(target).catch((error: NodeJS.ErrnoException) => {
@@ -61,7 +71,7 @@ async function readSettings(cwd: string) {
   const initial = await entry(target);
   if (!initial) return null;
   if (!initial.isFile() || initial.isSymbolicLink() || initial.nlink !== 1 || initial.size > SETTINGS_LIMIT) throw new Error("unsupported_local_settings");
-  if (await gitCacheCommand(cwd, ["ls-files", "--error-unmatch", "--", CLAUDE_SETTINGS_PATH]).then(() => true, () => false)) throw new Error("tracked_local_settings");
+  if (await gitCacheCommand(cwd, ["ls-files", "--error-unmatch", "--", CLAUDE_SETTINGS_PATH]).then(() => true, ifGitFails(() => false))) throw new Error("tracked_local_settings");
   const handle = await fs.open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await handle.stat();
@@ -134,7 +144,7 @@ export function selectRestoredProjectRepositories<T extends { id: string; repoUr
 
 export async function readManagedCheckoutContents(checkout: string, name: string, source: ManagedCheckoutSource, signal?: AbortSignal): Promise<ManagedCheckoutContents> {
   const commit = (await gitCacheCommand(checkout, ["rev-parse", "HEAD"], signal)).trim();
-  const branchName = (await gitCacheCommand(checkout, ["symbolic-ref", "--quiet", "--short", "HEAD"], signal).catch(() => "")).trim() || null;
+  const branchName = (await gitCacheCommand(checkout, ["symbolic-ref", "--quiet", "--short", "HEAD"], signal).catch(ifGitFails(() => ""))).trim() || null;
   const linked = await readLinkedNestedCheckout(checkout);
   return linked ? { name, source, commit, branchName, worktree: { base: linked.base, admin: linked.admin } } : { name, source, commit, branchName };
 }
@@ -203,6 +213,7 @@ async function restoreSettings(cwd: string, settings: Settings, identity: Identi
 export async function restoreGitWorkspaceContents(input: Identity & { cwd: string; contents?: GitWorkspaceContents; projectId?: string | null;
   prepareLocalSource?: (sourceCwd: string) => Promise<() => Promise<void>>;
   storage?: StorageService;
+  isolateRepositories?: boolean;
   resolveGitAuth: GitRemoteAuthProvider; authorizeSource: (source: ManagedCheckoutSource) => Promise<void> }) {
   if (!input.contents) return;
   validateGitWorkspaceContents(input.contents);
@@ -210,6 +221,7 @@ export async function restoreGitWorkspaceContents(input: Identity & { cwd: strin
   try {
     for (const checkout of input.contents.checkouts) {
       await input.authorizeSource(checkout.source);
+      await assertRepositorySourceAllowed(checkout.source.repoUrl);
       const localSource = localRepositoryPath(checkout.source.repoUrl);
       if (localSource && !input.prepareLocalSource) throw new GitCacheRestorationFailure();
       const recheck = localSource ? await input.prepareLocalSource!(localSource) : undefined;
@@ -220,7 +232,7 @@ export async function restoreGitWorkspaceContents(input: Identity & { cwd: strin
       const candidates = checkout.worktree && input.projectId
         ? nestedRepositoryBaseCandidates({ companyId: input.companyId, projectId: input.projectId, repoUrl: checkout.source.repoUrl }) : null;
       if (checkout.worktree && !candidates) throw new GitCacheRestorationFailure();
-      if (existing && checkout.worktree) {
+      if (existing && checkout.worktree && !input.isolateRepositories) {
         const linked = existing.isDirectory() && !existing.isSymbolicLink() ? await readLinkedNestedCheckout(destination, candidates!) : null;
         if (!linked || linked.checkout !== destination || !await isVerifiedNestedRepositoryBase(linked.base, candidates!, checkout.source.repoUrl)) {
           throw new GitCacheRestorationFailure();
@@ -235,11 +247,12 @@ export async function restoreGitWorkspaceContents(input: Identity & { cwd: strin
         const actual = await readManagedCheckoutContents(destination, checkout.name, checkout.source);
         if (actual.commit !== checkout.commit || actual.branchName !== checkout.branchName) throw new GitCacheRestorationFailure();
         if (checkout.restorePoint) await applyGitRestorePointToWorktree({ storage: input.storage ?? getStorageService(), workspace,
-          ref: checkout.restorePoint, repositoryCwd: destination, worktreePath: destination });
+          ref: checkout.restorePoint, repositoryCwd: destination, worktreePath: destination,
+          preserveImportedHistory: input.isolateRepositories });
         await restoreSettings(destination, checkout.settings, input, relative);
         continue;
       }
-      if (checkout.worktree) {
+      if (checkout.worktree && !input.isolateRepositories) {
         const recordedBase = await recordedNestedRepositoryBase(checkout.worktree.base, candidates!);
         if (!recordedBase) throw new GitCacheRestorationFailure();
         if (!await isVerifiedNestedRepositoryBase(recordedBase, candidates!, checkout.source.repoUrl)) {
@@ -252,6 +265,7 @@ export async function restoreGitWorkspaceContents(input: Identity & { cwd: strin
           let preserved: string[] = [];
           if (checkout.restorePoint) {
             const { payload, manifest } = await loadGitRestorePoint({ storage: input.storage ?? getStorageService(), workspace, ref: checkout.restorePoint });
+            await ensureCheckoutPrerequisites(base, checkout, manifest, input.resolveGitAuth);
             await importRestorePoint({ repositoryCwd: base, payload });
             preserved = manifest.preserved;
           }
@@ -269,23 +283,47 @@ export async function restoreGitWorkspaceContents(input: Identity & { cwd: strin
         });
         continue;
       }
+      let gitObjectSource: string | undefined;
+      if (checkout.worktree) {
+        const recorded = await recordedNestedRepositoryBase(checkout.worktree.base, candidates!);
+        if (!recorded) throw new GitCacheRestorationFailure();
+        if (await entry(recorded)) {
+          if (!await isVerifiedNestedRepositoryBase(recorded, candidates!, checkout.source.repoUrl)) throw new GitCacheRestorationFailure();
+          gitObjectSource = await fs.realpath(recorded);
+        }
+      }
+      const savedRestorePoint = checkout.restorePoint && input.isolateRepositories
+        ? await loadGitRestorePoint({ storage: input.storage ?? getStorageService(), workspace, ref: checkout.restorePoint }) : null;
+      let preparationFailure: GitCacheRestorationFailure | null = null;
       const result = await materializeManagedProjectWorkspace(destination, { repoUrl: checkout.source.repoUrl,
+        gitObjectSource: gitObjectSource ? { cwd: gitObjectSource, commits: [checkout.commit, ...(savedRestorePoint?.manifest.prerequisites ?? [])] } : undefined,
         resolveGitAuth: input.resolveGitAuth, beforePublish: async temporary => {
-          if (checkout.restorePoint) await ensureGitRestorePointCommit({ storage: input.storage ?? getStorageService(), workspace,
-            ref: checkout.restorePoint, repositoryCwd: temporary });
-          await ensureSavedGitCommit(temporary, checkout.source.repoUrl, checkout.commit, input.resolveGitAuth);
-          if (checkout.branchName) await gitCacheCommand(temporary, ["check-ref-format", "--branch", checkout.branchName]);
-          await gitCacheCommand(temporary, checkout.branchName
-            ? ["checkout", "-B", checkout.branchName, checkout.commit] : ["checkout", "--detach", checkout.commit]);
-          if (checkout.restorePoint) await applyGitRestorePointToWorktree({ storage: input.storage ?? getStorageService(), workspace,
-            ref: checkout.restorePoint, repositoryCwd: temporary, worktreePath: temporary });
-          await gitCacheCommand(temporary, ["reflog", "expire", "--expire=now", "--all"]);
-          await restoreSettings(temporary, checkout.settings, input, relative);
-          await input.authorizeSource(checkout.source);
-          await recheck?.();
-        } });
+          try {
+            if (gitObjectSource && checkout.restorePoint) await copyVerifiedGitExcludes(gitObjectSource, temporary);
+            if (savedRestorePoint) {
+              const { payload, manifest } = savedRestorePoint;
+              await ensureCheckoutPrerequisites(temporary, checkout, manifest, input.resolveGitAuth);
+              await importRestorePoint({ repositoryCwd: temporary, payload });
+            } else if (checkout.restorePoint) await ensureGitRestorePointCommit({ storage: input.storage ?? getStorageService(), workspace,
+              ref: checkout.restorePoint, repositoryCwd: temporary });
+            await ensureSavedGitCommit(temporary, checkout.source.repoUrl, checkout.commit, input.resolveGitAuth);
+            if (checkout.branchName) await gitCacheCommand(temporary, ["check-ref-format", "--branch", checkout.branchName]);
+            await gitCacheCommand(temporary, checkout.branchName
+              ? ["checkout", "-B", checkout.branchName, checkout.commit] : ["checkout", "--detach", checkout.commit]);
+            if (checkout.restorePoint) await applyGitRestorePointToWorktree({ storage: input.storage ?? getStorageService(), workspace,
+              ref: checkout.restorePoint, repositoryCwd: temporary, worktreePath: temporary, preserveImportedHistory: input.isolateRepositories });
+            await gitCacheCommand(temporary, ["reflog", "expire", "--expire=now", "--all"]);
+            await restoreSettings(temporary, checkout.settings, input, relative);
+            await input.authorizeSource(checkout.source);
+            await recheck?.();
+            if (gitObjectSource && !await isVerifiedNestedRepositoryBase(gitObjectSource, candidates!, checkout.source.repoUrl)) throw new GitCacheRestorationFailure();
+          } catch (error) {
+            preparationFailure = restorationFailureAt("workspace_contents", error);
+            throw preparationFailure;
+          }
+        } }).catch(error => { throw preparationFailure ?? error; });
       if (result.warning) throw new GitCacheRestorationFailure();
     }
     await restoreSettings(input.cwd, input.contents.settings, input, CLAUDE_SETTINGS_PATH);
-  } catch { throw new GitCacheRestorationFailure(); }
+  } catch (error) { throw restorationFailureAt("workspace_contents", error); }
 }

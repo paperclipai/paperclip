@@ -2,6 +2,7 @@ import { useMutation } from "@tanstack/react-query";
 import type { AiConnectionUsage, AiConnectionUsageLimit, AiManagedConnectionSummary } from "@paperclipai/shared";
 import { supportsAiConnectionUsage } from "@paperclipai/shared";
 import { aiConnectionsApi } from "@/api/ai-connections";
+import { describeError } from "@/api/errors";
 import { Button } from "@/components/ui/button";
 import { QuotaBar } from "@/components/QuotaBar";
 import { formatDateTime, formatNumber } from "@/lib/utils";
@@ -76,7 +77,7 @@ export function AiConnectionUsagePanel({ account, observation, cachedOnly = fals
   const probe = useMutation({
     mutationFn: () => aiConnectionsApi.probeUsage(account.companyId, account.id, account.grantId),
   });
-  const supported = supportsAiConnectionUsage(account.provider, account.method);
+  const supported = supportsAiConnectionUsage(account.provider, account.method, account.routing);
   const usage = cachedOnly ? observation : probe.isSuccess ? probe.data : undefined;
   return (
     <section aria-label="Account usage limits" className="space-y-3">
@@ -88,7 +89,7 @@ export function AiConnectionUsagePanel({ account, observation, cachedOnly = fals
       </div>
       {cachedOnly && !usage && <p className="text-xs text-muted-foreground">Usage not observed.</p>}
       {!supported && <p className="text-xs text-muted-foreground">Unavailable for this sign-in method.</p>}
-      {probe.error && <p role="alert" className="text-sm text-destructive">{probe.error.message}</p>}
+      {probe.error && <p role="alert" className="text-sm text-destructive">{describeError(probe.error).body}</p>}
       {usage && usage.status !== "ok" && <p role={usage.status === "unsupported" ? "status" : "alert"} className="text-sm text-muted-foreground">{usageError(usage)}</p>}
       {usage?.status === "ok" && (
         <div className="space-y-3" aria-live="polite">

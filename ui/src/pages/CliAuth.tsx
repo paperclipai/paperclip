@@ -6,6 +6,8 @@ import { Card } from "@/components/ui/card";
 import { accessApi } from "../api/access";
 import { ApiError } from "../api/client";
 import { authApi } from "../api/auth";
+import { describeError } from "../api/errors";
+import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { queryKeys } from "../lib/queryKeys";
 
 function cliAuthRetryDelay(error: unknown): number {
@@ -35,7 +37,6 @@ export function CliAuthPage() {
   const sessionQuery = useQuery({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
-    retry: false,
   });
   const challengeQueryKey = useMemo(() => ["cli-auth-challenge", challengeId, token] as const, [challengeId, token]);
   const retryWindowEndsAt = useMemo(() => Date.now() + 10 * 60_000, [challengeId, token]);
@@ -52,6 +53,7 @@ export function CliAuthPage() {
     },
     retryDelay: (_failureCount, error) => cliAuthRetryDelay(error),
   });
+  const challengeView = useQueryView(challengeQuery);
 
   const approveMutation = useMutation({
     mutationFn: () => accessApi.approveCliAuthChallenge(challengeId, token),
@@ -79,14 +81,17 @@ export function CliAuthPage() {
     </div>;
   }
 
-  if (challengeQuery.error) {
+  if (challengeView.kind === "error" || (challengeQuery.error && isCliAuthRateLimit(challengeQuery.error))) {
     return (
       <div className="mx-auto max-w-xl py-10">
         <Card className="block p-6">
-          <h1 className="text-lg font-semibold">CLI auth challenge unavailable</h1>
-          <p className="mt-2 text-sm text-muted-foreground">
-            {challengeQuery.error instanceof Error ? challengeQuery.error.message : "Challenge is invalid or expired."}
-          </p>
+          <QueryErrorState
+            size="panel"
+            error={challengeQuery.error}
+            action="load the CLI auth challenge"
+            onRetry={challengeView.retry}
+            retrying={challengeView.isFetching}
+          />
         </Card>
       </div>
     );
@@ -149,7 +154,7 @@ export function CliAuthPage() {
       <Card className="block p-6">
         <h1 className="text-xl font-semibold">Approve Paperclip CLI access</h1>
         <p className="mt-2 text-sm text-muted-foreground">
-          A CLI client is requesting full board access to the organizations you can access on this instance. Approve only if you started this request in your own terminal.
+          A CLI client is requesting full user access to the organizations you can access on this instance. Approve only if you started this request in your own terminal.
         </p>
 
         <div className="mt-5 space-y-3 text-sm">
@@ -164,7 +169,7 @@ export function CliAuthPage() {
           <div>
             <div className="text-muted-foreground">Requested access</div>
             <div className="text-foreground">
-              {challenge.requestedAccess === "instance_admin_required" ? "Instance admin" : "Board"}
+              {challenge.requestedAccess === "instance_admin_required" ? "Instance admin" : "User access"}
             </div>
           </div>
           {challenge.requestedCompanyName && (
@@ -175,12 +180,8 @@ export function CliAuthPage() {
           )}
         </div>
 
-        {(approveMutation.error || cancelMutation.error) && (
-          <p className="mt-4 text-sm text-destructive">
-            {(approveMutation.error ?? cancelMutation.error) instanceof Error
-              ? ((approveMutation.error ?? cancelMutation.error) as Error).message
-              : "Failed to update CLI auth challenge"}
-          </p>
+        {(approveMutation.isError || cancelMutation.isError) && ( // query-error-ok: mutation result
+          <p className="mt-4 text-sm text-destructive">{describeError((approveMutation.error ?? cancelMutation.error)as unknown).body}</p>
         )}
 
         {!challenge.canApprove && (

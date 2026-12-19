@@ -1,4 +1,4 @@
-import type { AgentAppearance } from "@paperclipai/shared";
+import type { AgentAppearance, RunStartupStage } from "@paperclipai/shared";
 import { HEARTBEAT_RUN_LIST_DEFAULT_LIMIT } from "@paperclipai/shared";
 import type { IssueRecoveryAction } from "@paperclipai/shared";
 import type {
@@ -52,6 +52,8 @@ export interface ActiveRunForIssue {
   currentToolName?: string | null;
   lastAssistantSnippet?: string | null;
   lastEventAt?: string | Date | null;
+  startupStage?: RunStartupStage | null;
+  startupSessionResumed?: boolean;
 }
 
 export interface LiveRunForIssue {
@@ -87,6 +89,8 @@ export interface LiveRunForIssue {
   currentToolName?: string | null;
   lastAssistantSnippet?: string | null;
   lastEventAt?: string | null;
+  startupStage?: RunStartupStage | null;
+  startupSessionResumed?: boolean;
 }
 
 export interface WatchdogDecisionInput {
@@ -111,9 +115,10 @@ export type RuntimeRequestResolution =
   | { action: "submit"; content: Record<string, unknown> }
   | { action: "submit"; response: import("@paperclipai/adapter-utils").PaperclipQuestionResponse };
 
-export interface HeartbeatRunListOptions {
+export interface HeartbeatRunListOptions extends RequestOptions {
   latestFailuresOnly?: boolean;
   summary?: boolean;
+  offset?: number;
 }
 
 export interface ProviderTraceInspection {
@@ -132,14 +137,21 @@ export const heartbeatsApi = {
     const searchParams = new URLSearchParams();
     if (agentId) searchParams.set("agentId", agentId);
     if (limit) searchParams.set("limit", String(limit));
+    if (typeof options.offset === "number" && Number.isFinite(options.offset) && options.offset > 0) {
+      searchParams.set("offset", String(Math.floor(options.offset)));
+    }
     if (options.summary) searchParams.set("summary", "true");
     if (options.latestFailuresOnly) searchParams.set("latestFailuresOnly", "true");
     const qs = searchParams.toString();
-    return api.get<HeartbeatRun[]>(
-      `/companies/${companyId}/heartbeat-runs${qs ? `?${qs}` : ""}`,
-    );
+    const path = `/companies/${companyId}/heartbeat-runs${qs ? `?${qs}` : ""}`;
+    return options.signal
+      ? api.get<HeartbeatRun[]>(path, { signal: options.signal })
+      : api.get<HeartbeatRun[]>(path);
   },
-  get: (runId: string) => api.get<HeartbeatRun>(`/heartbeat-runs/${runId}`),
+  get: (runId: string, options?: RequestOptions) =>
+    options
+      ? api.get<HeartbeatRun>(`/heartbeat-runs/${runId}`, options)
+      : api.get<HeartbeatRun>(`/heartbeat-runs/${runId}`),
   conversationEvents: (runId: string, afterSeq = 0, limit = 200, options?: RequestOptions) =>
     api.get<HeartbeatRunEvent[]>(
       `/heartbeat-runs/${runId}/events?view=conversation&afterSeq=${encodeURIComponent(String(afterSeq))}&limit=${encodeURIComponent(String(limit))}`,
@@ -160,20 +172,21 @@ export const heartbeatsApi = {
       content: string;
       nextOffset?: number;
     }>(
-      `/heartbeat-runs/${runId}/log?offset=${encodeURIComponent(String(offset))}&limitBytes=${encodeURIComponent(String(limitBytes))}${options?.alignStartToRecord ? "&alignStartToRecord=true" : ""}`,
+      `/heartbeat-runs/${runId}/log?offset=${encodeURIComponent(String(offset))}&limitBytes=${encodeURIComponent(String(limitBytes))}${options?.alignStartToRecord && offset > 0 ? "&alignStartToRecord=true" : ""}`,
       options,
     ),
-  workspaceOperations: (runId: string) =>
-    api.get<WorkspaceOperation[]>(
-      `/heartbeat-runs/${runId}/workspace-operations`,
-    ),
+  workspaceOperations: (runId: string, options?: RequestOptions) =>
+    options
+      ? api.get<WorkspaceOperation[]>(`/heartbeat-runs/${runId}/workspace-operations`, options)
+      : api.get<WorkspaceOperation[]>(`/heartbeat-runs/${runId}/workspace-operations`),
   providerTrace: (runId: string) =>
     api.get<ProviderTraceInspection>(`/heartbeat-runs/${runId}/provider-trace`),
-  providerTraceMetadata: (companyId: string, runIds: string[]) => {
+  providerTraceMetadata: (companyId: string, runIds: string[], options?: RequestOptions) => {
     const params = new URLSearchParams({ runIds: runIds.slice(0, 100).join(",") });
-    return api.get<ProviderTraceMetadata[]>(
-      `/companies/${companyId}/provider-traces?${params.toString()}`,
-    );
+    const path = `/companies/${companyId}/provider-traces?${params.toString()}`;
+    return options
+      ? api.get<ProviderTraceMetadata[]>(path, options)
+      : api.get<ProviderTraceMetadata[]>(path);
   },
   revealProviderTraceFrame: (runId: string, frameId: number) =>
     api.post<ProviderTraceFrame>(
@@ -216,8 +229,20 @@ export const heartbeatsApi = {
     }>(
       `/workspace-operations/${operationId}/log?offset=${encodeURIComponent(String(offset))}&limitBytes=${encodeURIComponent(String(limitBytes))}`,
     ),
-  cancel: (runId: string) =>
-    api.post<void>(`/heartbeat-runs/${runId}/cancel`, {}),
+  cancel: async (runId: string, options?: { cancellationRequestId: string }) => {
+    const run = await api.post<HeartbeatRun | null>(`/heartbeat-runs/${runId}/cancel`, options ?? {});
+    if (options && run?.status !== "cancelled") {
+      const value = run?.resultJson?.nativeCancellation;
+      const intent = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+      const pending = run?.id === runId && intent?.schema === "paperclip.native-cancellation.v1"
+        && intent.runId === runId && intent.companyId === run.companyId
+        && intent.intentId === `native-cancellation:${options.cancellationRequestId}` && intent.scope === "run"
+        && intent.dispatchState === "pending" && intent.dispatched === false
+        && typeof intent.intentAuditId === "string" && intent.intentAuditId.length > 0;
+      if (!pending) throw new Error("Stop was not accepted because the run changed.");
+    }
+    return run;
+  },
   resolveRuntimeRequest: (input: {
     runId: string;
     requestId: string;
@@ -240,10 +265,14 @@ export const heartbeatsApi = {
       reason: input.reason ?? null,
       snoozedUntil: input.snoozedUntil ?? null,
     }),
-  liveRunsForIssue: (issueId: string) =>
-    api.get<LiveRunForIssue[]>(`/issues/${issueId}/live-runs`),
-  activeRunForIssue: (issueId: string) =>
-    api.get<ActiveRunForIssue | null>(`/issues/${issueId}/active-run`),
+  liveRunsForIssue: (issueId: string, options?: RequestOptions) =>
+    options
+      ? api.get<LiveRunForIssue[]>(`/issues/${issueId}/live-runs`, options)
+      : api.get<LiveRunForIssue[]>(`/issues/${issueId}/live-runs`),
+  activeRunForIssue: (issueId: string, options?: RequestOptions) =>
+    options
+      ? api.get<ActiveRunForIssue | null>(`/issues/${issueId}/active-run`, options)
+      : api.get<ActiveRunForIssue | null>(`/issues/${issueId}/active-run`),
   liveRunsForCompany: (
     companyId: string,
     options?: number | { minCount?: number; limit?: number; distinctTasks?: boolean },

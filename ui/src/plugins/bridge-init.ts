@@ -21,7 +21,8 @@ import {
   usePluginStream,
   usePluginToast,
 } from "./bridge.js";
-import { Component, createElement, useEffect, useMemo, useState, type ComponentType, type ReactNode } from "react";
+import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { Component, createElement, useCallback, useEffect, useMemo, useState, type ComponentProps, type ComponentType, type ReactNode } from "react";
 import * as ReactJsxRuntimeModule from "react/jsx-runtime";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { User } from "lucide-react";
@@ -31,15 +32,14 @@ import {
 } from "@/components/FileTree";
 import { AgentIcon } from "@/components/AgentIconPicker";
 import { InlineEntitySelector, type InlineEntityOption } from "@/components/InlineEntitySelector";
-import { IssuesList as HostIssuesList } from "@/components/IssuesList";
-import { ManagedRoutinesList as HostManagedRoutinesList } from "@/components/ManagedRoutinesList";
-import { MarkdownBody } from "@/components/MarkdownBody";
+import type { ManagedRoutinesListProps as HostManagedRoutinesListProps } from "@/components/ManagedRoutinesList";
 import { accessApi } from "@/api/access";
+
+type HostIssuesListProps = ComponentProps<(typeof import("@/components/IssuesList"))["IssuesList"]>;
 import { agentsApi } from "@/api/agents";
 import { authApi } from "@/api/auth";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
-import { projectsApi } from "@/api/projects";
 import {
   buildCompanyUserInlineOptions,
 } from "@/lib/company-members";
@@ -60,6 +60,7 @@ import {
 } from "@/lib/recent-assignees";
 import { getRecentProjectIds, trackRecentProject } from "@/lib/recent-projects";
 import { copyTextToClipboard } from "@/lib/clipboard";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 // ---------------------------------------------------------------------------
 // Global bridge registry
@@ -214,6 +215,123 @@ type PluginProjectPickerProps = {
   onConfirm?: () => void;
 };
 
+function useLazyPluginHostComponent<P>(
+  loader: () => Promise<ComponentType<P>>,
+): {
+  LoadedComponent: ComponentType<P> | null;
+  failed: boolean;
+  retry: () => void;
+} {
+  const [LoadedComponent, setLoadedComponent] = useState<ComponentType<P> | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+
+  const retry = useCallback(() => {
+    setFailed(false);
+    setAttempt((current) => current + 1);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    loader()
+      .then((component) => {
+        if (!cancelled) {
+          setFailed(false);
+          setLoadedComponent(() => component);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setFailed(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [loader, attempt]);
+
+  return { LoadedComponent, failed, retry };
+}
+
+function PluginSdkChunkLoadError({
+  label,
+  onRetry,
+  className,
+}: {
+  label: string;
+  onRetry: () => void;
+  className?: string;
+}) {
+  return createElement(
+    "div",
+    {
+      role: "alert",
+      className: `${ANALYTICS_MASK_CLASS} flex items-center gap-2 rounded-md border border-destructive/30 px-3 py-2 text-sm text-destructive${className ? ` ${className}` : ""}`,
+    },
+    createElement("span", null, `Couldn't load ${label}.`),
+    createElement(
+      "button",
+      {
+        type: "button",
+        onClick: onRetry,
+        className: "underline underline-offset-2 font-medium",
+      },
+      "Retry",
+    ),
+  );
+}
+
+const loadMarkdownBody = () => import("@/components/MarkdownBody").then((module) => module.MarkdownBody);
+const loadManagedRoutinesList = () =>
+  import("@/components/ManagedRoutinesList").then((module) => module.ManagedRoutinesList);
+const loadIssuesList = () => import("@/components/IssuesList").then((module) => module.IssuesList);
+
+function PluginSdkMarkdownBlock({
+  content,
+  className,
+  enableWikiLinks,
+  wikiLinkRoot,
+  resolveWikiLinkHref,
+}: PluginMarkdownBlockProps) {
+  const { LoadedComponent: Renderer, failed, retry } = useLazyPluginHostComponent(loadMarkdownBody);
+
+  if (Renderer) {
+    return createElement(Renderer, {
+      className,
+      softBreaks: false,
+      enableWikiLinks,
+      wikiLinkRoot,
+      resolveWikiLinkHref,
+      children: content,
+    });
+  }
+
+  if (failed) {
+    return createElement(PluginSdkChunkLoadError, {
+      label: "markdown content",
+      onRetry: retry,
+      className,
+    });
+  }
+
+  // Never render unmasked customer markdown while MarkdownBody is loading.
+  return null;
+}
+
+function PluginSdkManagedRoutinesList(props: HostManagedRoutinesListProps) {
+  const { LoadedComponent: List, failed, retry } = useLazyPluginHostComponent(loadManagedRoutinesList);
+
+  if (failed) {
+    return createElement(PluginSdkChunkLoadError, {
+      label: "routines",
+      onRetry: retry,
+    });
+  }
+
+  if (!List) return null;
+  return createElement(List, props);
+}
+
 function PluginSdkMarkdownEditor(props: PluginMarkdownEditorProps) {
   const [Editor, setEditor] = useState<ComponentType<PluginMarkdownEditorProps> | null>(null);
 
@@ -277,8 +395,7 @@ function PluginSdkIssuesList({
     enabled: !!companyId,
   });
   const { data: projects } = useQuery({
-    queryKey: queryKeys.projects.list(companyId ?? "__no-company__", { includeArchived: true }),
-    queryFn: () => projectsApi.list(companyId!, { includeArchived: true }),
+    ...companyProjectsQuery(companyId ?? "__no-company__", { includeArchived: true }),
     enabled: !!companyId,
   });
   const liveRunsQueryKey = queryKeys.liveRuns(companyId ?? "__no-company__");
@@ -323,8 +440,25 @@ function PluginSdkIssuesList({
     },
   });
 
+  const {
+    LoadedComponent: HostIssuesList,
+    failed: issuesListFailed,
+    retry: retryIssuesList,
+  } = useLazyPluginHostComponent(loadIssuesList);
+
   if (!companyId) {
     return createElement("div", { className: "text-sm text-muted-foreground" }, "Select an organization to view tasks.");
+  }
+
+  if (issuesListFailed) {
+    return createElement(PluginSdkChunkLoadError, {
+      label: "tasks",
+      onRetry: retryIssuesList,
+    });
+  }
+
+  if (!HostIssuesList) {
+    return createElement("div", { className: "text-sm text-muted-foreground" }, "Loading tasks...");
   }
 
   return createElement(HostIssuesList, {
@@ -473,8 +607,7 @@ function PluginSdkProjectPicker({
   });
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
   const { data: projects } = useQuery({
-    queryKey: queryKeys.projects.list(resolvedCompanyId ?? "__no-company__", { includeArchived }),
-    queryFn: () => projectsApi.list(resolvedCompanyId!, { includeArchived }),
+    ...companyProjectsQuery(resolvedCompanyId ?? "__no-company__", { includeArchived }),
     enabled: !!resolvedCompanyId,
   });
   const visibleProjects = useMemo(
@@ -693,21 +826,7 @@ export function initPluginBridge(
       usePluginStream,
       usePluginToast,
       copyTextToClipboard,
-      MarkdownBlock: ({
-        content,
-        className,
-        enableWikiLinks,
-        wikiLinkRoot,
-        resolveWikiLinkHref,
-      }: PluginMarkdownBlockProps) =>
-        createElement(MarkdownBody, {
-          className,
-          softBreaks: false,
-          enableWikiLinks,
-          wikiLinkRoot,
-          resolveWikiLinkHref,
-          children: content,
-        }),
+      MarkdownBlock: PluginSdkMarkdownBlock,
       MetricCard: PluginSdkMetricCard,
       StatusBadge: PluginSdkStatusBadge,
       DataTable: PluginSdkDataTable,
@@ -720,7 +839,7 @@ export function initPluginBridge(
       IssuesList: PluginSdkIssuesList,
       AssigneePicker: PluginSdkAssigneePicker,
       ProjectPicker: PluginSdkProjectPicker,
-      ManagedRoutinesList: HostManagedRoutinesList,
+      ManagedRoutinesList: PluginSdkManagedRoutinesList,
     },
   };
 }

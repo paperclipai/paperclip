@@ -120,15 +120,24 @@ export interface Config extends StorageConfig {
   heartbeatSchedulerEnabled: boolean;
   heartbeatSchedulerIntervalMs: number;
   companyDeletionEnabled: boolean;
+  /** Deletion is explicitly turned off. Unlike an unset toggle, this makes the server refuse it. */
+  companyDeletionDisabled: boolean;
   telemetryEnabled: boolean;
   announcementsEnabled: boolean;
   announcementsFeedUrl: string;
 }
 
+let tailscaleAddressForProcess: { address: string | undefined } | undefined;
+
 function detectTailnetBindHost(): string | undefined {
   const explicit = process.env.PAPERCLIP_TAILNET_BIND_HOST?.trim();
   if (explicit) return explicit;
 
+  tailscaleAddressForProcess ??= { address: runTailscaleAddressCommand() };
+  return tailscaleAddressForProcess.address;
+}
+
+function runTailscaleAddressCommand(): string | undefined {
   try {
     const stdout = execFileSync("tailscale", ["ip", "-4"], {
       encoding: "utf8",
@@ -203,11 +212,12 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
       ? (bindFromEnvRaw as BindMode)
       : null;
   const configuredHost = process.env.HOST ?? fileConfig?.server.host ?? "127.0.0.1";
-  const tailnetBindHost = detectTailnetBindHost();
-  const bind =
-    bindFromEnv ??
-    fileConfig?.server.bind ??
-    inferBindModeFromHost(configuredHost, { tailnetBindHost });
+  const configuredBind = bindFromEnv ?? fileConfig?.server.bind;
+  const bindReadsTailnetAddress = configuredBind
+    ? configuredBind === "tailnet"
+    : inferBindModeFromHost(configuredHost) === "custom";
+  const tailnetBindHost = bindReadsTailnetAddress ? detectTailnetBindHost() : undefined;
+  const bind = configuredBind ?? inferBindModeFromHost(configuredHost, { tailnetBindHost });
   const customBindHost = process.env.PAPERCLIP_BIND_HOST ?? fileConfig?.server.customBindHost;
   const authBaseUrlModeFromEnvRaw = process.env.PAPERCLIP_AUTH_BASE_URL_MODE;
   const authBaseUrlModeFromEnv =
@@ -267,6 +277,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     companyDeletionEnvRaw !== undefined
       ? companyDeletionEnvRaw === "true"
       : deploymentMode === "local_trusted";
+  const companyDeletionDisabled = companyDeletionEnvRaw !== undefined && !companyDeletionEnabled;
   const databaseBackupEnabled =
     process.env.PAPERCLIP_DB_BACKUP_ENABLED !== undefined
       ? process.env.PAPERCLIP_DB_BACKUP_ENABLED === "true"
@@ -434,6 +445,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     heartbeatSchedulerEnabled: process.env.HEARTBEAT_SCHEDULER_ENABLED !== "false",
     heartbeatSchedulerIntervalMs: Math.max(10000, Number(process.env.HEARTBEAT_SCHEDULER_INTERVAL_MS) || 30000),
     companyDeletionEnabled,
+    companyDeletionDisabled,
     telemetryEnabled: fileConfig?.telemetry?.enabled ?? true,
     announcementsEnabled: process.env.PAPERCLIP_ANNOUNCEMENTS_ENABLED !== "false",
     announcementsFeedUrl: process.env.PAPERCLIP_ANNOUNCEMENTS_FEED_URL?.trim() || "https://pages.paperclip.ing/announcements/v1/current.json",

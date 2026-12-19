@@ -1,7 +1,7 @@
 import { posix } from "node:path";
 import {
   codexCliVersionAtLeast,
-  DEFAULT_CODEX_LOCAL_MODEL,
+  CODEX_LOCAL_COMPATIBILITY_FALLBACK_MODEL,
   minimumCodexCliVersionForModel,
   models,
   normalizeCodexModel,
@@ -11,7 +11,7 @@ import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/com
 import { createNativeSshCommandRunner } from "./native-ssh-command-runner.js";
 import { isSupportedRemoteCodexVersion, parseCodexCliVersion } from "./codex-runtime-compatibility.js";
 
-/** Newest older model in the same class first, then the stable Runner default. */
+/** Newest older model in the same class first, then the floor-free compatibility model. */
 export function codexModelFallbackCandidates(requestedModel: string): string[] {
   const requested = normalizeCodexModel(requestedModel);
   const identity = /^gpt-(\d+(?:\.\d+)?)-(astra|sol|terra|luna)$/.exec(requested);
@@ -20,7 +20,7 @@ export function codexModelFallbackCandidates(requestedModel: string): string[] {
     return candidate && candidate[2] === identity[2] && Number(candidate[1]) < Number(identity[1])
       ? [id] : [];
   }) : [];
-  return [...new Set([...sameClass, DEFAULT_CODEX_LOCAL_MODEL])].filter((model) => model !== requested);
+  return [...new Set([...sameClass, CODEX_LOCAL_COMPATIBILITY_FALLBACK_MODEL])].filter((model) => model !== requested);
 }
 
 export function compatibleCodexModel(model: string | null, version: string | null): string | null {
@@ -65,6 +65,78 @@ export async function discoverRemoteExecutable(
   return result.exitCode === 0 && !result.timedOut ? parseRemoteExecutableCandidate(result.stdout) : null;
 }
 
+type CachedCodexCliVersion = {
+  version: string;
+  cachedAtMs: number;
+};
+
+const REMOTE_CODEX_CLI_VERSION_CACHE_TTL_MS = 5 * 60_000;
+const MAX_CACHED_REMOTE_CODEX_CLI_VERSIONS = 256;
+const remoteCodexCliVersionCache = new Map<string, CachedCodexCliVersion>();
+const sandboxRunnerCodexCliVersionCache = new WeakMap<CommandManagedRuntimeRunner, Map<string, CachedCodexCliVersion>>();
+
+export function clearRemoteCodexCliVersionCacheForTests(): void {
+  remoteCodexCliVersionCache.clear();
+}
+
+function sandboxCodexCacheInstanceId(target: Extract<AdapterExecutionTarget, { kind: "remote"; transport: "sandbox" }>): string | null {
+  return target.sandboxLeaseAcquisition?.providerLeaseId || target.leaseId || null;
+}
+
+function readCachedRemoteCodexVersion(
+  target: Extract<AdapterExecutionTarget, { kind: "remote" }>,
+  runner: CommandManagedRuntimeRunner,
+  nowMs: number,
+): string | null {
+  if (target.transport !== "sandbox") return null;
+  const instanceId = sandboxCodexCacheInstanceId(target);
+  if (!instanceId) {
+    const map = sandboxRunnerCodexCliVersionCache.get(runner);
+    const entry = map?.get(target.remoteCwd);
+    if (!entry) return null;
+    if (nowMs - entry.cachedAtMs >= REMOTE_CODEX_CLI_VERSION_CACHE_TTL_MS) {
+      map?.delete(target.remoteCwd);
+      return null;
+    }
+    return entry.version;
+  }
+  const key = `sandbox:${target.environmentId ?? ""}:${instanceId}:${target.remoteCwd}`;
+  const entry = remoteCodexCliVersionCache.get(key);
+  if (!entry) return null;
+  if (nowMs - entry.cachedAtMs >= REMOTE_CODEX_CLI_VERSION_CACHE_TTL_MS) {
+    remoteCodexCliVersionCache.delete(key);
+    return null;
+  }
+  remoteCodexCliVersionCache.delete(key);
+  remoteCodexCliVersionCache.set(key, entry);
+  return entry.version;
+}
+
+function rememberRemoteCodexVersion(
+  target: Extract<AdapterExecutionTarget, { kind: "remote" }>,
+  runner: CommandManagedRuntimeRunner,
+  version: string,
+  nowMs: number,
+): void {
+  if (target.transport !== "sandbox") return;
+  const instanceId = sandboxCodexCacheInstanceId(target);
+  if (!instanceId) {
+    let map = sandboxRunnerCodexCliVersionCache.get(runner);
+    if (!map) {
+      map = new Map();
+      sandboxRunnerCodexCliVersionCache.set(runner, map);
+    }
+    map.set(target.remoteCwd, { version, cachedAtMs: nowMs });
+    return;
+  }
+  const key = `sandbox:${target.environmentId ?? ""}:${instanceId}:${target.remoteCwd}`;
+  remoteCodexCliVersionCache.delete(key);
+  while (remoteCodexCliVersionCache.size >= MAX_CACHED_REMOTE_CODEX_CLI_VERSIONS) {
+    remoteCodexCliVersionCache.delete(remoteCodexCliVersionCache.keys().next().value!);
+  }
+  remoteCodexCliVersionCache.set(key, { version, cachedAtMs: nowMs });
+}
+
 export async function readRemoteCodexModelCliVersion(input: {
   model: string | null;
   target?: AdapterExecutionTarget | null;
@@ -80,13 +152,18 @@ export async function readRemoteCodexModelCliVersion(input: {
       ? createNativeSshCommandRunner({ spec: target.spec, defaultCwd: target.remoteCwd })
       : target.runner;
     if (!runner) return null;
+    const nowMs = Date.now();
+    const cached = readCachedRemoteCodexVersion(target, runner, nowMs);
+    if (cached) return cached;
     const executable = await discoverRemoteExecutable(runner, target.remoteCwd, "codex");
     if (!executable) return null;
     const result = await runner.execute({ command: executable, args: ["--version"],
       cwd: target.remoteCwd, bypassSession: true, timeoutMs: 30_000 });
     if (result.exitCode !== 0 || result.timedOut) return null;
     const version = parseCodexCliVersion(`${result.stdout}\n${result.stderr}`);
-    return version && isSupportedRemoteCodexVersion(version) ? version : null;
+    if (!version || !isSupportedRemoteCodexVersion(version)) return null;
+    rememberRemoteCodexVersion(target, runner, version, Date.now());
+    return version;
   } catch {
     // Optional preparation probes must not bypass launch verification or its
     // existing recovery policy when a remote command rejects or times out.

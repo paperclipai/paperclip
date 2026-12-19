@@ -19,7 +19,11 @@ import type {
   UserSecretCoverageSummary,
   UserSecretDefinition,
 } from "@paperclipai/shared";
-import { api } from "./client";
+import { api, type RequestOptions } from "./client";
+
+export type UserSecretDefinitionWithCoverage = UserSecretDefinition & {
+  coverage?: UserSecretCoverageSummary;
+};
 
 export interface SecretUsageResponse {
   secretId: string;
@@ -148,7 +152,10 @@ export interface SecretProviderConfigDiscoveryPreviewInput {
 }
 
 export const secretsApi = {
-  list: (companyId: string) => api.get<CompanySecret[]>(`/companies/${companyId}/secrets`),
+  list: (companyId: string, options?: RequestOptions) =>
+    options
+      ? api.get<CompanySecret[]>(`/companies/${companyId}/secrets`, options)
+      : api.get<CompanySecret[]>(`/companies/${companyId}/secrets`),
   providers: (companyId: string) =>
     api.get<SecretProviderDescriptor[]>(`/companies/${companyId}/secret-providers`),
   providerHealth: (companyId: string) =>
@@ -193,8 +200,12 @@ export const secretsApi = {
 
   // --- User-specific secrets ---------------------------------------------
   // Admin: shared definitions each member fills in with their own value.
-  listUserSecretDefinitions: (companyId: string) =>
-    api.get<UserSecretDefinition[]>(`/companies/${companyId}/user-secret-definitions`),
+  listUserSecretDefinitions: (companyId: string, options?: { includeCoverage?: boolean }) =>
+    api.get<UserSecretDefinitionWithCoverage[]>(
+      options?.includeCoverage
+        ? `/companies/${companyId}/user-secret-definitions?includeCoverage=true`
+        : `/companies/${companyId}/user-secret-definitions`,
+    ),
   createUserSecretDefinition: (companyId: string, data: CreateUserSecretDefinitionInput) =>
     api.post<UserSecretDefinition>(`/companies/${companyId}/user-secret-definitions`, data),
   updateUserSecretDefinition: (
@@ -238,9 +249,15 @@ export const secretsApi = {
   // --- Secret & binding proposals (PAP-14731) -----------------------------
   // Board-facing review surface. Agents propose credentials/bindings; humans
   // approve or reject them here. Values are never returned by these routes.
-  listProposals: (companyId: string, status: SecretProposalStatus = "pending") =>
+  listProposals: (
+    companyId: string,
+    status: SecretProposalStatus = "pending",
+    options: { order?: "created" | "resolved"; limit?: number } = {},
+  ) =>
     api.get<SecretProposalView[]>(
-      `/companies/${companyId}/secret-proposals?status=${encodeURIComponent(status)}`,
+      `/companies/${companyId}/secret-proposals?status=${encodeURIComponent(status)}${
+        options.order ? `&order=${options.order}` : ""
+      }${options.limit ? `&limit=${options.limit}` : ""}`,
     ),
   approveProposal: (companyId: string, proposalId: string, data: ApproveSecretProposalInput = {}) =>
     api.post<SecretProposalView>(

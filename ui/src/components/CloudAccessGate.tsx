@@ -5,6 +5,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { accessApi } from "@/api/access";
 import { ApiError } from "@/api/client";
 import { authApi } from "@/api/auth";
+import { boardAccessQueryOptions } from "@/api/board-access-query";
+import { useBootstrapQuery } from "@/api/bootstrap-query";
 import { healthApi } from "@/api/health";
 import { isTemporaryApiError } from "@/api/response";
 import { useConnectivityStore } from "@/lib/connectivity";
@@ -70,6 +72,23 @@ function NoBoardAccessPage() {
   );
 }
 
+function LocalOperatorSignIn() {
+  return (
+    <div className="mx-auto max-w-xl py-10">
+      <Card className="flex flex-col gap-3 p-6">
+        <h1 className="text-xl font-semibold">Open Paperclip from your terminal</h1>
+        <p className="text-sm text-muted-foreground">
+          This board only opens in a browser you signed in from this computer. Run this command in a terminal:
+        </p>
+        <pre className="rounded-md bg-muted px-3 py-2 text-sm"><code>paperclipai open</code></pre>
+        <p className="text-sm text-muted-foreground">
+          It opens the board here and keeps this browser signed in.
+        </p>
+      </Card>
+    </div>
+  );
+}
+
 export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembershipRequest?: boolean } = {}) {
   const location = useLocation();
   const queryClient = useQueryClient();
@@ -107,13 +126,20 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
     if (sessionQuery.data) clearCloudSignInAttempt();
   }, [sessionQuery.data]);
 
-  const boardAccessQuery = useQuery({
-    queryKey: queryKeys.access.currentBoardAccess,
-    queryFn: () => accessApi.getCurrentBoardAccess(),
+  const sessionBootstrap = sessionQuery.isSuccess ? sessionQuery.data?.boardBootstrap : undefined;
+  const bootstrap = sessionBootstrap?.userId === sessionQuery.data?.user.id
+    && sessionBootstrap?.boardAccess.userId === sessionQuery.data?.user.id ? sessionBootstrap : undefined;
+  const boardAccessQuery = useBootstrapQuery({
+    ...boardAccessQueryOptions(
+      sessionQuery.data?.user.id ?? null,
+      sessionQuery.data?.boardBootstrap,
+      sessionQuery.dataUpdatedAt,
+      () => { void queryClient.invalidateQueries({ queryKey: queryKeys.auth.session }); },
+    ),
     enabled: isAuthenticatedMode && !isBootstrapPending && !!sessionQuery.data,
     retry: retryWhileTransient,
     retryDelay: reconnectDelayFor,
-  });
+  }, bootstrap ? { identity: bootstrap, data: bootstrap.boardAccess, updatedAt: sessionQuery.dataUpdatedAt } : undefined);
   const claimMutation = useMutation({
     mutationFn: () => accessApi.claimBootstrapAdmin(),
     onSuccess: async () => {
@@ -179,6 +205,10 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
 
   if (isLoading) {
     return <PaperclipLoading />;
+  }
+
+  if (healthQuery.data?.localOperatorSignInRequired) {
+    return <LocalOperatorSignIn />;
   }
 
   if (isAuthenticatedMode && healthQuery.data?.cloud && !sessionQuery.data) {

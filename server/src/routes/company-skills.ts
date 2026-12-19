@@ -1,19 +1,20 @@
+import { assertNotSupportSession } from "../services/cloud-support-session.js";
 import { logger } from "../middleware/logger.js";
-import { managedSkillContent } from "../services/managed-skill-content.js";
-import type { SkillContentPublication } from "../services/managed-skill-content.js";
+import { skillPublisher, type SkillContentPublication } from "../modules/skills/index.js";
 import { projectSkillSetupIdentity } from "../services/project-skill-source-bindings.js";
 import { adoptProjectSkillRepository, projectSkillRepositories, skillSourceSyncService } from "../services/skill-source-sync.js";
 import { skillAccessRequestContext, skillAccessService } from "../services/skill-access.js";
 import { skillSourceService, type SkillSourceContext } from "../services/skill-sources.js";
 import { skillSourceGitHubReader } from "../services/skill-source-github-access.js";
+import { diffGitHubSkillUpdate } from "../services/skill-update-diff.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { skillSourceCreateSchema, skillSourceDiscoverySchema, skillSourcePreviewSchema, skillSourceSelectionSchema, skillSourceSettingsSchema, skillSourceBranchesQuerySchema, projectSkillSourceAdoptSchema, skillSourceDisconnectSchema } from "@paperclipai/shared";
 import type { ActivityPublication } from "../services/activity-log.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { once } from "node:events";
-import type { SkillSourceDiscoveryEvent } from "@paperclipai/shared";
+import type { SkillSourceDiscoveryEvent, SkillSourceUpdateDiff } from "@paperclipai/shared";
 import { createHash } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { activityLog, companySkills, companySkillMutationReceipts } from "@paperclipai/db";
 import { persistActivity, publishActivity } from "../services/activity-log.js";
 import { projectToolContext } from "../services/project-tool-context.js";
@@ -46,6 +47,7 @@ import {
 } from "@paperclipai/shared";
 import { trackSkillImported } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
+import { privateJsonEtag } from "../middleware/private-json-etag.js";
 import {
   accessService,
   companySkillService,
@@ -53,7 +55,15 @@ import {
   issueService,
   logActivity,
 } from "../services/index.js";
-import { isGitRepoSkillImportSource, parseSkillImportSourceInput } from "../services/company-skills.js";
+import {
+  isGitRepoSkillImportSource,
+  measureCompanySkillListRefresh,
+  parseSkillImportSourceInput,
+} from "../services/company-skills.js";
+import {
+  formatSkillDescriptionPreview,
+  resolveSkillDescriptionPreviews,
+} from "../services/company-skills-list-view.js";
 import {
   getCatalogSkillOrThrow,
   listCatalogSkillsOrEmpty,
@@ -62,6 +72,17 @@ import {
 import { badRequest, conflict, forbidden, unauthorized, notFound, HttpError } from "../errors.js";
 import { assertAuthenticated, assertCompanyAccess, getActorInfo } from "./authz.js";
 import { getTelemetryClient } from "../telemetry.js";
+import {
+  emitSkillCatalogInstalled,
+  emitSkillCatalogViewed,
+  emitSkillCreated,
+  emitSkillDeleted,
+  emitSkillForked,
+  emitSkillSearched,
+  emitSkillSourceAction,
+  emitSkillStudioAction,
+  emitSkillUpdated,
+} from "../services/skill-telemetry.js";
 import {
   companySkillPolicyService,
   normalizeSkillPolicySourceType,
@@ -102,6 +123,20 @@ type SkillPolicyResourceInput =
   | Promise<SkillPolicyEvaluationResource>
   | (() => SkillPolicyEvaluationResource | Promise<SkillPolicyEvaluationResource>);
 
+export const SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS = 120;
+export const SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS = 360;
+
+export function formatSkillAutocompleteDescription(
+  raw: string | null,
+  options?: { boundedPrefix?: boolean },
+): { preview: string | null; needsFullFallback: boolean } {
+  return formatSkillDescriptionPreview(raw, {
+    maxChars: SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS,
+    sqlPrefixChars: SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS,
+    boundedPrefix: options?.boundedPrefix,
+  });
+}
+
 export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: PluginWorkerManager } = {}) {
   const router = Router();
   router.use(skillAccessRequestContext);
@@ -109,7 +144,9 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     try {
       if (req.actor.type === "none") throw unauthorized("Authentication required");
       assertCompanyAccess(req, String(req.params.companyId));
-      if (!await svc.getById(String(req.params.companyId), id)) throw notFound("Skill not found");
+      const skill = await svc.getByRouteRef(String(req.params.companyId), id);
+      if (!skill) throw notFound("Skill not found");
+      req.params.skillId = skill.id;
       next();
     } catch (error) { next(error); }
   });
@@ -184,6 +221,14 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       return { type: "user" as const, userId: req.actor.userId ?? null };
     }
     return { type: "system" as const };
+  }
+
+  async function loadSkillForTelemetry(companyId: string, skillId: string) {
+    try {
+      return await svc.getById(companyId, skillId);
+    } catch {
+      return null;
+    }
   }
 
   async function skillPolicyPrincipal(req: Request, companyId: string, database: Db = db): Promise<SkillPolicyPrincipal> {
@@ -355,18 +400,23 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     const actor = getActorInfo(req);
     const publications: ActivityPublication[] = [];
     const setup = await projectSkillSetupIdentity(db, companyId, req.actor);
-    const result = await operation({
-      actor: skillActor(req),
-      setup: { userId: setup.refreshUserId, agentId: setup.refreshAgentId, localTrusted: setup.refreshLocalTrusted },
-      read: connectionId => skillSourceGitHubReader(db, companyId, req.actor, connectionId),
-      authorize: (action, resource) => assertCanMutateCompanySkills(req, companyId, action, resource),
-      audit: async (tx, sourceId, action, details) => {
-        const { publication } = await persistActivity(tx as unknown as Db, { ...actor, companyId, action, entityType: "company_skill_source", entityId: sourceId, details });
-        publications.push(publication);
-      },
-    });
-    publications.forEach(publishActivity);
-    return result;
+    try {
+      const result = await operation({
+        actor: skillActor(req),
+        setup: { userId: setup.refreshUserId, agentId: setup.refreshAgentId, localTrusted: setup.refreshLocalTrusted },
+        read: connectionId => skillSourceGitHubReader(db, companyId, req.actor, connectionId),
+        authorize: (action, resource) => assertCanMutateCompanySkills(req, companyId, action, resource),
+        audit: async (tx, sourceId, action, details) => {
+          const { publication } = await persistActivity(tx as unknown as Db, { ...actor, companyId, action, entityType: "company_skill_source", entityId: sourceId, details });
+          publications.push(publication);
+        },
+        checkpointActivity: () => { const mark = publications.length; return () => { publications.splice(mark); }; },
+      });
+      publications.forEach(publishActivity);
+      return result;
+    } finally {
+      svc.invalidateInventoryFreshness?.(companyId);
+    }
   }
 
   router.get("/companies/:companyId/skill-sources/project-repositories", async (req, res) => {
@@ -378,11 +428,14 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     const companyId = String(req.params.companyId);
     const result = await sourceOperation(req, companyId, context => adoptProjectSkillRepository(db, companyId, req.body.workspaceId, context.authorize));
     publishActivity(result.publication);
+    emitSkillSourceAction({ companyId, actor: getActorInfo(req), action: "source_adopted_project" });
     res.status(202).json({ bindingId: result.bindingId });
   });
   router.patch("/companies/:companyId/skill-sources/:sourceId/settings", validate(skillSourceSettingsSchema), async (req, res) => {
     const companyId = String(req.params.companyId);
-    res.json(await sourceOperation(req, companyId, context => sourceSvc.settings(companyId, String(req.params.sourceId), req.body, context)));
+    const updated = await sourceOperation(req, companyId, context => sourceSvc.settings(companyId, String(req.params.sourceId), req.body, context));
+    emitSkillSourceAction({ companyId, actor: getActorInfo(req), action: "source_updated" });
+    res.json(updated);
   });
   router.get("/companies/:companyId/skill-sources/:sourceId/branches", async (req, res) => {
     const companyId = String(req.params.companyId);
@@ -410,7 +463,9 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     const companyId = req.params.companyId as string;
     res.vary("Accept");
     if (!req.get("Accept")?.includes("application/x-ndjson")) {
-      res.json(await sourceOperation(req, companyId, context => sourceSvc.discover(req.body, context)));
+      const discovery = await sourceOperation(req, companyId, context => sourceSvc.discover(req.body, context));
+      emitSkillSourceAction({ companyId, actor: getActorInfo(req), action: "source_discovered", skillCount: discovery.candidates.length });
+      res.json(discovery);
       return;
     }
     const controller = new AbortController();
@@ -437,6 +492,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     };
     try {
       const discovery = await sourceOperation(req, companyId, context => sourceSvc.discover(req.body, context, { signal: controller.signal, onProgress: send }));
+      emitSkillSourceAction({ companyId, actor: getActorInfo(req), action: "source_discovered", skillCount: discovery.candidates.length });
       await send({ type: "complete", discovery });
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -455,7 +511,9 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
   });
   router.post("/companies/:companyId/skill-sources", validate(skillSourceCreateSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
-    res.status(201).json(await sourceOperation(req, companyId, context => sourceSvc.create(companyId, req.body, context)));
+    const created = await sourceOperation(req, companyId, context => sourceSvc.create(companyId, req.body, context));
+    emitSkillSourceAction({ companyId, actor: getActorInfo(req), action: "source_connected", skillCount: created.imported?.length ?? created.source?.entries?.length });
+    res.status(201).json(created);
   });
   router.get("/companies/:companyId/skill-sources/:sourceId", async (req, res) => {
     const companyId = req.params.companyId as string;
@@ -464,18 +522,24 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
   });
   router.patch("/companies/:companyId/skill-sources/:sourceId", validate(skillSourceSelectionSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
-    res.json(await sourceOperation(req, companyId, context => sourceSvc.refresh(companyId, req.params.sourceId as string, context, req.body)));
+    const updated = await sourceOperation(req, companyId, context => sourceSvc.refresh(companyId, req.params.sourceId as string, context, req.body));
+    emitSkillSourceAction({ companyId, actor: getActorInfo(req), action: "source_updated" });
+    res.json(updated);
   });
   router.post("/companies/:companyId/skill-sources/:sourceId/refresh", async (req, res) => {
     const companyId = req.params.companyId as string;
-    res.json(await sourceOperation(req, companyId, context => sourceSync.refreshSource(companyId, req.params.sourceId as string, context)));
+    const refreshed = await sourceOperation(req, companyId, context => sourceSync.refreshSource(companyId, req.params.sourceId as string, context));
+    emitSkillSourceAction({ companyId, actor: getActorInfo(req), action: "source_refreshed" });
+    res.json(refreshed);
   });
   router.delete("/companies/:companyId/skill-sources/:sourceId", (req, _res, next) => {
     assertCompanyAccess(req, req.params.companyId as string);
     next();
   }, validate(skillSourceDisconnectSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
-    res.json(await sourceOperation(req, companyId, context => sourceSvc.disconnect(companyId, req.params.sourceId as string, context, req.body)));
+    const disconnected = await sourceOperation(req, companyId, context => sourceSvc.disconnect(companyId, req.params.sourceId as string, context, req.body));
+    emitSkillSourceAction({ companyId, actor: getActorInfo(req), action: "source_disconnected" });
+    res.json(disconnected);
   });
 
   router.get("/skills/catalog", async (req, res) => {
@@ -485,46 +549,140 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       category: firstQueryString(req.query.category),
       q: firstQueryString(req.query.q),
     });
-    res.json(listCatalogSkillsOrEmpty(query));
+    const items = listCatalogSkillsOrEmpty(query);
+    if (query.q || query.category || query.kind) {
+      emitSkillSearched({
+        actor: getActorInfo(req),
+        surface: "catalog",
+        hasQuery: Boolean(query.q),
+        hasCategoryFilter: Boolean(query.category || query.kind),
+        resultCount: items.length,
+      });
+    }
+    res.json(items);
   });
 
   router.get("/skills/catalog/:catalogId/files", async (req, res) => {
     assertAuthenticated(req);
     const catalogRef = firstQueryString(req.query.ref) ?? (req.params.catalogId as string);
     const relativePath = firstQueryString(req.query.path) ?? "SKILL.md";
-    res.json(await readCatalogSkillFile(catalogRef, relativePath));
+    const file = await readCatalogSkillFile(catalogRef, relativePath);
+    const catalogSkill = getCatalogSkillOrThrow(catalogRef);
+    emitSkillCatalogViewed({
+      actor: getActorInfo(req),
+      catalogSkill,
+      viewKind: "file",
+    });
+    res.json(file);
   });
 
   router.get("/skills/catalog/:catalogId", async (req, res) => {
     assertAuthenticated(req);
     const catalogRef = firstQueryString(req.query.ref) ?? (req.params.catalogId as string);
-    res.json(getCatalogSkillOrThrow(catalogRef));
+    const catalogSkill = getCatalogSkillOrThrow(catalogRef);
+    emitSkillCatalogViewed({
+      actor: getActorInfo(req),
+      catalogSkill,
+      viewKind: "detail",
+    });
+    res.json(catalogSkill);
   });
 
-  router.get("/companies/:companyId/skills", async (req, res) => {
-    const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    const result = await svc.list(companyId, companySkillListQuerySchema.parse({
-      q: firstQueryString(req.query.q),
-      sort: firstQueryString(req.query.sort),
-      categories: [
-        ...queryStringArray(req.query.category),
-        ...queryStringArray(req.query.categories),
-        ...queryStringArray(req.query["categories[]"]),
-        ...queryStringArray(req.query.tag),
-        ...queryStringArray(req.query.tags),
-        ...queryStringArray(req.query["tags[]"]),
-      ],
-      scope: firstQueryString(req.query.scope),
-      include: [
-        ...queryStringArray(req.query.include),
-        ...queryStringArray(req.query["include[]"]),
-      ],
-      folderId: firstQueryString(req.query.folderId),
-      includeSubtree: optionalQueryBoolean(req.query.includeSubtree),
-    }));
-    res.json(result);
-  });
+  router.get(
+    "/companies/:companyId/skills",
+    privateJsonEtag({ cacheControl: "private, no-cache", weak: true }),
+    async (req, res) => {
+      const start = performance.now();
+      const companyId = req.params.companyId as string;
+      assertCompanyAccess(req, companyId);
+      const rawView = req.query.view;
+      const view = rawView === undefined ? undefined : firstQueryString(rawView);
+      if (rawView !== undefined && (Array.isArray(rawView) || (view !== "autocomplete" && view !== "list"))) {
+        throw badRequest("Unsupported skills view");
+      }
+      if (view === "autocomplete") {
+        const skillAccess = skillAccessService(db, req.actor);
+        if (!skillAccess.canReadCompany(companyId)) {
+          res.setHeader(
+            "Server-Timing",
+            `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}, skills_refresh;dur=0.0`,
+          );
+          res.json([]);
+          return;
+        }
+        const visibilityCondition = await skillAccess.condition(companyId);
+        const rows = await db
+            .select({
+              id: companySkills.id,
+              key: companySkills.key,
+              name: companySkills.name,
+              slug: companySkills.slug,
+              description: sql<string | null>`left(${companySkills.description}, ${SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS + 1})`,
+            })
+            .from(companySkills)
+            .where(and(eq(companySkills.companyId, companyId), visibilityCondition))
+            .orderBy(asc(companySkills.name), asc(companySkills.key));
+        const descriptionsById = await resolveSkillDescriptionPreviews(db, companyId, rows, {
+          maxChars: SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS,
+          sqlPrefixChars: SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS,
+          boundedPrefix: true,
+        });
+        res.setHeader(
+          "Server-Timing",
+          `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}, skills_refresh;dur=0.0`,
+        );
+        res.json(
+          rows.map(({ id, key, name, slug }) => ({
+            id,
+            key,
+            name,
+            slug,
+            description: descriptionsById.get(id) ?? null,
+          })),
+        );
+        return;
+      }
+      const parsedQuery = companySkillListQuerySchema.parse({
+        q: firstQueryString(req.query.q),
+        sort: firstQueryString(req.query.sort),
+        categories: [
+          ...queryStringArray(req.query.category),
+          ...queryStringArray(req.query.categories),
+          ...queryStringArray(req.query["categories[]"]),
+          ...queryStringArray(req.query.tag),
+          ...queryStringArray(req.query.tags),
+          ...queryStringArray(req.query["tags[]"]),
+        ],
+        scope: firstQueryString(req.query.scope),
+        include: [
+          ...queryStringArray(req.query.include),
+          ...queryStringArray(req.query["include[]"]),
+        ],
+        folderId: firstQueryString(req.query.folderId),
+        includeSubtree: optionalQueryBoolean(req.query.includeSubtree),
+      });
+      const { result, refreshDurationMs } = await measureCompanySkillListRefresh(() =>
+        view === "list"
+          ? svc.list(companyId, parsedQuery, { slim: true })
+          : svc.list(companyId, parsedQuery),
+      );
+      if (parsedQuery.q || (parsedQuery.categories?.length ?? 0) > 0 || parsedQuery.folderId || parsedQuery.scope) {
+        emitSkillSearched({
+          companyId,
+          actor: getActorInfo(req),
+          surface: "library",
+          hasQuery: Boolean(parsedQuery.q),
+          hasCategoryFilter: Boolean((parsedQuery.categories?.length ?? 0) > 0 || parsedQuery.folderId || parsedQuery.scope),
+          resultCount: result.length,
+        });
+      }
+      res.setHeader(
+        "Server-Timing",
+        `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}, skills_refresh;dur=${refreshDurationMs.toFixed(1)}`,
+      );
+      res.json(result);
+    },
+  );
 
   router.get("/companies/:companyId/skills/categories", async (req, res) => {
     const companyId = req.params.companyId as string;
@@ -604,6 +762,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         entityId: result.id,
         details: { skillId, name: result.name },
       });
+      emitSkillStudioAction({ companyId, actor, action: "test_input_created" });
       res.status(201).json(result);
     },
   );
@@ -634,6 +793,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         entityId: result.id,
         details: { skillId, changedKeys: Object.keys(req.body).sort() },
       });
+      emitSkillStudioAction({ companyId, actor, action: "test_input_updated" });
       res.json(result);
     },
   );
@@ -661,6 +821,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       entityId: result.id,
       details: { skillId, name: result.name },
     });
+    emitSkillStudioAction({ companyId, actor, action: "test_input_deleted" });
     res.json(result);
   });
 
@@ -690,6 +851,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         entityId: result.id,
         details: { name: result.name },
       });
+      emitSkillStudioAction({ companyId, actor, action: "template_created" });
       res.status(201).json(result);
     },
   );
@@ -719,6 +881,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         entityId: result.id,
         details: { changedKeys: Object.keys(req.body).sort() },
       });
+      emitSkillStudioAction({ companyId, actor, action: "template_updated" });
       res.json(result);
     },
   );
@@ -745,6 +908,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       entityId: result.id,
       details: { name: result.name },
     });
+    emitSkillStudioAction({ companyId, actor, action: "template_deleted" });
     res.json(result);
   });
 
@@ -752,6 +916,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     const companyId = req.params.companyId as string;
     const skillId = req.params.skillId as string;
     assertCompanyAccess(req, companyId);
+    assertNotSupportSession(req.actor);
     const query = companySkillTestRunListQuerySchema.parse({
       inputId: firstQueryString(req.query.inputId),
     });
@@ -763,6 +928,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     const skillId = req.params.skillId as string;
     const runId = req.params.runId as string;
     assertCompanyAccess(req, companyId);
+    assertNotSupportSession(req.actor);
     const result = await svc.getTestRunDetail(companyId, skillId, runId);
     if (!result) {
       res.status(404).json({ error: "Test run not found" });
@@ -874,6 +1040,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           issueId: result.issueId,
         },
       });
+      emitSkillStudioAction({ companyId, actor, action: "test_run_created", skill });
       res.status(201).json(result);
     },
   );
@@ -918,6 +1085,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       issueId: result.issueId,
       details: { skillId, issueId: result.issueId },
     });
+    emitSkillStudioAction({ companyId, actor, action: "test_run_cancelled" });
     res.json(result);
   });
 
@@ -956,6 +1124,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       issueId: result.issueId,
       details: { skillId, issueId: result.issueId },
     });
+    emitSkillStudioAction({ companyId, actor, action: "test_run_deleted" });
     res.json(result);
   });
 
@@ -988,6 +1157,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           label: result.label,
         },
       });
+      emitSkillUpdated({ companyId, actor, changeKind: "version_published", skill: await loadSkillForTelemetry(companyId, skillId) });
       res.status(201).json(result);
     },
   );
@@ -1010,6 +1180,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       entityId: skillId,
       details: { starCount: result.starCount },
     });
+    emitSkillUpdated({ companyId, actor, changeKind: "starred", skill: await loadSkillForTelemetry(companyId, skillId) });
     res.json(result);
   });
 
@@ -1031,6 +1202,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       entityId: skillId,
       details: { starCount: result.starCount },
     });
+    emitSkillUpdated({ companyId, actor, changeKind: "unstarred", skill: await loadSkillForTelemetry(companyId, skillId) });
     res.json(result);
   });
 
@@ -1046,6 +1218,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         "skills.create",
         () => skillPolicyResource({ companyId, skillId }),
       );
+      const sourceSkill = await svc.getById(companyId, skillId);
       const publication = contentPublication(req, companyId, skillId, "skills.create", skill => ({
         action: "company.skill_forked", details: { sourceSkillId: skillId, slug: skill.slug, name: skill.name,
           reassignedAgentIds: req.body.reassignAgentIds ?? [] },
@@ -1069,6 +1242,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           reassignedAgentIds: result.reassignments.map((entry: { agentId: string }) => entry.agentId),
         },
       });
+      emitSkillForked({ companyId, actor, sourceSkill });
       res.status(201).json(result);
     },
   );
@@ -1118,6 +1292,9 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           },
         });
       }
+      if (changed) {
+        emitSkillUpdated({ companyId, actor: getActorInfo(req), changeKind: "renamed", skill: result.skill });
+      }
       res.json(result);
     },
   );
@@ -1150,6 +1327,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         entityId: result.id,
         details: { skillId, parentCommentId: result.parentCommentId },
       });
+      emitSkillUpdated({ companyId, actor, changeKind: "comment_created", skill: await loadSkillForTelemetry(companyId, skillId) });
       res.status(201).json(result);
     },
   );
@@ -1199,6 +1377,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       entityId: result.id,
       details: { skillId },
     });
+    emitSkillUpdated({ companyId, actor, changeKind: "comment_deleted", skill: await loadSkillForTelemetry(companyId, skillId) });
     res.json(result);
   });
 
@@ -1221,6 +1400,44 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       return;
     }
     res.json(result);
+  });
+
+  // Shows exactly what a pending tracked-source update would change, so a
+  // reviewer never has to compare two full snapshots by eye.
+  router.get("/companies/:companyId/skills/:skillId/update-diff", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    const skillId = req.params.skillId as string;
+    // The skillId parameter handler has already checked company access and that this actor can read the skill.
+    assertCompanyAccess(req, companyId);
+    const unsupported = (reason: string, currentRef: string | null = null, latestRef: string | null = null): SkillSourceUpdateDiff =>
+      ({ supported: false, reason, currentRef, latestRef, hasUpdate: false, files: [], truncated: false });
+    const skill = await svc.getById(companyId, skillId);
+    if (!skill) { res.status(404).json({ error: "Skill not found" }); return; }
+    const managed = await sourceSvc.sourceForSkill(companyId, skillId);
+    const entry = managed?.entries.find(row => row.skillId === skillId);
+    if (!managed || !entry) { res.json(unsupported("Only skills installed from a tracked GitHub source have an update diff.", skill.sourceRef ?? null)); return; }
+    if (!managed.enabled || entry.selection !== "selected") { res.json(unsupported("Source is disconnected. Reconnect it in Skills → Sources.", skill.sourceRef ?? null)); return; }
+    const currentRef = skill.sourceRef ?? null;
+    if (!currentRef || !/^[a-f0-9]{40}$/i.test(currentRef)) { res.json(unsupported("The installed source revision is unknown.", currentRef)); return; }
+    // Stop the GitHub reads and both scans when the caller goes away; they hold shared scan and download slots.
+    const controller = new AbortController();
+    const stop = () => { if (!res.writableEnded) controller.abort(); };
+    res.once("close", stop);
+    try {
+      const read = skillSourceGitHubReader(db, companyId, req.actor, managed.connectionId);
+      const latest = await read(`/repos/${managed.fullName}/commits/${encodeURIComponent(managed.trackingRef)}`, controller.signal) as { sha: string };
+      if (latest.sha.toLowerCase() === currentRef.toLowerCase()) {
+        res.json({ supported: true, reason: null, currentRef, latestRef: latest.sha, hasUpdate: false, files: [], truncated: false } satisfies SkillSourceUpdateDiff);
+        return;
+      }
+      const diff = await diffGitHubSkillUpdate({
+        repositoryUrl: managed.repositoryUrl, packageMode: managed.packageMode, skillPath: entry.path, installedCommitSha: currentRef, latestCommitSha: latest.sha,
+      }, read, controller.signal);
+      const result: SkillSourceUpdateDiff = diff.supported
+        ? { supported: true, reason: null, currentRef, latestRef: latest.sha, hasUpdate: true, files: diff.files, truncated: diff.truncated }
+        : { ...unsupported(diff.reason, currentRef, latest.sha), hasUpdate: true };
+      res.json(result);
+    } finally { res.off("close", stop); }
   });
 
   router.get("/companies/:companyId/skills/:skillId/files", async (req, res) => {
@@ -1268,7 +1485,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           if (!await companySkillService(database).getById(companyId, receipt.skillId)) {
             throw conflict("Previously created skill is no longer available");
           }
-          const { files } = await managedSkillContent(database).read(companyId, receipt.skillId, receipt.versionId);
+          const { files } = await skillPublisher(database).read(companyId, receipt.skillId, receipt.versionId);
           return { ...receipt.response, markdown: files.find(file => file.path === "SKILL.md")!.content };
         }
         const [prior] = await database.select().from(activityLog).where(and(
@@ -1314,6 +1531,12 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       try {
         const skill = await svc.createLocalSkill(companyId, input, skillActor(req), hooks);
         if (publication) publishCommittedActivity(publication);
+        emitSkillCreated({
+          companyId,
+          actor,
+          sourceType: skill.sourceType,
+          fileCount: skill.fileInventory?.length,
+        });
         res.status(201).json(skill);
       } catch (error) {
         if (error !== replayed) throw error;
@@ -1348,6 +1571,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           sharingScope: result.sharingScope,
         },
       });
+      emitSkillUpdated({ companyId, actor, changeKind: "metadata", skill: result });
 
       res.json(result);
     },
@@ -1413,6 +1637,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
             },
           });
           if (publication) publishCommittedActivity(publication);
+          emitSkillUpdated({ companyId, actor, changeKind: "file_saved", skill: installed });
           res.json(idempotencyKey ? receipt : result);
         } catch (error) {
           if (error !== replayed) {
@@ -1475,7 +1700,10 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           }
           throw error;
         });
-        if (outcome.publication) publishActivity(outcome.publication);
+        if (outcome.publication) {
+          publishActivity(outcome.publication);
+          emitSkillUpdated({ companyId, actor, changeKind: "file_saved", skill: installed });
+        }
         res.json(outcome.receipt);
         return;
       }
@@ -1504,6 +1732,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           markdown: result.markdown,
         },
       });
+      emitSkillUpdated({ companyId, actor, changeKind: "file_saved", skill: installed });
 
       res.json(result);
     },
@@ -1541,6 +1770,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           deletedPaths: result.deletedPaths,
         },
       });
+      emitSkillUpdated({ companyId, actor, changeKind: "file_deleted", skill: before });
 
       res.json(result);
     },
@@ -1637,6 +1867,14 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           warningCount: result.warnings.length,
         },
       });
+      if (result.action !== "unchanged") {
+        emitSkillCatalogInstalled({
+          companyId,
+          actor,
+          catalogSkill: result.catalogSkill,
+          isUpdate: result.action === "updated",
+        });
+      }
 
       res.status(result.action === "created" ? 201 : 200).json(result);
     },
@@ -1684,6 +1922,12 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           warningCount: result.warnings.length,
         },
       });
+      const telemetryClient = getTelemetryClient();
+      if (telemetryClient) {
+        for (const _imported of result.imported) {
+          trackSkillImported(telemetryClient, { sourceType: "local_path" });
+        }
+      }
 
       res.json(result);
     },
@@ -1726,6 +1970,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         name: result.name,
       },
     });
+    emitSkillDeleted({ companyId, actor, skill: result });
 
     res.json(result);
   });
@@ -1761,6 +2006,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           scanVersion: result.scanVersion,
         },
       });
+      emitSkillUpdated({ companyId, actor, changeKind: "audited", skill: await loadSkillForTelemetry(companyId, skillId) });
 
       res.json(result);
     },
@@ -1777,10 +2023,12 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       const managed = await sourceSvc.sourceForSkill(companyId, skillId);
       if (managed) {
         if (managed.entries.find(entry => entry.skillId === skillId)?.selection !== "selected") throw conflict("This skill is no longer selected. Manage its source to resume syncing.");
-        const result = await sourceOperation(req, companyId, context => sourceSvc.refresh(companyId, managed.id, context));
+        const result = await sourceOperation(req, companyId, context => sourceSync.refreshSource(companyId, managed.id, context));
         const entry = result.source.entries.find(entry => entry.skillId === skillId);
         if (entry?.error || !entry?.present) throw conflict(entry?.error ?? "This skill was removed from its source. Its installed copy was kept.");
-        res.json(await svc.getById(companyId, skillId));
+        const updatedSkill = await svc.getById(companyId, skillId);
+        emitSkillUpdated({ companyId, actor: getActorInfo(req), changeKind: "upstream_updated", skill: updatedSkill ?? before });
+        res.json(updatedSkill);
         return;
       }
       const publication = contentPublication(req, companyId, skillId, "skills.update", skill => ({
@@ -1821,6 +2069,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           auditVerdict: result.metadata?.auditVerdict ?? null,
         },
       });
+      emitSkillUpdated({ companyId, actor, changeKind: "upstream_updated", skill: result });
 
       res.json(result);
     },
@@ -1872,6 +2121,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           auditVerdict: result.metadata?.auditVerdict ?? null,
         },
       });
+      emitSkillUpdated({ companyId, actor, changeKind: "reset", skill: result });
 
       res.json(result);
     },

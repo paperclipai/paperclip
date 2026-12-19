@@ -46,7 +46,7 @@ async function importFreshSentry() {
  */
 function mockSentryPackage() {
   const init = vi.fn();
-  const captureException = vi.fn(() => "event-id");
+  const captureException = vi.fn((_error: unknown, _hint?: unknown) => "event-id");
   const close = vi.fn(async () => true);
   const httpIntegration = vi.fn((options: unknown) => ({ name: "Http", ...(options as object) }));
   const onUnhandledRejectionIntegration = vi.fn((options: unknown) => ({
@@ -55,6 +55,7 @@ function mockSentryPackage() {
   }));
 
   vi.doMock("@sentry/node", () => ({
+    getClient: () => ({ on: vi.fn() }),
     init,
     captureException,
     close,
@@ -127,29 +128,6 @@ describe("sentryReady", () => {
 });
 
 describe("captureException", () => {
-  it("sends only private normalized portfolio diagnostics on the matching event", async () => {
-    process.env[BACKEND_DSN_ENV] = "https://fixture@example.com/1";
-    const sdk = mockSentryPackage();
-    const { captureException, sentryReady } = await importFreshSentry();
-    const { CloudPortfolioError } = await import("../services/cloud-portfolio-error.js");
-    await sentryReady;
-    const error = new CloudPortfolioError("upstream", { phase: "fetch", elapsedMs: 270, upstreamStatus: null }, { code: "ECONNRESET" });
-    Object.assign(error, { cause: new Error("private cause"), headers: { authorization: "private token" } });
-    Object.defineProperty(error, "diagnostics", { value: { token: "private replacement" } });
-    captureException(error);
-    const unrelated = new Error("unrelated");
-    captureException(unrelated);
-    expect(sdk.captureException.mock.calls[0]).toEqual([
-      expect.objectContaining({ message: error.message, stack: error.stack }),
-      { tags: { error_code: "cloud_portfolio_failure" }, fingerprint: ["{{ default }}"], contexts: {
-        cloud_portfolio: { phase: "fetch", elapsedMs: 270, upstreamStatus: null, networkCode: "ECONNRESET" },
-      } },
-    ]);
-    expect(JSON.stringify(sdk.captureException.mock.calls[0])).not.toContain("private");
-    expect(sdk.captureException.mock.calls[0]![0]).not.toHaveProperty("cause");
-    expect(sdk.captureException.mock.calls[1]).toEqual([unrelated]);
-  });
-
   it("adds the normalized storage failure to the original error's event only", async () => {
     process.env[BACKEND_DSN_ENV] = "https://fixture@example.com/1";
     const sdk = mockSentryPackage();
@@ -801,7 +779,7 @@ describe.skipIf(!sentryPackage)("captured event shape against the real @sentry/n
 
   it("a server event captured after a console.error call carries no console breadcrumb", async () => {
     const Sentry = sentryPackage!;
-    let captured: Record<string, unknown> | null = null;
+    let captured = null as Record<string, unknown> | null;
     await initRealSentryForTest((event) => {
       captured = event;
     });

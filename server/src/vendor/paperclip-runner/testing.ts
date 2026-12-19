@@ -14,6 +14,7 @@ export type {
   CapabilityCommandResult,
   CapabilityFixtureState,
   CapabilityRunContext,
+  CapabilitySchemaBlock,
   CapabilitySemanticCommand,
   SemanticConformanceAdapter,
   SemanticConformanceObservation,
@@ -32,6 +33,7 @@ export const releaseMaterializedNativeRuntimeSkills: RunnerTestingModule["releas
   runnerTesting.releaseMaterializedNativeRuntimeSkills;
 export const resolveRunnerdCodexSkillInputs: RunnerTestingModule["resolveRunnerdCodexSkillInputs"] =
   runnerTesting.resolveRunnerdCodexSkillInputs;
+export const spawnRunner: RunnerTestingModule["spawnRunner"] = runnerTesting.spawnRunner;
 
 export const startOpenCodeMcpBridge:
   RunnerTestingModule["startOpenCodeMcpBridge"] =

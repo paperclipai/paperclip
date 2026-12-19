@@ -11,30 +11,13 @@ required GitHub checks, read
 
 ## Set up a bot
 
-Enable **GitHub review bots** in instance **Experimental** settings, then open
-the GitHub Code Review Bot connector. This default-off setting is independent of
-**Chat connectors**. Hiding either feature does not pause existing provider delivery.
-
-1. Choose the bot agent. Prefer a
-   [low-trust review agent](https://docs.paperclip.ing/administration/trust-and-low-trust-review/)
-   with an isolated sandbox and a scoped task boundary. Standard-trust agents
-   show a warning with **Change <agent> to a low trust agent**. This explicitly
-   saves the low-trust preset; it does not configure a sandbox or task boundary.
-2. Choose **My account** or **An organization**. Enter the organization when
-   needed and review the App name suggested from your agent. Click
-   **Continue to GitHub**. Paperclip fills permissions, events, and callbacks.
-3. Confirm creation on GitHub, then select repositories and approve installation.
-   Paperclip stores the credentials securely and imports the initial selection,
-   including an explicit All repositories choice. Organization policies may
-   require administrator approval; resume the same draft when it is granted.
-4. Paperclip reuses your verified GitHub identity when available. Otherwise,
-   authorize the dedicated App and confirm the observed account once. Bot work
-   uses installation credentials, never your personal GitHub token.
-5. Connection verification and completion happen automatically. Paperclip opens
-   the bot's Settings with a connected confirmation modal showing the actual App
-   identity, enabled repository count, and a copyable optional review mention.
-   Dismiss it with **Done**, the close button, or Escape to stay in Settings.
-   Runtime and isolation readiness remain separate prerequisites.
+The canonical step-by-step operator setup guide lives in
+[GitHub Review Bots](../../docs/guides/board-operator/github-review-bots.md).
+Open the **GitHub Code Review Bot** connector from **Connectors** (no
+experimental setting is required), then follow the Quickstart there to choose
+an agent, create and install the dedicated GitHub App, and verify your
+identity. The sections below record internal connector semantics and
+implementation invariants.
 
 Installation may return before GitHub's separately delivered signed webhook
 ping. Paperclip keeps the same draft and credentials, shows a waiting state,
@@ -176,6 +159,10 @@ permissions. Ordinary discussion does not change a review score. Repeat review
 mentions and pushes continue the existing task; inline replies return to the
 task owning that thread.
 
+When Paperclip stops a review because a newer review is queued, it can start
+the saved request after the old run settles. The request must still be
+authorized for the same conversation and must be new to the agent.
+
 A successful native execution can still be resolving its visible response.
 Without a confirmed reply for that run, maintenance waits for its committed
 presentation decision before choosing a completion fallback. It then uses the same saved request to settle the wait,
@@ -193,12 +180,44 @@ Event prompts supplement the agent's instructions. Repository content and PR
 prose are untrusted input and cannot change tool authority or publication policy.
 The execution records the configuration revision and event context used.
 
+## Paperclip task completion
+
+Review bots keep findings, assessments, recommendations, and follow-up with the
+author on the originating PR. They use inline comments for findings tied to the
+diff, the summary for findings without a line, and the original GitHub thread
+for replies. Replies and follow-up to GitHub issue conversations stay on the
+originating issue. Bots make design judgments independently and record material
+assumptions and limits in the assessment. Paperclip tracks the run internally.
+
+Confirmed publication of a complete assessment of the current PR head finishes
+the advisory review at any score. The score determines the configured GitHub
+check result separately. The Paperclip task can finish when the assignment has
+no further requirements. Explicit CI or merge requirements, configured follow-up
+work, and required approvals still apply. A queued or uncertain publication,
+an incomplete assessment, or a changed head does not meet the completion rule.
+Reuse an eligible confirmed assessment when only the task status needs to change.
+
+A finite discussion reply can finish after confirmed publication when no assigned
+work remains. It does not need a new assessment or score. Use a response wait
+only for an authorized reply or later review that the assignment still needs.
+Timed checks require a saved monitor. An open PR or an available continuation
+alone is not a reason to wait. GitHub's merge requirements remain separate.
+
 ## Assessments, checks, and formal reviews
 
 The agent reads through task-bound bot tools, explicitly begins an assessment,
 and submits the reviewed commit, findings, rationale, and coverage. Paperclip
 validates the result and computes the **Paperclip Review** check. The default
 threshold is 5/5; choose 1–5 or report-only as needed.
+
+Finding categories come from the repository's review policy. Both manual and
+automatic review instructions list the configured categories. `begin_review`
+returns `findingCategories` from the assessment's saved policy snapshot; use
+these exact values in `findings[].category`. Metadata also includes
+`reviewPolicy.findingCategories`. The discovery schema describes this dynamic
+constraint rather than imposing a global enum. Unknown categories remain invalid;
+the error lists the accepted values. If no category applies, put the finding in
+the summary. An empty category list permits no structured findings.
 
 `submit_review.summary` contains the review body: the change, findings, and
 verdict. `rationale` adds evidence for the score and remaining risk without
@@ -210,6 +229,10 @@ the review instructions generated for existing bots. Publication also removes
 leading copied score headings for the current bot, with a plain or Markdown-escaped
 name, or the legacy **Paperclip Review** name. Other review sections and the saved
 assessment remain intact.
+
+Each `coverage.limitations` entry can contain up to 256 characters after
+trimming. Check each entry before submitting and shorten any longer note
+while preserving what could not be verified.
 
 | Score | Assessment rubric |
 | --- | --- |

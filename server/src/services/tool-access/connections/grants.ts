@@ -1,78 +1,116 @@
+import { assertSecretsIssuedForAddress, lockGrantsThenConnection } from "../../connection-credential-destination.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
+import { lockAgentRuntimeEvents } from "../../agent-runtime-locks.js";
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
+import type { secretService } from "../../secrets.js";
 import type { ConnectionManagementContext } from "../../connection-management.js";
 import { connectionActorUserId } from "../actor.js";
 import { toConnectionGrant } from "./projection.js";
 import { actorBinding } from "../actor.js";
 import { vercelConnectResourcesFor } from "../vercel-credentials.js";
 import type { ActorInfo } from "../types.js";
-import { oauthConfig } from "../oauth/metadata.js";
 import { and, asc, desc, eq, inArray, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, connectionGrantMembers, connectionGrantDelegations, connectionGrants, authUsers, companyMemberships, toolAccessAuditEvents, toolConnections } from "@paperclipai/db";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../../../errors.js";
-import { isPaperclipCloudConnectorStrategy } from "../../paperclip-cloud-connector.js";
+import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import { createManagedGoogleAccessRemoval } from "./google-access-removal.js";
+import { createAntigravitySignInRemoval } from "../../antigravity-access-removal.js";
+import { contentDeletionActor, deleteGoogleContentWhenAccessEnds } from "./google-content-retention.js";
+import type { ConnectionGrantRevocationResult } from "@paperclipai/shared";
 import { vercelTokenRequest, type VercelConnectClient } from "../../vercel-connect.js";
 
 import type { createConnectionCredentialValidation } from "./credential-validation.js";
+import { releaseProviderLimitWaits } from "../../heartbeat/provider-limit-wait.js";
+import { publishActivity } from "../../activity-log.js";
+import type { ActivityPublication } from "../../../types/activity-publication.js";
 type GrantDependencies = {
   getConnectionRow(idOrUid: string, companyId?: string): Promise<typeof toolConnections.$inferSelect>;
   assertSecretRefs: ReturnType<typeof createConnectionCredentialValidation>;
   vercelConnect: VercelConnectClient | null;
+  currentCloudConnector: () => PaperclipCloudConnector | null;
+  secrets: Pick<ReturnType<typeof secretService>, "remove">;
 };
 
-export function createConnectionGrants(db: Db, { getConnectionRow, assertSecretRefs, vercelConnect }: GrantDependencies) {
-  return {
-    listConnectionGrants: async (idOrUid: string, companyId?: string) => {
-      const connection = await getConnectionRow(idOrUid, companyId);
-      const grants = await db
-        .select()
-        .from(connectionGrants)
-        .where(
-          and(
-            eq(connectionGrants.companyId, connection.companyId),
-            eq(connectionGrants.connectionId, connection.id),
+export async function readConnectionGrantRows(
+  db: Db,
+  companyId: string,
+  connectionId: string,
+  schedule?: <T>(task: () => Promise<T>) => Promise<T>,
+) {
+  const run = schedule ?? (<T>(task: () => Promise<T>) => task());
+  const grants = await run(() =>
+    db
+      .select()
+      .from(connectionGrants)
+      .where(
+        and(
+          eq(connectionGrants.companyId, companyId),
+          eq(connectionGrants.connectionId, connectionId),
+        ),
+      )
+      .orderBy(
+        desc(connectionGrants.isDefault),
+        desc(connectionGrants.updatedAt),
+      )
+      .then((rows) => rows),
+  );
+  const grantIds = grants.map((grant) => grant.id);
+  const [members, delegations] =
+    grantIds.length === 0
+      ? [[], []]
+      : await Promise.all([
+          run(() =>
+            db
+              .select()
+              .from(connectionGrantMembers)
+              .where(
+                and(
+                  eq(connectionGrantMembers.companyId, companyId),
+                  inArray(connectionGrantMembers.grantId, grantIds),
+                ),
+              )
+              .then((rows) => rows),
           ),
-        )
-        .orderBy(
-          desc(connectionGrants.isDefault),
-          desc(connectionGrants.updatedAt),
-        );
-      const grantIds = grants.map((grant) => grant.id);
-      const [members, delegations] =
-        grantIds.length === 0
-          ? [[], []]
-          : await Promise.all([
-              db
-                .select()
-                .from(connectionGrantMembers)
-                .where(
-                  and(
-                    eq(connectionGrantMembers.companyId, connection.companyId),
-                    inArray(connectionGrantMembers.grantId, grantIds),
-                  ),
+          run(() =>
+            db
+              .select()
+              .from(connectionGrantDelegations)
+              .where(
+                and(
+                  eq(connectionGrantDelegations.companyId, companyId),
+                  inArray(connectionGrantDelegations.grantId, grantIds),
                 ),
-              db
-                .select()
-                .from(connectionGrantDelegations)
-                .where(
-                  and(
-                    eq(
-                      connectionGrantDelegations.companyId,
-                      connection.companyId,
-                    ),
-                    inArray(connectionGrantDelegations.grantId, grantIds),
-                  ),
-                ),
-            ]);
+              )
+              .then((rows) => rows),
+          ),
+        ]);
+  return grants.map((grant) => ({
+    ...toConnectionGrant(grant),
+    members: members.filter((member) => member.grantId === grant.id),
+    delegations: delegations.filter((delegation) => delegation.grantId === grant.id),
+  }));
+}
+
+export function createConnectionGrants(db: Db, { getConnectionRow, assertSecretRefs, vercelConnect, currentCloudConnector, secrets }: GrantDependencies) {
+  const managedGoogleAccess = createManagedGoogleAccessRemoval(db, { currentCloudConnector });
+  const antigravitySignIn = createAntigravitySignInRemoval(db, { secrets });
+  return {
+    listConnectionGrants: async (
+      idOrUid: string,
+      companyId?: string,
+      existingConnection?: typeof toolConnections.$inferSelect,
+    ) => {
+      const connection =
+        existingConnection
+        && (existingConnection.id === idOrUid || existingConnection.uid === idOrUid)
+        && (companyId === undefined || existingConnection.companyId === companyId)
+          ? existingConnection
+          : await getConnectionRow(idOrUid, companyId);
+      const grants = await readConnectionGrantRows(db, connection.companyId, connection.id);
       return {
         connection: { id: connection.id, uid: connection.uid },
-        grants: grants.map((grant) => ({
-          ...toConnectionGrant(grant),
-          members: members.filter((member) => member.grantId === grant.id),
-          delegations: delegations.filter(
-            (delegation) => delegation.grantId === grant.id,
-          ),
-        })),
+        grants,
       };
     },
     /**
@@ -152,6 +190,7 @@ replaceConnectionGrantMembers: async (
       ];
       const binding = actorBinding(actor);
       const members = await db.transaction(async (tx) => {
+        if (connection.connectionPurpose === "ai") await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection, connection.companyId);
         // Serialize replacements before taking the current audience snapshot.
         // Otherwise a second replacement could read the old rows, wait behind
         // an in-flight replacement, and then miss locking a newly-added member.
@@ -439,33 +478,39 @@ replaceConnectionGrantMembers: async (
         connection.companyId,
         input.credentialSecretRefs ?? [],
       );
-      if (input.isDefault) {
-        await db
-          .update(connectionGrants)
-          .set({ isDefault: false, updatedAt: new Date() })
-          .where(
-            and(
-              eq(connectionGrants.connectionId, connection.id),
-              eq(connectionGrants.kind, "organization"),
-            ),
-          );
-      }
       const binding = actorBinding(actor);
-      const [grant] = await db
-        .insert(connectionGrants)
-        .values({
-          companyId: connection.companyId,
-          connectionId: connection.id,
-          kind: "organization",
-          providerTenant: input.providerTenant,
-          credentialSecretRefs: input.credentialSecretRefs ?? [],
-          status: "active",
-          isDefault: input.isDefault ?? false,
-          createdByAgentId:
-            binding.actorType === "agent" ? binding.actorId : null,
-          createdByUserId: connectionActorUserId(actor),
-        })
-        .returning();
+      const grant = await db.transaction(async (tx) => {
+        const { connection: locked } = await lockGrantsThenConnection(tx, connection, "organization");
+        if (!locked) throw notFound("Tool connection not found");
+        await assertSecretsIssuedForAddress(tx, locked.companyId, { connectionId: locked.id, config: locked.config }, input.credentialSecretRefs ?? []);
+        if (input.isDefault) {
+          await tx
+            .update(connectionGrants)
+            .set({ isDefault: false, updatedAt: new Date() })
+            .where(
+              and(
+                eq(connectionGrants.connectionId, connection.id),
+                eq(connectionGrants.kind, "organization"),
+              ),
+            );
+        }
+        const [created] = await tx
+          .insert(connectionGrants)
+          .values({
+            companyId: connection.companyId,
+            connectionId: connection.id,
+            kind: "organization",
+            providerTenant: input.providerTenant,
+            credentialSecretRefs: input.credentialSecretRefs ?? [],
+            status: "active",
+            isDefault: input.isDefault ?? false,
+            createdByAgentId:
+              binding.actorType === "agent" ? binding.actorId : null,
+            createdByUserId: connectionActorUserId(actor),
+          })
+          .returning();
+        return created;
+      });
       if (!grant) throw new Error("Failed to create connection installation");
       await db.insert(toolAccessAuditEvents).values({
         companyId: connection.companyId,
@@ -487,7 +532,7 @@ replaceConnectionGrantMembers: async (
       idOrUid: string,
       grantId: string,
       actor?: ActorInfo,
-    ) => {
+    ): Promise<ConnectionGrantRevocationResult> => {
       await actor?.managementContext?.reauthorize();
       const connection = await getConnectionRow(idOrUid);
       const binding = actorBinding(actor);
@@ -504,6 +549,12 @@ replaceConnectionGrantMembers: async (
         .limit(1);
       if (!currentGrant) throw notFound("Connection grant not found");
       let providerRevocation = "not_applicable";
+      const providerAccessRemoval = await managedGoogleAccess.prepare(connection, [currentGrant], actor, {
+        grantId: currentGrant.id,
+        removingConnection: false,
+        removeSecret: (secretId, expectedVersion) => secrets.remove(secretId, { expectedVersion }),
+      });
+      const signInRemoval = await antigravitySignIn.prepare(connection, [currentGrant], { removingConnection: false });
       if (
         connection.credentialSource === "vercel_connect" &&
         connection.externalCredential
@@ -527,26 +578,16 @@ replaceConnectionGrantMembers: async (
             providerRevocation = "failed";
           }
         }
-      } else if (
-        isPaperclipCloudConnectorStrategy(oauthConfig(connection).strategy)
-      ) {
-        // Google revocation is client-wide for a user. The managed Workspace
-        // profiles intentionally share one Paperclip-owned client, so revoking
-        // one token here could invalidate unrelated Gmail, Drive, and Calendar
-        // grants. A per-profile removal is therefore local-only. A future
-        // provider-level disconnect must warn that it removes every profile.
-        providerRevocation = "local_only_shared_client";
       }
+      const releasedWaitPublications: ActivityPublication[] = [];
       const grant = await db.transaction(async (tx) => {
         await notifyGitHubCredentialChange(tx, connection);
-        const [lockedGrant] = await tx.select({ id: connectionGrants.id }).from(connectionGrants)
+        const [lockedGrant] = await tx.select({ id: connectionGrants.id, kind: connectionGrants.kind }).from(connectionGrants)
           .where(and(eq(connectionGrants.id, grantId), eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id)))
           .for("update");
         if (!lockedGrant) throw notFound("Connection grant not found");
-        await tx.select({ id: agents.id }).from(agents)
-          .where(and(eq(agents.companyId, connection.companyId), notInArray(agents.status, ["pending_approval", "terminated"])))
-          .orderBy(agents.id).for("no key update");
-        const removedDelegations = await tx
+        await lockAgentRuntimeEvents(tx, connection.companyId, { allActive: true });
+        const removedDelegations = lockedGrant.kind === "agent" ? [] : await tx
           .delete(connectionGrantDelegations)
           .where(
             and(
@@ -576,6 +617,7 @@ replaceConnectionGrantMembers: async (
           )
           .returning();
         if (!updated) throw notFound("Connection grant not found");
+        await deleteGoogleContentWhenAccessEnds(tx as unknown as Db, connection, "access_revoked", contentDeletionActor(actor));
         if (removedDelegations.length > 0) {
           await tx.insert(toolAccessAuditEvents).values(
             removedDelegations.map((delegation) => ({
@@ -594,9 +636,18 @@ replaceConnectionGrantMembers: async (
             })),
           );
         }
+        // Usage limits reported on this account no longer hold work. The release
+        // commits with the revocation, so waiting work never outlives it.
+        if (updated) await releaseProviderLimitWaits(tx as unknown as Db, {
+          companyId: connection.companyId, reason: "ai_connection_revoked", grantIds: [grantId],
+          publications: releasedWaitPublications,
+          ...(binding.actorType && binding.actorId ? { actor: { actorType: binding.actorType, actorId: binding.actorId } } : {}),
+        });
         return updated;
       });
       if (!grant) throw notFound("Connection grant not found");
+      const providerAccess = providerAccessRemoval ? await providerAccessRemoval.send() : null;
+      const signIn = signInRemoval ? await signInRemoval.send() : null;
       await db.insert(toolAccessAuditEvents).values({
         companyId: connection.companyId,
         connectionId: connection.id,
@@ -607,7 +658,8 @@ replaceConnectionGrantMembers: async (
         reasonCode: "grant_revoked",
         details: { grantId: grant.id, kind: grant.kind, providerRevocation },
       });
-      return toConnectionGrant(grant);
+      releasedWaitPublications.forEach(publishActivity);
+      return { ...toConnectionGrant(grant), ...(providerAccess ? { providerAccess } : {}), ...(signIn ? { signInRemoval: signIn } : {}) };
     }
   };
 }

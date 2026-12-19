@@ -41,6 +41,7 @@ function BulkSettingsPage({ failOne = false, localHermes = false }: { failOne?: 
       const path = url.pathname;
       if (path === `/api/companies/${companyId}/agents`) return Response.json(agents);
       if (path === `/api/companies/${companyId}/ai-connections`) return Response.json({ currentUserId: "user-board", canManageConnections: true, connections: accounts, pools: [] });
+      if (path === `/api/companies/${companyId}/user-directory`) return Response.json({ users: [] });
       const adapter = path.match(/\/adapters\/([^/]+)\/models$/)?.[1];
       if (adapter) return Response.json(Object.values(harnesses).find(h => h.adapter === adapter)?.models.map(id => ({ id, label: id })) ?? []);
       const agentId = path.match(/^\/api\/agents\/([^/]+)$/)?.[1];
@@ -59,6 +60,7 @@ function BulkSettingsPage({ failOne = false, localHermes = false }: { failOne?: 
       return previous(input, init);
     };
     client.setQueryData(queryKeys.agents.list(companyId), agents);
+    client.removeQueries({ queryKey: queryKeys.access.companyUserDirectory(companyId) });
     setSelectedCompanyId(companyId);
     navigate("/PAP/agents/all", { replace: true });
     setReady(true);
@@ -72,7 +74,7 @@ const meta = {
   component: BulkSettingsPage,
   parameters: { layout: "fullscreen", initialEntries: ["/PAP/agents/all"], paperclip: {
     capabilities: ["agents/organization", "agents/instructions"], implementation: "production", boundary: "fixtures",
-    notes: "Actual Agents page, filter icon/popover with preserved selection, bulk roster, sheet, account picker, model intersection and narrow PATCH client. Includes paused agents at normal contrast. The roster has no status selector or persistent selection hint. HTTP accounts/catalogs/writes are synthetic, including one transient failure and an empty local Hermes catalog. Does not establish live provider credential validity or database persistence. The original approved proposal remains in Design proposals.",
+    notes: "Actual Agents page, filter icon/popover with preserved selection, bulk roster, sheet, account picker, model intersection and narrow PATCH client. Includes paused agents at normal contrast. The filter popover has searchable multiselect groups for model, status, harness, connection and created by. The roster has no persistent selection hint. HTTP accounts/catalogs/writes are synthetic, including one transient failure and an empty local Hermes catalog. Does not establish live provider credential validity or database persistence. The original approved proposal remains in Design proposals.",
   } },
 } satisfies Meta<typeof BulkSettingsPage>;
 export default meta;
@@ -85,16 +87,21 @@ export const FilterJourney: Story = { play: async ({ canvasElement }) => {
   const screen = within(canvasElement.ownerDocument.body);
   await userEvent.click(await page.findByRole("checkbox", { name: "Select Sage" }));
   await userEvent.click(page.getByRole("button", { name: "Filter agents" }));
-  const filters = within(await screen.findByRole("dialog", { name: "Agent filters" }));
-  await userEvent.click(filters.getByRole("button", { name: "Codex" }));
+  const filters = within(await screen.findByRole("dialog", { name: "Agent filter choices" }));
+  await userEvent.click(filters.getByRole("checkbox", { name: "Codex" }));
   await expect(page.queryByRole("checkbox", { name: "Select Sage" })).not.toBeInTheDocument();
-  await expect(page.getByText("1 hidden by filters")).toBeVisible();
+  await expect(screen.getByText("1 hidden by filters")).toBeVisible();
   await expect(page.getByRole("checkbox", { name: "Select Scout" })).toBeEnabled();
-  await userEvent.click(filters.getByRole("button", { name: "Clear" }));
+  await userEvent.click(filters.getByRole("checkbox", { name: "gpt-5.3-codex" }));
+  await userEvent.click(filters.getByRole("checkbox", { name: "Paused" }));
+  await userEvent.click(filters.getByRole("checkbox", { name: "OpenAI · Engineering" }));
+  await expect(page.getByRole("checkbox", { name: "Select Scout" })).toBeVisible();
+  await expect(page.queryByRole("checkbox", { name: "Select Atlas" })).not.toBeInTheDocument();
+  await userEvent.click(filters.getByRole("button", { name: "Clear filters" }));
   await expect(await page.findByRole("checkbox", { name: "Select Sage" })).toBeChecked();
   await userEvent.keyboard("{Escape}");
   await expect(page.getByRole("button", { name: "Filter agents" })).toHaveFocus();
-  await userEvent.click(page.getByRole("button", { name: "Clear selection" }));
+  await userEvent.click(screen.getByRole("button", { name: "Clear selection" }));
 } };
 
 async function selectCodex(canvasElement: HTMLElement, mixed = false) {

@@ -6,6 +6,7 @@ import {
 } from "@paperclipai/db";
 import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { resumePauseInterruptedWork as resumeInterruptedWork } from "../services/issue-tree-resume.js";
 import { ISSUE_TREE_RESUME_EXECUTABLE_STATUSES } from "../services/issue-tree-control.js";
 import { conflict } from "../errors.js";
 import {
@@ -86,10 +87,44 @@ export function issueTreeControlRoutes(
     return false;
   }
 
+  async function loadIssueReadAccess(issueId: string) {
+    if (typeof issuesSvc.getReadAccessContextById === "function") {
+      return issuesSvc.getReadAccessContextById(issueId);
+    }
+    return issuesSvc.getById(issueId);
+  }
+
   async function resolveRootIssue(req: Request) {
     const rootIssueId = req.params.id as string;
     const root = await issuesSvc.getById(rootIssueId);
     return root;
+  }
+
+  async function resumePauseInterruptedWork(
+    root: { id: string; companyId: string },
+    holdId: string,
+    actor: ReturnType<typeof getActorInfo>,
+    /** Snapshot members already received an explicit wake. */
+    options: { skipMembers?: boolean } = {},
+  ) {
+    // A pause Stop is an operator hold. Re-dispatch the work it interrupted
+    // once, under current admission gates; never replay uncertain actions.
+    const hold = await treeControlSvc.getHold(root.companyId, holdId);
+    if (!hold || hold.mode !== "pause") return [];
+    // Tasks under the tree now include ones added after the snapshot, whose
+    // work an overlapping hold that was released earlier may have refused.
+    const currentTree = await treeControlSvc.listTreeIssues(root.companyId, hold.rootIssueId);
+    return resumeInterruptedWork(db, {
+      companyId: root.companyId,
+      issueIds: [...(options.skipMembers ? [] : (hold.members ?? []).map((member) => member.issueId)),
+        ...currentTree.map((issue) => issue.id)],
+      // Gates also refused work for this hold on tasks moved out of the tree since.
+      suppressedByHoldId: hold.id,
+      excludeIssueIds: options.skipMembers ? (hold.members ?? []).map((member) => member.issueId) : [],
+      rootIssueId: root.id,
+      actor,
+      wakeup: (agentId, opts) => heartbeat.wakeup(agentId, opts),
+    });
   }
 
   router.post("/issues/:id/tree-control/preview", validate(previewIssueTreeControlSchema), async (req, res) => {
@@ -168,7 +203,7 @@ export function issueTreeControlRoutes(
             // do not manufacture recovery incidents while the hold is active.
             await heartbeat.cancelRun(
               heartbeatRunId,
-              `Cancelled by a board operator's subtree ${result.hold.mode}`,
+              `Cancelled by a user's subtree ${result.hold.mode}`,
               {
                 resultJson: {
                   cancelledByActorType: "user",
@@ -356,6 +391,14 @@ export function issueTreeControlRoutes(
       }
     }
 
+    if (result.hold.mode === "resume") {
+      const wakeFailures: Array<{ issueId: string; message: string }> = [];
+      for (const pauseHoldId of result.resumedPauseHoldIds ?? []) {
+        wakeFailures.push(...await resumePauseInterruptedWork(root, pauseHoldId, actor));
+      }
+      if (wakeFailures.length) result = { ...result, wakeFailures } as typeof result;
+    }
+
     res
       .status(result.hold.mode === "restore" || result.hold.mode === "resume" ? 200 : 201)
       .json(result);
@@ -364,7 +407,7 @@ export function issueTreeControlRoutes(
   router.get("/issues/:id/tree-control/state", async (req, res) => {
     assertBoard(req);
     const issueId = req.params.id as string;
-    const issue = await getAccessibleResource(req, res, issuesSvc.getById(issueId), "Issue not found");
+    const issue = await getAccessibleResource(req, res, loadIssueReadAccess(issueId), "Issue not found");
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const activePauseHold = await treeControlSvc.getActivePauseHoldGate(issue.companyId, issue.id);
@@ -542,6 +585,13 @@ export function issueTreeControlRoutes(
             ).catch(() => null);
           }
         }
+      }
+
+      // An explicit wake above already covers every executable member, but not
+      // tasks outside the snapshot whose work a gate refused for this hold.
+      if (hold.mode === "pause") {
+        wakeFailures.push(...await resumePauseInterruptedWork(root, hold.id, actor,
+          { skipMembers: req.body.metadata?.wakeAgents === true }));
       }
 
       res.json({ ...hold, ...(wakeFailures.length ? { wakeFailures } : {}) });

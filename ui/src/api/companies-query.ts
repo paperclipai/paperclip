@@ -1,11 +1,25 @@
-import { useQuery, type QueryClient } from "@tanstack/react-query";
-import type { Company } from "@paperclipai/shared";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import type { BoardBootstrap, Company } from "@paperclipai/shared";
 import { authApi } from "./auth";
 import { companiesApi } from "./companies";
+import { instanceSettingsApi } from "./instanceSettings";
 import { ApiError } from "./client";
 import { queryKeys } from "../lib/queryKeys";
+import { LIVE_EVENT_FREE_STALE_TIME_MS } from "../lib/live-reconcile";
+import { useBootstrapQuery } from "./bootstrap-query";
+import { hasUnverifiedSession } from "../lib/cached-session";
+import {
+  COMPANY_LIVE_RUNS_STALE_TIME_MS,
+  companyLiveRunsQueryOptions,
+} from "../hooks/useCompanyLiveRunsQuery";
 
 export type CompanyListResult = { companies: Company[]; unauthorized: boolean };
+
+/** Root-shell reads stay fresh for 2 minutes; mutations and live-reconcile invalidate immediately. */
+export const COMPANY_LIST_STALE_TIME_MS = 2 * 60_000;
+export const ACCOUNT_SESSION_STALE_TIME_MS = 2 * 60_000;
+export const EXPERIMENTAL_SETTINGS_STALE_TIME_MS = LIVE_EVENT_FREE_STALE_TIME_MS;
+export const LIVE_RUNS_STALE_TIME_MS = COMPANY_LIVE_RUNS_STALE_TIME_MS;
 
 // Single source of truth for the company-list query. Every consumer reads the
 // same cache entry, so they must agree on the shape — returning a bare
@@ -19,6 +33,7 @@ export type CompanyListResult = { companies: Company[]; unauthorized: boolean };
 export function companyListQueryOptions(userId: string | null) {
   return {
     queryKey: queryKeys.companies.list(userId),
+    staleTime: COMPANY_LIST_STALE_TIME_MS,
     queryFn: async (): Promise<CompanyListResult> => {
       // Request coalescing keys on the path alone, so it would happily answer a
       // fetch for this account with a `/companies` request issued under the
@@ -36,7 +51,6 @@ export function companyListQueryOptions(userId: string | null) {
         throw err;
       }
     },
-    retry: false,
   } as const;
 }
 
@@ -48,15 +62,31 @@ export function companyDirectoryQueryOptions(userId: string | null) {
       companiesApi.detachInflightDirectory();
       return companiesApi.directory();
     },
-    retry: false,
   } as const;
 }
 
-const sessionQueryOptions = {
+export const accountSessionQueryOptions = {
   queryKey: queryKeys.auth.session,
   queryFn: () => authApi.getSession(),
-  retry: false,
+  staleTime: ACCOUNT_SESSION_STALE_TIME_MS,
+  refetchOnWindowFocus: false,
 } as const;
+
+export const experimentalSettingsQueryOptions = {
+  queryKey: queryKeys.instance.experimentalSettings,
+  queryFn: () => instanceSettingsApi.getExperimental(),
+  staleTime: EXPERIMENTAL_SETTINGS_STALE_TIME_MS,
+  refetchOnWindowFocus: false,
+} as const;
+
+export function liveRunsQueryOptions(companyId: string) {
+  return companyLiveRunsQueryOptions(companyId);
+}
+
+/** Observe the shared session read when a surface needs error and retry state. */
+export function useAccountSessionQuery() {
+  return useQuery(accountSessionQueryOptions);
+}
 
 /**
  * The signed-in account, as the cache currently understands it.
@@ -73,9 +103,30 @@ const sessionQueryOptions = {
  * So: settled on success only. A failed session lookup leaves the list unfetched
  * until the query recovers, which it does on the next refetch.
  */
-export function useAccountIdentity(): { userId: string | null; settled: boolean; failed: boolean } {
-  const { data: session, isSuccess, isError } = useQuery(sessionQueryOptions);
-  return { userId: session?.user.id ?? null, settled: isSuccess, failed: isError };
+export function useAccountIdentity(): {
+  userId: string | null;
+  settled: boolean;
+  /**
+   * Settled, and still this account's answer: false while an invalidated session
+   * (for example right after an in-place sign-in) still holds the previous user.
+   * Use it before reading anything this tab saved for the account, the same rule
+   * `resolveAccountUserId` applies.
+   */
+  current: boolean;
+  failed: boolean;
+  bootstrap: BoardBootstrap | undefined;
+  updatedAt: number;
+} {
+  const queryClient = useQueryClient();
+  const { data: session, isSuccess, isError, isFetching, dataUpdatedAt } = useAccountSessionQuery();
+  const userId = session?.user.id ?? null;
+  // Reading `isFetching` subscribes to it, so the invalidation's refetch re-renders and `current` is recomputed.
+  const invalidated = isFetching !== undefined && Boolean(queryClient.getQueryState(queryKeys.auth.session)?.isInvalidated);
+  const current = isSuccess && !invalidated && !hasUnverifiedSession(queryClient);
+  return {
+    userId, settled: isSuccess, current, failed: isError, updatedAt: dataUpdatedAt,
+    bootstrap: isSuccess && session?.boardBootstrap?.userId === userId ? session.boardBootstrap : undefined,
+  };
 }
 
 /**
@@ -87,12 +138,12 @@ export function useAccountIdentity(): { userId: string | null; settled: boolean;
 export function useCompanyListQuery(
   options: { enabled?: boolean; staleTime?: number; retry?: number | boolean } = {},
 ) {
-  const { userId, settled } = useAccountIdentity();
-  const query = useQuery<CompanyListResult>({
+  const { userId, settled, bootstrap, updatedAt } = useAccountIdentity();
+  const query = useBootstrapQuery<CompanyListResult>({
     ...companyListQueryOptions(userId),
     ...options,
     enabled: settled && (options.enabled ?? true),
-  });
+  }, bootstrap ? { identity: bootstrap, data: { companies: bootstrap.companies, unauthorized: false }, updatedAt } : undefined);
 
   // While the account is unknown this query is disabled, and a disabled query
   // reports `isLoading: false` with `data: undefined` — which consumers default
@@ -132,10 +183,10 @@ export async function resolveAccountUserId(queryClient: QueryClient): Promise<st
   // breath. The entry is still `success`, still holding the *old* user, until a
   // refetch lands; trusting it would key the new account's list to the old
   // account's id, which is the misattribution this whole file exists to prevent.
-  if (state?.status === "success" && !state.isInvalidated) {
+  if (state?.status === "success" && !state.isInvalidated && !hasUnverifiedSession(queryClient)) {
     return state.data?.user.id ?? null;
   }
-  const session = await queryClient.fetchQuery({ ...sessionQueryOptions, staleTime: 0 });
+  const session = await queryClient.fetchQuery({ ...accountSessionQueryOptions, staleTime: 0 });
   return session?.user.id ?? null;
 }
 

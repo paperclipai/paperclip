@@ -1,3 +1,4 @@
+import { assertCredentialDestination } from "../../connection-credential-destination.js";
 import { connectionActorUserId } from "../actor.js";
 import type { ActorInfo, DbTransaction, ToolAccessMutationDb } from "../types.js";
 import { oauthConfig } from "./metadata.js";
@@ -6,11 +7,11 @@ import { and, eq, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { connectionGrants, toolConnections } from "@paperclipai/db";
 import type { ToolConnection, ToolCredentialSecretRef } from "@paperclipai/shared";
-import { notFound } from "../../../errors.js";
+import { notFound, unprocessable } from "../../../errors.js";
 import { secretService } from "../../secrets.js";
 import { resolveConnectionGrantSecret, writeConnectionCredential } from "../../connection-credentials.js";
 
-import { configuredOAuthClientForConnection, oauthSecretRef } from "./client-settings.js";
+import { configuredOAuthClientForConnection, oauthSecretRef, refusedDeploymentClientError } from "./client-settings.js";
 export function actorForSecret(
   actor?: ActorInfo,
 ): { userId?: string | null; agentId?: string | null } | undefined {
@@ -18,6 +19,11 @@ export function actorForSecret(
   if (actor?.actorType === "agent") return { agentId: actor.actorId ?? null };
   return undefined;
 }
+
+export type SavedOAuthClientSecretGrant = Pick<
+  typeof connectionGrants.$inferSelect,
+  "companyId" | "connectionId" | "kind" | "subjectUserId" | "status" | "credentialSecretRefs"
+>;
 
 export function createOAuthCredentialStore(db: Db, secrets: ReturnType<typeof secretService>) {
   /**
@@ -34,18 +40,35 @@ async function syncCredentialBindings(
     await syncConnectionCredentialBindings(db, connection, grantSecretRefs, dbClient);
   }
 
-  async function annotateSavedOAuthClientSecret(connections: ToolConnection[], viewerUserId?: string) {
+  async function annotateSavedOAuthClientSecret(
+    connections: ToolConnection[],
+    viewerUserId?: string,
+    preloadedGrants?: readonly SavedOAuthClientSecretGrant[],
+  ) {
     const personal = connections.filter((connection) => connection.authKind === "oauth" && connection.credentialPolicy === "per_user");
+    const personalCompanyIds = new Set(personal.map((connection) => connection.companyId));
+    const personalConnectionIds = new Set(personal.map((connection) => connection.id));
     const grants = viewerUserId && personal.length > 0
-      ? await db.select({ connectionId: connectionGrants.connectionId, refs: connectionGrants.credentialSecretRefs })
-        .from(connectionGrants)
-        .where(and(
-          inArray(connectionGrants.companyId, [...new Set(personal.map((connection) => connection.companyId))]),
-          inArray(connectionGrants.connectionId, personal.map((connection) => connection.id)),
-          eq(connectionGrants.kind, "user"),
-          eq(connectionGrants.subjectUserId, viewerUserId),
-          eq(connectionGrants.status, "active"),
-        ))
+      ? preloadedGrants !== undefined
+        ? preloadedGrants
+            .filter(
+              (grant) =>
+                personalCompanyIds.has(grant.companyId) &&
+                personalConnectionIds.has(grant.connectionId) &&
+                grant.kind === "user" &&
+                grant.subjectUserId === viewerUserId &&
+                grant.status === "active",
+            )
+            .map((grant) => ({ connectionId: grant.connectionId, refs: grant.credentialSecretRefs }))
+        : await db.select({ connectionId: connectionGrants.connectionId, refs: connectionGrants.credentialSecretRefs })
+          .from(connectionGrants)
+          .where(and(
+            inArray(connectionGrants.companyId, [...personalCompanyIds]),
+            inArray(connectionGrants.connectionId, [...personalConnectionIds]),
+            eq(connectionGrants.kind, "user"),
+            eq(connectionGrants.subjectUserId, viewerUserId),
+            eq(connectionGrants.status, "active"),
+          ))
       : [];
     const savedPersonal = new Set(grants.filter((grant) => grant.refs.some((ref) => ref.configPath === "oauth.client_secret")).map((grant) => grant.connectionId));
     for (const connection of connections) {
@@ -58,16 +81,21 @@ async function syncCredentialBindings(
   async function oauthClientForConnection(
     connection: typeof toolConnections.$inferSelect,
     provider: string,
+    tokenUrl: string | null | undefined,
     actor?: ActorInfo,
   ) {
-    const configured = configuredOAuthClientForConnection(connection, provider);
+    const configured = configuredOAuthClientForConnection(connection, provider, tokenUrl);
     if (configured.clientId) return configured;
     const oauth = oauthConfig(connection);
     const clientId =
       typeof oauth.clientId === "string" && oauth.clientId.trim()
         ? oauth.clientId.trim()
         : null;
-    if (!clientId) return configured;
+    if (!clientId) {
+      const refused = refusedDeploymentClientError(provider);
+      if (refused) throw refused;
+      return configured;
+    }
     // CIMD clients and public DCR clients have no token-endpoint secret. A DCR
     // authorization server may instead issue a confidential client (for
     // example, `client_secret_basic`); in that case the registration secret is
@@ -109,6 +137,7 @@ async function syncCredentialBindings(
       : credentialSecretRefs.find(
           (ref) => ref.configPath === "oauth.client_secret",
         );
+    if (clientSecretRef) await assertCredentialDestination(db, connection);
     const clientSecret = clientSecretRef
       ? await secrets.resolveSecretValue(
           connection.companyId,
@@ -142,6 +171,7 @@ async function syncCredentialBindings(
       actor?: ActorInfo;
       existingRefs?: typeof connectionGrants.$inferSelect.credentialSecretRefs;
       ownerUserId?: string;
+      preserveOAuthIdentity?: boolean;
     },
     context?: {
       dbClient: Db | DbTransaction;
@@ -154,6 +184,7 @@ async function syncCredentialBindings(
     const write = (client: Db | DbTransaction) => writeConnectionCredential(client, {
       companyId: input.companyId, connectionName: input.connection.name, configPath: input.configPath,
       label: input.label, value: input.value, existingRef: existing ?? undefined, actor: actorForSecret(input.actor),
+      preserveOAuthIdentity: input.preserveOAuthIdentity,
       // Registration authenticates the OAuth client, never the person invoking tools.
       ownerUserId: input.configPath === "oauth.client_secret" ? undefined : input.ownerUserId,
       definitionKey: input.ownerUserId ? `tool_oauth.${input.connection.id}.${input.configPath.replace(/[^a-z0-9_:-]+/gi, "_")}` : undefined,

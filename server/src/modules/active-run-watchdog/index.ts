@@ -1,12 +1,19 @@
 import { registerActiveRunSilenceWork } from "./adapters/deadline-work.js";
 import type { Db } from "@paperclipai/db";
-import { createPostgresWatchdogAdapter } from "./adapters/postgres.js";
+import {
+  createPostgresWatchdogAdapter,
+  parsePreloadedRunOutputSilenceState,
+  singlePassRunOutputSilenceSql,
+} from "./adapters/postgres.js";
 import { createProcessAdapter } from "./adapters/process.js";
 import {
   createBuildRunOutputSilence,
+  createBuildRunOutputSilences,
   createFoldSourceResolvedRun,
   createRecordWatchdogDecision,
   createScanSilentActiveRuns,
+  type BuildRunOutputSilencesOptions,
+  type PreloadedRunOutputSilenceState,
 } from "./application/use-cases.js";
 
 export type ActiveRunWatchdogConfig = {
@@ -42,6 +49,11 @@ export function createActiveRunWatchdog(db: Db, config: ActiveRunWatchdogConfig)
       suspicionThresholdMs: config.suspicionThresholdMs,
       criticalThresholdMs: config.criticalThresholdMs,
     }),
+    buildRunOutputSilences: createBuildRunOutputSilences({
+      reader: postgresAdapter,
+      suspicionThresholdMs: config.suspicionThresholdMs,
+      criticalThresholdMs: config.criticalThresholdMs,
+    }),
     scanSilentActiveRuns,
     recordWatchdogDecision: createRecordWatchdogDecision({
       reader: postgresAdapter,
@@ -60,3 +72,9 @@ export type {
   WatchdogDecisionRecord,
 } from "./application/types.js";
 export { WatchdogDecisionApplicationError } from "./application/types.js";
+export {
+  parsePreloadedRunOutputSilenceState,
+  singlePassRunOutputSilenceSql,
+  type BuildRunOutputSilencesOptions,
+  type PreloadedRunOutputSilenceState,
+};

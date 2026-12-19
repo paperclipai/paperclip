@@ -4,6 +4,7 @@ import { connect as netConnect, isIP, type Socket } from "node:net";
 import { Readable } from "node:stream";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
+import { RemoteHttpConnectionPool } from "./remote-http-connection-pool.js";
 import { classifyRemoteConnectionError, markRemoteConnectionFailure, recordRemoteConnectionAttempts } from "./remote-connection-failure.js";
 
 import {
@@ -33,7 +34,7 @@ const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
  * that own a longer budget — `tools/call`, which an operator can raise to 60 s —
  * pass `responseTimeoutMs` so this default never truncates it.
  */
-const DEFAULT_RESPONSE_TIMEOUT_MS = 30_000;
+export const DEFAULT_REMOTE_HTTP_RESPONSE_TIMEOUT_MS = 30_000;
 const DNS_RESOLUTION_ERROR_CODES = new Set(["ENODATA", "ENOTFOUND", "EAI_AGAIN"]);
 
 /** How a verified socket is opened. Overridable so tests can simulate a rebind. */
@@ -57,6 +58,7 @@ export type GuardedRemoteHttpFetchOptions = RemoteHttpEndpointGuardOptions & {
   connectTimeoutMs?: number;
   /** Deadline for response headers, and idle deadline between body chunks. */
   responseTimeoutMs?: number;
+  connectionPool?: RemoteHttpConnectionPool;
   /**
    * Platform `fetch`, used only for IP literals, which cannot be rebound.
    */
@@ -97,8 +99,9 @@ export async function guardedRemoteHttpFetch(
   options: GuardedRemoteHttpFetchOptions,
 ): Promise<Response> {
   const endpoint = url instanceof URL ? url : new URL(url);
-  const approved = await resolveApprovedRemoteHttpAddresses(endpoint, options, options.error);
   const literalHost = isIP(endpoint.hostname.replace(/^\[|\]$/g, "")) !== 0;
+  if (options.connectionPool && !literalHost) return pooledRequest(endpoint, init, options, options.connectionPool);
+  const approved = await resolveApprovedRemoteHttpAddresses(endpoint, options, options.error);
   const platformFetch = options.unpinnedFetch ?? fetch;
   if (literalHost) {
     try {
@@ -116,6 +119,44 @@ export async function guardedRemoteHttpFetch(
     }
   }
   return pinnedRequest(endpoint, approved, init, options);
+}
+
+async function pooledRequest(
+  endpoint: URL,
+  init: RequestInit,
+  options: GuardedRemoteHttpFetchOptions,
+  pool: RemoteHttpConnectionPool,
+): Promise<Response> {
+  init.signal?.throwIfAborted?.();
+  return sendRequest({
+    endpoint,
+    hostname: endpoint.hostname.replace(/^\[|\]$/g, ""),
+    port: endpoint.port ? Number(endpoint.port) : endpoint.protocol === "https:" ? 443 : 80,
+    useTls: endpoint.protocol === "https:",
+    connection: { pool, dial: () => openGuardedRemoteSocket(endpoint, null, options) },
+    init,
+    signal: init.signal ?? null,
+    responseTimeoutMs: options.responseTimeoutMs ?? DEFAULT_REMOTE_HTTP_RESPONSE_TIMEOUT_MS,
+    error: options.error,
+  });
+}
+
+export async function openGuardedRemoteSocket(
+  endpoint: URL,
+  signal: AbortSignal | null,
+  options: GuardedRemoteHttpFetchOptions,
+): Promise<Socket> {
+  const approved = await resolveApprovedRemoteHttpAddresses(endpoint, options, options.error);
+  const useTls = endpoint.protocol === "https:";
+  return dialApprovedAddress({
+    approved,
+    approvedSet: new Set(approved.map(normalizeIpAddress)),
+    port: endpoint.port ? Number(endpoint.port) : useTls ? 443 : 80,
+    hostname: endpoint.hostname.replace(/^\[|\]$/g, ""),
+    useTls,
+    signal,
+    options,
+  });
 }
 
 /** Node's platform fetch wraps DNS failures in TypeError.cause. */
@@ -153,10 +194,10 @@ async function pinnedRequest(
       hostname,
       port,
       useTls,
-      socket,
+      connection: { socket },
       init,
       signal,
-      responseTimeoutMs: options.responseTimeoutMs ?? DEFAULT_RESPONSE_TIMEOUT_MS,
+      responseTimeoutMs: options.responseTimeoutMs ?? DEFAULT_REMOTE_HTTP_RESPONSE_TIMEOUT_MS,
       error: options.error,
     });
   } catch (error) {
@@ -277,13 +318,13 @@ async function sendRequest(input: {
   hostname: string;
   port: number;
   useTls: boolean;
-  socket: Socket;
+  connection: { socket: Socket } | { pool: RemoteHttpConnectionPool; dial: () => Promise<Socket> };
   init: RequestInit;
   signal: AbortSignal | null;
   responseTimeoutMs: number;
   error: RemoteHttpEndpointErrorFactory;
 }): Promise<Response> {
-  const { endpoint, hostname, port, useTls, socket, init, signal, responseTimeoutMs, error } = input;
+  const { endpoint, hostname, port, useTls, connection, init, signal, responseTimeoutMs, error } = input;
   const headers = new Headers(init.headers);
   const body = readRequestBody(init.body);
   const method = (init.method ?? "GET").toUpperCase();
@@ -304,14 +345,17 @@ async function sendRequest(input: {
   // peer sees the same `Host` a plain `fetch` would have sent.
   headers.set("host", endpoint.host);
 
-  const requestFn = useTls ? httpsRequest : httpRequest;
+  const pooled = "pool" in connection;
+  const requestFn = useTls && !pooled ? httpsRequest : httpRequest;
   const message = await new Promise<IncomingMessage>((resolve, reject) => {
     const req = requestFn({
       method,
       // `createConnection` returns the socket that was already verified, so no
       // hostname reaches the socket layer and no second lookup can happen. It is
       // only honoured while `agent` stays unset, so do not pass one.
-      createConnection: () => socket,
+      ...(pooled
+        ? { agent: connection.pool, pooled: { origin: endpoint.origin, dial: connection.dial } }
+        : { createConnection: () => connection.socket }),
       host: hostname,
       port,
       path: `${endpoint.pathname}${endpoint.search}`,
@@ -342,8 +386,10 @@ async function sendRequest(input: {
   // A finished response must not leave an armed socket timer behind, or a later
   // reader of the same socket inherits a deadline it never asked for.
   const disarm = () => message.setTimeout(0);
-  message.once("end", disarm);
-  message.once("close", disarm);
+  if (!pooled) {
+    message.once("end", disarm);
+    message.once("close", disarm);
+  }
 
   const responseHeaders = new Headers();
   for (const [key, value] of Object.entries(message.headers)) {

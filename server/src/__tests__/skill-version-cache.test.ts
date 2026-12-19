@@ -4,12 +4,12 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, heartbeatRuns, issues, nativeRunFinalizations, environmentLeases, companies, companySkills, companySkillVersions, companySkillRepositorySnapshots, createDb } from "@paperclipai/db";
+import { agents, heartbeatRuns, heartbeatRunEvents, issues, issueRecoveryActions, nativeRunFinalizations, environmentLeases, companies, companySkills, companySkillVersions, companySkillRepositorySnapshots, createDb } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { companySkillService } from "../services/company-skills.js";
-import { skillVersionCachePaths, touchSkillVersionCache, withSkillVersionCacheLock } from "../services/skill-version-cache.js";
+import { publishSkillDirectoryAtomically, SkillCacheBusy, skillVersionCachePaths, touchSkillVersionCache, withSkillVersionCacheLock } from "../services/skill-version-cache.js";
 
 import { skillVersionRetentionService } from "../services/skill-version-retention.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
@@ -187,6 +187,53 @@ describePostgres("immutable skill version cache", () => {
     return run!;
   }
 
+  it.each(["queued", "scheduled_retry"])("allows cache eviction and unused skill deletion before %s admission", async status => {
+    const f = await fixture();
+    await f.resolve(f.versions[0]!.id);
+    await touchSkillVersionCache(f.companyId, f.skillId, f.versions[0]!.id, Date.now() - 7_200_000);
+    const run = await activeRun(f.companyId, null);
+    await db.update(heartbeatRuns).set({ status }).where(eq(heartbeatRuns.id, run.id));
+
+    expect((await sweepSkillVersionCache(db, { companyId: f.companyId })).evicted).toBe(1);
+    await expect(companySkillService(db).deleteSkill(f.companyId, f.skillId)).resolves.toMatchObject({ id: f.skillId });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]).toMatchObject({
+      status, startedAt: null, contextSnapshot: null,
+    });
+  });
+
+  it.each([
+    { startedAt: new Date() },
+    { runtimeModeResolvedAt: new Date() },
+    { runnerInstanceId: randomUUID() },
+    { nativePhase: "preparing" },
+    { executionStage: "preparing" },
+    { runnerProfileJson: { nativeExecutionInput: {} } },
+    { contextSnapshot: { skillVersions: null } },
+    { contextSnapshot: { skillSelectionSnapshot: true } },
+  ])("preserves unknown skill selections for queued execution evidence %j", async evidence => {
+    const f = await fixture();
+    const run = await activeRun(f.companyId, null);
+    await db.update(heartbeatRuns).set({ status: "queued", ...evidence }).where(eq(heartbeatRuns.id, run.id));
+    await expect(companySkillService(db).deleteSkill(f.companyId, f.skillId)).rejects.toThrow("active or recovering run");
+    expect(await companySkillService(db).getById(f.companyId, f.skillId)).not.toBeNull();
+  });
+
+  it.each(["queued", "scheduled_retry"])("retains recorded skill selections before %s admission", async status => {
+    const f = await fixture();
+    const run = await activeRun(f.companyId, { skillVersions: { [f.key]: f.versions[0]!.id } });
+    await db.update(heartbeatRuns).set({ status }).where(eq(heartbeatRuns.id, run.id));
+    await expect(companySkillService(db).deleteSkill(f.companyId, f.skillId)).rejects.toThrow("active or recovering run");
+  });
+
+  it("preserves queued execution with a retained provider event", async () => {
+    const f = await fixture();
+    const run = await activeRun(f.companyId, null);
+    await db.update(heartbeatRuns).set({ status: "queued" }).where(eq(heartbeatRuns.id, run.id));
+    await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: run.id, agentId: run.agentId,
+      seq: 1, eventType: "session.started" });
+    await expect(companySkillService(db).deleteSkill(f.companyId, f.skillId)).rejects.toThrow("active or recovering run");
+  });
+
   it("retains pinned versions and skips companies with unrecorded active selections", async () => {
     const f = await fixture();
     await f.resolve(f.versions[0]!.id);
@@ -239,8 +286,44 @@ describePostgres("immutable skill version cache", () => {
       runnerProfileJson: { nativeExecutionInput: execution } }).where(eq(heartbeatRuns.id, run.id));
     await db.insert(nativeRunFinalizations).values({ companyId, issueId: issue!.id, runId: run.id,
       phase: "terminal_failure", recoveryState: "blocked" });
+    // Unresolved recovery: the same run is scheduled to resume from its saved input.
+    await resumeAction(companyId, issue!.id, run.id);
     return { run, execution };
   }
+
+  async function resumeAction(companyId: string, issueId: string, runId: string) {
+    const [action] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
+      cause: "native_session_interrupted", fingerprint: `resume:${runId}`, nextAction: "Resume the saved run.",
+      evidence: { runId }, wakePolicy: { kind: "resume_native_run", runId } }).returning();
+    return action!;
+  }
+
+  it("evicts and deletes a skill whose only pin is a blocked failed run that nothing will resume", async () => {
+    const f = await fixture();
+    await f.resolve(f.versions[0]!.id);
+    await touchSkillVersionCache(f.companyId, f.skillId, f.versions[0]!.id, Date.now() - 7_200_000);
+    const run = await activeRun(f.companyId, { skillVersions: { [f.key]: f.versions[0]!.id } });
+    const [issue] = await db.insert(issues).values({ companyId: f.companyId, title: "Failed journey" }).returning();
+    await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issue!.id, nativePhase: "terminal_failure",
+      status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
+    await db.insert(nativeRunFinalizations).values({ companyId: f.companyId, issueId: issue!.id, runId: run.id,
+      phase: "terminal_failure", recoveryState: "blocked", failureCode: "native_continuation_requires_reconciliation" });
+    const action = await resumeAction(f.companyId, issue!.id, run.id);
+    await expect(companySkillService(db).deleteSkill(f.companyId, f.skillId)).rejects.toThrow("active or recovering run");
+    await db.update(issueRecoveryActions).set({ status: "resolved", wakePolicy: null }).where(eq(issueRecoveryActions.id, action.id));
+    await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() + 60_000) })
+      .where(eq(nativeRunFinalizations.runId, run.id));
+    await expect(companySkillService(db).deleteSkill(f.companyId, f.skillId)).rejects.toThrow("active or recovering run");
+    await db.update(nativeRunFinalizations).set({ nextAttemptAt: null, leaseOwner: "native-finalizer:other" })
+      .where(eq(nativeRunFinalizations.runId, run.id));
+    await expect(companySkillService(db).deleteSkill(f.companyId, f.skillId)).rejects.toThrow("active or recovering run");
+    expect((await sweepSkillVersionCache(db, { companyId: f.companyId })).skipped.protected_version).toBe(1);
+    await db.update(nativeRunFinalizations).set({ leaseOwner: null }).where(eq(nativeRunFinalizations.runId, run.id));
+    expect((await sweepSkillVersionCache(db, { companyId: f.companyId })).evicted).toBe(1);
+    await expect(companySkillService(db).deleteSkill(f.companyId, f.skillId)).resolves.toMatchObject({ id: f.skillId });
+    expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0])
+      .toMatchObject({ phase: "terminal_failure", recoveryState: "blocked" });
+  });
 
   it.each([false, true])("protects unknown legacy versions without changing unresolved recovery (bundled skill: %s)", async bundled => {
     const f = await fixture();
@@ -255,6 +338,35 @@ describePostgres("immutable skill version cache", () => {
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]!.contextSnapshot).toBeNull();
     vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new Error("Upstream unavailable"))));
     expect(await f.resolve(f.versions[0]!.id)).toMatchObject({ source: old.source });
+  });
+
+  it("deletes a later skill while keeping unknown legacy recovery versions protected", async () => {
+    const f = await fixture();
+    const { run } = await legacyNativeRun(f.companyId, [{ key: "paperclipai/paperclip/slack", versionId: null }]);
+    const [skill] = await db.select().from(companySkills).where(eq(companySkills.id, f.skillId));
+    await db.update(heartbeatRuns).set({ finishedAt: new Date(skill!.createdAt.getTime() - 1_000) })
+      .where(eq(heartbeatRuns.id, run.id));
+    await f.resolve(f.versions[0]!.id);
+    await touchSkillVersionCache(f.companyId, f.skillId, f.versions[0]!.id, Date.now() - 7_200_000);
+    expect((await sweepSkillVersionCache(db, { companyId: f.companyId })).skipped.unknown_run_pins).toBe(1);
+    await expect(companySkillService(db).deleteSkill(f.companyId, f.skillId)).resolves.toMatchObject({ id: f.skillId });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]).toMatchObject({ status: "failed" });
+    expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0])
+      .toMatchObject({ phase: "terminal_failure", recoveryState: "blocked" });
+  });
+
+  it.each(["renamed", "running", "malformed"])("keeps uncertain legacy selections for %s execution", async mode => {
+    const f = await fixture();
+    const { run, execution } = await legacyNativeRun(f.companyId, [{ key: f.key, versionId: null }]);
+    const [skill] = await db.select().from(companySkills).where(eq(companySkills.id, f.skillId));
+    await db.update(heartbeatRuns).set({
+      finishedAt: new Date(skill!.createdAt.getTime() + (mode === "renamed" ? 1_000 : -1_000)),
+      ...(mode === "running" ? { status: "running" } : {}),
+      ...(mode === "malformed" ? { runnerProfileJson: { nativeExecutionInput: { ...execution, binding: { ...execution.binding, runId: randomUUID() } } } } : {}),
+    }).where(eq(heartbeatRuns.id, run.id));
+    if (mode === "renamed") await db.update(companySkills).set({ key: `company/${f.companyId}/renamed-skill` })
+      .where(eq(companySkills.id, f.skillId));
+    await expect(companySkillService(db).deleteSkill(f.companyId, f.skillId)).rejects.toThrow("active or recovering run");
   });
 
   it("preserves exact legacy manifest pins", async () => {
@@ -287,6 +399,7 @@ describePostgres("immutable skill version cache", () => {
     const f = await fixture();
     await f.resolve(f.versions[0]!.id);
     const run = await activeRun(f.companyId, null);
+    await db.update(heartbeatRuns).set({ status: "queued" }).where(eq(heartbeatRuns.id, run.id));
     const ready = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const preparing = companySkillService(db).withRuntimeSkillEntries(f.companyId, {
@@ -427,5 +540,177 @@ describePostgres("immutable skill version cache", () => {
     await fs.symlink(outside, old.source);
     expect((await sweepSkillVersionCache(db, { companyId: f.companyId })).skipped.unsafe_or_unavailable).toBe(1);
     expect(await fs.readFile(path.join(outside, "unique.txt"), "utf8")).toBe("keep");
+  });
+
+  it("allows 6 concurrent shared readers/materializers in parallel and race-free on the same skill version", async () => {
+    const f = await fixture();
+    const versionId = f.versions[0]!.id;
+    const paths = skillVersionCachePaths(f.companyId, f.skillId, versionId);
+    await fs.rm(paths.directory, { recursive: true, force: true });
+
+    // Prove 6 concurrent shared locks enter simultaneously (barrier would deadlock if serialized)
+    // and measure real wall-clock speedup vs 6 exclusive locks holding 80ms each.
+    const holdMs = 80;
+    const allSixEntered = Promise.withResolvers<void>();
+    let inFlight = 0;
+    let peak = 0;
+    const sharedStart = performance.now();
+    await Promise.all(Array.from({ length: 6 }, () =>
+      withSkillVersionCacheLock(db, f.companyId, async () => {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        if (inFlight === 6) allSixEntered.resolve();
+        await allSixEntered.promise;
+        await new Promise(resolve => setTimeout(resolve, holdMs));
+        inFlight -= 1;
+      }, false, "shared"),
+    ));
+    const sharedElapsedMs = performance.now() - sharedStart;
+    expect(peak).toBe(6);
+
+    const exclusiveStart = performance.now();
+    await Promise.all(Array.from({ length: 6 }, () =>
+      withSkillVersionCacheLock(db, f.companyId, async () => {
+        await new Promise(resolve => setTimeout(resolve, holdMs));
+      }, false, "exclusive"),
+    ));
+    const exclusiveElapsedMs = performance.now() - exclusiveStart;
+    expect(sharedElapsedMs).toBeLessThan(exclusiveElapsedMs * 0.6);
+
+    // 6 concurrent cold materializations of the exact same skill version succeed race-free.
+    const results = await Promise.all(Array.from({ length: 6 }, () =>
+      companySkillService(db).listRuntimeSkillEntries(f.companyId, {
+        onlyKeys: new Set([f.key]),
+        versionSelections: new Map([[f.key, versionId]]),
+      }),
+    ));
+    for (const entries of results) {
+      expect(entries).toHaveLength(1);
+      expect(entries[0]!.sourceStatus).toBe("available");
+      expect(entries[0]!.source).toBe(paths.directory);
+    }
+    expect(await fs.readFile(path.join(paths.directory, "SKILL.md"), "utf8")).toContain("Saved revision 1");
+  });
+
+  it("excludes exclusive eviction while shared holders are active and blocks shared readers during exclusive locks", async () => {
+    const f = await fixture();
+    const sharedEntered = Promise.withResolvers<void>();
+    const releaseShared = Promise.withResolvers<void>();
+
+    const sharedHolder = withSkillVersionCacheLock(db, f.companyId, async () => {
+      sharedEntered.resolve();
+      // Nested exclusive upgrade from a shared holder must fail fast, never deadlock.
+      await expect(withSkillVersionCacheLock(db, f.companyId, async () => "nope", true, "exclusive"))
+        .rejects.toBeInstanceOf(SkillCacheBusy);
+      await expect(withSkillVersionCacheLock(db, f.companyId, async () => "nope", false, "exclusive"))
+        .rejects.toThrow("Cannot upgrade shared skill version cache lock to exclusive");
+      await releaseShared.promise;
+    }, false, "shared");
+
+    await sharedEntered.promise;
+    // Try-only exclusive (used by eviction/trim) must fail with SkillCacheBusy while shared is held.
+    await expect(withSkillVersionCacheLock(db, f.companyId, async () => "evict", true, "exclusive"))
+      .rejects.toBeInstanceOf(SkillCacheBusy);
+
+    let exclusiveAcquired = false;
+    const exclusiveWaiter = withSkillVersionCacheLock(db, f.companyId, async () => {
+      exclusiveAcquired = true;
+    }, false, "exclusive");
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(exclusiveAcquired).toBe(false);
+
+    releaseShared.resolve();
+    await sharedHolder;
+    await exclusiveWaiter;
+    expect(exclusiveAcquired).toBe(true);
+
+    // Conversely, an exclusive holder blocks shared readers until released.
+    const exclusiveEntered = Promise.withResolvers<void>();
+    const releaseExclusive = Promise.withResolvers<void>();
+    const exclusiveHolder = withSkillVersionCacheLock(db, f.companyId, async () => {
+      exclusiveEntered.resolve();
+      await releaseExclusive.promise;
+    }, false, "exclusive");
+    await exclusiveEntered.promise;
+    await expect(withSkillVersionCacheLock(db, f.companyId, async () => "read", true, "shared"))
+      .rejects.toBeInstanceOf(SkillCacheBusy);
+
+    let sharedAcquired = false;
+    const sharedWaiter = withSkillVersionCacheLock(db, f.companyId, async () => {
+      sharedAcquired = true;
+    }, false, "shared");
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(sharedAcquired).toBe(false);
+
+    releaseExclusive.resolve();
+    await exclusiveHolder;
+    await sharedWaiter;
+    expect(sharedAcquired).toBe(true);
+  });
+
+  it("serializes concurrent corrupt-directory repair and never moves a freshly repaired valid directory", async () => {
+    const parent = await fs.mkdtemp(path.join(home, "repair-race-"));
+    const target = path.join(parent, "target");
+    const stagingA = path.join(parent, ".staging-a");
+    const stagingB = path.join(parent, ".staging-b");
+    await fs.mkdir(target);
+    await fs.writeFile(path.join(target, "SKILL.md"), "corrupt");
+    await fs.mkdir(stagingA);
+    await fs.writeFile(path.join(stagingA, "SKILL.md"), "valid-repaired-content");
+    await fs.mkdir(stagingB);
+    await fs.writeFile(path.join(stagingB, "SKILL.md"), "valid-repaired-content");
+
+    // Force both publishers to observe the initial corrupt target before either
+    // enters the serialized repair lock.
+    let initialChecks = 0;
+    const bothSawCorrupt = Promise.withResolvers<void>();
+    const verify = async () => {
+      const content = await fs.readFile(path.join(target, "SKILL.md"), "utf8").catch(() => "");
+      if (content !== "valid-repaired-content") {
+        initialChecks += 1;
+        if (initialChecks === 2) bothSawCorrupt.resolve();
+        if (initialChecks <= 2) await bothSawCorrupt.promise;
+        return false;
+      }
+      return true;
+    };
+
+    const [publishedA, publishedB] = await Promise.all([
+      publishSkillDirectoryAtomically(db, stagingA, target, verify),
+      publishSkillDirectoryAtomically(db, stagingB, target, verify),
+    ]);
+    // Exactly one publisher repairs the target; the delayed publisher rechecks
+    // inside the per-directory advisory lock and leaves the valid target intact.
+    expect([publishedA, publishedB].filter(Boolean)).toHaveLength(1);
+    expect(await fs.readFile(path.join(target, "SKILL.md"), "utf8")).toBe("valid-repaired-content");
+    await fs.rm(parent, { recursive: true, force: true });
+  });
+
+  it("keeps the repair lock alive across a slow verification check under a short idle_in_transaction_session_timeout", async () => {
+    const parent = await fs.mkdtemp(path.join(home, "repair-keepalive-"));
+    const target = path.join(parent, "target");
+    const staging = path.join(parent, ".staging");
+    await fs.mkdir(target);
+    await fs.writeFile(path.join(target, "SKILL.md"), "corrupt");
+    await fs.mkdir(staging);
+    await fs.writeFile(path.join(staging, "SKILL.md"), "valid-repaired-content");
+
+    const [{ name: dbName }] = await db.execute<{ name: string }>(sql`select current_database() as name`);
+    const dbIdent = sql.identifier(dbName);
+    try {
+      await db.execute(sql`alter database ${dbIdent} set idle_in_transaction_session_timeout = '200ms'`);
+      let checks = 0;
+      const published = await publishSkillDirectoryAtomically(db, staging, target, async () => {
+        checks += 1;
+        // Second check runs inside the repair transaction; outlast the 200ms timeout.
+        if (checks === 2) await new Promise(resolve => setTimeout(resolve, 450));
+        return false;
+      });
+      expect(published).toBe(true);
+      expect(await fs.readFile(path.join(target, "SKILL.md"), "utf8")).toBe("valid-repaired-content");
+    } finally {
+      await db.execute(sql`alter database ${dbIdent} reset idle_in_transaction_session_timeout`).catch(() => undefined);
+      await fs.rm(parent, { recursive: true, force: true });
+    }
   });
 });

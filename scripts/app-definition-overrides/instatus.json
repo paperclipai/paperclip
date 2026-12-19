@@ -1,0 +1,87 @@
+{
+  "schemaVersion": 1,
+  "slug": "instatus",
+  "name": "Instatus",
+  "description": "Inspect status pages, service components, incidents, and scheduled maintenances, and publish incident updates or component status changes via Instatus's REST API.",
+  "categories": [
+    "developer",
+    "communication"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/instatus.png"
+  },
+  "urlPatterns": [
+    "https://instatus.com/*",
+    "https://*.instatus.com/*",
+    "https://api.instatus.com/*"
+  ],
+  "docsUrl": "https://instatus.com/help/api",
+  "agentInstructions": {
+    "id": "instatus-default-v1",
+    "version": 1,
+    "text": "Use Instatus to inspect status pages, components, active incidents, and scheduled maintenances, and to communicate service status updates:\n- List status pages and components first to confirm the exact `pageId` and `componentId` before updating status or creating an incident.\n- Leave subscriber notifications (`notify: false`) off by default unless the user explicitly asks to email or notify external subscribers.\n- Confirm wording and severity before publishing customer-facing outages or resolving active incidents."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://api.instatus.com",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "instatus_list_pages",
+      "instatus_list_components",
+      "instatus_list_incidents",
+      "instatus_get_incident",
+      "instatus_list_maintenances"
+    ],
+    "write": [
+      "instatus_create_incident",
+      "instatus_add_incident_update",
+      "instatus_update_component_status"
+    ]
+  },
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Instatus",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect headlessly to Instatus's status page and incident management REST API using an Instatus API key.",
+      "defaults": {
+        "serverUrl": "https://api.instatus.com"
+      },
+      "guidanceMd": "Create an API key in Instatus Dashboard -> Developer -> API Keys. Paperclip stores the key in its encrypted vault and sends it as a Bearer token to https://api.instatus.com.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Instatus API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Instatus API key",
+          "secret": true,
+          "helperMd": "Create an API key in Instatus Dashboard -> Developer -> API Keys. Paperclip stores the key in its encrypted vault and sends it as a Bearer token to https://api.instatus.com."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://instatus.com/dashboard",
+        "docs": "https://instatus.com/help/api"
+      }
+    }
+  ]
+}

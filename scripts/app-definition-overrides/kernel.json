@@ -1,0 +1,138 @@
+{
+  "schemaVersion": 1,
+  "slug": "kernel",
+  "name": "Kernel",
+  "description": "Launch and automate cloud browsers, profiles, apps, and Playwright sessions with Kernel.",
+  "categories": [
+    "developer"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/kernel.svg",
+    "darkLogoUrl": "/brands/apps/kernel-dark.svg"
+  },
+  "urlPatterns": [
+    "https://mcp.onkernel.com/*"
+  ],
+  "docsUrl": "https://www.kernel.sh/docs/reference/mcp-server/",
+  "redirectConstraints": "https-or-loopback-http",
+  "methods": [
+    {
+      "key": "mcp-api-key",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect with a Kernel API key for instant, zero-redirect access to Kernel's hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://mcp.onkernel.com/mcp"
+      },
+      "guidanceMd": "Paste a Kernel API key (`sk_...`) from your Kernel dashboard (`Settings -> API Keys`). Paperclip authenticates against `https://mcp.onkernel.com/mcp` using `Authorization: Bearer <api_key>`.",
+      "riskTier": "S3",
+      "label": "Use a Kernel API key",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Kernel API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "sk_...",
+          "secret": true,
+          "helperMd": "Launch/manage browsers, profiles, apps and browser automation. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://dashboard.onkernel.com/",
+        "docs": "https://www.kernel.sh/docs/reference/mcp-server/"
+      },
+      "warnings": [
+        "All read and write actions start Allowed; adjust any tool to Ask first or Blocked on the Permissions screen."
+      ]
+    },
+    {
+      "key": "mcp-oauth",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Use browser sign-in for Kernel's provider-hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://mcp.onkernel.com/mcp",
+        "scopesHint": [
+          "openid"
+        ]
+      },
+      "guidanceMd": "Sign in to Kernel in your browser to authorize Paperclip against `https://mcp.onkernel.com/mcp`.",
+      "riskTier": "S3",
+      "label": "Sign in with Kernel",
+      "consoleLinks": {
+        "docs": "https://www.kernel.sh/docs/reference/mcp-server/"
+      },
+      "warnings": [
+        "All read and write actions start Allowed; adjust any tool to Ask first or Blocked on the Permissions screen."
+      ]
+    }
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "get_connection_context",
+      "list_audit_logs",
+      "search_docs"
+    ],
+    "write": [
+      "begin_auth_login",
+      "get_more_tools",
+      "manage_tasks",
+      "open_auth_login",
+      "submit_feedback"
+    ],
+    "destructive": [
+      "browser_curl",
+      "browser_repl",
+      "computer_action",
+      "exec_command",
+      "execute_playwright_code",
+      "manage_api_keys",
+      "manage_apps",
+      "manage_auth_connections",
+      "manage_browser_files",
+      "manage_browser_pools",
+      "manage_browsers",
+      "manage_config_registry",
+      "manage_credential_providers",
+      "manage_credentials",
+      "manage_extensions",
+      "manage_playwright_executors",
+      "manage_profiles",
+      "manage_projects",
+      "manage_proxies",
+      "manage_replays",
+      "manage_telemetry_destinations",
+      "manage_vault_cards",
+      "manage_vault_credentials",
+      "manage_vault_items",
+      "manage_vault_payment_requests",
+      "manage_vault_provider_configs",
+      "manage_vault_wallets",
+      "manage_vaults",
+      "manage_workload_identity",
+      "webmcp"
+    ]
+  },
+  "agentInstructions": {
+    "id": "kernel-default-v1",
+    "version": 1,
+    "title": "Kernel operational guidance",
+    "text": "## Kernel connector guidance\n\n- **Check org and project scope first**: Call `get_connection_context` before creating resources or querying audit logs so you confirm the authenticated Kernel organization, credential scope, and active project.\n- **Look up platform APIs when unsure**: Use `search_docs` to verify Kernel SDK, Playwright, or browser pool parameters before running mutations.\n- **Clean up disposable browser sessions**: When you launch a browser via `manage_browsers` for scraping or verification, close/delete it once you finish so you do not leave idle sessions running.\n- **Protect credentials, vaults, and API keys**: Avoid creating, rotating, or deleting `manage_api_keys`, `manage_credentials`, `manage_vault_*`, or `manage_profiles` resources unless the user explicitly asks for those changes."
+  }
+}

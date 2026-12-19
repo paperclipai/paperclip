@@ -1,3 +1,4 @@
+import { ifGitFails, throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +10,7 @@ import { executionWorkspaces, projectWorkspaces, workspaceRuntimeServices, heart
   withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { PROJECT_REPOSITORIES_DIR } from "@paperclipai/adapter-utils/git-workspace-sync";
 import { IsolatedRepositorySourceBusy, isolatedRemoteSourcePath, verifiedRecordedIsolatedRemoteSource, withIsolatedRepositorySourceLock } from "./isolated-remote-workspace-source.js";
+import { retainCurrentWorkspaceSource, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { acquireGitExpirationLocks, recoverGitExpirationLocks, type GitExpirationLockLocation } from "./git-workspace-expiration-locks.js";
 import { allocatedBytes, describeGitExpirationFailure, expirationScope, gitExpirationSkipReason, withAnonymousGitFallback, type GitExpirationFailure } from "./git-workspace-expiration.js";
 import { finishGitCacheTrash, hasCommitsMissingUpstream, managedSourcePaths, readGitCacheExpiration, readGitCacheRestoration, verifiedGitCacheSource,
@@ -18,7 +20,7 @@ import { applyRestorePoint, captureRestorePoint, currentRestorePointSnapshot, im
 import { findRegenerableWorkspaceDirs, REGENERABLE_WORKSPACE_DIR_NAMES, WORKSPACE_COMPACTION_TRASH_DIR } from "./workspace-compaction.js";
 import { ensureManagedRepositoriesIgnored } from "./managed-repository-checkout.js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
-import { canonicalRepositoryRoot } from "./execution-workspace-source-roots.js";
+import { canonicalRepositoryRoot, localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
 import { withExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
 import { loadGitRestorePoint } from "./git-restore-point-storage.js";
 import { nestedWorktreeBranchPrefix, readLinkedNestedCheckout, repairMovedNestedRepositoryWorktree, withNestedRepositoryBaseLock } from "./nested-repository-worktrees.js";
@@ -144,7 +146,10 @@ async function sharedManagedBase(workspace: Workspace) {
   let mismatch = false;
   for (const candidate of managedSourcePaths(workspace)) {
     if (!await exists(path.join(candidate, ".git"))) continue;
-    try { return await verifiedGitCacheSource({ ...workspace, metadata: null }, candidate); } catch { mismatch = true; }
+    try { return await verifiedGitCacheSource({ ...workspace, metadata: null }, candidate); } catch (error) {
+      throwIfRepositoryUnavailable(error);
+      mismatch = true;
+    }
   }
   throw new Error(mismatch ? "shared_base_repo_mismatch" : "no_shared_base");
 }
@@ -263,7 +268,7 @@ async function retargetNestedBranch(checkout: string, from: string) {
 export async function linkedCheckoutBases(cwd: string, moves: string[]) {
   const bases = new Map<string, string>();
   for (const relative of moves.filter(item => item.startsWith(`${PROJECT_REPOSITORIES_DIR}/`))) {
-    const linked = await readLinkedNestedCheckout(path.join(cwd, relative)).catch(() => { throw new Error("untransferable_managed_checkouts"); });
+    const linked = await readLinkedNestedCheckout(path.join(cwd, relative)).catch(ifGitFails(() => { throw new Error("untransferable_managed_checkouts"); }));
     if (linked) bases.set(relative, linked.base);
   }
   return bases;
@@ -328,7 +333,7 @@ export async function assertTransferredItems(from: string, to: string, moves: st
     if (!await exists(path.join(to, relative)) || await exists(path.join(from, relative))) throw new Error("transfer_incomplete");
     const base = linkedBases.get(relative);
     if (!base) continue;
-    const linked = await readLinkedNestedCheckout(path.join(to, relative)).catch(() => null);
+    const linked = await readLinkedNestedCheckout(path.join(to, relative)).catch(ifGitFails(() => null));
     const head = linked ? (await git(linked.checkout, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(() => "")).trim() : "";
     if (linked?.base !== base || (head.startsWith("paperclip/") && !head.startsWith(linked.branchPrefix))) throw new Error("transfer_incomplete");
   }
@@ -353,13 +358,16 @@ async function undoMove(db: Db | Tx, workspaceId: string, pending: IsolatedRepos
 
 export function withWorkspaceMoveLocks<T>(db: Db, workspace: Workspace, work: (tx: Tx) => Promise<T>) {
   return withIsolatedRepositorySourceLock(db, workspace.companyId, workspace.sourceIssueId!, () =>
-    withDedicatedDbConnection(db, connection => connection.transaction(async tx => {
-      const rows = await tx.execute<{ locked: boolean; idle_timeout_ms: string | number | null }>(sql`select
-        pg_try_advisory_xact_lock(hashtextextended(${`execution_workspace_lifecycle:${workspace.id}`}, 0)) as locked,
-        (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms`);
-      if (!rows[0]?.locked) throw new Error("lifecycle_busy");
-      return withWorkspaceLockKeepalive(tx, Number(rows[0]?.idle_timeout_ms), () => work(tx));
-    })), true);
+    withWorkspaceSourceLocks(db, { companyId: workspace.companyId, projectIds: workspace.projectId ? [workspace.projectId] : [] }, async () => {
+      for (const cwd of localWorkspaceSourcePaths(workspace)) await retainCurrentWorkspaceSource(cwd);
+      return withDedicatedDbConnection(db, connection => connection.transaction(async tx => {
+        const rows = await tx.execute<{ locked: boolean; idle_timeout_ms: string | number | null }>(sql`select
+          pg_try_advisory_xact_lock(hashtextextended(${`execution_workspace_lifecycle:${workspace.id}`}, 0)) as locked,
+          (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms`);
+        if (!rows[0]?.locked) throw new Error("lifecycle_busy");
+        return withWorkspaceLockKeepalive(tx, Number(rows[0]?.idle_timeout_ms), () => work(tx));
+      }));
+    }), true);
 }
 
 function emptyResult(): IsolatedRepositoryRehomeResult {
@@ -757,7 +765,7 @@ export async function sweepOrphanedIsolatedRepositorySources(db: Db, options: { 
             throw new Error("source_identity_changed");
           }
           const anchor = rows.find(row => row.projectId && row.repoUrl === repoUrl);
-          const base = anchor ? await sharedManagedBase(anchor).catch(() => null) : null;
+          const base = anchor ? await sharedManagedBase(anchor).catch(ifGitFails(() => null)) : null;
           const check = await cloneDisposable(clone, base, upstreamCheck(db, companyId, issueId, clone, repoUrl, options.signal), options.signal);
           if (check.reason) {
             result.paths = check.paths;

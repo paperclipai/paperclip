@@ -163,7 +163,7 @@ describe("GitHub external object provider", () => {
   }
 
   it("detects GitHub pull request and issue URLs before the generic fallback", async () => {
-    const provider = createGitHubExternalObjectProvider({} as any, { tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { tokenProvider: () => null });
     const pr = canonicalizeExternalObjectUrl("https://github.com/Acme/App/pull/42?token=secret#discussion");
     const issue = canonicalizeExternalObjectUrl("https://github.com/Acme/App/issues/7");
     const other = canonicalizeExternalObjectUrl("https://example.com/Acme/App/pull/42");
@@ -226,7 +226,7 @@ describe("GitHub external object provider", () => {
     ],
   ])("resolves a %s pull request snapshot", async (_name, body, expected) => {
     const fetch = vi.fn(async () => response(body));
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
     const result = await resolver.resolve({
@@ -260,6 +260,38 @@ describe("GitHub external object provider", () => {
     expect(JSON.stringify(result)).not.toContain("authorization");
   });
 
+  it("resolves a queued pull request snapshot when GraphQL reports a merge queue entry", async () => {
+    const fetch = vi.fn(async (url: string) => {
+      if (url === "https://api.github.com/graphql") {
+        return response({ data: { repository: { pullRequest: { mergeQueueEntry: { state: "AWAITING_CHECKS" } } } } });
+      }
+      return response({ state: "open", draft: false, merged: false, title: "Queued PR", updated_at: "2026-04-24T01:02:03Z" });
+    });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => "ghp_secret" });
+    const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
+
+    const result = await resolver.resolve({
+      companyId: "company-1",
+      object: githubObject("pull/42", "pull_request"),
+    });
+
+    expect(result).toEqual({
+      ok: true,
+      snapshot: expect.objectContaining({
+        statusKey: "queued",
+        statusLabel: "Queued",
+        statusIconKey: "git-merge-queue",
+        statusCategory: "waiting",
+        statusTone: "warning",
+        isTerminal: false,
+        data: expect.objectContaining({
+          inMergeQueue: true,
+          mergeQueueState: "AWAITING_CHECKS",
+        }),
+      }),
+    });
+  });
+
   it.each([
     [
       "open",
@@ -273,7 +305,7 @@ describe("GitHub external object provider", () => {
     ],
   ])("resolves a %s issue snapshot", async (_name, body, expected) => {
     const fetch = vi.fn(async () => response(body));
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "issue")!;
 
     const result = await resolver.resolve({
@@ -335,7 +367,7 @@ describe("GitHub external object provider", () => {
   ])("maps %s responses to provider-safe results", async (_name, githubResponse, expected) => {
     const provider = createGitHubExternalObjectProvider({} as any, {
       fetch: async () => githubResponse,
-      tokenProvider: null,
+      tokenProvider: () => null,
     });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
@@ -358,7 +390,7 @@ describe("GitHub external object provider", () => {
       }
       return new Response("", { status: 404, headers: { etag: '"missing"' } });
     });
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
     const result = await resolver.resolve({
@@ -398,7 +430,7 @@ describe("GitHub external object provider", () => {
       }
       return new Response("", { status: 404, headers: { etag: '"missing"' } });
     });
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
     await resolver.resolve({ companyId: "company-1", object: githubObject("pull/42", "pull_request") });
@@ -458,7 +490,7 @@ describe("GitHub external object provider", () => {
       }
       return new Response("", { status: 404, headers: { etag: '"missing"' } });
     });
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
     const result = await resolver.resolve({
@@ -484,7 +516,7 @@ describe("GitHub external object provider", () => {
       }
       return new Response("", { status: 404, headers: { etag: '"missing"' } });
     });
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
     const result = await resolver.resolve({
@@ -512,7 +544,7 @@ describe("GitHub external object provider", () => {
       }
       return new Response("", { status: 404, headers: { etag: '"missing"' } });
     });
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
     const result = await resolver.resolve({
@@ -560,7 +592,7 @@ describe("GitHub external object provider", () => {
       status: 429,
       headers: { "retry-after": "60" },
     }));
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
     const result = await resolver.resolve({

@@ -584,6 +584,7 @@ describe("CapabilityMockControlPlaneAdapter", () => {
         commandKind: "record_budget_usage",
         effect: "lost_ack",
         remaining: 1,
+        code: "budget_ack_lost",
       }],
     });
     await adapter.start();
@@ -1704,5 +1705,441 @@ describe("CapabilityMockControlPlaneAdapter", () => {
     await expect(adapter.openFixtureRun(OPEN)).resolves.toMatchObject({
       activeTask: { id: "task-1", status: "in_progress" },
     });
+  });
+
+  it("validates finish_task output/schemaBlocks and preserves legacy summary-only behavior", async () => {
+    const legacy = seeded();
+    await legacy.start();
+    await legacy.openFixtureRun(OPEN);
+    await legacy.applyCommand({
+      runId: "run-1",
+      idempotencyKey: "finish-legacy",
+      command: { kind: "finish_task", summary: "Legacy summary-only completion." },
+    });
+    const legacyTask = legacy.snapshot().tasks.find((task) => task.id === "task-1");
+    expect(legacyTask?.status).toBe("done");
+    expect(legacyTask?.schemaBlocks).toBeUndefined();
+    expect(legacy.snapshot().comments[0]?.schemaBlocks).toBeUndefined();
+
+    const missingRefAdapter = seeded();
+    await missingRefAdapter.start();
+    await missingRefAdapter.openFixtureRun(OPEN);
+    await expect(
+      missingRefAdapter.applyCommand({
+        runId: "run-1",
+        idempotencyKey: "finish-missing-ref",
+        command: { kind: "finish_task", summary: "Done", output: { severity: "low" } },
+      }),
+    ).rejects.toMatchObject({
+      code: "semantic_rule_violation",
+      message: expect.stringContaining("resultSchemaRef"),
+    });
+    expect(missingRefAdapter.snapshot().tasks[0]?.status).toBe("in_progress");
+
+    // Built-in schemas on schemaBlocks must still validate even when task has no resultSchemaRef
+    await expect(
+      missingRefAdapter.applyCommand({
+        runId: "run-1",
+        idempotencyKey: "finish-invalid-builtin-block",
+        command: {
+          kind: "finish_task",
+          summary: "Bad built-in block",
+          schemaBlocks: [{ schema: "finding", version: 1, data: { severity: "bogus", title: "" } }],
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "semantic_rule_violation",
+      message: expect.stringContaining("finding@1"),
+    });
+    await expect(
+      missingRefAdapter.applyCommand({
+        runId: "run-1",
+        idempotencyKey: "finish-unknown-schema",
+        command: {
+          kind: "finish_task",
+          summary: "Unknown block",
+          schemaBlocks: [{ schema: "unknown-schema", version: 1, data: { ok: true } }],
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "semantic_rule_violation",
+      message: expect.stringContaining("Unknown schema 'unknown-schema@1'"),
+    });
+    await expect(
+      missingRefAdapter.applyCommand({
+        runId: "run-1",
+        idempotencyKey: "finish-overflow-blocks",
+        command: {
+          kind: "finish_task",
+          summary: "Too many blocks",
+          schemaBlocks: Array.from({ length: 33 }, (_, idx) => ({
+            schema: "finding",
+            version: 1,
+            data: { severity: "low", title: `Block ${idx}` },
+          })),
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "semantic_rule_violation",
+      message: expect.stringContaining("at most 32"),
+    });
+    expect(missingRefAdapter.snapshot().tasks[0]?.status).toBe("in_progress");
+
+    const schemaAdapter = seeded({
+      tasks: [
+        {
+          id: "task-1",
+          companyId: "company-1",
+          identifier: "MCK-1",
+          title: "Structured fixture task",
+          description: null,
+          status: "todo",
+          priority: "medium",
+          workMode: "standard",
+          resultSchemaRef: "finding@1",
+          resultSchema: {
+            type: "object",
+            required: ["severity", "title"],
+            additionalProperties: false,
+            properties: {
+              severity: { enum: ["low", "medium", "high"] },
+              title: { type: "string", minLength: 1 },
+            },
+          },
+          parentId: null,
+          assigneeActorId: "actor-1",
+          checkoutRunId: null,
+          executionRunId: null,
+          startedAt: null,
+          completedAt: null,
+        },
+      ],
+    });
+    await schemaAdapter.start();
+    await schemaAdapter.openFixtureRun(OPEN);
+    await expect(
+      schemaAdapter.applyCommand({
+        runId: "run-1",
+        idempotencyKey: "finish-summary-only-missing-required",
+        command: {
+          kind: "finish_task",
+          summary: "Finished without required block",
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "semantic_rule_violation",
+      message: expect.stringContaining("finding@1"),
+    });
+    expect(schemaAdapter.snapshot().tasks[0]?.status).toBe("in_progress");
+
+    await expect(
+      schemaAdapter.applyCommand({
+        runId: "run-1",
+        idempotencyKey: "finish-wrong-schema-missing-required",
+        command: {
+          kind: "finish_task",
+          summary: "Supplied unrelated schema only",
+          schemaBlocks: [{ schema: "test-report", version: 1, data: { passed: true } }],
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "semantic_rule_violation",
+      message: expect.stringContaining("finding@1"),
+    });
+    expect(schemaAdapter.snapshot().tasks[0]?.status).toBe("in_progress");
+
+    await expect(
+      schemaAdapter.applyCommand({
+        runId: "run-1",
+        idempotencyKey: "finish-invalid-output",
+        command: {
+          kind: "finish_task",
+          summary: "Done",
+          output: { severity: "critical", title: "" },
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "semantic_rule_violation",
+      message: expect.stringContaining("finding@1"),
+    });
+    expect(schemaAdapter.snapshot().tasks[0]?.status).toBe("in_progress");
+
+    await schemaAdapter.applyCommand({
+      runId: "run-1",
+      idempotencyKey: "finish-valid-output",
+      command: {
+        kind: "finish_task",
+        summary: "Found structured finding",
+        output: { severity: "high", title: "Lock order issue" },
+      },
+    });
+    const completedTask = schemaAdapter.snapshot().tasks[0];
+    expect(completedTask?.status).toBe("done");
+    expect(completedTask?.schemaBlocks).toEqual([
+      { schema: "finding", version: 1, data: { severity: "high", title: "Lock order issue" } },
+    ]);
+    expect(schemaAdapter.snapshot().comments[0]?.schemaBlocks).toEqual([
+      { schema: "finding", version: 1, data: { severity: "high", title: "Lock order issue" } },
+    ]);
+
+    const preExistingBlockAdapter = seeded({
+      tasks: [
+        {
+          id: "task-1",
+          companyId: "company-1",
+          identifier: "MCK-1",
+          title: "Task with prior matching comment block",
+          description: null,
+          status: "todo",
+          priority: "medium",
+          workMode: "standard",
+          resultSchemaRef: "finding@1",
+          parentId: null,
+          assigneeActorId: "actor-1",
+          checkoutRunId: null,
+          executionRunId: null,
+          startedAt: null,
+          completedAt: null,
+        },
+      ],
+      comments: [
+        {
+          id: "comment-prior-finding",
+          taskId: "task-1",
+          authorActorId: "actor-1",
+          body: "Recorded finding earlier",
+          schemaBlocks: [
+            { schema: "finding", version: 1, data: { severity: "medium", title: "Prior block" } },
+          ],
+          createdAt: "2026-08-09T00:00:01.000Z",
+        },
+      ],
+    });
+    await preExistingBlockAdapter.start();
+    await preExistingBlockAdapter.openFixtureRun(OPEN);
+    await preExistingBlockAdapter.applyCommand({
+      runId: "run-1",
+      idempotencyKey: "finish-using-prior-comment-block",
+      command: {
+        kind: "finish_task",
+        summary: "Completing with prior matching schema block",
+      },
+    });
+    expect(preExistingBlockAdapter.snapshot().tasks[0]?.status).toBe("done");
+    expect(preExistingBlockAdapter.snapshot().tasks[0]?.schemaBlocks).toEqual([
+      { schema: "finding", version: 1, data: { severity: "medium", title: "Prior block" } },
+    ]);
+
+    // Prior required comment block must not disappear when finish_task passes extra unrelated blocks
+    const mergedExistingAdapter = seeded({
+      tasks: [
+        {
+          id: "task-1",
+          companyId: "company-1",
+          identifier: "MCK-1",
+          title: "Task merging prior required block and extra completion block",
+          description: null,
+          status: "todo",
+          priority: "medium",
+          workMode: "standard",
+          resultSchemaRef: "finding@1",
+          parentId: null,
+          assigneeActorId: "actor-1",
+          checkoutRunId: null,
+          executionRunId: null,
+          startedAt: null,
+          completedAt: null,
+        },
+      ],
+      comments: [
+        {
+          id: "comment-prior-finding",
+          taskId: "task-1",
+          authorActorId: "actor-1",
+          body: "Prior finding recorded.",
+          schemaBlocks: [
+            { schema: "finding", version: 1, data: { severity: "high", title: "Required finding" } },
+          ],
+          createdAt: "2026-08-09T00:00:01.000Z",
+        },
+      ],
+    });
+    await mergedExistingAdapter.start();
+    await mergedExistingAdapter.openFixtureRun(OPEN);
+    await mergedExistingAdapter.applyCommand({
+      runId: "run-1",
+      idempotencyKey: "finish-merge-prior-and-new",
+      command: {
+        kind: "finish_task",
+        summary: "Completing with additional test report",
+        schemaBlocks: [
+          { schema: "test-report", version: 1, data: { passed: true, total: 3, failed: 0 } },
+        ],
+      },
+    });
+    expect(mergedExistingAdapter.snapshot().tasks[0]?.status).toBe("done");
+    expect(mergedExistingAdapter.snapshot().tasks[0]?.schemaBlocks).toEqual([
+      { schema: "finding", version: 1, data: { severity: "high", title: "Required finding" } },
+      { schema: "test-report", version: 1, data: { passed: true, total: 3, failed: 0 } },
+    ]);
+    expect(mergedExistingAdapter.snapshot().comments.at(-1)?.schemaBlocks).toEqual([
+      { schema: "test-report", version: 1, data: { passed: true, total: 3, failed: 0 } },
+    ]);
+
+    // Fenced JSON in finish_task.summary satisfies resultSchemaRef and validates strictly
+    const summaryFenceAdapter = seeded({
+      tasks: [
+        {
+          id: "task-1",
+          companyId: "company-1",
+          identifier: "MCK-1",
+          title: "Task completed with summary markdown fence",
+          description: null,
+          status: "todo",
+          priority: "medium",
+          workMode: "standard",
+          resultSchemaRef: "finding@1",
+          parentId: null,
+          assigneeActorId: "actor-1",
+          checkoutRunId: null,
+          executionRunId: null,
+          startedAt: null,
+          completedAt: null,
+        },
+      ],
+    });
+    await summaryFenceAdapter.start();
+    await summaryFenceAdapter.openFixtureRun(OPEN);
+    await expect(
+      summaryFenceAdapter.applyCommand({
+        runId: "run-1",
+        idempotencyKey: "finish-invalid-summary-fence",
+        command: {
+          kind: "finish_task",
+          summary: [
+            "Invalid fenced payload:",
+            "```json schema=finding@1",
+            '{"severity":"invalid-level","title":""}',
+            "```",
+          ].join("\n"),
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "semantic_rule_violation",
+      message: expect.stringContaining("finding@1"),
+    });
+    expect(summaryFenceAdapter.snapshot().tasks[0]?.status).toBe("in_progress");
+
+    await summaryFenceAdapter.applyCommand({
+      runId: "run-1",
+      idempotencyKey: "finish-valid-summary-fence",
+      command: {
+        kind: "finish_task",
+        summary: [
+          "Found issue in summary.",
+          "```json schema=finding@1",
+          '{"severity":"low","title":"Summary fenced finding"}',
+          "```",
+        ].join("\n"),
+      },
+    });
+    expect(summaryFenceAdapter.snapshot().tasks[0]?.status).toBe("done");
+    expect(summaryFenceAdapter.snapshot().tasks[0]?.schemaBlocks).toEqual([
+      { schema: "finding", version: 1, data: { severity: "low", title: "Summary fenced finding" } },
+    ]);
+    expect(summaryFenceAdapter.snapshot().comments.at(-1)?.schemaBlocks).toEqual([
+      { schema: "finding", version: 1, data: { severity: "low", title: "Summary fenced finding" } },
+    ]);
+
+    // Fenced JSON in report_progress body and task.description also satisfy resultSchemaRef
+    const progressFenceAdapter = seeded({
+      tasks: [
+        {
+          id: "task-1",
+          companyId: "company-1",
+          identifier: "MCK-1",
+          title: "Task with fenced progress comment",
+          description: null,
+          status: "todo",
+          priority: "medium",
+          workMode: "standard",
+          resultSchemaRef: "finding@1",
+          parentId: null,
+          assigneeActorId: "actor-1",
+          checkoutRunId: null,
+          executionRunId: null,
+          startedAt: null,
+          completedAt: null,
+        },
+      ],
+    });
+    await progressFenceAdapter.start();
+    await progressFenceAdapter.openFixtureRun(OPEN);
+    await progressFenceAdapter.applyCommand({
+      runId: "run-1",
+      idempotencyKey: "progress-fenced-finding",
+      command: {
+        kind: "report_progress",
+        body: [
+          "Intermediate check.",
+          "```json schema=finding@1",
+          '{"severity":"medium","title":"Progress fenced finding"}',
+          "```",
+        ].join("\n"),
+      },
+    });
+    await progressFenceAdapter.applyCommand({
+      runId: "run-1",
+      idempotencyKey: "finish-after-progress-fence",
+      command: {
+        kind: "finish_task",
+        summary: "Completing using earlier fenced progress body.",
+      },
+    });
+    expect(progressFenceAdapter.snapshot().tasks[0]?.status).toBe("done");
+    expect(progressFenceAdapter.snapshot().tasks[0]?.schemaBlocks).toEqual([
+      { schema: "finding", version: 1, data: { severity: "medium", title: "Progress fenced finding" } },
+    ]);
+
+    const descriptionFenceAdapter = seeded({
+      tasks: [
+        {
+          id: "task-1",
+          companyId: "company-1",
+          identifier: "MCK-1",
+          title: "Task with fenced description",
+          description: [
+            "Task spec includes valid finding.",
+            "```json schema=finding@1",
+            '{"severity":"info","title":"Description fenced finding"}',
+            "```",
+          ].join("\n"),
+          status: "todo",
+          priority: "medium",
+          workMode: "standard",
+          resultSchemaRef: "finding@1",
+          parentId: null,
+          assigneeActorId: "actor-1",
+          checkoutRunId: null,
+          executionRunId: null,
+          startedAt: null,
+          completedAt: null,
+        },
+      ],
+    });
+    await descriptionFenceAdapter.start();
+    await descriptionFenceAdapter.openFixtureRun(OPEN);
+    await descriptionFenceAdapter.applyCommand({
+      runId: "run-1",
+      idempotencyKey: "finish-from-description-fence",
+      command: {
+        kind: "finish_task",
+        summary: "Done.",
+      },
+    });
+    expect(descriptionFenceAdapter.snapshot().tasks[0]?.status).toBe("done");
+    expect(descriptionFenceAdapter.snapshot().tasks[0]?.schemaBlocks).toEqual([
+      { schema: "finding", version: 1, data: { severity: "info", title: "Description fenced finding" } },
+    ]);
   });
 });

@@ -1,5 +1,7 @@
 import { notifyActiveRunSilence } from "../live-run-recovery-notifications.js";
-import { eq } from "drizzle-orm";
+import { retryThroughStorageOutage, storageOutageWaitFor } from "../../storage/storage-unavailable.js";
+import { eq, sql } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { AdapterInvocationMeta, AdapterRuntimeEvent } from "../../adapters/index.js";
 import { redactCurrentUserText, type CurrentUserRedactionOptions } from "../../log-redaction.js";
@@ -7,8 +9,8 @@ import type { createAgentIdentityRedactor } from "../agent-identity-redaction.js
 import { touchHeartbeatRunRuntimeStatus } from "../heartbeat-run-runtime-status.js";
 import { publishLiveEvent } from "../live-events.js";
 import { isRunLogStoreType, type RunLogHandle, type RunLogStore } from "../run-log-store.js";
-import { appendExcerpt, compactRunLogChunk } from "./run-log.js";
-import { createNativeRunLogExporter } from "../native-runtime/native-run-log-export.js";
+import { appendExcerpt, canonicalNativeRunLogRedactionForms, compactRunLogChunk, redactCanonicalNativeRunLogChunk } from "./run-log.js";
+import { createNativeRunLogExporter, nativeRunLogPrefixCursor } from "../native-runtime/native-run-log-export.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import {
   isHeartbeatRunRuntimeStatusActive,
@@ -21,18 +23,22 @@ export const ACTIVE_RUN_OUTPUT_PROGRESS_FLUSH_INTERVAL_MS = 60 * 1000;
 export const ACTIVE_RUN_LOG_RUNTIME_STATUS_REFRESH_INTERVAL_MS = 5 * 1000;
 
 type Run = typeof heartbeatRuns.$inferSelect;
+type CanonicalNativeLog = { kind: "canonical_native"; sourceCursor: number };
 
 export interface HeartbeatRunOutputInput {
   run: Run;
   runId: string;
   issueId: string | null;
-  runLogStore: Pick<RunLogStore, "begin" | "append" | "enqueue" | "flush">;
+  runLogStore: Pick<RunLogStore, "begin" | "append" | "enqueue" | "flush"> & Partial<Pick<RunLogStore, "read" | "recordVerifiedSourcePrefix">>;
   identityRedactor: Pick<ReturnType<typeof createAgentIdentityRedactor>, "chunk" | "redact">;
   secretKeys: Set<string>;
   appendRunEvent: ReturnType<typeof createHeartbeatLifecycle>["appendRunEvent"];
+  appendRunEventBatch?: ReturnType<typeof createHeartbeatLifecycle>["appendRunEventBatch"];
   getCurrentUserRedactionOptions: () => Promise<CurrentUserRedactionOptions>;
   assertWriterAuthority?: () => Promise<void>;
   runtimeLogSecretValues?: readonly string[];
+  deferNativeLogRecovery?: boolean;
+  signal?: AbortSignal;
 }
 
 /**
@@ -41,6 +47,54 @@ export interface HeartbeatRunOutputInput {
  * or mirrored to object storage; output sequence and final size are recorded
  * after that. A row with none of them has no durable log prefix to restore.
  */
+const HEARTBEAT_RUN_OUTPUT_PROGRESS_UPDATE_SQL = new PgDialect().sqlToQuery(
+  sql`update ${heartbeatRuns} set "last_output_at" = ${sql.placeholder("lastOutputAt")}, "last_output_seq" = ${sql.placeholder("lastOutputSeq")}, "last_output_stream" = ${sql.placeholder("lastOutputStream")}, "last_output_bytes" = ${sql.placeholder("lastOutputBytes")}, "updated_at" = ${sql.placeholder("updatedAt")} where ${heartbeatRuns.id} = ${sql.placeholder("id")}`,
+).sql;
+
+export async function updateHeartbeatRunOutputProgress(
+  tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+  input: {
+    runId: string;
+    lastOutputAt: Date;
+    lastOutputSeq: number;
+    lastOutputStream: "stdout" | "stderr";
+    lastOutputBytes: number;
+    updatedAt: Date;
+  },
+): Promise<void> {
+  const raw = tx as unknown as {
+    $client?: { unsafe?: (query: string, params?: unknown[]) => Promise<unknown> };
+    session?: {
+      client?: { unsafe?: (query: string, params?: unknown[]) => Promise<unknown> };
+    };
+  };
+  const client = raw.$client ?? raw.session?.client;
+  if (client && typeof client.unsafe === "function") {
+    await client.unsafe(
+      HEARTBEAT_RUN_OUTPUT_PROGRESS_UPDATE_SQL,
+      [
+        input.lastOutputAt.toISOString(),
+        input.lastOutputSeq,
+        input.lastOutputStream,
+        input.lastOutputBytes,
+        input.updatedAt.toISOString(),
+        input.runId,
+      ],
+    );
+    return;
+  }
+  await tx
+    .update(heartbeatRuns)
+    .set({
+      lastOutputAt: input.lastOutputAt,
+      lastOutputSeq: input.lastOutputSeq,
+      lastOutputStream: input.lastOutputStream,
+      lastOutputBytes: input.lastOutputBytes,
+      updatedAt: input.updatedAt,
+    })
+    .where(eq(heartbeatRuns.id, input.runId));
+}
+
 export function isNewRunLog(
   run: Pick<Run, "logStore" | "logRef" | "logBytes" | "lastOutputSeq">,
 ): boolean {
@@ -62,6 +116,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     identityRedactor,
     secretKeys,
     appendRunEvent,
+    appendRunEventBatch,
     getCurrentUserRedactionOptions,
   } = input;
   let handle: RunLogHandle | null = null;
@@ -81,6 +136,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
   let persistedLogBytes = Number(run.logBytes ?? 0);
   let progressWrite: Promise<void> | null = null;
   let recordingFailureReported = false;
+  let deferredLogRecovery: Promise<void> | null = null;
   const flushOutputProgress = async (opts?: { force?: boolean }) => {
     if (progressWrite) {
       await progressWrite;
@@ -97,15 +153,14 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     if (!shouldFlush) return;
     progressWrite = db.transaction(async tx => {
       await notifyActiveRunSilence(tx, { companyId: run.companyId, runId: run.id });
-      await tx.update(heartbeatRuns)
-      .set({
+      await updateHeartbeatRunOutputProgress(tx, {
+        runId: run.id,
         lastOutputAt: pendingOutputProgress.at,
         lastOutputSeq: pendingOutputProgress.seq,
         lastOutputStream: pendingOutputProgress.stream,
         lastOutputBytes: pendingOutputProgress.bytes,
         updatedAt: new Date(),
-      })
-      .where(eq(heartbeatRuns.id, run.id));
+      });
     })
       .then(() => {
         lastOutputFlushAt = pendingOutputProgress.at;
@@ -123,37 +178,42 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     const run = currentRun;
     if (run.logStore != null && !isRunLogStoreType(run.logStore))
       throw new Error("Run log backend is not supported");
-    handle = await runLogStore.begin({
-      companyId: run.companyId,
-      agentId: run.agentId,
-      runId,
-      newRun: isNewRunLog(run),
-      assertWriterAuthority: input.assertWriterAuthority,
-      previousStore: run.logStore ?? undefined,
-    });
-
-    outputSeq = handle.initialSequence ?? outputSeq;
-    persistedLogBytes = handle.initialBytes ?? persistedLogBytes;
-    await db
-      .update(heartbeatRuns)
-      .set({
-        logStore: handle.store,
-        logRef: handle.logRef,
-        ...(handle.store === "s3_segments" ? { logBytes: null, logSha256: null } : {}),
-        updatedAt: new Date(),
-      })
-      .where(eq(heartbeatRuns.id, runId));
-
-    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
-    if (
-      handle.store === "s3_segments" &&
-      run.runtimeMode === "native" &&
-      input.runtimeLogSecretValues?.length
-    ) {
-      const registry = createRunSecretRedactionRegistry(db);
-      for (const value of new Set(input.runtimeLogSecretValues))
-        await registry.register(run.companyId, runId, value);
-    }
+    const previousStore = run.logStore ?? undefined;
+    // Overlap current-user redaction lookup with log-store begin and run-row persistence,
+    // settling both before propagating any error so cleanup never races an in-flight write.
+    const [logInitResult, redactionResult] = await Promise.allSettled([
+      (async () => {
+        const startedHandle = await storageOutageWaitFor("starting the run log", () => retryThroughStorageOutage(() => runLogStore.begin({
+          companyId: run.companyId,
+          agentId: run.agentId,
+          runId,
+          newRun: isNewRunLog(run),
+          assertWriterAuthority: input.assertWriterAuthority,
+          previousStore,
+          signal: input.signal,
+        }), input.signal));
+        // Record handle immediately so failRun() can finalize/close the writer even if
+        // the subsequent heartbeat_runs update fails.
+        handle = startedHandle;
+        outputSeq = startedHandle.initialSequence ?? outputSeq;
+        persistedLogBytes = startedHandle.initialBytes ?? persistedLogBytes;
+        await db
+          .update(heartbeatRuns)
+          .set({
+            logStore: startedHandle.store,
+            logRef: startedHandle.logRef,
+            ...(startedHandle.store === "s3_segments" ? { logBytes: null, logSha256: null } : {}),
+            updatedAt: new Date(),
+          })
+          .where(eq(heartbeatRuns.id, runId));
+        return startedHandle;
+      })(),
+      getCurrentUserRedactionOptions(),
+    ]);
+    if (logInitResult.status === "rejected") throw logInitResult.reason;
+    handle = logInitResult.value;
+    if (redactionResult.status === "rejected") throw redactionResult.reason;
+    const currentUserRedactionOptions = redactionResult.value;
     const reportRecordingFailure = async () => {
       if (recordingFailureReported) return;
       recordingFailureReported = true;
@@ -169,11 +229,15 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       stream: "stdout" | "stderr",
       chunk: string,
       waitForCommit = true,
-      sourceCursor?: number,
+      source?: CanonicalNativeLog,
     ) => {
-      const sanitizedChunk = compactRunLogChunk(
-        redactCurrentUserText(chunk, currentUserRedactionOptions),
-      );
+      const sourceCursor = source?.sourceCursor;
+      const sanitizedChunk = source?.kind === "canonical_native"
+        ? redactCanonicalNativeRunLogChunk(chunk, {
+            redactIdentity: identityRedactor.redact,
+            currentUser: currentUserRedactionOptions,
+          })
+        : compactRunLogChunk(redactCurrentUserText(chunk, currentUserRedactionOptions));
       if (stream === "stdout") stdoutExcerpt = appendExcerpt(stdoutExcerpt, sanitizedChunk);
       if (stream === "stderr") stderrExcerpt = appendExcerpt(stderrExcerpt, sanitizedChunk);
       const ts = new Date().toISOString();
@@ -182,12 +246,15 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       const chunkSeq = outputSeq;
       let committed: Promise<number> = Promise.resolve(0);
       if (handle) {
+        let nativeLooking = chunk.includes('"paperclip.prp.event"');
+        try { nativeLooking ||= JSON.parse(chunk)?.type === "paperclip.prp.event"; } catch { /* Diagnostics need not be JSON. */ }
         const event = {
           stream,
           chunk: sanitizedChunk,
           ts,
           seq: chunkSeq,
           sourceCursor,
+          preservesSourceCoverage: source?.kind === "canonical_native" || !nativeLooking,
         };
         committed = runLogStore.enqueue
           ? (await runLogStore.enqueue(handle, event)).committed
@@ -259,27 +326,47 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       );
       return external ? recorded.catch(reportRecordingFailure) : recorded;
     };
-    const nativeExporter =
-      handle.store === "s3_segments" && run.runtimeMode === "native"
-        ? createNativeRunLogExporter({
-            db,
-            companyId: run.companyId,
-            runId,
-            afterCursor: handle.initialSourceCursor ?? 0,
-            enqueue: (cursor, chunk) =>
-              appendIdentityRedactedLog(
-                "stdout",
-                identityRedactor.chunk("stdout", chunk),
-                false,
-                cursor,
-              ),
-            flush: () => runLogStore.flush!(handle!),
-          })
-        : undefined;
-    if (nativeExporter) await nativeExporter.recover();
-    const onPersistedNativeLog = nativeExporter
+    let nativeExporter: Promise<ReturnType<typeof createNativeRunLogExporter>> | undefined;
+    const getNativeExporter = () => nativeExporter ??= (async () => {
+      if (input.runtimeLogSecretValues?.length) {
+        const registry = createRunSecretRedactionRegistry(db);
+        for (const value of new Set(input.runtimeLogSecretValues))
+          await registry.register(run.companyId, runId, value);
+      }
+      const afterCursor = await nativeRunLogPrefixCursor({
+        db, companyId: run.companyId, runId, store: runLogStore, handle: handle!,
+        // Verify the two supported historical username-masking settings. Keep
+        // the full private-data projection here; compaction is proved separately.
+        redactChunks: (chunk) => canonicalNativeRunLogRedactionForms(chunk, {
+          redactIdentity: identityRedactor.redact, currentUser: currentUserRedactionOptions,
+        }),
+      });
+      return createNativeRunLogExporter({
+        db,
+        companyId: run.companyId,
+        runId,
+        afterCursor,
+        enqueue: (cursor, chunk) =>
+          appendIdentityRedactedLog(
+            "stdout",
+            chunk,
+            false,
+            { kind: "canonical_native", sourceCursor: cursor },
+          ),
+        flush: () => runLogStore.flush!(handle!),
+      });
+    })();
+    if (handle.store === "s3_segments" && run.runtimeMode === "native") {
+      const recovering = getNativeExporter().then(exporter => exporter.recover());
+      if (input.deferNativeLogRecovery) deferredLogRecovery = recovering.catch(reportRecordingFailure);
+      else await recovering;
+    }
+    // Output begins before runtime selection persists native mode. Keep the
+    // source-aware callback available without querying native sources for
+    // ordinary legacy output.
+    const onPersistedNativeLog = handle.store === "s3_segments"
       ? (cursor: number, chunk: string) =>
-          nativeExporter.record(cursor, chunk).catch(reportRecordingFailure)
+          getNativeExporter().then((exporter) => exporter.record(cursor, chunk)).catch(reportRecordingFailure)
       : undefined;
     const onAdapterMeta = async (meta: AdapterInvocationMeta) => {
       meta = identityRedactor.redact(meta);
@@ -297,20 +384,38 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       });
     };
 
-    const onAdapterEvent = async (event: AdapterRuntimeEvent) => {
-      event = identityRedactor.redact(event);
+    const normalizeAdapterEvent = (raw: AdapterRuntimeEvent) => {
+      const event = identityRedactor.redact(raw);
       const eventType = event.eventType.trim();
-      // This namespace attests host-owned handoff cleanup. Legacy adapters do
-      // not carry nativeSource identities, so they must never author it.
-      if (!eventType || eventType.startsWith("legacy.case_handoff_")) return;
-      await appendRunEvent(currentRun, {
+      if (!eventType) return null;
+      return {
         eventType: eventType.slice(0, 120),
         stream: event.stream,
         level: event.level,
         color: event.color,
         message: event.message,
         payload: event.payload,
-      });
+      };
+    };
+
+    const onAdapterEvent = async (event: AdapterRuntimeEvent) => {
+      const normalized = normalizeAdapterEvent(event);
+      if (!normalized) return;
+      await appendRunEvent(currentRun, normalized);
+    };
+
+    const onAdapterEventBatch = async (events: readonly AdapterRuntimeEvent[]) => {
+      const normalized = events
+        .map(normalizeAdapterEvent)
+        .filter((event): event is NonNullable<typeof event> => event !== null);
+      if (normalized.length === 0) return;
+      if (appendRunEventBatch && normalized.length > 1) {
+        await appendRunEventBatch(currentRun, normalized);
+        return;
+      }
+      for (const event of normalized) {
+        await appendRunEvent(currentRun, event);
+      }
     };
 
     return {
@@ -320,6 +425,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       onPersistedNativeLog,
       onAdapterMeta,
       onAdapterEvent,
+      onAdapterEventBatch,
     };
   }
 
@@ -330,6 +436,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     },
     outputProgressState,
     flushOutputProgress,
+    settleDeferredLogRecovery: async () => { await deferredLogRecovery; },
     // Finalization awaits I/O and can receive more output before persisting excerpts.
     get stdoutExcerpt() {
       return stdoutExcerpt;

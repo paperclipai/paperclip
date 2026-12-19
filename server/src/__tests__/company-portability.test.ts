@@ -21,7 +21,7 @@ const companySvc = {
   // Async-empty default (not a bare vi.fn()): every new-company import reads
   // the existing names for de-duplication, including describes that never
   // touch this mock.
-  list: vi.fn(async () => []),
+  list: vi.fn(async (): Promise<Array<{ name: string }>> => []),
   create: vi.fn(),
   update: vi.fn(),
 };
@@ -31,6 +31,7 @@ const agentSvc = {
   getById: vi.fn(),
   create: vi.fn(),
   update: vi.fn(),
+  updatePermissions: vi.fn(),
 };
 
 const accessSvc = {
@@ -46,6 +47,7 @@ const projectSvc = {
   create: vi.fn(),
   update: vi.fn(),
   createWorkspace: vi.fn(),
+  updateWorkspace: vi.fn(),
   listWorkspaces: vi.fn(),
 };
 
@@ -516,7 +518,7 @@ describe("company portability", () => {
       entryFile: "AGENTS.md",
       warnings: [],
     }));
-    agentInstructionsSvc.materializeManagedBundle.mockImplementation(async (agent: { adapterConfig: Record<string, unknown> }) => ({
+    agentInstructionsSvc.materializeManagedBundle.mockImplementation(async (agent: { id: string; adapterConfig: Record<string, unknown> }) => ({
       bundle: null,
       adapterConfig: {
         ...agent.adapterConfig,
@@ -634,6 +636,28 @@ describe("company portability", () => {
     expect(exported.warnings).toContain("Agent claudecoder PATH override was omitted from export because it is system-dependent.");
   });
 
+  it("exports saved instructions for an agent whose managed files still need migration", async () => {
+    // The instructions service owns the fallback; export must opt into it so
+    // one unmigrated agent cannot fail the whole package with a 503.
+    agentInstructionsSvc.exportFiles.mockImplementation(async (agent: { name: string }, options?: { savedRevisionsWhenFilesUnavailable?: boolean }) => {
+      if (agent.name === "CMO" && !options?.savedRevisionsWhenFilesUnavailable) {
+        throw Object.assign(new Error("Migrate managed agent files on their current server before replacing its filesystem"),
+          { status: 503, details: { code: "AGENT_FILES_MIGRATION_REQUIRED" } });
+      }
+      return agent.name === "CMO"
+        ? { files: { "AGENTS.md": "Saved CMO policy." }, entryFile: "AGENTS.md",
+          warnings: ['Agent "CMO" exported only its saved instruction revisions (AGENTS.md): its managed instruction files must first be migrated on the server that holds them.'] }
+        : { files: { "AGENTS.md": "You are ClaudeCoder." }, entryFile: "AGENTS.md", warnings: [] };
+    });
+
+    const exported = await exportCompanyAndAgents(companyPortabilityService({} as any));
+
+    expect(agentInstructionsSvc.exportFiles).toHaveBeenCalledWith(expect.objectContaining({ name: "CMO" }), { savedRevisionsWhenFilesUnavailable: true });
+    expect(asTextFile(exported.files["agents/cmo/AGENTS.md"])).toContain("Saved CMO policy.");
+    expect(asTextFile(exported.files["agents/claudecoder/AGENTS.md"])).toContain("You are ClaudeCoder.");
+    expect(exported.warnings).toContainEqual(expect.stringContaining('Agent "CMO" exported only its saved instruction revisions'));
+  });
+
   it("does not load or emit skills when agents are included but skills are disabled", async () => {
     const portability = companyPortabilityService({} as any);
 
@@ -651,6 +675,26 @@ describe("company portability", () => {
     expect(Object.keys(exported.files).some((filePath) => filePath.startsWith("skills/"))).toBe(false);
     expect(exported.manifest.skills).toEqual([]);
     expect(asTextFile(exported.files["agents/claudecoder/AGENTS.md"])).toContain(`- "${paperclipKey}"`);
+  });
+
+  it("exports a CEO's recorded hiring denial and drops an unrecorded false", async () => {
+    const denial = { actorType: "user", actorId: "board-user", at: "2026-11-08T00:00:00.000Z" };
+    const ceo = (id: string, name: string, permissions: Record<string, unknown>) => ({
+      id, companyId: "company-1", name, status: "idle", role: "ceo", title: null, icon: null, reportsTo: null, capabilities: null,
+      adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, budgetMonthlyCents: 0, permissions, metadata: null,
+    });
+    agentSvc.list.mockResolvedValue([
+      ceo("denied-ceo", "DeniedCeo", { canCreateAgents: false, canCreateSkills: true, ceoHiringDeniedBy: denial }),
+      ceo("open-ceo", "OpenCeo", { canCreateAgents: true, canCreateSkills: true }),
+    ]);
+
+    const exported = await companyPortabilityService({} as any).exportBundle("company-1", {
+      include: { company: true, agents: true, projects: false, issues: false, skills: false },
+    });
+
+    const permissions = (slug: string) => exported.manifest.agents.find((agent: { slug: string }) => agent.slug === slug)?.permissions;
+    expect(permissions("deniedceo")).toMatchObject({ canCreateAgents: false, ceoHiringDeniedBy: denial });
+    expect(permissions("openceo")).not.toHaveProperty("ceoHiringDeniedBy");
   });
 
   it("refuses to read external instruction roots without an instance-admin export grant", async () => {
@@ -1343,7 +1387,6 @@ describe("company portability", () => {
         executionWorkspacePolicy: {
           enabled: true,
           defaultMode: "shared_workspace",
-          defaultProjectWorkspaceId: "workspace-1",
           workspaceStrategy: {
             type: "project_primary",
           },
@@ -1431,7 +1474,7 @@ describe("company portability", () => {
     expect(extension).toContain("workspaces:");
     expect(extension).toContain("main-repo:");
     expect(extension).toContain('repoUrl: "https://github.com/paperclipai/paperclip.git"');
-    expect(extension).toContain('defaultProjectWorkspaceKey: "main-repo"');
+    expect(extension).not.toContain("defaultProjectWorkspaceKey");
     expect(extension).toContain('projectWorkspaceKey: "main-repo"');
     expect(extension).not.toContain("/Users/dotta/paperclip");
     expect(extension).not.toContain("workspace-1");
@@ -1507,13 +1550,29 @@ describe("company portability", () => {
       repoRef: "main",
       defaultRef: "main",
       visibility: "default",
+      isPrimary: true,
     }));
-    expect(projectSvc.update).toHaveBeenCalledWith("project-imported", expect.objectContaining({
-      executionWorkspacePolicy: expect.objectContaining({
-        enabled: true,
-        defaultMode: "shared_workspace",
-        defaultProjectWorkspaceId: "workspace-imported",
-      }),
+    expect(projectSvc.create).toHaveBeenCalledWith("company-imported", expect.objectContaining({
+      executionWorkspacePolicy: expect.objectContaining({ enabled: true, defaultMode: "shared_workspace" }),
+    }));
+    expect(projectSvc.updateWorkspace).not.toHaveBeenCalled();
+
+    // Packages exported before the default was folded into isPrimary still carry defaultProjectWorkspaceKey.
+    projectSvc.createWorkspace.mockClear();
+    const legacyFiles = {
+      ...exported.files,
+      ".paperclip.yaml": extension.replace('defaultMode: "shared_workspace"', 'defaultMode: "shared_workspace"\n      defaultProjectWorkspaceKey: "main-repo"'),
+    };
+    expect(legacyFiles[".paperclip.yaml"]).toContain("defaultProjectWorkspaceKey");
+    await portability.importBundle({
+      source: { type: "inline", rootPath: exported.rootPath, files: legacyFiles },
+      include: { company: true, agents: false, projects: true, issues: false },
+      target: { mode: "new_company", newCompanyName: "Imported Legacy" },
+      collisionStrategy: "rename",
+    }, "user-1");
+    expect(projectSvc.updateWorkspace).toHaveBeenCalledWith("project-imported", "workspace-imported", { isPrimary: true });
+    expect(projectSvc.create).not.toHaveBeenLastCalledWith("company-imported", expect.objectContaining({
+      executionWorkspacePolicy: expect.objectContaining({ defaultProjectWorkspaceKey: expect.anything() }),
     }));
     expect(projectSvc.create).toHaveBeenCalledWith("company-imported", expect.objectContaining({
       icon: "rocket",
@@ -1524,7 +1583,7 @@ describe("company portability", () => {
         projectWorkspaceId: "workspace-imported",
         title: "Write launch task",
       }),
-    ]));
+    ]), undefined, undefined);
   });
 
   it("normalizes invalid imported project icon names to null", async () => {
@@ -1601,7 +1660,6 @@ describe("company portability", () => {
         executionWorkspacePolicy: {
           enabled: true,
           defaultMode: "shared_workspace",
-          defaultProjectWorkspaceId: "workspace-1",
         },
         workspaces: [
           {
@@ -1790,6 +1848,64 @@ describe("company portability", () => {
       target: { mode: "new_company", newCompanyName: "Imported personas" }, collisionStrategy: "rename", agents: "all" }, "user-1");
     expect(agentSvc.create).toHaveBeenCalled();
     for (const [, input] of agentSvc.create.mock.calls) expect(input.appearance).toEqual(appearance);
+  });
+
+  it("restores a CEO's recorded hiring denial on import, stamped by the importing user", async () => {
+    const denial = { actorType: "user", actorId: "source-board-user", at: "2026-11-08T00:00:00.000Z" };
+    const source = await agentSvc.list();
+    agentSvc.list.mockResolvedValue([{ ...source[0], role: "ceo", permissions: { canCreateAgents: false, canCreateSkills: true, ceoHiringDeniedBy: denial } }]);
+    const portability = companyPortabilityService({} as any);
+    const include = { company: true, agents: true, projects: false, issues: false, skills: false };
+    const exported = await portability.exportBundle("company-1", { include });
+
+    agentSvc.list.mockResolvedValue([]);
+    agentSvc.create.mockImplementation(async (_companyId: string, input: Record<string, unknown>) => ({ ...input, id: `imported-${input.name}` }));
+    agentSvc.updatePermissions.mockImplementation(async (id: string, permissions: Record<string, unknown>) => ({ id, role: "ceo", permissions }));
+    await portability.importBundle({ source: { type: "inline", files: exported.files, rootPath: exported.rootPath }, include,
+      target: { mode: "new_company", newCompanyName: "Imported CEO" }, collisionStrategy: "rename", agents: "all" }, "user-1");
+
+    expect(agentSvc.updatePermissions).toHaveBeenCalledWith(expect.stringMatching(/^imported-/), {
+      canCreateAgents: false,
+      ceoHiringDeniedBy: expect.objectContaining({ actorType: "user", actorId: "user-1", at: expect.any(String) }),
+    });
+    const importedId = agentSvc.updatePermissions.mock.calls[0]![0];
+    expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith(expect.any(String), "agent", importedId, "agents:create", false, null);
+  });
+
+  it("asks the importing actor for hiring authority before an import creates agents", async () => {
+    const portability = companyPortabilityService({} as any);
+    const include = { company: true, agents: true, projects: false, issues: false, skills: false };
+    const exported = await portability.exportBundle("company-1", { include });
+    agentSvc.list.mockResolvedValue([]);
+    const assertCanCreateAgents = vi.fn(async () => { throw new Error("hiring denied"); });
+
+    await expect(portability.importBundle({ source: { type: "inline", files: exported.files, rootPath: exported.rootPath }, include,
+      target: { mode: "new_company", newCompanyName: "Denied import" }, collisionStrategy: "rename", agents: "all" }, null,
+      { mode: "agent_safe", assertCanCreateAgents })).rejects.toThrow("hiring denied");
+    expect(assertCanCreateAgents).toHaveBeenCalledTimes(1);
+    expect(agentSvc.create).not.toHaveBeenCalled();
+  });
+
+  it("removes an existing hiring grant when an update import restores a CEO's denial", async () => {
+    const denial = { actorType: "user", actorId: "source-board-user", at: "2026-11-08T00:00:00.000Z" };
+    const [fixture] = await agentSvc.list();
+    const existing = { ...fixture, role: "ceo", permissions: { canCreateAgents: false, canCreateSkills: true, ceoHiringDeniedBy: denial } };
+    agentSvc.list.mockResolvedValue([existing]);
+    const portability = companyPortabilityService({} as any);
+    const exported = await portability.exportBundle("company-1", { include: { company: false, agents: true, projects: false, issues: false } });
+    agentSvc.update.mockImplementation(async (id: string, input: Record<string, unknown>) => ({ ...existing, ...input, id }));
+    agentSvc.updatePermissions.mockImplementation(async (id: string, permissions: Record<string, unknown>) => ({ ...existing, id, permissions }));
+    accessSvc.setPrincipalPermission.mockClear();
+    await portability.importBundle({ source: { type: "inline", rootPath: exported.rootPath, files: exported.files },
+      include: { company: false, agents: true, projects: false, issues: false }, target: { mode: "existing_company", companyId: "company-1" },
+      agents: "all", collisionStrategy: "replace" }, "user-1");
+
+    expect(agentSvc.create).not.toHaveBeenCalled();
+    expect(agentSvc.updatePermissions).toHaveBeenCalledWith("agent-1", expect.objectContaining({ canCreateAgents: false }));
+    expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith("company-1", "agent", "agent-1", "agents:create", false, null);
+    expect(accessSvc.setPrincipalPermission).not.toHaveBeenCalledWith("company-1", "agent", "agent-1", "agents:create", true, expect.anything(), expect.anything());
+    agentSvc.update.mockReset();
+    agentSvc.updatePermissions.mockReset();
   });
 
   it("reads env inputs back from .paperclip.yaml during preview import", async () => {
@@ -3543,7 +3659,7 @@ describe("company portability", () => {
     });
   });
 
-  it("disables timer heartbeats and strips raw provider tracing on created imports", async () => {
+  it("preserves the saved concurrency limit, disables timers, and strips raw tracing on imported agents", async () => {
     const portability = companyPortabilityService({} as any);
 
     companySvc.create.mockResolvedValue({
@@ -3562,6 +3678,7 @@ describe("company portability", () => {
       ...agent,
       runtimeConfig: {
         ...((agent.runtimeConfig ?? {}) as Record<string, unknown>),
+        heartbeat: { enabled: true, maxConcurrentRuns: 20 },
         debug: { providerTrace: "raw", retainedDebugSetting: true },
       },
     })));
@@ -3674,7 +3791,6 @@ describe("company portability", () => {
       runtimeConfig: {
         heartbeat: {
           enabled: false,
-          maxConcurrentRuns: 20,
         },
       },
     }), { createdByUserId: "user-1" });
@@ -3862,7 +3978,6 @@ describe("company portability", () => {
         status: "active",
         leadAgentId: null,
         metadata: null,
-        defaultProjectWorkspaceId: null,
       },
     ]);
     projectSvc.listWorkspaces.mockResolvedValue([]);
@@ -3936,6 +4051,8 @@ describe("company portability", () => {
           labelIds: ["label-created-bug", "label-created-urgent"],
         }),
       ]),
+      undefined,
+      undefined,
     );
   });
 
@@ -3994,6 +4111,8 @@ describe("company portability", () => {
           labelIds: ["target-bug", "label-created-urgent"],
         }),
       ]),
+      undefined,
+      undefined,
     );
     expect(result.warnings).toContain(
       "Existing label color was kept for bug; the imported bundle used different colors.",
@@ -4052,6 +4171,8 @@ describe("company portability", () => {
       expect.arrayContaining([
         expect.objectContaining({ labelIds: [] }),
       ]),
+      undefined,
+      undefined,
     );
     expect(result.warnings).toContain(
       "Task kickoff dropped 2 label references because the bundle carries raw label ids that do not exist in the target company.",
@@ -4291,6 +4412,8 @@ describe("company portability", () => {
           sourceTrust: null,
         }),
       ]),
+      undefined,
+      undefined,
     );
     expect(insertedRelationValues).toEqual([
       {
@@ -4345,6 +4468,8 @@ describe("company portability", () => {
       expect.arrayContaining([
         expect.objectContaining({ title: "Beta task" }),
       ]),
+      undefined,
+      undefined,
     );
     expect(documentSvc.createIssueDocumentsForImport).not.toHaveBeenCalled();
     expect(workProductSvc.createManyForImport).not.toHaveBeenCalled();
@@ -5204,6 +5329,8 @@ describe("company portability", () => {
       expect.arrayContaining([
         expect.objectContaining({ title: "Kickoff" }),
       ]),
+      undefined,
+      undefined,
     );
     expect(result.warnings).toContain(v5Warning);
   });
@@ -5352,7 +5479,7 @@ describe("company portability", () => {
         metadata,
         createdAt: "2026-05-04T12:00:00.000Z",
       }),
-    ]));
+    ]), undefined, undefined);
   });
 
   it("does not export raw comment author user ids", async () => {
@@ -5468,7 +5595,7 @@ describe("company portability", () => {
         metadata: null,
         createdAt: "2026-05-04T12:00:00.000Z",
       }),
-    ]));
+    ]), undefined, undefined);
     expect(result.warnings).toContain(
       "Comment on task pap-1 was imported as a system comment because no importing user was available.",
     );

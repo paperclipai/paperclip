@@ -4,6 +4,7 @@ import { agents, companies, companyMemberships, authUsers, mcpOauthGrants, mcpOa
 import { MUSE_ACCESS_TTL_MS, MUSE_REFRESH_INACTIVITY_MS, MUSE_RESOURCE_PATH, MUSE_CLEANUP_TTL_MS, type AgentConnectionSubject, type MuseCredentials } from "@paperclipai/shared";
 import { instanceSettingsService } from "./instance-settings.js";
 import { musePublicOrigin } from "./muse-setup.js";
+import type { LiveOrigin } from "./live-origin.js";
 import { unauthorized, forbidden } from "../errors.js";
 import { withExternalAdmissionGuard, type ExternalAdmissionTransaction } from "../modules/external-agents/index.js";
 import { canConfigureAgentConnection } from "../modules/agent-lifecycle/index.js";
@@ -156,7 +157,11 @@ export async function assertMuseCleanupCredential(db:MuseIdentityDatabase,s:Agen
 }
 
 export function museIdentity(db: Db) {
-  async function enabled() { const s=await instanceSettingsService(db).getExperimental(); return s.enableMuse && s.enableNativeRunner; }
+  async function enabled(queryOwner?: Pick<Db, "select">) {
+    const settings = instanceSettingsService(db);
+    const s = queryOwner ? await settings.getExperimentalReadOnly(queryOwner) : await settings.getExperimental();
+    return s.enableMuse && s.enableNativeRunner;
+  }
   async function issue(tx: ExternalAdmissionTransaction, b: typeof bindings.$inferSelect, familyId: string=randomUUID()): Promise<MuseCredentials> {
     const accessToken=token(), refreshToken=token(), cleanupToken=token(), detectorCleanupToken=token();
     const accessExpiresAt=new Date(Date.now()+MUSE_ACCESS_TTL_MS), refreshExpiresAt=new Date(Date.now()+MUSE_REFRESH_INACTIVITY_MS);
@@ -172,7 +177,7 @@ export function museIdentity(db: Db) {
   }
   return {
     enabled,
-    async authenticateOAuthAccess(value:string,publicOrigin?:string,options:{stopControl?:boolean}={}):Promise<AgentConnectionSubject> {
+    async authenticateOAuthAccess(value:string,publicOrigin?: LiveOrigin<string | undefined>,options:{stopControl?:boolean}={}):Promise<AgentConnectionSubject> {
       const {museOAuth}=await import("./muse-oauth.js");
       const oauth=museOAuth(db,publicOrigin);
       const principal=await (options.stopControl?oauth.authenticateMuseStopControlAccess(value):oauth.authenticateAccess(value));

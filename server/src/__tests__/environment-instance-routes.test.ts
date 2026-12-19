@@ -116,11 +116,11 @@ function createEnvironment(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function createApp(actor: Record<string, unknown>) {
+function createApp(actor: Express.Request["actor"]) {
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
-    (req as typeof req & { actor: Record<string, unknown> }).actor = actor;
+    req.actor = actor;
     next();
   });
   app.use("/api", environmentRoutes({
@@ -238,7 +238,7 @@ describe("environment instance routes", () => {
     const res = await request(app).get("/api/companies/company-1/environments");
 
     expect(res.status).toBe(403);
-    expect(res.body.error).toContain("Board access required");
+    expect(res.body.error).toContain("User access required");
   });
 
   it("rejects non-admin signed-in board members from mutating instance environments", async () => {

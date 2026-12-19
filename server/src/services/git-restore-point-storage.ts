@@ -1,3 +1,4 @@
+import { ifGitFails } from "@paperclipai/adapter-utils/server-git";
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { executionWorkspaceRestorePoints, executionWorkspaces, type Db } from "@paperclipai/db";
@@ -217,7 +218,7 @@ export async function abandonGitRestorePoint(db: Db, ledgerId: string) {
 }
 
 export async function readRestorePointObject(storage: StorageService, companyId: string, objectKey: string, signal?: AbortSignal) {
-  const { stream } = await storage.getObject(companyId, objectKey);
+  const { stream } = await storage.getObject(companyId, objectKey, { signal });
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of stream) {
@@ -240,7 +241,7 @@ export async function loadGitRestorePoint(input: {
   const ciphertext = await readRestorePointObject(input.storage, input.workspace.companyId, input.ref.objectKey, input.signal)
     .catch((error) => {
       if (error instanceof RestorePointRestoreFailure) throw error;
-      throw new RestorePointRestoreFailure("restore_point_unavailable");
+      throw Object.assign(new RestorePointRestoreFailure("restore_point_unavailable"), { cause: error });
     });
   if (ciphertext.length !== input.ref.byteSize) throw new RestorePointRestoreFailure("ciphertext_size_mismatch");
   const payload = await openRestorePoint({
@@ -273,7 +274,7 @@ export async function ensureGitRestorePointCommit(input: {
 }
 
 async function importNeeded(repositoryCwd: string, commit: string) {
-  return !await gitCacheCommand(repositoryCwd, ["cat-file", "-e", `${commit}^{commit}`]).then(() => true, () => false);
+  return !await gitCacheCommand(repositoryCwd, ["cat-file", "-e", `${commit}^{commit}`]).then(() => true, ifGitFails(() => false));
 }
 
 export async function applyGitRestorePointToWorktree(input: {
@@ -282,6 +283,7 @@ export async function applyGitRestorePointToWorktree(input: {
   ref: GitRestorePointRef;
   repositoryCwd: string;
   worktreePath: string;
+  preserveImportedHistory?: boolean;
   signal?: AbortSignal;
 }) {
   const current = await currentRestorePointSnapshot(input.worktreePath, input.signal);
@@ -291,6 +293,9 @@ export async function applyGitRestorePointToWorktree(input: {
   }
   const { payload } = await loadGitRestorePoint(input);
   const manifest = await importRestorePoint({ repositoryCwd: input.repositoryCwd, payload, signal: input.signal });
+  if (input.preserveImportedHistory) {
+    for (const commit of manifest.preserved) await gitCacheCommand(input.repositoryCwd, ["update-ref", `refs/paperclip-preserved/${commit}`, commit], input.signal);
+  }
   if (!matches) await applyRestorePoint({ cwd: input.worktreePath, manifest, signal: input.signal });
 }
 

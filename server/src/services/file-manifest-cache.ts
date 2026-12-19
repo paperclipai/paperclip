@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { constants, promises as fs } from "node:fs";
+import { constants, promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
 
 export type FileManifestEntry = { path: string; size: number; sha256: string; executable: boolean; mode?: number };
@@ -27,7 +27,22 @@ export function relocateFileManifestVerification(from: string, to: string, files
     if (verified) verifiedFiles.set(path.join(to, file.path), verified);
   }
 }
+/** Record a file whose bytes were verified against `digest` as it was written.
+ * Subsequent manifest verification still walks the tree, checks paths, symlinks,
+ * count, mode, size and full stat signature, and re-hashes on any mismatch. */
+export function recordFileManifestVerification(target: string, stat: BigIntStats, digest: string) {
+  if (!stat.isFile() || stat.isSymbolicLink()) return;
+  const signature = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.mode}`;
+  if (verifiedFiles.size >= MAX_VERIFIED_FILES) verifiedFiles.delete(verifiedFiles.keys().next().value!);
+  verifiedFiles.set(target, { signature, digest });
+}
 export async function verifyFileManifest(directory: string, files: readonly FileManifestEntry[]): Promise<boolean> {
+  return await inspectFileManifest(directory, files) === "verified";
+}
+
+/** Like verifyFileManifest, and says why it failed: "missing" when the
+ * directory or a listed file is gone, "changed" for any other difference. */
+export async function inspectFileManifest(directory: string, files: readonly FileManifestEntry[]): Promise<"verified" | "missing" | "changed"> {
   const expected = new Map(files.map(file => [file.path, file]));
   const seen = new Set<string>();
   async function walk(relative: string): Promise<boolean> {
@@ -55,7 +70,8 @@ export async function verifyFileManifest(directory: string, files: readonly File
             const before = await handle.stat({ bigint: true });
             if (before.ino !== stat.ino || before.ctimeNs !== stat.ctimeNs) return false;
             const hash = createHash("sha256");
-            for await (const chunk of handle.createReadStream({ autoClose: false })) hash.update(chunk);
+            if (before.size <= 1024n * 1024n) hash.update(await handle.readFile());
+            else for await (const chunk of handle.createReadStream({ autoClose: false })) hash.update(chunk);
             if (hash.digest("hex") !== file.sha256) return false;
             const after = await handle.stat({ bigint: true });
             if (after.ctimeNs !== before.ctimeNs || after.mtimeNs !== before.mtimeNs) return false;
@@ -69,6 +85,13 @@ export async function verifyFileManifest(directory: string, files: readonly File
     }
     return true;
   }
-  try { return await walk("") && seen.size === expected.size; }
-  catch (error) { if (["ENOENT", "ENOTDIR", "ELOOP"].includes((error as NodeJS.ErrnoException).code ?? "")) return false; throw error; }
+  try {
+    if (!await walk("")) return "changed";
+    return seen.size === expected.size ? "verified" : "missing";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? "";
+    if (["ENOENT", "ENOTDIR"].includes(code)) return "missing";
+    if (code === "ELOOP") return "changed";
+    throw error;
+  }
 }

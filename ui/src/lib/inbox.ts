@@ -14,7 +14,6 @@ import {
 } from "./issue-filters";
 import { formatAssigneeUserLabel } from "./assignees";
 
-export const RECENT_ISSUES_LIMIT = 100;
 export const ACTIONABLE_APPROVAL_STATUSES = new Set(["pending", "revision_requested"]);
 export const DISMISSED_KEY = "paperclip:inbox:dismissed";
 export const READ_ITEMS_KEY = "paperclip:inbox:read-items";
@@ -116,6 +115,11 @@ export type InboxKeyboardNavEntry =
       issue: Issue;
     };
 
+/** The task an Inbox row shows, or null for a group header or a row that is not a task. */
+export function inboxNavEntryTask(entry: InboxKeyboardNavEntry) {
+  return entry.type === "child" ? entry.issue : entry.type === "top" && entry.item.kind === "issue" ? entry.item.issue : null;
+}
+
 export interface InboxProjectWorkspaceLookup {
   name: string;
   projectId?: string | null;
@@ -149,7 +153,7 @@ export interface InboxIssueGroupCreateDefaults {
 
 const defaultInboxFilterPreferences: InboxFilterPreferences = {
   allCategoryFilter: "everything",
-  allApprovalFilter: "all",
+  allApprovalFilter: "actionable",
   issueFilters: defaultIssueFilterState,
 };
 
@@ -163,8 +167,8 @@ function normalizeInboxCategoryFilter(value: unknown): InboxCategoryFilter {
     : "everything";
 }
 
-function normalizeInboxApprovalFilter(value: unknown): InboxApprovalFilter {
-  return value === "actionable" || value === "resolved" ? value : "all";
+export function normalizeInboxApprovalFilter(value: unknown): InboxApprovalFilter {
+  return value === "resolved" ? "resolved" : "actionable";
 }
 
 function getInboxFilterPreferencesStorageKey(companyId: string | null | undefined): string | null {
@@ -744,11 +748,22 @@ export function sortIssuesByMostRecentActivity(a: Issue, b: Issue): number {
 }
 
 export function getRecentTouchedIssues(issues: Issue[]): Issue[] {
-  return [...issues].sort(sortIssuesByMostRecentActivity).slice(0, RECENT_ISSUES_LIMIT);
+  return [...issues].sort(sortIssuesByMostRecentActivity);
 }
 
 export function getUnreadTouchedIssues(issues: Issue[]): Issue[] {
   return issues.filter((issue) => issue.isUnreadForMe);
+}
+
+/** Sorted distinct execution workspaces the given issue lists reference. */
+export function collectReferencedExecutionWorkspaceIds(
+  ...issueLists: ReadonlyArray<ReadonlyArray<Pick<Issue, "executionWorkspaceId">>>
+): string[] {
+  const ids = new Set<string>();
+  for (const list of issueLists) {
+    for (const issue of list) if (issue.executionWorkspaceId) ids.add(issue.executionWorkspaceId);
+  }
+  return [...ids].sort();
 }
 
 export function getApprovalsForTab(
@@ -764,25 +779,18 @@ export function getApprovalsForTab(
   if (tab === "mine") {
     return sortedApprovals.filter((approval) => isApprovalVisibleInMine(approval, currentUserId));
   }
-  if (tab === "recent") return sortedApprovals;
-  if (tab === "unread") {
-    return sortedApprovals.filter((approval) => ACTIONABLE_APPROVAL_STATUSES.has(approval.status));
-  }
-  if (filter === "all") return sortedApprovals;
-
+  const includeHistory = tab === "all" && filter === "resolved";
   return sortedApprovals.filter((approval) => {
     const isActionable = ACTIONABLE_APPROVAL_STATUSES.has(approval.status);
-    return filter === "actionable" ? isActionable : !isActionable;
+    return includeHistory ? !isActionable : isActionable;
   });
 }
 
 export function isApprovalVisibleInMine(
   approval: Approval,
-  currentUserId?: string | null,
+  _currentUserId?: string | null,
 ): boolean {
-  if (ACTIONABLE_APPROVAL_STATUSES.has(approval.status)) return true;
-  if (!currentUserId) return false;
-  return approval.requestedByUserId === currentUserId || approval.decidedByUserId === currentUserId;
+  return ACTIONABLE_APPROVAL_STATUSES.has(approval.status);
 }
 
 export function approvalActivityTimestamp(approval: Approval): number {

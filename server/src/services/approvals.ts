@@ -9,7 +9,12 @@ import { approvalComments, approvals } from "@paperclipai/db";
 import { unprocessable } from "../errors.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { createAgentLifecycle } from "./agent-lifecycle.js";
+import {
+  assertCanResolveRecordReviewBoardApproval,
+  syncRecordReviewFromBoardApproval,
+} from "./coordination/reviews.js";
 
+import { decisionPrioritizationService } from "./decision-prioritization.js";
 import { instanceSettingsService } from "./instance-settings.js";
 
 export function approvalRecords(db: Db) {
@@ -63,8 +68,9 @@ export function approvalRecords(db: Db) {
 
     // Cancel an open (pending/revision_requested) approval without a board
     // decision — e.g. when its paired agent is terminated during duplicate
-    // cleanup. Idempotent: a no-op on already-resolved approvals.
-    cancel: async (id: string, reason?: string | null) => {
+    // cleanup, or when a person withdraws it as out of date (PAP-749). It is
+    // never an approval. Idempotent: a no-op (null) on already-resolved approvals.
+    cancel: async (id: string, reason?: string | null, options: { cancelledByUserId?: string | null } = {}) => {
       const now = new Date();
       const [existing] = await db.select({ companyId: approvals.companyId }).from(approvals).where(eq(approvals.id, id));
       if (!existing) return null;
@@ -74,6 +80,7 @@ export function approvalRecords(db: Db) {
         .set({
           status: "cancelled",
           decisionNote: reason ?? null,
+          ...(options.cancelledByUserId ? { decidedByUserId: options.cancelledByUserId } : {}),
           decidedAt: now,
           updatedAt: now,
         })
@@ -89,9 +96,16 @@ export function approvalRecords(db: Db) {
       if (existing.status !== "pending") {
         throw unprocessable("Only pending approvals can request revision");
       }
+      if (existing.payload?.kind === "record_requirement_review") {
+        await assertCanResolveRecordReviewBoardApproval({
+          db,
+          approvalId: id,
+          userId: decidedByUserId,
+        });
+      }
 
       const now = new Date();
-      return writeApprovalChange(db, existing.companyId, tx => tx
+      const updated = await writeApprovalChange(db, existing.companyId, tx => tx
         .update(approvals)
         .set({
           status: "revision_requested",
@@ -103,6 +117,16 @@ export function approvalRecords(db: Db) {
         .where(eq(approvals.id, id))
         .returning()
         .then((rows) => rows[0]), { approvalId: id });
+      if (existing.payload?.kind === "record_requirement_review") {
+        await syncRecordReviewFromBoardApproval({
+          db,
+          approvalId: id,
+          status: "revision_requested",
+          userId: decidedByUserId,
+          note: decisionNote ?? null,
+        });
+      }
+      return updated;
     },
 
     resubmit: async (id: string, payload?: Record<string, unknown>) => {
@@ -127,20 +151,22 @@ export function approvalRecords(db: Db) {
         .then((rows) => rows[0]), { approvalId: id });
     },
 
-    listComments: async (approvalId: string) => {
-      const existing = await getExistingApproval(approvalId);
-      const { censorUsernameInLogs } = await instanceSettings.getGeneral();
-      return db
-        .select()
-        .from(approvalComments)
-        .where(
-          and(
-            eq(approvalComments.approvalId, approvalId),
-            eq(approvalComments.companyId, existing.companyId),
-          ),
-        )
-        .orderBy(asc(approvalComments.createdAt))
-        .then((comments) => comments.map((comment) => redactApprovalComment(comment, censorUsernameInLogs)));
+    listComments: async (approvalId: string, options?: { companyId?: string }) => {
+      const companyId = options?.companyId ?? (await getExistingApproval(approvalId)).companyId;
+      const [{ censorUsernameInLogs }, comments] = await Promise.all([
+        instanceSettings.getGeneral(),
+        db
+          .select()
+          .from(approvalComments)
+          .where(
+            and(
+              eq(approvalComments.approvalId, approvalId),
+              eq(approvalComments.companyId, companyId),
+            ),
+          )
+          .orderBy(asc(approvalComments.createdAt)),
+      ]);
+      return comments.map((comment) => redactApprovalComment(comment, censorUsernameInLogs));
     },
 
     addComment: async (
@@ -192,9 +218,48 @@ export function approvalService(db: Db) {
     const approval = await getExistingApproval(id);
     if (approval.type === "hire_agent") {
       const result = await decideHire({ approvalId: id }, status, userId, note);
+      if (result?.applied) {
+        void decisionPrioritizationService(db)
+          .recordBehaviorForCard({
+            companyId: approval.companyId,
+            userId,
+            sourceKind: "approval",
+            sourceId: id,
+            action: "resolved",
+          })
+          .catch(() => {});
+      }
       return { approval: result!.approval!, applied: result!.applied };
     }
-    return resolveApproval(id, status, userId, note);
+    if (approval.payload?.kind === "record_requirement_review") {
+      await assertCanResolveRecordReviewBoardApproval({
+        db,
+        approvalId: id,
+        userId,
+      });
+    }
+    const resolved = await resolveApproval(id, status, userId, note);
+    if (resolved.applied && approval.payload?.kind === "record_requirement_review") {
+      await syncRecordReviewFromBoardApproval({
+        db,
+        approvalId: id,
+        status,
+        userId,
+        note: note ?? null,
+      });
+    }
+    if (resolved.applied) {
+      void decisionPrioritizationService(db)
+        .recordBehaviorForCard({
+          companyId: approval.companyId,
+          userId,
+          sourceKind: "approval",
+          sourceId: id,
+          action: "resolved",
+        })
+        .catch(() => {});
+    }
+    return resolved;
   }
   return { ...records,
     approveHire: (agentId: string, userId: string, note?: string | null) => decideHire(agentId, "approved", userId, note),
