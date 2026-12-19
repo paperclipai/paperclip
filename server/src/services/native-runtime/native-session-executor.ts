@@ -20275,9 +20275,30 @@ async function createRunnerdBackendWithinSessionClaim(
       throw new Error("native_review_assignment_no_longer_available");
     }
   }
-  if (!nativeReview && preparedAssignedMcp.status === "rejected") { await drainIndependentSetup(); throw preparedAssignedMcp.reason; }
-  if (preparedDotAttachmentActor.status === "rejected") { releaseUnusedAssignedMcp(); await drainIndependentSetup(); throw preparedDotAttachmentActor.reason; }
-  if (preparedMuseAuthorizingUserId.status === "rejected") { releaseUnusedAssignedMcp(); await drainIndependentSetup(); throw preparedMuseAuthorizingUserId.reason; }
+  if (!nativeReview && preparedAssignedMcp.status === "rejected") {
+    await drainIndependentSetup();
+    const envResult = await settledRunnerEnvPromise;
+    if (envResult.status === "rejected") throw envResult.reason;
+    throw preparedAssignedMcp.reason;
+  }
+  if (preparedDotAttachmentActor.status === "rejected") {
+    releaseUnusedAssignedMcp();
+    await drainIndependentSetup();
+    const envResult = await settledRunnerEnvPromise;
+    if (envResult.status === "rejected") throw envResult.reason;
+    const ownerResult = await settledPluginTaskOwnerPromise;
+    if (ownerResult.status === "rejected") throw ownerResult.reason;
+    throw preparedDotAttachmentActor.reason;
+  }
+  if (preparedMuseAuthorizingUserId.status === "rejected") {
+    releaseUnusedAssignedMcp();
+    await drainIndependentSetup();
+    const envResult = await settledRunnerEnvPromise;
+    if (envResult.status === "rejected") throw envResult.reason;
+    const ownerResult = await settledPluginTaskOwnerPromise;
+    if (ownerResult.status === "rejected") throw ownerResult.reason;
+    throw preparedMuseAuthorizingUserId.reason;
+  }
   const assignedMcpTools = nativeReview ? undefined : (preparedAssignedMcp.status === "fulfilled" ? preparedAssignedMcp.value : undefined);
   if (input.toolCatalogStartup?.mode === "deferred") assignedMcpTools?.deferDirectTools?.();
   const assignedMcpHandle = createTransferableAssignedMcpHandle(assignedMcpTools);
