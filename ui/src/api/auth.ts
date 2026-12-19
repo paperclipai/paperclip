@@ -169,12 +169,8 @@ export const authApi = {
     if (earlySession) {
       const earlyPayload = await earlySession;
       if (earlyPayload) {
-        const direct = toSession(earlyPayload);
-        if (direct) return direct;
-        const nested = typeof earlyPayload === "object"
-          ? toSession((earlyPayload as Record<string, unknown>).data)
-          : null;
-        if (nested) return nested;
+        const session = toSession(earlyPayload);
+        if (session) return session;
       }
     }
     const res = await apiFetch("/api/auth/get-session", {

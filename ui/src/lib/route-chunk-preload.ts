@@ -4,6 +4,28 @@ export type RouteChunkPreloaders = {
   loadAgentChat: () => Promise<unknown>;
 };
 
+let issueDetailLoad: Promise<{ default: typeof import("../pages/IssueDetail").IssueDetail }> | undefined;
+export const loadIssueDetail = () =>
+  (issueDetailLoad ??= import("../pages/IssueDetail").then((module) => ({ default: module.IssueDetail })));
+
+let agentChatLoad: Promise<{ default: typeof import("../pages/AgentChat").AgentChat }> | undefined;
+export const loadAgentChat = () =>
+  (agentChatLoad ??= import("../pages/AgentChat").then((module) => ({ default: module.AgentChat })));
+
+let issuesLoad: Promise<{ default: typeof import("../pages/Issues").Issues }> | undefined;
+export const loadIssues = () =>
+  (issuesLoad ??= import("../pages/Issues").then((module) => ({ default: module.Issues })));
+
+let inboxLoad: Promise<{ default: typeof import("../pages/Inbox").Inbox }> | undefined;
+export const loadInbox = () =>
+  (inboxLoad ??= import("../pages/Inbox").then((module) => ({ default: module.Inbox })));
+
+export const boardRouteChunkPreloaders: RouteChunkPreloaders = {
+  loadInbox,
+  loadIssues,
+  loadAgentChat,
+};
+
 /**
  * Download the requested route chunk while access/company checks run so
  * `<RouteErrorBoundary>` does not suspend on a spinner inside `<main>` once
@@ -11,7 +33,7 @@ export type RouteChunkPreloaders = {
  */
 export function preloadRouteChunkForPathname(
   pathname: string,
-  loaders: RouteChunkPreloaders,
+  loaders: RouteChunkPreloaders = boardRouteChunkPreloaders,
 ): void {
   if (/^\/[^/]+\/inbox(?:\/|$)/.test(pathname)) {
     void loaders.loadInbox().catch(() => undefined);

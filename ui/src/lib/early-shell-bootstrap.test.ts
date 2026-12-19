@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { authApi } from "@/api/auth";
 import { healthApi } from "@/api/health";
+import { OUTAGE_SIMULATOR_STORAGE_KEY } from "@/api/client";
 import { DEVICE_STORAGE_KEYS } from "./device-storage";
 import { EARLY_SHELL_BOOTSTRAP_FRESH_MS } from "./early-shell-bootstrap";
 import {
@@ -21,6 +22,8 @@ function clearEarlyGlobals() {
 afterEach(() => {
   clearEarlyGlobals();
   window.localStorage.removeItem(DEVICE_STORAGE_KEYS.localOperatorToken);
+  window.localStorage.removeItem(OUTAGE_SIMULATOR_STORAGE_KEY);
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -121,5 +124,40 @@ describe("early shell bootstrap adoption", () => {
     });
     await expect(authApi.getSession()).resolves.toBeNull();
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("skips early adoption while a dev/QA simulated outage is active", async () => {
+    window.localStorage.setItem(OUTAGE_SIMULATOR_STORAGE_KEY, "503:tenant_app_unavailable");
+    setEarlyGlobal(EARLY_HEALTH_BOOTSTRAP_GLOBAL, {
+      startedAt: Date.now(),
+      promise: Promise.resolve({ status: "ok", deploymentMode: "authenticated" }),
+    });
+    setEarlyGlobal(EARLY_SESSION_BOOTSTRAP_GLOBAL, {
+      startedAt: Date.now(),
+      promise: Promise.resolve({
+        session: { id: "s1", userId: "u1" },
+        user: { id: "u1", email: "user@example.com", name: "User", image: null },
+      }),
+    });
+
+    await expect(healthApi.get()).rejects.toThrow();
+    await expect(authApi.getSession()).rejects.toThrow();
+  });
+
+  it("falls back to network if an early promise stalls past the freshness deadline", async () => {
+    vi.useFakeTimers();
+    const freshHealth = { status: "ok" as const, deploymentMode: "local_trusted" as const };
+    const fetchMock = vi.fn().mockResolvedValue(Response.json(freshHealth));
+    vi.stubGlobal("fetch", fetchMock);
+
+    setEarlyGlobal(EARLY_HEALTH_BOOTSTRAP_GLOBAL, {
+      startedAt: Date.now(),
+      promise: new Promise(() => {}),
+    });
+
+    const pending = healthApi.get();
+    await vi.advanceTimersByTimeAsync(EARLY_SHELL_BOOTSTRAP_FRESH_MS);
+    await expect(pending).resolves.toEqual(freshHealth);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
