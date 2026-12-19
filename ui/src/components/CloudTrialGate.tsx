@@ -1,11 +1,16 @@
-import { useEffect, useRef, useState } from "react";
-import { CloudTrialExhaustedModal } from "@/components/CloudTrialExhaustedModal";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useCompany } from "@/context/CompanyContext";
 import { useCloudTrialStatus } from "@/hooks/useCloudTrialStatus";
 import {
   subscribeCloudTrialConnectModal,
   type CloudTrialInferenceStatusCompat,
 } from "@/lib/cloud-trial-gate";
+
+const CloudTrialExhaustedModal = lazy(() =>
+  import("@/components/CloudTrialExhaustedModal").then((module) => ({
+    default: module.CloudTrialExhaustedModal,
+  })),
+);
 
 /**
  * Global shell controller that watches the selected company's Cloud starter
@@ -72,26 +77,28 @@ export function CloudTrialGate() {
   }
 
   return (
-    <CloudTrialExhaustedModal
-      open={shouldShowModal}
-      companyId={selectedCompanyId}
-      status={modalStatus}
-      required={false}
-      onOpenChange={(open) => {
-        if (!open) {
-          setHoldingMigrationSuccess(false);
-          setModalOpen(false);
-        }
-      }}
-      onMigrationStart={() => {
-        // Lock the modal open BEFORE POST /migrate fires so the server's
-        // WebSocket `cloud_trial.status.updated` event cannot unmount the
-        // dialog before the confirmation screen renders.
-        setHoldingMigrationSuccess(true);
-      }}
-      onMigrated={() => {
-        setHoldingMigrationSuccess(true);
-      }}
-    />
+    <Suspense fallback={null}>
+      <CloudTrialExhaustedModal
+        open={shouldShowModal}
+        companyId={selectedCompanyId}
+        status={modalStatus}
+        required={false}
+        onOpenChange={(open) => {
+          if (!open) {
+            setHoldingMigrationSuccess(false);
+            setModalOpen(false);
+          }
+        }}
+        onMigrationStart={() => {
+          // Lock the modal open BEFORE POST /migrate fires so the server's
+          // WebSocket `cloud_trial.status.updated` event cannot unmount the
+          // dialog before the confirmation screen renders.
+          setHoldingMigrationSuccess(true);
+        }}
+        onMigrated={() => {
+          setHoldingMigrationSuccess(true);
+        }}
+      />
+    </Suspense>
   );
 }

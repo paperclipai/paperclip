@@ -22,7 +22,7 @@ import {
   usePluginToast,
 } from "./bridge.js";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
-import { Component, createElement, useEffect, useMemo, useState, type ComponentType, type ReactNode } from "react";
+import { Component, createElement, useEffect, useMemo, useState, type ComponentProps, type ComponentType, type ReactNode } from "react";
 import * as ReactJsxRuntimeModule from "react/jsx-runtime";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { User } from "lucide-react";
@@ -32,10 +32,10 @@ import {
 } from "@/components/FileTree";
 import { AgentIcon } from "@/components/AgentIconPicker";
 import { InlineEntitySelector, type InlineEntityOption } from "@/components/InlineEntitySelector";
-import { IssuesList as HostIssuesList } from "@/components/IssuesList";
-import { ManagedRoutinesList as HostManagedRoutinesList } from "@/components/ManagedRoutinesList";
-import { MarkdownBody } from "@/components/MarkdownBody";
+import type { ManagedRoutinesListProps as HostManagedRoutinesListProps } from "@/components/ManagedRoutinesList";
 import { accessApi } from "@/api/access";
+
+type HostIssuesListProps = ComponentProps<(typeof import("@/components/IssuesList"))["IssuesList"]>;
 import { agentsApi } from "@/api/agents";
 import { authApi } from "@/api/auth";
 import { heartbeatsApi } from "@/api/heartbeats";
@@ -214,6 +214,63 @@ type PluginProjectPickerProps = {
   onConfirm?: () => void;
 };
 
+function PluginSdkMarkdownBlock({
+  content,
+  className,
+  enableWikiLinks,
+  wikiLinkRoot,
+  resolveWikiLinkHref,
+}: PluginMarkdownBlockProps) {
+  const [Renderer, setRenderer] = useState<ComponentType<{
+    className?: string;
+    softBreaks?: boolean;
+    enableWikiLinks?: boolean;
+    wikiLinkRoot?: string;
+    resolveWikiLinkHref?: (target: string, label: string) => string | null | undefined;
+    children: string;
+  }> | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    import("@/components/MarkdownBody").then((module) => {
+      if (!cancelled) setRenderer(() => module.MarkdownBody);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  if (Renderer) {
+    return createElement(Renderer, {
+      className,
+      softBreaks: false,
+      enableWikiLinks,
+      wikiLinkRoot,
+      resolveWikiLinkHref,
+      children: content,
+    });
+  }
+
+  return createElement("div", { className }, content);
+}
+
+function PluginSdkManagedRoutinesList(props: HostManagedRoutinesListProps) {
+  const [List, setList] = useState<ComponentType<HostManagedRoutinesListProps> | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    import("@/components/ManagedRoutinesList").then((module) => {
+      if (!cancelled) setList(() => module.ManagedRoutinesList);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  if (!List) return null;
+  return createElement(List, props);
+}
+
 function PluginSdkMarkdownEditor(props: PluginMarkdownEditorProps) {
   const [Editor, setEditor] = useState<ComponentType<PluginMarkdownEditorProps> | null>(null);
 
@@ -322,8 +379,24 @@ function PluginSdkIssuesList({
     },
   });
 
+  const [HostIssuesList, setHostIssuesList] = useState<ComponentType<HostIssuesListProps> | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    import("@/components/IssuesList").then((module) => {
+      if (!cancelled) setHostIssuesList(() => module.IssuesList);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   if (!companyId) {
     return createElement("div", { className: "text-sm text-muted-foreground" }, "Select an organization to view tasks.");
+  }
+
+  if (!HostIssuesList) {
+    return createElement("div", { className: "text-sm text-muted-foreground" }, "Loading tasks...");
   }
 
   return createElement(HostIssuesList, {
@@ -691,21 +764,7 @@ export function initPluginBridge(
       usePluginStream,
       usePluginToast,
       copyTextToClipboard,
-      MarkdownBlock: ({
-        content,
-        className,
-        enableWikiLinks,
-        wikiLinkRoot,
-        resolveWikiLinkHref,
-      }: PluginMarkdownBlockProps) =>
-        createElement(MarkdownBody, {
-          className,
-          softBreaks: false,
-          enableWikiLinks,
-          wikiLinkRoot,
-          resolveWikiLinkHref,
-          children: content,
-        }),
+      MarkdownBlock: PluginSdkMarkdownBlock,
       MetricCard: PluginSdkMetricCard,
       StatusBadge: PluginSdkStatusBadge,
       DataTable: PluginSdkDataTable,
@@ -718,7 +777,7 @@ export function initPluginBridge(
       IssuesList: PluginSdkIssuesList,
       AssigneePicker: PluginSdkAssigneePicker,
       ProjectPicker: PluginSdkProjectPicker,
-      ManagedRoutinesList: HostManagedRoutinesList,
+      ManagedRoutinesList: PluginSdkManagedRoutinesList,
     },
   };
 }

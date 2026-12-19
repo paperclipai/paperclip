@@ -1,9 +1,7 @@
 import { TranscriptEntryFocusProvider } from "@/components/task-chat/TranscriptEntryFocus";
 import { AnnouncementVisitProvider } from "./context/AnnouncementVisitContext";
 import { useCoordinatorWorkspaceEnabled } from "./hooks/useCoordinatorWorkspaceEnabled";
-import { AgentChats } from "./pages/AgentChats";
 import { lazy, Suspense, useContext, useEffect, type ReactNode } from "react";
-import type { ToolConnectionCredentialSource } from "@paperclipai/shared";
 import { Navigate, Outlet, Route, Routes, useActiveCompanyPrefix, useLocation, useParams } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { useTranslation } from "@/i18n";
@@ -34,8 +32,6 @@ import { QueryErrorState } from "./components/QueryView";
 import { AGENT_FILTER_TABS } from "./lib/agent-filter-tabs";
 import { useCombinedInboxTasksEnabled } from "./hooks/useCombinedInboxTasksEnabled";
 import { ChatConnectorsExperimentalGate } from "./components/ChatConnectorsExperimentalGate";
-import { useChatConnectorsEnabled } from "./hooks/useChatConnectorsEnabled";
-import { canEnterAppsConnect } from "./pages/apps/app-connect-policy";
 import { NotFoundPage } from "./pages/NotFound";
 import { useCompany } from "./context/CompanyContext";
 import { QueryClientContext, useQuery } from "@tanstack/react-query";
@@ -69,6 +65,7 @@ const ProductionLayout = lazy(() => import("./components/Layout.production").the
 const TaskChatLab = lazy(() => import("./pages/TaskChatLab").then((module) => ({ default: module.TaskChatLab })));
 const Issues = lazy(loadIssues);
 const IssueDetail = lazy(loadIssueDetail);
+const AgentChats = lazy(() => import("./pages/AgentChats").then((module) => ({ default: module.AgentChats })));
 const AgentChat = lazy(loadAgentChat);
 const IssueChatLongThreadPerf = lazy(() => import("./pages/IssueChatLongThreadPerf").then((module) => ({ default: module.IssueChatLongThreadPerf })));
 const Inbox = lazy(loadInbox);
@@ -122,6 +119,7 @@ const ProfileDetailRoute = lazy(() => import("./pages/tools/profiles/ProfileDeta
 const Browse = lazy(() => import("./pages/apps/Browse").then((module) => ({ default: module.Browse })));
 const TailscaleConnector = lazy(() => import("./pages/apps/TailscaleConnector").then((module) => ({ default: module.TailscaleConnector })));
 const AppsConnect = lazy(() => import("./pages/apps/AppsConnect").then((module) => ({ default: module.AppsConnect })));
+const AppsConnectEntryRoute = lazy(() => import("./pages/apps/AppsConnectEntryRoute").then((module) => ({ default: module.AppsConnectEntryRoute })));
 const ChatEndpointSetup = lazy(() => import("./pages/apps/chat/ChatEndpointSetup").then((module) => ({ default: module.ChatEndpointSetup })));
 const ChatEndpointDetail = lazy(() => import("./pages/apps/chat/ChatEndpointDetail").then((module) => ({ default: module.ChatEndpointDetail })));
 const AppsReview = lazy(() => import("./pages/apps/AppsReview").then((module) => ({ default: module.AppsReview })));
@@ -475,19 +473,6 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route path="*" element={<NotFoundPage scope="board" />} />
     </>
   );
-}
-
-function AppsConnectEntryRoute({
-  credentialSource = "paperclip_vault",
-}: {
-  credentialSource?: ToolConnectionCredentialSource;
-} = {}) {
-  const location = useLocation();
-  const searchParams = new URLSearchParams(location.search);
-  const { enabled: chatConnectorsEnabled } = useChatConnectorsEnabled();
-  return canEnterAppsConnect(searchParams, { chatConnectorsEnabled })
-    ? <AppsConnect credentialSource={credentialSource} />
-    : <Navigate to="/apps" replace />;
 }
 
 function InboxRootRedirect() {

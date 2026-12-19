@@ -96,8 +96,8 @@ function scoreProjectMatch(name: string, description: string, q: string): number
   return null;
 }
 
-export function CommandPalette() {
-  const [open, setOpen] = useState(false);
+export function CommandPalette({ initialOpen = false }: { initialOpen?: boolean } = {}) {
+  const [open, setOpen] = useState(initialOpen);
   const [query, setQuery] = useState("");
   const navigate = useNavigate();
   const location = useLocation();
