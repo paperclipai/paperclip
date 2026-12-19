@@ -645,6 +645,7 @@ export async function resolveRecordServiceActor(
   db: DbOrTx,
   req: Request,
   companyId: string,
+  options?: { allowLowTrustRecordBoundary?: boolean },
 ): Promise<RecordServiceActor> {
   if (
     req.actor.type === "agent" &&
@@ -663,7 +664,7 @@ export async function resolveRecordServiceActor(
       resource: { type: "company", companyId },
     }),
   ]);
-  if (!isLowTrustRecordScopeAllowed(resolved, scopeDecision)) {
+  if (!(options?.allowLowTrustRecordBoundary ? isLowTrustRecordScopeAllowed(resolved, scopeDecision) : scopeDecision.allowed)) {
     throw forbidden(
       scopeDecision.explanation || "Record databases are outside this actor's authorization boundary",
       {

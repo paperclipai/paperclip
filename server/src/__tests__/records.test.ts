@@ -31,6 +31,7 @@ import { redactUnauthorizedRecordActivityRows } from "../services/records/activi
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { assetRoutes } from "../routes/assets.js";
+import { coordinationRoutes } from "../routes/coordination.js";
 import { buildOpenApiDocument } from "../routes/openapi.js";
 import { recordRoutes } from "../routes/records.js";
 import { isCloudStagingExperimentalSetting } from "../services/cloud-instance.js";
@@ -2323,6 +2324,7 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       }),
     );
     app.use("/api", assetRoutes(db, storage));
+    app.use("/api", coordinationRoutes(db));
     app.use("/api", recordRoutes(db, storage));
     app.use(errorHandler);
     return app;
@@ -3805,7 +3807,26 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
     expect(humanDetail.body.properties.summary).toBe("Untrusted customer text");
     expect(humanDetail.body.attachments).toHaveLength(1);
 
-    // 6. Promotion: requires expectedGeneration (400 if omitted, 409 if stale); low-trust cannot self-promote; human promotes
+    // Coordination routes do NOT inherit the low-trust record-database exception
+    await request(app)
+      .get(`/api/companies/${companyId}/requirements`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .expect(403);
+
+    // Higher-trust agent cannot probe a quarantined recordKey via database-ref GET (404),
+    // while UUID lookup still succeeds with redacted fields
+    await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${supportDbId}/records/PLAIN-42`)
+      .set("authorization", `Bearer ${seoAgentToken}`)
+      .expect(404);
+    const dbRefByUuid = await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${supportDbId}/records/${quarantinedRecordId}`)
+      .set("authorization", `Bearer ${seoAgentToken}`)
+      .expect(200);
+    expect(dbRefByUuid.body.recordKey).toBeNull();
+    expect(dbRefByUuid.body.title).toBe(LOW_TRUST_QUARANTINED_BODY);
+
+    // 6. Promotion: requires expectedGeneration (400 if omitted, 409 if stale); low-trust and unverified runs cannot promote; human promotes
     await request(app)
       .post(`/api/companies/${companyId}/records/${quarantinedRecordId}/promote`)
       .set("x-test-user-id", ownerUserId)
@@ -3821,6 +3842,20 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
     await request(app)
       .post(`/api/companies/${companyId}/records/${quarantinedRecordId}/promote`)
       .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ expectedGeneration: humanDetail.body.generation })
+      .expect(403);
+
+    const unknownRunId = randomUUID();
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${quarantinedRecordId}/promote`)
+      .set("authorization", `Bearer ${seoAgentToken}`)
+      .set("x-paperclip-run-id", unknownRunId)
+      .send({ expectedGeneration: humanDetail.body.generation })
+      .expect(403);
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${supportDbId}/records/${quarantinedRecordId}/promote`)
+      .set("authorization", `Bearer ${seoAgentToken}`)
+      .set("x-paperclip-run-id", unknownRunId)
       .send({ expectedGeneration: humanDetail.body.generation })
       .expect(403);
 
@@ -3853,5 +3888,15 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       .get(`/api/assets/${quarantinedAssetId}/content`)
       .set("authorization", `Bearer ${seoAgentToken}`)
       .expect(200);
+
+    // Unlinking an issue by a low-trust agent re-quarantines a previously promoted record
+    const unlinkedRes = await request(app)
+      .delete(`/api/companies/${companyId}/records/${quarantinedRecordId}/issues/${inBoundaryIssue!.id}`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .expect(200);
+    expect(unlinkedRes.body.sourceTrust).toMatchObject({
+      preset: LOW_TRUST_REVIEW_PRESET,
+      disposition: "quarantined",
+    });
   });
 });

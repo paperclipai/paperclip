@@ -22,6 +22,8 @@ export function registerRecordTrustRoutes(params: {
   respondDomainError: (res: Response, err: unknown) => boolean;
 }): void {
   const { router, db, service, logMutation, respondDomainError } = params;
+  const resolveRecordActor = (req: Request, companyId: string) =>
+    resolveRecordServiceActor(db, req, companyId, { allowLowTrustRecordBoundary: true });
 
   router.post(
     "/companies/:companyId/record-databases/:dbRef/records/:recordRef/promote",
@@ -31,7 +33,7 @@ export function registerRecordTrustRoutes(params: {
       const recordRef = req.params.recordRef as string;
       assertCompanyAccess(req, companyId);
       const body = promoteCompanyRecordSchema.parse(req.body ?? {});
-      const actor = await resolveRecordServiceActor(db, req, companyId);
+      const actor = await resolveRecordActor(req, companyId);
       try {
         const promoted = await service.promoteRecord(companyId, dbRef, recordRef, body, actor);
         await logMutation(req, companyId, "record.promoted", "record", promoted.id, {
@@ -52,7 +54,7 @@ export function registerRecordTrustRoutes(params: {
     const recordId = req.params.recordId as string;
     assertCompanyAccess(req, companyId);
     const body = promoteCompanyRecordSchema.parse(req.body ?? {});
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     try {
       const promoted = await service.promoteRecordById(companyId, recordId, body, actor);
       await logMutation(req, companyId, "record.promoted", "record", promoted.id, {

@@ -930,10 +930,12 @@ export async function unlinkIssueFromRecordInTx(params: {
   let effectiveRecordRow = recordRow;
   if (deleted.length > 0) {
     const now = new Date();
+    const writeSourceTrust = resolveRecordWriteSourceTrust(actor);
     const [bumped] = await tx
       .update(records)
       .set({
         generation: sql`${records.generation} + 1`,
+        ...(writeSourceTrust ? { sourceTrust: writeSourceTrust } : {}),
         updatedAt: now,
       })
       .where(and(eq(records.companyId, companyId), eq(records.id, recordRow.id)))

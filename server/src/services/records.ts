@@ -104,6 +104,7 @@ import {
   removeAttachmentFromRecord,
 } from "./records/records-attachments.js";
 import {
+  isHigherTrustAgentForQuarantineRedaction,
   redactQuarantinedDocumentSummary,
   shouldRedactQuarantinedRecordForActor,
 } from "./records/trust-policy.js";
@@ -129,7 +130,7 @@ async function findRecordInDatabaseByRefOrThrow(
   companyId: string,
   database: RecordDatabaseRow,
   recordRef: string,
-  opts?: { includeArchived?: boolean },
+  opts?: { includeArchived?: boolean; actor?: RecordServiceActor },
 ): Promise<CompanyRecordRow> {
   const decoded = decodeRefParam(recordRef);
   if (!decoded) {
@@ -152,6 +153,11 @@ async function findRecordInDatabaseByRefOrThrow(
     if (byId) return byId;
   }
 
+  const hideQuarantinedKeys = isHigherTrustAgentForQuarantineRedaction(opts?.actor);
+  const nonQuarantinedKeyCondition = hideQuarantinedKeys
+    ? [sql`coalesce(${records.sourceTrust}->>'disposition', '') <> 'quarantined'`]
+    : [];
+
   const [activeByKey] = await tx
     .select()
     .from(records)
@@ -161,6 +167,7 @@ async function findRecordInDatabaseByRefOrThrow(
         eq(records.databaseId, database.id),
         eq(records.recordKey, decoded),
         isNull(records.archivedAt),
+        ...nonQuarantinedKeyCondition,
       ),
     )
     .limit(1);
@@ -176,6 +183,7 @@ async function findRecordInDatabaseByRefOrThrow(
           eq(records.companyId, companyId),
           eq(records.databaseId, database.id),
           eq(records.recordKey, decoded),
+          ...nonQuarantinedKeyCondition,
         ),
       )
       .orderBy(desc(records.updatedAt))
@@ -437,7 +445,10 @@ export function recordsService(db: Db) {
       // first so a denied caller never learns whether the record exists.
       const [permissionResult, recordResult] = await Promise.allSettled([
         loadDatabasePermissionRows(db, companyId, databaseRow.id),
-        findRecordInDatabaseByRefOrThrow(db, companyId, databaseRow, recordRef, opts),
+        findRecordInDatabaseByRefOrThrow(db, companyId, databaseRow, recordRef, {
+          ...opts,
+          actor,
+        }),
       ]);
       if (permissionResult.status === "rejected") throw permissionResult.reason;
       const permissionRows = permissionResult.value;
@@ -650,8 +661,8 @@ export function recordsService(db: Db) {
       input: PromoteCompanyRecordInput,
       actor?: RecordServiceActor,
     ): Promise<CompanyRecordDetail> => {
-      if (isLowTrustRecordActor(actor)) {
-        throw forbidden("Low-trust actors cannot promote quarantined records", {
+      if (isLowTrustRecordActor(actor) || actor?.unverifiedRun) {
+        throw forbidden("Low-trust or unverified actors cannot promote quarantined records", {
           code: "record_promotion_denied",
         });
       }
@@ -665,7 +676,7 @@ export function recordsService(db: Db) {
           companyId,
           databaseRow,
           recordRef,
-          { includeArchived: true },
+          { includeArchived: true, actor },
         );
         const { recordRow } = await findRecordWithDatabaseByIdOrThrow(
           tx,
@@ -691,8 +702,8 @@ export function recordsService(db: Db) {
       input: PromoteCompanyRecordInput,
       actor?: RecordServiceActor,
     ): Promise<CompanyRecordDetail> => {
-      if (isLowTrustRecordActor(actor)) {
-        throw forbidden("Low-trust actors cannot promote quarantined records", {
+      if (isLowTrustRecordActor(actor) || actor?.unverifiedRun) {
+        throw forbidden("Low-trust or unverified actors cannot promote quarantined records", {
           code: "record_promotion_denied",
         });
       }
