@@ -16,7 +16,7 @@ const mockAgentsApi = vi.hoisted(() => ({
 }));
 
 const mockAccessApi = vi.hoisted(() => ({
-  listMembers: vi.fn(),
+  listUserDirectory: vi.fn(),
 }));
 
 vi.mock("@/api/records", () => ({
@@ -61,7 +61,7 @@ vi.mock("@/components/records/RecordDetailContent", () => ({
 async function flushTicks() {
   for (let i = 0; i < 6; i += 1) {
     await act(async () => {
-      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
     });
   }
 }
@@ -76,7 +76,7 @@ describe("TaskRecordPanel", () => {
     document.body.appendChild(container);
     root = createRoot(container);
     mockAgentsApi.list.mockResolvedValue([]);
-    mockAccessApi.listMembers.mockResolvedValue({ users: [] });
+    mockAccessApi.listUserDirectory.mockResolvedValue({ users: [] });
   });
 
   afterEach(async () => {
@@ -138,5 +138,68 @@ describe("TaskRecordPanel", () => {
 
     expect(mockRecordsApi.getDatabase).toHaveBeenCalledTimes(2);
     expect(container.textContent).not.toContain("Database schema unavailable");
+  });
+
+  it("shows visible inline errors and retry actions when agents or members directory requests fail", async () => {
+    mockRecordsApi.getRecord.mockResolvedValue({
+      id: "11111111-1111-4111-8111-111111111111",
+      companyId: "company-1",
+      databaseId: "db-1",
+      databasePath: "support/plain-requests",
+      title: "Billing bug",
+      properties: {},
+      generation: 1,
+    });
+    mockRecordsApi.getDatabase.mockResolvedValue({
+      id: "db-1",
+      companyId: "company-1",
+      path: "support/plain-requests",
+      name: "Plain Requests",
+      columns: [],
+      views: [],
+    });
+    mockAgentsApi.list
+      .mockRejectedValueOnce(new Error("Agents directory unavailable"))
+      .mockResolvedValueOnce([]);
+    mockAccessApi.listUserDirectory
+      .mockRejectedValueOnce(new Error("Members directory unavailable"))
+      .mockResolvedValueOnce({ users: [] });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TaskRecordPanel
+            companyId="company-1"
+            recordId="11111111-1111-4111-8111-111111111111"
+          />
+        </QueryClientProvider>,
+      );
+    });
+    await flushTicks();
+
+    expect(container.textContent).toContain("Billing bug");
+    expect(container.textContent).toContain("Agents directory unavailable");
+    expect(container.textContent).toContain("Members directory unavailable");
+
+    const retryButtons = Array.from(container.querySelectorAll("button")).filter((btn) =>
+      btn.textContent?.includes("Retry"),
+    );
+    expect(retryButtons).toHaveLength(2);
+
+    await act(async () => {
+      for (const btn of retryButtons) {
+        btn.click();
+      }
+    });
+    await flushTicks();
+
+    expect(mockAgentsApi.list).toHaveBeenCalledTimes(2);
+    expect(mockAccessApi.listUserDirectory).toHaveBeenCalledTimes(2);
+    expect(container.textContent).not.toContain("Agents directory unavailable");
+    expect(container.textContent).not.toContain("Members directory unavailable");
   });
 });

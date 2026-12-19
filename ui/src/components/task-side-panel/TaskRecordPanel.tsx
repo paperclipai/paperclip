@@ -38,7 +38,9 @@ export function TaskRecordPanel({
   );
   const databaseQueryView = useQueryView(databaseQuery);
   const agentsQuery = useQuery(recordAgentsDirectoryQueryOptions(companyId));
+  const agentsQueryView = useQueryView(agentsQuery);
   const membersQuery = useQuery(recordMembersDirectoryQueryOptions(companyId));
+  const membersQueryView = useQueryView(membersQuery);
 
   const agentLabels = useMemo(() => {
     const map = new Map<string, string>();
@@ -123,6 +125,24 @@ export function TaskRecordPanel({
           action="load database fields"
           onRetry={databaseQueryView.retry}
           retrying={databaseQueryView.isFetching}
+        />
+      ) : null}
+      {agentsQueryView.kind === "error" ? (
+        <QueryErrorState
+          size="inline"
+          error={agentsQuery.error}
+          action="load agents"
+          onRetry={agentsQueryView.retry}
+          retrying={agentsQueryView.isFetching}
+        />
+      ) : null}
+      {membersQueryView.kind === "error" ? (
+        <QueryErrorState
+          size="inline"
+          error={membersQuery.error}
+          action="load company members"
+          onRetry={membersQueryView.retry}
+          retrying={membersQueryView.isFetching}
         />
       ) : null}
       <RecordDetailContent
