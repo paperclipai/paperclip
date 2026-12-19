@@ -1,4 +1,4 @@
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, asc, desc, eq, sql } from "drizzle-orm";
 import { agents, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 
 import { providerWorkResumed, usageLimitFailure } from "./attention-provider-limits.js";
@@ -51,6 +51,11 @@ export function listAttentionExhaustedRuns(
     : sql`${heartbeatRunEvents.message} as "message"`;
 
   const legacyIssueText = legacyContextIssueTextSql();
+  const resolvedIssueText = sql<string | null>`coalesce(
+    ${heartbeatRuns.issueId}::text,
+    ${heartbeatRuns.nativeIssueId}::text,
+    ${legacyIssueText}
+  )`;
   const resolvedIssueUuid = sql<string | null>`case
     when ${heartbeatRuns.issueId} is not null then ${heartbeatRuns.issueId}
     when ${heartbeatRuns.nativeIssueId} is not null then ${heartbeatRuns.nativeIssueId}
@@ -101,25 +106,30 @@ export function listAttentionExhaustedRuns(
         ${heartbeatRuns.id} as "run_id",
         ${agents.name} as "agent_name",
         "latest_exhaustion"."event_id" as "event_id",
-        "latest_exhaustion"."message" as "exhaustion_message"
-      from "latest_exhaustion"
-      inner join ${heartbeatRuns}
-        on ${heartbeatRuns.id} = "latest_exhaustion"."run_id"
-        and ${heartbeatRuns.companyId} = ${companyId}
+        "latest_exhaustion"."message" as "exhaustion_message",
+        ${resolvedIssueText} as "issue_key",
+        ${heartbeatRuns.agentId} as "agent_id",
+        count(*) over (partition by ${resolvedIssueText}, ${heartbeatRuns.agentId}) as "attempt_count"
+      from ${heartbeatRuns}
+      left join "latest_exhaustion"
+        on "latest_exhaustion"."run_id" = ${heartbeatRuns.id}
       inner join ${agents}
         on ${heartbeatRuns.agentId} = ${agents.id}
         and ${agents.companyId} = ${companyId}
       ${closedIssuesJoin}
       where ${agents.status} <> 'terminated'
+        and ${heartbeatRuns.companyId} = ${companyId}
         and ${heartbeatRuns.status} in ('failed', 'timed_out')
         ${closedIssuesPredicate}
     )
-    select "run_id", "agent_name", "event_id", "exhaustion_message"
+    select "run_id", "agent_name", "event_id", "exhaustion_message", "issue_key", "agent_id", "attempt_count"
     from "candidate_runs"
   ) as "candidate_runs"`;
 
   return db
-    .select({
+    .selectDistinctOn(
+      [sql`"candidate_runs"."issue_key"`, sql`"candidate_runs"."agent_id"`],
+      {
       id: heartbeatRuns.id,
       companyId: heartbeatRuns.companyId,
       agentId: heartbeatRuns.agentId,
@@ -176,6 +186,8 @@ export function listAttentionExhaustedRuns(
       exhaustionMessage: options.compact
         ? sql<string | null>`null`
         : sql<string | null>`"candidate_runs"."exhaustion_message"`,
+      exhausted: sql<boolean>`"candidate_runs"."event_id" is not null`,
+      failedAttemptCount: sql<number>`"candidate_runs"."attempt_count"`.mapWith(Number),
     })
     .from(candidateRunsSubquery)
     .innerJoin(
@@ -185,5 +197,10 @@ export function listAttentionExhaustedRuns(
         sql`${heartbeatRuns.id} = "candidate_runs"."run_id"`,
       ),
     )
-    .orderBy(desc(heartbeatRuns.createdAt), sql`"candidate_runs"."event_id" desc`);
+    .orderBy(
+      asc(sql`"candidate_runs"."issue_key"`),
+      asc(sql`"candidate_runs"."agent_id"`),
+      desc(heartbeatRuns.createdAt),
+      desc(heartbeatRuns.id),
+    );
 }
