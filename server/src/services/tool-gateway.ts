@@ -13174,13 +13174,13 @@ export function createToolGatewayService(
       if (result.error) {
         throw new ToolGatewayHttpError(400, "Restart the search with a valid query and no cursor.", result.error);
       }
-      const { tools, nextCursor, scanned } = result;
+      const { page, scanned } = result;
       await writeAudit({
         session, companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId,
         action: "tool_gateway.discovery",
-        details: { decision: "allow", reasonCode: "discovery_filtered", visibleToolCount: tools.length, candidateToolCount: scanned },
+        details: { decision: "allow", reasonCode: "discovery_filtered", visibleToolCount: page.tools.length, candidateToolCount: scanned },
       });
-      return { tools, nextCursor };
+      return page;
     },
 
     async resolveRunTools(input: RunToolBinding & { sessionToken: string; catalogEntryIds: readonly string[]; signal?: AbortSignal }) {
