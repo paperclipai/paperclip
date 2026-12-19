@@ -32,7 +32,11 @@ export function BoundlessSignIn({
   reconnect?: boolean;
   /** Subdued footer action on the left, such as Back or Cancel. */
   secondaryAction?: ReactNode;
-  onConnected: (result: { connectionId: string; grantId: string; method: "api_key" }) => void;
+  /** Receives the access settings the server saved, which are the ones sent when sign-in started. */
+  onConnected: (
+    result: { connectionId: string; grantId: string; method: "api_key" },
+    savedIntent: BoundlessSignInStartRequest,
+  ) => void;
 }) {
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const generation = useRef(0);
@@ -51,13 +55,15 @@ export function BoundlessSignIn({
     if (generation.current === run + 1) setPhase((current) => (current.kind === "cancelling" ? { kind: "idle" } : current));
   }
 
-  async function poll(run: number, sessionToken: string, interval: number) {
+  // Every poll sends the settings captured when sign-in started, so the saved
+  // connection matches what is reported even if the form changes meanwhile.
+  async function poll(run: number, runIntent: BoundlessSignInStartRequest, sessionToken: string, interval: number) {
     await new Promise((resolve) => setTimeout(resolve, interval * 1000));
     if (run !== generation.current) return;
     let result: BoundlessSignInStatus;
     polling.current = run;
     try {
-      result = await aiConnectionsApi.pollBoundlessSignIn(companyId, { ...intentRef.current, sessionToken });
+      result = await aiConnectionsApi.pollBoundlessSignIn(companyId, { ...runIntent, sessionToken });
     } catch (error) {
       if (run === generation.current) setPhase({ kind: "failed", message: describeError(error).body });
       else settleCancel(run);
@@ -67,20 +73,21 @@ export function BoundlessSignIn({
     }
     // The server saved the connection, so report it even if the person
     // cancelled or closed the panel while this poll was in flight.
-    if (result.status === "connected") { connectedRef.current(result); return; }
+    if (result.status === "connected") { connectedRef.current(result, runIntent); return; }
     if (run !== generation.current) { settleCancel(run); return; }
-    if (result.status === "pending") void poll(run, result.sessionToken, result.interval);
+    if (result.status === "pending") void poll(run, runIntent, result.sessionToken, result.interval);
     else setPhase({ kind: "failed", message: result.message, recoveryUrl: result.recoveryUrl });
   }
 
   async function signIn() {
     const run = ++generation.current;
+    const runIntent = intentRef.current;
     // Open the tab during the click so the browser does not block it.
     const tab = window.open("about:blank", "_blank");
     setPhase({ kind: "starting" });
     let start: BoundlessSignInStart;
     try {
-      start = await aiConnectionsApi.startBoundlessSignIn(companyId, intentRef.current);
+      start = await aiConnectionsApi.startBoundlessSignIn(companyId, runIntent);
     } catch (error) {
       tab?.close();
       if (run === generation.current) setPhase({ kind: "failed", message: describeError(error).body });
@@ -92,7 +99,7 @@ export function BoundlessSignIn({
       tab.location.href = start.authorizeUrl;
     }
     setPhase({ kind: "waiting", start });
-    void poll(run, start.sessionToken, start.interval);
+    void poll(run, runIntent, start.sessionToken, start.interval);
   }
 
   function cancel() {

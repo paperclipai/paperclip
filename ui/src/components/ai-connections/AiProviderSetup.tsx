@@ -202,13 +202,13 @@ export function AiProviderSetup({
     connectionId: string;
     grantId: string;
     method?: "api_key" | "subscription";
-  }) => {
+  }, savedOwnership: "personal" | "shared" = ownership) => {
     void client.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
     void client.invalidateQueries({ queryKey: ["tools"] });
     onComplete({
       provider: nativeProvider,
       method: result.method ?? "api_key",
-      mode: ownership === "shared" ? "shared" : "delegated",
+      mode: savedOwnership === "shared" ? "shared" : "delegated",
       ...result,
     });
   };
@@ -424,7 +424,7 @@ export function AiProviderSetup({
             disabled={accounts.isPending || accountsView.kind === "reconnecting" || accountsView.kind === "error" ||
               (!reconnect && ownership === "shared" && !allAgents && agentIds.size === 0)}
             secondaryAction={providerGrid ? undefined : <Button type="button" variant="ghost" onClick={cancel}>Back</Button>}
-            onConnected={complete}
+            onConnected={(result, saved) => complete(result, saved.ownership)}
           />
         </div>
       ) : (

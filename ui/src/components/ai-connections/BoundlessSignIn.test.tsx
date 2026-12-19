@@ -79,7 +79,24 @@ describe("BoundlessSignIn", () => {
     expect(pollBoundlessSignIn).toHaveBeenCalledTimes(1);
     await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
     expect(pollBoundlessSignIn).toHaveBeenLastCalledWith("co", { ...intent, sessionToken: "sealed-2" });
-    expect(onConnected).toHaveBeenCalledWith({ status: "connected", connectionId: "c1", grantId: "g1", method: "api_key" });
+    expect(onConnected).toHaveBeenCalledWith({ status: "connected", connectionId: "c1", grantId: "g1", method: "api_key" }, intent);
+  });
+
+  it("keeps the access settings from when sign-in started, even if they change while waiting", async () => {
+    const onConnected = vi.fn();
+    startBoundlessSignIn.mockResolvedValue(start);
+    pollBoundlessSignIn
+      .mockResolvedValueOnce({ status: "pending", sessionToken: "sealed-2", interval: 5 })
+      .mockResolvedValueOnce({ status: "connected", connectionId: "c1", grantId: "g1", method: "api_key" });
+    act(() => root.render(<BoundlessSignIn companyId="co" intent={intent} onConnected={onConnected} />));
+    act(() => button("Sign in with Boundless")!.click());
+    await flush();
+    const changed = { ...intent, ownership: "shared" as const, allAgents: true };
+    act(() => root.render(<BoundlessSignIn companyId="co" intent={changed} onConnected={onConnected} />));
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(pollBoundlessSignIn).toHaveBeenCalledTimes(2);
+    for (const [, body] of pollBoundlessSignIn.mock.calls) expect(body).toMatchObject({ ownership: "personal", allAgents: false });
+    expect(onConnected).toHaveBeenCalledWith(expect.objectContaining({ connectionId: "c1" }), intent);
   });
 
   it("shows a failure with the recovery link and lets the person retry", async () => {
@@ -127,7 +144,7 @@ describe("BoundlessSignIn", () => {
     expect(button("Sign in with Boundless")).toBeUndefined();
 
     await act(async () => { finishPoll({ status: "connected", connectionId: "c1", grantId: "g1", method: "api_key" }); });
-    expect(onConnected).toHaveBeenCalledWith({ status: "connected", connectionId: "c1", grantId: "g1", method: "api_key" });
+    expect(onConnected).toHaveBeenCalledWith({ status: "connected", connectionId: "c1", grantId: "g1", method: "api_key" }, intent);
   });
 
   it.each([
