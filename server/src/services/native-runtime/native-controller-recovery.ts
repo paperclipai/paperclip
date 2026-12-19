@@ -11,9 +11,14 @@ import { findNativeSessionResumeRun, isNativeSessionId, isUnusedNativeSessionBoo
 import { insertMigratedNativeRunnerCheckpoint, loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { offlineMigrationExecutionWhere } from "../offline-migration-execution.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
-import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
+import {
+  NATIVE_AGENT_DIRECTORY_BUSY_WAIT,
+  NATIVE_PREPARATION_WAIT_CODES,
+  NATIVE_RETAINED_OWNER_WAIT,
+  NATIVE_REVIEWED_CHAT_BINDING_WAIT,
+} from "./native-recovery-wait-codes.js";
 
-export { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT };
+export { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_PREPARATION_WAIT_CODES, NATIVE_RETAINED_OWNER_WAIT, NATIVE_REVIEWED_CHAT_BINDING_WAIT };
 
 export const NATIVE_CONTROLLER_RECOVERY_MAX_BYTES = 4 * 1024;
 
@@ -141,8 +146,22 @@ export async function deferNativeControllerRecovery(db: Db, input: {
 }
 
 
-export async function deferNativeRunForBusyAgentDirectory(db: Db, input: {
-  companyId: string; runId: string; leaseOwner?: string; retryAt: Date; maxDeferrals: number;
+type NativePreparationDeferralInput = { companyId: string; runId: string; leaseOwner?: string; retryAt: Date; maxDeferrals: number };
+
+export function deferNativeRunForBusyAgentDirectory(db: Db, input: NativePreparationDeferralInput) {
+  return deferNativeRunForPreparationWait(db, input, { failureCode: NATIVE_AGENT_DIRECTORY_BUSY_WAIT,
+    counter: "agentDirectoryBusyDeferrals", message: "Waiting for another run of this agent to finish with its files." });
+}
+
+/** Reviewed chat attestation re-proves the chat binding on every resume. When
+ * its short lock or delivery wait runs out, the same run waits and re-proves it. */
+export function deferNativeRunForReviewedChatBinding(db: Db, input: NativePreparationDeferralInput) {
+  return deferNativeRunForPreparationWait(db, input, { failureCode: NATIVE_REVIEWED_CHAT_BINDING_WAIT,
+    counter: "reviewedChatBindingDeferrals", message: "Waiting to confirm the chat conversation for this run." });
+}
+
+async function deferNativeRunForPreparationWait(db: Db, input: NativePreparationDeferralInput, wait: {
+  failureCode: string; counter: string; message: string;
 }): Promise<"deferred" | "pre_admission" | "refused"> {
   return db.transaction(async tx => {
     const [current] = await tx.select({ issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns)
@@ -161,7 +180,7 @@ export async function deferNativeRunForBusyAgentDirectory(db: Db, input: {
     const cancellation = record(run?.resultJson?.nativeCancellation);
     const stop = readRunCancellation(run?.resultJson);
     const context = record(run?.contextSnapshot);
-    const deferrals = typeof context.agentDirectoryBusyDeferrals === "number" ? context.agentDirectoryBusyDeferrals : 0;
+    const deferrals = typeof context[wait.counter] === "number" ? context[wait.counter] as number : 0;
     const [clock] = await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`);
     if (!run || run.runtimeMode !== "native" || run.status !== "running" || task?.executionRunId !== input.runId
       || !owner || owner.resultId || owner.phase !== "observed"
@@ -171,18 +190,18 @@ export async function deferNativeRunForBusyAgentDirectory(db: Db, input: {
       || (["run", "issue"].includes(String(cancellation.scope)) && ["pending", "acknowledged"].includes(String(cancellation.dispatchState)))
       || deferrals >= input.maxDeferrals) return "refused";
     await notifyNativeFinalizationWork(tx, { companyId: input.companyId, issueId: current.issueId, runId: input.runId });
-    await tx.update(heartbeatRuns).set({ contextSnapshot: { ...context, agentDirectoryBusyDeferrals: deferrals + 1 }, updatedAt: new Date() })
+    await tx.update(heartbeatRuns).set({ contextSnapshot: { ...context, [wait.counter]: deferrals + 1 }, updatedAt: new Date() })
       .where(eq(heartbeatRuns.id, input.runId));
     const detail = record(owner.failureDetail);
     await tx.update(nativeRunFinalizations).set({
       phase: "retryable_failure", leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null,
-      nextAttemptAt: input.retryAt, recoveryState: "resuming_session", failureCode: NATIVE_AGENT_DIRECTORY_BUSY_WAIT,
+      nextAttemptAt: input.retryAt, recoveryState: "resuming_session", failureCode: wait.failureCode,
       failureDetail: {
         recoveryMode: record(run.runnerProfileJson).sessionCheckpoint ? "same_session_resume" : "bootstrap_retry",
         providerSessionEstablished: false, providerEventsExist: false,
         ...detail,
-        originalFailureCode: detail.originalFailureCode ?? NATIVE_AGENT_DIRECTORY_BUSY_WAIT,
-        message: "Waiting for another run of this agent to finish with its files.",
+        originalFailureCode: detail.originalFailureCode ?? wait.failureCode,
+        message: wait.message,
       },
       updatedAt: new Date(),
     }).where(eq(nativeRunFinalizations.runId, input.runId));

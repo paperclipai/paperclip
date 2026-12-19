@@ -1,0 +1,214 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { eq } from "drizzle-orm";
+import { agents, authUsers, companyMemberships, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { beforeAll, expect, it, vi } from "vitest";
+import { DurablePrpControlPlane } from "../vendor/paperclip-runner/index.js";
+import * as storageBackend from "../storage/index.js";
+import { getStorageService } from "../storage/index.js";
+import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { environmentRuntimeService, classifyEnvironmentCapabilities, type EnvironmentDriverResumeInput } from "../services/environment-runtime.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
+import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
+import { registerNativeRunnerCheckpoint } from "../services/native-runtime/native-runner-checkpoint.js";
+import { NATIVE_REVIEWED_CHAT_BINDING_WAIT } from "../services/native-runtime/native-controller-recovery.js";
+import { REVIEWED_CHAT_RESUME_MAX_DEFERRALS, REVIEWED_CHAT_RESUME_RETRY_MS } from "../services/heartbeat/reviewed-chat-binding-wait.js";
+import { ReviewedChatBindingNotReadyError } from "../services/reviewed-chat-binding-diagnostics.js";
+import { describeEmbeddedPostgres, nativeRestartFixture } from "./helpers/native-restart.js";
+
+// Reviewed chat attestation has its own real-database suite
+// (external-chat-wait.integration). Here it only reports that its short wait
+// ran out, so the resumed run's routing through the real heartbeat is tested.
+const attestation = vi.hoisted(() => ({ notReady: 0, calls: 0 }));
+vi.mock("../services/heartbeat/run-preparation.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../services/heartbeat/run-preparation.js")>();
+  return {
+    ...actual,
+    attestReviewedExternalChatRun: async (...args: Parameters<typeof actual.attestReviewedExternalChatRun>) => {
+      attestation.calls++;
+      if (attestation.notReady > 0) {
+        attestation.notReady--;
+        throw new ReviewedChatBindingNotReadyError();
+      }
+      return actual.attestReviewedExternalChatRun(...args);
+    },
+  };
+});
+
+// PAPERCLIP-BACKEND-7M: a resumed native chat run re-proves its reviewed chat
+// binding before it reaches its Runner again. When that proof's short wait ran
+// out, run completion recorded a terminal setup_failed, because its bounded
+// retry for this wait only covers runs that never started native execution.
+describeEmbeddedPostgres("heartbeat native reviewed chat resume wait", () => {
+  const fixture = nativeRestartFixture();
+  let runtimeRoot: string, companyId: string, agentId: string;
+  beforeAll(() => { ({ runtimeRoot, companyId, agentId } = fixture.current); });
+
+  /** Seeds a running remote native run whose controller was lost, so restart
+   * recovery claims it to reattach its original sandbox allocation. Callers
+   * restore process state by running `restore` in a `finally`; a setup that
+   * fails partway restores what it already changed before rethrowing. */
+  type ArrangeOptions = {
+    resumeLease: (input: EnvironmentDriverResumeInput) => Promise<EnvironmentDriverResumeInput["lease"] | null>;
+    execute: () => Promise<never>;
+  };
+  async function arrangeRemoteRestart(label: string, options: ArrangeOptions) {
+    const restore: Array<() => unknown> = [];
+    const restoreAll = async () => { for (const step of restore) { try { await step(); } catch { /* keep restoring */ } } };
+    try {
+      return { ...(await seedRemoteRestart(restore, label, options)), restore: restoreAll };
+    } catch (error) {
+      await restoreAll();
+      throw error;
+    }
+  }
+
+  async function seedRemoteRestart(restore: Array<() => unknown>, label: string, options: ArrangeOptions) {
+    const f = await fixture.seedRun(label);
+    const db = f.db, workspaceId = randomUUID(), environmentId = randomUUID(), leaseId = randomUUID();
+    const settings = instanceSettingsService(db), previous = await settings.getExperimental();
+    restore.push(() => settings.updateExperimental(previous));
+    const priorDatabase = process.env.DATABASE_URL, priorKey = process.env.PAPERCLIP_SECRETS_MASTER_KEY;
+    restore.push(() => {
+      if (priorDatabase === undefined) delete process.env.DATABASE_URL; else process.env.DATABASE_URL = priorDatabase;
+      if (priorKey === undefined) delete process.env.PAPERCLIP_SECRETS_MASTER_KEY; else process.env.PAPERCLIP_SECRETS_MASTER_KEY = priorKey;
+    });
+    const localStorage = getStorageService();
+    const storage = vi.spyOn(storageBackend, "getStorageService").mockReturnValue({ ...localStorage, provider: "s3" });
+    restore.push(() => storage.mockRestore());
+    process.env.DATABASE_URL = fixture.current.temporary.connectionString;
+    process.env.PAPERCLIP_SECRETS_MASTER_KEY = "71".repeat(32);
+    const userId = randomUUID();
+    await db.insert(authUsers).values({ id: userId, name: "Original operator", email: `${userId}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: "owner" });
+    const remoteCwd = path.join(runtimeRoot, workspaceId), providerLeaseId = `sandbox://fake/${randomUUID()}`;
+    await mkdir(remoteCwd, { recursive: true });
+    await writeFile(path.join(remoteCwd, "saved.txt"), "unfinished original work\n");
+    await db.insert(environments).values({ id: environmentId, name: `Bound original allocation ${label}`, driver: "sandbox",
+      config: { provider: "fake", image: "fixture:test" } });
+    await db.update(agents).set({ defaultEnvironmentId: environmentId }).where(eq(agents.id, agentId));
+    const reference = { schema: "paperclip.remote-workspace-run.v1", workspaceId, leaseId, providerLeaseId,
+      remoteCwd, epoch: 1, state: "prepared", snapshotId: null };
+    await db.insert(executionWorkspaces).values({ id: workspaceId, companyId, sourceIssueId: f.issueId,
+      mode: "isolated_workspace", strategyType: "project_primary", providerType: "cloud_sandbox", name: "Original files",
+      cwd: `/workspaces/${workspaceId}`, metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1",
+        epoch: 1, snapshotId: null, source: { kind: "empty" }, location: { environmentId, leaseId, providerLeaseId, remoteCwd },
+        writerRunId: f.runId, dirty: true } } });
+    await db.update(issues).set({ executionWorkspaceId: workspaceId }).where(eq(issues.id, f.issueId));
+    await db.insert(environmentLeases).values({ id: leaseId, companyId, issueId: f.issueId, heartbeatRunId: f.runId,
+      executionWorkspaceId: workspaceId, environmentId, provider: "fake", providerLeaseId, status: "active",
+      leasePolicy: "ephemeral", metadata: { driver: "sandbox", provider: "fake", image: "fixture:test", remoteCwd, agentId } });
+    const execution = buildNativeExecutionInput({ companyId, agentId, runId: f.runId,
+      issue: { id: f.issueId, identifier: "NRR-REVIEWED-CHAT-RESUME", title: "Preserve original work", description: null, workMode: "standard" },
+      taskPrompt: "Continue the original task.", provider: "codex",
+      workspace: { id: workspaceId, cwd: remoteCwd, repoUrl: null, repoRef: null, branchName: null },
+      normalizedSessionId: f.native.normalizedSessionId, runtimeContext: nativeRuntimeContextFixture(),
+      completionContract: { id: randomUUID(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+        contract: { revision: "1", objective: "Preserve original work", criteria: [{ id: "objective", requirement: "Retain files" }] } } });
+    const identity = { companyId, issueId: f.issueId, runId: f.runId, agentId, sessionId: f.native.normalizedSessionId };
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { ...f.preparedProfile, remoteWorkspace: reference,
+      nativeExecutionInput: execution, sessionCheckpoint: { identity, providerSessionId: "original-provider" } },
+      responsibleUserId: userId, contextSnapshot: { issueId: f.issueId, executionWorkspaceId: workspaceId } }).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(nativeRunFinalizations).set({ controllerBootId: fixture.current.successor.bootId,
+      controllerGeneration: 1, attempt: 1, leaseOwner: "previous-controller", leaseExpiresAt: new Date(Date.now() + 60_000) })
+      .where(eq(nativeRunFinalizations.runId, f.runId));
+    const authority = new DurablePrpControlPlane({ stateDirectory: path.join(runtimeRoot, f.runId, "control-plane"),
+      identity: fixture.transportOptions(f, runtimeRoot).prpIdentity,
+      expectedRunnerVersion: "reviewed-chat-fixture", expectedRunnerDigest: `sha256:${"a".repeat(64)}` });
+    await registerNativeRunnerCheckpoint({ db, binding: { companyId, issueId: f.issueId, runId: f.runId },
+      bootId: fixture.current.successor.bootId, authority });
+    await authority.stop();
+    await issueRecoveryActionService(db).upsertSourceScoped({ companyId, sourceIssueId: f.issueId,
+      kind: "active_run_watchdog", ownerType: "board", returnOwnerAgentId: agentId, cause: "native_session_interrupted",
+      fingerprint: `native-interruption:${f.runId}`, evidence: { runId: f.runId },
+      nextAction: "Inspect the interrupted source and preserve its work.", maxAttempts: 3, wakePolicy: null,
+      supersedeOnIdentityChange: true });
+    await db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(0) })
+      .where(eq(nativeRunFinalizations.runId, f.runId));
+    const acquireAllocation = vi.fn(async () => { throw new Error("Unexpected new allocation"); });
+    const readyAllocation = vi.fn(options.resumeLease);
+    const runtime = environmentRuntimeService(db, { drivers: [{ driver: "sandbox",
+      acquireRunLease: acquireAllocation,
+      resumeRunLease: readyAllocation as never,
+      releaseRunLease: async () => { throw new Error("Unexpected destructive cleanup"); },
+      retryPendingSandboxTeardown: async () => { throw new Error("Stop must remain separately verified"); },
+      realizeWorkspace: async () => { throw new Error("Unexpected workspace realization"); },
+      execute: options.execute,
+      syncIn: options.execute,
+      syncOut: options.execute,
+      supportsSync: () => true,
+      resolveCapabilities: async () => classifyEnvironmentCapabilities({ verifiedMethods: ["environmentSyncIn", "environmentSyncOut", "environmentExecute"], declared: null, narrowing: null }),
+    }] });
+    await settings.updateExperimental({ enableNativeRunner: true });
+    const heartbeat = heartbeatService(db, { environmentRuntime: runtime,
+      nativeSessionBackendFactory: () => { throw new Error("No provider backend may be created"); } });
+    restore.unshift(() => heartbeat.drainActiveRunExecutions());
+    return { f, db, heartbeat, userId, workspaceId, environmentId, leaseId, providerLeaseId, remoteCwd,
+      acquireAllocation, readyAllocation };
+  }
+
+  // A remote native run's provider turn failed with a retryable transport error,
+  // and restart recovery reattached it. The resume re-proves the run's reviewed
+  // chat binding; its short lock wait ran out. The same run waits and re-proves
+  // the binding instead of ending as setup_failed, within the bounded retries.
+  it("keeps a reattached chat run on its same-run retry while reviewed chat attestation is not ready, within the bound", async () => {
+    let arranged: Awaited<ReturnType<typeof arrangeRemoteRestart>> | undefined;
+    const execute = vi.fn(async (): Promise<never> => { throw new Error("A resume without an attested binding must not execute"); });
+    try {
+      arranged = await arrangeRemoteRestart("REVIEWED-CHAT-NOT-READY", { resumeLease: async ({ lease }) => lease, execute });
+      const { f, db, heartbeat, readyAllocation } = arranged;
+      const commentId = randomUUID();
+      const [current] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      await db.update(heartbeatRuns).set({ contextSnapshot: { ...current.contextSnapshot, source: "chat:slack",
+        wakeReason: "issue_commented", wakeCommentId: commentId, wakeCommentIds: [commentId] } })
+        .where(eq(heartbeatRuns.id, f.runId));
+      await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, f.issueId));
+      attestation.calls = 0;
+      attestation.notReady = REVIEWED_CHAT_RESUME_MAX_DEFERRALS + 1;
+      const read = async () => {
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+        const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId));
+        const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+        return { run, coordinator, task };
+      };
+
+      for (let cycle = 1; cycle <= REVIEWED_CHAT_RESUME_MAX_DEFERRALS; cycle++) {
+        const started = Date.now();
+        const { claims } = await heartbeat.recoverNativeRunsAfterRestart(new Date(), [f.runId]);
+        expect(claims).toEqual([expect.objectContaining({ kind: "reattach_remote_runner", runId: f.runId })]);
+        await heartbeat.drainActiveRunExecutions();
+        expect(attestation.calls).toBe(cycle);
+        const { run, coordinator, task } = await read();
+        expect(run).toMatchObject({ status: "running", errorCode: null, error: null,
+          contextSnapshot: expect.objectContaining({ reviewedChatBindingDeferrals: cycle }) });
+        expect(coordinator).toMatchObject({ phase: "retryable_failure", leaseOwner: null, resultId: null,
+          failureCode: NATIVE_REVIEWED_CHAT_BINDING_WAIT });
+        expect(coordinator.nextAttemptAt!.getTime() - started).toBeGreaterThanOrEqual(REVIEWED_CHAT_RESUME_RETRY_MS);
+        expect(task).toMatchObject({ status: "in_review", executionRunId: f.runId });
+        expect(await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, f.runId)))
+          .toEqual(expect.arrayContaining([expect.objectContaining({ eventType: "lifecycle",
+            payload: expect.objectContaining({ retryReasonCode: NATIVE_REVIEWED_CHAT_BINDING_WAIT }) })]));
+        // Not due yet: restart recovery leaves the waiting run alone.
+        expect((await heartbeat.recoverNativeRunsAfterRestart(new Date(), [f.runId])).claims).toEqual([]);
+        // The scheduled re-check becomes due.
+        await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
+          .where(eq(nativeRunFinalizations.runId, f.runId));
+      }
+      // After the bound, the wait stays reportable and ends the run as before.
+      await heartbeat.recoverNativeRunsAfterRestart(new Date(), [f.runId]);
+      await heartbeat.drainActiveRunExecutions();
+      expect(attestation.calls).toBe(REVIEWED_CHAT_RESUME_MAX_DEFERRALS + 1);
+      const { run } = await read();
+      expect(run).toMatchObject({ status: "failed", errorCode: "setup_failed", error: "reviewed_chat_execution_binding_not_ready" });
+      expect(readyAllocation).not.toHaveBeenCalled();
+      expect(execute).not.toHaveBeenCalled();
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.nativeIssueId, f.issueId))).toHaveLength(1);
+    } finally {
+      attestation.notReady = 0;
+      await arranged?.restore();
+    }
+  }, 90_000);
+});
