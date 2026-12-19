@@ -122,6 +122,17 @@ function matchConfigurationLimitPattern(error: unknown, depth = 0): { message: s
   return null;
 }
 
+const COMMAND_JOURNAL_BOUND = /command journal bound exceeded: command_payload_too_large/i;
+
+export function isNativeCommandJournalBound(error: unknown, depth = 0): boolean {
+  if (typeof error === "string") return COMMAND_JOURNAL_BOUND.test(error);
+  if (!error || typeof error !== "object" || depth > 5) return false;
+  const value = error as { cause?: unknown; errors?: unknown; message?: unknown };
+  if (typeof value.message === "string" && COMMAND_JOURNAL_BOUND.test(value.message)) return true;
+  return isNativeCommandJournalBound(value.cause, depth + 1)
+    || (Array.isArray(value.errors) && value.errors.slice(0, 3).some(item => isNativeCommandJournalBound(item, depth + 1)));
+}
+
 export function isNativeRunPayloadTooLarge(error: unknown, depth = 0): boolean {
   return matchConfigurationLimitPattern(error, depth) !== null;
 }
