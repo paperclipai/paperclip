@@ -164,6 +164,64 @@ describe("useConnectionModels OpenRouter refresh", () => {
       provider: "openrouter",
     });
   });
+
+  it("discovers public Boundless models and applies paperclip/ prefix only for OpenCode", async () => {
+    mocks.listConnections.mockReset().mockResolvedValue({
+      currentUserId: "user-1",
+      connections: [
+        {
+          id: "conn-boundless",
+          grantId: "grant-boundless",
+          provider: "openai",
+          method: "api_key",
+          ownership: "shared",
+          isDefault: false,
+          ownerUserId: null,
+          routing: { kind: "boundless", protocol: "chat", auth: "bearer", region: "us", models: [] },
+        },
+      ],
+    });
+    mocks.adapterModels
+      .mockReset()
+      .mockResolvedValue([{ id: "deepseek/deepseek-v4.1-flash-1017", label: "DeepSeek V4.1 Flash 1017" }]);
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const binding: AiConnectionBinding = {
+      mode: "shared",
+      method: "api_key",
+      provider: "openai",
+      connectionId: "conn-boundless",
+      grantId: "grant-boundless",
+    };
+    let opencodeModels: ReturnType<typeof useConnectionModels> | undefined;
+    let claudeModels: ReturnType<typeof useConnectionModels> | undefined;
+
+    function Probe() {
+      opencodeModels = useConnectionModels("company-1", binding, "opencode_local");
+      claudeModels = useConnectionModels("company-1", binding, "claude_local");
+      return null;
+    }
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Probe />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(opencodeModels?.models).toEqual([
+        { id: "paperclip/deepseek/deepseek-v4.1-flash-1017", label: "DeepSeek V4.1 Flash 1017" },
+      ]);
+      expect(claudeModels?.models).toEqual([
+        { id: "deepseek/deepseek-v4.1-flash-1017", label: "DeepSeek V4.1 Flash 1017" },
+      ]);
+    });
+    expect(mocks.adapterModels).toHaveBeenCalledWith("company-1", "opencode_local", {
+      provider: "boundless",
+    });
+  });
 });
 
 describe("resolveModelForAiConnectionChange", () => {

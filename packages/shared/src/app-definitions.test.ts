@@ -280,12 +280,35 @@ describe("AppDefinition catalog", () => {
   it("validates all Wave 1 definitions", () =>
     expect(() => appDefinitionsSchema.parse(APP_DEFINITIONS)).not.toThrow());
   it("lists model providers as regular tagged catalog entries", () => {
-    const slugs = ["openai", "anthropic", "openrouter", "xai", "antigravity", "github-copilot", "bedrock", "responses-api", "messages-api", "chat-completions-api", "local"];
+    const slugs = ["openai", "anthropic", "openrouter", "boundless", "xai", "antigravity", "github-copilot", "bedrock", "responses-api", "messages-api", "chat-completions-api", "local"];
     expect(APP_STORE_DEFINITIONS.filter(app => app.tags?.includes("model-provider")).map(app => app.slug).sort()).toEqual(slugs.sort());
     for (const slug of slugs) {
       const app = APP_STORE_DEFINITIONS.find(app => app.slug === slug)!;
       expect(app.methods.some(method => method.purpose === "ai" && method.transport === "runtime_auth")).toBe(true);
     }
+  });
+
+  it("offers Boundless as a first-class AI connector with light/dark artwork and routing preset", () => {
+    const boundless = getAppStoreDefinition("boundless")!;
+    expect(boundless).toBeTruthy();
+    expect(boundless.name).toBe("Boundless");
+    expect(boundless.categories).toEqual(["ai"]);
+    expect(boundless.branding).toEqual({
+      logoUrl: "/brands/apps/boundless.svg",
+      darkLogoUrl: "/brands/apps/boundless-dark.svg",
+    });
+    expect(boundless.urlPatterns).toEqual(["https://api.inference.boundless.network/*"]);
+    expect(boundless.methods).toHaveLength(1);
+    expect(boundless.methods[0]).toMatchObject({
+      key: "ai-api_key",
+      purpose: "ai",
+      transport: "runtime_auth",
+      auth: "api_key",
+      ai: { provider: "openai", method: "api_key" },
+      keyPlacement: { location: "env", name: "BOUNDLESS_API_KEY" },
+    });
+    expect(aiConnectionCatalogSlug("openai", { kind: "boundless", protocol: "chat" })).toBe("boundless");
+    expect(aiProviderSetupPreset("boundless")).toEqual({ provider: "boundless" });
   });
 
   it("contains every established provider plus the reviewed self-serve catalog", () => {
@@ -971,7 +994,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(318);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(319);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
