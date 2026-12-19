@@ -3,13 +3,11 @@ import {
   agents,
   companyMemberships,
   recordColumns,
-  recordDatabasePermissions,
   recordDatabases,
   recordRelations,
   records,
   type CompanyRecordRow,
   type RecordColumnRow,
-  type RecordDatabasePermissionRow,
   type RecordDatabaseRow,
 } from "@paperclipai/db";
 import type {
@@ -24,6 +22,7 @@ import {
   evaluateEffectivePermissions,
   isUuid,
   loadDatabasePermissionRows,
+  loadDatabasePermissionRowsByDatabaseIds,
   RecordGenerationConflictError,
   RecordPropertiesValidationError,
   type DbOrTx,
@@ -280,6 +279,33 @@ export async function resolveTargetRecordIdsInTx(params: {
   return resolvedIds;
 }
 
+type CrossDbRelationAccessMode = "none" | "assert_read" | "evaluate_read";
+
+function classifyCrossDbRelationAccess(
+  col: RecordColumnRow | undefined,
+  op: RecordRelationInputOperation,
+  actor: RecordServiceActor | undefined,
+): CrossDbRelationAccessMode {
+  if (!actor || !col || col.kind !== "relation" || !col.relationTargetDatabaseId) {
+    return "none";
+  }
+  if (col.relationTargetDatabaseId === col.databaseId) {
+    return "none";
+  }
+  const hasOutgoingTargetLookup =
+    (op.mode === "replace" && op.targets.length > 0) ||
+    (op.mode === "patch" && op.add.length > 0);
+  const hasNonUuidRemovalLookup =
+    op.mode === "patch" && op.remove.some((r) => !isUuid(r.trim()));
+  if (hasOutgoingTargetLookup || hasNonUuidRemovalLookup) {
+    return "assert_read";
+  }
+  if (op.mode === "patch" && op.remove.length > 0) {
+    return "evaluate_read";
+  }
+  return "none";
+}
+
 export async function applyRelationOperationsInTx(params: {
   tx: DbOrTx;
   companyId: string;
@@ -293,31 +319,23 @@ export async function applyRelationOperationsInTx(params: {
   if (entries.length === 0) return;
 
   const colById = new Map(activeColumns.map((c) => [c.id, c]));
-
-  const crossDbTargetIds = actor
-    ? [
-        ...new Set(
-          entries.flatMap(([columnId, op]) => {
-            const col = colById.get(columnId);
-            if (!col || col.kind !== "relation" || !col.relationTargetDatabaseId) {
-              return [];
-            }
-            if (col.relationTargetDatabaseId === col.databaseId) {
-              return [];
-            }
-            const needsPermCheck =
-              (op.mode === "replace" && op.targets.length > 0) ||
-              (op.mode === "patch" && (op.add.length > 0 || op.remove.length > 0));
-            return needsPermCheck ? [col.relationTargetDatabaseId] : [];
-          }),
-        ),
-      ]
-    : [];
+  const entryAccessModes = entries.map(([columnId, op]) =>
+    classifyCrossDbRelationAccess(colById.get(columnId), op, actor),
+  );
+  const crossDbTargetIds = [
+    ...new Set(
+      entries.flatMap(([columnId], idx) => {
+        if (entryAccessModes[idx] === "none") return [];
+        const targetDbId = colById.get(columnId)?.relationTargetDatabaseId;
+        return targetDbId ? [targetDbId] : [];
+      }),
+    ),
+  ];
 
   const targetDbById = new Map<string, RecordDatabaseRow>();
-  const targetPermRowsByDbId = new Map<string, RecordDatabasePermissionRow[]>();
+  let targetPermRowsByDbId = new Map<string, Awaited<ReturnType<typeof loadDatabasePermissionRows>>>();
   if (crossDbTargetIds.length > 0) {
-    const [targetDbRows, targetPermRows] = await Promise.all([
+    const [targetDbRows, loadedPermRowsByDbId] = await Promise.all([
       tx
         .select()
         .from(recordDatabases)
@@ -327,34 +345,16 @@ export async function applyRelationOperationsInTx(params: {
             inArray(recordDatabases.id, crossDbTargetIds),
           ),
         ),
-      tx
-        .select()
-        .from(recordDatabasePermissions)
-        .where(
-          and(
-            eq(recordDatabasePermissions.companyId, companyId),
-            inArray(recordDatabasePermissions.databaseId, crossDbTargetIds),
-          ),
-        )
-        .orderBy(
-          asc(recordDatabasePermissions.principalType),
-          asc(recordDatabasePermissions.principalId),
-        ),
+      loadDatabasePermissionRowsByDatabaseIds(tx, companyId, crossDbTargetIds),
     ]);
     for (const row of targetDbRows) {
       targetDbById.set(row.id, row);
     }
-    for (const row of targetPermRows) {
-      const list = targetPermRowsByDbId.get(row.databaseId);
-      if (list) {
-        list.push(row);
-      } else {
-        targetPermRowsByDbId.set(row.databaseId, [row]);
-      }
-    }
+    targetPermRowsByDbId = loadedPermRowsByDbId;
   }
 
-  for (const [columnId, op] of entries) {
+  for (let entryIdx = 0; entryIdx < entries.length; entryIdx += 1) {
+    const [columnId, op] = entries[entryIdx]!;
     const col = colById.get(columnId);
     if (!col || col.kind !== "relation" || !col.relationTargetDatabaseId) {
       throw badRequest(`Invalid relation column "${columnId}"`);
@@ -415,24 +415,24 @@ export async function applyRelationOperationsInTx(params: {
           )
           .orderBy(asc(recordRelations.toPosition), asc(recordRelations.createdAt));
 
-    const hasOutgoingTargetLookup =
-      (op.mode === "replace" && op.targets.length > 0) ||
-      (op.mode === "patch" && op.add.length > 0);
-    const hasNonUuidRemovalLookup =
-      op.mode === "patch" && op.remove.some((r) => !isUuid(r.trim()));
-
+    const accessMode = entryAccessModes[entryIdx]!;
     let canReadTargetDatabase = true;
-    if (actor && col.relationTargetDatabaseId !== col.databaseId) {
+    if (accessMode !== "none") {
       const targetDb = targetDbById.get(col.relationTargetDatabaseId);
       if (targetDb) {
-        const permRows = targetPermRowsByDbId.get(targetDb.id) ?? [];
-        if (hasOutgoingTargetLookup || hasNonUuidRemovalLookup) {
-          await assertDatabasePermission(tx, targetDb, actor, "read", permRows);
-        } else if (op.mode === "patch" && op.remove.length > 0) {
+        const targetPermRows = targetPermRowsByDbId.get(targetDb.id);
+        if (targetPermRows === undefined) {
+          throw new Error(
+            `Missing preloaded permission rows for relation target database "${targetDb.id}"`,
+          );
+        }
+        if (accessMode === "assert_read") {
+          await assertDatabasePermission(tx, targetDb, actor, "read", targetPermRows);
+        } else {
           canReadTargetDatabase = evaluateEffectivePermissions(
             actor,
             targetDb,
-            permRows,
+            targetPermRows,
           ).read;
         }
       }
