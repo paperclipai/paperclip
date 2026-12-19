@@ -2416,9 +2416,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         // One count per view for the switch, the Unassigned banner and the shared
         // badge. Counted before the view, date and queue
         // filters and pagination, so every surface reads the same numbers. The
-        // three audience views and Everyone skip the cards this person archived,
-        // snoozed or that are stale (the desk files stale cards separately); the
-        // Archived tab counts exactly the archived or snoozed ones. Only For
+        // three audience views and Everyone skip the cards this person archived
+        // or snoozed; the Archived tab counts exactly those. Only For
         // you is the badge. Each obligation counts once, as its lead.
         for (const item of summaryItems) {
           if (summaryLeadOf(item) !== item) continue;

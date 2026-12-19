@@ -35,7 +35,6 @@ export type DismissalState = {
 
 export type AttentionAudienceInput = {
   issueId: string | null;
-  /** Linked issue status when the caller already has it without IssueAudienceContext. */
   issueStatus?: string | null;
   addresseeUserId?: string | null;
   requestedByUserId?: string | null;
@@ -561,9 +560,6 @@ export function resolveAttentionItemAudienceState(params: {
 }): boolean {
   const { item, input, ctx, change, audienceConfig, userId, now } = params;
   const audience = resolveAttentionAudience(input, ctx, audienceConfig);
-  // View counts exclude stale cards in summary reads too, so resolve stale
-  // without IssueAudienceContext by falling back to the issue status the
-  // source lane already loaded.
   item.stale = resolveAttentionStale({
     sourceKind: item.sourceKind,
     issueStatus: ctx?.issueStatus ?? input.issueStatus ?? item.relatedIssue?.status

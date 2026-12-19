@@ -1399,8 +1399,6 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
       });
 
       // c) Human-owned blocker card for SCOTT blocked by a PRIVATE issue owned only by DOTTA.
-      // Recent so the blocked card stays current; a 30-day-old card is stale and
-      // leaves the badge and view counts.
       const blockedTransitionAt = new Date(Date.now() - 60_000);
       const [scottBlockedIssue] = await db.insert(issues).values({
         id: randomUUID(),
