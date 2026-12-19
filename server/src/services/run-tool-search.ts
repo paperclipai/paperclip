@@ -85,7 +85,10 @@ export async function searchRunPage(
     return { error: "run_search_arguments_invalid" } as const;
   }
   const query = input.query.trim();
-  const terms = [...new Set(query.toLowerCase().split(/\s+/).filter(Boolean))].sort();
+  // Match the gateway suffix (pull-request-read) and upstream name (pull_request_read)
+  // with the same terms as a word search. Keep separator-only input distinct from browsing.
+  const words = query.toLowerCase().split(/[\s_-]+/).filter(Boolean);
+  const terms = query && !words.length ? [query] : [...new Set(words)].sort();
   const cursorCodec = discoveryCodec(secret, session, "cursor");
   const refCodec = discoveryCodec(secret, session, "operation");
   const directRef = input.directToolRefs?.get(query);
