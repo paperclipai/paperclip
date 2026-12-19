@@ -10,7 +10,7 @@ import { isCsvFile } from "@/lib/csv-preview";
 import { isHtmlPreview } from "@/lib/html-preview";
 import { isMarkdownAttachment } from "@/lib/issue-attachments";
 import { isPatchFile } from "@/lib/patch";
-import { loadAttachmentText } from "@/lib/text-preview";
+import { loadAttachmentText, textPreviewMaxBytes } from "@/lib/text-preview";
 
 export type ArtifactPreviewKind = "media" | "text";
 
@@ -33,9 +33,10 @@ const artifactKey = (artifact: CompanyArtifact) => `${artifact.source}:${artifac
 
 function TextFilePreview({ artifact, name }: { artifact: CompanyArtifact; name: string }) {
   const contentPath = artifact.contentPath ?? "";
+  const maxBytes = textPreviewMaxBytes(artifact.contentType, name);
   const content = useQuery({
     queryKey: ["artifact-text-preview", artifact.source, artifact.id, artifact.updatedAt],
-    queryFn: ({ signal }) => loadAttachmentText(contentPath, signal),
+    queryFn: ({ signal }) => loadAttachmentText(contentPath, signal, maxBytes),
   });
   const view = useQueryView(content);
   if (view.kind === "error") {
