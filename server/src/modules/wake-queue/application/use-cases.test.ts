@@ -293,6 +293,42 @@ describe("releaseIssueExecution", () => {
   });
 
   it.each([
+    { label: "a future monitor time", offsetMs: 30 * 60_000, cancelled: true },
+    { label: "a past monitor time", offsetMs: -60_000, cancelled: false },
+    { label: "no monitor", offsetMs: null, cancelled: false },
+    { label: "a future monitor time and merged comments", offsetMs: 30 * 60_000, cancelled: false, merged: true },
+    { label: "a future monitor time and dead queued comments", offsetMs: 30 * 60_000, cancelled: true, queued: "dead" },
+    { label: "a future monitor time and live queued comments", offsetMs: 30 * 60_000, cancelled: false, queued: "live" },
+  ])("handles a parked monitor wake when the issue has $label", async ({ offsetMs, cancelled, merged, queued }) => {
+    const now = new Date("2026-12-10T00:00:00Z");
+    const monitorNextCheckAt = offsetMs === null ? null : new Date(now.getTime() + offsetMs);
+    const queue = [wakeCandidate({
+      id: "monitor-wake", reason: "issue_monitor_due", wakeReason: "issue_monitor_due",
+      ...(merged ? { deferredCommentIds: ["comment-1"] } : {}),
+      ...(queued ? { queuedCommentIds: ["comment-2"] } : {}),
+    })];
+    const transaction = createFakeTransaction({
+      findNextDeferredWake: vi.fn(async () => queue.shift() ?? null),
+      ...(queued === "live" ? { getQueuedCommentLiveness: vi.fn(async () => ({ liveNonSelfCommentIds: ["comment-2"], containedSelfAuthoredComment: false })) } : {}),
+    });
+    const release = createReleaseIssueExecution({
+      issueLock: createFakeIssueLock(createFakeHost(), transaction, { ...ISSUE, monitorNextCheckAt }),
+      recovery: createFakeRecovery(),
+    });
+    const result = await release({ companyId: RUN.companyId, runId: RUN.id, now });
+    if (cancelled) {
+      expect(transaction.cancelDeferredWake).toHaveBeenCalledWith(expect.objectContaining({
+        wakeId: "monitor-wake", reason: "Monitor was re-armed for a later time",
+      }));
+      expect(transaction.finalizePromotedWake).not.toHaveBeenCalled();
+      expect(result.outcome.kind).not.toBe("promoted");
+    } else {
+      expect(transaction.cancelDeferredWake).not.toHaveBeenCalled();
+      expect(result.outcome.kind).toBe("promoted");
+    }
+  });
+
+  it.each([
     { agentId: ISSUE.assigneeAgentId!, wakeReason: "issue_commented", preservesIndependentContinuation: false, authorizedFailedChatRetry: false },
     { agentId: "mentioned-agent", wakeReason: "issue_comment_mentioned", preservesIndependentContinuation: false, authorizedFailedChatRetry: false },
     { agentId: "interaction-agent", wakeReason: "issue_commented", preservesIndependentContinuation: true, authorizedFailedChatRetry: false },
