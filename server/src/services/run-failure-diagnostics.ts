@@ -66,6 +66,12 @@ export interface RunFailureReportOptions {
    */
   projectAuthCheckRetry?: "pending" | "scheduled" | "not_scheduled";
   /**
+   * The bounded retry decision for a replacement run refused because a prior
+   * plugin Runner task lease is still in `pending_cleanup`, with the same
+   * `pending` handshake.
+   */
+  pluginTaskCleanupRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
    * The `runner_revision_wait` decision for a typed `runner_revision_mismatch`
    * (the remote Runner host is still updating), from setup or a pre-turn native
    * failure, with the same `pending` handshake.
