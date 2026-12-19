@@ -6398,6 +6398,8 @@ function createSecretService(db: Db | DbTransaction) {
 
     remove: removeSecretInternal,
 
+    listAdapterSchemaSecretFieldKeys,
+
     normalizeAdapterConfigForPersistence: async (
       companyId: string,
       adapterConfig: Record<string, unknown>,
