@@ -1423,6 +1423,41 @@ async function retireWarmPredecessor(
 
 export const warmRetirementDirectoryWait = { timeoutMs: 300_000, pollMs: 1_000 };
 
+export const postTurnInstructionDirectoryWait = {
+  timeoutMs: 30_000,
+  initialDelayMs: 100,
+  maxDelayMs: 2_000,
+};
+
+async function waitForPostTurnAgentDirectoryOperation<T>(operation: () => Promise<T>): Promise<T> {
+  const deadline = Date.now() + postTurnInstructionDirectoryWait.timeoutMs;
+  let delayMs = Math.max(1, postTurnInstructionDirectoryWait.initialDelayMs);
+  for (;;) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!(error instanceof AgentDirectoryOperationBusyError)) throw error;
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0 || delayMs > remainingMs) throw error;
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+      delayMs = Math.min(delayMs * 2, Math.max(delayMs, postTurnInstructionDirectoryWait.maxDelayMs));
+    }
+  }
+}
+
+function formatRemoteArtifactVerificationError(
+  stage: string,
+  result: { exitCode: number | null; timedOut?: boolean; signal?: string | null; stderr?: string },
+  detail?: string,
+): string {
+  const parts = [`exitCode=${result.exitCode ?? "null"}`, `timedOut=${result.timedOut === true}`];
+  if (result.signal) parts.push(`signal=${result.signal}`);
+  const stderr = typeof result.stderr === "string" ? result.stderr.trim().replace(/\s+/g, " ") : "";
+  if (stderr) parts.push(`stderr=${stderr.slice(0, 240)}`);
+  const reason = detail ? `${detail} (${parts.join("; ")})` : parts.join("; ");
+  return `runner_remote_artifact_verification_failed: ${stage} check failed (${reason})`;
+}
+
 /**
  * An owner whose retirement stayed unproven lives only in its own sandbox,
  * which its successor's attempt left for cleanup. A run on a different sandbox
@@ -10520,6 +10555,10 @@ async function releaseWarmNativeSession(
       await closeWarmNativeSession(entry, entry.closeOnReleaseReason);
       forgetWarmNativeSession(sessionId, entry);
     } catch (error) {
+      if (error instanceof AgentDirectoryOperationBusyError) {
+        armWarmNativeSessionIdleTimer(sessionId, entry, agentDirectoryBusyRetryDelayMs());
+        return;
+      }
       if (requireCleanClose) throw error;
     } finally { entry.busy = false; }
     return;
@@ -10615,6 +10654,8 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === "native_event_replay_conflict" ||
     sourceFailureCode === "runner_remote_provider_artifact_incompatible" ||
     sourceFailureCode === "runner_remote_artifact_platform_mismatch" ||
+    sourceFailureCode === "runner_remote_codex_artifact_unavailable" ||
+    sourceFailureCode === "runner_remote_artifact_verification_failed" ||
     sourceFailureCode === "runner_remote_provider_verification_unavailable" && !options.freshBootstrap ||
     sourceFailureCode === "native_provider_terminal_failed" ||
     sourceFailureCode === NATIVE_PROVIDER_STATE_INCOMPATIBLE ||
@@ -10901,6 +10942,8 @@ function classifyNativeSessionFailure(
   | "native_adopted_runner_authentication_timeout"
   | "runner_remote_provider_artifact_incompatible"
   | "runner_remote_artifact_platform_mismatch"
+  | "runner_remote_codex_artifact_unavailable"
+  | "runner_remote_artifact_verification_failed"
   | "runner_remote_provider_launch_unprepared"
   | "runner_remote_provider_verification_unavailable"
   | "provider_process_exited"
@@ -11032,6 +11075,12 @@ function classifyNativeSessionFailure(
   }
   if (/runner_remote_artifact_platform_mismatch/i.test(message)) {
     return "runner_remote_artifact_platform_mismatch";
+  }
+  if (/runner_remote_codex_artifact_unavailable/i.test(message)) {
+    return "runner_remote_codex_artifact_unavailable";
+  }
+  if (/runner_remote_artifact_verification_failed/i.test(message)) {
+    return "runner_remote_artifact_verification_failed";
   }
   if (/runner_remote_provider_verification_unavailable/i.test(message)) {
     return "runner_remote_provider_verification_unavailable";
@@ -16726,11 +16775,21 @@ async function executePaperclipNativeSessionAttempt(
       let collectInstructions: boolean;
       try {
         collectInstructions = Boolean(instructionCopy && ownedSession?.ownerToken === warmSessionOwnerToken &&
-          (instructionCopy.checkpointWarm ? !await timeController("instruction_checkpoint", () => instructionCopy.checkpointWarm!()) : await timeController("instruction_changes", () => instructionCopy.hasChanges())));
+          (instructionCopy.checkpointWarm
+            ? !await timeController("instruction_checkpoint", () => waitForPostTurnAgentDirectoryOperation(() => instructionCopy.checkpointWarm!()))
+            : await timeController("instruction_changes", () => instructionCopy.hasChanges())));
       } catch (error) {
-        await releaseWarmNativeSession(warmSessionId, warmSessionOwnerToken, lifecyclePolicy.idleTimeoutMs, true)
-          .catch(() => undefined);
-        throw error;
+        if (error instanceof AgentDirectoryOperationBusyError) {
+          logger.warn(
+            { runId: input.execution.binding.runId, issueId: input.execution.binding.issueId },
+            "Post-turn agent directory checkpoint remained busy after bounded wait; retiring warm session for deferred collection",
+          );
+          collectInstructions = true;
+        } else {
+          await releaseWarmNativeSession(warmSessionId, warmSessionOwnerToken, lifecyclePolicy.idleTimeoutMs, true)
+            .catch(() => undefined);
+          throw error;
+        }
       }
       const collectedByOwner = ownedSession?.instructionCopy?.collectStopped === instructionCopy?.collectStopped
         || ownedSession?.instructionWorkingCopy?.collectStopped === instructionCopy?.collectStopped;
@@ -16830,7 +16889,20 @@ async function executePaperclipNativeSessionAttempt(
       } else await timeController("warm_release", () => releaseWarmNativeSession(
         warmSessionId, warmSessionOwnerToken, lifecyclePolicy.idleTimeoutMs, !retainSession,
       ));
-      if (collectInstructions && !collectedByOwner) await timeController("instruction_collection", () => instructionCopy!.collectStopped());
+      if (collectInstructions && !collectedByOwner) {
+        try {
+          await timeController("instruction_collection", () => waitForPostTurnAgentDirectoryOperation(() => instructionCopy!.collectStopped()));
+        } catch (error) {
+          if (error instanceof AgentDirectoryOperationBusyError) {
+            logger.warn(
+              { runId: input.execution.binding.runId, issueId: input.execution.binding.issueId },
+              "Post-turn stopped agent directory collection remained busy after bounded wait; deferring to recovery sweep",
+            );
+          } else {
+            throw error;
+          }
+        }
+      }
     }
     assertControllerActive();
     if (
@@ -19744,13 +19816,17 @@ async function prepareRemoteExternalRunner({ input, target, runner, root, identi
       await stageRemoteRunnerFile({ target, runner, sourcePath: runnerBinary, targetPath: remoteBinary, mode: 0o700 });
     }
     const metadata = await runner.execute({ command: remoteBinary, args: ["--build-metadata"], bypassSession: true, timeoutMs: 30000 });
-    if (metadata.exitCode !== 0 || metadata.timedOut) throw new Error("runner_remote_artifact_verification_failed");
+    if (metadata.exitCode !== 0 || metadata.timedOut) throw new Error(formatRemoteArtifactVerificationError("build metadata", metadata));
     assertRemoteRunnerBuildMetadata(JSON.parse(metadata.stdout), requiredMode, muse ? "muse_external_v1" : input.execution.provider.kind === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp");
     const checksum = await runner.execute({ command: "sh", args: ["-c",
       'if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi', "paperclip-dot-artifact", remoteBinary],
       bypassSession: true, timeoutMs: 10000 });
     if (checksum.exitCode !== 0 || checksum.timedOut || `sha256:${checksum.stdout.trim().split(/\s+/)[0]}` !== artifact.digest) {
-      throw new Error("runner_remote_artifact_verification_failed");
+      throw new Error(formatRemoteArtifactVerificationError(
+        "checksum",
+        checksum,
+        checksum.exitCode === 0 && !checksum.timedOut ? "digest mismatch" : undefined,
+      ));
     }
   };
   const readProviderState = async () => {
@@ -23201,7 +23277,7 @@ export function createRemoteNativeArtifactPreparation(input: {
         cwd: remoteTarget.remoteCwd, bypassSession: true, timeoutMs: 30_000 });
     }
     if (metadataResult.exitCode !== 0 || metadataResult.timedOut) {
-      throw new Error("runner_remote_artifact_verification_failed");
+      throw new Error(formatRemoteArtifactVerificationError("build metadata", metadataResult));
     }
     let metadata: Record<string, unknown>;
     try {
