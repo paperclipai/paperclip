@@ -11,6 +11,7 @@ export interface RunWorkMark {
 
 export interface RunForIssue {
   runId: string;
+  confirmationInteractionId?: string | null;
   workPreview?: RunWorkMark[];
   execution?: ExecutionProjection | null;
   runtimeMode?: "legacy" | "native";

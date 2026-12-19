@@ -46,6 +46,7 @@ function getInFlightRecentActivityMap(queryClient: QueryClient) {
 
 export interface RecentIssueRunWindow {
   runs: RunForIssue[];
+  recentRuns?: RunForIssue[];
   /**
    * Bounded list of full `RunForIssue` records returned by `/runs?view=recent`
    * or `chat-bootstrap` that are omitted from `runs` for the disclosure UI.
@@ -219,7 +220,7 @@ export async function fetchRecentIssueRunWindow(
     if (freshAlias) return freshAlias;
   }
   const requestOptions = options.signal ? { signal: options.signal } : undefined;
-  let recent: RunForIssue[] = await fetchWithAliasInFlightDedupe(
+  const recentAnswer: RunForIssue[] = await fetchWithAliasInFlightDedupe(
     queryClient,
     getInFlightRecentRunsMap(queryClient),
     issueRef,
@@ -240,6 +241,7 @@ export async function fetchRecentIssueRunWindow(
     { signal: options.signal, skipJoin: Boolean(state?.isInvalidated) },
   );
   if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
+  let recent = recentAnswer;
   let previous = previousWindow?.runs ?? [];
   let previousOmitted = previousWindow?.omittedRecentRuns ?? [];
   const previousKnown = [...previous, ...previousOmitted];
@@ -264,6 +266,7 @@ export async function fetchRecentIssueRunWindow(
     previous,
     reconciledFullHistory ? false : previousWindow?.hasEarlierRuns === true,
     reconciledFullHistory ? null : previousWindow?.earlierRun,
+    recentAnswer,
     previousOmitted,
   );
 }
@@ -277,6 +280,7 @@ export function buildRecentIssueRunWindow(
   previous: RunForIssue[] = [],
   previouslyHadEarlierRuns = false,
   previousEarlierRun?: RecentIssueRunWindow["earlierRun"],
+  recentAnswer: RunForIssue[] | null = recent,
   previousOmitted: readonly RunForIssue[] = [],
 ): RecentIssueRunWindow {
   // The second row refreshes a just-finished predecessor. Start with only
@@ -295,6 +299,7 @@ export function buildRecentIssueRunWindow(
   const omittedRecentRuns = [...omittedById.values()].slice(0, MAX_OMITTED_RECENT_RUNS);
   const window: RecentIssueRunWindow = {
     runs,
+    ...(recentAnswer && recentAnswer.length <= 2 ? { recentRuns: recentAnswer } : {}),
     ...(omittedRecentRuns.length > 0 ? { omittedRecentRuns } : {}),
     // A first run is already visible. The disclosure needs evidence of an
     // omitted run, and must retain that evidence as later turns arrive.

@@ -27,6 +27,7 @@ import {
   heartbeatRuns,
   workspaceRestoreFailureCodesSql,
   issueComments,
+  issueThreadInteractions,
   issueDocuments,
   issues,
   issueWorkProducts,
@@ -448,6 +449,32 @@ export function activityService(db: Db) {
     ReadonlyMap<string, Awaited<ReturnType<typeof executionProjectionsForRuns>> extends Map<string, infer V> ? V : never>
   >;
 
+  const confirmationInteractionIdForIssues = (companyId: string, issueIds: readonly string[], targetIssueId: SQL) =>
+    sql<string | null>`case when ${heartbeatRuns.issueId} = ${targetIssueId} then (
+      select coalesce(jsonb_object_agg(linked.run_id::text, linked.interaction_id), '{}'::jsonb)
+      from (
+        select candidate.run_id, candidate.interaction_id
+        from (
+          select hr.id as run_id, hr.issue_id, hr.context_snapshot ->> 'interactionId' as interaction_id,
+            count(*) over (partition by hr.issue_id, hr.context_snapshot ->> 'interactionId') as copies
+          from ${heartbeatRuns} hr
+          where hr.company_id = ${companyId}::uuid
+            and ${issueIds.length === 1 ? sql`hr.issue_id = ${issueIds[0]}::uuid` : sql`hr.issue_id = any(${sql.param([...issueIds])}::uuid[])`}
+            and hr.context_snapshot ->> 'issueId' = hr.issue_id::text
+            and hr.context_snapshot ->> 'source' = 'issue.interaction.accept'
+            and hr.context_snapshot ->> 'interactionKind' = 'request_confirmation'
+            and hr.context_snapshot ->> 'interactionStatus' = 'accepted'
+        ) candidate
+        inner join ${issueThreadInteractions} ci
+          on ci.id = case when candidate.interaction_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+              then candidate.interaction_id::uuid end
+            and ci.company_id = ${companyId}::uuid and ci.issue_id = candidate.issue_id
+            and ci.kind = 'request_confirmation' and ci.status = 'accepted'
+            and ci.continuation_policy in ('wake_assignee', 'wake_assignee_on_accept')
+        where candidate.copies = 1
+      ) linked
+    ) ->> ${heartbeatRuns.id}::text end`;
+
   const runProjectionRestColumns = (viewerUserId: string | null) => ({
     workPreview: runWorkPreview, runtimeMode: heartbeatRuns.runtimeMode,
     wakeupRequestId: heartbeatRuns.wakeupRequestId, status: heartbeatRuns.status, agentId: heartbeatRuns.agentId,
@@ -481,7 +508,9 @@ export function activityService(db: Db) {
   const sampleProjectedRunSelect = (viewerUserId: string | null) =>
     db.select({ runId: heartbeatRuns.id, ...runProjectionRestColumns(viewerUserId) }).from(heartbeatRuns)
       .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)));
-  type ProjectedRunRow = Awaited<ReturnType<typeof sampleProjectedRunSelect>>[number];
+  type ProjectedRunRow = Awaited<ReturnType<typeof sampleProjectedRunSelect>>[number] & {
+    confirmationInteractionId: string | null;
+  };
 
   async function queryEnvironmentLeasesForRuns(companyId: string, runIds: string[]) {
     return await db.select({
@@ -866,6 +895,7 @@ export function activityService(db: Db) {
         .select({
           runId: heartbeatRuns.id,
           ...runProjectionRestColumns(viewerUserId),
+          confirmationInteractionId: confirmationInteractionIdForIssues(companyId, [issueId], sql`${issueId}::uuid`),
         })
         .from(heartbeatRuns)
         .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
@@ -910,6 +940,7 @@ export function activityService(db: Db) {
         .select({
           runId: heartbeatRuns.id,
           ...runProjectionRestColumns(viewerUserId),
+          confirmationInteractionId: confirmationInteractionIdForIssues(companyId, validIssueIds, sql`matched_runs.target_issue_id::uuid`),
           targetIssueId: sql<string>`matched_runs.target_issue_id`.as("target_issue_id"),
         })
         .from(heartbeatRuns)

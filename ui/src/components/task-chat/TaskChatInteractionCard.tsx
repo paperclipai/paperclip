@@ -17,6 +17,7 @@ import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { markdownToPlainText } from "@/lib/markdown-plain-text";
 import type { TaskChatInteractionItem } from "./task-chat-model";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
+import { ConfirmationContinuationStatus, hasConfirmationContinuation } from "@/components/ConfirmationContinuationStatus";
 
 const welcomeChoicePayload = onboardingWelcomeQuestionPayload();
 
@@ -64,6 +65,9 @@ export function TaskChatInteractionCard({
   // shows the same interaction at the same time, so it carries only the data
   // attribute: a DOM id must stay unique.
   const anchorId = presentation === "takeover" ? undefined : `interaction-${interaction.id}`;
+  const continuationStatus = hasConfirmationContinuation(interaction)
+    ? <ConfirmationContinuationStatus cardId={interaction.id} />
+    : null;
   // A routine offer follows the agent's completion message in the timeline;
   // it never takes over the composer.
   if (interaction.kind === "suggest_routine") {
@@ -118,7 +122,10 @@ export function TaskChatInteractionCard({
             <Button className="ml-auto" size="sm" variant="outline" disabled={!onReviewRequest} onClick={() => onReviewRequest?.(interaction.id)}>Review request</Button>
           </div>
         ) : (
-          <IssueThreadInteractionCard interaction={interaction} {...cardProps} />
+          <>
+            <IssueThreadInteractionCard interaction={interaction} {...cardProps} />
+            {continuationStatus}
+          </>
         )}
       </div>
     );
@@ -201,7 +208,7 @@ export function TaskChatInteractionCard({
     return (
       <div
         id={anchorId} data-interaction-id={interaction.id}
-        className="w-full space-y-2"
+        className="flex w-full flex-col gap-2"
         data-testid="task-chat-interaction"
       >
         {resolvedPlanMatchesDocument && showPlanPreview && planDocument ? (
@@ -218,6 +225,7 @@ export function TaskChatInteractionCard({
           draftKey={draftKey}
           {...cardProps}
         />
+        {continuationStatus}
       </div>
     );
   }
@@ -225,7 +233,7 @@ export function TaskChatInteractionCard({
     return (
       <div
         id={anchorId} data-interaction-id={interaction.id}
-        className="tc-enter-bubble w-full"
+        className="tc-enter-bubble flex w-full flex-col gap-1"
         data-testid="task-chat-interaction"
       >
         <TaskChatCompactInteractionCard
@@ -236,6 +244,7 @@ export function TaskChatInteractionCard({
           draftKey={draftKey}
           {...cardProps}
         />
+        {continuationStatus}
       </div>
     );
   }
