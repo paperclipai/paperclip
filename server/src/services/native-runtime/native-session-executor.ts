@@ -10700,6 +10700,43 @@ export const NATIVE_PROVIDER_SESSION_CLOSED_ACTION =
 const RUNNER_PROVIDER_SESSION_CLOSED = "provider_session_closed";
 
 export const NATIVE_HARNESS_STATE_MISMATCH = "runner_harness_state_mismatch";
+
+/**
+ * Builds the error thrown when `remoteWarmRecovery` fails to adopt the idle
+ * warm Runner (`recoverSession` returned `{ recovered: false }`).
+ *
+ * When reusing the predecessor's sandbox (`!portableSourceTaskId`), the prior
+ * run was already proven succeeded/committed/settled and the current run has
+ * started no provider work. Wrapping in `NativePredecessorRetirementUnprovenError`
+ * triggers the bounded fresh-sandbox fallback instead of looping on the same
+ * reused sandbox in `native_session_interrupted`. Portable moves already run on
+ * a fresh sandbox and fail deterministically without replacing the sandbox.
+ */
+export function createRemoteWarmSessionUnprovenError(
+  recovery: Pick<RemoteWarmSessionRecovery, "identity" | "portableSourceTaskId" | "remote">,
+  recovered?: { reason?: string; failureClass?: string; cause?: unknown } | null,
+): Error {
+  const cause = recovered?.cause !== undefined
+    ? recovered.cause
+    : typeof recovered?.reason === "string" && recovered.reason.trim()
+      ? new Error(recovered.reason.trim())
+      : undefined;
+  const refusal = new Error(
+    "runner_state_identity_mismatch: remote_warm_session_unproven",
+    cause !== undefined ? { cause } : undefined,
+  );
+  if (!recovery.portableSourceTaskId && recovery.remote.providerLeaseId) {
+    return new NativePredecessorRetirementUnprovenError(
+      recovery.identity.runId ?? null,
+      recovery.remote.providerLeaseId,
+      refusal,
+    );
+  }
+  if (recovered?.failureClass === "provider_state_incompatible") {
+    return new NativeProviderStateIncompatibleError(refusal.message, { cause: refusal });
+  }
+  return refusal;
+}
 const PERMANENT_HARNESS_STATE_MISMATCH_REASONS = new Set([
   "backup_without_reusable_lease",
   "backup_provider_identity_missing",
@@ -10969,6 +11006,15 @@ function classifyNativeSessionFailure(
   // restarts are handled by refusedInterruptedStart).
   const harnessStateMismatch = /\brunner_harness_state_mismatch:\s*([a-z0-9_]+)\b/i.exec(message)?.[1]?.toLowerCase();
   if (harnessStateMismatch && PERMANENT_HARNESS_STATE_MISMATCH_REASONS.has(harnessStateMismatch)) {
+    return NATIVE_HARNESS_STATE_MISMATCH;
+  }
+  // Plugin Runner lease/resume identity refusals and unproven portable warm
+  // recovery are deterministic saved-state mismatches: retrying the same run
+  // against the same persisted lease/checkpoint repeats the refusal.
+  if (
+    /\bPlugin Runner (?:resume|state) identity mismatch\b/.test(message)
+    || /\brunner_state_identity_mismatch:\s*remote_warm_session_unproven\b/.test(message)
+  ) {
     return NATIVE_HARNESS_STATE_MISMATCH;
   }
   if (/classification=runtime_package_missing\)/.test(message))
@@ -15082,10 +15128,7 @@ async function executePaperclipNativeSessionAttempt(
     }
     if (remoteWarmRecovery && !releasedRecoveryUnavailable) {
       if (!recovered?.recovered || !recovered.session) {
-        throw new Error(
-          "runner_state_identity_mismatch: remote_warm_session_unproven",
-          recovered?.cause !== undefined ? { cause: recovered.cause } : undefined,
-        );
+        throw createRemoteWarmSessionUnprovenError(remoteWarmRecovery, recovered);
       }
       const movedSession = remoteWarmRecovery.portableSourceTaskId !== undefined;
       const relaunchedWarmRunner = runnerdBackend ? settledWarmRunnerRelaunchBackends.has(runnerdBackend) : false;

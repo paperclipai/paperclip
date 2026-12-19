@@ -1,5 +1,5 @@
 import { inspectReconcilableSuspendReceiptState, type DurableRecoveryIdentity } from "../../vendor/paperclip-runner/index.js";
-import { isSettledRemoteWarmControlState, unsettledControllerCommands } from "./remote-warm-session-recovery.js";
+import { isIndeterminateControllerCommand, isSettledRemoteWarmControlState, unsettledControllerCommands } from "./remote-warm-session-recovery.js";
 
 const IDENTITY_FIELDS = ["runId", "normalizedSessionId", "runnerInstanceId", "environmentLeaseId", "turnId", "itemId"] as const;
 
@@ -19,7 +19,7 @@ export function pendingPluginRunnerSuspend(control: Record<string, unknown>, ide
   const pending = unsettledControllerCommands(commands);
   const suspend = pending[0];
   if (pending.length !== 1 || !suspend || suspend.type !== "runner.suspend"
-    || (suspend.status !== "pending" && suspend.status !== "indeterminate")
+    || (suspend.status !== "pending" && !isIndeterminateControllerCommand(suspend))
     || (suspend.status === "pending" && suspend.result != null)
     || typeof suspend.commandId !== "string" || !suspend.commandId
     || !Number.isSafeInteger(suspend.controllerSeq) || Number(suspend.controllerSeq) <= 0) return null;
