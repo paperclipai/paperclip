@@ -105,6 +105,8 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
         }
         throw error;
       });
+    if (!endpoint || endpoint.assignedAgentId !== payload.agentId)
+      throw deny("delivery_binding");
     const delivery = await tx
       .select()
       .from(chatDeliveries)
@@ -117,11 +119,9 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
       .limit(1)
       .then((rows) => rows[0] ?? null);
     const fence = delivery ? lifecycleRuntimeFence(delivery) : null;
-    const currentFence = endpoint && delivery && notice?.taskRetry
+    const currentFence = delivery && notice?.taskRetry
       ? await githubTaskRetryRuntimeFence(tx, endpoint, action, delivery, notice.taskRetry) : fence;
     if (
-      !endpoint ||
-      endpoint.assignedAgentId !== payload.agentId ||
       !delivery ||
       telegramDeliveryHasZeroMessageId(delivery, endpoint.provider) ||
       delivery.endpointId !== endpoint.id ||

@@ -6,7 +6,7 @@ import { persistActivity, publishActivity } from "../activity-log.js";
 import { issueService } from "../issues.js";
 import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE } from "../remote-workspace-writer-hold.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
-import { deliverPendingRecoveryWakes, type PendingRecoveryWake, type RehomeWakeup } from "./legacy-workspace-rehome.js";
+import { deliverPendingRecoveryWakes, invalidatePendingRecoveryWakeCache, type PendingRecoveryWake, type RehomeWakeup } from "./legacy-workspace-rehome.js";
 
 export const RELEASED_WORKSPACE_WRITER_SCHEMA = "paperclip.released-workspace-writer.v1";
 export const RELEASED_WORKSPACE_WRITER_OUTCOME = "workspace_writer_released_continued";
@@ -128,6 +128,7 @@ async function continueOne(tx: Db, input: { actionId: string; companyId: string;
   }
   if (!authority || (await readRemoteWorkspaceWriterHold(tx, { companyId: input.companyId, authority })).kind !== "free") return null;
   const now = new Date();
+  invalidatePendingRecoveryWakeCache(input.companyId);
   await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: now, updatedAt: now,
     ownerType: "system", ownerAgentId: null, ownerUserId: null, returnOwnerAgentId: issue.assigneeAgentId,
     resolutionNote: RELEASED_WORKSPACE_WRITER_OUTCOME, nextAction: RELEASED_WORKSPACE_WRITER_NOTE, wakePolicy: null, monitorPolicy: null,

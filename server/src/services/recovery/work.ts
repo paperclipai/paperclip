@@ -9,6 +9,7 @@ import { setDatabaseWorkReconnectHint } from "@paperclipai/db/work-signals";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { workSignalDebug } from "@paperclipai/db/work-signal-debug";
 import { recoveryActionSweepCondition } from "./blocker-stall-wakeups.js";
+import { hasRecentEmptyPendingRecoveryWakes, recordEmptyPendingRecoveryWakes } from "./legacy-workspace-rehome.js";
 import type { PrefetchedAssignedWork } from "./assigned-work-sweep.js";
 import { changedTaskCondition } from "./changed-tasks.js";
 import { createRecoveryPassReads, type RecoveryPassReads } from "./pass-reads.js";
@@ -443,7 +444,8 @@ export function registerIssueRecoveryWork(
                   ))
                   .limit(1);
                 if (blockedStall) return [blockedStall];
-                return db.select({ id: issueRecoveryActions.companyId, companyId: issueRecoveryActions.companyId })
+                if (hasRecentEmptyPendingRecoveryWakes(scope.companyId)) return [];
+                const pendingWakes = await db.select({ id: issueRecoveryActions.companyId, companyId: issueRecoveryActions.companyId })
                   .from(issueRecoveryActions)
                   .where(and(
                     eq(issueRecoveryActions.companyId, scope.companyId),
@@ -454,6 +456,8 @@ export function registerIssueRecoveryWork(
                     ),
                   ))
                   .limit(1);
+                if (!pendingWakes.length) recordEmptyPendingRecoveryWakes(scope.companyId);
+                return pendingWakes;
               })()
             : await db.selectDistinct({ id: issueRecoveryActions.companyId, companyId: issueRecoveryActions.companyId })
               .from(issueRecoveryActions).where(and(recoveryActionSweepCondition(),
