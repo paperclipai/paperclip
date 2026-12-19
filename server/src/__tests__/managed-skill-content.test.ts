@@ -319,7 +319,7 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
     expect((await b.list(companyId)).some(item => item.id === skill.id)).toBe(true);
     expect(await b.readFile(companyId, skill.id, "data.bin")).toMatchObject({ content: "AP8H", encoding: "base64", versionId: binary.versionId });
     const updated = await b.updateFile(companyId, skill.id, "SKILL.md", "# Saved on B\n", null, { expectedVersionId: binary.versionId });
-    const [runtime] = await b.listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]), snapshotLatest: true });
+    const [runtime] = await b.listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]) });
     expect(runtime).toMatchObject({ versionId: updated.versionId, sourceStatus: "available" });
     expect((await fs.stat(path.join(runtime!.source, "scripts/run.sh"))).mode & 0o111).not.toBe(0);
     expect(await fs.readFile(path.join(runtime!.source, "data.bin"))).toEqual(Buffer.from([0, 255, 7]));
@@ -441,7 +441,7 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
     const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent!.id, status: "running" }).returning();
     let persisted = false;
     const entries = await service.withRuntimeSkillEntries(companyId, {
-      onlyKeys: new Set([skill.key]), snapshotLatest: true,
+      onlyKeys: new Set([skill.key]),
       selectVersions: async selected => {
         expect(selected).toEqual([expect.objectContaining({ skillId: skill.id, versionId: skill.currentVersionId })]);
         expect(selected[0]).not.toHaveProperty("source");
@@ -479,7 +479,7 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
     const [agent] = await db.insert(agents).values({ companyId, name: "Runner" }).returning();
     const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent!.id, status: "running",
       contextSnapshot: { skillVersions: { [skill.key]: skill.currentVersionId }, skillSelectionSnapshot: true } }).returning();
-    const entries = await service.withRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]), snapshotLatest: true,
+    const entries = await service.withRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]),
       versionSelections: new Map([[skill.key, skill.currentVersionId!]]) }, async entries => entries);
     const selected = await materializeSelectedSkills(writePaperclipSkillSyncPreference({}, [{ key: skill.key, versionId: skill.currentVersionId }]), entries, false);
     const context = { ...nativeRuntimeContextFixture(), skills: selected };

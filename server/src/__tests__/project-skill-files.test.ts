@@ -93,10 +93,10 @@ describe.skipIf(!support.supported)("project skill files", () => {
 
   const installation = async () => (await db.select().from(companySkills).where(eq(companySkills.id, skillId)))[0]!;
 
-  async function runSkill(snapshotLatest = true) {
+  async function runSkill() {
     const { key, currentVersionId } = await installation();
     expect(currentVersionId).toBeTruthy();
-    const entries = await companySkillService(db).listRuntimeSkillEntries(companyId, { snapshotLatest, onlyKeys: new Set([key]) });
+    const entries = await companySkillService(db).listRuntimeSkillEntries(companyId, { onlyKeys: new Set([key]) });
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({ sourceStatus: "available", versionId: currentVersionId });
     const read: Record<string, string> = {};
@@ -243,7 +243,7 @@ describe.skipIf(!support.supported)("project skill files", () => {
     await db.update(companySkills).set({ currentVersionId: null }).where(eq(companySkills.id, skillId));
     const { key } = await installation();
     const service = companySkillService(db);
-    const entries = await service.listRuntimeSkillEntries(companyId, { onlyKeys: new Set([key]), snapshotLatest: true });
+    const entries = await service.listRuntimeSkillEntries(companyId, { onlyKeys: new Set([key]) });
     expect(entries).toMatchObject([{ sourceStatus: "missing", versionId: null }]);
     expect((await installation()).currentVersionId).toBeNull();
     await service.refreshInventory(companyId);
@@ -274,11 +274,10 @@ describe.skipIf(!support.supported)("project skill files", () => {
   });
 
   it.each([
-    ["a run", { snapshotLatest: true }],
+    ["a run", {}],
     ["a resumed run without a pin", { admittedVersionsOnly: true, stored: null }],
     ["a resumed run pinned to the current version", { admittedVersionsOnly: true, stored: "current" }],
     ["the skill list of an agent", { materializeMissing: false }],
-    ["a change of the skills of an agent", {}],
   ])("gives %s a copy without links, never the project folder", async (_place, { stored, ...options }: Record<string, unknown>) => {
     // Give each case a cold digest even when another company already mounted a copy.
     const image = Buffer.concat([Buffer.from([0, 255, 1, 254]), Buffer.from(companyId)]);
@@ -298,7 +297,7 @@ describe.skipIf(!support.supported)("project skill files", () => {
     const service = companySkillService(db);
     const onlyKeys = new Set<string>([top.key]);
     const version = stored === "current"
-      ? (await service.listRuntimeSkillEntries(companyId, { snapshotLatest: true, onlyKeys }))[0]!.versionId! : null;
+      ? (await service.listRuntimeSkillEntries(companyId, { onlyKeys }))[0]!.versionId! : null;
     const read = () => service.listRuntimeSkillEntries(companyId, {
       ...options, onlyKeys, ...(stored === undefined ? {} : { versionSelections: new Map([[top.key, version]]) }),
     });
@@ -307,7 +306,7 @@ describe.skipIf(!support.supported)("project skill files", () => {
       expect(cold!.sourceStatus).toBe(stored === null ? "available" : "missing");
       expect(cold!.source.startsWith(workspace)).toBe(false);
       await expect(fs.stat(cold!.source)).rejects.toMatchObject({ code: "ENOENT" });
-      await service.listRuntimeSkillEntries(companyId, { onlyKeys, snapshotLatest: true });
+      await service.listRuntimeSkillEntries(companyId, { onlyKeys });
     }
     const [entry] = await read();
     const [[again], [same]] = await Promise.all([read(), read()]);
@@ -316,7 +315,7 @@ describe.skipIf(!support.supported)("project skill files", () => {
     // Reattachment uses admission metadata alone. A fresh directory consumer
     // of the same selection gets the installed files.
     if ("admittedVersionsOnly" in options) expect(entry!.source).toBe("");
-    const [mounted] = await service.listRuntimeSkillEntries(companyId, { onlyKeys, snapshotLatest: true });
+    const [mounted] = await service.listRuntimeSkillEntries(companyId, { onlyKeys });
     expect(mounted!.versionId).toBe(entry!.versionId);
     const source = await fs.realpath(mounted!.source);
     expect(source.startsWith(await fs.realpath(workspace))).toBe(false);
@@ -374,7 +373,7 @@ describe.skipIf(!support.supported)("project skill files", () => {
       vi.restoreAllMocks();
       expect(isChanged).toBe(true);
       expect((await installation()).currentVersionId).toBe(currentVersionId);
-      for (const snapshotLatest of [true, false]) expect((await runSkill(snapshotLatest)).read).toEqual(publishedFiles);
+      expect((await runSkill()).read).toEqual(publishedFiles);
       expect((await view("references/note.md")).body.content).toBe(publishedFiles["references/note.md"]);
     }, 30_000);
 

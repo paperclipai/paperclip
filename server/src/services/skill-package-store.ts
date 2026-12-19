@@ -489,20 +489,13 @@ export function skillPackageStore(
       context.descriptors.set(`${receipt.companyId}:${receipt.id}`, Promise.resolve(receipt));
     }
   }
-  async function prefetch(companyId: string, versionIds: string[]) {
+  async function prefetchReceipts(companyId: string, ids: string[]) {
     const context = readScope.getStore();
-    if (!versionIds.length) return [];
-    const rows = await db.select(skillVersionMetadataColumns).from(companySkillVersions).where(and(
-      eq(companySkillVersions.companyId, companyId), inArray(companySkillVersions.id, [...new Set(versionIds)])));
-    if (context?.db !== db) return rows;
-    for (const row of rows) remember(row, null);
-    const ids = [...new Set(rows.flatMap(row => [row.repositorySnapshotId, row.packageSnapshotId]).filter((id): id is string => Boolean(id)))];
-    if (!ids.length) return rows;
+    if (context?.db !== db || !ids.length) return;
     const packages = await db.select(descriptorColumns).from(snapshots).where(and(eq(snapshots.companyId, companyId), inArray(snapshots.id, ids)));
     for (const row of packages) if (row.storage || row.restorable || !row.upload || row.upload.legacy) {
       context.descriptors.set(`${companyId}:${row.id}`, Promise.resolve(row));
     }
-    return rows;
   }
   async function restoreRecipe(row: Descriptor, database = db) {
     const [saved] = await database.select({ restore: snapshots.restore }).from(snapshots).where(scope(row.companyId, row.id));
@@ -1525,7 +1518,7 @@ export function skillPackageStore(
     if (row?.packageSnapshotId) return versionInventory(row);
     return row?.files ?? [];
   }
-  return { descriptor, remember, withArchive, installationFile, prepare, preparePackage, bindRestore, files, version, prefetch, versionFiles, versionInventory, readVersionFile, withPackage, withIsolatedPackage, verifyDurable,
+  return { descriptor, remember, withArchive, installationFile, prepare, preparePackage, bindRestore, files, version, prefetchReceipts, versionFiles, versionInventory, readVersionFile, withPackage, withIsolatedPackage, verifyDurable,
     recoveryRecipe: async (companyId: string, id: string) => restoreRecipe(await descriptor(companyId, id)),
     manifest: async (companyId: string, id: string, cancellation?: AbortSignal) => manifestFor(await descriptor(companyId, id), cancellation) };
 }

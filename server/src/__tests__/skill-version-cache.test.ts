@@ -118,7 +118,7 @@ describePostgres("immutable skill version cache", () => {
     await expect(fs.stat(cold[0]!.source)).rejects.toMatchObject({ code: "ENOENT" });
 
     const prepare = async () => {
-      const entries = await service.listRuntimeSkillEntries(f.companyId, { ...options, snapshotLatest: true });
+      const entries = await service.listRuntimeSkillEntries(f.companyId, { ...options });
       expect(entries).toMatchObject([{ key: f.key, versionId: version.id, sourceStatus: "available" }]);
       return entries[0]!;
     };
@@ -498,7 +498,7 @@ describePostgres("immutable skill version cache", () => {
   it("shares an installed bundle across six concurrent readers during deletion", async () => {
     const f = await fixture();
     const service = companySkillService(db);
-    const options = { onlyKeys: new Set([f.key]), snapshotLatest: true };
+    const options = { onlyKeys: new Set([f.key]) };
     const ready = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
     const paths = new Set<string>();
     let readers = 0;
