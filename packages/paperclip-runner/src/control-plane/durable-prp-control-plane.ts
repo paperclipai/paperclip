@@ -1,5 +1,10 @@
 import { safeErrorCauseCode } from "./safe-error-cause.js";
 import { isNativeRunnerCheckpointOwnershipLossCode, nativeRunnerCheckpointError } from "./checkpoint-errors.js";
+import {
+  MAX_ENVELOPE_CANONICAL_JSON_DEPTH,
+  MAX_SEMANTIC_INPUT_JSON_DEPTH as MAX_CANONICAL_JSON_DEPTH,
+  MAX_SEMANTIC_INPUT_JSON_NODES as MAX_RUNNER_INPUT_JSON_NODES,
+} from "../contracts/semantic-input-bounds.js";
 import { AGENT_OBSERVABILITY_ENV_KEYS } from "../drivers/agent-observability.js";
 import { CERTIFICATE_ENVIRONMENT_KEYS, configuredEnvironment } from "../configured-environment.js";
 import { spawn } from "node:child_process";
@@ -1176,11 +1181,6 @@ function credentialMaterial(token: string): {
   };
 }
 
-const MAX_CANONICAL_JSON_DEPTH = 64;
-const MAX_ENVELOPE_CANONICAL_JSON_DEPTH = MAX_CANONICAL_JSON_DEPTH + 16;
-// Rust admits semantic tool inputs up to 480 KiB (at most 245,760 JSON nodes);
-// 250,000 covers every valid wire-bounded input while keeping over-limit proofs under maxFrameBytes.
-const MAX_RUNNER_INPUT_JSON_NODES = 250_000;
 const MAX_CONTROLLER_JSON_NODES = maxCommandBytes;
 
 function canonicalJson(

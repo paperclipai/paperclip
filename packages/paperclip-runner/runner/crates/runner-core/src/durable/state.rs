@@ -2174,7 +2174,7 @@ fn preserve_bounded_display_content(
 fn preserve_final_agent_message_text(
     event_type: &str,
     original: &Value,
-    mut sanitized: Value,
+    sanitized: Value,
     max_frame_bytes: usize,
 ) -> Value {
     if event_type != "item.completed"

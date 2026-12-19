@@ -48,6 +48,7 @@ import { claudeHookCanonicalEvent } from "../governance-events.js";
 import { createPiMessageProjection, type PiProjectedMessageEvent } from "../drivers/acpx/pi-message-projection.js";
 import { createKimiMessageProjection, type KimiProjectedMessageEvent } from "../drivers/acpx/kimi-message-boundary.js";
 import { parseNativeRuntimeContext } from "../contracts/runtime-context.js";
+import { assertSemanticInputJsonBounds } from "../contracts/semantic-input-bounds.js";
 import {
   PRP_BLOCK_TOOL_NAME,
   PRP_COMPLETION_TOOL_NAME,
@@ -1358,28 +1359,7 @@ async function waitForTool(call: RunnerToolCall, internal = false): Promise<unkn
   if (Buffer.byteLength(encodedToolCall) > MAX_EVENT_PAYLOAD_BYTES) {
     throw new Error(`ACPX tool arguments exceed the ${MAX_EVENT_PAYLOAD_BYTES / 1024} KiB tool-call limit`);
   }
-  const boundStack: Array<{ depth: number; value: unknown }> = [{ depth: 0, value: toolCall.input }];
-  let boundNodes = 0;
-  while (boundStack.length > 0) {
-    const current = boundStack.pop()!;
-    boundNodes += 1;
-    if (current.depth > 64) {
-      throw new Error("ACPX tool arguments exceed the 64-level canonical JSON depth limit");
-    }
-    if (boundNodes > 250_000) {
-      throw new Error("ACPX tool arguments exceed the 250,000 canonical JSON node limit");
-    }
-    const candidate = current.value;
-    if (Array.isArray(candidate)) {
-      for (let index = 0; index < candidate.length; index += 1) {
-        boundStack.push({ depth: current.depth + 1, value: candidate[index] });
-      }
-    } else if (candidate !== null && typeof candidate === "object") {
-      for (const child of Object.values(candidate as Record<string, unknown>)) {
-        boundStack.push({ depth: current.depth + 1, value: child });
-      }
-    }
-  }
+  assertSemanticInputJsonBounds(toolCall.input, "ACPX tool arguments");
   if (!emit("runtime.tool_called", toolCall, activeTurnId)) {
     throw new Error("ACPX tool call exceeds the sidecar frame limit");
   }

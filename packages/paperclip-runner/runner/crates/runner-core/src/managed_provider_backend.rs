@@ -21,8 +21,8 @@ use crate::aws_agentcore_provider::{
 use crate::claude_managed_provider::ClaudeManagedProvider;
 use crate::durable::{
     create_private_temporary_file, open_private_regular_file, sanitize_value,
-    verify_private_directory, Command, CommandExecution, CommandExecutor, DurableRunnerConfig,
-    DurableRunnerError, EventPriority, PolledEvent,
+    validate_semantic_tool_input, verify_private_directory, Command, CommandExecution,
+    CommandExecutor, DurableRunnerConfig, DurableRunnerError, EventPriority, PolledEvent,
 };
 use crate::managed_provider::{
     AwsAgentCoreProviderConfig, ClaudeManagedProviderConfig, ClaudeManagedSkillRef, Provider,
@@ -1555,12 +1555,12 @@ impl ManagedProviderCommandExecutor {
                 operation_id,
                 input,
             } => {
-                let pending = PendingToolCall {
-                    call_id: call_id.clone(),
-                    operation_id: operation_id.clone(),
-                    input: input.clone(),
-                };
                 if let Some(existing) = state.pending_tool_calls.get(&call_id) {
+                    let pending = PendingToolCall {
+                        call_id: call_id.clone(),
+                        operation_id: operation_id.clone(),
+                        input: input.clone(),
+                    };
                     if existing != &pending {
                         return Err(DurableRunnerError::invalid(
                             "managed provider reused a tool-call ID with conflicting content",
@@ -1568,17 +1568,66 @@ impl ManagedProviderCommandExecutor {
                     }
                     return Ok(());
                 }
+                let safe_input = match validate_semantic_tool_input(&operation_id, &input) {
+                    Ok(safe_input) => safe_input,
+                    Err(error) => {
+                        let reason = error.to_string();
+                        state.push(NormalizedProviderEvent {
+                            event_type: "harness.diagnostic".to_owned(),
+                            priority: EventPriority::P0,
+                            payload: json!({
+                                "provider": state.descriptor.provider_label(),
+                                "code": "semantic_tool_denied",
+                                "operationId": operation_id,
+                                "callId": call_id,
+                                "message": reason,
+                                "paperclipExecuted": false,
+                            }),
+                        })?;
+                        self.save_state()?;
+                        self.provider
+                            .as_mut()
+                            .ok_or_else(|| {
+                                DurableRunnerError::invalid("managed provider is unavailable")
+                            })?
+                            .deliver_tool_result(&ToolResult {
+                                call_id,
+                                operation_id,
+                                result: json!({
+                                    "error": {
+                                        "code": "invalid_tool_call",
+                                        "message": reason,
+                                        "retryable": false,
+                                    }
+                                }),
+                                is_error: true,
+                            })
+                            .map_err(|delivery_error| {
+                                DurableRunnerError::invalid(format!(
+                                    "failed to return the semantic tool rejection: {delivery_error}"
+                                ))
+                            })?;
+                        return Ok(());
+                    }
+                };
                 if state.pending_tool_calls.len() >= MAX_PENDING_CALLS {
                     return Err(DurableRunnerError::invalid(
                         "managed provider pending tool-call limit reached",
                     ));
                 }
-                state.pending_tool_calls.insert(call_id.clone(), pending);
+                state.pending_tool_calls.insert(
+                    call_id.clone(),
+                    PendingToolCall {
+                        call_id: call_id.clone(),
+                        operation_id: operation_id.clone(),
+                        input,
+                    },
+                );
                 state.push(semantic_input_event(
                     &self.config,
                     &call_id,
                     &operation_id,
-                    &input,
+                    &safe_input,
                 ))?;
             }
             ProviderEvent::Notification { method, params } => {
@@ -1921,9 +1970,8 @@ fn semantic_input_event(
     config: &DurableRunnerConfig,
     call_id: &str,
     operation_id: &str,
-    input: &Value,
+    safe_input: &Value,
 ) -> NormalizedProviderEvent {
-    let safe_input = sanitize_value(input);
     NormalizedProviderEvent {
         event_type: "semantic_tool.input".to_owned(),
         priority: EventPriority::P0,
@@ -1942,7 +1990,7 @@ fn semantic_input_event(
                 },
                 "idempotencyKey": Value::Null,
                 "content": {
-                    "digest": semantic_value_digest(&safe_input),
+                    "digest": semantic_value_digest(safe_input),
                     "redactionDisposition": "digest_only",
                     "references": [],
                 },
@@ -3779,6 +3827,178 @@ mod tests {
             persisted_after_success.get("lifecycle"),
             Some(&json!("closed"))
         );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn managed_tool_call_over_canonical_bounds_returns_tool_error_without_crashing() {
+        struct ToolBoundaryProvider {
+            session_id: String,
+            skills: Vec<ClaudeManagedSkillRef>,
+            events: Arc<Mutex<VecDeque<ProviderEvent>>>,
+            delivered: Arc<Mutex<Vec<ToolResult>>>,
+        }
+
+        impl Provider for ToolBoundaryProvider {
+            fn kind(&self) -> crate::managed_provider::ProviderKind {
+                crate::managed_provider::ProviderKind::ClaudeManaged
+            }
+
+            fn runtime_identity(&self) -> ProviderRuntimeIdentity {
+                ProviderRuntimeIdentity::RemoteService {
+                    service: "anthropic_managed_agents".to_owned(),
+                    provider_session_id: self.session_id.clone(),
+                    process_id: None,
+                }
+            }
+
+            fn session_identity(&self) -> &str {
+                &self.session_id
+            }
+
+            fn provider_session_id(&self) -> Option<&str> {
+                Some(&self.session_id)
+            }
+
+            fn claude_managed_skills(&self) -> Option<&[ClaudeManagedSkillRef]> {
+                Some(&self.skills)
+            }
+
+            fn start_turn(
+                &mut self,
+                _message: &str,
+                _cwd: &str,
+                _turn_id: &str,
+            ) -> Result<Value, crate::local_runner::LocalRunnerError> {
+                Ok(json!({"started": true}))
+            }
+
+            fn interrupt_turn(
+                &mut self,
+                _turn_id: &str,
+            ) -> Result<Value, crate::local_runner::LocalRunnerError> {
+                Ok(json!({"interrupted": true}))
+            }
+
+            fn read(&mut self) -> Result<Value, crate::local_runner::LocalRunnerError> {
+                Ok(json!({}))
+            }
+
+            fn poll(
+                &mut self,
+            ) -> Result<Option<ProviderEvent>, crate::local_runner::LocalRunnerError> {
+                Ok(self.events.lock().unwrap().pop_front())
+            }
+
+            fn deliver_tool_result(
+                &mut self,
+                result: &ToolResult,
+            ) -> Result<(), crate::local_runner::LocalRunnerError> {
+                self.delivered.lock().unwrap().push(result.clone());
+                Ok(())
+            }
+
+            fn shutdown(&mut self) -> Result<(), crate::local_runner::LocalRunnerError> {
+                Ok(())
+            }
+        }
+
+        struct ToolBoundaryFactory {
+            events: Arc<Mutex<VecDeque<ProviderEvent>>>,
+            delivered: Arc<Mutex<Vec<ToolResult>>>,
+        }
+
+        impl ManagedProviderFactory for ToolBoundaryFactory {
+            fn start(
+                &self,
+                _descriptor: &ManagedProviderDescriptor,
+                _tools: Vec<AuthorizedTool>,
+                _ownership_scope: &str,
+                resume_session_id: Option<&str>,
+                _resume_event_cursor: Option<&str>,
+                _resume_model_request_count: u64,
+                _resume_usage: Option<&Value>,
+                _resume_claude_managed_skills: Option<&[ClaudeManagedSkillRef]>,
+                _pending_claude_skill_cleanup: Option<&[ClaudeManagedSkillRef]>,
+            ) -> Result<Box<dyn Provider>, ManagedProviderStartError> {
+                Ok(Box::new(ToolBoundaryProvider {
+                    session_id: resume_session_id
+                        .unwrap_or("managed-tool-session")
+                        .to_owned(),
+                    skills: vec![
+                        ClaudeManagedSkillRef {
+                            skill_id: "skill_instructions".to_owned(),
+                            version: "skver_instructions".to_owned(),
+                        },
+                        ClaudeManagedSkillRef {
+                            skill_id: "skill_reviewer".to_owned(),
+                            version: "skver_reviewer".to_owned(),
+                        },
+                    ],
+                    events: Arc::clone(&self.events),
+                    delivered: Arc::clone(&self.delivered),
+                }))
+            }
+        }
+
+        let directory =
+            std::env::temp_dir().join(format!("paperclip-managed-tool-bounds-{}", Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let config = test_config(&directory);
+        let mut depth_65 = json!({ "leaf": 1 });
+        for _ in 0..64 {
+            depth_65 = json!({ "nested": depth_65 });
+        }
+        let events = Arc::new(Mutex::new(VecDeque::from([
+            ProviderEvent::ToolCall {
+                call_id: "call-deep".to_owned(),
+                operation_id: "run_paperclip_script".to_owned(),
+                input: depth_65,
+            },
+            ProviderEvent::ToolCall {
+                call_id: "call-ok".to_owned(),
+                operation_id: "run_paperclip_script".to_owned(),
+                input: json!({ "code": "return 1;" }),
+            },
+        ])));
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let mut executor = ManagedProviderCommandExecutor::with_factory(
+            &directory,
+            &config,
+            Box::new(ToolBoundaryFactory {
+                events,
+                delivered: Arc::clone(&delivered),
+            }),
+        );
+        executor
+            .execute(&test_command(1, "run.prepare", claude_prepare_payload()))
+            .unwrap();
+        executor
+            .execute(&test_command(2, "session.open", json!({})))
+            .unwrap();
+
+        let polled = executor.poll_events().unwrap();
+        assert!(polled.iter().any(|event| {
+            event.event_type == "harness.diagnostic"
+                && event.payload["code"] == "semantic_tool_denied"
+                && event.payload["callId"] == "call-deep"
+        }));
+        assert!(!polled.iter().any(|event| {
+            event.event_type == "semantic_tool.input"
+                && event.payload["semantic_tool"]["callId"] == "call-deep"
+        }));
+        assert!(polled.iter().any(|event| {
+            event.event_type == "semantic_tool.input"
+                && event.payload["semantic_tool"]["callId"] == "call-ok"
+        }));
+
+        let delivered = delivered.lock().unwrap();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].call_id, "call-deep");
+        assert!(delivered[0].is_error);
+        assert_eq!(delivered[0].result["error"]["code"], "invalid_tool_call");
         fs::remove_dir_all(directory).unwrap();
     }
 }

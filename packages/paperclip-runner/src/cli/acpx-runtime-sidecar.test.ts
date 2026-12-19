@@ -2,6 +2,7 @@ import { bindAcpxCandidateAdmission } from "../drivers/acpx/candidate-admission.
 import { toolFileChangesFromAcpContent } from "../tool-file-changes.js";
 import { KIMI_DISTRIBUTION_CLOSURE_SHA256 } from "../drivers/acpx/kimi-closure-pins.js";
 import { ANTIGRAVITY_DISTRIBUTION_PINS } from "../drivers/acpx/generated-profiles.js";
+import { assertSemanticInputJsonBounds } from "../contracts/semantic-input-bounds.js";
 import { canonicalNativeRuntimeContextDigest } from "../contracts/runtime-context.js";
 import { acpxProfileActivity } from "../drivers/acpx/profile-activity.js";
 import { createCursorTaskSubagentTracker, cursorDelegationId } from "../drivers/acpx/cursor-extensions.js";
@@ -2524,7 +2525,7 @@ function loadWaitForTool(input: {
     "boundedIdentity", "tools", "abortedTools", "turnId", "emit", "PRP_COMPLETION_TOOL_NAME",
     "PRP_BLOCK_TOOL_NAME", "validatePrpStructuredRunResult", "boundedSidecarValue", "record", "MAX_PENDING_TOOLS", "stringifyAcpxSidecarFrame",
     "resolveCompletionContinuation", "runId", "normalizingTools", "randomUUID", "callIdNamespace", "toolUseAdmission", "MAX_EVENT_PAYLOAD_BYTES",
-    "providerCycles",
+    "providerCycles", "assertSemanticInputJsonBounds",
     `return (${functionSource});`,
   );
   return factory(
@@ -2551,6 +2552,7 @@ function loadWaitForTool(input: {
     input.toolUseAdmission ?? null,
     256 * 1024,
     null,
+    assertSemanticInputJsonBounds,
   );
 }
 
