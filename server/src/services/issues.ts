@@ -3,6 +3,7 @@ import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
+import { findBlockingChain } from "./issue-blocking-chain.js";
 import { issueDisplayStatusSql } from "./issue-display-status.js";
 import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { finishedIdleWake } from "./idle-work-proof.js";
@@ -8479,28 +8480,8 @@ export function issueService(db: Db) {
       adjacency.set(row.blockerIssueId, list);
     }
 
-    for (const blockerIssueId of blockerIssueIds) {
-      // Breadth-first search from the issue being updated along existing
-      // "blocks" edges, remembering how each issue was reached so the
-      // denial can name the existing chain that the new edge would close.
-      const previous = new Map<string, string>();
-      const queue = [issueId];
-      const visited = new Set<string>([issueId]);
-      while (queue.length > 0) {
-        const current = queue.shift()!;
-        for (const next of adjacency.get(current) ?? []) {
-          if (visited.has(next)) continue;
-          visited.add(next);
-          previous.set(next, current);
-          if (next === blockerIssueId) {
-            const chain = [next];
-            while (chain[0] !== issueId) chain.unshift(previous.get(chain[0])!);
-            throw await blockingCycleError(companyId, chain, dbOrTx);
-          }
-          queue.push(next);
-        }
-      }
-    }
+    const chain = findBlockingChain(adjacency, issueId, blockerIssueIds);
+    if (chain) throw await blockingCycleError(companyId, chain, dbOrTx);
   }
 
   /**
