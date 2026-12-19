@@ -17,6 +17,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { unprocessable } from '../errors.js';
 import { githubFixture } from './helpers/github-skills.js';
 import { skillSourceService, type SkillSourceContext } from '../services/skill-sources.js';
+import { skillSourceSyncService } from '../services/skill-source-sync.js';
 import { companySkillService } from '../services/company-skills.js';
 import { skillFileBytes } from '../services/skill-snapshot.js';
 import { deleteCompany } from '../services/company-deletion.js';
@@ -51,6 +52,37 @@ describe.skipIf(!support.supported)('skill source persistence', () => {
     await db?.$client.end({ timeout: 1 });
     await testDb?.cleanup(); if (home) await fs.rm(home, { recursive: true, force: true });
   });
+  it('checks a pinned commit without downloading it again and keeps the last publication after access loss', async () => {
+    const id = randomUUID();
+    await db.insert(companies).values({ id, name: 'Pinned skills', issuePrefix: 'PIN' });
+    const fixture = githubFixture({ 'one/SKILL.md': md('one') }, {}, sha);
+    const read = Object.assign(vi.fn(fixture), { openSnapshot: vi.fn(fixture.openSnapshot) });
+    const setup = { ...context, read: () => read };
+    const created = await skillSourceService(db).create(id, { repositoryUrl: 'https://github.com/acme/skills',
+      trackingRef: sha, commitSha: sha, selectedPaths: ['one/SKILL.md'] }, setup);
+    const sync = skillSourceSyncService(db);
+    read.mockClear();
+    read.openSnapshot.mockClear();
+    expect((await sync.refreshSource(id, created.source.id, setup)).unchanged).toBe(1);
+    expect(read.mock.calls.map(([request]) => request)).toContain(`/repos/acme/skills/commits/${sha}`);
+    expect(read.openSnapshot).not.toHaveBeenCalled();
+    await db.delete(companySkills).where(eq(companySkills.id, created.imported[0]!.id));
+    const repaired = await sync.refreshSource(id, created.source.id, setup);
+    expect(read.openSnapshot).toHaveBeenCalledOnce();
+    expect(repaired.imported).toHaveLength(1);
+    expect(repaired.imported[0]!.currentVersionId).toBeTruthy();
+    expect(repaired.source.entries[0]!.skillId).toBe(repaired.imported[0]!.id);
+    await db.update(companySkillSources).set({ lastSuccessAt: new Date(0) }).where(eq(companySkillSources.id, created.source.id));
+    read.mockRejectedValue(unprocessable('Repository access revoked'));
+    await expect(sync.refreshSource(id, created.source.id, setup)).rejects.toThrow(/access revoked/);
+    const skill = repaired.imported[0]!;
+    const skills = companySkillService(db);
+    expect((await skills.listRuntimeSkillEntries(id, { onlyKeys: new Set([skill.key]), snapshotLatest: true })))
+      .toMatchObject([{ key: skill.key, versionId: skill.currentVersionId }]);
+    expect((await skills.readFile(id, skill.id, 'SKILL.md'))?.content).toEqual(md('one'));
+    await expect(skills.installUpdate(id, skill.id)).rejects.toThrow(/repository source/);
+  });
+
   it('tracks repositories with no selected valid skills without saving their contents', async () => {
     for (const repository of [{ 'README.md': 'No skills here' }, { 'one/SKILL.md': md('one'), 'shared.txt': 'Unused package content' }] as Record<string, string>[]) {
       const id = randomUUID();
@@ -402,6 +434,11 @@ describe.skipIf(!support.supported)('skill source persistence', () => {
     try {
       expect((await skills.readFile(companyId, skill.id, 'references/new.md'))?.content).toBe('New guidance');
       const runtime = await skills.listRuntimeSkillEntries(companyId, { materializeMissing: true });
+      const retired = result.imported.find(item => item.id !== skill.id)!;
+      expect(runtime.some(item => item.key === retired.key)).toBe(false);
+      expect(await skills.listRuntimeSkillEntries(companyId, {
+        onlyKeys: new Set([retired.key]), versionSelections: new Map([[retired.key, retired.currentVersionId]]),
+      })).toHaveLength(1);
       const staged = runtime.find(entry => entry.key === skill.key)!;
       expect(await fs.readFile(path.join(staged.source, 'assets/image.png'))).toEqual(initial['deep/one/assets/image.png']);
       expect((await fs.stat(path.join(staged.source, 'scripts/run.sh'))).mode & 0o111).toBeTruthy();

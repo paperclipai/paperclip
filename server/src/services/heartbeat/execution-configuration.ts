@@ -34,7 +34,7 @@ import {
 } from "../plugin-runner-ai-connection.js";
 import { prepareConnectionInstructionDelivery } from "../connection-instructions.js";
 import { publishSkillVersion } from "../native-runtime/runtime-context.js";
-import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments } from "../connector-runtime.js";
+import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments, withConnectorResources } from "../connector-runtime.js";
 import { withSlackPreparationScope } from "../connectors/slack-authority.js";
 import { withToolDiscoveryScope } from "../tool-gateway.js";
 import { resolveManagedGitHubIdentitySelection } from "../git-credentials.js";
@@ -856,6 +856,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     endedAtMs: skillsPrepareEndedAtMs,
   });
   const connectorAssignments = preparedAssignments.value;
+  const connectionInstructions = withConnectorResources(preparedInstructions.value, connectorAssignments);
   const appliedConnectorSkills = await time("configuration_connector_skills", () => applyConnectorSkills(skillDeliveryConfig, runtimeSkillEntries, connectorAssignments));
   const mcpSkills = preparedMcpSkills.status === "fulfilled" ? preparedMcpSkills.value : null;
   if (mcpSkills?.skipped.length) {
@@ -897,7 +898,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     : Promise.resolve(null);
   afterFpPromise.catch(() => null);
   let runtimeConfig = await prepareConnectionInstructionDelivery({
-    resolve: async () => preparedInstructions.value,
+    resolve: async () => connectionInstructions,
     context, config: connectorDelivery.config, native: agent.adapterType === "paperclip_runner",
   });
   const agentIdentity = preparedAgentIdentity.value;
@@ -982,7 +983,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         runtimeConfig: cachedRuntimeConfig,
         agentIdentity,
         observabilityCache,
-        connectionInstructions: preparedInstructions.value,
+        connectionInstructions,
         connectorSkillInstructions: connectorDelivery.instructions ?? null,
         mcpAppContext: preparedMcpAppContext.status === "fulfilled" ? preparedMcpAppContext.value : null,
         skillSnapshotPatch: pendingSkillSnapshotPatch,

@@ -60,7 +60,7 @@ import { antigravityRemoteCandidateAdmitted, resolveAntigravityCandidateAdmissio
 import { defaultAiConnectionForHire } from "../services/agent-ai-connection-default.js";
 import { assertAiConnectionCreateAccess, canInstallSharedAiConnectionForNewAgent, responsibleUserForAiRequest } from "./ai-connections.js";
 import { isAiConnectionCompatible } from "@paperclipai/shared";
-import { applyConnectorSkills, resolveConnectorAssignments, annotateConnectorSkills, isConnectorSkill } from "../services/connector-runtime.js";
+import { applyConnectorSkills, resolveConnectorAssignments, annotateConnectorSkills, isConnectorSkill, withConnectorResources } from "../services/connector-runtime.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { canRetryStoppedRun } from "../services/cancelled-native-startup.js";
 import { rejectedModelRetryRefusal } from "../services/native-runtime/model-rejected-retry.js";
@@ -4216,7 +4216,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         ? (limitCheckConfig.paperclipRuntimeSkills as typeof runtimeSkillEntries)
         : runtimeSkillEntries;
       const actor = getActorInfo(req);
-      let connectionInstructionsText: string | null = null;
+      let connectionInstructions: ReturnType<typeof composeConnectionInstructions> = null;
       if (desiredSkills.length > 0 && providerNeedsAssetInspection(agent.adapterType, nextAdapterConfig)) {
         const savingUserId = actor.actorType === "user" && actor.actorId ? actor.actorId : null;
         const grantScopeCondition = savingUserId
@@ -4260,8 +4260,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
               deduped.set(row.connection.id, row);
             }
           }
-          connectionInstructionsText =
-            composeConnectionInstructions(Array.from(deduped.values()))?.text ?? null;
+          connectionInstructions = composeConnectionInstructions(Array.from(deduped.values()));
         }
       }
       const limitCheck = await validateAgentSkillLimits({
@@ -4269,7 +4268,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         adapterConfig: nextAdapterConfig,
         desiredSkills: effectiveDesiredSkills,
         runtimeSkillEntries: effectiveRuntimeSkillEntries,
-        connectionInstructionsText,
+        connectionInstructionsText: withConnectorResources(connectionInstructions, connectorAssignments)?.text,
       });
       if (!limitCheck.ok) {
         res.status(422).json({

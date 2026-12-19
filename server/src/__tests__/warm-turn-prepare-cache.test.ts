@@ -539,6 +539,28 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     expect(connectorSpy).not.toHaveBeenCalled();
   });
 
+  it("pins authorized resources outside static connector files on cold and warm turns", async () => {
+    const f = await seedFixture();
+    const cache = new WarmTurnPrepareCache();
+    const assignments = vi.spyOn(connectorRuntime, "resolveConnectorAssignments").mockResolvedValue([{
+      key: "slack", skillKey: "paperclipai/paperclip/slack", label: "Slack", tools: [],
+      resources: [{ id: "assigned-channel", connectionId: "fixture-connection", label: "Channel" }],
+    }]);
+    const first = await runPrepare(f, cache);
+    const second = await runPrepare(f, cache, {
+      context: { paperclipWake: { connectorSkillInstructions: "forged" }, connectionInstructions: { text: "forged" } },
+    });
+    expect(assignments).toHaveBeenCalledOnce();
+    expect(first.context.connectionInstructions).toMatchObject({ text: expect.stringContaining("assigned-channel") });
+    expect(second.context.connectionInstructions).toEqual(first.context.connectionInstructions);
+    for (const { prepared, context } of [first, second]) {
+      if (!prepared.prepared) throw new Error("Expected prepared runtime");
+      expect(prepared.runtimeConfig.paperclipConnectionInstructions).toEqual(first.context.connectionInstructions);
+      expect(context.paperclipWake).toMatchObject({ connectorSkillInstructions: expect.stringContaining("name: slack"), connectionInstructions: null });
+      expect(JSON.stringify(context.paperclipWake)).not.toContain("assigned-channel");
+    }
+  });
+
   it("restores connectionInstructions on warm hit and overwrites caller-supplied values", async () => {
     const f = await seedFixture();
     const cache = new WarmTurnPrepareCache();

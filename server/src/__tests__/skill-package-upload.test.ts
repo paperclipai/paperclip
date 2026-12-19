@@ -102,13 +102,14 @@ describe.skipIf(!support.supported)("skill package upload recovery", () => {
     }
   });
 
-  it("retries the first agent's bundled skill initialization immediately after a storage failure", async () => {
+  it("retries bundled synchronization after storage failure before assigning the first agent", async () => {
     const companyId = await company();
     vi.spyOn(storageModule, "getStorageService").mockReturnValue(storage);
     vi.spyOn(storage, "putFile").mockRejectedValueOnce(new Error("upload disconnected"));
     const skills = companySkillService(db);
     const requested = ["paperclipai/paperclip/paperclip-create-agent", "paperclipai/paperclip/first-task"];
-    await expect(skills.resolveRequestedSkillEntries(companyId, requested)).rejects.toThrow("upload disconnected");
+    await expect(skills.syncBundledSkills(companyId)).rejects.toThrow("upload disconnected");
+    await skills.syncBundledSkills(companyId);
     const result = await skills.resolveRequestedSkillEntries(companyId, requested);
     expect(result.unresolved).toEqual([]);
     expect(result.resolved.map(entry => entry.key)).toEqual(requested);

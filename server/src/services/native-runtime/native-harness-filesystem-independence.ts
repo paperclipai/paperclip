@@ -163,6 +163,7 @@ function versionDigest(version: typeof companySkillVersions.$inferSelect, previo
 
 async function assetBindings(db: Db, anchor: Run, sourceRunId: string) {
   const previous = anchor.runnerProfileJson?.[KEY] as Receipt | undefined;
+  const inlineProofs = new Map<string, string>();
   const prior = new Map(Array.isArray(previous?.versions) ? previous.versions.map(row => [row.id, row.digest]) : []);
   const preservation = readRuntimeSkillPreservation(anchor);
   const versions: Array<typeof companySkillVersions.$inferSelect> = [], packages = new Map<string, typeof companySkillRepositorySnapshots.$inferSelect>();
@@ -186,6 +187,20 @@ async function assetBindings(db: Db, anchor: Run, sourceRunId: string) {
       const [row] = id ? await db.select().from(companySkillRepositorySnapshots).where(and(
         eq(companySkillRepositorySnapshots.companyId, anchor.companyId), eq(companySkillRepositorySnapshots.id, id))) : [];
       if (id && !row) fail();
+      // First-run versions can be converted after preservation. Bind their
+      // content and file mapping across that transition. Existing archive
+      // proofs still require the exact package receipt.
+      if (!version.repositorySnapshotId && !version.releaseId && (!row || prior.has(version.id))) {
+        const proof = versionDigest({ ...version, fileInventory: [],
+          packageSnapshotId: row?.contentHash ?? skillSnapshotHash(version.fileInventory),
+          packageFileMap: row ? version.packageFileMap : skillVersionFileMap(version.fileInventory) });
+        if (!prior.has(version.id) || prior.get(version.id) === proof) {
+          if (row && (row.storage?.provider !== "s3" || !row.storage.durable)) fail();
+          inlineProofs.set(version.id, proof);
+          versions.push(version);
+          continue;
+        }
+      }
       // Existing release proofs bind the complete inline files. Keep that
       // proof only if the new archive and mappings reproduce the same inputs.
       if (prior.has(version.id) && version.releaseId && !version.repositorySnapshotId && version.fileInventory.length) {
@@ -210,7 +225,7 @@ async function assetBindings(db: Db, anchor: Run, sourceRunId: string) {
   }
   for (const row of packages.values()) if (row.storage?.provider !== "s3" || row.storage.durable !== true) fail();
   return { versions, packages, preservation,
-    bindings: { versions: versions.map(row => ({ id: row.id, digest: versionDigest(row, prior.get(row.id)) })).sort((a, b) => a.id.localeCompare(b.id)),
+    bindings: { versions: versions.map(row => ({ id: row.id, digest: inlineProofs.get(row.id) ?? versionDigest(row, prior.get(row.id)) })).sort((a, b) => a.id.localeCompare(b.id)),
       packages: [...packages.values()].map(row => ({ id: row.id, digest: digest({ id: row.id, companyId: row.companyId,
         contentHash: row.contentHash, storage: row.storage }) })).sort((a, b) => a.id.localeCompare(b.id)) } };
 }
