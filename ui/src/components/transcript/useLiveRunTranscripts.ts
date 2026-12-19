@@ -181,6 +181,8 @@ export function useLiveRunTranscripts({
   const [truncatedRunIds, setTruncatedRunIds] = useState<ReadonlySet<string>>(new Set());
   const missingTerminalLogRunIdsRef = useRef(new Set<string>());
   const failedRunIdsRef = useRef(new Set<string>());
+  const preInitialSubscriptionRunIdsRef = useRef(new Set<string>());
+  const hasPausedOnceRef = useRef(false);
   // PAP-462 B3: buffered runs that dropped out of the `runs` list, mapped to the
   // wall-clock deadline (ms) after which their buffer may be pruned. A run still
   // inside its grace window is retained across the empty poll; `pruneTick` fires
@@ -205,6 +207,7 @@ export function useLiveRunTranscripts({
     pendingLogRowsByRunRef.current.clear(); logOffsetByRunRef.current.clear(); logReadLimitByRunRef.current.clear();
     logIdentityRef.current.clear(); retiredLogIdentitiesRef.current.clear(); sequencesRef.current.clear();
     gapPendingRef.current.clear(); missingTerminalLogRunIdsRef.current.clear(); failedRunIdsRef.current.clear();
+    preInitialSubscriptionRunIdsRef.current.clear(); hasPausedOnceRef.current = false;
     absenceDeadlineByRunRef.current.clear(); prevKnownRunIdsRef.current.clear(); transcriptCacheRef.current.clear();
   }, [companyId]);
 
@@ -336,6 +339,11 @@ export function useLiveRunTranscripts({
         failedRunIdsRef.current.delete(runId);
       }
     }
+    for (const runId of preInitialSubscriptionRunIdsRef.current.keys()) {
+      if (!retainedRunIds.has(runId)) {
+        preInitialSubscriptionRunIdsRef.current.delete(runId);
+      }
+    }
     for (const runId of transcriptCacheRef.current.keys()) {
       if (!retainedRunIds.has(runId)) {
         transcriptCacheRef.current.delete(runId);
@@ -418,6 +426,19 @@ export function useLiveRunTranscripts({
   });
 
   const streamHealthyRef = useRef(Boolean(enabled && visible && stream.healthy));
+  const streamLifecycleRef = useRef<{
+    wasActive: boolean;
+    wasHealthy: boolean;
+    lastHealthyEpoch: number | null;
+  }>({
+    wasActive: false,
+    wasHealthy: false,
+    lastHealthyEpoch: null,
+  });
+
+  useEffect(() => {
+    streamHealthyRef.current = Boolean(enabled && visible && stream.healthy);
+  }, [enabled, visible, stream.healthy]);
 
   useEffect(() => {
     if (!visible || !enabled) return;
@@ -433,6 +454,13 @@ export function useLiveRunTranscripts({
     const readRunLog = async (run: RunTranscriptSource) => {
       if (cancelled || missingTerminalLogRunIdsRef.current.has(run.id) || inFlightRunIds.has(run.id)) {
         return;
+      }
+      if (run.status === "running") {
+        if (streamHealthyRef.current) {
+          preInitialSubscriptionRunIdsRef.current.delete(run.id);
+        } else if (streamLifecycleRef.current.lastHealthyEpoch === null && !hasPausedOnceRef.current) {
+          preInitialSubscriptionRunIdsRef.current.add(run.id);
+        }
       }
       pendingRefresh.delete(run.id);
       window.clearTimeout(retryTimers.get(run.id));
@@ -569,23 +597,16 @@ export function useLiveRunTranscripts({
     return () => window.clearInterval(interval);
   }, [visible, enabled, stream.healthy, enableRealtimeUpdates, logPollIntervalMs, normalizedRuns]);
 
-  const streamLifecycleRef = useRef<{
-    wasActive: boolean;
-    wasHealthy: boolean;
-    lastHealthyEpoch: number | null;
-  }>({
-    wasActive: false,
-    wasHealthy: false,
-    lastHealthyEpoch: null,
-  });
   useEffect(() => {
-    streamHealthyRef.current = Boolean(enabled && visible && stream.healthy);
     const prev = streamLifecycleRef.current;
     if (!enabled || !visible) {
+      hasPausedOnceRef.current = true;
+      preInitialSubscriptionRunIdsRef.current.clear();
       streamLifecycleRef.current = { wasActive: false, wasHealthy: false, lastHealthyEpoch: null };
       return;
     }
     const becameHealthy = !prev.wasHealthy && stream.healthy;
+    const isFirstHealthySubscription = prev.lastHealthyEpoch === null && stream.healthy;
     const reconnectedAfterPriorHealthyEpoch =
       stream.healthy &&
       stream.epoch > 0 &&
@@ -599,7 +620,12 @@ export function useLiveRunTranscripts({
     if (!stream.healthy) return;
 
     for (const run of normalizedRuns) {
-      if (reconnectedAfterPriorHealthyEpoch && run.status === "running") {
+      if (
+        (reconnectedAfterPriorHealthyEpoch ||
+          (isFirstHealthySubscription && preInitialSubscriptionRunIdsRef.current.has(run.id))) &&
+        run.status === "running"
+      ) {
+        preInitialSubscriptionRunIdsRef.current.delete(run.id);
         refreshByRunRef.current.get(run.id)?.(true);
       } else if (becameHealthy && failedRunIdsRef.current.has(run.id)) {
         refreshByRunRef.current.get(run.id)?.(true);

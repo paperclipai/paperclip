@@ -436,4 +436,71 @@ describe("useLiveRunTranscripts abort lifecycle", () => {
     container.remove();
     queryClient.clear();
   });
+
+  it("catches up incrementally at nextOffset when an initial running-run log read finishes before first live subscription", async () => {
+    vi.spyOn(instanceSettingsApi, "getGeneral").mockResolvedValue({
+      censorUsernameInLogs: false,
+    } as Awaited<ReturnType<typeof instanceSettingsApi.getGeneral>>);
+
+    const logSpy = vi.spyOn(heartbeatsApi, "log").mockImplementation(async (runId, offset = 0) => {
+      if (runId === "run-live" && offset === 0) {
+        return {
+          runId,
+          store: "local_file",
+          logRef: `${runId}.log`,
+          content: "initial-bytes\n",
+        };
+      }
+      return {
+        runId,
+        store: "local_file",
+        logRef: `${runId}.log`,
+        content: "",
+      };
+    });
+
+    streamState.healthy = false;
+    streamState.epoch = 0;
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+
+    const runs: RunTranscriptSource[] = [
+      { id: "run-live", status: "running", adapterType: "codex_local" },
+      { id: "run-done", status: "succeeded", adapterType: "codex_local" },
+    ];
+
+    const renderHarness = () =>
+      act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <TranscriptHarness runs={runs} enableRealtimeUpdates />
+          </QueryClientProvider>,
+        );
+      });
+
+    await renderHarness();
+    await vi.waitFor(() => {
+      expect(logSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(logSpy.mock.calls.filter(([id]) => id === "run-live").map(([, offset]) => offset)).toEqual([0]);
+    expect(logSpy.mock.calls.filter(([id]) => id === "run-done")).toHaveLength(1);
+
+    streamState.healthy = true;
+    streamState.epoch = 1;
+    await renderHarness();
+
+    await vi.waitFor(() => {
+      expect(logSpy).toHaveBeenCalledTimes(3);
+    });
+    expect(logSpy).toHaveBeenLastCalledWith("run-live", 14, 256_000, expect.any(Object));
+    expect(logSpy.mock.calls.filter(([id]) => id === "run-done")).toHaveLength(1);
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    queryClient.clear();
+  });
 });
