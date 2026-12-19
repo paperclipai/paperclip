@@ -556,7 +556,7 @@ describe("native workspace sync durable metadata", () => {
     });
     if (!prepared) throw new Error("Expected a prepared native workspace sync");
     const hostCaptures = (capture: ReturnType<typeof vi.spyOn>) =>
-      capture.mock.calls.filter(([rootDir]) => path.resolve(String(rootDir)) === host).length;
+      capture.mock.calls.filter(([rootDir]: unknown[]) => path.resolve(String(rootDir)) === host).length;
     return { root, host, remote, prepared, hostCaptures };
   }
 
