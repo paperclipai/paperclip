@@ -54,16 +54,17 @@ export function warmAppCatalog() {
   let disposed = false;
   return {
     async matches(previous: AssignedMcpTools | undefined, next: AssignedMcpTools | undefined) {
-      let matched = false;
+      let kept = false;
       try {
         if (disposed || !previous?.reservedDefinitions || !next?.prepareDirectTools) return false;
         await next.prepareDirectTools(previous.reservedDefinitions);
-        if (disposed || !next.catalogDigest || next.catalogDigest !== previous.catalogDigest) return false;
+        if (disposed) return false;
+        prepared?.close?.();
         prepared = next;
-        matched = true;
-        return true;
+        kept = true;
+        return Boolean(next.catalogDigest && next.catalogDigest === previous.catalogDigest);
       } finally {
-        if (!matched) next?.close?.();
+        if (!kept) next?.close?.();
       }
     },
     take() {
@@ -92,15 +93,20 @@ export function createLiveAssignedMcpTools(input: {
   let selected: Awaited<ReturnType<typeof catalog.select>> | undefined;
   let deferred = false;
   let reservedDefinitions: AssignedMcpTools["reservedDefinitions"];
+  let reservedDigest: string | undefined;
   const directRefs = new Map<string, string>();
   const isReadOnlyTool = (call: { tool: string }) =>
     call.tool === SEARCH_TOOL || selected?.actions.get(call.tool)?.risk === "read";
 
   return {
     async prepareDirectTools(reserved) {
-      if (deferred || selected) return;
+      if (deferred) return;
+      const nextReservedDigest = hashToolValue(reserved);
+      if (selected && reservedDigest === nextReservedDigest) return;
       reservedDefinitions = reserved;
+      reservedDigest = nextReservedDigest;
       selected = await catalog.select(budget, reserved);
+      directRefs.clear();
       for (const [name, action] of selected.actions) directRefs.set(name, action.ref);
     },
     get reservedDefinitions() { return reservedDefinitions; },
@@ -113,6 +119,7 @@ export function createLiveAssignedMcpTools(input: {
     deferDirectTools() {
       deferred = true;
       selected = undefined;
+      reservedDigest = undefined;
       directRefs.clear();
     },
     definitions() {
