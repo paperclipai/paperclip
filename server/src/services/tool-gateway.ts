@@ -1,3 +1,4 @@
+import { textAsUuid } from "../database-id-filter.js";
 import { runInstallFilter, searchRunPage, type RunSearchInput } from "./run-tool-search.js";
 import { discoveryCodec, operationDigest, readRunToolReference, runToolReference, schemaChunk } from "./run-tool-reference.js";
 import { assertCredentialDestination } from "./connection-credential-destination.js";
@@ -4405,7 +4406,7 @@ export function createToolGatewayService(
         issueId: boundRunIssueIdSql(), responsibleUserId: heartbeatRuns.responsibleUserId,
         workMode: issues.workMode, projectId: issues.projectId,
       }).from(heartbeatRuns).leftJoin(issues, and(
-        eq(issues.companyId, heartbeatRuns.companyId), sql`${issues.id}::text = ${boundRunIssueIdSql()}`,
+        eq(issues.companyId, heartbeatRuns.companyId), eq(issues.id, textAsUuid(boundRunIssueIdSql())),
       )).where(and(
         eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
       )),
