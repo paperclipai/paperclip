@@ -2531,7 +2531,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
     const agentIds = [...new Set(queuedRuns.map((r) => r.agentId))];
     for (const agentId of agentIds) {
-      await startNextQueuedRunForAgent(agentId, true, true);
+      await startNextQueuedRunForAgent(agentId, true);
     }
   }
 
