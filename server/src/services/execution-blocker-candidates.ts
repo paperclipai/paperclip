@@ -78,6 +78,14 @@ export function unreconciledNativeExportRowCandidateSql() {
   )!;
 }
 
+export function restoreHoldCandidateSql() {
+  return or(
+    sql`${issueRecoveryActions.cause} in (${restoreHoldCausesSql})`,
+    sql`${issueRecoveryActions.evidence}->>'workspaceRestoreFailure' = 'restore_unsafe_archive'`,
+    sql`${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema' = ${legacyWorkspaceRecoverySchemaSql}`,
+  )!;
+}
+
 export function executionBlockerRowCandidateSql() {
   return or(unreconciledNativeExportRowCandidateSql(), effectiveReconciliationHoldPredicate())!;
 }

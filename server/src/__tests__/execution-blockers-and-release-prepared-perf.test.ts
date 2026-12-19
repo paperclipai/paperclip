@@ -88,11 +88,9 @@ describe.skipIf(!support.supported)("execution blockers, conversation ownership,
       { id: issueId2, companyId, title: "Healthy 2", status: "todo", assigneeAgentId: agentId },
     ]);
 
-    // Warm single and multi shapes.
     expect(await getExecutionBlocker(db, companyId, issueId1)).toBeNull();
     expect([...(await listExecutionBlockersForIssues(db, companyId, [issueId1, issueId2])).values()]).toEqual([null, null]);
 
-    // Repeat calls must build 0 new Drizzle select ASTs.
     const selectSpy = vi.spyOn(db, "select");
     try {
       expect(await getExecutionBlocker(db, companyId, issueId1)).toBeNull();
@@ -104,7 +102,6 @@ describe.skipIf(!support.supported)("execution blockers, conversation ownership,
       selectSpy.mockRestore();
     }
 
-    // Unblocked calls must not query the issues table at all (only recovery actions + ownership).
     const singleCapture = await captureClientQueries(db, () => getExecutionBlocker(db, companyId, issueId1));
     expect(singleCapture.queries).toHaveLength(2);
     expect(singleCapture.queries.some((q) => q.query.includes('from "issues"'))).toBe(false);
@@ -225,7 +222,6 @@ describe.skipIf(!support.supported)("execution blockers, conversation ownership,
       state: "active",
     });
 
-    // Warm single, multi, and restoreHoldsOnly shapes.
     const firstSingle = await getExecutionBlocker(db, companyId, issueId1);
     expect(firstSingle).toMatchObject({
       recoveryActionId: action1!.id,
@@ -243,7 +239,6 @@ describe.skipIf(!support.supported)("execution blockers, conversation ownership,
     });
     await listExecutionBlockersForIssues(db, companyId, [issueId1, issueId2], { restoreHoldsOnly: true });
 
-    // Repeat calls must build 0 new Drizzle select ASTs.
     const selectSpy = vi.spyOn(db, "select");
     try {
       const secondSingle = await getExecutionBlocker(db, companyId, issueId1);
@@ -268,7 +263,6 @@ describe.skipIf(!support.supported)("execution blockers, conversation ownership,
       { id: issueId2, companyId, title: "Owned 2", status: "in_progress", assigneeAgentId: agentId },
     ]);
 
-    // Ambiguous run (no runnerProfileJson.adapterDispatch) that requires adapter.invoke event lookup + unsettled lease.
     const [run1] = await db.insert(heartbeatRuns).values({
       companyId,
       agentId,
@@ -296,7 +290,6 @@ describe.skipIf(!support.supported)("execution blockers, conversation ownership,
       provider: "local",
     });
 
-    // Warm single_uuid, multi_uuid, single_ctx, multi_ctx, and invokeRunIds statements.
     const firstSingle = await getConversationOwnershipBlocker(db, companyId, issueId1);
     expect(firstSingle).toMatchObject({ runId: run1!.id, agentId, cause: "execution_owner_active" });
     const firstMulti = await listConversationOwnershipBlockers(db, companyId, [issueId1, issueId2]);
@@ -305,7 +298,6 @@ describe.skipIf(!support.supported)("execution blockers, conversation ownership,
     expect((await listConversationOwnershipBlockers(db, companyId, ["non-uuid-1"])).size).toBe(0);
     expect((await listConversationOwnershipBlockers(db, companyId, ["non-uuid-1", "non-uuid-2"])).size).toBe(0);
 
-    // Repeat calls across all shapes must build 0 new Drizzle select ASTs.
     const selectSpy = vi.spyOn(db, "select");
     try {
       expect(await getConversationOwnershipBlocker(db, companyId, issueId1)).toEqual(firstSingle);
@@ -336,12 +328,10 @@ describe.skipIf(!support.supported)("execution blockers, conversation ownership,
     const control = createHeartbeatRunControl(db, deps);
     vi.mocked(settleSlackConversation).mockClear();
 
-    // Warm both prepared statements.
     await control.releaseIssueExecutionAndPromote(run!);
     expect(deps.wakeQueue.releaseIssueExecution).toHaveBeenCalledTimes(1);
     expect(settleSlackConversation).toHaveBeenCalledWith(db, companyId, issueId);
 
-    // Repeat call must build 0 new Drizzle select ASTs.
     const selectSpy = vi.spyOn(db, "select");
     try {
       await control.releaseIssueExecutionAndPromote(run!);
