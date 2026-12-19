@@ -11,6 +11,8 @@ function stripInlineComment(value) {
  * Parse the dotenv file format: blank lines, `#` comments, `export KEY=value`,
  * single-quoted values (verbatim), double-quoted values (`\n`/`\r` escapes),
  * unquoted values with inline ` #` comments removed, and no value as `""`.
+ * @param {string} content
+ * @returns {Record<string, string>}
  */
 export function parseDotenvFile(content) {
   const out = {};
@@ -65,6 +67,16 @@ function expandHomePrefix(value, homedir) {
 // home-paths.ts): PAPERCLIP_CONFIG wins, then a `.paperclip/config.json` found
 // from the server cwd upward, then `<PAPERCLIP_HOME or ~/.paperclip>/instances/
 // <PAPERCLIP_INSTANCE_ID or default>/config.json`. The server loads `<dir>/.env`.
+/**
+ * @param {{
+ *   configOverride?: string,
+ *   serverCwd: string,
+ *   homeOverride?: string,
+ *   instanceIdOverride?: string,
+ *   homedir?: () => string,
+ * }} [options]
+ * @returns {string}
+ */
 export function resolveInstanceEnvPath({
   configOverride = process.env.PAPERCLIP_CONFIG,
   serverCwd,
@@ -95,6 +107,9 @@ export function resolveInstanceEnvPath({
 /**
  * Fill keys that the given env object does not already define. An explicit
  * empty export (`KEY=""`) counts as defined, so a shell can disable a key.
+ * @param {Record<string, string | undefined>} env
+ * @param {Record<string, string>} parsed
+ * @returns {string[]}
  */
 export function mergeMissingEnvEntries(env, parsed) {
   const applied = [];
@@ -113,6 +128,10 @@ export function mergeMissingEnvEntries(env, parsed) {
  * auto-restart picks up edited values and a re-resolved instance path.
  * A repo-root file that exists but cannot be read stops the runner; a missing
  * file is the normal no-op.
+ * @param {Record<string, string | undefined>} baseEnv
+ * @param {string} repoRoot
+ * @param {{ log?: (line: string) => void, instanceEnvPath?: string }} [options]
+ * @returns {{ env: Record<string, string | undefined>, applied: string[] }}
  */
 export function applyRepoRootEnvFile(baseEnv, repoRoot, options = {}) {
   const {

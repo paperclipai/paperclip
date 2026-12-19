@@ -63,7 +63,7 @@ describe("dev-runner repo-root env file (#13816)", () => {
   });
 
   it("treats an explicit empty export as set and fills only undefined keys", () => {
-    const env = { SET: "from-shell", EMPTY: "" };
+    const env: Record<string, string | undefined> = { SET: "from-shell", EMPTY: "" };
     const applied = mergeMissingEnvEntries(env, {
       SET: "from-dotenv",
       EMPTY: "from-dotenv",
@@ -85,7 +85,7 @@ describe("dev-runner repo-root env file (#13816)", () => {
       path.join(root, ".env"),
       "BETTER_AUTH_SECRET=repo-root-secret\nSHARED=root-value\nPORT=3999\n",
     );
-    const env = { PORT: "3100" };
+    const env: Record<string, string | undefined> = { PORT: "3100" };
     const lines: string[] = [];
 
     const result = applyRepoRootEnvFile(env, root, {
