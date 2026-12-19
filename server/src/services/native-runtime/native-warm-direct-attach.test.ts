@@ -315,6 +315,109 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
     expect(canFastPathWarmSessionAttach({ ...openCodeFixture.input, currentPluginCredentialKey: rotatedProxyKey })).toBe(false);
   });
 
+  it("admits Antigravity plugin-task warm fast path when per-turn temp credential home and leaseId rotate on the same physical taskId, and fails closed otherwise", () => {
+    const profile = ALL_FIVE_HARNESSES[0]; // antigravity
+    const fixture = makePluginFastPathFixture(profile);
+
+    const turn2RotatedTempHomeAndLeaseKey = computeWarmPluginCredentialKey({
+      providerKind: profile.providerKind,
+      providerAgent: profile.providerAgent,
+      taskId: "task-lease-1",
+      leaseId: "lease-2",
+      managedAiCredentialIdentity: "grant-v1",
+      managedAiAccountIdentity: "acct-v1",
+      managedAiCredentialHome: "/tmp/cred-home-turn-2",
+      hasWriteback: true,
+      hasGoogleWriteback: true,
+      projectIds: ["proj-1"],
+      configuredEnvironment: { FOO: "bar" },
+      geminiApiKeyPresent: false,
+      lifecycleMode: "warm",
+    });
+    expect(turn2RotatedTempHomeAndLeaseKey).toBe(fixture.pluginCredentialKey);
+    expect(explainFastPathWarmSessionAttach({
+      ...fixture.input,
+      currentPluginCredentialKey: turn2RotatedTempHomeAndLeaseKey,
+    })).toBeNull();
+
+    // Missing leaseId on a writeback run must still fail closed.
+    const missingLeaseKey = computeWarmPluginCredentialKey({
+      providerKind: profile.providerKind,
+      providerAgent: profile.providerAgent,
+      taskId: "task-lease-1",
+      leaseId: null,
+      managedAiCredentialIdentity: "grant-v1",
+      managedAiAccountIdentity: "acct-v1",
+      managedAiCredentialHome: "/tmp/cred-home-turn-2",
+      hasWriteback: true,
+      hasGoogleWriteback: true,
+      projectIds: ["proj-1"],
+      configuredEnvironment: { FOO: "bar" },
+      geminiApiKeyPresent: false,
+      lifecycleMode: "warm",
+    });
+    expect(missingLeaseKey).not.toBe(fixture.pluginCredentialKey);
+    expect(explainFastPathWarmSessionAttach({
+      ...fixture.input,
+      currentPluginCredentialKey: missingLeaseKey,
+    })).toBe("plugin_credential_key_mismatch");
+
+    // Without writeback, a changed credential home must still fail closed.
+    const noWritebackHome1 = computeWarmPluginCredentialKey({
+      providerKind: profile.providerKind,
+      providerAgent: profile.providerAgent,
+      taskId: "task-lease-1",
+      leaseId: "lease-1",
+      managedAiCredentialIdentity: "grant-v1",
+      managedAiAccountIdentity: "acct-v1",
+      managedAiCredentialHome: "/tmp/cred-home-1",
+      hasWriteback: false,
+      hasGoogleWriteback: false,
+      projectIds: ["proj-1"],
+      configuredEnvironment: { FOO: "bar" },
+      geminiApiKeyPresent: false,
+      lifecycleMode: "warm",
+    });
+    const noWritebackHome2 = computeWarmPluginCredentialKey({
+      providerKind: profile.providerKind,
+      providerAgent: profile.providerAgent,
+      taskId: "task-lease-1",
+      leaseId: "lease-1",
+      managedAiCredentialIdentity: "grant-v1",
+      managedAiAccountIdentity: "acct-v1",
+      managedAiCredentialHome: "/tmp/cred-home-2",
+      hasWriteback: false,
+      hasGoogleWriteback: false,
+      projectIds: ["proj-1"],
+      configuredEnvironment: { FOO: "bar" },
+      geminiApiKeyPresent: false,
+      lifecycleMode: "warm",
+    });
+    expect(noWritebackHome2).not.toBe(noWritebackHome1);
+
+    // Without writeback/account identity, a rotated account identity must still fail closed.
+    const rotatedAccountKey = computeWarmPluginCredentialKey({
+      providerKind: profile.providerKind,
+      providerAgent: profile.providerAgent,
+      taskId: "task-lease-1",
+      leaseId: "lease-2",
+      managedAiCredentialIdentity: "grant-v1",
+      managedAiAccountIdentity: "acct-v2",
+      managedAiCredentialHome: "/tmp/cred-home-turn-2",
+      hasWriteback: true,
+      hasGoogleWriteback: true,
+      projectIds: ["proj-1"],
+      configuredEnvironment: { FOO: "bar" },
+      geminiApiKeyPresent: false,
+      lifecycleMode: "warm",
+    });
+    expect(rotatedAccountKey).not.toBe(fixture.pluginCredentialKey);
+    expect(explainFastPathWarmSessionAttach({
+      ...fixture.input,
+      currentPluginCredentialKey: rotatedAccountKey,
+    })).toBe("plugin_credential_key_mismatch");
+  });
+
   it("fails closed on released runner reuse, relaunch, remote recovery, restart recovery, released state, native review, or mismatched owner", () => {
     const fixture = makePluginFastPathFixture(ALL_FIVE_HARNESSES[1]);
     expect(canFastPathWarmSessionAttach({ ...fixture.input, reusingReleasedRunner: true })).toBe(false);
