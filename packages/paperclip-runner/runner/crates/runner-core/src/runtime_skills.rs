@@ -347,3 +347,151 @@ pub fn deliver(input: impl Read) -> io::Result<Value> {
         .collect();
     Ok(json!({"missing":missing}))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{write::GzEncoder, Compression};
+    use std::os::unix::fs::symlink;
+
+    struct Host(PathBuf);
+    impl Host {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+
+        fn request(&self, digest: &str, archive: &[u8]) -> Value {
+            let hash = format!("{:x}", Sha256::digest(archive));
+            json!({
+                "schema":"paperclip.runtime-skill-packages.v1", "workspace":self.0,
+                "filesystemRoot":self.0.join("filesystem"),
+                "packages":[{"index":0,"versionId":digest,"digest":digest,
+                    "archiveSha256":hash,"archiveBytes":archive.len(),"fileCount":1,"totalBytes":4}]
+            })
+        }
+
+        fn stage(&self, request: &Value, archive: &[u8]) -> Value {
+            let id = Uuid::new_v4().to_string();
+            fs::write(
+                self.0.join("filesystem/context/skill-uploads").join(&id),
+                archive,
+            )
+            .unwrap();
+            let mut install = request.clone();
+            install["uploads"] = json!([{"id":id,"archiveSha256":request["packages"][0]["archiveSha256"],
+                "projections":[{"index":0}]}]);
+            install
+        }
+    }
+    impl Drop for Host {
+        fn drop(&mut self) {
+            remove(&self.0).unwrap();
+        }
+    }
+
+    fn run(request: &Value) -> io::Result<Value> {
+        deliver(serde_json::to_vec(request)?.as_slice())
+    }
+
+    fn archive(file: &str, kind: tar::EntryType, content: &[u8]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_mode(0o444);
+        header.set_size(content.len() as u64);
+        header.as_mut_bytes()[..file.len()].copy_from_slice(file.as_bytes());
+        header.set_cksum();
+        tar.append(&header, content).unwrap();
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[test]
+    fn rejects_links_escape_size_mismatch_and_interrupted_bytes_before_publication() {
+        let host = Host::new();
+        let digest = "a".repeat(64);
+        for bytes in [
+            archive("files/../SKILL.md", tar::EntryType::Regular, b"body"),
+            archive("files/SKILL.md", tar::EntryType::Symlink, b"body"),
+            archive("files/SKILL.md", tar::EntryType::Link, b"body"),
+            archive("files/SKILL.md", tar::EntryType::Regular, b"larger"),
+        ] {
+            let request = host.request(&digest, &bytes);
+            assert_eq!(run(&request).unwrap(), json!({"missing":[0]}));
+            assert!(run(&host.stage(&request, &bytes)).is_err());
+            assert_eq!(run(&request).unwrap(), json!({"missing":[0]}));
+        }
+        let bytes = archive("files/SKILL.md", tar::EntryType::Regular, b"body");
+        let request = host.request(&digest, &bytes);
+        assert!(run(&host.stage(&request, &bytes[..8])).is_err());
+        let mut corrupted = bytes.clone();
+        corrupted[4] ^= 1;
+        assert!(run(&host.stage(&request, &corrupted)).is_err());
+        assert_eq!(
+            run(&host.stage(&request, &bytes)).unwrap(),
+            json!({"missing":[]})
+        );
+        let other = Host::new();
+        let escaped = Host::new();
+        symlink(&escaped.0, other.0.join("filesystem")).unwrap();
+        assert!(run(&other.request(&digest, &bytes)).is_err());
+        assert_eq!(fs::read_dir(&escaped.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn concurrent_installs_leave_both_versions_and_recover_an_interrupted_directory() {
+        let host = Host::new();
+        let v1 = archive("files/SKILL.md", tar::EntryType::Regular, b"old!");
+        let v2 = archive("files/SKILL.md", tar::EntryType::Regular, b"new!");
+        let before = host.request(&"a".repeat(64), &v1);
+        let after = host.request(&"b".repeat(64), &v2);
+        assert_eq!(run(&before).unwrap(), json!({"missing":[0]}));
+        let slots = host.0.join("filesystem/context/skills");
+        fs::create_dir(slots.join("0-aaaaaaaaaaaa.installing")).unwrap();
+        std::thread::scope(|threads| {
+            for request in [
+                host.stage(&before, &v1),
+                host.stage(&after, &v2),
+                host.stage(&before, &v1),
+            ] {
+                threads.spawn(move || assert_eq!(run(&request).unwrap(), json!({"missing":[]})));
+            }
+        });
+        assert_eq!(
+            fs::read(slots.join("0-aaaaaaaaaaaa/SKILL.md")).unwrap(),
+            b"old!"
+        );
+        assert_eq!(
+            fs::read(slots.join("0-bbbbbbbbbbbb/SKILL.md")).unwrap(),
+            b"new!"
+        );
+        assert_eq!(run(&before).unwrap(), json!({"missing":[]}));
+        assert_eq!(run(&after).unwrap(), json!({"missing":[]}));
+    }
+
+    #[test]
+    fn projects_the_pinned_repository_wrapper_beside_unchanged_repository_bytes() {
+        let host = Host::new();
+        let archive = archive(
+            "files/docs/agents/openai.yaml",
+            tar::EntryType::Regular,
+            b"data",
+        );
+        let mut request = host.request(&"a".repeat(64), &archive);
+        request["packages"][0]["fileCount"] = json!(3);
+        request["packages"][0]["totalBytes"] = json!(15);
+        run(&request).unwrap();
+        let mut install = host.stage(&request, &archive);
+        install["uploads"][0]["projections"][0] =
+            json!({"index":0,"wrapper":"wrapper","policy":"docs/agents/openai.yaml"});
+        assert_eq!(run(&install).unwrap(), json!({"missing":[]}));
+        let slot = host.0.join("filesystem/context/skills/0-aaaaaaaaaaaa");
+        assert_eq!(fs::read(slot.join("SKILL.md")).unwrap(), b"wrapper");
+        assert_eq!(fs::read(slot.join("agents/openai.yaml")).unwrap(), b"data");
+        assert_eq!(
+            fs::read(slot.join(".paperclip-repository/docs/agents/openai.yaml")).unwrap(),
+            b"data"
+        );
+    }
+}

@@ -10,6 +10,37 @@ The built-in TypeScript implementation constructs the provider descriptor in
 By default, the SDK prepares local files. It stages remote files through the
 existing execution driver.
 
+## Remote skill packages
+
+During an SSH or sandbox launch, Core reads `runtimeSkillPackagesVersion`
+from the existing Runner build metadata check. Version 1 enables the
+`runtime-skill-packages` command. The saved runtime context and its v1 bundle
+digests stay unchanged. An older Runner gets the existing directory payload.
+An older Core can continue to stage directories on a new Runner.
+
+Core checks the admitted run, company, agent, current skill access and pinned
+versions before offering package references. The Runner replies with missing
+positions in that selection. Core transfers each missing compressed archive
+once through the managed file transport. The request carries no storage
+credentials or object keys. Older inline versions, generated assets without
+a package, and projections that would disclose unrelated archive files retain
+directory delivery. These can share a launch with archived skills.
+
+Runner verifies archive length and SHA-256 before extraction. It accepts only
+bounded regular files under the package prefix, preserves executable modes,
+and publishes sealed directories under the session's runtime context. For
+repository skills the wrapper and optional policy accompany the repository
+tree. The isolated Codex home exposes only the selected runtime names.
+
+The installation receipt identifies the full bundle and archive digests plus
+the installed directory and entrypoint. A warm launch trusts the sealed
+installation in the Runner's session filesystem. It does not rehash every
+script or reference. This assumes the execution host protects Runner-owned
+files from mutation. A missing receipt, missing entrypoint or replacement
+host triggers another transfer. Failed uploads are discarded and incomplete
+directories cannot satisfy a later request. The host can discard the session's
+context when retiring the session.
+
 ## Managed sandbox storage
 
 Core holds a 256 MiB runner relaunch reserve only in managed sandboxes. It
