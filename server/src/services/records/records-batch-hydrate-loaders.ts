@@ -284,15 +284,19 @@ export async function loadBatchHydratedRelations(params: {
           databaseId: edge.targetDatabaseId,
           redacted: true,
         }
-      : {
-          id: edge.targetId,
-          recordKey: edge.targetRecordKey,
-          title: shouldRedactQuarantinedRecordForActor(edge.targetSourceTrust, actor)
-            ? LOW_TRUST_QUARANTINED_BODY
-            : edge.targetTitle,
-          databaseId: edge.targetDatabaseId,
-          databasePath: edge.targetDatabasePath,
-        };
+      : (() => {
+          const isTargetQuarantined = shouldRedactQuarantinedRecordForActor(
+            edge.targetSourceTrust,
+            actor,
+          );
+          return {
+            id: edge.targetId,
+            recordKey: isTargetQuarantined ? null : edge.targetRecordKey,
+            title: isTargetQuarantined ? LOW_TRUST_QUARANTINED_BODY : edge.targetTitle,
+            databaseId: edge.targetDatabaseId,
+            databasePath: edge.targetDatabasePath,
+          };
+        })();
     for (const colId of edge.columnIds) {
       const list = byCol[colId] ?? [];
       list.push(item);

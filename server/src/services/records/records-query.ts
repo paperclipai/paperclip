@@ -343,7 +343,11 @@ async function buildFilterConditionInTx(
     return buildRelationFilterConditionInTx(tx, companyId, col, clause, actor, targetDbReadCache);
   }
 
-  const jsonElem = sql`(${records.values} -> ${col.id}::text)`;
+  const rawJsonElem = sql`(${records.values} -> ${col.id}::text)`;
+  const jsonElem =
+    redactQuarantined && UNTRUSTED_RECORD_COLUMN_KINDS.has(col.kind)
+      ? sql`(CASE WHEN ${QUARANTINED_RECORD_SQL} THEN NULL::jsonb ELSE ${rawJsonElem} END)`
+      : rawJsonElem;
   const rawJsonText = sql`(${records.values} ->> ${col.id}::text)`;
   const jsonText =
     redactQuarantined && UNTRUSTED_RECORD_COLUMN_KINDS.has(col.kind)

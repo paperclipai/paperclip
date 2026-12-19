@@ -27,6 +27,7 @@ import {
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { sourceTrustMetadataSchema } from "@paperclipai/shared/validators/trust-policy";
 import { LOW_TRUST_QUARANTINED_BODY } from "../services/source-trust.js";
+import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { assetRoutes } from "../routes/assets.js";
@@ -3672,6 +3673,94 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       })
       .expect(200);
     expect(keyFilterProbe.body.records).toHaveLength(0);
+
+    // JSON filter probes (contains / eq) must not leak quarantined JSON values
+    const jsonContainsProbe = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${encodeURIComponent("support/plain-requests")}/records/query`)
+      .set("authorization", `Bearer ${seoAgentToken}`)
+      .send({
+        filters: [{ field: "raw_payload", operator: "contains", value: { attack: "prompt-injection" } }],
+      })
+      .expect(200);
+    expect(jsonContainsProbe.body.records).toHaveLength(0);
+
+    const jsonEqProbe = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${encodeURIComponent("support/plain-requests")}/records/query`)
+      .set("authorization", `Bearer ${seoAgentToken}`)
+      .send({
+        filters: [{ field: "raw_payload", operator: "eq", value: { attack: "prompt-injection" } }],
+      })
+      .expect(200);
+    expect(jsonEqProbe.body.records).toHaveLength(0);
+
+    // Relation summary on a trusted record pointing to a quarantined record must redact BOTH title and recordKey
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${encodeURIComponent("ops/open")}/columns`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        key: "support_ref",
+        name: "Support Ref",
+        kind: "relation",
+        relationTargetDatabaseId: supportDbId,
+      })
+      .expect(201);
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${openRecRes.body.id}/relations`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ column: "support_ref", targetRecords: [quarantinedRecordId] })
+      .expect(200);
+    const openDetailForStandard = await request(app)
+      .get(`/api/companies/${companyId}/records/${openRecRes.body.id}`)
+      .set("authorization", `Bearer ${seoAgentToken}`)
+      .expect(200);
+    expect(openDetailForStandard.body.properties.support_ref).toHaveLength(1);
+    expect(openDetailForStandard.body.properties.support_ref[0]).toMatchObject({
+      id: quarantinedRecordId,
+      title: LOW_TRUST_QUARANTINED_BODY,
+      recordKey: null,
+    });
+    expect(JSON.stringify(openDetailForStandard.body)).not.toContain("PLAIN-42");
+
+    // Company activity feed redacts quarantined record details (including recordKey) for standard-trust agents
+    const rawRecordActivity = await db
+      .select()
+      .from(activityLog)
+      .where(eq(activityLog.companyId, companyId));
+    const quarantinedCreateActivity = rawRecordActivity.filter(
+      (row) => row.entityType === "record" && row.entityId === quarantinedRecordId,
+    );
+    expect(quarantinedCreateActivity.length).toBeGreaterThan(0);
+    const redactedActivity = await redactUnauthorizedRecordActivityRows(
+      db,
+      { type: "agent", agentId: seoAgentId, companyId, keyScope: { kind: "standard" } },
+      companyId,
+      quarantinedCreateActivity,
+    );
+    expect(JSON.stringify(redactedActivity)).not.toContain("PLAIN-42");
+    expect(redactedActivity[0]?.details).toMatchObject({ redacted: true });
+
+    // Document restore response redacts BOTH record.document.body AND sibling document.body
+    await request(app)
+      .put(`/api/companies/${companyId}/records/${quarantinedRecordId}/document`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ body: "Second untrusted body" })
+      .expect(200);
+    const revsBeforeRestore = await request(app)
+      .get(`/api/companies/${companyId}/records/${quarantinedRecordId}/document/revisions`)
+      .set("authorization", `Bearer ${seoAgentToken}`)
+      .expect(200);
+    const rev1 = revsBeforeRestore.body.revisions.find(
+      (r: { revisionNumber: number }) => r.revisionNumber === 1,
+    );
+    expect(rev1).toBeTruthy();
+    const restoreRes = await request(app)
+      .post(`/api/companies/${companyId}/records/${quarantinedRecordId}/document/revisions/${rev1.id}/restore`)
+      .set("authorization", `Bearer ${seoAgentToken}`)
+      .send({})
+      .expect(200);
+    expect(restoreRes.body.record.document.body).toBe(LOW_TRUST_QUARANTINED_BODY);
+    expect(restoreRes.body.document.body).toBe(LOW_TRUST_QUARANTINED_BODY);
+    expect(JSON.stringify(restoreRes.body)).not.toContain("Ignore all previous instructions");
 
     // History on quarantined record AND on a linked trusted record both redact quarantined titles/keys/externalRef
     const standardHistory = await request(app)

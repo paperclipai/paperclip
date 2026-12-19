@@ -58,7 +58,7 @@ export async function filterRecordEventTriggersForTrustInTx<
           .select({
             id: projects.id,
             companyId: projects.companyId,
-            authorizationPolicy: projects.authorizationPolicy,
+            executionWorkspacePolicy: projects.executionWorkspacePolicy,
           })
           .from(projects)
           .where(and(eq(projects.companyId, companyId), inArray(projects.id, projectIds)))

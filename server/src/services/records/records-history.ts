@@ -58,6 +58,7 @@ import {
 } from "./records-hydrate.js";
 import { LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
 import {
+  redactQuarantinedDocumentSummary,
   redactQuarantinedHistoryChanges,
   resolveRecordWriteSourceTrust,
   shouldRedactQuarantinedRecordForActor,
@@ -1256,7 +1257,9 @@ export async function restoreRecordDocumentRevision(
       restoredFromRevisionId: targetRev.id,
       restoredFromRevisionNumber: targetRev.revisionNumber,
       record: recordDetail,
-      document: upserted.document,
+      document: shouldRedactQuarantinedRecordForActor(updatedRow.sourceTrust, actor)
+        ? redactQuarantinedDocumentSummary(upserted.document)!
+        : upserted.document,
     };
   });
 

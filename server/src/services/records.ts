@@ -104,6 +104,10 @@ import {
   removeAttachmentFromRecord,
 } from "./records/records-attachments.js";
 import {
+  redactQuarantinedDocumentSummary,
+  shouldRedactQuarantinedRecordForActor,
+} from "./records/trust-policy.js";
+import {
   appendRecordChangeInTx,
   getRecordDocumentRevision,
   listRecordDocumentRevisions,
@@ -626,7 +630,9 @@ export function recordsService(db: Db) {
 
         return {
           record: recordDetail,
-          document,
+          document: shouldRedactQuarantinedRecordForActor(updatedRow.sourceTrust, actor)
+            ? redactQuarantinedDocumentSummary(document)!
+            : document,
         };
       });
       await flushCoordinationUnblocksAfterRecordTx({
