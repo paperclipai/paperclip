@@ -2,7 +2,12 @@ import { eq, fillPlaceholders, sql } from "drizzle-orm";
 import { PgDialect, pgTable, timestamp, uuid } from "drizzle-orm/pg-core";
 import { describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
-import { columnPlaceholder, preparedStatement, preparedStatements } from "../services/prepared-statements.js";
+import {
+  columnPlaceholder,
+  preparedStatement,
+  preparedStatements,
+  supportsPreparedStatements,
+} from "../services/prepared-statements.js";
 
 describe("prepared statements", () => {
   it("prepares a shape one time for a client, and again for another client or shape", () => {
@@ -27,6 +32,60 @@ describe("prepared statements", () => {
     expect(statement(other)).toEqual({ db: other });
     expect(statement(other)).not.toBe(first);
     expect(prepare.mock.calls).toEqual([[root], [other]]);
+  });
+
+  it("rebinds a compiled prepared query across transactions sharing the same dialect without rebuilding AST", () => {
+    const sharedDialect = new PgDialect();
+    const makeSession = (tag: string) => ({
+      tag,
+      prepareQuery: vi.fn((query, fields, _name, isResponseInArrayMode, customResultMapper, queryMetadata, cacheConfig) => ({
+        tag,
+        query,
+        fields,
+        customResultMapper,
+        queryMetadata,
+        cacheConfig,
+        joinsNotNullableMap: undefined as unknown,
+        authToken: undefined as unknown,
+        isResponseInArrayMode: () => isResponseInArrayMode,
+        setToken(token: unknown) {
+          this.authToken = token;
+          return this;
+        },
+      })),
+    });
+    const tx1 = { dialect: sharedDialect, session: makeSession("tx1") };
+    const tx2 = { dialect: sharedDialect, session: makeSession("tx2") };
+    const prepare = vi.fn((client: typeof tx1) => {
+      const prepared = client.session.prepareQuery(
+        { sql: "select $1", params: [sql.placeholder("id")] },
+        [{ path: ["id"] }],
+        "stmt_test",
+        true,
+        undefined,
+        { type: "select", tables: ["t"] },
+        undefined,
+      );
+      prepared.joinsNotNullableMap = { t: true };
+      return prepared;
+    });
+    const statement = preparedStatement(prepare);
+    const first = statement(tx1);
+    const second = statement(tx2);
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(tx2.session.prepareQuery).toHaveBeenCalledTimes(1);
+    expect(second.tag).toBe("tx2");
+    expect(second.query).toBe(first.query);
+    expect(second.joinsNotNullableMap).toEqual({ t: true });
+    expect(statement(tx2)).toBe(second);
+    expect(tx2.session.prepareQuery).toHaveBeenCalledTimes(1);
+  });
+
+  it("detects real Drizzle clients with supportsPreparedStatements", () => {
+    expect(supportsPreparedStatements(null)).toBe(false);
+    expect(supportsPreparedStatements({})).toBe(false);
+    expect(supportsPreparedStatements({ transaction: () => {} })).toBe(false);
+    expect(supportsPreparedStatements({ transaction: () => {}, _: {} })).toBe(true);
   });
 
   it("encodes a placeholder value with the column, as the query builder encodes a bound value", () => {
