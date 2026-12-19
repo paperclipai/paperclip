@@ -55,7 +55,6 @@ describeDatabase("selected runtime skill reconciliation", () => {
         const entries = await companySkillService(db).listRuntimeSkillEntries(companyId, {
           selectionConfig: { paperclipSkillSync: { desiredSkills: [] } },
           includeLegacy: true,
-          snapshotLatest: true,
         });
         console.info(JSON.stringify({ phase, elapsedMs: performance.now() - started,
           cpuMicros: process.cpuUsage(cpu), selectBuilderCalls: select.mock.calls.length,
@@ -73,18 +72,17 @@ describeDatabase("selected runtime skill reconciliation", () => {
 
   it("reuses installed explicit selections without importing the company inventory again", async () => {
     const service = companySkillService(db);
-    const initial = await service.listRuntimeSkillEntries(companyId, { includeLegacy:true, snapshotLatest:true });
+    const initial = await service.listRuntimeSkillEntries(companyId, { includeLegacy:true });
     expect(initial.length).toBeGreaterThan(0);
     const insert = vi.spyOn(db, "insert"), update = vi.spyOn(db, "update");
     try {
       const selected = await service.listRuntimeSkillEntries(companyId, {
-        onlyKeys:new Set([initial[0]!.key]), snapshotLatest:true,
+        onlyKeys:new Set([initial[0]!.key]),
       });
       expect(selected.map(entry => entry.key)).toEqual([initial[0]!.key]);
       expect(selected[0]!.versionId).toBe(initial[0]!.versionId);
       const byName = await service.listRuntimeSkillEntries(companyId, {
         selectionConfig: { paperclipSkillSync: { desiredSkills: [initial[0]!.runtimeName] } },
-        snapshotLatest: true,
       });
       expect(byName).toEqual(selected);
       expect(insert).not.toHaveBeenCalled();
@@ -94,13 +92,13 @@ describeDatabase("selected runtime skill reconciliation", () => {
 
   it("uses the committed bundled version even when a legacy installation path contains different bytes", async () => {
     const service=companySkillService(db);
-    const initial=await service.listRuntimeSkillEntries(companyId,{includeLegacy:true,snapshotLatest:true});
+    const initial=await service.listRuntimeSkillEntries(companyId,{includeLegacy:true});
     const selected=initial[0]!;
     const old=path.join(home,"previous-installation","skill");
     await fs.mkdir(old,{recursive:true});
     await fs.writeFile(path.join(old,"SKILL.md"),"Old installation content");
     await db.update(companySkills).set({sourceLocator:old}).where(and(eq(companySkills.companyId,companyId),eq(companySkills.key,selected.key)));
-    const current=await service.listRuntimeSkillEntries(companyId,{onlyKeys:new Set([selected.key]),snapshotLatest:true});
+    const current=await service.listRuntimeSkillEntries(companyId,{onlyKeys:new Set([selected.key])});
     expect(await fs.readFile(path.join(current[0]!.source,"SKILL.md"),"utf8")).toBe(await fs.readFile(path.join(selected.source,"SKILL.md"),"utf8"));
     const [row]=await db.select().from(companySkills).where(and(eq(companySkills.companyId,companyId),eq(companySkills.key,selected.key)));
     expect(row!.currentVersionId).toBe(selected.versionId);
@@ -112,7 +110,7 @@ describeDatabase("selected runtime skill reconciliation", () => {
     await db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: agent!.id, membershipRole: "member" });
     const actor: AuthorizationActor = { type: "agent", agentId: agent!.id, companyId, source: "agent_jwt" };
     const installed = await withSkillActor(actor, () => companySkillService(db).listRuntimeSkillEntries(companyId, {
-      selectionConfig: { paperclipSkillSync: { desiredSkills: [] } }, includeLegacy: true, snapshotLatest: true,
+      selectionConfig: { paperclipSkillSync: { desiredSkills: [] } }, includeLegacy: true,
     }));
     const keys = installed.map(entry => entry.key).reverse();
     const pins = new Map(installed.map(entry => [entry.key, entry.versionId!]));
@@ -210,7 +208,7 @@ describeDatabase("selected runtime skill reconciliation", () => {
     const runtimeStarted = performance.now();
     try {
       const entries = await withSkillActor(actor, () => companySkillService(db).listRuntimeSkillEntries(companyId, {
-        selectionConfig: { paperclipSkillSync: { desiredSkills: [] } }, includeLegacy: true, snapshotLatest: true,
+        selectionConfig: { paperclipSkillSync: { desiredSkills: [] } }, includeLegacy: true,
       }));
       console.info(JSON.stringify({ phase: "actor-runtime", projects: 80, elapsedMs: performance.now() - runtimeStarted,
         selectBuilderCalls: select.mock.calls.length }));

@@ -75,7 +75,7 @@ if (!support.supported) console.warn(`Planning fixture API calibration skipped: 
     const invocations = planInvocations(sources, selected);
     const contextSkills: Array<{ key: string; runtimeName: string; versionId: string; bundle: { rootPath: string } }> = [];
     await companySkillService(db).withRuntimeSkillEntries(companyId, {
-      onlyKeys: new Set(sources.filter(source => source.selected).map(source => source.key)), snapshotLatest: true,
+      onlyKeys: new Set(sources.filter(source => source.selected).map(source => source.key)),
     }, async entries => { for (const source of sources.filter(s => s.selected)) {
       const entry = (selected as any).entries.find((e: any) => e.key === source.key && e.desired);
       const delivered = entries.find(candidate => candidate.key === source.key)!;

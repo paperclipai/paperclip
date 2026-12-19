@@ -70,7 +70,7 @@ describeDatabase("environment managed skills", () => {
     const state = await pluginAgentRuntimeState(db, pluginId, companyId, agent.id);
     expect(state!.skills).toEqual([expect.objectContaining({ key: skill.key, runtimeName: expect.stringMatching(/^plugin-.*-computer-use--/), versionId: expect.any(String) })]);
     await withSkillActor({ type: "agent", agentId: agent.id, companyId, source: "agent_key" }, async () => {
-      await companySkillService(db).withRuntimeSkillEntries(companyId, { selectionConfig: selected, snapshotLatest: true }, async entries => {
+      await companySkillService(db).withRuntimeSkillEntries(companyId, { selectionConfig: selected }, async entries => {
         const context = await buildNativeRuntimeContext({ db, agent, runId: randomUUID(), runtimeConfig: selected, runtimeSkillEntries: entries });
         expect(context.skills).toEqual([expect.objectContaining({ key: skill.key, runtimeName: state!.skills[0].runtimeName, versionId: state!.skills[0].versionId })]);
         expect(await fs.readFile(path.join(context.skills[0].bundle.rootPath, "references/linux.md"), "utf8")).toContain("cua-driver");
@@ -114,7 +114,6 @@ describeDatabase("environment managed skills", () => {
       const selection = await environmentSkillConfig(db, companyId, environment, {}, false, true);
       return companySkillService(db).listRuntimeSkillEntries(companyId, {
         selectionConfig: selection.config, environmentRows: selection.environmentRows,
-        snapshotLatest: true,
       });
     };
     try {

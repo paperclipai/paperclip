@@ -166,7 +166,7 @@ describeEmbeddedPostgres("heartbeat runtime skill version pins", () => {
       const result = await skillInstallationMaintenance(db).installations({ id: imported.imported[0]!.id, apply: true, writersStopped: true });
       expect(result.results[0]!.status).toBe("converted");
     }
-    const selected = { snapshotLatest: true, onlyKeys: new Set([key]) };
+    const selected = { onlyKeys: new Set([key]) };
     const [first] = await skills.listRuntimeSkillEntries(companyId, selected);
     expect(first!.versionId).toBeTruthy();
     expect(await fs.readFile(path.join(first!.source, 'references/marker.txt'), 'utf8')).toBe('v1\n');
