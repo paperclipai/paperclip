@@ -1,4 +1,5 @@
 import { LIVE_APP_CONTRACT, NO_APP_CONTRACT } from "./app-tool-contract.js";
+import { skillPackageManifest } from "../skill-package-files.js";
 import { mappedFiles, repositoryRuntimeFiles, skillPackageRuntime } from "../skill-package-runtime.js";
 import { cachedSkillPackageManifest, skillPackageStore, withSkillPackageReadScope, type StoredSkillVersion } from "../skill-package-store.js";
 import { readInstalledSkills, type InstalledRuntimeSkill } from "../../modules/skills/index.js";
@@ -32,8 +33,8 @@ import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { and, desc, eq } from "drizzle-orm";
-import { agentFileRoots, agentInstructionRevisions, agents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, desc, eq, isNull } from "drizzle-orm";
+import { agentFileRoots, agentInstructionRevisions, agents, companySkillVersions, heartbeatRuns, type Db } from "@paperclipai/db";
 import type { PaperclipSkillEntry } from "@paperclipai/adapter-utils/server-utils";
 import { isToolConnectionAttentionHealth } from "@paperclipai/shared";
 import {
@@ -383,7 +384,17 @@ export function materializeAsset(files: AssetFile[], kind: "asset" | "skill" = "
 
 // Agent settings must never fetch package data or install a directory. A cold
 // manifest or legacy wrapper is deferred to the next real directory consumer.
-export async function cachedSkillSource(version: StoredSkillVersion, receipt: InstalledRuntimeSkill["receipt"]) {
+export async function cachedSkillSource(db: Db, version: StoredSkillVersion, receipt: InstalledRuntimeSkill["receipt"]) {
+  if (!version.repositorySnapshotId && !version.packageSnapshotId) {
+    // Selection omits inline file bodies. Read only that version, never follow
+    // a concurrent migration into package storage from the settings page.
+    const [row] = await db.select({ files: companySkillVersions.fileInventory }).from(companySkillVersions).where(and(
+      eq(companySkillVersions.companyId, version.companyId), eq(companySkillVersions.id, version.id),
+      isNull(companySkillVersions.repositorySnapshotId), isNull(companySkillVersions.packageSnapshotId)));
+    if (!row?.files.length) return null;
+    const { bundle } = await describeAsset(skillPackageManifest(row.files));
+    return await installedSkillAvailable(bundle) ? bundle.rootPath : null;
+  }
   if (!receipt || receipt.companyId !== version.companyId || receipt.id !== (version.repositorySnapshotId ?? version.packageSnapshotId)) return null;
   const manifest = cachedSkillPackageManifest(receipt);
   if (!manifest) return null;

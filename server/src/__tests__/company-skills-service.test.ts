@@ -71,6 +71,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
   }, process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL ? 90_000 : 20_000);
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     await db.delete(agents);
     await db.delete(companySkills);
     await db.delete(projectWorkspaces);
@@ -3849,7 +3850,8 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     expect(renamed.skill.currentVersionId).not.toBe(before!.versionId);
   });
 
-  it("listReadOnlyRuntimeSkillEntries never deletes missing local_path skills or cached files and matches listRuntimeSkillEntries", async () => {
+  it.each(["true", "false"])("lists installed skills without deleting or creating files (package storage %s)", async enabled => {
+    vi.stubEnv("PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED", enabled);
     const companyId = randomUUID();
     await seedCompany(companyId);
 
