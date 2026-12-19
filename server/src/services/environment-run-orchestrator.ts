@@ -855,6 +855,7 @@ export function environmentRunOrchestrator(
     if (Object.keys(workspaceRealization).length > 0) {
       const nextLeaseMetadata = {
         ...(lease.metadata ?? {}),
+        ...(realizedWorkspaceCwd ? { remoteCwd: realizedWorkspaceCwd } : {}),
         workspaceRealization,
       };
       const [updatedLease, updatedEw] = await measureRunPhase("environment.realize.persist_metadata", () => allSettledOrThrow([
