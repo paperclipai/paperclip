@@ -539,7 +539,7 @@ export function matchesExpectedRuntimeContext(
   return true;
 }
 
-const runtimeCallbackEndpointLockStatements = preparedStatements<
+export const runtimeCallbackEndpointLockStatements = preparedStatements<
   "no key update" | "share",
   any,
   DbTransaction
@@ -552,7 +552,7 @@ const runtimeCallbackEndpointLockStatements = preparedStatements<
     .prepare(`chat_runtime_callback_endpoint_${lockMode === "share" ? "share" : "no_key_update"}`),
 );
 
-const runtimeCallbackConnectionStatement = preparedStatement<any, DbTransaction>((tx) =>
+export const runtimeCallbackConnectionStatement = preparedStatement<any, DbTransaction>((tx) =>
   tx
     .select({ refs: toolConnections.credentialSecretRefs, healthStatus: toolConnections.healthStatus })
     .from(toolConnections)

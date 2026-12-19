@@ -1,5 +1,5 @@
 import { eq, fillPlaceholders, sql } from "drizzle-orm";
-import { PgDialect, pgTable, timestamp, uuid } from "drizzle-orm/pg-core";
+import { PgDialect, PgTransaction, pgTable, timestamp, uuid } from "drizzle-orm/pg-core";
 import { describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 import {
@@ -34,7 +34,7 @@ describe("prepared statements", () => {
     expect(prepare.mock.calls).toEqual([[root], [other]]);
   });
 
-  it("rebinds a compiled prepared query across transactions sharing the same dialect without rebuilding AST", () => {
+  it("rebinds a compiled prepared query across PgTransaction instances sharing the same dialect without rebuilding AST", () => {
     const sharedDialect = new PgDialect();
     const makeSession = (tag: string) => ({
       tag,
@@ -54,8 +54,13 @@ describe("prepared statements", () => {
         },
       })),
     });
-    const tx1 = { dialect: sharedDialect, session: makeSession("tx1") };
-    const tx2 = { dialect: sharedDialect, session: makeSession("tx2") };
+    const makeTx = (tag: string) =>
+      Object.assign(Object.create(PgTransaction.prototype), {
+        dialect: sharedDialect,
+        session: makeSession(tag),
+      }) as { dialect: PgDialect; session: ReturnType<typeof makeSession> };
+    const tx1 = makeTx("tx1");
+    const tx2 = makeTx("tx2");
     const prepare = vi.fn((client: typeof tx1) => {
       const prepared = client.session.prepareQuery(
         { sql: "select $1", params: [sql.placeholder("id")] },
@@ -79,6 +84,15 @@ describe("prepared statements", () => {
     expect(second.joinsNotNullableMap).toEqual({ t: true });
     expect(statement(tx2)).toBe(second);
     expect(tx2.session.prepareQuery).toHaveBeenCalledTimes(1);
+
+    // Non-transaction clients (e.g. root Db or Proxy(db)) never bypass prepare() via dialect rebinding.
+    const rootClient = { dialect: sharedDialect, session: makeSession("root") };
+    const proxiedRoot = new Proxy(rootClient, {});
+    const rootStmt = statement(rootClient);
+    const proxyStmt = statement(proxiedRoot);
+    expect(prepare).toHaveBeenCalledTimes(3);
+    expect(rootStmt.tag).toBe("root");
+    expect(proxyStmt).not.toBe(rootStmt);
   });
 
   it("detects real Drizzle clients with supportsPreparedStatements", () => {

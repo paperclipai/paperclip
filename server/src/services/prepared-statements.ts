@@ -1,4 +1,5 @@
-import { Param, sql, type DriverValueEncoder } from "drizzle-orm";
+import { is, Param, sql, type DriverValueEncoder } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 
 interface RebindablePreparedQuery {
@@ -37,6 +38,10 @@ export function supportsPreparedStatements(db: unknown): boolean {
   );
 }
 
+function isRebindableTransaction(db: unknown): db is DrizzleClientLike {
+  return is(db, PgTransaction);
+}
+
 function rebindPreparedStatement<Statement>(template: Statement, db: object): Statement | null {
   if (!template || typeof template !== "object") return null;
   const session = (db as DrizzleClientLike).session;
@@ -69,9 +74,8 @@ export function preparedStatements<Shape extends string, Statement, Client exten
     if (!shapes) statements.set(db, shapes = new Map());
     let statement = shapes.get(shape);
     if (statement) return statement;
-    const dialect = (db as DrizzleClientLike).dialect;
-    if (dialect) {
-      let dialectShapes = templatesByDialect.get(dialect);
+    if (isRebindableTransaction(db) && db.dialect) {
+      let dialectShapes = templatesByDialect.get(db.dialect);
       const template = dialectShapes?.get(shape);
       if (template) {
         const rebound = rebindPreparedStatement(template, db);
@@ -82,7 +86,7 @@ export function preparedStatements<Shape extends string, Statement, Client exten
       }
       statement = prepare(db, shape);
       shapes.set(shape, statement);
-      if (!dialectShapes) templatesByDialect.set(dialect, dialectShapes = new Map());
+      if (!dialectShapes) templatesByDialect.set(db.dialect, dialectShapes = new Map());
       dialectShapes.set(shape, statement);
       return statement;
     }
@@ -98,9 +102,8 @@ export function preparedStatement<Statement, Client extends object = Db>(prepare
   return (db: Client): Statement => {
     let statement = statements.get(db);
     if (statement) return statement;
-    const dialect = (db as DrizzleClientLike).dialect;
-    if (dialect) {
-      const template = templatesByDialect.get(dialect);
+    if (isRebindableTransaction(db) && db.dialect) {
+      const template = templatesByDialect.get(db.dialect);
       if (template) {
         const rebound = rebindPreparedStatement(template, db);
         if (rebound) {
@@ -110,7 +113,7 @@ export function preparedStatement<Statement, Client extends object = Db>(prepare
       }
       statement = prepare(db);
       statements.set(db, statement);
-      templatesByDialect.set(dialect, statement);
+      templatesByDialect.set(db.dialect, statement);
       return statement;
     }
     statement = prepare(db);

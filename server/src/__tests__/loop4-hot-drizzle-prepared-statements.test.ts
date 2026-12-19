@@ -24,7 +24,10 @@ import {
 import { preparedRunInteractionDeliveryDenied } from "../services/agent-interaction-delivery.js";
 import { readChatControlRecoveryStop } from "../services/chat-control-recovery-stop.js";
 import { createInboundWakeAuthority } from "../services/chat-channels/inbound/wakeup-authorization.js";
-import { chatChannelService } from "../services/chat-channels.js";
+import {
+  runtimeCallbackConnectionStatement,
+  runtimeCallbackEndpointLockStatements,
+} from "../services/chat-channels.js";
 import { credentialFingerprint } from "../services/chat-channels/credential-fingerprint.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
@@ -33,9 +36,17 @@ import { captureClientQueries } from "./helpers/query-plan.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 
-function countSqlToQuery(db: ReturnType<typeof createDb>) {
-  const dialect = (db as unknown as { dialect: { sqlToQuery: (...args: unknown[]) => unknown } }).dialect;
+function countSqlToQuery(client: object) {
+  const dialect = (client as { dialect: { sqlToQuery: (...args: unknown[]) => unknown } }).dialect;
   return vi.spyOn(dialect, "sqlToQuery");
+}
+
+async function getTransactionDialect(db: ReturnType<typeof createDb>): Promise<object> {
+  let txDialect: object | undefined;
+  await db.transaction(async (tx) => {
+    txDialect = (tx as unknown as { dialect: object }).dialect;
+  });
+  return txDialect!;
 }
 
 describe.skipIf(!support.supported)("Loop 4 hot Drizzle prepared statements", () => {
@@ -171,11 +182,16 @@ describe.skipIf(!support.supported)("Loop 4 hot Drizzle prepared statements", ()
 
     const scope = { companyId: company!.id, issueId: issue!.id, agentId: agent!.id, sourceRunId: run!.id };
 
-    // Warmup on db
+    // Warmup on both root db and a real transaction (tx uses its own dialect in createDb)
     expect(await readChatControlRecoveryStop(db, scope, false)).toEqual({ kind: "clear" });
+    const txDialect = await getTransactionDialect(db);
+    await db.transaction(async (tx) => {
+      expect(await readChatControlRecoveryStop(tx as unknown as typeof db, scope, false)).toEqual({ kind: "clear" });
+    });
 
-    // Second call on db and across fresh transactions: 0 AST builds
-    const spy = countSqlToQuery(db);
+    // Subsequent calls on root db and fresh transactions must build 0 Drizzle ASTs on either dialect
+    const rootSpy = countSqlToQuery(db);
+    const txSpy = countSqlToQuery({ dialect: txDialect });
     try {
       expect(await readChatControlRecoveryStop(db, scope, false)).toEqual({ kind: "clear" });
       await db.transaction(async (tx) => {
@@ -184,9 +200,11 @@ describe.skipIf(!support.supported)("Loop 4 hot Drizzle prepared statements", ()
       await db.transaction(async (tx) => {
         expect(await readChatControlRecoveryStop(tx as unknown as typeof db, scope, false)).toEqual({ kind: "clear" });
       });
-      expect(spy).toHaveBeenCalledTimes(0);
+      expect(rootSpy).toHaveBeenCalledTimes(0);
+      expect(txSpy).toHaveBeenCalledTimes(0);
     } finally {
-      spy.mockRestore();
+      rootSpy.mockRestore();
+      txSpy.mockRestore();
     }
 
     // Parity with prepare: false
@@ -233,7 +251,6 @@ describe.skipIf(!support.supported)("Loop 4 hot Drizzle prepared statements", ()
       assignedAgentId: agent!.id,
       status: "active",
       allowDirectMessages: true,
-      setup: { runtimeGeneration: 1 },
     }).returning();
     const [resource] = await db.insert(chatEndpointResources).values({
       companyId: company!.id,
@@ -280,7 +297,7 @@ describe.skipIf(!support.supported)("Loop 4 hot Drizzle prepared statements", ()
       eventKind: "direct_message",
       state: "processed",
       normalizedEvent: {
-        runtimeContext: { generation: 1, credentialFingerprint: fp },
+        runtimeContext: { generation: 0, credentialFingerprint: fp },
         message: { providerMessageId: "m-1", text: "hello" },
       },
     }).returning();
@@ -313,22 +330,23 @@ describe.skipIf(!support.supported)("Loop 4 hot Drizzle prepared statements", ()
       },
     }).returning();
 
-    const channelSvc = chatChannelService(db, { heartbeat: {} as never });
     const authority = createInboundWakeAuthority(db, {
       runtimeCallbackEndpoint: async (tx, endpointId, context, allowedStatuses, lockOptions) => {
-        // Exercise the real runtimeCallbackEndpoint prepared statements via a direct tx check as well
-        const loaded = await channelSvc.get(endpointId);
-        expect(loaded.id).toBe(endpointId);
-        // Also verify lockOptions pass-through
-        expect(lockOptions?.lockMode).toBe("share");
-        expect(allowedStatuses).toContain("active");
-        expect(context.generation).toBe(1);
-        return lockOptions?.lockedEndpoint ?? null;
+        const lockMode = lockOptions?.lockMode ?? "no key update";
+        const [locked] = await runtimeCallbackEndpointLockStatements(tx, lockMode).execute({ endpointId });
+        if (!locked || !allowedStatuses.includes(locked.status)) return null;
+        const [connection] = await runtimeCallbackConnectionStatement(tx).execute({
+          companyId: locked.companyId,
+          connectionId: locked.connectionId,
+        });
+        if (!connection || credentialFingerprint(connection.refs ?? []) !== context.credentialFingerprint) return null;
+        return locked;
       },
-      lockCurrentPrincipalAuthorization: async () => ({ allowed: true, userId: "user-1" }),
+      lockCurrentPrincipalAuthorization: async () => ({ allowed: true, linkedDenied: false, userId: "user-1" }),
     });
 
-    // Warmup in tx1 (both blocking and nonblocking shapes)
+    // Warmup in fresh transactions (blocking, nonblocking, and both callback lock modes + connection lookup)
+    const txDialect = await getTransactionDialect(db);
     await db.transaction(async (tx) => {
       const res = await authority.authorizeInboundWakeup(tx, action!);
       expect(res.issue.id).toBe(issue!.id);
@@ -339,10 +357,14 @@ describe.skipIf(!support.supported)("Loop 4 hot Drizzle prepared statements", ()
     await db.transaction(async (tx) => {
       const res = await authority.authorizeInboundWakeup(tx, action!, { nonblocking: true, terminal: false });
       expect(res.issue.id).toBe(issue!.id);
+      const [noKeyRow] = await runtimeCallbackEndpointLockStatements(tx, "no key update").execute({
+        endpointId: endpoint!.id,
+      });
+      expect(noKeyRow?.id).toBe(endpoint!.id);
     });
 
-    // Subsequent transactions must build 0 Drizzle ASTs in authorizeInboundWakeup
-    const spy = countSqlToQuery(db);
+    // Subsequent fresh transactions must build 0 Drizzle ASTs on the transaction dialect
+    const txSpy = countSqlToQuery({ dialect: txDialect });
     try {
       await db.transaction(async (tx) => {
         const res = await authority.authorizeInboundWakeup(tx, action!);
@@ -351,22 +373,39 @@ describe.skipIf(!support.supported)("Loop 4 hot Drizzle prepared statements", ()
       await db.transaction(async (tx) => {
         const res = await authority.authorizeInboundWakeup(tx, action!, { nonblocking: true, terminal: false });
         expect(res.issue.id).toBe(issue!.id);
+        const [noKeyRow] = await runtimeCallbackEndpointLockStatements(tx, "no key update").execute({
+          endpointId: endpoint!.id,
+        });
+        expect(noKeyRow?.id).toBe(endpoint!.id);
+        const [shareRow] = await runtimeCallbackEndpointLockStatements(tx, "share").execute({
+          endpointId: endpoint!.id,
+        });
+        expect(shareRow?.id).toBe(endpoint!.id);
+        const [connRow] = await runtimeCallbackConnectionStatement(tx).execute({
+          companyId: company!.id,
+          connectionId: conn!.id,
+        });
+        expect(connRow?.refs).toEqual([]);
       });
-      const builtSql = spy.mock.results.map((r) => String((r.value as { sql?: string } | undefined)?.sql ?? ""));
+      const builtSql = txSpy.mock.results.map((r) => String((r.value as { sql?: string } | undefined)?.sql ?? ""));
       expect(builtSql.some((s) => s.includes('"issues"'))).toBe(false);
       expect(builtSql.some((s) => s.includes('"chat_endpoints"'))).toBe(false);
+      expect(builtSql.some((s) => s.includes('"tool_connections"'))).toBe(false);
       expect(builtSql.some((s) => s.includes('"chat_deliveries"'))).toBe(false);
       expect(builtSql.some((s) => s.includes('"chat_conversations"'))).toBe(false);
       expect(builtSql.some((s) => s.includes('"chat_endpoint_resources"'))).toBe(false);
       expect(builtSql.some((s) => s.includes('"chat_message_links"'))).toBe(false);
     } finally {
-      spy.mockRestore();
+      txSpy.mockRestore();
     }
 
     // Parity with prepare: false
     const unpreparedAuthority = createInboundWakeAuthority(unpreparedDb, {
-      runtimeCallbackEndpoint: async (_tx, _id, _ctx, _statuses, opts) => opts?.lockedEndpoint ?? null,
-      lockCurrentPrincipalAuthorization: async () => ({ allowed: true, userId: "user-1" }),
+      runtimeCallbackEndpoint: async (tx, endpointId, _ctx, _statuses, opts) => {
+        const [locked] = await runtimeCallbackEndpointLockStatements(tx, opts?.lockMode ?? "share").execute({ endpointId });
+        return locked ?? null;
+      },
+      lockCurrentPrincipalAuthorization: async () => ({ allowed: true, linkedDenied: false, userId: "user-1" }),
     });
     await unpreparedDb.transaction(async (tx) => {
       const res = await unpreparedAuthority.authorizeInboundWakeup(tx, action!);
