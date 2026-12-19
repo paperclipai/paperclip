@@ -134,6 +134,21 @@ it("cancels in-flight refresh and waits for it on shutdown", async () => {
   expect(work.next()).toBeNull();
 });
 
+it("retires the watcher when its root disappears and picks up its replacement", async () => {
+  const sources: Source[] = [linked];
+  const work = start(sources, { seconds: "1" });
+  await work.worker.ready;
+  sources[0] = { ...linked, directory: null };
+  work.watchers[0].emit("all", "unlinkDir", linked.directory);
+  await vi.advanceTimersByTimeAsync(200);
+  expect(work.watchers[0].closed).toBe(true);
+  sources[0] = linked;
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(work.watchers).toHaveLength(2);
+  expect(work.watchers[1].closed).toBe(false);
+  expect(work.refresh).toHaveBeenCalledTimes(3);
+});
+
 it("continues polling and restores a failed watcher without a new import", async () => {
   vi.spyOn(logger, "warn").mockImplementation(() => {});
   const work = start([linked], { seconds: "3" });

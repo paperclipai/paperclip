@@ -27,6 +27,7 @@ import { companyService } from "../services/companies.js";
 import * as projectFiles from "../services/project-skill-files.js";
 import { companySkillService } from "../services/company-skills.ts";
 import { removeRuntimeSkillCache } from "../services/runtime-skill-cache.js";
+import { recordStorageFailure } from "../storage/failure-diagnostics.js";
 import { folderService } from "../services/folders.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -212,6 +213,16 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       const [entry] = await svc.listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]), snapshotLatest: true });
       expect(entry?.versionId).toBe(skill.currentVersionId);
       expect(await read(path.join(entry!.source, "SKILL.md"), "utf8")).not.toContain("New local instructions");
+      const unavailable = new Error("Package temporarily unavailable");
+      recordStorageFailure(unavailable, { provider: "s3", operation: "get_object", errorCode: "SlowDown",
+        httpStatus: 503, attempts: 1, requestId: null });
+      const onlyKeys = new Set([skill.key]);
+      await expect(svc.listRuntimeSkillEntries(companyId, { onlyKeys, publishVersion: async () => { throw unavailable; } }))
+        .rejects.toBe(unavailable);
+      const [failed] = await svc.listRuntimeSkillEntries(companyId, {
+        onlyKeys, publishVersion: async () => { throw new Error("Missing archive"); },
+      });
+      expect(failed).toMatchObject({ sourceStatus: "missing", missingDetail: expect.stringContaining("Missing archive") });
       expect(gate).toHaveBeenCalledTimes(1);
     } finally {
       resume.resolve();
@@ -2216,6 +2227,17 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     });
 
     const result = await svc.importFromSource(companyId, path.join(repoDir, "SKILL.md"));
+    await svc.createLocalSkill(companyId, { name: "Another", slug: "another", markdown: "# No watch" });
+    const watches = await svc.listLocalSkillSources(companyId);
+    expect(watches).toHaveLength(1);
+    expect(watches[0]).toMatchObject({ companyId, skillId: result.imported[0]!.id });
+    expect(watches[0]!.watchPaths?.map(file => path.basename(file))).toEqual(
+      expect.arrayContaining(["SKILL.md", "references"]));
+    expect(watches[0]!.watchPaths?.map(file => path.basename(file))).not.toContain("server");
+    expect(await svc.listLocalSkillSources(randomUUID())).toEqual([]);
+    expect(await svc.listLocalSkillSources()).toContainEqual(watches[0]);
+    await fs.rm(repoDir, { recursive: true });
+    expect(await svc.listLocalSkillSources(companyId)).toEqual([expect.objectContaining({ directory: null })]);
 
     expect(result.imported).toHaveLength(1);
     expect(result.imported[0]?.fileInventory.map((entry) => entry.path).sort()).toEqual([
