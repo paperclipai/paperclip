@@ -1,5 +1,5 @@
 import { getTaskHistoryAction } from "../protocol-actions/get-task-history.js";
-import { createTaskAction } from "../protocol-actions/create-task.js";
+import { createTaskKvLabelsSchema } from "../protocol-actions/create-task.js";
 import { taskDocumentKeySchema } from "../protocol-actions/task-document-key-schema.js";
 import { getWorkspaceAction } from "../protocol-actions/get-workspace.js";
 import { listWorkspacesAction } from "../protocol-actions/list-workspaces.js";
@@ -633,7 +633,7 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
         status: { enum: ["backlog", "todo"], description: "Initial status. Use backlog to save work without execution. Defaults to todo (blocked when dependencies are unresolved)." },
         priority: { enum: ["critical", "high", "medium", "low"] },
         blockedByTaskIds: stringArray("Initial blocker task identifiers."),
-        kvLabels: createTaskAction.live.descriptor.inputSchema.properties.kvLabels,
+        kvLabels: createTaskKvLabelsSchema,
         resultSchemaRef: {
           type: ["string", "null"],
           pattern: "^[a-z0-9][a-z0-9_-]{0,63}@[1-9][0-9]*$",

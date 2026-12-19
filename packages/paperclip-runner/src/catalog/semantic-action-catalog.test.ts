@@ -96,6 +96,7 @@ describe("semantic action catalog", () => {
       value: expect.any(String),
     })]);
     for (const schema of [createTaskAction.live.descriptor.inputSchema, paperclipSemanticAction("create_task")!.inputSchema]) {
+      expect(schema.properties?.kvLabels?.description).toContain(JSON.stringify(example.kvLabels));
       const validate = ajv.compile(schema);
       expect(validate(example), JSON.stringify(validate.errors)).toBe(true);
       expect(validate({ ...example, kvLabels: { stage: "verify" } })).toBe(false);

@@ -1,3 +1,30 @@
+export const createTaskKvLabelsSchema = {
+  "type": "array",
+  "description": "Optional array of up to 64 label entries, for example [{\"key\":\"stage\",\"value\":\"implement\"}]. Each entry has a string key and value. Keys must match ^[a-z0-9][a-z0-9_.-]{0,63}$ and cannot start with 'paperclip.'.",
+  "maxItems": 64,
+  "items": {
+    "type": "object",
+    "properties": {
+      "key": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$",
+        "minLength": 1,
+        "maxLength": 64
+      },
+      "value": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
+      }
+    },
+    "required": [
+      "key",
+      "value"
+    ],
+    "additionalProperties": false
+  }
+} as const;
+
 /** Canonical definition and documentation for `create_task`. */
 export const createTaskAction = {
   "id": "create_task",
@@ -169,32 +196,7 @@ export const createTaskAction = {
             "maxLength": 200000,
             "description": "Relevant markdown plan saved on the new task before execution starts."
           },
-          "kvLabels": {
-            "type": "array",
-            "description": "Optional array of up to 64 label entries, for example [{\"key\":\"stage\",\"value\":\"implement\"}]. Each entry has a string key and value. Keys must match ^[a-z0-9][a-z0-9_.-]{0,63}$ and cannot start with 'paperclip.'.",
-            "maxItems": 64,
-            "items": {
-              "type": "object",
-              "properties": {
-                "key": {
-                  "type": "string",
-                  "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$",
-                  "minLength": 1,
-                  "maxLength": 64
-                },
-                "value": {
-                  "type": "string",
-                  "minLength": 1,
-                  "maxLength": 256
-                }
-              },
-              "required": [
-                "key",
-                "value"
-              ],
-              "additionalProperties": false
-            }
-          },
+          "kvLabels": createTaskKvLabelsSchema,
           "resultSchemaRef": {
             "type": [
               "string",
