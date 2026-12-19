@@ -18,8 +18,9 @@ test("master keeps immutable short/full SHA tags without moving a release channe
 
 test("release lanes keep their existing tags and stable semver aliases", () => {
   for (const event of ["push", "workflow_dispatch"]) {
-    assert.deepEqual(tags({ ref: "refs/tags/v1.2.3", event }), ["1.2.3", "1.2", "latest", "sha-aaaaaaa"]);
-    assert.deepEqual(tags({ ref: "refs/tags/v1.2.3-rc.1+build", event }), ["1.2.3-rc.1", "latest", "sha-aaaaaaa"]);
+    assert.deepEqual(tags({ ref: "refs/tags/v1.2.3", event }), ["v1.2.3", "1.2.3", "1.2", "latest", "sha-aaaaaaa"]);
+    assert.deepEqual(tags({ ref: "refs/tags/v2026.1214.0", event }), ["v2026.1214.0", "2026.1214.0", "2026.1214", "latest", "sha-aaaaaaa"]);
+    assert.deepEqual(tags({ ref: "refs/tags/v1.2.3-rc.1+build", event }), ["v1.2.3-rc.1", "1.2.3-rc.1", "latest", "sha-aaaaaaa"]);
     assert.deepEqual(tags({ ref: "refs/tags/beta/v1.2.3-beta.1", event }), ["beta", "sha-aaaaaaa"]);
     assert.deepEqual(tags({ ref: "refs/tags/nightly/v1.2.3", event }), ["nightly", "sha-aaaaaaa"]);
     assert.deepEqual(tags({ ref: "refs/tags/canary/v1.2.3", event }), ["sha-aaaaaaa"]);

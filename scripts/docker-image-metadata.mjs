@@ -15,7 +15,7 @@ export function imageMetadata({ repository, sha, ref, event, lastMigration, migr
     if (match && match.slice(1, 4).every(value => Number.isSafeInteger(Number(value))) &&
         (!match[4] || match[4].slice(1).split(".").every(part => !/^0\d+$/.test(part)))) {
       const normalized = `${match[1]}.${match[2]}.${match[3]}${match[4] ?? ""}`;
-      versions.push(normalized, match[4] ? normalized : `${match[1]}.${match[2]}`);
+      versions.push(`v${normalized}`, normalized, match[4] ? normalized : `${match[1]}.${match[2]}`);
     }
     versions.push("latest");
   }
