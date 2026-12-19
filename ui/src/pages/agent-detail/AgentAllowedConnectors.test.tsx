@@ -120,8 +120,83 @@ describe("Agent Identity connections view widgets", () => {
 
     expect(mockToolsApi.getEffectiveProfilesForAgent).not.toHaveBeenCalled();
     expect(mockToolsApi.getEffectiveProfileConnectionsForAgent).toHaveBeenCalledTimes(1);
-    expect(mockToolsApi.getEffectiveProfileConnectionsForAgent).toHaveBeenCalledWith(companyId, agentId);
+    expect(mockToolsApi.getEffectiveProfileConnectionsForAgent).toHaveBeenCalledWith(companyId, agentId, {
+      signal: expect.any(AbortSignal),
+    });
+    expect(mockToolsApi.listConnections).toHaveBeenCalledTimes(1);
+    expect(mockToolsApi.listConnections).toHaveBeenCalledWith(companyId, {
+      view: "permissions",
+      signal: expect.any(AbortSignal),
+    });
     expect(container.querySelector('li[title="GitHub"]')).not.toBeNull();
     expect(container.textContent).toContain("Use GitHub issues for tracking bugs.");
+  });
+
+  it("renders AgentConnectionInstructions from slim installedConnections summaries without transportConfig", async () => {
+    const companyId = "company-1";
+    const agentId = "agent-1";
+
+    mockToolsApi.getEffectiveProfileConnectionsForAgent.mockResolvedValue({
+      agentId,
+      profileIds: ["profile-1"],
+      allowedConnectionIds: ["conn-honcho-ok", "conn-honcho-incomplete"],
+      installedConnections: [
+        {
+          id: "conn-honcho-ok",
+          name: "Honcho Ready",
+          status: "active",
+          enabled: true,
+          config: {
+            sourceTemplateKey: "honcho",
+            connectionMethodKey: "mcp-api-key",
+            methodConfig: { workspaceId: "ws-acme" },
+          },
+          agentInstructions: {
+            enabled: true,
+            text: "Use Honcho Ready for memory.",
+          },
+        },
+        {
+          id: "conn-honcho-incomplete",
+          name: "Honcho Incomplete",
+          status: "active",
+          enabled: true,
+          config: {
+            sourceTemplateKey: "honcho",
+            connectionMethodKey: "mcp-api-key",
+          },
+          agentInstructions: {
+            enabled: true,
+            text: "Should stay hidden until workspaceId is set.",
+          },
+        },
+      ],
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
+    });
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <AgentConnectionInstructions companyId={companyId} agentId={agentId} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(container.textContent).toContain("Honcho Ready");
+    expect(container.textContent).toContain("Use Honcho Ready for memory.");
+    expect(container.textContent).toContain("Honcho Incomplete");
+    expect(container.textContent).toContain("Complete this connection’s configuration before agents receive its instructions.");
+    expect(container.textContent).not.toContain("Should stay hidden until workspaceId is set.");
   });
 });

@@ -84,12 +84,14 @@ Then set the company logo by PATCHing the returned `assetId` into `logoAssetId`.
 
 ```
 GET /api/assets/{assetId}/content
+GET /api/assets/{assetId}/content?size={px}
 ```
 
 Streams or revalidates a company-scoped asset (such as a company logo, avatar, inline draft image, or record attachment). Requires an authenticated board user or agent with company access and read permission on any linked task, draft, or record database; missing or unauthorized assets return `404`.
 
-- **Conditional revalidation**: For company logo and avatar paths (`assets/companies/...`, `agent-avatars/...`, `assets/profiles/<userId>/...`) with a 64-character hex `sha256` digest and no `Range` header, full responses emit `ETag: "<sha256>"` and `Cache-Control: private, no-cache`. Subsequent requests carrying a matching `If-None-Match` header (`*`, `"<sha256>"`, `W/"<sha256>"`, or a comma-separated tag list) return `304 Not Modified` after authorization succeeds. Sensitive and non-branding paths (`issues`, `assets/agents`, `records`, `runner-api`, `projects`, `general`, and other attachment namespaces) always emit `Cache-Control: private, no-store` and bypass `304` and server-memory caching.
-- **Byte ranges**: Single-range requests (`Range: bytes=<start>-<end>`) return `206 Partial Content` with `Cache-Control: private, no-store` (`416` for malformed or unsatisfiable ranges).
+- **Optional thumbnail resizing (`size`)**: Pass `?size=<px>` (a positive integer) to request a downscaled raster thumbnail for cacheable branding and avatar assets (`assets/companies/...`, `agent-avatars/...`, `assets/profiles/<userId>/...`) stored as `image/png`, `image/jpeg`, or `image/webp`. Non-positive or non-integer `size` values return `400` after authorization. Requested sizes snap upward to the nearest allowlisted bucket (`32`, `48`, `64`, `96`, `128`, `256`, `512`) and resize inside `bucket x bucket` without upscaling. Non-branding assets, SVGs, GIFs, and animated images ignore `size` and pass through unchanged; malformed raster bytes or exhausted resize budgets fall back to serving the original bytes (with raw ETag on streaming fallback).
+- **Conditional revalidation**: For company logo and avatar paths (`assets/companies/...`, `agent-avatars/...`, `assets/profiles/<userId>/...`) with a 64-character hex `sha256` digest, full raw responses emit `ETag: "<sha256>"` and `Cache-Control: private, no-cache`, while resized thumbnail responses emit a size-qualified `ETag: "<sha256>-s<bucket>"` and `Accept-Ranges: none`. Subsequent requests carrying a matching `If-None-Match` header (`*`, `"<etag>"`, `W/"<etag>"`, or a comma-separated tag list) return `304 Not Modified` after authorization succeeds and before reading object storage. Sensitive and non-branding paths (`issues`, `assets/agents`, `records`, `runner-api`, `projects`, `general`, and other attachment namespaces) always emit `Cache-Control: private, no-store` and bypass `304` and server-memory caching.
+- **Byte ranges**: Single-range requests (`Range: bytes=<start>-<end>`) on raw (non-resized) responses return `206 Partial Content` with `Cache-Control: private, no-store` (`416` for malformed or unsatisfiable ranges). Resized `?size=` responses advertise `Accept-Ranges: none` and ignore `Range` headers so a sized URL never mixes raw and resized bytes.
 
 ## Get Sidebar Badges
 
@@ -206,6 +208,23 @@ Returns whether agent trace export is set up for the company. Every member of th
 | `credentialsConfigured` | boolean | Whether credentials are saved for the destination |
 | `updatedAt` | string \| null | When the settings last changed |
 | `lastTest` | object \| null | Latest connection test: `status` and `finishedAt` |
+
+## Get Tool Timing Report
+
+```
+GET /api/companies/{companyId}/telemetry/tool-timings?sinceHours=24
+```
+
+Board only. Aggregates native `tool.execute` run performance spans from the company's run log over the last `sinceHours` hours (default `24`, at most `336`). Operations use Paperclip's closed tool vocabulary: first-party tools by name, built-in app connector tools as `connector_tool`, tools from assigned MCP servers as `assigned_mcp_tool`, and anything else as `other`. Rows are sorted by `totalMs`, highest first.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `sinceHours` | number | Window length in hours |
+| `since` / `generatedAt` | string | Window start and report time |
+| `totals` | object | `calls`, `failed`, and `totalMs` across all operations |
+| `operations[]` | array | Per operation: `operation`, `calls`, `failed`, `errorRate`, `p50Ms`, `p95Ms`, `avgMs`, `minMs`, `maxMs`, `totalMs` |
+
+`scripts/tool-timing-report.mjs --company <id> [--api <url>]` prints this report as a table.
 
 ## Company Fields
 

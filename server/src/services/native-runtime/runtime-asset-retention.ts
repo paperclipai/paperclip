@@ -49,11 +49,14 @@ async function useLocked<T>(target: ReturnType<typeof paths>, consume: (locked: 
   await ensureSkillCacheDirectory(path.dirname(target.bundle), true);
   return withDirectoryPublicationLock(target.bundle, async () => {
     const result = await consume(true);
-    if (!fresh && (await fs.lstat(target.manifest).catch(() => null))?.isFile()) {
+    const manifest = !fresh ? await fs.lstat(target.manifest).catch(() => null) : null;
+    if (manifest?.isFile()) {
+      // A freshly published manifest already has a full lease.
       const now = Date.now();
-      await fs.utimes(target.manifest, new Date(now), new Date(now));
+      const recent = manifest.mtimeMs <= now && now - manifest.mtimeMs < TOUCH_MS;
+      if (!recent) await fs.utimes(target.manifest, new Date(now), new Date(now));
       if (touched.size >= 4096) touched.delete(touched.keys().next().value!);
-      touched.set(target.manifest, now);
+      touched.set(target.manifest, recent ? manifest.mtimeMs : now);
       for (const wake of observers) wake();
     }
     return result;

@@ -289,6 +289,7 @@ describe("run_paperclip_script sandbox runtime", () => {
             const cp = await import("node:child_process");
             const result = {
               envKeys: Object.keys(proc.env),
+              pwd: proc.env.PWD ?? null,
               sentinel: proc.env.PAPERCLIP_TEST_SENTINEL_SECRET ?? null,
             };
             try {
@@ -375,6 +376,7 @@ describe("run_paperclip_script sandbox runtime", () => {
 
         const parsed = JSON.parse(rawOutput.trim()) as {
           envKeys: string[];
+          pwd: string | null;
           sentinel: string | null;
           fsAllowed?: boolean;
           fsCode?: string;
@@ -385,8 +387,12 @@ describe("run_paperclip_script sandbox runtime", () => {
           netAllowed?: boolean;
           netCode?: string;
         };
-        // macOS libSystem preserves __CF_USER_TEXT_ENCODING across empty-env execve; zero user/host secrets survive.
-        expect(parsed.envKeys.filter((key) => key !== "__CF_USER_TEXT_ENCODING")).toEqual([]);
+        // macOS libSystem preserves __CF_USER_TEXT_ENCODING across empty-env execve, and bwrap always exports
+        // PWD for its `--chdir /tmp` sandbox tmpfs (even with --clearenv/--unsetenv); zero user/host secrets survive.
+        const usesBwrap = spec.command === "/usr/bin/bwrap";
+        const sandboxEnvKeys = new Set(["__CF_USER_TEXT_ENCODING", ...(usesBwrap ? ["PWD"] : [])]);
+        expect(parsed.envKeys.filter((key) => !sandboxEnvKeys.has(key))).toEqual([]);
+        expect(parsed.pwd).toBe(usesBwrap ? "/tmp" : null);
         expect(parsed.sentinel).toBeNull();
         expect(parsed.fsAllowed).toBeUndefined();
         expect(parsed.fsCode).toBe("ERR_ACCESS_DENIED");
@@ -397,7 +403,6 @@ describe("run_paperclip_script sandbox runtime", () => {
         // Linux bwrap `--unshare-all` provides network namespace isolation (ECONNREFUSED/ENETUNREACH
         // with 0 hits to the parent localhost listener) while node:vm omits network globals altogether.
         const nodeMajor = Number(process.versions.node.split(".")[0]);
-        const usesBwrap = spec.command === "/usr/bin/bwrap";
         if (nodeMajor >= 25 || usesBwrap) {
           expect(parsed.fetchAllowed).toBeUndefined();
           expect(parsed.netAllowed).toBeUndefined();
@@ -1048,6 +1053,58 @@ describe("run_paperclip_script sandbox runtime", () => {
       });
       expect(earlyReturn.result).toBe("early-done");
       expect(detachedWriteSettled).toBe(true);
+
+      // 2b. Same early-return guarantee holds when async stop checks yield across the same stdout chunk as `return`.
+      let detachedWithStopCheckSettled = false;
+      const earlyReturnWithStopCheck = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            void paperclip.upsert_record({ recordKey: "detached-stop-check" });
+            return "early-done-stop-check";
+          `,
+          timeoutMs: 10_000,
+        },
+        checkNotStopped: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+        },
+        dispatchToolCall: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          detachedWithStopCheckSettled = true;
+          return { ok: true };
+        },
+      });
+      expect(earlyReturnWithStopCheck.result).toBe("early-done-stop-check");
+      expect(detachedWithStopCheckSettled).toBe(true);
+
+      // 2c. Early return keeps the deadline active while draining an admitted call.
+      let earlyTimeoutAborted = false;
+      const earlyTimeoutErr = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            void paperclip.upsert_record({ recordKey: "slow-detached" });
+            return "early-should-timeout";
+          `,
+          timeoutMs: 1_000,
+        },
+        checkNotStopped: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+        },
+        dispatchToolCall: async ({ signal }) => {
+          await new Promise<void>((resolve) => {
+            const onAbort = () => {
+              earlyTimeoutAborted = true;
+              resolve();
+            };
+            if (signal.aborted) onAbort();
+            else signal.addEventListener("abort", onAbort, { once: true });
+          });
+          return { ok: true };
+        },
+      }).then(() => null, (err: Error) => err);
+      expect(earlyTimeoutErr?.message).toContain("paperclip_runner_script_timeout");
+      expect(earlyTimeoutAborted).toBe(true);
 
       // 3. Timeout kills the child, aborts queued calls, and waits for already-started dispatches to settle.
       let startedWrites = 0;

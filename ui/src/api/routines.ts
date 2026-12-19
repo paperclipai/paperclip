@@ -11,7 +11,7 @@ import type {
   RoutineTriggerSecretMaterial,
 } from "@paperclipai/shared";
 import { activityApi } from "./activity";
-import { api } from "./client";
+import { api, type RequestOptions } from "./client";
 
 export interface RoutineTriggerResponse {
   trigger: RoutineTrigger;
@@ -36,9 +36,11 @@ export interface RestoreRoutineRevisionResponse {
 }
 
 export const routinesApi = {
-  list: (companyId: string, filters?: { projectId?: string | null }) => {
+  list: (companyId: string, filters?: { projectId?: string | null; view?: "list"; q?: string }) => {
     const params = new URLSearchParams();
     if (filters?.projectId) params.set("projectId", filters.projectId);
+    if (filters?.view) params.set("view", filters.view);
+    if (filters?.q) params.set("q", filters.q);
     const query = params.toString();
     return api.get<RoutineListItem[]>(`/companies/${companyId}/routines${query ? `?${query}` : ""}`);
   },
@@ -46,7 +48,10 @@ export const routinesApi = {
     api.get<RoutineAutocompleteItem[]>(`/companies/${companyId}/routines?view=autocomplete`),
   create: (companyId: string, data: Record<string, unknown>) =>
     api.post<Routine>(`/companies/${companyId}/routines`, data),
-  get: (id: string) => api.get<RoutineDetail>(`/routines/${id}`),
+  get: (id: string, options?: RequestOptions) =>
+    options
+      ? api.get<RoutineDetail>(`/routines/${id}`, options)
+      : api.get<RoutineDetail>(`/routines/${id}`),
   update: (id: string, data: Record<string, unknown>) => api.patch<Routine>(`/routines/${id}`, data),
   listRevisions: (id: string) => api.get<RoutineRevision[]>(`/routines/${id}/revisions`),
   restoreRevision: (
@@ -58,7 +63,10 @@ export const routinesApi = {
       `/routines/${id}/revisions/${revisionId}/restore`,
       body,
     ),
-  listRuns: (id: string, limit: number = 50) => api.get<RoutineRunSummary[]>(`/routines/${id}/runs?limit=${limit}`),
+  listRuns: (id: string, limit: number = 50, options?: RequestOptions) =>
+    options?.signal
+      ? api.get<RoutineRunSummary[]>(`/routines/${id}/runs?limit=${limit}`, { signal: options.signal })
+      : api.get<RoutineRunSummary[]>(`/routines/${id}/runs?limit=${limit}`),
   createTrigger: (id: string, data: Record<string, unknown>) =>
     api.post<RoutineTriggerResponse>(`/routines/${id}/triggers`, data),
   updateTrigger: (id: string, data: Record<string, unknown>) =>

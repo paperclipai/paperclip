@@ -483,16 +483,19 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
     const [quota] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "failed", errorCode: "adapter_failed",
       error: "provider said: secret detail", resultJson: { providerFailure: { category: "rate_limit", message: "secret detail" } } }).returning();
     const [lost] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "interrupted", errorCode: "process_lost" }).returning();
+    const [shutdown] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "interrupted", errorCode: "server_shutdown_interrupted" }).returning();
     const [done] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded", errorCode: null }).returning();
 
     await emitAgentTaskRun(db, quota);
     await emitAgentTaskRunById(db, { companyId, runId: lost.id });
+    await emitAgentTaskRunById(db, { companyId, runId: shutdown.id });
     await emitAgentTaskRun(db, done);
 
     const sent = mockTrackAgentTaskRun.mock.calls.map((call) => call[1]);
     expect(sent[0].failureCause).toBe("provider_limit");
     expect(sent[1].failureCause).toBe("platform_error");
-    expect(sent[2]).not.toHaveProperty("failureCause");
+    expect(sent[2].failureCause).toBe("task_changed");
+    expect(sent[3]).not.toHaveProperty("failureCause");
     expect(JSON.stringify(sent)).not.toContain("secret detail");
   });
 
@@ -561,13 +564,18 @@ describe("agentRunFailureCause", () => {
     [{ errorCode: "native_provider_model_rejected", providerFailureCategory: null }, "provider_error"],
     [{ errorCode: "adapter_failed", providerFailureCategory: "model_unavailable" }, "provider_error"],
     [{ errorCode: "provider_transport_failed", providerFailureCategory: "rate_limit" }, "provider_error"],
+    [{ errorCode: "environment_provider_unavailable", providerFailureCategory: null }, "provider_error"],
+    [{ errorCode: "environment_provider_unavailable", providerFailureCategory: "timeout" }, "provider_error"],
+    [{ errorCode: "environment_provider_unavailable", providerFailureCategory: "overloaded" }, "provider_error"],
     [{ errorCode: "native_provider_usage_limit", providerFailureCategory: "authentication" }, "provider_limit"],
     [{ errorCode: "budget_hard_stop", providerFailureCategory: null }, "waiting_for_person"],
     [{ errorCode: "agent_not_invokable", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "execution_reconciliation_required", providerFailureCategory: null }, "waiting_for_person"],
     [{ errorCode: "native_session_cleanup_quarantined", providerFailureCategory: null }, "waiting_for_person"],
     [{ errorCode: "issue_reassigned", providerFailureCategory: null }, "task_changed"],
+    [{ errorCode: "plugin_workspace_lifecycle_changed", providerFailureCategory: null }, "task_changed"],
     [{ errorCode: "operator_interrupted", providerFailureCategory: null }, "task_changed"],
+    [{ errorCode: "server_shutdown_interrupted", providerFailureCategory: null }, "task_changed"],
     [{ errorCode: "process_lost", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "setup_failed", providerFailureCategory: "rate_limit" }, "platform_error"],
     [{ errorCode: "adapter_failed", providerFailureCategory: null }, "agent_error"],

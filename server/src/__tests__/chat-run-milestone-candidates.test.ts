@@ -35,7 +35,17 @@ const support = await getEmbeddedPostgresTestSupport();
     const [conversation] = await db.insert(chatConversations).values({ companyId, endpointId, issueId, externalConversationId: "settled", externalLabel: "Settled", state: "active" }).returning();
     const runIds = Array.from({ length: 6 }, () => randomUUID());
     for (const runId of runIds) {
-      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded", contextSnapshot: { issueId, source: "chat:slack" }, resultJson: { presentationDecision: {}, output: Array.from({ length: 4000 }, () => randomUUID()).join("") } });
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId,
+        agentId,
+        status: "succeeded",
+        scopeKind: "issue",
+        issueId,
+        nativeIssueId: issueId,
+        contextSnapshot: { issueId, source: "chat:slack", payload: Array.from({ length: 4000 }, () => randomUUID()).join("") },
+        resultJson: { presentationDecision: {}, output: Array.from({ length: 4000 }, () => randomUUID()).join("") },
+      });
       await db.insert(chatPublications).values({ companyId, endpointId, conversationId: conversation.id, issueId, idempotencyKey: `run:${runId}:completed:${endpointId}`, state: "published", payload: { text: "Completed", progressState: "completed" } });
     }
     try {

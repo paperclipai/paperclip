@@ -3,13 +3,14 @@ import { routineFilterKeys } from "../lib/routine-list-view";
 import { buildRoutineFilterOptions, selectRoutineRows } from "../lib/routine-list-data";
 import { RoutineTable, RoutineTableGroup } from "../components/RoutineTable";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { startTransition, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Navigate, useNavigate, useSearchParams } from "@/lib/router";
 import { Plus, Repeat } from "lucide-react";
 import { routinesApi } from "../api/routines";
 import { foldersApi } from "../api/folders";
-import { agentsApi } from "../api/agents";
 import { accessApi } from "../api/access";
 import { issuesApi } from "../api/issues";
 import { heartbeatsApi } from "../api/heartbeats";
@@ -42,8 +43,8 @@ import { auditSectionHref } from "./audit/audit-navigation";
 import { RoutineCreateDialog } from "../components/routine-page/RoutineCreateDialog";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
-import type { RoutineListItem } from "@paperclipai/shared";
-import type { FolderListItem } from "@paperclipai/shared";
+import type { FolderListItem, FolderListResult, RoutineListItem } from "@paperclipai/shared";
+import type { RoutineViewState } from "../lib/routine-list-view";
 import { Tabs } from "@/components/ui/tabs";
 import {
   AllUnfiledBanner,
@@ -176,6 +177,41 @@ export function buildRoutineSections(
   ];
 }
 
+export function mergeRoutineSearchRows(
+  routines: RoutineListItem[],
+  serverMatches: readonly RoutineListItem[] | undefined,
+  routineViewState: RoutineViewState,
+  routineFolders: FolderListResult | undefined,
+  folderSelection: string,
+) {
+  const base = selectRoutineRows(routines, routineViewState, routineFolders, folderSelection);
+  if (!routineViewState.query.trim() || !serverMatches?.length) return base;
+  const baseIds = new Set(base.sortedRoutines.map((routine) => routine.id));
+  let hasExtra = false;
+  for (const match of serverMatches) {
+    if (!baseIds.has(match.id)) {
+      hasExtra = true;
+      break;
+    }
+  }
+  if (!hasExtra) return base;
+  const combinedMatchedIds = new Set(baseIds);
+  for (const match of serverMatches) {
+    combinedMatchedIds.add(match.id);
+  }
+  const merged = selectRoutineRows(
+    routines.filter((routine) => combinedMatchedIds.has(routine.id)),
+    { ...routineViewState, query: "" },
+    routineFolders,
+    folderSelection,
+  );
+  return {
+    visibleRoutines: base.visibleRoutines,
+    sortedRoutines: merged.sortedRoutines,
+    railFolderResult: base.railFolderResult,
+  };
+}
+
 
 export function Routines() {
   const { selectedCompanyId } = useCompany();
@@ -205,11 +241,30 @@ export function Routines() {
     setBreadcrumbs([{ label: "Routines" }]);
   }, [setBreadcrumbs]);
 
+  const trimmedQuery = query.trim();
+  const [debouncedQuery, setDebouncedQuery] = useState(trimmedQuery);
+  useEffect(() => {
+    if (trimmedQuery === "") {
+      setDebouncedQuery("");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(trimmedQuery);
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [trimmedQuery]);
   const routinesQuery = useQuery({
-    queryKey: queryKeys.routines.list(selectedCompanyId!),
-    queryFn: () => routinesApi.list(selectedCompanyId!),
+    queryKey: [...queryKeys.routines.list(selectedCompanyId!), "list"],
+    queryFn: () => routinesApi.list(selectedCompanyId!, { view: "list" }),
     enabled: !!selectedCompanyId,
   });
+  const searchRoutinesQuery = useQuery({
+    queryKey: [...queryKeys.routines.list(selectedCompanyId!), "list", "search", debouncedQuery],
+    queryFn: () => routinesApi.list(selectedCompanyId!, { view: "list", q: debouncedQuery }),
+    enabled: !!selectedCompanyId && debouncedQuery.length > 0,
+    staleTime: 15_000,
+  });
+  const searchRoutinesView = useQueryView(searchRoutinesQuery);
   const { data: routines, isLoading } = routinesQuery;
   const routinesView = useQueryView(routinesQuery);
   const foldersQuery = useQuery({
@@ -218,12 +273,13 @@ export function Routines() {
     // Keep first reveal bounded by the request deadline; the page offers Retry.
     retry: retryTransientOnly(0),
     enabled: !!selectedCompanyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const { data: routineFolders, isLoading: foldersLoading } = foldersQuery;
   const foldersView = useQueryView(foldersQuery);
   const { data: agents } = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
   const { data: projects } = useQuery({
@@ -232,18 +288,39 @@ export function Routines() {
   });
   const companyMembersQuery = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(selectedCompanyId!),
-    queryFn: () => accessApi.listUserDirectory(selectedCompanyId!),
+    queryFn: ({ signal }) => accessApi.listUserDirectory(selectedCompanyId!, { signal }),
     enabled: !!selectedCompanyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const { data: companyMembers } = companyMembersQuery;
   const companyMembersView = useQueryView(companyMembersQuery);
   const recentRunsQuery = useQuery({
     queryKey: [...queryKeys.issues.list(selectedCompanyId!), "routine-executions"],
-    queryFn: () => issuesApi.list(selectedCompanyId!, { originKind: "routine_execution" }),
+    queryFn: ({ signal }) => issuesApi.list(selectedCompanyId!, { originKind: "routine_execution" }, { signal }),
     enabled: !!selectedCompanyId && !streamlinedUiEnabled && activeTab === "runs",
+    staleTime: 30_000,
   });
   const { data: routineExecutionIssues, isLoading: recentRunsLoading } = recentRunsQuery;
   const recentRunsView = useQueryView(recentRunsQuery);
+  const waitingForFolders = activeTab === "routines"
+    && routineViewState.groupBy === "folder"
+    && routinesView.kind !== "error"
+    && (foldersLoading || foldersView.kind === "reconnecting");
+  const routinesPrimaryReady = !isLoading
+    && !routinesQuery.isPending
+    && routinesView.kind !== "loading"
+    && routinesView.kind !== "reconnecting"
+    && !waitingForFolders;
+  const recentRunsReady = !recentRunsLoading
+    && !recentRunsQuery.isPending
+    && recentRunsView.kind !== "loading"
+    && recentRunsView.kind !== "reconnecting";
+  usePageContentReady(
+    !selectedCompanyId || (activeTab === "runs" ? routinesPrimaryReady && recentRunsReady : routinesPrimaryReady),
+    null,
+    { enabled: Boolean(selectedCompanyId) && !(streamlinedUiEnabled && legacyRunsRequested) },
+  );
   const liveRunsQueryKey = queryKeys.liveRuns(selectedCompanyId!);
   const sharedLiveRuns = useSharedPollingQuery({
     companyId: selectedCompanyId,
@@ -427,8 +504,15 @@ export function Routines() {
   const userById = useMemo(() => buildCompanyUserProfileMap(companyMembers?.users), [companyMembers]);
   const filterOptions = useMemo(() => buildRoutineFilterOptions({ projects: projects ?? [], agents: agents ?? [], userById, routines: routines ?? [] }), [projects, agents, userById, routines]);
   const { visibleRoutines, sortedRoutines, railFolderResult } = useMemo(
-    () => selectRoutineRows(routines ?? [], routineViewState, routineFolders, folderSelection),
-    [routines, routineViewState, routineFolders, folderSelection],
+    () =>
+      mergeRoutineSearchRows(
+        routines ?? [],
+        debouncedQuery.length > 0 && debouncedQuery === trimmedQuery ? searchRoutinesQuery.data : undefined,
+        routineViewState,
+        routineFolders,
+        folderSelection,
+      ),
+    [routines, routineViewState, routineFolders, folderSelection, debouncedQuery, trimmedQuery, searchRoutinesQuery.data],
   );
   const liveIssueIds = useMemo(
     () => collectLiveIssueIds(liveRuns, routineExecutionIssues),
@@ -515,8 +599,6 @@ export function Routines() {
 
   // Keep loaded routines on screen through a failed refetch; only a real
   // failure, or an outage before the first load, replaces the page.
-  const waitingForFolders = activeTab === "routines" && routineViewState.groupBy === "folder"
-    && (foldersLoading || foldersView.kind === "reconnecting");
   if (isLoading || routinesView.kind === "reconnecting" || waitingForFolders) {
     return <PageSkeleton variant="issues-list" />;
   }
@@ -622,6 +704,16 @@ export function Routines() {
           action="load routines"
           onRetry={routinesView.retry}
           retrying={routinesView.isFetching}
+        />
+      ) : null}
+
+      {debouncedQuery.length > 0 && searchRoutinesView.kind === "error" ? (
+        <QueryErrorState
+          error={searchRoutinesView.error}
+          action="search routines"
+          size="inline"
+          onRetry={searchRoutinesView.retry}
+          retrying={searchRoutinesView.isFetching}
         />
       ) : null}
 

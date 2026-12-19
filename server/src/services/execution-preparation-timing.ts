@@ -18,7 +18,7 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
   | "configuration_connector_skills" | "configuration_connector_delivery"
   | "configuration_mcp_skills" | "configuration_mcp_skill_bundles" | "configuration_mcp_app_context"
   | "configuration_connection_instructions" | "configuration_agent_identity"
-  | "workspace_source_resolution" | "workspace_verification"
+  | "workspace_source_resolution" | "workspace_verification" | "workspace_plugin_prepare"
   | "workspace_provision_policy"
   | "workspace_base_validation"
   | "workspace_source_authorization"
@@ -40,7 +40,14 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
   | "assigned_mcp" | "tool_authority" | "companion_selection" | "runner_binary"
   | "github_stop" | "coordinator_release" | "instruction_checkpoint"
   | "instruction_changes" | "warm_release" | "instruction_collection"
-  | "attachment_staging" | "warm_restore" | "span_persistence" | "state_migration";
+  | "attachment_staging" | "warm_restore" | "span_persistence" | "state_migration"
+  | "retire_superseded_warm" | "wait_warm_settled" | "retire_ended_sandbox_warm"
+  | "retire_warm_entry" | "warm_session_close" | "warm_instruction_collection"
+  | "refresh_warm_projection" | "accounting_history" | "plugin_task_describe"
+  | "instruction_copy_check" | "retire_released_controller" | "startup_context_fallback"
+  | "usage_delivery" | "instruction_rehydrate" | "review_run" | "runner_env"
+  | "plugin_task_owner" | "plugin_task_credentials" | "plugin_task_credential_handoff"
+  | "plugin_task_resume_lookup";
 
 export type ExecutionPhase =
   | "skills.inventory" | "skills.inventory.wait" | "skills.inventory.bundled" | "skills.inventory.releases"
@@ -102,7 +109,7 @@ export type ExecutionPhase =
   | "connectors.browser_use.resolve" | "connectors.speko.resolve" | "connectors.slack.resolve" | "connectors.agentmail.resolve"
   | "connectors.browser_use.connection" | "connectors.browser_use.catalog" | "connectors.browser_use.grant"
   | "connectors.discovery.auth" | "connectors.discovery.audit"
-  | "connectors.discovery.scheduled" | "connectors.discovery.queue" | "connectors.discovery.build" | "connectors.discovery.agent"
+  | "connectors.discovery.scheduled" | "connectors.discovery.queue" | "connectors.discovery.build" | "connectors.discovery.agent" | "connectors.discovery.candidates"
   | "connectors.discovery.connections" | "connectors.discovery.github" | "connectors.discovery.slack" | "connectors.discovery.speko"
   | "connectors.discovery.connections.transaction" | "connectors.discovery.connections.transaction.catalog_entries"
   | "connectors.discovery.connections.transaction.matched_connections"

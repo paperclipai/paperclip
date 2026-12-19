@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
@@ -12,6 +12,7 @@ import { aiConnectionService } from "../services/ai-connections.js";
 import * as aiRuntime from "../services/ai-connection-runtime.js";
 import { companySkillService } from "../services/company-skills.js";
 import * as connectorRuntime from "../services/connector-runtime.js";
+import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { prepareHeartbeatExecutionConfiguration } from "../services/heartbeat/execution-configuration.js";
 import { secretService } from "../services/secrets.js";
@@ -82,7 +83,7 @@ describePostgres("heartbeat execution configuration overlap and managed skill sy
     await temporary?.cleanup();
     if (oldHome === undefined) delete process.env.PAPERCLIP_HOME;
     else process.env.PAPERCLIP_HOME = oldHome;
-    if (home) await rm(home, { recursive: true, force: true });
+    if (home) await removeRuntimeAssetTree(home);
   });
 
   async function seedManaged() {

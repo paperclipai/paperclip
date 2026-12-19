@@ -10,6 +10,7 @@ import { MiddleTruncate } from "./MiddleTruncate";
 export { splitName } from "./MiddleTruncate";
 import { panelDateLabel } from "./when";
 import { safeNavigableUrl } from "@/lib/safe-url";
+import { withArtifactThumbnailSize } from "../thumbnail-url";
 
 /**
  * One row, from the panel mock (node 2096:87691) and reused in the thread:
@@ -43,12 +44,12 @@ function Thumbnail({ subject, small = false }: { subject: ArtifactSubject; small
           className="absolute inset-0 h-full w-full object-cover"
           muted
           playsInline
-          preload={videoNear ? "metadata" : "none"}
+          preload="none"
           onError={onError}
         />
       ) : (
         <img
-          src={subject.thumbnailUrl ?? undefined}
+          src={withArtifactThumbnailSize(subject.thumbnailUrl, 96) ?? undefined}
           alt=""
           loading="lazy"
           decoding="async"

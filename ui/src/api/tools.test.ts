@@ -33,3 +33,36 @@ describe("toolsApi.listActivity", () => {
     );
   });
 });
+
+describe("toolsApi permissions view and agent-scoped policies", () => {
+  beforeEach(() => {
+    mockApi.get.mockReset();
+    mockApi.get.mockResolvedValue({ connections: [], policies: [] });
+  });
+
+  it("keeps default listConnections unchanged and appends ?view=permissions when requested", async () => {
+    const controller = new AbortController();
+
+    await toolsApi.listConnections("company-1");
+    expect(mockApi.get).toHaveBeenLastCalledWith("/companies/company-1/tools/connections");
+
+    await toolsApi.listConnections("company-1", { view: "permissions", signal: controller.signal });
+    expect(mockApi.get).toHaveBeenLastCalledWith(
+      "/companies/company-1/tools/connections?view=permissions",
+      { signal: controller.signal },
+    );
+  });
+
+  it("keeps default listPolicies unchanged and appends ?agentId=... when requested", async () => {
+    const controller = new AbortController();
+
+    await toolsApi.listPolicies("company-1");
+    expect(mockApi.get).toHaveBeenLastCalledWith("/companies/company-1/tools/policies");
+
+    await toolsApi.listPolicies("company-1", { agentId: "agent-1", signal: controller.signal });
+    expect(mockApi.get).toHaveBeenLastCalledWith(
+      "/companies/company-1/tools/policies?agentId=agent-1",
+      { signal: controller.signal },
+    );
+  });
+});

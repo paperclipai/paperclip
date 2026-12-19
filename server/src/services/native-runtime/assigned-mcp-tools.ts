@@ -22,7 +22,10 @@ import {
   freezeRawAssignedSchemaSync,
 } from "./assigned-mcp-schema-cache.js";
 import { installDrizzleTableSettlementHooks } from "../cache-invalidation-bus.js";
-import { isIgnoringAssignedMcpBackgroundRefreshInvalidation } from "../assigned-mcp-invalidation-guard.js";
+import {
+  isIgnoringAssignedMcpBackgroundRefreshInvalidation,
+  isIgnoringAssignedMcpNewUnboundProfileInsert,
+} from "../assigned-mcp-invalidation-guard.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { deduplicateToolDescriptors, ToolGatewayHttpError, toolResultErrorDetails, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
 import {
@@ -56,12 +59,14 @@ import {
 
 type WorkMode = "standard" | "planning" | "ask" | "skill_test";
 
-const SEARCH_TOOL = "paperclip_search_assigned_tools";
+export const SEARCH_TOOL = "paperclip_search_assigned_tools";
 export const RUNNER_TOOL_DESCRIPTION_MAX_BYTES = 16 * 1024;
-const CALL_TOOL = "paperclip_call_assigned_tool";
+export const CALL_TOOL = "paperclip_call_assigned_tool";
 // A single valid runner schema can be 512 KiB. Leave room for its description
 // while keeping the complete result below the 768 KiB provider-result bound.
 const SEARCH_PAGE_BYTES = 640 * 1024;
+/** Minimum number of matches reauthorized per search window. */
+const SEARCH_AUTHORIZATION_WINDOW = 20;
 const SCHEMA_CHUNK_CHARACTERS = 64 * 1024;
 const ON_DEMAND_TOOLS: ToolDefinition[] = [
   {
@@ -116,6 +121,7 @@ const TOOL_CONNECTION_HEALTH_ONLY_COLUMNS = new Set([
   "healthMessage",
   "healthCheckedAt",
   "lastHealthAt",
+  "lastCatalogRefreshAt",
   "lastError",
   "lastUsedAt",
   "updatedAt",
@@ -151,6 +157,13 @@ export function withIgnoredHeartbeatRunTokenRevocationInvalidation<T>(fn: () => 
 
 function shouldIgnoreAssignedMcpMutation(input: { method: "insert" | "update" | "delete"; table: unknown; payload?: unknown }): boolean {
   if (input.method === "insert" && (input.table === toolMcpGatewayTokens || input.table === toolMcpGateways)) return true;
+  if (
+    input.method === "insert" &&
+    (input.table === toolProfiles || input.table === toolProfileEntries) &&
+    isIgnoringAssignedMcpNewUnboundProfileInsert()
+  ) {
+    return true;
+  }
   if (
     input.method === "insert" &&
     input.table === toolProfileBindings &&
@@ -517,7 +530,7 @@ async function loadAssignedCatalog(input: {
       }
       entries.push({
         name, raw, bytes, digest, serialized,
-        tool: { name: descriptor.name, displayName: `${descriptor.displayName}`, description: `${descriptor.description}`, risk: descriptor.risk },
+        tool: { name: descriptor.name, displayName: `${descriptor.displayName}`, description: `${descriptor.description}`, risk: descriptor.risk, connectionId: descriptor.connectionId ?? null },
       });
       if (performance.now() - sliceStart >= ASSIGNED_SCHEMA_YIELD_INTERVAL_MS) {
         await new Promise<void>(resolve => setImmediate(resolve));
@@ -526,8 +539,10 @@ async function loadAssignedCatalog(input: {
     }
     return { listing: entries, reviewPublicationTools: reviewTools };
   });
+  // The connection id is part of the identity so a shared catalog never
+  // carries another listing's connection hints.
   const identity = JSON.stringify([input.companyId ?? null, listing.map(entry =>
-    [entry.name, entry.tool.name, entry.tool.displayName, entry.tool.description, entry.tool.risk, entry.digest])]);
+    [entry.name, entry.tool.name, entry.tool.displayName, entry.tool.description, entry.tool.risk, entry.digest, entry.tool.connectionId ?? null])]);
   const resolved = await measureRunPhase("assigned_mcp.resolve_catalog", () =>
     acquireOrBuildAssignedCatalog(
       {
@@ -581,6 +596,12 @@ async function loadAssignedCatalog(input: {
 }
 
 export interface AssignedMcpTools {
+  readonly directToolNames?: readonly string[];
+  readonly catalogDigest?: string;
+  readonly reservedDefinitions?: readonly ToolDefinition[];
+  deferDirectTools?(): void;
+  prepareDirectTools?(reserved: readonly ToolDefinition[]): Promise<void>;
+  isReadOnlyCall?(call: { tool: string; arguments: unknown }): Promise<boolean>;
   readonly cacheMeta?: {
     readonly cacheHit: boolean;
     readonly missReason?: string;
@@ -654,9 +675,15 @@ export async function createAssignedMcpTools(input: {
   function buildBoundAssignedTools(bound: { gatewayPublicId: string; bearerToken: string; ownsCatalog: boolean }): AssignedMcpTools {
     // Intersect fresh grants with this session's pinned catalog. Revocations
     // take effect immediately; newly assigned tools require a new session.
-    async function authorizedTools(currentWorkMode?: WorkMode, candidateToolNames?: readonly string[]) {
+    async function authorizedTools(currentWorkMode?: WorkMode, candidates?: readonly AssignedTool[]) {
+      // Pinned connection ids let the gateway read only the candidates' own
+      // connections. Omit them unless every candidate has one.
+      const candidateConnectionIds = candidates && candidates.length > 0 && candidates.every(tool => tool.connectionId)
+        ? [...new Set(candidates.map(tool => tool.connectionId!))]
+        : undefined;
       const current = new Map(deduplicateToolDescriptors(await input.gateway.listToolsForNamedGateway({
-        gatewayPublicId: bound.gatewayPublicId, bearerToken: bound.bearerToken, candidateToolNames,
+        gatewayPublicId: bound.gatewayPublicId, bearerToken: bound.bearerToken,
+        candidateToolNames: candidates?.map(tool => tool.name), candidateConnectionIds,
       })).map(tool => [tool.name, tool]));
       return [...tools].filter(([, { tool }]) => {
         const fresh = current.get(tool.name);
@@ -701,30 +728,46 @@ export async function createAssignedMcpTools(input: {
       const matches = [...tools].filter(([, { tool }]) => permits(tool)).filter(([name, { tool }]) =>
         terms.every(term => `${name} ${tool.displayName} ${tool.description}`.toLowerCase().includes(term)))
         .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
-      const candidates = matches.slice(offset).map(([, { tool }]) => tool.name);
-      const authorized = await authorizedTools(currentWorkMode, candidates);
-      const authorizedNames = new Set(authorized.map(([name]) => name));
       const page: ToolDefinition[] = [];
       let nextOffset = offset;
-      while (nextOffset < matches.length && page.length < limit) {
-        const [name, entry] = matches[nextOffset]!;
-        if (!authorizedNames.has(name)) {
+      // Authorize a bounded first window rather than every match after the
+      // offset: a broad query over a large catalog would otherwise reauthorize
+      // hundreds of tools to return one page. If revocations leave the page
+      // short, authorize the whole remainder at once, so a search makes at most
+      // two gateway listings. At least one listing runs, so a revoked token
+      // still fails the search.
+      const firstWindowSize = Math.max(SEARCH_AUTHORIZATION_WINDOW, limit * 2);
+      let pageClosed = false;
+      let firstWindow = true;
+      do {
+        const window = matches.slice(nextOffset, firstWindow ? nextOffset + firstWindowSize : matches.length);
+        firstWindow = false;
+        const authorized = await authorizedTools(currentWorkMode, window.map(([, { tool }]) => tool));
+        const authorizedNames = new Set(authorized.map(([name]) => name));
+        for (const [name, entry] of window) {
+          if (page.length >= limit) {
+            pageClosed = true;
+            break;
+          }
+          if (!authorizedNames.has(name)) {
+            nextOffset += 1;
+            continue;
+          }
+          let next: ToolDefinition = structuredClone(entry.definition);
+          if (Buffer.byteLength(JSON.stringify([next]), "utf8") > searchPageBytes) {
+            // One large schema must not block browsing the tools after it. Expose
+            // a reference whose schema can be fetched in bounded, reauthorized
+            // chunks, without weakening the gateway's argument validation.
+            next = { name, description: String(next.description).slice(0, 2000), inputSchemaRef: name };
+          }
+          if (Buffer.byteLength(JSON.stringify([...page, next]), "utf8") > searchPageBytes) {
+            pageClosed = true;
+            break;
+          }
+          page.push(next);
           nextOffset += 1;
-          continue;
         }
-        let next: ToolDefinition = structuredClone(entry.definition);
-        if (Buffer.byteLength(JSON.stringify([next]), "utf8") > searchPageBytes) {
-          // One large schema must not block browsing the tools after it. Expose
-          // a reference whose schema can be fetched in bounded, reauthorized
-          // chunks, without weakening the gateway's argument validation.
-          next = { name, description: String(next.description).slice(0, 2000), inputSchemaRef: name };
-        }
-        if (Buffer.byteLength(JSON.stringify([...page, next]), "utf8") > searchPageBytes) {
-          break;
-        }
-        page.push(next);
-        nextOffset += 1;
-      }
+      } while (!pageClosed && page.length < limit && nextOffset < matches.length);
       return { tools: page, nextOffset: nextOffset < matches.length ? nextOffset : null };
     }
 
@@ -774,44 +817,13 @@ export async function createAssignedMcpTools(input: {
         if (!permits(descriptor) || !permits(descriptor, currentWorkMode)) throw new Error("paperclip_runner_tool_mode_denied");
         // Reauthorize through the existing gateway on every call. Discovery is
         // not a grant: revocation, policy, approval, and audit remain server-owned.
-        let result: Awaited<ReturnType<ToolGatewayService["executeTool"]>>;
-        try {
-          result = await input.gateway.executeTool({
+        return executeAssignedAction(() => input.gateway.executeTool({
             gatewayPublicId: bound.gatewayPublicId,
             sessionToken: bound.bearerToken,
             tool: descriptor.name,
             parameters,
-          });
-        } catch (error) {
-          if (error instanceof ToolGatewayHttpError && error.reasonCode === "tool_error") {
-            throw toolReportedError({
-              toolCode: typeof error.details.toolCode === "string" ? error.details.toolCode : undefined,
-              retryable: error.details.retryable === true,
-              paperclipRefusal: typeof error.details.paperclipRefusal === "string" ? error.details.paperclipRefusal : undefined,
-            });
-          }
-          throw error;
-        }
-        if (result.status !== "completed" && result.status !== "replayed") {
-          throw new Error("assigned_mcp_tool_execution_incomplete");
-        }
-        // The gateway normally throws provider errors. Keep a malformed or older
-        // provider response from being reported as successful through PRP.
-        if (result.result && typeof result.result === "object" && "isError" in result.result && result.result.isError === true) {
-          throw toolReportedError(toolResultErrorDetails(result.result as Record<string, unknown>));
-        }
-        if (input.delivery === "on_demand" && result.result && typeof result.result === "object" && !Array.isArray(result.result)) {
-          const response = result.result as Record<string, unknown>;
-          const data = response.data as { status?: unknown; receipt?: unknown } | undefined;
-          if (reviewPublicationTools.has(descriptor.name) && data?.status === "processed" && data.receipt) {
-            return { ...response, paperclipRetainToolReceipt: true };
-          }
-          if (Object.hasOwn(response, "paperclipRetainToolReceipt")) {
-            const { paperclipRetainToolReceipt: _reserved, ...unmarked } = response;
-            return unmarked;
-          }
-        }
-        return result.result;
+          }),
+          input.delivery === "on_demand", () => reviewPublicationTools.has(descriptor.name));
       },
       async rebindForRun(next: {
         gatewayPublicId: string;
@@ -854,4 +866,45 @@ export async function createAssignedMcpTools(input: {
   });
   collectedSessions.register(assigned, drop, assigned);
   return assigned;
+}
+
+/** Both discovery contracts use the same refusal handling and trusted receipt marker. */
+export async function executeAssignedAction(
+  execute: () => ReturnType<ToolGatewayService["executeTool"]>,
+  onDemand: boolean,
+  retainReceipt: () => boolean,
+) {
+  let result: Awaited<ReturnType<ToolGatewayService["executeTool"]>>;
+  try {
+    result = await execute();
+  } catch (error) {
+    if (error instanceof ToolGatewayHttpError && error.reasonCode === "tool_error") {
+      throw toolReportedError({
+        toolCode: typeof error.details.toolCode === "string" ? error.details.toolCode : undefined,
+        retryable: error.details.retryable === true,
+        paperclipRefusal: typeof error.details.paperclipRefusal === "string" ? error.details.paperclipRefusal : undefined,
+      });
+    }
+    throw error;
+  }
+  if (result.status !== "completed" && result.status !== "replayed") {
+    throw new Error("assigned_mcp_tool_execution_incomplete");
+  }
+  // The gateway normally throws provider errors. Keep a malformed or older
+  // provider response from being reported as successful through PRP.
+  if (result.result && typeof result.result === "object" && "isError" in result.result && result.result.isError === true) {
+    throw toolReportedError(toolResultErrorDetails(result.result as Record<string, unknown>));
+  }
+  if (onDemand && result.result && typeof result.result === "object" && !Array.isArray(result.result)) {
+    const response = result.result as Record<string, unknown>;
+    const data = response.data as { status?: unknown; receipt?: unknown } | undefined;
+    if (retainReceipt() && data?.status === "processed" && data.receipt) {
+      return { ...response, paperclipRetainToolReceipt: true };
+    }
+    if (Object.hasOwn(response, "paperclipRetainToolReceipt")) {
+      const { paperclipRetainToolReceipt: _reserved, ...unmarked } = response;
+      return unmarked;
+    }
+  }
+  return result.result;
 }

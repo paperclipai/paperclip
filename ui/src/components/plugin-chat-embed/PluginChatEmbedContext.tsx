@@ -11,13 +11,13 @@ import {
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Issue, IssuePluginChatEmbed } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
-import { environmentsApi } from "@/api/environments";
+import { companyEnvironmentsQuery } from "@/lib/company-environments-query";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { pluginChatEmbedsApi } from "@/api/pluginChatEmbeds";
 import { queryViewKind } from "@/components/QueryView";
 import { useTaskRunLiveUpdates, useTranscriptLiveStream } from "@/context/LiveUpdatesProvider";
-import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
+import { readFromIssueChatBootstrap, resolveCanonicalIssueId } from "@/lib/issue-chat-bootstrap";
 import { createLiveQueryRecovery } from "@/lib/live-query-recovery";
 import { queryKeys } from "@/lib/queryKeys";
 import { usePluginSlots, type ResolvedPluginSlot } from "@/plugins/slots";
@@ -122,8 +122,8 @@ export function PluginChatEmbedProvider({
   const queryClient = useQueryClient();
   const savedTask = enabled && Boolean(issue && !issue.id.startsWith("chat:"));
   const companyId = issue?.companyId ?? null;
-  const issueId = savedTask ? issue!.id : null;
-  const liveRunsQueryRef = savedTask ? (issueQueryRef || issue!.id) : "pending";
+  const issueId = savedTask ? resolveCanonicalIssueId(queryClient, issue!.id) : null;
+  const liveRunsQueryRef = savedTask ? (issueQueryRef || issueId || issue!.id) : "pending";
   const projectId = issue?.projectId ?? null;
 
   const { slots: declaredSlots, errorMessage } = usePluginSlots({
@@ -154,13 +154,14 @@ export function PluginChatEmbedProvider({
 
   const { data: liveRuns } = useQuery({
     queryKey: queryKeys.issues.liveRuns(liveRunsQueryRef),
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       readFromIssueChatBootstrap(
         queryClient,
         queryKeys.issues.liveRuns(liveRunsQueryRef),
         liveRunsQueryRef,
         (item) => item.liveRuns,
-        () => heartbeatsApi.liveRunsForIssue(liveRunsQueryRef),
+        (options) => heartbeatsApi.liveRunsForIssue(liveRunsQueryRef, options),
+        { signal },
       ),
     enabled: slotsReady,
     refetchInterval: connected ? false : 3000,
@@ -260,6 +261,7 @@ export function PluginChatEmbedProvider({
     },
     enabled: slotsReady,
     staleTime: PLUGIN_CHAT_EMBEDS_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     refetchInterval: needsDisconnectedFallbackPoll ? 5_000 : false,
     retry: (failures: number, error: Error) =>
       failures < 2 && !(error instanceof ApiError && error.status >= 400 && error.status < 500),
@@ -398,11 +400,11 @@ export function PluginChatEmbedProvider({
       ? (instanceSettings.data?.defaultEnvironmentId ?? null)
       : null;
 
-  const environmentsQuery = useQuery({
-    queryKey: queryKeys.environments.list(companyId ?? "pending"),
-    queryFn: () => environmentsApi.list(companyId!),
-    enabled: Boolean(slotsReady && companyId && uniqueAgentIds.length > 0),
-  });
+  const environmentsQuery = useQuery(
+    companyEnvironmentsQuery(companyId, {
+      enabled: Boolean(slotsReady && uniqueAgentIds.length > 0),
+    }),
+  );
   const environmentsData =
     queryViewKind(environmentsQuery) !== "error" ? environmentsQuery.data : undefined;
 

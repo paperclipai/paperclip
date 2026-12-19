@@ -99,6 +99,7 @@ import { logActivity } from "./activity-log.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
 import { planTriggerUpdate } from "./routine-trigger-update-plan.js";
+import { sqlPositiveIntLiteral } from "../database-id-filter.js";
 
 const OPEN_ISSUE_STATUSES = ["backlog", "todo", "in_progress", "in_review", "blocked"];
 const LIVE_HEARTBEAT_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
@@ -737,6 +738,89 @@ export function routineService(
       .from(routines)
       .where(eq(routines.id, id))
       .then((rows) => rows[0] ?? null);
+  }
+
+  async function listRoutineRunSummaries(
+    routineId: string,
+    limit: number,
+    companyId?: string,
+  ): Promise<RoutineRunSummary[]> {
+    const cappedLimit = Number.isFinite(limit) ? Math.max(1, Math.min(Math.floor(limit), 200)) : 50;
+    const whereClause = companyId
+      ? and(eq(routineRuns.companyId, companyId), eq(routineRuns.routineId, routineId))
+      : eq(routineRuns.routineId, routineId);
+    const rows = await db
+      .select({
+        id: routineRuns.id,
+        companyId: routineRuns.companyId,
+        routineId: routineRuns.routineId,
+        triggerId: routineRuns.triggerId,
+        source: routineRuns.source,
+        status: routineRuns.status,
+        triggeredAt: routineRuns.triggeredAt,
+        idempotencyKey: routineRuns.idempotencyKey,
+        triggerPayload: routineRuns.triggerPayload,
+        createdByRunId: routineRuns.createdByRunId,
+        dispatchFingerprint: routineRuns.dispatchFingerprint,
+        routineRevisionId: routineRuns.routineRevisionId,
+        linkedIssueId: routineRuns.linkedIssueId,
+        coalescedIntoRunId: routineRuns.coalescedIntoRunId,
+        failureReason: routineRuns.failureReason,
+        completedAt: routineRuns.completedAt,
+        createdAt: routineRuns.createdAt,
+        updatedAt: routineRuns.updatedAt,
+        triggerKind: routineTriggers.kind,
+        triggerLabel: routineTriggers.label,
+        issueIdentifier: issues.identifier,
+        issueTitle: issues.title,
+        issueStatus: issues.status,
+        issuePriority: issues.priority,
+        issueUpdatedAt: issues.updatedAt,
+      })
+      .from(routineRuns)
+      .leftJoin(routineTriggers, eq(routineRuns.triggerId, routineTriggers.id))
+      .leftJoin(issues, eq(routineRuns.linkedIssueId, issues.id))
+      .where(whereClause)
+      .orderBy(desc(routineRuns.createdAt))
+      .limit(sqlPositiveIntLiteral(cappedLimit) as unknown as number);
+
+    return rows.map((row) => ({
+      id: row.id,
+      companyId: row.companyId,
+      routineId: row.routineId,
+      triggerId: row.triggerId,
+      source: row.source as RoutineRunSummary["source"],
+      status: row.status as RoutineRunSummary["status"],
+      triggeredAt: row.triggeredAt,
+      idempotencyKey: row.idempotencyKey,
+      triggerPayload: row.triggerPayload as Record<string, unknown> | null,
+      createdByRunId: row.createdByRunId,
+      dispatchFingerprint: row.dispatchFingerprint,
+      routineRevisionId: row.routineRevisionId,
+      linkedIssueId: row.linkedIssueId,
+      coalescedIntoRunId: row.coalescedIntoRunId,
+      failureReason: row.failureReason,
+      completedAt: row.completedAt,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      linkedIssue: row.linkedIssueId
+        ? {
+          id: row.linkedIssueId,
+          identifier: row.issueIdentifier,
+          title: row.issueTitle ?? "Routine execution",
+          status: row.issueStatus ?? "todo",
+          priority: row.issuePriority ?? "medium",
+          updatedAt: row.issueUpdatedAt ?? row.updatedAt,
+        }
+        : null,
+      trigger: row.triggerId
+        ? {
+          id: row.triggerId,
+          kind: row.triggerKind as NonNullable<RoutineRunSummary["trigger"]>["kind"],
+          label: row.triggerLabel,
+        }
+        : null,
+    }));
   }
 
   async function getRoutineAgentSummary(
@@ -2029,14 +2113,18 @@ export function routineService(
     responsibilityId?: string;
     ownerUserId?: string;
     unfiled?: boolean;
+    view?: "list";
   };
 
   function buildRoutineListConditions(companyId: string, filters?: RoutineListFilters) {
     const conditions: SQL[] = [eq(routines.companyId, companyId)];
     if (filters?.projectId) conditions.push(eq(routines.projectId, filters.projectId));
     if (filters?.query) {
-      const pattern = `%${filters.query.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
-      conditions.push(or(sql`${routines.title} ilike ${pattern}`, sql`coalesce(${routines.description}, '') ilike ${pattern}`)!);
+      const terms = [...new Set(filters.query.trim().split(/\s+/).filter(Boolean))];
+      for (const term of terms) {
+        const pattern = `%${term.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
+        conditions.push(or(sql`${routines.title} ilike ${pattern}`, sql`coalesce(${routines.description}, '') ilike ${pattern}`)!);
+      }
     }
     if (filters?.status) conditions.push(eq(routines.status, filters.status));
     if (filters?.assigneeAgentId) conditions.push(eq(routines.assigneeAgentId, filters.assigneeAgentId));
@@ -2077,6 +2165,7 @@ export function routineService(
       filters?: RoutineListFilters,
     ): Promise<RoutineListItem[]> => {
       const conditions = buildRoutineListConditions(companyId, filters);
+      const isListView = filters?.view === "list";
 
       type RawTriggerJson = {
         id: string;
@@ -2098,7 +2187,7 @@ export function routineService(
         goal_id: string | null;
         parent_issue_id: string | null;
         title: string;
-        description: string | null;
+        description?: string | null;
         assignee_agent_id: string | null;
         priority: string;
         status: string;
@@ -2109,7 +2198,7 @@ export function routineService(
         origin_kind: string;
         origin_id: string | null;
         variables: RoutineVariable[];
-        env: RoutineRow["env"];
+        env?: RoutineRow["env"];
         latest_revision_id: string | null;
         latest_revision_number: number;
         created_by_agent_id: string | null;
@@ -2130,7 +2219,7 @@ export function routineService(
         last_run_status: string | null;
         last_run_triggered_at: Date | string | null;
         last_run_idempotency_key: string | null;
-        last_run_trigger_payload: Record<string, unknown> | null;
+        last_run_trigger_payload?: Record<string, unknown> | null;
         last_run_created_by_run_id: string | null;
         last_run_dispatch_fingerprint: string | null;
         last_run_routine_revision_id: string | null;
@@ -2158,14 +2247,47 @@ export function routineService(
         managed_plugin_key: string | null;
         managed_plugin_display_name: string | null;
         managed_resource_key: string | null;
-        managed_defaults_json: Record<string, unknown> | null;
+        managed_defaults_json?: Record<string, unknown> | null;
         managed_created_at: Date | string | null;
         managed_updated_at: Date | string | null;
       };
 
+      const matchedRoutineColumns = isListView
+        ? sql`
+            id,
+            company_id,
+            project_id,
+            folder_id,
+            goal_id,
+            parent_issue_id,
+            title,
+            assignee_agent_id,
+            priority,
+            status,
+            concurrency_policy,
+            catch_up_policy,
+            activity_gate_policy,
+            activity_gate_scope,
+            origin_kind,
+            origin_id,
+            variables,
+            latest_revision_id,
+            latest_revision_number,
+            created_by_agent_id,
+            created_by_user_id,
+            responsible_user_id,
+            updated_by_agent_id,
+            updated_by_user_id,
+            last_triggered_at,
+            last_enqueued_at,
+            created_at,
+            updated_at
+          `
+        : sql`*`;
+
       const rows = (await db.execute(sql`
         with matched_routines as materialized (
-          select *
+          select ${matchedRoutineColumns}
           from ${routines}
           where ${and(...conditions)}
           order by ${routines.updatedAt} desc, ${routines.title} asc
@@ -2266,7 +2388,7 @@ export function routineService(
             pmr.plugin_key,
             p.manifest_json ->> 'displayName' as plugin_display_name,
             pmr.resource_key,
-            pmr.defaults_json,
+            ${isListView ? sql.empty() : sql`pmr.defaults_json,`}
             pmr.created_at,
             pmr.updated_at
           from ${pluginManagedResources} pmr
@@ -2283,7 +2405,7 @@ export function routineService(
           r.goal_id,
           r.parent_issue_id,
           r.title,
-          r.description,
+          ${isListView ? sql.empty() : sql`r.description,`}
           r.assignee_agent_id,
           r.priority,
           r.status,
@@ -2294,7 +2416,7 @@ export function routineService(
           r.origin_kind,
           r.origin_id,
           r.variables,
-          r.env,
+          ${isListView ? sql.empty() : sql`r.env,`}
           r.latest_revision_id,
           r.latest_revision_number,
           r.created_by_agent_id,
@@ -2315,7 +2437,7 @@ export function routineService(
           lr.status as last_run_status,
           lr.triggered_at as last_run_triggered_at,
           lr.idempotency_key as last_run_idempotency_key,
-          lr.trigger_payload as last_run_trigger_payload,
+          ${isListView ? sql.empty() : sql`lr.trigger_payload as last_run_trigger_payload,`}
           lr.created_by_run_id as last_run_created_by_run_id,
           lr.dispatch_fingerprint as last_run_dispatch_fingerprint,
           lr.routine_revision_id as last_run_routine_revision_id,
@@ -2343,7 +2465,7 @@ export function routineService(
           pm.plugin_key as managed_plugin_key,
           pm.plugin_display_name as managed_plugin_display_name,
           pm.resource_key as managed_resource_key,
-          pm.defaults_json as managed_defaults_json,
+          ${isListView ? sql.empty() : sql`pm.defaults_json as managed_defaults_json,`}
           pm.created_at as managed_created_at,
           pm.updated_at as managed_updated_at
         from matched_routines r
@@ -2358,7 +2480,7 @@ export function routineService(
             rr.status,
             rr.triggered_at,
             rr.idempotency_key,
-            rr.trigger_payload,
+            ${isListView ? sql.empty() : sql`rr.trigger_payload,`}
             rr.created_by_run_id,
             rr.dispatch_fingerprint,
             rr.routine_revision_id,
@@ -2398,7 +2520,7 @@ export function routineService(
             status: row.last_run_status as RoutineRunSummary["status"],
             triggeredAt: toRoutineDate(row.last_run_triggered_at!),
             idempotencyKey: row.last_run_idempotency_key,
-            triggerPayload: row.last_run_trigger_payload,
+            triggerPayload: isListView ? null : (row.last_run_trigger_payload ?? null),
             createdByRunId: row.last_run_created_by_run_id,
             dispatchFingerprint: row.last_run_dispatch_fingerprint,
             routineRevisionId: row.last_run_routine_revision_id,
@@ -2445,7 +2567,7 @@ export function routineService(
             pluginDisplayName: row.managed_plugin_display_name ?? row.managed_plugin_key!,
             resourceKind: "routine",
             resourceKey: row.managed_resource_key!,
-            defaultsJson: row.managed_defaults_json ?? {},
+            defaultsJson: isListView ? {} : (row.managed_defaults_json ?? {}),
             createdAt: toRoutineDate(row.managed_created_at!),
             updatedAt: toRoutineDate(row.managed_updated_at!),
           }
@@ -2458,7 +2580,7 @@ export function routineService(
           goalId: row.goal_id,
           parentIssueId: row.parent_issue_id,
           title: row.title,
-          description: row.description,
+          description: isListView ? null : (row.description ?? null),
           assigneeAgentId: row.assignee_agent_id,
           priority: row.priority,
           status: row.status,
@@ -2469,7 +2591,7 @@ export function routineService(
           originKind: row.origin_kind,
           originId: row.origin_id,
           variables: row.variables,
-          env: row.env,
+          env: isListView ? null : (row.env ?? null),
           latestRevisionId: row.latest_revision_id,
           latestRevisionNumber: row.latest_revision_number,
           createdByAgentId: row.created_by_agent_id,
@@ -2499,9 +2621,7 @@ export function routineService(
       });
     },
 
-    getDetail: async (id: string): Promise<RoutineDetail | null> => {
-      const row = await getRoutineById(id);
-      if (!row) return null;
+    hydrateDetail: async (row: typeof routines.$inferSelect): Promise<RoutineDetail> => {
       const [project, assignee, parentIssue, descriptionDocument, triggers, recentRuns, activeIssue, managedByRoutine] = await Promise.all([
         row.projectId
           ? db.select().from(projects).where(eq(projects.id, row.projectId)).then((rows) => rows[0] ?? null)
@@ -2509,82 +2629,33 @@ export function routineService(
         row.assigneeAgentId
           ? getRoutineAgentSummary(row.companyId, row.assigneeAgentId)
           : null,
-        row.parentIssueId ? issueSvc.getById(row.parentIssueId) : null,
+        row.parentIssueId
+          ? db
+            .select({
+              id: issues.id,
+              identifier: issues.identifier,
+              title: issues.title,
+              status: issues.status,
+              priority: issues.priority,
+              updatedAt: issues.updatedAt,
+            })
+            .from(issues)
+            .where(and(eq(issues.id, row.parentIssueId), eq(issues.companyId, row.companyId)))
+            .then((rows) => rows[0] ?? null)
+          : null,
         getRoutineDescriptionDocument(row.id),
-        db.select().from(routineTriggers).where(and(eq(routineTriggers.routineId, row.id), eq(routineTriggers.archived, false))).orderBy(asc(routineTriggers.createdAt)),
         db
-          .select({
-            id: routineRuns.id,
-            companyId: routineRuns.companyId,
-            routineId: routineRuns.routineId,
-            triggerId: routineRuns.triggerId,
-            source: routineRuns.source,
-            status: routineRuns.status,
-            triggeredAt: routineRuns.triggeredAt,
-            idempotencyKey: routineRuns.idempotencyKey,
-            triggerPayload: routineRuns.triggerPayload,
-            createdByRunId: routineRuns.createdByRunId,
-            dispatchFingerprint: routineRuns.dispatchFingerprint,
-            routineRevisionId: routineRuns.routineRevisionId,
-            linkedIssueId: routineRuns.linkedIssueId,
-            coalescedIntoRunId: routineRuns.coalescedIntoRunId,
-            failureReason: routineRuns.failureReason,
-            completedAt: routineRuns.completedAt,
-            createdAt: routineRuns.createdAt,
-            updatedAt: routineRuns.updatedAt,
-            triggerKind: routineTriggers.kind,
-            triggerLabel: routineTriggers.label,
-            issueIdentifier: issues.identifier,
-            issueTitle: issues.title,
-            issueStatus: issues.status,
-            issuePriority: issues.priority,
-            issueUpdatedAt: issues.updatedAt,
-          })
-          .from(routineRuns)
-          .leftJoin(routineTriggers, eq(routineRuns.triggerId, routineTriggers.id))
-          .leftJoin(issues, eq(routineRuns.linkedIssueId, issues.id))
-          .where(eq(routineRuns.routineId, row.id))
-          .orderBy(desc(routineRuns.createdAt))
-          .limit(25)
-          .then((runs) =>
-            runs.map((run) => ({
-              id: run.id,
-              companyId: run.companyId,
-              routineId: run.routineId,
-              triggerId: run.triggerId,
-              source: run.source as RoutineRunSummary["source"],
-              status: run.status as RoutineRunSummary["status"],
-              triggeredAt: run.triggeredAt,
-              idempotencyKey: run.idempotencyKey,
-              triggerPayload: run.triggerPayload as Record<string, unknown> | null,
-              createdByRunId: run.createdByRunId,
-              dispatchFingerprint: run.dispatchFingerprint,
-              routineRevisionId: run.routineRevisionId,
-              linkedIssueId: run.linkedIssueId,
-              coalescedIntoRunId: run.coalescedIntoRunId,
-              failureReason: run.failureReason,
-              completedAt: run.completedAt,
-              createdAt: run.createdAt,
-              updatedAt: run.updatedAt,
-              linkedIssue: run.linkedIssueId
-                ? {
-                  id: run.linkedIssueId,
-                  identifier: run.issueIdentifier,
-                  title: run.issueTitle ?? "Routine execution",
-                  status: run.issueStatus ?? "todo",
-                  priority: run.issuePriority ?? "medium",
-                  updatedAt: run.issueUpdatedAt ?? run.updatedAt,
-                }
-                : null,
-              trigger: run.triggerId
-                ? {
-                  id: run.triggerId,
-                  kind: run.triggerKind as NonNullable<RoutineRunSummary["trigger"]>["kind"],
-                  label: run.triggerLabel,
-                }
-                : null,
-            })),
-          ),
+          .select()
+          .from(routineTriggers)
+          .where(
+            and(
+              eq(routineTriggers.companyId, row.companyId),
+              eq(routineTriggers.routineId, row.id),
+              eq(routineTriggers.archived, false),
+            ),
+          )
+          .orderBy(asc(routineTriggers.createdAt)),
+        listRoutineRunSummaries(row.id, 25, row.companyId),
         findLiveExecutionIssue(row),
         listManagedRoutineMetadata([row.id]),
       ]);
@@ -2603,6 +2674,12 @@ export function routineService(
         recentRuns,
         activeIssue,
       };
+    },
+
+    getDetail: async function (id: string): Promise<RoutineDetail | null> {
+      const row = await getRoutineById(id);
+      if (!row) return null;
+      return this.hydrateDetail(row);
     },
 
     getDescriptionDocument: async (routineId: string) => getRoutineDescriptionDocument(routineId),
@@ -3313,16 +3390,23 @@ export function routineService(
       };
     },
 
-    listRevisions: async (routineId: string): Promise<RoutineRevision[]> => {
-      const routine = await getRoutineById(routineId);
-      if (!routine) throw notFound("Routine not found");
+    listRevisionsForRoutine: async (routine: { id: string; companyId: string }): Promise<RoutineRevision[]> => {
+      if (!isRoutineUuidInput(routine.id) || !isRoutineUuidInput(routine.companyId)) {
+        throw notFound("Routine not found");
+      }
       const rows = await db
         .select()
         .from(routineRevisions)
         .where(and(eq(routineRevisions.companyId, routine.companyId), eq(routineRevisions.routineId, routine.id)))
         .orderBy(desc(routineRevisions.revisionNumber), desc(routineRevisions.createdAt))
-        .limit(MAX_ROUTINE_REVISIONS);
+        .limit(sqlPositiveIntLiteral(MAX_ROUTINE_REVISIONS) as unknown as number);
       return rows.map(mapRoutineRevision);
+    },
+
+    listRevisions: async function (routineId: string): Promise<RoutineRevision[]> {
+      const routine = await getRoutineById(routineId);
+      if (!routine) throw notFound("Routine not found");
+      return this.listRevisionsForRoutine(routine);
     },
 
     restoreRevision: async (
@@ -3750,80 +3834,17 @@ export function routineService(
       });
     },
 
-    listRuns: async (routineId: string, limit = 50): Promise<RoutineRunSummary[]> => {
-      const cappedLimit = Math.max(1, Math.min(limit, 200));
-      const rows = await db
-        .select({
-          id: routineRuns.id,
-          companyId: routineRuns.companyId,
-          routineId: routineRuns.routineId,
-          triggerId: routineRuns.triggerId,
-          source: routineRuns.source,
-          status: routineRuns.status,
-          triggeredAt: routineRuns.triggeredAt,
-          idempotencyKey: routineRuns.idempotencyKey,
-          triggerPayload: routineRuns.triggerPayload,
-          createdByRunId: routineRuns.createdByRunId,
-          dispatchFingerprint: routineRuns.dispatchFingerprint,
-          routineRevisionId: routineRuns.routineRevisionId,
-          linkedIssueId: routineRuns.linkedIssueId,
-          coalescedIntoRunId: routineRuns.coalescedIntoRunId,
-          failureReason: routineRuns.failureReason,
-          completedAt: routineRuns.completedAt,
-          createdAt: routineRuns.createdAt,
-          updatedAt: routineRuns.updatedAt,
-          triggerKind: routineTriggers.kind,
-          triggerLabel: routineTriggers.label,
-          issueIdentifier: issues.identifier,
-          issueTitle: issues.title,
-          issueStatus: issues.status,
-          issuePriority: issues.priority,
-          issueUpdatedAt: issues.updatedAt,
-        })
-        .from(routineRuns)
-        .leftJoin(routineTriggers, eq(routineRuns.triggerId, routineTriggers.id))
-        .leftJoin(issues, eq(routineRuns.linkedIssueId, issues.id))
-        .where(eq(routineRuns.routineId, routineId))
-        .orderBy(desc(routineRuns.createdAt))
-        .limit(cappedLimit);
+    listRunsForRoutine: async (
+      routine: { id: string; companyId: string },
+      limit = 50,
+    ): Promise<RoutineRunSummary[]> => {
+      if (!isRoutineUuidInput(routine.id) || !isRoutineUuidInput(routine.companyId)) return [];
+      return listRoutineRunSummaries(routine.id, limit, routine.companyId);
+    },
 
-      return rows.map((row) => ({
-        id: row.id,
-        companyId: row.companyId,
-        routineId: row.routineId,
-        triggerId: row.triggerId,
-        source: row.source as RoutineRunSummary["source"],
-        status: row.status as RoutineRunSummary["status"],
-        triggeredAt: row.triggeredAt,
-        idempotencyKey: row.idempotencyKey,
-        triggerPayload: row.triggerPayload as Record<string, unknown> | null,
-        createdByRunId: row.createdByRunId,
-        dispatchFingerprint: row.dispatchFingerprint,
-        routineRevisionId: row.routineRevisionId,
-        linkedIssueId: row.linkedIssueId,
-        coalescedIntoRunId: row.coalescedIntoRunId,
-        failureReason: row.failureReason,
-        completedAt: row.completedAt,
-        createdAt: row.createdAt,
-        updatedAt: row.updatedAt,
-        linkedIssue: row.linkedIssueId
-          ? {
-            id: row.linkedIssueId,
-            identifier: row.issueIdentifier,
-            title: row.issueTitle ?? "Routine execution",
-            status: row.issueStatus ?? "todo",
-            priority: row.issuePriority ?? "medium",
-            updatedAt: row.issueUpdatedAt ?? row.updatedAt,
-          }
-          : null,
-        trigger: row.triggerId
-          ? {
-            id: row.triggerId,
-            kind: row.triggerKind as NonNullable<RoutineRunSummary["trigger"]>["kind"],
-            label: row.triggerLabel,
-          }
-          : null,
-      }));
+    listRuns: async (routineId: string, limit = 50): Promise<RoutineRunSummary[]> => {
+      if (!isRoutineUuidInput(routineId)) return [];
+      return listRoutineRunSummaries(routineId, limit);
     },
 
     nextScheduledTriggerAt: async (): Promise<number | null> => {

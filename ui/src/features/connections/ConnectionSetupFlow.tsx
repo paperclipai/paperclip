@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { connectionIntentsApi } from "@/api/connection-intents";
 import { useAwsRoleSetupStep } from "./useAwsRoleSetupStep";
 import { readOAuthWindowFailureDetails, readOAuthWindowOutcome } from "@/lib/oauthWindowOutcome";
@@ -3063,17 +3064,23 @@ function StandardConnectionSetupFlow({
     },
     accessLevel: configValues.accessLevel === "full" || configValues.accessLevel === "read_only" ? configValues.accessLevel : undefined,
   });
-  const credentialStep = awsRoleStep ?? (entry ? renderCredentialStep?.({ app: entry, name: galleryName || entry.name, grantKind: effectiveGrantKind, agentIds: [...installAgentIds], allAgents: installChoice === "all", onBack: () => backToGallery() }) ?? (aiMethod && selectedCompanyId ? <><AiConnectionCredentialStep
+  const customCredentialStep = awsRoleStep ?? (entry ? renderCredentialStep?.({ app: entry, name: galleryName || entry.name, grantKind: effectiveGrantKind, agentIds: [...installAgentIds], allAgents: installChoice === "all", onBack: () => backToGallery() }) : undefined);
+  const openAiPageIntro = host === "page" && step === "key" && aiMethod?.provider === "openai"
+    && Boolean(selectedCompanyId) && customCredentialStep == null
+    && !managedConnectorUnavailable && !showConnectorEnrollmentStep;
+  const cancelSetup = onCancel ?? (() => navigate("/apps"));
+  const credentialStep = customCredentialStep ?? (entry && aiMethod && selectedCompanyId ? <AiConnectionCredentialStep
     connectPage
+    renderPageIntro={openAiPageIntro ? (showCancel) => <>{renderHeader(showCancel)}{settingsStep}</> : undefined}
     defaults={reconnectConnection ? undefined : connectionDefaults}
     companyId={selectedCompanyId} provider={aiMethod.provider} fixedMethod={Boolean(aiConnection && aiConnection.mode !== "responsible_user")} initialMethod={reconnectConnection?.connectionPurpose === "ai" ? (reconnectConnection.config?.ai as { method: "subscription" | "api_key" }).method : aiMethod.method}
     connectionId={reconnectConnection?.connectionPurpose === "ai" ? reconnectConnection.id : undefined}
     name={reconnectConnection?.connectionPurpose === "ai" ? reconnectConnection.name : galleryName || `My ${entry.name} ${aiMethod.method === "subscription" ? "subscription" : "API"}`}
     ownership={(reconnectConnection?.connectionPurpose === "ai" ? reconnectConnection.credentialPolicy === "shared" : effectiveGrantKind === "organization") ? "shared" : "personal"}
     agentIds={[...installAgentIds]} allAgents={installChoice === "all"}
-    onCancel={() => onCancel ? onCancel() : navigate("/apps")}
+    onCancel={cancelSetup}
     onComplete={result => { onComplete?.({ connectionId: result.connectionId }); if (!onComplete) navigate(`/apps/${result.connectionId}/permissions`); }}
-  /></> : undefined) : undefined);
+  /> : undefined);
   // One screen per connector (PAP-659): a selected app has a single step, so
   // its stepper collapses to nothing rather than showing one lonely dot.
   const stepLabels = reconnectConnection?.connectionPurpose === "ai" ? ["Reconnect account"] : credentialStep !== undefined
@@ -3097,37 +3104,38 @@ function StandardConnectionSetupFlow({
       ? stepLabels.length
       : STEP_INDEX[step];
 
+  function renderHeader(showCancel: boolean) {
+    if (step === "success" || (byoOnly && step === "gallery")) return null;
+    return <StepHeader
+      subtitle={
+        step === "gallery"
+          ? vercelConnectMode
+            ? "Choose a reviewed app to connect through Vercel."
+            : "Pick the app you want your agents to use."
+          : stepLabels.length <= 1
+            ? undefined
+            : `Step ${stepIndex + 1} of ${stepLabels.length}`
+      }
+      step={step}
+      activeIndex={stepIndex}
+      labels={stepLabels}
+      appIdentity={
+        zapierSource
+          ? { name: "Zapier", logoUrl: zapierEntry?.branding.logoUrl ?? null, darkLogoUrl: zapierEntry?.branding.darkLogoUrl ?? null }
+          : entry && step !== "gallery"
+            ? { name: aiMethod?.provider === "github" ? "GitHub Copilot" : entry.name, logoUrl: entry.branding.logoUrl, darkLogoUrl: entry.branding.darkLogoUrl ?? null }
+          : undefined
+      }
+      unverifiedHost={!entry && !zapierSource && step !== "gallery" ? endpointHost(linkUrl) : null}
+      onCancel={showCancel ? cancelSetup : undefined}
+    />;
+  }
+
+  const settingsStep = step === "key" && connectionSettings && <div className="mx-auto mb-6 max-w-xl">{connectionSettings}</div>;
+
   return (
     <div className="max-w-5xl">
-      {step !== "success" && (
-        !(byoOnly && step === "gallery") && (
-          <StepHeader
-            subtitle={
-              step === "gallery"
-                ? vercelConnectMode
-                  ? "Choose a reviewed app to connect through Vercel."
-                  : "Pick the app you want your agents to use."
-                : stepLabels.length <= 1
-                  ? undefined
-                  : `Step ${stepIndex + 1} of ${stepLabels.length}`
-            }
-            step={step}
-            activeIndex={stepIndex}
-            labels={stepLabels}
-            appIdentity={
-              zapierSource
-                ? { name: "Zapier", logoUrl: zapierEntry?.branding.logoUrl ?? null, darkLogoUrl: zapierEntry?.branding.darkLogoUrl ?? null }
-                : entry && step !== "gallery"
-                  ? { name: aiMethod?.provider === "github" ? "GitHub Copilot" : entry.name, logoUrl: entry.branding.logoUrl, darkLogoUrl: entry.branding.darkLogoUrl ?? null }
-                : undefined
-            }
-            unverifiedHost={!entry && !zapierSource && step !== "gallery" ? endpointHost(linkUrl) : null}
-            onCancel={onCancel ?? (() => navigate("/apps"))}
-          />
-        )
-      )}
-
-      {step === "key" && connectionSettings && <div className="mx-auto mb-6 max-w-xl">{connectionSettings}</div>}
+      {!openAiPageIntro && <>{renderHeader(true)}{settingsStep}</>}
 
       {step === "gallery" && (
         <GalleryStep
@@ -5258,8 +5266,8 @@ export function ConnectionSetupCompletionScreen({
 }) {
   return (
     <div className="mx-auto max-w-md py-10 text-center">
-      <div className="mx-auto flex h-20 w-20 items-center justify-center rounded-full border-2 border-emerald-500 bg-emerald-500/10">
-        <Check className="h-9 w-9 text-emerald-600 dark:text-emerald-400" />
+      <div className={`mx-auto flex h-20 w-20 items-center justify-center rounded-full border-2 ${uiStyle("border-emerald-500 bg-emerald-500/10", "border-success/30 bg-success-surface")}`}>
+        <Check className={uiStyle("h-9 w-9 text-emerald-600 dark:text-emerald-400", "h-9 w-9 text-success")} />
       </div>
       <div className="mt-6 flex items-center justify-center gap-2">
         <AppLogo name={appName} logoUrl={logoUrl} darkLogoUrl={darkLogoUrl} size={28} />

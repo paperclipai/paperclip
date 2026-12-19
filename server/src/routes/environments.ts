@@ -754,13 +754,11 @@ export function environmentRoutes(
 
   router.get("/companies/:companyId/environments", async (req, res) => {
     assertCanReadInstanceEnvironments(req);
-    const rows = await svc.list({
-      status: req.query.status as string | undefined,
-      driver: req.query.driver as string | undefined,
-    });
-    const visible = (await isManagedSandboxOnlyInstance())
-      ? rows.filter((row) => row.driver !== "local")
-      : rows;
+    const [rows, managedSandboxOnly] = await Promise.all([
+      svc.list({ status: req.query.status as string | undefined, driver: req.query.driver as string | undefined }),
+      isManagedSandboxOnlyInstance(),
+    ]);
+    const visible = managedSandboxOnly ? rows.filter((row) => row.driver !== "local") : rows;
     res.json(visible.map((row) => presentEnvironmentForRead(req, row)));
   });
 
@@ -776,12 +774,9 @@ export function environmentRoutes(
 
   router.get("/companies/:companyId/environments/capabilities", async (req, res) => {
     assertCanReadInstanceEnvironments(req);
-    const pluginDrivers = await listReadyPluginEnvironmentDrivers({
-      db,
-      workerManager: options.pluginWorkerManager,
-      recoverMissingWorker: options.recoverMissingPluginWorker,
-    });
-    const loginDrivers = await listReadyPluginEnvironmentDrivers({ db, workerManager: options.pluginWorkerManager, kind: "environment_driver" });
+    const readyDrivers = await listReadyPluginEnvironmentDrivers({ db, workerManager: options.pluginWorkerManager, recoverMissingWorker: options.recoverMissingPluginWorker, kind: "all" });
+    const pluginDrivers = readyDrivers.filter((driver) => driver.kind !== "environment_driver");
+    const loginDrivers = readyDrivers.filter((driver) => driver.kind === "environment_driver");
     const capabilities = getEnvironmentCapabilities(
       AGENT_ADAPTER_TYPES,
       {

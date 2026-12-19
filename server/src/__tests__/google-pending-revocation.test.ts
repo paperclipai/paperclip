@@ -5,12 +5,15 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   activityLog,
   companies,
+  companyMemberships,
   companySecrets,
   connectionGrants,
   createDb,
   googlePendingRevocations,
   toolAccessAuditEvents,
+  toolApplications,
   toolConnections,
+  userSecretDefinitions,
 } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -24,6 +27,7 @@ import {
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { errorHandler } from "../middleware/index.js";
+import { syncConnectionCredentialBindings } from "../services/connection-credential-bindings.js";
 import { PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../services/paperclip-cloud-connector.js";
 import {
   createGooglePendingRevocation,
@@ -35,6 +39,9 @@ import {
 import { secretService } from "../services/secrets.js";
 import { deleteCompany } from "../services/company-deletion.js";
 import { listConnectionLifecycleEvents } from "../services/tool-connection-activity.js";
+import { accessService } from "../services/access.js";
+import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
+import * as remoteHttpFetch from "../services/remote-http-fetch.js";
 
 vi.mock("../services/google-sign-in-availability.js", () => ({ paperclipGoogleSignInAvailable: () => true }));
 
@@ -441,5 +448,227 @@ describeEmbeddedPostgres("retrying an unconfirmed Google access removal", () => 
     expect(fixture.connector.revoke).toHaveBeenCalledWith(expect.objectContaining({ token: REFRESH_TOKEN, subject: fixture.userId }));
     expect(await db.select().from(googlePendingRevocations)).toEqual([]);
     expect(await retryAudit(fixture.company.id)).toEqual([{ outcome: "success", reasonCode: "ended" }]);
+  });
+
+  async function seedDirectGoogleConnection(options: { includeRefreshToken?: boolean } = {}) {
+    const includeRefreshToken = options.includeRefreshToken ?? true;
+    const [company] = await db.insert(companies).values({
+      name: `Direct Google ${randomUUID()}`,
+      issuePrefix: `DG${randomUUID().slice(0, 6).toUpperCase()}`,
+    }).returning();
+    const ownerId = `direct-owner-${randomUUID()}`;
+    const memberId = `direct-member-${randomUUID()}`;
+    await db.insert(companyMemberships).values([
+      { companyId: company!.id, principalType: "user", principalId: ownerId, status: "active", membershipRole: "owner" },
+      { companyId: company!.id, principalType: "user", principalId: memberId, status: "active", membershipRole: "operator" },
+    ]);
+    const [application] = await db.insert(toolApplications).values({
+      companyId: company!.id,
+      name: "Gmail",
+      type: "mcp_http",
+      metadata: { sourceTemplateKey: "gmail" },
+    }).returning();
+    const connectionId = randomUUID();
+    const secrets = secretService(db);
+    const accessDef = await db.insert(userSecretDefinitions).values({
+      companyId: company!.id,
+      key: `tool_oauth.${connectionId}.access`,
+      name: "Access token",
+      provider: "local_encrypted",
+    }).returning().then((r) => r[0]!);
+    const accessSecret = await secrets.createCurrentUserSecretValue(company!.id, memberId, { definitionId: accessDef.id, value: "direct-google-access-token" });
+    const refs: Array<{ secretId: string; versionSelector: "latest"; configPath: string; required: boolean; label: string }> = [
+      { secretId: accessSecret.id, versionSelector: "latest", configPath: "oauth.access_token", required: true, label: "Access token" },
+    ];
+    if (includeRefreshToken) {
+      const refreshDef = await db.insert(userSecretDefinitions).values({
+        companyId: company!.id,
+        key: `tool_oauth.${connectionId}.refresh`,
+        name: "Refresh token",
+        provider: "local_encrypted",
+      }).returning().then((r) => r[0]!);
+      const refreshSecret = await secrets.createCurrentUserSecretValue(company!.id, memberId, { definitionId: refreshDef.id, value: "direct-google-refresh-token-do-not-log" });
+      refs.push({ secretId: refreshSecret.id, versionSelector: "latest", configPath: "oauth.refresh_token", required: false, label: "Refresh token" });
+    }
+    const config = {
+      sourceTemplateKey: "gmail",
+      oauth: {
+        strategy: "direct_oauth",
+        authorizationUrl: "https://accounts.google.com/o/oauth2/v2/auth",
+        tokenUrl: "https://oauth2.googleapis.com/token",
+      },
+    };
+    const [connection] = await db.insert(toolConnections).values({
+      id: connectionId,
+      companyId: company!.id,
+      applicationId: application!.id,
+      name: "Gmail (Self-Hosted)",
+      uid: randomUUID(),
+      transport: "mcp_remote",
+      authKind: "oauth",
+      status: "active",
+      enabled: true,
+      config,
+      transportConfig: config,
+    }).returning();
+    const [grant] = await db.insert(connectionGrants).values({
+      companyId: company!.id,
+      connectionId: connection!.id,
+      kind: "user",
+      subjectUserId: memberId,
+      status: "active",
+      isDefault: false,
+      credentialSecretRefs: refs as never,
+    }).returning();
+    await syncConnectionCredentialBindings(db, connection!);
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = {
+        type: "board", userId: ownerId, sessionId: `session-${randomUUID()}`, userName: "Owner", userEmail: null,
+        isInstanceAdmin: false, source: "session", companyIds: [company!.id],
+        memberships: [{ companyId: company!.id, membershipRole: "owner", status: "active" }],
+      };
+      next();
+    });
+    app.use("/api", toolAccessRoutes(db, {
+      remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }],
+      remoteHttpRequest: async (url, init) => fetch(url, init),
+    }));
+    app.use(errorHandler);
+    return { company: company!, ownerId, memberId, connection: connection!, grant: grant!, app };
+  }
+
+  it("retries a failed direct_oauth Google revocation via google_pending_revocations without a Cloud connector and treats 400 invalid_token as ended", async () => {
+    const fixture = await seedDirectGoogleConnection();
+    const directFetch = vi.spyOn(remoteHttpFetch, "guardedRemoteHttpFetch")
+      .mockResolvedValueOnce(new Response("Service Unavailable", { status: 503 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: "invalid_token" }), { status: 400 }));
+    const startedAt = Date.now();
+
+    const response = await request(fixture.app).delete(`/api/tool-connections/${fixture.connection.id}`);
+
+    expect(response.status).toBe(200);
+    expect(response.body.removal.providerAccess).toEqual({
+      provider: "google",
+      result: "retrying",
+      outcomes: ["provider_revocation_failed"],
+    });
+    expect(await liveSecretCount(fixture.company.id)).toBe(0);
+    const [pending] = await db.select().from(googlePendingRevocations);
+    expect(pending).toMatchObject({
+      companyId: fixture.company.id,
+      connectionId: fixture.connection.id,
+      grantId: fixture.grant.id,
+      profile: "direct_oauth",
+      reason: "connection_removed",
+      attempts: 1,
+      lastOutcome: "provider_revocation_failed",
+    });
+    expect(JSON.stringify(pending)).not.toContain("direct-google-refresh-token-do-not-log");
+
+    const selfHostedWorker = createGooglePendingRevocation(db, {
+      currentCloudConnector: () => null,
+      now: () => pending!.nextAttemptAt.getTime() + (Date.now() - startedAt),
+    });
+    await selfHostedWorker.drain(new AbortController().signal);
+
+    expect(directFetch).toHaveBeenCalledTimes(2);
+    expect(directFetch).toHaveBeenLastCalledWith(
+      "https://oauth2.googleapis.com/revoke",
+      expect.objectContaining({
+        method: "POST",
+        body: "token=direct-google-refresh-token-do-not-log",
+      }),
+      expect.any(Object),
+    );
+    expect(await db.select().from(googlePendingRevocations)).toEqual([]);
+    expect(await retryAudit(fixture.company.id)).toEqual([{ outcome: "success", reasonCode: "ended" }]);
+  });
+
+  it("queues direct_oauth Google tokens on company deletion and revokes them at Google", async () => {
+    const fixture = await seedDirectGoogleConnection({ includeRefreshToken: false });
+    const directFetch = vi.spyOn(remoteHttpFetch, "guardedRemoteHttpFetch")
+      .mockResolvedValueOnce(new Response("", { status: 200 }));
+
+    await deleteCompany(db, fixture.company.id);
+
+    const [pending] = await db.select().from(googlePendingRevocations);
+    expect(pending).toMatchObject({
+      companyId: fixture.company.id,
+      profile: "direct_oauth",
+      reason: "company_deleted",
+    });
+
+    const selfHostedWorker = createGooglePendingRevocation(db, {
+      currentCloudConnector: () => null,
+      now: () => Date.now(),
+    });
+    await selfHostedWorker.drain(new AbortController().signal);
+
+    expect(directFetch).toHaveBeenCalledWith(
+      "https://oauth2.googleapis.com/revoke",
+      expect.objectContaining({ body: "token=direct-google-access-token" }),
+      expect.any(Object),
+    );
+    expect(await db.select().from(googlePendingRevocations)).toEqual([]);
+  });
+
+  it("queues pending Google OAuth revocations and wakes the drain worker when a member is archived or suspended", async () => {
+    const managed = await connectManagedGmail();
+    await db.insert(companyMemberships).values({
+      companyId: managed.company.id, principalType: "user", principalId: `second-owner-${randomUUID()}`, status: "active", membershipRole: "owner",
+    });
+    const [managedMembership] = await db.select().from(companyMemberships).where(and(
+      eq(companyMemberships.companyId, managed.company.id), eq(companyMemberships.principalId, managed.userId)));
+
+    const notified = vi.fn();
+    const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.googlePendingRevocation, notified);
+    try {
+      await accessService(db).archiveMember(managed.company.id, managedMembership!.id);
+    } finally {
+      unsubscribe();
+    }
+
+    expect(notified).toHaveBeenCalled();
+    expect(await liveSecretCount(managed.company.id)).toBe(0);
+    const [managedPending] = await db.select().from(googlePendingRevocations).where(eq(googlePendingRevocations.companyId, managed.company.id));
+    expect(managedPending).toMatchObject({
+      companyId: managed.company.id,
+      connectionId: managed.connectionId,
+      grantId: managed.grant.id,
+      profile: "gmail.draft",
+      subject: managed.userId,
+    });
+    await drain(managed.connector, Date.now());
+    expect(managed.connector.revoke).toHaveBeenCalledWith(expect.objectContaining({ token: REFRESH_TOKEN, subject: managed.userId }));
+
+    const direct = await seedDirectGoogleConnection();
+    const [directMembership] = await db.select().from(companyMemberships).where(and(
+      eq(companyMemberships.companyId, direct.company.id), eq(companyMemberships.principalId, direct.memberId)));
+    const directFetch = vi.spyOn(remoteHttpFetch, "guardedRemoteHttpFetch")
+      .mockResolvedValueOnce(new Response("", { status: 200 }));
+
+    await accessService(db).updateMember(direct.company.id, directMembership!.id, { status: "suspended" });
+
+    expect(await liveSecretCount(direct.company.id)).toBe(0);
+    const [directPending] = await db.select().from(googlePendingRevocations).where(eq(googlePendingRevocations.companyId, direct.company.id));
+    expect(directPending).toMatchObject({
+      companyId: direct.company.id,
+      connectionId: direct.connection.id,
+      grantId: direct.grant.id,
+      profile: "direct_oauth",
+    });
+    const selfHostedWorker = createGooglePendingRevocation(db, {
+      currentCloudConnector: () => null,
+      now: () => Date.now(),
+    });
+    await selfHostedWorker.drain(new AbortController().signal);
+    expect(directFetch).toHaveBeenCalledWith(
+      "https://oauth2.googleapis.com/revoke",
+      expect.objectContaining({ body: "token=direct-google-refresh-token-do-not-log" }),
+      expect.any(Object),
+    );
+    expect(await db.select().from(googlePendingRevocations)).toEqual([]);
   });
 });

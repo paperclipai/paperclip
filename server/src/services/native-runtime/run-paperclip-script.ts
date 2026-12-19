@@ -370,12 +370,18 @@ class ConcurrencySemaphore {
 
   constructor(readonly limit: number) {}
 
-  async acquire(signal: AbortSignal): Promise<() => void> {
-    signal.throwIfAborted();
+  tryAcquire(): (() => void) | null {
     if (this.#active < this.limit) {
       this.#active += 1;
       return () => this.#release();
     }
+    return null;
+  }
+
+  async acquire(signal: AbortSignal): Promise<() => void> {
+    signal.throwIfAborted();
+    const immediate = this.tryAcquire();
+    if (immediate) return immediate;
     await new Promise<void>((resolve, reject) => {
       const onAbort = () => {
         const index = this.#waiters.indexOf(wake);
@@ -455,6 +461,7 @@ export async function executePaperclipScript(
   const launch = await buildScriptChildLaunchSpec();
   const frameToken = randomBytes(24).toString("hex");
   const semaphore = new ConcurrencySemaphore(SCRIPT_MAX_CONCURRENT_TOOL_CALLS);
+  const queueAbortController = new AbortController();
   const abortController = new AbortController();
 
   const child = spawn(launch.command, launch.args, {
@@ -468,7 +475,7 @@ export async function executePaperclipScript(
   child.stderr.on("error", () => {});
 
   const writeFrame = (payload: Record<string, unknown>) => {
-    if (abortController.signal.aborted || child.killed || child.stdin.destroyed) return;
+    if (terminating || abortController.signal.aborted || child.killed || child.stdin.destroyed) return;
     try {
       child.stdin.write(`${JSON.stringify({ ...payload, token: frameToken })}\n`);
     } catch {
@@ -480,6 +487,7 @@ export async function executePaperclipScript(
   let stderr = "";
   let stderrBytes = 0;
   let terminating = false;
+  let failing = false;
   let settled = false;
   let stdoutBuffer: Buffer = Buffer.alloc(0);
   const inFlightDispatches = new Set<Promise<void>>();
@@ -490,7 +498,7 @@ export async function executePaperclipScript(
     const onExternalAbort = () => {
       fail(forbidden("paperclip_runner_script_run_stopped: Run closed or cancelled."));
     };
-    const cleanup = (killChild: boolean) => {
+    const clearTimers = () => {
       clearTimeout(timeoutTimer);
       if (rssMonitor) {
         clearInterval(rssMonitor);
@@ -500,8 +508,20 @@ export async function executePaperclipScript(
         clearInterval(stopPollTimer);
         stopPollTimer = null;
       }
-      context.signal?.removeEventListener("abort", onExternalAbort);
-      if (!abortController.signal.aborted) {
+    };
+    const cleanup = (killChild: boolean, abortInFlight: boolean) => {
+      if (rssMonitor) {
+        clearInterval(rssMonitor);
+        rssMonitor = null;
+      }
+      if (abortInFlight) {
+        clearTimers();
+        context.signal?.removeEventListener("abort", onExternalAbort);
+      }
+      if (!queueAbortController.signal.aborted) {
+        queueAbortController.abort(new Error("Script execution terminated"));
+      }
+      if (abortInFlight && !abortController.signal.aborted) {
         abortController.abort(new Error("Script execution terminated"));
       }
       if (killChild) {
@@ -521,9 +541,10 @@ export async function executePaperclipScript(
     };
 
     const fail = (error: Error, killChild = true) => {
-      if (terminating || settled) return;
+      if (failing || settled) return;
+      failing = true;
       terminating = true;
-      cleanup(killChild);
+      cleanup(killChild, true);
       awaitDispatchesThen(() => {
         if (settled) return;
         settled = true;
@@ -532,11 +553,13 @@ export async function executePaperclipScript(
     };
 
     const succeed = (envelope: ScriptExecutionEnvelope) => {
-      if (terminating || settled) return;
+      if (terminating || failing || settled) return;
       terminating = true;
-      cleanup(true);
+      cleanup(true, false);
       awaitDispatchesThen(() => {
-        if (settled) return;
+        if (settled || failing) return;
+        clearTimers();
+        context.signal?.removeEventListener("abort", onExternalAbort);
         settled = true;
         resolve(envelope);
       });
@@ -562,7 +585,7 @@ export async function executePaperclipScript(
       let checkingStop = false;
       const pollMs = Math.max(25, context.stopPollIntervalMs ?? SCRIPT_STOP_POLL_INTERVAL_MS);
       stopPollTimer = setInterval(() => {
-        if (checkingStop || terminating || settled) return;
+        if (checkingStop || failing || settled) return;
         checkingStop = true;
         void context
           .checkNotStopped?.()
@@ -642,18 +665,23 @@ export async function executePaperclipScript(
         return;
       }
       const stepSeq = ++callCount;
+      // Acquire an uncontended slot synchronously so an early `return` frame in
+      // the same stdout chunk cannot cancel an already-admitted background call.
+      const immediateRelease = semaphore.tryAcquire();
       const dispatchTask = (async () => {
-        let release: (() => void) | undefined;
+        let release: (() => void) | undefined = immediateRelease ?? undefined;
         try {
-          release = await semaphore.acquire(abortController.signal);
-          if (terminating || abortController.signal.aborted) return;
+          if (!release) {
+            release = await semaphore.acquire(queueAbortController.signal);
+          }
+          if (abortController.signal.aborted) return;
           try {
             await context.checkNotStopped?.();
           } catch (stopError) {
             fail(stopError instanceof Error ? stopError : new Error(String(stopError)));
             return;
           }
-          if (terminating || abortController.signal.aborted) return;
+          if (abortController.signal.aborted) return;
           const result = await context.dispatchToolCall({
             tool,
             arguments: rawArgs ?? {},
