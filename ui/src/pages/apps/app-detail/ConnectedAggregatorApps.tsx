@@ -8,33 +8,45 @@ import { useAccountIdentity } from "@/api/companies-query";
 import { toolsApi } from "@/api/tools";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
-import { queryKeys } from "@/lib/queryKeys";
+import {
+  aggregatorAppsQueryOptions,
+  aggregatorLastCompletedAtMs,
+  isAggregatorSyncFresh,
+  seedAggregatorAppsCache,
+} from "../aggregator-apps-query";
 import { AppLogo } from "../AppLogo";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 const catalogBySlug = new Map(AGGREGATOR_APP_CATALOG.map(app => [app.slug, app]));
 
 export function ConnectedAggregatorApps({ connection }: { connection: ToolConnection }) {
   const queryClient = useQueryClient();
   const { userId, settled, failed } = useAccountIdentity();
-  const queryKey = queryKeys.tools.aggregatorApps(connection.id, userId);
   const firstRefreshFor = useRef<string | null>(null);
   const identityKey = JSON.stringify([connection.id, userId]);
-  const query = useQuery({
-    queryKey,
-    queryFn: () => toolsApi.listAggregatorApps(connection.id),
-    enabled: settled,
-    refetchOnWindowFocus: "always",
-    refetchInterval: query => query.state.data?.sync.status === "syncing" ? 1500 : 60_000,
-  });
+  const query = useQuery(
+    aggregatorAppsQueryOptions(connection.id, userId, {
+      enabled: settled,
+      queryClient,
+    }),
+  );
   const queryView = useQueryView(query);
   const refresh = useMutation({
     mutationFn: (_viewingUserId: string | null) => toolsApi.syncAggregatorApps(connection.id, true),
-    onSuccess: (result, viewingUserId) => queryClient.setQueryData(queryKeys.tools.aggregatorApps(connection.id, viewingUserId), result),
+    onSuccess: (result, viewingUserId) => seedAggregatorAppsCache(queryClient, connection.id, viewingUserId, result),
   });
   const data = settled ? query.data : undefined;
   const provider = data?.provider ?? connection.config?.sourceTemplateKey;
   const providerName = isAppAggregator(provider) ? AGGREGATOR_NAMES[provider] : "provider";
-  const waitingForFirstRefresh = settled && data?.discovery.availability === "available" && firstRefreshFor.current !== identityKey;
+  const syncAlreadyFresh =
+    data?.sync.status === "ready"
+    && isAggregatorSyncFresh(aggregatorLastCompletedAtMs(data));
+  const waitingForFirstRefresh =
+    settled
+    && data?.discovery.availability === "available"
+    && data.sync.status !== "syncing"
+    && !syncAlreadyFresh
+    && firstRefreshFor.current !== identityKey;
   const syncing = waitingForFirstRefresh || refresh.isPending || data?.sync.status === "syncing";
   const queryPending = query.isLoading || queryView.kind === "reconnecting";
   // A transient refetch failure (`stale`) keeps the last loaded apps; only a real failure counts.
@@ -50,10 +62,12 @@ export function ConnectedAggregatorApps({ connection }: { connection: ToolConnec
     return [...grouped.values()].sort((a, b) => a[0].appName.localeCompare(b[0].appName));
   }, [data?.apps]);
   useEffect(() => {
-    if (!waitingForFirstRefresh) return;
+    if (!settled || data?.discovery.availability !== "available") return;
+    if (firstRefreshFor.current === identityKey) return;
     firstRefreshFor.current = identityKey;
+    if (data.sync.status === "syncing" || syncAlreadyFresh) return;
     refresh.mutate(userId);
-  }, [waitingForFirstRefresh, identityKey, refresh.mutate, userId]);
+  }, [settled, data?.discovery.availability, data?.sync.status, syncAlreadyFresh, identityKey, refresh.mutate, userId]);
 
   return <section aria-labelledby="connected-aggregator-apps-heading" className="space-y-3">
     <div className="flex flex-wrap items-center justify-between gap-3">
@@ -89,7 +103,7 @@ export function ConnectedAggregatorApps({ connection }: { connection: ToolConnec
             <div className="min-w-0 flex-1">
               <p className="truncate text-sm font-medium" title={app.appName}>{app.appName}</p>
               {accounts.length > 1 ? <p className="text-xs text-muted-foreground">{accounts.length} accounts</p>
-                : accounts[0]?.alias ? <p className="truncate text-xs text-muted-foreground">{accounts[0].alias}</p> : null}
+                : accounts[0]?.alias ? <p className={`truncate text-xs text-muted-foreground ${ANALYTICS_MASK_CLASS}`}>{accounts[0].alias}</p> : null}
             </div>
             <span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
               {connected ? <Check className="size-4 text-(--status-task-done)" aria-hidden="true" /> : null}

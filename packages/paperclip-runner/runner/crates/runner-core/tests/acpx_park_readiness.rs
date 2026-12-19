@@ -86,6 +86,7 @@ fn fixture(
         reconnect_grace: None,
         max_runtime: Duration::from_secs(30),
         turn_scoped: false,
+        controller_silence: paperclip_runner_core::durable::DEFAULT_CONTROLLER_SILENCE,
     };
     let descriptor = json!({
         "kind": "acpx", "provider": "acpx", "driver": "acpx_runtime",
@@ -524,5 +525,159 @@ fn a_turn_end_restart_waits_until_an_abandoned_park_observation_tail_is_delivere
     executor.acknowledge_events(events.len()).unwrap();
     executor.prepare_next_turn().unwrap();
     assert_eq!(starts(), 2);
+    executor.shutdown().unwrap();
+}
+
+#[test]
+fn a_live_request_snapshot_follows_a_turn_that_ended_before_the_runner_read_its_end() {
+    let (_fixture, _config, mut executor, opened) = fixture("claude");
+    executor
+        .execute(&command(
+            3,
+            "turn.start",
+            json!({"turnId":"first", "text":"Complete."}),
+        ))
+        .unwrap();
+    let snapshot = executor
+        .execute(&command(
+            4,
+            "session.snapshot",
+            json!({"includePendingRuntimeRequests":true}),
+        ))
+        .unwrap();
+    assert_eq!(snapshot.result["activeProviderTurnId"], Value::Null);
+    assert_eq!(snapshot.result["runtimeRequestsLive"], true);
+    assert_eq!(snapshot.result["pendingRuntimeRequests"], json!([]));
+    assert_eq!(
+        snapshot.result["providerSessionId"],
+        opened["providerSessionId"]
+    );
+    let events = settle(&mut executor);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "turn.completed")
+            .count(),
+        1
+    );
+    executor.shutdown().unwrap();
+}
+
+#[test]
+fn a_live_request_snapshot_still_rejects_another_session_or_turn() {
+    for fault in ["active", "foreign-snapshot"] {
+        for end_already_read in [true, false] {
+            let (fixture, _config, mut executor, _opened) = fixture("claude");
+            executor
+                .execute(&command(
+                    3,
+                    "turn.start",
+                    json!({"turnId":"first", "text":"Complete."}),
+                ))
+                .unwrap();
+            if end_already_read {
+                settle(&mut executor);
+            }
+            fs::write(fixture.0.join("fault"), fault).unwrap();
+            let error = executor
+                .execute(&command(
+                    4,
+                    "session.snapshot",
+                    json!({"includePendingRuntimeRequests":true}),
+                ))
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("changed session or turn"),
+                "{fault}, end already read: {end_already_read}: {error}"
+            );
+            if !end_already_read {
+                assert!(settle(&mut executor)
+                    .iter()
+                    .any(|event| event["type"] == "turn.completed"));
+            }
+            executor.shutdown().unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_live_request_snapshot_follows_more_than_three_turn_changes_within_a_time_limit() {
+    for (changes, accepted) in [(6, true), (u64::MAX, false)] {
+        let (fixture, _config, mut executor, _opened) = fixture("claude");
+        executor
+            .execute(&command(
+                3,
+                "turn.start",
+                json!({"turnId":"first", "text":"Complete."}),
+            ))
+            .unwrap();
+        settle(&mut executor);
+        fs::write(fixture.0.join("fault"), format!("turn-changes={changes}")).unwrap();
+        let started = Instant::now();
+        let snapshot = executor.execute(&command(
+            4,
+            "session.snapshot",
+            json!({"includePendingRuntimeRequests":true}),
+        ));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        if accepted {
+            let snapshot = snapshot.unwrap();
+            assert_eq!(snapshot.result["activeProviderTurnId"], Value::Null);
+            assert_eq!(snapshot.result["runtimeRequestsLive"], true);
+        } else {
+            let error = snapshot.unwrap_err().to_string();
+            assert!(error.contains("changed session or turn"), "{error}");
+        }
+        executor.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn a_live_request_snapshot_is_read_once_while_the_session_waits_for_the_next_turn() {
+    let (fixture, _config, mut executor, _opened) = fixture("claude");
+    executor
+        .execute(&command(
+            3,
+            "turn.start",
+            json!({"turnId":"first", "text":"Complete."}),
+        ))
+        .unwrap();
+    settle(&mut executor);
+    executor.prepare_next_turn().unwrap();
+    let reads = || {
+        fs::read_to_string(fixture.0.join("sidecar.jsonl"))
+            .unwrap()
+            .matches(r#""command":"session.snapshot""#)
+            .count()
+    };
+    let snapshot = |executor: &mut NativeProviderCommandExecutor, sequence| {
+        executor.execute(&command(
+            sequence,
+            "session.snapshot",
+            json!({"includePendingRuntimeRequests":true}),
+        ))
+    };
+    fs::write(
+        fixture.0.join("fault"),
+        format!("turn-changes={}", u64::MAX),
+    )
+    .unwrap();
+    let before = reads();
+    let error = snapshot(&mut executor, 4).unwrap_err().to_string();
+    assert!(error.contains("changed session or turn"), "{error}");
+    assert_eq!(reads() - before, 1);
+    fs::write(fixture.0.join("fault"), "").unwrap();
+    let recovered = snapshot(&mut executor, 5).unwrap();
+    assert_eq!(recovered.result["activeProviderTurnId"], Value::Null);
+    executor
+        .execute(&command(
+            6,
+            "turn.start",
+            json!({"turnId":"second", "text":"Continue."}),
+        ))
+        .unwrap();
+    assert!(settle(&mut executor)
+        .iter()
+        .any(|event| event["type"] == "turn.completed"));
     executor.shutdown().unwrap();
 }

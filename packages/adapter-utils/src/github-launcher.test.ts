@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, writeFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -411,6 +411,100 @@ process.stdout.write(JSON.stringify({identity, token:process.env.GH_TOKEN ?? nul
     expect((await git("-C", "repo", "commit", "--allow-empty", "-m", "Managed work")).posts).toBe(1);
     expect((await git("-C", "repo", "log", "-1", "--format=%an <%ae>")).stdout).toBe("Managed <managed@example.test>");
   }, 20_000);
+  it.each([false, true])("lets a local git command fetch a private object with the managed credential only when Git asks (broker file: %s)", async brokerFile => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-github-lazy-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    // Git runs GIT_ASKPASS without a shell, so a quote and space in the path are safe.
+    const bin = path.join(root, "it's managed"), realBin = path.join(root, "real");
+    await mkdir(bin); await mkdir(realBin);
+    const realGit = (await exec("sh", ["-c", "command -v git"])).stdout.trim();
+    // Stands in for partial-clone lazy fetches: each one makes the real Git
+    // child ask for credentials for a URL. Other commands run real Git.
+    await writeFile(path.join(realBin, "git"), `#!${process.execPath}
+const {spawnSync} = require("node:child_process");
+const args = process.argv.slice(2);
+if (args[0] === "show") {
+  const host = args[1] || "github.com";
+  const fetches = Array.from({length: Number(args[2] || 1)}, () => spawnSync(${JSON.stringify(realGit)}, ["credential", "fill"], {env: process.env,
+    input: "protocol=https\\nhost=" + host + "\\npath=org/private.git\\n\\n", encoding: "utf8"}));
+  process.stdout.write(JSON.stringify({status: Math.max(...fetches.map(result => result.status)), stdout: fetches.map(result => result.stdout),
+    operation: process.env.PAPERCLIP_GITHUB_OPERATION_ACTIVE, token: process.env.PAPERCLIP_GIT_TOKEN ?? null}));
+  process.exit(0);
+}
+process.exit(spawnSync(${JSON.stringify(realGit)}, args, {stdio: "inherit"}).status ?? 1);
+`, { mode: 0o700 });
+    await writeFile(path.join(bin, "git"), githubLauncherSource({ brokerFile }), { mode: 0o700 });
+    let posts = 0;
+    const server = createServer((_req, res) => {
+      posts++;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ status: "available", env: { PAPERCLIP_GIT_TOKEN: "managed-token", GH_TOKEN: "managed-token" } }));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>(resolve => server.close(() => resolve())));
+    const { port } = server.address() as { port: number };
+    const broker = { url: `http://127.0.0.1:${port}`, token: "run-capability" };
+    if (brokerFile) await writeFile(path.join(bin, "broker.json"), JSON.stringify(broker), { mode: 0o600 });
+    const env = { ...process.env, ...githubBrokerEnvironment({}, brokerFile ? { url: "", token: "" } : broker),
+      GH_CONFIG_DIR: path.join(root, "config"), PATH: `${bin}${path.delimiter}${realBin}${path.delimiter}${process.env.PATH}` };
+    const git = async (...args: string[]) => (await exec(path.join(bin, "git"), args, { cwd: root, env, timeout: 10_000 })).stdout;
+
+    await exec(realGit, ["init", "-q", root]);
+    await git("status", "--porcelain");
+    expect(posts).toBe(0);
+
+    // One operation asks the broker once, however many objects it fetches.
+    const fetched = JSON.parse(await git("show", "github.com", "3"));
+    expect(fetched).toMatchObject({ status: 0, operation: "local", token: null });
+    expect(fetched.stdout).toEqual(Array(3).fill("protocol=https\nhost=github.com\nusername=x-access-token\npassword=managed-token\n"));
+    expect(posts).toBe(1);
+    expect(JSON.parse(await git("show")).stdout).toEqual(["protocol=https\nhost=github.com\nusername=x-access-token\npassword=managed-token\n"]);
+    expect(posts).toBe(2);
+
+    // Another host gets no answer and causes no broker request.
+    const other = JSON.parse(await git("show", "example.test"));
+    expect(other.status).not.toBe(0);
+    expect(other.stdout).toEqual([""]);
+    expect(posts).toBe(2);
+    await expect(exec(path.join(bin, "git"), ["Password for 'https://x-access-token@github.com.example.test': "],
+      { env: { ...env, PAPERCLIP_GITHUB_OPERATION_ACTIVE: "local" } })).rejects.toMatchObject({ code: 1, stdout: "" });
+    expect(posts).toBe(2);
+  }, 20_000);
+
+  it("gives Git the launcher as askpass only for local commands of a connected launcher", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-github-lazy-scope-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const bin = path.join(root, "managed"), anonymousBin = path.join(root, "anonymous"), realBin = path.join(root, "real");
+    await mkdir(bin); await mkdir(anonymousBin); await mkdir(realBin);
+    await writeFile(path.join(bin, "git"), githubLauncherSource(), { mode: 0o700 });
+    await writeFile(path.join(anonymousBin, "git"), githubLauncherSource({ anonymous: true }), { mode: 0o700 });
+    await writeFile(path.join(realBin, "git"), `#!${process.execPath}
+process.stdout.write(JSON.stringify({askpass: process.env.GIT_ASKPASS ?? null, operation: process.env.PAPERCLIP_GITHUB_OPERATION_ACTIVE}));
+`, { mode: 0o700 });
+    const server = createServer((_req, res) => {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ status: "available", env: { PAPERCLIP_GIT_TOKEN: "managed-token" } }));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>(resolve => server.close(() => resolve())));
+    const { port } = server.address() as { port: number };
+    const base = { ...process.env, ...githubBrokerEnvironment({}, { url: `http://127.0.0.1:${port}`, token: "run-capability" }) };
+    const run = async (launcherBin: string, args: string[], extra: Record<string, string> = {}) => JSON.parse((await exec(
+      path.join(launcherBin, "git"), args, { cwd: root, env: { ...base, ...extra,
+        PATH: `${launcherBin}${path.delimiter}${realBin}${path.delimiter}${process.env.PATH}` } })).stdout);
+    expect(await run(bin, ["show"])).toEqual({ askpass: path.join(await realpath(bin), "git"), operation: "local" });
+    expect(await run(bin, ["fetch"])).toEqual({ askpass: null, operation: "1" });
+    expect(await run(anonymousBin, ["show"])).toEqual({ askpass: null, operation: "local" });
+    expect(await run(bin, ["show"], { PAPERCLIP_GITHUB_BROKER_TOKEN: "" })).toEqual({ askpass: null, operation: "local" });
+    // Only a prompt inside a local operation, which holds no credential, may run the launcher again.
+    for (const [operation, args] of [["1", ["Password for 'https://x-access-token@github.com': "]], ["local", ["show"]],
+      ["local", ["Password for 'https://github.com': ", "extra"]]] as const) {
+      await expect(exec(path.join(bin, "git"), [...args], { env: { ...base, PAPERCLIP_GITHUB_OPERATION_ACTIVE: operation,
+        PATH: `${bin}${path.delimiter}${realBin}${path.delimiter}${process.env.PATH}` } }))
+        .rejects.toMatchObject({ code: 126, stderr: expect.stringContaining("launcher_recursion_rejected") });
+    }
+  });
+
 });
 
 it("captures the current task broker file once per invocation and never falls back to inherited authority", async () => {
@@ -440,3 +534,153 @@ it("captures the current task broker file once per invocation and never falls ba
   expect((await run()).stdout).toBe("anonymous");
   expect(captured).toEqual(["Bearer first-run", "Bearer next-run"]);
 });
+
+// A control-plane restart stops the task's broker while its provider keeps
+// running. The replacement broker is published to broker.json a few seconds later.
+// An HTTP/2 gateway can outlive its controller and answer 503 instead of refusing.
+// The replacement file can also be read while it is only partly written.
+it.each(["closed port", "bridge unavailable", "partly written broker file"])(
+  "waits for a replacement task broker instead of running without credentials (%s)", async (outage) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-task-github-outage-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const bin = path.join(root, "managed"), real = path.join(root, "real");
+  await mkdir(bin); await mkdir(real);
+  await writeFile(path.join(bin, "gh"), githubLauncherSource({ brokerFile: true }), { mode: 0o700 });
+  await writeFile(path.join(real, "gh"), '#!/usr/bin/env node\nprocess.stdout.write(process.env.GH_TOKEN || "anonymous");\n', { mode: 0o700 });
+  const stopped = createServer((_req, res) => {
+    res.writeHead(503, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "bridge_unavailable" }));
+  });
+  await new Promise<void>(resolve => stopped.listen(0, "127.0.0.1", resolve));
+  const stoppedUrl = `http://127.0.0.1:${(stopped.address() as { port: number }).port}`;
+  if (outage === "bridge unavailable") cleanups.push(() => new Promise<void>(resolve => stopped.close(() => resolve())));
+  else await new Promise<void>(resolve => stopped.close(() => resolve()));
+  const replacement = createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ status: "available", env: { GH_TOKEN: req.headers.authorization!.slice(7) + "-credential" } }));
+  });
+  await new Promise<void>(resolve => replacement.listen(0, "127.0.0.1", resolve));
+  cleanups.push(() => new Promise<void>(resolve => replacement.close(() => resolve())));
+  const replacementUrl = `http://127.0.0.1:${(replacement.address() as { port: number }).port}`;
+  await writeFile(path.join(bin, "broker.json"), JSON.stringify({ url: stoppedUrl, token: "stopped-run" }));
+  const operation = exec(path.join(bin, "gh"), [], { env: { ...process.env, PATH: `${bin}:${real}:${process.env.PATH}` } });
+  if (outage === "partly written broker file") {
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    await writeFile(path.join(bin, "broker.json"), '{"url":');
+  }
+  await new Promise(resolve => setTimeout(resolve, outage === "partly written broker file" ? 2000 : 3000));
+  await writeFile(path.join(bin, "broker.json"), JSON.stringify({ url: replacementUrl, token: "reattached-run" }));
+  const result = await operation;
+  expect(result.stdout).toBe("reattached-run-credential");
+  expect(result.stderr).not.toContain("continuing without managed credentials");
+  expect(result.stderr).not.toMatch(/stopped-run|reattached-run/);
+}, 20_000);
+
+// A failed replacement bridge publishes empty broker values instead of removing the file.
+it.each(["removed", "emptied"])("stops waiting for an unreachable task broker once its broker file is %s", async (ending) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-task-github-ended-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const bin = path.join(root, "managed"), real = path.join(root, "real");
+  await mkdir(bin); await mkdir(real);
+  await writeFile(path.join(bin, "gh"), githubLauncherSource({ brokerFile: true }), { mode: 0o700 });
+  await writeFile(path.join(real, "gh"), '#!/usr/bin/env node\nprocess.stdout.write(process.env.GH_TOKEN || "anonymous");\n', { mode: 0o700 });
+  const stopped = createServer();
+  await new Promise<void>(resolve => stopped.listen(0, "127.0.0.1", resolve));
+  const stoppedUrl = `http://127.0.0.1:${(stopped.address() as { port: number }).port}`;
+  await new Promise<void>(resolve => stopped.close(() => resolve()));
+  await writeFile(path.join(bin, "broker.json"), JSON.stringify({ url: stoppedUrl, token: "ended-run" }));
+  const started = Date.now();
+  const operation = exec(path.join(bin, "gh"), [], { env: { ...process.env, PATH: `${bin}:${real}:${process.env.PATH}` } });
+  await new Promise(resolve => setTimeout(resolve, 2500));
+  if (ending === "removed") await rm(path.join(bin, "broker.json"));
+  else await writeFile(path.join(bin, "broker.json"), JSON.stringify({ url: "", token: "" }));
+  const result = await operation;
+  expect(result.stdout).toBe("anonymous");
+  expect(result.stderr).toContain("broker_transport_unavailable");
+  expect(Date.now() - started).toBeLessThan(10_000);
+}, 20_000);
+
+it.each([401, 403])("does not wait when the task broker denies the capability (%s)", async (status) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-task-github-denied-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const bin = path.join(root, "managed"), real = path.join(root, "real");
+  await mkdir(bin); await mkdir(real);
+  await writeFile(path.join(bin, "gh"), githubLauncherSource({ brokerFile: true }), { mode: 0o700 });
+  await writeFile(path.join(real, "gh"), '#!/usr/bin/env node\nprocess.stdout.write(process.env.GH_TOKEN || "anonymous");\n', { mode: 0o700 });
+  let requests = 0;
+  const server = createServer((_req, res) => { requests++; res.writeHead(status); res.end(); });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  cleanups.push(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  await writeFile(path.join(bin, "broker.json"), JSON.stringify({ url, token: "denied-run" }));
+  const started = Date.now();
+  const result = await exec(path.join(bin, "gh"), [], { env: { ...process.env, PATH: `${bin}:${real}:${process.env.PATH}` } });
+  expect(result.stdout).toBe("anonymous");
+  expect(result.stderr).toContain("capability_rejected");
+  expect(requests).toBe(1);
+  expect(Date.now() - started).toBeLessThan(3000);
+});
+
+it("keeps intentionally anonymous launchers silent on git and gh operations while isolating ambient credentials", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-github-anonymous-silent-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const bin = path.join(root, "managed"), real = path.join(root, "real"), repo = path.join(root, "repo");
+  await mkdir(bin); await mkdir(real);
+  await exec("git", ["init", "-q", repo]);
+  for (const name of ["git", "gh"]) {
+    await writeFile(path.join(bin, name), githubLauncherSource({ anonymous: true }), { mode: 0o700 });
+  }
+  await writeFile(path.join(real, "gh"), '#!/usr/bin/env node\nprocess.stdout.write(process.env.GH_TOKEN || "anonymous");\n', { mode: 0o700 });
+  const env = { ...process.env, ...githubBrokerEnvironment({
+    GH_TOKEN: "ambient-secret", GIT_AUTHOR_NAME: "Ambient", GIT_AUTHOR_EMAIL: "ambient@example.test",
+  }, { url: "", token: "" }), PATH: `${bin}:${real}:${process.env.PATH}` };
+  const ghResult = await exec(path.join(bin, "gh"), ["auth", "status"], { env });
+  expect(ghResult.stdout).toBe("anonymous");
+  expect(ghResult.stderr).toBe("");
+  const commitResult = await exec(path.join(bin, "git"), ["-C", repo, "commit", "--allow-empty", "-qm", "Anonymous local work"], { env });
+  expect(commitResult.stderr).toBe("");
+  expect((await exec("git", ["-C", repo, "log", "-1", "--format=%an <%ae>"])).stdout.trim()).toBe("Paperclip <noreply@paperclip.ing>");
+});
+
+it("keeps broker-file launchers silent only when broker.json explicitly marks anonymous mode", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-task-github-anonymous-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const bin = path.join(root, "managed"), real = path.join(root, "real");
+  await mkdir(bin); await mkdir(real);
+  await writeFile(path.join(bin, "gh"), githubLauncherSource({ brokerFile: true }), { mode: 0o700 });
+  await writeFile(path.join(real, "gh"), '#!/usr/bin/env node\nprocess.stdout.write(process.env.GH_TOKEN || "anonymous");\n', { mode: 0o700 });
+  const env = { ...process.env, PATH: `${bin}:${real}:${process.env.PATH}`, GH_TOKEN: "ambient-secret" };
+  await writeFile(path.join(bin, "broker.json"), JSON.stringify({ anonymous: true, url: "", token: "" }));
+  const anonymousResult = await exec(path.join(bin, "gh"), ["auth", "status"], { env });
+  expect(anonymousResult.stdout).toBe("anonymous");
+  expect(anonymousResult.stderr).toBe("");
+  // A failed bridge publishes empty url/token without anonymous:true and still reports capability_missing.
+  await writeFile(path.join(bin, "broker.json"), JSON.stringify({ url: "", token: "" }));
+  const failedBridgeResult = await exec(path.join(bin, "gh"), ["auth", "status"], { env });
+  expect(failedBridgeResult.stdout).toBe("anonymous");
+  expect(failedBridgeResult.stderr).toContain("capability_missing");
+});
+
+it.each(["--version", "--help", "-h", "version", "help"])(
+  "runs local gh %j without calling the broker or reporting missing capabilities",
+  async (arg) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-gh-local-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const bin = path.join(root, "managed"), real = path.join(root, "real");
+    await mkdir(bin); await mkdir(real);
+    await writeFile(path.join(bin, "gh"), githubLauncherSource(), { mode: 0o700 });
+    await writeFile(path.join(real, "gh"), '#!/usr/bin/env node\nprocess.stdout.write("gh-local-ok");\n', { mode: 0o700 });
+    let requests = 0;
+    const server = createServer((_req, res) => { requests++; res.writeHead(500); res.end(); });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>(resolve => server.close(() => resolve())));
+    const { port } = server.address() as { port: number };
+    for (const broker of [{ url: "", token: "" }, { url: `http://127.0.0.1:${port}`, token: "run-capability" }]) {
+      const env = { ...process.env, ...githubBrokerEnvironment({}, broker), PATH: `${bin}:${real}:${process.env.PATH}` };
+      const result = await exec(path.join(bin, "gh"), [arg], { env });
+      expect(result.stdout).toBe("gh-local-ok");
+      expect(result.stderr).toBe("");
+    }
+    expect(requests).toBe(0);
+  },
+);

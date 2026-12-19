@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 pub const TOOL_SET_SCHEMA: &str = "paperclip.runner.authorized-tools.v1";
 pub const TOOL_CALL_SCHEMA: &str = "paperclip.prp.semantic_tool.v1";
 pub const TOOL_RESULT_COMMAND: &str = "semantic_tool.result";
-const MAX_AUTHORIZED_TOOLS: usize = 256;
+pub(crate) const MAX_AUTHORIZED_TOOLS: usize = 256;
 const MAX_DESCRIPTION_BYTES: usize = 16 * 1024;
 const MAX_SCHEMA_BYTES: usize = 512 * 1024;
 // Leave room for the authenticated PRP command or event envelope inside the
@@ -39,6 +39,9 @@ const MAX_SETTLED_CALL_IDS: usize = 65_536;
 const REPLAY_FILTER_WORDS: usize = 32_768;
 const ACTIVE_TURN_RECEIPT_LIMIT_MESSAGE: &str =
     "durable provider tool receipt limit reached for the active turn";
+const TOOL_CALLS_IN_FLIGHT_MESSAGE: &str =
+    "too many provider tool calls are in flight for the retained result reserve";
+const TOOL_CALLS_IN_FLIGHT_HINT: &str = "Too many tool calls are in flight. This call was not executed. Wait for the pending tool results, then retry it.";
 const COMPLETION_INPUT_SCHEMA_HINT: &str = "Invalid paperclip_finish arguments. Required fields: reportedWorkDisposition, summary, completionClaim, evidence, and verification. When reportedWorkDisposition is yielded, continuation must include kind=response_wake or monitor, summary, and idempotencyKey.";
 const HUMAN_INPUT_SCHEMA_HINT: &str = "Invalid request_human_input arguments. Put version and supersedeOnUserComment at payload.version and payload.supersedeOnUserComment, never at the root. For questions, use payload.version=1 and a complete payload.questionSet. Preserve question and option IDs. Correct the arguments and retry.";
 const APPROVAL_INPUT_SCHEMA_HINT: &str = "Invalid request_human_input arguments. Put version and supersedeOnUserComment at payload.version and payload.supersedeOnUserComment, never at the root. Keep approval requests in their confirmation or checkbox interactionKind; do not replace them with questions. Correct the arguments and retry.";
@@ -290,6 +293,16 @@ impl ProviderBridgeError {
                         jsonschema::error::ValidationErrorKind::MaxLength { limit } => {
                             format!("{location} (maximum {limit} characters)")
                         }
+                        jsonschema::error::ValidationErrorKind::Maximum { limit }
+                            if limit.is_number() =>
+                        {
+                            format!("{location} (maximum {limit})")
+                        }
+                        jsonschema::error::ValidationErrorKind::Minimum { limit }
+                            if limit.is_number() =>
+                        {
+                            format!("{location} (minimum {limit})")
+                        }
                         _ => location,
                     }
                 })
@@ -308,6 +321,17 @@ impl ProviderBridgeError {
 
     pub fn is_active_turn_receipt_limit(&self) -> bool {
         self.message == ACTIVE_TURN_RECEIPT_LIMIT_MESSAGE
+    }
+
+    fn tool_calls_in_flight() -> Self {
+        Self {
+            message: TOOL_CALLS_IN_FLIGHT_MESSAGE.to_owned(),
+            safe_provider_message: Some(TOOL_CALLS_IN_FLIGHT_HINT.to_owned()),
+        }
+    }
+
+    pub fn is_retryable(&self) -> bool {
+        self.message == TOOL_CALLS_IN_FLIGHT_MESSAGE
     }
 
     pub fn safe_provider_message(&self) -> Option<&str> {
@@ -779,7 +803,7 @@ impl ProviderToolBridge {
             .and_then(|total| total.checked_add(result_reserve))
             .is_none_or(|total| total > MAX_RETAINED_TOOL_VALUE_BYTES)
         {
-            return Err(ProviderBridgeError::active_turn_receipt_limit());
+            return Err(ProviderBridgeError::tool_calls_in_flight());
         }
         // Reserve the complete encoded receipt, including this exact input and
         // a maximum-sized result, before accepting work. An admitted call can
@@ -791,7 +815,7 @@ impl ProviderToolBridge {
             return Err(ProviderBridgeError::active_turn_receipt_limit());
         }
         if self.ensure_settled_result_capacity(Some(&call)).is_err() {
-            return Err(ProviderBridgeError::active_turn_receipt_limit());
+            return Err(ProviderBridgeError::tool_calls_in_flight());
         }
         self.pending.insert(call_id, call.clone());
         Ok(call)
@@ -1656,6 +1680,108 @@ mod tests {
         bridge
     }
 
+    fn get_task_bridge() -> ProviderToolBridge {
+        let operation = AuthorizedTool {
+            operation_id: "get_task".to_owned(),
+            version: 1,
+            description: "Read a task.".to_owned(),
+            input_schema: json!({"type": "object"}),
+            response_schema: json!({"type": "object"}),
+        };
+        let mut bridge = ProviderToolBridge::default();
+        bridge
+            .prepare(AuthorizedToolSet {
+                schema: TOOL_SET_SCHEMA.to_owned(),
+                schema_version: 1,
+                catalog_digest: authorized_tool_catalog_digest(std::slice::from_ref(&operation))
+                    .unwrap(),
+                operations: vec![operation],
+            })
+            .unwrap();
+        bridge
+    }
+
+    fn settle_get_task(bridge: &mut ProviderToolBridge, call_id: &str, result_bytes: usize) {
+        bridge
+            .begin_call(call_id.to_owned(), "get_task".to_owned(), json!({}))
+            .unwrap();
+        bridge
+            .apply_result(ToolResult {
+                call_id: call_id.to_owned(),
+                operation_id: "get_task".to_owned(),
+                result: json!({"body": "x".repeat(result_bytes)}),
+                is_error: false,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn parallel_calls_over_the_result_reserve_reject_only_the_overflow_call() {
+        let mut bridge = get_task_bridge();
+        settle_get_task(&mut bridge, "settled", 600 * 1024);
+        for index in 0..9 {
+            bridge
+                .begin_call(
+                    format!("parallel-{index}"),
+                    "get_task".to_owned(),
+                    json!({}),
+                )
+                .expect("calls within the result reserve are admitted");
+        }
+        let error = bridge
+            .begin_call("parallel-9".to_owned(), "get_task".to_owned(), json!({}))
+            .expect_err("the call that overflows the reserve is rejected");
+        assert!(!error.is_active_turn_receipt_limit());
+        assert!(error.is_retryable());
+        assert_eq!(
+            error.safe_provider_message(),
+            Some(TOOL_CALLS_IN_FLIGHT_HINT)
+        );
+        assert!(!bridge.durable_run_receipt_limit_reached());
+        assert!(!bridge.has_call_receipt("parallel-9"));
+        assert_eq!(bridge.pending_calls().count(), 9);
+
+        bridge
+            .apply_result(ToolResult {
+                call_id: "parallel-0".to_owned(),
+                operation_id: "get_task".to_owned(),
+                result: json!({"ok": true}),
+                is_error: false,
+            })
+            .unwrap();
+        bridge
+            .begin_call("parallel-9".to_owned(), "get_task".to_owned(), json!({}))
+            .expect("the rejected call is admitted once a pending result settles");
+        assert!(!bridge.durable_run_receipt_limit_reached());
+    }
+
+    #[test]
+    fn held_result_bytes_over_the_limit_still_stop_the_turn() {
+        let mut bridge = get_task_bridge();
+        let mut settled = 0;
+        let error = loop {
+            match bridge.begin_call(format!("held-{settled}"), "get_task".to_owned(), json!({})) {
+                Ok(_) => {
+                    bridge
+                        .apply_result(ToolResult {
+                            call_id: format!("held-{settled}"),
+                            operation_id: "get_task".to_owned(),
+                            result: json!({"body": "x".repeat(760 * 1024)}),
+                            is_error: false,
+                        })
+                        .unwrap();
+                    settled += 1;
+                }
+                Err(error) => break error,
+            }
+        };
+        assert!(settled >= 9);
+        assert_eq!(bridge.pending_calls().count(), 0);
+        assert!(error.is_active_turn_receipt_limit());
+        assert!(!error.is_retryable());
+        assert!(bridge.durable_run_receipt_limit_reached());
+    }
+
     #[test]
     fn completion_summary_enforces_the_canonical_unicode_character_limit() {
         let mut within_limit = completion_bridge();
@@ -2349,7 +2475,7 @@ mod tests {
     }
 
     fn parallel_read_bridge() -> ProviderToolBridge {
-        let operations = ["list_documents", "list_workflows"]
+        let operations = ["list_documents", "list_agents"]
             .map(|operation_id| AuthorizedTool {
                 operation_id: operation_id.to_owned(),
                 version: 1,
@@ -2367,7 +2493,7 @@ mod tests {
                 operations,
             })
             .unwrap();
-        for (call_id, operation_id) in [("4", "list_documents"), ("5", "list_workflows")] {
+        for (call_id, operation_id) in [("4", "list_documents"), ("5", "list_agents")] {
             bridge
                 .begin_call(call_id.to_owned(), operation_id.to_owned(), json!({}))
                 .unwrap();
@@ -2377,9 +2503,8 @@ mod tests {
 
     #[test]
     fn a_rejected_result_in_a_parallel_pair_still_settles_its_own_call() {
-        // Chat-eval cohort 13 issued list_documents and list_workflows together.
-        // The workflow result named its REST route as `operationId`, which the
-        // bridge reads as a mismatched semantic envelope.
+        // When a parallel read result names its REST route as `operationId`,
+        // the bridge reads it as a mismatched semantic envelope and settles that call.
         let mut bridge = parallel_read_bridge();
         bridge
             .apply_result(ToolResult {
@@ -2391,9 +2516,9 @@ mod tests {
             .unwrap();
         let rejected = ToolResult {
             call_id: "5".to_owned(),
-            operation_id: "list_workflows".to_owned(),
+            operation_id: "list_agents".to_owned(),
             result: json!({"ok": true, "status": 200,
-                "operationId": "GET /api/companies/{companyId}/workflows", "data": []}),
+                "operationId": "GET /api/companies/{companyId}/agents", "data": []}),
             is_error: false,
         };
         let error = bridge.apply_result(rejected.clone()).unwrap_err();
@@ -2405,7 +2530,7 @@ mod tests {
             .unwrap()
             .expect("the pending call settles");
         assert!(settlement.is_error);
-        assert_eq!(settlement.operation_id, "list_workflows");
+        assert_eq!(settlement.operation_id, "list_agents");
         assert_eq!(
             settlement.result["error"]["code"],
             UNDELIVERABLE_RESULT_CODE

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { Agent, request } from "node:http";
 import { afterEach, expect, it } from "vitest";
 import { startOpenCodeMcpBridge, type OpenCodeMcpBridge } from "./mcp-bridge.js";
+import { createOpenCodeFinishDiagnosticForwarder } from "../../cli/opencode-proxy-finish-diagnostics.js";
 
 const bridges: OpenCodeMcpBridge[] = [];
 const agents: Agent[] = [];
@@ -38,7 +39,7 @@ function call(bridge: OpenCodeMcpBridge, agent: Agent, id: number, name: string)
 
 const tools = [
   { name: "list_agents", inputSchema: { type: "object" } },
-  { name: "list_workflows", inputSchema: { type: "object" } },
+  { name: "list_routines", inputSchema: { type: "object" } },
   { name: "list_projects", inputSchema: { type: "object" } },
 ];
 
@@ -47,7 +48,7 @@ it("answers each tool call, including a parallel pair on a pooled keep-alive cli
   const bridge = await startOpenCodeMcpBridge({
     tools,
     handler: async ({ tool }) => {
-      await new Promise(resolve => setTimeout(resolve, tool === "list_workflows" ? 40 : 10));
+      await new Promise(resolve => setTimeout(resolve, tool === "list_routines" ? 40 : 10));
       return { tool };
     },
     onDiagnostic: message => { if (message.includes("tool-delivery-diagnostic")) messages.push(message); },
@@ -60,12 +61,12 @@ it("answers each tool call, including a parallel pair on a pooled keep-alive cli
   // Let the client finish handling the first response before the parallel
   // pair, as OpenCode does while the model writes its next step.
   await new Promise(resolve => setTimeout(resolve, 20));
-  const [workflows, projects] = await Promise.all([
-    call(bridge, agent, 3, "list_workflows"),
+  const [routines, projects] = await Promise.all([
+    call(bridge, agent, 3, "list_routines"),
     call(bridge, agent, 4, "list_projects"),
   ]);
 
-  for (const [answer, id, tool] of [[first, 2, "list_agents"], [workflows, 3, "list_workflows"], [projects, 4, "list_projects"]] as const) {
+  for (const [answer, id, tool] of [[first, 2, "list_agents"], [routines, 3, "list_routines"], [projects, 4, "list_projects"]] as const) {
     expect(answer.status).toBe(200);
     expect(answer.body.id).toBe(id);
     expect(JSON.parse(answer.body.result!.content![0]!.text)).toEqual({ tool });
@@ -88,6 +89,9 @@ it("answers each tool call, including a parallel pair on a pooled keep-alive cli
       socketRequestIndex: expect.any(Number),
       socketIdleMs: delivery.socketRequestIndex === 1 ? null : expect.any(Number),
       handlerMs: expect.any(Number),
+      argumentNames: [],
+      argumentNamesTruncated: false,
+      undeclaredArgumentCount: 0,
       outcome: "result",
       written: true,
     });
@@ -139,4 +143,57 @@ it("records a rejected call as an answered error", async () => {
   expect(JSON.parse(messages[0]!)).toMatchObject({
     callIdSha256: createHash("sha256").update("11").digest("hex"), outcome: "error", written: true,
   });
+});
+
+it("records the declared argument names a call delivered, never their values or undeclared names", async () => {
+  const messages: string[] = [];
+  const bridge = await startOpenCodeMcpBridge({
+    tools: [{ name: "call_api", inputSchema: { type: "object", properties: {
+      operationId: { type: "string" }, pathParams: { type: "object" }, query: { type: "object" }, body: {}, responseText: { type: "object" },
+    } } }],
+    handler: async () => ({ ok: false, status: 400 }),
+    onDiagnostic: message => { if (message.includes("tool-delivery-diagnostic")) messages.push(message); },
+  });
+  bridges.push(bridge);
+  await (await fetch(bridge.url, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${bridge.secret}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "call_api", arguments: {
+      operationId: "PATCH /api/issues/{id}", pathParams: { id: "secret-issue" }, query: {}, responseText: { limitBytes: 8192 }, PRIVATE_FIELD: 1,
+    } } }),
+  })).json();
+  await expect.poll(() => messages.length).toBe(1);
+  expect(JSON.parse(messages[0]!)).toMatchObject({ argumentNames: ["operationId", "pathParams", "query", "responseText"],
+    argumentNamesTruncated: false, undeclaredArgumentCount: 1, outcome: "result" });
+  expect(messages[0]).not.toMatch(/PATCH|secret-issue|8192|PRIVATE_FIELD/);
+});
+
+it("bounds many long argument names so the forwarder keeps the whole delivery record", async () => {
+  const names = Array.from({ length: 32 }, (_, n) => `${String(n).padStart(2, "0")}${"a".repeat(62)}`);
+  const messages: string[] = [];
+  const bridge = await startOpenCodeMcpBridge({
+    tools: [{ name: "wide_tool", inputSchema: { type: "object", properties: Object.fromEntries(names.map(name => [name, {}])) } }],
+    handler: async () => ({ ok: true }),
+    onDiagnostic: message => { if (message.includes("tool-delivery-diagnostic")) messages.push(message); },
+  });
+  bridges.push(bridge);
+  await (await fetch(bridge.url, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${bridge.secret}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 13, method: "tools/call", params: { name: "wide_tool",
+      arguments: Object.fromEntries(names.map(name => [name, 1])) } }),
+  })).json();
+  await expect.poll(() => messages.length).toBe(1);
+  const record = JSON.parse(messages[0]!);
+  expect(record.argumentNamesTruncated).toBe(true);
+  expect(record.argumentNames.length).toBeGreaterThan(0);
+  expect(record.argumentNames.length).toBeLessThan(names.length);
+  expect(record.argumentNames).toEqual(names.slice(0, record.argumentNames.length));
+  expect(JSON.stringify(record.argumentNames).length).toBeLessThanOrEqual(1_024);
+  expect(messages[0]!.length).toBeLessThanOrEqual(2_048);
+  const frames: unknown[] = [];
+  const forward = createOpenCodeFinishDiagnosticForwarder(frame => frames.push(frame));
+  forward.bind("session");
+  forward.diagnostic(messages[0]!);
+  expect(frames).toHaveLength(1);
 });

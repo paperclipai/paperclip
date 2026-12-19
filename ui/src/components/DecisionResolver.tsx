@@ -4,6 +4,7 @@ import { Loader2 } from "lucide-react";
 import { decisionEffectTargetIssueIds, type Agent, type AttentionSubject, type DecisionEffect } from "@paperclipai/shared";
 import { decisionsApi, type DecisionOutcome } from "../api/decisions";
 import { issuesApi } from "../api/issues";
+import { getIssueCoreQueryOptions } from "../lib/issueDetailCache";
 import { queryKeys } from "../lib/queryKeys";
 import { cn } from "../lib/utils";
 import { useCompany } from "../context/CompanyContext";
@@ -13,6 +14,7 @@ import { MarkdownBody } from "./MarkdownBody";
 import { NeedsYouPanel, NeedsYouPanelNote } from "./coordinator/NeedsYouCardKit";
 import { Button } from "./ui/button";
 import { Textarea } from "./ui/textarea";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 interface DecisionResolverProps {
   companyId: string;
@@ -24,6 +26,10 @@ interface DecisionResolverProps {
   initialDecision?: DecisionOutcome;
   /** Fresh, authorized terminal record owned by an enclosing detail query. */
   recordedDecision?: DecisionOutcome;
+  /** Called synchronously when the decide mutation starts, for optimistic UI. */
+  onResolving?: (optimistic?: { label?: string; outcome?: string }) => void;
+  /** Called if an optimistic decide fails so the card can roll back. */
+  onResolveFailed?: (error?: unknown) => void;
   /** Called after a decide so the parent can refresh the feed row. */
   onResolved?: () => void;
   /** A Needs You card's task link (PAP-775). Passing it renders the compact
@@ -91,7 +97,7 @@ function CompactDecision({ decision, resolveIssue, targetChanged, busy, errorMes
     .some((effect) => effect.staleness === "strict" && decisionEffectTargetIssueIds(effect).some((target) => stale.has(target))) ?? false;
   const body = decision.body?.trim();
   return (
-    <div className="space-y-4" data-decision-state="pending">
+    <div className={cn("space-y-4", ANALYTICS_MASK_CLASS)} data-decision-state="pending">
       <div className="space-y-3">
         <h2 data-decision-prompt className="text-base font-medium">{decision.title}</h2>
         {body ? <div className="text-sm text-muted-foreground"><MarkdownBody className="paperclip-markdown-on-accent">{body}</MarkdownBody></div> : null}
@@ -142,7 +148,7 @@ function CompactDecision({ decision, resolveIssue, targetChanged, busy, errorMes
   );
 }
 
-export function DecisionResolver({ companyId, decisionId, originIssue, agentMap, initialDecision, recordedDecision, onResolved, leading }: DecisionResolverProps) {
+export function DecisionResolver({ companyId, decisionId, originIssue, agentMap, initialDecision, recordedDecision, onResolving, onResolveFailed, onResolved, leading }: DecisionResolverProps) {
   const queryClient = useQueryClient();
   const { selectedCompany } = useCompany();
   const prefix = selectedCompany?.issuePrefix ?? "";
@@ -194,8 +200,7 @@ export function DecisionResolver({ companyId, decisionId, originIssue, agentMap,
 
   const issueData = useQueries({
     queries: referencedIds.map((id) => ({
-      queryKey: queryKeys.issues.detail(id),
-      queryFn: () => issuesApi.get(id),
+      ...getIssueCoreQueryOptions(queryClient, id),
       staleTime: 30_000,
     })),
     combine: combineIssueData,
@@ -251,6 +256,8 @@ export function DecisionResolver({ companyId, decisionId, originIssue, agentMap,
     mutationFn: (input: { optionId: string; inputValues: Record<string, string>; idempotencyKey?: string | null }) =>
       decisionsApi.decide(decisionId, input),
     retry: 2,
+    onMutate: () => onResolving?.({ label: "Decision submitted", outcome: "decided" }),
+    onError: (err) => onResolveFailed?.(err),
     onSuccess: (data) => {
       queryClient.setQueryData(queryKeys.decisions.detail(decisionId), data);
       invalidate();

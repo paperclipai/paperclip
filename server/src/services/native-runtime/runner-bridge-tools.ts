@@ -1,9 +1,11 @@
+import { assertHostProcessAllowed } from "@paperclipai/adapter-utils/host-process-policy";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { constants, existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
+import { resolvePaperclipSkillReference } from "@paperclipai/adapter-utils/server-utils";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { taskDocumentKeySchema } from "../../vendor/paperclip-runner/index.js";
 import { openRunnerApiWorkspaceFile, openRunnerWorkspaceFile } from "./runner-api-files.js";
@@ -101,6 +103,22 @@ export async function readWorkspaceUploadFile(root: string, name: string): Promi
     return bytes.subarray(0, length);
   } finally { await handle.close(); }
 }
+export async function openWorkspaceUploadFile(root: string, name: string, maxBytes: number) {
+  const handle = await openRunnerApiWorkspaceFile(await confined(root, name));
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) {
+      throw new Error("runner_bridge_file_path_denied");
+    }
+    if (stat.size > maxBytes) {
+      throw new Error("runner_bridge_file_size_limit");
+    }
+    return { handle, byteSize: stat.size };
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    throw error;
+  }
+}
 async function readFilePage(file: string, offset: number) {
   const handle = await openRunnerApiWorkspaceFile(file);
   try {
@@ -122,7 +140,8 @@ async function readFilePage(file: string, offset: number) {
 }
 export async function readAssignedSkill(context: NativeRuntimeContextSnapshot, raw: unknown) {
   const args = RUNNER_BRIDGE_SCHEMAS.get("read_assigned_skill")!.parse(raw) as { skill: string; path: string; offset: number };
-  const skill = context.skills.find(skill => skill.key === args.skill || skill.runtimeName === args.skill);
+  const key = resolvePaperclipSkillReference(args.skill, context.skills);
+  const skill = key ? context.skills.find(entry => entry.key === key) : undefined;
   if (!skill) throw new Error("runner_skill_not_assigned");
   const manifestText = await fs.readFile(path.join(path.dirname(path.dirname(skill.bundle.rootPath)), "manifests", `${skill.bundle.digest}.json`), "utf8");
   if (digest(manifestText) !== skill.bundle.manifestDigest) throw new Error("runner_skill_manifest_digest_mismatch");
@@ -186,6 +205,7 @@ async function executeWorkspaceToolInLane(root: string, name: string, raw: unkno
     }
     return { path: input.path, sha256: digest(bytes), byteSize: bytes.length };
   }
+  await assertHostProcessAllowed();
   if (name !== "workspace_run" || !workspaceCommandSandboxAvailable()) throw new Error("runner_workspace_command_sandbox_unavailable");
   const cwd = await fs.realpath(root), privateHome = path.join(cwd, ".paperclip-dot-home");
   await fs.mkdir(privateHome, { recursive: true, mode: 0o700 });

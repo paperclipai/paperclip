@@ -2,13 +2,17 @@ import express from "express";
 import request from "supertest";
 import { Readable } from "node:stream";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { boardActor, makeAgent, makeReflectionCoachAgent, requestApp } from "./helpers/agent-instructions-route-fixtures.js";
 import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
+import { unprocessable } from "../errors.js";
+import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
 
 const mockAgentService = vi.hoisted(() => ({
   create: vi.fn(),
   getById: vi.fn(),
   update: vi.fn(),
   resolveByReference: vi.fn(),
+  getConfigRevision: vi.fn(),
 }));
 
 const mockBuiltInAgentService = vi.hoisted(() => ({
@@ -37,7 +41,7 @@ vi.mock("../services/agent-file-store.js", async (importOriginal) => {
   return { ...actual, agentFileStore: (...args: Parameters<typeof actual.agentFileStore>) => ({ ...actual.agentFileStore(...args), download: mockDownloadAgentFile, rename: mockRenameAgentFile }) };
 });
 
-const mockInstructionRevisions = vi.hoisted(() => ({ readCurrent: vi.fn(), commit: vi.fn(), restore: vi.fn(), history: vi.fn(), readRevision: vi.fn(), diff: vi.fn(), materializeCurrent: vi.fn() }));
+const mockInstructionRevisions = vi.hoisted(() => ({ readCurrent: vi.fn(), readCurrentAuthorized: vi.fn(), commit: vi.fn(), restore: vi.fn(), history: vi.fn(), readRevision: vi.fn(), diff: vi.fn(), materializeCurrent: vi.fn() }));
 vi.mock("../services/agent-instruction-revisions.js", () => ({ agentInstructionRevisionService: () => mockInstructionRevisions }));
 
 const mockAuthorizeInstructionRead = vi.hoisted(() => vi.fn());
@@ -93,16 +97,6 @@ vi.mock("../adapters/index.js", () => ({
   listAdapterModels: vi.fn(),
 }));
 
-function boardActor() {
-  return {
-    type: "board",
-    userId: "local-board",
-    companyIds: ["company-1"],
-    source: "local_implicit",
-    isInstanceAdmin: false,
-  };
-}
-
 const routeModules = hoistModuleGraph(() => {
   vi.doUnmock("../routes/agents.js");
   vi.doUnmock("../routes/authz.js");
@@ -127,73 +121,13 @@ async function createApp(actor: Record<string, unknown> = boardActor(), db: Reco
   return app;
 }
 
-async function requestApp(
-  app: express.Express,
-  buildRequest: (baseUrl: string) => request.Test,
-) {
-  const { createServer } = await vi.importActual<typeof import("node:http")>("node:http");
-  const server = createServer(app);
-  try {
-    await new Promise<void>((resolve) => {
-      server.listen(0, "127.0.0.1", resolve);
-    });
-    const address = server.address();
-    if (!address || typeof address === "string") {
-      throw new Error("Expected HTTP server to listen on a TCP port");
-    }
-    return await buildRequest(`http://127.0.0.1:${address.port}`);
-  } finally {
-    if (server.listening) {
-      await new Promise<void>((resolve, reject) => {
-        server.close((error) => {
-          if (error) reject(error);
-          else resolve();
-        });
-      });
-    }
-  }
-}
-
-function makeAgent() {
-  return {
-    id: "11111111-1111-4111-8111-111111111111",
-    companyId: "company-1",
-    name: "Agent",
-    role: "engineer",
-    title: "Engineer",
-    status: "active",
-    reportsTo: null,
-    capabilities: null,
-    adapterType: "codex_local",
-    adapterConfig: {},
-    runtimeConfig: {},
-    defaultEnvironmentId: null,
-    permissions: null,
-    updatedAt: new Date(),
-  };
-}
-
-function makeReflectionCoachAgent(overrides: Record<string, unknown> = {}) {
-  return {
-    ...makeAgent(),
-    id: "22222222-2222-4222-8222-222222222222",
-    name: "Reflection Coach",
-    metadata: {
-      paperclipBuiltInAgent: {
-        key: "reflection-coach",
-        featureKeys: ["reflection-coach"],
-      },
-    },
-    ...overrides,
-  };
-}
-
 describe("agent instructions bundle routes", () => {
   beforeEach(() => {
     vi.resetAllMocks();
     mockSecretService.normalizeAdapterConfigForPersistence.mockImplementation(async (_companyId: string, config: Record<string, unknown>) => config);
     mockAuthorizeInstructionRead.mockImplementation(async (_db, actor) => actor);
     mockInstructionRevisions.readCurrent.mockResolvedValue(null);
+    mockInstructionRevisions.readCurrentAuthorized.mockResolvedValue(null);
     mockInstructionRevisions.commit.mockResolvedValue({ revision: { id: "33333333-3333-4333-8333-333333333333", entryFile: "AGENTS.md", byteLength: 18 }, content: "# Updated Agent\n", changed: true, materialization: "current" });
     mockBuiltInAgentService.ensureCompanyDefaultAgentGrants.mockResolvedValue(0);
     mockSyncInstructionsBundleConfigFromFilePath.mockImplementation((_agent, config) => config);
@@ -280,6 +214,8 @@ describe("agent instructions bundle routes", () => {
       entryFile: "AGENTS.md",
     });
     expect(mockAgentInstructionsService.getBundle).toHaveBeenCalled();
+    expect(mockInstructionRevisions.readCurrent).not.toHaveBeenCalled();
+    expect(mockInstructionRevisions.materializeCurrent).not.toHaveBeenCalled();
     expect(mockAuthorizeInstructionRead).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ type: "board" }),
       expect.objectContaining({ companyId: "company-1", id: "11111111-1111-4111-8111-111111111111" }));
   });
@@ -383,6 +319,24 @@ describe("agent instructions bundle routes", () => {
     expect(mockAuthorizeInstructionRead).not.toHaveBeenCalled();
   });
 
+  it("accepts only instruction path fields on the instructions-path route", async () => {
+    const app = await createApp({ ...boardActor(), isInstanceAdmin: true });
+    for (const adapterConfigKey of ["cwd", "command"]) {
+      const res = await request(app)
+        .patch("/api/agents/11111111-1111-4111-8111-111111111111/instructions-path")
+        .send({ path: "/srv/example/AGENTS.md", adapterConfigKey });
+      expect(res.status, adapterConfigKey).toBeGreaterThanOrEqual(400);
+      expect(res.status, adapterConfigKey).toBeLessThan(500);
+    }
+    expect(mockAgentService.update).not.toHaveBeenCalled();
+
+    const ok = await request(app)
+      .patch("/api/agents/11111111-1111-4111-8111-111111111111/instructions-path")
+      .send({ path: "/srv/example/AGENTS.md", adapterConfigKey: "instructionsFilePath" });
+    expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+    expect(mockAgentService.update).toHaveBeenCalled();
+  });
+
   it("rejects a company admin that requests a new external instruction root", async () => {
     mockSyncInstructionsBundleConfigFromFilePath.mockImplementation((_agent, config) => ({
       ...config,
@@ -410,6 +364,120 @@ describe("agent instructions bundle routes", () => {
     expect(bundleRes.status, JSON.stringify(bundleRes.body)).toBe(403);
     expect(mockAgentService.update).not.toHaveBeenCalled();
     expect(mockAgentInstructionsService.updateBundle).not.toHaveBeenCalled();
+  });
+
+  it("keeps instructions in managed storage on a Cloud managed instance, also for an instance admin", async () => {
+    mockSyncInstructionsBundleConfigFromFilePath.mockImplementation((_agent, config) => config);
+    mockAgentInstructionsService.updateBundle.mockRejectedValue(
+      unprocessable("This instance keeps agent instructions in managed storage."),
+    );
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-server-token");
+    try {
+      const app = await createApp();
+      const agent = "/api/agents/11111111-1111-4111-8111-111111111111";
+      const bundle = await request(app).patch(`${agent}/instructions-bundle`).send({ mode: "external", rootPath: "/srv/example" });
+      expect(bundle.status, JSON.stringify(bundle.body)).toBe(422);
+      const patch = await request(app).patch(agent).send({ adapterConfig: {
+        instructionsBundleMode: "external", instructionsRootPath: "/srv/example", instructionsEntryFile: "AGENTS.md" } });
+      expect(patch.status, JSON.stringify(patch.body)).toBe(422);
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each([
+    ["an outside path", "/srv/outside/AGENTS.md"],
+    ["a relative path without a folder", "AGENTS.md"],
+    ["a value that is not text", 123],
+  ])("refuses a patch to an adapter whose own instruction key holds %s", async (_label, value) => {
+    mockSyncInstructionsBundleConfigFromFilePath.mockImplementation((_agent, config) => config);
+    mockAgentService.getById.mockResolvedValue({ ...makeAgent(), adapterType: "codex_local", adapterConfig: { model: "gpt-5.4" } });
+    const { findServerAdapter, registerServerAdapter, unregisterServerAdapter } = await import("../adapters/registry.js");
+    registerServerAdapter({ ...findServerAdapter("http")!, type: "example_custom_key", instructionsPathKey: "customPathKey" });
+    const restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
+    try {
+      const patch = async (adapterConfig: Record<string, unknown>) => requestApp(await createApp(), (baseUrl) => request(baseUrl)
+        .patch("/api/agents/11111111-1111-4111-8111-111111111111?companyId=company-1")
+        .send({ adapterType: "example_custom_key", replaceAdapterConfig: true, adapterConfig }));
+      const refused = await patch({ customPathKey: value });
+      expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+      expect(refused.body.error).toBe("This instance keeps agent instructions in managed storage.");
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+      const blank = await patch({ customPathKey: "" });
+      expect(blank.status, JSON.stringify(blank.body)).toBe(200);
+    } finally { restoreFloor(); unregisterServerAdapter("example_custom_key"); }
+  });
+
+  it.each([
+    ["instructionsFilePath", "AGENTS.md"],
+    ["instructionsFilePath", 123],
+    ["instructionsRootPath", { nested: true }],
+    ["agentsMdPath", { nested: true }],
+  ])("refuses an unusable %s on create, hire, patch and rollback, but not an edit that leaves it as saved", async (key, value) => {
+    mockSyncInstructionsBundleConfigFromFilePath.mockImplementation((_agent, config) => config);
+    const restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
+    const id = "11111111-1111-4111-8111-111111111111";
+    const db = { select: vi.fn(() => ({ from: vi.fn(() => ({ where: vi.fn(async () => [{ id: "company-1", requireBoardApprovalForNewAgents: false }]) })) })) };
+    const send = async (method: "post" | "patch", url: string, body: object) =>
+      requestApp(await createApp(boardActor(), db), (baseUrl) => request(baseUrl)[method](url).send(body));
+    const unusable = { model: "gpt-5.4", [key]: value };
+    mockAgentService.getConfigRevision.mockResolvedValue({ afterConfig: { adapterType: "codex_local", adapterConfig: unusable } });
+    mockAgentService.getById.mockResolvedValue({ ...makeAgent(), adapterType: "codex_local", adapterConfig: { model: "gpt-5.4" } });
+    try {
+      const body = { name: "Agent", adapterType: "codex_local", adapterConfig: unusable };
+      for (const [method, url, payload] of [
+        ["post", "/api/companies/company-1/agents", body],
+        ["post", "/api/companies/company-1/agent-hires", body],
+        ["patch", `/api/agents/${id}`, { adapterConfig: unusable }],
+        ["post", `/api/agents/${id}/config-revisions/44444444-4444-4444-8444-444444444444/rollback`, {}],
+      ] as const) {
+        const refused = await send(method, url, payload);
+        expect(refused.status, `${url} ${JSON.stringify(refused.body)}`).toBe(422);
+        expect(refused.body.error, url).toBe("This instance keeps agent instructions in managed storage.");
+      }
+      expect(mockAgentService.create).not.toHaveBeenCalled();
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+      mockAgentService.getById.mockResolvedValue({ ...makeAgent(), adapterType: "codex_local", adapterConfig: unusable });
+      const unrelated = await send("patch", `/api/agents/${id}`, { adapterConfig: { model: "gpt-5.5" } });
+      expect(unrelated.status, JSON.stringify(unrelated.body)).toBe(200);
+    } finally { restoreFloor(); }
+  });
+
+  it("refuses rolling back to a revision with an outside instruction root on a Cloud managed instance", async () => {
+    mockAgentService.getConfigRevision.mockResolvedValue({
+      afterConfig: {
+        adapterType: "codex_local",
+        adapterConfig: { instructionsBundleMode: "external", instructionsRootPath: "/srv/outside", instructionsEntryFile: "AGENTS.md" },
+      },
+    });
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-server-token");
+    try {
+      const app = await createApp();
+      const res = await request(app)
+        .post("/api/agents/11111111-1111-4111-8111-111111111111/config-revisions/44444444-4444-4444-8444-444444444444/rollback")
+        .send({});
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("lets a saved external bundle switch back to managed on a Cloud managed instance", async () => {
+    mockSyncInstructionsBundleConfigFromFilePath.mockImplementation((_agent, config) => config);
+    mockAgentService.getById.mockResolvedValue({
+      ...makeAgent(),
+      adapterConfig: { instructionsBundleMode: "external", instructionsRootPath: "/srv/example", instructionsEntryFile: "AGENTS.md" },
+    });
+    mockAgentInstructionsService.updateBundle.mockResolvedValue({
+      bundle: { mode: "managed", rootPath: "/managed/root", entryFile: "AGENTS.md" },
+      adapterConfig: { instructionsBundleMode: "managed" },
+    });
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-server-token");
+    try {
+      const app = await createApp();
+      const agent = "/api/agents/11111111-1111-4111-8111-111111111111";
+      const res = await request(app).patch(`${agent}/instructions-bundle`).send({ mode: "managed" });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockAgentInstructionsService.updateBundle).toHaveBeenCalled();
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it("rejects external instruction roots through the generic agent patch", async () => {
@@ -616,13 +684,17 @@ describe("agent instructions bundle routes", () => {
   });
 
   it("returns committed entry content independently of its disk copy", async () => {
-    mockInstructionRevisions.readCurrent.mockResolvedValue({ revision: { id: "33333333-3333-4333-8333-333333333333", entryFile: "AGENTS.md", byteLength: 9 }, content: "committed" });
+    mockInstructionRevisions.readCurrentAuthorized.mockResolvedValue({ revision: { id: "33333333-3333-4333-8333-333333333333", entryFile: "AGENTS.md", byteLength: 9 }, content: "committed" });
     const res = await requestApp(await createApp(), (baseUrl) => request(baseUrl)
       .get("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file?path=AGENTS.md"));
     expect(res.status).toBe(200);
     expect(res.body.content).toBe("committed");
     expect(res.body.updatedAt).toBe("2026-11-05T12:00:00.000Z");
     expect(res.body.revision.id).toBe("33333333-3333-4333-8333-333333333333");
+    expect(mockInstructionRevisions.readCurrentAuthorized).toHaveBeenCalledWith(
+      { companyId: "company-1", agentId: "11111111-1111-4111-8111-111111111111" },
+      expect.objectContaining({ type: "board" }),
+    );
     expect(mockAgentInstructionsService.readFile).not.toHaveBeenCalled();
   });
 
@@ -638,6 +710,68 @@ describe("agent instructions bundle routes", () => {
     expect(res.headers["content-disposition"]).toContain('filename="data.bin"');
     expect(mockDownloadAgentFile).toHaveBeenCalledWith("company-1", "11111111-1111-4111-8111-111111111111", "notes/data.bin", expect.objectContaining({ type: "board" }));
     expect(mockAgentInstructionsService.readFile).not.toHaveBeenCalled();
+  });
+
+  it("streams inline image and sandboxed SVG assets when raw=true is requested", async () => {
+    mockAgentService.getById.mockResolvedValue({ ...makeAgent(), adapterConfig: { instructionsBundleMode: "managed" } });
+    const pngBytes = Buffer.from([137, 80, 78, 71]);
+    mockDownloadAgentFile.mockResolvedValueOnce({ size: pngBytes.length, stream: Readable.from([pngBytes]) });
+    const pngRes = await requestApp(await createApp(), url => request(url)
+      .get("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file")
+      .query({ path: "assets/diagram.png", raw: "true" }));
+    expect(pngRes.status).toBe(200);
+    expect(pngRes.headers["content-type"]).toContain("image/png");
+    expect(pngRes.headers["content-disposition"]).toContain('inline; filename="diagram.png"');
+    expect(pngRes.headers["x-content-type-options"]).toBe("nosniff");
+
+    const svgBytes = Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'/>", "utf8");
+    mockDownloadAgentFile.mockResolvedValueOnce({ size: svgBytes.length, stream: Readable.from([svgBytes]) });
+    const svgRes = await requestApp(await createApp(), url => request(url)
+      .get("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file")
+      .query({ path: "assets/logo.svg", raw: "true" }));
+    expect(svgRes.status).toBe(200);
+    expect(svgRes.headers["content-type"]).toContain("image/svg+xml");
+    expect(svgRes.headers["content-security-policy"]).toBe("default-src 'none'; sandbox");
+    expect(svgRes.headers["content-disposition"]).toContain('inline; filename="logo.svg"');
+    expect(svgRes.headers["cache-control"]).toBe("private, no-store");
+
+    const svgV2Bytes = Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'><rect width='8' height='8'/></svg>", "utf8");
+    mockDownloadAgentFile.mockResolvedValueOnce({ size: svgV2Bytes.length, stream: Readable.from([svgV2Bytes]) });
+    const versionedSvgRes = await requestApp(await createApp(), url => request(url)
+      .get("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file")
+      .query({ path: "assets/logo.svg", raw: "true", v: "hash-v2" }));
+    expect(versionedSvgRes.status).toBe(200);
+    expect(versionedSvgRes.headers["content-type"]).toContain("image/svg+xml");
+    expect(versionedSvgRes.headers["cache-control"]).toBe("private, max-age=60");
+    expect(versionedSvgRes.body.toString("utf8")).toBe(svgV2Bytes.toString("utf8"));
+
+    const binBytes = Buffer.from([0, 1, 2]);
+    mockDownloadAgentFile.mockResolvedValueOnce({ size: binBytes.length, stream: Readable.from([binBytes]) });
+    const binRes = await requestApp(await createApp(), url => request(url)
+      .get("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file")
+      .query({ path: "notes/data.bin", raw: "true" }));
+    expect(binRes.status).toBe(200);
+    expect(binRes.headers["content-type"]).toContain("application/octet-stream");
+    expect(binRes.headers["content-disposition"]).toContain("attachment");
+
+    // Non-Latin-1 / Unicode filenames are RFC 5987 encoded in inline Content-Disposition.
+    mockDownloadAgentFile.mockResolvedValueOnce({ size: pngBytes.length, stream: Readable.from([pngBytes]) });
+    const unicodeRes = await requestApp(await createApp(), url => request(url)
+      .get("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file")
+      .query({ path: "assets/图.png", raw: "true" }));
+    expect(unicodeRes.status).toBe(200);
+    expect(unicodeRes.headers["content-type"]).toContain("image/png");
+    expect(unicodeRes.headers["content-disposition"]).toMatch(/^inline;/);
+    expect(unicodeRes.headers["content-disposition"]).toContain("filename*=UTF-8''%E5%9B%BE.png");
+
+    // download=true takes precedence over raw=true.
+    mockDownloadAgentFile.mockResolvedValueOnce({ size: pngBytes.length, stream: Readable.from([pngBytes]) });
+    const dlRes = await requestApp(await createApp(), url => request(url)
+      .get("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file")
+      .query({ path: "assets/diagram.png", raw: "true", download: "true" }));
+    expect(dlRes.status).toBe(200);
+    expect(dlRes.headers["content-type"]).toContain("application/octet-stream");
+    expect(dlRes.headers["content-disposition"]).toMatch(/^attachment;/);
   });
 
   it("lists and resolves preserved edits with server scope, actor, and explicit revision", async () => {
@@ -675,6 +809,22 @@ describe("agent instructions bundle routes", () => {
     expect(restored.status).toBe(200);
     expect(restored.body.receipt.changed).toBe(true);
     expect(mockInstructionRevisions.restore).toHaveBeenCalledWith({ companyId: "company-1", agentId: "11111111-1111-4111-8111-111111111111", entryFile: "AGENTS.md", revisionId, baseRevisionId }, expect.objectContaining({ type: "board", userId: "local-board" }));
+  });
+
+  it("opens a listed save against the current content token", async () => {
+    const app = await createApp();
+    const saveId = "33333333-3333-4333-8333-333333333333";
+    // The current content token is a version-8 UUID derived from the file hash.
+    const currentToken = "0f3c9a1e-7b2d-8e4f-a1b2-c3d4e5f60718";
+    const prefix = "/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle";
+    mockInstructionRevisions.diff.mockResolvedValue({ removed: "old", added: "new" });
+    mockInstructionRevisions.readRevision.mockResolvedValue({ revision: { id: currentToken, entryFile: "AGENTS.md", byteLength: 3 }, content: "new" });
+    expect((await requestApp(app, (url) => request(url).get(`${prefix}/diff?path=AGENTS.md&from=${saveId}&to=${currentToken}`))).status).toBe(200);
+    expect(mockInstructionRevisions.diff).toHaveBeenCalledWith(expect.objectContaining({ fromRevisionId: saveId, toRevisionId: currentToken }), expect.anything());
+    expect((await requestApp(app, (url) => request(url).get(`${prefix}/revision/${currentToken}?path=AGENTS.md`))).status).toBe(200);
+    expect(mockInstructionRevisions.readRevision).toHaveBeenCalledWith(expect.objectContaining({ revisionId: currentToken }), expect.anything());
+    expect((await requestApp(app, (url) => request(url).get(`${prefix}/diff?path=AGENTS.md&from=${saveId}&to=not-a-revision`))).status).toBe(422);
+    expect((await requestApp(app, (url) => request(url).get(`${prefix}/revision/0f3c9a1e-7b2d-9e4f-a1b2-c3d4e5f60718?path=AGENTS.md`))).status).toBe(422);
   });
 
   it("requires a base revision and rejects client-supplied responsible identity", async () => {

@@ -1,3 +1,5 @@
+import { assertSupportSessionMayMintCredentials, type SupportSessionActor } from "./cloud-support-session.js";
+import { persistRoutineRevision } from "./routine-revision-writes.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
@@ -8,7 +10,7 @@ import { verifyAppWebhook } from "./app-webhook.js";
 import { authenticateWebhookCreationRun, validateCreationRun } from "./task-creation-provenance.js";
 import crypto from "node:crypto";
 import { verifyFirefliesWebhook } from "./fireflies-webhook.js";
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, not, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, not, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -28,17 +30,23 @@ import {
   pluginManagedResources,
   plugins,
   projects,
+  responsibilities,
+  responsibilityLinks,
   routineRevisions,
   routineRuns,
   routineDocuments,
+  routineEventTriggers,
   routines,
+  routineTriggerEventBuffer,
   routineTriggers,
   routineWebhookTestReceipts,
+  userWorkspacePreferences,
 } from "@paperclipai/db";
 import type {
   CreateRoutine,
   CreateRoutineTrigger,
   Routine,
+  RoutineAutocompleteItem,
   RoutineDetail,
   RoutineDescriptionDocument,
   RoutineListItem,
@@ -49,6 +57,7 @@ import type {
   RoutineTrigger,
   RoutineTriggerSecretMaterial,
   RoutineVariable,
+  RoutineWebhookDelivery,
   RunRoutine,
   UpdateRoutine,
   UpdateRoutineTrigger,
@@ -69,6 +78,7 @@ import { trackRoutineRun } from "@paperclipai/shared/telemetry";
 import { HttpError, badRequest, conflict, forbidden, notFound, unauthorized, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";
+import { withTelemetryCompany } from "../telemetry-company-scope.js";
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
 import { issueService } from "./issues.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
@@ -88,6 +98,8 @@ import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "./is
 import { logActivity } from "./activity-log.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
+import { planTriggerUpdate } from "./routine-trigger-update-plan.js";
+import { sqlPositiveIntLiteral } from "../database-id-filter.js";
 
 const OPEN_ISSUE_STATUSES = ["backlog", "todo", "in_progress", "in_review", "blocked"];
 const LIVE_HEARTBEAT_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
@@ -162,6 +174,11 @@ type Actor = {
   userId?: string | null;
   actorResponsibleUserId?: string | null;
   runId?: string | null;
+};
+/** For calls that can create a webhook secret, which a support session doesn't get. */
+export type RoutineActor = Actor & {
+  /** Who made the request. `null` when the server itself asks, such as a plugin or an import. */
+  requester: SupportSessionActor | null;
 };
 
 export const AGENT_UNAUTHENTICATED_WEBHOOK_ERROR =
@@ -723,6 +740,89 @@ export function routineService(
       .then((rows) => rows[0] ?? null);
   }
 
+  async function listRoutineRunSummaries(
+    routineId: string,
+    limit: number,
+    companyId?: string,
+  ): Promise<RoutineRunSummary[]> {
+    const cappedLimit = Number.isFinite(limit) ? Math.max(1, Math.min(Math.floor(limit), 200)) : 50;
+    const whereClause = companyId
+      ? and(eq(routineRuns.companyId, companyId), eq(routineRuns.routineId, routineId))
+      : eq(routineRuns.routineId, routineId);
+    const rows = await db
+      .select({
+        id: routineRuns.id,
+        companyId: routineRuns.companyId,
+        routineId: routineRuns.routineId,
+        triggerId: routineRuns.triggerId,
+        source: routineRuns.source,
+        status: routineRuns.status,
+        triggeredAt: routineRuns.triggeredAt,
+        idempotencyKey: routineRuns.idempotencyKey,
+        triggerPayload: routineRuns.triggerPayload,
+        createdByRunId: routineRuns.createdByRunId,
+        dispatchFingerprint: routineRuns.dispatchFingerprint,
+        routineRevisionId: routineRuns.routineRevisionId,
+        linkedIssueId: routineRuns.linkedIssueId,
+        coalescedIntoRunId: routineRuns.coalescedIntoRunId,
+        failureReason: routineRuns.failureReason,
+        completedAt: routineRuns.completedAt,
+        createdAt: routineRuns.createdAt,
+        updatedAt: routineRuns.updatedAt,
+        triggerKind: routineTriggers.kind,
+        triggerLabel: routineTriggers.label,
+        issueIdentifier: issues.identifier,
+        issueTitle: issues.title,
+        issueStatus: issues.status,
+        issuePriority: issues.priority,
+        issueUpdatedAt: issues.updatedAt,
+      })
+      .from(routineRuns)
+      .leftJoin(routineTriggers, eq(routineRuns.triggerId, routineTriggers.id))
+      .leftJoin(issues, eq(routineRuns.linkedIssueId, issues.id))
+      .where(whereClause)
+      .orderBy(desc(routineRuns.createdAt))
+      .limit(sqlPositiveIntLiteral(cappedLimit) as unknown as number);
+
+    return rows.map((row) => ({
+      id: row.id,
+      companyId: row.companyId,
+      routineId: row.routineId,
+      triggerId: row.triggerId,
+      source: row.source as RoutineRunSummary["source"],
+      status: row.status as RoutineRunSummary["status"],
+      triggeredAt: row.triggeredAt,
+      idempotencyKey: row.idempotencyKey,
+      triggerPayload: row.triggerPayload as Record<string, unknown> | null,
+      createdByRunId: row.createdByRunId,
+      dispatchFingerprint: row.dispatchFingerprint,
+      routineRevisionId: row.routineRevisionId,
+      linkedIssueId: row.linkedIssueId,
+      coalescedIntoRunId: row.coalescedIntoRunId,
+      failureReason: row.failureReason,
+      completedAt: row.completedAt,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      linkedIssue: row.linkedIssueId
+        ? {
+          id: row.linkedIssueId,
+          identifier: row.issueIdentifier,
+          title: row.issueTitle ?? "Routine execution",
+          status: row.issueStatus ?? "todo",
+          priority: row.issuePriority ?? "medium",
+          updatedAt: row.issueUpdatedAt ?? row.updatedAt,
+        }
+        : null,
+      trigger: row.triggerId
+        ? {
+          id: row.triggerId,
+          kind: row.triggerKind as NonNullable<RoutineRunSummary["trigger"]>["kind"],
+          label: row.triggerLabel,
+        }
+        : null,
+    }));
+  }
+
   async function getRoutineAgentSummary(
     companyId: string,
     agentId: string,
@@ -768,7 +868,7 @@ export function routineService(
         id: pluginManagedResources.id,
         pluginId: pluginManagedResources.pluginId,
         pluginKey: pluginManagedResources.pluginKey,
-        manifestJson: plugins.manifestJson,
+        pluginDisplayName: sql<string | null>`${plugins.manifestJson} ->> 'displayName'`,
         resourceKey: pluginManagedResources.resourceKey,
         resourceId: pluginManagedResources.resourceId,
         defaultsJson: pluginManagedResources.defaultsJson,
@@ -789,7 +889,7 @@ export function routineService(
         id: row.id,
         pluginId: row.pluginId,
         pluginKey: row.pluginKey,
-        pluginDisplayName: row.manifestJson.displayName ?? row.pluginKey,
+        pluginDisplayName: row.pluginDisplayName ?? row.pluginKey,
         resourceKind: "routine",
         resourceKey: row.resourceKey,
         defaultsJson: row.defaultsJson,
@@ -985,43 +1085,13 @@ export function routineService(
     await assertAgentInteraction(executor, { companyId: routine.companyId, actorAgentId: actor.agentId, actorCompanyId: actor.agentCompanyId,
       operation: "assign", targetAgentId: routine.assigneeAgentId, parentIssueId: routine.parentIssueId, lock: true });
     const snapshot = await buildRoutineRevisionSnapshot(executor, routine);
-    const nextRevisionNumber = routine.latestRevisionId ? routine.latestRevisionNumber + 1 : 1;
-    const now = new Date();
-    const [revision] = await executor
-      .insert(routineRevisions)
-      .values({
-        companyId: routine.companyId,
-        routineId: routine.id,
-        revisionNumber: nextRevisionNumber,
-        title: snapshot.routine.title,
-        description: snapshot.routine.description,
-        snapshot,
-        changeSummary: options.changeSummary ?? null,
-        restoredFromRevisionId: options.restoredFromRevisionId ?? null,
-        createdByAgentId: actor.agentId ?? null,
-        createdByUserId: actor.userId ?? null,
-        createdByRunId: actor.runId ?? null,
-        responsibleUserId: snapshot.routine.responsibleUserId ?? null,
-        createdAt: now,
-      })
-      .returning();
-
-    const [updatedRoutine] = await executor
-      .update(routines)
-      .set({
-        latestRevisionId: revision.id,
-        latestRevisionNumber: nextRevisionNumber,
-        updatedAt: now,
-      })
-      .where(eq(routines.id, routine.id))
-      .returning();
-
-    const routineForDocument = updatedRoutine ?? {
-      ...routine,
-      latestRevisionId: revision.id,
-      latestRevisionNumber: nextRevisionNumber,
-      updatedAt: now,
-    };
+    const { revision, routine: routineForDocument } = await persistRoutineRevision(executor, routine, snapshot, {
+      changeSummary: options.changeSummary ?? null,
+      restoredFromRevisionId: options.restoredFromRevisionId ?? null,
+      createdByAgentId: actor.agentId ?? null,
+      createdByUserId: actor.userId ?? null,
+      createdByRunId: actor.runId ?? null,
+    });
     await upsertRoutineDescriptionDocument(executor, routineForDocument, actor, {
       changeSummary: options.changeSummary ?? null,
     });
@@ -1030,6 +1100,64 @@ export function routineService(
       routine: routineForDocument,
       revision: mapRoutineRevision(revision),
     };
+  }
+
+  /**
+   * Makes `schedule` the routine's one enabled schedule trigger, reusing its
+   * first one, or turns every schedule off for null. Runs under the routine's
+   * lock, so two changes cannot both add a schedule. Returns whether anything
+   * changed; the caller saves the revision.
+   */
+  async function replaceSchedule(
+    txDb: Db,
+    routine: Pick<RoutineRow, "id" | "companyId" | "responsibleUserId">,
+    requested: { cronExpression: string; timezone?: string } | null,
+    actor: Actor,
+  ) {
+    const existing = await txDb.select().from(routineTriggers)
+      .where(and(eq(routineTriggers.routineId, routine.id), eq(routineTriggers.kind, "schedule"), eq(routineTriggers.archived, false)))
+      .orderBy(desc(routineTriggers.enabled), asc(routineTriggers.createdAt), asc(routineTriggers.id));
+    const now = new Date();
+    const by = { updatedByAgentId: actor.agentId ?? null, updatedByUserId: actor.userId ?? null, updatedAt: now };
+    let changed = false;
+    const [first] = existing;
+    const keep = requested ? first?.id ?? null : null;
+    if (requested) {
+      // A time with no zone keeps the current schedule's, else is in the responsible person's own zone.
+      const known = requested.timezone || first?.timezone || null;
+      const timezone = known ?? (!routine.responsibleUserId ? null : await txDb
+        .select({ timeZone: userWorkspacePreferences.timeZone })
+        .from(userWorkspacePreferences)
+        .where(eq(userWorkspacePreferences.userId, routine.responsibleUserId))
+        .then((rows) => rows[0]?.timeZone ?? null));
+      if (!timezone) {
+        throw unprocessable("Name a time zone for this schedule: the routine has no schedule yet and its person has no time zone saved");
+      }
+      assertTimeZone(timezone);
+      const schedule = { cronExpression: requested.cronExpression, timezone };
+      const nextRunAt = nextCronTickInTimeZone(schedule.cronExpression, schedule.timezone, now);
+      if (!first) {
+        await txDb.insert(routineTriggers).values({
+          companyId: routine.companyId, routineId: routine.id, kind: "schedule", label: null, enabled: true,
+          cronExpression: schedule.cronExpression, timezone: schedule.timezone, nextRunAt,
+          createdByAgentId: actor.agentId ?? null, createdByUserId: actor.userId ?? null,
+          updatedByAgentId: actor.agentId ?? null, updatedByUserId: actor.userId ?? null,
+        });
+        changed = true;
+      } else if (!first.enabled || first.cronExpression !== schedule.cronExpression || first.timezone !== schedule.timezone) {
+        await txDb.update(routineTriggers)
+          .set({ enabled: true, cronExpression: schedule.cronExpression, timezone: schedule.timezone, nextRunAt, ...by })
+          .where(eq(routineTriggers.id, first.id));
+        changed = true;
+      }
+    }
+    // One schedule: the others are turned off (a restore can turn them back on), so it does not also run at an old time.
+    const turnOff = existing.filter((trigger) => trigger.enabled && trigger.id !== keep).map((trigger) => trigger.id);
+    if (turnOff.length > 0) {
+      await txDb.update(routineTriggers).set({ enabled: false, ...by }).where(inArray(routineTriggers.id, turnOff));
+      changed = true;
+    }
+    return changed;
   }
 
   async function assertRoutineAccess(companyId: string, routineId: string) {
@@ -1092,189 +1220,53 @@ export function routineService(
     if (folder.kind !== "routine") throw unprocessable("Folder kind must match routine");
   }
 
-  async function listTriggersForRoutineIds(companyId: string, routineIds: string[]) {
-    if (routineIds.length === 0) return new Map<string, RoutineTrigger[]>();
-    const rows = await db
-      .select()
-      .from(routineTriggers)
-      .where(and(eq(routineTriggers.companyId, companyId), inArray(routineTriggers.routineId, routineIds), eq(routineTriggers.archived, false)))
-      .orderBy(asc(routineTriggers.createdAt), asc(routineTriggers.id));
-    const map = new Map<string, RoutineTrigger[]>();
-    for (const row of rows) {
-      const list = map.get(row.routineId) ?? [];
-      list.push(row);
-      map.set(row.routineId, list);
-    }
-    return map;
+  function toRoutineDate(value: Date | string): Date {
+    return value instanceof Date ? value : new Date(value);
   }
 
-  async function listLatestRunByRoutineIds(companyId: string, routineIds: string[]) {
-    if (routineIds.length === 0) return new Map<string, RoutineRunSummary>();
-    const rows = await db
-      .selectDistinctOn([routineRuns.routineId], {
-        id: routineRuns.id,
-        companyId: routineRuns.companyId,
-        routineId: routineRuns.routineId,
-        triggerId: routineRuns.triggerId,
-        source: routineRuns.source,
-        status: routineRuns.status,
-        triggeredAt: routineRuns.triggeredAt,
-        idempotencyKey: routineRuns.idempotencyKey,
-        triggerPayload: routineRuns.triggerPayload,
-        createdByRunId: routineRuns.createdByRunId,
-        dispatchFingerprint: routineRuns.dispatchFingerprint,
-        routineRevisionId: routineRuns.routineRevisionId,
-        linkedIssueId: routineRuns.linkedIssueId,
-        coalescedIntoRunId: routineRuns.coalescedIntoRunId,
-        failureReason: routineRuns.failureReason,
-        completedAt: routineRuns.completedAt,
-        createdAt: routineRuns.createdAt,
-        updatedAt: routineRuns.updatedAt,
-        triggerKind: routineTriggers.kind,
-        triggerLabel: routineTriggers.label,
-        issueIdentifier: issues.identifier,
-        issueTitle: issues.title,
-        issueStatus: issues.status,
-        issuePriority: issues.priority,
-        issueUpdatedAt: issues.updatedAt,
-      })
-      .from(routineRuns)
-      .leftJoin(routineTriggers, eq(routineRuns.triggerId, routineTriggers.id))
-      .leftJoin(issues, eq(routineRuns.linkedIssueId, issues.id))
-      .where(and(eq(routineRuns.companyId, companyId), inArray(routineRuns.routineId, routineIds)))
-      .orderBy(routineRuns.routineId, desc(routineRuns.createdAt), desc(routineRuns.id));
-
-    const map = new Map<string, RoutineRunSummary>();
-    for (const row of rows) {
-      map.set(row.routineId, {
-        id: row.id,
-        companyId: row.companyId,
-        routineId: row.routineId,
-        triggerId: row.triggerId,
-        source: row.source as RoutineRunSummary["source"],
-        status: row.status as RoutineRunSummary["status"],
-        triggeredAt: row.triggeredAt,
-        idempotencyKey: row.idempotencyKey,
-        triggerPayload: row.triggerPayload as Record<string, unknown> | null,
-        createdByRunId: row.createdByRunId,
-        dispatchFingerprint: row.dispatchFingerprint,
-        routineRevisionId: row.routineRevisionId,
-        linkedIssueId: row.linkedIssueId,
-        coalescedIntoRunId: row.coalescedIntoRunId,
-        failureReason: row.failureReason,
-        completedAt: row.completedAt,
-        createdAt: row.createdAt,
-        updatedAt: row.updatedAt,
-        linkedIssue: row.linkedIssueId
-          ? {
-            id: row.linkedIssueId,
-            identifier: row.issueIdentifier,
-            title: row.issueTitle ?? "Routine execution",
-            status: row.issueStatus ?? "todo",
-            priority: row.issuePriority ?? "medium",
-            updatedAt: row.issueUpdatedAt ?? row.updatedAt,
-          }
-          : null,
-        trigger: row.triggerId
-          ? {
-            id: row.triggerId,
-            kind: row.triggerKind as NonNullable<RoutineRunSummary["trigger"]>["kind"],
-            label: row.triggerLabel,
-          }
-          : null,
-      });
-    }
-    return map;
+  function toNullableRoutineDate(value: Date | string | null | undefined): Date | null {
+    if (value == null) return null;
+    return value instanceof Date ? value : new Date(value);
   }
 
-  async function listLiveIssueByRoutineIds(companyId: string, routineIds: string[]) {
-    if (routineIds.length === 0) return new Map<string, RoutineListItem["activeIssue"]>();
-    const executionBoundRows = await db
-      .selectDistinctOn([issues.originId], {
-        originId: issues.originId,
-        id: issues.id,
-        identifier: issues.identifier,
-        title: issues.title,
-        status: issues.status,
-        priority: issues.priority,
-        updatedAt: issues.updatedAt,
+  async function wakePendingEventTriggersOnRoutineResume(
+    executor: Db,
+    companyId: string,
+    routineId: string,
+  ) {
+    const enabledTriggers = await executor
+      .select({
+        id: routineEventTriggers.id,
+        nextFlushAt: routineEventTriggers.nextFlushAt,
+        hasBufferedEvents: sql<boolean>`EXISTS (
+          SELECT 1 FROM ${routineTriggerEventBuffer}
+          WHERE ${routineTriggerEventBuffer.triggerId} = ${routineEventTriggers.id}
+        )`,
       })
-      .from(issues)
-      .innerJoin(
-        heartbeatRuns,
-        and(
-          eq(heartbeatRuns.id, issues.executionRunId),
-          inArray(heartbeatRuns.status, LIVE_HEARTBEAT_RUN_STATUSES),
-        ),
-      )
+      .from(routineEventTriggers)
       .where(
         and(
-          eq(issues.companyId, companyId),
-          eq(issues.originKind, "routine_execution"),
-          inArray(issues.originId, routineIds),
-          inArray(issues.status, OPEN_ISSUE_STATUSES),
-          visibleIssueCondition(),
+          eq(routineEventTriggers.companyId, companyId),
+          eq(routineEventTriggers.routineId, routineId),
+          eq(routineEventTriggers.enabled, true),
         ),
-      )
-      .orderBy(issues.originId, desc(issues.updatedAt), desc(issues.createdAt));
-
-    const rowsByOriginId = new Map<string, (typeof executionBoundRows)[number]>();
-    for (const row of executionBoundRows) {
-      if (!row.originId) continue;
-      rowsByOriginId.set(row.originId, row);
-    }
-
-    const missingRoutineIds = routineIds.filter((routineId) => !rowsByOriginId.has(routineId));
-    if (missingRoutineIds.length > 0) {
-      const legacyRows = await db
-        .selectDistinctOn([issues.originId], {
-          originId: issues.originId,
-          id: issues.id,
-          identifier: issues.identifier,
-          title: issues.title,
-          status: issues.status,
-          priority: issues.priority,
-          updatedAt: issues.updatedAt,
-        })
-        .from(issues)
-        .innerJoin(
-          heartbeatRuns,
-          and(
-            eq(heartbeatRuns.companyId, issues.companyId),
-            inArray(heartbeatRuns.status, LIVE_HEARTBEAT_RUN_STATUSES),
-            sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = cast(${issues.id} as text)`,
-          ),
-        )
-        .where(
-          and(
-            eq(issues.companyId, companyId),
-            eq(issues.originKind, "routine_execution"),
-            inArray(issues.originId, missingRoutineIds),
-            inArray(issues.status, OPEN_ISSUE_STATUSES),
-            visibleIssueCondition(),
-          ),
-        )
-        .orderBy(issues.originId, desc(issues.updatedAt), desc(issues.createdAt));
-
-      for (const row of legacyRows) {
-        if (!row.originId) continue;
-        rowsByOriginId.set(row.originId, row);
+      );
+    let hasPendingWork = false;
+    const now = new Date();
+    for (const trig of enabledTriggers) {
+      if (trig.nextFlushAt !== null) {
+        hasPendingWork = true;
+      } else if (trig.hasBufferedEvents) {
+        await executor
+          .update(routineEventTriggers)
+          .set({ nextFlushAt: now, updatedAt: now })
+          .where(eq(routineEventTriggers.id, trig.id));
+        hasPendingWork = true;
       }
     }
-
-    const map = new Map<string, RoutineListItem["activeIssue"]>();
-    for (const row of rowsByOriginId.values()) {
-      if (!row.originId) continue;
-      map.set(row.originId, {
-        id: row.id,
-        identifier: row.identifier,
-        title: row.title,
-        status: row.status,
-        priority: row.priority,
-        updatedAt: row.updatedAt,
-      });
+    if (hasPendingWork) {
+      await notifyDeliveryWork(executor, DELIVERY_QUEUES.coordinationDeadlines, companyId);
     }
-    return map;
   }
 
   async function updateRoutineTouchedState(input: {
@@ -1419,6 +1411,17 @@ export function routineService(
               and own_run.id = ${activityLog.runId}
               and own_issue.origin_kind = 'routine_execution'
               and own_issue.origin_id = ${routine.id}
+          )`,
+          sql`not (
+            ${activityLog.actorType} = 'system'
+            and exists (
+              select 1
+              from ${issues} own_source_issue
+              where own_source_issue.company_id = ${routine.companyId}
+                and own_source_issue.id::text = ${activityLog.details} ->> 'sourceIssueId'
+                and own_source_issue.origin_kind = 'routine_execution'
+                and own_source_issue.origin_id = ${routine.id}
+            )
           )`,
           projectScopeCondition,
         ),
@@ -1626,9 +1629,10 @@ export function routineService(
   async function createWebhookSecret(
     companyId: string,
     routineId: string,
-    actor: Actor,
+    actor: RoutineActor,
     executor?: Db,
   ) {
+    assertSupportSessionMayMintCredentials(actor.requester);
     const secretValue = crypto.randomBytes(24).toString("hex");
     const providerId = getConfiguredSecretProvider();
     const input = {
@@ -1823,7 +1827,7 @@ export function routineService(
       await assertAgentInteraction(tx, { companyId: input.routine.companyId, actorAgentId: interactionActorAgentId,
         actorCompanyId: interactionActorCompanyId,
         operation: "assign", targetAgentId: assigneeAgentId, parentIssueId: input.routine.parentIssueId,
-        texts: [title, description ?? ""], lock: true });
+        texts: [title, description ?? ""], lock: false });
 
       if (input.trigger && (input.source === "webhook" || input.source === "schedule")) {
         const currentTrigger = await txDb.select().from(routineTriggers).where(eq(routineTriggers.id, input.trigger.id)).then((rows) => rows[0]);
@@ -2016,6 +2020,7 @@ export function routineService(
           reason: "issue_assigned",
           mutation: "create",
           contextSource: "routine.dispatch",
+          responsibleUserId,
           requestedByActorType: interactionActorAgentId ? "agent" : input.actor?.userId ? "user" : input.source === "schedule" ? "system" : undefined,
           requestedByActorId: interactionActorAgentId ?? input.actor?.userId ?? null,
           requestedByActorCompanyId: interactionActorCompanyId,
@@ -2082,10 +2087,10 @@ export function routineService(
 
     const telemetryClient = getTelemetryClient();
     if (telemetryClient) {
-      trackRoutineRun(telemetryClient, {
+      withTelemetryCompany(input.routine.companyId, () => trackRoutineRun(telemetryClient, {
         source: run.source,
         status: run.status,
-      });
+      }));
     }
 
     return run;
@@ -2099,52 +2104,524 @@ export function routineService(
   }
 
 
+  type RoutineListFilters = {
+    projectId?: string | null;
+    query?: string;
+    status?: string;
+    assigneeAgentId?: string;
+    responsibleUserId?: string;
+    responsibilityId?: string;
+    ownerUserId?: string;
+    unfiled?: boolean;
+    view?: "list";
+  };
+
+  function buildRoutineListConditions(companyId: string, filters?: RoutineListFilters) {
+    const conditions: SQL[] = [eq(routines.companyId, companyId)];
+    if (filters?.projectId) conditions.push(eq(routines.projectId, filters.projectId));
+    if (filters?.query) {
+      const terms = [...new Set(filters.query.trim().split(/\s+/).filter(Boolean))];
+      for (const term of terms) {
+        const pattern = `%${term.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
+        conditions.push(or(sql`${routines.title} ilike ${pattern}`, sql`coalesce(${routines.description}, '') ilike ${pattern}`)!);
+      }
+    }
+    if (filters?.status) conditions.push(eq(routines.status, filters.status));
+    if (filters?.assigneeAgentId) conditions.push(eq(routines.assigneeAgentId, filters.assigneeAgentId));
+    if (filters?.responsibleUserId) conditions.push(eq(routines.responsibleUserId, filters.responsibleUserId));
+    const filedUnder = (responsibility: SQL) => sql`exists (
+      select 1 from ${responsibilityLinks} fl
+      join ${responsibilities} fr on fr.id = fl.responsibility_id
+      where ${responsibility} and fr.company_id = ${companyId} and fr.owner_user_id = ${filters?.ownerUserId ?? null}
+        and (fl.routine_id = ${routines.id} or (${routines.projectId} is not null and fl.project_id = ${routines.projectId})))`;
+    if (filters?.responsibilityId) conditions.push(filedUnder(sql`fr.id = ${filters.responsibilityId}`));
+    if (filters?.unfiled) conditions.push(sql`not ${filedUnder(sql`fr.status in ('proposed', 'active')`)}`);
+    return conditions;
+  }
+
   return {
     evaluateActivityGate,
     get: getRoutineById,
     getTrigger: getTriggerById,
 
-    list: async (
+    listAutocomplete: async (
       companyId: string,
-      filters?: { projectId?: string | null },
-    ): Promise<RoutineListItem[]> => {
-      const conditions = [eq(routines.companyId, companyId)];
-      if (filters?.projectId) conditions.push(eq(routines.projectId, filters.projectId));
-
-      const rows = await db
-        .select()
+      filters?: RoutineListFilters,
+    ): Promise<RoutineAutocompleteItem[]> => {
+      const conditions = buildRoutineListConditions(companyId, filters);
+      return db
+        .select({
+          id: routines.id,
+          title: routines.title,
+          status: routines.status,
+        })
         .from(routines)
         .where(and(...conditions))
         .orderBy(desc(routines.updatedAt), asc(routines.title));
-      const routineIds = rows.map((row) => row.id);
-      const [triggersByRoutine, latestRunByRoutine, activeIssueByRoutine, managedByRoutine] = await Promise.all([
-        listTriggersForRoutineIds(companyId, routineIds),
-        listLatestRunByRoutineIds(companyId, routineIds),
-        listLiveIssueByRoutineIds(companyId, routineIds),
-        listManagedRoutineMetadata(routineIds),
-      ]);
-      return rows.map((row) => ({
-        ...row,
-        managedByPlugin: managedByRoutine.get(row.id) ?? null,
-        triggers: (triggersByRoutine.get(row.id) ?? []).map((trigger) => ({
-          id: trigger.id,
-          kind: trigger.kind as RoutineListItem["triggers"][number]["kind"],
-          label: trigger.label,
-          enabled: trigger.enabled,
-          cronExpression: trigger.cronExpression,
-          timezone: trigger.timezone,
-          nextRunAt: trigger.nextRunAt,
-          lastFiredAt: trigger.lastFiredAt,
-          lastResult: trigger.lastResult,
-        })),
-        lastRun: latestRunByRoutine.get(row.id) ?? null,
-        activeIssue: activeIssueByRoutine.get(row.id) ?? null,
-      }));
     },
 
-    getDetail: async (id: string): Promise<RoutineDetail | null> => {
-      const row = await getRoutineById(id);
-      if (!row) return null;
+    list: async (
+      companyId: string,
+      filters?: RoutineListFilters,
+    ): Promise<RoutineListItem[]> => {
+      const conditions = buildRoutineListConditions(companyId, filters);
+      const isListView = filters?.view === "list";
+
+      type RawTriggerJson = {
+        id: string;
+        kind: RoutineListItem["triggers"][number]["kind"];
+        label: string | null;
+        enabled: boolean;
+        cronExpression: string | null;
+        timezone: string | null;
+        nextRunAt: Date | string | null;
+        lastFiredAt: Date | string | null;
+        lastResult: string | null;
+      };
+
+      type RawRoutineListRow = {
+        id: string;
+        company_id: string;
+        project_id: string | null;
+        folder_id: string | null;
+        goal_id: string | null;
+        parent_issue_id: string | null;
+        title: string;
+        description?: string | null;
+        assignee_agent_id: string | null;
+        priority: string;
+        status: string;
+        concurrency_policy: string;
+        catch_up_policy: string;
+        activity_gate_policy: string;
+        activity_gate_scope: string;
+        origin_kind: string;
+        origin_id: string | null;
+        variables: RoutineVariable[];
+        env?: RoutineRow["env"];
+        latest_revision_id: string | null;
+        latest_revision_number: number;
+        created_by_agent_id: string | null;
+        created_by_user_id: string | null;
+        responsible_user_id: string | null;
+        updated_by_agent_id: string | null;
+        updated_by_user_id: string | null;
+        last_triggered_at: Date | string | null;
+        last_enqueued_at: Date | string | null;
+        created_at: Date | string;
+        updated_at: Date | string;
+        triggers_json: RawTriggerJson[] | string | null;
+        last_run_id: string | null;
+        last_run_company_id: string | null;
+        last_run_routine_id: string | null;
+        last_run_trigger_id: string | null;
+        last_run_source: string | null;
+        last_run_status: string | null;
+        last_run_triggered_at: Date | string | null;
+        last_run_idempotency_key: string | null;
+        last_run_trigger_payload?: Record<string, unknown> | null;
+        last_run_created_by_run_id: string | null;
+        last_run_dispatch_fingerprint: string | null;
+        last_run_routine_revision_id: string | null;
+        last_run_linked_issue_id: string | null;
+        last_run_coalesced_into_run_id: string | null;
+        last_run_failure_reason: string | null;
+        last_run_completed_at: Date | string | null;
+        last_run_created_at: Date | string | null;
+        last_run_updated_at: Date | string | null;
+        last_run_trigger_kind: string | null;
+        last_run_trigger_label: string | null;
+        last_run_issue_identifier: string | null;
+        last_run_issue_title: string | null;
+        last_run_issue_status: string | null;
+        last_run_issue_priority: string | null;
+        last_run_issue_updated_at: Date | string | null;
+        active_issue_id: string | null;
+        active_issue_identifier: string | null;
+        active_issue_title: string | null;
+        active_issue_status: string | null;
+        active_issue_priority: string | null;
+        active_issue_updated_at: Date | string | null;
+        managed_id: string | null;
+        managed_plugin_id: string | null;
+        managed_plugin_key: string | null;
+        managed_plugin_display_name: string | null;
+        managed_resource_key: string | null;
+        managed_defaults_json?: Record<string, unknown> | null;
+        managed_created_at: Date | string | null;
+        managed_updated_at: Date | string | null;
+      };
+
+      const matchedRoutineColumns = isListView
+        ? sql`
+            id,
+            company_id,
+            project_id,
+            folder_id,
+            goal_id,
+            parent_issue_id,
+            title,
+            assignee_agent_id,
+            priority,
+            status,
+            concurrency_policy,
+            catch_up_policy,
+            activity_gate_policy,
+            activity_gate_scope,
+            origin_kind,
+            origin_id,
+            variables,
+            latest_revision_id,
+            latest_revision_number,
+            created_by_agent_id,
+            created_by_user_id,
+            responsible_user_id,
+            updated_by_agent_id,
+            updated_by_user_id,
+            last_triggered_at,
+            last_enqueued_at,
+            created_at,
+            updated_at
+          `
+        : sql`*`;
+
+      const rows = (await db.execute(sql`
+        with matched_routines as materialized (
+          select ${matchedRoutineColumns}
+          from ${routines}
+          where ${and(...conditions)}
+          order by ${routines.updatedAt} desc, ${routines.title} asc
+        ),
+        live_runs as materialized (
+          select
+            hr.id,
+            case
+              when (hr.context_snapshot ->> 'issueId') ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+              then (hr.context_snapshot ->> 'issueId')::uuid
+              else null
+            end as ctx_issue_id
+          from ${heartbeatRuns} hr
+          where hr.company_id = ${companyId}
+            and hr.status in ('queued', 'running', 'scheduled_retry')
+        ),
+        active_issue_candidates as (
+          select
+            0 as match_priority,
+            i.origin_id,
+            i.id,
+            i.identifier,
+            i.title,
+            i.status,
+            i.priority,
+            i.updated_at,
+            i.created_at
+          from ${issues} i
+          inner join live_runs lr on lr.id = i.execution_run_id
+          where i.company_id = ${companyId}
+            and i.origin_kind = 'routine_execution'
+            and i.origin_id is not null
+            and i.execution_run_id is not null
+            and i.hidden_at is null
+            and i.harness_kind is null
+            and i.status in ('backlog', 'todo', 'in_progress', 'in_review', 'blocked')
+          union all
+          select
+            1 as match_priority,
+            i.origin_id,
+            i.id,
+            i.identifier,
+            i.title,
+            i.status,
+            i.priority,
+            i.updated_at,
+            i.created_at
+          from live_runs lr
+          inner join ${issues} i on i.id = lr.ctx_issue_id
+          where lr.ctx_issue_id is not null
+            and i.company_id = ${companyId}
+            and i.origin_kind = 'routine_execution'
+            and i.origin_id is not null
+            and i.hidden_at is null
+            and i.harness_kind is null
+            and i.status in ('backlog', 'todo', 'in_progress', 'in_review', 'blocked')
+        ),
+        active_issues as (
+          select distinct on (origin_id)
+            origin_id,
+            id,
+            identifier,
+            title,
+            status,
+            priority,
+            updated_at
+          from active_issue_candidates
+          order by origin_id, match_priority asc, updated_at desc, created_at desc
+        ),
+        triggers_by_routine as (
+          select
+            rt.routine_id,
+            jsonb_agg(
+              jsonb_build_object(
+                'id', rt.id,
+                'kind', rt.kind,
+                'label', rt.label,
+                'enabled', rt.enabled,
+                'cronExpression', rt.cron_expression,
+                'timezone', rt.timezone,
+                'nextRunAt', rt.next_run_at,
+                'lastFiredAt', rt.last_fired_at,
+                'lastResult', rt.last_result
+              )
+              order by rt.created_at asc, rt.id asc
+            ) as triggers_json
+          from ${routineTriggers} rt
+          where rt.company_id = ${companyId}
+            and rt.routine_id in (select id from matched_routines)
+            and rt.archived = false
+          group by rt.routine_id
+        ),
+        managed_routines as (
+          select distinct on (pmr.resource_id)
+            pmr.resource_id,
+            pmr.id,
+            pmr.plugin_id,
+            pmr.plugin_key,
+            p.manifest_json ->> 'displayName' as plugin_display_name,
+            pmr.resource_key,
+            ${isListView ? sql.empty() : sql`pmr.defaults_json,`}
+            pmr.created_at,
+            pmr.updated_at
+          from ${pluginManagedResources} pmr
+          inner join ${plugins} p on p.id = pmr.plugin_id
+          where pmr.company_id = ${companyId}
+            and pmr.resource_kind = 'routine'
+          order by pmr.resource_id, pmr.created_at desc, pmr.id desc
+        )
+        select
+          r.id,
+          r.company_id,
+          r.project_id,
+          r.folder_id,
+          r.goal_id,
+          r.parent_issue_id,
+          r.title,
+          ${isListView ? sql.empty() : sql`r.description,`}
+          r.assignee_agent_id,
+          r.priority,
+          r.status,
+          r.concurrency_policy,
+          r.catch_up_policy,
+          r.activity_gate_policy,
+          r.activity_gate_scope,
+          r.origin_kind,
+          r.origin_id,
+          r.variables,
+          ${isListView ? sql.empty() : sql`r.env,`}
+          r.latest_revision_id,
+          r.latest_revision_number,
+          r.created_by_agent_id,
+          r.created_by_user_id,
+          r.responsible_user_id,
+          r.updated_by_agent_id,
+          r.updated_by_user_id,
+          r.last_triggered_at,
+          r.last_enqueued_at,
+          r.created_at,
+          r.updated_at,
+          coalesce(rtrig.triggers_json, '[]'::jsonb) as triggers_json,
+          lr.id as last_run_id,
+          lr.company_id as last_run_company_id,
+          lr.routine_id as last_run_routine_id,
+          lr.trigger_id as last_run_trigger_id,
+          lr.source as last_run_source,
+          lr.status as last_run_status,
+          lr.triggered_at as last_run_triggered_at,
+          lr.idempotency_key as last_run_idempotency_key,
+          ${isListView ? sql.empty() : sql`lr.trigger_payload as last_run_trigger_payload,`}
+          lr.created_by_run_id as last_run_created_by_run_id,
+          lr.dispatch_fingerprint as last_run_dispatch_fingerprint,
+          lr.routine_revision_id as last_run_routine_revision_id,
+          lr.linked_issue_id as last_run_linked_issue_id,
+          lr.coalesced_into_run_id as last_run_coalesced_into_run_id,
+          lr.failure_reason as last_run_failure_reason,
+          lr.completed_at as last_run_completed_at,
+          lr.created_at as last_run_created_at,
+          lr.updated_at as last_run_updated_at,
+          lrt.kind as last_run_trigger_kind,
+          lrt.label as last_run_trigger_label,
+          li.identifier as last_run_issue_identifier,
+          li.title as last_run_issue_title,
+          li.status as last_run_issue_status,
+          li.priority as last_run_issue_priority,
+          li.updated_at as last_run_issue_updated_at,
+          ai.id as active_issue_id,
+          ai.identifier as active_issue_identifier,
+          ai.title as active_issue_title,
+          ai.status as active_issue_status,
+          ai.priority as active_issue_priority,
+          ai.updated_at as active_issue_updated_at,
+          pm.id as managed_id,
+          pm.plugin_id as managed_plugin_id,
+          pm.plugin_key as managed_plugin_key,
+          pm.plugin_display_name as managed_plugin_display_name,
+          pm.resource_key as managed_resource_key,
+          ${isListView ? sql.empty() : sql`pm.defaults_json as managed_defaults_json,`}
+          pm.created_at as managed_created_at,
+          pm.updated_at as managed_updated_at
+        from matched_routines r
+        left join triggers_by_routine rtrig on rtrig.routine_id = r.id
+        left join lateral (
+          select
+            rr.id,
+            rr.company_id,
+            rr.routine_id,
+            rr.trigger_id,
+            rr.source,
+            rr.status,
+            rr.triggered_at,
+            rr.idempotency_key,
+            ${isListView ? sql.empty() : sql`rr.trigger_payload,`}
+            rr.created_by_run_id,
+            rr.dispatch_fingerprint,
+            rr.routine_revision_id,
+            rr.linked_issue_id,
+            rr.coalesced_into_run_id,
+            rr.failure_reason,
+            rr.completed_at,
+            rr.created_at,
+            rr.updated_at
+          from ${routineRuns} rr
+          where rr.company_id = ${companyId}
+            and rr.routine_id = r.id
+          order by rr.created_at desc, rr.id desc
+          limit 1
+        ) lr on true
+        left join ${routineTriggers} lrt on lrt.id = lr.trigger_id
+        left join ${issues} li on li.id = lr.linked_issue_id
+        left join active_issues ai on ai.origin_id = r.id::text
+        left join managed_routines pm on pm.resource_id = r.id
+        order by r.updated_at desc, r.title asc
+      `)) as unknown as RawRoutineListRow[];
+
+      return rows.map((row) => {
+        const parsedTriggers = Array.isArray(row.triggers_json)
+          ? row.triggers_json
+          : typeof row.triggers_json === "string"
+            ? (JSON.parse(row.triggers_json) as RawTriggerJson[])
+            : [];
+        const lastRunUpdatedAt = toNullableRoutineDate(row.last_run_updated_at);
+        const lastRun: RoutineRunSummary | null = row.last_run_id
+          ? {
+            id: row.last_run_id,
+            companyId: row.last_run_company_id!,
+            routineId: row.last_run_routine_id!,
+            triggerId: row.last_run_trigger_id,
+            source: row.last_run_source as RoutineRunSummary["source"],
+            status: row.last_run_status as RoutineRunSummary["status"],
+            triggeredAt: toRoutineDate(row.last_run_triggered_at!),
+            idempotencyKey: row.last_run_idempotency_key,
+            triggerPayload: isListView ? null : (row.last_run_trigger_payload ?? null),
+            createdByRunId: row.last_run_created_by_run_id,
+            dispatchFingerprint: row.last_run_dispatch_fingerprint,
+            routineRevisionId: row.last_run_routine_revision_id,
+            linkedIssueId: row.last_run_linked_issue_id,
+            coalescedIntoRunId: row.last_run_coalesced_into_run_id,
+            failureReason: row.last_run_failure_reason,
+            completedAt: toNullableRoutineDate(row.last_run_completed_at),
+            createdAt: toRoutineDate(row.last_run_created_at!),
+            updatedAt: lastRunUpdatedAt!,
+            linkedIssue: row.last_run_linked_issue_id
+              ? {
+                id: row.last_run_linked_issue_id,
+                identifier: row.last_run_issue_identifier,
+                title: row.last_run_issue_title ?? "Routine execution",
+                status: row.last_run_issue_status ?? "todo",
+                priority: row.last_run_issue_priority ?? "medium",
+                updatedAt: toNullableRoutineDate(row.last_run_issue_updated_at) ?? lastRunUpdatedAt!,
+              }
+              : null,
+            trigger: row.last_run_trigger_id
+              ? {
+                id: row.last_run_trigger_id,
+                kind: row.last_run_trigger_kind as NonNullable<RoutineRunSummary["trigger"]>["kind"],
+                label: row.last_run_trigger_label,
+              }
+              : null,
+          }
+          : null;
+        const activeIssue: RoutineListItem["activeIssue"] = row.active_issue_id
+          ? {
+            id: row.active_issue_id,
+            identifier: row.active_issue_identifier,
+            title: row.active_issue_title!,
+            status: row.active_issue_status!,
+            priority: row.active_issue_priority!,
+            updatedAt: toRoutineDate(row.active_issue_updated_at!),
+          }
+          : null;
+        const managedByPlugin: RoutineManagedByPlugin | null = row.managed_id
+          ? {
+            id: row.managed_id,
+            pluginId: row.managed_plugin_id!,
+            pluginKey: row.managed_plugin_key!,
+            pluginDisplayName: row.managed_plugin_display_name ?? row.managed_plugin_key!,
+            resourceKind: "routine",
+            resourceKey: row.managed_resource_key!,
+            defaultsJson: isListView ? {} : (row.managed_defaults_json ?? {}),
+            createdAt: toRoutineDate(row.managed_created_at!),
+            updatedAt: toRoutineDate(row.managed_updated_at!),
+          }
+          : null;
+        return {
+          id: row.id,
+          companyId: row.company_id,
+          projectId: row.project_id,
+          folderId: row.folder_id,
+          goalId: row.goal_id,
+          parentIssueId: row.parent_issue_id,
+          title: row.title,
+          description: isListView ? null : (row.description ?? null),
+          assigneeAgentId: row.assignee_agent_id,
+          priority: row.priority,
+          status: row.status,
+          concurrencyPolicy: row.concurrency_policy,
+          catchUpPolicy: row.catch_up_policy,
+          activityGatePolicy: row.activity_gate_policy,
+          activityGateScope: row.activity_gate_scope,
+          originKind: row.origin_kind,
+          originId: row.origin_id,
+          variables: row.variables,
+          env: isListView ? null : (row.env ?? null),
+          latestRevisionId: row.latest_revision_id,
+          latestRevisionNumber: row.latest_revision_number,
+          createdByAgentId: row.created_by_agent_id,
+          createdByUserId: row.created_by_user_id,
+          responsibleUserId: row.responsible_user_id,
+          updatedByAgentId: row.updated_by_agent_id,
+          updatedByUserId: row.updated_by_user_id,
+          lastTriggeredAt: toNullableRoutineDate(row.last_triggered_at),
+          lastEnqueuedAt: toNullableRoutineDate(row.last_enqueued_at),
+          createdAt: toRoutineDate(row.created_at),
+          updatedAt: toRoutineDate(row.updated_at),
+          managedByPlugin,
+          triggers: parsedTriggers.map((trigger) => ({
+            id: trigger.id,
+            kind: trigger.kind,
+            label: trigger.label,
+            enabled: trigger.enabled,
+            cronExpression: trigger.cronExpression,
+            timezone: trigger.timezone,
+            nextRunAt: toNullableRoutineDate(trigger.nextRunAt),
+            lastFiredAt: toNullableRoutineDate(trigger.lastFiredAt),
+            lastResult: trigger.lastResult,
+          })),
+          lastRun,
+          activeIssue,
+        } satisfies RoutineListItem;
+      });
+    },
+
+    hydrateDetail: async (row: typeof routines.$inferSelect): Promise<RoutineDetail> => {
       const [project, assignee, parentIssue, descriptionDocument, triggers, recentRuns, activeIssue, managedByRoutine] = await Promise.all([
         row.projectId
           ? db.select().from(projects).where(eq(projects.id, row.projectId)).then((rows) => rows[0] ?? null)
@@ -2152,82 +2629,33 @@ export function routineService(
         row.assigneeAgentId
           ? getRoutineAgentSummary(row.companyId, row.assigneeAgentId)
           : null,
-        row.parentIssueId ? issueSvc.getById(row.parentIssueId) : null,
+        row.parentIssueId
+          ? db
+            .select({
+              id: issues.id,
+              identifier: issues.identifier,
+              title: issues.title,
+              status: issues.status,
+              priority: issues.priority,
+              updatedAt: issues.updatedAt,
+            })
+            .from(issues)
+            .where(and(eq(issues.id, row.parentIssueId), eq(issues.companyId, row.companyId)))
+            .then((rows) => rows[0] ?? null)
+          : null,
         getRoutineDescriptionDocument(row.id),
-        db.select().from(routineTriggers).where(and(eq(routineTriggers.routineId, row.id), eq(routineTriggers.archived, false))).orderBy(asc(routineTriggers.createdAt)),
         db
-          .select({
-            id: routineRuns.id,
-            companyId: routineRuns.companyId,
-            routineId: routineRuns.routineId,
-            triggerId: routineRuns.triggerId,
-            source: routineRuns.source,
-            status: routineRuns.status,
-            triggeredAt: routineRuns.triggeredAt,
-            idempotencyKey: routineRuns.idempotencyKey,
-            triggerPayload: routineRuns.triggerPayload,
-            createdByRunId: routineRuns.createdByRunId,
-            dispatchFingerprint: routineRuns.dispatchFingerprint,
-            routineRevisionId: routineRuns.routineRevisionId,
-            linkedIssueId: routineRuns.linkedIssueId,
-            coalescedIntoRunId: routineRuns.coalescedIntoRunId,
-            failureReason: routineRuns.failureReason,
-            completedAt: routineRuns.completedAt,
-            createdAt: routineRuns.createdAt,
-            updatedAt: routineRuns.updatedAt,
-            triggerKind: routineTriggers.kind,
-            triggerLabel: routineTriggers.label,
-            issueIdentifier: issues.identifier,
-            issueTitle: issues.title,
-            issueStatus: issues.status,
-            issuePriority: issues.priority,
-            issueUpdatedAt: issues.updatedAt,
-          })
-          .from(routineRuns)
-          .leftJoin(routineTriggers, eq(routineRuns.triggerId, routineTriggers.id))
-          .leftJoin(issues, eq(routineRuns.linkedIssueId, issues.id))
-          .where(eq(routineRuns.routineId, row.id))
-          .orderBy(desc(routineRuns.createdAt))
-          .limit(25)
-          .then((runs) =>
-            runs.map((run) => ({
-              id: run.id,
-              companyId: run.companyId,
-              routineId: run.routineId,
-              triggerId: run.triggerId,
-              source: run.source as RoutineRunSummary["source"],
-              status: run.status as RoutineRunSummary["status"],
-              triggeredAt: run.triggeredAt,
-              idempotencyKey: run.idempotencyKey,
-              triggerPayload: run.triggerPayload as Record<string, unknown> | null,
-              createdByRunId: run.createdByRunId,
-              dispatchFingerprint: run.dispatchFingerprint,
-              routineRevisionId: run.routineRevisionId,
-              linkedIssueId: run.linkedIssueId,
-              coalescedIntoRunId: run.coalescedIntoRunId,
-              failureReason: run.failureReason,
-              completedAt: run.completedAt,
-              createdAt: run.createdAt,
-              updatedAt: run.updatedAt,
-              linkedIssue: run.linkedIssueId
-                ? {
-                  id: run.linkedIssueId,
-                  identifier: run.issueIdentifier,
-                  title: run.issueTitle ?? "Routine execution",
-                  status: run.issueStatus ?? "todo",
-                  priority: run.issuePriority ?? "medium",
-                  updatedAt: run.issueUpdatedAt ?? run.updatedAt,
-                }
-                : null,
-              trigger: run.triggerId
-                ? {
-                  id: run.triggerId,
-                  kind: run.triggerKind as NonNullable<RoutineRunSummary["trigger"]>["kind"],
-                  label: run.triggerLabel,
-                }
-                : null,
-            })),
-          ),
+          .select()
+          .from(routineTriggers)
+          .where(
+            and(
+              eq(routineTriggers.companyId, row.companyId),
+              eq(routineTriggers.routineId, row.id),
+              eq(routineTriggers.archived, false),
+            ),
+          )
+          .orderBy(asc(routineTriggers.createdAt)),
+        listRoutineRunSummaries(row.id, 25, row.companyId),
         findLiveExecutionIssue(row),
         listManagedRoutineMetadata([row.id]),
       ]);
@@ -2248,9 +2676,149 @@ export function routineService(
       };
     },
 
+    getDetail: async function (id: string): Promise<RoutineDetail | null> {
+      const row = await getRoutineById(id);
+      if (!row) return null;
+      return this.hydrateDetail(row);
+    },
+
     getDescriptionDocument: async (routineId: string) => getRoutineDescriptionDocument(routineId),
 
-    create: async (companyId: string, input: CreateRoutine, actor: Actor): Promise<Routine> => {
+    /**
+     * Facts about many routines at once for the responsibilities automation
+     * read: status, agent, when it last fired, and its live triggers (enabled
+     * and not archived, oldest first) with what the view says about each: a
+     * schedule's label, time zone and next run; a webhook's address, how it
+     * is secured and when it last received a call; a standing check's kind.
+     * Also how its latest run went (`lastRun`): runs that were skipped or
+     * merged into another never ran, so they are passed over; a run that
+     * made its task and is waiting on it is still running. Two queries
+     * whatever the count.
+     */
+    automationFacts: async (companyId: string, routineIds: readonly string[]) => {
+      const facts = new Map<string, {
+        id: string;
+        title: string;
+        status: string;
+        assigneeAgentId: string | null;
+        lastTriggeredAt: Date | null;
+        /** Its latest run that ran: how it went, and when it ended (or started, while running). Null when none has. */
+        lastRun: { outcome: "succeeded" | "failed" | "running"; at: Date } | null;
+        triggers: Array<{
+          id: string;
+          kind: string;
+          label: string | null;
+          cronExpression: string | null;
+          timezone: string | null;
+          nextRunAt: Date | null;
+          webhookUrl: string | null;
+          signingMode: string | null;
+          lastDeliveryAt: string | null;
+        }>;
+      }>();
+      if (routineIds.length === 0) return facts;
+      const ids = [...new Set(routineIds)];
+      // A single-table select leaves column names unqualified, so the outer routine's id is named in full.
+      const latestRun = (column: string) => sql<string | null>`(select ${sql.raw(column)} from ${routineRuns} lr
+        where lr.routine_id = ${sql.identifier("routines")}.${sql.identifier("id")} and lr.status not in ('skipped', 'coalesced')
+        order by lr.triggered_at desc, lr.id desc limit 1)`;
+      const [routineRows, triggerRows] = await Promise.all([
+        db.select({
+          id: routines.id,
+          title: routines.title,
+          status: routines.status,
+          assigneeAgentId: routines.assigneeAgentId,
+          lastTriggeredAt: routines.lastTriggeredAt,
+          lastRunStatus: latestRun("lr.status"),
+          lastRunAt: latestRun("coalesce(lr.completed_at, lr.triggered_at)"),
+        }).from(routines)
+          .where(and(eq(routines.companyId, companyId), inArray(routines.id, ids))),
+        db.select({
+          id: routineTriggers.id,
+          routineId: routineTriggers.routineId,
+          kind: routineTriggers.kind,
+          label: routineTriggers.label,
+          cronExpression: routineTriggers.cronExpression,
+          timezone: routineTriggers.timezone,
+          nextRunAt: routineTriggers.nextRunAt,
+          publicId: routineTriggers.publicId,
+          signingMode: routineTriggers.signingMode,
+          lastWebhookDelivery: routineTriggers.lastWebhookDelivery,
+        }).from(routineTriggers)
+          .where(and(
+            eq(routineTriggers.companyId, companyId),
+            inArray(routineTriggers.routineId, ids),
+            eq(routineTriggers.enabled, true),
+            eq(routineTriggers.archived, false),
+          ))
+          .orderBy(asc(routineTriggers.createdAt), asc(routineTriggers.id)),
+      ]);
+      const triggersByRoutine = new Map<string, typeof triggerRows>();
+      for (const row of triggerRows) {
+        const list = triggersByRoutine.get(row.routineId) ?? [];
+        list.push(row);
+        triggersByRoutine.set(row.routineId, list);
+      }
+      const webhookUrl = (publicId: string | null) => {
+        if (!publicId) return null;
+        try {
+          return routineWebhookUrl(publicId);
+        } catch {
+          return null;
+        }
+      };
+      for (const { lastRunStatus, lastRunAt, ...row } of routineRows) {
+        facts.set(row.id, {
+          ...row,
+          lastRun: lastRunStatus && lastRunAt
+            ? {
+              outcome: lastRunStatus === "completed" ? "succeeded" : lastRunStatus === "failed" ? "failed" : "running",
+              at: new Date(lastRunAt),
+            }
+            : null,
+          triggers: (triggersByRoutine.get(row.id) ?? []).map((trigger) => ({
+            id: trigger.id,
+            kind: trigger.kind,
+            label: trigger.label,
+            cronExpression: trigger.cronExpression,
+            timezone: trigger.timezone,
+            nextRunAt: trigger.nextRunAt,
+            webhookUrl: trigger.kind === "webhook" ? webhookUrl(trigger.publicId) : null,
+            signingMode: trigger.kind === "webhook" ? trigger.signingMode : null,
+            lastDeliveryAt: trigger.kind === "webhook" && trigger.lastWebhookDelivery && !trigger.lastWebhookDelivery.test
+              ? trigger.lastWebhookDelivery.receivedAt
+              : null,
+          })),
+        });
+      }
+      return facts;
+    },
+
+    /** Which of `originIds` (of `originKind`) a routine that is not archived carries. */
+    liveOriginIds: async (companyId: string, originKind: string, originIds: readonly string[]): Promise<Set<string>> => {
+      if (originIds.length === 0) return new Set();
+      const rows = await db.select({ originId: routines.originId }).from(routines)
+        .where(and(
+          eq(routines.companyId, companyId),
+          eq(routines.originKind, originKind),
+          inArray(routines.originId, [...new Set(originIds)]),
+          ne(routines.status, "archived"),
+        ));
+      return new Set(rows.map((row) => row.originId).filter((id): id is string => !!id));
+    },
+
+    /**
+     * `options.origin` records where the routine came from (`origin_kind` /
+     * `origin_id`). With an origin, at most one routine that is not archived
+     * may carry it: a second create for the same origin, concurrent or later,
+     * fails with 409 `routine_origin_exists`.
+     */
+    create: async (
+      companyId: string,
+      input: CreateRoutine,
+      actor: Actor,
+      options: { origin?: { kind: string; id: string } } = {},
+    ): Promise<Routine> => {
       await assertProject(companyId, input.projectId ?? null);
       await assertRoutineFolder(companyId, input.folderId ?? null);
       await assertAssignableAgent(db, companyId, input.assigneeAgentId ?? null, { kind: "routine" });
@@ -2282,6 +2850,24 @@ export function routineService(
         await assertAgentInteraction(tx, { companyId, actorAgentId: actor.agentId, actorCompanyId: actor.agentCompanyId, operation: "assign",
           targetAgentId: input.assigneeAgentId, parentIssueId: input.parentIssueId,
           texts: [input.title, input.description ?? ""], lock: true });
+        const origin = options.origin;
+        if (origin) {
+          // Serialize creates for one origin, then refuse a second live routine for it.
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`routine-origin:${companyId}:${origin.kind}:${origin.id}`}, 0))`);
+          const [existing] = await txDb
+            .select({ id: routines.id })
+            .from(routines)
+            .where(and(
+              eq(routines.companyId, companyId),
+              eq(routines.originKind, origin.kind),
+              eq(routines.originId, origin.id),
+              ne(routines.status, "archived"),
+            ))
+            .limit(1);
+          if (existing) {
+            throw conflict("A routine already repeats this", { code: "routine_origin_exists", routineId: existing.id });
+          }
+        }
         await notifyDeliveryWork(txDb, DELIVERY_QUEUES.routineSchedules);
         const [created] = await txDb
           .insert(routines)
@@ -2303,6 +2889,7 @@ export function routineService(
             variables,
             env,
             responsibleUserId,
+            ...(origin ? { originKind: origin.kind, originId: origin.id } : {}),
             createdByAgentId: actor.agentId ?? null,
             createdByUserId: actor.userId ?? null,
             updatedByAgentId: actor.agentId ?? null,
@@ -2334,7 +2921,7 @@ export function routineService(
       const nextTitle = patch.title ?? existing.title;
       const nextDescription = patch.description === undefined ? existing.description : patch.description;
       const nextEnv = patch.env === undefined
-        ? existing.env
+        ? undefined
         : patch.env === null
           ? null
           : await secretsSvc.normalizeEnvBindingsForPersistence(existing.companyId, patch.env, {
@@ -2360,6 +2947,12 @@ export function routineService(
       if (patch.goalId) await assertGoal(existing.companyId, patch.goalId);
       if (patch.parentIssueId) await assertParentIssue(existing.companyId, patch.parentIssueId);
       assertRoutineVariableDefinitions(nextVariables);
+      if (patch.schedule) {
+        if (patch.schedule.timezone) assertTimeZone(patch.schedule.timezone);
+        const cronError = validateCron(patch.schedule.cronExpression);
+        if (cronError) throw unprocessable(cronError);
+        assertScheduleCompatibleVariables(nextVariables);
+      }
       const enabledScheduleTriggers = await db
         .select({ id: routineTriggers.id })
         .from(routineTriggers)
@@ -2441,14 +3034,18 @@ export function routineService(
           activityGatePolicy: patch.activityGatePolicy ?? locked.activityGatePolicy,
           activityGateScope: patch.activityGateScope ?? locked.activityGateScope,
           variables: nextVariables,
-          env: nextEnv,
+          env: nextEnv === undefined ? locked.env : nextEnv,
           responsibleUserId: patch.responsibleUserId ?? locked.responsibleUserId ?? responsibleUserId,
           updatedByAgentId: actor.agentId ?? null,
           updatedByUserId: actor.userId ?? null,
         };
 
+        // The schedule changes under the same lock and in the same revision as the fields.
+        // With the routine as it will be saved, so a schedule without a zone uses the new responsible person's.
+        const scheduleChanged = patch.schedule !== undefined && await replaceSchedule(txDb, candidate, patch.schedule, actor);
+        const fieldsMatch = routineCurrentFieldsMatch(locked, candidate);
         const folderChanged = patch.folderId !== undefined && locked.folderId !== candidate.folderId;
-        if (locked.latestRevisionId && routineCurrentFieldsMatch(locked, candidate)) {
+        if (locked.latestRevisionId && fieldsMatch && !scheduleChanged) {
           if (!folderChanged) return locked;
           const [updated] = await txDb
             .update(routines)
@@ -2515,8 +3112,11 @@ export function routineService(
           .where(eq(routines.id, id))
           .returning();
         if (!updated) return null;
+        if (locked.status !== "active" && updated.status === "active") {
+          await wakePendingEventTriggersOnRoutineResume(txDb, updated.companyId, updated.id);
+        }
         const { routine } = await appendRoutineRevision(txDb, updated, actor, {
-          changeSummary: "Updated routine",
+          changeSummary: !scheduleChanged ? "Updated routine" : fieldsMatch ? "Updated schedule" : "Updated routine and schedule",
         });
         if (patch.env !== undefined) {
           await secretsSvc.syncEnvBindingsForTarget(
@@ -2534,7 +3134,7 @@ export function routineService(
     createTrigger: async (
       routineId: string,
       input: CreateRoutineTrigger,
-      actor: Actor,
+      actor: RoutineActor,
     ): Promise<{ trigger: RoutineTrigger; secretMaterial: RoutineTriggerSecretMaterial | null; revision: RoutineRevision }> => {
       const routine = await getRoutineById(routineId);
       if (!routine) throw notFound("Routine not found");
@@ -2639,11 +3239,21 @@ export function routineService(
         }
       }
 
+      if (patch.setupPending === true && existing.kind !== "webhook") {
+        throw unprocessable("Only webhooks can be tested");
+      }
+
       const result = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
         await tx.execute(sql`select id from ${routines} where ${routines.id} = ${existing.routineId} for update`);
         const current = await txDb
-          .select({ signingMode: routineTriggers.signingMode })
+          .select({
+            signingMode: routineTriggers.signingMode,
+            enabled: routineTriggers.enabled,
+            archived: routineTriggers.archived,
+            setupPending: routineTriggers.setupPending,
+            lastWebhookDelivery: routineTriggers.lastWebhookDelivery,
+          })
           .from(routineTriggers)
           .where(eq(routineTriggers.id, id))
           .then((rows) => rows[0] ?? null);
@@ -2651,13 +3261,29 @@ export function routineService(
         if (existing.kind === "webhook" && current.signingMode !== "none") {
           assertAgentWebhookAuthenticated(actor, patch.signingMode);
         }
+        const plan = planTriggerUpdate(patch, {
+          kind: existing.kind,
+          setupPending: current.setupPending,
+          lastWebhookDelivery: current.lastWebhookDelivery ?? null,
+        });
+        if (patch.setupPending === true) {
+          if (patch.archived ?? current.archived) throw conflict("This webhook was removed");
+          if (!(patch.enabled ?? current.enabled)) throw conflict("Turn the webhook on before testing it");
+          const [lockedRoutine] = await txDb
+            .select({ status: routines.status })
+            .from(routines)
+            .where(eq(routines.id, existing.routineId));
+          if (!lockedRoutine) throw notFound("Routine not found");
+          if (lockedRoutine.status === "archived") throw conflict("This routine is archived");
+        }
         await notifyDeliveryWork(txDb, DELIVERY_QUEUES.routineSchedules);
         const [updated] = await txDb
           .update(routineTriggers)
           .set({
             label: patch.label === undefined ? existing.label : patch.label,
             enabled: patch.enabled ?? existing.enabled,
-            ...(patch.setupPending === false ? { setupPending: false } : {}),
+            ...(patch.setupPending !== undefined ? { setupPending: patch.setupPending } : {}),
+            ...(plan.restoredDelivery ? { lastWebhookDelivery: plan.restoredDelivery.value } : {}),
             ...(patch.archived !== undefined ? { archived: patch.archived } : {}),
             cronExpression,
             timezone,
@@ -2677,9 +3303,7 @@ export function routineService(
           .where(eq(routines.id, existing.routineId))
           .then((rows) => rows[0] ?? null);
         if (!routine) throw notFound("Routine not found");
-        const appended = await appendRoutineRevision(txDb, routine, actor, {
-          changeSummary: `Updated ${existing.kind} trigger`,
-        });
+        const appended = await appendRoutineRevision(txDb, routine, actor, { changeSummary: plan.changeSummary });
         return { trigger: updated as RoutineTrigger, revision: appended.revision };
       });
       return result;
@@ -2719,7 +3343,7 @@ export function routineService(
 
     rotateTriggerSecret: async (
       id: string,
-      actor: Actor,
+      actor: RoutineActor,
     ): Promise<{ trigger: RoutineTrigger; secretMaterial: RoutineTriggerSecretMaterial; revision: RoutineRevision }> => {
       const existing = await getTriggerById(id);
       if (!existing) throw notFound("Routine trigger not found");
@@ -2727,6 +3351,7 @@ export function routineService(
         throw unprocessable("Only webhook triggers can rotate secrets");
       }
 
+      assertSupportSessionMayMintCredentials(actor.requester);
       const secretValue = crypto.randomBytes(24).toString("hex");
       await secretsSvc.rotate(existing.secretId, { value: secretValue }, actor);
       const { trigger, revision } = await db.transaction(async (tx) => {
@@ -2765,22 +3390,29 @@ export function routineService(
       };
     },
 
-    listRevisions: async (routineId: string): Promise<RoutineRevision[]> => {
-      const routine = await getRoutineById(routineId);
-      if (!routine) throw notFound("Routine not found");
+    listRevisionsForRoutine: async (routine: { id: string; companyId: string }): Promise<RoutineRevision[]> => {
+      if (!isRoutineUuidInput(routine.id) || !isRoutineUuidInput(routine.companyId)) {
+        throw notFound("Routine not found");
+      }
       const rows = await db
         .select()
         .from(routineRevisions)
         .where(and(eq(routineRevisions.companyId, routine.companyId), eq(routineRevisions.routineId, routine.id)))
         .orderBy(desc(routineRevisions.revisionNumber), desc(routineRevisions.createdAt))
-        .limit(MAX_ROUTINE_REVISIONS);
+        .limit(sqlPositiveIntLiteral(MAX_ROUTINE_REVISIONS) as unknown as number);
       return rows.map(mapRoutineRevision);
+    },
+
+    listRevisions: async function (routineId: string): Promise<RoutineRevision[]> {
+      const routine = await getRoutineById(routineId);
+      if (!routine) throw notFound("Routine not found");
+      return this.listRevisionsForRoutine(routine);
     },
 
     restoreRevision: async (
       routineId: string,
       revisionId: string,
-      actor: Actor,
+      actor: RoutineActor,
     ): Promise<{
       routine: Routine;
       revision: RoutineRevision;
@@ -2874,6 +3506,9 @@ export function routineService(
           })
           .where(eq(routines.id, locked.id))
           .returning();
+        if (locked.status !== "active" && restoredRoutine?.status === "active") {
+          await wakePendingEventTriggersOnRoutineResume(txDb, locked.companyId, locked.id);
+        }
 
         const snapshotTriggerIds = new Set(snapshot.triggers.map((trigger) => trigger.id));
         if (snapshotTriggerIds.size === 0) {
@@ -3017,7 +3652,12 @@ export function routineService(
         if (!trigger.enabled || (!trigger.setupPending && routine.status !== "active")) throw conflict("Routine trigger is not active");
         const recordDelivery = async (status: "received" | "rejected") => {
           const receivedAt = new Date().toISOString();
-          await txDb.update(routineTriggers).set({ lastWebhookDelivery: { status, receivedAt, test: trigger.setupPending } }).where(eq(routineTriggers.id, trigger.id));
+          const last = trigger.lastWebhookDelivery;
+          // While testing, carry the last real delivery so finishing the test can restore it.
+          const delivery: RoutineWebhookDelivery = trigger.setupPending
+            ? { status, receivedAt, test: true, previous: last ? (last.test ? last.previous ?? null : last) : null }
+            : { status, receivedAt, test: false };
+          await txDb.update(routineTriggers).set({ lastWebhookDelivery: delivery }).where(eq(routineTriggers.id, trigger.id));
           await logActivity(txDb, {
             companyId: routine.companyId, actorType: "system", actorId: "routine-webhook",
             action: trigger.setupPending ? `routine.webhook_test_${status}` : `routine.webhook_${status}`,
@@ -3035,7 +3675,7 @@ export function routineService(
             appDelivery = verifyAppWebhook({
               secret: await resolveTriggerSecret(trigger, routine.companyId),
               publicId, authorization: input.authorizationHeader,
-              signature: input.firefliesSignatureHeader ?? input.hubSignatureHeader,
+              signature: input.hubSignatureHeader ?? input.firefliesSignatureHeader,
               rawBody: input.rawBody, idempotencyKey: input.idempotencyKey,
             });
           } else if (trigger.signingMode === "fireflies_hmac") {
@@ -3194,80 +3834,17 @@ export function routineService(
       });
     },
 
-    listRuns: async (routineId: string, limit = 50): Promise<RoutineRunSummary[]> => {
-      const cappedLimit = Math.max(1, Math.min(limit, 200));
-      const rows = await db
-        .select({
-          id: routineRuns.id,
-          companyId: routineRuns.companyId,
-          routineId: routineRuns.routineId,
-          triggerId: routineRuns.triggerId,
-          source: routineRuns.source,
-          status: routineRuns.status,
-          triggeredAt: routineRuns.triggeredAt,
-          idempotencyKey: routineRuns.idempotencyKey,
-          triggerPayload: routineRuns.triggerPayload,
-          createdByRunId: routineRuns.createdByRunId,
-          dispatchFingerprint: routineRuns.dispatchFingerprint,
-          routineRevisionId: routineRuns.routineRevisionId,
-          linkedIssueId: routineRuns.linkedIssueId,
-          coalescedIntoRunId: routineRuns.coalescedIntoRunId,
-          failureReason: routineRuns.failureReason,
-          completedAt: routineRuns.completedAt,
-          createdAt: routineRuns.createdAt,
-          updatedAt: routineRuns.updatedAt,
-          triggerKind: routineTriggers.kind,
-          triggerLabel: routineTriggers.label,
-          issueIdentifier: issues.identifier,
-          issueTitle: issues.title,
-          issueStatus: issues.status,
-          issuePriority: issues.priority,
-          issueUpdatedAt: issues.updatedAt,
-        })
-        .from(routineRuns)
-        .leftJoin(routineTriggers, eq(routineRuns.triggerId, routineTriggers.id))
-        .leftJoin(issues, eq(routineRuns.linkedIssueId, issues.id))
-        .where(eq(routineRuns.routineId, routineId))
-        .orderBy(desc(routineRuns.createdAt))
-        .limit(cappedLimit);
+    listRunsForRoutine: async (
+      routine: { id: string; companyId: string },
+      limit = 50,
+    ): Promise<RoutineRunSummary[]> => {
+      if (!isRoutineUuidInput(routine.id) || !isRoutineUuidInput(routine.companyId)) return [];
+      return listRoutineRunSummaries(routine.id, limit, routine.companyId);
+    },
 
-      return rows.map((row) => ({
-        id: row.id,
-        companyId: row.companyId,
-        routineId: row.routineId,
-        triggerId: row.triggerId,
-        source: row.source as RoutineRunSummary["source"],
-        status: row.status as RoutineRunSummary["status"],
-        triggeredAt: row.triggeredAt,
-        idempotencyKey: row.idempotencyKey,
-        triggerPayload: row.triggerPayload as Record<string, unknown> | null,
-        createdByRunId: row.createdByRunId,
-        dispatchFingerprint: row.dispatchFingerprint,
-        routineRevisionId: row.routineRevisionId,
-        linkedIssueId: row.linkedIssueId,
-        coalescedIntoRunId: row.coalescedIntoRunId,
-        failureReason: row.failureReason,
-        completedAt: row.completedAt,
-        createdAt: row.createdAt,
-        updatedAt: row.updatedAt,
-        linkedIssue: row.linkedIssueId
-          ? {
-            id: row.linkedIssueId,
-            identifier: row.issueIdentifier,
-            title: row.issueTitle ?? "Routine execution",
-            status: row.issueStatus ?? "todo",
-            priority: row.issuePriority ?? "medium",
-            updatedAt: row.issueUpdatedAt ?? row.updatedAt,
-          }
-          : null,
-        trigger: row.triggerId
-          ? {
-            id: row.triggerId,
-            kind: row.triggerKind as NonNullable<RoutineRunSummary["trigger"]>["kind"],
-            label: row.triggerLabel,
-          }
-          : null,
-      }));
+    listRuns: async (routineId: string, limit = 50): Promise<RoutineRunSummary[]> => {
+      if (!isRoutineUuidInput(routineId)) return [];
+      return listRoutineRunSummaries(routineId, limit);
     },
 
     nextScheduledTriggerAt: async (): Promise<number | null> => {

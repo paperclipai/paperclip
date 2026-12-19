@@ -1,3 +1,4 @@
+import { destinationsAfterDiscovery, lockConnectionAddress } from "../../connection-credential-destination.js";
 import type { ActorInfo } from "../types.js";
 import { createOAuthClientProtocol } from "./client.js";
 import { asRecord, oauthConfig, sameOAuthIssuer } from "./metadata.js";
@@ -13,8 +14,17 @@ import { type RemoteHttpEndpointLookup } from "../../remote-http-endpoint-guard.
 
 import type { OAuthCredentialStore } from "./credential-store.js";
 import { singleFlight } from "../single-flight.js";
-import { configuredOAuthClientForConnection, oauthSecretRef } from "./client-settings.js";
+import { configuredOAuthClientForConnection, manualOAuthClientRequiredError, oauthSecretRef, refusedDeploymentClientError } from "./client-settings.js";
+import { addOAuthProviderFailureConnector } from "./provider-failure-diagnostics.js";
+import { getConnectableAppDefinition, isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
 const oauthRegistrationFlights = new Map<string, Promise<unknown>>();
+
+export function oauthProviderFailureConnector(sourceTemplateKey: unknown): string {
+  if (typeof sourceTemplateKey !== "string" || !sourceTemplateKey) return "custom";
+  const app = getConnectableAppDefinition(sourceTemplateKey);
+  if (!app) return "custom";
+  return app.plugin ? "plugin" : app.slug;
+}
 
 type RegistrationDependencies = {
   now: () => Date;
@@ -30,7 +40,7 @@ export function assertOAuthClientBindingUnchanged(
   endpoints: OAuthProviderEndpoints,
   redirectUri: string,
 ) {
-  const changedSetup = expected.config.sourceTemplateKey === "google-workspace" && expected.status === "draft"
+  const changedSetup = isGoogleWorkspaceUnifiedSlug(expected.config.sourceTemplateKey) && expected.status === "draft"
     && (current.status !== "draft" || (["credentialPolicy", "credentialSource", "authKind", "transport", "createdByUserId"] as const)
       .some(key => current[key] !== expected[key])
       || ["sourceTemplateKey", "connectionMethodKey"].some(key => current.config[key] !== expected.config[key]
@@ -63,6 +73,9 @@ export function createOAuthClientRegistration(db: Db, { now, options, store, get
     const { clientId, clientSecret, tokenEndpointAuthMethod, clientIdIssuedAt, clientSecretExpiresAt } = await requestOAuthClientRegistration({
       endpoints: input.endpoints,
       redirectUri: input.redirectUri,
+    }).catch((error: unknown) => {
+      addOAuthProviderFailureConnector(error, oauthProviderFailureConnector(input.connection.config.sourceTemplateKey));
+      throw error;
     });
     const existingClientSecretRef = oauthSecretRef(
       input.connection,
@@ -123,22 +136,26 @@ export function createOAuthClientRegistration(db: Db, { now, options, store, get
         clientSecretExpiresAt,
       },
     };
-    const [updated] = await db
-      .update(toolConnections)
-      .set({
-        ownership: "dcr",
-        config: nextConfig,
-        transportConfig: nextConfig,
-        credentialSecretRefs: nextCredentialSecretRefs,
-        updatedAt: now(),
-      })
-      .where(
-        and(
-          eq(toolConnections.id, input.connection.id),
-          eq(toolConnections.companyId, input.connection.companyId),
-        ),
-      )
-      .returning();
+    const [updated] = await db.transaction(async (tx) => {
+      await lockConnectionAddress(tx, input.connection);
+      return tx
+        .update(toolConnections)
+        .set({
+          ownership: "dcr",
+          config: nextConfig,
+          transportConfig: nextConfig,
+          credentialDestinations: await destinationsAfterDiscovery(tx, input.connection, nextConfig),
+          credentialSecretRefs: nextCredentialSecretRefs,
+          updatedAt: now(),
+        })
+        .where(
+          and(
+            eq(toolConnections.id, input.connection.id),
+            eq(toolConnections.companyId, input.connection.companyId),
+          ),
+        )
+        .returning();
+    });
     if (!updated) throw notFound("Tool connection not found");
     await syncCredentialBindings(updated);
     return updated;
@@ -193,22 +210,26 @@ async function adoptClientIdMetadataDocument(input: {
       input.connection.credentialSecretRefs.filter(
         (ref) => ref.configPath !== "oauth.client_secret",
       );
-    const [updated] = await db
-      .update(toolConnections)
-      .set({
-        authKind: "oauth",
-        config: nextConfig,
-        transportConfig: nextConfig,
-        credentialSecretRefs: nextCredentialSecretRefs,
-        updatedAt: now(),
-      })
-      .where(
-        and(
-          eq(toolConnections.id, input.connection.id),
-          eq(toolConnections.companyId, input.connection.companyId),
-        ),
-      )
-      .returning();
+    const [updated] = await db.transaction(async (tx) => {
+      await lockConnectionAddress(tx, input.connection);
+      return tx
+        .update(toolConnections)
+        .set({
+          authKind: "oauth",
+          config: nextConfig,
+          transportConfig: nextConfig,
+          credentialDestinations: await destinationsAfterDiscovery(tx, input.connection, nextConfig),
+          credentialSecretRefs: nextCredentialSecretRefs,
+          updatedAt: now(),
+        })
+        .where(
+          and(
+            eq(toolConnections.id, input.connection.id),
+            eq(toolConnections.companyId, input.connection.companyId),
+          ),
+        )
+        .returning();
+    });
     if (!updated) throw notFound("Tool connection not found");
     await syncCredentialBindings(updated);
     return updated;
@@ -414,6 +435,7 @@ function canRegisterOAuthClientDynamically(
     connection: typeof toolConnections.$inferSelect;
     endpoints: OAuthProviderEndpoints;
     redirectUri: string;
+    clientIdMetadataDocumentUrl?: string | null;
     galleryEntry: AppDefinition | null;
     actor?: ActorInfo;
   }) {
@@ -421,6 +443,7 @@ function canRegisterOAuthClientDynamically(
     const configured = configuredOAuthClientForConnection(
       input.connection,
       input.endpoints.provider,
+      input.endpoints.tokenUrl,
     );
     if (configured.clientId) {
       return {
@@ -441,6 +464,7 @@ function canRegisterOAuthClientDynamically(
       ? await resolveOAuthClientIdMetadataDocumentUrl(
           input.redirectUri,
           options.oauthClientMetadataLookup,
+          input.clientIdMetadataDocumentUrl,
         )
       : null;
     // 2. Client material already bound to this issuer/resource/callback/company.
@@ -462,6 +486,7 @@ function canRegisterOAuthClientDynamically(
         client: await oauthClientForConnection(
           bound,
           input.endpoints.provider,
+          input.endpoints.tokenUrl,
           input.actor,
         ),
         source: storedOAuthClientRegistrationSource(bound),
@@ -488,6 +513,9 @@ function canRegisterOAuthClientDynamically(
         input.galleryEntry,
       )
     ) {
+      if (refusedDeploymentClientError(input.endpoints.provider)) {
+        throw manualOAuthClientRequiredError(input.endpoints.provider, "");
+      }
       throw unprocessable(
         `OAuth client id is not configured for ${input.endpoints.provider}`,
         {
@@ -511,6 +539,7 @@ function canRegisterOAuthClientDynamically(
       const latestConfigured = configuredOAuthClientForConnection(
         latest,
         input.endpoints.provider,
+        input.endpoints.tokenUrl,
       );
       if (latestConfigured.clientId) {
         return {
@@ -537,6 +566,7 @@ function canRegisterOAuthClientDynamically(
           client: await oauthClientForConnection(
             bound,
             input.endpoints.provider,
+            input.endpoints.tokenUrl,
             input.actor,
           ),
           source: storedOAuthClientRegistrationSource(bound),
@@ -557,6 +587,7 @@ function canRegisterOAuthClientDynamically(
           client: await oauthClientForConnection(
             adopted,
             input.endpoints.provider,
+            input.endpoints.tokenUrl,
             input.actor,
           ),
           source: "cimd" as const,
@@ -564,9 +595,9 @@ function canRegisterOAuthClientDynamically(
       }
       // 4. Dynamic client registration.
       if (!input.endpoints.registrationUrl) {
-        throw unprocessable(
+        throw manualOAuthClientRequiredError(
+          input.endpoints.provider,
           "This server needs sign-in details you create yourself. Register Paperclip with the provider, then add the client ID and secret it gives you.",
-          { code: "oauth_manual_client_required" },
         );
       }
       const registered = await registerOAuthClient({
@@ -580,6 +611,7 @@ function canRegisterOAuthClientDynamically(
         client: await oauthClientForConnection(
           registered,
           input.endpoints.provider,
+          input.endpoints.tokenUrl,
           input.actor,
         ),
         source: "dcr" as const,

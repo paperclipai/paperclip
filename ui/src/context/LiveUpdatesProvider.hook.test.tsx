@@ -133,7 +133,7 @@ describe("LiveUpdatesProvider socket run notification scope", () => {
   let queryClient: QueryClient;
   let container: HTMLDivElement;
   let root: Root | null;
-  let sockets: Array<{ onmessage: ((event: MessageEvent) => void) | null }>;
+  let sockets: Array<{ onmessage: ((event: MessageEvent) => void) | null; onopen: ((event: Event) => void) | null }>;
 
   beforeEach(() => {
     pushToast.mockClear();
@@ -204,9 +204,15 @@ describe("LiveUpdatesProvider socket run notification scope", () => {
     await reactAct(async () => sockets[0]!.onmessage!(new MessageEvent("message", {
       data: JSON.stringify({ id: 99, companyId: "company-1", type: "activity.logged",
         createdAt: "2026-09-09T18:00:00.000Z", toastEligible: eligibility,
-        payload: { entityType: "issue", entityId: "other-task", action: "issue.comment_added", actorType: "user", actorId: "another-user" } }),
+        payload: { entityType: "issue", entityId: "other-task", action: "issue.comment_added", actorType: "user", actorId: "another-user",
+          actorName: "Nibbler", issueTitle: "Fix task notifications", issueIdentifier: "PAP-1234",
+          notificationDetails: { commentId: "comment-1", bodySnippet: "Ready **for review**" } } }),
     })));
     expect(pushToast).toHaveBeenCalledTimes(eligibility === true ? 1 : 0);
+    if (eligibility === true) expect(pushToast).toHaveBeenCalledWith(expect.objectContaining({
+      title: "Nibbler", body: "Ready for review",
+      action: { label: "View task", href: "/issues/PAP-1234" },
+    }));
   });
 
   it("keeps generic agent errors quiet even with eligibility metadata", async () => {
@@ -254,6 +260,43 @@ describe("LiveUpdatesProvider socket run notification scope", () => {
     }) })));
     expect(pushToast).not.toHaveBeenCalled();
     expect(queryClient.getQueryData(queryKeys.runDetail("stale-run"))).toBeUndefined();
+  });
+
+  it("treats returning to a previously opened company scope A -> B -> A as a reconnect rather than an initial healthy open", async () => {
+    await receiveStatus({ runId: "setup-a", agentId: "other-agent", status: "running" });
+    await reactAct(async () => sockets[0]!.onopen?.(new Event("open")));
+
+    await reactAct(async () => {
+      companySelection.id = "company-2";
+      root!.render(<QueryClientProvider client={queryClient}><LiveUpdatesProvider><span>Company B</span></LiveUpdatesProvider></QueryClientProvider>);
+    });
+    await vi.waitFor(() => expect(sockets).toHaveLength(2));
+    await reactAct(async () => sockets[1]!.onopen?.(new Event("open")));
+
+    const auditQueryKey = queryKeys.audit.agentActions("company-1", { actorScope: "all" });
+    queryClient.setQueryData(auditQueryKey, { pages: [], pageParams: [] }, { updatedAt: Date.now() });
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+    await reactAct(async () => {
+      companySelection.id = "company-1";
+      root!.render(<QueryClientProvider client={queryClient}><LiveUpdatesProvider><span>Company A again</span></LiveUpdatesProvider></QueryClientProvider>);
+    });
+    await vi.waitFor(() => expect(sockets).toHaveLength(3));
+    invalidateSpy.mockClear();
+
+    await reactAct(async () => sockets[2]!.onopen?.(new Event("open")));
+
+    const activeInvalidationCall = invalidateSpy.mock.calls.find(
+      ([filters]) => (filters as { type?: string } | undefined)?.type === "active",
+    );
+    expect(activeInvalidationCall).toBeDefined();
+    const predicate = (activeInvalidationCall?.[0] as { predicate?: (q: { queryKey: readonly unknown[]; state: { data: unknown; dataUpdatedAt: number; fetchStatus: string } }) => boolean } | undefined)?.predicate;
+    expect(
+      predicate?.({
+        queryKey: auditQueryKey,
+        state: { data: { pages: [], pageParams: [] }, dataUpdatedAt: Date.now(), fetchStatus: "idle" },
+      }),
+    ).toBe(true);
   });
 
   it("announces a run outcome once across minute-apart redeliveries but still refreshes caches", async () => {

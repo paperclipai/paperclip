@@ -1,3 +1,4 @@
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyLoginSessionChanged } from "./login-cleanup-notifications.js";
 import type { ConnectionManagementContext } from "./connection-management.js";
 import { WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE } from "@paperclipai/adapter-utils/workspace-restore-merge";
@@ -5,12 +6,11 @@ import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-lo
 import { syncConnectionCredentialBindings } from "./connection-credential-bindings.js";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import {
   type Db,
   authUsers,
   adapterAuthSessions,
-  aiConnectionDefaults,
   aiProviderDefaults,
   agents,
   heartbeatRuns,
@@ -19,6 +19,7 @@ import {
   userSecretDefinitions,
   connectionGrants,
   connectionGrantMembers,
+  plugins,
   toolApplications,
   toolConnections,
   toolConnectionInstalls,
@@ -41,8 +42,9 @@ import {
   type CreateAiConnection,
   type AiConnectionLoginIntent,
 } from "@paperclipai/shared";
-import { forbidden, notFound, unprocessable } from "../errors.js";
+import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { aiConnectionConfigurationFailure, aiConnectionCredentialNotSharedFailure } from "./ai-connection-configuration-failure.js";
+import { assertCompanyAiBillingPolicyAllowsConnection, getCompanyAiBillingPolicy } from "./ai-billing-policy.js";
 import { quotaCredentialRecovery, quotaCredentialHash } from "./quota-credential-recovery.js";
 import { prepareAntigravityCredentialRecovery } from "./native-runtime/antigravity-runner-credentials.js";
 import { logger } from "../middleware/logger.js";
@@ -50,6 +52,7 @@ import { logActivity } from "./activity-log.js";
 import { secretService } from "./secrets.js";
 import { probeAiConnectionUsage } from "./ai-connection-usage.js";
 import { probeAiAccountIdentity } from "./ai-account-identity.js";
+import { emitModelConnectedAfterCommit } from "./product-telemetry.js";
 
 /** Same human audience displayed by the existing Connections identity controls. */
 function canUseCredential(
@@ -108,41 +111,33 @@ export function aiConnectionService(db: Db) {
     userId: string,
     _agentId?: string,
   ): Promise<AiManagedConnectionSummary[]> {
-    const [accounts, defaults, members, owners] =
-      await Promise.all([
-        rows(companyId),
-        db
-          .select()
-          .from(aiProviderDefaults)
-          .where(
-            and(
-              eq(aiProviderDefaults.companyId, companyId),
-              eq(aiProviderDefaults.userId, userId),
-            ),
-          ),
-        db
-          .select()
-          .from(connectionGrantMembers)
-          .where(eq(connectionGrantMembers.companyId, companyId)),
-        db
-          .select({ id: authUsers.id, name: authUsers.name })
-          .from(authUsers)
-          .innerJoin(
-            companyMemberships,
-            and(
-              eq(companyMemberships.principalId, authUsers.id),
-              eq(companyMemberships.companyId, companyId),
-              eq(companyMemberships.principalType, "user"),
-            ),
-          ),
-      ]);
+    const [accounts, defaults, members, owners] = await Promise.all([
+      rows(companyId),
+      db.select({ grantId: aiProviderDefaults.grantId }).from(aiProviderDefaults)
+        .where(and(eq(aiProviderDefaults.companyId, companyId), eq(aiProviderDefaults.userId, userId))),
+      db.select({ grantId: connectionGrantMembers.grantId, subjectType: connectionGrantMembers.subjectType, subjectId: connectionGrantMembers.subjectId })
+        .from(connectionGrantMembers)
+        .innerJoin(connectionGrants, and(eq(connectionGrants.companyId, connectionGrantMembers.companyId), eq(connectionGrants.id, connectionGrantMembers.grantId), eq(connectionGrants.kind, "organization")))
+        .innerJoin(toolConnections, and(eq(toolConnections.companyId, connectionGrants.companyId), eq(toolConnections.id, connectionGrants.connectionId), eq(toolConnections.connectionPurpose, "ai")))
+        .where(eq(connectionGrantMembers.companyId, companyId)),
+      db.select({ id: authUsers.id, name: authUsers.name }).from(authUsers)
+        .innerJoin(companyMemberships, and(eq(companyMemberships.principalId, authUsers.id), eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"))),
+    ]);
+    const membersByGrantId = new Map<string, Array<{ subjectType: string; subjectId: string }>>();
+    for (const member of members) {
+      const bucket = membersByGrantId.get(member.grantId);
+      if (bucket) bucket.push(member);
+      else membersByGrantId.set(member.grantId, [member]);
+    }
+    const defaultGrantIds = new Set(defaults.map((d) => d.grantId));
+    const ownerNames = new Map(owners.map((owner) => [owner.id, owner.name]));
     return accounts.flatMap(({ connection, grant }) => {
       const metadata = aiConnectionMetadataSchema.safeParse(
         connection.config.ai,
       );
       if (!metadata.success) return [];
       const needsReconnect = aiSubscriptionNeedsIsolatedLogin(connection.config);
-      if (!canUseCredential(grant, userId, members.filter((m) => m.grantId === grant.id)))
+      if (!canUseCredential(grant, userId, membersByGrantId.get(grant.id) ?? []))
         return [];
       return [
         {
@@ -150,7 +145,10 @@ export function aiConnectionService(db: Db) {
           grantId: grant.id,
           companyId,
           ...metadata.data,
-          usageProbeSupported: supportsAiConnectionUsage(metadata.data.provider, metadata.data.method),
+          ...(metadata.data.provider === "google" && metadata.data.method === "subscription" && !metadata.data.routing
+            ? { usePaidCredits: metadata.data.usePaidCredits !== false }
+            : {}),
+          usageProbeSupported: supportsAiConnectionUsage(metadata.data.provider, metadata.data.method, metadata.data.routing),
           name: connection.name,
           accountLabel: grant.providerTenant?.name,
           ...(needsReconnect ? { unavailableReason: "Reconnect with a separate sign-in to protect your existing terminal login." } : {}),
@@ -158,9 +156,9 @@ export function aiConnectionService(db: Db) {
             grant.kind === "user" ? ("personal" as const) : ("shared" as const),
           ownerUserId: grant.subjectUserId ?? undefined,
           ownerName:
-            owners.find((owner) => owner.id === grant.subjectUserId)?.name ??
+            (grant.subjectUserId ? ownerNames.get(grant.subjectUserId) : undefined) ??
             (grant.subjectUserId === userId ? "You" : "Account owner"),
-          isDefault: defaults.some((d) => d.grantId === grant.id),
+          isDefault: defaultGrantIds.has(grant.id),
           status:
             grant.status === "revoked"
               ? ("revoked" as const)
@@ -181,7 +179,9 @@ export function aiConnectionService(db: Db) {
     userId: string,
     grantId: string,
   ) {
+    /** The grant that was the default before this change, if any. */
     return db.transaction(async (tx) => {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection, companyId);
       const [row] = await tx
         .select({ connection: toolConnections, grant: connectionGrants })
         .from(connectionGrants)
@@ -211,19 +211,17 @@ export function aiConnectionService(db: Db) {
         );
       const metadata = aiConnectionMetadataSchema.parse(row.connection.config.ai);
       if (metadata.routing) throw unprocessable("Custom providers use an explicit connection selection on the agent.");
-      // Keep old servers' method preferences intact during an additive rollout.
-      await tx.insert(aiConnectionDefaults)
-        .values({ companyId, userId, ...metadata, grantId })
-        .onConflictDoUpdate({
-          target: [aiConnectionDefaults.companyId, aiConnectionDefaults.userId, aiConnectionDefaults.provider, aiConnectionDefaults.method],
-          set: { grantId, updatedAt: new Date() },
-        });
+      const [previous] = await tx.select({ grantId: aiProviderDefaults.grantId }).from(aiProviderDefaults).where(and(
+        eq(aiProviderDefaults.companyId, companyId), eq(aiProviderDefaults.userId, userId),
+        eq(aiProviderDefaults.provider, metadata.provider),
+      ));
       await tx.insert(aiProviderDefaults)
         .values({ companyId, userId, provider: metadata.provider, grantId })
         .onConflictDoUpdate({
           target: [aiProviderDefaults.companyId, aiProviderDefaults.userId, aiProviderDefaults.provider],
           set: { grantId, updatedAt: new Date() },
         });
+      return { previousGrantId: previous?.grantId ?? null };
     });
   }
   async function readableAccount(companyId: string, userId: string, connectionId: string, grantId?: string) {
@@ -247,7 +245,7 @@ export function aiConnectionService(db: Db) {
       row.connection.healthStatus !== "ok" || aiSubscriptionNeedsIsolatedLogin(row.connection.config)) {
       return { ...empty, status: "unavailable", errorCode: "connection_unavailable", message: "Reconnect or enable this AI connection before checking usage." };
     }
-    if (!supportsAiConnectionUsage(metadata.provider, metadata.method)) {
+    if (!supportsAiConnectionUsage(metadata.provider, metadata.method, metadata.routing)) {
       return { ...identity, ...await probeAiConnectionUsage(metadata, "") };
     }
     const value = await credential(row);
@@ -263,7 +261,7 @@ export function aiConnectionService(db: Db) {
         errorCode: "connection_unavailable", message: "Reconnect or enable this connection to check its account details." };
     }
     // Unsupported methods must not open their credentials just to report this limit.
-    const value = metadata.provider === "anthropic" && metadata.method === "subscription" && !metadata.routing
+    const value = ["anthropic", "openai"].includes(metadata.provider) && metadata.method === "subscription" && !metadata.routing
       ? await credential(row, 0, { actorType: "user", actorId: userId, ...audit, responsibleUserId: userId }) : "";
     return { ...identity, ...await probeAiAccountIdentity(metadata, value) };
   }
@@ -338,6 +336,17 @@ export function aiConnectionService(db: Db) {
       !isAiConnectionCompatible(metadata.data, input.adapterType, input.model, input.runnerProvider, input.acpxAgent)
     )
       throw aiConnectionConfigurationFailure("ai_connection_incompatible", "The selected AI connection is incompatible");
+    await assertCompanyAiBillingPolicyAllowsConnection(
+      db,
+      companyId,
+      {
+        method: metadata.data.method,
+        provider: metadata.data.provider,
+        routing: metadata.data.routing,
+        usePaidCredits: metadata.data.usePaidCredits,
+      },
+      { forRunAdmission: true },
+    );
     if (aiSubscriptionNeedsIsolatedLogin(connection.config))
       throw aiConnectionConfigurationFailure("ai_connection_unavailable", "Reconnect this subscription with a separate sign-in to protect your existing terminal login.", { connectionId: connection.id });
     if (
@@ -436,6 +445,11 @@ export function aiConnectionService(db: Db) {
     const metadata = aiConnectionMetadataSchema.safeParse(row.connection.config.ai);
     const provider = metadata.success ? decisionProviderForConnection(metadata.data) : null;
     if (!provider) throw unprocessable("Connection does not support decisions", { code: "incompatible_connection" });
+    await assertCompanyAiBillingPolicyAllowsConnection(db, input.companyId, {
+      method: metadata.data!.method,
+      provider: metadata.data!.provider,
+      routing: metadata.data!.routing,
+    }, { forRunAdmission: true });
     if (row.grant.status !== "active" || !row.connection.enabled || row.connection.status !== "active" || row.connection.healthStatus !== "ok")
       throw unprocessable("Reconnect or enable this connection", { code: "connection_unavailable" });
     // Only the decision service may sponsor background use; ordinary AI selection never bypasses an audience.
@@ -475,6 +489,11 @@ export function aiConnectionService(db: Db) {
     const metadata = aiConnectionMetadataSchema.safeParse(row.connection.config.ai);
     if (!metadata.success || metadata.data.provider !== "openai" || metadata.data.method !== "api_key" || metadata.data.routing)
       throw unprocessable("Image generation needs an OpenAI API-key connection", { code: "incompatible_connection" });
+    await assertCompanyAiBillingPolicyAllowsConnection(db, input.companyId, {
+      method: metadata.data.method,
+      provider: metadata.data.provider,
+      routing: metadata.data.routing,
+    }, { forRunAdmission: true });
     if (row.grant.status !== "active" || !row.connection.enabled || row.connection.status !== "active" || row.connection.healthStatus !== "ok")
       throw unprocessable("Reconnect or enable this connection", { code: "connection_unavailable" });
     if (!input.userId || !(await membership(input.companyId, input.userId))) throw forbidden("Active responsible user required");
@@ -504,8 +523,15 @@ export function aiConnectionService(db: Db) {
         eq(connectionGrants.id, input.grantId), eq(toolConnections.connectionPurpose, "ai"))).limit(1);
     if (!row || row.grant.kind !== "organization") throw unprocessable("Shared AI connection unavailable", { code: "connection_unavailable" });
     const metadata = aiConnectionMetadataSchema.safeParse(row.connection.config.ai);
-    const provider = metadata.success && metadata.data.method === "api_key" ? metadata.data.provider : null;
+    const provider = metadata.success && metadata.data.method === "api_key" && metadata.data.routing?.kind !== "plugin"
+      ? metadata.data.provider
+      : null;
     if (!provider) throw unprocessable("Connection does not support fast responses", { code: "incompatible_connection" });
+    await assertCompanyAiBillingPolicyAllowsConnection(db, input.companyId, {
+      method: metadata.data!.method,
+      provider: metadata.data!.provider,
+      routing: metadata.data!.routing,
+    }, { forRunAdmission: true });
     if (row.grant.status !== "active" || !row.connection.enabled || row.connection.status !== "active" || row.connection.healthStatus !== "ok")
       throw unprocessable("Reconnect or enable this connection", { code: "connection_unavailable" });
     // Only internal fast responses may sponsor background use; ordinary AI selection never bypasses an audience.
@@ -539,6 +565,11 @@ export function aiConnectionService(db: Db) {
     const metadata = aiConnectionMetadataSchema.safeParse(row.connection.config.ai);
     const provider = metadata.success && decisionProviderForConnection(metadata.data) === "openrouter" ? "openrouter" as const : null;
     if (!provider) throw unprocessable("Connection does not support prompt injection checks", { code: "incompatible_connection" });
+    await assertCompanyAiBillingPolicyAllowsConnection(db, input.companyId, {
+      method: metadata.data!.method,
+      provider: metadata.data!.provider,
+      routing: metadata.data!.routing,
+    }, { forRunAdmission: true });
     if (row.grant.status !== "active" || !row.connection.enabled || row.connection.status !== "active" || row.connection.healthStatus !== "ok")
       throw unprocessable("Reconnect or enable this connection", { code: "connection_unavailable" });
     // Only internal prompt injection checks may sponsor background use; ordinary AI selection never bypasses an audience.
@@ -561,6 +592,11 @@ export function aiConnectionService(db: Db) {
   }
   async function credential(row: Pick<Awaited<ReturnType<typeof select>>, "connection" | "grant">, retry = 0, audit?: { responsibleUserId: string | null; actorType: "user" | "agent" | "system"; actorId: string; issueId?: string | null; heartbeatRunId?: string | null }): Promise<string> {
     const metadata = aiConnectionMetadataSchema.parse(row.connection.config.ai);
+    if (metadata.routing?.kind === "plugin") {
+      throw unprocessable("Plugin-managed AI connections obtain runtime credentials through their plugin.", {
+        code: "incompatible_connection",
+      });
+    }
     if (metadata.routing?.auth === "none") return "";
     const ref = row.grant.credentialSecretRefs.find(
       (r) => r.configPath === "ai.credential",
@@ -647,6 +683,24 @@ export function aiConnectionService(db: Db) {
           (r) => r.connection.id === input.connectionId,
         )
       : undefined;
+    const isGoogleSubscription =
+      input.provider === "google" && input.method === "subscription" && !routing;
+    const existingUsePaidCredits = reconnect
+      ? (reconnect.connection.config.ai as AiConnectionMetadata).usePaidCredits
+      : undefined;
+    const effectiveUsePaidCredits = isGoogleSubscription
+      ? (await getCompanyAiBillingPolicy(db, companyId)) === "subscription_only"
+        ? false
+        : existingUsePaidCredits
+      : "usePaidCredits" in input
+        ? (input as { usePaidCredits?: boolean }).usePaidCredits
+        : undefined;
+    await assertCompanyAiBillingPolicyAllowsConnection(db, companyId, {
+      method: input.method,
+      provider: input.provider,
+      routing,
+      usePaidCredits: effectiveUsePaidCredits,
+    });
     if (input.connectionId && !reconnect)
       throw notFound("AI connection not found");
     if (
@@ -662,7 +716,14 @@ export function aiConnectionService(db: Db) {
         input.provider
     )
       throw unprocessable("Reconnect cannot change providers");
-    if (reconnect && !isDeepStrictEqual((reconnect.connection.config.ai as AiConnectionMetadata).routing, routing))
+    const existingRouting = reconnect
+      ? (reconnect.connection.config.ai as AiConnectionMetadata).routing
+      : undefined;
+    const routingMatchesReconnect =
+      existingRouting?.kind === "plugin" && routing?.kind === "plugin"
+        ? existingRouting.pluginKey === routing.pluginKey && existingRouting.protocol === routing.protocol
+        : isDeepStrictEqual(existingRouting, routing);
+    if (reconnect && !routingMatchesReconnect)
       throw unprocessable("Reconnect must retain this connection’s routing. Create another connection to change its destination.");
     if (
       reconnect &&
@@ -676,6 +737,7 @@ export function aiConnectionService(db: Db) {
     const id = reconnect?.connection.id ?? randomUUID();
     const grantId = reconnect?.grant.id ?? randomUUID();
     const persist = () => withAccountHomeSecretMutationLock(undefined, companyId, () => db.transaction(async (tx) => {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection, companyId);
       await managementContext?.reauthorize();
       const secrets = secretService(tx);
       if (loginSession) {
@@ -755,7 +817,13 @@ export function aiConnectionService(db: Db) {
           { userId },
         );
       else if (input.ownership === "personal") {
-        const definition = await secrets.createUserSecretDefinition(
+        const [existingDefinition] = await tx.select().from(userSecretDefinitions)
+          .where(and(eq(userSecretDefinitions.companyId, companyId), eq(userSecretDefinitions.key, `ai_${grantId.replaceAll("-", "_")}`)));
+        if (existingDefinition && (existingDefinition.createdByUserId !== userId || existingDefinition.deletedAt
+          || existingDefinition.status !== "active" || existingDefinition.provider !== "local_encrypted"
+          || existingDefinition.providerConfigId || existingDefinition.managedMode !== "paperclip_managed"))
+          throw conflict("This account's saved sign-in slot was changed outside this connection. Add the account as a new connection.");
+        const definition = existingDefinition ?? await secrets.createUserSecretDefinition(
           companyId,
           {
             key: `ai_${grantId.replaceAll("-", "_")}`,
@@ -797,7 +865,16 @@ export function aiConnectionService(db: Db) {
           throw forbidden("Agent does not belong to this company");
       }
       const source = aiConnectionCatalogSlug(input.provider, routing);
-      const providerName = getAppStoreDefinition(source)?.name ?? AI_CONNECTION_CAPABILITIES[input.provider].name;
+      let pluginProviderName: string | undefined;
+      if (routing?.kind === "plugin" && routing.pluginKey) {
+        const [pluginRow] = await tx
+          .select({ manifestJson: plugins.manifestJson })
+          .from(plugins)
+          .where(eq(plugins.pluginKey, routing.pluginKey))
+          .limit(1);
+        pluginProviderName = pluginRow?.manifestJson?.aiProvider?.name;
+      }
+      const providerName = pluginProviderName ?? getAppStoreDefinition(source)?.name ?? AI_CONNECTION_CAPABILITIES[input.provider].name;
       const key = `app-gallery:${source}`;
       await tx
         .insert(toolApplications)
@@ -834,7 +911,21 @@ export function aiConnectionService(db: Db) {
             status: "active",
             healthStatus: "ok",
             healthMessage: null,
-            config: { ...reconnect.connection.config, aiIsolatedSubscription: input.method === "subscription" && input.provider !== "anthropic" },
+            config: {
+              ...reconnect.connection.config,
+              ...(routing?.kind === "plugin" || (isGoogleSubscription && effectiveUsePaidCredits !== undefined)
+                ? {
+                    ai: {
+                      ...(reconnect.connection.config.ai as AiConnectionMetadata),
+                      ...(routing?.kind === "plugin" ? { routing } : {}),
+                      ...(isGoogleSubscription && effectiveUsePaidCredits !== undefined
+                        ? { usePaidCredits: effectiveUsePaidCredits }
+                        : {}),
+                    },
+                  }
+                : {}),
+              aiIsolatedSubscription: input.method === "subscription" && input.provider !== "anthropic",
+            },
             updatedAt: new Date(),
           })
           .where(eq(toolConnections.id, id));
@@ -857,7 +948,14 @@ export function aiConnectionService(db: Db) {
             healthStatus: "ok",
             config: {
               sourceTemplateKey: source,
-              ai: { provider: input.provider, method: input.method, ...(routing ? { routing } : {}) },
+              ai: {
+                provider: input.provider,
+                method: input.method,
+                ...(routing ? { routing } : {}),
+                ...(isGoogleSubscription && effectiveUsePaidCredits !== undefined
+                  ? { usePaidCredits: effectiveUsePaidCredits }
+                  : {}),
+              },
               aiIsolatedSubscription: input.method === "subscription" && input.provider !== "anthropic",
             },
             createdByUserId: userId,
@@ -923,16 +1021,6 @@ export function aiConnectionService(db: Db) {
         .where(eq(toolConnections.id, id));
       await syncConnectionCredentialBindings(tx, savedConnection, refs);
       if (input.ownership === "personal" && !routing) {
-        await tx
-          .insert(aiConnectionDefaults)
-          .values({
-            companyId,
-            userId,
-            provider: input.provider,
-            method: input.method,
-            grantId,
-          })
-          .onConflictDoNothing();
         await tx.insert(aiProviderDefaults).values({ companyId, userId, provider: input.provider, grantId }).onConflictDoNothing();
       }
       if (!reconnect) {
@@ -977,6 +1065,22 @@ export function aiConnectionService(db: Db) {
         entityId: id,
         details: { provider: input.provider, method: input.method, grantId },
       });
+      if (!reconnect) {
+        const [earlierModel] = await tx
+          .select({ id: toolConnections.id })
+          .from(toolConnections)
+          .where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.connectionPurpose, "ai"), ne(toolConnections.id, id)))
+          .limit(1);
+        emitModelConnectedAfterCommit({
+          companyId,
+          provider: input.provider,
+          method: input.method,
+          ownership: input.ownership,
+          routingKind: routing?.kind,
+          firstForCompany: !earlierModel,
+          ownerUserId: userId,
+        });
+      }
       return { connectionId: id, grantId };
     }));
     // Quota refresh can hold this lock through a 60-second token exchange.
@@ -1270,5 +1374,77 @@ export function aiConnectionService(db: Db) {
       return [{ ...row, summary }];
     });
   }
-  return { list, selectDecision, selectFastResponse, selectImageGeneration, selectPromptInjectionPrevention, quotaAccounts, subscriptionAccounts: (companyId: string, userId: string) => quotaAccounts(companyId, userId, true), refreshQuotaCredential, select, credential, runtimeCredential, probeUsage, accountIdentity, save, setDefault, membership, markAuthenticationFailed };
+  async function updateSettings(
+    companyId: string,
+    userId: string,
+    connectionId: string,
+    input: { usePaidCredits: boolean },
+    options: { canManageShared: boolean },
+  ): Promise<{ connectionId: string; usePaidCredits: boolean; grantIds: string[] }> {
+    const [connection] = await db
+      .select()
+      .from(toolConnections)
+      .where(
+        and(
+          eq(toolConnections.id, connectionId),
+          eq(toolConnections.companyId, companyId),
+          eq(toolConnections.connectionPurpose, "ai"),
+        ),
+      )
+      .limit(1);
+    if (!connection) throw notFound("AI connection not found");
+    const metadata = aiConnectionMetadataSchema.safeParse(connection.config?.ai);
+    if (
+      !metadata.success ||
+      metadata.data.provider !== "google" ||
+      metadata.data.method !== "subscription" ||
+      metadata.data.routing
+    ) {
+      throw unprocessable("Paid credit settings are only available for Google Antigravity sign-in connections");
+    }
+    if (input.usePaidCredits) {
+      await assertCompanyAiBillingPolicyAllowsConnection(db, companyId, {
+        method: metadata.data.method,
+        provider: metadata.data.provider,
+        routing: metadata.data.routing,
+        usePaidCredits: input.usePaidCredits,
+      });
+    }
+    const grants = await db
+      .select({ id: connectionGrants.id, kind: connectionGrants.kind, subjectUserId: connectionGrants.subjectUserId, status: connectionGrants.status })
+      .from(connectionGrants)
+      .where(and(eq(connectionGrants.companyId, companyId), eq(connectionGrants.connectionId, connectionId)));
+    if (connection.credentialPolicy === "per_user") {
+      const ownsPersonalGrant = grants.some(
+        (grant) => grant.kind === "user" && grant.subjectUserId === userId && grant.status !== "revoked",
+      );
+      if (!ownsPersonalGrant) {
+        throw forbidden("Only the account owner can update this connection's settings");
+      }
+    } else if (!options.canManageShared) {
+      throw forbidden("Missing connections:configure permission");
+    }
+    const now = new Date();
+    const { aiPaidCreditsEnabledAt: _previousEnabledAt, ...restConfig } = connection.config;
+    await db
+      .update(toolConnections)
+      .set({
+        config: {
+          ...restConfig,
+          ai: {
+            ...metadata.data,
+            usePaidCredits: input.usePaidCredits,
+          },
+          ...(input.usePaidCredits ? { aiPaidCreditsEnabledAt: now.toISOString() } : {}),
+        },
+        updatedAt: now,
+      })
+      .where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, companyId)));
+    return {
+      connectionId,
+      usePaidCredits: input.usePaidCredits,
+      grantIds: grants.filter((grant) => grant.status !== "revoked").map((grant) => grant.id),
+    };
+  }
+  return { list, selectDecision, selectFastResponse, selectImageGeneration, selectPromptInjectionPrevention, quotaAccounts, subscriptionAccounts: (companyId: string, userId: string) => quotaAccounts(companyId, userId, true), refreshQuotaCredential, select, credential, runtimeCredential, probeUsage, accountIdentity, save, setDefault, updateSettings, membership, markAuthenticationFailed };
 }

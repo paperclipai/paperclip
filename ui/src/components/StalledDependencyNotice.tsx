@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import type { Issue, IssueBlockerStalledWakeContext } from "@paperclipai/shared";
 import { useQueries } from "@tanstack/react-query";
 import { AlertTriangle, RotateCcw } from "lucide-react";
@@ -8,6 +9,7 @@ import { queryKeys } from "../lib/queryKeys";
 import { createIssueDetailPath } from "../lib/issueDetailBreadcrumb";
 import { useTaskRetry } from "../hooks/useTaskRetry";
 import { describeError } from "../api/errors";
+import { ProviderLimitMessage } from "./ProviderLimitMessage";
 
 /**
  * Children and blockers of this task that stopped on a recovery action that
@@ -39,11 +41,11 @@ function StalledDependencyList({ entries }: { entries: IssueBlockerStalledWakeCo
     <div
       data-testid="stalled-dependency-notice"
       role="status"
-      className="rounded-md border border-amber-300/70 bg-amber-50/80 px-3 py-2 text-sm text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100"
+      className={uiStyle("rounded-md border border-amber-300/70 bg-amber-50/80 px-3 py-2 text-sm text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100", "rounded-md border border-warning/50 bg-warning-surface px-3 py-2 text-sm text-warning")}
     >
       <div className="flex items-center gap-1.5 font-medium">
         <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden />
-        {rows.length === 1 ? "A dependency needs the board" : `${rows.length} dependencies need the board`}
+        {rows.length === 1 ? "A dependency needs user input" : `${rows.length} dependencies need user input`}
       </div>
       <ul className="mt-1.5 space-y-1.5">
         {rows.map(({ entry, child }) => <StalledDependencyRow key={entry.recoveryAction.id} entry={entry}
@@ -65,7 +67,7 @@ function StalledDependencyRow({ entry, child, readError, isFetching, refetch }: 
   const failed = Boolean(retry.error) && !retry.optimistic && !retry.takingLonger;
   return (
     <li data-testid="stalled-dependency-row" className="flex flex-wrap items-center gap-x-2 gap-y-1">
-      <span className="text-xs text-amber-800 dark:text-amber-200">
+      <span className={uiStyle("text-xs text-amber-800 dark:text-amber-200", "text-xs text-warning")}>
         {entry.relation === "child" ? "Child" : "Blocker"}
       </span>
       <Link to={createIssueDetailPath(ref)} className="font-mono text-xs underline-offset-2 hover:underline">
@@ -73,7 +75,7 @@ function StalledDependencyRow({ entry, child, readError, isFetching, refetch }: 
       </Link>
       <span className="min-w-0 flex-1 truncate">{entry.stalledIssueTitle}</span>
       {entry.recoveryAction.nextAction ? (
-        <span className="basis-full text-xs text-amber-800 dark:text-amber-200">{entry.recoveryAction.nextAction}</span>
+        <span className={uiStyle("basis-full text-xs text-amber-800 dark:text-amber-200", "basis-full text-xs text-warning")}><ProviderLimitMessage>{entry.recoveryAction.nextAction}</ProviderLimitMessage></span>
       ) : null}
       {readError && !child ? (
         <span role="alert" className="flex basis-full items-center gap-2 text-xs text-destructive">
@@ -96,7 +98,7 @@ function StalledDependencyRow({ entry, child, readError, isFetching, refetch }: 
           disabled={retry.optimistic && !retry.takingLonger}
           onClick={retry.retry}
           aria-label={`Retry ${entry.stalledIssueIdentifier ?? "task"}`}
-          className="h-7 gap-1 border-amber-300/80 bg-background/80 text-amber-950 shadow-none hover:bg-amber-100 dark:border-amber-500/50 dark:bg-background/40 dark:text-amber-100 dark:hover:bg-amber-500/15"
+          className={uiStyle("h-7 gap-1 border-amber-300/80 bg-background/80 text-amber-950 shadow-none hover:bg-amber-100 dark:border-amber-500/50 dark:bg-background/40 dark:text-amber-100 dark:hover:bg-amber-500/15", "h-7 gap-1 border-warning/50 bg-background/80 text-warning shadow-none hover:bg-warning/15 dark:bg-background/40")}
         >
           <RotateCcw className="h-3 w-3" aria-hidden />
           {retry.optimistic && !retry.takingLonger ? "Retrying…" : "Retry"}

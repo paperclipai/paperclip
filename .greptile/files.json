@@ -21,6 +21,10 @@
       "description": "Module ownership, justification of shared contract changes, delivery scope, and verification across affected consumers."
     },
     {
+      "path": "rules/prefer-plugins-over-core.mdc",
+      "description": "Build paperclip-cloud (hosted-only, deployment-specific, or internal QA) capabilities as plugins instead of Core, adding only minimal generic host contracts to Core when needed; general-purpose integrations may live in Core."
+    },
+    {
       "path": "rules/feature-map-scope.mdc",
       "description": "Limit feature-map additions to substantial new user capabilities; avoid minor-update churn and keep factual corrections minimal.",
       "scope": [
@@ -160,6 +164,17 @@
         "packages/shared/src/types/sidebar-preferences.ts",
         "server/src/routes/sidebar-preferences.ts",
         "server/src/services/sidebar-preferences.ts"
+      ]
+    },
+    {
+      "path": "rules/test-budget.mdc",
+      "description": "CI test budget: prevent unbudgeted real-clock sleeps >1s, historical SQL migration test sprawl, brittle static prose-grep tests, and tiny standalone embedded-Postgres files while keeping core invariants on PRs.",
+      "scope": [
+        "packages/db/src/**/*.test.ts",
+        "server/src/**/*.test.ts",
+        "ui/src/**/*.test.ts",
+        "ui/src/**/*.test.tsx",
+        "tests/e2e/**/*.spec.ts"
       ]
     }
   ]

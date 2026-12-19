@@ -51,6 +51,10 @@ export interface AdapterConfigFieldsProps {
    * so a stored path never flashes before the policy resolves.
    */
   managedSandboxOnly?: boolean;
+  /** The selected environment runs this harness one turn at a time, whatever lifecycle is saved. */
+  perTurnOnly?: boolean;
+  /** Operator-supplied selection policy; absent leaves existing choices intact. */
+  availableHarnesses?: readonly string[];
   /** Show Dot for new selections only when its experimental prerequisites are enabled. */
   openAiDotEnabled?: boolean;
   /** Personal Muse is offered only with its own flag and the native Runner enabled. */
@@ -65,6 +69,7 @@ export interface UIAdapterModule extends TranscriptParserSource {
   ConfigFields: ComponentType<AdapterConfigFieldsProps>;
   buildAdapterConfig: (values: CreateConfigValues, context?: {
     candidateHarnesses?: readonly { agent: "antigravity"; model: string }[];
+    allowIncompleteModel?: boolean;
   }) => Record<string, unknown>;
   /**
    * Optional issue-chat transcript presentation hints. Shared rendering code

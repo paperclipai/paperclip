@@ -19,6 +19,67 @@ use crate::managed_provider_backend::{
 };
 use crate::provider_backend::{CodexCommandExecutor, CODEX_PROVIDER_STATE_FILE};
 
+fn check_initial_catalog(command: &Command) -> Result<(), DurableRunnerError> {
+    if command.command_type != "run.prepare" || command.controller_seq != 1 {
+        return Ok(());
+    }
+    let limit = match command
+        .payload
+        .pointer("/provider/kind")
+        .and_then(Value::as_str)
+    {
+        Some("aws_agentcore") => crate::aws_agentcore_provider::MAX_AGENTCORE_TOOLS,
+        Some("claude_managed") => crate::claude_managed_provider::MAX_REMOTE_TOOLS,
+        Some("codex" | "acpx" | "cursor_cloud" | "opencode") => {
+            crate::provider_bridge::MAX_AUTHORIZED_TOOLS
+        }
+        _ => return Ok(()),
+    };
+    let Some(value) = command.payload.get("authorizedTools") else {
+        return Ok(());
+    };
+    if !value
+        .get("operations")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| tools.len() > limit)
+    {
+        return Ok(());
+    }
+    use crate::provider_bridge::{
+        authorized_tool_catalog_digest, AuthorizedToolSet, TOOL_SET_SCHEMA,
+    };
+    let Ok(tools) = serde_json::from_value::<AuthorizedToolSet>(value.clone()) else {
+        return Ok(());
+    };
+    if command
+        .payload
+        .pointer("/provider/kind")
+        .and_then(Value::as_str)
+        == Some("acpx")
+        && tools
+            .operations
+            .iter()
+            .filter(|tool| {
+                !crate::acpx_provider_backend::is_reserved_terminal_operation_id(&tool.operation_id)
+            })
+            .count()
+            <= limit
+    {
+        return Ok(());
+    }
+    if tools.schema == TOOL_SET_SCHEMA
+        && tools.schema_version == 1
+        && authorized_tool_catalog_digest(&tools.operations)
+            .is_ok_and(|digest| digest == tools.catalog_digest)
+    {
+        return Err(
+            DurableRunnerError::invalid("authorized tool set exceeds the operation limit")
+                .with_classification("initial_tool_catalog_capacity"),
+        );
+    }
+    Ok(())
+}
+
 enum SelectedExecutor {
     LocalFacade(CodexCommandExecutor),
     Acpx(AcpxCommandExecutor),
@@ -403,6 +464,23 @@ impl CommandExecutor for NativeProviderCommandExecutor {
         Ok(())
     }
 
+    fn observe_fresh_durable_state(&mut self) -> Result<(), DurableRunnerError> {
+        if self.state_dir.join(CODEX_PROVIDER_STATE_FILE).exists() {
+            CodexCommandExecutor::with_runner_config(&self.state_dir, &self.config)
+                .await_new_run_attach()?;
+        }
+        Ok(())
+    }
+
+    fn defer_parked_acpx_restore(&mut self) -> Result<(), DurableRunnerError> {
+        match self.selected.as_mut() {
+            Some(SelectedExecutor::Acpx(executor)) => executor.defer_parked_acpx_restore(),
+            _ => Err(DurableRunnerError::invalid(
+                "parked ACPX recovery requires an ACPX checkpoint",
+            )),
+        }
+    }
+
     fn can_reconcile_result_delivery(&mut self) -> Result<bool, DurableRunnerError> {
         self.select_recovery()?;
         self.selected
@@ -449,6 +527,7 @@ impl CommandExecutor for NativeProviderCommandExecutor {
         if self.selected.is_none()
             && matches!(command.command_type.as_str(), "run.prepare" | "run.attach")
         {
+            check_initial_catalog(command)?;
             self.select_from_payload(&command.payload)?;
         }
         if matches!(
@@ -460,7 +539,7 @@ impl CommandExecutor for NativeProviderCommandExecutor {
                 | "turn.stop"
                 | "run.cancel"
         ) {
-            self.credentials.poll(true)?;
+            let _ = self.credentials.poll(true);
         }
         let mut result = self
             .selected
@@ -593,5 +672,170 @@ impl CommandExecutor for NativeProviderCommandExecutor {
         };
         self.attachments.close();
         cleanup.and(self.credentials.poll(true))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::durable::{AcpxLaunchProfile, DurableRunnerConfig, QualifiedLaunchArtifact};
+    use std::time::Duration;
+
+    fn config(state_dir: &std::path::Path, profile: AcpxLaunchProfile) -> DurableRunnerConfig {
+        DurableRunnerConfig {
+            connect_url: "ws://127.0.0.1/runner".to_owned(),
+            ca_bundle_path: None,
+            state_dir: state_dir.to_owned(),
+            runner_instance_id: "runner-1".to_owned(),
+            environment_lease_id: "lease-1".to_owned(),
+            run_id: "run-1".to_owned(),
+            normalized_session_id: "session-1".to_owned(),
+            turn_id: "turn-1".to_owned(),
+            item_id: "item-1".to_owned(),
+            runner_version: "0.0.0".to_owned(),
+            runner_digest: "sha256:test".to_owned(),
+            acpx_launch_profile: Some(profile),
+            opencode_launch_profile: None,
+            cursor_cloud_launch_profile: None,
+            max_outbox_bytes: 1024 * 1024,
+            p0_reserve_bytes: 64 * 1024,
+            max_frame_bytes: 1024 * 1024,
+            reconnect_delay: Duration::from_millis(1),
+            reconnect_grace: None,
+            max_runtime: Duration::from_secs(60),
+            turn_scoped: false,
+            controller_silence: crate::durable::DEFAULT_CONTROLLER_SILENCE,
+        }
+    }
+
+    #[test]
+    fn initial_catalog_rejection_precedes_provider_selection() {
+        use crate::provider_bridge::{
+            authorized_tool_catalog_digest, AuthorizedTool, AuthorizedToolSet, TOOL_SET_SCHEMA,
+        };
+        for (provider, limit) in [
+            ("aws_agentcore", 64),
+            ("claude_managed", 128),
+            ("codex", 256),
+            ("acpx", 256),
+        ] {
+            let directory =
+                std::env::temp_dir().join(format!("catalog-admission-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&directory).unwrap();
+            let mut configuration = config(
+                &directory,
+                AcpxLaunchProfile {
+                    candidate_admission: None,
+                    authority_digest: format!("sha256:{}", "a".repeat(64)),
+                    command: PathBuf::from("/fixture/node"),
+                    args: vec![],
+                    artifacts: vec![],
+                },
+            );
+            configuration.acpx_launch_profile = None;
+            let mut runner =
+                NativeProviderCommandExecutor::with_runner_config(&directory, &configuration);
+            let catalog = |count| {
+                let operations = (0..count)
+                    .map(|index| AuthorizedTool {
+                        operation_id: format!("operation_{index}"),
+                        version: 1,
+                        description: "Check".into(),
+                        input_schema: json!({}),
+                        response_schema: json!({}),
+                    })
+                    .collect::<Vec<_>>();
+                AuthorizedToolSet {
+                    schema: TOOL_SET_SCHEMA.into(),
+                    schema_version: 1,
+                    catalog_digest: authorized_tool_catalog_digest(&operations).unwrap(),
+                    operations,
+                }
+            };
+            let mut command = Command {
+                schema: "paperclip.prp.command.v1".to_owned(),
+                command_id: "first".to_owned(),
+                controller_seq: 1,
+                command_type: "run.prepare".to_owned(),
+                issued_at: "2020-01-01T00:00:00.000Z".to_owned(),
+                deadline_at: None,
+                precondition: None,
+                payload: json!({"provider":{"kind":provider},"authorizedTools":catalog(limit)}),
+            };
+            check_initial_catalog(&command).unwrap();
+            command.payload["authorizedTools"] = json!(catalog(limit + 1));
+            let error = runner.execute(&command).err().unwrap();
+            assert_eq!(
+                error.classification(),
+                Some("initial_tool_catalog_capacity"),
+                "{error}"
+            );
+            assert!(runner.selected.is_none());
+            command.controller_seq = 2;
+            check_initial_catalog(&command).unwrap();
+            command.controller_seq = 1;
+            command.command_type = "run.attach".to_owned();
+            check_initial_catalog(&command).unwrap();
+            command.command_type = "run.prepare".to_owned();
+            std::fs::remove_dir_all(directory).unwrap();
+            command.payload["authorizedTools"]["catalogDigest"] = json!("corrupted");
+            check_initial_catalog(&command).unwrap();
+        }
+    }
+
+    // The candidate refusal to adopt a prior activation keys on an Antigravity
+    // grant. Once the profile is released no grant is admitted, and an
+    // ordinary runner recovers the prior activation.
+    #[test]
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    fn released_antigravity_without_grant_recovers_a_prior_activation() {
+        assert!(
+            !crate::generated_acpx_profiles::acpx_release_profile("antigravity")
+                .unwrap()
+                .qualification_pending
+        );
+        let directory = std::env::temp_dir().join(format!(
+            "paperclip-native-released-antigravity-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(CODEX_PROVIDER_STATE_FILE), b"{}").unwrap();
+        let ordinary = AcpxLaunchProfile {
+            candidate_admission: None,
+            authority_digest: format!("sha256:{}", "a".repeat(64)),
+            command: PathBuf::from("/fixture/node"),
+            args: vec!["/fixture/sidecar.cjs".to_owned()],
+            artifacts: vec![QualifiedLaunchArtifact {
+                path: PathBuf::from("/fixture/node"),
+                sha256: format!("sha256:{}", "b".repeat(64)),
+            }],
+        };
+        let candidate = config(
+            &directory,
+            AcpxLaunchProfile {
+                candidate_admission: Some(crate::acpx_candidate_admission::test_admission(
+                    "run-1",
+                    "session-1",
+                )),
+                ..ordinary.clone()
+            },
+        );
+        assert!(candidate.validate().is_err());
+        let ordinary = config(&directory, ordinary);
+        ordinary.validate().unwrap();
+        let mut recovered =
+            NativeProviderCommandExecutor::with_runner_config(&directory, &ordinary);
+        recovered.select_recovery().unwrap();
+        assert!(matches!(
+            recovered.selected,
+            Some(SelectedExecutor::LocalFacade(_))
+        ));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

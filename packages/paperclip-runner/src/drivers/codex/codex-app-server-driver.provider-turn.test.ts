@@ -103,13 +103,17 @@ describe("Codex app-server driver with provider-started turns", () => {
     await session.close({ reason: "fixture complete" }).catch(() => undefined);
   });
 
-  it("acknowledges an interrupt during the wait without sending one to the provider", async () => {
+  it("acknowledges an interrupt during the wait without sending one to the provider and clears awaitingProviderTurn", async () => {
     const { transport, session, events } = await completedFirstTurn(true);
     await session.interrupt!({ reason: "Stop" });
     const acknowledged = await nextUntil(events, eventType => eventType === "item.completed");
     expect(acknowledged.at(-1)).toMatchObject({ payload: { kind: "interrupt_acknowledgement", status: "provider_turn_wait_ended" } });
     expect(transport.calls.some(request => request.method === "turn/interrupt")).toBe(false);
-    await session.close({ reason: "fixture complete" });
+    expect(await session.snapshot()).not.toHaveProperty("awaitingProviderTurn");
+    transport.push("turn/started", { threadId: "thread-1", turn: { id: "provider-1", status: "inProgress" }, origin: "provider" });
+    const failed = await nextUntil(events, eventType => eventType === "session.failed");
+    expect(failed.at(-1)).toMatchObject({ eventType: "session.failed", payload: { code: "turn_binding_mismatch" } });
+    await session.close({ reason: "fixture complete" }).catch(() => undefined);
   });
 
   it("never interrupts a running provider-started turn for the wait's own end", async () => {
@@ -453,6 +457,153 @@ describe("Codex app-server driver after a controller restart during a wait for t
     await session.close({ reason: "fixture complete" });
   });
 
+  type ReportedTurn = { id: string; status: string; awaitingProviderTurn?: boolean };
+  const ended = (id: string, awaitingProviderTurn = true): ReportedTurn => ({ id, status: "completed", ...(awaitingProviderTurn ? { awaitingProviderTurn } : {}) });
+  const running = (id: string): ReportedTurn => ({ id, status: "inProgress" });
+  const RECONCILIATION_LIST = 2;
+
+  function pushChanges(transport: FakeCodexTransport, changes: ReportedTurn[]) {
+    for (const { id, status, awaitingProviderTurn } of changes) {
+      if (status === "inProgress") transport.push("turn/started", { threadId: "thread-1", turn: { id, status }, origin: "provider" });
+      else transport.push("turn/completed", { threadId: "thread-1", turn: { id, status, items: [] }, ...(awaitingProviderTurn ? { awaitingProviderTurn } : {}) });
+    }
+  }
+
+  async function turnsChangeDuringTheRead(reported: ReportedTurn[], changes: ReportedTurn[], threadId = "thread-1", afterChanges?: (transport: FakeCodexTransport) => void) {
+    let lists = 0;
+    return restartedDuringActiveTurn([], second => {
+      const thread = (id: string) => ({ thread: { id, sessionId: "provider-session-1", cwd: WORKSPACE, turns: reported.map(turn => ({ ...turn, items: [] })) } });
+      second.readResponse = thread("thread-1");
+      const request = second.request.bind(second);
+      second.request = async (method: string, params: Record<string, unknown>) => {
+        if (method === "thread/read" && lists === RECONCILIATION_LIST - 1) second.readResponse = thread(threadId);
+        const response = await request(method, params);
+        if (method !== "thread/turns/list") return response;
+        lists += 1;
+        if (lists !== RECONCILIATION_LIST) return response;
+        pushChanges(second, changes);
+        afterChanges?.(second);
+        await new Promise(done => setTimeout(done, 20));
+        return response;
+      };
+    });
+  }
+
+  it.each([
+    ["the active turn ends", [running("turn-1")], [ended("turn-1")], [], null],
+    ["the active turn ends and the provider's turn starts", [running("turn-1")], [ended("turn-1"), running("provider-1")], ["provider-1"], "provider-1"],
+    ["the provider's reported turn starts and ends", [ended("turn-1"), running("provider-1")], [ended("turn-1"), running("provider-1"), ended("provider-1", false)], ["provider-1"], null],
+    ["three turns end one after another", [running("turn-1")], [ended("turn-1"), running("provider-1"), ended("provider-1"), running("provider-2"), ended("provider-2", false)], ["provider-1", "provider-2"], null],
+  ])("recovers when the list of turns is old because %s during the read", async (_case, reported, changes, started, activeTurnId) => {
+    const { recovery } = await turnsChangeDuringTheRead(reported, changes);
+    expect(recovery.reason).toBeUndefined();
+    const session = recovery.session!;
+    const events = session.events()[Symbol.asyncIterator]() as AsyncIterator<StreamEvent>;
+    const seen = await streamUntil(events, event => event.eventType === "session.reconciled");
+    expect(seen.filter(event => event.eventType === "session.failed")).toEqual([]);
+    expect(startedTurns(seen)).toEqual(started.map(turnId => ({ turnId, origin: "provider" })));
+    for (const turn of changes.filter(change => change.status === "completed")) expect(seen.filter(completedTurn(turn.id))).toHaveLength(1);
+    expect(seen.at(-1)).toMatchObject({ payload: { activeTurnId } });
+    await session.close({ reason: "fixture complete" });
+  });
+
+  it.each([
+    ["the active turn ended", [ended("turn-1", false)], [], [ended("turn-1", false)], null],
+    ["the active turn ended and the provider's turn runs", [ended("turn-1"), running("provider-1")], [], [ended("turn-1"), running("provider-1")], "provider-1"],
+    ["the provider's turn ended, and only its start arrived", [ended("turn-1"), ended("provider-1", false)], [ended("turn-1"), running("provider-1")], [ended("provider-1", false)], null],
+    ["the provider's next turn runs, and only the start of the one before arrived", [ended("turn-1"), ended("provider-1"), running("provider-2")], [ended("turn-1"), running("provider-1")], [ended("provider-1"), running("provider-2")], "provider-2"],
+  ])("does not continue with an old turn when the list already shows that %s", async (_case, reported, changes, late, activeTurnId) => {
+    const { recovery, transport } = await turnsChangeDuringTheRead(reported, changes);
+    expect(recovery.reason).toBeUndefined();
+    const session = recovery.session!;
+    const beforeLate = (await session.snapshot()).activeTurnId;
+    expect(reported.filter(turn => turn.status === "completed").map(turn => turn.id)).not.toContain(beforeLate);
+    pushChanges(transport, late);
+    await new Promise(done => setTimeout(done, 20));
+    expect((await session.snapshot()).activeTurnId).toBe(activeTurnId);
+    await session.close({ reason: "fixture complete" });
+    const seen = await streamUntil(session.events()[Symbol.asyncIterator]() as AsyncIterator<StreamEvent>, () => false);
+    expect(seen.filter(event => event.eventType === "session.failed")).toEqual([]);
+    for (const turn of reported.filter(turn => turn.status === "completed")) expect(seen.filter(completedTurn(turn.id))).toHaveLength(1);
+  });
+
+  const PHASES = ["before", "during", "after"] as const;
+  const STEPS = ["old turn ends", "new turn starts", "result", "item", "new turn ends"] as const;
+  const orders = (from = 0, left: number = STEPS.length): number[][] => left === 0 ? [[]]
+    : PHASES.flatMap((_phase, phase) => phase < from ? [] : orders(phase, left - 1).map(rest => [phase, ...rest]));
+  const LIST_AGES = [["as old as the start of the read", 0], ["as new as the end of the read", 1], ["newer than the events", 2]] as const;
+
+  it.each(LIST_AGES.flatMap(([age, listPhase]) => orders().map(order =>
+    [age, STEPS.map((step, index) => `${step} ${PHASES[order[index]!]}`).join(", "), listPhase, order] as const,
+  )))("keeps every turn complete with a list %s: %s", async (_age, _order, listPhase, order) => {
+    const happened = (step: number, phase: number) => order[step]! <= phase;
+    const reported = (phase: number) => [
+      { id: "turn-1", items: [], ...(happened(0, phase) ? { status: "completed", awaitingProviderTurn: true } : { status: "inProgress" }) },
+      ...(happened(1, phase) ? [{ id: "provider-1", status: happened(4, phase) ? "completed" : "inProgress", items: [
+        ...(happened(3, phase) ? [agentMessage("provider-1")] : []),
+        ...(happened(2, phase) ? [{ id: "runner-result-1", type: "agentMessage", text: JSON.stringify(result) }] : []),
+      ] }] : []),
+    ];
+    const list = (phase: number) => ({ thread: { id: "thread-1", sessionId: "provider-session-1", cwd: WORKSPACE, turns: reported(phase) } });
+    const push = (transport: FakeCodexTransport, phase: number) => {
+      if (order[0] === phase) pushChanges(transport, [ended("turn-1")]);
+      if (order[1] === phase) pushChanges(transport, [running("provider-1")]);
+      if (order[2] === phase) transport.push("paperclip/runResult", { threadId: "thread-1", turnId: "provider-1", result });
+      if (order[3] === phase) transport.push("item/completed", { threadId: "thread-1", turnId: "provider-1", item: agentMessage("provider-1") });
+      if (order[4] === phase) pushChanges(transport, [ended("provider-1", false)]);
+    };
+    let lists = 0;
+    const { recovery, transport } = await restartedDuringActiveTurn([{ id: "turn-1", status: "inProgress", items: [] }], second => {
+      const request = second.request.bind(second);
+      second.request = async (method: string, params: Record<string, unknown>) => {
+        const response = await request(method, params);
+        if (method !== "thread/turns/list") return response;
+        lists += 1;
+        if (lists > RECONCILIATION_LIST) return response;
+        push(second, lists - 1);
+        if (lists < RECONCILIATION_LIST) second.readResponse = list(listPhase);
+        await new Promise(done => setTimeout(done, 5));
+        return response;
+      };
+    });
+    expect(recovery.reason).toBeUndefined();
+    const session = recovery.session!;
+    push(transport, 2);
+    await new Promise(done => setTimeout(done, 10));
+    expect((await session.snapshot()).activeTurnId).toBeNull();
+    await session.close({ reason: "fixture complete" });
+    const seen = await streamUntil(session.events()[Symbol.asyncIterator]() as AsyncIterator<StreamEvent>, () => false);
+    expect(seen.filter(event => event.eventType === "session.failed")).toEqual([]);
+    expect(seen.filter(event => ["turn.started", "run.result.proposed", "turn.completed"].includes(event.eventType)).map(event => [event.eventType, event.turnId]).sort())
+      .toEqual([["run.result.proposed", "provider-1"], ["turn.completed", "provider-1"], ["turn.completed", "turn-1"], ["turn.started", "provider-1"]]);
+    const listEndedTheTurnBeforeItsMessage = listPhase === 2 && order[1]! < 2 && order[3] === 2;
+    if (listEndedTheTurnBeforeItsMessage) expect(itemTurns(seen).length).toBeLessThanOrEqual(1);
+    else expect(itemTurns(seen)).toEqual(["provider-1"]);
+  });
+
+  it("keeps a turn active that started and gave its result during the read of an older list", async () => {
+    const { recovery, transport } = await turnsChangeDuringTheRead([running("turn-1")], [ended("turn-1"), running("provider-1")], "thread-1", second =>
+      second.push("paperclip/runResult", { threadId: "thread-1", turnId: "provider-1", result }));
+    expect(recovery.reason).toBeUndefined();
+    const session = recovery.session!;
+    expect((await session.snapshot()).activeTurnId).toBe("provider-1");
+    transport.push("item/completed", { threadId: "thread-1", turnId: "provider-1", item: agentMessage("provider-1") });
+    pushChanges(transport, [ended("provider-1", false)]);
+    const seen = await streamUntil(session.events()[Symbol.asyncIterator]() as AsyncIterator<StreamEvent>, completedTurn("provider-1"));
+    expect(seen.filter(event => event.eventType === "session.failed")).toEqual([]);
+    expect(itemTurns(seen)).toEqual(["provider-1"]);
+    expect(seen.filter(completedTurn("provider-1"))).toHaveLength(1);
+    await session.close({ reason: "fixture complete" });
+  });
+
+  it.each([
+    ["reports an active turn that no event started", [ended("turn-1"), running("foreign-turn")], "thread-1", "thread/read exposed active turn foreign-turn instead of persisted active turn none"],
+    ["belongs to another session", [ended("turn-1"), running("provider-1")], "thread-2", "thread/read returned a different driver session"],
+  ])("still refuses a list that %s when a turn also ends during the read", async (_case, reported, threadId, reason) => {
+    const { recovery } = await turnsChangeDuringTheRead(reported, [ended("turn-1"), running("provider-1"), ended("provider-1", false)], threadId);
+    expect(recovery).toMatchObject({ recovered: false, reason: expect.stringContaining(reason) });
+  });
+
   it.each([
     ["two turns are in progress", [
       { id: "turn-1", status: "completed", items: [], awaitingProviderTurn: true },
@@ -577,4 +728,20 @@ describe("Codex app-server driver boundary snapshots for provider-started turns"
       dispositionOnlyRecoveryConsumed: false, dispositionOnlyRecoveryTurnId: null, lastSourceSequence: terminal.sourceSeq });
     await session.close({ reason: "fixture complete" });
   });
+});
+
+it("keeps a refused relaunch as its own error so the caller can start ordinary recovery", async () => {
+  const first = new FakeCodexTransport();
+  const second = new FakeCodexTransport();
+  const third = new FakeCodexTransport();
+  const driver = makeDriver([first, second, third]);
+  const original = await driver.openSession({
+    runId: "provider-turn", normalizedSessionId: "provider-turn-session", workingDirectory: WORKSPACE,
+  });
+  const checkpoint = await original.snapshot();
+  await original.close({ reason: "released" });
+  second.rejectMethods.set("thread/resume", new Error("native_runner_reuse_unavailable"));
+  await expect(driver.recoverSession!(checkpoint)).rejects.toThrow(/^native_runner_reuse_unavailable$/);
+  third.rejectMethods.set("thread/resume", new Error("native_runner_other_failure"));
+  await expect(driver.recoverSession!(checkpoint)).resolves.toMatchObject({ recovered: false, reason: expect.stringContaining("native_runner_other_failure") });
 });

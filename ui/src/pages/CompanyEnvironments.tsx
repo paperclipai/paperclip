@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import {
   useCallback,
   useEffect,
@@ -29,6 +30,7 @@ import {
 } from "@/api/environments";
 import { TailscaleSshMachine } from "@/components/TailscaleSshMachine";
 import { useTailscaleConnections } from "@/hooks/useTailscaleConnections";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { agentsApi } from "@/api/agents";
 import { ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";
@@ -59,14 +61,19 @@ import {
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { useToast } from "@/context/ToastContext";
+import { companyEnvironmentsQuery } from "@/lib/company-environments-query";
+import { environmentConnectionDetail } from "@/lib/environment-connection-detail";
 import { environmentDisplayLabel, isPlatformManagedEnvironment } from "@/lib/managed-sandbox-environment";
 import { queryKeys } from "@/lib/queryKeys";
+import { companySecretsQueryOptions } from "@/lib/secrets-queries";
 import { Link, useNavigate, useParams } from "@/lib/router";
 import { buildSameOriginWebSocketUrl } from "@/lib/websocket-url";
 import {
   Field,
   ToggleField,
 } from "../components/agent-config-primitives";
+import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 
 type EnvironmentFormState = {
   name: string;
@@ -315,16 +322,6 @@ function normalizeJsonSchema(schema: unknown): JsonSchema | null {
   return schema && typeof schema === "object" && !Array.isArray(schema)
     ? schema as JsonSchema
     : null;
-}
-
-function summarizeSandboxConfig(config: Record<string, unknown>): string | null {
-  for (const key of ["template", "image", "region", "workspacePath"]) {
-    const value = config[key];
-    if (typeof value === "string" && value.trim().length > 0) {
-      return value;
-    }
-  }
-  return null;
 }
 
 const ACTIVE_CUSTOM_IMAGE_SETUP_STATUSES = new Set<EnvironmentCustomImageSetupSession["status"]>([
@@ -1207,7 +1204,7 @@ function EnvironmentImageTemplatePanel({
             <summary className="cursor-pointer select-none font-medium text-foreground">
               SSH command fallback
             </summary>
-            <code className="mt-2 block overflow-x-auto whitespace-nowrap text-(length:--text-micro) leading-5">
+            <code className={cn("mt-2 block overflow-x-auto whitespace-nowrap text-(length:--text-micro) leading-5", ANALYTICS_NO_CAPTURE_CLASS)}>
               {connectionCommand}
             </code>
           </details>
@@ -1375,20 +1372,17 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
     queryFn: () => instanceSettingsApi.get(),
   });
 
-  const { data: experimentalSettings } = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-  });
+  const experimentalSettingsQuery = useQuery({ queryKey: queryKeys.instance.experimentalSettings, queryFn: () => instanceSettingsApi.getExperimental() });
+  const experimentalSettings = experimentalSettingsQuery.data;
   const environmentsEnabled = experimentalSettings?.enableEnvironments === true;
   const managedSandboxOnly = experimentalSettings?.enableManagedSandboxOnly === true;
 
-  const environmentsQuery = useQuery({
-    queryKey: selectedCompanyId ? queryKeys.environments.list(selectedCompanyId) : ["environments", "none"],
-    queryFn: () => environmentsApi.list(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId) && environmentsEnabled,
-  });
+  const environmentsQuery = useQuery(
+    companyEnvironmentsQuery(selectedCompanyId, { enabled: environmentsEnabled }),
+  );
   const { data: environments } = environmentsQuery;
   const environmentsView = useQueryView(environmentsQuery);
+  usePageContentReady(!experimentalSettingsQuery.isPending && (!selectedCompanyId || !environmentsEnabled || (!environmentsQuery.isPending && environmentsView.kind !== "reconnecting")));
   const savedEnvironments = environments ?? [];
   // Delete preflight: the blast radius names what still references the
   // environment, and the agent list identifies which of this company's agents
@@ -1438,22 +1432,22 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
     }
     return { status: "ready", hints };
   }, [editingEnvironmentId, environmentSecretRefsQuery.data, environmentSecretRefsView.kind]);
-  const { data: environmentCapabilities } = useQuery({
-    queryKey: selectedCompanyId ? ["environment-capabilities", selectedCompanyId] : ["environment-capabilities", "none"],
-    queryFn: () => environmentsApi.capabilities(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId) && environmentsEnabled,
-  });
+  const { data: environmentCapabilities } = useQuery({ queryKey: selectedCompanyId ? ["environment-capabilities", selectedCompanyId] : ["environment-capabilities", "none"], queryFn: () => environmentsApi.capabilities(selectedCompanyId!), enabled: Boolean(selectedCompanyId) && environmentsEnabled, staleTime: 60_000, refetchOnWindowFocus: false });
 
-  const { data: secrets } = useQuery({
-    queryKey: selectedCompanyId ? ["company-secrets", selectedCompanyId] : ["company-secrets", "none"],
-    queryFn: () => secretsApi.list(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
-  });
+  const { data: secrets } = useQuery(companySecretsQueryOptions(selectedCompanyId));
   const createSecret = useMutation({
     mutationFn: (input: { name: string; value: string }) => {
       if (!selectedCompanyId) throw new Error("Select an organization to create secrets");
       return secretsApi.create(selectedCompanyId, input);
     },
+    onSuccess: async () => {
+      if (!selectedCompanyId) return;
+      await queryClient.invalidateQueries({ queryKey: queryKeys.secrets.list(selectedCompanyId) });
+    },
+  });
+  const rotateSecret = useMutation({
+    mutationFn: (input: { secretId: string; value: string }) =>
+      secretsApi.rotate(input.secretId, { value: input.value }),
     onSuccess: async () => {
       if (!selectedCompanyId) return;
       await queryClient.invalidateQueries({ queryKey: queryKeys.secrets.list(selectedCompanyId) });
@@ -1823,9 +1817,12 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
     navigate(ENVIRONMENTS_PATH);
   }
 
-  function flushEnvironmentForm(): EnvironmentFormState {
+  function flushEnvironmentForm(): EnvironmentFormState | null {
     const flushedEnvVars = environmentVariablesEditorRef.current?.flushPendingDraft();
-    return flushedEnvVars ? { ...environmentForm, envVars: flushedEnvVars } : environmentForm;
+    if (flushedEnvVars?.status === "blocked") return null;
+    return flushedEnvVars?.status === "flushed"
+      ? { ...environmentForm, envVars: flushedEnvVars.value }
+      : environmentForm;
   }
 
   const discoveredPluginSandboxProviders = Object.entries(environmentCapabilities?.sandboxProviders ?? {})
@@ -2012,7 +2009,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
             <span>
               <select
                 aria-label="Default environment"
-                className="min-w-(--sz-12rem) max-w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm font-normal outline-none"
+                className={`min-w-(--sz-12rem) max-w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm font-normal outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm font-normal")}`}
                 value={instanceDefaultEnvironmentId}
                 onChange={(event) =>
                   defaultEnvironmentMutation.mutate(event.target.value || null)}
@@ -2058,12 +2055,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
         <div className="space-y-1">
           {savedEnvironments.map((environment) => {
             const probe = probeResults[environment.id] ?? null;
-            const sandboxProvider = readEnvironmentSandboxProvider(environment);
-            const sandboxProviderCapability = sandboxProvider
-              ? environmentCapabilities?.sandboxProviders?.[sandboxProvider]
-              : null;
-            const sandboxProviderDisplayName =
-              sandboxProviderCapability?.displayName ?? sandboxProvider ?? "sandbox";
+            const connectionDetail = environmentConnectionDetail(environment);
             return (
               <div
                 key={environment.id}
@@ -2088,28 +2080,9 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                     {environment.description ? (
                       <div className="text-xs text-muted-foreground">{environment.description}</div>
                     ) : null}
-                    {environment.driver === "ssh" ? (
-                      <div className="text-xs text-muted-foreground">
-                        {typeof environment.config.host === "string" ? environment.config.host : "SSH host"} ·{" "}
-                        {typeof environment.config.username === "string" ? environment.config.username : "user"}
-                      </div>
-                    ) : environment.driver === "sandbox" ? (
-                      <div className="text-xs text-muted-foreground">
-                        {(() => {
-                          const summary = summarizeSandboxConfig(environment.config as Record<string, unknown>);
-                          // The managed row's badge already says "Managed by
-                          // Paperclip"; repeating provider vocabulary like
-                          // "sandbox provider" next to the default environment
-                          // is noise the product avoids.
-                          if (isPlatformManagedEnvironment(environment)) {
-                            return summary ?? "Provisioned and maintained for you.";
-                          }
-                          return `${sandboxProviderDisplayName} sandbox provider${summary ? ` · ${summary}` : ""}`;
-                        })()}
-                      </div>
-                    ) : (
-                      <div className="text-xs text-muted-foreground">Runs on this Paperclip host.</div>
-                    )}
+                    {connectionDetail ? (
+                      <div className="text-xs text-muted-foreground">{connectionDetail}</div>
+                    ) : null}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     {environment.driver !== "local" ? (
@@ -2135,7 +2108,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                   <div
                     className={
                       probe.ok
-                        ? "mt-3 rounded bg-green-500/5 px-2.5 py-2 text-xs text-green-700"
+                        ? uiStyle("mt-3 rounded bg-green-500/5 px-2.5 py-2 text-xs text-green-700", "mt-3 rounded bg-success-surface px-2.5 py-2 text-xs text-success")
                         : "mt-3 rounded bg-destructive/5 px-2.5 py-2 text-xs text-destructive"
                     }
                   >
@@ -2216,6 +2189,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                 value={environmentForm.envVars}
                 secrets={secrets ?? []}
                 onCreateSecret={async (name, value) => await createSecret.mutateAsync({ name, value })}
+                onRotateSecret={async (secretId, value) => await rotateSecret.mutateAsync({ secretId, value })}
                 onChange={(env) =>
                   setEnvironmentForm((current) => ({ ...current, envVars: env ?? {} }))}
                 onDirtyChange={setEnvironmentVariablesDirty}
@@ -2236,7 +2210,10 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
               Cancel
             </Button>
             <Button
-              onClick={() => managedEnvironmentEnvVarsMutation.mutate(flushEnvironmentForm().envVars)}
+              onClick={() => {
+                const flushed = flushEnvironmentForm();
+                if (flushed) managedEnvironmentEnvVarsMutation.mutate(flushed.envVars);
+              }}
               disabled={managedEnvironmentEnvVarsMutation.isPending}
             >
               {managedEnvironmentEnvVarsMutation.isPending ? "Saving..." : "Save environment variables"}
@@ -2282,7 +2259,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
             <div className="space-y-4">
               <Field label="Name" hint="Operator-facing name for this execution target.">
                 <input
-                  className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+                  className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm")}`}
                   type="text"
                   value={environmentForm.name}
                   onChange={(e) => setEnvironmentForm((current) => ({ ...current, name: e.target.value }))}
@@ -2290,7 +2267,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
               </Field>
               <Field label="Description" hint="Optional note about what this machine is for.">
                 <input
-                  className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+                  className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm")}`}
                   type="text"
                   value={environmentForm.description}
                   onChange={(e) => setEnvironmentForm((current) => ({ ...current, description: e.target.value }))}
@@ -2298,7 +2275,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
               </Field>
               <Field label="Driver" hint="Choose where agent tasks run. SSH connects to a machine you own.">
                 <select
-                  className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+                  className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm")}`}
                   value={environmentForm.driver}
                   onChange={(e) =>
                     setEnvironmentForm((current) => ({
@@ -2334,7 +2311,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                 <div className="grid gap-3 md:grid-cols-2">
                   <div className="md:col-span-2">
                     {environmentForm.sshNetwork === "tailscale" || hasConnectedTailnet ? <Field label="Network" hint="Choose how Paperclip reaches this SSH server.">
-                      <select aria-label="SSH network" className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm" value={environmentForm.sshNetwork}
+                      <select aria-label="SSH network" className={`w-full rounded-md border ${uiStyle("border-border", "field-outline")} bg-transparent px-2.5 py-1.5 text-sm`} value={environmentForm.sshNetwork}
                         onChange={event => setEnvironmentForm(current => ({ ...current, sshNetwork: event.target.value === "tailscale" ? "tailscale" : "direct",
                           tailscaleConnectionId: "", tailscaleDeviceId: "", tailscaleAuthKeySecretId: "", sshHost: "", sshPrivateKey: "", sshPrivateKeySecretId: "", sshKnownHosts: "" }))}>
                         <option value="direct">Direct connection</option>
@@ -2357,7 +2334,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                   ) : null}
                   <Field label="Host" hint={environmentForm.sshNetwork === "tailscale" ? "Tailscale IP address or MagicDNS name of your machine." : "DNS name or IP address for the remote machine."}>
                     <input
-                      className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+                      className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm")}`}
                       type="text"
                       value={environmentForm.sshHost}
                       readOnly={environmentForm.sshNetwork === "tailscale" && Boolean(environmentForm.tailscaleConnectionId)}
@@ -2366,7 +2343,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                   </Field>
                   <Field label="Port" hint="Defaults to 22.">
                     <input
-                      className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+                      className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm")}`}
                       type="number"
                       min={1}
                       max={65535}
@@ -2376,7 +2353,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                   </Field>
                   <Field label="Username" hint="SSH username.">
                     <input
-                      className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+                      className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm")}`}
                       type="text"
                       value={environmentForm.sshUsername}
                       onChange={(e) => setEnvironmentForm((current) => ({ ...current, sshUsername: e.target.value }))}
@@ -2391,7 +2368,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                   */}
                   <Field label="Remote workspace path" hint="Absolute path that Paperclip will verify during SSH connection tests.">
                     <input
-                      className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+                      className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm")}`}
                       type="text"
                       placeholder="/Users/paperclip/workspace"
                       value={environmentForm.sshRemoteWorkspacePath}
@@ -2402,7 +2379,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                   <Field label="Private key" hint="Optional PEM private key. Leave blank to rely on the server's SSH agent or default keychain.">
                     <div className="space-y-2">
                       <select
-                        className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+                        className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm")}`}
                         value={environmentForm.sshPrivateKeySecretId}
                         onChange={(e) =>
                           setEnvironmentForm((current) => ({
@@ -2417,7 +2394,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                         ))}
                       </select>
                       <textarea
-                        className="h-32 w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-xs font-mono outline-none"
+                        className={`h-32 w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-xs font-mono outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-xs font-mono")}`}
                         value={environmentForm.sshPrivateKey}
                         disabled={!!environmentForm.sshPrivateKeySecretId}
                         onChange={(e) => setEnvironmentForm((current) => ({ ...current, sshPrivateKey: e.target.value }))}
@@ -2426,7 +2403,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                   </Field>
                   <Field label="Known hosts" hint="Optional known_hosts block used when strict host key checking is enabled.">
                     <textarea
-                      className="h-32 w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-xs font-mono outline-none"
+                      className={`h-32 w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-xs font-mono outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-xs font-mono")}`}
                       value={environmentForm.sshKnownHosts}
                       onChange={(e) => setEnvironmentForm((current) => ({ ...current, sshKnownHosts: e.target.value }))}
                     />
@@ -2458,7 +2435,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                 <div className="space-y-3">
                   <Field label="Provider" hint="Installed run-capable sandbox provider plugins appear here.">
                     <select
-                      className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+                      className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm")}`}
                       value={environmentForm.sandboxProvider}
                       onChange={(e) => {
                         const nextProviderKey = e.target.value;
@@ -2542,6 +2519,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                   value={environmentForm.envVars}
                   secrets={secrets ?? []}
                   onCreateSecret={async (name, value) => await createSecret.mutateAsync({ name, value })}
+                  onRotateSecret={async (secretId, value) => await rotateSecret.mutateAsync({ secretId, value })}
                   onChange={(env) =>
                     setEnvironmentForm((current) => ({ ...current, envVars: env ?? {} }))}
                   onDirtyChange={setEnvironmentVariablesDirty}
@@ -2554,7 +2532,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                 </div>
               ) : null}
               {draftEnvironmentProbeMutation.data ? (
-                <div className={draftEnvironmentProbeMutation.data.ok ? "text-xs text-green-600" : "text-xs text-destructive"}>
+                <div className={draftEnvironmentProbeMutation.data.ok ? uiStyle("text-xs text-green-600", "text-xs text-success") : "text-xs text-destructive"}>
                   {draftEnvironmentProbeMutation.data.summary}
                 </div>
               ) : null}
@@ -2572,7 +2550,10 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
             {environmentForm.driver !== "local" ? (
               <Button
                 variant="outline"
-                onClick={() => draftEnvironmentProbeMutation.mutate(flushEnvironmentForm())}
+                onClick={() => {
+                  const flushed = flushEnvironmentForm();
+                  if (flushed) draftEnvironmentProbeMutation.mutate(flushed);
+                }}
                 disabled={draftEnvironmentProbeMutation.isPending || !environmentFormValid || (environmentForm.driver === "ssh" && environmentForm.sshNetwork === "tailscale")}
                 title={environmentForm.driver === "ssh" && environmentForm.sshNetwork === "tailscale" ? "Save this environment, then test its connection from the list." : undefined}
               >
@@ -2580,7 +2561,10 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
               </Button>
             ) : null}
             <Button
-              onClick={() => environmentMutation.mutate(flushEnvironmentForm())}
+              onClick={() => {
+                const flushed = flushEnvironmentForm();
+                if (flushed) environmentMutation.mutate(flushed);
+              }}
               disabled={environmentMutation.isPending || !environmentFormValid}
             >
               {environmentMutation.isPending
@@ -2667,7 +2651,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                         <select
                           aria-label="Reassign agents to environment"
                           data-testid="environment-delete-reassign-select"
-                          className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm font-normal outline-none"
+                          className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm font-normal outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm font-normal")}`}
                           value={reassignEnvironmentTargetId}
                           onChange={(event) => setReassignEnvironmentTargetId(event.target.value)}
                         >

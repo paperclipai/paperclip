@@ -19,12 +19,12 @@ import { decodeAcpxRuntimeHandleState } from "acpx/runtime";
 import { describe, expect, it, vi } from "vitest";
 
 import type { VerifiedAcpxCommandLease } from "./installation-integrity.js";
-import { acpxSessionHandshakeTimeoutMs, claudeExitPlanModeProposal, openCodexAcpxRuntime, resetAbandonedBootstrapRecord } from "./acpx-runtime-adapter.js";
+import { acpxSessionHandshakeTimeoutMs, claudeExitPlanModeProposal, openQualifiedAcpxRuntime, resetAbandonedBootstrapRecord } from "./acpx-runtime-adapter.js";
 import { cursorInstructionBinding } from "./cursor-instructions.js";
 import { persistedAcpxTurnUsage } from "./usage-accounting.js";
 import { createAcpxCommandLeaseOwner } from "./command-lease-owner.js";
 import { resolveQualifiedAcpxProfile } from "./qualified-profiles.js";
-import type { AcpxRuntimePortOpenOptions } from "./runtime-host.js";
+import type { AcpxRuntimePortIdentity, AcpxRuntimePortOpenOptions } from "./runtime-host.js";
 
 const HANDLE: AcpRuntimeHandle = {
   sessionKey: "session-key",
@@ -44,7 +44,7 @@ describe("Codex ACPX runtime adapter", () => {
     vi.mocked(runtime.ensureSession).mockRejectedValue(rejection);
     const options = openOptions(fakeCommand());
     options.profile = { ...options.profile, agent: "claude" };
-    await expect(openCodexAcpxRuntime(options, { createRegistry: () => registry(), createStore: () => store(),
+    await expect(openQualifiedAcpxRuntime(options, { createRegistry: () => registry(), createStore: () => store(),
       createRuntime: () => runtime })).rejects.toMatchObject({
       code: "ACPX_SESSION_ENSURE_FAILED",
       providerFailure: { provider: "anthropic", category: "rate_limit", httpStatus: 429,
@@ -59,7 +59,7 @@ describe("Codex ACPX runtime adapter", () => {
     options.launchEnvironment = { ANTHROPIC_API_KEY: "fixture-anthropic-secret" };
     const rejection = new Error("Claude Code exited during startup for fixture-anthropic-secret (sk-ant-api03-fixtureprivate)");
     vi.mocked(runtime.ensureSession).mockRejectedValue(rejection);
-    const failure = await openCodexAcpxRuntime(options, { createRegistry: () => registry(), createStore: () => store(),
+    const failure = await openQualifiedAcpxRuntime(options, { createRegistry: () => registry(), createStore: () => store(),
       createRuntime: () => runtime }).catch((error: unknown) => error);
     expect(failure).toBe(rejection);
     expect(failure).toMatchObject({ code: "ACPX_SESSION_ENSURE_FAILED", providerFailure: { provider: "anthropic",
@@ -72,7 +72,7 @@ describe("Codex ACPX runtime adapter", () => {
     vi.mocked(runtime.ensureSession).mockRejectedValue(Object.assign(new Error(message), { code: -32000 }));
     const options = openOptions(fakeCommand());
     options.profile = { ...options.profile, agent: "claude" };
-    await expect(openCodexAcpxRuntime(options, { createRegistry: () => registry(), createStore: () => store(),
+    await expect(openQualifiedAcpxRuntime(options, { createRegistry: () => registry(), createStore: () => store(),
       createRuntime: () => runtime })).rejects.toMatchObject({ code: "ACPX_SESSION_ENSURE_FAILED",
       providerFailure: { category: "authentication", message, phase: "startup", retryability: "requires_action" } });
   });
@@ -81,7 +81,7 @@ describe("Codex ACPX runtime adapter", () => {
     vi.mocked(runtime.ensureSession).mockRejectedValue({ code: -32603, message: "Internal error", data: { errorKind: "billing_error" } });
     const options = openOptions(fakeCommand());
     options.profile = { ...options.profile, agent: "claude" };
-    await expect(openCodexAcpxRuntime(options, { createRegistry: () => registry(), createStore: () => store(),
+    await expect(openQualifiedAcpxRuntime(options, { createRegistry: () => registry(), createStore: () => store(),
       createRuntime: () => runtime })).rejects.toMatchObject({ code: "ACPX_SESSION_ENSURE_NON_ERROR",
       providerFailure: { category: "quota_exhausted", providerCode: "billing_error", phase: "startup" } });
   });
@@ -96,7 +96,7 @@ describe("Codex ACPX runtime adapter", () => {
     });
     const options = openOptions(fakeCommand());
     options.signal = controller.signal;
-    await expect(openCodexAcpxRuntime(options, { createRegistry: () => registry(), createStore: () => store(),
+    await expect(openQualifiedAcpxRuntime(options, { createRegistry: () => registry(), createStore: () => store(),
       createRuntime: () => runtime })).rejects.toBe(reason);
     await vi.waitFor(() => expect(rejection).toHaveProperty("code", "ACPX_SESSION_ENSURE_FAILED"));
     expect(rejection).not.toHaveProperty("providerFailure");
@@ -108,7 +108,7 @@ describe("Codex ACPX runtime adapter", () => {
     const options = openOptions({ spawn: () => child, close: async () => undefined });
     options.profile = { ...options.profile, agent: "claude" };
     options.claudeEffort = "high";
-    options.restoringSession = restoring;
+    options.resumeIdentity = restoring ? { acpxRecordId: options.providerSessionKey, backendSessionId: "backend-1", agentSessionId: "agent-1" } : undefined;
     options.refreshConsumedCommand = vi.fn(async () => undefined);
     let created!: AcpRuntimeOptions;
     const spawnProvider = () => created.spawnAgent!({ command: "ignored", args: [], options: {} });
@@ -124,7 +124,7 @@ describe("Codex ACPX runtime adapter", () => {
       guard("outbound", { id: 1, method: "session/set_config_option", params: { sessionId: "backend-1", configId: input.key, value: input.value } });
       guard("inbound", { id: 1, result: { configOptions: [{ id: "effort", currentValue: input.value }] } });
     });
-    const port = await openCodexAcpxRuntime(options, {
+    const port = await openQualifiedAcpxRuntime(options, {
       createRegistry: () => registry(), createStore: () => store(), createRuntime: value => { created = value; return runtime; },
       awaitProviderOwnership: providerOwnershipEstablished,
       awaitProviderExit: providerOwnershipEstablished,
@@ -136,13 +136,116 @@ describe("Codex ACPX runtime adapter", () => {
     expect(runtime.startTurn).not.toHaveBeenCalled();
     await port.close({ reason: "test complete" });
   });
+  it.each([false, true])("skips redundant Claude effort and plan-mode setConfigOption RPCs when ensureSession confirms them and emits bootstrap spans (restoring=%s)", async restoring => {
+    const runtime = fakeRuntime();
+    const child = fakeChild();
+    const spans: Array<{ name: string; startOffsetMs: number; durationMs: number }> = [];
+    const options = openOptions({ spawn: () => child, close: async () => undefined });
+    options.profile = { ...options.profile, agent: "claude" };
+    options.claudeEffort = "high";
+    options.readOnly = true;
+    options.resumeIdentity = restoring ? { acpxRecordId: options.providerSessionKey, backendSessionId: "backend-1", agentSessionId: "agent-1" } : undefined;
+    options.onBootstrapSpan = span => { spans.push(span); };
+    let created!: AcpRuntimeOptions;
+    let activeGuard!: (direction: "inbound" | "outbound", message: unknown) => void;
+    vi.mocked(runtime.ensureSession).mockImplementation(async () => {
+      created.spawnAgent!({ command: "ignored", args: [], options: {} });
+      activeGuard = created.protocolGuardFactory!();
+      const sendBoth = (direction: "inbound" | "outbound", message: Parameters<NonNullable<AcpRuntimeOptions["onAcpMessage"]>>[1]) => {
+        created.onAcpMessage?.(direction, message);
+        activeGuard(direction, message);
+      };
+      sendBoth("outbound", { jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+      sendBoth("inbound", { jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } });
+      const method = restoring ? "session/resume" : "session/new";
+      sendBoth("outbound", { jsonrpc: "2.0", id: 2, method, params: restoring ? { sessionId: "backend-1" } : {} });
+      sendBoth("inbound", {
+        jsonrpc: "2.0",
+        id: 2,
+        result: {
+          ...(restoring ? {} : { sessionId: "backend-1" }),
+          modes: { currentModeId: "plan" },
+          configOptions: [
+            { id: "effort", currentValue: "high" },
+            { id: "mode", currentValue: "plan" },
+          ],
+        },
+      });
+      return HANDLE;
+    });
+    const port = await openQualifiedAcpxRuntime(options, {
+      createRegistry: () => registry(), createStore: () => store(), createRuntime: value => { created = value; return runtime; },
+      awaitProviderOwnership: providerOwnershipEstablished,
+      awaitProviderExit: providerOwnershipEstablished,
+    });
+    expect(runtime.setConfigOption).not.toHaveBeenCalled();
+    expect(await port.identity()).toMatchObject({ claudeEffort: "high" });
+    expect(spans.map(span => span.name)).toEqual([
+      "acpx.initialize",
+      "acpx.session_open",
+      "acpx.ensure_session",
+      "acpx.lifetime_ownership",
+    ]);
+    for (const span of spans) {
+      expect(Number.isFinite(span.startOffsetMs) && span.startOffsetMs >= 0).toBe(true);
+      expect(Number.isFinite(span.durationMs) && span.durationMs >= 0).toBe(true);
+    }
+    expect(() => activeGuard("inbound", {
+      method: "session/update",
+      params: { sessionId: "backend-1", update: { sessionUpdate: "config_option_update", configOptions: [{ id: "effort", currentValue: "default" }] } },
+    })).toThrow("drifted");
+    await port.close({ reason: "test complete" });
+  });
+  it.each([
+    { label: "modes disagrees with configOptions", configMode: "plan", reportedMode: "default", drift: false },
+    { label: "configOptions disagrees with modes", configMode: "default", reportedMode: "plan", drift: false },
+    { label: "current_mode_update drifts before ensureSession returns", configMode: "plan", reportedMode: "plan", drift: true },
+  ])("still sends Claude plan-mode setConfigOption when $label", async ({ configMode, reportedMode, drift }) => {
+    const runtime = fakeRuntime();
+    const child = fakeChild();
+    const spans: Array<{ name: string; startOffsetMs: number; durationMs: number }> = [];
+    const options = openOptions({ spawn: () => child, close: async () => undefined });
+    options.profile = { ...options.profile, agent: "claude" };
+    options.readOnly = true;
+    options.onBootstrapSpan = span => { spans.push(span); };
+    let created!: AcpRuntimeOptions;
+    vi.mocked(runtime.ensureSession).mockImplementation(async () => {
+      created.spawnAgent!({ command: "ignored", args: [], options: {} });
+      created.onAcpMessage?.("outbound", { jsonrpc: "2.0", id: 1, method: "session/new", params: {} });
+      created.onAcpMessage?.("inbound", {
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          sessionId: "backend-1",
+          modes: { currentModeId: reportedMode },
+          configOptions: [{ id: "mode", currentValue: configMode }],
+        },
+      });
+      if (drift) {
+        created.onAcpMessage?.("inbound", {
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId: "backend-1", update: { sessionUpdate: "current_mode_update", currentModeId: "default" } },
+        });
+      }
+      return HANDLE;
+    });
+    const port = await openQualifiedAcpxRuntime(options, {
+      createRegistry: () => registry(), createStore: () => store(), createRuntime: value => { created = value; return runtime; },
+      awaitProviderOwnership: providerOwnershipEstablished,
+      awaitProviderExit: providerOwnershipEstablished,
+    });
+    expect(runtime.setConfigOption).toHaveBeenCalledExactlyOnceWith({ handle: HANDLE, key: "mode", value: "plan" });
+    expect(spans.map(span => span.name)).toContain("acpx.plan_mode");
+    await port.close({ reason: "test complete" });
+  });
   it.each([false, true])("acknowledges configured Grok effort before admission (restoring=%s)", async restoring => {
     const runtime = Object.assign(fakeRuntime(), { requestExtension: vi.fn(async () => ({})) });
     const child = fakeChild();
     const options = openOptions({ spawn: () => child, close: async () => undefined });
     options.profile = resolveQualifiedAcpxProfile("grok", "grok-4.7");
     options.grokEffort = "high";
-    options.restoringSession = restoring;
+    options.resumeIdentity = restoring ? { acpxRecordId: options.providerSessionKey, backendSessionId: "backend-1", agentSessionId: "agent-1" } : undefined;
     options.refreshConsumedCommand = vi.fn(async () => undefined);
     let created!: AcpRuntimeOptions;
     const spawnProvider = () => created.spawnAgent!({ command: "ignored", args: [], options: {} });
@@ -160,7 +263,7 @@ describe("Codex ACPX runtime adapter", () => {
     runtime.requestExtension.mockImplementation(async () => {
       spawnProvider(); acknowledge(); return {};
     });
-    const port = await openCodexAcpxRuntime(options, {
+    const port = await openQualifiedAcpxRuntime(options, {
       createRegistry: () => registry(), createStore: () => store(), createRuntime: value => { created = value; return runtime; },
       awaitProviderOwnership: providerOwnershipEstablished,
       awaitProviderExit: providerOwnershipEstablished,
@@ -205,11 +308,11 @@ describe("Codex ACPX runtime adapter", () => {
         PAPERCLIP_RUNNER_HOME_MODE: "preconfigured", ANTHROPIC_API_KEY: "local-fixture-only",
         ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}`, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
     };
-    let port: Awaited<ReturnType<typeof openCodexAcpxRuntime>> | undefined;
+    let port: Awaited<ReturnType<typeof openQualifiedAcpxRuntime>> | undefined;
     const priorSettingsFlag = process.env.ACPX_CLAUDE_INCLUDE_USER_SETTINGS;
     process.env.ACPX_CLAUDE_INCLUDE_USER_SETTINGS = "1";
     try {
-      port = await openCodexAcpxRuntime(options, {
+      port = await openQualifiedAcpxRuntime(options, {
         // This test exercises ACP/model admission; lifetime-fence tests are separate.
         awaitProviderOwnership: async () => undefined,
         awaitProviderExit: child => new Promise<void>(resolve => child.once("exit", () => resolve())),
@@ -241,7 +344,7 @@ describe("Codex ACPX runtime adapter", () => {
     const options = openOptions(command);
     options.profile = { ...options.profile, agent: "claude" };
     options.permissionMode = "approve-all";
-    const port = await openCodexAcpxRuntime(options, {
+    const port = await openQualifiedAcpxRuntime(options, {
       createRegistry: () => registry(), createStore: () => store(),
       awaitProviderOwnership: providerOwnershipEstablished, awaitProviderExit: () => providerExit,
       createRuntime: value => { created = value; return runtimeWithProvider(runtime, value); },
@@ -283,7 +386,7 @@ describe("Codex ACPX runtime adapter", () => {
     const createRuntime = vi.fn();
     const options = openOptions(fakeCommand());
     options.launchEnvironment = { HOME: "/users/executor", PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" };
-    await expect(openCodexAcpxRuntime(options, { createRuntime })).rejects.toThrow("cannot protect Runner state");
+    await expect(openQualifiedAcpxRuntime(options, { createRuntime })).rejects.toThrow("cannot protect Runner state");
     expect(createRuntime).not.toHaveBeenCalled();
   });
 
@@ -301,7 +404,7 @@ describe("Codex ACPX runtime adapter", () => {
     const options = openOptions(command);
     options.profile = { ...options.profile, agent: "copilot" };
     options.permissionMode = "approve-paperclip";
-    const port = await openCodexAcpxRuntime(options, {
+    const port = await openQualifiedAcpxRuntime(options, {
       createRegistry: () => registry(), createStore: () => store(),
       awaitProviderOwnership: providerOwnershipEstablished,
       awaitProviderExit: () => providerExit,
@@ -351,7 +454,7 @@ describe("Codex ACPX runtime adapter", () => {
     const options = openOptions(command);
     options.profile = { ...options.profile, agent: "copilot" };
     options.permissionMode = "approve-paperclip";
-    const port = await openCodexAcpxRuntime(options, {
+    const port = await openQualifiedAcpxRuntime(options, {
       createRegistry: () => registry(), createStore: () => store(),
       awaitProviderOwnership: providerOwnershipEstablished,
       awaitProviderExit: () => providerExit,
@@ -400,7 +503,7 @@ describe("Codex ACPX runtime adapter", () => {
     const options = openOptions(command);
     options.profile = { ...options.profile, agent: "copilot" };
     options.permissionMode = "approve-paperclip";
-    const port = await openCodexAcpxRuntime(options, {
+    const port = await openQualifiedAcpxRuntime(options, {
       createRegistry: () => registry(), createStore: () => store(),
       awaitProviderOwnership: providerOwnershipEstablished, awaitProviderExit: () => providerExit,
       createRuntime: value => { created = value; return runtimeWithProvider(runtime, value); },
@@ -428,7 +531,7 @@ describe("Codex ACPX runtime adapter", () => {
       let created!: AcpRuntimeOptions;
       const options = openOptions(fakeCommand());
       options.profile = { ...options.profile, agent };
-      const port = await openCodexAcpxRuntime(options, {
+      const port = await openQualifiedAcpxRuntime(options, {
         createRegistry: () => registry(), createStore: () => store(), createRuntime: value => { created = value; return runtime; },
       });
       // Copilot no longer needs a patched ACPX admission hook; Grok keeps one
@@ -460,7 +563,7 @@ describe("Codex ACPX runtime adapter", () => {
     let created!: AcpRuntimeOptions;
     const options = openOptions(fakeCommand());
     options.profile = { ...options.profile, agent: "copilot" };
-    const port = await openCodexAcpxRuntime(options, {
+    const port = await openQualifiedAcpxRuntime(options, {
       createRegistry: () => registry(), createStore: () => store(), createRuntime: value => { created = value; return runtime; },
     });
     created.onAcpMessage!("inbound", { jsonrpc: "2.0", method: "session/update", params: { sessionId: "backend-1", update: {
@@ -475,34 +578,51 @@ describe("Codex ACPX runtime adapter", () => {
       .toThrow(expect.objectContaining({ code: "COPILOT_DETACHED_WORK_UNSUPPORTED" }));
     await port.close({ reason: "test complete" });
   });
-  it.each(["claude"] as const)("rejects approvals without a workflow in preconfigured %s sessions", async (agent) => {
+  it.each(["claude"] as const)("honors approve-all in preconfigured %s sessions while keeping session and plan fences", async (agent) => {
+    const pending = pendingExtensionTurn("preconfigured-turn");
     const runtime = fakeRuntime();
     runtime.setMode = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(runtime.startTurn).mockReturnValue(pending.turn);
     let created!: AcpRuntimeOptions;
     const options = openOptions(fakeCommand());
     options.profile = { ...options.profile, agent };
     options.permissionMode = "approve-all";
+    options.permissionPolicy = { defaultAction: "approve" };
     options.launchEnvironment = { HOME: "/users/executor", PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" };
     options.mcpServers = [
       { name: "paperclip_runner_fixture", url: "http://127.0.0.1:3211/mcp", bearerToken: "runner-fixture", runnerOwned: true },
       { name: "paperclip", url: "http://127.0.0.1:3212/mcp", bearerToken: "external-fixture", runnerOwned: false },
     ];
-    const port = await openCodexAcpxRuntime(options, {
+    const port = await openQualifiedAcpxRuntime(options, {
       createRegistry: () => registry(), createStore: () => store(), createRuntime: value => { created = value; return runtime; },
     });
     const sessionOptions = vi.mocked(runtime.ensureSession).mock.calls[0]?.[0].sessionOptions;
-    if (agent === "claude") expect(sessionOptions?.allowedTools).toEqual(["mcp__paperclip_runner_fixture__*"]);
-    else expect(sessionOptions?.allowedTools).toBeUndefined();
-    expect(created.nonInteractivePermissions).toBe("deny");
-    expect(created.permissionPolicy).toMatchObject({ defaultAction: "deny", autoApprove: undefined, escalate: undefined });
+    expect(sessionOptions?.allowedTools).toEqual(["mcp__paperclip_runner_fixture__*"]);
+    expect(created.nonInteractivePermissions).toBe("fail");
+    expect(created.permissionPolicy).toMatchObject({ defaultAction: "approve", autoApprove: undefined, escalate: undefined });
     expect(spawnedAgentEnvironment(created, options.command)!.PAPERCLIP_ACPX_ISOLATED_CONTEXT).toBeUndefined();
-    if (agent === "claude") expect(spawnedAgentEnvironment(created, options.command)).toMatchObject({
+    expect(spawnedAgentEnvironment(created, options.command)).toMatchObject({
       ANTHROPIC_MODEL: options.profile.reportedModelId, ANTHROPIC_CUSTOM_MODEL_OPTION: options.profile.reportedModelId,
     });
-    else expect(spawnedAgentEnvironment(created, options.command)!.ANTHROPIC_CUSTOM_MODEL_OPTION).toBeUndefined();
-    await expect(created.onPermissionRequest!({ sessionId: "backend-1", raw: {}, inferredKind: "execute" } as never,
-      { signal: new AbortController().signal })).resolves.toEqual({ outcome: "reject_once" });
+    const onPlanProposal = vi.fn();
+    const turn = port.startTurn({ text: "Run curl", requestId: "preconfigured-turn", onPlanProposal });
+    await turn.promptStarted;
+    const signal = new AbortController().signal;
+    await expect(created.onPermissionRequest!({ sessionId: "backend-1", raw: { sessionId: "backend-1" }, inferredKind: "execute" } as never,
+      { signal })).resolves.toEqual({ outcome: "allow_once" });
+    await expect(created.onPermissionRequest!({ sessionId: "forged", raw: { sessionId: "forged" }, inferredKind: "execute" } as never,
+      { signal })).resolves.toEqual({ outcome: "reject_once" });
+    await expect(created.onPermissionRequest!({
+      sessionId: "backend-1",
+      raw: { sessionId: "backend-1", toolCall: { toolCallId: "toolu_plan", title: "Approve Plan", kind: "switch_mode", rawInput: { plan: "# Plan" } } },
+      inferredKind: "other",
+    } as never, { signal })).resolves.toEqual({ outcome: "reject_once" });
+    expect(onPlanProposal).toHaveBeenCalledWith({ markdown: "# Plan", toolCallId: "toolu_plan" });
     expect(runtime.setMode).not.toHaveBeenCalled();
+    pending.settle();
+    await turn.result;
+    await expect(created.onPermissionRequest!({ sessionId: "backend-1", raw: { sessionId: "backend-1" }, inferredKind: "execute" } as never,
+      { signal })).resolves.toEqual({ outcome: "cancel" });
     await port.close({ reason: "verified" });
   });
 
@@ -511,7 +631,7 @@ describe("Codex ACPX runtime adapter", () => {
     const runtime = fakeRuntime(); vi.mocked(runtime.startTurn).mockReturnValue(pending.turn);
     let created!: AcpRuntimeOptions;
     const options = openOptions(fakeCommand());
-    const port = await openCodexAcpxRuntime(options, {
+    const port = await openQualifiedAcpxRuntime(options, {
       createRegistry: () => registry(), createStore: () => store(), createRuntime: (value) => { created = value; return runtime; },
     });
     const handler = vi.fn(async () => ({ outcome: "allow_once" as const }));
@@ -535,7 +655,7 @@ describe("Codex ACPX runtime adapter", () => {
     const runtime = fakeRuntime(); vi.mocked(runtime.startTurn).mockReturnValue(pending.turn);
     let created!: AcpRuntimeOptions;
     const options = openOptions(fakeCommand());
-    const port = await openCodexAcpxRuntime(options, {
+    const port = await openQualifiedAcpxRuntime(options, {
       createRegistry: () => registry(), createStore: () => store(), createRuntime: value => { created = value; return runtime; },
     });
     let callbackSignal!: AbortSignal;
@@ -572,7 +692,7 @@ describe("Codex ACPX runtime adapter", () => {
     const runtime = fakeRuntime();
     const options = openOptions(fakeCommand());
     options.profile = { ...options.profile, agent: "cursor" };
-    await expect(openCodexAcpxRuntime(options, {
+    await expect(openQualifiedAcpxRuntime(options, {
       createRegistry: () => registry(), createStore: () => store(), createRuntime: () => runtime,
     })).rejects.toThrow("Cursor instruction admission failed");
     expect(runtime.startTurn).not.toHaveBeenCalled();
@@ -592,7 +712,7 @@ describe("Codex ACPX runtime adapter", () => {
       } } } });
       if (mode === "unsupported") throw new Error("Exact model unsupported");
     });
-    const opening = openCodexAcpxRuntime(options, {
+    const opening = openQualifiedAcpxRuntime(options, {
       createRegistry: () => registry(), createStore: () => store(), createRuntime: value => { created = value; return runtime; },
     });
     if (mode === "valid") {
@@ -620,7 +740,7 @@ describe("Codex ACPX runtime adapter", () => {
       guard("outbound", { id: 1, method: "session/set_config_option", params: { sessionId: "backend-1", configId: input.key, value: input.value } });
       guard("inbound", { id: 1, result: { configOptions: configs(input.key === "mode" ? selected : "agent") } });
     });
-    const port = await openCodexAcpxRuntime(options, {
+    const port = await openQualifiedAcpxRuntime(options, {
       createRegistry: () => registry(), createStore: () => store(), createRuntime: value => { created = value; return runtime; },
     });
     expect(vi.mocked(runtime.setConfigOption!).mock.calls.map(([call]) => [call.key, call.value])).toEqual([["model", options.profile.reportedModelId], ["mode", selected]]);
@@ -639,7 +759,7 @@ describe("Codex ACPX runtime adapter", () => {
     const options = openOptions(fakeCommand());
     options.profile = { ...options.profile, agent: "cursor" };
     options.clientCapabilities = { _meta: { cursor: { test: true } } };
-    const port = await openCodexAcpxRuntime(options, {
+    const port = await openQualifiedAcpxRuntime(options, {
       createRegistry: () => registry(), createStore: () => store(),
       createRuntime: (value) => {
         created = value;
@@ -702,7 +822,7 @@ describe("Codex ACPX runtime adapter", () => {
       guard("outbound", { id: 1, method: "session/set_config_option", params: { sessionId: "backend-1", configId: input.key, value: input.value } });
       guard("inbound", { id: 1, result: { configOptions: [{ id: "thought_level", currentValue: "low" }] } });
     });
-    const port = await openCodexAcpxRuntime(options, {
+    const port = await openQualifiedAcpxRuntime(options, {
       createRegistry: () => registry(), createStore: () => store(),
       createRuntime: (value) => { created = value; return runtime; },
     });
@@ -735,7 +855,7 @@ describe("Codex ACPX runtime adapter", () => {
     let created!: AcpRuntimeOptions;
     const baseRecord = { acpxRecordId: "record-1", acpSessionId: "backend-1", cwd: "/workspace",
       agentCapabilities: { loadSession: true, _meta: { vendor: { kept: true } } } } as unknown as AcpSessionRecord;
-    const port = await openCodexAcpxRuntime(openOptions(fakeCommand()), {
+    const port = await openQualifiedAcpxRuntime(openOptions(fakeCommand()), {
       createRegistry: () => registry(),
       createStore: () => ({ load: vi.fn(), save: vi.fn(async (record: AcpSessionRecord) => { saved.push(structuredClone(record)); }) }),
       createRuntime: (value) => { created = value; return fakeRuntime(); },
@@ -767,7 +887,7 @@ describe("Codex ACPX runtime adapter", () => {
       guard("outbound", { id: 1, method: "session/set_config_option", params: { sessionId: "backend-1", configId: input.key, value: input.value } });
       guard("inbound", { id: 1, result: { configOptions: [{ id: "thought_level", currentValue: "low" }] } });
     });
-    const restoredPort = await openCodexAcpxRuntime(piOptions, {
+    const restoredPort = await openQualifiedAcpxRuntime(piOptions, {
       createRegistry: () => registry(),
       createStore: () => ({ load: vi.fn(async () => structuredClone(record)), save: vi.fn() }),
       createRuntime: (value) => { restored = value; return piRuntime; },
@@ -793,7 +913,7 @@ describe("Codex ACPX runtime adapter", () => {
       let created!: AcpRuntimeOptions;
       const options = openOptions(fakeCommand());
       options.stateDirectory = stateDirectory;
-      const port = await openCodexAcpxRuntime(options, {
+      const port = await openQualifiedAcpxRuntime(options, {
         createRegistry: () => registry(),
         createStore: () => ({ load: vi.fn(async () => structuredClone(parsed)), save: vi.fn(async (record: AcpSessionRecord) => { saves.push(structuredClone(record)); }) }),
         createRuntime: (value) => { created = value; return fakeRuntime(); },
@@ -812,7 +932,7 @@ describe("Codex ACPX runtime adapter", () => {
   it("does not grant steering to Copilot or Cursor when an untrusted initialize result claims Pi support", async () => {
     const options = openOptions(fakeCommand()); options.profile = { ...options.profile, agent: "copilot" };
     const runtime = fakeRuntime();
-    const port = await openCodexAcpxRuntime(options, {
+    const port = await openQualifiedAcpxRuntime(options, {
       createRegistry: () => registry(), createStore: () => store(),
       createRuntime: (created) => {
         initializeOverWire(created, { agentCapabilities: { _meta: { paperclipPi: { version: 1, steering: true, queuedFollowUp: true } } } });
@@ -826,7 +946,7 @@ describe("Codex ACPX runtime adapter", () => {
     const options = openOptions(fakeCommand());
     options.profile = { ...options.profile, agent: "claude" };
     let runtimeOptions: AcpRuntimeOptions | undefined;
-    const port = await openCodexAcpxRuntime(options, {
+    const port = await openQualifiedAcpxRuntime(options, {
       createRegistry: () => registry(), createStore: () => store(),
       createRuntime: (created) => { runtimeOptions = created; return fakeRuntime(); },
     });
@@ -856,7 +976,7 @@ describe("Codex ACPX runtime adapter", () => {
     const options = openOptions(fakeCommand());
     options.profile = { ...options.profile, agent: "claude" };
     let runtimeOptions: AcpRuntimeOptions | undefined;
-    const port = await openCodexAcpxRuntime(options, {
+    const port = await openQualifiedAcpxRuntime(options, {
       createRegistry: () => registry(), createStore: () => store(),
       createRuntime: (created) => { runtimeOptions = created; return fakeRuntime(); },
     });
@@ -886,7 +1006,7 @@ describe("Codex ACPX runtime adapter", () => {
     const options = openOptions(fakeCommand());
     options.profile = { ...options.profile, agent: "claude" };
     let runtimeOptions: AcpRuntimeOptions | undefined;
-    const port = await openCodexAcpxRuntime(options, {
+    const port = await openQualifiedAcpxRuntime(options, {
       createRegistry: () => registry(), createStore: () => store(),
       createRuntime: (created) => { runtimeOptions = created; return fakeRuntime(); },
     });
@@ -943,7 +1063,7 @@ describe("Codex ACPX runtime adapter", () => {
     });
     const options = openOptions(fakeCommand());
     options.permissionMode = permissionMode;
-    const port = await openCodexAcpxRuntime(options, {
+    const port = await openQualifiedAcpxRuntime(options, {
       createRegistry: () => registry(),
       createStore: () => store(),
       createRuntime: (created) => { runtimeOptions = created; return runtime; },
@@ -971,7 +1091,7 @@ describe("Codex ACPX runtime adapter", () => {
       events: { async *[Symbol.asyncIterator]() {} }, result: Promise.resolve(result),
       cancel: vi.fn(), closeStream: vi.fn(),
     });
-    const port = await openCodexAcpxRuntime(openOptions(fakeCommand()), {
+    const port = await openQualifiedAcpxRuntime(openOptions(fakeCommand()), {
       createRegistry: () => registry(), createStore: () => store(), createRuntime: () => runtime,
     });
     try {
@@ -993,7 +1113,7 @@ describe("Codex ACPX runtime adapter", () => {
     const retainFailedAdmissionCleanup = vi.fn();
 
     await expect(
-      openCodexAcpxRuntime(
+      openQualifiedAcpxRuntime(
         {
           ...openOptions(command),
           signal: controller.signal,
@@ -1015,7 +1135,7 @@ describe("Codex ACPX runtime adapter", () => {
     const runtime = fakeRuntime();
     let runtimeOptions: AcpRuntimeOptions | undefined;
     const command = fakeCommand();
-    const port = await openCodexAcpxRuntime(openOptions(command), {
+    const port = await openQualifiedAcpxRuntime(openOptions(command), {
       createRegistry: ({ overrides }) => {
         expect(overrides).toEqual({
           codex: ["paperclip-verified-acpx-command"],
@@ -1068,7 +1188,7 @@ describe("Codex ACPX runtime adapter", () => {
       options.profile = resolveQualifiedAcpxProfile(agent, model);
       options.launchEnvironment = { PATH: "/verified/bin" };
 
-      await openCodexAcpxRuntime(options, {
+      await openQualifiedAcpxRuntime(options, {
         createRegistry: ({ overrides }) => {
           expect(overrides).toEqual({
             [agent]: [agent === "claude" ? "/paperclip-verified/claude-agent-acp" : "paperclip-verified-acpx-command"],
@@ -1107,7 +1227,7 @@ describe("Codex ACPX runtime adapter", () => {
         bearerToken: "bridge-secret", runnerOwned: binding === "runner-owned",
       }];
       let runtimeOptions: AcpRuntimeOptions | undefined;
-      await openCodexAcpxRuntime(options, {
+      await openQualifiedAcpxRuntime(options, {
         createRegistry: () => registry(),
         createStore: () => store(),
         createRuntime: (created) => {
@@ -1118,9 +1238,48 @@ describe("Codex ACPX runtime adapter", () => {
       expect(spawnedAgentEnvironment(runtimeOptions, options.command)).toEqual({
         PAPERCLIP_ACPX_ISOLATED_CONTEXT: "1",
         PAPERCLIP_ACPX_TASK_TOOL_BRIDGE_URL: binding === "runner-owned" ? "http://127.0.0.1:3210/mcp" : "",
+        ...(binding === "absent" ? {} : { PAPERCLIP_ACPX_MCP_BEARER_0: "bridge-secret" }),
       });
     },
   );
+
+  it("keeps Claude MCP bearer tokens out of the CLI argv and in the launch environment", async () => {
+    const options = openOptions(fakeCommand());
+    options.profile = resolveQualifiedAcpxProfile("claude", "claude-sonnet-5");
+    options.mcpServers = [
+      { name: "desktop", command: "/bin/desktop-mcp", args: ["mcp"], env: { HOME: "/runtime/home" }, runnerOwned: false },
+      { name: "paperclip", url: "http://127.0.0.1:3210/mcp", bearerToken: "bridge-secret", runnerOwned: true },
+      { name: "connector", url: "https://connector.invalid/mcp", bearerToken: "connector-secret", runnerOwned: false },
+    ];
+    let runtimeOptions: AcpRuntimeOptions | undefined;
+    await openQualifiedAcpxRuntime(options, {
+      createRegistry: () => registry(),
+      createStore: () => store(),
+      createRuntime: (created) => {
+        runtimeOptions = created;
+        return fakeRuntime();
+      },
+    });
+    const projected = JSON.stringify(runtimeOptions?.mcpServers);
+    expect(projected).not.toContain("bridge-secret");
+    expect(projected).not.toContain("connector-secret");
+    expect(runtimeOptions?.mcpServers).toEqual([
+      { name: "desktop", command: "/bin/desktop-mcp", args: ["mcp"], env: [{ name: "HOME", value: "/runtime/home" }] },
+      {
+        type: "http", name: "paperclip", url: "http://127.0.0.1:3210/mcp",
+        headers: [{ name: "Authorization", value: "Bearer ${PAPERCLIP_ACPX_MCP_BEARER_1}" }],
+      },
+      {
+        type: "http", name: "connector", url: "https://connector.invalid/mcp",
+        headers: [{ name: "Authorization", value: "Bearer ${PAPERCLIP_ACPX_MCP_BEARER_2}" }],
+      },
+    ]);
+    expect(spawnedAgentEnvironment(runtimeOptions, options.command)).toMatchObject({
+      PAPERCLIP_ACPX_MCP_BEARER_1: "bridge-secret",
+      PAPERCLIP_ACPX_MCP_BEARER_2: "connector-secret",
+    });
+    expect(spawnedAgentEnvironment(runtimeOptions, options.command)).not.toHaveProperty("PAPERCLIP_ACPX_MCP_BEARER_0");
+  });
 
   it("launches only through the verified command lease", async () => {
     const runtime = fakeRuntime();
@@ -1128,7 +1287,7 @@ describe("Codex ACPX runtime adapter", () => {
     const child = fakeChild();
     vi.mocked(command.spawn).mockReturnValue(child);
     const spawnOptions = { cwd: "/runtime/spawn" };
-    await openCodexAcpxRuntime(openOptions(command), {
+    await openQualifiedAcpxRuntime(openOptions(command), {
       createRegistry: () => registry(),
       createStore: () => store(),
       awaitProviderOwnership: providerOwnershipEstablished,
@@ -1165,7 +1324,7 @@ describe("Codex ACPX runtime adapter", () => {
     const assertWorkspaceHeld = vi.fn(() => {
       throw workspaceSubstituted;
     });
-    await openCodexAcpxRuntime(
+    await openQualifiedAcpxRuntime(
       { ...openOptions(command), assertWorkspaceHeld },
       {
         createRegistry: () => registry(),
@@ -1194,7 +1353,7 @@ describe("Codex ACPX runtime adapter", () => {
     let created!: AcpRuntimeOptions;
     const options = openOptions(fakeCommand());
     options.profile = { ...options.profile, agent: "grok" };
-    const port = await openCodexAcpxRuntime(options, { createRegistry: () => registry(), createStore: () => durableStore,
+    const port = await openQualifiedAcpxRuntime(options, { createRegistry: () => registry(), createStore: () => durableStore,
       createRuntime: value => { created = value; return runtime; } });
     let sequence = 0;
     vi.mocked(runtime.startTurn).mockImplementation(input => {
@@ -1228,7 +1387,7 @@ describe("Codex ACPX runtime adapter", () => {
   it("journals a turn before provider work and its prompt dispatch before the prompt write", async () => {
     const runtime = fakeRuntime();
     let created!: AcpRuntimeOptions;
-    const port = await openCodexAcpxRuntime(openOptions(fakeCommand()), { createRegistry: () => registry(), createStore: () => store(),
+    const port = await openQualifiedAcpxRuntime(openOptions(fakeCommand()), { createRegistry: () => registry(), createStore: () => store(),
       createRuntime: value => { created = value; return runtime; } });
     const order: string[] = [];
     const journal = {
@@ -1256,7 +1415,7 @@ describe("Codex ACPX runtime adapter", () => {
   it("runs a turn unjournaled when its start cannot be journaled", async () => {
     const runtime = fakeRuntime();
     let created!: AcpRuntimeOptions;
-    const port = await openCodexAcpxRuntime(openOptions(fakeCommand()), { createRegistry: () => registry(), createStore: () => store(),
+    const port = await openQualifiedAcpxRuntime(openOptions(fakeCommand()), { createRegistry: () => registry(), createStore: () => store(),
       createRuntime: value => { created = value; return runtime; } });
     const pending = pendingExtensionTurn("unjournaled-start");
     vi.mocked(runtime.startTurn).mockImplementation(() => pending.turn);
@@ -1274,7 +1433,7 @@ describe("Codex ACPX runtime adapter", () => {
   it("aborts the prompt write when its dispatch cannot be journaled", async () => {
     const runtime = fakeRuntime();
     let created!: AcpRuntimeOptions;
-    const port = await openCodexAcpxRuntime(openOptions(fakeCommand()), { createRegistry: () => registry(), createStore: () => store(),
+    const port = await openQualifiedAcpxRuntime(openOptions(fakeCommand()), { createRegistry: () => registry(), createStore: () => store(),
       createRuntime: value => { created = value; return runtime; } });
     const pending = pendingExtensionTurn("unjournaled-turn");
     vi.mocked(runtime.startTurn).mockImplementation(() => pending.turn);
@@ -1302,7 +1461,7 @@ describe("Codex ACPX runtime adapter", () => {
     const result = new Promise<{ status: "completed" }>(resolve => { settle = resolve; });
     const options = openOptions(fakeCommand());
     options.profile = { ...options.profile, agent: "grok" };
-    const port = await openCodexAcpxRuntime(options, { createRegistry: () => registry(), createStore: () => durableStore,
+    const port = await openQualifiedAcpxRuntime(options, { createRegistry: () => registry(), createStore: () => durableStore,
       createRuntime: value => { created = value; return runtime; } });
     vi.mocked(runtime.startTurn).mockImplementation(input => {
       durableRecord.lastRequestId = input.requestId;
@@ -1352,7 +1511,7 @@ describe("Codex ACPX runtime adapter", () => {
       load: vi.fn(async () => structuredClone(durableRecord)),
       save: vi.fn(),
     };
-    const port = await openCodexAcpxRuntime(openOptions(fakeCommand()), {
+    const port = await openQualifiedAcpxRuntime(openOptions(fakeCommand()), {
       createRegistry: () => registry(),
       createStore: () => durableStore,
       createRuntime: () => runtime,
@@ -1398,7 +1557,7 @@ describe("Codex ACPX runtime adapter", () => {
       const child = fakeChild();
       const command = fakeCommand();
       vi.mocked(command.spawn).mockReturnValue(child);
-      const port = await openCodexAcpxRuntime(openOptions(command), {
+      const port = await openQualifiedAcpxRuntime(openOptions(command), {
         createRegistry: () => registry(),
         createStore: () => store(),
         awaitProviderOwnership: providerOwnershipEstablished,
@@ -1445,7 +1604,7 @@ describe("Codex ACPX runtime adapter", () => {
       const child = fakeChild();
       const command = fakeCommand();
       vi.mocked(command.spawn).mockReturnValue(child);
-      const port = await openCodexAcpxRuntime(openOptions(command), {
+      const port = await openQualifiedAcpxRuntime(openOptions(command), {
         createRegistry: () => registry(),
         createStore: () => store(),
         awaitProviderOwnership: providerOwnershipEstablished,
@@ -1497,7 +1656,7 @@ describe("Codex ACPX runtime adapter", () => {
       const child = fakeChild();
       const command = fakeCommand();
       vi.mocked(command.spawn).mockReturnValue(child);
-      const port = await openCodexAcpxRuntime(openOptions(command), {
+      const port = await openQualifiedAcpxRuntime(openOptions(command), {
         createRegistry: () => registry(),
         createStore: () => store(),
         awaitProviderOwnership: providerOwnershipEstablished,
@@ -1556,7 +1715,7 @@ describe("Codex ACPX runtime adapter", () => {
       const child = fakeChild();
       const command = fakeCommand();
       vi.mocked(command.spawn).mockReturnValue(child);
-      const port = await openCodexAcpxRuntime(openOptions(command), {
+      const port = await openQualifiedAcpxRuntime(openOptions(command), {
         createRegistry: () => registry(),
         createStore: () => store(),
         awaitProviderOwnership: providerOwnershipEstablished,
@@ -1611,7 +1770,7 @@ describe("Codex ACPX runtime adapter", () => {
         .mockRejectedValueOnce(new Error("reconciliation 1 failed"))
         .mockRejectedValueOnce(new Error("reconciliation 2 failed"))
         .mockRejectedValueOnce(new Error("reconciliation 3 failed"));
-      const port = await openCodexAcpxRuntime(openOptions(fakeCommand()), {
+      const port = await openQualifiedAcpxRuntime(openOptions(fakeCommand()), {
         createRegistry: () => registry(),
         createStore: () => store(),
         createRuntime: () => runtime,
@@ -1654,7 +1813,7 @@ describe("Codex ACPX runtime adapter", () => {
         .mockReturnValueOnce(reconciliationAttempts[1]!)
         .mockReturnValueOnce(reconciliationAttempts[2]!)
         .mockResolvedValueOnce(undefined);
-      const port = await openCodexAcpxRuntime(openOptions(fakeCommand()), {
+      const port = await openQualifiedAcpxRuntime(openOptions(fakeCommand()), {
         createRegistry: () => registry(),
         createStore: () => store(),
         createRuntime: () => runtime,
@@ -1722,7 +1881,7 @@ describe("Codex ACPX runtime adapter", () => {
         .mockRejectedValueOnce(new Error("reconciliation 2 failed"))
         .mockReturnValueOnce(finalReconciliation)
         .mockResolvedValueOnce(undefined);
-      const port = await openCodexAcpxRuntime(openOptions(fakeCommand()), {
+      const port = await openQualifiedAcpxRuntime(openOptions(fakeCommand()), {
         createRegistry: () => registry(),
         createStore: () => store(),
         createRuntime: () => runtime,
@@ -1780,7 +1939,7 @@ describe("Codex ACPX runtime adapter", () => {
         .mockRejectedValueOnce(new Error("renewed reconciliation 1 failed"))
         .mockRejectedValueOnce(new Error("renewed reconciliation 2 failed"))
         .mockRejectedValueOnce(new Error("renewed reconciliation 3 failed"));
-      const port = await openCodexAcpxRuntime(openOptions(fakeCommand()), {
+      const port = await openQualifiedAcpxRuntime(openOptions(fakeCommand()), {
         createRegistry: () => registry(),
         createStore: () => store(),
         createRuntime: () => runtime,
@@ -1842,7 +2001,7 @@ describe("Codex ACPX runtime adapter", () => {
         .mockRejectedValueOnce(new Error("reconciliation 1 failed"))
         .mockRejectedValueOnce(new Error("reconciliation 2 failed"))
         .mockReturnValueOnce(finalReconciliation);
-      const port = await openCodexAcpxRuntime(openOptions(fakeCommand()), {
+      const port = await openQualifiedAcpxRuntime(openOptions(fakeCommand()), {
         createRegistry: () => registry(),
         createStore: () => store(),
         createRuntime: () => runtime,
@@ -1916,7 +2075,7 @@ describe("Codex ACPX runtime adapter", () => {
       const child = failingSignalChild();
       const command = fakeCommand();
       vi.mocked(command.spawn).mockReturnValue(child.child);
-      const port = await openCodexAcpxRuntime(openOptions(command), {
+      const port = await openQualifiedAcpxRuntime(openOptions(command), {
         createRegistry: () => registry(),
         createStore: () => store(),
         awaitProviderOwnership: providerOwnershipEstablished,
@@ -1995,7 +2154,7 @@ describe("Codex ACPX runtime adapter", () => {
       const child = failingSignalChild();
       const command = fakeCommand();
       vi.mocked(command.spawn).mockReturnValue(child.child);
-      const port = await openCodexAcpxRuntime(openOptions(command), {
+      const port = await openQualifiedAcpxRuntime(openOptions(command), {
         createRegistry: () => registry(),
         createStore: () => store(),
         awaitProviderOwnership: providerOwnershipEstablished,
@@ -2055,7 +2214,7 @@ describe("Codex ACPX runtime adapter", () => {
         .mockRejectedValueOnce(new Error("reconciliation 1 failed"))
         .mockRejectedValueOnce(new Error("reconciliation 2 failed"))
         .mockRejectedValueOnce(new Error("reconciliation 3 failed"));
-      const port = await openCodexAcpxRuntime(openOptions(fakeCommand()), {
+      const port = await openQualifiedAcpxRuntime(openOptions(fakeCommand()), {
         createRegistry: () => registry(),
         createStore: () => store(),
         createRuntime: () => runtime,
@@ -2103,7 +2262,7 @@ describe("Codex ACPX runtime adapter", () => {
         .mockRejectedValueOnce(new Error("reconciliation 3 failed"))
         .mockReturnValueOnce(newerClose)
         .mockResolvedValueOnce(undefined);
-      const port = await openCodexAcpxRuntime(openOptions(fakeCommand()), {
+      const port = await openQualifiedAcpxRuntime(openOptions(fakeCommand()), {
         createRegistry: () => registry(),
         createStore: () => store(),
         createRuntime: () => runtime,
@@ -2152,7 +2311,7 @@ describe("Codex ACPX runtime adapter", () => {
       let finishPendingWork!: () => void;
       const pendingWork = new Promise<void>((resolve) => { finishPendingWork = resolve; });
       runtime.shutdown = vi.fn(() => pendingWork);
-      const port = await openCodexAcpxRuntime(openOptions(fakeCommand()), {
+      const port = await openQualifiedAcpxRuntime(openOptions(fakeCommand()), {
         createRegistry: () => registry(),
         createStore: () => store(),
         createRuntime: () => runtime,
@@ -2189,7 +2348,7 @@ describe("Codex ACPX runtime adapter", () => {
     let finishPendingWork!: () => void;
     const pendingWork = new Promise<void>((resolve) => { finishPendingWork = resolve; });
     runtime.shutdown = vi.fn(() => pendingWork);
-    const port = await openCodexAcpxRuntime(openOptions(fakeCommand()), {
+    const port = await openQualifiedAcpxRuntime(openOptions(fakeCommand()), {
       createRegistry: () => registry(),
       createStore: () => store(),
       createRuntime: () => runtime,
@@ -2213,7 +2372,7 @@ describe("Codex ACPX runtime adapter", () => {
     const runtime = fakeRuntime();
     vi.mocked(runtime.close).mockResolvedValue(undefined);
     runtime.shutdown = vi.fn().mockRejectedValue(new Error("owned client close failed"));
-    const port = await openCodexAcpxRuntime(openOptions(fakeCommand()), {
+    const port = await openQualifiedAcpxRuntime(openOptions(fakeCommand()), {
       createRegistry: () => registry(),
       createStore: () => store(),
       createRuntime: () => runtime,
@@ -2234,7 +2393,7 @@ describe("Codex ACPX runtime adapter", () => {
     const providerExit = new Promise<void>((resolve) => {
       proveProviderExit = resolve;
     });
-    const port = await openCodexAcpxRuntime(openOptions(command), {
+    const port = await openQualifiedAcpxRuntime(openOptions(command), {
       createRegistry: () => registry(),
       createStore: () => store(),
       awaitProviderOwnership: providerOwnershipEstablished,
@@ -2270,7 +2429,7 @@ describe("Codex ACPX runtime adapter", () => {
       const child = childThatExitsOnKill();
       const command = fakeCommand();
       vi.mocked(command.spawn).mockReturnValue(child);
-      const port = await openCodexAcpxRuntime(openOptions(command), {
+      const port = await openQualifiedAcpxRuntime(openOptions(command), {
         createRegistry: () => registry(),
         createStore: () => store(),
         awaitProviderOwnership: providerOwnershipEstablished,
@@ -2311,7 +2470,7 @@ describe("Codex ACPX runtime adapter", () => {
       const child = stubbornChild();
       const command = fakeCommand();
       vi.mocked(command.spawn).mockReturnValue(child);
-      const port = await openCodexAcpxRuntime(openOptions(command), {
+      const port = await openQualifiedAcpxRuntime(openOptions(command), {
         createRegistry: () => registry(),
         createStore: () => store(),
         awaitProviderOwnership: providerOwnershipEstablished,
@@ -2346,7 +2505,7 @@ describe("Codex ACPX runtime adapter", () => {
     const createRuntime = vi.fn(() => fakeRuntime());
 
     await expect(
-      openCodexAcpxRuntime(openOptions(command), {
+      openQualifiedAcpxRuntime(openOptions(command), {
         platform: "win32",
         createRuntime,
       }),
@@ -2367,7 +2526,7 @@ describe("Codex ACPX runtime adapter", () => {
     const createRuntime = vi.fn(() => fakeRuntime());
 
     await expect(
-      openCodexAcpxRuntime(
+      openQualifiedAcpxRuntime(
         {
           ...openOptions(command),
           credentialFenceFds: fences as unknown as readonly [number, number],
@@ -2387,7 +2546,7 @@ describe("Codex ACPX runtime adapter", () => {
     const createRuntime = vi.fn(() => fakeRuntime());
 
     await expect(
-      openCodexAcpxRuntime(
+      openQualifiedAcpxRuntime(
         {
           ...openOptions(command),
           activateCredentialFenceOwner: null,
@@ -2414,7 +2573,7 @@ describe("Codex ACPX runtime adapter", () => {
         .mockReturnValueOnce(lateChild);
       const retainedCleanups: Promise<void>[] = [];
       let runtimeOptions: AcpRuntimeOptions | undefined;
-      const port = await openCodexAcpxRuntime(openOptions(command), {
+      const port = await openQualifiedAcpxRuntime(openOptions(command), {
         createRegistry: () => registry(),
         createStore: () => store(),
         awaitProviderOwnership: providerOwnershipEstablished,
@@ -2470,7 +2629,7 @@ describe("Codex ACPX runtime adapter", () => {
         cancel: vi.fn(),
         closeStream: vi.fn(),
       });
-      const port = await openCodexAcpxRuntime(openOptions(fakeCommand()), {
+      const port = await openQualifiedAcpxRuntime(openOptions(fakeCommand()), {
         createRegistry: () => registry(), createStore: () => store(), createRuntime: () => runtime,
       });
       const onTerminalSessionFailure = vi.fn();
@@ -2491,7 +2650,7 @@ describe("Codex ACPX runtime adapter", () => {
       cancel: vi.fn(),
       closeStream: vi.fn(),
     });
-    const port = await openCodexAcpxRuntime(openOptions(fakeCommand()), {
+    const port = await openQualifiedAcpxRuntime(openOptions(fakeCommand()), {
       createRegistry: () => registry(), createStore: () => store(), createRuntime: () => runtime,
     });
     const onTerminalSessionFailure = vi.fn();
@@ -2511,7 +2670,7 @@ describe("Codex ACPX runtime adapter", () => {
       closeStream: vi.fn(),
     };
     vi.mocked(runtime.startTurn).mockReturnValue(turn);
-    const port = await openCodexAcpxRuntime(openOptions(fakeCommand()), {
+    const port = await openQualifiedAcpxRuntime(openOptions(fakeCommand()), {
       createRegistry: () => registry(),
       createStore: () => store(),
       createRuntime: () => runtime,
@@ -2561,7 +2720,7 @@ describe("Codex ACPX runtime adapter", () => {
       cancel: vi.fn(),
       closeStream: vi.fn(),
     }));
-    const port = await openCodexAcpxRuntime(openOptions(fakeCommand()), {
+    const port = await openQualifiedAcpxRuntime(openOptions(fakeCommand()), {
       createRegistry: () => registry(), createStore: () => store(), createRuntime: () => runtime,
     });
     const turn = port.startTurn({ text: "Resume", requestId: "turn-recovered-failure" });
@@ -2587,7 +2746,7 @@ describe("Codex ACPX runtime adapter", () => {
       await Promise.resolve();
       runtimeOptions?.spawnAgent?.({ command: "ignored", args: ["--stdio"], options: {} });
     });
-    const port = await openCodexAcpxRuntime(openOptions(command), {
+    const port = await openQualifiedAcpxRuntime(openOptions(command), {
       createRegistry: () => registry(), createStore: () => store(),
       awaitProviderOwnership: () => ownership,
       awaitProviderExit: providerOwnershipEstablished,
@@ -2634,7 +2793,7 @@ describe("Codex ACPX runtime adapter", () => {
         closeStream: vi.fn(),
       };
     });
-    const port = await openCodexAcpxRuntime(
+    const port = await openQualifiedAcpxRuntime(
       {
         ...openOptions(owner.command),
         refreshConsumedCommand: owner.refreshConsumedCommand,
@@ -2689,7 +2848,7 @@ describe("Codex ACPX runtime adapter", () => {
       });
       return rawTurn;
     });
-    const port = await openCodexAcpxRuntime(openOptions(command), {
+    const port = await openQualifiedAcpxRuntime(openOptions(command), {
       createRegistry: () => registry(),
       createStore: () => store(),
       awaitProviderOwnership: providerOwnershipEstablished,
@@ -2718,7 +2877,7 @@ describe("Codex ACPX runtime adapter", () => {
   it("projects only ephemeral MCP bindings and applies fail-closed permissions", async () => {
     const runtime = fakeRuntime();
     let runtimeOptions: AcpRuntimeOptions | undefined;
-    const port = await openCodexAcpxRuntime(
+    const port = await openQualifiedAcpxRuntime(
       {
         ...openOptions(fakeCommand()),
         permissionMode: "deny-all",
@@ -2770,7 +2929,7 @@ describe("Codex ACPX runtime adapter", () => {
   it("rejects permissions that require an unavailable coordinator", async () => {
     const runtime = fakeRuntime();
     let runtimeOptions: AcpRuntimeOptions | undefined;
-    const port = await openCodexAcpxRuntime(openOptions(fakeCommand()), {
+    const port = await openQualifiedAcpxRuntime(openOptions(fakeCommand()), {
       createRegistry: () => registry(),
       createStore: () => store(),
       createRuntime: (options) => {
@@ -2804,7 +2963,7 @@ describe("Codex ACPX runtime adapter", () => {
       const options = openOptions(fakeCommand());
       options.profile = resolveQualifiedAcpxProfile(agent, model);
       options.permissionMode = permissionMode;
-      const port = await openCodexAcpxRuntime(options, {
+      const port = await openQualifiedAcpxRuntime(options, {
         createRegistry: () => registry(),
         createStore: () => store(),
         createRuntime: (createdOptions) => {
@@ -2836,7 +2995,7 @@ describe("Codex ACPX runtime adapter", () => {
       ),
       save: vi.fn(),
     };
-    const port = await openCodexAcpxRuntime(openOptions(fakeCommand()), {
+    const port = await openQualifiedAcpxRuntime(openOptions(fakeCommand()), {
       createRegistry: () => registry(),
       createStore: () => durableStore,
       createRuntime: () => runtime,
@@ -2869,7 +3028,7 @@ describe("Codex ACPX runtime adapter", () => {
       const child = fakeChild();
       const command = fakeCommand();
       vi.mocked(command.spawn).mockReturnValue(child);
-      const opening = openCodexAcpxRuntime(openOptions(command), {
+      const opening = openQualifiedAcpxRuntime(openOptions(command), {
         createRegistry: () => registry(),
         createStore: () => store(),
         awaitProviderExit: providerOwnershipEstablished,
@@ -2915,7 +3074,7 @@ describe("Codex ACPX runtime adapter", () => {
       vi.mocked(command.spawn).mockReturnValue(child);
       const runtime = fakeRuntime();
       const options = openOptions(command);
-      const opening = openCodexAcpxRuntime({ ...options, profile: { ...options.profile, agent } }, {
+      const opening = openQualifiedAcpxRuntime({ ...options, profile: { ...options.profile, agent } }, {
         createRegistry: () => registry(),
         createStore: () => store(),
         awaitProviderOwnership: providerOwnershipEstablished,
@@ -2961,11 +3120,61 @@ describe("Codex ACPX runtime adapter", () => {
       ["holds a conversation", { messages: [{ User: { id: "m", content: [] } }] as unknown as AcpSessionRecord["messages"] }],
       ["recorded a prompt", { lastPromptAt: "2026-11-07T00:33:09.553Z" }],
       ["recorded provider events", { lastSeq: 3 }],
+      ["was opened from a resume id", { acpx: { session_origin: "resume" } } as Partial<AcpSessionRecord>],
     ])("keeps a record that %s", async (_label, overrides) => {
       const sessions = store();
       vi.mocked(sessions.load).mockResolvedValue(savedRecord(overrides));
       expect(await resetAbandonedBootstrapRecord(sessions, "provider-key")).toBe(false);
       expect(sessions.save).not.toHaveBeenCalled();
+    });
+
+    it("loads the checkpoint's backend session through ACPX when its local record is missing", async () => {
+      const root = await mkdtemp(join(tmpdir(), "acpx-cold-resume-"));
+      const peer = `
+        require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+          const { id, method, params } = JSON.parse(line);
+          if (id === undefined) return;
+          const result = method === "initialize" ? { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [] }
+            : method === "session/new" ? { sessionId: "unexpected-new-session" } : {};
+          const reply = method === "session/load" && params.sessionId !== "saved-backend"
+            ? { error: { code: -32002, message: "unknown session" } } : { result };
+          console.log(JSON.stringify({ jsonrpc: "2.0", id, ...reply }));
+        });
+      `;
+      const command: VerifiedAcpxCommandLease = {
+        spawn: (_args, input) => spawn(process.execPath, ["-e", peer], { ...input, detached: true, stdio: ["pipe", "pipe", "pipe"] }),
+        close: async () => undefined,
+      };
+      const options = { ...openOptions(command), cwd: root, stateDirectory: join(root, "state"),
+        profile: resolveQualifiedAcpxProfile("claude", "claude-sonnet-5") };
+      const resumeIdentity = { acpxRecordId: options.providerSessionKey, backendSessionId: "saved-backend", agentSessionId: "saved-backend" };
+      let port: Awaited<ReturnType<typeof openQualifiedAcpxRuntime>> | undefined;
+      try {
+        port = await openQualifiedAcpxRuntime({ ...options, resumeIdentity }, {
+          awaitProviderOwnership: providerOwnershipEstablished, awaitProviderExit: providerOwnershipEstablished,
+        });
+        expect(await port.identity()).toMatchObject(resumeIdentity);
+      } finally {
+        try { await port?.close({ reason: "test complete" }); }
+        finally { await rm(root, { recursive: true, force: true }); }
+      }
+    });
+
+    it.each(["acpxRecordId", "backendSessionId", "agentSessionId", "reset_on_next_ensure"])("refuses a conflicting %s before opening or writing a session", async field => {
+      const command = fakeCommand();
+      const options = openOptions(command);
+      const sessions = store();
+      vi.mocked(sessions.load).mockResolvedValue(savedRecord(field === "reset_on_next_ensure" ? { acpx: { reset_on_next_ensure: true } } : {}));
+      const resumeIdentity = { acpxRecordId: field === "acpxRecordId" ? "other-key" : options.providerSessionKey,
+        backendSessionId: field === "backendSessionId" ? "other-backend" : "never-prompted",
+        agentSessionId: field === "agentSessionId" ? "other-agent" : "never-prompted" };
+      const runtime = fakeRuntime();
+      await expect(openQualifiedAcpxRuntime({ ...options, resumeIdentity }, {
+        createRegistry: registry, createStore: () => sessions, createRuntime: () => runtime,
+      })).rejects.toMatchObject({ code: "ACPX_PERSISTED_SESSION_IDENTITY_MISMATCH", message: expect.stringContaining(`(${field})`) });
+      expect(runtime.ensureSession).not.toHaveBeenCalled();
+      expect(sessions.save).not.toHaveBeenCalled();
+      expect(command.spawn).not.toHaveBeenCalled();
     });
 
     it.each([false, true])("resets it before a fresh open only (restoring=%s)", async (restoring) => {
@@ -2977,7 +3186,7 @@ describe("Codex ACPX runtime adapter", () => {
       const runtime = fakeRuntime();
       const order: string[] = [];
       vi.mocked(sessions.save).mockImplementation(async () => { order.push("save"); });
-      const port = await openCodexAcpxRuntime({ ...openOptions(command), restoringSession: restoring }, {
+      const port = await openQualifiedAcpxRuntime({ ...openOptions(command), resumeIdentity: restoring ? { acpxRecordId: "provider-key", backendSessionId: "never-prompted", agentSessionId: "never-prompted" } : undefined }, {
         createRegistry: () => registry(),
         createStore: () => sessions,
         awaitProviderOwnership: providerOwnershipEstablished,
@@ -3004,7 +3213,7 @@ describe("Codex ACPX runtime adapter", () => {
     const runtime = fakeRuntime();
 
     await expect(
-      openCodexAcpxRuntime(openOptions(command), {
+      openQualifiedAcpxRuntime(openOptions(command), {
         createRegistry: () => registry(),
         createStore: () => store(),
         awaitProviderExit: providerOwnershipEstablished,
@@ -3037,7 +3246,7 @@ describe("Codex ACPX runtime adapter", () => {
     const controller = new AbortController();
     const cancellation = new Error("runtime admission cancelled");
 
-    const opening = openCodexAcpxRuntime(
+    const opening = openQualifiedAcpxRuntime(
       { ...openOptions(command), signal: controller.signal },
       {
         createRegistry: () => registry(),
@@ -3099,7 +3308,7 @@ describe("Codex ACPX runtime adapter", () => {
     const cancellation = new Error("runtime admission cancelled");
     let runtimeOptions: AcpRuntimeOptions | undefined;
 
-    const opening = openCodexAcpxRuntime(
+    const opening = openQualifiedAcpxRuntime(
       {
         ...openOptions(fakeCommand()),
         signal: controller.signal,
@@ -3154,7 +3363,7 @@ describe("Codex ACPX runtime adapter", () => {
     const cancellation = new Error("runtime admission cancelled");
     const retainedAdmissionCleanups: Promise<void>[] = [];
 
-    const opening = openCodexAcpxRuntime(
+    const opening = openQualifiedAcpxRuntime(
       {
         ...openOptions(fakeCommand()),
         signal: controller.signal,
@@ -3202,7 +3411,7 @@ describe("Codex ACPX runtime adapter", () => {
     const cancellation = new Error("runtime admission cancelled");
     const retainedCleanups: Promise<void>[] = [];
 
-    const opening = openCodexAcpxRuntime(
+    const opening = openQualifiedAcpxRuntime(
       { ...openOptions(fakeCommand()), signal: controller.signal },
       {
         createRegistry: () => registry(),
@@ -3257,7 +3466,7 @@ describe("Codex ACPX runtime adapter", () => {
     const cancellation = new Error("runtime admission cancelled");
     let runtimeOptions: AcpRuntimeOptions | undefined;
 
-    const opening = openCodexAcpxRuntime(
+    const opening = openQualifiedAcpxRuntime(
       {
         ...openOptions(fakeCommand()),
         signal: controller.signal,
@@ -3319,7 +3528,7 @@ describe("Codex ACPX runtime adapter", () => {
     const retainedCleanups: Promise<void>[] = [];
     let runtimeOptions: AcpRuntimeOptions | undefined;
 
-    const opening = openCodexAcpxRuntime(
+    const opening = openQualifiedAcpxRuntime(
       {
         ...openOptions(fakeCommand()),
         signal: controller.signal,
@@ -3383,7 +3592,7 @@ describe("Codex ACPX runtime adapter", () => {
     const cancellation = new Error("runtime admission cancelled");
     let runtimeOptions: AcpRuntimeOptions | undefined;
 
-    const opening = openCodexAcpxRuntime(
+    const opening = openQualifiedAcpxRuntime(
       { ...openOptions(fakeCommand()), signal: controller.signal },
       {
         createRegistry: () => registry(),
@@ -3435,7 +3644,7 @@ describe("Codex ACPX runtime adapter", () => {
     const cancellation = new Error("runtime admission cancelled");
     let runtimeOptions: AcpRuntimeOptions | undefined;
 
-    const opening = openCodexAcpxRuntime(
+    const opening = openQualifiedAcpxRuntime(
       {
         ...openOptions(fakeCommand()),
         signal: controller.signal,
@@ -3493,7 +3702,7 @@ describe("Codex ACPX runtime adapter", () => {
     const runtime = fakeRuntime();
     const retainedCleanups: Promise<void>[] = [];
 
-    const result = openCodexAcpxRuntime(openOptions(command), {
+    const result = openQualifiedAcpxRuntime(openOptions(command), {
       createRegistry: () => registry(),
       createStore: () => store(),
       awaitProviderExit: providerOwnershipEstablished,
@@ -3541,7 +3750,7 @@ describe("Codex ACPX runtime adapter", () => {
     const retainedCleanups: Promise<void>[] = [];
 
     await expect(
-      openCodexAcpxRuntime(openOptions(command), {
+      openQualifiedAcpxRuntime(openOptions(command), {
         createRegistry: () => registry(),
         createStore: () => store(),
         awaitProviderExit: providerOwnershipEstablished,
@@ -3579,7 +3788,7 @@ describe("Codex ACPX runtime adapter", () => {
     const failure = new Error("recovered ACP handshake rejected");
 
     await expect(
-      openCodexAcpxRuntime(openOptions(fakeCommand()), {
+      openQualifiedAcpxRuntime(openOptions(fakeCommand()), {
         createRegistry: () => registry(),
         createStore: () => recoveredStore,
         createRuntime: (runtimeOptions) => {
@@ -3627,7 +3836,7 @@ describe("Codex ACPX runtime adapter", () => {
     vi.mocked(failingStore.save).mockRejectedValue(failure);
 
     await expect(
-      openCodexAcpxRuntime(openOptions(fakeCommand()), {
+      openQualifiedAcpxRuntime(openOptions(fakeCommand()), {
         createRegistry: () => registry(),
         createStore: () => failingStore,
         createRuntime: (runtimeOptions) => {
@@ -3674,7 +3883,7 @@ describe("Codex ACPX runtime adapter", () => {
     );
 
     await expect(
-      openCodexAcpxRuntime(openOptions(command), {
+      openQualifiedAcpxRuntime(openOptions(command), {
         createRegistry: () => registry(),
         createStore: () => store(),
         awaitProviderExit: providerOwnershipEstablished,
@@ -3731,7 +3940,7 @@ describe("Codex ACPX runtime adapter", () => {
     const retainedCleanups: Promise<void>[] = [];
 
     await expect(
-      openCodexAcpxRuntime(openOptions(fakeCommand()), {
+      openQualifiedAcpxRuntime(openOptions(fakeCommand()), {
         createRegistry: () => registry(),
         createStore: () => store(),
         runtimeCloseTimeoutMs: 1,
@@ -3780,7 +3989,7 @@ describe("Codex ACPX runtime adapter", () => {
     const command = fakeCommand();
     const child = failingSignalChild();
     vi.mocked(command.spawn).mockReturnValue(child.child);
-    const port = await openCodexAcpxRuntime(openOptions(command), {
+    const port = await openQualifiedAcpxRuntime(openOptions(command), {
       createRegistry: () => registry(),
       createStore: () => store(),
       awaitProviderOwnership: providerOwnershipEstablished,
@@ -3817,7 +4026,7 @@ describe("Codex ACPX runtime adapter", () => {
     const child = fakeChild();
     const providerError = new Error("provider spawn failed");
     vi.mocked(command.spawn).mockReturnValue(child);
-    const port = await openCodexAcpxRuntime(openOptions(command), {
+    const port = await openQualifiedAcpxRuntime(openOptions(command), {
       createRegistry: () => registry(),
       createStore: () => store(),
       awaitProviderOwnership: providerOwnershipEstablished,
@@ -3879,7 +4088,7 @@ describe("Codex ACPX runtime adapter", () => {
       return HANDLE;
     });
 
-    const opening = openCodexAcpxRuntime(openOptions(command), {
+    const opening = openQualifiedAcpxRuntime(openOptions(command), {
       createRegistry: () => registry(),
       createStore: () => store(),
       awaitProviderOwnership,
@@ -3907,7 +4116,7 @@ describe("Codex ACPX runtime adapter", () => {
     const runtime = fakeRuntime();
 
     await expect(
-      openCodexAcpxRuntime(openOptions(command), {
+      openQualifiedAcpxRuntime(openOptions(command), {
         createRegistry: () => registry(),
         createStore: () => store(),
         sessionHandshakeTimeoutMs: 1,
@@ -3948,7 +4157,7 @@ describe("Codex ACPX runtime adapter", () => {
     );
 
     await expect(
-      openCodexAcpxRuntime(openOptions(command), {
+      openQualifiedAcpxRuntime(openOptions(command), {
         createRegistry: () => registry(),
         createStore: () => store(),
         sessionHandshakeTimeoutMs: 1,
@@ -3996,6 +4205,152 @@ describe("Codex ACPX runtime adapter", () => {
     expect(postCleanupChild.kill).toHaveBeenCalledWith("SIGKILL");
     expect(retainCleanup).toHaveBeenCalledTimes(4);
     await retainCleanup.mock.calls[3]?.[0];
+  });
+});
+
+describe("a restored Claude session that connects when it opens", () => {
+  const prompted = (overrides: Partial<AcpSessionRecord> = {}): AcpSessionRecord => ({
+    schema: "acpx.session.v1", acpxRecordId: "provider-key", acpSessionId: "backend-1", agentCommand: "agent",
+    cwd: "/workspace", name: "provider-key", createdAt: "2026-11-07T00:32:24.053Z", lastUsedAt: "2026-11-07T00:33:09.553Z",
+    lastPromptAt: "2026-11-07T00:33:09.553Z", lastSeq: 4, eventLog: {} as AcpSessionRecord["eventLog"], messages: [],
+    updated_at: "2026-11-07T00:33:09.553Z", cumulative_token_usage: {}, request_token_usage: {}, acpx: {},
+    ...overrides,
+  }) as AcpSessionRecord;
+
+  async function open(input: { agent?: "claude" | "codex"; restoring: boolean; saved: AcpSessionRecord | undefined }) {
+    const runtime = fakeRuntime();
+    const options = openOptions({ spawn: () => fakeChild(), close: async () => undefined });
+    if (input.agent !== "codex") options.profile = { ...options.profile, agent: "claude" };
+    options.resumeIdentity = input.restoring
+      ? { acpxRecordId: "provider-key", backendSessionId: "backend-1", agentSessionId: "backend-1" }
+      : undefined;
+    const sessions = store();
+    vi.mocked(sessions.load).mockResolvedValue(input.saved);
+    let created!: AcpRuntimeOptions;
+    const seenDuringEnsure: Array<AcpSessionRecord | undefined> = [];
+    vi.mocked(runtime.ensureSession).mockImplementation(async () => {
+      seenDuringEnsure.push(await created.sessionStore!.load("provider-key"));
+      return HANDLE;
+    });
+    const port = await openQualifiedAcpxRuntime(options, {
+      createRegistry: () => registry(), createStore: () => sessions, createRuntime: value => { created = value; return runtime; },
+      awaitProviderOwnership: providerOwnershipEstablished,
+      awaitProviderExit: providerOwnershipEstablished,
+    });
+    const seenAfterOpen = await created.sessionStore!.load("provider-key");
+    await port.close({ reason: "test complete" });
+    return { ensured: vi.mocked(runtime.ensureSession).mock.calls[0]![0], seenDuringEnsure, seenAfterOpen, sessions };
+  }
+
+  it("resumes the saved backend session while it opens, hiding the saved record from ACPX only for that call", async () => {
+    const saved = prompted();
+    const result = await open({ restoring: true, saved });
+    expect(result.ensured).toMatchObject({ sessionKey: "provider-key", resumeSessionId: "backend-1" });
+    expect(result.seenDuringEnsure).toEqual([undefined]);
+    expect(result.seenAfterOpen).toBe(saved);
+    expect(result.sessions.save).not.toHaveBeenCalled();
+  });
+
+  it("resumes again from a record an earlier connect-on-open wrote before any prompt", async () => {
+    const result = await open({ restoring: true, saved: prompted({ lastPromptAt: undefined, acpx: { session_origin: "resume" } }) });
+    expect(result.ensured).toMatchObject({ resumeSessionId: "backend-1" });
+    expect(result.seenDuringEnsure).toEqual([undefined]);
+  });
+
+  it.each([undefined, "high"] as const)("starts the real Claude agent once, while it opens, and continues the conversation (effort=%s)", async effort => {
+    const root = await mkdtemp(join(tmpdir(), "claude-connect-on-open-"));
+    const home = join(root, "home"), cwd = join(root, "workspace"), config = join(home, ".claude");
+    await Promise.all([mkdir(config, { recursive: true }), mkdir(cwd)]);
+    await writeFile(join(config, "settings.json"), JSON.stringify({ model: "claude-sonnet-5-5" }));
+    const conversations: string[][] = [];
+    const api = createServer(async (request, response) => {
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      const parsed = JSON.parse(body || "{}") as { stream?: boolean; messages?: Array<{ role: string; content: unknown }> };
+      if (request.url?.startsWith("/v1/messages") && parsed.stream) {
+        conversations.push((parsed.messages ?? []).filter(message => message.role === "user")
+          .flatMap(message => JSON.stringify(message.content).match(/turn-[a-z]+/g) ?? []));
+        response.writeHead(200, { "Content-Type": "text/event-stream" });
+        const event = (type: string, data: Record<string, unknown>) => response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+        event("message_start", { message: { id: "msg_fixture", type: "message", role: "assistant", model: "claude-sonnet-5-5", content: [],
+          stop_reason: null, usage: { input_tokens: 1, output_tokens: 0 } } });
+        event("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
+        event("content_block_delta", { index: 0, delta: { type: "text_delta", text: "OK" } });
+        event("content_block_stop", { index: 0 });
+        event("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } });
+        event("message_stop", {});
+        response.end();
+        return;
+      }
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ id: "msg_fixture", type: "message", role: "assistant", model: "claude-sonnet-5-5",
+        content: [{ type: "text", text: "OK" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } }));
+    });
+    await new Promise<void>(resolve => api.listen(0, "127.0.0.1", resolve));
+    const address = api.address() as { port: number };
+    const entry = createRequire(import.meta.url).resolve("@agentclientprotocol/claude-agent-acp/dist/index.js");
+    let spawns = 0;
+    const command: VerifiedAcpxCommandLease = {
+      spawn: (args, input) => {
+        spawns += 1;
+        return spawn(process.execPath, [entry, ...(args ?? [])], { ...input, detached: true, stdio: ["pipe", "pipe", "pipe"] });
+      },
+      close: async () => undefined,
+    };
+    const options = (resumeIdentity: AcpxRuntimePortIdentity | undefined): AcpxRuntimePortOpenOptions => ({
+      ...openOptions(command), profile: resolveQualifiedAcpxProfile("claude", "claude-sonnet-5-5"),
+      cwd, stateDirectory: join(root, "state"), permissionMode: "approve-all" as const, resumeIdentity,
+      refreshConsumedCommand: async () => undefined, ...(effort ? { claudeEffort: effort } : {}),
+      launchEnvironment: { HOME: home, CLAUDE_CONFIG_DIR: config, PATH: "/usr/bin:/bin", TMPDIR: root,
+        PAPERCLIP_RUNNER_HOME_MODE: "preconfigured", ANTHROPIC_API_KEY: "local-fixture-only",
+        ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}`, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
+    });
+    const dependencies = {
+      awaitProviderOwnership: async () => undefined,
+      awaitProviderExit: (child: ChildProcess) => new Promise<void>(resolve => {
+        if (child.exitCode !== null || child.signalCode !== null) resolve();
+        else child.once("exit", () => resolve());
+      }),
+    };
+    let identity: AcpxRuntimePortIdentity | undefined;
+    const run = async (resumeIdentity: AcpxRuntimePortIdentity | undefined, text: string) => {
+      const before = spawns;
+      const port = await openQualifiedAcpxRuntime(options(resumeIdentity), dependencies);
+      const openSpawns = spawns - before;
+      try {
+        const turn = port.startTurn({ text, requestId: text });
+        for await (const _event of turn.events) continue;
+        expect(await turn.result).toMatchObject({ status: "completed" });
+        identity = await port.identity();
+        return { openSpawns, turnSpawns: spawns - before - openSpawns };
+      } finally {
+        await port.close({ reason: "turn complete" });
+      }
+    };
+    const priorSettingsFlag = process.env.ACPX_CLAUDE_INCLUDE_USER_SETTINGS;
+    process.env.ACPX_CLAUDE_INCLUDE_USER_SETTINGS = "1";
+    try {
+      expect(await run(undefined, "turn-first")).toEqual({ openSpawns: 1, turnSpawns: 0 });
+      expect(await run(identity, "turn-second")).toEqual({ openSpawns: 1, turnSpawns: 0 });
+      expect(conversations).toContainEqual(["turn-first", "turn-second"]);
+      const saved = JSON.parse(await readFile(join(root, "state", "sessions", "provider-key.json"), "utf8")) as { acpx?: { session_origin?: string } };
+      expect(saved.acpx?.session_origin).toBe("resume");
+    } finally {
+      if (priorSettingsFlag === undefined) delete process.env.ACPX_CLAUDE_INCLUDE_USER_SETTINGS;
+      else process.env.ACPX_CLAUDE_INCLUDE_USER_SETTINGS = priorSettingsFlag;
+      api.closeAllConnections();
+      await new Promise<void>(resolve => api.close(() => resolve()));
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }, 30_000);
+
+  it.each([
+    ["a fresh open", { restoring: false, saved: prompted() }],
+    ["another agent", { agent: "codex" as const, restoring: true, saved: prompted() }],
+    ["a never-prompted record", { restoring: true, saved: prompted({ lastPromptAt: undefined }) }],
+  ])("keeps ACPX's lazy reuse for %s", async (_label, input) => {
+    const result = await open(input);
+    expect(result.seenDuringEnsure).toEqual([input.saved]);
   });
 });
 

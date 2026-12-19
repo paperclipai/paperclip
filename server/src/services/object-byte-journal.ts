@@ -3,6 +3,9 @@ import { runSharedStorageWork, sendThroughStorageOutage } from "../storage/stora
 import { z } from "zod";
 import { setTimeout as delay } from "node:timers/promises";
 import type { StorageProvider } from "../storage/types.js";
+import { S3_CLIENT_MAX_SOCKETS } from "../storage/s3-client-limits.js";
+import { assertActiveRunSlotBounds, slotsForActiveRuns } from "../lib/active-run-slots.js";
+import { clearClosedHeadCaches, getClosedHeadCache } from "./object-byte-journal-head-cache.js";
 
 const MAX_INDEX_LEVEL = 52;
 const MAX_OBJECT_BYTES = 4 * 1024 * 1024;
@@ -67,10 +70,14 @@ export function isObjectPreconditionFailure(error: unknown) {
   const e = error as { name?: string; $metadata?: { httpStatusCode?: number } };
   return e?.name === "PreconditionFailed" || e?.$metadata?.httpStatusCode === 412;
 }
+// Reads abandoned by their own attempt deadline, not by their caller. A GET is
+// safe to send again.
+const expiredReads = new WeakSet<object>();
 function isRetryable(error: unknown) {
   const e = error as { name?: string; code?: string; $metadata?: { httpStatusCode?: number } };
   const status = e?.$metadata?.httpStatusCode;
   return (
+    (typeof error === "object" && error !== null && expiredReads.has(error)) ||
     e?.name === "ConditionalRequestConflict" ||
     status === 409 ||
     status === 429 ||
@@ -217,20 +224,90 @@ export function isObjectJournalBusyError(error: unknown): error is ObjectJournal
 }
 
 export type ObjectJournalIOPriority = "background" | "interactive";
-const MAX_ACTIVE_IO = 8;
+export const OBJECT_JOURNAL_READ_IO_RESERVE = 4;
+export const OBJECT_JOURNAL_IO_CEILING = Math.floor(S3_CLIENT_MAX_SOCKETS / 2);
+export const OBJECT_JOURNAL_UPLOAD_SLOTS = assertActiveRunSlotBounds({
+  runsPerSlot: 10,
+  floor: 4,
+  ceiling: OBJECT_JOURNAL_IO_CEILING - OBJECT_JOURNAL_READ_IO_RESERVE,
+});
 const MAX_WAITING_INTERACTIVE_IO = 32;
+let openWriters = 0;
 let activeIO = 0;
 const waitingIO: Record<ObjectJournalIOPriority, Array<() => void>> = {
   background: [],
   interactive: [],
 };
+export function objectJournalUploadSlots() {
+  return slotsForActiveRuns(openWriters, OBJECT_JOURNAL_UPLOAD_SLOTS);
+}
+export function objectJournalIOSlots() {
+  return objectJournalUploadSlots() + OBJECT_JOURNAL_READ_IO_RESERVE;
+}
+export function trackObjectJournalWriter(): () => void {
+  openWriters++;
+  grantWaitingUploads();
+  grantWaitingIO();
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    openWriters--;
+  };
+}
+let activeUploads = 0;
+const uploadWaiters: Array<() => void> = [];
+export function objectJournalUploadActivity() {
+  return { active: activeUploads, waiting: uploadWaiters.length };
+}
+function grantWaitingUploads() {
+  while (activeUploads < objectJournalUploadSlots()) {
+    const next = uploadWaiters.shift();
+    if (!next) return;
+    activeUploads++;
+    next();
+  }
+}
+export async function acquireObjectJournalUpload(signal?: AbortSignal): Promise<() => void> {
+  signal?.throwIfAborted();
+  if (activeUploads >= objectJournalUploadSlots())
+    await new Promise<void>((resolve, reject) => {
+      const enter = () => {
+        signal?.removeEventListener("abort", abort);
+        resolve();
+      };
+      const abort = () => {
+        const index = uploadWaiters.indexOf(enter);
+        if (index !== -1) uploadWaiters.splice(index, 1);
+        reject(signal!.reason);
+      };
+      signal?.addEventListener("abort", abort, { once: true });
+      uploadWaiters.push(enter);
+    });
+  else activeUploads++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeUploads--;
+    grantWaitingUploads();
+  };
+}
+function grantWaitingIO() {
+  while (activeIO < objectJournalIOSlots()) {
+    const next = waitingIO.background.shift() ?? waitingIO.interactive.shift();
+    if (!next) return;
+    activeIO++;
+    next();
+  }
+}
 async function objectIO<T>(
   operation: () => Promise<T>,
   priority: ObjectJournalIOPriority = "background",
   signal?: AbortSignal,
 ): Promise<T> {
   signal?.throwIfAborted();
-  if (activeIO >= MAX_ACTIVE_IO) {
+  if (activeIO >= objectJournalIOSlots()) {
     const queue = waitingIO[priority];
     if (priority === "interactive" && queue.length >= MAX_WAITING_INTERACTIVE_IO)
       throw new ObjectJournalBusyError();
@@ -251,9 +328,8 @@ async function objectIO<T>(
   try {
     return await operation();
   } finally {
-    const next = waitingIO.background.shift() ?? waitingIO.interactive.shift();
-    if (next) next();
-    else activeIO--;
+    activeIO--;
+    grantWaitingIO();
   }
 }
 
@@ -318,12 +394,13 @@ export function clearObjectJournalReadCache() {
   readCacheBytes = 0;
   // Readers already waiting keep their fetch; new readers start a new one.
   readsInFlight.clear();
+  clearClosedHeadCaches();
 }
 
 // One range read fetches its objects with bounded overlap. The shared objectIO
 // limiter still caps the process; this keeps one tail read from taking all of
 // its slots or filling the interactive wait queue.
-const READ_RANGE_CONCURRENCY = 4;
+const READ_RANGE_CONCURRENCY = 8;
 function concurrencyLimit(max: number) {
   let active = 0;
   const waiting: Array<() => void> = [];
@@ -386,6 +463,7 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
   const objectPrefix = `${prefix}/objects/`;
   const readPriority = options.readPriority ?? "background";
   const cacheScope = providerCacheScope(provider);
+  const closedHeadCache = getClosedHeadCache(provider);
   const putConditional = (
     input: Parameters<NonNullable<StorageProvider["putObjectConditional"]>>[0],
   ) => objectIO(() => provider.putObjectConditional!(input), "background", input.signal);
@@ -393,58 +471,77 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
   async function getBytes(key: string, limit: number, signal?: AbortSignal) {
     return objectIO(async () => {
       signal?.throwIfAborted();
-      signal = signal
-        ? AbortSignal.any([signal, AbortSignal.timeout(15_000)])
-        : AbortSignal.timeout(15_000);
-      const read = signal;
-      return sendThroughStorageOutage(async () => {
-        const result = await retryObjectOperation(
-          () => provider.getObject({ objectKey: key, signal: read }),
-          read,
-        );
-        const chunks: Buffer[] = [];
-        let size = 0;
+      const caller = signal;
+      return sendThroughStorageOutage(() => retryObjectOperation(async () => {
+        // Each attempt has its own deadline. One deadline shared by every
+        // attempt made a single hung GET final: once it expired, nothing
+        // could send the read again.
+        const deadline = AbortSignal.timeout(15_000);
+        const read = caller ? AbortSignal.any([caller, deadline]) : deadline;
         try {
-          for await (const chunk of result.stream) {
-            const bytes = Buffer.from(chunk);
-            size += bytes.length;
-            if (size > limit) throw new Error("object_journal_object_too_large");
-            chunks.push(bytes);
+          const result = await provider.getObject({ objectKey: key, signal: read });
+          const chunks: Buffer[] = [];
+          let size = 0;
+          try {
+            for await (const chunk of result.stream) {
+              const bytes = Buffer.from(chunk);
+              size += bytes.length;
+              if (size > limit) throw new Error("object_journal_object_too_large");
+              chunks.push(bytes);
+            }
+          } finally {
+            result.stream.destroy();
           }
-        } finally {
-          result.stream.destroy();
+          read.throwIfAborted();
+          return { bytes: Buffer.concat(chunks), etag: result.etag };
+        } catch (error) {
+          if (deadline.aborted && !caller?.aborted && error && typeof error === "object") expiredReads.add(error);
+          throw error;
         }
-        read?.throwIfAborted();
-        return { bytes: Buffer.concat(chunks), etag: result.etag };
-      }, read);
+      }, caller), caller);
     }, readPriority, signal);
   }
-  async function head(signal?: AbortSignal): Promise<ObjectJournalWriter | null> {
-    let result;
+  async function fetchHead(signal?: AbortSignal): Promise<ObjectJournalWriter | null> {
+    const fetchToken = closedHeadCache.beginFetch(headKey);
     try {
-      result = await getBytes(headKey, 64 * 1024, signal);
-    } catch (error) {
-      if (isMissing(error)) return null;
-      throw error;
-    }
-    if (!result.etag) throw new Error("object_journal_missing_etag");
-    const value = headSchema.parse(JSON.parse(result.bytes.toString("utf8")));
-    if (value.roots) {
-      let end = 0,
-        level = MAX_INDEX_LEVEL + 1;
-      if (value.root) throw new Error("object_journal_invalid_head");
-      for (const root of value.roots) {
-        validateReference(root);
-        if (root.start !== end || root.level >= level)
-          throw new Error("object_journal_invalid_head");
-        end = root.end;
-        level = root.level;
+      let result;
+      try {
+        result = await getBytes(headKey, 64 * 1024, signal);
+      } catch (error) {
+        if (isMissing(error)) {
+          closedHeadCache.delete(headKey);
+          return null;
+        }
+        throw error;
       }
-      if (end !== value.end) throw new Error("object_journal_invalid_head");
-    } else if ((value.root?.end ?? 0) !== value.end || (value.root && value.root.start !== 0)) {
-      throw new Error("object_journal_invalid_head");
+      if (!result.etag) throw new Error("object_journal_missing_etag");
+      const value = headSchema.parse(JSON.parse(result.bytes.toString("utf8")));
+      if (value.roots) {
+        let end = 0,
+          level = MAX_INDEX_LEVEL + 1;
+        if (value.root) throw new Error("object_journal_invalid_head");
+        for (const root of value.roots) {
+          validateReference(root);
+          if (root.start !== end || root.level >= level)
+            throw new Error("object_journal_invalid_head");
+          end = root.end;
+          level = root.level;
+        }
+        if (end !== value.end) throw new Error("object_journal_invalid_head");
+      } else if ((value.root?.end ?? 0) !== value.end || (value.root && value.root.start !== 0)) {
+        throw new Error("object_journal_invalid_head");
+      }
+      const snapshot = { head: value, etag: result.etag };
+      if (value.closed && !value.deleted) closedHeadCache.set(headKey, snapshot, fetchToken);
+      else closedHeadCache.delete(headKey);
+      return snapshot;
+    } finally {
+      fetchToken.release();
     }
-    return { head: value, etag: result.etag };
+  }
+  async function head(signal?: AbortSignal): Promise<ObjectJournalWriter | null> {
+    signal?.throwIfAborted();
+    return closedHeadCache.get(headKey) ?? fetchHead(signal);
   }
   function sourcePrefixProof(snapshot: ObjectJournalHead) {
     // Leave strict head v1 unchanged for older readers/rollback. Ownership and
@@ -475,7 +572,7 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
     signal.throwIfAborted();
     if (!Number.isSafeInteger(sourceCursor) || sourceCursor < writer.head.sourceCursor)
       throw new Error("object_journal_invalid_source_prefix_cursor");
-    const current = await head(signal);
+    const current = await fetchHead(signal);
     if (!current) throw new ObjectJournalSourcePrefixProofUnavailableError(writer);
     if (current.etag !== writer.etag || current.head.closed || current.head.deleted)
       throw new ObjectJournalConflictError();
@@ -526,10 +623,11 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
           signal,
           ...(etag ? { ifMatch: etag } : { ifNoneMatch: "*" as const }),
         });
+        closedHeadCache.delete(headKey);
         return { head: value, etag: result.etag };
       } catch (error) {
         if (signal.aborted) throw error;
-        const observed = await head(signal);
+        const observed = await fetchHead(signal);
         if (observed && JSON.stringify(observed.head) === JSON.stringify(value)) return observed;
         if (isObjectPreconditionFailure(error) || (observed?.etag ?? null) !== etag)
           throw new ObjectJournalConflictError();
@@ -539,16 +637,37 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
   }
   async function claim(input: {
     assertAuthority: () => Promise<void>;
+    newRun?: boolean;
     signal?: AbortSignal;
   }) {
     const deadline = Date.now() + HEAD_VISIBILITY_WAIT_MS;
+    let skippedInitialHead = input.newRun === true;
+    let current = skippedInitialHead ? null : await fetchHead(input.signal);
     for (let wait = 250; ; wait = Math.min(wait * 2, 4_000)) {
-      const current = await head(input.signal);
       try {
         return await claimFrom(current, input);
       } catch (error) {
-        if (current || !(error instanceof ObjectJournalConflictError) || Date.now() + wait > deadline) throw error;
-        await delay(wait, undefined, { signal: input.signal });
+        if (!(error instanceof ObjectJournalConflictError) || Date.now() + wait > deadline) throw error;
+        if (!current) {
+          if (skippedInitialHead) {
+            skippedInitialHead = false;
+            current = await fetchHead(input.signal);
+            if (current) continue;
+          }
+          await delay(wait, undefined, { signal: input.signal });
+          current = await fetchHead(input.signal);
+          continue;
+        }
+        const observed = await fetchHead(input.signal);
+        if (
+          !observed ||
+          observed.etag === current.etag ||
+          observed.head.deleted ||
+          observed.head.generation !== current.head.generation ||
+          observed.head.owner !== current.head.owner
+        )
+          throw error;
+        current = observed;
       }
     }
   }
@@ -557,9 +676,12 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
     signal?: AbortSignal;
   }) {
     if (current?.head.deleted) throw new ObjectJournalConflictError();
+    const alreadyQualified = qualifiedProviders.has(provider);
     await input.assertAuthority();
-    await qualifyConditionalWrites(provider, prefix, input.signal);
-    await input.assertAuthority();
+    if (!alreadyQualified) {
+      await qualifyConditionalWrites(provider, prefix, input.signal);
+      await input.assertAuthority();
+    }
     const value: ObjectJournalHead = {
       v: 1,
       owner: randomUUID(),
@@ -785,9 +907,10 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
     return publish({ ...writer.head, closed: true }, writer.etag, signal);
   }
   async function remove(signal?: AbortSignal) {
+    closedHeadCache.delete(headKey);
     let tombstone: ObjectJournalWriter | undefined;
     for (let attempt = 0; attempt < 8; attempt++) {
-      const current = await head(signal);
+      const current = await fetchHead(signal);
       if (current?.head.deleted) {
         tombstone = current;
         break;

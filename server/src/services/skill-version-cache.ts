@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { companySkillVersions, heartbeatRuns,
+import { companySkillVersions, heartbeatRuns, issueRecoveryActions,
   nativeRunFinalizations, environmentLeases, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { assertSkillSnapshotPath } from "./skill-snapshot.js";
@@ -17,19 +17,50 @@ import { noRetainedExecutionPredicate } from "./pre-dispatch-execution-evidence.
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
 
 export const SKILL_VERSION_CACHE_IDLE_MS = 60 * 60 * 1000;
-const locks = new AsyncLocalStorage<Array<{ db: Db; companyId: string }>>();
+export type SkillVersionCacheLockMode = "exclusive" | "shared";
+type LockFrame = { db: Db; companyId: string; mode: SkillVersionCacheLockMode; deferred: Array<() => Promise<void>> };
+const locks = new AsyncLocalStorage<LockFrame[]>();
+export function hasSkillVersionCacheLock(db: Db, companyId: string): boolean {
+  return (locks.getStore() ?? []).some(lock => lock.db === db && lock.companyId === companyId);
+}
+/** Schedule work to run right after the outermost lock for (db, companyId) releases. */
+export function deferAfterSkillVersionCacheLock(db: Db, companyId: string, task: () => Promise<void>): boolean {
+  const frame = (locks.getStore() ?? []).find(lock => lock.db === db && lock.companyId === companyId);
+  if (!frame) return false;
+  frame.deferred.push(task);
+  return true;
+}
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 export class SkillCacheBusy extends Error {}
-/** Hold through publication AND durable run pinning, not just file creation. */
-export async function withSkillVersionCacheLock<T>(db: Db, companyId: string, action: () => Promise<T>, tryOnly = false): Promise<T> {
+/** Hold through publication AND durable run pinning, not just file creation.
+ * Read/materialize/pin callers use "shared" so concurrent turns never convoy-stall;
+ * eviction/GC/delete callers keep "exclusive". */
+export async function withSkillVersionCacheLock<T>(
+  db: Db,
+  companyId: string,
+  action: () => Promise<T>,
+  tryOnly = false,
+  mode: SkillVersionCacheLockMode = "exclusive",
+): Promise<T> {
   const held = locks.getStore() ?? [];
-  if (held.some(lock => lock.db === db && lock.companyId === companyId)) return action();
+  const existing = held.find(lock => lock.db === db && lock.companyId === companyId);
+  if (existing) {
+    if (existing.mode === "exclusive" || mode === "shared") return action();
+    if (tryOnly) throw new SkillCacheBusy();
+    throw new Error("Cannot upgrade shared skill version cache lock to exclusive");
+  }
   // Preparation uses the ordinary pool for version/pin writes. Borrowing a pool
   // connection for this lock would deadlock installations with a one-slot pool.
   const acquired = beginRunPhase("skills.cache.acquire");
-  return withDedicatedDbConnection(db, connection => connection.transaction(async tx => {
+  const frame: LockFrame = { db, companyId, mode, deferred: [] };
+  const result = await withDedicatedDbConnection(db, connection => connection.transaction(async tx => {
     const key = `skill_version_cache:${companyId}`;
-    if (tryOnly) {
+    if (mode === "shared") {
+      if (tryOnly) {
+        const rows = await tx.execute<{ acquired: boolean }>(sql`select pg_try_advisory_xact_lock_shared(hashtextextended(${key}, 0)) as acquired`);
+        if (!rows[0]?.acquired) throw new SkillCacheBusy();
+      } else await tx.execute(sql`select pg_advisory_xact_lock_shared(hashtextextended(${key}, 0))`);
+    } else if (tryOnly) {
       const rows = await tx.execute<{ acquired: boolean }>(sql`select pg_try_advisory_xact_lock(hashtextextended(${key}, 0)) as acquired`);
       if (!rows[0]?.acquired) throw new SkillCacheBusy();
     } else await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
@@ -40,11 +71,73 @@ export async function withSkillVersionCacheLock<T>(db: Db, companyId: string, ac
       sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`,
     );
     return withWorkspaceLockKeepalive(tx, Number(settings[0]?.idle_timeout_ms),
-      () => locks.run([...held, { db, companyId }], action));
+      () => locks.run([...held, frame], action));
   })).catch(error => {
     acquired(true);
     throw error;
   });
+  // Run deferred post-lock maintenance (e.g. best-effort package cache trimming)
+  // only after the outermost lock transaction has released its advisory lock.
+  for (const task of frame.deferred) {
+    await task().catch(() => undefined);
+  }
+  return result;
+}
+
+/** Atomically publish an immutable staged directory under shared locks without
+ * unlinking a valid peer directory out from under concurrent readers.
+ * Corrupt-directory repair is serialized across processes via a per-directory
+ * advisory lock and re-verifies before swapping. */
+export async function publishSkillDirectoryAtomically(
+  db: Db,
+  staging: string,
+  directory: string,
+  verifyTarget: () => Promise<boolean>,
+): Promise<boolean> {
+  try {
+    await fs.rename(staging, directory);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EEXIST" && code !== "ENOTEMPTY" && code !== "EACCES") throw error;
+    if (await verifyTarget()) return false;
+    return withDedicatedDbConnection(db, connection => connection.transaction(async tx => {
+      const repairKey = `skill_dir_repair:${path.resolve(directory)}`;
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${repairKey}, 0))`);
+      const settings = await tx.execute<{ idle_timeout_ms: string }>(
+        sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`,
+      );
+      return withWorkspaceLockKeepalive(tx, Number(settings[0]?.idle_timeout_ms), async () => {
+        // Recheck under the cross-process repair lock so a delayed publisher
+        // never moves a peer's freshly repaired valid directory to stale.
+        if (await verifyTarget()) return false;
+        const stale = `${directory}.${randomUUID()}.stale`;
+        let moved = false;
+        try {
+          await fs.rename(directory, stale);
+          moved = true;
+        } catch (renameErr) {
+          if ((renameErr as NodeJS.ErrnoException).code !== "ENOENT") {
+            if (await verifyTarget()) return false;
+            throw renameErr;
+          }
+        }
+        try {
+          await fs.rename(staging, directory);
+          return true;
+        } catch (publishErr) {
+          const pubCode = (publishErr as NodeJS.ErrnoException).code;
+          if ((pubCode === "EEXIST" || pubCode === "ENOTEMPTY" || pubCode === "EACCES") && await verifyTarget()) {
+            return false;
+          }
+          if (moved) await fs.rename(stale, directory).catch(() => undefined);
+          throw publishErr;
+        } finally {
+          if (moved) await fs.rm(stale, { recursive: true, force: true }).catch(() => undefined);
+        }
+      });
+    }));
+  }
 }
 
 export function skillVersionCachePaths(companyId: string, skillId: string, versionId: string) {
@@ -101,20 +194,30 @@ export async function lastUsedAt(filename: string): Promise<number | null> {
   }
 }
 
-export function skillRunNeedsFilesSql() {
+export function skillRunNeedsFilesSql(options: { releaseBlockedFailures?: boolean } = {}) {
   const unstartedAdmission = and(
     inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]), noRetainedExecutionPredicate(),
     isNull(heartbeatRuns.finishedAt), isNull(heartbeatRuns.runnerInstanceId),
     isNull(heartbeatRuns.nativePhase), isNull(heartbeatRuns.nativePhaseUpdatedAt),
     sql`not (coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) ?| array['skillVersions', 'skillSelectionSnapshot'])`,
   );
+  // For version pins, a blocked terminal failure is a recorded dead end: Retry
+  // and fresh continuation start new runs that select skills again. Only a
+  // same-run resume, a scheduled attempt, or a lease holder reads its pins again.
+  // Runtime asset preservation keeps its broader retention.
+  const blockedFailureSettled = options.releaseBlockedFailures ? sql`and not (f.phase = 'terminal_failure'
+          and f.recovery_state is not distinct from 'blocked' and f.lease_owner is null and f.next_attempt_at is null
+          and not exists (select 1 from ${issueRecoveryActions} a
+            where a.company_id = f.company_id and a.source_issue_id = f.issue_id and a.status in ('active', 'escalated')
+            and a.wake_policy->>'kind' = 'resume_native_run' and a.wake_policy->>'runId' = f.run_id::text))` : sql``;
   return sql`not (${unstartedAdmission}) and (
       ${heartbeatRuns.status} not in ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')
       or ${heartbeatRuns.finishedAt} is null
       or ${heartbeatRuns.controllerLeaseExpiresAt} > now()
       or exists (select 1 from ${nativeRunFinalizations} f
         where f.company_id = ${heartbeatRuns.companyId} and f.run_id = ${heartbeatRuns.id}
-        and (f.phase <> 'committed' or f.lease_owner is not null or f.recovery_state is not null))
+        and (f.phase <> 'committed' or f.lease_owner is not null or f.recovery_state is not null)
+        ${blockedFailureSettled})
       or exists (select 1 from ${environmentLeases} l
         where l.company_id = ${heartbeatRuns.companyId} and l.heartbeat_run_id = ${heartbeatRuns.id}
         and (l.status = 'pending_cleanup' or l.cleanup_status = 'failed'
@@ -139,7 +242,7 @@ export async function protectedVersions(db: Db, companyId: string, targetSkill?:
       and not coalesce(${heartbeatRuns.contextSnapshot} ? 'skillVersions', false)
       then ${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput' end`,
   })
-    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), skillRunNeedsFilesSql()));
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), skillRunNeedsFilesSql({ releaseBlockedFailures: true })));
   const versions = new Set<string>();
   const leaseDeadlines = new Map<string, number>();
   const unknown = () => ({ versions: null, leaseDeadlines });

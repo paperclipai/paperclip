@@ -1,4 +1,6 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { mentionPoolIndexQuery } from "@/lib/mention-pool-query";
 import { usePrimaryAgentPresentation } from "./primary-agent/PrimaryAgentPresentation";
 import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationControls";
 import { useState, useEffect, useRef, useCallback, useMemo, type CSSProperties } from "react";
@@ -25,7 +27,7 @@ import {
 import { useProjectOrder } from "../hooks/useProjectOrder";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
-import { getRecentAssigneeIds, getRecentAssigneeSelectionIds, sortAgentsByRecency, trackRecentAssignee, trackRecentAssigneeUser } from "../lib/recent-assignees";
+import { getCompanyRecentAssigneeSelectionIds, trackRecentAssignee, trackRecentAssigneeUser } from "../lib/recent-assignees";
 import { getLastProjectId, getRecentProjectIds, trackRecentProject } from "../lib/recent-projects";
 import { recordRecentTask } from "../lib/recent-tasks";
 import { buildExecutionPolicy } from "../lib/issue-execution-policy";
@@ -53,6 +55,7 @@ import { getTrustPreset } from "../lib/trust-policy-ui";
 import { useStagedIssueFiles } from "../hooks/useStagedIssueFiles";
 import { readStagedIssueFiles, writeStagedIssueFiles, type StagedIssueFile } from "../lib/staged-issue-files";
 import { isImageAttachment } from "./task-chat/task-chat-attachments";
+import { hasActiveCloudTrialAgents, requestCloudTrialConnectModal, type CloudTrialInferenceStatusCompat } from "@/lib/cloud-trial-gate";
 
 const DRAFT_KEY = "paperclip:issue-draft";
 /** A create that is waiting to resend: its request body and idempotency key. */
@@ -283,7 +286,7 @@ export async function addStagedFilesToIssue(input: {
           baseRevisionId: null,
         });
       } else {
-        await issuesApi.uploadAttachment(companyId, issueId, stagedFile.file);
+        await issuesApi.uploadAttachment(companyId, issueId, stagedFile.file, null, { issueLevel: true });
       }
       if (identity && idempotencyKey) {
         receipts.add(identity);
@@ -533,14 +536,8 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     enabled: !!effectiveCompanyId && newIssueOpen,
   });
   const { data: mentionIssues } = useQuery({
-    queryKey: queryKeys.issues.mentionPool(effectiveCompanyId!),
-    queryFn: () => issuesApi.list(effectiveCompanyId!, {
-      limit: 100,
-      sortField: "updated",
-      sortDir: "desc",
-    }),
+    ...mentionPoolIndexQuery(effectiveCompanyId),
     enabled: Boolean(effectiveCompanyId) && newIssueOpen,
-    staleTime: 60_000,
   });
   const { data: session, isFetched: sessionFetched } = useQuery({
     queryKey: queryKeys.auth.session,
@@ -648,12 +645,19 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
       trackRecentProject(issue.projectId ?? "", companyId);
       if (issue.assigneeAgentId) trackRecentAssignee(issue.assigneeAgentId, companyId);
       if (issue.assigneeUserId) trackRecentAssigneeUser(issue.assigneeUserId, companyId);
-      if (streamlinedUiEnabled) recordRecentTask(issue, currentUserId);
+      if (streamlinedUiEnabled || coordinatorEnabled) recordRecentTask(issue, currentUserId, Date.now());
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.list(companyId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.listMineByMe(companyId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.listTouchedByMe(companyId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.listUnreadTouchedByMe(companyId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges(companyId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.cloudInference.status(companyId) });
+      const cachedCloudTrial = queryClient.getQueryData<CloudTrialInferenceStatusCompat>(
+        queryKeys.cloudInference.status(companyId),
+      );
+      if (hasActiveCloudTrialAgents(cachedCloudTrial)) {
+        requestCloudTrialConnectModal();
+      }
       const prefix = (companies.find((company) => company.id === companyId)?.issuePrefix ?? "").trim();
       const issueRef = issue.identifier ?? issue.id;
       const openIssueAction = prefix
@@ -1344,19 +1348,18 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   const selectedReusableWorktree = selectableReusableWorkspaces.find((workspace) => workspace.id === selectedExecutionWorkspaceId);
   const worktreeSelectionIncomplete = canChooseWorktrees && executionWorkspaceMode === "reuse_existing"
     && (worktreesLoading || worktreesError || !selectedReusableWorktree);
-  const recentAssigneeIds = useMemo(() => getRecentAssigneeIds(), [newIssueOpen]);
   const recentProjectIds = useMemo(() => getRecentProjectIds(), [newIssueOpen]);
   const assigneeOptions = useMemo<InlineEntityOption[]>(
     () => [
       ...currentUserAssigneeOption(currentUserId),
       ...buildCompanyUserInlineOptions(companyMembers?.users, { excludeUserIds: [currentUserId] }),
-      ...sortAgentsByRecency((agents ?? []).filter(isAgentTaskTarget), recentAssigneeIds).map((agent) => ({
+      ...(agents ?? []).filter(isAgentTaskTarget).sort((a, b) => a.name.localeCompare(b.name)).map((agent) => ({
         id: assigneeValueFromSelection({ assigneeAgentId: agent.id }),
         label: agent.name,
         searchText: `${agent.name} ${agent.role} ${agent.title ?? ""}`,
       })),
     ],
-    [agents, companyMembers?.users, currentUserId, recentAssigneeIds],
+    [agents, companyMembers?.users, currentUserId],
   );
   // Resolve once after the directory loads, without resetting text typed while
   // the queries were in flight or replacing an explicit/restored assignee.
@@ -1365,12 +1368,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
       || !agents || !sessionFetched || !membersFetched || primaryAgent?.loading) return;
     defaultAssigneePendingRef.current = false;
     const available = new Set(assigneeOptions.map((option) => option.id));
-    const scopedRecents = getRecentAssigneeSelectionIds(effectiveCompanyId);
-    // Older history has no company key. Agent IDs identify their company;
-    // human IDs can belong to several companies and cannot be migrated safely.
-    const recents = scopedRecents.length ? scopedRecents
-      : getRecentAssigneeSelectionIds().filter((value) => value.startsWith("agent:"));
-    const recent = recents.find((value) => available.has(value));
+    const recent = getCompanyRecentAssigneeSelectionIds(effectiveCompanyId).find((value) => available.has(value));
     const targets = agents.filter(isAgentTaskTarget);
     const fallback = targets.find((agent) => agent.id === primaryAgent?.primaryAgentId)
       ?? targets.find((agent) => agent.role === "ceo") ?? targets[0];
@@ -1548,9 +1546,6 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
               onPendingAssigneeChange={(value) => {
                 if (value === null) return;
                 defaultAssigneePendingRef.current = false;
-                const next = parseAssigneeValue(value);
-                if (next.assigneeAgentId) trackRecentAssignee(next.assigneeAgentId, effectiveCompanyId ?? undefined);
-                if (next.assigneeUserId) trackRecentAssigneeUser(next.assigneeUserId, effectiveCompanyId ?? undefined);
                 setAssigneeValue(value);
                 setComposerSettings(null);
                 setAssigneeModelLane("primary");
@@ -1752,9 +1747,9 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                     {assigneeValue && status === "backlog" ? (
                       <div
                         data-testid="new-issue-assigned-backlog-note"
-                        className="mx-4 mb-2 flex items-start gap-2 rounded-md border border-amber-300/70 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100"
+                        className={`mx-4 mb-2 flex items-start gap-2 rounded-md border ${uiStyle("border-amber-300/70 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100", "border-warning/50 bg-warning-surface px-3 py-2 text-xs text-warning")}`}
                       >
-                        <Flag className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
+                        <Flag className={uiStyle("mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-300", "mt-0.5 h-3.5 w-3.5 shrink-0 text-warning")} />
                         <span className="leading-snug">
                           Assigning implies executable intent - leave status as{" "}
                           <span className="font-medium">Backlog</span> only to deliberately park this. The assignee will
@@ -1780,9 +1775,9 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                     {currentAssigneeLowTrust ? (
                       <div
                         data-testid="new-issue-low-trust-assignee-note"
-                        className="mx-4 mb-2 flex items-start gap-2 rounded-md border border-amber-300/70 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100"
+                        className={`mx-4 mb-2 flex items-start gap-2 rounded-md border ${uiStyle("border-amber-300/70 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100", "border-warning/50 bg-warning-surface px-3 py-2 text-xs text-warning")}`}
                       >
-                        <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
+                        <ShieldAlert className={uiStyle("mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-300", "mt-0.5 h-3.5 w-3.5 shrink-0 text-warning")} />
                         <span className="leading-snug">
                           Low-trust review agent. It can only act inside its assigned review boundary; task, project, or
                           run policy defines the concrete scope.

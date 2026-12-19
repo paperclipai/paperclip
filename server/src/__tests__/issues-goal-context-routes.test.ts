@@ -112,6 +112,11 @@ vi.mock("../services/task-interruption-presentation.js", () => ({
   taskRetryRefusal: vi.fn(async () => null),
 }));
 
+vi.mock("../services/execution-blocker.js", () => ({
+  getExecutionBlocker: vi.fn(async () => null),
+  listExecutionBlockersForIssues: vi.fn(async () => new Map()),
+}));
+
 vi.mock("../services/index.js", () => ({
   companyService: () => ({
     getById: vi.fn(async () => ({ id: "company-1" })),
@@ -312,7 +317,7 @@ describe("issue goal context routes", () => {
     );
     expect(mockIssueService.findMentionedProjectIds).toHaveBeenCalledWith(
       "11111111-1111-4111-8111-111111111111",
-      { includeCommentBodies: false },
+      { includeCommentBodies: false, issue: expect.objectContaining({ id: "11111111-1111-4111-8111-111111111111" }) },
     );
     expect(mockGoalService.getDefaultCompanyGoal).not.toHaveBeenCalled();
   });

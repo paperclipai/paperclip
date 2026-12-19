@@ -1,10 +1,11 @@
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyApprovalQueueWork } from "./approval-work-notifications.js";
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, or } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { executionWorkspaces, heartbeatRunEvents, issueWorkProducts, workspaceRuntimeServices } from "@paperclipai/db";
+import { executionWorkspaces, heartbeatRunEvents, issues, issueWorkProducts, workspaceRuntimeServices } from "@paperclipai/db";
 import type { IssueWorkProduct } from "@paperclipai/shared";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { unprocessable } from "../errors.js";
 import { insertRowsInChunks } from "./batch-insert.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
@@ -19,9 +20,19 @@ import {
   type GitHubCommitDiffDetailsResolver,
 } from "./github-commit-details.js";
 import type { ImportIssueWorkProductRow } from "./import-write-types.js";
+import { emitArtifactCreatedAfterCommit } from "./product-telemetry.js";
+import { logger } from "../middleware/logger.js";
 
 type IssueWorkProductRow = typeof issueWorkProducts.$inferSelect;
 type WorkProductTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+async function lockWorkProductIssues(tx: WorkProductTransaction, scopes: Array<{ companyId: string; issueId: string }>) {
+  const unique = [...new Map(scopes.map(scope => [`${scope.companyId}:${scope.issueId}`, scope])).values()];
+  const rows = await tx.select({ id: issues.id }).from(issues).where(or(...unique.map(scope =>
+    and(eq(issues.id, scope.issueId), eq(issues.companyId, scope.companyId)))))
+    .orderBy(issues.id).for("update");
+  if (rows.length !== unique.length) throw unprocessable("Work product tasks must exist in their bound companies.");
+}
 
 async function validateExecutionWorkspace(
   tx: WorkProductTransaction,
@@ -197,6 +208,52 @@ export function reconcileRuntimeServiceWorkProducts(
   });
 }
 
+type WorkProductWithRuntimeServiceRow = {
+  product: IssueWorkProductRow;
+  runtimeService: {
+    id: string;
+    url: string | null;
+    status: string;
+    healthStatus: string;
+  } | null;
+};
+
+function reconcileJoinedWorkProductRows(
+  rows: WorkProductWithRuntimeServiceRow[],
+): IssueWorkProduct[] {
+  if (rows.length === 0) return [];
+  const products = rows.map((row) => toIssueWorkProduct(row.product));
+  const hasRuntimeServiceProduct = products.some(
+    (product) => product.type === "runtime_service" && Boolean(product.runtimeServiceId),
+  );
+  if (!hasRuntimeServiceProduct) return products;
+  const liveRuntimeServices = rows
+    .map((row) => row.runtimeService)
+    .filter(
+      (service): service is NonNullable<WorkProductWithRuntimeServiceRow["runtimeService"]> =>
+        Boolean(service?.id),
+    );
+  return reconcileRuntimeServiceWorkProducts(products, liveRuntimeServices);
+}
+
+const workProductWithRuntimeServiceSelect = {
+  product: issueWorkProducts,
+  runtimeService: {
+    id: workspaceRuntimeServices.id,
+    url: workspaceRuntimeServices.url,
+    status: workspaceRuntimeServices.status,
+    healthStatus: workspaceRuntimeServices.healthStatus,
+  },
+};
+
+function runtimeServiceJoinCondition() {
+  return and(
+    eq(issueWorkProducts.type, "runtime_service"),
+    eq(workspaceRuntimeServices.id, issueWorkProducts.runtimeServiceId),
+    eq(workspaceRuntimeServices.companyId, issueWorkProducts.companyId),
+  );
+}
+
 export function workProductService(
   db: Db,
   opts: {
@@ -207,27 +264,59 @@ export function workProductService(
   const resolvePullRequestDetails = opts.resolvePullRequestDetails ?? createPullRequestMergeDetailsResolver(db);
   const resolveCommitDetails = opts.resolveCommitDetails ?? createGitHubCommitDiffDetailsResolver(db);
   return {
-    listForIssue: async (issueId: string, options: { refreshPullRequests?: boolean } = {}) => {
+    listPullRequestsForIssues: async (companyId: string, issueIds: string[]) => {
+      const byIssue = new Map<string, IssueWorkProduct[]>(issueIds.map((id) => [id, []]));
+      if (byIssue.size === 0) return byIssue;
       const rows = await db
         .select()
         .from(issueWorkProducts)
-        .where(eq(issueWorkProducts.issueId, issueId))
+        .where(and(
+          eq(issueWorkProducts.companyId, companyId),
+          inArray(issueWorkProducts.issueId, issueIds),
+          eq(issueWorkProducts.type, "pull_request"),
+        ))
         .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt));
-      const products = rows.map(toIssueWorkProduct);
-      const runtimeServiceIds = products
-        .map((product) => (product.type === "runtime_service" ? product.runtimeServiceId : null))
-        .filter((value): value is string => Boolean(value));
-      const reconciled = runtimeServiceIds.length === 0
-        ? products
-        : reconcileRuntimeServiceWorkProducts(products, await db
-            .select({
-              id: workspaceRuntimeServices.id,
-              url: workspaceRuntimeServices.url,
-              status: workspaceRuntimeServices.status,
-              healthStatus: workspaceRuntimeServices.healthStatus,
-            })
-            .from(workspaceRuntimeServices)
-            .where(inArray(workspaceRuntimeServices.id, [...new Set(runtimeServiceIds)])));
+      for (const row of rows) {
+        byIssue.get(row.issueId)?.push(toIssueWorkProduct(row));
+      }
+      return byIssue;
+    },
+
+    listForIssues: async (companyId: string, issueIds: readonly string[]) => {
+      const uniqueIds = [...new Set(issueIds)];
+      const byIssue = new Map<string, IssueWorkProduct[]>(uniqueIds.map((id) => [id, []]));
+      if (uniqueIds.length === 0) return byIssue;
+      const rows = await retryIdempotentDatabaseOperation(() => db
+        .select(workProductWithRuntimeServiceSelect)
+        .from(issueWorkProducts)
+        .leftJoin(workspaceRuntimeServices, runtimeServiceJoinCondition())
+        .where(and(
+          eq(issueWorkProducts.companyId, companyId),
+          inArray(issueWorkProducts.issueId, uniqueIds),
+        ))
+        .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt)));
+      const reconciled = reconcileJoinedWorkProductRows(rows);
+      for (const product of reconciled) {
+        byIssue.get(product.issueId)?.push(product);
+      }
+      return byIssue;
+    },
+
+    listForIssue: async (
+      issueId: string,
+      options: { refreshPullRequests?: boolean; companyId?: string } = {},
+    ) => {
+      // The select is read-only, so a dropped or timed-out pooled connection
+      // can replay it. The pull-request refresh is not replayed.
+      const rows = await retryIdempotentDatabaseOperation(() => db
+        .select(workProductWithRuntimeServiceSelect)
+        .from(issueWorkProducts)
+        .leftJoin(workspaceRuntimeServices, runtimeServiceJoinCondition())
+        .where(options.companyId
+          ? and(eq(issueWorkProducts.companyId, options.companyId), eq(issueWorkProducts.issueId, issueId))
+          : eq(issueWorkProducts.issueId, issueId))
+        .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt)));
+      const reconciled = reconcileJoinedWorkProductRows(rows);
       return options.refreshPullRequests
         ? refreshPullRequestWorkProductMetadata(reconciled, resolvePullRequestDetails)
         : reconciled;
@@ -296,7 +385,7 @@ export function workProductService(
               ),
             );
         }
-        return await tx
+        const created = await tx
           .insert(issueWorkProducts)
           .values({
             ...data,
@@ -305,16 +394,36 @@ export function workProductService(
           })
           .returning()
           .then((rows) => rows[0] ?? null);
+        if (created) {
+          const task = await tx.transaction(async (read) => (await read
+            .select({ createdByUserId: issues.createdByUserId, responsibleUserId: issues.responsibleUserId })
+            .from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))))[0] ?? null)
+            .catch((err: unknown) => {
+              logger.warn({ err, issueId }, "failed to read task owner for artifact telemetry");
+              return null;
+            });
+          emitArtifactCreatedAfterCommit({ companyId, type: created.type, provider: created.provider, creationFlow: "direct",
+            taskId: issueId, task, runOwnerUserId: null });
+        }
+        return created;
       });
       return row ? toIssueWorkProduct(row) : null;
     },
 
     update: async (id: string, patch: Partial<typeof issueWorkProducts.$inferInsert>, actorAgentId?: string | null) => {
       const row = await db.transaction(async (tx) => {
+        const [location] = await tx.select({ companyId: issueWorkProducts.companyId, issueId: issueWorkProducts.issueId })
+          .from(issueWorkProducts).where(eq(issueWorkProducts.id, id));
+        if (!location) return null;
+        await lockWorkProductIssues(tx, [location, {
+          companyId: patch.companyId ?? location.companyId, issueId: patch.issueId ?? location.issueId,
+        }]);
         const existing = await tx
           .select()
           .from(issueWorkProducts)
-          .where(eq(issueWorkProducts.id, id))
+          .where(and(eq(issueWorkProducts.id, id), eq(issueWorkProducts.companyId, location.companyId),
+            eq(issueWorkProducts.issueId, location.issueId)))
+          .for("update")
           .then((rows) => rows[0] ?? null);
         if (!existing) return null;
         await assertAgentInteraction(tx, { companyId: existing.companyId, actorAgentId, operation: "edit", issueId: existing.issueId,

@@ -16,7 +16,7 @@ import { authorizeInstructionCommit, authorizeInstructionRead } from "./agent-in
 import { assertInstructionPathSafe, instructionPath, instructionBytes, materializeInstructionBytes, readInstructionBytes, MAX_INSTRUCTION_BYTES } from "./agent-instruction-files.js";
 import { agentInstructionsBundleMode, deriveBundleState, resolveManagedInstructionsRoot } from "./agent-instructions.js";
 import type { AuthorizationActor } from "./authorization.js";
-import { agentFileProjectionCurrent, durableAgentFilesEnabled, invalidateAgentFileProjection, persistDurableAgentFiles, restoreDurableAgentFiles, uploadAgentFilesBeforeCommit, type PreparedAgentFileObjects } from "./agent-file-durability.js";
+import { agentFileProjectionCurrent, durableAgentFilesEnabled, invalidateAgentFileProjection, persistDurableAgentFiles, restoreDurableAgentFiles, uploadAgentFilesBeforeCommit, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead, type PreparedAgentFileObjects } from "./agent-file-durability.js";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type Agent = typeof agents.$inferSelect;
@@ -65,6 +65,12 @@ export function agentFileTokenFromHash(h: string): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
+const AGENT_FILES_MIGRATION_REQUIRED = "AGENT_FILES_MIGRATION_REQUIRED";
+/** Legacy files that were never migrated are not on this server's filesystem. */
+export function isAgentFilesMigrationRequired(error: unknown): boolean {
+  return error instanceof HttpError && (error.details as { code?: unknown } | undefined)?.code === AGENT_FILES_MIGRATION_REQUIRED;
+}
+
 /** Call under the agent row lock. Restore shared authority first; legacy local
  * adoption is allowed only on the server that actually owns the old directory. */
 export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
@@ -74,7 +80,7 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
   const storedRoot = agent.adapterConfig.instructionsRootPath;
   if (durableAgentFilesEnabled() && typeof storedRoot === "string"
     && (path.resolve(storedRoot) !== root || !await readInstructionBytes(root, deriveBundleState(agent).entryFile))) {
-    throw new HttpError(503, "Migrate managed agent files on their current server before replacing its filesystem", { code: "AGENT_FILES_MIGRATION_REQUIRED" });
+    throw new HttpError(503, "Migrate managed agent files on their current server before replacing its filesystem", { code: AGENT_FILES_MIGRATION_REQUIRED });
   }
   const markerRoot = path.join(path.dirname(root), "file-sync");
   const marker = "adopted.json";
@@ -195,7 +201,7 @@ export function agentFileStore(db: Db) {
   async function locked<T>(companyId: string, agentId: string, actor: AuthorizationActor, write: boolean,
     fn: (tx: Tx, agent: Agent, root: string, bound: AuthorizationActor, onRollback: (restore: () => Promise<void>) => void) => Promise<T>, texts: string[] = [],
     prepared?: PreparedAgentFileObjects) {
-    return db.transaction(async tx => {
+    return withAgentFilesRestoredBeforeLock(() => db.transaction(async tx => {
       if (write) await assertAgentInteraction(tx, { companyId, actorAgentId: actor.type === "agent" ? actor.agentId : null,
         operation: "configure", targetAgentId: agentId, lockAgentIds: texts.flatMap(extractAgentMentionIds), lock: "update" });
       const [agent] = await tx.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId))).for("update");
@@ -212,7 +218,7 @@ export function agentFileStore(db: Db) {
         await restore?.();
         throw error;
       }
-    });
+    }));
   }
   async function audit(tx: Tx, agent: Agent, actor: AuthorizationActor, details: Record<string, unknown>) {
     const origin = currentPluginInteractionOrigin();
@@ -260,10 +266,21 @@ export function agentFileStore(db: Db) {
     download: async (companyId: string, agentId: string, relative: string, actor: AuthorizationActor) => {
       const opened: { file: Awaited<ReturnType<typeof openAgentFile>> } = { file: null };
       try {
-        const file = await locked(companyId, agentId, actor, false, async (_tx, _agent, root) => {
-          opened.file = await openAgentFile(root, instructionPath(relative));
-          return opened.file;
-        });
+        const normalizedRelative = instructionPath(relative);
+        const file = await withSharedAgentFileProjectionRead(
+          db,
+          { companyId, id: agentId },
+          (agent) => (agentInstructionsBundleMode(agent) !== "external" ? resolveManagedInstructionsRoot(agent) : null),
+          async (tx, agent, root) => {
+            await authorizeInstructionRead(tx, actor, agent);
+            opened.file = await openAgentFile(root, normalizedRelative);
+            return opened.file;
+          },
+          () => locked(companyId, agentId, actor, false, async (_tx, _agent, root) => {
+            opened.file = await openAgentFile(root, normalizedRelative);
+            return opened.file;
+          }),
+        );
         // Transfer outside the database lock. The open descriptor pins the file
         // across concurrent atomic replacements; end bounds concurrent growth.
         if (!file) return null;
@@ -321,7 +338,8 @@ export function agentFileStore(db: Db) {
         const currentHash = previous?.hash ?? null;
         const incomingHash = input.bytes === null ? null : fileHash(input.bytes);
         if (currentHash === incomingHash) {
-          if (!await isAgentFileSaveRecorded(tx, agent, relative, incomingHash)) await audit(tx, agent, bound, { path: relative, contentHash: incomingHash });
+          // Bytes already on disk are adopted, not written, by this caller.
+          if (!await isAgentFileSaveRecorded(tx, agent, relative, incomingHash)) await audit(tx, agent, bound, { path: relative, contentHash: incomingHash, source: "adopted" });
           return { contentHash: currentHash, changed: false };
         }
         if (input.bytes && input.bytes.length <= MAX_INSTRUCTION_BYTES) {
@@ -341,7 +359,7 @@ export function agentFileStore(db: Db) {
         }
         if (input.bytes === null) await fs.unlink(await assertInstructionPathSafe(root, relative));
         else await materializeInstructionBytes(root, relative, input.bytes);
-        await audit(tx, agent, bound, { path: relative, contentHash: incomingHash, created: previous === null && input.bytes !== null });
+        await audit(tx, agent, bound, { path: relative, contentHash: incomingHash, created: previous === null && input.bytes !== null, ...(input.bytes ? { byteLength: input.bytes.length } : {}) });
         return { contentHash: incomingHash, changed: true };
       }, input.bytes && input.bytes.length <= MAX_INSTRUCTION_BYTES ? [input.bytes.toString("utf8")] : []),
     apply: async (input: { companyId: string; agentId: string; sourceDir: string; baseline: DirectorySnapshot; checkpoint?: AgentFileManifest }, actor: AuthorizationActor) => {
@@ -430,9 +448,16 @@ export function agentFileStore(db: Db) {
           total += size;
         }
         assertDirectorySize(total, finalEntries.size);
-        await mergeDirectoryWithBaseline({ ...input, baseline: applyBaseline, targetDir: root,
+        const entryBefore = changed.includes(entryPath) ? await readInstructionBytes(root, entryPath) : null;
+        await mergeDirectoryWithBaseline({ ...input, baseline: applyBaseline, targetDir: root, checkRepositories: false,
           ...(input.checkpoint ? { snapshots: { source: incoming, current } } : {}) });
-        await audit(tx, agent, bound, { sourceRunId: currentPluginInteractionOrigin()?.runId ?? actor.runId, contract: AGENT_FILES_CONTRACT });
+        // A run that changed the saved instruction entry saved it: name the entry
+        // and its resulting bytes so instruction history can show this save.
+        // Bytes another writer already saved stay credited to that writer.
+        const entryAfter = changed.includes(entryPath) ? await readInstructionBytes(root, entryPath) : null;
+        const entry = entryAfter && !(entryBefore && entryBefore.equals(entryAfter)) ? entryAfter : null;
+        await audit(tx, agent, bound, { sourceRunId: currentPluginInteractionOrigin()?.runId ?? actor.runId, contract: AGENT_FILES_CONTRACT,
+          ...(entry ? { path: entryPath, contentHash: fileHash(entry), byteLength: entry.length } : {}) });
         return { storageWarning: storageWarning(total, finalEntries.size, fullFile) };
       }, [...changedMentions.values()].map(value => value.text), prepared);
     },

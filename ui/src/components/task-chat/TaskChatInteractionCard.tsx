@@ -1,17 +1,24 @@
 import type { ComponentProps } from "react";
-import type { IssueDocument } from "@paperclipai/shared";
+import { onboardingWelcomeQuestionPayload, type IssueDocument } from "@paperclipai/shared";
 import type { MentionOption } from "@/components/MarkdownEditor";
 import { IssueThreadInteractionCard } from "@/components/IssueThreadInteractionCard";
+import { RoutineSuggestionCard } from "@/components/RoutineSuggestionCard";
+import { BarProposalCard } from "@/components/responsibilities/BarProposalCard";
+import { AutomationProposalCard } from "@/components/responsibilities/AutomationProposalCard";
+import { DashboardChangesCard } from "@/components/responsibilities/DashboardChangesCard";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { Button } from "@/components/ui/button";
 import { CircleHelp, ChevronRight } from "lucide-react";
+import { isOnboardingWelcomeChoice } from "@/lib/onboarding-chat";
 import { shouldHideInteractionCard } from "@/lib/issue-thread-interactions";
 import { TaskChatCompactInteractionCard } from "./TaskChatCompactInteractionCard";
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { markdownToPlainText } from "@/lib/markdown-plain-text";
 import type { TaskChatInteractionItem } from "./task-chat-model";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
+
+const welcomeChoicePayload = onboardingWelcomeQuestionPayload();
 
 type InteractionCardProps = Omit<
   ComponentProps<typeof IssueThreadInteractionCard>,
@@ -49,11 +56,31 @@ export function TaskChatInteractionCard({
   ...cardProps
 }: TaskChatInteractionCardProps) {
   const { enabled: coordinatorEnabled } = useCoordinatorWorkspaceEnabled();
-  const interaction = item.interaction;
+  const source = item.interaction;
+  const interaction = source.status === "pending" && source.kind === "ask_user_questions" && isOnboardingWelcomeChoice(source)
+    ? { ...source, payload: welcomeChoicePayload }
+    : source;
   // The timeline item owns the interaction's page anchor. The composer takeover
   // shows the same interaction at the same time, so it carries only the data
   // attribute: a DOM id must stay unique.
   const anchorId = presentation === "takeover" ? undefined : `interaction-${interaction.id}`;
+  // A routine offer follows the agent's completion message in the timeline;
+  // it never takes over the composer.
+  if (interaction.kind === "suggest_routine") {
+    return presentation === "timeline" ? <RoutineSuggestionCard interaction={interaction} /> : null;
+  }
+  // So does a proposed bar: it sits in the conversation where it was made.
+  if (interaction.kind === "propose_responsibility_bar") {
+    return presentation === "timeline" ? <BarProposalCard interaction={interaction} /> : null;
+  }
+  // And a proposed automation, in its automation conversation.
+  if (interaction.kind === "propose_automation") {
+    return presentation === "timeline" ? <AutomationProposalCard interaction={interaction} /> : null;
+  }
+  // And proposed dashboard changes, in a dashboard conversation.
+  if (interaction.kind === "propose_dashboard_changes") {
+    return presentation === "timeline" ? <DashboardChangesCard interaction={interaction} /> : null;
+  }
   if (coordinatorEnabled && interaction.kind === "suggest_tasks" && !shouldHideInteractionCard(interaction)) {
     return <div id={anchorId} data-interaction-id={interaction.id} data-testid="task-chat-interaction" className="w-full">
       <TaskChatCompactInteractionCard interaction={interaction} presentation={presentation} draftKey={draftKey} {...cardProps} />
@@ -71,7 +98,7 @@ export function TaskChatInteractionCard({
         onClick={() => onReviewRequest?.(interaction.id)}
         className="group flex w-full items-center gap-2 rounded-sm px-1 py-1.5 text-left text-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
-        <CircleHelp aria-hidden className="h-3.5 w-3.5 shrink-0" />
+        <CircleHelp aria-hidden className="tc-question-icon h-3.5 w-3.5 shrink-0" />
         <span className="min-w-0 flex-1"><span className="block text-xs">Unanswered question</span><span className="block truncate">{markdownToPlainText(prompt)}</span></span>
         <ChevronRight aria-hidden className="h-3 w-3 shrink-0" />
       </button>
@@ -116,7 +143,7 @@ export function TaskChatInteractionCard({
           aria-label={`Open request: ${label}`} disabled={!onReviewRequest}
           onClick={() => onReviewRequest?.(interaction.id)}
           className="group flex w-full items-center gap-2 rounded-sm px-1 py-1.5 text-left text-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-          <CircleHelp aria-hidden className="h-3.5 w-3.5 shrink-0" />
+          <CircleHelp aria-hidden className="tc-question-icon h-3.5 w-3.5 shrink-0" />
           <span className="min-w-0 flex-1"><span className="block text-xs">{label}</span><span className="block truncate">{previewText}</span></span>
           <ChevronRight aria-hidden className="h-3 w-3 shrink-0" />
         </button>

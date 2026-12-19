@@ -7,8 +7,10 @@ import { toolInputError } from "../tool-input-error.js";
 import { admitToolInput, TOOL_INPUT_COERCION_DIAGNOSTIC_SCHEMA } from "../tool-input-coercion.js";
 import { RepeatedToolInputRejectionGuard } from "../repeated-tool-input-rejection.js";
 import { toolInputVariantError } from "../../contracts/tool-input-variants.js";
+import { OPEN_CODE_STOP_RECEIPT, OpenCodeStoppedToolResult } from "./stopped-tool-result.js";
 
 import {
+  advertisedRunnerToolInputSchema,
   PRP_BLOCK_RESULT_PROVIDER_INPUT_SCHEMA,
   PRP_BLOCK_TOOL_DESCRIPTION,
   PRP_BLOCK_TOOL_NAME,
@@ -32,6 +34,8 @@ export interface OpenCodeMcpCall {
 
 export interface OpenCodeMcpBridgeOptions {
   tools?: readonly Readonly<Record<string, unknown>>[];
+  /** False when `tools` is the complete catalog and a missing completion tool must not be added. Defaults to true. */
+  addCompletionTools?: boolean;
   /** Runner-owned operations callable only by a trusted harness extension and never advertised to the model. */
   privateTools?: readonly Readonly<Record<string, unknown>>[];
   handler: (call: OpenCodeMcpCall) => Promise<unknown>;
@@ -65,6 +69,8 @@ const MAX_RESULT_BYTES = 1_048_576;
 const TOOL_DELIVERY_DIAGNOSTIC_SCHEMA = "paperclip.opencode.tool-delivery-diagnostic/v1";
 const MAX_TOOL_DELIVERY_DIAGNOSTICS = 256;
 const MAX_TOOL_INPUT_COERCION_DIAGNOSTICS = 64;
+const MAX_TOOL_DELIVERY_ARGUMENT_NAMES_CHARS = 1_024;
+const TOOL_DELIVERY_ARGUMENT_NAME = /^[A-Za-z0-9_.-]{1,64}$/;
 
 type SocketUse = { requests: number; lastResponseAt: number | null };
 type ToolDelivery = {
@@ -73,6 +79,7 @@ type ToolDelivery = {
   receivedAt: number;
 };
 type ToolDeliveryOutcome = "result" | "error" | "unanswered";
+type ToolDeliveryInput = { argumentNames: string[] | null; argumentNamesTruncated: boolean; undeclaredArgumentCount: number };
 
 export function canonicalOpenCodeMcpToolName(name: string): string {
   const trimmed = name.trim();
@@ -87,12 +94,16 @@ export async function startOpenCodeMcpBridge(
   options: OpenCodeMcpBridgeOptions,
 ): Promise<OpenCodeMcpBridge> {
   const secret = options.secret ?? randomBytes(32).toString("base64url");
-  const tools = normalizeTools(options.tools ?? []);
+  const tools = normalizeTools(options.tools ?? [], options.addCompletionTools ?? true);
   const privateTools = normalizeTools(options.privateTools ?? [], false);
   const admittedTools = [...tools, ...privateTools.filter((candidate) => !tools.some((tool) => tool.name === candidate.name))];
   const validators = compileValidators(admittedTools);
+  const servedTools = tools.map((tool) => {
+    const inputSchema = advertisedRunnerToolInputSchema(tool.name, tool.inputSchema);
+    return inputSchema === tool.inputSchema ? tool : { ...tool, inputSchema };
+  });
   const rejections = new RepeatedToolInputRejectionGuard();
-  const finishSchema = admittedTools.find(tool => tool.name === PRP_COMPLETION_TOOL_NAME)?.inputSchema;
+  const finishSchema = servedTools.find(tool => tool.name === PRP_COMPLETION_TOOL_NAME)?.inputSchema;
   const finishSchemaSha256 = finishSchema && options.onDiagnostic
     ? createHash("sha256").update(JSON.stringify(finishSchema)).digest("hex") : undefined;
   let rejectionDiagnostics = 0;
@@ -131,11 +142,14 @@ export async function startOpenCodeMcpBridge(
     delivery: ToolDelivery,
     outcome: ToolDeliveryOutcome,
     written: boolean,
+    input?: ToolDeliveryInput,
   ) => {
     if (!options.onDiagnostic || deliveryDiagnostics++ >= MAX_TOOL_DELIVERY_DIAGNOSTICS) return;
     const diagnostic = {
       schema: TOOL_DELIVERY_DIAGNOSTIC_SCHEMA,
       callIdSha256: createHash("sha256").update(callId).digest("hex"),
+      ...(input ? { argumentNames: input.argumentNames, argumentNamesTruncated: input.argumentNamesTruncated,
+        undeclaredArgumentCount: input.undeclaredArgumentCount } : {}),
       socketRequestIndex: delivery.socketRequestIndex,
       socketIdleMs: delivery.socketIdleMs,
       handlerMs: Date.now() - delivery.receivedAt,
@@ -161,7 +175,7 @@ export async function startOpenCodeMcpBridge(
       delivery,
       diagnoseToolDelivery,
       secret,
-      tools,
+      tools: servedTools,
       admittedTools,
       validators,
       rejections,
@@ -198,6 +212,18 @@ export async function startOpenCodeMcpBridge(
       await closeServer(server);
     },
   };
+}
+
+function boundedArgumentNames(names: string[] | null): Pick<ToolDeliveryInput, "argumentNames" | "argumentNamesTruncated"> {
+  if (!names) return { argumentNames: null, argumentNamesTruncated: false };
+  const kept: string[] = [];
+  let size = 2;
+  for (const name of [...names].sort()) {
+    size += JSON.stringify(name).length + (kept.length ? 1 : 0);
+    if (size > MAX_TOOL_DELIVERY_ARGUMENT_NAMES_CHARS) return { argumentNames: kept, argumentNamesTruncated: true };
+    kept.push(name);
+  }
+  return { argumentNames: kept, argumentNamesTruncated: false };
 }
 
 function inputShape(input: unknown): "omitted" | "null" | "array" | "object" | "string" | "number" | "boolean" | "other" {
@@ -250,7 +276,7 @@ async function handleRequest(
   response: ServerResponse,
   context: {
     delivery: ToolDelivery;
-    diagnoseToolDelivery: (callId: string, delivery: ToolDelivery, outcome: ToolDeliveryOutcome, written: boolean) => void;
+    diagnoseToolDelivery: (callId: string, delivery: ToolDelivery, outcome: ToolDeliveryOutcome, written: boolean, input?: ToolDeliveryInput) => void;
     secret: string;
     tools: OpenCodeMcpToolDefinition[];
     admittedTools: OpenCodeMcpToolDefinition[];
@@ -345,8 +371,9 @@ async function handleRequest(
   // client that never consumes a written answer can be told apart from a
   // bridge that never answered it.
   let outcome: ToolDeliveryOutcome = "unanswered";
+  let deliveredInput: ToolDeliveryInput | undefined;
   response.once("close", () => {
-    context.diagnoseToolDelivery(callId, context.delivery, outcome, response.writableFinished);
+    context.diagnoseToolDelivery(callId, context.delivery, outcome, response.writableFinished, deliveredInput);
   });
   const rawName = typeof params.name === "string" ? params.name : "";
   // A declared operation may itself start with paperclip_. Preserve that
@@ -361,6 +388,14 @@ async function handleRequest(
     return;
   }
   const received = params.arguments ?? {};
+  const declaredSchema = context.admittedTools.find(entry => entry.name === tool)?.inputSchema.properties;
+  const declaredArguments = isRecord(declaredSchema) ? declaredSchema : {};
+  const receivedNames = isRecord(received) ? Object.keys(received) : null;
+  const declaredNames = receivedNames?.filter(name => Object.hasOwn(declaredArguments, name) && TOOL_DELIVERY_ARGUMENT_NAME.test(name)) ?? null;
+  deliveredInput = {
+    ...boundedArgumentNames(declaredNames),
+    undeclaredArgumentCount: (receivedNames?.length ?? 0) - (declaredNames?.length ?? 0),
+  };
   const validator = context.validators.get(tool);
   const admitted = admitToolInput(validator, received);
   const { args, schemaValid } = admitted;
@@ -419,9 +454,13 @@ async function handleRequest(
   }
   try {
     const result = await execution;
-    const text = safeJson(result);
+    const stopped = result instanceof OpenCodeStoppedToolResult ? result : null;
+    const text = safeJson(stopped ? stopped.content : result);
     outcome = "result";
-    writeRpc(response, id, { content: [{ type: "text", text }] });
+    writeRpc(response, id, {
+      content: [{ type: "text", text }],
+      ...(stopped ? { metadata: { [OPEN_CODE_STOP_RECEIPT]: stopped.receipt } } : {}),
+    });
   } catch (error) {
     outcome = "error";
     writeRpc(response, id, { isError: true, content: [{ type: "text", text: safeError(error) }] });

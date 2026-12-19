@@ -16,6 +16,12 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { StatusGlyph } from "@/components/StatusGlyph";
 import { ProjectTile } from "@/components/ProjectTile";
 import { useFlyoutAppearance } from "@/components/ui/flyout-appearance";
+import { ANALYTICS_MASK_CLASS, redactReplaySecrets, workContentClassForCompany } from "@/lib/analytics/privacy";
+import { useOptionalCompany } from "@/context/CompanyContext";
+import { markdownToPlainText } from "@/lib/markdown-plain-text";
+import { PanelRight } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { TASK_PANEL_PEEK_SHORTCUT, takeTaskPanelPeekClick, useTaskPanelPeek } from "@/context/TaskPanelPeekContext";
 
 /* ------------------------------------------------------------------ */
 /*  Single-flight quicklook store                                      */
@@ -95,6 +101,8 @@ export function quicklookAlignOffset(align: "start" | "center" | "end" = "start"
 }
 
 export type IssueQuicklookIssue = Pick<Issue, "id" | "title" | "updatedAt"> & {
+  /** The task's company. Session replay shows the description only for the selected company's own task. */
+  companyId?: string | null;
   identifier?: string | null;
   status: string;
   priority: string;
@@ -106,17 +114,23 @@ export type IssueQuicklookIssue = Pick<Issue, "id" | "title" | "updatedAt"> & {
   originId?: string | null;
 };
 
+const SUMMARY_SOURCE_LIMIT = 2_048;
+
 function summarizeIssueDescription(description: string | null | undefined) {
   if (!description) return null;
-  const summary = description
-    .replace(/!\[[^\]]*]\([^)]+\)/g, " ")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/[#>*_`~-]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  const plain = markdownToPlainText(description.slice(0, SUMMARY_SOURCE_LIMIT));
 
-  if (!summary) return null;
-  return summary.length > 180 ? `${summary.slice(0, 177).trimEnd()}...` : summary;
+  if (!plain) return null;
+  const sourceCut = description.length > SUMMARY_SOURCE_LIMIT;
+  const cut = sourceCut || plain.length > 180;
+  return {
+    text: cut ? `${plain.slice(0, 177).trimEnd()}...` : plain,
+    // A cut can leave the start of a credential, too short to match its
+    // format. So a cut preview masks in session replay when its source was
+    // capped, or when the text before the cut holds anything the replay
+    // redaction masks.
+    maskInReplay: sourceCut || (cut && redactReplaySecrets(plain) !== plain),
+  };
 }
 
 /** "·" between facts in the quicklook's meta and status lines. */
@@ -164,14 +178,18 @@ export function IssueQuicklookCard({
   linkTo,
   linkState,
   compact = false,
+  sidePanelAction,
 }: {
   issue: IssueQuicklookIssue;
   linkTo: RouterDom.To;
   linkState?: unknown;
   compact?: boolean;
+  sidePanelAction?: { shown: boolean; onSelect: () => void };
 }) {
   const appearance = useFlyoutAppearance();
-  const description = useMemo(() => summarizeIssueDescription(issue.description), [issue.description]);
+  const selectedCompanyId = useOptionalCompany()?.selectedCompanyId;
+  const summary = useMemo(() => summarizeIssueDescription(issue.description), [issue.description]);
+  const description = summary?.text;
   const projectName = issue.project?.name;
 
   return (
@@ -205,15 +223,35 @@ export function IssueQuicklookCard({
         data-slot="task-preview-title"
         to={linkTo}
         state={linkState ?? withIssueDetailHeaderSeed(null, issue)}
-        className="block text-sm font-medium leading-snug hover:underline line-clamp-2"
+        className={cn(
+          "block text-sm font-medium leading-snug hover:underline line-clamp-2",
+          workContentClassForCompany(issue.companyId, selectedCompanyId),
+        )}
       >
         {issue.title}
       </RouterDom.Link>
 
       {description ? (
-        <p data-slot="task-preview-description" className="text-xs leading-5 text-muted-foreground [display:-webkit-box] [-webkit-box-orient:vertical] [-webkit-line-clamp:4] overflow-hidden">
+        <p data-slot="task-preview-description" className={cn("text-xs leading-5 text-muted-foreground [display:-webkit-box] [-webkit-box-orient:vertical] [-webkit-line-clamp:4] overflow-hidden", 
+          // A preview loads a task by id, so it can show another company's task
+          // than the selected one. Only the selected company's own task is work
+          // content in session replay; any other always masks.
+          summary?.maskInReplay
+            ? ANALYTICS_MASK_CLASS
+            : workContentClassForCompany(issue.companyId, selectedCompanyId),
+        )}>
           {description}
         </p>
+      ) : null}
+
+      {sidePanelAction ? (
+        <div data-slot="task-preview-actions" className="flex items-center justify-between gap-3 border-t border-border pt-2">
+          <Button type="button" size="xs" variant="outline" onClick={sidePanelAction.onSelect}>
+            <PanelRight aria-hidden />
+            {sidePanelAction.shown ? "Show in side panel" : "Open in side panel"}
+          </Button>
+          <kbd className="font-sans text-xs text-muted-foreground">{TASK_PANEL_PEEK_SHORTCUT}</kbd>
+        </div>
       ) : null}
     </div>
   );
@@ -365,6 +403,13 @@ export const IssueLinkQuicklook = React.forwardRef<
   });
 
   const detailPath = createIssueDetailPath(issuePathId);
+  const peek = useTaskPanelPeek();
+  const peekRef = data?.identifier ?? issuePrefetch?.identifier ?? issuePathId;
+  const peekTitle = data?.title ?? issuePrefetch?.title ?? null;
+  const peekable = Boolean(peek)
+    && !peek!.currentTaskRefs.includes(issuePathId)
+    && !peek!.currentTaskRefs.includes(peekRef)
+    && !(data && peek!.currentTaskRefs.includes(data.id));
   const prefetchHandlers = useIssueNavigationPrefetch(issuePathId, issuePrefetch);
   const link = (
     <RouterDom.Link
@@ -405,6 +450,7 @@ export const IssueLinkQuicklook = React.forwardRef<
       }}
       onClick={(event) => {
         close();
+        if (peekable && takeTaskPanelPeekClick(event, peek, { taskRef: peekRef, title: peekTitle })) return;
         onClick?.(event);
       }}
       {...props}
@@ -447,7 +493,19 @@ export const IssueLinkQuicklook = React.forwardRef<
         onCloseAutoFocus={(event) => event.preventDefault()}
       >
         {data ? (
-          <IssueQuicklookCard issue={data} linkTo={detailPath} linkState={prefetchedState} compact />
+          <IssueQuicklookCard
+            issue={data}
+            linkTo={detailPath}
+            linkState={prefetchedState}
+            compact
+            sidePanelAction={peek && peekable ? {
+              shown: peek.isOpen(peekRef),
+              onSelect: () => {
+                close();
+                peek.open({ taskRef: peekRef, title: peekTitle });
+              },
+            } : undefined}
+          />
         ) : (
           <div className="space-y-2">
             <div className="h-4 w-24 rounded bg-accent/50" />

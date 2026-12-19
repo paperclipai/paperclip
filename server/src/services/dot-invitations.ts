@@ -9,6 +9,8 @@ import { agentInstructionsService } from "./agent-instructions.js";
 import { loadDefaultAgentInstructionsBundle } from "./default-agent-instructions.js";
 import { logActivity } from "./activity-log.js";
 import { dotRunnerBroker } from "./dot-runner-broker.js";
+import { resolveAgentRunnerTaskDriverForCompany } from "./agent-runner-selection.js";
+import { environmentService } from "./environments.js";
 import { notFound, unprocessable } from "../errors.js";
 
 /** One unfinished invitation per operator/company. Only non-secret references are persisted. */
@@ -39,7 +41,7 @@ export function dotInvitationService(db: Db, provider: "openai_dot" | "grok_bot"
       return agent ? describe(agent) : null;
     },
     async create(companyId: string, operatorId: string, details?: { name?: string; botName?: string; role?: typeof agents.$inferSelect.role; reportsTo?: string | null }) {
-      if (!await dotRunnerBroker(db).enabled(provider)) throw unprocessable(`Enable ${providerName} and Assistant connections (MCP) in experimental settings.`);
+      if (!await dotRunnerBroker(db).enabled(provider)) throw unprocessable(`Enable ${providerName} in experimental settings.`);
       const database = db;
       const lockKey = `paperclip:${source}:${companyId}:${operatorId}`;
       return withDedicatedDbConnection(db, lockDb => lockDb.transaction(async lock => {
@@ -57,8 +59,17 @@ export function dotInvitationService(db: Db, provider: "openai_dot" | "grok_bot"
           if (completed) return describe(existing, database);
         }
         const svc = agentService(database);
+        const defaultDriver = !existing && provider === "openai_dot"
+          ? await resolveAgentRunnerTaskDriverForCompany(database, companyId)
+          : undefined;
+        // A task-backed computer can serve the rest of the workspace while the
+        // invitation pins Dot to the existing managed Runner sandbox.
+        const sandbox = defaultDriver?.supportedAdapters && !defaultDriver.supportedAdapters.includes("openai_dot")
+          ? await environmentService(database).findManagedSandboxEnvironment(companyId)
+          : null;
         let created = existing ?? await createAgentLifecycle(database).requestHire(companyId, {
           name: details?.name?.trim() || providerName, role: details?.role ?? "general", reportsTo: details?.reportsTo, adapterType: "paperclip_runner",
+          ...(sandbox ? { defaultEnvironmentId: sandbox.id } : {}),
           adapterConfig: { provider, lifecycleMode: "per_turn", allowUnmeteredProvider: true,
             dotWorkspaceAccess: false, dotAttachmentAccess: false },
           runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },

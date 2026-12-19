@@ -10,8 +10,10 @@ import {
   agentRuntimeState,
   agentWakeupRequests,
   activityLog,
+  authUsers,
   budgetPolicies,
   companies,
+  companyMemberships,
   companySkills,
   createDb,
   environmentLeases,
@@ -30,7 +32,9 @@ import {
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.ts";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
+import { continuesAutomaticallySql } from "../services/continuation-cause.js";
 import { INTERRUPTED_PREPARATION_RETRY_MAX_ATTEMPTS, SERVER_RESTART_RETRY_MAX_ATTEMPTS } from "../services/execution-recovery-attempt.js";
+import { requestTaskRetry } from "../services/task-retry.js";
 
 const mockTelemetryClient = vi.hoisted(() => ({ track: vi.fn() }));
 const mockTrackAgentTaskRun = vi.hoisted(() => vi.fn());
@@ -182,6 +186,7 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     await db.delete(budgetPolicies);
     await db.delete(agents);
     await db.delete(companySkills);
+    await db.delete(companyMemberships);
     await db.delete(companies);
   }
 
@@ -263,6 +268,31 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     expect(await heartbeat.scheduleBoundedRetry(runId, { now, retryReason: "transient_failure", maxAttempts: 9 }))
       .toMatchObject({ outcome: "not_scheduled", reason: expect.stringContaining("Repair") });
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId))).toHaveLength(0);
+  });
+
+  it("does not repeat a run that filled its sandbox disk on a fresh sandbox of the same size", async () => {
+    const runId = randomUUID(), companyId = randomUUID(), agentId = randomUUID();
+    const now = new Date("2026-04-20T12:00:00.000Z");
+    await seedRetryFixture({ runId, companyId, agentId, now, errorCode: "sandbox_disk_full" });
+    expect(await heartbeat.scheduleBoundedRetry(runId, { now, random: () => 0 }))
+      .toMatchObject({ outcome: "not_scheduled", reason: expect.stringContaining("disk") });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId))).toHaveLength(0);
+  });
+
+  it("does not repeat a run whose setup is too large to start", async () => {
+    const runId = randomUUID(), companyId = randomUUID(), agentId = randomUUID();
+    const now = new Date("2026-04-20T12:00:00.000Z");
+    await seedRetryFixture({ runId, companyId, agentId, now, errorCode: "native_run_payload_too_large" });
+    expect(await heartbeat.scheduleBoundedRetry(runId, { now, random: () => 0 }))
+      .toMatchObject({ outcome: "not_scheduled", reason: expect.stringContaining("too large to start") });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId))).toHaveLength(0);
+  });
+
+  it("still retries a runner that exited for another reason", async () => {
+    const runId = randomUUID(), companyId = randomUUID(), agentId = randomUUID();
+    const now = new Date("2026-04-20T12:00:00.000Z");
+    await seedRetryFixture({ runId, companyId, agentId, now, errorCode: "native_runner_process_exited" });
+    expect(await heartbeat.scheduleBoundedRetry(runId, { now, random: () => 0 })).toMatchObject({ outcome: "scheduled" });
   });
 
   it.each(["restore_unsafe_archive", "restore_lock_timeout"])("keeps the existing retry budget for %s", async (classification) => {
@@ -495,7 +525,8 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     return { companyId, agentId, issueId, runId, now };
   }
 
-  it.each(["remote_workspace_prepare_timeout", "reusable_sandbox_resume_failed", "remote_workspace_restore_failed", "reviewed_chat_execution_binding_not_ready"].flatMap(errorCode =>
+  it.each(["remote_workspace_prepare_timeout", "reusable_sandbox_resume_failed", "remote_workspace_restore_failed", "reviewed_chat_execution_binding_not_ready", "workspace_storage_pending", "workspace_storage_incomplete",
+    "managed_project_auth_check_unavailable", "workspace_repository_busy", "workspace_repository_not_writable"].flatMap(errorCode =>
     (["resume", "paused", "Stop", "dependency"] as const).map(action => [errorCode, action] as const)))("bounds %s bootstrap retries across restart and honors %s", async (errorCode, action) => {
     const { companyId, agentId, issueId, runId, now } = await seedMaxTurnFixture();
     await db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "gpt-6.1-sol" } })
@@ -2284,6 +2315,71 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     );
   });
 
+  it("schedules bounded retries for hermes_gateway 429 transient failures instead of parking in reconciliation hold", async () => {
+    const { mapFinalResultForTest } = await import("@paperclipai/hermes-paperclip-adapter/gateway/server");
+    const adapterResult = mapFinalResultForTest({
+      terminal: {
+        runId: "hermes-429-run",
+        status: "failed",
+        payload: {
+          status: "failed",
+          error: "HTTP 429: This request would exceed your account's rate limit. Please try again later.",
+          retry_not_before: "2026-04-22T16:00:00.000Z",
+        },
+      },
+      outputChunks: [],
+      sessionKey: "session-429",
+      strategy: "issue",
+    });
+
+    expect(adapterResult.errorCode).toBe("hermes_gateway_run_failed");
+    expect(adapterResult.errorFamily).toBe("transient_upstream");
+
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const now = new Date("2026-04-22T10:00:00.000Z");
+
+    await seedRetryFixture({
+      runId,
+      companyId,
+      agentId,
+      now,
+      errorCode: adapterResult.errorCode!,
+      adapterType: "hermes_gateway",
+      agentName: "HermesGateway",
+      resultJson: {
+        ...(adapterResult.resultJson ?? {}),
+        errorFamily: adapterResult.errorFamily,
+        retryNotBefore: adapterResult.retryNotBefore,
+        transientRetryNotBefore: adapterResult.retryNotBefore,
+        conversationContinuation: "continue_conversation_v1",
+      },
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Hermes 429 retry issue",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+    });
+    await db.update(heartbeatRuns).set({
+      issueId,
+      contextSnapshot: { issueId, wakeReason: "issue_assigned" },
+      runnerProfileJson: { adapterDispatch: { adapterType: "hermes_gateway" } },
+    }).where(eq(heartbeatRuns.id, runId));
+
+    const scheduled = await heartbeat.scheduleBoundedRetry(runId, {
+      now,
+      random: () => 0.5,
+    });
+
+    expect(scheduled).toMatchObject({ outcome: "scheduled" });
+    if (scheduled.outcome !== "scheduled") return;
+    expect(scheduled.dueAt.toISOString()).toBe("2026-04-22T16:00:00.000Z");
+  });
+
   describe("run-dispatch module transactions", () => {
     it("promotes a due scheduled retry exactly once under concurrent promotion attempts", async () => {
       const companyId = randomUUID();
@@ -2662,4 +2758,195 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
       expect(resultIds.has(dueRunIds[51])).toBe(false);
     });
   });
+
+  it.each(["authentication", "permission"] as const)(
+    "stops automatic retries after an uncarded %s failure through heartbeatService and still allows an explicit user Retry",
+    async (category) => {
+      const adapterType = `provider_${category}_test`;
+      let shouldSucceed = false;
+      registerServerAdapter({
+        type: adapterType,
+        execute: async () =>
+          shouldSucceed
+            ? {
+                exitCode: 0,
+                signal: null,
+                timedOut: false,
+                summary: "Completed after sign-in",
+                resultJson: { status: "completed" },
+              }
+            : {
+                exitCode: 1,
+                signal: null,
+                timedOut: false,
+                errorMessage: "Not logged in · Please run /login",
+                errorCode: "adapter_failed",
+                errorFamily: "transient_upstream",
+                executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+                resultJson: {
+                  errorFamily: "transient_upstream",
+                  executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+                  providerFailure: {
+                    schema: "paperclip.provider-failure.v1",
+                    provider: "anthropic",
+                    phase: "turn",
+                    category,
+                    message: "Not logged in · Please run /login",
+                    retryability: "requires_action",
+                  },
+                },
+              },
+        testEnvironment: async () => ({
+          adapterType,
+          status: "pass",
+          checks: [],
+          testedAt: new Date().toISOString(),
+        }),
+      });
+      try {
+        const companyId = randomUUID();
+        const agentId = randomUUID();
+        const issueId = randomUUID();
+        const issuePrefix = `A${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
+
+        // Custom adapter / preconfigured CLI has no managed AI connection binding -> requestForRunAuthFailure returns null (uncarded).
+        await db.insert(authUsers).values({
+          id: "responsible-user",
+          name: "Responsible User",
+          email: "responsible-user@example.test",
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        }).onConflictDoNothing();
+        await db.insert(companies).values({
+          id: companyId,
+          name: "Paperclip Auth Gate",
+          issuePrefix,
+          requireBoardApprovalForNewAgents: false,
+          defaultResponsibleUserId: "responsible-user",
+        });
+        await db.insert(companyMemberships).values({
+          companyId,
+          principalId: "responsible-user",
+          principalType: "user",
+          status: "active",
+          membershipRole: "member",
+        });
+        await db.insert(agents).values({
+          id: agentId,
+          companyId,
+          name: "Claude Preconfigured",
+          role: "engineer",
+          status: "idle",
+          adapterType,
+          adapterConfig: { homeMode: "preconfigured" },
+          runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } },
+          permissions: {},
+        });
+        await db.insert(issues).values({
+          id: issueId,
+          companyId,
+          title: "Run unauthenticated ACPX task",
+          status: "in_progress",
+          priority: "medium",
+          assigneeAgentId: agentId,
+          issueNumber: 1,
+          identifier: `${issuePrefix}-1`,
+        });
+
+        const firstRun = await heartbeat.wakeup(agentId, {
+          source: "assignment",
+          reason: "issue_assigned",
+          payload: { issueId },
+        });
+        expect(firstRun).not.toBeNull();
+        await waitForRunToFinish(heartbeat, firstRun!.id);
+        await drainHeartbeatRunsToQuiescence(db, heartbeat);
+        const settledFirst = await heartbeat.getRun(firstRun!.id);
+        expect(settledFirst?.status).toBe("failed");
+        expect(settledFirst?.livenessState).toBe("failed");
+
+        // No inline connection card was attached.
+        const cards = await db
+          .select({ id: issueThreadInteractions.id })
+          .from(issueThreadInteractions)
+          .where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId)));
+        expect(cards).toHaveLength(0);
+
+        // Verify zero automatic successor runs or continuation wakes exist.
+        const runsAfterFailure = await db
+          .select({ id: heartbeatRuns.id, status: heartbeatRuns.status, retryOfRunId: heartbeatRuns.retryOfRunId })
+          .from(heartbeatRuns)
+          .where(eq(heartbeatRuns.companyId, companyId));
+        expect(runsAfterFailure).toEqual([{ id: firstRun!.id, status: "failed", retryOfRunId: null }]);
+
+        const automaticWakes = await db
+          .select({ id: agentWakeupRequests.id, reason: agentWakeupRequests.reason, status: agentWakeupRequests.status })
+          .from(agentWakeupRequests)
+          .where(and(
+            eq(agentWakeupRequests.companyId, companyId),
+            inArray(agentWakeupRequests.status, ["queued", "claimed", "deferred_issue_execution"]),
+          ));
+        expect(automaticWakes).toEqual([]);
+
+        // Simulate user signing in and clicking Retry on the task through the public task-retry + heartbeat path.
+        shouldSucceed = true;
+        const receipt = await requestTaskRetry({
+          db,
+          companyId,
+          issueId,
+          actorId: "responsible-user",
+          observedRunId: firstRun!.id,
+          idempotencyKey: randomUUID(),
+        });
+        expect(receipt.accepted).toBe(true);
+        expect(receipt.requestId).toBeTruthy();
+        await heartbeat.resumeTaskRetry(companyId, receipt.requestId!);
+        await drainHeartbeatRunsToQuiescence(db, heartbeat);
+        await expect
+          .poll(
+            async () => {
+              await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 60_000));
+              await drainHeartbeatRunsToQuiescence(db, heartbeat);
+              const rows = await db
+                .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+                .from(heartbeatRuns)
+                .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "succeeded")));
+              return rows.some((row) => row.id !== firstRun!.id);
+            },
+            { timeout: 5_000, interval: 50 },
+          )
+          .toBe(true);
+
+        // Verify the SQL automatic-continuation predicate in PostgreSQL excludes the failed access run,
+        // while still matching a genuine restart-interrupted control row.
+        const controlRunId = randomUUID();
+        await db.insert(heartbeatRuns).values({
+          id: controlRunId,
+          companyId,
+          agentId,
+          invocationSource: "assignment",
+          status: "failed",
+          errorCode: "native_session_interrupted",
+          error: "process interrupted",
+          finishedAt: new Date(),
+          contextSnapshot: { issueId: randomUUID(), wakeReason: "issue_assigned" },
+        });
+        const sqlFlags = await db
+          .select({
+            id: heartbeatRuns.id,
+            continues: sql<boolean>`coalesce(${continuesAutomaticallySql("heartbeat_runs")}, false)`,
+          })
+          .from(heartbeatRuns)
+          .where(inArray(heartbeatRuns.id, [firstRun!.id, controlRunId]));
+        expect(new Map(sqlFlags.map((row) => [row.id, row.continues]))).toEqual(
+          new Map([
+            [firstRun!.id, false],
+            [controlRunId, true],
+          ]),
+        );
+      } finally {
+        unregisterServerAdapter(adapterType);
+      }
+    },
+  );
 });

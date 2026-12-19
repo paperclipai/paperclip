@@ -1,19 +1,30 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agentInstructionRevisions, agents, companies, heartbeatRuns, issues, companySkillRepositorySnapshots as snapshots,
-  nativeRunFinalizations, createDb } from "@paperclipai/db";
+import { activityLog, agentFileRoots, agentInstructionRevisions, agents, assets, companies, heartbeatRuns, issues, companySkillRepositorySnapshots as snapshots,
+  nativeRunFinalizations, storedObjectDeletions, createDb } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import * as storageModule from "../storage/index.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
-import { materializeAsset, rehydratePinnedInstructionAsset, rehydratePinnedSkillAssets } from "../services/native-runtime/runtime-context.js";
+import { buildNativeRuntimeContext, materializeAsset, prepareRuntimeContextSource, rehydratePinnedInstructionAsset, rehydratePinnedSkillAssets } from "../services/native-runtime/runtime-context.js";
+import {
+  clearPersistedInstructionBundleCacheForTests,
+  durableInstructionBundleObjectKey,
+  maxDurableInstructionBundleEncodedBytes,
+  persistDurableInstructionBundle,
+  readDurableInstructionBundleFiles,
+} from "../services/native-runtime/runtime-instruction-bundle-storage.js";
+import { requestCompanyStoredObjectDeletion } from "../services/tool-access/connections/stored-object-deletion.js";
+import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
+import { agentInstructionsService, resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { canonicalNativeRuntimeContextDigest, parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
-import { preserveRuntimeSkillAssets, hasLocalRuntimeSkillObligations, migrateRuntimeSkillAssets } from "../services/native-runtime/runtime-skill-preservation.js";
+import { preserveRuntimeSkillAssets, hasLocalRuntimeSkillObligations, migrateRuntimeSkillAssets, stageNativeRuntimeSkillAssets } from "../services/native-runtime/runtime-skill-preservation.js";
 import { readEphemeralServerDataEligibility } from "../services/ephemeral-server-contract.js";
 import { skillPackageMaintenance } from "../services/skill-package-maintenance.js";
 import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
@@ -36,10 +47,14 @@ describe("admitted unversioned runtime skill preservation", () => {
   }, 90_000);
   afterEach(async () => {
     process.env.PAPERCLIP_HOME = home;
+    clearPersistedInstructionBundleCacheForTests();
+    await db.delete(storedObjectDeletions);
     await db.delete(activityLog);
     await db.delete(nativeRunFinalizations);
     await db.delete(heartbeatRuns);
     await db.delete(issues);
+    await db.delete(assets);
+    await db.delete(agentFileRoots);
     await db.delete(agents);
     await db.delete(snapshots);
     await db.delete(companies);
@@ -51,13 +66,13 @@ describe("admitted unversioned runtime skill preservation", () => {
     await database?.cleanup();
     if (home) await removeRuntimeAssetTree(home);
   });
-  async function fixture() {
+  async function fixture(skill = "# original admitted skill\n") {
     const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID(), issueId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Skill preservation", issuePrefix: `R${companyId.slice(0, 6)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Recovery source" });
     await db.insert(issues).values({ id: issueId, companyId, title: "Preserve admitted skill" });
     const bundle = await materializeAsset([
-      { path: "SKILL.md", content: Buffer.from("# original admitted skill\n"), mode: 0o400 },
+      { path: "SKILL.md", content: Buffer.from(skill), mode: 0o400 },
       { path: "scripts/run.sh", content: Buffer.from("#!/bin/sh\necho preserve\n"), mode: 0o500 },
       { path: "binary", content: Buffer.from([0, 255, 7]), mode: 0o444 },
     ]);
@@ -187,6 +202,20 @@ describe("admitted unversioned runtime skill preservation", () => {
     await removeRuntimeAssetTree(f.bundle.rootPath);
     expect(await preserveRuntimeSkillAssets(db, f, storage)).toEqual({ preserved: 1 });
   });
+  it("names a retained run whose bundle left this disk and still saves the runs after it", async () => {
+    const lost = await fixture("# lost admitted skill\n"), kept = await fixture("# kept admitted skill\n");
+    await removeRuntimeAssetTree(lost.bundle.rootPath);
+    const page = await migrateRuntimeSkillAssets(db, { apply: true }, storage);
+    expect([...page.results].sort((a, b) => a.runId.localeCompare(b.runId))).toEqual([
+      { runId: lost.runId, status: "unsaved", code: "runtime_skill_source_absent:missing" },
+      { runId: kept.runId, status: "preserved", preserved: 1 },
+    ].sort((a, b) => a.runId.localeCompare(b.runId)));
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, kept.runId)))[0]!.runnerProfileJson)
+      .toHaveProperty("nativeRuntimeSkillPreservation");
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, lost.runId)))[0]!.runnerProfileJson)
+      .not.toHaveProperty("nativeRuntimeSkillPreservation");
+    expect(await hasLocalRuntimeSkillObligations(db)).toBe(true);
+  });
   it("retains the original receipt through a contract revision but rejects a changed admitted asset or binding", async () => {
     const f = await fixture();
     await preserveRuntimeSkillAssets(db, f, storage);
@@ -262,5 +291,377 @@ describe("admitted unversioned runtime skill preservation", () => {
     expect(await fs.readFile(path.join(bundle.rootPath, "AGENTS.md"), "utf8")).toBe("# Admitted instructions\n");
     const elsewhere = { ...context, instructions: { ...context.instructions, bundle: { ...bundle, rootPath: "/other-home/runtime-context-assets/bundles/x" } } };
     expect(await rehydratePinnedInstructionAsset(db, { companyId, agentId }, elsewhere)).toBe(elsewhere);
+  });
+
+  it("rehydrates multi-file pinned instruction bundles after container restart even when entry was edited after admission", async () => {
+    const companyId = randomUUID(), agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Multi-file rehydration", issuePrefix: `M${companyId.slice(0, 6)}` });
+    const managedRoot = path.join(home, "managed-instructions", companyId, agentId);
+    await fs.mkdir(path.join(managedRoot, "references"), { recursive: true });
+    const admittedEntry = Buffer.from("# Admitted multi-file v1\n");
+    const editedEntry = Buffer.from("# Edited after admission v2\n");
+    const sibling = Buffer.from("Sibling policy rules.\n");
+    await fs.writeFile(path.join(managedRoot, "AGENTS.md"), editedEntry);
+    await fs.writeFile(path.join(managedRoot, "references", "policy.md"), sibling);
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "MultiFileAgent",
+      adapterConfig: { instructionsBundleMode: "managed", instructionsRootPath: managedRoot, instructionsEntryFile: "AGENTS.md" },
+    });
+    for (const content of [admittedEntry, editedEntry]) {
+      await db.insert(agentInstructionRevisions).values({
+        companyId,
+        agentId,
+        entryFile: "AGENTS.md",
+        contentBase64: content.toString("base64"),
+        contentHash: createHash("sha256").update(content).digest("hex"),
+        byteLength: content.byteLength,
+        source: "board",
+      });
+    }
+    const bundle = await materializeAsset([
+      { path: "AGENTS.md", content: admittedEntry, mode: 0o444 },
+      { path: "references/policy.md", content: sibling, mode: 0o444 },
+    ]);
+    const context = nativeRuntimeContextFixture();
+    context.instructions = { entryPath: "AGENTS.md", bundle };
+    // Simulate container restart with an empty ephemeral runtime-context-assets directory.
+    await removeRuntimeAssetTree(path.dirname(path.dirname(bundle.rootPath)));
+    await expect(fs.lstat(bundle.rootPath)).rejects.toMatchObject({ code: "ENOENT" });
+
+    const rehydrated = await rehydratePinnedInstructionAsset(db, { companyId, agentId }, context);
+    expect(rehydrated.instructions.bundle).toEqual(bundle);
+    expect(await fs.readFile(path.join(bundle.rootPath, "AGENTS.md"), "utf8")).toBe("# Admitted multi-file v1\n");
+    expect(await fs.readFile(path.join(bundle.rootPath, "references", "policy.md"), "utf8")).toBe("Sibling policy rules.\n");
+  });
+
+  it("rehydrates single-file and multi-file durable agentFileRoots bundles after restart without legacy revisions", async () => {
+    const companyId = randomUUID(), agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Durable rehydration", issuePrefix: `D${companyId.slice(0, 6)}` });
+    // Configured entryFile changed after admission, and no legacy agentInstructionRevisions exist.
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "DurableAgent",
+      adapterConfig: { instructionsBundleMode: "managed", instructionsEntryFile: "NEW_ENTRY.md" },
+    });
+    const entryBytes = Buffer.from("# Durable AGENTS instructions\n");
+    const siblingBytes = Buffer.from("Connector reference notes.\n");
+    const putDurable = async (relativePath: string, bytes: Buffer) => {
+      const sha = createHash("sha256").update(bytes).digest("hex");
+      const stored = await storage.putFile({
+        companyId,
+        namespace: `agent-files/${agentId}`,
+        originalFilename: path.basename(relativePath),
+        contentType: "application/octet-stream",
+        body: bytes,
+      });
+      return { path: relativePath, kind: "file" as const, mode: 0o644, size: bytes.byteLength, sha256: sha, objectKey: stored.objectKey };
+    };
+    const entryMeta = await putDurable("AGENTS.md", entryBytes);
+    const siblingMeta = await putDurable("notes/context.md", siblingBytes);
+    await db.insert(agentFileRoots).values({
+      companyId,
+      agentId,
+      generation: randomUUID(),
+      entries: [entryMeta, siblingMeta],
+    });
+
+    // 1. Single-file bundle (agent_files mode)
+    const singleBundle = await materializeAsset([{ path: "AGENTS.md", content: entryBytes, mode: 0o444 }]);
+    const singleContext = nativeRuntimeContextFixture();
+    singleContext.instructions = { entryPath: "AGENTS.md", bundle: singleBundle };
+
+    // 2. Multi-file bundle
+    const multiBundle = await materializeAsset([
+      { path: "AGENTS.md", content: entryBytes, mode: 0o444 },
+      { path: "notes/context.md", content: siblingBytes, mode: 0o444 },
+    ]);
+    const multiContext = nativeRuntimeContextFixture();
+    multiContext.instructions = { entryPath: "AGENTS.md", bundle: multiBundle };
+
+    // Wipe runtime-context-assets completely (simulating ephemeral container restart).
+    await removeRuntimeAssetTree(path.dirname(path.dirname(singleBundle.rootPath)));
+    await expect(fs.lstat(singleBundle.rootPath)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(fs.lstat(multiBundle.rootPath)).rejects.toMatchObject({ code: "ENOENT" });
+
+    const rehydratedSingle = await rehydratePinnedInstructionAsset(db, { companyId, agentId }, singleContext);
+    expect(rehydratedSingle.instructions.bundle).toEqual(singleBundle);
+    expect(await fs.readFile(path.join(singleBundle.rootPath, "AGENTS.md"), "utf8")).toBe("# Durable AGENTS instructions\n");
+
+    const rehydratedMulti = await rehydratePinnedInstructionAsset(db, { companyId, agentId }, multiContext);
+    expect(rehydratedMulti.instructions.bundle).toEqual(multiBundle);
+    expect(await fs.readFile(path.join(multiBundle.rootPath, "AGENTS.md"), "utf8")).toBe("# Durable AGENTS instructions\n");
+    expect(await fs.readFile(path.join(multiBundle.rootPath, "notes", "context.md"), "utf8")).toBe("Connector reference notes.\n");
+  });
+
+  it("rehydrates pinned instruction assets via prepareRuntimeContextSource before staging and repairs partial bundle dirs", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Staging rehydration", issuePrefix: `S${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "StagingAgent" });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      runtimeMode: "native",
+      status: "running",
+      runnerProfileJson: {},
+      contextSnapshot: {},
+    });
+    const admitted = Buffer.from("# Staged instruction bundle\n");
+    await db.insert(agentInstructionRevisions).values({
+      companyId,
+      agentId,
+      entryFile: "AGENTS.md",
+      contentBase64: admitted.toString("base64"),
+      contentHash: createHash("sha256").update(admitted).digest("hex"),
+      byteLength: admitted.byteLength,
+      source: "board",
+    });
+    const bundle = await materializeAsset([{ path: "AGENTS.md", content: admitted, mode: 0o444 }]);
+    const context = nativeRuntimeContextFixture();
+    context.instructions = { entryPath: "AGENTS.md", bundle };
+    context.skills = [];
+
+    // Leave manifest intact but replace bundle directory with an empty directory (corrupt/partial state).
+    await removeRuntimeAssetTree(bundle.rootPath);
+    await fs.mkdir(bundle.rootPath, { recursive: true });
+
+    const prepared = await prepareRuntimeContextSource(db, { companyId, runId, agentId }, context, { deferUntilStaged: true });
+    const staged = await prepared.forStaging();
+    expect(staged.instructions.bundle).toEqual(bundle);
+    expect(await fs.readFile(path.join(bundle.rootPath, "AGENTS.md"), "utf8")).toBe("# Staged instruction bundle\n");
+  });
+
+  it("rehydrates an admitted multi-file durable bundle after a real save replaces agentFileRoots and container restarts", async () => {
+    const previousDurable = process.env.PAPERCLIP_DURABLE_AGENT_FILES;
+    process.env.PAPERCLIP_DURABLE_AGENT_FILES = "true";
+    try {
+      const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
+      await db.insert(companies).values({ id: companyId, name: "Durable save rehydration", issuePrefix: `S${companyId.slice(0, 6)}` });
+      await db.insert(agents).values({
+        id: agentId,
+        companyId,
+        name: "DurableSavedAgent",
+        adapterConfig: { instructionsBundleMode: "managed", instructionsEntryFile: "AGENTS.md" },
+      });
+      await db.insert(agentFileRoots).values({
+        companyId,
+        agentId,
+        generation: randomUUID(),
+        entries: [],
+      });
+      const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+      const boardActor = { type: "board" as const, userId: "local-board", source: "local_implicit" as const, isInstanceAdmin: true };
+      const revisionsSvc = agentInstructionRevisionService(db);
+      const instructionsSvc = agentInstructionsService(db);
+
+      const initialCommit = await revisionsSvc.commit({
+        companyId,
+        agentId,
+        entryFile: "AGENTS.md",
+        content: "# Admitted durable v1\n",
+        baseRevisionId: null,
+        source: "board",
+      }, boardActor);
+      await instructionsSvc.writeFile(agent!, "references/guide.md", "Durable sibling guide.\n");
+
+      const admittedContext = await buildNativeRuntimeContext({
+        db,
+        agent: agent!,
+        runId,
+        runtimeConfig: {},
+        runtimeSkillEntries: [],
+        appTools: "disabled",
+      });
+      expect(admittedContext.instructions.bundle.fileCount).toBe(2);
+
+      // Edit AGENTS.md through the real save service (replaces agentFileRoots head without inserting legacy revisions).
+      await revisionsSvc.commit({
+        companyId,
+        agentId,
+        entryFile: "AGENTS.md",
+        content: "# Edited via real save service v2\n",
+        baseRevisionId: initialCommit.revision.id,
+        source: "board",
+      }, boardActor);
+      expect(await db.select().from(agentInstructionRevisions).where(eq(agentInstructionRevisions.agentId, agentId))).toHaveLength(0);
+
+      // Simulate an ephemeral container restart: wipe runtime-context-assets AND the local managed projection.
+      await removeRuntimeAssetTree(path.dirname(path.dirname(admittedContext.instructions.bundle.rootPath)));
+      await fs.rm(resolveManagedInstructionsRoot(agent!), { recursive: true, force: true });
+      await expect(fs.lstat(admittedContext.instructions.bundle.rootPath)).rejects.toMatchObject({ code: "ENOENT" });
+
+      const rehydrated = await rehydratePinnedInstructionAsset(db, { companyId, agentId }, admittedContext);
+      expect(rehydrated.instructions.bundle).toEqual(admittedContext.instructions.bundle);
+      expect(await fs.readFile(path.join(admittedContext.instructions.bundle.rootPath, "AGENTS.md"), "utf8"))
+        .toBe("# Admitted durable v1\n");
+      expect(await fs.readFile(path.join(admittedContext.instructions.bundle.rootPath, "references", "guide.md"), "utf8"))
+        .toBe("Durable sibling guide.\n");
+
+      // Snapshot is tracked in `assets` so company deletion queues all versions for S3 removal.
+      const expectedKey = durableInstructionBundleObjectKey(companyId, admittedContext.instructions.bundle.digest);
+      await db.transaction(async (tx) => {
+        await requestCompanyStoredObjectDeletion(tx as unknown as typeof db, companyId);
+      });
+      const queuedDeletions = await db
+        .select({ objectKey: storedObjectDeletions.objectKey })
+        .from(storedObjectDeletions)
+        .where(eq(storedObjectDeletions.companyId, companyId));
+      expect(queuedDeletions.map((row) => row.objectKey)).toContain(expectedKey);
+    } finally {
+      if (previousDurable === undefined) delete process.env.PAPERCLIP_DURABLE_AGENT_FILES;
+      else process.env.PAPERCLIP_DURABLE_AGENT_FILES = previousDurable;
+    }
+  });
+
+  it("aborts stalled durable instruction bundle uploads and downloads within the deadline and keeps write/read limits aligned", async () => {
+    const companyId = randomUUID(), agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Stalled storage", issuePrefix: `T${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "StalledAgent" });
+    const files = [{ path: "AGENTS.md", content: Buffer.from("# Stalled test\n"), mode: 0o444 }];
+    const bundle = await materializeAsset(files);
+
+    const stalledStorage = {
+      ...storage,
+      headObject: vi.fn(async () => ({ exists: false })),
+      putFile: vi.fn(async (input: Parameters<typeof storage.putFile>[0]) => new Promise<Awaited<ReturnType<typeof storage.putFile>>>((_resolve, reject) => {
+        input.signal?.addEventListener("abort", () => reject(input.signal!.reason), { once: true });
+      })),
+      getObject: vi.fn(async () => ({
+        stream: new Readable({ read() {} }),
+      })),
+      deleteObject: vi.fn(async () => undefined),
+    } as unknown as storageModule.StorageService;
+
+    const maxEncodedBytes = maxDurableInstructionBundleEncodedBytes(10_000, 64 * 1024 * 1024);
+    // Covers 64 MiB base64 + 10,000 long paths (~512+ chars each) + JSON overhead.
+    expect(maxEncodedBytes).toBeGreaterThan(Math.ceil((64 * 1024 * 1024 * 4) / 3) + 10_000 * 600);
+
+    await expect(
+      persistDurableInstructionBundle(db, { companyId, agentId }, bundle, files, {
+        maxEncodedBytes,
+        timeoutMs: 50,
+        storage: stalledStorage,
+      }),
+    ).rejects.toThrow();
+    expect(stalledStorage.putFile).toHaveBeenCalledTimes(1);
+
+    // A DB registration failure must never delete an existing shared S3 snapshot.
+    const failingDb = {
+      insert: () => ({
+        values: () => ({
+          onConflictDoNothing: async () => {
+            throw new Error("simulated transient DB error");
+          },
+        }),
+      }),
+    } as unknown as typeof db;
+    await expect(
+      persistDurableInstructionBundle(failingDb, { companyId, agentId }, bundle, files, {
+        maxEncodedBytes,
+        timeoutMs: 50,
+        storage: stalledStorage,
+      }),
+    ).rejects.toThrow("simulated transient DB error");
+    expect(stalledStorage.deleteObject).not.toHaveBeenCalled();
+
+    const startedAt = Date.now();
+    const readResult = await readDurableInstructionBundleFiles(companyId, bundle, (p) => p, {
+      maxEncodedBytes,
+      timeoutMs: 50,
+      storage: stalledStorage,
+    });
+    expect(readResult).toBeNull();
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+  });
+
+  it("fast-paths warm stageNativeRuntimeSkillAssets via verified metadata and invalidates on durability or content change", async () => {
+    const first = await fixture("# warm cached skill v1\n");
+    const secondRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: secondRunId,
+      companyId: first.companyId,
+      agentId: first.agentId,
+      nativeIssueId: first.issueId,
+      runtimeMode: "native",
+      status: "running",
+      runnerProfileJson: {},
+    });
+    const secondExecution = parseNativeExecutionInput({
+      ...first.execution,
+      binding: { ...first.execution.binding, runId: secondRunId },
+    });
+
+    // Cold turn: uploads and verifies durability via storage.getObject.
+    const coldGetSpy = vi.spyOn(storage, "getObject");
+    let firstStaged;
+    try {
+      firstStaged = await stageNativeRuntimeSkillAssets(db, {
+        companyId: first.companyId,
+        agentId: first.agentId,
+        runId: first.runId,
+        issueId: first.issueId,
+        execution: first.execution,
+      }, storage);
+      expect(firstStaged).not.toBeNull();
+      expect(coldGetSpy).toHaveBeenCalled();
+    } finally {
+      coldGetSpy.mockRestore();
+    }
+
+    // Warm turn with the same content-addressed bundle: reuses verified durable package without S3 download.
+    const warmGetSpy = vi.spyOn(storage, "getObject");
+    try {
+      const warmStaged = await stageNativeRuntimeSkillAssets(db, {
+        companyId: first.companyId,
+        agentId: first.agentId,
+        runId: secondRunId,
+        issueId: first.issueId,
+        execution: secondExecution,
+      }, storage);
+      expect(warmStaged).not.toBeNull();
+      expect(warmStaged!.receipt.assets[0]!.packageSnapshotId).toBe(firstStaged!.receipt.assets[0]!.packageSnapshotId);
+      expect(warmGetSpy).not.toHaveBeenCalled();
+    } finally {
+      warmGetSpy.mockRestore();
+    }
+
+    // Invalidation on durability loss: marking the snapshot non-durable forces re-verification.
+    const [snapshot] = await db.select().from(snapshots).where(eq(snapshots.companyId, first.companyId));
+    await db.update(snapshots).set({ storage: { ...snapshot!.storage!, durable: false } }).where(eq(snapshots.id, snapshot!.id));
+    const reverifySpy = vi.spyOn(storage, "getObject");
+    try {
+      const restaged = await stageNativeRuntimeSkillAssets(db, {
+        companyId: first.companyId,
+        agentId: first.agentId,
+        runId: secondRunId,
+        issueId: first.issueId,
+        execution: secondExecution,
+      }, storage);
+      expect(restaged).not.toBeNull();
+      expect(reverifySpy).toHaveBeenCalled();
+    } finally {
+      reverifySpy.mockRestore();
+    }
+
+    // Company isolation: another company with identical skill bytes must not reuse the first company's snapshot.
+    const otherCompany = await fixture("# warm cached skill v1\n");
+    const otherCompanyGetSpy = vi.spyOn(storage, "getObject");
+    try {
+      const otherStaged = await stageNativeRuntimeSkillAssets(db, {
+        companyId: otherCompany.companyId,
+        agentId: otherCompany.agentId,
+        runId: otherCompany.runId,
+        issueId: otherCompany.issueId,
+        execution: otherCompany.execution,
+      }, storage);
+      expect(otherStaged).not.toBeNull();
+      expect(otherStaged!.receipt.assets[0]!.packageSnapshotId).not.toBe(firstStaged!.receipt.assets[0]!.packageSnapshotId);
+      expect(otherCompanyGetSpy).toHaveBeenCalled();
+    } finally {
+      otherCompanyGetSpy.mockRestore();
+    }
   });
 });

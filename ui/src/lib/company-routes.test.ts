@@ -46,6 +46,13 @@ describe("company routes", () => {
     );
   });
 
+  it("treats Responsibilities as a board route that needs a company prefix", () => {
+    expect(isBoardPathWithoutPrefix("/responsibilities")).toBe(true);
+    expect(extractCompanyPrefixFromPath("/responsibilities/resp-1")).toBeNull();
+    expect(applyCompanyPrefix("/responsibilities/resp-1", "pap")).toBe("/PAP/responsibilities/resp-1");
+    expect(toCompanyRelativePath("/PAP/responsibilities/resp-1")).toBe("/responsibilities/resp-1");
+  });
+
   it("treats /search as a board route that needs a company prefix", () => {
     expect(isBoardPathWithoutPrefix("/search")).toBe(true);
     expect(extractCompanyPrefixFromPath("/search")).toBeNull();
@@ -113,6 +120,24 @@ describe("company routes", () => {
     expect(toCompanyRelativePath("/PAP/audit")).toBe("/audit");
   });
 
+  it("treats /records and nested slash-path database routes as board routes that need a company prefix", () => {
+    expect(isBoardPathWithoutPrefix("/records")).toBe(true);
+    expect(isBoardPathWithoutPrefix("/records/aeo/competitors")).toBe(true);
+    expect(isBoardPathWithoutPrefix("/records/item/rec-1")).toBe(true);
+    expect(extractCompanyPrefixFromPath("/records/aeo/competitors")).toBeNull();
+    expect(applyCompanyPrefix("/records", "PAP")).toBe("/PAP/records");
+    expect(applyCompanyPrefix("/records/aeo/competitors", "PAP")).toBe("/PAP/records/aeo/competitors");
+    expect(applyCompanyPrefix("/records/item/rec-1", "PAP")).toBe("/PAP/records/item/rec-1");
+    expect(toCompanyRelativePath("/PAP/records/aeo/competitors")).toBe("/records/aeo/competitors");
+  });
+
+  it("treats /requirements detail routes as board routes that need a company prefix", () => {
+    expect(isBoardPathWithoutPrefix("/requirements/req-1")).toBe(true);
+    expect(extractCompanyPrefixFromPath("/requirements/req-1")).toBeNull();
+    expect(applyCompanyPrefix("/requirements/req-1", "PAP")).toBe("/PAP/requirements/req-1");
+    expect(toCompanyRelativePath("/PAP/requirements/req-1")).toBe("/requirements/req-1");
+  });
+
   it("treats /tools routes as board routes that need a company prefix", () => {
     expect(isBoardPathWithoutPrefix("/tools")).toBe(true);
     expect(isBoardPathWithoutPrefix("/tools/runtime")).toBe(true);
@@ -137,6 +162,14 @@ describe("company routes", () => {
     expect(extractCompanyPrefixFromPath("/timeline")).toBeNull();
     expect(applyCompanyPrefix("/timeline", "PAP")).toBe("/PAP/timeline");
     expect(toCompanyRelativePath("/PAP/timeline")).toBe("/timeline");
+  });
+
+  it("keeps the active company on /status navigation links", () => {
+    expect(isBoardPathWithoutPrefix("/status")).toBe(true);
+    expect(extractCompanyPrefixFromPath("/status")).toBeNull();
+    expect(applyCompanyPrefix("/status", "PAP")).toBe("/PAP/status");
+    expect(applyCompanyPrefix("/PAP/status", "REA")).toBe("/PAP/status");
+    expect(toCompanyRelativePath("/PAP/status")).toBe("/status");
   });
 
   it("treats Skill Studio create mode as an unprefixed board route", () => {

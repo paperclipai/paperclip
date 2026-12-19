@@ -1,7 +1,9 @@
 import { notifyLiveRunRecovery } from "./live-run-recovery-notifications.js";
-import { notifyInstructionCopyStopEvidence } from "./instruction-collection-notifications.js";
-import { and, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { notifyInstructionCollection, notifyInstructionCopyStopEvidence, notifyInstructionCopyStopEvidenceForRuns } from "./instruction-collection-notifications.js";
+import { notifyDirectoryCleanup } from "./directory-cleanup-notifications.js";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { preparedStatements } from "./prepared-statements.js";
 import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cleanup-notifications.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -10,9 +12,10 @@ import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-runtime/native-ses
 import os from "node:os";
 import { currentProcessSpaceHash, UNKNOWN_PROCESS_SPACE } from "./controller-process-identity.js";
 import { proveOwnerGone } from "./owner-proof.js";
+import { beginRunIntake } from "./run-intake-stall-watch.js";
 
-export const PROCESS_START_REQUESTED = "native.process_start_requested";
-export const PROCESS_IDENTITY_RECORDED = "native.process_identity_recorded";
+import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-process-start-events.js";
+export { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED };
 /** Server-authored: the runner-state fence refused this run before it asked for
  * a runner, because a prior run's saved state could not be proven finished. */
 export const PRIOR_OWNER_FENCE_REFUSED = "native.prior_owner_fence_refused";
@@ -237,7 +240,7 @@ export async function confirmUnidentifiedLocalRunnerStopped(db: Db, input: {
       eventType: LOCAL_PROCESS_STOPPED,
       stream: "system",
       level: "info",
-      message: "A board operator confirmed that this run's runner and its agent processes have stopped.",
+      message: "A user confirmed that this run's runner and its agent processes have stopped.",
       payload: { processPid: null, processGroupId: null, processStartedAt: null, basis: "operator_attested",
         attestedByUserId: input.actorId },
     });
@@ -386,43 +389,151 @@ export async function readNativeLocalProcessStop(db: Db, companyId: string, runI
 type SettledProcessRelease = "released" | "pending" | "skipped";
 export type SettledProcessReleaseResult = { outcome: SettledProcessRelease; remoteStop: boolean };
 
-const providerEventTypes = () => sql.join(NATIVE_SESSION_PROVIDER_EVENT_TYPES.map(type => sql`${type}`), sql`, `);
+type ScopeValue = string | ReturnType<typeof sql.placeholder>;
+type LimitValue = number | ReturnType<typeof sql.placeholder>;
+type SettledCandidateShape = `${0 | 1}:${0 | 1}:${0 | 1}:${0 | 1}`;
 
-function settledNativeProcessReleaseCondition() {
-  const processSpace = currentProcessSpaceHash();
-  const ownSpace = processSpace === UNKNOWN_PROCESS_SPACE ? undefined : eq(heartbeatRuns.processHostHash, processSpace);
-  const remoteLease = sql`exists (select 1 from environment_leases settled_lease where settled_lease.company_id = ${heartbeatRuns.companyId}
-    and settled_lease.heartbeat_run_id = ${heartbeatRuns.id} and settled_lease.provider is distinct from 'local')`;
-  const unrecordedSpace = or(isNull(heartbeatRuns.processHostHash), eq(heartbeatRuns.processHostHash, UNKNOWN_PROCESS_SPACE));
-  return and(eq(heartbeatRuns.runtimeMode, "native"), inArray(heartbeatRuns.status, SETTLED_RUN_STATUSES),
+function supportsPreparedStatements(db: Pick<Db, "execute">): db is Db {
+  return typeof (db as { select?: unknown }).select === "function"
+    && typeof (db as { transaction?: unknown }).transaction === "function"
+    && "_" in db;
+}
+
+const providerEventTypesSql = sql.join(
+  NATIVE_SESSION_PROVIDER_EVENT_TYPES.map(type => sql.raw(`'${type.replaceAll("'", "''")}'`)),
+  sql`, `,
+);
+const settledRunStatusesSql = sql.join(SETTLED_RUN_STATUSES.map(status => sql.raw(`'${status.replaceAll("'", "''")}'`)), sql`, `);
+const processIdentityEventTypeSql = sql.raw(`'${PROCESS_IDENTITY_RECORDED.replaceAll("'", "''")}'`);
+const unknownProcessSpaceSql = sql.raw(`'${UNKNOWN_PROCESS_SPACE.replaceAll("'", "''")}'`);
+
+function settledNativeProcessBaseCondition(scope: {
+  companyId?: ScopeValue;
+  runId?: ScopeValue;
+  after?: ScopeValue;
+}) {
+  return and(
+    scope.companyId ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
+    scope.runId ? eq(heartbeatRuns.id, scope.runId) : undefined,
+    scope.after ? gt(heartbeatRuns.id, scope.after) : undefined,
+    sql`${heartbeatRuns.runtimeMode} = 'native'`,
+    sql`${heartbeatRuns.status} in (${settledRunStatusesSql})`,
     isNotNull(heartbeatRuns.finishedAt),
     or(isNotNull(heartbeatRuns.processPid), isNotNull(heartbeatRuns.processGroupId), isNotNull(heartbeatRuns.processStartedAt)),
-    or(ownSpace, eq(heartbeatRuns.processHostHash, "remote"), isNull(heartbeatRuns.processHostHash),
-      eq(heartbeatRuns.processHostHash, UNKNOWN_PROCESS_SPACE)),
-    or(ownSpace, remoteLease, and(unrecordedSpace, sql`(select settled_identity.payload->>'hostname' from heartbeat_run_events settled_identity
-      where settled_identity.company_id = ${heartbeatRuns.companyId} and settled_identity.run_id = ${heartbeatRuns.id}
-        and settled_identity.event_type = ${PROCESS_IDENTITY_RECORDED} and settled_identity.source_event_id is null
-      order by settled_identity.seq desc limit 1) = ${os.hostname()}::text`)),
     sql`not exists (select 1 from native_run_finalizations settled_coordinator
       where settled_coordinator.run_id = ${heartbeatRuns.id} and settled_coordinator.phase not in ('committed', 'terminal_failure'))`,
     sql`(coalesce(${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint', 'null'::jsonb) <> 'null'::jsonb
       or exists (select 1 from heartbeat_run_events settled_evidence where settled_evidence.company_id = ${heartbeatRuns.companyId}
-        and settled_evidence.run_id = ${heartbeatRuns.id} and settled_evidence.event_type in (${providerEventTypes()})))`);
+        and settled_evidence.run_id = ${heartbeatRuns.id} and settled_evidence.event_type in (${providerEventTypesSql})))`,
+  );
 }
+
+function settledRemoteLeaseCondition() {
+  return sql`exists (select 1 from environment_leases settled_lease where settled_lease.company_id = ${heartbeatRuns.companyId}
+    and settled_lease.heartbeat_run_id = ${heartbeatRuns.id} and settled_lease.provider is distinct from 'local')`;
+}
+
+function settledHostnameCondition(hostname: ScopeValue) {
+  return sql`(select settled_identity.payload->>'hostname' from heartbeat_run_events settled_identity
+    where settled_identity.company_id = ${heartbeatRuns.companyId} and settled_identity.run_id = ${heartbeatRuns.id}
+      and settled_identity.event_type = ${processIdentityEventTypeSql} and settled_identity.source_event_id is null
+    order by settled_identity.seq desc limit 1) = ${hostname}::text`;
+}
+
+function buildSettledNativeProcessExactRunCondition(scope: {
+  companyId?: ScopeValue;
+  runId: ScopeValue;
+  after?: ScopeValue;
+  processSpace?: ScopeValue;
+  hostname: ScopeValue;
+}) {
+  const ownSpace = scope.processSpace ? eq(heartbeatRuns.processHostHash, scope.processSpace) : undefined;
+  const unrecordedSpace = or(isNull(heartbeatRuns.processHostHash), sql`${heartbeatRuns.processHostHash} = ${unknownProcessSpaceSql}`);
+  return and(
+    settledNativeProcessBaseCondition(scope),
+    or(ownSpace, sql`${heartbeatRuns.processHostHash} = 'remote'`, isNull(heartbeatRuns.processHostHash),
+      sql`${heartbeatRuns.processHostHash} = ${unknownProcessSpaceSql}`),
+    or(ownSpace, settledRemoteLeaseCondition(), and(unrecordedSpace, settledHostnameCondition(scope.hostname))),
+  );
+}
+
+function buildSettledNativeProcessBranchesSql(scope: {
+  companyId?: ScopeValue;
+  after?: ScopeValue;
+  processSpace?: ScopeValue;
+  hostname: ScopeValue;
+  limit: LimitValue;
+}) {
+  const base = settledNativeProcessBaseCondition(scope);
+  const remoteLease = settledRemoteLeaseCondition();
+  const unrecordedOwner = or(remoteLease, settledHostnameCondition(scope.hostname));
+  const branchPredicates = [
+    scope.processSpace ? and(eq(heartbeatRuns.processHostHash, scope.processSpace), base) : null,
+    and(sql`${heartbeatRuns.processHostHash} = 'remote'`, base, remoteLease),
+    and(sql`${heartbeatRuns.processHostHash} = ${unknownProcessSpaceSql}`, base, unrecordedOwner),
+    and(isNull(heartbeatRuns.processHostHash), base, unrecordedOwner),
+  ].filter((predicate): predicate is NonNullable<typeof predicate> => predicate !== null);
+  const branches = branchPredicates.map(predicate =>
+    sql`(select ${heartbeatRuns.id} as id, ${heartbeatRuns.companyId} as company_id
+      from ${heartbeatRuns} where ${predicate} order by ${heartbeatRuns.id} limit ${scope.limit})`,
+  );
+  return sql`(${sql.join(branches, sql` union all `)}) candidates`;
+}
+
+const settledNativeProcessCandidateStatements = preparedStatements((db: Db, shape: SettledCandidateShape) => {
+  const [hasCompany, hasRun, hasAfter, hasOwnSpace] = shape.split(":").map(flag => flag === "1");
+  const companyId = hasCompany ? sql.placeholder("companyId") : undefined;
+  const after = hasAfter ? sql.placeholder("after") : undefined;
+  const processSpace = hasOwnSpace ? sql.placeholder("processSpace") : undefined;
+  const hostname = sql.placeholder("hostname");
+  const limit = sql.placeholder("limit");
+  const name = `settled_native_process_candidates_${shape.replaceAll(":", "_")}`;
+  if (hasRun) {
+    return db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId })
+      .from(heartbeatRuns)
+      .where(buildSettledNativeProcessExactRunCondition({
+        companyId, runId: sql.placeholder("runId"), after, processSpace, hostname,
+      }))
+      .orderBy(asc(heartbeatRuns.id))
+      .limit(limit)
+      .prepare(name);
+  }
+  const candidates = buildSettledNativeProcessBranchesSql({ companyId, after, processSpace, hostname, limit });
+  return db.select({ id: sql<string>`id`, companyId: sql<string>`company_id` })
+    .from(candidates)
+    .orderBy(sql`id`)
+    .limit(limit)
+    .prepare(name);
+});
 
 export async function settledNativeProcessCandidates(db: Pick<Db, "execute">, input: {
   companyId?: string; runId?: string; after?: string | null; limit: number;
 }): Promise<Array<{ id: string; companyId: string }>> {
   const processSpace = currentProcessSpaceHash();
-  const condition = and(input.companyId ? eq(heartbeatRuns.companyId, input.companyId) : undefined,
-    input.runId ? eq(heartbeatRuns.id, input.runId) : undefined, input.after ? gt(heartbeatRuns.id, input.after) : undefined,
-    settledNativeProcessReleaseCondition());
-  const spaces = [processSpace === UNKNOWN_PROCESS_SPACE ? null : eq(heartbeatRuns.processHostHash, processSpace),
-    eq(heartbeatRuns.processHostHash, "remote"), eq(heartbeatRuns.processHostHash, UNKNOWN_PROCESS_SPACE),
-    isNull(heartbeatRuns.processHostHash)].filter(space => space !== null);
-  const branches = spaces.map(space => sql`(select ${heartbeatRuns.id} as id, ${heartbeatRuns.companyId} as company_id
-    from ${heartbeatRuns} where ${and(space, condition)} offset 0)`);
-  return await db.execute(sql`select id, company_id as "companyId" from (${sql.join(branches, sql` union all `)}) candidates
+  const ownProcessSpace = processSpace === UNKNOWN_PROCESS_SPACE ? undefined : processSpace;
+  const hostname = os.hostname();
+  if (supportsPreparedStatements(db)) {
+    const shape: SettledCandidateShape = `${input.companyId ? 1 : 0}:${input.runId ? 1 : 0}:${input.after ? 1 : 0}:${ownProcessSpace ? 1 : 0}`;
+    const params: Record<string, string | number> = { hostname, limit: input.limit };
+    if (input.companyId) params.companyId = input.companyId;
+    if (input.runId) params.runId = input.runId;
+    if (input.after) params.after = input.after;
+    if (ownProcessSpace) params.processSpace = ownProcessSpace;
+    return settledNativeProcessCandidateStatements(db, shape).execute(params);
+  }
+  if (input.runId) {
+    const condition = buildSettledNativeProcessExactRunCondition({
+      companyId: input.companyId, runId: input.runId, after: input.after ?? undefined,
+      processSpace: ownProcessSpace, hostname,
+    });
+    return await db.execute(sql`select ${heartbeatRuns.id} as id, ${heartbeatRuns.companyId} as "companyId"
+      from ${heartbeatRuns} where ${condition} order by ${heartbeatRuns.id} limit ${input.limit}`) as unknown as Array<{ id: string; companyId: string }>;
+  }
+  const candidates = buildSettledNativeProcessBranchesSql({
+    companyId: input.companyId, after: input.after ?? undefined,
+    processSpace: ownProcessSpace, hostname, limit: input.limit,
+  });
+  return await db.execute(sql`select id, company_id as "companyId" from ${candidates}
     order by id limit ${input.limit}`) as unknown as Array<{ id: string; companyId: string }>;
 }
 
@@ -441,7 +552,7 @@ function readSettledProcessFacts(tx: Db, runId: string) {
       coalesce(r.runner_profile_json->'sessionCheckpoint', 'null'::jsonb) <> 'null'::jsonb as "hasSessionCheckpoint",
       (select f.phase from native_run_finalizations f where f.run_id = r.id limit 1) as "phase",
       exists (select 1 from heartbeat_run_events e where e.company_id = r.company_id and e.run_id = r.id
-        and e.event_type in (${providerEventTypes()})) as "providerEvidence",
+        and e.event_type in (${providerEventTypesSql})) as "providerEvidence",
       exists (select 1 from environment_leases l where l.company_id = r.company_id and l.heartbeat_run_id = r.id
         and l.provider is distinct from 'local') as "remoteLeases",
       exists (select 1 from environment_leases l where l.company_id = r.company_id and l.heartbeat_run_id = r.id
@@ -542,4 +653,93 @@ export async function discoverSettledNativeRunProcesses(db: Db, input: {
     after = candidates.length < limit ? null : candidates.at(-1)!.id;
   } while (after);
   return { released };
+}
+
+export const SHUTDOWN_SETTLED_PROCESS_RELEASE_LIMIT = 500;
+const SHUTDOWN_SETTLED_PROCESS_STATEMENT_TIMEOUT_MS = 2_000;
+
+const isoTimestamp = (column: string) =>
+  sql.raw(`to_char(${column} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`);
+
+function ownedSettledLocalProcessPredicate(processSpace: string) {
+  return sql`r.runtime_mode = 'native' and r.status in ('failed', 'cancelled', 'timed_out', 'interrupted')
+    and r.finished_at is not null and r.process_host_hash = ${processSpace}
+    and (r.process_pid is not null or r.process_group_id is not null)
+    and not exists (select 1 from native_run_finalizations f where f.run_id = r.id
+      and f.phase not in ('committed', 'terminal_failure'))
+    and (coalesce(r.runner_profile_json->'sessionCheckpoint', 'null'::jsonb) <> 'null'::jsonb
+      or exists (select 1 from heartbeat_run_events e where e.company_id = r.company_id and e.run_id = r.id
+        and e.event_type in (${providerEventTypesSql})))
+    and not exists (select 1 from environment_leases l where l.company_id = r.company_id and l.heartbeat_run_id = r.id
+      and (l.provider is distinct from 'local' or l.released_at is null or l.status = 'pending_cleanup' or l.cleanup_status = 'failed'))
+    and coalesce((select identity.payload->>'targetKind' = 'local' and identity.payload->>'hostname' = ${os.hostname()}::text
+        and identity.payload ? 'processPid' and identity.payload->'processPid' = coalesce(to_jsonb(r.process_pid), 'null'::jsonb)
+        and identity.payload ? 'processGroupId' and identity.payload->'processGroupId' = coalesce(to_jsonb(r.process_group_id), 'null'::jsonb)
+        and case when r.process_started_at is not null
+          then identity.payload->>'processStartedAt' = ${isoTimestamp("r.process_started_at")}
+          else coalesce(r.process_pid > 1 and r.process_group_id = r.process_pid, false) end
+      from (select e.payload from heartbeat_run_events e where e.company_id = r.company_id and e.run_id = r.id
+        and e.event_type = ${PROCESS_IDENTITY_RECORDED}::text and e.source_event_id is null order by e.seq desc limit 1) identity
+    ), false)`;
+}
+
+type OwnedSettledProcess = { id: string; companyId: string; agentId: string; processPid: number | null;
+  processGroupId: number | null; processStartedAt: string | null; processStartedAtIso: string | null };
+
+export type ShutdownSettledProcessRelease = { candidates: number; stillRunning: number; released: number };
+
+export async function releaseOwnedSettledNativeRunProcessesAtShutdown(db: Db, options: { limit?: number } = {}):
+  Promise<ShutdownSettledProcessRelease> {
+  const processSpace = currentProcessSpaceHash();
+  if (processSpace === UNKNOWN_PROCESS_SPACE) return { candidates: 0, stillRunning: 0, released: 0 };
+  const limit = Math.max(1, Math.min(options.limit ?? SHUTDOWN_SETTLED_PROCESS_RELEASE_LIMIT, SHUTDOWN_SETTLED_PROCESS_RELEASE_LIMIT));
+  const candidates = await db.execute(sql`select r.id, r.company_id as "companyId", r.agent_id as "agentId",
+      r.process_pid as "processPid", r.process_group_id as "processGroupId", r.process_started_at::text as "processStartedAt",
+      ${isoTimestamp("r.process_started_at")} as "processStartedAtIso"
+    from heartbeat_runs r where ${ownedSettledLocalProcessPredicate(processSpace)}
+    order by r.id limit ${limit}`) as unknown as OwnedSettledProcess[];
+  const stopped = candidates.filter(run => (!run.processPid || absent(run.processPid))
+    && (!run.processGroupId || absent(-run.processGroupId)));
+  if (stopped.length === 0) return { candidates: candidates.length, stillRunning: candidates.length, released: 0 };
+  const recorded = JSON.stringify(stopped.map(run => ({ id: run.id, pid: run.processPid, pgid: run.processGroupId,
+    started: run.processStartedAt, started_iso: run.processStartedAtIso })));
+  const intake = stopped.map(run => beginRunIntake(run.id, "write", LOCAL_PROCESS_STOPPED));
+  const released = await db.transaction(async transaction => {
+    const tx = transaction as unknown as Db;
+    await tx.execute(sql.raw(`set local statement_timeout = ${SHUTDOWN_SETTLED_PROCESS_STATEMENT_TIMEOUT_MS}`));
+    for (const run of stopped) {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionReplacement, JSON.stringify({ companyId: run.companyId, runId: run.id }));
+      await notifyLiveRunRecovery(tx, { companyId: run.companyId, runId: run.id, agentId: run.agentId });
+      await notifyRetainedNativeSessionCleanup(tx, { companyId: run.companyId, runId: run.id });
+      await notifyInstructionCollection(tx, { companyId: run.companyId, runId: run.id });
+      await notifyDirectoryCleanup(tx, { companyId: run.companyId, runId: run.id });
+    }
+    for (const companyId of new Set(stopped.map(run => run.companyId))) {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, companyId);
+    }
+    const rows = await tx.execute(sql`with stopped as (
+        select * from jsonb_to_recordset(${recorded}::jsonb) as stopped(id uuid, pid integer, pgid integer, started text, started_iso text)
+      ), released as (
+        update heartbeat_runs r set process_pid = null, process_group_id = null, process_started_at = null,
+          next_event_seq = r.next_event_seq + 1, updated_at = now()
+        from stopped
+        where r.id = stopped.id and r.process_pid is not distinct from stopped.pid
+          and r.process_group_id is not distinct from stopped.pgid
+          and r.process_started_at is not distinct from stopped.started::timestamptz
+          and ${ownedSettledLocalProcessPredicate(processSpace)}
+        returning r.company_id, r.id as run_id, r.agent_id, r.next_event_seq - 1 as seq,
+          stopped.pid, stopped.pgid, stopped.started_iso
+      )
+      insert into heartbeat_run_events (company_id, run_id, agent_id, seq, event_type, stream, level, message, payload)
+      select company_id, run_id, agent_id, seq, ${LOCAL_PROCESS_STOPPED}, 'system', 'info',
+        'The server that ran this local process verified it stopped before shutting down and cleared its identity.',
+        jsonb_build_object('processPid', pid, 'processGroupId', pgid, 'processStartedAt', started_iso)
+      from released
+      returning company_id as "companyId", run_id as "runId", agent_id as "agentId"`) as unknown as
+      Array<{ companyId: string; runId: string; agentId: string }>;
+    if (rows.length > 0) await notifyInstructionCopyStopEvidenceForRuns(tx, rows);
+    return rows;
+  }).finally(() => { for (const done of intake) done(); });
+  for (const run of released) pendingSettledProcessReleases.delete(run.runId);
+  return { candidates: candidates.length, stillRunning: candidates.length - stopped.length, released: released.length };
 }

@@ -12,6 +12,21 @@ export const PENDING_CLEANUP_SWEEP_ATTEMPT_CAP = 5;
 // The reaper stores its retry attempt count under this key in the lease metadata.
 export const PENDING_CLEANUP_ATTEMPTS_METADATA_KEY = "pendingCleanupRetryAttempts";
 
+/**
+ * Whether a lease's `pendingCleanupInFlight` claim is still actively fencing
+ * other callers. Missing or non-numeric expiry fails closed (treated as
+ * active); an expiry at or before `nowMs` (including one explicitly ended by
+ * `settleEnvironmentTeardownClaim`) has lapsed and may be reclaimed.
+ */
+export function isPendingCleanupInFlight(
+  metadata: Record<string, unknown> | null | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (metadata?.pendingCleanupInFlight !== true) return false;
+  const expiresAt = metadata.pendingCleanupLeaseExpiresAtMs;
+  return typeof expiresAt !== "number" || !Number.isFinite(expiresAt) || expiresAt > nowMs;
+}
+
 // Read the stored retry attempt count as a safe value, directly in SQL. A
 // provider can write a malformed value under the attempts key. The type guard
 // makes any non-number value read as zero. The reader computes as numeric and
@@ -46,27 +61,28 @@ export function pendingCleanupMetadataObjectSql() {
 }
 
 export function recoverableSandboxCreationCondition() {
-  return or(eq(sandboxCreationOperations.state, "pending"), and(
-    eq(sandboxCreationOperations.state, "needs_reconciliation"),
-    sql`coalesce(${sandboxCreationOperations.metadata}->>'creationReconciliationReason', '') <> 'company_deleted'`,
-    sql`${sandboxCreationOperations.metadata}->>'runnerTaskLease' = 'true'`,
-    sql`jsonb_typeof(${sandboxCreationOperations.metadata}->'runnerTaskCreationContextId') = 'string' and ${sandboxCreationOperations.metadata}->>'runnerTaskCreationContextId' <> ''`,
-    or(sql`jsonb_typeof(${sandboxCreationOperations.metadata}->'creationProviderLeaseId') = 'string' and ${sandboxCreationOperations.metadata}->>'creationProviderLeaseId' <> ''`,
-      and(sql`${sandboxCreationOperations.metadata}->>'creationOperationVersion' = '1'`,
-        sql`jsonb_typeof(${sandboxCreationOperations.metadata}->'providerMetadata') = 'object'`)),
-  ));
+  return and(
+    sql`${sandboxCreationOperations.state} in ('pending', 'needs_reconciliation')`,
+    or(
+      sql`${sandboxCreationOperations.state} = 'pending'`,
+      and(
+        sql`${sandboxCreationOperations.state} = 'needs_reconciliation'`,
+        sql`coalesce(${sandboxCreationOperations.metadata}->>'creationReconciliationReason', '') <> 'company_deleted'`,
+        sql`${sandboxCreationOperations.metadata}->>'runnerTaskLease' = 'true'`,
+        sql`jsonb_typeof(${sandboxCreationOperations.metadata}->'runnerTaskCreationContextId') = 'string' and ${sandboxCreationOperations.metadata}->>'runnerTaskCreationContextId' <> ''`,
+        or(sql`jsonb_typeof(${sandboxCreationOperations.metadata}->'creationProviderLeaseId') = 'string' and ${sandboxCreationOperations.metadata}->>'creationProviderLeaseId' <> ''`,
+          and(sql`${sandboxCreationOperations.metadata}->>'creationOperationVersion' = '1'`,
+            sql`jsonb_typeof(${sandboxCreationOperations.metadata}->'providerMetadata') = 'object'`)),
+      ),
+    ),
+  );
 }
 
-/** A run lease the ownership settle moved to cleanup (an orphaned active
- * lease, or a retained orphan sandbox nothing references any more), or a warm
- * sandbox whose warm window ended, before its first cleanup attempt. Its
- * holder is proven gone, so the first stop or teardown is
- * due now regardless of how recently the lease was used; a failed attempt
- * counts and the normal retry backoff applies from then on. */
-export function recoveredOrphanFirstAttemptSql() {
-  return sql`(${environmentLeases.failureReason} in ('orphaned_active_lease_recovered', 'retained_orphan_sandbox_released')
+export function recoveredCleanupFirstAttemptSql() {
+  return sql`(${environmentLeases.failureReason} in ('orphaned_active_lease_recovered', 'retained_orphan_sandbox_released', 'plugin_runner_task_cleanup_unconfirmed', 'release_cleanup_failed')
     or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'recoveredOrphanedRunLease' = 'true'
-    or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'warmWindowExpired' = 'true')
+    or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'warmWindowExpired' = 'true'
+    or ${environmentLeases.metadata}->'workspaceRecoveryCleanup'->>'runId' = ${environmentLeases.heartbeatRunId}::text)
     and coalesce(${environmentLeases.metadata}->>'pendingCleanupRetryAttempts', '0') = '0'
     and coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`;
 }
@@ -84,10 +100,10 @@ export function pendingCleanupDeadlineSql(now = Date.now()) {
 }
 
 export async function nextEnvironmentCleanupAt(db: Db, backoffMs = ENVIRONMENT_CLEANUP_RETRY_MS): Promise<number | null> {
-  const [row] = await db.select({ next: sql<string | null>`min(case when ${recoveredOrphanFirstAttemptSql()}
+  const [row] = await db.select({ next: sql<string | null>`min(case when ${recoveredCleanupFirstAttemptSql()}
     then ${pendingCleanupDeadlineSql()} else greatest(
     extract(epoch from ${environmentLeases.updatedAt}) * 1000 + ${backoffMs},
-    ${pendingCleanupDeadlineSql()}) end)` }).from(environmentLeases).where(eq(environmentLeases.status, "pending_cleanup"));
+    ${pendingCleanupDeadlineSql()}) end)` }).from(environmentLeases).where(sql`${environmentLeases.status} = 'pending_cleanup'`);
   const [creation] = await db.select({ next: sql<string | null>`min(extract(epoch from ${sandboxCreationOperations.nextAttemptAt}) * 1000)` })
     .from(sandboxCreationOperations).where(recoverableSandboxCreationCondition());
   const expiry = await nextAbandonedWorkspaceFileHoldExpiryAt(db);

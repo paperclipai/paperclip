@@ -29,11 +29,14 @@ export function createDeliveryWorkCoordinator(input: {
       // Scoped hints belong to the outer transaction, including uncertainty recovery.
       onSettled?: (hints?: ReadonlySet<string>) => void;
       onStop?: () => void;
+      /** SQL-free cancellation of joins that require dispatch admission. */
+      onDispatchBlocked?: () => void;
       // Optional maintenance/retry deadline restored from durable state.
       nextRunAt?: () => number | null;
       // Opt in only when run has recorded per-item failure backoffs. Other
       // eligible items may already be due, unlike an unchanged failed deadline.
       nextRunAtOnError?: () => number | null;
+      retryAtOnError?: () => number | null;
       // An empty queue's maintenance may wait until dispatch admission reopens.
       // Notifications and unresolved producer writes still reconcile in drain.
       pausePassiveMaintenance?: boolean;
@@ -54,19 +57,24 @@ export function createDeliveryWorkCoordinator(input: {
         if (workerStopped) return;
         const at = deadline ?? Date.now() + delay;
         if (scheduledAt !== null && scheduledAt <= at) return;
-        scheduledAt = at;
         scheduler.schedule(queue, at, start);
+        scheduledAt = at;
+      }
+      function dispatchBlocked() {
+        try { task.onDispatchBlocked?.(); }
+        catch (error) { try { input.onError(error, queue); } catch { /* diagnostics cannot break scheduling */ } }
       }
       function start() {
         if (workerStopped || running) return;
         scheduler.cancel(queue);
         scheduledAt = null;
-        if (!input.canRun() && !(input.canReconcile?.() ?? false)) { schedule(task.retryMs); return; }
+        if (!input.canRun() && !(input.canReconcile?.() ?? false)) { dispatchBlocked(); schedule(task.retryMs); return; }
         if (!input.canRun() && task.pausePassiveMaintenance && !pendingWork && !dirty &&
             !finishIntent && !databaseWorkPending(input.owner, queue)) {
           // A timer alone must not change the idle generation during a slow
           // backup. Retry without querying or admitting work; a notification
           // still preempts this deadline and retains its normal intent hold.
+          dispatchBlocked();
           schedule(task.retryMs);
           return;
         }
@@ -76,7 +84,11 @@ export function createDeliveryWorkCoordinator(input: {
         let runFailed = false;
         controller = attempt;
         running = withDatabaseOperation(`delivery.${queue}`, () => Promise.resolve().then(() => reconcileDatabaseWork(input.owner, queue))
-          .then(() => workerStopped || !(input.canRun() || (task.runDuringDrain && input.canReconcile?.())) ? undefined : task.run(attempt.signal).catch(error => { runFailed = true; throw error; })).then(() => workerStopped ? false : task.hasPending(input.canRun() || Boolean(task.runDuringDrain && input.canReconcile?.()))).then(pending => {
+          .then(() => {
+            if (workerStopped) return;
+            if (!(input.canRun() || (task.runDuringDrain && input.canReconcile?.()))) { dispatchBlocked(); return; }
+            return task.run(attempt.signal).catch(error => { runFailed = true; throw error; });
+          }).then(() => workerStopped ? false : task.hasPending(input.canRun() || Boolean(task.runDuringDrain && input.canReconcile?.()))).then(pending => {
           pendingWork = pending || databaseWorkPending(input.owner, queue);
           if (pendingWork) schedule(task.retryMs);
           else { finishIntent?.(); finishIntent = undefined; }
@@ -86,15 +98,25 @@ export function createDeliveryWorkCoordinator(input: {
             schedule(delay === 0 && !input.canRun() ? task.retryMs : delay, delay > 0 ? next : undefined);
           }
         }).catch(error => {
-          schedule(task.retryMs);
           let failure = error;
+          let scheduled = false;
           try {
-            const scopedRetry = runFailed && task.nextRunAtOnError;
-            const next = input.canRun() ? (scopedRetry ? scopedRetry() : task.nextRunAt?.()) : null;
-            if (next != null && (scopedRetry || next > Date.now())) schedule(0, Math.max(Date.now(), next));
+            const backoffRetry = runFailed && task.retryAtOnError;
+            const backoffAt = input.canRun() && backoffRetry ? backoffRetry() : null;
+            if (backoffAt != null) {
+              schedule(0, Math.max(Date.now(), backoffAt));
+              scheduled = true;
+            } else {
+              schedule(task.retryMs);
+              scheduled = true;
+              const scopedRetry = runFailed && task.nextRunAtOnError;
+              const next = input.canRun() ? (scopedRetry ? scopedRetry() : task.nextRunAt?.()) : null;
+              if (next != null && (scopedRetry || next > Date.now())) schedule(0, Math.max(Date.now(), next));
+            }
           } catch (deadlineError) {
             failure = new AggregateError([error, deadlineError], "Delivery failure deadline could not be read");
           }
+          if (!scheduled || databaseWorkPending(input.owner, queue)) schedule(task.retryMs);
           // Logging must never turn a recoverable sweep failure into an
           // unhandled rejection or prevent other queues from running.
           try { if (!workerStopped) input.onError(failure, queue); } catch { /* Recovery remains scheduled. */ }
@@ -110,6 +132,12 @@ export function createDeliveryWorkCoordinator(input: {
         dirty = true;
         if (!running) schedule(task.coalesceMs ?? 0);
       }
+      function applySettled(hints?: ReadonlySet<string>) {
+        for (const attempt of hints === undefined ? [undefined] : [hints, undefined]) {
+          try { task.onSettled?.(attempt); return; }
+          catch (error) { process.emitWarning(`Delivery settlement could not be applied for ${queue}: ${String(error)}`); }
+        }
+      }
       const unsubscribe = subscribeDatabaseWork(input.owner, queue, (event, hints) => {
         if (workerStopped) return;
         if (databaseWorkPending(input.owner, queue)) {
@@ -118,7 +146,7 @@ export function createDeliveryWorkCoordinator(input: {
           // replaces this deadline with an immediate wake on the normal path.
           if (!running) schedule(task.retryMs);
         }
-        if (event === "settled") { task.onSettled?.(hints); wake(); }
+        if (event === "settled") { applySettled(hints); wake(); }
       });
       const worker = { wake, async stop() {
         workerStopped = true;

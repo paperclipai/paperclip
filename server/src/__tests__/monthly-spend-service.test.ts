@@ -24,57 +24,38 @@ describe("monthly spend hydration", () => {
     vi.clearAllMocks();
   });
 
-  it("recomputes company spentMonthlyCents from the current utc month instead of returning stale stored values", async () => {
+  it("computes company spentMonthlyCents from current-utc-month cost_events in a single query", async () => {
     const dbStub = createSelectSequenceDb([
       [{
         id: "company-1",
         name: "Paperclip",
         description: null,
         status: "active",
+        pauseReason: null,
         issuePrefix: "PAP",
         issueCounter: 1,
         budgetMonthlyCents: 5000,
-        spentMonthlyCents: 999999,
+        spentMonthlyCents: "420.5",
         requireBoardApprovalForNewAgents: false,
         logoAssetId: null,
         createdAt: new Date(),
         updatedAt: new Date(),
-      }],
-      [{
-        companyId: "company-1",
-        spentMonthlyCents: 420,
       }],
     ]);
 
     const companies = companyService(dbStub.db as any);
     const [company] = await companies.list();
 
-    expect(company.spentMonthlyCents).toBe(420);
+    expect(dbStub.db.select).toHaveBeenCalledTimes(1);
+    const [selection] = dbStub.db.select.mock.calls[0] as unknown as [Record<string, unknown>];
+    expect(selection.spentMonthlyCents).toBeDefined();
+    expect((selection.spentMonthlyCents as { name?: string }).name).not.toBe("spent_monthly_cents");
+    expect(company.spentMonthlyCents).toBe(420.5);
+    expect(typeof company.spentMonthlyCents).toBe("number");
   });
 
   it("recomputes agent spentMonthlyCents from the current utc month instead of returning stale stored values", async () => {
     const dbStub = createSelectSequenceDb([
-      [{
-        id: "agent-1",
-        companyId: "company-1",
-        name: "Budget Agent",
-        role: "general",
-        title: null,
-        reportsTo: null,
-        capabilities: null,
-        adapterType: "claude-local",
-        adapterConfig: {},
-        runtimeConfig: {},
-        budgetMonthlyCents: 5000,
-        spentMonthlyCents: 999999,
-        metadata: null,
-        permissions: null,
-        status: "idle",
-        pauseReason: null,
-        pausedAt: null,
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      }],
       [{
         id: "agent-1",
         companyId: "company-1",

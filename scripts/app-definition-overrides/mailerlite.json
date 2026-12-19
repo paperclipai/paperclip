@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "slug": "mailerlite",
+  "name": "MailerLite",
+  "description": "Manage email subscribers, subscriber groups, campaigns, custom fields, and automations via the MailerLite REST API.",
+  "categories": [
+    "communication",
+    "productivity"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/mailerlite.png"
+  },
+  "urlPatterns": [
+    "https://dashboard.mailerlite.com/*",
+    "https://connect.mailerlite.com/*"
+  ],
+  "docsUrl": "https://developers.mailerlite.com/docs/",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect MailerLite",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect your MailerLite account using an API token from Integrations → API.",
+      "defaults": {
+        "serverUrl": "https://connect.mailerlite.com/api"
+      },
+      "guidanceMd": "Open your MailerLite dashboard under Integrations → API (https://dashboard.mailerlite.com/integrations/api), generate a new API token, and paste it here. Paperclip stores the token in its encrypted vault and sends it as `Authorization: Bearer <token>`.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "MailerLite API token",
+          "type": "password",
+          "required": true,
+          "placeholder": "eyJ0eXAiOiJKV1QiLCJhbGciOi...",
+          "secret": true,
+          "helperMd": "MailerLite API tokens grant account-level access to the MailerLite REST API until revoked."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://dashboard.mailerlite.com/integrations/api",
+        "docs": "https://developers.mailerlite.com/docs/"
+      }
+    }
+  ],
+  "agentInstructions": {
+    "id": "mailerlite-default-v1",
+    "version": 1,
+    "text": "Use MailerLite to inspect subscribers, groups, campaigns, custom fields, and automations, and to manage subscriber records and group memberships:\n- Start with read-only tools (`mailerlite_list_groups`, `mailerlite_list_subscribers`, `mailerlite_list_fields`, `mailerlite_list_campaigns`) before creating or updating subscribers or groups.\n- `mailerlite_upsert_subscriber` is idempotent by email address, so prefer it for creating or updating subscriber details.\n- If `mailerlite_create_group` fails with a timeout or unknown outcome, call `mailerlite_list_groups` with a `name` filter first to verify whether the group was already created before retrying."
+  }
+}

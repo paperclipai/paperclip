@@ -13,6 +13,15 @@ export function useMobileVisualViewport(enabled: boolean) {
       const page = document.scrollingElement ?? document.documentElement;
       if (page.scrollTop !== 0) page.scrollTop = 0;
     };
+    const revealQuestionField = () => {
+      if (shell.dataset.mobile !== "true" || shell.dataset.keyboardOpen !== "true") return;
+      const field = document.activeElement;
+      if (field instanceof HTMLElement && shell.contains(field) && field.closest(".tc-question-page")
+        && field.matches("input, textarea, [contenteditable='true']")) {
+        field.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+    };
+    let previousHeight: number | undefined;
     const update = () => {
       if (viewport.scale !== 1) {
         delete shell.dataset.keyboardOpen;
@@ -30,9 +39,12 @@ export function useMobileVisualViewport(enabled: boolean) {
       } else {
         delete shell.dataset.keyboardOpen;
       }
+      if (viewport.height !== previousHeight) revealQuestionField();
+      previousHeight = viewport.height;
       restoreDocumentPosition();
     };
     update();
+    shell.addEventListener("focusin", revealQuestionField);
     viewport.addEventListener("resize", update);
     window.addEventListener("resize", update);
     // Safari can apply its pre-keyboard focus pan AFTER the resize. The fixed
@@ -40,6 +52,7 @@ export function useMobileVisualViewport(enabled: boolean) {
     // the message list/editor never reach this fallback.
     document.addEventListener("scroll", restoreDocumentPosition);
     return () => {
+      shell.removeEventListener("focusin", revealQuestionField);
       viewport.removeEventListener("resize", update);
       window.removeEventListener("resize", update);
       document.removeEventListener("scroll", restoreDocumentPosition);

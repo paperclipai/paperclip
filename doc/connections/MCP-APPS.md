@@ -57,7 +57,7 @@ listing. See [CONNECTION-SEARCH.md](./CONNECTION-SEARCH.md).
 
 | Layer | What happens | Code |
 | --- | --- | --- |
-| Client capability | Paperclip advertises `extensions["io.modelcontextprotocol/ui"]` when it initializes an MCP session. | `server/src/services/mcp-http.ts` |
+| Client capability | Paperclip advertises `extensions["io.modelcontextprotocol/ui"]` for catalog discovery, resource reads, and read-risk tool calls. It omits the capability for mutating (`write`/`destructive`) tool calls so servers execute approved writes directly instead of returning an interactive form stub. | `server/src/services/mcp-http.ts`, `server/src/services/tool-gateway.ts` |
 | Catalog | Each tool's normalized `_meta.ui` is kept in `tool_catalog_entries.ui_meta`. It is not part of the version hash, so adding a view never quarantines a reviewed tool. | `server/src/services/tool-access/catalog/` |
 | Agent tool list | Tools whose visibility omits `"model"` are not listed to agents and cannot be called by them. | `isModelVisibleTool` in `server/src/services/tool-gateway.ts` |
 | Recording | Each successful call to a tool with a view stores one `tool_mcp_app_views` row: issue, run, agent, connection, the redacted arguments and the redacted `CallToolResult`. The tool result `_meta` is kept here and never sent to the agent. Recording is best effort and never fails the agent's call. | `server/src/services/mcp-app-views.ts` |
@@ -66,6 +66,10 @@ listing. See [CONNECTION-SEARCH.md](./CONNECTION-SEARCH.md).
 | View messages | A view's `ui/message` shows a card under the widget: "<App> wants to send: …" with Send and Dismiss. Nothing is sent until the viewer clicks Send. The text is then sent as the viewer's own comment through the chat's normal send path, exactly like a typed message. `POST …/:viewId/messages` then records `issue.mcp_app_message_sent` for that comment; it accepts only the caller's own comment on the same task from the last 10 minutes. | `McpAppView.tsx`, `server/src/routes/mcp-apps.ts` |
 | View context | A view's `ui/update-model-context` is stored per view (`tool_mcp_app_views.model_context`, 16 KB at most) by `PUT …/:viewId/model-context`. Identical updates are deduped in the browser and on the server; a change logs `issue.mcp_app_context_updated`; an empty update clears it. The task's next run receives the three most recently updated contexts as an "App context (untrusted)" section of its wake prompt, quoted as JSON data and labelled as third-party data, not instructions. It is read in parallel with the other run preparation and never fails the run. | `server/src/services/mcp-app-views.ts`, `heartbeat/execution-configuration.ts`, `renderPaperclipWakePrompt` |
 | Tool icons | Provider `icons` (SEP-973) on MCP tools are sanitized into `tool_catalog_entries.icons`, outside the version hash. Task chat tool rows and the app's actions list show them, falling back to the usual icons. | `server/src/services/tool-access/catalog/`, `ui/src/components/ProviderToolIcon.tsx` |
+
+GitHub's `get_me` profile view (`ui://github-mcp-server/get-me`) is omitted from
+reply widgets, including views saved by earlier runs. Identity lookups remain
+in the folded tool history. Other app views keep their normal reply placement.
 
 ### Sandbox
 

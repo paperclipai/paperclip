@@ -4,9 +4,12 @@ import {
   runnerApiOperation,
   searchRunnerApi,
 } from "./runner-api-catalog.js";
+import { updateIssueSchema } from "@paperclipai/shared";
 import {
+  assertRunnerApiDispatchable,
   executeRunnerApi,
   readBoundedResponse,
+  runnerApiCallExample,
   RUNNER_API_CALL_HEADER,
   runnerApiUrl,
   validateRunnerApiCall,
@@ -129,40 +132,9 @@ describe("connection setup response protection", () => {
 });
 
 describe("runner API catalog", () => {
-  it("discovers the real handoff schema and recovery endpoints with standard-mode mutation authority", () => {
-    const operation = runnerApiOperation("POST /api/companies/{companyId}/case-handoffs");
-    expect(operation.dedicatedTools).toEqual(["handoff_case", "create_case"]);
-    expect(operation.allowedModes).toEqual(["standard"]);
-    expect(operation.requestBody?.content["application/json"].schema).toMatchObject({ oneOf: [
-      { additionalProperties: false, required: expect.arrayContaining(["case", "toAgentId", "phase", "instructions", "idempotencyKey", "workflow_document_text"]),
-        properties: { case: { required: ["create"] }, workflow_document_text: { type: "string", maxLength: 200000, pattern: "\\S" } } },
-      { additionalProperties: false, required: expect.arrayContaining(["case", "toAgentId", "phase", "instructions", "idempotencyKey", "workflowId"]),
-        properties: { case: { required: ["create"] }, workflowId: { type: "string", format: "uuid" } } },
-      { additionalProperties: false, required: expect.arrayContaining(["case", "toAgentId", "phase", "instructions", "idempotencyKey"]),
-        properties: { case: { required: ["id"] } } },
-      { additionalProperties: false, required: expect.arrayContaining(["to", "case", "instructions", "idempotencyKey"]),
-        properties: { to: { enum: ["done"] } } },
-    ] });
-    const branches = operation.requestBody!.content["application/json"].schema.oneOf;
-    expect(branches[1].required).not.toContain("workflow_document_text");
-    expect(branches[3].properties).not.toHaveProperty("workflow_document_text");
-    expect(operation.responses).toHaveProperty("202");
-    expect(runnerApiOperation("GET /api/cases/{caseId}/handoffs").parameters).toEqual(expect.arrayContaining([expect.objectContaining({ name: "cursor" })]));
-    for (const action of ["retry", "cancel"]) expect(runnerApiOperation(`POST /api/cases/{caseId}/handoffs/{handoffId}/${action}`).allowedModes).toEqual(["standard"]);
-  });
-  it("maps dedicated case data tools and describes the optional metadata projection", () => {
-    for (const [operationId, tool] of [
-      ["GET /api/cases/{id}", "read_case"], ["PATCH /api/cases/{id}", "update_case"],
-      ["GET /api/companies/{companyId}/workflows", "list_workflows"], ["POST /api/companies/{companyId}/workflows", "create_workflow"],
-      ["GET /api/workflows/{id}", "read_workflow"], ["PATCH /api/workflows/{id}", "update_workflow"],
-    ]) expect(runnerApiOperation(operationId!).dedicatedTools).toEqual([tool]);
-    const legacyCreate = runnerApiOperation("POST /api/companies/{companyId}/cases");
-    expect(legacyCreate.dedicatedTools).toEqual([]);
-    expect(legacyCreate.requestBody?.content["application/json"].schema.properties).not.toHaveProperty("createOnly");
-    for (const method of ["GET", "PUT"]) expect(runnerApiOperation(`${method} /api/cases/{id}/documents/{key}`).dedicatedTools).toEqual([]);
-    expect(runnerApiOperation("GET /api/cases/{id}").parameters).toEqual(expect.arrayContaining([
-      expect.objectContaining({ name: "includeDocumentBodies", in: "query" }),
-    ]));
+  it("excludes retired case, case-handoff, and case-workflow operations", () => {
+    const operationIds = runnerApiCatalog().map(entry => entry.operationId);
+    expect(operationIds.filter(id => /\/cases(\/|$)|case-handoffs|\/workflows(\/|$)/.test(id))).toEqual([]);
   });
   it.each(["standard", "ask", "planning", "skill_test"])("permits the title-only API in %s mode", workMode => {
     const operationId = "PUT /api/issues/{id}/title";
@@ -255,7 +227,6 @@ describe("runner API catalog", () => {
       ["queued comments for an issue", "GET /api/issues/{id}/queued-comments"],
       ["activity for an issue", "GET /api/issues/{id}/activity"],
       ["runs for an issue", "GET /api/issues/{id}/runs"],
-      ["case for task", "GET /api/issues/{issueId}/cases"],
     ]) expect(searchRunnerApi({ query }).results.map(row => row.operationId)).toContain(operation);
     expect(searchRunnerApi({ query: "for an the" }).results).toEqual([]);
   });
@@ -270,13 +241,13 @@ describe("runner API catalog", () => {
       searchRunnerApi({ query: "GET /api/companies/{companyId}/issues" })
         .results[0].dedicatedTools,
     ).toContain("search_tasks");
-    expect(searchRunnerApi({ query: "nothing-zzzzzzzzzz" }).total).toBe(0);
+    expect(searchRunnerApi({ query: "qqqqqqqq-zzzzzzzzzz" }).total).toBe(0);
   });
   it("finds the actual instance-restart operation and explains its authority boundary", () => {
     const operation = searchRunnerApi({ query: "restart instance", limit: 1 }).results[0]!;
     expect(operation.operationId).toBe("POST /api/health/dev-server/restart");
     expect(operation.authorization.actor).toBe("board");
-    expect(operation.description).toMatch(/authenticated.*board/i);
+    expect(operation.description).toContain("In authenticated deployments this requires a user account");
     expect(operation.description).toMatch(/agent credential/i);
     expect(operation.description).toMatch(/supervisor/i);
   });
@@ -509,9 +480,48 @@ describe("runner API request boundary", () => {
     expect(JSON.stringify(result)).not.toContain("private-fixture-value");
     expect(request).toHaveBeenCalledOnce();
   });
+  it("checks authority before dispatch and once after a short response body", async () => {
+    const order: string[] = [];
+    const request = vi.fn<typeof fetch>(async () => {
+      order.push("fetch");
+      return Response.json([{ id: "fixture-project" }]);
+    });
+    const result = await executeRunnerApi({ operationId: projects }, context, {
+      ...io(request), beforeDispatch: async () => { order.push("authority"); },
+    });
+    expect(result).toMatchObject({ ok: true, status: 200, data: [{ id: "fixture-project" }] });
+    expect(order).toEqual(["authority", "fetch", "authority"]);
+  });
+  it("checks authority before a large response spills to disk", async () => {
+    const order: string[] = [];
+    const request = vi.fn<typeof fetch>(async () => {
+      order.push("fetch");
+      return Response.json([{ id: "x".repeat(40_000) }]);
+    });
+    const result = await executeRunnerApi({ operationId: projects }, context, {
+      ...io(request),
+      beforeDispatch: async () => { order.push("authority"); },
+      reserveResponseCapture: async () => { order.push("reserve"); return async () => {}; },
+    });
+    expect(result).toMatchObject({ ok: true, status: 200, artifact: { artifactId: "artifact-a" } });
+    expect(order.slice(0, 4)).toEqual(["authority", "fetch", "authority", "reserve"]);
+    expect(order.at(-1)).toBe("authority");
+  });
+  it("withholds a read response when the run is revoked during HTTP", async () => {
+    let authorized = true;
+    const request = vi.fn<typeof fetch>(async () => {
+      authorized = false;
+      return Response.json({ secret: "revoked-read-fixture" });
+    });
+    const result = await executeRunnerApi({ operationId: projects }, context, {
+      ...io(request), beforeDispatch: async () => { if (!authorized) throw new Error("Run revoked"); },
+    });
+    expect(result).toMatchObject({ ok: false, error: "api_transport_failure", outcome: "read_failed" });
+    expect(JSON.stringify(result)).not.toContain("revoked-read-fixture");
+  });
   it("forwards only server-owned authentication and preserves API denials", async () => {
     const request = vi.fn<typeof fetch>(async () =>
-      Response.json({ error: "Board access required" }, { status: 403 }),
+      Response.json({ error: "User access required" }, { status: 403 }),
     );
     const result = await executeRunnerApi(
       { operationId: projects },
@@ -521,7 +531,7 @@ describe("runner API request boundary", () => {
     expect(result).toMatchObject({
       ok: false,
       status: 403,
-      data: { error: "Board access required" },
+      data: { error: "User access required" },
     });
     const options = request.mock.calls[0][1]!;
     expect(new Headers(options.headers).get("Authorization")).toBe(
@@ -710,7 +720,7 @@ describe("runner API request boundary", () => {
     ).toBe("POST");
   });
   it("passes uploaded JSON bodies through the same route validation as REST", async () => {
-    const request = vi.fn<typeof fetch>(async () => Response.json({ error: "Board access required" }, { status: 403 }));
+    const request = vi.fn<typeof fetch>(async () => Response.json({ error: "User access required" }, { status: 403 }));
     const transport = io(request);
     transport.readFile = async () => ({ bytes: Buffer.from('{"status":"idle"}'), filename: "update.json", contentType: "application/json" });
     expect(await executeRunnerApi({ operationId: "PATCH /api/agents/{id}", pathParams: { id: "fixture" }, files: [{ path: "update.json" }], contentType: "application/json" }, context, transport))
@@ -875,6 +885,29 @@ describe("runner API request boundary", () => {
     expect(error?.message).toContain(`Received arguments: ${Object.keys(call).sort().join(", ")}.`);
     expect(error?.message).toContain('Resend with a top-level body argument');
     expect(error?.message).toMatch(/saveResponse never carr(y|ies) request fields/);
+    // The example in the correction is a call that is sent when copied as is.
+    const example = exampleIn(error!.message);
+    expect(example.pathParams).toEqual(call.pathParams);
+    const sent = vi.fn<typeof fetch>(async () => Response.json({ ok: true }));
+    await expect(executeRunnerApi(example as RunnerApiCall, context, io(sent))).resolves.toMatchObject({ ok: true });
+    expect(sent).toHaveBeenCalledTimes(1);
+  });
+  it("gives a copyable issue update that the issue route accepts", () => {
+    const example = JSON.parse(runnerApiCallExample(runnerApiOperation("PATCH /api/issues/{id}"), { id: "issue-a" }));
+    expect(example).toEqual({ operationId: "PATCH /api/issues/{id}", pathParams: { id: "issue-a" }, body: { title: "<title>" } });
+    expect(updateIssueSchema.safeParse(example.body).success).toBe(true);
+  });
+  it("preserves pre-dispatch body guidance for issue updates", async () => {
+    const operationId = "PATCH /api/issues/{id}";
+    const pathParams = { id: "issue-a" };
+    const request = vi.fn<typeof fetch>();
+    for (const body of ['{"status":"done"}', ["status", "done"]]) {
+      await expect(executeRunnerApi({ operationId, pathParams, body }, context, io(request)))
+        .rejects.toThrow(/requires body to be a JSON object.*Pass the object directly/);
+    }
+    await expect(executeRunnerApi({ operationId, pathParams }, context, io(request)))
+      .rejects.toThrow(/requires body.*allowed fields: [^)]*\btitle\b/);
+    expect(request).not.toHaveBeenCalled();
   });
   it("still sends writes whose body is present or optional", async () => {
     const request = vi.fn<typeof fetch>(async () => Response.json({ ok: true }));
@@ -922,3 +955,14 @@ describe("runner API request boundary", () => {
     ).rejects.toThrow("transfer limit");
   });
 });
+
+/** The JSON call that follows "for example: " in a correction. */
+function exampleIn(message: string): Record<string, unknown> {
+  const start = message.indexOf("{", message.indexOf("for example: "));
+  let depth = 0;
+  for (let index = start; index < message.length; index++) {
+    if (message[index] === "{") depth++;
+    if (message[index] === "}" && --depth === 0) return JSON.parse(message.slice(start, index + 1)) as Record<string, unknown>;
+  }
+  throw new Error("no example in message");
+}

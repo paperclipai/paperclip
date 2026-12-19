@@ -67,8 +67,14 @@ describe.skipIf(!support.supported)("agent roster read projections", () => {
       const result = await run(observed);
       capture.flush();
       const reads = events.filter(event => event.table === "agents" && event.operation === "select");
-      return { result, calls: reads.reduce((n, event) => n + Number(event.calls), 0),
-        bytes: reads.reduce((n, event) => n + Number(event.responseValueBytes), 0), events };
+      const costReads = events.filter(event => event.table === "cost_events" && event.operation === "select");
+      return {
+        result,
+        calls: reads.reduce((n, event) => n + Number(event.calls), 0),
+        costCalls: costReads.reduce((n, event) => n + Number(event.calls), 0),
+        bytes: reads.reduce((n, event) => n + Number(event.responseValueBytes), 0),
+        events,
+      };
     } finally {
       capture.flush();
       await observed.$client.end();
@@ -79,6 +85,14 @@ describe.skipIf(!support.supported)("agent roster read projections", () => {
     const f = await fixture();
     const captured = await observe(observed => agentService(observed).list(f.companyId, { includeTerminated }));
     expect(captured.calls).toBe(1);
+    expect(captured.costCalls).toBe(0);
+    const records = agentRecordQueries(db);
+    const allRows = await records.listCompanyAgentRows(f.companyId);
+    const baselineRows = includeTerminated ? allRows : allRows.filter(row => row.status !== "terminated");
+    const baseline = records.normalizeAgentRows(await records.hydrateAgentSpend(baselineRows), allRows);
+    expect([...captured.result].sort((a, b) => a.id.localeCompare(b.id))).toEqual(
+      [...baseline].sort((a, b) => a.id.localeCompare(b.id)),
+    );
     expect(captured.result.map(row => row.id).sort()).toEqual((includeTerminated
       ? [f.workerId, f.managerId, f.archivedId, f.unrelatedId] : [f.workerId, f.unrelatedId]).sort());
     const selected = captured.result.find(row => row.id === f.workerId)!;
@@ -86,7 +100,12 @@ describe.skipIf(!support.supported)("agent roster read projections", () => {
       metadata: f.worker.metadata, permissions: { canCreateAgents: true }, spentMonthlyCents: 19.5,
       orgChainHealth: { status: "invalid_org_chain", reason: "terminated_ancestor", firstInvalidAncestor: { id: f.managerId } } });
     expect(captured.result.find(row => row.id === f.unrelatedId)?.adapterConfig.instructions).toBe(f.bulk);
-    if (includeTerminated) expect(captured.result.find(row => row.id === f.archivedId)?.runtimeConfig.retained).toBe(f.bulk);
+    if (includeTerminated) {
+      expect(captured.result.find(row => row.id === f.archivedId)?.runtimeConfig.retained).toBe(f.bulk);
+    } else {
+      const fullIncluded = await observe(observed => agentService(observed).list(f.companyId, { includeTerminated: true }));
+      expect(captured.bytes).toBeLessThan(fullIncluded.bytes / 2);
+    }
     expect((await db.select().from(agents).where(eq(agents.id, f.workerId)))[0]).toEqual(f.worker);
     expect(JSON.stringify(captured.events)).not.toContain("retained-other-agent-configuration");
   });
@@ -94,7 +113,7 @@ describe.skipIf(!support.supported)("agent roster read projections", () => {
   it("keeps detail reads small while returning the selected agent's complete current configuration", async () => {
     const f = await fixture();
     const captured = await observe(observed => agentRecordQueries(observed).getById(f.workerId));
-    expect(captured.calls).toBe(2);
+    expect(captured.calls).toBe(1);
     expect(captured.bytes).toBeLessThan(8192);
     expect(captured.result).toMatchObject({ id: f.workerId, companyId: f.companyId, adapterConfig: f.worker.adapterConfig,
       runtimeConfig: f.worker.runtimeConfig, metadata: f.worker.metadata, permissions: { canCreateAgents: true }, spentMonthlyCents: 19.5,

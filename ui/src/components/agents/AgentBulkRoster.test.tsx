@@ -1,151 +1,315 @@
 // @vitest-environment jsdom
-
 import { act } from "react";
-import { queryKeys } from "@/lib/queryKeys";
-import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { Agent } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Agent } from "@paperclipai/shared";
+import * as companyMembers from "@/lib/company-members";
 import { AgentBulkRoster } from "./AgentBulkRoster";
 
-const api = vi.hoisted(() => ({ get: vi.fn() }));
-vi.mock("@/api/agents", () => ({ agentsApi: api }));
-vi.mock("./AgentBulkSettingsSheet", () => ({ AgentBulkSettingsSheet: ({ agents }: { agents: Agent[] }) => <div data-testid="bulk-editor">{JSON.stringify(agents.map(a => a.runtimeConfig))}</div> }));
+(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
-vi.mock("@/api/ai-connections", () => ({ aiConnectionsApi: {
-  list: vi.fn(async () => ({ currentUserId: "board", connections: [] })),
-} }));
+const listAiConnections = vi.fn();
+const listUserDirectory = vi.fn();
 
-describe("pending agent roster display", () => {
+vi.mock("@/api/ai-connections", () => ({
+  aiConnectionsApi: {
+    list: (...args: unknown[]) => listAiConnections(...args),
+  },
+}));
+
+vi.mock("@/api/access", () => ({
+  accessApi: {
+    listUserDirectory: (...args: unknown[]) => listUserDirectory(...args),
+  },
+}));
+
+vi.mock("@/hooks/useCloudInstance", () => ({
+  useCloudInstance: () => false,
+}));
+
+vi.mock("@/hooks/useCloudHarnessPolicy", () => ({
+  useCloudHarnessPolicy: () => null,
+}));
+
+function makeAgent(overrides: Partial<Agent> = {}): Agent {
+  return {
+    id: overrides.id ?? "agent-1",
+    companyId: overrides.companyId ?? "company-1",
+    name: overrides.name ?? "Alpha",
+    urlKey: overrides.urlKey ?? "alpha",
+    role: overrides.role ?? "engineer",
+    title: overrides.title ?? "Engineer",
+    icon: null,
+    status: overrides.status ?? "idle",
+    reportsTo: null,
+    capabilities: null,
+    adapterType: overrides.adapterType ?? "claude_local",
+    adapterConfig: overrides.adapterConfig ?? { model: "claude-sonnet-4-6" },
+    runtimeConfig: {},
+    budgetMonthlyCents: 0,
+    spentMonthlyCents: 0,
+    pauseReason: null,
+    pausedAt: null,
+    permissions: { canCreateAgents: false },
+    lastHeartbeatAt: null,
+    metadata: null,
+    createdByUserId: overrides.createdByUserId !== undefined ? overrides.createdByUserId : "user-alice",
+    createdAt: new Date("2026-01-01T00:00:00.000Z"),
+    updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+  };
+}
+
+describe("AgentBulkRoster column picker and Created by column", () => {
   let container: HTMLDivElement;
   let root: Root;
-  let client: QueryClient;
 
   beforeEach(() => {
     container = document.createElement("div");
-    document.body.append(container);
+    document.body.appendChild(container);
     root = createRoot(container);
-    client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    client.setQueryData(queryKeys.auth.session, { user: { id: "alice" } });
-    api.get.mockReset();
+    localStorage.clear();
+    listAiConnections.mockResolvedValue({ connections: [], pools: [] });
+    listUserDirectory.mockResolvedValue({
+      users: [
+        {
+          principalId: "user-alice",
+          status: "active",
+          membershipRole: "owner",
+          user: {
+            id: "user-alice",
+            name: "Alice Lovelace",
+            email: "alice@example.com",
+            image: "/api/assets/avatar-alice/content",
+          },
+        },
+        {
+          principalId: "user-bob",
+          status: "active",
+          membershipRole: "member",
+          user: {
+            id: "user-bob",
+            name: null,
+            email: "bob@example.com",
+            image: null,
+          },
+        },
+      ],
+    });
   });
 
-  afterEach(() => {
-    flushSync(() => root.unmount());
-    client.clear();
-    container.remove();
-  });
-
-  function render(metadata: Record<string, unknown>) {
-    const agent = { id: "draft", name: "Atlas", adapterType: "process", adapterConfig: {}, runtimeConfig: {},
-      pauseReason: "setup", status: "paused", metadata } as unknown as Agent;
-    flushSync(() => root.render(<QueryClientProvider client={client}>
-      <AgentBulkRoster companyId="company" agents={[agent]} visibleAgents={[agent]} renderAgent={item => <span>{item.name}</span>} />
-    </QueryClientProvider>));
-    return [...container.querySelectorAll("tbody tr")][0] as HTMLTableRowElement;
-  }
-
-  function renderEditable() {
-    const agent = { id: "agent-one", companyId: "company", name: "Atlas", adapterType: "codex_local", adapterConfig: { model: "old-model" }, runtimeConfig: {}, status: "idle" } as unknown as Agent;
-    flushSync(() => root.render(<QueryClientProvider client={client}>
-      <AgentBulkRoster companyId="company" agents={[agent]} visibleAgents={[agent]} renderAgent={item => <span>{item.name}</span>} />
-    </QueryClientProvider>));
-    flushSync(() => container.querySelector<HTMLButtonElement>('[aria-label="Select Atlas"]')!.click());
-    return agent;
-  }
-
-  const editButton = () => [...document.querySelectorAll<HTMLButtonElement>('[aria-label="Bulk actions"] button')].find(b => b.textContent?.includes("Edit connection & model"))!;
-
-  it("loads complete current agents before opening bulk edits from a restored roster", async () => {
-    const display = renderEditable();
-    let finish!: (value: Agent) => void;
-    api.get.mockImplementation(() => new Promise<Agent>(resolve => { finish = resolve; }));
-    await act(async () => editButton().click());
-    expect(api.get).toHaveBeenCalledWith("agent-one", "company", { cache: "no-store", fresh: true });
-    expect(container.querySelector('[data-testid="bulk-editor"]')).toBeNull();
-    expect(container.textContent).toContain("Loading current agent settings");
-    const runtimeConfig: Agent["runtimeConfig"] = { aiConnection: { provider: "openai", method: "api_key", mode: "shared", connectionId: "connection-one", grantId: "grant-one" } };
-    await act(async () => { finish({ ...display, runtimeConfig }); });
-    await vi.waitFor(() => expect(container.querySelector('[data-testid="bulk-editor"]')?.textContent).toContain("connection-one"));
-    expect(container.textContent).not.toContain("Loading current agent settings");
-  });
-
-  it("keeps the editor closed after a failed complete-agent read and supports retry", async () => {
-    const display = renderEditable();
-    api.get.mockRejectedValueOnce(new TypeError("Failed to fetch")).mockResolvedValue(display);
-    await act(async () => editButton().click());
-    expect(container.querySelector('[data-testid="bulk-editor"]')).toBeNull();
-    expect(container.querySelector('[role="alert"]')?.textContent).toBeTruthy();
-    await act(async () => editButton().click());
-    await vi.waitFor(() => expect(container.querySelector('[data-testid="bulk-editor"]')).not.toBeNull());
-    expect(api.get).toHaveBeenCalledTimes(2);
-  });
-
-  it("rejects a complete-agent response delivered after the account switches", async () => {
-    const display = renderEditable();
-    let finish!: (value: Agent) => void;
-    api.get.mockImplementation(() => new Promise<Agent>(resolve => { finish = resolve; }));
-    await act(async () => editButton().click());
+  afterEach(async () => {
     await act(async () => {
-      client.setQueryData(queryKeys.auth.session, { user: { id: "bob" } });
-      finish(display);
+      root.render(null);
     });
-    expect(container.querySelector('[data-testid="bulk-editor"]')).toBeNull();
+    container.remove();
+    localStorage.clear();
+    vi.clearAllMocks();
   });
 
-  describe.each(["success", "failure"] as const)("selection changes during a %s read", outcome => {
-    it.each(["Clear selection", "Select Atlas", "Select all visible editable agents"])("discards a pending edit after %s", async label => {
-      const display = renderEditable();
-      let finish!: (value: Agent) => void, reject!: (error: Error) => void;
-      api.get.mockReturnValue(new Promise<Agent>((resolve, fail) => { finish = resolve; reject = fail; }));
-      await act(async () => editButton().click());
-      expect(api.get).toHaveBeenCalledTimes(1);
-      await act(async () => document.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!.click());
-      await act(async () => {
-        if (outcome === "success") finish(display);
-        else reject(new TypeError("Failed to fetch"));
-      });
-      expect(container.querySelector('[data-testid="bulk-editor"]')).toBeNull();
-      expect(container.querySelector('[role="alert"]')).toBeNull();
-      expect(container.textContent).not.toContain("Loading current agent settings");
+  async function renderRoster(agents: Agent[], companyId = "company-1") {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
     });
-  });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AgentBulkRoster
+            companyId={companyId}
+            agents={agents}
+            visibleAgents={agents}
+            renderAgent={(agent) => <span>{agent.name}</span>}
+          />
+        </QueryClientProvider>,
+      );
+    });
+    // Flush user directory + ai connections query promises.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    return queryClient;
+  }
 
-  it("retires a pending edit even when the same agent is selected again before the read finishes", async () => {
-    const display = renderEditable();
-    let finish!: (value: Agent) => void;
-    api.get.mockReturnValueOnce(new Promise<Agent>(resolve => { finish = resolve; })).mockResolvedValue(display);
-    await act(async () => editButton().click());
-    const checkbox = container.querySelector<HTMLButtonElement>('[aria-label="Select Atlas"]')!;
-    await act(async () => checkbox.click());
-    await act(async () => checkbox.click());
-    await act(async () => finish(display));
-    expect(container.querySelector('[data-testid="bulk-editor"]')).toBeNull();
-    await act(async () => editButton().click());
-    await vi.waitFor(() => expect(container.querySelector('[data-testid="bulk-editor"]')).not.toBeNull());
-    expect(api.get).toHaveBeenCalledTimes(2);
-  });
+  function columnHeaders() {
+    return [...container.querySelectorAll("thead th[scope='col']")]
+      .map((th) => th.textContent?.trim() ?? "")
+      .filter(Boolean);
+  }
 
-  it("retains the pending harness label while keeping the placeholder unavailable for bulk editing", () => {
-    const row = render({ setupAdapterPending: true,
-      setupAdapterChoice: { adapterType: "paperclip_runner", runnerProvider: "antigravity", runner: "auto" } });
-    expect([...row.querySelectorAll("td")].slice(3).map(cell => cell.textContent)).toEqual([
-      "Google Antigravity", "Not available yet", "Not configured",
+  it("renders default columns including Created by with creator avatar and username", async () => {
+    await renderRoster([
+      makeAgent({ id: "agent-1", name: "Alpha", createdByUserId: "user-alice" }),
+      makeAgent({ id: "agent-2", name: "Beta", createdByUserId: "user-bob" }),
+      makeAgent({ id: "agent-3", name: "Gamma", createdByUserId: "user-removed" }),
+      makeAgent({ id: "agent-4", name: "Delta", createdByUserId: null }),
     ]);
-    const checkbox = row.querySelector<HTMLButtonElement>('[role="checkbox"]');
-    expect(checkbox).not.toBeNull();
-    expect(checkbox!.disabled).toBe(true);
-    expect(container.textContent).not.toContain("Edit connection & model");
+
+    expect(columnHeaders()).toEqual([
+      "4 agents",
+      "Status",
+      "Harness",
+      "Default model",
+      "Connection",
+      "Created by",
+    ]);
+
+    const rows = [...container.querySelectorAll("tbody tr")];
+    expect(rows).toHaveLength(4);
+    expect(rows[0].textContent).toContain("Alice Lovelace");
+    expect(rows[0].querySelector("[data-slot='avatar']")).not.toBeNull();
+    expect(rows[1].textContent).toContain("bob@example.com");
+    expect(rows[1].querySelector("[data-slot='avatar-fallback']")?.textContent).toBe("BO");
+    expect(rows[2].textContent).toContain("Former member");
+    expect(rows[3].textContent).toContain("—");
   });
 
-  it("preserves ordinary process display without a saved setup choice", () => {
-    const row = render({ setupAdapterPending: true });
-    expect([...row.querySelectorAll("td")].slice(3).map(cell => cell.textContent)).toEqual([
-      "Process", "Harness default", "Managed externally",
+  it("toggles columns via the column picker, persists per company, and resets defaults", async () => {
+    const agents = [makeAgent({ id: "agent-1", name: "Alpha", createdByUserId: "user-alice" })];
+    await renderRoster(agents, "company-1");
+
+    const trigger = container.querySelector<HTMLButtonElement>("button[aria-label='Columns']");
+    expect(trigger).not.toBeNull();
+
+    // Open the Radix dropdown menu via pointerdown + click.
+    await act(async () => {
+      trigger!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, ctrlKey: false }));
+      trigger!.click();
+    });
+
+    const menuItems = [...document.body.querySelectorAll<HTMLElement>("[role='menuitemcheckbox']")];
+    expect(menuItems.map((el) => el.textContent?.trim())).toEqual([
+      "Status",
+      "Harness",
+      "Default model",
+      "Connection",
+      "Created by",
     ]);
-    const checkbox = row.querySelector<HTMLButtonElement>('[role="checkbox"]');
-    expect(checkbox).not.toBeNull();
-    expect(checkbox!.disabled).toBe(true);
+    expect(menuItems.every((el) => el.getAttribute("aria-checked") === "true")).toBe(true);
+
+    // Hide "Harness" and "Created by".
+    const harnessItem = menuItems.find((el) => el.textContent?.trim() === "Harness")!;
+    const createdByItem = menuItems.find((el) => el.textContent?.trim() === "Created by")!;
+    await act(async () => {
+      harnessItem.click();
+    });
+    await act(async () => {
+      createdByItem.click();
+    });
+
+    expect(columnHeaders()).toEqual([
+      "1 agent",
+      "Status",
+      "Default model",
+      "Connection",
+    ]);
+
+    // Remount same company: preference persists.
+    await act(async () => {
+      root.render(null);
+    });
+    await renderRoster(agents, "company-1");
+    expect(columnHeaders()).toEqual([
+      "1 agent",
+      "Status",
+      "Default model",
+      "Connection",
+    ]);
+
+    // Different company still has default columns.
+    await renderRoster(agents, "company-2");
+    expect(columnHeaders()).toEqual([
+      "1 agent",
+      "Status",
+      "Harness",
+      "Default model",
+      "Connection",
+      "Created by",
+    ]);
+
+    // Return to company-1 and reset defaults.
+    await renderRoster(agents, "company-1");
+    const triggerAgain = container.querySelector<HTMLButtonElement>("button[aria-label='Columns']")!;
+    await act(async () => {
+      triggerAgain.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, ctrlKey: false }));
+      triggerAgain.click();
+    });
+    const resetItem = [...document.body.querySelectorAll<HTMLElement>("[role='menuitem']")]
+      .find((el) => el.textContent?.trim() === "Reset defaults")!;
+    await act(async () => {
+      resetItem.click();
+    });
+
+    expect(columnHeaders()).toEqual([
+      "1 agent",
+      "Status",
+      "Harness",
+      "Default model",
+      "Connection",
+      "Created by",
+    ]);
+  });
+
+  it("surfaces user-directory load failures with retry while keeping the roster usable", async () => {
+    listUserDirectory.mockRejectedValueOnce(new Error("Directory offline"));
+    const agents = [
+      makeAgent({ id: "agent-1", name: "Alpha", createdByUserId: "user-alice" }),
+      makeAgent({ id: "agent-2", name: "Beta", createdByUserId: null }),
+    ];
+
+    await renderRoster(agents);
+
+    const alert = container.querySelector("[role='alert']");
+    expect(alert?.textContent).toContain("Directory offline");
+    const rows = [...container.querySelectorAll("tbody tr")];
+    expect(rows[0].textContent).toContain("Could not load");
+    expect(rows[1].textContent).toContain("—");
+
+    const retryButton = [...container.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "Retry",
+    )!;
+    expect(retryButton).toBeDefined();
+
+    await act(async () => {
+      retryButton.click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(container.querySelector("[role='alert']")).toBeNull();
+    expect(container.querySelectorAll("tbody tr")[0].textContent).toContain("Alice Lovelace");
+  });
+
+  it("keeps creator lookup work bounded across a large roster", async () => {
+    const directoryUsers = Array.from({ length: 100 }, (_, index) => ({
+      principalId: `user-${index}`,
+      status: "active" as const,
+      membershipRole: "member",
+      user: {
+        id: `user-${index}`,
+        name: `Member ${index}`,
+        email: `member-${index}@example.com`,
+        image: null,
+      },
+    }));
+    listUserDirectory.mockResolvedValue({ users: directoryUsers });
+
+    const largeRoster = Array.from({ length: 250 }, (_, index) =>
+      makeAgent({
+        id: `agent-${index}`,
+        name: `Agent ${index}`,
+        createdByUserId: `user-${index % directoryUsers.length}`,
+      }),
+    );
+
+    const mapBuildSpy = vi.spyOn(companyMembers, "buildCompanyUserProfileMap");
+    await renderRoster(largeRoster);
+
+    // Memoized on directory data: built once before load (empty) and once after load, never per row.
+    expect(mapBuildSpy.mock.calls.length).toBeLessThanOrEqual(2);
+    const rows = [...container.querySelectorAll("tbody tr")];
+    expect(rows).toHaveLength(250);
+    expect(rows[0].textContent).toContain("Member 0");
+    expect(rows[249].textContent).toContain("Member 49");
   });
 });

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { readFileSync, readlinkSync } from "node:fs";
 import { hostname } from "node:os";
+import { databaseClientOptionsFromEnv, databaseConnectionBudget, type DatabaseClientOptions } from "@paperclipai/db";
 import { readProcessStartedAt } from "./hot-restart.js";
 import { currentWorkspaceWorker, type WorkspaceWorker } from "./native-runtime/native-workspace-platform-proof.js";
 
@@ -127,6 +128,46 @@ export function currentControllerBootId(): string {
   return bootId;
 }
 
+export function serverDatabaseClientOptions(env: NodeJS.ProcessEnv = process.env): DatabaseClientOptions {
+  const fromEnv = databaseClientOptionsFromEnv(env);
+  const options: DatabaseClientOptions = { applicationName: `paperclip:${bootId}`, ...fromEnv };
+
+  // When an explicit container-wide DB connection ceiling is set (without
+  // per-process overrides), partition this process's nominal share across
+  // primary pool + nested dedicated lock connections (2 * dedicatedMax)
+  // + all fixed private pools (liveness, leases, checkpoint, file storage)
+  // + owned listener connections. Explicit deadlock-avoidance bypasses in
+  // `withDedicatedDbConnection` (`admitWithoutWaiting`, nested admission inside
+  // an open transaction, or wait-timeout fallback) can still transiently exceed
+  // this nominal budget rather than deadlocking the process.
+  const hasContainerCap = Boolean(env.PAPERCLIP_CONTAINER_DB_POOL_MAX?.trim());
+  const hasProcessOverride = Boolean(env.PAPERCLIP_PROCESS_DB_POOL_MAX?.trim());
+  const hasDedicatedOverride = Boolean(env.DATABASE_DEDICATED_CONNECTION_MAX?.trim());
+  if (hasContainerCap && !hasProcessOverride && !hasDedicatedOverride && typeof options.maxConnections === "number") {
+    const processBudget = options.maxConnections;
+    const { privatePools, listeners } = databaseConnectionBudget();
+    const fixedPoolReserve = privatePools + listeners;
+    // Need at least 1 primary connection + 2 dedicated slots (1 outer + 1 nested)
+    // on top of every reachable private pool and listener connection.
+    const minimumProcessBudget = fixedPoolReserve + 3;
+    if (processBudget < minimumProcessBudget) {
+      throw new Error(
+        `PAPERCLIP_CONTAINER_DB_POOL_MAX yields ${processBudget} connections for this process, ` +
+          `but at least ${minimumProcessBudget} are required (${fixedPoolReserve} fixed private/listener pools + 1 primary + 2 nested-safe dedicated).`,
+      );
+    }
+    const remaining = processBudget - fixedPoolReserve;
+    const role = env.PAPERCLIP_PROCESS_ROLE?.trim().toLowerCase() || "all";
+    const dedicatedMax = role === "web"
+      ? 1
+      : Math.max(1, Math.min(6, Math.floor((remaining - 1) / 6)));
+    options.dedicatedConnectionMax = dedicatedMax;
+    options.maxConnections = remaining - 2 * dedicatedMax;
+  }
+
+  return options;
+}
+
 const stampListeners = new Set<() => void>();
 /** Called (synchronously, without I/O) whenever this process stamps ownership of a record. */
 export function onControllerStamp(listener: () => void): () => void {
@@ -153,9 +194,13 @@ export async function currentControllerProcess(): Promise<ControllerProcess> {
  * stamp without one still proves exit when its PID is gone in this PID space;
  * a live PID then stays ambiguous, which fails closed.
  */
+export function readCurrentControllerProcessStamp(): ControllerProcess {
+  return { bootId, pid: process.pid, hostHash, processStartedAt: resolvedProcessStartedAt, ...deploymentField() };
+}
+
 export function currentControllerProcessStamp(): ControllerProcess {
   notifyStamp();
-  return { bootId, pid: process.pid, hostHash, processStartedAt: resolvedProcessStartedAt, ...deploymentField() };
+  return readCurrentControllerProcessStamp();
 }
 
 export function readControllerProcess(value: unknown): ControllerProcess | null {

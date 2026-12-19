@@ -184,7 +184,7 @@ clears its index. Other active transports cannot evict its progress. Records ove
 64 KiB are skipped by the correlation index without buffering or parsing their
 full contents; the original trace file retains them. Do not restore a full
 synchronous trace scan for each pending event: it blocks event delivery and can
-leave the board showing an active run after the provider turn has already ended.
+leave the app showing an active run after the provider turn has already ended.
 
 The package also builds `paperclip-runner-acpx-sidecar`. This bounded v2
 stdin/stdout bridge admits the pinned Claude, Codex, Grok and Cursor ACPX profiles.
@@ -307,20 +307,60 @@ blocks new imports rather than resetting the budget. See the
 [local qualification record](../../doc/plans/2026-10-28-cursor-cloud-native-runner.md)
 for runnable acceptance cells and the remaining live qualification gates.
 
-Google Antigravity is an **unqualified, pending** native ACPX integration. The
-explicit `paperclipai runtime setup antigravity` command installs the verified
-Antigravity ACP 1.4.3 distribution and its owned admission patch on macOS ARM64.
-It verifies both the official vendor closure and the separately pinned patched
-closure; npm installation downloads no Antigravity runtime. This setup installs
-assets only. Global release qualification remains pending and normal execution
-admission stays closed. An isolated operator can admit one company, exact model,
-local platform and pinned native closure/profile until a fixed expiry through
-trusted server startup authority. The candidate supports a managed saved Google
-subscription; the recorded acceptance reused the same owner's personal default
-grant and `gemini-3.8-flash-low` on macOS ARM64. This does not qualify fresh Google
-consent or the separate API-key route. Google Workspace OAuth does not substitute
-for a runtime credential. See the
-[integration contract and evidence](../../doc/plans/2026-10-28-antigravity-integration.md).
+Google Antigravity is a **qualified** (profile revision `2`, `recovery:
+"unverified"`) native ACPX integration on Google's official ACP server 1.5.2
+with Paperclip's owned admission patch (`1.5.2-paperclip.2`). The explicit
+`paperclipai runtime setup antigravity` command installs it on macOS ARM64,
+Linux x64 and Linux ARM64; macOS Intel stays inventory-only (no native host).
+Setup verifies both the official vendor closure and the separately pinned
+patched closure; npm installation downloads no Antigravity runtime. The Core
+image's `linux-x64` remote provider pack includes the patched Linux x64 closure
+under `providers.antigravity` without any candidate flag.
+
+Two connection routes exist: a Gemini API key (`gemini-api-key`, locally and in
+a cloud environment) and personal Google sign-in (Paperclip host only, one turn
+at a time). Agent save and Test refuse any other combination in plain language.
+Models are the server's own catalog. The 1.5.2 catalog lists Gemini 4 families
+only for Agent Platform, but patch `1.5.2-paperclip.2` admits an exact
+requested model ID under an API key, so Gemini 4 (Neon included) runs on the
+API-key route with a paid key; a refused model is named with its fix. Release
+qualification was flipped on 2026-11-25 under an owner waiver of the
+`runner-e2e-paid` gate so Antigravity can be tested on staging; no operator
+candidate grant is accepted or needed, candidate-era v1 saved state is refused
+as `provider_state_incompatible`, and paid-key qualification suites remain
+deferred/NOT RUN in the ledger. Google Workspace OAuth does not substitute for
+a runtime credential. See the
+[current qualification plan](../../doc/plans/2026-11-22-antigravity-qualification.md)
+and the [October integration record](../../doc/plans/2026-10-28-antigravity-integration.md).
+
+### Antigravity CLI route (experimental)
+
+`antigravity-cli-distributions.json` pins Google's Antigravity CLI (`agy`)
+1.5.15 for darwin-arm64, linux-x64 and linux-arm64. Each pin has the archive URL,
+size, SHA-512 and SHA-256, plus the extracted executable's digests.
+`paperclipai runtime setup antigravity-cli` downloads the archive from Google,
+verifies it, and installs `agy` under `~/.paperclip/runtimes/antigravity-cli/`.
+A mismatch installs nothing. Re-running setup verifies the installed copy and
+replaces it if it was changed. The binary is never packed into npm, the
+provider pack or an image.
+
+A driver gets a launch from one call:
+
+```ts
+resolveAntigravityCliLaunch(options?: {
+  arguments?: readonly string[];  // driver flags, appended after the pinned `acp`
+  platform?: NodeJS.Platform; architecture?: string; home?: string;
+}): Promise<AntigravityCliLaunch>
+```
+
+The result has `version`, `build`, `target`, `commandDigest`, the exact
+`arguments`, the pinned `environment` (`AGY_CLI_DISABLE_AUTO_UPDATE=1`),
+`environmentFor(base)`, which merges the pins over a driver environment, and
+`installation`. `installation.openCommand()` admits the sealed verified store
+copy, and each spawn re-hashes the executable it runs. The call fails with
+`AntigravityCliRuntimeError` (`ANTIGRAVITY_CLI_UNSUPPORTED_PLATFORM` or
+`ANTIGRAVITY_CLI_RUNTIME_MISSING`, both permanent). The endpoint, modes,
+`--gemini-dir` and route selection are the driver's choices.
 
 A release includes all four platform daemons and the Linux provider-pack identity
 from its matching Daytona image. Run `stage:release-binaries` with a manifest that
@@ -416,15 +456,15 @@ and both must succeed before artifact metadata and source-bound hashes are
 recorded. Run Docker and native qualification on hosted CI rather than a local
 developer machine.
 
-Pi and Claude cold provider admission have an absolute 60-second budget, and
-the runner's ACPX sidecar and the sidecar's provider session handshake bound their `session.open` at 60 seconds too. A cold
-Claude `session.open` timed out at the earlier 30-second bound on a loaded host. Warm run attachment
+Pi, Claude, and Antigravity cold provider admission have an absolute 60-second budget, and
+the runner's ACPX sidecar bounds their `session.open` at 60 seconds too (matching Pi and Claude's 60-second provider session handshake and Antigravity's 60-second runtime request timeout). Cold
+Claude and Antigravity `session.open` handshakes timed out at the earlier 30-second bound on loaded hosts. Warm run attachment
 checkpoints the old ACPX sidecar and starts a new one, so it uses that same budget
 while retaining the existing Runner authority. Live adoption and ordinary
 commands retain their 30-second bounds. Closing the transport cancels admission;
 an acknowledgement received after the admission deadline cannot revive it.
 
-The board's transcript parser coalesces consecutive identical Pi runtime-failure
+The app’s transcript parser coalesces consecutive identical Pi runtime-failure
 display rows within one run, turn and session, including the exit handler and
 its late prompt rejection. Both original PRP facts remain in the run log.
 Distinct failure details, intervening retry activity and later turns remain
@@ -440,22 +480,33 @@ this setting. Cursor configuration requires an explicit model. Pending providers
 operator-controlled qualification admission.
 
 
-Remote Codex sessions relay assigned app tools through the server's configured
-gateway. Small catalogs are sent directly. When a catalog would exceed the
-runner's 256-operation or 768 KiB contract limit, the server exposes
-`paperclip_search_assigned_tools` and `paperclip_call_assigned_tool` instead.
-Search accepts a `limit` from 1 to 20 and defaults to 5 results per page.
-Use the returned `nextOffset` as `offset` to read the next page. The tool and
-parameter descriptions include these bounds for providers that render numeric
-schema constraints as plain number types.
-Search returns bounded pages of names, descriptions, and input schemas. Each
-page intersects the session's pinned assignments with current gateway grants.
-An individual schema that exceeds a page returns an `inputSchemaRef`. The same
-search tool retrieves that schema in chunks via `schemaTool` and
-`schemaOffset`; discovery can continue past the large tool.
-Calls retain task ownership, work-mode restrictions, gateway authorization,
-approvals, and audit. Core task tools and the runner's completion tools keep
-their reserved space; no assigned tools are silently removed to fit the limit.
+New native sessions that support apps expose `paperclip_search_assigned_tools`
+and `paperclip_call_assigned_tool`, even before the first grant. The model
+can use a direct action immediately. Search covers direct actions, inherited
+access and overflow. Restricted runs keep their existing limits.
+
+Core reserves space for required tools and the execution context. It then
+selects authorized actions that fit the harness and Runner limits. Individual
+agent grants take priority, followed by connections assigned to the agent,
+newest first. Deferred-only harnesses receive just the two app wrappers.
+
+Search with `{"query":"github"}` or browse with an empty query. Free-text search
+treats hyphens, underscores and spaces as word separators. For example,
+`pull-request-read`, `pull_request_read` and `pull request read` give the same
+matches. Full gateway names and direct aliases use exact lookup. The default
+limit is 5 and the maximum is 20. Only pages with a non-null `nextCursor`
+include `guidance` on continuing or refining the search. To continue, pass
+`nextCursor` as `cursor` with the same query, even after an empty page.
+Start again to see new matches before the
+cursor. For a large schema, pass `inputSchemaRef` as `schemaTool` with an empty
+query. Follow `nextSchemaOffset` as `schemaOffset` and concatenate the JSON
+chunks. Call with the returned `name`, `ref` and matching `arguments`.
+
+Each call checks current permissions, work mode, required instructions and
+operation identity. Approvals and audit still apply. Rediscover a changed
+operation. Earlier sessions keep their original contract. A confirmed initial
+capacity rejection permits one attempt without direct app definitions if the
+server can safely retire the rejected launch before any work starts.
 
 Native Claude skill assignments travel in the runtime-context snapshot through
 runnerd to the ACPX sidecar. After acquiring the provider lifetime lease, the
@@ -527,6 +578,20 @@ do not change workspace isolation or grant credentials or connection access.
 `approve-paperclip` remains an optional narrower mode for assigned planning and
 task tools; `approve-reads` allows assigned reads; `deny-all` rejects requests.
 None of these restrictive modes is the default.
+
+For Claude, the automatic rules apply to the exact tools assigned to the run
+on its Paperclip connection:
+
+| Mode | Examples of automatic actions when assigned |
+| --- | --- |
+| `approve-reads` | `get_task_context`, `get_task_history`, `read_document`, `get_approval` |
+| `approve-paperclip` | The same reads, plus workflow actions such as `report_progress`, `write_document`, `finish_task`, and `block_task` |
+
+Use `get_task_context` and `get_task_history` for the run's assigned task.
+The generic `call_api` tool still requires a permission decision, including
+for a GET request. The automatic workflow list also excludes
+`comment_on_task`. Company scope and action authorization apply to
+every call, including the automatic actions.
 
 `prepare_repository` requires a provider permission decision in restrictive
 modes, including `approve-paperclip`: repository acquisition can clone onto the
@@ -720,6 +785,15 @@ pnpm --filter @paperclipai/paperclip-runner trace:standalone -- --feature-flag e
 pnpm --filter @paperclipai/paperclip-runner demo:standalone
 
 ```
+
+The normal `test:rust` command covers the complete Rust workspace in two package
+partitions. Other crates keep the default test parallelism; `paperclip-runner-core`
+runs with the standard Rust harness `--test-threads=1`. Its process-lineage tests
+inspect the process-global same-user orphan census, while other core fixtures
+deliberately create orphaned children. Running those fixtures concurrently would
+make an unrelated orphan correctly prevent a clean-lineage proof. Every existing
+test and ignored-test policy stays in place; this does not relax orphan ownership
+or change reaper deadlines. Both partitions use the same release target cache.
 
 Live console provider-backed routes are loopback-only and reject wildcard/LAN
 binds. Browser mutations require same-origin Fetch Metadata, matching Origin,
@@ -1010,6 +1084,128 @@ with the current launch settings. History remains in the account directory.
 Task control files remain in the session runtime directory. Separate directories
 under one OS user are not a credential isolation boundary.
 
+## Harness state directory
+
+By default each ACPX and OpenCode session keeps its whole tree in the harness's
+runtime directory. A host that keeps that directory on storage that does not
+outlive the session can name a separate harness state directory with
+`harnessStateDirectory` (native backend factory, runnerd transport, and
+`createRunnerProviderLaunch` options). The Runner then keeps only the state a
+later process needs to continue a session there. `<session>` is a readable form
+of the session id followed by a digest of the whole id, so two sessions never
+share a directory:
+
+| Location | Contents |
+| --- | --- |
+| `<dir>/acpx/<session>/acpx-state` | ACPX session records |
+| `<dir>/acpx/<session>/<agent>-home` | The agent's configuration directory, including its conversation history |
+| `<dir>/acpx/<session>/data` | The agent's XDG data directory (Cursor's data directory) |
+| `<dir>/opencode/<session>/data` | OpenCode's XDG data directory, including its session store |
+| `<dir>/opencode/<session>/workspace` | The session's workspace record, read when OpenCode reopens the session |
+
+Caches, rewritten configuration, per-launch homes, the ACPX workspace record and
+the turn dispatch journal stay in the runtime directory. The directory must already
+exist and be named by an absolute, normalized path with no symbolic link on it;
+it must not overlap the task workspace. The Runner creates private (`0700`)
+children below it and protects it from tools like the runtime directory. The
+OpenCode proxy reads it from `PAPERCLIP_RUNNER_HARNESS_STATE_DIR`, which a host
+that launches runnerd itself sets in the Runner's environment. Changing the
+directory for an existing session is refused as a changed provider contract:
+an ACPX or OpenCode session records the directory in its saved snapshot, and
+recovery with a different, cleared or newly set directory fails with
+`provider_attach_refused` and leaves the saved state in place. A runnerd-launched
+OpenCode session has no saved snapshot of its own and reads the directory runnerd
+launches it with.
+
+## Host credential file
+
+An execution environment can supply the login for an ACPX agent whose
+credential is one `auth.json` document, currently `codex` and `grok`, through
+`PAPERCLIP_ACPX_AUTH_JSON_FILE`. The value is the absolute path of the host's
+credential file in the agent's own format. The provider keeps running in its
+Runner-owned isolated home: Runner copies the credential in at admission and
+copies fresher refreshes back. It never points the provider at the host file or
+its directory. The host sets the variable on the Runner process. Core's server
+never sets it and removes it from the environment it hands to the Runner, so
+configuration bindings cannot supply it.
+
+Admission fails closed when:
+
+- the session's agent is not ACPX `codex` or `grok`;
+- the path is relative or names the isolated home's own `auth.json`;
+- the variable is combined with the inline credential
+  (`PAPERCLIP_ACPX_CODEX_AUTH_JSON_SECRET`, `PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET`)
+  or the provider API key (`OPENAI_API_KEY`/`CODEX_API_KEY`, `XAI_API_KEY`);
+- the file is a symlink, is not a regular file, is empty or larger than
+  256 KiB, is not owned by the Runner user, or grants group or other access;
+- the document does not match the agent's format. A Codex document carries
+  either `OPENAI_API_KEY` or `tokens.account_id` with token material. A Grok
+  document has exactly one `<issuer>::<uuid>` key whose value has a non-empty
+  `key` and `refresh_token`.
+
+Seeding reads the file once and stages those exact bytes into the isolated
+home through the same crash-safe staging, cleanup and provider lifetime lease
+as the inline credential. The variable crosses the Runner to the ACPX sidecar
+only; the provider process never receives it.
+
+Write-back runs during the session, not only at close. Runner watches the
+isolated `auth.json` (and the final `auth-refresh.json` snapshot at close).
+When the provider refreshes it, Runner replaces the host file only if the
+refreshed credential is strictly fresher for the same identity:
+
+- Codex: the same `tokens.account_id` and a later `last_refresh` (RFC 3339)
+  that is no more than five minutes past the Runner clock. API-key documents
+  are never written back.
+- Grok: the same `<issuer>::<uuid>` key and a later `expires_at` (ISO 8601
+  string, epoch seconds below 10^12, or epoch milliseconds) that is no more
+  than 400 days past the Runner clock. Both expiries must be present and
+  readable.
+
+Runner never replaces a newer host file, never writes a different account, and
+never creates a missing host file. The replacement is a synced temporary file
+in the host file's directory, renamed over the host file and followed by a
+directory sync. It keeps the host file's mode and, where the Runner user may
+set it, its group. If the host file changed while the replacement was prepared,
+Runner discards it, reads the host file again and decides at once, up to three
+times. Any other failure to settle a refresh against the host file, or a host
+file that keeps changing, fails the command or turn that observed it: a rotated
+refresh token must never be lost quietly. When the consumer opted in to credential observation, the
+`auth.credentials.updated` event follows the write-back as before.
+
+For Antigravity, Runner reads either native Google token format and updates
+the refresh token in the bound host file. If a second rotation arrives while
+an update event is pending, Runner saves the token immediately and leaves that
+event available for replay. After acknowledgment, Runner sends one follow-up
+event for the latest rotation. This also applies to the final poll at shutdown.
+
+The host directory must allow the Runner user to create and rename files.
+
+Both providers rotate the refresh token when they refresh, and a rotated token
+stops working:
+
+- Codex saves the new refresh token that a refresh returns. A rotated token is
+  refused with `refresh_token_reused`, and the user must sign in again
+  ([Codex CI/CD authentication](https://learn.chatgpt.com/docs/auth/ci-cd-auth)).
+  Codex refreshes when `last_refresh` is older than about eight days, or after
+  a request is refused.
+- Grok Build expects xAI's identity provider to accept a rotated refresh token
+  for about a minute at most, then to refuse it (`invalid_grant`). Presenting a
+  rotated token can also make the identity provider revoke the newer token that
+  another holder received.
+
+Each provider coordinates its own processes through its home: Codex re-reads
+`auth.json` before it refreshes after a refused request, and Grok Build
+serializes refreshes with `auth.json.lock`. Each session's provider runs in its
+own isolated home, so that coordination never reaches the host file or another
+session, and Runner does not lock the host file either.
+
+Every copy of one sign-in holds the same refresh token, whichever host file or
+session it is in. When two copies refresh separately, the later refresh
+presents a token the earlier one already rotated. The provider can refuse it,
+which fails the command or turn that refreshed. It can also revoke the
+sign-in, and the user then signs in again. Sessions on separate sign-ins do not
+affect each other.
+
 ## Preconfigured home
 
 Set `homeMode: "preconfigured"` in a `paperclip_runner` agent's adapter config
@@ -1024,7 +1220,10 @@ session name so an existing user MCP server named `paperclip` remains available.
 
 Prepare authentication, skills, and external MCP servers on the execution machine
 before launching. Runner does not install skills, copy or remove credentials, or
-rewrite user configuration in this mode. Providers can still refresh credentials
+rewrite user configuration in this mode. ACPX preconfigured and prepared Claude
+launches preserve `USER` and `LOGNAME` (falling back to the execution account's
+OS username) for host credential stores such as macOS Keychain, and forward
+`CLAUDE_CONFIG_DIR` only when explicitly configured. Providers can still refresh credentials
 and update their own metadata. Runner still supplies the requested
 model, task instructions, and its internal task/completion tools. Claude session
 loads and resumes receive the same native session options as session creation,
@@ -1037,12 +1236,14 @@ rules and hooks apply. Native Codex tools can read and modify the execution home
 (read-only for planning); credentials in that home are not isolated from tools.
 Native Codex separately denies Runner-owned protocol state; ACPX Claude retains
 its existing provider trust boundary. Execution is unattended: native Codex uses `never`, and
-ACPX rejects requests for approval. When Claude starts in its home directory,
+ACPX honors `acpxPermissionMode: "approve-all"` so default Claude Code permission
+settings can run shell and workspace tools without stalling on interactive prompts,
+while local deny rules and hooks still apply. When Claude starts in its home directory,
 its native user settings retain user trust even if the SDK also reports that
 same file as project settings. Other project settings keep the native trust filter.
 The initial ACPX mode requires the Runner
 setting `acpxPermissionMode: "approve-all"` (its default); other Runner modes are
-unqualified here and fail before launch. Local permission rules still apply.
+unqualified here and fail before launch. Local deny rules and hooks still apply.
 Preconfigured ACPX read-only/planning tasks also fail before provider launch
 until a read-only launch is qualified; use isolated mode or native Codex for planning.
 If local settings block a task, change them
@@ -1092,7 +1293,7 @@ ACPX adapters use the existing ACPX permission policy. Explicit native Codex too
 deny/prompt rules remain effective; requested approvals use the existing PRP
 permission request, bound to the active thread and turn. Only one-time accept, decline or cancel
 decisions are accepted. Shell escalation stays disabled.
-Preconfigured Claude remains unattended and rejects approval requests.
+Preconfigured Claude remains unattended under `acpxPermissionMode: "approve-all"`, while local deny rules and hooks still apply.
 
 The relay forwards tool schemas and native MCP content. For native Codex
 0.160/0.162, image-bearing results put structured metadata in a text block instead of

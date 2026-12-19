@@ -15,6 +15,7 @@ import { projectRoutes } from "../routes/projects.js";
 import { errorHandler } from "../middleware/index.js";
 import { createPluginWorkspaceFixture } from "./helpers/plugin-workspaces.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { invalidateInstanceSettingsCache } from "../services/instance-settings-cache.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 describe.skipIf(!support.supported)("project environment compatibility", () => {
@@ -43,8 +44,20 @@ describe.skipIf(!support.supported)("project environment compatibility", () => {
       { name: "Build host", driver: "ssh", config: { host: "build.example.com" } },
     ]).returning();
     await db.insert(instanceSettings).values({ defaultEnvironmentId: sandbox.id });
+    invalidateInstanceSettingsCache();
     return { ...f, plugin, computer, local, sandbox, ssh };
   }
+
+  it("advertises Git consent only for providers that declare project credential access", async () => {
+    const f = await fixture();
+    expect((await projectEnvironmentOptions(db, f.companyId)).groups.find(group => group.storageProviderPluginId === f.pluginId)?.requiresGitAuthorization).toBe(false);
+    expect((await projectService(db).getById(f.input.projectId))?.workspaceProvider?.requiresGitAuthorization).toBe(false);
+    await db.update(plugins).set({ manifestJson: { ...f.plugin.manifestJson,
+      capabilities: [...f.plugin.manifestJson.capabilities, "projects.git-credentials"] } }).where(eq(plugins.id, f.pluginId));
+    expect((await projectEnvironmentOptions(db, f.companyId)).groups.find(group => group.storageProviderPluginId === f.pluginId)?.requiresGitAuthorization).toBe(true);
+    expect((await projectService(db).getById(f.input.projectId))?.workspaceProvider?.requiresGitAuthorization).toBe(true);
+    expect((await projectEnvironmentOptions(db, f.companyId)).groups.find(group => group.storageProviderPluginId === null)?.requiresGitAuthorization).toBe(false);
+  });
 
   it("groups by repository storage, across driver types and provider configurations", async () => {
     const f = await fixture();
@@ -85,6 +98,7 @@ describe.skipIf(!support.supported)("project environment compatibility", () => {
     await db.update(agents).set({ defaultEnvironmentId: null }).where(eq(agents.id, f.input.agentId));
     expect((await projectEnvironmentOptions(db, f.companyId, { userId: "person" })).defaultEnvironmentId).toBe(f.sandbox.id);
     await db.update(instanceSettings).set({ defaultEnvironmentId: null });
+    invalidateInstanceSettingsCache();
     expect((await projectEnvironmentOptions(db, f.companyId)).defaultEnvironmentId).toBe(f.local.id);
   });
 
@@ -101,6 +115,7 @@ describe.skipIf(!support.supported)("project environment compatibility", () => {
     expect(await withDefaultProjectStorage(db, f.companyId, explicit)).toEqual(explicit);
     await expect(withDefaultProjectStorage(db, f.companyId, explicit, { environmentId: f.computer.id })).rejects.toMatchObject({ status: 409 });
     await db.update(instanceSettings).set({ defaultEnvironmentId: f.computer.id });
+    invalidateInstanceSettingsCache();
     expect((await svc.getById(sandboxProject.id))?.workspaceProvider?.pluginId).toBeNull();
   });
 
@@ -175,6 +190,7 @@ describe.skipIf(!support.supported)("project environment compatibility", () => {
   it("keeps a cold worker's storage identity, and uses the only storage left after its default is archived", async () => {
     const f = await fixture();
     await db.update(instanceSettings).set({ defaultEnvironmentId: f.computer.id });
+    invalidateInstanceSettingsCache();
     await db.update(plugins).set({ status: "error" }).where(eq(plugins.id, f.pluginId));
     expect(await withDefaultProjectStorage(db, f.companyId, null)).toMatchObject({ storageProviderPluginId: f.pluginId });
     await db.update(environments).set({ status: "archived" }).where(eq(environments.id, f.computer.id));
@@ -186,6 +202,7 @@ describe.skipIf(!support.supported)("project environment compatibility", () => {
     const f = await fixture();
     const [fake] = await db.insert(environments).values({ name: "Fake", driver: "sandbox", config: { provider: "fake" } }).returning();
     await db.update(instanceSettings).set({ defaultEnvironmentId: fake.id });
+    invalidateInstanceSettingsCache();
     const options = await projectEnvironmentOptions(db, f.companyId);
     expect(options.groups).toHaveLength(2);
     expect(options.defaultEnvironmentId).toBeNull();
@@ -197,9 +214,10 @@ describe.skipIf(!support.supported)("project environment compatibility", () => {
     const f = await fixture();
     await db.update(environments).set({ status: "archived" }).where(inArray(environments.id, [f.sandbox.id, f.ssh.id]));
     await db.update(instanceSettings).set({ experimental: { enableManagedSandboxOnly: true } });
+    invalidateInstanceSettingsCache();
     const options = await projectEnvironmentOptions(db, f.companyId);
     expect(options).toEqual({
-      groups: [{ storageProviderPluginId: f.pluginId, environments: [{ id: f.computer.id, name: f.computer.name }] }],
+      groups: [{ storageProviderPluginId: f.pluginId, requiresGitAuthorization: false, environments: [{ id: f.computer.id, name: f.computer.name }] }],
       defaultEnvironmentId: f.computer.id,
       error: null,
     });
@@ -214,8 +232,10 @@ describe.skipIf(!support.supported)("project environment compatibility", () => {
     await db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: userId,
       status: "active", membershipRole: "operator" });
     await db.update(environments).set({ status: "archived" }).where(eq(environments.id, f.computer.id));
-    if (source === "instance") await db.update(instanceSettings).set({ defaultEnvironmentId: f.computer.id });
-    else {
+    if (source === "instance") {
+      await db.update(instanceSettings).set({ defaultEnvironmentId: f.computer.id });
+      invalidateInstanceSettingsCache();
+    } else {
       await db.update(agents).set({ defaultEnvironmentId: f.computer.id }).where(eq(agents.id, f.input.agentId));
       await db.insert(userCompanyPreferences).values({ companyId: f.companyId, userId, primaryAgentId: f.input.agentId });
     }
@@ -231,12 +251,14 @@ describe.skipIf(!support.supported)("project environment compatibility", () => {
     const f = await fixture();
     await db.update(environments).set({ metadata: { managedByPaperclip: true, managedKubernetesSandbox: true } }).where(eq(environments.id, f.sandbox.id));
     await db.update(instanceSettings).set({ defaultEnvironmentId: f.local.id, experimental: { enableManagedSandboxOnly: true } });
+    invalidateInstanceSettingsCache();
     const managed = await projectEnvironmentOptions(db, f.companyId);
     expect(managed.defaultEnvironmentId).toBe(f.sandbox.id);
     expect(managed.groups.flatMap(group => group.environments).map(value => value.id)).not.toContain(f.local.id);
     await db.update(instanceSettings).set({ general: { executionMode: "kubernetes" } });
+    invalidateInstanceSettingsCache();
     const forced = await projectEnvironmentOptions(db, f.companyId);
-    expect(forced.groups).toEqual([{ storageProviderPluginId: null, environments: [{ id: f.sandbox.id, name: f.sandbox.name }] }]);
+    expect(forced.groups).toEqual([{ storageProviderPluginId: null, requiresGitAuthorization: false, environments: [{ id: f.sandbox.id, name: f.sandbox.name }] }]);
     await expect(withDefaultProjectStorage(db, f.companyId, null, { environmentId: f.computer.id })).rejects.toMatchObject({ status: 409 });
   });
 

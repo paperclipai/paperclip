@@ -14,9 +14,11 @@ for (const mode of ["desktop", "mobile", "classic"] as const) {
     await page.route("**/api/workspace-preferences/me", route => route.fulfill({ json: {
       userId: "local-board", coordinatorWorkspaceEnabled: mode !== "classic", updatedAt: null,
     } }));
+    await page.route("**/api/instance/settings/experimental", route => route.fulfill({ json: {
+      ...settings, enableClassicTaskInterface: mode === "classic",
+    } }));
+    const company = await json(await request.post("/api/companies", { data: { name: `Document gallery ${randomUUID()}` } }));
     try {
-      await json(await request.patch("/api/instance/settings/experimental", { data: { enableClassicTaskInterface: mode === "classic" } }));
-      const company = await json(await request.post("/api/companies", { data: { name: `Document gallery ${randomUUID()}` } }));
       const issue = await json(await request.post(`/api/companies/${company.id}/issues`, {
         data: { title: "Review the design document", status: "backlog" },
       }));
@@ -65,7 +67,7 @@ for (const mode of ["desktop", "mobile", "classic"] as const) {
       await expect(gallery).toBeVisible();
       await page.keyboard.press("ArrowRight");
       await expect(gallery).toContainText("2 / 3");
-      await expect(gallery.getByRole("img")).toHaveAttribute("src", paths[1]!);
+      await expect(gallery.getByRole("img")).toHaveAttribute("src", `${paths[1]!}?size=1600`);
       await expect(page).toHaveURL(/image=2/);
       await page.screenshot({ path: testInfo.outputPath("document-gallery.png"), fullPage: true });
       const sharedUrl = page.url();
@@ -97,7 +99,7 @@ for (const mode of ["desktop", "mobile", "classic"] as const) {
       expect(revised.latestRevisionId).not.toBe(saved.latestRevisionId);
       await page.goto(`${taskPath}#document-design&viewer=full&revision=${saved.latestRevisionId}&interaction=current-task-review&documentIssue=${issue.id}&image=3`);
       await expect(gallery).toContainText("3 / 3");
-      await expect(gallery.getByRole("img")).toHaveAttribute("src", paths[2]!);
+      await expect(gallery.getByRole("img")).toHaveAttribute("src", `${paths[2]!}?size=1600`);
       await page.screenshot({ path: testInfo.outputPath("document-gallery-revision.png"), fullPage: true });
       await gallery.click({ position: { x: 5, y: 180 } });
       await expect(gallery).toBeHidden();
@@ -140,7 +142,7 @@ for (const mode of ["desktop", "mobile", "classic"] as const) {
         await expect(gallery).toContainText("1 / 3");
       }
     } finally {
-      await request.patch("/api/instance/settings/experimental", { data: { enableClassicTaskInterface: settings.enableClassicTaskInterface } });
+      await request.patch(`/api/companies/${company.id}`, { data: { status: "archived" } });
     }
   });
 }

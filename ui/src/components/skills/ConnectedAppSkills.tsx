@@ -9,6 +9,8 @@ import { useToastActions } from "../../context/ToastContext";
 import { formatBytes } from "../../lib/issue-output";
 import { queryKeys } from "../../lib/queryKeys";
 import { describeError } from "@/api/errors";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 
 const STATUS_LABEL: Record<CompanyMcpSkill["status"], string> = {
   pending_review: "Needs review",
@@ -47,11 +49,16 @@ export interface ConnectedAppSkillsListProps {
   onDecline?: (skill: CompanyMcpSkill) => void;
 }
 
+export const DEFAULT_VISIBLE_CONNECTED_APP_SKILLS = 5;
+
 /** The connected-app skills section: review state and actions for each skill. */
 export function ConnectedAppSkillsList({ skills, pendingSkillId, preview, onPreview, onApprove, onDecline }: ConnectedAppSkillsListProps) {
   const [allowTools, setAllowTools] = useState<Record<string, boolean>>({});
+  const [expanded, setExpanded] = useState(false);
   if (!skills.length) return null;
   const waiting = skills.filter((skill) => skill.status === "pending_review").length;
+  const hasOverflow = skills.length > DEFAULT_VISIBLE_CONNECTED_APP_SKILLS;
+  const visibleSkills = hasOverflow && !expanded ? skills.slice(0, DEFAULT_VISIBLE_CONNECTED_APP_SKILLS) : skills;
   return (
     <section aria-labelledby="connected-app-skills-heading" className="mx-4 mt-4 rounded-lg border border-border">
       <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-border px-4 py-3">
@@ -61,7 +68,7 @@ export function ConnectedAppSkillsList({ skills, pendingSkillId, preview, onPrev
         </p>
       </div>
       <ul className="divide-y divide-border">
-        {skills.map((skill) => {
+        {visibleSkills.map((skill) => {
           const note = connectedAppSkillNote(skill);
           const reviewable = skill.status === "pending_review" || skill.status === "declined";
           const busy = pendingSkillId === skill.id;
@@ -129,12 +136,25 @@ export function ConnectedAppSkillsList({ skills, pendingSkillId, preview, onPrev
                 preview?.error ? <p className="text-sm text-destructive">{preview.error}</p>
                   : preview?.loading || !previewCurrent ? <p className="text-sm text-muted-foreground">Loading instructions…</p>
                     // Shown as text: the content comes from the app and is never rendered as a page.
-                    : <pre className="max-h-96 overflow-auto whitespace-pre-wrap rounded-md bg-muted p-3 font-mono text-xs">{preview?.markdown}</pre>
+                    : <pre className={cn("max-h-96 overflow-auto whitespace-pre-wrap rounded-md bg-muted p-3 font-mono text-xs", ANALYTICS_MASK_CLASS)}>{preview?.markdown}</pre>
               ) : null}
             </li>
           );
         })}
       </ul>
+      {hasOverflow ? (
+        <div className="border-t border-border px-4 py-2">
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((current) => !current)}
+          >
+            {expanded ? "Show less" : `Show all ${skills.length} skills`}
+          </Button>
+        </div>
+      ) : null}
     </section>
   );
 }

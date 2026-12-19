@@ -1,8 +1,10 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { expect } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
+import { effectiveLabelCatalogKey, normalizeLabelNameToKvKey } from "../../../packages/shared/src/unified-labels.js";
 import { createTaskThroughUi, withBrowserEvent } from "../user-actions.js";
 import { createObservedReader } from "./observation-read.js";
+import { showPropertyRow } from "./task-panel.js";
 import { taskLifecycleEvidence, taskLifecycleLabelName, type LifecycleExpectation, type LifecycleLabel, type LifecycleObservation, type LifecycleTask } from "./task-lifecycle-evidence.js";
 import { JourneyError, type JourneyContext, type JourneyEvidence, type TargetSession } from "./types.js";
 
@@ -17,22 +19,17 @@ const emptyObservation = (): LifecycleObservation => ({ task: null, runCount: nu
   titleVisible: false, descriptionVisible: false, statusVisible: false, labelVisible: false });
 
 async function properties(context: JourneyContext) {
-  const { page } = context;
-  // Closed panes keep their rows mounted. Their geometry alone does not make
-  // an inert or accessibility-hidden panel available for interaction.
-  const row = page.locator('[data-property-row]:not([inert] *):not([aria-hidden="true"] *)')
-    .filter({ has: page.locator('[data-property-label="Labels"]') }).filter({ visible: true });
-  const toggle = page.getByRole("button", { name: "Toggle side panel", exact: true, pressed: false }).filter({ visible: true });
-  const propertiesButton = page.getByRole("button", { name: /^(Show properties|Properties)$/ }).filter({ visible: true });
-  await expect.poll(async () => await row.isVisible() || await toggle.isVisible() || await propertiesButton.isVisible()).toBe(true);
-  if (!await row.isVisible()) {
-    if (await toggle.isVisible()) await toggle.click();
-    else await propertiesButton.click();
-  }
-  await expect(row).toBeVisible();
-  await row.scrollIntoViewIfNeeded();
-  await expect(row).toBeInViewport();
-  return row;
+  return await showPropertyRow(context.page, "Labels");
+}
+
+export async function applyLifecycleLabel(page: Page, labels: Locator, name: string, route: string) {
+  await labels.getByRole("button", { name: "Add labels", exact: true }).click();
+  await page.getByRole("textbox", { name: "Search labels or type key=value", exact: true }).fill(name);
+  // Applying a new tag saves it on the task, then creates its catalog entry
+  // with the picker's default color. Capture that entry for exact-ID cleanup.
+  return await withBrowserEvent(() => page.waitForResponse(response => response.request().method() === "POST"
+    && new URL(response.url()).pathname === route),
+  () => page.getByRole("button", { name: `Apply tag "${name}"`, exact: true }).click());
 }
 
 async function setStatus(context: JourneyContext, label: string) {
@@ -114,14 +111,13 @@ export async function taskEditLifecycle(context: JourneyContext, session: Target
     stage = "label";
     const labelsRoute = `/api/companies/${company.id}/labels`;
     const beforeLabels = await read.get<LifecycleLabel[]>(labelsRoute);
-    if (beforeLabels.some(row => row.name === labelName)) throw new JourneyError("failed", "task_lifecycle_label_not_fresh");
+    const labelKey = normalizeLabelNameToKvKey(labelName);
+    if (beforeLabels.some(row => row.name === labelName || effectiveLabelCatalogKey(row) === labelKey)) {
+      throw new JourneyError("failed", "task_lifecycle_label_not_fresh");
+    }
     const labels = await properties(context);
-    await labels.locator("[data-property-value]").getByRole("button").first().click();
-    await page.getByPlaceholder("New label", { exact: true }).fill(labelName);
     await session.own({ kind: "label", name: labelName, journeyId });
-    const response = await withBrowserEvent(() => page.waitForResponse(response => response.request().method() === "POST"
-      && new URL(response.url()).pathname === labelsRoute),
-    () => page.getByRole("button", { name: "Create label", exact: true }).click());
+    const response = await applyLifecycleLabel(page, labels, labelName, labelsRoute);
     if (response.status() !== 201) throw new JourneyError("failed", "task_lifecycle_label_create_failed");
     const createdLabel = await response.json() as LifecycleLabel;
     if (typeof createdLabel.id !== "string" || !createdLabel.id || createdLabel.name !== labelName || createdLabel.companyId !== company.id) {
