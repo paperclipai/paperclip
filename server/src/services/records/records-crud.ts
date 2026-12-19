@@ -34,6 +34,7 @@ import {
   type DbOrTx,
   type RecordServiceActor,
 } from "./common.js";
+import { resolveRecordWriteSourceTrust } from "./trust-policy.js";
 import { resolveDatabaseOrThrow } from "./databases.js";
 import {
   hydrateCompanyRecordDetailInTx,
@@ -278,6 +279,7 @@ async function insertAndFinalizeRecordInTx(params: {
   }
   const position = params.position ?? (await computeNextRecordPosition(tx, companyId, database.id));
   const now = new Date();
+  const writeSourceTrust = resolveRecordWriteSourceTrust(actor);
   let recordRow: CompanyRecordRow;
   try {
     const [inserted] = await tx
@@ -297,6 +299,7 @@ async function insertAndFinalizeRecordInTx(params: {
         createdByAgentId: actor?.agentId ?? null,
         updatedByUserId: actor?.userId ?? null,
         updatedByAgentId: actor?.agentId ?? null,
+        sourceTrust: writeSourceTrust,
         createdAt: now,
         updatedAt: now,
       })
@@ -625,6 +628,7 @@ async function applyRecordPatchToExistingInTx(params: {
     });
   }
 
+  const writeSourceTrust = resolveRecordWriteSourceTrust(actor);
   let updatedRow: CompanyRecordRow;
   try {
     const [saved] = await tx
@@ -638,6 +642,7 @@ async function applyRecordPatchToExistingInTx(params: {
         ...(patch.externalRef !== undefined ? externalRefColumns(patch.externalRef) : {}),
         ...(patch.position !== undefined ? { position: patch.position } : {}),
         archivedAt: nextArchivedAt,
+        ...(writeSourceTrust ? { sourceTrust: writeSourceTrust } : {}),
         generation: existingRecord.generation + 1,
         updatedByUserId: actor?.userId ?? null,
         updatedByAgentId: actor?.agentId ?? null,

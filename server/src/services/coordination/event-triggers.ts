@@ -1,14 +1,16 @@
 import { createHash } from "node:crypto";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
 import {
-  companies, coordinationDependencyEdges, recordDatabases, recordRequirements, records,
+  agents, companies, coordinationDependencyEdges, recordDatabases, recordRequirements, records,
   requirements, routineEventTriggers, routineRuns, routineTriggerEventBuffer, routines,
   type Db, type RoutineEventTriggerRow,
 } from "@paperclipai/db";
 import {
   evaluateCelBoolean, humanizeRoutineEventTrigger, type CanonicalRecordView, type RecordEventType,
-  type ReviewEventType, type RoutineEventTriggerDto, type UpsertRoutineEventTriggerInput,
+  type ReviewEventType, type RoutineEventTriggerDto, type SourceTrustMetadata, type UpsertRoutineEventTriggerInput,
 } from "@paperclipai/shared";
+import { isLowTrustQuarantined } from "../source-trust.js";
+import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { notFound } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import type { DeadlineReconciliationSnapshot } from "../deadline-reconciliation.js";
@@ -287,6 +289,7 @@ export async function bufferMatchingRecordEventTriggersInTx(params: {
   beforeRelations?: Record<string, CanonicalRecordView | CanonicalRecordView[] | null>;
   afterRelations?: Record<string, CanonicalRecordView | CanonicalRecordView[] | null>;
   afterView: CanonicalRecordView;
+  recordSourceTrust?: SourceTrustMetadata | null;
   now?: Date;
 }): Promise<void> {
   const {
@@ -299,12 +302,16 @@ export async function bufferMatchingRecordEventTriggersInTx(params: {
     beforeRelations,
     afterRelations,
     afterView,
+    recordSourceTrust,
   } = params;
   const now = params.now ?? new Date();
   const nowIso = now.toISOString();
 
   const triggers = await tx
-    .select({ trigger: routineEventTriggers })
+    .select({
+      trigger: routineEventTriggers,
+      assigneeAgentId: routines.assigneeAgentId,
+    })
     .from(routineEventTriggers)
     .innerJoin(routines, eq(routines.id, routineEventTriggers.routineId))
     .where(
@@ -317,7 +324,41 @@ export async function bufferMatchingRecordEventTriggersInTx(params: {
       ),
     );
 
-  for (const { trigger } of triggers) {
+  const quarantinedRecord = isLowTrustQuarantined(recordSourceTrust);
+  let lowTrustAssigneeAgentIds: Set<string> | null = null;
+  if (quarantinedRecord && triggers.length > 0) {
+    lowTrustAssigneeAgentIds = new Set<string>();
+    const assigneeIds = [
+      ...new Set(
+        triggers
+          .map((t) => t.assigneeAgentId)
+          .filter((id): id is string => Boolean(id)),
+      ),
+    ];
+    if (assigneeIds.length > 0) {
+      const assigneeRows = await tx
+        .select({
+          id: agents.id,
+          companyId: agents.companyId,
+          permissions: agents.permissions,
+        })
+        .from(agents)
+        .where(and(eq(agents.companyId, companyId), inArray(agents.id, assigneeIds)));
+      for (const agent of assigneeRows) {
+        if (resolveCoreTrustPreset({ companyId, agent }).kind === "low_trust_review") {
+          lowTrustAssigneeAgentIds.add(agent.id);
+        }
+      }
+    }
+  }
+
+  for (const { trigger, assigneeAgentId } of triggers) {
+    if (
+      quarantinedRecord &&
+      (!assigneeAgentId || !lowTrustAssigneeAgentIds?.has(assigneeAgentId))
+    ) {
+      continue;
+    }
     if (!(trigger.eventTypes ?? []).includes(eventType)) continue;
 
     if (trigger.filterCel) {

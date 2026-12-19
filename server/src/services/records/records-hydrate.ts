@@ -50,6 +50,13 @@ import {
 import { loadHydratedAttachmentsForRecordsInTx } from "./records-attachments.js";
 import { loadBatchHydratedRelations } from "./records-batch-hydrate-loaders.js";
 import { appendRecordChangeInTx } from "./records-history.js";
+import { LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
+import {
+  redactQuarantinedCompanyRecord,
+  redactQuarantinedCompanyRecordDetail,
+  resolveRecordWriteSourceTrust,
+  shouldRedactQuarantinedRecordForActor,
+} from "./trust-policy.js";
 
 function extractExternalRef(row: CompanyRecordRow): RecordExternalRef | null {
   if (!row.externalProvider || !row.externalId) return null;
@@ -131,6 +138,7 @@ export function projectHydratedCompanyRecord(params: {
   docMeta?: { hasBody: boolean; body: string | null };
   includeBody: boolean;
   linkedIssueCount: number;
+  actor?: RecordServiceActor;
 }): CompanyRecord {
   const {
     row,
@@ -142,6 +150,7 @@ export function projectHydratedCompanyRecord(params: {
     docMeta,
     includeBody,
     linkedIssueCount,
+    actor,
   } = params;
   const rawValues = row.values ?? {};
   const properties = projectRecordPropertiesOutput(
@@ -151,7 +160,7 @@ export function projectHydratedCompanyRecord(params: {
     attachmentsByColumnId,
   );
 
-  return {
+  const projected: CompanyRecord = {
     id: row.id,
     companyId: row.companyId,
     databaseId: row.databaseId,
@@ -176,9 +185,14 @@ export function projectHydratedCompanyRecord(params: {
     updatedByUserId: row.updatedByUserId ?? null,
     updatedByAgentId: row.updatedByAgentId ?? null,
     archivedAt: row.archivedAt ? row.archivedAt.toISOString() : null,
+    sourceTrust: row.sourceTrust ?? null,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
+
+  return shouldRedactQuarantinedRecordForActor(row.sourceTrust, actor)
+    ? redactQuarantinedCompanyRecord(projected, activeColumns)
+    : projected;
 }
 
 export async function hydrateCompanyRecordsInTx(params: {
@@ -271,6 +285,7 @@ export async function hydrateCompanyRecordsInTx(params: {
       docMeta: row.documentId ? docById.get(row.documentId) : undefined,
       includeBody,
       linkedIssueCount: issueCounts.get(row.id) ?? 0,
+      actor,
     }),
   );
 }
@@ -293,6 +308,7 @@ export function assembleCompanyRecordDetail(params: {
   documentSummary: RecordDocumentSummary | null;
   linkedIssues: RecordLinkedIssueSummary[];
   effectivePermissions?: Record<import("@paperclipai/shared").RecordPermissionAction, boolean>;
+  actor?: RecordServiceActor;
 }): CompanyRecordDetail {
   const {
     row,
@@ -304,6 +320,7 @@ export function assembleCompanyRecordDetail(params: {
     documentSummary,
     linkedIssues,
     effectivePermissions,
+    actor,
   } = params;
 
   const hydratedBase = projectHydratedCompanyRecord({
@@ -318,9 +335,10 @@ export function assembleCompanyRecordDetail(params: {
     },
     includeBody: true,
     linkedIssueCount: linkedIssues.length,
+    actor,
   });
 
-  return {
+  const detail: CompanyRecordDetail = {
     ...hydratedBase,
     body: documentSummary?.body ?? null,
     document: documentSummary,
@@ -329,6 +347,10 @@ export function assembleCompanyRecordDetail(params: {
     ...(database.accessMode !== undefined ? { databaseAccessMode: database.accessMode } : {}),
     ...(effectivePermissions !== undefined ? { effectivePermissions } : {}),
   };
+
+  return shouldRedactQuarantinedRecordForActor(row.sourceTrust, actor)
+    ? redactQuarantinedCompanyRecordDetail(detail, activeColumns)
+    : detail;
 }
 
 export async function hydrateCompanyRecordDetailInTx(params: {
@@ -383,6 +405,7 @@ export async function hydrateCompanyRecordDetailInTx(params: {
               latestBody: documents.latestBody,
               latestRevisionId: documents.latestRevisionId,
               latestRevisionNumber: documents.latestRevisionNumber,
+              sourceTrust: documents.sourceTrust,
               updatedAt: documents.updatedAt,
               updatedByUserId: documents.updatedByUserId,
               updatedByAgentId: documents.updatedByAgentId,
@@ -456,6 +479,7 @@ export async function hydrateCompanyRecordDetailInTx(params: {
     documentSummary,
     linkedIssues,
     effectivePermissions,
+    actor,
   });
 }
 
@@ -491,6 +515,7 @@ export async function upsertRecordDocumentInTx(params: {
   const { tx, companyId, existingDocumentId, title, body, changeSummary, actor } = params;
   const now = new Date();
   const createdByRunId = await resolveValidRunIdInTx(tx, companyId, actor?.runId);
+  const writeSourceTrust = resolveRecordWriteSourceTrust(actor);
 
   if (!existingDocumentId) {
     const [doc] = await tx
@@ -502,6 +527,7 @@ export async function upsertRecordDocumentInTx(params: {
         latestBody: body,
         latestRevisionId: null,
         latestRevisionNumber: 1,
+        sourceTrust: writeSourceTrust,
         createdByAgentId: actor?.agentId ?? null,
         createdByUserId: actor?.userId ?? null,
         updatedByAgentId: actor?.agentId ?? null,
@@ -615,6 +641,7 @@ export async function upsertRecordDocumentInTx(params: {
       latestBody: body,
       latestRevisionId: revision!.id,
       latestRevisionNumber: nextRevisionNumber,
+      ...(writeSourceTrust ? { sourceTrust: writeSourceTrust } : {}),
       updatedByAgentId: actor?.agentId ?? null,
       updatedByUserId: actor?.userId ?? null,
       updatedAt: now,
@@ -832,10 +859,12 @@ export async function linkIssueToRecordInTx(params: {
 
   let effectiveRecordRow = recordRow;
   if (added.length > 0 || updated.length > 0) {
+    const writeSourceTrust = resolveRecordWriteSourceTrust(actor);
     const [bumped] = await tx
       .update(records)
       .set({
         generation: sql`${records.generation} + 1`,
+        ...(writeSourceTrust ? { sourceTrust: writeSourceTrust } : {}),
         updatedAt: now,
       })
       .where(and(eq(records.companyId, companyId), eq(records.id, recordRow.id)))
@@ -1022,19 +1051,24 @@ export async function listLinkedRecordsForIssueInTx(params: {
   }
 
   return {
-    records: visibleLinkRows.map((entry) => ({
-      linkId: entry.link.id,
-      relationship: entry.link.relationship,
-      note: entry.link.note ?? null,
-      createdAt: entry.link.createdAt.toISOString(),
-      record: hydratedByRecordId.get(entry.record.id)!,
-      database: {
-        id: entry.database.id,
-        path: entry.database.path,
-        name: entry.database.name,
-        singularName: entry.database.singularName ?? null,
-        icon: entry.database.icon ?? null,
-      },
-    })),
+    records: visibleLinkRows.map((entry) => {
+      const redactNote =
+        entry.link.note !== null &&
+        shouldRedactQuarantinedRecordForActor(entry.record.sourceTrust, actor);
+      return {
+        linkId: entry.link.id,
+        relationship: entry.link.relationship,
+        note: redactNote ? LOW_TRUST_QUARANTINED_BODY : (entry.link.note ?? null),
+        createdAt: entry.link.createdAt.toISOString(),
+        record: hydratedByRecordId.get(entry.record.id)!,
+        database: {
+          id: entry.database.id,
+          path: entry.database.path,
+          name: entry.database.name,
+          singularName: entry.database.singularName ?? null,
+          icon: entry.database.icon ?? null,
+        },
+      };
+    }),
   };
 }

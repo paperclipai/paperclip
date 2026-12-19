@@ -28,6 +28,10 @@ import {
   type RecordServiceActor,
 } from "./common.js";
 import {
+  isLowTrustRecordActor,
+  resolveRecordWriteSourceTrust,
+} from "./trust-policy.js";
+import {
   hydrateCompanyRecordDetailInTx,
   loadActiveColumnsForDatabase,
 } from "./records-hydrate.js";
@@ -372,7 +376,11 @@ export async function applyRelationOperationsInTx(params: {
         )
         .limit(1);
       if (targetDb) {
-        if (hasOutgoingTargetLookup || hasNonUuidRemovalLookup) {
+        if (isLowTrustRecordActor(actor)) {
+          const targetPermRows = await loadDatabasePermissionRows(tx, companyId, targetDb.id);
+          await assertDatabasePermission(tx, targetDb, actor, "read", targetPermRows);
+          await assertDatabasePermission(tx, targetDb, actor, "update", targetPermRows);
+        } else if (hasOutgoingTargetLookup || hasNonUuidRemovalLookup) {
           await assertDatabasePermission(tx, targetDb, actor, "read");
         } else if (op.mode === "patch" && op.remove.length > 0) {
           const permRows = await loadDatabasePermissionRows(tx, companyId, targetDb.id);
@@ -702,10 +710,12 @@ export async function modifyRecordRelationsInTx(params: {
   });
 
   const now = new Date();
+  const writeSourceTrust = resolveRecordWriteSourceTrust(actor);
   const [updatedRecord] = await tx
     .update(records)
     .set({
       generation: recordRow.generation + 1,
+      ...(writeSourceTrust ? { sourceTrust: writeSourceTrust } : {}),
       updatedByUserId: actor?.userId ?? null,
       updatedByAgentId: actor?.agentId ?? null,
       updatedAt: now,

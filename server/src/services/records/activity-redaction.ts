@@ -15,6 +15,7 @@ import {
   sanitizeAuthorizationActorForRecords,
   type RecordServiceActor,
 } from "./common.js";
+import { isLowTrustRecordScopeAllowed } from "./trust-policy.js";
 
 const RECORD_ACTIVITY_ENTITY_TYPES = new Set([
   "record",
@@ -71,7 +72,7 @@ export async function redactUnauthorizedRecordActivityRows<
         resource: { type: "company", companyId },
       }),
     ]);
-    if (scopeDecision.allowed) {
+    if (isLowTrustRecordScopeAllowed(resolved, scopeDecision)) {
       recordActor = resolved;
     }
   }

@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import type { Request } from "express";
 import { and, asc, eq } from "drizzle-orm";
 import {
-  agents,
   companyMemberships,
   recordDatabasePermissions,
   recordDatabases,
@@ -39,6 +38,11 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, forbidden, unprocessable } from "../../errors.js";
 import { authorizationService, type AuthorizationActor } from "../authorization.js";
+import {
+  isLowTrustRecordActor,
+  isLowTrustRecordScopeAllowed,
+  resolveAgentTrustForRecords,
+} from "./trust-policy.js";
 
 export type DbOrTx = Db;
 
@@ -53,6 +57,11 @@ export interface RecordServiceActor {
   membershipRole?: string | null;
   agentRole?: string | null;
   authActor?: AuthorizationActor;
+  trustPreset?: "standard" | "low_trust_review";
+  isPositivelyLowTrust?: boolean;
+  unverifiedRun?: boolean;
+  sourceIssueId?: string | null;
+  trustDeniedDetail?: string | null;
 }
 
 const RECORD_RUN_ID_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -98,6 +107,12 @@ export function toAuthorizationActorForRecords(
 }
 
 export function assertCanCreateRecordDatabase(actor: RecordServiceActor | undefined): void {
+  if (isLowTrustRecordActor(actor)) {
+    throw forbidden("Permission denied: low-trust agents cannot create record databases", {
+      code: "record_database_permission_denied",
+      action: "create",
+    });
+  }
   if (
     actor?.actorType === "user" &&
     actor.membershipRole === "viewer" &&
@@ -557,6 +572,7 @@ export function mapDocumentSummary(docRow: {
   latestBody: string;
   latestRevisionId: string | null;
   latestRevisionNumber: number;
+  sourceTrust?: import("@paperclipai/shared").SourceTrustMetadata | null;
   updatedAt: Date;
   updatedByUserId: string | null;
   updatedByAgentId: string | null;
@@ -567,6 +583,7 @@ export function mapDocumentSummary(docRow: {
     body: docRow.latestBody,
     latestRevisionId: docRow.latestRevisionId ?? null,
     latestRevisionNumber: docRow.latestRevisionNumber,
+    ...(docRow.sourceTrust !== undefined ? { sourceTrust: docRow.sourceTrust ?? null } : {}),
     updatedAt: docRow.updatedAt.toISOString(),
     updatedByUserId: docRow.updatedByUserId ?? null,
     updatedByAgentId: docRow.updatedByAgentId ?? null,
@@ -580,23 +597,20 @@ export async function resolveRecordServiceActorFromAuthorizationActor(
 ): Promise<RecordServiceActor> {
   if (authActor.type === "agent") {
     const agentId = authActor.agentId ?? null;
-    let agentRole: string | null = null;
-    if (agentId) {
-      const [agent] = await db
-        .select({ role: agents.role })
-        .from(agents)
-        .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)))
-        .limit(1);
-      agentRole = agent?.role ?? null;
-    }
+    const trust = await resolveAgentTrustForRecords(db, authActor, companyId);
     return {
       actorType: "agent",
       actorId: agentId ?? "unknown-agent",
       userId: null,
       agentId,
       runId: authActor.runId ?? null,
-      agentRole,
+      agentRole: trust.agentRole,
       authActor,
+      trustPreset: trust.trustPreset,
+      isPositivelyLowTrust: trust.isPositivelyLowTrust,
+      unverifiedRun: trust.unverifiedRun,
+      sourceIssueId: trust.sourceIssueId,
+      trustDeniedDetail: trust.trustDeniedDetail,
     };
   }
 
@@ -663,7 +677,7 @@ export async function resolveRecordServiceActor(
       resource: { type: "company", companyId },
     }),
   ]);
-  if (!scopeDecision.allowed) {
+  if (!isLowTrustRecordScopeAllowed(resolved, scopeDecision)) {
     throw forbidden(
       scopeDecision.explanation || "Record databases are outside this actor's authorization boundary",
       {
@@ -734,6 +748,15 @@ export function evaluateEffectivePermissions(
   if (!actor) return { ...ALL_PERMS };
   if (actor.authActor?.type === "agent" && actor.authActor.keyScope && actor.authActor.keyScope.kind !== "standard") {
     return { ...NO_PERMS };
+  }
+
+  if (isLowTrustRecordActor(actor)) {
+    if (actor.trustDeniedDetail || !actor.agentId) return { ...NO_PERMS };
+    const directAgentRow = permissionRows.find(
+      (row) => row.principalType === "agent" && row.principalId === actor.agentId,
+    );
+    if (!directAgentRow) return { ...NO_PERMS };
+    return { ...rowToFlags(directAgentRow), manage_schema: false };
   }
 
   const isPrivilegedBoardOwner =

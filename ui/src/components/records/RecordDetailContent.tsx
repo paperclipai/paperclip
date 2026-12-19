@@ -33,6 +33,7 @@ import {
 import { recordsApi, useRecordDetailMutations } from "@/api/records";
 import type { MentionOption } from "@/components/MarkdownEditor";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { SourceTrustBadge } from "@/components/SourceTrustBadge";
 import { IssueStatusBadge } from "@/components/StatusBadge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -524,8 +525,26 @@ export function RecordDetailContent({
           ) : null}
         </div>
 
-        {isPrivateDatabase || isArchived || record.externalRef ? (
+        {isPrivateDatabase || isArchived || record.externalRef || record.sourceTrust ? (
           <div className="flex flex-wrap items-center gap-2">
+            {record.sourceTrust ? (
+              <div className="inline-flex items-center gap-1.5">
+                <SourceTrustBadge sourceTrust={record.sourceTrust} artifactLabel="record" />
+                {record.sourceTrust.disposition === "quarantined" && canUpdate ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={mutations.pending}
+                    onClick={() => mutations.promoteRecord()}
+                    className="h-6 px-2 text-xs"
+                  >
+                    Promote
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
+
             {isPrivateDatabase ? (
               <span className="inline-flex items-center gap-1 rounded border border-border px-2 py-0.5 text-xs text-muted-foreground">
                 <Lock className="size-3" aria-hidden="true" />
