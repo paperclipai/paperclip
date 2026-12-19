@@ -1,5 +1,5 @@
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { ChangeEvent, type ReactNode, useEffect, useId, useState } from "react";
 import { AgentObservabilitySettingsSection } from "../components/observability/AgentObservabilitySettings";
 import { useNavigate } from "react-router-dom";
@@ -14,6 +14,7 @@ import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useOptionalToastActions } from "../context/ToastContext";
 import { useCloudInstance } from "../hooks/useCloudInstance";
 import { useCompanyLifecycleAccess } from "../hooks/useCompanyLifecycleAccess";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { resolveCompanyArchiveDeparture } from "../lib/company-selection";
 import { cloudPortfolioManageUrl } from "../lib/cloudLinks";
 import { navigateTopLevel } from "@/lib/browserNavigation";
@@ -46,7 +47,8 @@ export function CompanySettings() {
     companies,
     selectedCompany,
     selectedCompanyId,
-    setSelectedCompanyId
+    setSelectedCompanyId,
+    loading: companiesLoading = false,
   } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
@@ -169,6 +171,12 @@ export function CompanySettings() {
   }
 
   const membersView = useQueryView(membersQuery);
+  const pageReady =
+    !companiesLoading &&
+    (!selectedCompanyId ||
+      !selectedCompany ||
+      (!membersQuery.isLoading && isQueryViewSettled(membersView.kind)));
+  usePageContentReady(pageReady);
   const memberOptions = (membersQuery.data?.members ?? [])
     .filter((member) => member.user?.id)
     .map((member) => (

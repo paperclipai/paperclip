@@ -110,7 +110,7 @@ export function CloudTrialExhaustedModal({
       void queryClient.invalidateQueries({ queryKey: queryKeys.cloudInference.status(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.issues.list(companyId) });
-      void queryClient.invalidateQueries({ queryKey: ["ai-connections", companyId] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
     },
     onError: (err) => {
       setErrorMessage(describeError(err).body);

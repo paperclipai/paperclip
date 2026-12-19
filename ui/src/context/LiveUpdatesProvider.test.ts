@@ -2475,6 +2475,58 @@ describe("activity toast attribution", () => {
     expect(toast?.body).toBe("System changed status to blocked");
     expect(toast?.actor).toBeUndefined();
   });
+  it("shows the agent name and top-right avatar for fast-response comments", () => {
+    const appearance = { schemaVersion: 1, characterVersion: "cap-v1", paletteId: "bubblegum-sky" };
+    const toast = build(new QueryClient(), "company", {
+      ...payload,
+      action: "issue.comment_added",
+      actorType: "agent",
+      actorId: "agent-1",
+      actorName: "Coder",
+      actorAppearance: appearance,
+      notificationDetails: {
+        commentId: "comment-fr",
+        bodySnippet: "I'll check where the toast screenshots are.",
+        origin: "fast_response",
+      },
+    }, viewer);
+    expect(toast).toMatchObject({
+      title: "Coder",
+      body: "I'll check where the toast screenshots are.",
+      actor: { type: "agent", id: "agent-1", name: "Coder", appearance },
+      actorPosition: "top-right",
+    });
+
+    const regular = build(new QueryClient(), "company", {
+      ...payload,
+      action: "issue.comment_added",
+      actorType: "agent",
+      actorId: "agent-1",
+      actorName: "Coder",
+      actorAppearance: appearance,
+      notificationDetails: { commentId: "comment-regular", bodySnippet: "Done." },
+    }, viewer);
+    expect(regular?.actorPosition).toBeUndefined();
+
+    const concierge = build(new QueryClient(), "company", {
+      ...payload,
+      action: "issue.comment_added",
+      actorType: "system",
+      actorId: "paperclip-fast-response",
+      actorName: undefined,
+      notificationDetails: {
+        commentId: "comment-concierge",
+        bodySnippet: "Concierge acknowledgement.",
+        origin: "fast_response",
+      },
+    }, viewer);
+    expect(concierge).toMatchObject({
+      title: "System",
+      body: "Concierge acknowledgement.",
+    });
+    expect(concierge?.actor).toBeUndefined();
+    expect(concierge?.actorPosition).toBeUndefined();
+  });
 });
 
 describe("task-list fan-out guards in LiveUpdatesProvider", () => {

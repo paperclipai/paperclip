@@ -115,6 +115,39 @@ async function filesystemFixture() {
   return { ...f, source, remote };
 }
 
+it("transfers only missing or changed skills when a retained Runner proves the full digest", async () => {
+  const { input, root } = await filesystemFixture();
+  input.retainedSession = true;
+  input.isolatedCodexSkills = undefined;
+  const context = input.runtimeContext!;
+  context.filesystemRoot = join(root, "remote");
+  const skill = context.source.skills[0]!;
+  const sha = (value: string) => createHash("sha256").update(value).digest("hex");
+  const digest = sha(JSON.stringify([{ path: "SKILL.md", sha256: sha("body"), mode: 0o444, size: 4 }]));
+  const target = join(context.filesystemRoot, "context", "skills", "0-" + digest.slice(0, 12));
+  skill.bundle = { ...skill.bundle, digest, fileCount: 1, totalBytes: 4 };
+  context.target.skills = [{ ...skill, bundle: { ...skill.bundle, rootPath: target } }];
+  mkdirSync(target, { recursive: true });
+  const file = join(target, "SKILL.md");
+  writeFileSync(file, "body", { mode: 0o444 });
+  const stage = vi.fn(async () => {});
+  input.stageDirectory = stage;
+  input.stageFile = vi.fn(async () => {});
+  await stageRemoteLaunchAssets(input);
+  expect(stage).toHaveBeenCalledTimes(1); // Instructions only.
+  chmodSync(file, 0o555);
+  await stageRemoteLaunchAssets(input);
+  expect(stage).toHaveBeenCalledTimes(3);
+  chmodSync(file, 0o644);
+  writeFileSync(file, "edit");
+  chmodSync(file, 0o444);
+  await stageRemoteLaunchAssets(input);
+  expect(stage).toHaveBeenCalledTimes(5);
+  rmSync(file);
+  await stageRemoteLaunchAssets(input);
+  expect(stage).toHaveBeenCalledTimes(7);
+});
+
 it.each(["ancestor", "home", "auth", "config"] as const)("rejects a retained credential destination link before copying: %s", async link => {
   const f = await filesystemFixture();
   writeFileSync(join(f.root, "codex-home", "auth.json"), "selected credential", { mode: 0o600 });
@@ -884,5 +917,56 @@ fs.mkdirSync = function (p, ...rest) {
     expect(diskFullError).toBeInstanceOf(Error);
     expect((diskFullError as NodeJS.ErrnoException).code).toBe("ENOSPC");
     expect((diskFullError as Error).message).toContain("no space left on device");
+  });
+
+  it("skips redundant install -d -m 0700 on codex-home after clearRemoteCodexSkills already validated it and tightens loose permissions to 0700", async () => {
+    const f = await filesystemFixture();
+    f.input.runner.allowConcurrentSyncOperations = true;
+    const remoteCodexHome = f.input.persistenceDirectories[0]!.targetPath!;
+    mkdirSync(remoteCodexHome, { recursive: true, mode: 0o755 });
+    chmodSync(remoteCodexHome, 0o755);
+    const executeSpy = vi.spyOn(f.input.runner, "execute");
+    await stageRemoteLaunchAssets(f.input);
+    const installDirCalls = executeSpy.mock.calls.filter(
+      ([req]) => req.command === "sh" && req.args?.some(arg => arg.includes("install -d -m 0700")),
+    );
+    expect(installDirCalls).toHaveLength(0);
+    expect(lstatSync(remoteCodexHome).mode & 0o777).toBe(0o700);
+  });
+
+  it("keeps recovery staging strictly sequential (config.toml before auth.json) even when allowConcurrentSyncOperations is true", async () => {
+    const f = await filesystemFixture();
+    f.input.scope = "recovery";
+    f.input.runner.allowConcurrentSyncOperations = true;
+    const configFailure = new Error("config_stage_failed");
+    const stagedFiles: string[] = [];
+    f.input.stageFile = vi.fn(async (asset) => {
+      stagedFiles.push(asset.targetPath);
+      if (asset.targetPath.endsWith("/config.toml")) throw configFailure;
+    });
+    await expect(stageRemoteLaunchAssets(f.input)).rejects.toBe(configFailure);
+    expect(stagedFiles).toEqual([join(f.input.persistenceDirectories[0]!.targetPath!, "config.toml")]);
+  });
+
+  it("stages auth.json and config.toml concurrently when allowConcurrentSyncOperations is true", async () => {
+    const f = fixture({ concurrent: true });
+    let arrived = 0;
+    let releasePair!: () => void;
+    const barrier = new Promise<void>(resolve => { releasePair = resolve; });
+    f.stageFile.mockImplementation(async (asset) => {
+      if (asset.targetPath.endsWith("/auth.json") || asset.targetPath.endsWith("/config.toml")) {
+        arrived += 1;
+        if (arrived === 2) releasePair();
+        await Promise.race([
+          barrier,
+          new Promise<never>((_resolve, reject) =>
+            setTimeout(() => reject(new Error("expected auth.json and config.toml to stage concurrently")), 1_000),
+          ),
+        ]);
+      }
+      f.calls.push(`file:${asset.targetPath}`);
+    });
+    await stageRemoteLaunchAssets(f.input);
+    expect(arrived).toBe(2);
   });
 });

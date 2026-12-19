@@ -14,6 +14,7 @@ import { notifyToolReviewChange } from "./tool-review-work-notifications.js";
 import { projectGitHubInteractionErrors } from "./tool-access/github-action-error-projection.js";
 import { normalizeEscapedLineBreaks } from "@paperclipai/shared/validators/text";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+import { decisionPrioritizationService } from "./decision-prioritization.js";
 import { hasGovernedPayload, historicalQuestionCondition } from "./issue-question-context.js";
 import {
   currentContinuationOrigins,
@@ -1843,6 +1844,14 @@ async function fetchCreatorAgentRoleById(
   return new Map(rows.map((row) => [row.id, row.role] as const));
 }
 
+const HUMAN_RESOLVED_INTERACTION_STATUSES = new Set([
+  "accepted",
+  "rejected",
+  "answered",
+  "responded",
+  "decided",
+]);
+
 async function emitInteractionResolvedTelemetry(
   db: Pick<Db, "select">,
   interaction: IssueThreadInteraction,
@@ -1851,6 +1860,23 @@ async function emitInteractionResolvedTelemetry(
     creatorRoleByAgentId?: ReadonlyMap<string, string | null>;
   },
 ) {
+  if (
+    interaction.resolvedByUserId &&
+    HUMAN_RESOLVED_INTERACTION_STATUSES.has(interaction.status) &&
+    typeof (db as Partial<Db>).transaction === "function"
+  ) {
+    void decisionPrioritizationService(db as Db)
+      .recordBehaviorForCard({
+        companyId: interaction.companyId,
+        userId: interaction.resolvedByUserId,
+        sourceKind: "issue_thread_interaction",
+        sourceId: interaction.id,
+        action: "resolved",
+        fallbackTitle: interaction.title,
+      })
+      .catch(() => {});
+  }
+
   const telemetryClient = getTelemetryClient();
   if (!telemetryClient) return;
 

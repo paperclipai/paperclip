@@ -15,7 +15,7 @@ const DesignSandboxTasks = lazy(() =>
   import("./DesignSandboxTasks").then((module) => ({ default: module.DesignSandboxTasks })),
 );
 import { issuesApi } from "../api/issues";
-import { agentsApi } from "../api/agents";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { heartbeatsApi } from "../api/heartbeats";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -277,8 +277,7 @@ function OrganizationIssues({
   }, []);
 
   const { data: agents } = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
 
@@ -370,8 +369,12 @@ function OrganizationIssues({
 
   const { data: issuePages, isFetchingNextPage, hasNextPage, fetchNextPage } = issuesQuery;
   const issuesView = useQueryView({ ...issuesQuery, ...(issuesQuery.isFetchNextPageError ? { error: null, status: "success" as const } : {}) });
-  // The task list is loaded once its first page of rows has rendered.
-  usePageContentReady(!selectedCompanyId || (issuesView.kind !== "loading" && issuesView.kind !== "reconnecting"));
+  const isFilterUpdating = Boolean(issuesQuery.isPlaceholderData);
+  usePageContentReady(
+    !selectedCompanyId
+      || (archiveView === "archived" && identitySettled && !userId)
+      || (issuesView.kind !== "loading" && issuesView.kind !== "reconnecting"),
+  );
   const issues = useMemo(() => mergeIssuePagesStable(issuePages?.pages ?? []) as Issue[], [issuePages]);
   const liveIssueIds = useMemo(() => collectLiveIssueIds(liveRuns, issues), [issues, liveRuns]);
   const hasMoreServerIssues = hasNextPage === true;
@@ -404,44 +407,58 @@ function OrganizationIssues({
   if (issuesView.kind === "error") return <QueryErrorState size="page" error={issuesView.error} action="load tasks" onRetry={issuesView.retry} retrying={issuesView.isFetching} />;
 
   return (
-    <IssuesList
-      key={archiveView === "archived" ? "archived" : undefined}
-      issues={issues ?? []}
-      getArchiveAction={getArchiveAction}
-      preloadTaskChats
-      pagedIssuesProvided
-      isLoading={issuesView.kind === "loading" || issuesView.kind === "reconnecting"}
-      isLoadingMoreIssues={isFetchingNextPage}
-      agents={agents}
-      projects={projects}
-      liveIssueIds={liveIssueIds}
-      viewStateKey="paperclip:issues-view"
-      rowPresentation={issuesPresentation.rowPresentation}
-      toolbarPresentation={issuesPresentation.toolbarPresentation}
-      issueLinkState={issueLinkState}
-      initialAssignees={searchParams.get("assignee") ? [searchParams.get("assignee")!] : undefined}
-      initialWorkspaces={initialWorkspaces.length > 0 ? initialWorkspaces : undefined}
-      initialStatuses={initialStatuses}
-      toolbarContext={toolbarContext}
-      initialSearch={syncedSearch}
-      onSearchChange={handleSearchChange}
-      enableAgentCreatedVisibilityFilter
-      routineTasksOnly={routineTasksOnly}
-      onRoutineTasksOnlyChange={handleRoutineTasksOnlyChange}
-      sort={sort}
-      onSortChange={handleSortChange}
-      onUpdatedBeforeChange={setUpdatedBefore}
-      updatedFilter={updatedFilter}
-      onUpdatedFilterChange={handleUpdatedFilterChange}
-      hasMoreIssues={hasMoreServerIssues && !issuesQuery.isFetchNextPageError}
-      onLoadMoreIssues={issuesQuery.isFetchNextPageError ? undefined : loadMoreServerIssues}
-      loadMoreIssuesError={issuesQuery.isFetchNextPageError ? issuesQuery.error : null}
-      onRetryLoadMoreIssues={loadMoreServerIssues}
-      onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
-      searchFilters={participantAgentId || workspaceIdFilter || originKind || includeBlockedBy || inboxArchive || updatedBefore ? {
-        participantAgentId, workspaceId: workspaceIdFilter, originKind, inboxArchive, updatedBefore,
-        ...(includeBlockedBy ? { includeBlockedBy: true } : {}),
-      } : undefined}
-    />
+    <div>
+      {isFilterUpdating ? (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="issues-filter-updating"
+          className="mb-2 text-xs text-muted-foreground"
+        >
+          Updating tasks…
+        </div>
+      ) : null}
+      <div aria-busy={isFilterUpdating || undefined}>
+        <IssuesList
+        key={archiveView === "archived" ? "archived" : undefined}
+        issues={issues ?? []}
+        getArchiveAction={getArchiveAction}
+        preloadTaskChats
+        pagedIssuesProvided
+        isLoading={issuesView.kind === "loading" || issuesView.kind === "reconnecting"}
+        isLoadingMoreIssues={isFetchingNextPage}
+        agents={agents}
+        projects={projects}
+        liveIssueIds={liveIssueIds}
+        viewStateKey="paperclip:issues-view"
+        rowPresentation={issuesPresentation.rowPresentation}
+        toolbarPresentation={issuesPresentation.toolbarPresentation}
+        issueLinkState={issueLinkState}
+        initialAssignees={searchParams.get("assignee") ? [searchParams.get("assignee")!] : undefined}
+        initialWorkspaces={initialWorkspaces.length > 0 ? initialWorkspaces : undefined}
+        initialStatuses={initialStatuses}
+        toolbarContext={toolbarContext}
+        initialSearch={syncedSearch}
+        onSearchChange={handleSearchChange}
+        enableAgentCreatedVisibilityFilter
+        routineTasksOnly={routineTasksOnly}
+        onRoutineTasksOnlyChange={handleRoutineTasksOnlyChange}
+        sort={sort}
+        onSortChange={handleSortChange}
+        onUpdatedBeforeChange={setUpdatedBefore}
+        updatedFilter={updatedFilter}
+        onUpdatedFilterChange={handleUpdatedFilterChange}
+        hasMoreIssues={hasMoreServerIssues && !issuesQuery.isFetchNextPageError}
+        onLoadMoreIssues={issuesQuery.isFetchNextPageError ? undefined : loadMoreServerIssues}
+        loadMoreIssuesError={issuesQuery.isFetchNextPageError ? issuesQuery.error : null}
+        onRetryLoadMoreIssues={loadMoreServerIssues}
+        onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
+        searchFilters={participantAgentId || workspaceIdFilter || originKind || includeBlockedBy || inboxArchive || updatedBefore ? {
+          participantAgentId, workspaceId: workspaceIdFilter, originKind, inboxArchive, updatedBefore,
+          ...(includeBlockedBy ? { includeBlockedBy: true } : {}),
+        } : undefined}
+        />
+      </div>
+    </div>
   );
 }

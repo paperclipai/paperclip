@@ -268,6 +268,15 @@ replaces that comment; inline-only reviews close any existing progress comment
 with a link to the finding. Coalesced PR requests share the main comment; issue
 and inline threads keep per-request responses.
 
+When a finding is eligible for an inline comment but its line and side are
+outside the available GitHub diff, Paperclip includes it in the review summary
+if summary publication is enabled. The inline comment toggle and minimum
+severity also apply to this fallback. A retry can omit fallback findings when
+the policy tightens. It only includes findings that were eligible at submission.
+Findings with valid locations still appear inline. For inline-only reviews,
+the reviewer must correct invalid locations for findings eligible for publication
+before submitting.
+
 The runner's final text stays inside the Paperclip task. If a run ends without
 a tool reply, Paperclip updates the working comment with a safe notice and a
 link to the task. A real question can link to its answer form in Paperclip.

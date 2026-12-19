@@ -300,6 +300,7 @@ import {
   readIssueCommentRunLogText,
   redactIssueComment,
 } from "./issue-comment-enrichment.js";
+import { conversationCommentLimit, recentReplyWindow, taskCommentLimit } from "./recent-comment-window.js";
 export { deriveIssueCommentRunLogAttribution, readIssueCommentRunLogText };
 import {
   DEFAULT_INSERT_CHUNK_ROWS,
@@ -2667,6 +2668,39 @@ function pendingFinalizeBlockerCondition(companyId: string, issueId: SQL, worksp
   )`;
 }
 
+function isDoneBlockerPendingFinalizeSql(companyId: string, issueId: SQL, workspaceId: SQL) {
+  return sql`${workspaceId} is not null and exists (
+    select 1
+    from (values (${workspaceId})) candidate(workspace_id)
+    left join lateral (
+      select started_at, created_at from (
+        select id, phase, status, started_at, created_at from workspace_operations
+        where company_id = ${companyId}::uuid
+          and execution_workspace_id = candidate.workspace_id
+        order by started_at desc offset 0
+      ) workspace_history
+      where phase = 'workspace_finalize' and status = 'succeeded'
+      order by started_at desc, created_at desc, id desc limit 1
+    ) finalized on true
+    left join lateral (
+      select phase, status, started_at, created_at from workspace_operations
+      where company_id = ${companyId}::uuid
+        and execution_workspace_id = candidate.workspace_id and issue_id is null
+      order by started_at desc, created_at desc, id desc limit 1
+    ) legacy on true
+    cross join lateral (
+      select
+        finalized.started_at as finalized_at,
+        finalized.created_at as finalized_created_at,
+        legacy.phase,
+        legacy.status,
+        legacy.started_at,
+        legacy.created_at
+    ) blocker_workspace_facts
+    where ${pendingFinalizeBlockerCondition(companyId, issueId, workspaceId)}
+  )`;
+}
+
 async function listPendingFinalizeBlockerIssueIds(
   dbOrTx: Pick<Db, "select">,
   companyId: string,
@@ -4254,8 +4288,16 @@ export type PreloadedBlockerAttentionFacts = {
   agents?: readonly IssueBlockerAttentionAgentRow[];
 };
 
+export type PreloadedBlockerAttentionGraph =
+  | { status: "loaded"; edges: Array<IssueBlockerAttentionQueryRow & { pendingFinalize: boolean }> }
+  | { status: "capped" };
+
 export type ListBlockerAttentionOptions = {
   preloaded?: PreloadedBlockerAttentionFacts;
+  /** Optional single-query recursive graph result already preloaded for `roots` in the same read pass. */
+  preloadedGraph?: PreloadedBlockerAttentionGraph;
+  /** Escape hatch to go straight to the canonical depth-by-depth BFS loop (e.g. after cap fallback or in parity tests). */
+  disableRecursiveFastPath?: boolean;
 };
 
 function literalPositiveIntLimit(value: number): number {
@@ -4748,6 +4790,277 @@ async function listIssueBlockerAttentionMap(
   return (await readIssueBlockerAttentionBatch(dbOrTx, companyId, issueRows, options)).attention;
 }
 
+type RecursiveBlockerGraphEdgeRow = IssueBlockerAttentionQueryRow & {
+  pendingFinalize: boolean;
+  capped: boolean;
+};
+
+/**
+ * Single-round-trip `WITH RECURSIVE` traversal of the bounded blocker graph
+ * (explicit `blocks` relations + open non-hidden child tasks up to
+ * `BLOCKER_ATTENTION_MAX_DEPTH`), evaluating `pendingFinalizeBlockerCondition`
+ * in Postgres for `done` workspace blockers so already-finalized blockers are
+ * never sent over the wire or expanded.
+ *
+ * Bounds both `bounded_walk` (to `remainingNodeBudget + 1`, never > 2,001 rows)
+ * and `raw_edges` (to `maxEdges + 1` = 4,001 rows) BEFORE deduplication/sorting,
+ * short-circuiting edge expansion and sorting to zero work whenever the walk
+ * caps out. Returns `null` when capped so callers fall back to the canonical
+ * depth-by-depth BFS loop with exact per-root truncation order.
+ */
+async function readBlockerGraphSingleQuery(
+  dbOrTx: { execute: <T>(query: ReturnType<typeof sql>) => Promise<T[]> },
+  companyId: string,
+  rootIds: string[],
+  existingNodeIds?: ReadonlySet<string>,
+): Promise<Array<IssueBlockerAttentionQueryRow & { pendingFinalize: boolean }> | null> {
+  const baseNodeCount = existingNodeIds ? existingNodeIds.size : rootIds.length;
+  if (rootIds.length === 0 || baseNodeCount >= BLOCKER_ATTENTION_MAX_NODES) return null;
+  const maxEdges = BLOCKER_ATTENTION_MAX_NODES * 2;
+  // Cap `(node_id, depth)` rows strictly to the remaining node budget plus
+  // `rootIds.length` (at most `BLOCKER_ATTENTION_MAX_NODES + 1` = 2,001 rows)
+  // so dense or cyclic graphs bail out quickly into the canonical fallback
+  // instead of re-expanding nodes across all 8 depths.
+  const remainingNodes = BLOCKER_ATTENTION_MAX_NODES - baseNodeCount;
+  const walkRowCap = Math.min(BLOCKER_ATTENTION_MAX_NODES, rootIds.length + remainingNodes) + 1;
+  const rows = await dbOrTx.execute<RecursiveBlockerGraphEdgeRow>(sql`
+    with recursive
+    admitted_roots(id) as (
+      select unnest(${sql.param(rootIds)}::uuid[])
+    ),
+    walk(node_id, depth) as (
+      select id, 0 as depth from admitted_roots
+      union
+      select next_edge.blocker_id, w.depth + 1
+      from walk w
+      cross join lateral (
+        select blocker_id
+        from (
+          -- All 3 branches are pairwise disjoint (open explicit vs done explicit vs
+          -- child-only not already linked by an explicit blocks relation), so
+          -- UNION ALL streams lazily and stops at walkRowCap without evaluating
+          -- isDoneBlockerPendingFinalizeSql when open blockers already fill the cap.
+          (
+            select bi.id as blocker_id
+            from ${issueRelations} ir
+            inner join ${issues} bi
+              on bi.id = ir.issue_id
+              and bi.company_id = ${companyId}::uuid
+            where ir.company_id = ${companyId}::uuid
+              and ir.type = 'blocks'
+              and ir.related_issue_id = w.node_id
+              and bi.id <> w.node_id
+              and bi.status <> 'done'
+            limit ${sql.raw(String(walkRowCap))}
+          )
+          union all
+          (
+            select child.id as blocker_id
+            from ${issues} child
+            where child.company_id = ${companyId}::uuid
+              and child.parent_id = w.node_id
+              and child.id <> w.node_id
+              and ${openChildBlockerCondition("child")}
+              and not exists (
+                select 1
+                from ${issueRelations} ir_dup
+                where ir_dup.company_id = ${companyId}::uuid
+                  and ir_dup.type = 'blocks'
+                  and ir_dup.related_issue_id = w.node_id
+                  and ir_dup.issue_id = child.id
+              )
+            limit ${sql.raw(String(walkRowCap))}
+          )
+          union all
+          (
+            select bi.id as blocker_id
+            from ${issueRelations} ir
+            inner join ${issues} bi
+              on bi.id = ir.issue_id
+              and bi.company_id = ${companyId}::uuid
+            where ir.company_id = ${companyId}::uuid
+              and ir.type = 'blocks'
+              and ir.related_issue_id = w.node_id
+              and bi.id <> w.node_id
+              and bi.status = 'done'
+              and ${isDoneBlockerPendingFinalizeSql(companyId, sql`bi.id`, sql`bi.execution_workspace_id`)}
+            limit ${sql.raw(String(walkRowCap))}
+          )
+        ) step_edges
+        limit ${sql.raw(String(walkRowCap))}
+      ) next_edge
+      where w.depth < ${sql.raw(String(BLOCKER_ATTENTION_MAX_DEPTH))}
+    ),
+    bounded_walk as materialized (
+      select node_id, depth
+      from walk
+      limit ${sql.raw(String(walkRowCap))}
+    ),
+    walk_status as materialized (
+      select (count(*) >= ${sql.raw(String(walkRowCap))}) as capped
+      from bounded_walk
+    ),
+    reachable_nodes as materialized (
+      select distinct bw.node_id
+      from bounded_walk bw
+      where not (select capped from walk_status)
+    ),
+    expandable_nodes as materialized (
+      select distinct bw.node_id
+      from bounded_walk bw
+      where bw.depth < ${sql.raw(String(BLOCKER_ATTENTION_MAX_DEPTH))}
+        and not (select capped from walk_status)
+    ),
+    bounded_raw_edges as materialized (
+      select *
+      from (
+        select
+          ir.related_issue_id as "issueId",
+          bi.id as "blockerIssueId",
+          bi.id as "id",
+          bi.company_id as "companyId",
+          bi.parent_id as "parentId",
+          bi.identifier as "identifier",
+          bi.title as "title",
+          bi.status as "status",
+          bi.execution_run_id as "executionRunId",
+          bi.execution_workspace_id as "executionWorkspaceId",
+          bi.assignee_agent_id as "assigneeAgentId",
+          bi.assignee_user_id as "assigneeUserId",
+          (bi.status = 'done') as "pendingFinalize",
+          0 as "edgeKind"
+        from expandable_nodes en
+        inner join ${issueRelations} ir
+          on ir.company_id = ${companyId}::uuid
+          and ir.type = 'blocks'
+          and ir.related_issue_id = en.node_id
+        inner join ${issues} bi
+          on bi.id = ir.issue_id
+          and bi.company_id = ${companyId}::uuid
+        inner join reachable_nodes rn
+          on rn.node_id = bi.id
+        where bi.status <> 'done'
+          or bi.execution_workspace_id is not null
+        union all
+        select
+          child.parent_id as "issueId",
+          child.id as "blockerIssueId",
+          child.id as "id",
+          child.company_id as "companyId",
+          child.parent_id as "parentId",
+          child.identifier as "identifier",
+          child.title as "title",
+          child.status as "status",
+          child.execution_run_id as "executionRunId",
+          child.execution_workspace_id as "executionWorkspaceId",
+          child.assignee_agent_id as "assigneeAgentId",
+          child.assignee_user_id as "assigneeUserId",
+          false as "pendingFinalize",
+          1 as "edgeKind"
+        from expandable_nodes en
+        inner join ${issues} child
+          on child.company_id = ${companyId}::uuid
+          and child.parent_id = en.node_id
+          and ${openChildBlockerCondition("child")}
+      ) raw_edges
+      limit ${sql.raw(String(maxEdges + 1))}
+    ),
+    edge_status as materialized (
+      select ((select capped from walk_status) or count(*) > ${sql.raw(String(maxEdges))}) as capped
+      from bounded_raw_edges
+    ),
+    deduped_edges as (
+      select distinct on ("issueId", "blockerIssueId")
+        "issueId",
+        "blockerIssueId",
+        "id",
+        "companyId",
+        "parentId",
+        "identifier",
+        "title",
+        "status",
+        "executionRunId",
+        "executionWorkspaceId",
+        "assigneeAgentId",
+        "assigneeUserId",
+        "pendingFinalize",
+        "edgeKind"
+      from bounded_raw_edges
+      where not (select capped from edge_status)
+      order by "issueId", "blockerIssueId", "edgeKind" asc
+    )
+    (
+      select
+        e."issueId",
+        e."blockerIssueId",
+        e."id",
+        e."companyId",
+        e."parentId",
+        e."identifier",
+        e."title",
+        e."status",
+        e."executionRunId",
+        e."executionWorkspaceId",
+        e."assigneeAgentId",
+        e."assigneeUserId",
+        e."pendingFinalize",
+        false as "capped"
+      from deduped_edges e
+      order by e."edgeKind" asc, case when e."status" <> 'done' then 0 else 1 end, e."blockerIssueId" asc, e."issueId" asc
+    )
+    union all
+    (
+      select
+        null::uuid as "issueId",
+        null::uuid as "blockerIssueId",
+        null::uuid as "id",
+        null::uuid as "companyId",
+        null::uuid as "parentId",
+        null::text as "identifier",
+        null::text as "title",
+        null::text as "status",
+        null::uuid as "executionRunId",
+        null::uuid as "executionWorkspaceId",
+        null::uuid as "assigneeAgentId",
+        null::text as "assigneeUserId",
+        false as "pendingFinalize",
+        true as "capped"
+      where (select capped from edge_status)
+    )
+  `);
+  if (rows.length >= maxEdges || rows.some((row) => row.capped)) {
+    return null;
+  }
+  const distinctNodeIds = new Set<string>(existingNodeIds ?? rootIds);
+  for (const id of rootIds) distinctNodeIds.add(id);
+  for (const row of rows) {
+    distinctNodeIds.add(row.blockerIssueId);
+    if (distinctNodeIds.size >= BLOCKER_ATTENTION_MAX_NODES) {
+      return null;
+    }
+  }
+  return rows;
+}
+
+export async function preloadBlockerAttentionGraph(
+  dbOrTx: unknown,
+  companyId: string,
+  roots: ReadonlyArray<Pick<IssueBlockerAttentionInputNode, "id" | "companyId" | "status">>,
+): Promise<PreloadedBlockerAttentionGraph | undefined> {
+  if (!dbOrTx || typeof (dbOrTx as { execute?: unknown }).execute !== "function") return undefined;
+  const blockedRootIds = roots
+    .filter((row) => row.companyId === companyId && row.status === "blocked")
+    .map((row) => row.id);
+  if (blockedRootIds.length === 0) return { status: "loaded", edges: [] };
+  if (blockedRootIds.length >= BLOCKER_ATTENTION_MAX_NODES) return { status: "capped" };
+  const edges = await readBlockerGraphSingleQuery(
+    dbOrTx as { execute: <T>(query: ReturnType<typeof sql>) => Promise<T[]> },
+    companyId,
+    blockedRootIds,
+  );
+  return edges === null ? { status: "capped" } : { status: "loaded", edges };
+}
+
 async function readIssueBlockerAttentionBatch(
   dbOrTx: any,
   companyId: string,
@@ -4812,6 +5125,69 @@ async function readIssueBlockerAttentionBatch(
   const queried = new Set<string>();
   const pendingFinalizeBlockerIssueIds = new Set<string>();
   const checkedDoneBlockerIds = new Set<string>();
+  const recursiveFastEdges =
+    !options?.disableRecursiveFastPath && graphRoots.length > 0
+      ? options?.preloadedGraph !== undefined
+        ? options.preloadedGraph.status === "loaded"
+          ? options.preloadedGraph.edges
+          : null
+        : typeof dbOrTx.execute === "function"
+          ? await readBlockerGraphSingleQuery(
+              dbOrTx,
+              companyId,
+              graphRoots.map((root) => root.id),
+              new Set(nodesById.keys()),
+            )
+          : null
+      : null;
+  if (recursiveFastEdges !== null) {
+    fetchedRows = recursiveFastEdges.length;
+    for (const row of recursiveFastEdges) {
+      if (!row.issueId) continue;
+      if (row.pendingFinalize) pendingFinalizeBlockerIssueIds.add(row.blockerIssueId);
+      observedNodes.set(row.blockerIssueId, row);
+      const observed = observedChildrenByParent.get(row.issueId) ?? new Set<string>();
+      observed.add(row.blockerIssueId);
+      observedChildrenByParent.set(row.issueId, observed);
+      if (!nodesById.has(row.blockerIssueId)) {
+        nodesById.set(row.blockerIssueId, {
+          id: row.blockerIssueId,
+          companyId: row.companyId,
+          parentId: row.parentId,
+          identifier: row.identifier,
+          title: row.title,
+          status: row.status,
+          executionRunId: row.executionRunId,
+          assigneeAgentId: row.assigneeAgentId,
+          assigneeUserId: row.assigneeUserId,
+        });
+      }
+      const edges = edgesByIssueId.get(row.issueId) ?? [];
+      if (edges.some((edge) => edge.blockerIssueId === row.blockerIssueId)) continue;
+      edges.push({ issueId: row.issueId, blockerIssueId: row.blockerIssueId });
+      edgesByIssueId.set(row.issueId, edges);
+      edgeCount += 1;
+    }
+    for (let depth = 0; depth < BLOCKER_ATTENTION_MAX_DEPTH; depth += 1) {
+      let anyActive = false;
+      for (const traversal of traversals.values()) {
+        if (traversal.truncated || traversal.frontier.length === 0) continue;
+        anyActive = true;
+        const nextFrontier = new Set<string>();
+        for (const id of traversal.frontier) {
+          traversal.expanded.add(id);
+          for (const edge of edgesByIssueId.get(id) ?? []) {
+            if (traversal.nodes.has(edge.blockerIssueId) || !nodesById.has(edge.blockerIssueId)) continue;
+            traversal.nodes.add(edge.blockerIssueId);
+            nextFrontier.add(edge.blockerIssueId);
+          }
+        }
+        traversal.truncated = traversal.nodes.size > BLOCKER_ATTENTION_MAX_NODES;
+        traversal.frontier = traversal.truncated ? [] : [...nextFrontier];
+      }
+      if (!anyActive) break;
+    }
+  } else {
   const checkPendingFinalizeRows = async (rows: IssueBlockerAttentionQueryRow[]) => {
     const uncheckedPairs = rows.flatMap((row) => {
       if (row.status !== "done" || !row.executionWorkspaceId || checkedDoneBlockerIds.has(row.blockerIssueId)) {
@@ -5022,6 +5398,7 @@ async function readIssueBlockerAttentionBatch(
       traversal.truncated = traversal.nodes.size > BLOCKER_ATTENTION_MAX_NODES;
       traversal.frontier = traversal.truncated ? [] : [...nextFrontier];
     }
+  }
   }
   for (const traversal of traversals.values()) {
     if (traversal.frontier.length > 0) traversal.truncated = true;
@@ -7866,23 +8243,30 @@ export function issueService(db: Db) {
     return enriched;
   }
 
+  const issueReadAccessContextColumns = {
+    id: issues.id,
+    companyId: issues.companyId,
+    identifier: issues.identifier,
+    projectId: issues.projectId,
+    parentId: issues.parentId,
+    assigneeAgentId: issues.assigneeAgentId,
+    assigneeUserId: issues.assigneeUserId,
+    status: issues.status,
+    updatedAt: issues.updatedAt,
+    lastStatusDecisionId: issues.lastStatusDecisionId,
+    statusVersion: issues.statusVersion,
+    originKind: issues.originKind,
+    originId: issues.originId,
+    responsibleUserId: issues.responsibleUserId,
+    executionPolicy: issues.executionPolicy,
+    executionWorkspaceId: issues.executionWorkspaceId,
+    conversationAgentId: issues.conversationAgentId,
+    conversationUserId: issues.conversationUserId,
+  };
+
   async function getIssueReadAccessContextByUuid(id: string) {
     return retryIdempotentDatabaseOperation(() => db
-      .select({
-        id: issues.id,
-        companyId: issues.companyId,
-        identifier: issues.identifier,
-        projectId: issues.projectId,
-        parentId: issues.parentId,
-        assigneeAgentId: issues.assigneeAgentId,
-        assigneeUserId: issues.assigneeUserId,
-        status: issues.status,
-        originKind: issues.originKind,
-        originId: issues.originId,
-        responsibleUserId: issues.responsibleUserId,
-        executionWorkspaceId: issues.executionWorkspaceId,
-        conversationAgentId: issues.conversationAgentId,
-      })
+      .select(issueReadAccessContextColumns)
       .from(issues)
       .where(eq(issues.id, id))
       .then((rows) => rows[0] ?? null));
@@ -7890,21 +8274,7 @@ export function issueService(db: Db) {
 
   async function getIssueReadAccessContextByIdentifier(identifier: string) {
     return retryIdempotentDatabaseOperation(() => db
-      .select({
-        id: issues.id,
-        companyId: issues.companyId,
-        identifier: issues.identifier,
-        projectId: issues.projectId,
-        parentId: issues.parentId,
-        assigneeAgentId: issues.assigneeAgentId,
-        assigneeUserId: issues.assigneeUserId,
-        status: issues.status,
-        originKind: issues.originKind,
-        originId: issues.originId,
-        responsibleUserId: issues.responsibleUserId,
-        executionWorkspaceId: issues.executionWorkspaceId,
-        conversationAgentId: issues.conversationAgentId,
-      })
+      .select(issueReadAccessContextColumns)
       .from(issues)
       .where(eq(issues.identifier, identifier.toUpperCase()))
       .then((rows) => rows[0] ?? null));
@@ -8143,8 +8513,12 @@ export function issueService(db: Db) {
     });
   }
 
-  async function assertAssignableUser(companyId: string, userId: string) {
-    const membership = await db
+  async function assertAssignableUser(
+    companyId: string,
+    userId: string,
+    dbOrTx: DbReader = db,
+  ) {
+    const membership = await dbOrTx
       .select({ id: companyMemberships.id })
       .from(companyMemberships)
       .where(
@@ -11539,7 +11913,7 @@ export function issueService(db: Db) {
       });
       issueData.title = resolvedTitle;
       const isolatedWorkspacesEnabled = (
-        await instanceSettings.getExperimental()
+        await instanceSettings.getExperimental({ db: dbOrTx })
       ).enableIsolatedWorkspaces;
       if (!isolatedWorkspacesEnabled) {
         delete issueData.executionWorkspaceId;
@@ -11556,12 +11930,12 @@ export function issueService(db: Db) {
         throw unprocessable("Non-conversation issues cannot have scope 'chat'");
       }
       if (data.assigneeAgentId) {
-        await assertAssignableAgent(db, companyId, data.assigneeAgentId, {
+        await assertAssignableAgent(dbOrTx as Db, companyId, data.assigneeAgentId, {
           kind: "work",
         });
       }
       if (data.assigneeUserId) {
-        await assertAssignableUser(companyId, data.assigneeUserId);
+        await assertAssignableUser(companyId, data.assigneeUserId, dbOrTx);
       }
       if (
         data.status === "in_progress" &&
@@ -11847,7 +12221,7 @@ export function issueService(db: Db) {
           : { type: "agent", agentId: issueData.createdByAgentId ?? issueData.assigneeAgentId, companyId });
         let workspaceIntent: TaskWorkspaceIntent | null = null;
         if (workspaceSelection && (workspaceSelectionSource === "explicit" || !inheritedWorkspaceSelection)) {
-          const projection = await executionWorkspaceService(db).validateSelection({ companyId,
+          const projection = await executionWorkspaceService(tx as unknown as Db).validateSelection({ companyId,
             actor: workspaceActor,
             selection: workspaceSelection, parentIssueId: issueData.parentId,
             taskCreation: { parentIssueId: issueData.parentId, projectId: issueData.projectId,
@@ -11938,7 +12312,7 @@ export function issueService(db: Db) {
             isolatedWorkspacesEnabled,
             existingExecutionWorkspaceSettings: executionWorkspaceSettings,
             resolveSourceWorkspaceStrategy: (input, reader) =>
-              executionWorkspaceService(db).resolveSourceWorkspaceStrategy(input, reader),
+              executionWorkspaceService(tx as unknown as Db).resolveSourceWorkspaceStrategy(input, reader),
           });
           projectWorkspaceId = derived.projectWorkspaceId;
           if (derived.workspaceSelection) workspaceIntent = derived.workspaceSelection;
@@ -11948,7 +12322,7 @@ export function issueService(db: Db) {
             .innerJoin(projects, eq(projects.id, projectWorkspaces.projectId))
             .where(and(eq(projectWorkspaces.id, projectWorkspaceId), eq(projectWorkspaces.companyId, companyId), await projectReadSqlCondition(tx, workspaceActor)));
           if (!readableSource) throw notFound("Workspace source is unavailable or inaccessible");
-          await executionWorkspaceService(db).resolveSourceWorkspaceStrategy({ companyId,
+          await executionWorkspaceService(tx as unknown as Db).resolveSourceWorkspaceStrategy({ companyId,
             assigneeAgentId: issueData.assigneeAgentId, assigneeAdapterOverrides: issueData.assigneeAdapterOverrides,
             executionWorkspaceSettings, executionWorkspacePolicy: readableSource.executionWorkspacePolicy, sourceWorkspaceId: projectWorkspaceId,
             typedSelection: Boolean(workspaceIntent), projectId: issueData.projectId, executionPolicy: issueData.executionPolicy }, tx);
@@ -12832,7 +13206,7 @@ export function issueService(db: Db) {
         }
       }
       const isolatedWorkspacesEnabled = (
-        await instanceSettings.getExperimental()
+        await instanceSettings.getExperimental({ db: dbOrTx })
       ).enableIsolatedWorkspaces;
       if (options.bindRuntimeSharedWorkspace) {
         const workspaceId = issueData.executionWorkspaceId ?? existing.executionWorkspaceId;
@@ -12971,6 +13345,7 @@ export function issueService(db: Db) {
         await assertAssignableUser(
           existing.companyId,
           issueData.assigneeUserId,
+          dbOrTx,
         );
       }
       let nextProjectId =
@@ -13002,8 +13377,8 @@ export function issueService(db: Db) {
           ? { ...nextExecutionWorkspaceSettings }
           : null;
       }
-      if (nextProjectWorkspaceId) await assertValidProjectWorkspace(existing.companyId, null, nextProjectWorkspaceId);
-      if (nextExecutionWorkspaceId) await assertValidExecutionWorkspace(existing.companyId, null, nextExecutionWorkspaceId);
+      if (nextProjectWorkspaceId) await assertValidProjectWorkspace(existing.companyId, null, nextProjectWorkspaceId, dbOrTx);
+      if (nextExecutionWorkspaceId) await assertValidExecutionWorkspace(existing.companyId, null, nextExecutionWorkspaceId, dbOrTx);
       if (
         isolatedWorkspacesEnabled &&
         issueData.executionWorkspaceSettings !== undefined
@@ -13160,7 +13535,7 @@ export function issueService(db: Db) {
           issueData.executionWorkspacePreference !== undefined ||
           issueData.executionWorkspaceSettings !== undefined;
         if (explicitWorkspaceFieldsChanged) {
-          Object.assign(patch, await executionWorkspaceService(db).prepareTaskWorkspaceUpdate({
+          Object.assign(patch, await executionWorkspaceService(tx as unknown as Db).prepareTaskWorkspaceUpdate({
             companyId: receiptExisting.companyId, issueId: receiptExisting.id, patch,
           }, tx));
         }
@@ -13247,7 +13622,7 @@ export function issueService(db: Db) {
         if (effectiveNextProjectId !== receiptExisting.projectId && !explicitWorkspaceFieldsChanged) {
           Object.assign(
             patch,
-            await executionWorkspaceService(db).reconcileProjectWorkspaceForProjectMove(
+            await executionWorkspaceService(tx as unknown as Db).reconcileProjectWorkspaceForProjectMove(
               {
                 companyId: receiptExisting.companyId,
                 task: receiptExisting,
@@ -13479,7 +13854,7 @@ export function issueService(db: Db) {
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
         if (explicitWorkspaceFieldsChanged && workspaceSelectionActor && updated.workspaceBindingRevision !== receiptExisting.workspaceBindingRevision) {
-          await executionWorkspaceService(db).assertTaskWorkspaceUpdateAccess({
+          await executionWorkspaceService(tx as unknown as Db).assertTaskWorkspaceUpdateAccess({
             task: updated, actor: workspaceSelectionActor,
           }, tx);
         }
@@ -14987,14 +15362,14 @@ export function issueService(db: Db) {
           .from(issueComments)
           .where(baseCondition)
           .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
-          .limit(21);
-        const comments = await enrichIssueComments(recent.slice(0, 20));
+          .limit(conversationCommentLimit);
+        const comments = await enrichIssueComments(recentReplyWindow(recent, true));
         return {
           conversation: true as const,
           comments,
           latestCommentId: comments[0]?.id ?? null,
           oldestCommentId: comments.at(-1)?.id ?? null,
-          hasMore: recent.length > 20,
+          hasMore: recent.length > comments.length,
         };
       }
 
@@ -15011,7 +15386,7 @@ export function issueService(db: Db) {
           .from(issueComments)
           .where(baseCondition)
           .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
-          .limit(7),
+          .limit(taskCommentLimit),
         db
           .select()
           .from(issueComments)
@@ -15029,7 +15404,7 @@ export function issueService(db: Db) {
       ]);
       const dedupedRaw = [
         ...new Map(
-          [...firstInstruction, ...human, ...recent.slice(0, 4)].map((comment) => [comment.id, comment]),
+          [...firstInstruction, ...human, ...recentReplyWindow(recent, false)].map((comment) => [comment.id, comment]),
         ).values(),
       ];
       const comments = await enrichIssueComments(dedupedRaw);
@@ -15038,7 +15413,7 @@ export function issueService(db: Db) {
         conversation: false as const,
         comments,
         latestCommentId: recent[0]?.id ?? null,
-        hasMore: recent.slice(4).some((comment) => !included.has(comment.id)),
+        hasMore: recent.some((comment) => !included.has(comment.id)),
       };
     },
 

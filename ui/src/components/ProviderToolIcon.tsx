@@ -1,6 +1,6 @@
 import { createContext, useContext, useMemo, useState, type ComponentType, type ReactNode, type SVGProps } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { pickMcpIcon, sanitizeMcpIconSrc, type McpIcon, type ProviderToolIconEntry } from "@paperclipai/shared";
+import { directAppDisplayName, pickMcpIcon, sanitizeMcpIconSrc, type McpIcon, type ProviderToolIconEntry } from "@paperclipai/shared";
 import { toolsApi } from "@/api/tools";
 import { queryKeys } from "@/lib/queryKeys";
 import { useResolvedTheme } from "@/context/ThemeContext";
@@ -69,7 +69,9 @@ export type ProviderToolIconLookup = (rawName: string | null | undefined) => Mcp
 
 export function providerToolIconLookup(entries: readonly ProviderToolIconEntry[]): ProviderToolIconLookup {
   const byName = new Map(entries.map((entry) => [entry.gatewayToolName.toLowerCase(), entry.icons]));
-  const byNativeName = new Map(entries.flatMap((entry) => entry.nativeToolName ? [[entry.nativeToolName, entry.icons] as const] : []));
+  // nativeToolNameIn stops at the stable hash before a live revision suffix.
+  const byNativeName = new Map(entries.flatMap((entry) => entry.nativeToolName
+    ? [[entry.nativeToolName, entry.icons] as const, [directAppDisplayName(entry.nativeToolName), entry.icons] as const] : []));
   return (rawName) => {
     const name = gatewayToolNameIn(rawName);
     if (!name) {

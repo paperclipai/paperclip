@@ -11,7 +11,7 @@ import { Link } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { dashboardApi } from "../api/dashboard";
 import { activityApi } from "../api/activity";
-import { accessApi } from "../api/access";
+import { companyUserDirectoryQueryOptions } from "../lib/companyUserDirectoryQuery";
 import { heartbeatsApi } from "../api/heartbeats";
 import { issuesApi } from "../api/issues";
 import { agentsApi } from "../api/agents";
@@ -41,7 +41,6 @@ import { Button } from "@/components/ui/button";
 import { InlineBanner } from "../components/InlineBanner";
 import type { Agent, CompactIssue, Issue, IssueSummary } from "@paperclipai/shared";
 import { PluginSlotOutlet } from "@/plugins/slots";
-import { SmokeLabDashboardCard } from "../components/SmokeLabDashboardCard";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
@@ -49,6 +48,7 @@ const DASHBOARD_ACTIVITY_LIMIT = 10;
 const DASHBOARD_RECENT_TASK_LIMIT = 10;
 const DASHBOARD_VISIBLE_AGENT_CARDS = 4;
 const DASHBOARD_FOLLOWER_LIVE_RUNS_WAIT_MS = 250;
+const DASHBOARD_HOT_PATH_STALE_MS = 30_000;
 const EMPTY_ISSUE_IDS: string[] = [];
 
 type SummaryBatchQueryOptions = {
@@ -225,6 +225,8 @@ export function Dashboard() {
     queryKey: dashboardQueryKey,
     queryFn: () => dashboardApi.summary(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: DASHBOARD_HOT_PATH_STALE_MS,
+    refetchOnWindowFocus: false,
   });
   const { data, isLoading, dataUpdatedAt: dashboardUpdatedAt } = dashboardQuery;
   const dashboardView = useQueryView(dashboardQuery);
@@ -317,6 +319,8 @@ export function Dashboard() {
     queryKey: activityQueryKey,
     queryFn: () => activityApi.list(selectedCompanyId!, { limit: DASHBOARD_ACTIVITY_LIMIT }),
     enabled: !!selectedCompanyId,
+    staleTime: DASHBOARD_HOT_PATH_STALE_MS,
+    refetchOnWindowFocus: false,
   });
   usePublishSharedQueryData(sharedActivity, activity, activityUpdatedAt);
 
@@ -387,11 +391,7 @@ export function Dashboard() {
     enabled: !!selectedCompanyId,
   });
 
-  const { data: companyMembers } = useQuery({
-    queryKey: queryKeys.access.companyUserDirectory(selectedCompanyId!),
-    queryFn: () => accessApi.listUserDirectory(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
-  });
+  const { data: companyMembers } = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId));
 
   const userProfileMap = useMemo(
     () => buildCompanyUserProfileMap(companyMembers?.users),
@@ -679,8 +679,6 @@ export function Dashboard() {
               }
             />
           </div>
-
-          <SmokeLabDashboardCard companyId={selectedCompanyId!} />
 
           <div className={cn("grid grid-cols-1 gap-4 sm:grid-cols-2", SHOW_TASK_PRIORITY_UI ? "lg:grid-cols-4" : "lg:grid-cols-3")}>
             <ChartCard title="Run Activity" subtitle="Last 14 days">

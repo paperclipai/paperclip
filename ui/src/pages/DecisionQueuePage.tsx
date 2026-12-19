@@ -5,13 +5,14 @@ import { Check, Loader2, Settings2, X } from "lucide-react";
 import type { Agent, AttentionItem } from "@paperclipai/shared";
 import { useParams } from "@/lib/router";
 import { attentionApi } from "../api/attention";
-import { agentsApi } from "../api/agents";
 import { authApi } from "../api/auth";
 import { decisionQueuesApi } from "../api/decisionQueues";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useToastActions } from "../context/ToastContext";
 import { useInboxDismissals } from "../hooks/useInboxBadge";
+import { usePageContentReady } from "../hooks/usePageContentReady";
+import { companyAgentsQuery } from "../lib/company-agents-query";
 import { queryKeys } from "../lib/queryKeys";
 import { attentionObligationEvidence, foldAttentionObligations } from "../lib/attention-obligations";
 import {
@@ -40,7 +41,7 @@ import {
 } from "../lib/attention";
 import { cn } from "../lib/utils";
 import { PageSkeleton } from "../components/PageSkeleton";
-import { QueryErrorState, useQueryView } from "../components/QueryView";
+import { QueryErrorState, isQueryViewSettled, useQueryView } from "../components/QueryView";
 import { describeError } from "../api/errors";
 import { AttentionQueueRow } from "../components/AttentionQueueRow";
 import { DecisionsToolbar } from "../components/DecisionsToolbar";
@@ -76,7 +77,10 @@ export function DecisionQueuePage() {
 
   // Toolbar preferences (persisted to localStorage, shared with the desk).
   const [groupBy, setGroupBy] = useState<AttentionGroupBy>(() => loadAttentionGroupBy());
-  const [sortOrder, setSortOrder] = useState<AttentionSortOrder>(() => loadAttentionSortOrder());
+  const [sortOrder, setSortOrder] = useState<AttentionSortOrder>(() => {
+    const saved = loadAttentionSortOrder();
+    return saved === "priority" ? "newest" : saved;
+  });
   const [filters, setFilters] = useState<AttentionFilterState>(() => defaultAttentionFilterState);
   const [collapsedGroupKeys, setCollapsedGroupKeys] = useState<Set<string>>(() => new Set());
   const [agingOpen, setAgingOpen] = useState(false);
@@ -111,10 +115,12 @@ export function DecisionQueuePage() {
   });
   const { data: feed, isLoading } = feedQuery;
   const feedView = useQueryView(feedQuery);
+  usePageContentReady(!selectedCompanyId || !queueKey || isQueryViewSettled(feedView.kind), null, {
+    enabled: Boolean(selectedCompanyId && queueKey),
+  });
 
   const { data: agents } = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId ?? ""),
     enabled: !!selectedCompanyId,
   });
   const { data: session } = useQuery({

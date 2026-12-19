@@ -280,12 +280,35 @@ describe("AppDefinition catalog", () => {
   it("validates all Wave 1 definitions", () =>
     expect(() => appDefinitionsSchema.parse(APP_DEFINITIONS)).not.toThrow());
   it("lists model providers as regular tagged catalog entries", () => {
-    const slugs = ["openai", "anthropic", "openrouter", "xai", "antigravity", "github-copilot", "bedrock", "responses-api", "messages-api", "chat-completions-api", "local"];
+    const slugs = ["openai", "anthropic", "openrouter", "boundless", "xai", "antigravity", "github-copilot", "bedrock", "responses-api", "messages-api", "chat-completions-api", "local"];
     expect(APP_STORE_DEFINITIONS.filter(app => app.tags?.includes("model-provider")).map(app => app.slug).sort()).toEqual(slugs.sort());
     for (const slug of slugs) {
       const app = APP_STORE_DEFINITIONS.find(app => app.slug === slug)!;
       expect(app.methods.some(method => method.purpose === "ai" && method.transport === "runtime_auth")).toBe(true);
     }
+  });
+
+  it("offers Boundless as a first-class AI connector with light/dark artwork and routing preset", () => {
+    const boundless = getAppStoreDefinition("boundless")!;
+    expect(boundless).toBeTruthy();
+    expect(boundless.name).toBe("Boundless");
+    expect(boundless.categories).toEqual(["ai"]);
+    expect(boundless.branding).toEqual({
+      logoUrl: "/brands/apps/boundless.svg",
+      darkLogoUrl: "/brands/apps/boundless-dark.svg",
+    });
+    expect(boundless.urlPatterns).toEqual(["https://api.inference.boundless.network/*"]);
+    expect(boundless.methods).toHaveLength(1);
+    expect(boundless.methods[0]).toMatchObject({
+      key: "ai-api_key",
+      purpose: "ai",
+      transport: "runtime_auth",
+      auth: "api_key",
+      ai: { provider: "openai", method: "api_key" },
+      keyPlacement: { location: "env", name: "BOUNDLESS_API_KEY" },
+    });
+    expect(aiConnectionCatalogSlug("openai", { kind: "boundless", protocol: "chat" })).toBe("boundless");
+    expect(aiProviderSetupPreset("boundless")).toEqual({ provider: "boundless" });
   });
 
   it("contains every established provider plus the reviewed self-serve catalog", () => {
@@ -867,6 +890,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "okara" ||
           app.slug === "kitful" ||
           app.slug === "lovable" ||
+          app.slug === "greptile" ||
           app.slug === "remembrance" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
         ) {
@@ -971,7 +995,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(318);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(333);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -6211,6 +6235,525 @@ it("exposes Lovable in the app store with hosted MCP OAuth (CIMD/DCR + customer 
     access: "all_agents",
     askFirstRiskLevels: ["write", "destructive"],
   });
+});
+
+it("exposes Greptile in the app store with a default REST API v1 review method, hosted MCP OAuth (DCR) and API key methods, reviewed tools, and Ask-first write/destructive defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "greptile");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/greptile.svg");
+  expect(app!.docsUrl).toBe("https://www.greptile.com/docs/api-reference/run-a-review");
+  expect(app!.methods.map((method) => method.key)).toEqual(["rest-api-key", "mcp-oauth", "mcp-api-key"]);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    ownershipModes: ["customer"],
+    defaults: { serverUrl: "https://api.greptile.com/v1" },
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+  });
+  expect(app!.methods[1]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr"],
+    grantKinds: ["user"],
+    defaults: {
+      serverUrl: "https://api.greptile.com/mcp",
+      discoveryUrl: "https://api.greptile.com/.well-known/oauth-protected-resource",
+      scopesHint: ["read", "write", "offline_access"],
+    },
+  });
+  expect(app!.methods[2]).toMatchObject({
+    key: "mcp-api-key",
+    transport: "mcp_remote",
+    auth: "api_key",
+    ownershipModes: ["customer"],
+    defaults: { serverUrl: "https://api.greptile.com/mcp" },
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.reviewedTools?.read).toHaveLength(30);
+  expect(app!.reviewedTools?.read).toEqual(
+    expect.arrayContaining([
+      "get_me",
+      "list_repositories",
+      "list_findings",
+      "search_knowledge_base",
+      "greptile_whoami",
+      "greptile_get_code_review",
+      "greptile_list_findings",
+    ]),
+  );
+  expect(app!.reviewedTools?.write).toEqual(["create_custom_rule", "create_invitation", "greptile_create_code_review"]);
+  expect(app!.reviewedTools?.destructive).toEqual(
+    expect.arrayContaining(["create_code_review", "update_review_settings", "delete_custom_rule"]),
+  );
+  expect(app!.agentInstructions?.id).toBe("greptile-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: ["write", "destructive"],
+  });
+});
+
+it("exposes Gamma in the app store with hosted MCP OAuth DCR and API key methods", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "gamma");
+  expect(app).toBeDefined();
+  expect(app!.categories[0]).toBe("content");
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/gamma.png");
+  expect(app!.methods).toHaveLength(2);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr", "customer"],
+    grantKinds: ["user"],
+    defaults: {
+      serverUrl: "https://mcp.gamma.app/mcp",
+      discoveryUrl: "https://mcp.gamma.app/.well-known/oauth-protected-resource",
+      authorizationEndpoint: "https://auth.gamma.app/oauth/authorize",
+      tokenEndpoint: "https://auth.gamma.app/oauth/token",
+      scopesHint: ["generate", "gamma:read"],
+    },
+  });
+  expect(app!.methods[1]).toMatchObject({
+    key: "mcp-api-key",
+    transport: "mcp_remote",
+    auth: "api_key",
+    ownershipModes: ["customer"],
+    defaults: { serverUrl: "https://mcp.gamma.app/mcp" },
+    keyPlacement: { location: "header", name: "X-API-KEY", prefix: null },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.agentInstructions?.id).toBe("gamma-default-v1");
+});
+
+it("exposes TinyFish in the app store with hosted MCP OAuth DCR and API key methods", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "tinyfish");
+  expect(app).toBeDefined();
+  expect(app!.categories[0]).toBe("ai");
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/tinyfish.png");
+  expect(app!.methods).toHaveLength(2);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr"],
+    grantKinds: ["user"],
+    defaults: {
+      serverUrl: "https://agent.tinyfish.ai/mcp",
+      discoveryUrl: "https://agent.tinyfish.ai/.well-known/oauth-protected-resource/mcp",
+      authorizationEndpoint: "https://clerk.tinyfish.ai/oauth/authorize",
+      tokenEndpoint: "https://clerk.tinyfish.ai/oauth/token",
+      scopesHint: ["openid", "profile", "email", "offline_access"],
+      mcpSessionRequired: true,
+    },
+  });
+  expect(app!.methods[1]).toMatchObject({
+    key: "mcp-api-key",
+    transport: "mcp_remote",
+    auth: "api_key",
+    ownershipModes: ["customer"],
+    defaults: { serverUrl: "https://agent.tinyfish.ai/mcp", mcpSessionRequired: true },
+    keyPlacement: { location: "header", name: "X-API-Key", prefix: null },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.reviewedTools?.read).toHaveLength(19);
+  expect(app!.reviewedTools?.write).toHaveLength(12);
+  expect(app!.reviewedTools?.destructive).toHaveLength(12);
+  expect(app!.agentInstructions?.id).toBe("tinyfish-default-v1");
+});
+
+it("exposes vidIQ in the app store with hosted MCP OAuth DCR and CIMD", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "vidiq");
+  expect(app).toBeDefined();
+  expect(app!.categories[0]).toBe("analytics");
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/vidiq.png");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr"],
+    grantKinds: ["user"],
+    defaults: {
+      serverUrl: "https://mcp.vidiq.com/mcp",
+      discoveryUrl: "https://mcp.vidiq.com/.well-known/oauth-protected-resource",
+      authorizationEndpoint: "https://mcp.vidiq.com/mcp/authorize",
+      tokenEndpoint: "https://mcp.vidiq.com/mcp/token",
+      scopesHint: ["api"],
+    },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.agentInstructions?.id).toBe("vidiq-default-v1");
+});
+
+it("exposes Replit in the app store with hosted MCP OAuth DCR", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "replit");
+  expect(app).toBeDefined();
+  expect(app!.categories[0]).toBe("developer");
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/replit.svg");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr"],
+    grantKinds: ["user"],
+    defaults: {
+      serverUrl: "https://mcp.replit.com/server/mcp",
+      discoveryUrl: "https://mcp.replit.com/.well-known/oauth-protected-resource/server/mcp",
+      authorizationEndpoint: "https://replit.com/oidc/auth",
+      tokenEndpoint: "https://replit.com/oidc/token",
+      scopesHint: ["apps:read", "apps:write", "offline_access"],
+    },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.agentInstructions?.id).toBe("replit-default-v1");
+});
+
+it("exposes Descript in the app store with hosted MCP OAuth (DCR), reviewed tools, and agent instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "descript");
+  expect(app).toBeDefined();
+  expect(app!.categories[0]).toBe("content");
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/descript.svg");
+  expect(app!.docsUrl).toBe("https://www.descript.com/api");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr"],
+    grantKinds: ["user"],
+    riskTier: "S3",
+    defaults: {
+      serverUrl: "https://api.descript.com/v2/mcp",
+      discoveryUrl: "https://api.descript.com/.well-known/oauth-protected-resource/v2/mcp",
+      authorizationEndpoint: "https://web.descript.com/authorize",
+      tokenEndpoint: "https://auth.descript.com/v1/oauth2/token",
+      scopesHint: [
+        "openid",
+        "profile",
+        "offline_access",
+        "mcp:call_tool",
+        "mcp:full_access",
+      ],
+    },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.reviewedTools?.read).toEqual(
+    expect.arrayContaining(["search_drive", "list_projects", "get_project", "wait_for_job"]),
+  );
+  expect(app!.reviewedTools?.write).toEqual(
+    expect.arrayContaining(["import_media", "prompt_project_agent", "publish_project", "export_transcript"]),
+  );
+  expect(app!.agentInstructions?.id).toBe("descript-default-v1");
+});
+
+it("exposes Creative Claw in the app store with hosted MCP OAuth (Clerk DCR, profile+email scopes only), reviewed tools, and agent instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "creative-claw");
+  expect(app).toBeDefined();
+  expect(app!.categories[0]).toBe("content");
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/creative-claw.png");
+  expect(app!.docsUrl).toBe("https://creativeclaw.co/developers/");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr"],
+    grantKinds: ["user"],
+    riskTier: "S4",
+    defaults: {
+      serverUrl: "https://app.creativeclaw.co/mcp",
+      discoveryUrl: "https://app.creativeclaw.co/.well-known/oauth-protected-resource/mcp",
+      authorizationEndpoint: "https://clerk.creativeclaw.co/oauth/authorize",
+      tokenEndpoint: "https://clerk.creativeclaw.co/oauth/token",
+      scopesHint: ["profile", "email"],
+    },
+  });
+  expect(app!.methods[0].defaults?.scopesHint).not.toContain("openid");
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.reviewedTools?.read).toEqual(
+    expect.arrayContaining(["list_models", "get_model_params", "check_job", "get_credits_balance", "search_assets"]),
+  );
+  expect(app!.reviewedTools?.write).toEqual(
+    expect.arrayContaining(["generate_image", "generate_video", "generate_speech", "assemble_film"]),
+  );
+  expect(app!.reviewedTools?.destructive).toEqual(
+    expect.arrayContaining(["delete_character", "delete_theme", "delete_asset", "purchase_credits"]),
+  );
+  expect(app!.agentInstructions?.id).toBe("creative-claw-default-v1");
+});
+
+it("exposes MagicPath in the app store with hosted MCP OAuth (DCR via path PRM), reviewed tools, and agent instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "magicpath");
+  expect(app).toBeDefined();
+  expect(app!.categories[0]).toBe("content");
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/magicpath.png");
+  expect(app!.docsUrl).toBe("https://github.com/MagicPathAI/magicpath-agent-plugin");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr"],
+    grantKinds: ["user"],
+    riskTier: "S3",
+    defaults: {
+      serverUrl: "https://api.magicpath.ai/mcp",
+      discoveryUrl: "https://api.magicpath.ai/.well-known/oauth-protected-resource/mcp",
+      authorizationEndpoint: "https://api.magicpath.ai/authorize",
+      tokenEndpoint: "https://api.magicpath.ai/token",
+      scopesHint: ["magicpath:read", "magicpath:write"],
+    },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.reviewedTools?.read).toEqual(["get_context"]);
+  expect(app!.agentInstructions?.id).toBe("magicpath-default-v1");
+});
+
+it("exposes Suno in the app store with hosted MCP OAuth (DCR), reviewed tools, and Ask-first write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "suno");
+  expect(app).toBeDefined();
+  expect(app!.categories[0]).toBe("content");
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/suno.svg");
+  expect(app!.branding?.darkLogoUrl).toBe("/brands/apps/suno-dark.svg");
+  expect(app!.methods.map((method) => method.key)).toEqual(["mcp-oauth"]);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr"],
+    grantKinds: ["user"],
+    defaults: {
+      serverUrl: "https://api.suno.com/mcp",
+      discoveryUrl: "https://api.suno.com/.well-known/oauth-protected-resource/mcp",
+      scopesHint: [
+        "api:v0",
+        "credits:spend",
+        "download",
+        "library:read",
+        "library:search",
+        "library:write",
+        "offline_access",
+        "profile:read",
+      ],
+    },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.agentInstructions?.id).toBe("suno-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: [],
+  });
+});
+
+it("exposes Adspirer in the app store with hosted MCP OAuth (DCR), reviewed tools, and Track D instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "adspirer");
+  expect(app).toBeDefined();
+  expect(app!.categories[0]).toBe("analytics");
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/adspirer.svg");
+  expect(app!.methods.map((method) => method.key)).toEqual(["mcp-oauth"]);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr"],
+    grantKinds: ["user"],
+    defaults: {
+      serverUrl: "https://mcp.adspirer.com/mcp",
+      discoveryUrl: "https://mcp.adspirer.com/.well-known/oauth-protected-resource/mcp",
+      scopesHint: [
+        "openid",
+        "profile",
+        "email",
+        "mcp.full",
+        "campaigns:read",
+        "campaigns:write",
+        "performance:read",
+        "accounts:read",
+      ],
+    },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.agentInstructions?.id).toBe("adspirer-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: [],
+  });
+});
+
+it("exposes Adobe Creative Cloud in the app store with hosted MCP OAuth (DCR), reviewed tools, and Track D instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "adobe-creative-cloud");
+  expect(app).toBeDefined();
+  expect(app!.categories[0]).toBe("content");
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/adobe-creative-cloud.png");
+  expect(app!.methods.map((method) => method.key)).toEqual(["mcp-oauth"]);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr"],
+    grantKinds: ["user"],
+    defaults: {
+      serverUrl: "https://adobe-creativity.adobe.io/mcp",
+      discoveryUrl: "https://adobe-creativity.adobe.io/.well-known/oauth-protected-resource/mcp",
+      scopesHint: [
+        "openid",
+        "AdobeID",
+        "offline_access",
+        "llm.assets.manage",
+        "llm.assets.upload",
+      ],
+    },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.agentInstructions?.id).toBe("adobe-creative-cloud-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: [],
+  });
+});
+
+it("includes Hightouch as a governed REST API v1 connector", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "hightouch");
+  expect(app).toBeDefined();
+  expect(app!.categories).toEqual(["data", "analytics"]);
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/hightouch.svg");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    ownershipModes: ["customer"],
+    riskTier: "S2",
+    defaults: {
+      serverUrl: "https://api.hightouch.com/api/v1",
+    },
+    keyPlacement: {
+      location: "header",
+      name: "Authorization",
+      prefix: "Bearer ",
+    },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.reviewedTools?.read).toHaveLength(6);
+  expect(app!.reviewedTools?.write).toEqual(["hightouch_trigger_sync"]);
+  expect(app!.reviewedTools?.destructive).toEqual([]);
+  expect(app!.agentInstructions?.id).toBe("hightouch-default-v1");
+});
+
+it("includes ActiveCampaign as a hosted MCP OAuth DCR connector", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "activecampaign");
+  expect(app).toBeDefined();
+  expect(app!.categories).toEqual(["communication", "productivity"]);
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/activecampaign.png");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    oauthClientRegistration: "dcr",
+    ownershipModes: ["dcr"],
+    riskTier: "S3",
+    defaults: {
+      serverUrl: "https://mcp.app-us1.com/http",
+      discoveryUrl: "https://mcp.app-us1.com/.well-known/oauth-protected-resource",
+      authorizationEndpoint: "https://mcp.app-us1.com/authorize",
+      tokenEndpoint: "https://mcp.app-us1.com/oauth/token",
+      scopesHint: ["org:read", "project:write", "team:write", "event:write"],
+    },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.reviewedTools?.read).toEqual(
+    expect.arrayContaining(["list_contacts", "list_campaigns", "list_automations", "list_deals"]),
+  );
+  expect(app!.reviewedTools?.write).toEqual(
+    expect.arrayContaining(["create_or_update_contact", "generate_campaign", "create_deal"]),
+  );
+  expect(app!.agentInstructions?.id).toBe("activecampaign-default-v1");
+});
+
+it("includes Supermetrics as a hosted MCP OAuth DCR and API key connector", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "supermetrics");
+  expect(app).toBeDefined();
+  expect(app!.categories).toEqual(["analytics", "data"]);
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/supermetrics.png");
+  expect(app!.methods.map((method) => method.key)).toEqual(["mcp-oauth", "mcp-api-key"]);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    oauthClientRegistration: "dcr",
+    ownershipModes: ["dcr"],
+    riskTier: "S3",
+    defaults: {
+      serverUrl: "https://mcp.supermetrics.com/mcp",
+      discoveryUrl: "https://mcp.supermetrics.com/.well-known/oauth-protected-resource/mcp",
+      authorizationEndpoint: "https://api.supermetrics.com/oauth/authorize",
+      tokenEndpoint: "https://api.supermetrics.com/oauth/token",
+    },
+  });
+  expect(app!.methods[1]).toMatchObject({
+    key: "mcp-api-key",
+    transport: "mcp_remote",
+    auth: "api_key",
+    ownershipModes: ["customer"],
+    defaults: {
+      serverUrl: "https://mcp.supermetrics.com/mcp",
+    },
+    keyPlacement: {
+      location: "header",
+      name: "Authorization",
+      prefix: "Bearer ",
+    },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.reviewedTools?.read).toHaveLength(18);
+  expect(app!.reviewedTools?.write).toHaveLength(12);
+  expect(app!.agentInstructions?.id).toBe("supermetrics-default-v1");
 });
 
 describe("Remembrance remote MCP connector", () => {

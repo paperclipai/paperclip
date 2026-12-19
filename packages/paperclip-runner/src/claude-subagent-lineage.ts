@@ -51,8 +51,12 @@ export interface AcpxSettledSubagent {
 
 export interface AcpxSubagentAnnotations {
   paperclipSubagent?: AcpxSubagentIdentity;
+  /** Multiple subagents spawned by a single tool call (e.g. Antigravity `swarm(add)` with `n > 1` or `tasks`). */
+  paperclipSubagents?: readonly AcpxSubagentIdentity[];
   paperclipParentToolCallId?: string;
   paperclipSettledSubagents?: readonly AcpxSettledSubagent[];
+  /** Suppress the redundant top-level tool.execution.* row (e.g. subagent-only wait or deduplicated/synthetic update). */
+  paperclipSuppressToolExecution?: boolean;
 }
 
 const SUBAGENT_TOOL_NAMES = new Set(["agent", "task"]);
@@ -153,28 +157,46 @@ export function createClaudeSubagentLineageTracker<
       typeof input.subagent_type === "string";
     if (isSubagent) {
       const terminal = record(claudeCode.subagentState);
+      const toolResponse = record(claudeCode.toolResponse);
       const output = acpToolResultText(event.rawOutput);
-      const launchedAsync = output !== null && ASYNC_LAUNCH.test(output);
+      const launchedAsync =
+        (output !== null && ASYNC_LAUNCH.test(output)) ||
+        toolResponse.isAsync === true ||
+        shortText(toolResponse.status, 80)?.toLowerCase() === "async_launched";
+      const isAsync = known?.async === true || launchedAsync;
       const reported = subagentState(terminal.status);
       const next: AcpxSubagentIdentity = {
         role: shortText(input.subagent_type, 160) ?? known?.role ?? null,
-        description: shortText(input.description, 4_000) ?? known?.description ?? null,
-        prompt: shortText(input.prompt, 4_000) ?? known?.prompt ?? null,
-        model: shortText(input.model, 240) ?? known?.model ?? null,
+        description:
+          shortText(input.description, 4_000) ??
+          shortText(toolResponse.description, 4_000) ??
+          known?.description ??
+          null,
+        prompt:
+          shortText(input.prompt, 4_000) ??
+          shortText(toolResponse.prompt, 4_000) ??
+          known?.prompt ??
+          null,
+        model:
+          shortText(input.model, 240) ??
+          shortText(toolResponse.resolvedModel, 240) ??
+          known?.model ??
+          null,
         progress:
           shortText(progress.summary, 4_000) ??
           shortText(progress.description, 4_000) ??
+          shortText(progress.lastToolName, 4_000) ??
           known?.progress ??
           null,
-        async: known?.async === true || launchedAsync,
+        async: isAsync,
         state:
           reported ??
           known?.state ??
-          (known?.async === true || launchedAsync ? "running" : null),
+          (isAsync ? "running" : null),
         result:
           boundedResult(shortText(terminal.summary, MAX_RESULT_CHARS + 1)) ??
           known?.result ??
-          (launchedAsync ? null : boundedResult(output)),
+          (isAsync ? null : boundedResult(output)),
       };
       remember(subagents, toolCallId, next);
       return { ...event, paperclipSubagent: next };

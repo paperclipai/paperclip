@@ -13,8 +13,10 @@ import { AlertTriangle, FlaskConical, Plus, Power, Puzzle, Settings, Trash } fro
 import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { pluginsApi } from "@/api/plugins";
+import { invalidatePluginLifecycleQueries } from "@/lib/ai-connections-query";
 import { queryKeys } from "@/lib/queryKeys";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -112,7 +114,7 @@ export function PluginManager() {
     queryKey: queryKeys.plugins.all,
     queryFn: () => pluginsApi.list(),
   });
-  const { data: plugins, isLoading, error } = pluginsQuery;
+  const { data: plugins, isLoading } = pluginsQuery;
   const pluginsView = useQueryView(pluginsQuery);
 
   const bundledQuery = useQuery({
@@ -120,11 +122,13 @@ export function PluginManager() {
     queryFn: () => pluginsApi.listBundled(),
   });
   const bundledView = useQueryView(bundledQuery);
+  usePageContentReady(
+    pluginsView.kind === "error" ||
+      (isQueryViewSettled(pluginsView.kind) && isQueryViewSettled(bundledView.kind)),
+  );
 
   const invalidatePluginQueries = () => {
-    queryClient.invalidateQueries({ queryKey: queryKeys.plugins.all });
-    queryClient.invalidateQueries({ queryKey: queryKeys.plugins.examples });
-    queryClient.invalidateQueries({ queryKey: queryKeys.plugins.uiContributions });
+    invalidatePluginLifecycleQueries(queryClient);
   };
 
   const installMutation = useMutation({
@@ -198,7 +202,7 @@ export function PluginManager() {
     return (
       <QueryErrorState
         size="page"
-        error={error}
+        error={pluginsView.error}
         action="load plugins"
         onRetry={pluginsView.retry}
         retrying={pluginsView.isFetching}
@@ -281,7 +285,7 @@ export function PluginManager() {
           <div className="text-sm text-muted-foreground">Loading bundled plugins...</div>
         ) : bundledView.kind === "error" ? (
           <QueryErrorState
-            error={bundledQuery.error}
+            error={bundledView.error}
             action="load bundled plugins"
             onRetry={bundledView.retry}
             retrying={bundledView.isFetching}

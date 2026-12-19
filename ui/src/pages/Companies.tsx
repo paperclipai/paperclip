@@ -6,6 +6,7 @@ import { useDialogActions } from "../context/DialogContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCloudInstance } from "../hooks/useCloudInstance";
 import { useCompanyLifecycleAccess } from "../hooks/useCompanyLifecycleAccess";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { companiesApi } from "../api/companies";
 import { describeError } from "@/api/errors";
 import { queryKeys } from "../lib/queryKeys";
@@ -57,6 +58,8 @@ export function Companies() {
     queryKey: queryKeys.companies.stats,
     queryFn: () => companiesApi.stats(),
   });
+
+  usePageContentReady(!loading);
 
   // Inline edit state
   const [editingId, setEditingId] = useState<string | null>(null);

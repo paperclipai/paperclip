@@ -194,12 +194,16 @@ export function activityRoutes(db: Db) {
     };
   }
 
-  async function assertCompanyScopeReadAllowed(req: Parameters<typeof assertCompanyAccess>[0], res: any, companyId: string) {
-    const decision = await access.decide({
+  async function decideCompanyScopeRead(req: Parameters<typeof assertCompanyAccess>[0], companyId: string) {
+    return access.decide({
       actor: req.actor,
       action: "company_scope:read",
       resource: { type: "company", companyId },
     });
+  }
+
+  async function assertCompanyScopeReadAllowed(req: Parameters<typeof assertCompanyAccess>[0], res: any, companyId: string) {
+    const decision = await decideCompanyScopeRead(req, companyId);
     if (decision.allowed) return true;
     res.status(403).json({ error: "Activity is outside this actor's authorization boundary" });
     return false;
@@ -296,25 +300,37 @@ export function activityRoutes(db: Db) {
       throw badRequest("Invalid agent action audit query", parsedActorScope.error.issues);
     }
     if (parsedActorScope.data === "agents") {
-      // Keep the legacy authorization-before-validation behavior for callers
-      // that omit the new flag.
       await assertAgentAuditPermission(req, companyId);
-    } else {
-      assertCompanyAccess(req, companyId);
-      if (!(await assertCompanyScopeReadAllowed(req, res, companyId))) return;
+      const parsedQuery = agentActionAuditQuerySchema.safeParse(req.query);
+      if (!parsedQuery.success) {
+        throw badRequest("Invalid agent action audit query", parsedQuery.error.issues);
+      }
+      const result = await listAudit(req, { companyId, ...parsedQuery.data });
+      res.json({ ...result, accessTier: "full" });
+      return;
+    }
+
+    assertCompanyAccess(req, companyId);
+    const scopeDecisionPromise = decideCompanyScopeRead(req, companyId);
+    const attributionOutcomePromise = hasAgentAuditPermission(req, companyId).then(
+      (allowed) => ({ ok: true as const, allowed }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+    const scopeDecision = await scopeDecisionPromise;
+    if (!scopeDecision.allowed) {
+      res.status(403).json({ error: "Activity is outside this actor's authorization boundary" });
+      return;
     }
 
     const parsedQuery = agentActionAuditQuerySchema.safeParse(req.query);
     if (!parsedQuery.success) {
       throw badRequest("Invalid agent action audit query", parsedQuery.error.issues);
     }
-    if (parsedQuery.data.actorScope === "agents") {
-      const result = await listAudit(req, { companyId, ...parsedQuery.data });
-      res.json({ ...result, accessTier: "full" });
-      return;
+    const attributionOutcome = await attributionOutcomePromise;
+    if (!attributionOutcome.ok) {
+      throw attributionOutcome.error;
     }
-
-    const canViewAttribution = await hasAgentAuditPermission(req, companyId);
+    const canViewAttribution = attributionOutcome.allowed;
     if (!canViewAttribution && hasAttributionFilters(parsedQuery.data)) {
       throw forbidden("Audit filters require permission: audit:view_agent_actions");
     }
@@ -384,6 +400,11 @@ export function activityRoutes(db: Db) {
     assertBoard(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    const normalizedEntityType = typeof req.body.entityType === "string" ? req.body.entityType.trim().toLowerCase() : "";
+    const normalizedAction = typeof req.body.action === "string" ? req.body.action.trim().toLowerCase() : "";
+    if (normalizedEntityType === "plugin" || normalizedAction.startsWith("plugin.")) {
+      throw forbidden("Plugin lifecycle activity events cannot be submitted directly");
+    }
     const event = await svc.create({
       companyId,
       ...req.body,

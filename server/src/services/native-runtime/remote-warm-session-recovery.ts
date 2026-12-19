@@ -89,7 +89,7 @@ function postTerminalEvents(control: Record<string, unknown>): unknown[] {
  * are reported instead. Every event must still authenticate as this session's. */
 const RUNNER_LIFECYCLE_COMMAND_TYPES = new Set(["runner.suspend", "runner.drain", "runner.shutdown"]);
 
-function outcomeUnknown(command: Record<string, unknown>): boolean {
+export function isIndeterminateControllerCommand(command: Record<string, unknown>): boolean {
   return command.status === "indeterminate" ||
     (command.status === "failed" && (record(command.result).code === "execution_indeterminate" ||
       record(record(command.result).result).code === "execution_indeterminate"));
@@ -101,7 +101,7 @@ export function unsettledControllerCommands(commands: readonly Record<string, un
     .map(command => Number(command.controllerSeq)));
   return commands.filter(command => {
     if (command.status === "completed") return false;
-    if (outcomeUnknown(command)) {
+    if (isIndeterminateControllerCommand(command)) {
       return !(command.type === "turn.start" && Number(command.controllerSeq) < lastCompletedTurnStart);
     }
     return !((command.status === "failed" || command.status === "rejected") &&

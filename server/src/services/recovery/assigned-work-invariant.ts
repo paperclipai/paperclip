@@ -98,6 +98,7 @@ const PERSON_ACTIONS: Readonly<Record<string, WaitingReason>> = {
 const WAITING_RECOVERY_CAUSES: Readonly<Record<string, WaitingReason>> = {
   configuration_incomplete: "credential",
   ownership_owner_unprovable: "board_confirmation",
+  fresh_continuation_limit_reached: "board_confirmation",
 };
 /** Provider usage limits are a wait only while a resume time is known. */
 const PROVIDER_LIMIT_CAUSES = new Set(["provider_quota", "native_provider_usage_limit"]);
@@ -146,6 +147,7 @@ export type AssignedWorkFacts = {
     queuedStall?: { personWork: boolean; replacement: boolean; queuedSince: Date } | null }>;
   latestRun: {
     id: string;
+    agentId?: string | null;
     status: string;
     runtimeMode?: string | null;
     errorCode: string | null;

@@ -1,7 +1,7 @@
 import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
 import { hostCommandsRestricted, hostWorkspaceCommandUnavailable, managedSandboxFloorActive, permittedWorkingFolderConfig } from "../services/managed-sandbox-host-floor.js";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
-import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun, runsHiddenFromSupportSession, supportSessionGoogleDataRestricted, operationsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutGoogleOperationsForSupportSession, withoutSavedRunTextForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
+import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun, supportSessionGoogleDataRestricted, operationsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutGoogleOperationsForSupportSession, withoutSavedRunTextForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
 import { providerNeedsAssetInspection, validateAgentSkillLimits } from "../services/agent-skill-limits.js";
@@ -10,7 +10,6 @@ import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resol
 import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
 import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-runtime-response-delivery.js";
-import { latestFailedRunsByAgent } from "@paperclipai/shared";
 import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
@@ -36,10 +35,10 @@ import { dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { publicMcpConfig } from "../services/public-mcp/oauth.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
 import { completeConnectionIntentSchema } from "@paperclipai/shared";
-import { HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, HEARTBEAT_RUN_LIST_MAX_LIMIT } from "@paperclipai/shared";
 import { agentFileStore, agentFileTokenFromHash } from "../services/agent-file-store.js";
 import { pipelineToResponse } from "../http/response-pipeline.js";
 import { listOpenRouterModels } from "../services/openrouter-models.js";
+import { listBoundlessModels } from "../services/boundless-models.js";
 import { withManagedAiProbe, stripAiAuthBindings } from "../services/ai-connection-runtime.js";
 import {
   ADAPTER_AUTH_MISSING_CHECK_CODE,
@@ -62,7 +61,7 @@ import { antigravityRemoteCandidateAdmitted, resolveAntigravityCandidateAdmissio
 import { defaultAiConnectionForHire } from "../services/agent-ai-connection-default.js";
 import { assertAiConnectionCreateAccess, canInstallSharedAiConnectionForNewAgent, responsibleUserForAiRequest } from "./ai-connections.js";
 import { isAiConnectionCompatible } from "@paperclipai/shared";
-import { applyConnectorSkills, resolveConnectorAssignments, annotateConnectorSkills, isConnectorSkill } from "../services/connector-runtime.js";
+import { applyConnectorSkills, resolveConnectorAssignments, annotateConnectorSkills, isConnectorSkill, withConnectorResources } from "../services/connector-runtime.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { canRetryStoppedRun } from "../services/cancelled-native-startup.js";
 import { rejectedModelRetryRefusal } from "../services/native-runtime/model-rejected-retry.js";
@@ -74,7 +73,7 @@ import { listCompanyLiveRuns } from "../services/company-live-runs.js";
 import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { createIssueLiveRunsReadTiming, createLiveRunsReadTiming } from "../services/live-runs-timing.js";
 import { returnStoppedWaitingTaskToTodo } from "../services/heartbeat/stopped-waiting-task.js";
-import { readPreloadedHeartbeatRunRedactions } from "../services/heartbeat/run-state.js";
+import { handleListCompanyHeartbeatRuns } from "./heartbeat-runs-list-helpers.js";
 import {
   hydrateAndRedactHeartbeatRun,
   listAndRedactHeartbeatRunWorkspaceOperations,
@@ -137,6 +136,7 @@ import { trackAgentCreated } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
 import { registerAgentProjectAccessRoutes } from "./agent-project-access.js";
 import { inheritNativeRunnerAdapterConfig } from "../services/native-runtime/native-agent-runtime-inheritance.js";
+import { getSnapshotDurableGeneration } from "../services/agent-file-durability.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { agentInstructionWorkingCopyService } from "../services/agent-instruction-working-copies.js";
 import { authorizeInstructionRead } from "../services/agent-instruction-authorization.js";
@@ -188,6 +188,7 @@ import { isFixedClaudeOAuthBinding, secretService } from "../services/secrets.js
 import { authorizationDeniedDetails, issueReadSqlCondition } from "../services/authorization.js";
 import { skillAccessService } from "../services/skill-access.js";
 import { agentActivitySummaryQuerySchema, countAgentActivitySince } from "../services/agent-activity-summary.js";
+import { buildAgentSkillSnapshotPayload } from "./agent-skills-runtime-helpers.js";
 import { providerTraceStore } from "../services/provider-trace-store.js";
 import { AGENT_TERMINATED_STOP_REASON } from "../services/governance-pause-stop.js";
 import {
@@ -327,10 +328,8 @@ import {
 } from "../services/change-consent-gate.js";
 import {
   canActorReadHeartbeatRun,
-  getHeartbeatRunReadDecisions,
   canActorReadWorkspaceOperation,
   filterReadableWorkspaceOperations,
-  redactHeartbeatRunListRow,
   type HeartbeatRunReadOptions,
 } from "../services/heartbeat-run-privacy.js";
 import {
@@ -870,7 +869,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
   async function instructionFileDetail(agent: NonNullable<Awaited<ReturnType<typeof svc.getById>>>, snapshot: import("@paperclipai/shared").AgentInstructionSnapshot,
     receipt?: import("@paperclipai/shared").AgentInstructionCommitReceipt) {
     const path = snapshot.revision.entryFile;
-    return { path, ...await instructions.getFileDates(agent, path, snapshot.revision.contentHash), content: snapshot.content, contentHash: snapshot.revision.contentHash, size: snapshot.revision.byteLength, revision: snapshot.revision, receipt,
+    return { path, ...await instructions.getFileDates(agent, path, snapshot.revision.contentHash, getSnapshotDurableGeneration(snapshot)), content: snapshot.content, contentHash: snapshot.revision.contentHash, size: snapshot.revision.byteLength, revision: snapshot.revision, receipt,
       language: path.toLowerCase().endsWith(".md") ? "markdown" : "text", markdown: path.toLowerCase().endsWith(".md"),
       isEntryFile: true, editable: true, deprecated: false, virtual: false };
   }
@@ -1991,7 +1990,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
     }
     if (!req.actor.agentId) throw forbidden("Agent authentication required");
 
-    const actorAgent = await svc.getById(req.actor.agentId);
+    const actorAgent = typeof svc.getScopeById === "function"
+      ? await svc.getScopeById(req.actor.agentId)
+      : await svc.getById(req.actor.agentId);
     if (!actorAgent || actorAgent.companyId !== targetAgent.companyId) {
       throw forbidden("Agent key cannot access another company");
     }
@@ -3386,6 +3387,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
       res.json(await listOpenRouterModels(refresh));
       return;
     }
+    if (type === "opencode_local" && provider === "boundless") {
+      res.json(await listBoundlessModels(refresh));
+      return;
+    }
     if (type === "paperclip_runner" && provider && !isPaperclipRunnerProvider(provider)) {
       throw unprocessable("Unknown Paperclip Runner provider");
     }
@@ -4133,7 +4138,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
   router.get("/agents/:id/skills", async (req, res) => {
     const id = req.params.id as string;
-    const agent = await svc.getById(id);
+    const agent = await svc.getSkillConfigById(id);
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });
       return;
@@ -4142,9 +4147,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
     const adapter = findActiveServerAdapter(agent.adapterType);
     if (!adapter?.listSkills) {
-      const preference = readPaperclipSkillSyncPreference(
-        agent.adapterConfig as Record<string, unknown>,
-      );
+      const preference = readPaperclipSkillSyncPreference(agent.adapterConfig);
       const desiredSkillEntries = preference.desiredSkillEntries.filter(
         (entry, index, entries) => entries.findIndex((candidate) => candidate.key === entry.key) === index,
       );
@@ -4152,53 +4155,24 @@ function inlineAgentFileMimeType(filename: string): string | null {
       return;
     }
 
-    const rawAdapterConfig = agent.adapterConfig as Record<string, unknown>;
-    const preference = readPaperclipSkillSyncPreference(rawAdapterConfig);
-    const hasRequestedVersionPin = preference.desiredSkillEntries.some((entry) => entry.versionId !== null);
-    const [
-      { config: runtimeConfig },
-      runtimeSkillEntries,
-      connectorAssignments,
-    ] = await Promise.all([
-      secretsSvc.resolveAdapterConfigForRuntime(
-        agent.companyId,
-        agent.adapterConfig,
-        buildActorSecretContext(req, { consumerType: "agent", consumerId: agent.id }),
-        { adapterType: agent.adapterType, skipUserSecrets: true },
-      ),
-      (async () => {
-        const betaSkillsEnabled = hasRequestedVersionPin
-          ? (await instanceSettings.getExperimental()).enableBetaSkills === true
-          : false;
-        const versionSelections = skillVersionSelectionMap(preference.desiredSkillEntries, {
-          versionPinsEnabled: betaSkillsEnabled,
-        });
-        return typeof companySkills.listReadOnlyRuntimeSkillEntries === "function"
-          ? companySkills.listReadOnlyRuntimeSkillEntries(agent.companyId, { versionSelections })
-          : companySkills.listRuntimeSkillEntries(agent.companyId, {
-              materializeMissing: false,
-              versionSelections,
-            });
-      })(),
-      resolveConnectorAssignments(db, { companyId: agent.companyId, agentId: agent.id }),
-    ]);
-    const runtimeSkillConfig = {
-      ...runtimeConfig,
-      paperclipRuntimeSkills: runtimeSkillEntries,
-    };
-    const connectorConfig = await applyConnectorSkills(
-      runtimeSkillConfig,
-      runtimeSkillConfig.paperclipRuntimeSkills,
-      connectorAssignments,
-      { materialize: false },
-    );
-    const snapshot = await adapter.listSkills({
-      agentId: agent.id,
-      companyId: agent.companyId,
-      adapterType: agent.adapterType,
-      config: connectorConfig,
+    const payload = await buildAgentSkillSnapshotPayload({
+      db,
+      agent,
+      adapterListSkills: adapter.listSkills,
+      skillListingEnvKeys: adapter.skillListingEnvKeys,
+      resolveSecrets: () =>
+        secretsSvc.resolveAdapterConfigForRuntime(
+          agent.companyId,
+          agent.adapterConfig,
+          buildActorSecretContext(req, { consumerType: "agent", consumerId: agent.id }),
+          { adapterType: agent.adapterType, skipUserSecrets: true },
+        ),
+      getExperimentalSettings: () => instanceSettings.getExperimental(),
+      listReadOnlyRuntimeSkillEntries: companySkills.listReadOnlyRuntimeSkillEntries,
+      listRuntimeSkillEntries: companySkills.listRuntimeSkillEntries,
+      withAssignedSkillVersions,
     });
-    res.json(annotateConnectorSkills(withAssignedSkillVersions(snapshot, rawAdapterConfig), connectorAssignments));
+    res.json(payload);
   });
 
   router.post(
@@ -4248,7 +4222,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         ? (limitCheckConfig.paperclipRuntimeSkills as typeof runtimeSkillEntries)
         : runtimeSkillEntries;
       const actor = getActorInfo(req);
-      let connectionInstructionsText: string | null = null;
+      let connectionInstructions: ReturnType<typeof composeConnectionInstructions> = null;
       if (desiredSkills.length > 0 && providerNeedsAssetInspection(agent.adapterType, nextAdapterConfig)) {
         const savingUserId = actor.actorType === "user" && actor.actorId ? actor.actorId : null;
         const grantScopeCondition = savingUserId
@@ -4292,8 +4266,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
               deduped.set(row.connection.id, row);
             }
           }
-          connectionInstructionsText =
-            composeConnectionInstructions(Array.from(deduped.values()))?.text ?? null;
+          connectionInstructions = composeConnectionInstructions(Array.from(deduped.values()));
         }
       }
       const limitCheck = await validateAgentSkillLimits({
@@ -4301,7 +4274,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         adapterConfig: nextAdapterConfig,
         desiredSkills: effectiveDesiredSkills,
         runtimeSkillEntries: effectiveRuntimeSkillEntries,
-        connectionInstructionsText,
+        connectionInstructionsText: withConnectorResources(connectionInstructions, connectorAssignments)?.text,
       });
       if (!limitCheck.ok) {
         res.status(422).json({
@@ -4881,7 +4854,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
   router.get("/agents/:id/runtime-state", async (req, res) => {
     assertBoard(req);
     const id = req.params.id as string;
-    const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    const agent = await getAccessibleResource(req, res, svc.getRuntimeScopeById(id), "Agent not found");
     if (!agent) return;
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
 
@@ -5823,10 +5796,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       await pipelineToResponse(download.stream, res); return;
     }
     if (agentInstructionsBundleMode(existing) !== "external" && instructionPath(relativePath) === deriveBundleState(existing).entryFile) {
-      const snapshot = await instructionRevisions.readCurrentAuthorized(
-        { companyId: existing.companyId, agentId: existing.id },
-        req.actor,
-      );
+      const snapshot = await instructionRevisions.readCurrentAuthorized({ companyId: existing.companyId, agentId: existing.id }, req.actor);
       if (snapshot) { res.json(await instructionFileDetail(existing, snapshot)); return; }
     }
     res.json(await instructions.readFile(existing, relativePath));
@@ -7734,37 +7704,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
   router.get("/companies/:companyId/heartbeat-runs", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    if (!(await assertRunTelemetryReadAllowed(req, res, companyId))) return;
-    const agentId = req.query.agentId as string | undefined;
-    const limitParam = req.query.limit as string | undefined;
-    const limit = limitParam
-      ? Math.max(1, Math.min(HEARTBEAT_RUN_LIST_MAX_LIMIT, parseInt(limitParam, 10) || HEARTBEAT_RUN_LIST_DEFAULT_LIMIT))
-      : HEARTBEAT_RUN_LIST_DEFAULT_LIMIT;
-    const offsetParam = req.query.offset as string | undefined;
-    const offset = offsetParam ? Math.max(0, parseInt(offsetParam, 10) || 0) : undefined;
-    const summary = req.query.summary === "true" || req.query.summary === "1";
-    const latestFailuresOnly = req.query.latestFailuresOnly === "true";
-    const listOptions = latestFailuresOnly
-      ? { summary, offset, latestFailuresOnly: true }
-      : { summary, offset };
-    const recentRuns = await heartbeat.list(companyId, agentId, limit, listOptions);
-    const runs = latestFailuresOnly ? latestFailedRunsByAgent(recentRuns) : recentRuns;
-    const preloadedRegistries = readPreloadedHeartbeatRunRedactions(runs);
-    // A Paperclip support session gets the unreadable shape for runs that
-    // used the owner's Google Workspace connections.
-    const [readDecisions, googleRuns] = await Promise.all([
-      getHeartbeatRunReadDecisions(db, access, req.actor, runs, {
-        verifiedCompanyScopeReadId: companyId,
-      }),
-      runsHiddenFromSupportSession(db, req.actor, companyId, runs.map((run) => run.id)),
-    ]);
-    const payload = runs.map((run, index) =>
-      (readDecisions[index] && !googleRuns.has(run.id) ? run : redactHeartbeatRunListRow(run)));
-    const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
-    res.json(
-      preloadedRegistries
-        ? await runRedactions.redactForRuns(companyId, payload, viewerUserId, { preloadedRegistries })
-        : await runRedactions.redactForRuns(companyId, payload, viewerUserId),
+    await handleListCompanyHeartbeatRuns(
+      { db, access, heartbeat, runRedactions, assertRunTelemetryReadAllowed },
+      req,
+      res,
+      companyId,
     );
   });
 

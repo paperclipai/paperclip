@@ -327,7 +327,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     if (!workspace) return;
     if (!(await assertWorkspacePrivacy(req, res, workspace.id))) return;
     if (!(await assertExecutionWorkspaceReadAllowed(req, res, workspace.companyId))) return;
-    const operations = await workspaceOperationsSvc.listForExecutionWorkspace(id);
+    const operations = await workspaceOperationsSvc.listForExecutionWorkspace(id, workspace.companyId);
     const visibleOperations = [];
     for (const operation of operations) {
       if (await canActorReadWorkspaceOperation(db, access, req.actor, operation)) visibleOperations.push(operation);

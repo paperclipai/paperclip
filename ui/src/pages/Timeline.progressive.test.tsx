@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, StrictMode, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WorkTimelineResult } from "@paperclipai/shared";
 import { mergeTimelinePages, Timeline } from "./Timeline";
@@ -14,6 +14,7 @@ const routeState = vi.hoisted(() => ({
   setBreadcrumbs: vi.fn(),
   streamlined: false,
   streamlinedLoaded: true,
+  usePageContentReady: vi.fn(),
 }));
 
 vi.mock("@/api/workTimeline", () => ({
@@ -35,6 +36,10 @@ vi.mock("@/hooks/useStreamlinedUiEnabled", () => ({
     enabled: routeState.streamlined,
     loaded: routeState.streamlinedLoaded,
   }),
+}));
+vi.mock("@/hooks/usePageContentReady", () => ({
+  usePageContentReady: (ready: boolean, paintedAt?: number | null, options?: { enabled?: boolean }) =>
+    routeState.usePageContentReady(ready, paintedAt, options),
 }));
 vi.mock("@/components/PageSkeleton", () => ({
   PageSkeleton: () => <div data-testid="timeline-skeleton" />,
@@ -672,5 +677,50 @@ describe("Timeline progressive loading and abort handling", () => {
       thirtyDayBtn!.click();
     });
     expect(signalsByOffset.get(200)!.aborted).toBe(true);
+  });
+
+  it("wires usePageContentReady and avoids duplicate GET /timeline on reconnect after staleTime expires", async () => {
+    let nowMs = Date.now();
+    const dateNowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    try {
+      let resolvePage!: (value: WorkTimelineResult) => void;
+      timelineApi.get.mockImplementation(
+        () =>
+          new Promise<WorkTimelineResult>((resolve) => {
+            resolvePage = resolve;
+          }),
+      );
+
+      await render(<Timeline embedded />);
+      expect(routeState.usePageContentReady.mock.calls.at(-1)).toEqual([false, null, { enabled: true }]);
+      expect(timelineApi.get).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        resolvePage(
+          makePage({
+            offset: 0,
+            limit: 200,
+            totalIssues: 1,
+            hasMore: false,
+            spans: [makeSpan("run-1", "issue-1")],
+          }),
+        );
+      });
+
+      await vi.waitFor(() => {
+        expect(routeState.usePageContentReady.mock.calls.at(-1)).toEqual([true, null, { enabled: true }]);
+      });
+
+      nowMs += 60_001;
+      await act(async () => {
+        onlineManager.setOnline(false);
+        onlineManager.setOnline(true);
+        await Promise.resolve();
+      });
+
+      expect(timelineApi.get).toHaveBeenCalledTimes(1);
+    } finally {
+      dateNowSpy.mockRestore();
+    }
   });
 });

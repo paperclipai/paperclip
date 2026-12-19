@@ -26,10 +26,33 @@
       "localAsset": "/brands/apps/abstractapi.png"
     },
     {
+      "slug": "activecampaign",
+      "provider": "ActiveCampaign",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/activecampaign.png"
+    },
+    {
       "slug": "activepieces",
       "provider": "Activepieces",
       "catalogVisible": true,
       "localAsset": "/brands/apps/activepieces.svg"
+    },
+    {
+      "slug": "adobe-creative-cloud",
+      "provider": "Adobe Creative Cloud",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/adobe-creative-cloud.png",
+      "aliases": [
+        "Adobe",
+        "Adobe for Creativity",
+        "Creative Cloud"
+      ]
+    },
+    {
+      "slug": "adspirer",
+      "provider": "Adspirer",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/adspirer.svg"
     },
     {
       "slug": "aftership",
@@ -187,6 +210,17 @@
       "provider": "Bitly",
       "catalogVisible": true,
       "localAsset": "/brands/apps/bitly.svg"
+    },
+    {
+      "slug": "boundless",
+      "provider": "Boundless",
+      "aliases": [
+        "boundless-network",
+        "boundless.network"
+      ],
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/boundless.svg",
+      "darkAsset": "/brands/apps/boundless-dark.svg"
     },
     {
       "slug": "box",
@@ -452,6 +486,12 @@
       "localAsset": "/brands/apps/courier.png"
     },
     {
+      "slug": "creative-claw",
+      "provider": "Creative Claw",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/creative-claw.png"
+    },
+    {
       "slug": "cron-job-org",
       "provider": "cron-job.org",
       "catalogVisible": true,
@@ -525,6 +565,12 @@
       "localAsset": "/brands/apps/descope.png"
     },
     {
+      "slug": "descript",
+      "provider": "Descript",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/descript.svg"
+    },
+    {
       "slug": "dev-to",
       "provider": "DEV.to",
       "catalogVisible": true,
@@ -562,6 +608,12 @@
       "catalogVisible": true,
       "localAsset": "/brands/apps/dovetail.svg",
       "darkAsset": "/brands/apps/dovetail-dark.svg"
+    },
+    {
+      "slug": "dreamdata",
+      "provider": "Dreamdata",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/dreamdata.png"
     },
     {
       "slug": "dropbox",
@@ -712,6 +764,12 @@
       "darkAsset": "/brands/apps/frankfurter-dark.svg"
     },
     {
+      "slug": "gamma",
+      "provider": "Gamma",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/gamma.png"
+    },
+    {
       "slug": "gauge",
       "provider": "Gauge",
       "catalogVisible": true,
@@ -859,6 +917,13 @@
       "darkAsset": "/brands/apps/granola-dark.svg"
     },
     {
+      "slug": "greptile",
+      "provider": "Greptile",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/greptile.svg",
+      "darkAsset": "/brands/apps/greptile-dark.svg"
+    },
+    {
       "slug": "growthbook",
       "provider": "GrowthBook",
       "catalogVisible": true,
@@ -899,6 +964,12 @@
       "provider": "Healthchecks.io",
       "catalogVisible": true,
       "localAsset": "/brands/apps/healthchecks.png"
+    },
+    {
+      "slug": "hightouch",
+      "provider": "Hightouch",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/hightouch.svg"
     },
     {
       "slug": "honcho",
@@ -1119,6 +1190,12 @@
       "provider": "Lusha",
       "catalogVisible": true,
       "localAsset": "/brands/apps/lusha.png"
+    },
+    {
+      "slug": "magicpath",
+      "provider": "MagicPath",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/magicpath.png"
     },
     {
       "slug": "mailboxlayer",
@@ -1573,6 +1650,12 @@
       "darkAsset": "/brands/apps/replicate-dark.svg"
     },
     {
+      "slug": "replit",
+      "provider": "Replit",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/replit.svg"
+    },
+    {
       "slug": "resend",
       "provider": "Resend",
       "catalogVisible": true,
@@ -1779,6 +1862,13 @@
       "localAsset": "/brands/apps/stytch.svg"
     },
     {
+      "slug": "suno",
+      "provider": "Suno",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/suno.svg",
+      "darkAsset": "/brands/apps/suno-dark.svg"
+    },
+    {
       "slug": "supabase",
       "provider": "Supabase",
       "catalogVisible": true,
@@ -1795,6 +1885,12 @@
       "provider": "Supermemory",
       "catalogVisible": true,
       "localAsset": "/brands/apps/supermemory.png"
+    },
+    {
+      "slug": "supermetrics",
+      "provider": "Supermetrics",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/supermetrics.png"
     },
     {
       "slug": "survey-monkey",
@@ -1865,6 +1961,12 @@
       "provider": "TickTick",
       "catalogVisible": true,
       "localAsset": "/brands/apps/ticktick.svg"
+    },
+    {
+      "slug": "tinyfish",
+      "provider": "TinyFish",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/tinyfish.png"
     },
     {
       "slug": "tinyurl",
@@ -1985,6 +2087,12 @@
       "catalogVisible": true,
       "localAsset": "/brands/apps/vercel.svg",
       "darkAsset": "/brands/apps/vercel-dark.svg"
+    },
+    {
+      "slug": "vidiq",
+      "provider": "vidIQ",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/vidiq.png"
     },
     {
       "slug": "vimeo",
@@ -2111,12 +2219,6 @@
       "provider": "ZeroBounce",
       "catalogVisible": true,
       "localAsset": "/brands/apps/zerobounce.png"
-    },
-    {
-      "slug": "dreamdata",
-      "provider": "Dreamdata",
-      "catalogVisible": true,
-      "localAsset": "/brands/apps/dreamdata.png"
     },
     {
       "slug": "remembrance",

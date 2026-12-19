@@ -1,3 +1,8 @@
+import {
+  preparedSkillAvailable,
+  preparedSkillBundle,
+  preparedSkillSource,
+} from "../native-runtime/skill-asset-cache.js";
 import { createHash } from "node:crypto";
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -22,7 +27,7 @@ type AgentObservabilityLaunchConfig = ReturnType<typeof agentObservabilityLaunch
 type ExecutionWorkspaceConfigSnapshot = ReturnType<typeof buildExecutionWorkspaceConfigSnapshot>;
 type ExecutionSecretManifest = Awaited<ReturnType<typeof resolveExecutionRunAdapterConfig>>["secretManifest"];
 
-export const DEFAULT_WARM_TURN_PREPARE_CACHE_TTL_MS = 10 * 60_000;
+export const DEFAULT_WARM_TURN_PREPARE_CACHE_TTL_MS = 60 * 60_000;
 export const DEFAULT_WARM_TURN_PREPARE_CACHE_MAX_ENTRIES = 512;
 
 export interface WarmTurnPrepareCacheKey {
@@ -146,9 +151,13 @@ export function computeWarmTurnPrepareInputDigest(input: {
   explicitTaskDirectory: boolean;
   requestedExecutionWorkspaceMode: string;
   projectEnv: unknown;
+  routineId?: string | null;
+  routineEnv?: unknown;
 }): string {
   return createHash("sha256").update(JSON.stringify({
     ...input,
+    routineId: input.routineId ?? null,
+    routineEnv: input.routineEnv ?? null,
     selectedEnvironmentForConfig: normalizeEnvironmentForDigest(input.selectedEnvironmentForConfig),
   })).digest("hex");
 }
@@ -342,7 +351,7 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
           WHEN ${priorCompanySecretsWm}::text IS NOT NULL AND (SELECT wm FROM company_secrets_wm) = ${priorCompanySecretsWm}::text
             THEN ${priorCompanySecretsDigest}::text
           ELSE (SELECT ${heavy.companySecretsDigestExpr} FROM company_secrets WHERE ${heavy.companySecretsWhere})
-        END || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM user_secret_definitions WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM company_secret_bindings WHERE company_id = ${params.companyId}::uuid AND ${bindingAppliesToAgent}) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM user_secret_declarations WHERE company_id = ${params.companyId}::uuid) AS secrets_rev,
+        END || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM user_secret_definitions WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM company_secret_bindings WHERE company_id = ${params.companyId}::uuid AND ${bindingAppliesToAgent}) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM user_secret_declarations WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(id::text || ':' || provider || ':' || status || ':' || is_default::text || ':' || coalesce(disabled_at::text, '') || ':' || coalesce(config::text, ''), ',' ORDER BY id)), '') || ':' || count(*)::text FROM company_secret_provider_configs WHERE company_id = ${params.companyId}::uuid) AS secrets_rev,
         (SELECT wm FROM tool_connections_wm) AS tool_connections_wm,
         CASE
           WHEN ${priorToolConnectionsWm}::text IS NOT NULL AND (SELECT wm FROM tool_connections_wm) = ${priorToolConnectionsWm}::text
@@ -444,6 +453,25 @@ export async function readWarmTurnPrepareRevisionFingerprint(
   return result.ok ? { fingerprint: result.fingerprint, wakeCommentSkillMentions: result.wakeCommentSkillMentions } : null;
 }
 
+export function cloneRuntimeConfigWithPreparedSkills(
+  runtimeConfig: Record<string, unknown>,
+): Record<string, unknown> {
+  const cloned = structuredClone(runtimeConfig);
+  const sourceSkills = runtimeConfig.paperclipRuntimeSkills;
+  const clonedSkills = cloned.paperclipRuntimeSkills;
+  if (Array.isArray(sourceSkills) && Array.isArray(clonedSkills) && sourceSkills.length === clonedSkills.length) {
+    cloned.paperclipRuntimeSkills = clonedSkills.map((entry, index) => {
+      const sourceEntry = sourceSkills[index];
+      if (!entry || typeof entry !== "object" || !sourceEntry || typeof sourceEntry !== "object") {
+        return entry;
+      }
+      const bundle = preparedSkillBundle(sourceEntry as { source: string });
+      return bundle ? { ...entry, ...preparedSkillSource(structuredClone(bundle)) } : entry;
+    });
+  }
+  return cloned;
+}
+
 export function cloneWarmTurnExecutionConfigurationSnapshot(
   snapshot: WarmTurnExecutionConfigurationSnapshot,
 ): WarmTurnExecutionConfigurationSnapshot {
@@ -457,8 +485,8 @@ export function cloneWarmTurnExecutionConfigurationSnapshot(
     configuredTaskEnvironment: { ...snapshot.configuredTaskEnvironment },
     secretKeys: [...snapshot.secretKeys],
     secretManifest: structuredClone(snapshot.secretManifest),
-    runtimeSkillEntries: structuredClone(snapshot.runtimeSkillEntries),
-    runtimeConfig: structuredClone(snapshot.runtimeConfig),
+    runtimeSkillEntries: snapshot.runtimeSkillEntries.map(entry => ({ ...entry })),
+    runtimeConfig: cloneRuntimeConfigWithPreparedSkills(snapshot.runtimeConfig),
     agentIdentity: snapshot.agentIdentity ? { ...snapshot.agentIdentity } : undefined,
     observabilityCache: snapshot.observabilityCache.mode === "disabled"
       ? {
@@ -594,6 +622,13 @@ export class WarmTurnPrepareCache {
       this.entries.delete(formatted);
       return { hit: false, reason: "fingerprint_changed", changedFields };
     }
+    // A cached configuration outlives a single preparation. A lost or
+    // damaged bundle must go through authorized selection and publication again.
+    const available = await Promise.all(entry.snapshot.runtimeSkillEntries.map(preparedSkillAvailable));
+    if (available.includes(false)) {
+      this.entries.delete(formatted);
+      return { hit: false, reason: "skill_versions_changed" };
+    }
     entry.watermarks = { ...validation.watermarks };
     this.entries.delete(formatted);
     this.entries.set(formatted, entry);
@@ -651,10 +686,10 @@ export function getWarmTurnPrepareCacheIneligibilityReason(input: {
   agentStatus: string;
   trustPresetKind?: string;
   pinnedSkillTest: unknown;
-  persistedNativeExecutionInput: unknown;
+  persistedNativeExecutionInput?: unknown;
   adoptingLiveRunner?: boolean;
   acceptedPlanContinuationWake: boolean;
-  routineId: string | null;
+  routineId?: string | null;
   usesCloudTrialInference: boolean;
 }): string | null {
   if (!input.issueId) return "no_issue_id";
@@ -664,10 +699,8 @@ export function getWarmTurnPrepareCacheIneligibilityReason(input: {
   if (input.context.refreshTools === true || input.context.paperclipRefreshTools === true) return "refresh_tools";
   if (input.storedSkillVersionsInvalid === true) return "stored_skill_versions_invalid";
   if (input.pinnedSkillTest) return "pinned_skill_test";
-  if (input.persistedNativeExecutionInput) return "persisted_native_execution_input";
   if (input.adoptingLiveRunner) return "adopting_live_runner";
   if (input.acceptedPlanContinuationWake) return "accepted_plan_continuation_wake";
-  if (input.routineId) return "routine_run";
   if (input.usesCloudTrialInference) return "cloud_trial_inference";
   return null;
 }
@@ -803,10 +836,10 @@ export function isWarmTurnPrepareCacheEligible(input: {
   agentStatus: string;
   trustPresetKind?: string;
   pinnedSkillTest: unknown;
-  persistedNativeExecutionInput: unknown;
+  persistedNativeExecutionInput?: unknown;
   adoptingLiveRunner?: boolean;
   acceptedPlanContinuationWake: boolean;
-  routineId: string | null;
+  routineId?: string | null;
   usesCloudTrialInference: boolean;
 }): boolean {
   return getWarmTurnPrepareCacheIneligibilityReason(input) === null;
