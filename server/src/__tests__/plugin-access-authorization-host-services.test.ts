@@ -10,7 +10,9 @@ import {
   createDb,
   invites,
   principalPermissionGrants,
+  projects,
 } from "@paperclipai/db";
+import { createHostClientHandlers } from "../../../packages/plugins/sdk/src/host-client-factory.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -57,6 +59,7 @@ describeEmbeddedPostgres("plugin access and authorization host services", () => 
     await db.delete(activityLog);
     await db.delete(principalPermissionGrants);
     await db.delete(invites);
+    await db.delete(projects);
     await db.delete(agents);
     await db.delete(companyMemberships);
     await db.delete(companies);
@@ -64,6 +67,49 @@ describeEmbeddedPostgres("plugin access and authorization host services", () => 
 
   afterAll(async () => {
     await tempDb?.cleanup();
+  });
+
+  it("projects routing fields only for records visible to a company-scoped plugin", async () => {
+    const company = await createCompany(db, "RTA");
+    const other = await createCompany(db, "RTB");
+    const [manager] = await db.insert(agents).values({
+      companyId: company.id, name: "Manager", adapterType: "process",
+    }).returning();
+    const [member, foreign] = await db.insert(agents).values([
+      { companyId: company.id, name: "Member", reportsTo: manager!.id, adapterType: "process" },
+      { companyId: other.id, name: "Foreign member", adapterType: "process" },
+    ]).returning();
+    const [project, foreignProject] = await db.insert(projects).values([
+      { companyId: company.id, name: "Project", leadAgentId: manager!.id },
+      { companyId: other.id, name: "Foreign project" },
+    ]).returning();
+    const services = buildHostServices(db, pluginId, "routing-extension", createEventBusStub());
+    const handlers = createHostClientHandlers({ pluginId, capabilities: ["agents.read", "projects.read"], services });
+    const denied = createHostClientHandlers({ pluginId, capabilities: [], services });
+    const context = { invocationScope: { companyId: company.id } };
+    const memberParams = { companyId: company.id, agentId: member!.id };
+    const projectParams = { companyId: company.id, projectId: project!.id };
+    try {
+      await expect(handlers["agents.getRoutingIdentity"](memberParams, context)).resolves.toEqual({
+        id: member!.id, companyId: company.id, reportsTo: manager!.id,
+      });
+      await expect(handlers["agents.getRoutingIdentity"]({ ...memberParams, agentId: manager!.id }, context))
+        .resolves.toEqual({ id: manager!.id, companyId: company.id, reportsTo: null });
+      await expect(handlers["projects.getRoutingIdentity"](projectParams, context)).resolves.toEqual({
+        id: project!.id, companyId: company.id, leadAgentId: manager!.id,
+      });
+      await expect(handlers["agents.getRoutingIdentity"]({ ...memberParams, agentId: foreign!.id }, context))
+        .resolves.toBeNull();
+      await expect(handlers["projects.getRoutingIdentity"]({ ...projectParams, projectId: foreignProject!.id }, context))
+        .resolves.toBeNull();
+      await expect(handlers["projects.getRoutingIdentity"]({ ...projectParams, companyId: other.id }, context))
+        .rejects.toThrow("current invocation is scoped to company");
+      await expect(handlers["agents.getRoutingIdentity"](memberParams)).rejects.toThrow("company context is required");
+      await expect(denied["agents.getRoutingIdentity"](memberParams, context)).rejects.toThrow("agents.read");
+      await expect(denied["projects.getRoutingIdentity"](projectParams, context)).rejects.toThrow("projects.read");
+    } finally {
+      services.dispose();
+    }
   });
 
   it("keeps agent tool invocation origin when a plugin tries to invoke a protected peer", async () => {
