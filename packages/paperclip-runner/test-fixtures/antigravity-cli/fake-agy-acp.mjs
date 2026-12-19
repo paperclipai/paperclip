@@ -271,8 +271,8 @@ async function handle(message) {
     write({ jsonrpc: "2.0", id, result: {} });
     const match = /^(.*)-(low|medium|high)$/.exec(params.modelId);
     state.model = match[1]; state.level = scenario === "wrong-model" ? "high" : match[2];
-    update(state.sessionId, { sessionUpdate: "config_option_update", configOptions: configOptions() });
     if (scenario === "mode-flip") update(state.sessionId, { sessionUpdate: "current_mode_update", currentModeId: "default" });
+    update(state.sessionId, { sessionUpdate: "config_option_update", configOptions: configOptions() });
     if (scenario === "mode-flip-idle") setTimeout(() => update(state.sessionId, { sessionUpdate: "current_mode_update", currentModeId: "default" }), 100);
     return;
   }

@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { describeError } from "@/api/errors";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -131,7 +132,7 @@ function ConfigurationEditor({ agent, initial, onDirtyChange, onSaved, onSavingC
         <p className="font-medium">{receipt.label}</p>
         {receipt.token ? <>
           <p className="text-muted-foreground">Copy this key now. It won’t be shown again after leaving this page.</p>
-          <input readOnly aria-label={`${receipt.label} token`} value={receipt.token} className="w-full rounded-md border border-border bg-muted p-2 font-mono text-sm" />
+          <input readOnly aria-label={`${receipt.label} token`} value={receipt.token} className={`w-full rounded-md border ${uiStyle("border-border", "field-outline")} bg-muted p-2 font-mono text-sm`} />
         </> : <p className="font-mono text-muted-foreground">{receipt.id}</p>}
       </div>)}
     </div>}

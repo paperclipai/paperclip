@@ -1,3 +1,4 @@
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { usePrimaryAgentPresentation } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { isWaitingToStart } from "../lib/agent-queue-wait";
 import { AgentAvatar } from "@/components/AgentAvatar";
@@ -21,11 +22,14 @@ import { useDialogActions } from "../context/DialogContext";
 import { useSidebar } from "../context/SidebarContext";
 import { useToastActions } from "../context/ToastContext";
 import { agentsApi } from "../api/agents";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { builtInAgentsApi, type BuiltInAgentStatus } from "../api/builtInAgents";
 import { BuiltInLifecycleChip } from "./BuiltInAgentBadges";
-import { authApi } from "../api/auth";
-import { heartbeatsApi } from "../api/heartbeats";
-import { instanceSettingsApi } from "../api/instanceSettings";
+import {
+  accountSessionQueryOptions,
+  experimentalSettingsQueryOptions,
+  liveRunsQueryOptions,
+} from "../api/companies-query";
 import { SIDEBAR_SCROLL_RESET_STATE } from "../lib/navigation-scroll";
 import { queryKeys } from "../lib/queryKeys";
 import { cn, agentRouteRef, agentUrl } from "../lib/utils";
@@ -158,7 +162,7 @@ function SidebarAgentItem({
     <SidebarNavItem
       to={href}
       label={agent.name}
-      iconNode={<AgentAvatar agent={agent} size={16} className="shrink-0 h-4 w-4"/>}
+      iconNode={<AgentAvatar agent={agent} size={uiRefresh ? 24 : 16} className={uiRefresh ? undefined : "shrink-0 h-4 w-4"} />}
       active={isActive}
       liveCount={runCount}
       labelClassName={showBuiltInLifecycle ? "min-w-(--sz-4_5rem) flex-initial" : undefined}
@@ -173,7 +177,7 @@ function SidebarAgentItem({
           <span className="ml-1 flex shrink-0 items-center gap-1">
             {showBuiltInLifecycle ? <BuiltInLifecycleChip status={builtInStatus} compact /> : null}
             {hasInvalidOrgChain ? (
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" aria-label="Invalid reporting chain" />
+              <AlertTriangle className={uiStyle("h-3.5 w-3.5 shrink-0 text-amber-500", "h-3.5 w-3.5 shrink-0 text-warning")} aria-label="Invalid reporting chain" />
             ) : null}
           </span>
         ) : undefined
@@ -232,7 +236,7 @@ function SidebarAgentItem({
                 {starPending ? (
                   <Loader2 className="size-4 motion-safe:animate-spin" />
                 ) : (
-                  <Star className={cn("size-4", starred && "fill-amber-500 text-amber-500")} />
+                  <Star className={cn("size-4", starred && uiStyle("fill-amber-500 text-amber-500", "fill-current text-warning"))} />
                 )}
                 <span>{starred ? "Remove from starred" : "Star agent"}</span>
               </DropdownMenuItem>
@@ -293,13 +297,11 @@ export function SidebarAgents({ streamlined = false }: { streamlined?: boolean }
   const location = useLocation();
 
   const { data: agents } = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
   const { data: experimentalSettings } = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
+    ...experimentalSettingsQueryOptions,
     enabled: !!selectedCompanyId,
   });
   const builtInAgentsEnabled = experimentalSettings?.enableBuiltInAgents === true;
@@ -316,10 +318,7 @@ export function SidebarAgents({ streamlined = false }: { streamlined?: boolean }
     }
     return map;
   }, [builtInAgents, builtInAgentsEnabled]);
-  const { data: session } = useQuery({
-    queryKey: queryKeys.auth.session,
-    queryFn: () => authApi.getSession(),
-  });
+  const { data: session } = useQuery(accountSessionQueryOptions);
   const membershipsQuery = useResourceMemberships(selectedCompanyId);
   const membershipMutation = useResourceMembershipMutation(selectedCompanyId);
 
@@ -334,8 +333,7 @@ export function SidebarAgents({ streamlined = false }: { streamlined?: boolean }
     leaderOnly: true,
   });
   const { data: liveRuns, dataUpdatedAt: liveRunsUpdatedAt } = useQuery({
-    queryKey: liveRunsQueryKey,
-    queryFn: () => heartbeatsApi.liveRunsForCompany(selectedCompanyId!),
+    ...liveRunsQueryOptions(selectedCompanyId!),
     enabled: sharedLiveRuns.enabled,
     refetchInterval: sharedLiveRuns.refetchInterval,
   });

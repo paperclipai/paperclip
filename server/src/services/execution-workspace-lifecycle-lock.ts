@@ -33,7 +33,10 @@ export async function withExecutionWorkspaceLifecycleLock<T>(
   ].filter((id): id is string => Boolean(id)))].sort();
   const workWithLifecycle = () => withDedicatedDbConnection(db, (connection) =>
     connection.transaction(async (tx) => {
-      await acquireExecutionWorkspaceLifecycleLock(tx, workspaceId);
+      const rows = await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtextextended(${`execution_workspace_lifecycle:${workspaceId}`}, 0)),
+          (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms`,
+      );
       if ((projectIds.length || issueIds.length) && source) {
         const [fresh] = await tx.select({ companyId: executionWorkspaces.companyId, projectId: executionWorkspaces.projectId,
           providerType: executionWorkspaces.providerType, sourceIssueId: executionWorkspaces.sourceIssueId, cwd: executionWorkspaces.cwd, providerRef: executionWorkspaces.providerRef }).from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId));
@@ -44,9 +47,6 @@ export async function withExecutionWorkspaceLifecycleLock<T>(
           throw new Error("workspace_source_scope_changed");
         }
       }
-      const rows = await tx.execute(
-        sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`,
-      );
       return withWorkspaceLockKeepalive(
         tx,
         Number(rows[0]?.idle_timeout_ms),

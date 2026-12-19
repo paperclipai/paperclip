@@ -349,6 +349,37 @@ describe("plugin UI slot validators", () => {
     if (parsed.success) return;
     expect(parsed.error.issues.some((issue) => issue.message.includes("reserved by the host"))).toBe(true);
   });
+
+  it("accepts mountScope on appShellOverlay slots and rejects it on other slot types", () => {
+    const sessionSlot = pluginUiSlotDeclarationSchema.parse({
+      type: "appShellOverlay",
+      id: "runtime-analytics",
+      displayName: "Analytics",
+      exportName: "AnalyticsRuntime",
+      mountScope: "session",
+    });
+    expect(sessionSlot.mountScope).toBe("session");
+
+    const shellSlot = pluginUiSlotDeclarationSchema.parse({
+      type: "appShellOverlay",
+      id: "support-chat",
+      displayName: "Support",
+      exportName: "SupportChat",
+      mountScope: "shell",
+    });
+    expect(shellSlot.mountScope).toBe("shell");
+
+    const invalid = pluginUiSlotDeclarationSchema.safeParse({
+      type: "sidebar",
+      id: "bad-scope",
+      displayName: "Bad Scope",
+      exportName: "BadScope",
+      mountScope: "session",
+    });
+    expect(invalid.success).toBe(false);
+    if (invalid.success) return;
+    expect(invalid.error.issues[0]?.message).toBe("mountScope is only supported for appShellOverlay slots");
+  });
 });
 
 describe("sandbox provider capability declaration validators", () => {
@@ -577,6 +608,50 @@ describe("plugin task side-panel declarations", () => {
   it.each([[], [{ ...route, method: "POST" }], [{ ...route, auth: "agent" }], [{ ...route, companyResolution: { from: "query", key: "companyId" } }]].map(apiRoutes => ({ apiRoutes })))("requires a declared board GET route scoped to the supplied agent", ({ apiRoutes }) => {
     expect(pluginManifestV1Schema.safeParse({ ...manifest, apiRoutes }).success).toBe(false);
   });
+  describe("close path", () => {
+    const closePath = "/agents/:entityId/view/close";
+    const closing = { ...slot, taskSidePanel: { ...slot.taskSidePanel, closePath } };
+    const closeRoute = { ...route, routeKey: "view.close", method: "POST", path: closePath };
+    const withClose = { ...manifest, ui: { slots: [closing] }, apiRoutes: [route, closeRoute] };
+    it("accepts an optional close path backed by an authorized POST route", () => {
+      expect(pluginManifestV1Schema.parse(withClose).ui?.slots?.[0]?.taskSidePanel?.closePath).toBe(closePath);
+      expect(pluginManifestV1Schema.parse(manifest).ui?.slots?.[0]?.taskSidePanel?.closePath).toBeUndefined();
+    });
+    it("accepts a close path that shares the availability path", () => {
+      const shared = { ...slot, taskSidePanel: { ...slot.taskSidePanel, closePath: slot.taskSidePanel.availabilityPath } };
+      expect(pluginManifestV1Schema.safeParse({ ...manifest, ui: { slots: [shared] }, apiRoutes: [route, { ...route, routeKey: "view.close", method: "POST" }] }).success).toBe(true);
+    });
+    it.each(["https://example.test/:entityId", "//example/:entityId", "/../:entityId", "/agents/:entityId?redirect=elsewhere", "/agents/:agentId/close", ""])("rejects unsafe or unsupported close path %j", closePath => {
+      expect(pluginUiSlotDeclarationSchema.safeParse({ ...slot, taskSidePanel: { ...slot.taskSidePanel, closePath } }).success).toBe(false);
+    });
+    it.each([[route], [route, { ...closeRoute, method: "GET" }], [route, { ...closeRoute, method: "DELETE" }], [route, { ...closeRoute, auth: "agent" }], [route, { ...closeRoute, companyResolution: { from: "query", key: "companyId" } }], [route, { ...closeRoute, companyResolution: { from: "agent", param: "agentId" } }], [closeRoute]].map(apiRoutes => ({ apiRoutes })))("requires a declared board POST route scoped to the supplied agent", ({ apiRoutes }) => {
+      expect(pluginManifestV1Schema.safeParse({ ...withClose, apiRoutes }).success).toBe(false);
+    });
+  });
+});
+
+describe("plugin chat-embed declarations", () => {
+  const activation = { namespace: "example.runtime", activityKey: "view.opened" };
+  const slot = { type: "detailTab", id: "browser", displayName: "Browser", exportName: "BrowserTab", entityTypes: ["agent"], chatEmbed: { availabilityPath: "/agents/:entityId/browser/availability", activation, preferInline: true } };
+  const route = { routeKey: "browser.availability", method: "GET", path: slot.chatEmbed.availabilityPath, auth: "board", capability: "api.routes.register", companyResolution: { from: "agent", param: "entityId" } };
+  const manifest = { id: "example.live-view", apiVersion: 1, version: "1.0.0", displayName: "Live view", description: "Live view", author: "Tests", categories: ["ui"], capabilities: ["ui.detailTab.register", "api.routes.register"], entrypoints: { worker: "worker.js", ui: "ui.js" }, ui: { slots: [slot] }, apiRoutes: [route] };
+  it("accepts a chatEmbed backed by an authorized board GET route and required activation", () => {
+    expect(pluginManifestV1Schema.parse(manifest).ui?.slots?.[0]?.chatEmbed).toEqual(slot.chatEmbed);
+  });
+  it("rejects chatEmbed without activation, on non-agent slots, or without matching board GET route", () => {
+    expect(pluginUiSlotDeclarationSchema.safeParse({ ...slot, chatEmbed: { availabilityPath: slot.chatEmbed.availabilityPath } }).success).toBe(false);
+    expect(pluginUiSlotDeclarationSchema.safeParse({ ...slot, entityTypes: ["issue"] }).success).toBe(false);
+    expect(pluginUiSlotDeclarationSchema.safeParse({ ...slot, type: "page" }).success).toBe(false);
+    expect(pluginManifestV1Schema.safeParse({ ...manifest, apiRoutes: [] }).success).toBe(false);
+    expect(pluginManifestV1Schema.safeParse({ ...manifest, apiRoutes: [{ ...route, auth: "agent" }] }).success).toBe(false);
+  });
+  it("requires a declared board POST route when chatEmbed specifies closePath", () => {
+    const closePath = "/agents/:entityId/browser/close";
+    const closeRoute = { ...route, routeKey: "browser.close", method: "POST", path: closePath };
+    const withClose = { ...manifest, ui: { slots: [{ ...slot, chatEmbed: { ...slot.chatEmbed, closePath } }] } };
+    expect(pluginManifestV1Schema.safeParse({ ...withClose, apiRoutes: [route] }).success).toBe(false);
+    expect(pluginManifestV1Schema.safeParse({ ...withClose, apiRoutes: [route, closeRoute] }).success).toBe(true);
+  });
 });
 
 
@@ -610,5 +685,21 @@ describe("supported adapters", () => {
     }
     expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...taskDriver, supportsTasks: false, supportedAdapters: ["copilot_runtime"] })).success).toBe(false);
     expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...taskDriver, supportedAdapters: ["claude_local", "claude_local"] })).success).toBe(false);
+  });
+});
+
+describe("warm adapters", () => {
+  const taskDriver = { kind: "environment_driver", supportsTasks: true, warmTaskVersion: 1 };
+  const accepts = (driver: Record<string, unknown>) => pluginManifestV1Schema.safeParse(buildSandboxProviderManifest(driver)).success;
+  it("accepts a list only on a warm Runner task driver, without duplicates", () => {
+    expect(accepts({ ...taskDriver, warmAdapters: ["antigravity_runtime"] })).toBe(true);
+    expect(accepts({ ...taskDriver, warmAdapters: ["antigravity_runtime", "antigravity_runtime"] })).toBe(false);
+    expect(accepts({ ...taskDriver, warmTaskVersion: undefined, warmAdapters: ["antigravity_runtime"] })).toBe(false);
+    expect(accepts({ ...taskDriver, supportsTasks: false, warmAdapters: ["antigravity_runtime"] })).toBe(false);
+  });
+  it("accepts only names from supportedAdapters when the driver lists them", () => {
+    const supportedAdapters = ["antigravity_runtime", "acme_runtime"];
+    expect(accepts({ ...taskDriver, supportedAdapters, warmAdapters: ["acme_runtime"] })).toBe(true);
+    expect(accepts({ ...taskDriver, supportedAdapters, warmAdapters: ["antigravity"] })).toBe(false);
   });
 });

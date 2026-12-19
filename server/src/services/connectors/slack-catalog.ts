@@ -1,7 +1,7 @@
 import { prepareSlackEndpoints } from "./slack-endpoint-preparation.js";
 import { createHash } from "node:crypto";
 import { measureRunPhase } from "../execution-preparation-timing.js";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { SLACK_TOOLS } from "@paperclipai/shared";
 import {
   chatEndpoints,
@@ -207,6 +207,7 @@ async function slackToolsForEndpoint(
     | "approvedSlackInvocationId"
   >,
   endpointId: string,
+  entryIds?: readonly string[],
 ): Promise<ToolGatewayDescriptor[]> {
   if (!session.agentId || !session.runId || !session.issueId) return [];
   let authority: SlackTaskAuthorization;
@@ -244,6 +245,7 @@ async function slackToolsForEndpoint(
       and(
         eq(toolCatalogEntries.companyId, session.companyId),
         eq(toolCatalogEntries.connectionId, authority.endpoint.connectionId),
+        entryIds && inArray(toolCatalogEntries.id, [...entryIds]),
         eq(toolCatalogEntries.status, "active"),
         isNull(toolCatalogEntries.quarantinedAt),
       ),
@@ -271,11 +273,18 @@ async function slackToolsForEndpoint(
 export async function slackToolsForSession(
   db: Db,
   session: Parameters<typeof slackToolsForEndpoint>[1],
+  candidateConnectionIds?: ReadonlySet<string>,
+  entryIds?: readonly string[],
 ): Promise<ToolGatewayDescriptor[]> {
   if (!session.agentId || !session.runId || !session.issueId) return [];
+  if (candidateConnectionIds?.size === 0) return [];
   const endpoints = await slackEndpointCandidates(db, {
     companyId: session.companyId,
     agentId: session.agentId,
   });
-  return prepareSlackEndpoints(endpoints, endpoint => slackToolsForEndpoint(db, session, endpoint.id));
+  const filtered = candidateConnectionIds
+    ? endpoints.filter((endpoint) => candidateConnectionIds.has(endpoint.connectionId))
+    : endpoints;
+  if (!filtered.length) return [];
+  return prepareSlackEndpoints(filtered, endpoint => slackToolsForEndpoint(db, session, endpoint.id, entryIds));
 }

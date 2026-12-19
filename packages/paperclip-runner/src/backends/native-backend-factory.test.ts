@@ -27,13 +27,10 @@ function preparedExecution(base: NativeExecutionInput, version: "v5" | "v7" | "v
     completionContract: { ...base.completionContract, contract: { ...base.completionContract.contract, criteria: [{ id: "objective", requirement: "Complete the task." }] } },
   });
 }
-import {
-  FakeCodexTransport,
-  WORKSPACE,
-} from "../drivers/codex/codex-app-server-driver.test-support.js";
+import { FakeCodexTransport, WORKSPACE } from "../drivers/codex/codex-app-server-driver.test-support.js";
 import { createNativeSessionBackend } from "../index.js";
 import { NativeRunnerResumeStateUnavailableError, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_STATE_INCOMPATIBLE } from "../contracts/harness-driver.js";
-import { createCodexNativeSessionBackend, createRunnerdNativeSessionBackend } from "./codex-native-backend.js";
+import { createCodexNativeSessionBackend, createRunnerdNativeSessionBackend, describeRunnerdNativeSessionBackend } from "./codex-native-backend.js";
 import { createOpenCodeNativeSessionBackend } from "./opencode-native-backend.js";
 
 function execution(
@@ -273,9 +270,7 @@ describe("native backend factory", () => {
 
   it("routes OpenCode through runnerd when a durable transport is supplied", async () => {
     const backend = createNativeSessionBackend(opencodeExecution(), {
-      codexTransportFactory: () => {
-        throw new Error("descriptor must not launch the transport");
-      },
+      codexTransportFactory: () => { throw new Error("descriptor must not launch the transport"); },
     });
 
     await expect(backend.descriptor()).resolves.toMatchObject({
@@ -283,6 +278,7 @@ describe("native backend factory", () => {
       name: "opencode_server",
       version: "1.18.34",
       capabilities: {
+        toolCatalog: { appToolDelivery: "deferred" },
         steering: false,
         resume: true,
         interruption: true,
@@ -711,17 +707,12 @@ describe("native backend factory", () => {
   );
 
   it.each([
-    [
-      "claude_managed" as const,
-      "claude_managed_agents_api",
-      "managed-agents-2026-04-01",
-    ],
-    [
-      "aws_agentcore" as const,
-      "aws_agentcore_harness_api",
-      "aws-agentcore-harness-context-v2",
-    ],
-  ])("routes %s through runnerd", async (kind, name, version) => {
+    ["claude_managed", "claude_managed_agents_api", "managed-agents-2026-04-01", 128],
+    ["aws_agentcore", "aws_agentcore_harness_api", "aws-agentcore-harness-context-v2", 64],
+  ] as const)("routes %s through runnerd", async (kind, name, version, maxOperations) => {
+    const { capabilities } = await describeRunnerdNativeSessionBackend(managedExecution(kind));
+    expect(capabilities.toolCatalog).toEqual({ maxOperations });
+    Object.assign(capabilities.toolCatalog!, { maxOperations: 1 });
     const backend = createNativeSessionBackend(managedExecution(kind), {
       codexTransportFactory: () => {
         throw new Error("descriptor must not launch the transport");
@@ -733,6 +724,7 @@ describe("native backend factory", () => {
       name,
       version,
       capabilities: {
+        toolCatalog: { maxOperations },
         steering: false,
         resume: true,
         interruption: true,
@@ -751,11 +743,22 @@ describe("native backend factory", () => {
       name: "opencode_server",
       version: "1.18.34",
       capabilities: {
+        toolCatalog: { appToolDelivery: "deferred" },
         resume: true,
         interruption: true,
         dynamicTools: true,
       },
     });
+  });
+
+  it("reports the Antigravity bridge budget before launch without exposing shared state", async () => {
+    const input = acpxExecution();
+    Object.assign(input.provider, { agent: "antigravity", profile: resolveQualifiedAcpxProfile("antigravity", "explicit-test-model") });
+    const read = async () => (await describeRunnerdNativeSessionBackend(input)).capabilities.toolCatalog?.bridge;
+    const bridge = await read();
+    expect(bridge).toEqual({ maxBytes: 82_000, perToolOverheadBytes: 380, minBytes: 20_000, extraServerReserveBytes: 16_000 });
+    Object.assign(bridge!, { maxBytes: 1 });
+    expect((await read())?.maxBytes).toBe(82_000);
   });
 
   it("constructs the qualified Codex ACPX backend without starting ACPX", async () => {

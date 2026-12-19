@@ -444,6 +444,69 @@ const support = await getEmbeddedPostgresTestSupport();
         .toMatchObject({ status: "failed" });
     });
 
+    it("unblocks workspace selection after a settled bootstrap_retry failure with no provider work or lease", async () => {
+      const f = await settledNativeTask("native_session_interrupted");
+      await db.update(heartbeatRuns).set({
+        status: "failed",
+        nativePhase: entryPoint === "pending selection" ? "retryable_failure" : "terminal_failure",
+        resultJson: { pluginTaskError: { operation: "prepare", rpcErrorCode: "worker_error" } },
+      }).where(eq(heartbeatRuns.id, f.run.id));
+      await db.update(nativeRunFinalizations).set({
+        phase: entryPoint === "pending selection" ? "retryable_failure" : "terminal_failure",
+        recoveryState: entryPoint === "pending selection" ? "resuming_session" : "blocked",
+        nextAttemptAt: entryPoint === "pending selection" ? new Date(Date.now() + 60_000) : null,
+        failureDetail: {
+          recoveryMode: "bootstrap_retry",
+          providerSessionEstablished: false,
+          providerEventsExist: false,
+          checkpointExists: false,
+          pluginTaskError: { operation: "prepare", rpcErrorCode: "worker_error" },
+        },
+      }).where(eq(nativeRunFinalizations.runId, f.run.id));
+      await db.insert(workspaceOperations).values({
+        companyId: f.companyId, issueId: f.issueId,
+        heartbeatRunId: f.run.id, executionWorkspaceId: f.workspaceId,
+        phase: "workspace_finalize", status: "failed",
+      });
+      await f.change();
+      expect(await f.svc.inspectTaskWorkspace(f.companyId, f.issueId, f.actor)).toMatchObject({
+        workspace: null, pendingSelection: null,
+      });
+      const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.run.id));
+      expect(coordinator).toMatchObject({ phase: "terminal_failure", nextAttemptAt: null });
+    });
+
+    it.each(["active lease", "provider event", "provider session"] as const)(
+      "keeps a bootstrap_retry failure with %s fenced",
+      async (obligation) => {
+        const f = await settledNativeTask("native_session_interrupted");
+        await db.update(heartbeatRuns).set({
+          status: "failed",
+          nativePhase: "retryable_failure",
+        }).where(eq(heartbeatRuns.id, f.run.id));
+        await db.update(nativeRunFinalizations).set({
+          phase: "retryable_failure",
+          recoveryState: "resuming_session",
+          nextAttemptAt: new Date(Date.now() + 60_000),
+          failureDetail: {
+            recoveryMode: "bootstrap_retry",
+            providerSessionEstablished: obligation === "provider session",
+            providerEventsExist: false,
+            checkpointExists: false,
+          },
+        }).where(eq(nativeRunFinalizations.runId, f.run.id));
+        if (obligation === "active lease") {
+          await db.update(environmentLeases).set({ status: "active", releasedAt: null }).where(eq(environmentLeases.id, f.lease.id));
+        }
+        if (obligation === "provider event") {
+          await db.insert(heartbeatRunEvents).values({
+            companyId: f.companyId, agentId: f.run.agentId, runId: f.run.id, seq: 1, eventType: "turn.started", stream: "system", payload: {},
+          });
+        }
+        await expect(f.change()).rejects.toThrow(/workspace|Previous task run/);
+      },
+    );
+
     it.each(["unknown startup", "provider started", "provider event", "process identity", "sync descriptor",
       "copyback owner", "restore failure", "pending cleanup", "accepted result", "unfinished operation"] as const)(
       "keeps a bootstrap failure with %s fenced", async (obligation) => {
@@ -749,6 +812,23 @@ const support = await getEmbeddedPostgresTestSupport();
       });
       expect(nativeChatScope?.projectId).toBeNull();
       expect((await fs.stat(path.join(legacy, "unrelated.bin"))).size).toBe(1_200_000_000);
+    } finally { vi.unstubAllEnvs(); await fs.rm(root, { recursive: true, force: true }); }
+  });
+
+  it.each([true, false])("uses configured and saved folders only when the managed sandbox is not required (required: %s)", async (required) => {
+    const f = await fixture();
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "task-folder-selection-"));
+    vi.stubEnv("PAPERCLIP_HOME", root);
+    if (required) vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-server-token");
+    try {
+      const other = path.join(root, "other-folder");
+      await fs.mkdir(other);
+      const [agent] = await db.insert(agents).values({ companyId: f.companyId, name: "Worker", adapterType: "process",
+        adapterConfig: { cwd: other } }).returning();
+      const resolver = createHeartbeatWorkspaceResolver(db);
+      const configured = await resolver.resolveWorkspaceForRun(agent!, { issueId: f.issueId }, null);
+      const saved = await resolver.resolveWorkspaceForRun({ ...agent!, adapterConfig: {} }, {}, { cwd: other });
+      for (const resolved of [configured, saved]) expect(resolved.cwd === other).toBe(!required);
     } finally { vi.unstubAllEnvs(); await fs.rm(root, { recursive: true, force: true }); }
   });
 

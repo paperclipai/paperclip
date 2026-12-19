@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, companies, controllerInstanceLeaseDb, controllerInstances, createDb, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { agents, companies, companySkillRepositorySnapshots, controllerInstanceLeaseDb, controllerInstances, createDb, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import {
-  RENEW_STATEMENT_TIMEOUT_MS, controllerInstanceLeaseEnabled, proveControllerInstance, registerControllerInstanceDb, registerControllerInstanceLeaseWork,
+  CONTROLLER_LEASE_FENCE_GRACE_MS, CONTROLLER_LEASE_RENEW_MS, CONTROLLER_LEASE_SELF_FENCE_MS, CONTROLLER_LEASE_TTL_MS,
+  RENEW_STATEMENT_TIMEOUT_MS, controllerInstanceLeaseEnabled, effectiveControllerLeaseFenceGraceMs,
+  effectiveControllerLeaseRenewMs, effectiveControllerLeaseSelfFenceMs, effectiveControllerLeaseTtlMs,
+  proveControllerInstance, registerControllerInstanceDb, registerControllerInstanceLeaseWork,
   resetControllerInstanceLeaseForTests, stopControllerInstanceLease, tickControllerInstanceLease,
 } from "../services/controller-instance-lease.js";
 import { currentControllerBootId, currentControllerProcessStamp, currentProcessSpaceHash } from "../services/controller-process-identity.js";
@@ -33,6 +36,7 @@ suite("controller instance lease: a replaced container's records are provable", 
   afterEach(async () => {
     vi.unstubAllEnvs();
     resetControllerInstanceLeaseForTests();
+    await db.delete(companySkillRepositorySnapshots);
     await db.delete(environmentLeases);
     await db.delete(controllerInstances);
   });
@@ -430,6 +434,18 @@ suite("controller instance lease: a replaced container's records are provable", 
     } finally { vi.useRealTimers(); }
   });
 
+  it("clears the stamp grace window within TTL as soon as tracked work settles with no held records", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date() });
+    try {
+      await startHere();
+      vi.setSystemTime(Date.now() + 30_000);
+      beginIdleTrackedWork()();
+      await db.update(controllerInstances).set({ leaseExpiresAt: sql`now()` });
+      await tickControllerInstanceLease();
+      expect(await proveControllerInstance(db, currentControllerBootId(), null)).toBe("expired");
+    } finally { vi.useRealTimers(); }
+  });
+
   it("keeps a pending stamped write held when a renewal sees another held record", async () => {
     vi.useFakeTimers({ toFake: ["Date"], now: new Date() });
     try {
@@ -543,5 +559,156 @@ suite("controller instance lease: a replaced container's records are provable", 
     vi.stubEnv("PAPERCLIP_CONTROLLER_INSTANCE_LEASE", "on");
     expect(controllerInstanceLeaseEnabled()).toBe(true);
     vi.unstubAllEnvs();
+  });
+
+  it("persists validated peer metadata (internal_url, process_role, cohort_id) on insert and conflict update, rejecting SSRF URLs", async () => {
+    vi.stubEnv("PAPERCLIP_PEER_IPC_URL", "http://127.0.0.1:4101/");
+    vi.stubEnv("PAPERCLIP_PROCESS_ROLE", "worker");
+    vi.stubEnv("PAPERCLIP_CONTROLLER_COHORT_ID", "cohort-42");
+
+    await startHere();
+    const [inserted] = await db
+      .select({
+        internalUrl: controllerInstances.internalUrl,
+        processRole: controllerInstances.processRole,
+        cohortId: controllerInstances.cohortId,
+      })
+      .from(controllerInstances)
+      .where(eq(controllerInstances.bootId, currentControllerBootId()));
+    expect(inserted).toEqual({
+      internalUrl: "http://127.0.0.1:4101",
+      processRole: "worker",
+      cohortId: "cohort-42",
+    });
+
+    // Updating metadata on a subsequent renewal updates the row via ON CONFLICT DO UPDATE.
+    vi.stubEnv("PAPERCLIP_PEER_IPC_ALLOWED_HOST_SUFFIXES", ".mesh.internal");
+    vi.stubEnv("PAPERCLIP_PEER_IPC_URL", "http://worker-2.mesh.internal:4102");
+    vi.stubEnv("PAPERCLIP_CONTROLLER_COHORT_ID", "cohort-override");
+    currentControllerProcessStamp();
+    await tickControllerInstanceLease();
+    const [updated] = await db
+      .select({
+        internalUrl: controllerInstances.internalUrl,
+        processRole: controllerInstances.processRole,
+        cohortId: controllerInstances.cohortId,
+      })
+      .from(controllerInstances)
+      .where(eq(controllerInstances.bootId, currentControllerBootId()));
+    expect(updated).toEqual({
+      internalUrl: "http://worker-2.mesh.internal:4102",
+      processRole: "worker",
+      cohortId: "cohort-override",
+    });
+
+    // An invalid SSRF URL is never persisted into controller_instances.
+    resetControllerInstanceLeaseForTests();
+    await db.delete(controllerInstances);
+    vi.stubEnv("PAPERCLIP_PEER_IPC_URL", "http://169.254.169.254/latest/meta-data");
+    vi.stubEnv("PAPERCLIP_PROCESS_ROLE", "web");
+    await startHere();
+    const [rejectedUrlRow] = await db
+      .select({
+        internalUrl: controllerInstances.internalUrl,
+        processRole: controllerInstances.processRole,
+        cohortId: controllerInstances.cohortId,
+      })
+      .from(controllerInstances)
+      .where(eq(controllerInstances.bootId, currentControllerBootId()));
+    expect(rejectedUrlRow).toEqual({
+      internalUrl: null,
+      processRole: "web",
+      cohortId: "cohort-override",
+    });
+  });
+
+  it("holds the lease while an unexpired skill package upload claim is owned by this boot and releases once cleared", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date() });
+    try {
+      await startHere();
+      const token = randomUUID();
+      const [snapshot] = await db.insert(companySkillRepositorySnapshots).values({
+        companyId,
+        contentHash: `hash-${randomUUID()}`,
+        upload: {
+          token,
+          legacy: false,
+          provider: "local_disk",
+          archiveKey: `${companyId}/${token}/files.tar.gz`,
+          manifestKey: `${companyId}/${token}/manifest.json`,
+          expiresAt: new Date("2099-01-01T00:00:00.000Z").toISOString(),
+          claimedAt: new Date().toISOString(),
+          ownerStamp: {
+            bootId: currentControllerBootId(),
+            pid: process.pid,
+            processStartedAt: null,
+            host: null,
+            processSpace: currentProcessSpaceHash(),
+          },
+        },
+      }).returning();
+
+      beginIdleTrackedWork()();
+      vi.setSystemTime(Date.now() + 120_000);
+      await db.update(controllerInstances).set({ leaseExpiresAt: sql`now()` });
+      await tickControllerInstanceLease();
+      expect(await proveControllerInstance(db, currentControllerBootId(), null)).toBe("live");
+
+      // Once the upload claim is cleared (published), the next tick releases the lease.
+      await db.update(companySkillRepositorySnapshots)
+        .set({ upload: null })
+        .where(eq(companySkillRepositorySnapshots.id, snapshot!.id));
+      await db.update(controllerInstances).set({ leaseExpiresAt: sql`now()` });
+      await tickControllerInstanceLease();
+      expect(await proveControllerInstance(db, currentControllerBootId(), null)).toBe("expired");
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("scales unobserved stamp cap with PAPERCLIP_CONTROLLER_LEASE_TTL_MS override and quiesces on idle", async () => {
+    vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_TTL_MS", "4000");
+    vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_RENEW_MS", "1000");
+    let capturedNextRunAt: (() => number | null) | undefined;
+    const capturingCoordinator = {
+      register: (_queue: unknown, task: { nextRunAt?: () => number | null }) => {
+        capturedNextRunAt = task.nextRunAt;
+        return { ready: Promise.resolve(), wake: vi.fn(), stop: async () => {} };
+      },
+    } as unknown as ReturnType<typeof createDeliveryWorkCoordinator>;
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date() });
+    try {
+      registerControllerInstanceDb(db);
+      registerControllerInstanceLeaseWork(db, capturingCoordinator, { onLost: vi.fn() });
+      currentControllerProcessStamp();
+      await tickControllerInstanceLease();
+      expect(capturedNextRunAt?.()).not.toBeNull();
+
+      // Advance past 2 * 4000ms without an idle-settled event: the scaled cap expires and lease goes idle.
+      vi.setSystemTime(Date.now() + 9_000);
+      await db.update(controllerInstances).set({ leaseExpiresAt: sql`now()` });
+      await tickControllerInstanceLease();
+      expect(await proveControllerInstance(db, currentControllerBootId(), null)).toBe("expired");
+      expect(capturedNextRunAt?.()).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("derives and clamps lease timing overrides together so renew and self-fence never outrun TTL", () => {
+    expect(effectiveControllerLeaseTtlMs()).toBe(CONTROLLER_LEASE_TTL_MS);
+    expect(effectiveControllerLeaseRenewMs()).toBe(CONTROLLER_LEASE_RENEW_MS);
+    expect(effectiveControllerLeaseFenceGraceMs()).toBe(CONTROLLER_LEASE_FENCE_GRACE_MS);
+    expect(effectiveControllerLeaseSelfFenceMs()).toBe(CONTROLLER_LEASE_SELF_FENCE_MS);
+
+    vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_TTL_MS", "4000");
+    vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_RENEW_MS", "60000");
+    vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_SELF_FENCE_MS", "90000");
+    vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_FENCE_GRACE_MS", "250");
+    expect(effectiveControllerLeaseTtlMs()).toBe(4_000);
+    expect(effectiveControllerLeaseRenewMs()).toBeLessThanOrEqual(2_000);
+    expect(effectiveControllerLeaseFenceGraceMs()).toBe(250);
+    expect(effectiveControllerLeaseRenewMs() + effectiveControllerLeaseSelfFenceMs()).toBeLessThanOrEqual(
+      effectiveControllerLeaseTtlMs(),
+    );
+    expect(effectiveControllerLeaseRenewMs() + effectiveControllerLeaseSelfFenceMs()).toBeLessThan(
+      effectiveControllerLeaseTtlMs() + effectiveControllerLeaseFenceGraceMs(),
+    );
   });
 });

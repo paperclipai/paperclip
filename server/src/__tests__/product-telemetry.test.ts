@@ -9,7 +9,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { scopedTelemetryCompanyId, scopedTelemetryPerson } from "../telemetry-company-scope.js";
+import { scopedTelemetryCompanyId, scopedTelemetryPerson, scopedTelemetryTaskId } from "../telemetry-company-scope.js";
 
 const mockTelemetryClient = vi.hoisted(() => ({ track: vi.fn() }));
 const calls = vi.hoisted(() => [] as Array<{ event: string; dims: Record<string, unknown>; companyId: string | undefined }>);
@@ -26,7 +26,11 @@ vi.mock("../telemetry.js", () => ({
 vi.mock("@paperclipai/shared/telemetry", async () => {
   const actual = await vi.importActual<typeof import("@paperclipai/shared/telemetry")>("@paperclipai/shared/telemetry");
   const record = (event: string) => (_client: unknown, dims: Record<string, unknown>) => {
-    calls.push({ event, dims, companyId: scopedTelemetryCompanyId() });
+    // taskId is a Cloud-only context property, not a contract dimension. It is
+    // recorded next to the dimensions so emit-site tests can assert on it.
+    expect(dims).not.toHaveProperty("taskId");
+    const taskId = scopedTelemetryTaskId();
+    calls.push({ event, dims: { ...dims, ...(taskId ? { taskId } : {}) }, companyId: scopedTelemetryCompanyId() });
     people.push({ event, person: scopedTelemetryPerson() ?? null });
   };
   return {
@@ -255,8 +259,8 @@ describeEmbeddedPostgres("product telemetry emit sites", () => {
     await issueService(db).update(id, { status: "done" });
 
     expect(sent("task.completed").map((call) => [call.dims, call.companyId])).toEqual([
-      [{ completedByKind: "agent", isSubtask: false }, companyId],
-      [{ completedByKind: "system", isSubtask: false }, companyId],
+      [{ completedByKind: "agent", isSubtask: false, taskId: id }, companyId],
+      [{ completedByKind: "system", isSubtask: false, taskId: id }, companyId],
     ]);
   });
 
@@ -274,10 +278,10 @@ describeEmbeddedPostgres("product telemetry emit sites", () => {
     await issueService(db).update(waitingOnCancelled, { status: "blocked", blockedByIssueIds: [cancelledBlocker], actorUserId: "user-1" });
 
     expect(sent("task.blocked").map((call) => call.dims)).toEqual([
-      { blockedReason: "waiting_on_task", blockedByKind: "agent" },
-      { blockedReason: "needs_recovery", blockedByKind: "system" },
-      { blockedReason: "waiting_for_person", blockedByKind: "agent" },
-      { blockedReason: "waiting_on_task", blockedByKind: "user" },
+      { blockedReason: "waiting_on_task", blockedByKind: "agent", taskId: waiting },
+      { blockedReason: "needs_recovery", blockedByKind: "system", taskId: recovering },
+      { blockedReason: "waiting_for_person", blockedByKind: "agent", taskId: forPerson },
+      { blockedReason: "waiting_on_task", blockedByKind: "user", taskId: waitingOnCancelled },
     ]);
   });
 
@@ -298,9 +302,9 @@ describeEmbeddedPostgres("product telemetry emit sites", () => {
     });
 
     expect(sent("task.blocked").map((call) => [call.dims, call.companyId])).toEqual([
-      [{ blockedReason: "waiting_on_task", blockedByKind: "system" }, companyId],
-      [{ blockedReason: "waiting_for_person", blockedByKind: "system" }, companyId],
-      [{ blockedReason: "needs_recovery", blockedByKind: "system" }, companyId],
+      [{ blockedReason: "waiting_on_task", blockedByKind: "system", taskId: dependent }, companyId],
+      [{ blockedReason: "waiting_for_person", blockedByKind: "system", taskId: ownerWait }, companyId],
+      [{ blockedReason: "needs_recovery", blockedByKind: "system", taskId: recovery }, companyId],
     ]);
   });
 
@@ -323,7 +327,7 @@ describeEmbeddedPostgres("product telemetry emit sites", () => {
     await documents.upsertIssueDocument({ issueId: id, key: "notes", format: "markdown", body: "Not a plan", createdByUserId: "user-1" });
 
     expect(sent("plan.created")).toEqual([
-      { event: "plan.created", dims: { createdByKind: "agent", atTaskCreation: false }, companyId },
+      { event: "plan.created", dims: { createdByKind: "agent", atTaskCreation: false, taskId: id }, companyId },
     ]);
   });
 
@@ -336,8 +340,8 @@ describeEmbeddedPostgres("product telemetry emit sites", () => {
       type: "preview_url", provider: "acme-private-deploys", title: "Preview", status: "active",
     });
     expect(sent("artifact.created")).toEqual([
-      { event: "artifact.created", dims: { artifactType: "pull_request", provider: "github", creationFlow: "direct" }, companyId },
-      { event: "artifact.created", dims: { artifactType: "preview_url", provider: "custom", creationFlow: "direct" }, companyId },
+      { event: "artifact.created", dims: { artifactType: "pull_request", provider: "github", creationFlow: "direct", taskId: id }, companyId },
+      { event: "artifact.created", dims: { artifactType: "preview_url", provider: "custom", creationFlow: "direct", taskId: id }, companyId },
     ]);
     expect(JSON.stringify(sent("artifact.created"))).not.toContain("acme");
     expect(people.filter((entry) => entry.event === "artifact.created").map((entry) => entry.person)).toEqual([null, null]);

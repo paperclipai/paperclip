@@ -9,7 +9,7 @@ import {
 } from "@paperclipai/shared";
 import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
 import { logger } from "../../middleware/logger.js";
-import { AI_CONNECTION_POOL_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
+import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 import { aiRuntimeConnectionBindingSchema } from "@paperclipai/shared";
 import {
   agentHasProviderLimitEvidence,
@@ -283,7 +283,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
         try {
           // Each wait is one retry at the reset; evidence expires within a day.
           const retry = await scheduleBoundedRetryForRun(deferred, agent, {
-            now, retryReason: AI_CONNECTION_POOL_WAIT_RETRY_REASON, wakeReason: "provider_limit_retry",
+            now, retryReason: PROVIDER_LIMIT_WAIT_RETRY_REASON, wakeReason: "provider_limit_retry",
             maxAttempts: (run.scheduledRetryAttempt ?? 0) + 1,
             delayMs: Math.max(1000, cooldown.resetAt.getTime() - now.getTime() + 1000),
           });
@@ -387,7 +387,7 @@ export async function releaseProviderLimitWaits(db: Db, input: {
     .where(and(
       eq(heartbeatRuns.companyId, input.companyId),
       eq(heartbeatRuns.status, "scheduled_retry"),
-      eq(heartbeatRuns.scheduledRetryReason, AI_CONNECTION_POOL_WAIT_RETRY_REASON),
+      inArray(heartbeatRuns.scheduledRetryReason, [PROVIDER_LIMIT_WAIT_RETRY_REASON, AI_CONNECTION_POOL_WAIT_RETRY_REASON]),
       gt(heartbeatRuns.scheduledRetryAt, now),
       ...(input.agentId ? [eq(heartbeatRuns.agentId, input.agentId)] : []),
       ...(input.runId ? [eq(heartbeatRuns.id, input.runId)] : []),

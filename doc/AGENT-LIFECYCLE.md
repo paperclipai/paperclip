@@ -139,9 +139,19 @@ The application supplies the worker driver at startup.
 `updateConfiguration` owns the transaction for an ordinary configuration update.
 The module locks the agent. The configuration service validates and prepares the
 patch. The module saves it and invalidates an old verification result when
-execution configuration changes during setup. The service then updates dependent
+execution configuration changes during verification. A change to instructions
+alone keeps the verification. The service then updates dependent
 records and saves the configuration revision in the same transaction.
+A change to the harness, model, credentials, or instructions does not restart
+`preparing`. Preparation restarts only when the agent moves to an environment
+that needs setup.
 There is no separate invalidation operation for callers.
+A prepared setup draft waits in `verifying` with no background work. Edits keep
+it prepared. If an edit means that the draft no longer needs preparation, the
+draft pauses. When the draft becomes a hire on the same environment driver, a
+prepared draft goes directly to verification. A draft that is still `preparing`
+keeps its operation, and the hire verifies after that operation completes. A
+hire that needs setup for another environment starts `preparing` again.
 Configuration writes reject caller-supplied lifecycle fields.
 For `updateAndTransition`, lifecycle owns the transaction and calls the
 same configuration operation. Both changes commit together.
@@ -222,9 +232,10 @@ the agent.
 
 Saving an environment or the instance default that gives such a plugin to `ready`
 or `verifying` agents without that selection returns a conflict. The same applies
-when the change keeps the plugin but changes its driver; then every `ready` or
-`verifying` agent on the environment needs setup. Pause those agents, save the
-change, and then resume them.
+when the change keeps the plugin but changes its driver; then every `ready`,
+`preparing`, or `verifying` agent on the environment needs setup. A preparation
+in progress belongs to the previous driver. Pause those agents, save the change,
+and then resume them.
 
 This save check trusts a selection when the old environment uses another plugin
 or none. An agent keeps its selection after it leaves the plugin's environment.

@@ -9,7 +9,7 @@ import {
   resolveAgentAppearance,
   type AgentAppearance,
 } from "@paperclipai/shared";
-import { agentAvatarUrl } from "@/lib/agent-avatar-url";
+import { staticAgentAvatar } from "@/lib/static-agent-avatar";
 import { hexToRgb, pickTextColorForPillBg } from "./color-contrast";
 
 export type ParsedMentionChip =
@@ -112,7 +112,9 @@ export function mentionChipInlineStyle(mention: ParsedMentionChip): CSSPropertie
 
   if (mention.kind === "agent") {
     const appearance = resolveAgentAppearance(mention.appearance, mention.agentId);
-    style["--paperclip-mention-avatar-image"] = `url("${agentAvatarUrl(appearance, 16, 2)}")`;
+    const { src, transform } = staticAgentAvatar(appearance, 16, 2);
+    style["--paperclip-mention-avatar-image"] = `url("${src}")`;
+    if (transform) style["--paperclip-mention-avatar-transform"] = transform;
   }
 
   return Object.keys(style).length > 0 ? (style as CSSProperties) : undefined;
@@ -159,6 +161,7 @@ export function clearMentionChipDecoration(element: HTMLElement) {
   element.style.removeProperty("--paperclip-mention-project-color");
   element.style.removeProperty("--paperclip-mention-icon-mask");
   element.style.removeProperty("--paperclip-mention-avatar-image");
+  element.style.removeProperty("--paperclip-mention-avatar-transform");
 }
 
 function projectMentionColors(color: string): Pick<CSSProperties, "borderColor" | "backgroundColor" | "color"> {
