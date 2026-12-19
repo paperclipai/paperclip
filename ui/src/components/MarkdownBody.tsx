@@ -734,7 +734,6 @@ function CodeBlock({
           ) : (
             <Copy aria-hidden="true" className="h-3.5 w-3.5" />
           )}
-          <span className="paperclip-markdown-codeblock-action-label">{copyLabel}</span>
         </button>
       </div>
     </div>

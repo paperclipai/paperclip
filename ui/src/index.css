@@ -3067,7 +3067,8 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
   color: var(--destructive);
 }
 
-.paperclip-markdown-codeblock-action-label {
+.paperclip-markdown-codeblock-copy::after {
+  content: attr(title);
   font-weight: var(--font-weight-medium);
 }
 
