@@ -4,7 +4,6 @@ import {
   LOCAL_OPERATOR_CREDENTIAL_ENV,
   LOCAL_OPERATOR_FRAGMENT_KEY,
   LOCAL_OPERATOR_HEADER,
-  LOCAL_OPERATOR_SOCKET_PARAM,
   LOCAL_OPERATOR_SIGN_IN_TTL_MS,
   createLocalOperatorSignInLink,
   ensureLocalOperatorKey,
@@ -20,6 +19,7 @@ import {
   verifyLocalOperatorSignInLink,
   type LocalOperatorCredentialMode,
 } from "@paperclipai/shared/local-operator-credential";
+import { parseLocalOperatorSocketProtocols } from "@paperclipai/shared/local-operator-constants";
 import { logger } from "./logger.js";
 import { resolvePaperclipConfigPath } from "../paths.js";
 
@@ -105,14 +105,15 @@ export function createLocalOperatorCredential(options: LocalOperatorCredentialOp
   }
 
   /**
-   * A browser cannot set headers on a WebSocket, so the board page sends its
-   * token as a query parameter, which is accepted on upgrade requests only.
+   * A browser cannot set headers on a WebSocket, so the board page offers its
+   * token as a `Sec-WebSocket-Protocol` entry. It is read on real upgrade
+   * requests only, and never from the URL.
    */
-  function hasSocketToken(method: string, headers: IncomingHttpHeaders, query: Record<string, unknown>): boolean {
+  function hasSocketToken(method: string, headers: IncomingHttpHeaders): boolean {
     if (method !== "GET" || headers.upgrade?.toLowerCase() !== "websocket") return false;
     const connection = headers.connection?.toLowerCase().split(",").map((part) => part.trim()) ?? [];
     if (!connection.includes("upgrade")) return false;
-    return hasBrowserToken(query[LOCAL_OPERATOR_SOCKET_PARAM] as string | undefined);
+    return hasBrowserToken(parseLocalOperatorSocketProtocols(headers["sec-websocket-protocol"]).token);
   }
 
   /** The read-only cookie, accepted only for downloads the browser loads directly. */

@@ -27,8 +27,11 @@ it("redacts the local board page's operator token", async () => {
   const app = express();
   app.use(createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)));
   app.get("/api/health", (_req, res) => res.json({ ok: true }));
-  await request(app).get("/api/health").set("X-Paperclip-Local-Operator", "private-local-operator-token");
+  await request(app).get("/api/health")
+    .set("X-Paperclip-Local-Operator", "private-local-operator-token")
+    .set("Sec-WebSocket-Protocol", "paperclip.operator, paperclip.operator.private-socket-operator-token");
   expect(chunks.join("")).not.toContain("private-local-operator-token");
+  expect(chunks.join("")).not.toContain("private-socket-operator-token");
 });
 
 describe("HTTP logger redaction", () => {

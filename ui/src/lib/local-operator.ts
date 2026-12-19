@@ -1,7 +1,7 @@
 import {
   LOCAL_OPERATOR_FRAGMENT_KEY,
   LOCAL_OPERATOR_HEADER,
-  LOCAL_OPERATOR_SOCKET_PARAM,
+  localOperatorSocketProtocols,
 } from "@paperclipai/shared/local-operator-constants";
 import { DEVICE_STORAGE_KEYS } from "./device-storage";
 import { browserReachableHost } from "./websocket-url";
@@ -73,28 +73,34 @@ const OPERATOR_SOCKET_PATHS = [
 ];
 
 /**
- * Adds the operator token to the live-events and plugin sockets this page
- * opens, since a browser cannot set headers on a WebSocket.
+ * Offers the operator token as a WebSocket subprotocol on the live-events and
+ * plugin sockets this page opens. A browser cannot set headers on a
+ * WebSocket, and a subprotocol keeps the token out of the socket's address.
  */
 export function installLocalOperatorWebSocket(target: typeof globalThis = globalThis): void {
   const Original = target.WebSocket;
   if (!Original) return;
   target.WebSocket = class LocalOperatorWebSocket extends Original {
     constructor(url: string | URL, protocols?: string | string[]) {
-      super(withLocalOperatorSocketToken(String(url)), protocols);
+      const extra = localOperatorSocketProtocolsFor(String(url));
+      if (!extra.length) {
+        super(url, protocols);
+        return;
+      }
+      const own = protocols === undefined ? [] : Array.isArray(protocols) ? protocols : [protocols];
+      super(url, [...own, ...extra]);
     }
   };
 }
 
-/** Adds the operator token to a same-origin socket address. */
-export function withLocalOperatorSocketToken(url: string): string {
+/** The subprotocols that carry the operator token, for a socket on this board's own server that uses it. */
+export function localOperatorSocketProtocolsFor(url: string): string[] {
   const token = localOperatorToken();
-  if (!token) return url;
+  if (!token) return [];
   const parsed = new URL(url, window.location.href);
-  if (parsed.host !== browserReachableHost(window.location)) return url;
-  if (!OPERATOR_SOCKET_PATHS.some((pattern) => pattern.test(parsed.pathname))) return url;
-  parsed.searchParams.set(LOCAL_OPERATOR_SOCKET_PARAM, token);
-  return parsed.toString();
+  if (parsed.host !== browserReachableHost(window.location)) return [];
+  if (!OPERATOR_SOCKET_PATHS.some((pattern) => pattern.test(parsed.pathname))) return [];
+  return localOperatorSocketProtocols(token);
 }
 
 const READ_COOKIE_REFRESH_MS = 4 * 60 * 60 * 1000;
