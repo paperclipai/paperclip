@@ -406,12 +406,10 @@ export async function loadScopedStraddlingActivityPairs(
       )
       .groupBy(activityLog.runId, activityLog.entityId);
   }
-  const [, liveRunArm, otherUnfinishedRunArm] = overlappingRunArmConditions(companyId, from, to);
-  const toIso = to.toISOString();
-  const startsByTo = sql`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) <= ${toIso}::timestamptz`;
+  const [finishedRunArm, liveRunArm, otherUnfinishedRunArm] = overlappingRunArmConditions(companyId, from, to);
   const straddlingRunsSelect = unionAll(
-    db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), isNotNull(heartbeatRuns.finishedAt), gt(heartbeatRuns.finishedAt, to), startsByTo)),
-    db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), isNotNull(heartbeatRuns.finishedAt), gte(heartbeatRuns.finishedAt, from), lte(heartbeatRuns.finishedAt, to), lt(heartbeatRuns.createdAt, from), startsByTo)),
+    db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(finishedRunArm, gt(heartbeatRuns.finishedAt, to))),
+    db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(finishedRunArm, lte(heartbeatRuns.finishedAt, to), lt(heartbeatRuns.createdAt, from))),
     db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(liveRunArm),
     db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(otherUnfinishedRunArm),
   );
