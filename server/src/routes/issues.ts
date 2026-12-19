@@ -5,6 +5,8 @@ import {
   savePluginAvailabilityNotification,
 } from "../services/plugin-availability-subscriptions.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
+import { evaluateAgentInvokabilityFromDb } from "../services/agent-invokability.js";
+import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import {
   isCloudSupportSession,
   runsHiddenFromSupportSession,
@@ -4843,6 +4845,27 @@ export function issueRoutes(
     }
   }
 
+  async function isReviewParticipantInvokable(companyId: string, agentId: string) {
+    const [agent] = await db
+      .select({
+        id: agents.id,
+        companyId: agents.companyId,
+        name: agents.name,
+        reportsTo: agents.reportsTo,
+        status: agents.status,
+        lifecycleState: agents.lifecycleState,
+        lifecycleHolds: agents.lifecycleHolds,
+      })
+      .from(agents)
+      .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)))
+      .limit(1);
+    return Boolean(
+      agent &&
+        !isAgentAwaitingSetup(agent) &&
+        (await evaluateAgentInvokabilityFromDb(db, agent)).invokable,
+    );
+  }
+
   async function classifySourceRecoveryRevalidation(input: {
     issue: IssueRouteSnapshot;
     trigger: RecoveryRevalidationTrigger;
@@ -4916,10 +4939,18 @@ export function issueRoutes(
         executionState?.status === "pending"
           ? executionState.currentParticipant
           : null;
+      const participantAgentId =
+        participant?.type === "agent"
+          ? readNonEmptyString(participant.agentId)
+          : null;
       if (
-        (participant?.type === "agent" &&
-          readNonEmptyString(participant.agentId)) ||
-        (participant?.type === "user" && readNonEmptyString(participant.userId))
+        (participant?.type === "user" &&
+          readNonEmptyString(participant.userId)) ||
+        (participantAgentId &&
+          (await isReviewParticipantInvokable(
+            issue.companyId,
+            participantAgentId,
+          )))
       ) {
         return "Recovery action became stale because the source issue now has a typed review participant.";
       }

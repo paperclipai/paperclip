@@ -3309,6 +3309,160 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
   });
 
+  it.each([
+    { agentStatus: "paused" as const, stale: false },
+    { agentStatus: "idle" as const, stale: true },
+  ])("makes a review-participant recovery action stale only for an invokable reviewer ($agentStatus)", async ({ agentStatus, stale }) => {
+    const { companyId, managerId, coderId, sourceIssueId } = await seedCompany();
+    const stageId = randomUUID();
+    await db.update(agents).set({ status: agentStatus }).where(eq(agents.id, managerId));
+    await db.update(issues).set({
+      status: "blocked",
+      assigneeAgentId: coderId,
+      executionPolicy: {
+        mode: "normal",
+        commentRequired: true,
+        stages: [{
+          id: stageId,
+          type: "review",
+          approvalsNeeded: 1,
+          participants: [{ id: randomUUID(), type: "agent", agentId: managerId, userId: null }],
+        }],
+      },
+      executionState: {
+        status: "pending",
+        currentStageId: stageId,
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: managerId, userId: null },
+        returnAssignee: { type: "agent", agentId: coderId, userId: null },
+        reviewRequest: null,
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      },
+    }).where(eq(issues.id, sourceIssueId));
+    const action = await issueRecoveryActionService(db).upsertSourceScoped({
+      companyId,
+      sourceIssueId,
+      kind: "stranded_assigned_issue",
+      ownerType: "board",
+      cause: "execution_review_participant_recovery",
+      fingerprint: `review-participant:${agentStatus}`,
+      evidence: { latestIssueStatus: "in_review" },
+      nextAction: "Resolve the stalled review.",
+      wakePolicy: { type: "manual" },
+    });
+    const app = createApp();
+    const patched = await request(app)
+      .patch(`/api/issues/${sourceIssueId}`)
+      .send({ status: "in_review" })
+      .expect(200);
+    expect(patched.body).toMatchObject({ status: "in_review" });
+    const [actionRow] = await db
+      .select()
+      .from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.id, action.id));
+    if (stale) {
+      expect(actionRow).toMatchObject({
+        status: "cancelled",
+        outcome: "cancelled",
+        resolutionNote: "Recovery action became stale because the source issue now has a typed review participant.",
+      });
+    } else {
+      expect(actionRow).toMatchObject({ status: "active", outcome: null, resolvedAt: null });
+    }
+    const detail = await request(app).get(`/api/issues/${sourceIssueId}`).expect(200);
+    if (stale) {
+      expect(detail.body.activeRecoveryAction).toBeNull();
+    } else {
+      expect(detail.body.activeRecoveryAction).toMatchObject({ id: action.id, status: "active" });
+    }
+  });
+
+  it("keeps one review-participant recovery action and stall wake across a return to in_review", async () => {
+    const { companyId, managerId, coderId, sourceIssueId, prefix } = await seedCompany();
+    const parentId = randomUUID();
+    const stageId = randomUUID();
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, managerId));
+    await db.insert(issues).values({
+      id: parentId,
+      companyId,
+      title: "Parent waiting on review",
+      status: "blocked",
+      priority: "medium",
+      assigneeAgentId: coderId,
+      issueNumber: 2,
+      identifier: `${prefix}-2`,
+    });
+    await db.update(issues).set({
+      parentId,
+      status: "in_review",
+      assigneeAgentId: coderId,
+      executionPolicy: {
+        mode: "normal",
+        commentRequired: true,
+        stages: [{
+          id: stageId,
+          type: "review",
+          approvalsNeeded: 1,
+          participants: [{ id: randomUUID(), type: "agent", agentId: managerId, userId: null }],
+        }],
+      },
+      executionState: {
+        status: "pending",
+        currentStageId: stageId,
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: managerId, userId: null },
+        returnAssignee: { type: "agent", agentId: coderId, userId: null },
+        reviewRequest: null,
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      },
+    }).where(eq(issues.id, sourceIssueId));
+    const wokenKeys: string[] = [];
+    const enqueueWakeup = vi.fn(async (agentId: string, opts: any) => {
+      wokenKeys.push(opts?.idempotencyKey ?? "");
+      await db.insert(agentWakeupRequests).values({
+        companyId,
+        agentId,
+        source: opts?.source ?? "automation",
+        triggerDetail: opts?.triggerDetail ?? "system",
+        reason: opts?.reason ?? "issue_blocker_stalled",
+        payload: opts?.payload ?? {},
+        status: "queued",
+        idempotencyKey: opts?.idempotencyKey ?? null,
+      });
+      return { id: randomUUID() } as never;
+    });
+    const recovery = recoveryService(db, { enqueueWakeup });
+    const first = await recovery.reconcileStrandedAssignedIssues();
+    expect(first).toMatchObject({ escalated: 1 });
+    const actions = await db
+      .select()
+      .from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.sourceIssueId, sourceIssueId));
+    expect(actions).toHaveLength(1);
+    expect(wokenKeys).toHaveLength(1);
+    const app = createApp();
+    const patched = await request(app)
+      .patch(`/api/issues/${sourceIssueId}`)
+      .send({ status: "in_review" })
+      .expect(200);
+    expect(patched.body).toMatchObject({ status: "in_review" });
+    const detail = await request(app).get(`/api/issues/${sourceIssueId}`).expect(200);
+    expect(detail.body.activeRecoveryAction).toMatchObject({ id: actions[0]!.id, status: "active" });
+    const second = await recovery.reconcileStrandedAssignedIssues();
+    expect(second).toMatchObject({ escalated: 0 });
+    expect(await db
+      .select()
+      .from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.sourceIssueId, sourceIssueId))).toHaveLength(1);
+    expect(wokenKeys).toHaveLength(1);
+  });
+
   it("folds stale recovery during read projection after the source issue reaches done", async () => {
     const { companyId, managerId, sourceIssueId } = await seedCompany();
     const recoveryActionSvc = issueRecoveryActionService(db);
