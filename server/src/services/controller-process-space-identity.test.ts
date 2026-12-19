@@ -10,13 +10,19 @@ vi.mock("./hot-restart.js", () => ({ readProcessStartedAt: state.selfBirth }));
 const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
 const firstBoot = "00000000-0000-4000-8000-000000000001";
 const secondBoot = "00000000-0000-4000-8000-000000000002";
+const firstMachineGuid = "11111111-1111-4111-8111-111111111111";
+const secondMachineGuid = "22222222-2222-4222-8222-222222222222";
 function platform(value: string) { Object.defineProperty(process, "platform", { ...descriptor, value }); }
 async function fresh() { vi.resetModules(); return import("./controller-process-identity.js"); }
 
 beforeEach(() => {
   vi.resetAllMocks();
   state.read.mockReturnValue(firstBoot + "\n"); state.link.mockReturnValue("pid:[42]");
-  state.sysctl.mockReturnValue(firstBoot.toUpperCase() + "\n");
+  state.sysctl.mockImplementation((cmd: string) =>
+    cmd === "reg.exe"
+      ? `HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography\r\n    MachineGuid    REG_SZ    ${firstMachineGuid.toUpperCase()}\r\n`
+      : firstBoot.toUpperCase() + "\n"
+  );
   state.selfBirth.mockResolvedValue("2026-11-07T00:00:00.000Z");
 });
 afterEach(() => { Object.defineProperty(process, "platform", descriptor); vi.restoreAllMocks(); });
@@ -54,13 +60,40 @@ describe("controller process-space identity", () => {
     expect(owner.sameProcessSpace(first.hostHash)).toBe(true);
   });
 
-  it.each(["unreadable", "malformed", "unsupported"] as const)("fails closed without an owner PID probe for %s identity", async mode => {
-    platform(mode === "unsupported" ? "win32" : "darwin");
-    if (mode === "unreadable") state.sysctl.mockImplementation(() => { throw new Error("sysctl unavailable"); });
-    if (mode === "malformed") state.sysctl.mockReturnValue("not-a-kernel-uuid");
+  it("uses Windows MachineGuid once per module and separates hosts sharing a hostname", async () => {
+    platform("win32");
     const owner = await fresh();
-    expect((await owner.currentControllerProcess()).hostHash).toBe("unknown");
+    const first = await owner.currentControllerProcess();
+    expect(first.hostHash).toMatch(/^[0-9a-f]{32}$/);
+    expect(state.sysctl).toHaveBeenCalledExactlyOnceWith(
+      "reg.exe",
+      ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid"],
+      { encoding: "utf8", timeout: 1_500, maxBuffer: 4_096, windowsHide: true },
+    );
+    expect(state.read).not.toHaveBeenCalled();
+    expect(state.link).not.toHaveBeenCalled();
+    state.sysctl.mockReturnValue(
+      `HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography\r\n    MachineGuid    REG_SZ    ${secondMachineGuid}\r\n`,
+    );
+    expect((await owner.currentControllerProcess()).hostHash).toBe(first.hostHash);
+    expect(state.sysctl).toHaveBeenCalledTimes(1);
+    expect((await (await fresh()).currentControllerProcess()).hostHash).not.toBe(first.hostHash);
+    expect(state.sysctl).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(first)).not.toContain(firstMachineGuid);
+    expect(owner.sameProcessSpace(first.hostHash)).toBe(true);
     expect(owner.sameProcessSpace("unknown")).toBe(false);
-    if (mode === "unsupported") expect(state.sysctl).not.toHaveBeenCalled();
   });
+
+  it.each(["darwin-unreadable", "darwin-malformed", "win32-unreadable", "win32-malformed", "unsupported"] as const)(
+    "fails closed without an owner PID probe for %s identity",
+    async mode => {
+      platform(mode.startsWith("win32") ? "win32" : mode === "unsupported" ? "freebsd" : "darwin");
+      if (mode.endsWith("unreadable")) state.sysctl.mockImplementation(() => { throw new Error("probe unavailable"); });
+      if (mode.endsWith("malformed")) state.sysctl.mockReturnValue("not-a-kernel-uuid");
+      const owner = await fresh();
+      expect((await owner.currentControllerProcess()).hostHash).toBe("unknown");
+      expect(owner.sameProcessSpace("unknown")).toBe(false);
+      if (mode === "unsupported") expect(state.sysctl).not.toHaveBeenCalled();
+    },
+  );
 });
