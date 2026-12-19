@@ -494,8 +494,10 @@ Search with `{"query":"github"}` or browse with an empty query. Free-text search
 treats hyphens, underscores and spaces as word separators. For example,
 `pull-request-read`, `pull_request_read` and `pull request read` give the same
 matches. Full gateway names and direct aliases use exact lookup. The default
-limit is 5 and the maximum is 20. Pass `nextCursor` as `cursor` with the same
-query, even after an empty page. Start again to see new matches before the
+limit is 5 and the maximum is 20. Only pages with a non-null `nextCursor`
+include `guidance` on continuing or refining the search. To continue, pass
+`nextCursor` as `cursor` with the same query, even after an empty page.
+Start again to see new matches before the
 cursor. For a large schema, pass `inputSchemaRef` as `schemaTool` with an empty
 query. Follow `nextSchemaOffset` as `schemaOffset` and concatenate the JSON
 chunks. Call with the returned `name`, `ref` and matching `arguments`.
