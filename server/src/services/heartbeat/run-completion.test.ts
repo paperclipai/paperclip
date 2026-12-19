@@ -663,6 +663,34 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(finalizedAfterRecovery).toEqual([true]);
   });
 
+  it("times out a hung run log finalization and completes the run", async () => {
+    const f = await fixture();
+    f.deps.runLogStore.finalize.mockImplementation(() => new Promise(() => {}));
+    const completion = createHeartbeatRunCompletion(db, { ...f.deps, finalizeTimeoutMs: 50 });
+    await completion.completeRun(f.input);
+    expect((await read(f.run.id)).status).toBe("succeeded");
+    expect(f.deps.finalizeAgentStatus).toHaveBeenCalledOnce();
+  });
+
+  it("times out a hung run log finalization during failure and still records the failure", async () => {
+    const f = await fixture();
+    f.deps.runLogStore.finalize.mockImplementation(() => new Promise(() => {}));
+    const completion = createHeartbeatRunCompletion(db, { ...f.deps, finalizeTimeoutMs: 50 });
+    await completion.failRun(f.failure(new Error("adapter crashed")));
+    expect((await read(f.run.id)).status).toBe("failed");
+    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledOnce();
+    expect(f.deps.finalizeAgentStatus).toHaveBeenCalledOnce();
+  });
+
+  it("times out a hung provider trace finalization and completes the run", async () => {
+    const f = await fixture();
+    f.deps.traceStore.finalize.mockImplementation(() => new Promise(() => {}));
+    const completion = createHeartbeatRunCompletion(db, { ...f.deps, finalizeTimeoutMs: 50 });
+    await completion.completeRun(f.input);
+    expect((await read(f.run.id)).status).toBe("succeeded");
+    expect(f.input.onProviderTraceFinalized).not.toHaveBeenCalled();
+  });
+
   it("attributes an adapter stop caused by a lost controller lease", async () => {
     const f = await fixture();
     Object.assign(f.input.adapterResult, { exitCode: null, errorCode: "cancelled", errorMessage: "Grok execution was cancelled" });
