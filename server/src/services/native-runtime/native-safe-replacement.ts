@@ -51,6 +51,13 @@ const processAlive = (pid: number | null) => {
 
 type ReplacementDb = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
 
+async function claimNativeReplacementDecision(db: ReplacementDb, runId: string) {
+  const [lock] = await db.execute<{ acquired: boolean }>(
+    sql`select pg_try_advisory_xact_lock(hashtextextended(${`native_replacement_decision:${runId}`}, 0)) as acquired`,
+  );
+  return lock?.acquired === true;
+}
+
 const listenerUnavailable = "local_runtime_api_listener_unavailable";
 function historicalListenerGuardPending() {
   const profile = heartbeatRuns.runnerProfileJson, detail = nativeRunFinalizations.failureDetail;
@@ -397,7 +404,7 @@ export async function reconcileSafeNativeReplacements(
       retire: () => boolean;
     } | null>;
     /** Test fault injection at durability boundaries; never exposed by an API. */
-    failpoint?: (phase: "successor_inserted" | "lineage_committed") => void;
+    failpoint?: (phase: "successor_inserted" | "lineage_committed") => void | Promise<void>;
   } = {},
 ) {
   const discovery = replacementDiscoveryState(db);
@@ -629,6 +636,7 @@ export async function reconcileSafeNativeReplacements(
           await tx.execute(
             sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`,
           );
+          if (!await claimNativeReplacementDecision(tx, run.id)) return;
           const [task] = await tx
             .select()
             .from(issues)
@@ -695,6 +703,7 @@ export async function reconcileSafeNativeReplacements(
         await tx.execute(
           sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`,
         );
+        if (!await claimNativeReplacementDecision(tx, run.id)) return "contended" as const;
         const [task] = await tx
           .select()
           .from(issues)
@@ -827,7 +836,7 @@ export async function reconcileSafeNativeReplacements(
           scheduledRetryAttempt: preClaim ? 1 : current.attempt,
           scheduledRetryReason: NATIVE_SAFE_REPLACEMENT_REASON,
         });
-        options.failpoint?.("successor_inserted");
+        await options.failpoint?.("successor_inserted");
         await tx
           .update(agentWakeupRequests)
           .set({ runId: successorRunId })
@@ -906,15 +915,15 @@ export async function reconcileSafeNativeReplacements(
           );
         return true;
       });
-      if (created) {
-        options.failpoint?.("lineage_committed");
+      if (created === true) {
+        await options.failpoint?.("lineage_committed");
         scheduled += 1;
-      } else if (await ownershipOverdue()) await releaseOwnershipProofWake(db, run);
+      } else if (created === false && await ownershipOverdue()) await releaseOwnershipProofWake(db, run);
     } catch (error) {
       if (options.failpoint) throw error;
       pendingFailures++;
       logger.warn(
-        { runId: run.id },
+        { err: error, runId: run.id },
         "Native replacement remains pending; another sweep will retry its durable decision",
       );
     }
