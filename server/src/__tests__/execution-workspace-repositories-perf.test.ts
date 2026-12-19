@@ -13,7 +13,16 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { addReadyWorkspaceHistoryRepository, createWorkspacePreparationHistoryFixture } from "./helpers/workspace-preparation-history-fixture.js";
 
 const catalog = vi.hoisted(() => ({ list: vi.fn(async () => ({ repositories: [] })) }));
+const materializeHook = vi.hoisted(() => ({ override: null as ((...args: unknown[]) => Promise<unknown>) | null }));
 vi.mock("../services/tool-access.js", () => ({ toolAccessService: () => ({ listProjectRepositories: catalog.list }) }));
+vi.mock("../services/managed-repository-checkout.js", async () => {
+  const actual = await vi.importActual<typeof import("../services/managed-repository-checkout.js")>("../services/managed-repository-checkout.js");
+  return {
+    ...actual,
+    materializeManagedProjectWorkspace: (...args: Parameters<typeof actual.materializeManagedProjectWorkspace>) =>
+      materializeHook.override ? materializeHook.override(...args) : actual.materializeManagedProjectWorkspace(...args),
+  };
+});
 
 type QueryWave = { tables: string[]; inTx: boolean; peak: number };
 
@@ -117,6 +126,7 @@ const support = await getEmbeddedPostgresTestSupport();
 
   beforeEach(async () => {
     catalog.list.mockClear();
+    materializeHook.override = null;
     fixture = await createWorkspacePreparationHistoryFixture(db, path.join(directory, `run-${randomUUID()}`), {
       workspaces: 0, sharedRoots: 0, sources: 0, readers: 0,
     });
@@ -209,10 +219,17 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.update(issues).set({ executionRunId: childRunId }).where(eq(issues.id, childIssueId));
 
     const instrumented = createWaveInstrumentedDb(db);
-    await expect(executionWorkspaceRepositoryService(instrumented.db).prepareForAdmission({
-      companyId: fixture.companyId, issueId: childIssueId, workspaceId: childWorkspaceId, cwd: childDir,
-      agentId: fixture.agentId, runId: childRunId, responsibleUserId: fixture.userId, inheritRepositorySelections: true,
-    })).rejects.toThrow();
+    const stopAfterInherit = vi.fn(async () => { throw new Error("STOP_AFTER_INHERIT_SELECTIONS"); });
+    materializeHook.override = stopAfterInherit;
+    try {
+      await expect(executionWorkspaceRepositoryService(instrumented.db).prepareForAdmission({
+        companyId: fixture.companyId, issueId: childIssueId, workspaceId: childWorkspaceId, cwd: childDir,
+        agentId: fixture.agentId, runId: childRunId, responsibleUserId: fixture.userId, inheritRepositorySelections: true,
+      })).rejects.toThrow("STOP_AFTER_INHERIT_SELECTIONS");
+    } finally {
+      materializeHook.override = null;
+    }
+    expect(stopAfterInherit).toHaveBeenCalledOnce();
 
     const txWave = instrumented.waves.find(w =>
       w.inTx && w.tables.includes("execution_workspaces")
