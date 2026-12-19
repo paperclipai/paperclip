@@ -149,8 +149,11 @@ async function hashFile(filePath: string): Promise<string> {
 
 const isVanishedEntry = (error: unknown) => (error as NodeJS.ErrnoException | null)?.code === "ENOENT";
 
+type OpenedDirectory = Awaited<ReturnType<typeof fs.opendir>>;
+
 async function* walkDirectory(
   root: string, exclude: readonly string[], ignored: ReturnType<typeof workspacePathMatcher>, relative = "",
+  opened?: OpenedDirectory,
 ): AsyncGenerator<[string, SnapshotEntry]> {
   const readEntry = async (nextRelative: string): Promise<[string, SnapshotEntry | null]> => {
     const fullPath = path.join(root, nextRelative);
@@ -171,12 +174,27 @@ async function* walkDirectory(
       if (result.status !== "fulfilled") continue;
       const [nextRelative, entry] = result.value;
       if (!entry) continue;
-      yield [nextRelative, entry];
-      if (entry.kind === "dir") yield* walkDirectory(root, exclude, ignored, nextRelative);
+      if (entry.kind !== "dir") {
+        yield [nextRelative, entry];
+        continue;
+      }
+      const child = await fs.opendir(path.join(root, nextRelative)).catch((error: unknown) => {
+        if (isVanishedEntry(error)) return null;
+        throw error;
+      });
+      if (!child) continue;
+      let handedOff = false;
+      try {
+        yield [nextRelative, entry];
+        handedOff = true;
+        yield* walkDirectory(root, exclude, ignored, nextRelative, child);
+      } finally {
+        if (!handedOff) await child.close().catch(() => undefined);
+      }
     }
   };
   const current = relative ? path.join(root, relative) : root;
-  const dir = await fs.opendir(current).catch((error: unknown) => {
+  const dir = opened ?? await fs.opendir(current).catch((error: unknown) => {
     if (relative && isVanishedEntry(error)) return null;
     throw error;
   });
