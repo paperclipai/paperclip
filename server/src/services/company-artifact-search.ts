@@ -131,13 +131,21 @@ export async function probeBroadDocumentArtifactSearch(
   db: Pick<Db, "execute">,
   companyId: string,
   pattern: string,
+  options?: { agentAuthoredOnly?: boolean },
 ): Promise<boolean> {
   if (typeof db?.execute !== "function" || !hasUsableTrigramLiteral(pattern)) return false;
+  const floorAgentGuard = options?.agentAuthoredOnly
+    ? sql`AND ("created_by_agent_id" IS NOT NULL OR "updated_by_agent_id" IS NOT NULL)`
+    : sql``;
+  const sampleAgentGuard = options?.agentAuthoredOnly
+    ? sql`AND ("d"."created_by_agent_id" IS NOT NULL OR "d"."updated_by_agent_id" IS NOT NULL)`
+    : sql``;
   const rows = (await db.execute(sql`
     WITH "body_match_floor" AS (
       SELECT 1 AS "ok"
       FROM ${documents}
       WHERE "company_id" = ${companyId}
+        ${floorAgentGuard}
         AND "latest_body" ILIKE ${pattern}
       LIMIT ${sql.raw(String(BROAD_DOCUMENT_BODY_HIT_FLOOR))}
     ),
@@ -145,6 +153,7 @@ export async function probeBroadDocumentArtifactSearch(
       SELECT "d"."id"
       FROM ${documents} AS "d"
       WHERE "d"."company_id" = ${companyId}
+        ${sampleAgentGuard}
         AND (SELECT count(*) FROM "body_match_floor") >= ${sql.raw(String(BROAD_DOCUMENT_BODY_HIT_FLOOR))}
       ORDER BY hashtext("d"."id"::text)
       LIMIT ${sql.raw(String(BROAD_DOCUMENT_SAMPLE_LIMIT))}
@@ -224,7 +233,7 @@ export function createDocumentArtifactSearchResolver(
 ): DocumentArtifactSearchResolver {
   let conditionPromise: Promise<SQL<boolean>> | null = null;
   return () => {
-    conditionPromise ??= probeBroadDocumentArtifactSearch(db, companyId, pattern)
+    conditionPromise ??= probeBroadDocumentArtifactSearch(db, companyId, pattern, options)
       .then((broadDocumentMatch) =>
         documentArtifactSearchCondition(companyId, pattern, {
           broadDocumentMatch,

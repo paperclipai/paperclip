@@ -697,12 +697,15 @@ describeEmbeddedPostgres("companyArtifactsService flat-view document body deferr
 
     // 2. Global search scope=all saturated (limit=1) must return exact artifact count=9
     // WITHOUT running a serial second-pass SELECT count(*)::int over artifacts!
-    const searchCapture = await captureTransactionQueries(db, (txDb) =>
-      companySearchService(txDb).search(companyId, companySearchQuerySchema.parse({ q: "quantumflux", scope: "all", limit: 1 })),
+    const searchCapture = await captureClientQueries(db, () =>
+      captureTransactionQueries(db, (txDb) =>
+        companySearchService(txDb).search(companyId, companySearchQuerySchema.parse({ q: "quantumflux", scope: "all", limit: 1 })),
+      ),
     );
-    expect(searchCapture.result.countsByType.artifact).toBe(9);
+    expect(searchCapture.result.result.countsByType.artifact).toBe(9);
 
-    const separateArtifactCountQueries = searchCapture.queries.filter(
+    const allSearchQueries = [...searchCapture.queries, ...searchCapture.result.queries];
+    const separateArtifactCountQueries = allSearchQueries.filter(
       (q) =>
         /select\s+count\(\*\)::int/i.test(q.query) &&
         /\bfrom\s+"?(issue_documents|issue_work_products|issue_attachments)"?/i.test(q.query),
@@ -728,11 +731,11 @@ describeEmbeddedPostgres("companyArtifactsService flat-view document body deferr
     expect(topUpDocGroupQuery).toBeDefined();
     const naturalPlanDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
     try {
-      await naturalPlanDb.$client.unsafe("SET random_page_cost = 2.0");
       const flatTree = await explainGenericPlanTree(naturalPlanDb, flatDocQuery!);
       const flatNodes = flattenPlan(flatTree);
       expect(flatNodes.some((n) => n.index === "documents_company_updated_idx")).toBe(true);
       expect(flatNodes.some((n) => n.type === "Sort")).toBe(false);
+      await naturalPlanDb.$client.unsafe("SET random_page_cost = 2.0");
       const topUpTree = await explainGenericPlanTree(naturalPlanDb, topUpDocGroupQuery!);
       const topUpNodes = flattenPlan(topUpTree);
       expect(topUpNodes.some((n) => n.index === "issue_documents_company_issue_updated_idx")).toBe(true);
