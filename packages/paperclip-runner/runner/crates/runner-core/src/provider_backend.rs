@@ -466,6 +466,30 @@ fn semantic_result_event(
     }
 }
 
+const RESTART_LOST_TURN_CODE: &str = "provider_turn_lost_on_restore";
+
+/// The turn an earlier provider process started, which the restored process
+/// reported interrupted without a runner request. The provider did send a
+/// terminal, but no live task of the restored process ever ran the turn.
+fn restart_lost_turn_event(provider: &str, turn_id: &str) -> NormalizedProviderEvent {
+    NormalizedProviderEvent {
+        event_type: "turn.failed".to_owned(),
+        priority: EventPriority::P0,
+        payload: json!({
+            "provider": provider,
+            "providerTurnId": turn_id,
+            "status": "failed",
+            "providerTerminalObserved": true,
+            "providerReportedStatus": "interrupted",
+            "error": {
+                "code": RESTART_LOST_TURN_CODE,
+                "recoverable": true,
+                "message": "The runner restored the conversation after process loss, and the restored provider interrupted the previous turn it was no longer running.",
+            },
+        }),
+    }
+}
+
 /// Local Codex app-server and OpenCode server restart their own process and
 /// restore the same conversation after runner loss, so a turn that vanished
 /// meanwhile is a restart interruption the controller may continue once. A
@@ -1373,6 +1397,12 @@ struct CodexProviderState {
     provider_session_id: Option<String>,
     #[serde(default)]
     active_provider_turn_id: Option<String>,
+    /// The active turn an earlier provider process started and the restored
+    /// process still reports active. No live task in the restored process owns
+    /// it, so a provider interruption the runner did not request lost it to
+    /// the restart. Cleared when the runner itself interrupts the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restored_active_provider_turn_id: Option<String>,
     #[serde(default)]
     ambiguous_turn_start_pending: bool,
     #[serde(default)]
@@ -1495,6 +1525,7 @@ impl CodexProviderState {
             thread_id,
             provider_session_id: None,
             active_provider_turn_id: None,
+            restored_active_provider_turn_id: None,
             ambiguous_turn_start_pending: false,
             completed_turn_authoritative: false,
             provider_process_generation: 0,
@@ -3087,6 +3118,9 @@ impl CodexCommandExecutor {
                 state.provider_session_id = resumed_provider_session_id.clone();
                 state.settled_provider_turn_ids = settled_provider_turn_ids;
                 state.settled_provider_turn_filter = settled_provider_turn_filter;
+                // This process generation only resumed the thread. Any turn it
+                // reports active was started by a process that is gone.
+                state.restored_active_provider_turn_id = recovered_active_turn_id.clone();
                 if ambiguous_start_never_created {
                     state.ambiguous_turn_start_pending = false;
                     state.push_event(NormalizedProviderEvent {
@@ -3193,7 +3227,7 @@ impl CodexCommandExecutor {
                                 "status": "failed",
                                 "providerTerminalObserved": false,
                                 "error": if restart_continuable { json!({
-                                    "code": "provider_turn_lost_on_restore",
+                                    "code": RESTART_LOST_TURN_CODE,
                                     "recoverable": true,
                                     "message": "The runner restored the conversation after process loss, but the previous turn is no longer active.",
                                 }) } else { Value::Null },
@@ -4461,6 +4495,9 @@ impl CodexCommandExecutor {
             .state
             .clone()
             .expect("Codex state remains available during interruption");
+        // The runner asked for this interruption: its terminal is a requested
+        // stop, not a turn lost to an earlier restart.
+        next_state.restored_active_provider_turn_id = None;
         next_state
             .tool_bridge
             .cancel_pending_calls("provider_turn_stopped")
@@ -4541,6 +4578,7 @@ impl CodexCommandExecutor {
             state.push_terminal_event(semantic_result_event(&identity, &result))?;
         }
         state.active_provider_turn_id = None;
+        state.restored_active_provider_turn_id = None;
         state.ambiguous_turn_start_pending = false;
         state.completed_turn_authoritative = false;
         state.completed_turn_process_generation = None;
@@ -5936,10 +5974,34 @@ impl CodexCommandExecutor {
                             })?;
                         }
                     }
-                    let normalized = normalize_provider_notification(state, &method, &params)?;
+                    let mut normalized = normalize_provider_notification(state, &method, &params)?;
+                    // A restored process interrupted a turn it never ran, and the
+                    // runner did not ask it to: the restart lost that turn. Report
+                    // it like a turn missing from the resumed history so the
+                    // controller can continue the conversation, instead of
+                    // cancelling the run for human review.
+                    let restart_lost_turn_id =
+                        state.active_provider_turn_id.clone().filter(|turn_id| {
+                            terminal_event_type.as_deref() == Some("turn.interrupted")
+                                && !result_authoritative
+                                && !goal_remains_active
+                                && !state.receipt_limit_interrupt_pending
+                                && restart_lost_turn_is_continuable(&state.config.provider)
+                                && state.restored_active_provider_turn_id.as_ref() == Some(turn_id)
+                        });
+                    if let Some(turn_id) = restart_lost_turn_id.as_ref() {
+                        let provider_label = state.config.provider.clone();
+                        for event in normalized
+                            .iter_mut()
+                            .filter(|event| event.event_type == "turn.interrupted")
+                        {
+                            *event = restart_lost_turn_event(&provider_label, turn_id);
+                        }
+                    }
                     let normalized_event_count = normalized.len();
                     let mut terminal_goal_events = Vec::new();
                     if terminal_event_type.is_some() {
+                        state.restored_active_provider_turn_id = None;
                         state.settle_active_provider_turn_identity()?;
                         let settled = state
                             .tool_bridge
@@ -6040,7 +6102,20 @@ impl CodexCommandExecutor {
                         }
                     }
                     let trace_first_event_sequence = state.next_provider_event_seq;
-                    if let Some(ref event_type) = terminal_event_type {
+                    if restart_lost_turn_id.is_some()
+                        && (!state.active_terminal_tool_rejected
+                            || state.active_terminal_tool_rejection_retryable)
+                    {
+                        // Leave the run open for the controller's bounded
+                        // same-conversation recovery, as restore does.
+                        terminal_goal_events.extend(normalized);
+                        state.extend_terminal_events(terminal_goal_events)?;
+                    } else if let Some(ref event_type) = terminal_event_type {
+                        let event_type = if restart_lost_turn_id.is_some() {
+                            "turn.failed"
+                        } else {
+                            event_type.as_str()
+                        };
                         let goal_status = state.goal.as_ref().map(|goal| goal.status.as_str());
                         let outcome = terminal_events(state, event_type, goal_status);
                         terminal_goal_events.extend(normalized);
@@ -8712,6 +8787,7 @@ done
             thread_id: Some("thread-1".to_owned()),
             provider_session_id: None,
             active_provider_turn_id: None,
+            restored_active_provider_turn_id: None,
             ambiguous_turn_start_pending: false,
             completed_turn_authoritative: false,
             provider_process_generation: 0,
