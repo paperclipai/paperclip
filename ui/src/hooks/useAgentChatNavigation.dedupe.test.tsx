@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "@/api/client";
 import { markCachedSession, verifyCachedSession } from "@/lib/cached-session";
@@ -173,5 +173,87 @@ describe("useAgentChatNavigation & useCachedUnreadChatCount hydration dedupe", (
     expect(queryClient.getQueryState(queryKeys.agentChats.list("company-1", null))?.status).toBe("success");
 
     await act(async () => root.unmount());
+  });
+
+  it("shares one session and one chats fetch when both hooks mount together, survive badge remount, and ignore aged window focus", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    let resolveSession!: (value: { user: { id: string } }) => void;
+    mockAuthApi.getSession.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveSession = resolve;
+      }),
+    );
+    apiGetSpy.mockResolvedValue([
+      { id: "c1", isUnreadForMe: true },
+      { id: "c2", isUnreadForMe: false },
+      { id: "c3", isUnreadForMe: true },
+    ]);
+
+    let latestCount = -1;
+    let setShowBadge!: (show: boolean) => void;
+
+    function BadgeProbe() {
+      latestCount = useCachedUnreadChatCount("company-1");
+      return null;
+    }
+
+    function CombinedProbe() {
+      const [showBadge, updateShowBadge] = useState(true);
+      setShowBadge = updateShowBadge;
+      useAgentChatNavigation();
+      return showBadge ? <BadgeProbe /> : null;
+    }
+
+    const baseNow = Date.now();
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(baseNow);
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <CombinedProbe />
+          </QueryClientProvider>,
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(mockAuthApi.getSession).toHaveBeenCalledTimes(1);
+      expect(apiGetSpy).not.toHaveBeenCalled();
+      expect(latestCount).toBe(0);
+
+      await act(async () => {
+        resolveSession({ user: { id: "user-1" } });
+      });
+
+      await vi.waitFor(() => {
+        expect(apiGetSpy).toHaveBeenCalledTimes(1);
+        expect(latestCount).toBe(2);
+      });
+      expect(mockAuthApi.getSession).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        setShowBadge(false);
+      });
+      await act(async () => {
+        setShowBadge(true);
+      });
+      nowSpy.mockReturnValue(baseNow + 120_000);
+      await act(async () => {
+        focusManager.setFocused(false);
+        focusManager.setFocused(true);
+        await Promise.resolve();
+      });
+
+      expect(mockAuthApi.getSession).toHaveBeenCalledTimes(1);
+      expect(apiGetSpy).toHaveBeenCalledTimes(1);
+      expect(latestCount).toBe(2);
+    } finally {
+      focusManager.setFocused(undefined);
+      nowSpy.mockRestore();
+      await act(async () => root.unmount());
+    }
   });
 });
