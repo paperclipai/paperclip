@@ -17081,6 +17081,11 @@ function processEnvironment(
   );
 }
 
+export function buildRemoteCodexLauncherScript(sourcePath: string): string {
+  const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+  return `#!/bin/sh\nexec ${quote(sourcePath)} "$@"\n`;
+}
+
 /** Preserve package-manager shims that resolve dependencies relative to argv[0]. */
 export function buildRemoteCodexLauncherCommand(
   sourcePath: string,
@@ -17089,7 +17094,7 @@ export function buildRemoteCodexLauncherCommand(
   if (sourcePath === targetPath)
     throw new Error("runner_remote_preinstalled_source_conflict");
   const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
-  const launcher = `#!/bin/sh\nexec ${quote(sourcePath)} "$@"\n`;
+  const launcher = buildRemoteCodexLauncherScript(sourcePath);
   // Replace atomically: writing through an existing symlink would corrupt the
   // image's shared CLI, and another run may be executing this launcher already.
   return (
@@ -23273,7 +23278,44 @@ export function createRemoteNativeArtifactPreparation(input: {
       timeoutMs: 10_000,
     });
     if (result.exitCode !== 0 || result.timedOut) {
-      throw new Error("runner_remote_preinstalled_link_failed");
+      if (result.timedOut) {
+        const isCodexLauncher = targetPath === remoteCodexBinary;
+        try {
+          const verify = await remoteCommandRunner.execute({
+            command: "sh",
+            args: isCodexLauncher
+              ? [
+                  "-c",
+                  'test -f "$1" && test ! -L "$1" && test -x "$1" && cat "$1"',
+                  "paperclip-codex-launcher-verify",
+                  targetPath,
+                ]
+              : [
+                  "-c",
+                  'test -L "$1" && test -x "$1" && readlink "$1"',
+                  "paperclip-runner-link-verify",
+                  targetPath,
+                ],
+            cwd: remoteTarget.remoteCwd,
+            bypassSession: true,
+            timeoutMs: 10_000,
+          });
+          const expectedMatch = isCodexLauncher
+            ? verify.stdout === buildRemoteCodexLauncherScript(sourcePath)
+            : verify.stdout.trim() === sourcePath;
+          if (verify.exitCode === 0 && !verify.timedOut && expectedMatch) {
+            return;
+          }
+        } catch {
+          // Fall through to report the original preinstalled link failure with diagnostics.
+        }
+      }
+      const stderrTail = result.stderr.trim()
+        ? ` ${redactSensitiveText(result.stderr).trim().slice(-512)}`
+        : "";
+      throw new Error(
+        `runner_remote_preinstalled_link_failed: exit=${result.exitCode ?? "null"} timedOut=${result.timedOut}${stderrTail}`,
+      );
     }
   };
 
