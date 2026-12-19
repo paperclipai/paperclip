@@ -5,6 +5,7 @@ import { initializeMcpHttpSession, mcpHttpRequestInit, parseMcpHttpResponseBody 
 export const RAILWAY_MCP_URL = "https://mcp.railway.com";
 export const RAILWAY_API_URL = "https://backboard.railway.com/graphql/v2";
 export const RAILWAY_TOOL_PREFIX = "paperclip-railway-";
+export const RAILWAY_HOSTED_LOG_TOOL = "get-logs";
 /** Reserve time for target checks while staying inside the gateway's 60s cap. */
 export function railwayCommandBudgetMs(parameters: unknown): number {
   const seconds = parameters && typeof parameters === "object" ? (parameters as Record<string, unknown>).timeoutSeconds : undefined;
@@ -97,6 +98,7 @@ export const RAILWAY_TOOLS = Object.entries(schema).map(([operation, validator])
 }));
 
 export function railwayRisk(name: string): "read" | "write" | "destructive" {
+  if (name === RAILWAY_HOSTED_LOG_TOOL) return "read";
   name = normalizeRailwayToolName(name);
   if (isRailwayToolBlocked(name)) return "destructive";
   const operation = name.slice(RAILWAY_TOOL_PREFIX.length) as Operation;
