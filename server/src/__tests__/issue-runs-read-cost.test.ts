@@ -115,7 +115,7 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
     expect(convAll.map(run => run.runId)).toEqual([convViaActivity!.id, convDirect!.id]);
     expect(convSelected.map(run => run.runId)).toEqual(convAll.map(run => run.runId));
 
-    const runReads = queries.filter(({ query }) => /from "heartbeat_runs"/.test(query));
+    const runReads = queries.filter(({ query }) => /from "heartbeat_runs"|from heartbeat_run_events/.test(query));
     expect(runReads.length).toBeGreaterThan(0);
     expect(recent.find(run => run.runId === direct2!.id)?.workPreview).toEqual([
       expect.objectContaining({ kind: "progress", name: "research" }),

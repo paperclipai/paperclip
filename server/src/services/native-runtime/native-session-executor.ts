@@ -176,6 +176,7 @@ import { completeManagedNativeCredentialTurn } from "./managed-native-credential
 import { createLocalNativeQuestionBridge } from "./local-native-question-bridge.js";
 import { createArtifactInstaller, createPluginArtifactInstaller } from "./artifact-transfer.js";
 import { imageGenerationBindingForRun } from "./generate-image-tool.js";
+import { createPluginGitPatchExtractor, createRemoteGitPatchExtractor } from "./propose-pull-request-tool.js";
 import {
   readRemoteWorkspaceApiFile,
   readVerifiedRemoteWorkspaceFile,
@@ -954,14 +955,20 @@ export function computeWarmPluginCredentialKey(input: {
   const sortedConfiguredEnv = Object.fromEntries(
     Object.entries(input.configuredEnvironment).sort(([a], [b]) => a.localeCompare(b)),
   );
+  const stableManagedIdentity = Boolean(
+    input.hasWriteback && input.managedAiCredentialIdentity && input.managedAiAccountIdentity,
+  );
+  const normalizedTaskId = input.taskId?.trim() || null;
+  const normalizedLeaseId = input.leaseId?.trim() || null;
   return nativeSha256({
     providerKind: input.providerKind,
     providerAgent: input.providerAgent ?? null,
-    taskId: input.taskId ?? null,
-    leaseId: input.leaseId ?? null,
+    taskId: normalizedTaskId,
+    leaseId: normalizedTaskId ? null : normalizedLeaseId,
+    hasLeaseId: normalizedLeaseId !== null,
     managedAiCredentialIdentity: input.managedAiCredentialIdentity ?? null,
     managedAiAccountIdentity: input.managedAiAccountIdentity ?? null,
-    managedAiCredentialHome: input.managedAiCredentialHome ?? null,
+    managedAiCredentialHome: stableManagedIdentity ? null : (input.managedAiCredentialHome ?? null),
     hasWriteback: input.hasWriteback,
     hasGoogleWriteback: input.hasGoogleWriteback,
     projectIds: [...input.projectIds],
@@ -978,6 +985,7 @@ function createRemoteWorkspaceBindings(
 ) {
   return {
     installRemoteArtifact: createArtifactInstaller(remoteCwd, runner),
+    extractRemoteGitPatch: createRemoteGitPatchExtractor(remoteCwd, runner),
     readRemoteWorkspaceFile: (
       file: Parameters<typeof readVerifiedRemoteWorkspaceFile>[0] extends infer P
         ? Omit<P, "runner" | "workspaceRoot">
@@ -1006,6 +1014,7 @@ type WarmAttachReusableState = {
   targetKind: "local" | "remote";
   usesPluginTask: boolean;
   pluginTaskId?: string;
+  pluginTaskLeaseId?: string | null;
   pluginTaskDescription?: PluginTaskDescription;
   pluginTaskOwner?: ReturnType<typeof createPluginRunnerTaskOwner>;
   pluginTaskCredentialKey?: string;
@@ -1015,6 +1024,7 @@ type WarmAttachReusableState = {
     readRemoteApiFile?: PaperclipRunnerToolAuthority["binding"]["readRemoteApiFile"];
     readRemoteTaskFile?: PaperclipRunnerToolAuthority["binding"]["readRemoteTaskFile"];
     installRemoteArtifact?: PaperclipRunnerToolAuthority["binding"]["installRemoteArtifact"];
+    extractRemoteGitPatch?: PaperclipRunnerToolAuthority["binding"]["extractRemoteGitPatch"];
   };
   remoteCwd?: string;
   remoteTransport?: "ssh" | "sandbox";
@@ -1037,6 +1047,7 @@ type WarmAttachReusableState = {
   hasAntigravityOrGrokOrCursorCloud?: boolean;
   remoteWorkspaceBindings?: {
     installRemoteArtifact?: PaperclipRunnerToolAuthority["binding"]["installRemoteArtifact"];
+    extractRemoteGitPatch?: PaperclipRunnerToolAuthority["binding"]["extractRemoteGitPatch"];
     readRemoteWorkspaceFile?: PaperclipRunnerToolAuthority["binding"]["readRemoteWorkspaceFile"];
     readRemoteApiFile?: PaperclipRunnerToolAuthority["binding"]["readRemoteApiFile"];
     streamRemoteApiFile?: PaperclipRunnerToolAuthority["binding"]["streamRemoteApiFile"];
@@ -15001,6 +15012,25 @@ async function executePaperclipNativeSessionAttempt(
         }
         if (input.runnerIngressAuthorized !== true) throw new Error("runner_ingress_unavailable");
         const description = warmState.pluginTaskDescription;
+        if (
+          input.managedAiCredentialWriteback &&
+          warmState.pluginTaskOwnerInputBase.accountIdentity &&
+          remoteTarget.leaseId !== warmState.pluginTaskLeaseId
+        ) {
+          if (!remoteTarget.leaseId) throw new Error("Plugin Runner credential lease unavailable");
+          await timeController("plugin_task_credential_handoff", () =>
+            registerPluginTaskCredentialHandoff(
+              input.db,
+              { companyId: input.execution.binding.companyId, leaseId: remoteTarget.leaseId! },
+              warmState.pluginTaskOwnerInputBase!.accountIdentity!,
+              input.managedAiCredentialWriteback!,
+              warmState.pluginTaskOwnerInputBase!.credential?.type === "auth-file"
+                ? warmState.pluginTaskOwnerInputBase!.credential.provider
+                : undefined,
+            ),
+          );
+          warmState.pluginTaskLeaseId = remoteTarget.leaseId;
+        }
         const harness = input.execution.provider.kind === "acpx" ? input.execution.provider.agent : input.execution.provider.kind;
         const root = runnerdStateRoot(input.execution);
         const currentGithubBroker = input.runnerEnvironment?.PAPERCLIP_GITHUB_BROKER_TOKEN
@@ -15115,6 +15145,9 @@ async function executePaperclipNativeSessionAttempt(
         installRemoteArtifact: usesPluginTask
           ? warmState.pluginWorkspaceBindings?.installRemoteArtifact
           : activeRemoteWorkspaceBindings?.installRemoteArtifact,
+        extractRemoteGitPatch: usesPluginTask
+          ? warmState.pluginWorkspaceBindings?.extractRemoteGitPatch
+          : activeRemoteWorkspaceBindings?.extractRemoteGitPatch,
         imageGeneration: usesPluginTask
           ? undefined
           : imageGenerationBindingForRun({ providerKind: input.execution.provider.kind, contextSnapshot: reviewRun?.contextSnapshot }),
@@ -20284,6 +20317,7 @@ async function createRunnerdBackendWithinSessionClaim(
     workspaceRoot: cloudArtifactRoot ?? input.dotWorkspaceRoot ?? remoteTarget?.remoteCwd ?? input.execution.workspace.cwd ?? undefined,
     executionTargetKind: target.kind,
     installRemoteArtifact: remoteWorkspaceBindings?.installRemoteArtifact,
+    extractRemoteGitPatch: remoteWorkspaceBindings?.extractRemoteGitPatch,
     imageGeneration: nativeReview || pluginTask ? undefined
       : imageGenerationBindingForRun({ providerKind: input.execution.provider.kind, contextSnapshot: reviewRun?.contextSnapshot }),
     readRemoteWorkspaceFile: remoteWorkspaceBindings?.readRemoteWorkspaceFile,
@@ -20705,8 +20739,10 @@ async function createRunnerdBackendWithinSessionClaim(
     if (description.workspaceFileReadVersion === 1) {
       authority.binding.readRemoteApiFile = owner.readWorkspaceFile;
       authority.binding.readRemoteTaskFile = file => owner.readWorkspaceFile(file.contentRef, file.byteSize);
+      authority.binding.extractRemoteGitPatch = createPluginGitPatchExtractor(owner.readWorkspaceFile);
       pluginWorkspaceBindings.readRemoteApiFile = authority.binding.readRemoteApiFile;
       pluginWorkspaceBindings.readRemoteTaskFile = authority.binding.readRemoteTaskFile;
+      pluginWorkspaceBindings.extractRemoteGitPatch = authority.binding.extractRemoteGitPatch;
     }
     // The plugin's create-only workspace channel is the only verified install path into
     // its task workspace; without it the run is never offered download_artifact.
@@ -20798,6 +20834,7 @@ async function createRunnerdBackendWithinSessionClaim(
       targetKind: target.kind,
       usesPluginTask: true,
       pluginTaskId: description.taskId,
+      pluginTaskLeaseId: remoteTarget.leaseId ?? null,
       pluginTaskDescription: description,
       pluginTaskOwner: owner,
       pluginTaskCredentialKey,

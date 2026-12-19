@@ -7,13 +7,114 @@ import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator
 import { DELIVERY_QUEUES, type DeliveryQueue } from "../delivery-work-notifications.js";
 import type { LiveResourceRecoveryScope, LiveRunRecoveryScope } from "../live-run-recovery-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
-import { leaseReleaseRetryDueAt, readLeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
+import { LEASE_RELEASE_DEFERRAL_KEY, leaseReleaseRetryDueAt, readLeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
 import { preparedStatements } from "../prepared-statements.js";
 
 type SettledApiStopShape = `${0 | 1}:${0 | 1}:${0 | 1}`;
+type LeaseCandidateShape = `${"orphanLease" | "shutdown"}:${0 | 1}:${0 | 1}:${0 | 1}:${0 | 1}`;
 
 function supportsPreparedStatements(db: Pick<Db, "select">): db is Db {
   return typeof (db as { transaction?: unknown }).transaction === "function" && "_" in db;
+}
+
+const leaseRecoveryCandidateStatements = preparedStatements((db: Db, shape: LeaseCandidateShape) => {
+  const [kind, hasCompany, hasLease, hasRun, hasAfter] = shape.split(":");
+  return db
+    .select({
+      id: environmentLeases.id,
+      companyId: environmentLeases.companyId,
+      runId: environmentLeases.heartbeatRunId,
+      updatedAt: environmentLeases.updatedAt,
+      releaseDeferral: kind === "orphanLease"
+        ? sql<unknown>`${environmentLeases.metadata}->${LEASE_RELEASE_DEFERRAL_KEY}`
+        : sql<unknown>`null`,
+      shutdownDeadlineAt: kind === "shutdown"
+        ? sql<string | null>`${environmentLeases.metadata}->'legacyShutdownWorkspaceSettlement'->>'deadlineAt'`
+        : sql<string | null>`null`,
+    })
+    .from(environmentLeases)
+    .leftJoin(
+      heartbeatRuns,
+      and(
+        eq(heartbeatRuns.id, environmentLeases.heartbeatRunId),
+        eq(heartbeatRuns.companyId, environmentLeases.companyId),
+      ),
+    )
+    .where(
+      and(
+        hasCompany === "1" ? eq(environmentLeases.companyId, sql.placeholder("companyId")) : undefined,
+        hasLease === "1" ? eq(environmentLeases.id, sql.placeholder("leaseId")) : undefined,
+        hasRun === "1" ? eq(environmentLeases.heartbeatRunId, sql.placeholder("runId")) : undefined,
+        hasAfter === "1" ? gt(environmentLeases.id, sql.placeholder("after")) : undefined,
+        kind === "orphanLease"
+          ? and(
+              sql`${environmentLeases.status} = 'active'`,
+              sql`(${environmentLeases.heartbeatRunId} is null or ${heartbeatRuns.status} in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'))`,
+            )
+          : sql`${environmentLeases.metadata}->'legacyShutdownWorkspaceSettlement'->>'schema' = 'paperclip.legacy-shutdown-workspace-settlement.v1'
+              and ${environmentLeases.metadata}->'legacyShutdownWorkspaceSettlement'->>'state' = 'pending'`,
+      ),
+    )
+    .orderBy(asc(environmentLeases.id))
+    .limit(100)
+    .prepare(`live_recovery_lease_candidates_${shape.replaceAll(":", "_")}`);
+});
+
+function readLeaseRecoveryCandidates(
+  db: Pick<Db, "select">,
+  kind: "orphanLease" | "shutdown",
+  scope: Scope | undefined,
+  cursor: string | undefined,
+) {
+  if (supportsPreparedStatements(db)) {
+    const shape: LeaseCandidateShape = `${kind}:${scope ? 1 : 0}:${scope?.leaseId ? 1 : 0}:${scope?.runId ? 1 : 0}:${cursor ? 1 : 0}`;
+    const params: Record<string, string> = {};
+    if (scope) {
+      params.companyId = scope.companyId;
+      if (scope.leaseId) params.leaseId = scope.leaseId;
+      if (scope.runId) params.runId = scope.runId;
+    }
+    if (cursor) params.after = cursor;
+    return leaseRecoveryCandidateStatements(db, shape).execute(params);
+  }
+  return db
+    .select({
+      id: environmentLeases.id,
+      companyId: environmentLeases.companyId,
+      runId: environmentLeases.heartbeatRunId,
+      updatedAt: environmentLeases.updatedAt,
+      releaseDeferral: kind === "orphanLease"
+        ? sql<unknown>`${environmentLeases.metadata}->${LEASE_RELEASE_DEFERRAL_KEY}`
+        : sql<unknown>`null`,
+      shutdownDeadlineAt: kind === "shutdown"
+        ? sql<string | null>`${environmentLeases.metadata}->'legacyShutdownWorkspaceSettlement'->>'deadlineAt'`
+        : sql<string | null>`null`,
+    })
+    .from(environmentLeases)
+    .leftJoin(
+      heartbeatRuns,
+      and(
+        eq(heartbeatRuns.id, environmentLeases.heartbeatRunId),
+        eq(heartbeatRuns.companyId, environmentLeases.companyId),
+      ),
+    )
+    .where(
+      and(
+        scope ? eq(environmentLeases.companyId, scope.companyId) : undefined,
+        scope?.leaseId ? eq(environmentLeases.id, scope.leaseId) : undefined,
+        scope?.runId ? eq(environmentLeases.heartbeatRunId, scope.runId) : undefined,
+        cursor ? gt(environmentLeases.id, cursor) : undefined,
+        kind === "orphanLease"
+          ? and(
+              sql`${environmentLeases.status} = 'active'`,
+              or(isNull(environmentLeases.heartbeatRunId), inArray(heartbeatRuns.status, TERMINAL)),
+            )
+          : sql`${environmentLeases.metadata}->'legacyShutdownWorkspaceSettlement'->>'schema' = 'paperclip.legacy-shutdown-workspace-settlement.v1'
+              and ${environmentLeases.metadata}->'legacyShutdownWorkspaceSettlement'->>'state' = 'pending'`,
+      ),
+    )
+    .orderBy(asc(environmentLeases.id))
+    .limit(100);
 }
 
 const settledApiStopStatements = preparedStatements((db: Db, shape: SettledApiStopShape) => {
@@ -108,26 +209,14 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
             )).orderBy(asc(agents.id)).limit(100);
           rows = candidates.map(row => ({ id: row.id, companyId: row.companyId, dueAt: row.updatedAt.getTime() + 5 * 60_000 }));
         } else if (kind === "orphanLease" || kind === "shutdown") {
-          const candidates = await db.select({ id: environmentLeases.id, companyId: environmentLeases.companyId,
-            runId: environmentLeases.heartbeatRunId, updatedAt: environmentLeases.updatedAt, metadata: environmentLeases.metadata }).from(environmentLeases)
-            .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId),
-              eq(heartbeatRuns.companyId, environmentLeases.companyId)))
-            .where(and(scope ? eq(environmentLeases.companyId, scope.companyId) : undefined,
-              scope?.leaseId ? eq(environmentLeases.id, scope.leaseId) : undefined,
-              scope?.runId ? eq(environmentLeases.heartbeatRunId, scope.runId) : undefined,
-              cursor ? gt(environmentLeases.id, cursor) : undefined,
-              kind === "orphanLease" ? and(sql`${environmentLeases.status} = 'active'`,
-                or(isNull(environmentLeases.heartbeatRunId), inArray(heartbeatRuns.status, TERMINAL)))
-                : sql`${environmentLeases.metadata}->'legacyShutdownWorkspaceSettlement'->>'schema' = 'paperclip.legacy-shutdown-workspace-settlement.v1'
-                  and ${environmentLeases.metadata}->'legacyShutdownWorkspaceSettlement'->>'state' = 'pending'`,
-            )).orderBy(asc(environmentLeases.id)).limit(100);
+          const candidates = await readLeaseRecoveryCandidates(db, kind, scope, cursor);
           rows = candidates.map(row => ({ id: row.id, companyId: row.companyId, runId: row.runId,
             dueAt: kind === "orphanLease"
               // A run lease is judged by its holder proof, not by age. A run-less
               // (login/probe) lease keeps its idle backoff until its kind moves.
-              ? row.runId ? Math.max(row.updatedAt.getTime(), leaseDueAt(row.metadata))
+              ? row.runId ? Math.max(row.updatedAt.getTime(), leaseDueAt(row.releaseDeferral ? { [LEASE_RELEASE_DEFERRAL_KEY]: row.releaseDeferral } : null))
                 : row.updatedAt.getTime() + 5 * 60_000
-              : Date.parse(String((row.metadata?.legacyShutdownWorkspaceSettlement as Record<string, unknown>)?.deadlineAt)) || Date.now(),
+              : Date.parse(String(row.shutdownDeadlineAt)) || Date.now(),
           }));
         } else if (kind === "settled") {
           const page = await loadSettled(scope, cursor);

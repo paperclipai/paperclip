@@ -53,6 +53,7 @@ import { useCloudInstance } from "./hooks/useCloudInstance";
 import { useStreamlinedUiEnabled } from "./hooks/useStreamlinedUiEnabled";
 import { cloudStackCreateUrl } from "./lib/cloudLinks";
 import { navigateTopLevel } from "@/lib/browserNavigation";
+import { preloadRouteChunkForPathname } from "./lib/route-chunk-preload";
 
 const AuthPage = lazy(() => import("./pages/Auth").then((module) => ({ default: module.AuthPage })));
 const BoardClaimPage = lazy(() => import("./pages/BoardClaim").then((module) => ({ default: module.BoardClaimPage })));
@@ -72,7 +73,10 @@ let issueDetailLoad: Promise<{ default: typeof import("./pages/IssueDetail").Iss
 const loadIssueDetail = () =>
   (issueDetailLoad ??= import("./pages/IssueDetail").then((module) => ({ default: module.IssueDetail })));
 const IssueDetail = lazy(loadIssueDetail);
-const AgentChat = lazy(() => import("./pages/AgentChat").then((module) => ({ default: module.AgentChat })));
+let agentChatLoad: Promise<{ default: typeof import("./pages/AgentChat").AgentChat }> | undefined;
+const loadAgentChat = () =>
+  (agentChatLoad ??= import("./pages/AgentChat").then((module) => ({ default: module.AgentChat })));
+const AgentChat = lazy(loadAgentChat);
 const IssueChatLongThreadPerf = lazy(() => import("./pages/IssueChatLongThreadPerf").then((module) => ({ default: module.IssueChatLongThreadPerf })));
 const loadInbox = () => import("./pages/Inbox").then((module) => ({ default: module.Inbox }));
 const Inbox = lazy(loadInbox);
@@ -841,10 +845,7 @@ export function App() {
     userId,
   ]);
   useEffect(() => {
-    // Download the requested collection while access/company checks run. Detail
-    // code is already prefetched by row intent; don't compete with the cold list.
-    if (/^\/[^/]+\/inbox(?:\/|$)/.test(pathname)) void loadInbox().catch(() => undefined);
-    else if (/^\/[^/]+\/(issues|tasks)\/?$/.test(pathname)) void loadIssues().catch(() => undefined);
+    preloadRouteChunkForPathname(pathname, { loadInbox, loadIssues, loadAgentChat });
   }, [pathname]);
   useEffect(() => {
     // Start the Mine snapshot request as soon as company + identity resolve,
@@ -903,7 +904,7 @@ export function App() {
         <Route path="ux-lab/cross-issue-collaboration" element={<CrossIssueCollaborationUxLab />} />
 
         <Route element={<CloudAccessGate />}>
-          <Route element={<ShellConfigurationGate loaded={streamlinedUiLoaded} allowPendingTaskDetail={classicStreamlinedUiLoaded && !coordinatorWorkspaceLoaded} />}>
+          <Route element={<ShellConfigurationGate loaded={streamlinedUiLoaded} allowPendingTaskDetail={classicStreamlinedUiLoaded && !coordinatorWorkspaceLoaded} allowPendingAgentChatReveal={classicStreamlinedUiLoaded && classicStreamlinedUiEnabled} />}>
           <Route index element={<CompanyRootRedirect />} />
           <Route path="onboarding" element={<OnboardingRoutePage />} />
           <Route path="instance" element={<LegacySettingsRedirect />} />

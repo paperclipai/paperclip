@@ -1,3 +1,4 @@
+import { textAsUuid } from "../../database-id-filter.js";
 import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { observeStoppedWorkspaceRecovery } from "../workspace-recovery.js";
@@ -1552,7 +1553,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         issues,
         and(
           eq(issues.companyId, companyId),
-          sql`${issues.id}::text = ${runIssueId}`,
+          eq(issues.id, textAsUuid(runIssueId)),
         ),
       )
       .where(
@@ -1590,7 +1591,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         issues,
         and(
           eq(issues.companyId, companyId),
-          sql`${issues.id}::text = ${wakeIssueId}`,
+          eq(issues.id, textAsUuid(wakeIssueId)),
         ),
       )
       .where(

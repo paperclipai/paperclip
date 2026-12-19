@@ -35,6 +35,8 @@ export async function isAbandonedPreparedRemoteWorkspace(db: Db, run: Run): Prom
   return matchesAbandonedPreparedRemoteWorkspace(run.id, reference, workspace?.metadata);
 }
 
+const abandonedEpochSchemaLiteral = sql.raw(`'${REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA.replaceAll("'", "''")}'`);
+
 export function abandonedPreparedRemoteWorkspaceExists() {
   const reference = sql`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'`;
   const workspaceId = textAsUuid(sql`(${reference}->>'workspaceId')`);
@@ -45,7 +47,7 @@ export function abandonedPreparedRemoteWorkspaceExists() {
       where workspace.company_id = ${heartbeatRuns.companyId}
         and workspace.id = ${workspaceId}
         and workspace.metadata ? 'remoteWorkspaceAbandonedEpochs'
-        and receipt->>'schema' = ${REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA} and receipt->>'runId' = ${heartbeatRuns.id}::text
+        and receipt->>'schema' = ${abandonedEpochSchemaLiteral} and receipt->>'runId' = ${heartbeatRuns.id}::text
         and receipt->'epoch' = ${reference}->'epoch'))`;
 }
 

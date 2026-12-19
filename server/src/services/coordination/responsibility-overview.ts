@@ -139,7 +139,41 @@ export async function getResponsibilityCoordinationOverview(
   });
   const companyId = responsibility.companyId;
 
-  const [areaRow, standardsDoc] = await Promise.all([
+  const loadPrimaryMetric = () => {
+    const latestReading = db
+      .select({
+        value: responsibilityMetricReadings.value,
+        recordedAt: responsibilityMetricReadings.recordedAt,
+      })
+      .from(responsibilityMetricReadings)
+      .where(eq(responsibilityMetricReadings.metricId, responsibilityMetrics.id))
+      .orderBy(desc(responsibilityMetricReadings.recordedAt))
+      .limit(1)
+      .as("latest_reading");
+
+    return db
+      .select({
+        title: responsibilityMetrics.title,
+        unit: responsibilityMetrics.unit,
+        target: responsibilityMetrics.target,
+        direction: responsibilityMetrics.direction,
+        latestValue: latestReading.value,
+        latestRecordedAt: latestReading.recordedAt,
+      })
+      .from(responsibilityMetrics)
+      .leftJoinLateral(latestReading, sql`true`)
+      .where(
+        and(
+          eq(responsibilityMetrics.companyId, companyId),
+          eq(responsibilityMetrics.responsibilityId, responsibility.id),
+        ),
+      )
+      .orderBy(asc(responsibilityMetrics.position), asc(responsibilityMetrics.createdAt))
+      .limit(1)
+      .then((r) => r[0] ?? null);
+  };
+
+  const [areaRow, standardsDoc, primaryMetricRow, links, rawDbLinkRows] = await Promise.all([
     responsibility.areaId
       ? db
           .select({ title: responsibilityAreas.title })
@@ -159,6 +193,36 @@ export async function getResponsibilityCoordinationOverview(
           .limit(1)
           .then((r) => r[0] ?? null)
       : Promise.resolve(null),
+    responsibility.metricName ? Promise.resolve(null) : loadPrimaryMetric(),
+    db
+      .select()
+      .from(responsibilityLinks)
+      .where(
+        and(
+          eq(responsibilityLinks.companyId, companyId),
+          eq(responsibilityLinks.responsibilityId, responsibility.id),
+        ),
+      ),
+    db
+      .select({
+        database: recordDatabases,
+        position: responsibilityDatabaseLinks.position,
+      })
+      .from(responsibilityDatabaseLinks)
+      .innerJoin(
+        recordDatabases,
+        and(
+          eq(recordDatabases.id, responsibilityDatabaseLinks.databaseId),
+          isNull(recordDatabases.archivedAt),
+        ),
+      )
+      .where(
+        and(
+          eq(responsibilityDatabaseLinks.companyId, companyId),
+          eq(responsibilityDatabaseLinks.responsibilityId, responsibility.id),
+        ),
+      )
+      .orderBy(asc(responsibilityDatabaseLinks.position), asc(responsibilityDatabaseLinks.createdAt)),
   ]);
 
   const standardsMarkdown = standardsDoc?.latestBody ?? "";
@@ -207,118 +271,102 @@ export async function getResponsibilityCoordinationOverview(
         : null,
       metricSummary,
     };
-  } else {
-    const [primaryMetric] = await db
-      .select()
-      .from(responsibilityMetrics)
-      .where(
-        and(
-          eq(responsibilityMetrics.companyId, companyId),
-          eq(responsibilityMetrics.responsibilityId, responsibility.id),
-        ),
-      )
-      .orderBy(asc(responsibilityMetrics.position), asc(responsibilityMetrics.createdAt))
-      .limit(1);
-
-    if (primaryMetric) {
-      const [latestReading] = await db
-        .select()
-        .from(responsibilityMetricReadings)
-        .where(eq(responsibilityMetricReadings.metricId, primaryMetric.id))
-        .orderBy(desc(responsibilityMetricReadings.recordedAt))
-        .limit(1);
-      const metricSummary = buildMetricSummary({
-        kind: null,
-        name: primaryMetric.title,
-        unit: primaryMetric.unit ?? null,
-        target: toNum(primaryMetric.target),
-        low: null,
-        high: null,
-        current: latestReading ? toNum(latestReading.value) : null,
-        direction: (primaryMetric.direction ?? null) as ResponsibilityMetricDirection | null,
-        updatedAt: latestReading?.recordedAt ?? null,
-      });
-      const unit = primaryMetric.unit ? ` ${primaryMetric.unit}` : "";
-      const health =
-        (responsibility.healthOverride as "on_track" | "at_risk" | "behind" | null) ??
-        (metricSummary?.target !== null && metricSummary?.target !== undefined
-          ? healthFromAttainment(metricSummary.attainment)
-          : latestReading
-            ? "on_track"
-            : "not_measured");
-      evaluation = {
-        name: primaryMetric.title,
-        valueLabel:
-          metricSummary?.current !== null && metricSummary?.current !== undefined
-            ? formatMetricValue(metricSummary.current, metricSummary.unit)
-            : latestReading
-              ? `${latestReading.value}${unit}`
-              : "Not measured yet",
-        targetLabel:
-          metricSummary?.target !== null && metricSummary?.target !== undefined
-            ? `${metricSummary.direction === "at_most" ? "≤" : "≥"} ${formatMetricValue(metricSummary.target, metricSummary.unit)}`
-            : "Tracked",
-        health,
-        updatedAt: latestReading ? latestReading.recordedAt.toISOString() : null,
-        metricSummary,
-      };
-    }
+  } else if (primaryMetricRow) {
+    const hasLatestReading =
+      primaryMetricRow.latestRecordedAt !== null && primaryMetricRow.latestRecordedAt !== undefined;
+    const latestRecordedAt = hasLatestReading ? new Date(primaryMetricRow.latestRecordedAt!) : null;
+    const metricSummary = buildMetricSummary({
+      kind: null,
+      name: primaryMetricRow.title,
+      unit: primaryMetricRow.unit ?? null,
+      target: toNum(primaryMetricRow.target),
+      low: null,
+      high: null,
+      current: hasLatestReading ? toNum(primaryMetricRow.latestValue) : null,
+      direction: (primaryMetricRow.direction ?? null) as ResponsibilityMetricDirection | null,
+      updatedAt: latestRecordedAt,
+    });
+    const unit = primaryMetricRow.unit ? ` ${primaryMetricRow.unit}` : "";
+    const health =
+      (responsibility.healthOverride as "on_track" | "at_risk" | "behind" | null) ??
+      (metricSummary?.target !== null && metricSummary?.target !== undefined
+        ? healthFromAttainment(metricSummary.attainment)
+        : hasLatestReading
+          ? "on_track"
+          : "not_measured");
+    evaluation = {
+      name: primaryMetricRow.title,
+      valueLabel:
+        metricSummary?.current !== null && metricSummary?.current !== undefined
+          ? formatMetricValue(metricSummary.current, metricSummary.unit)
+          : hasLatestReading
+            ? `${primaryMetricRow.latestValue}${unit}`
+            : "Not measured yet",
+      targetLabel:
+        metricSummary?.target !== null && metricSummary?.target !== undefined
+          ? `${metricSummary.direction === "at_most" ? "≤" : "≥"} ${formatMetricValue(metricSummary.target, metricSummary.unit)}`
+          : "Tracked",
+      health,
+      updatedAt: latestRecordedAt ? latestRecordedAt.toISOString() : null,
+      metricSummary,
+    };
   }
-
-  // Linked routines & skills via responsibility_links
-  const links = await db
-    .select()
-    .from(responsibilityLinks)
-    .where(
-      and(
-        eq(responsibilityLinks.companyId, companyId),
-        eq(responsibilityLinks.responsibilityId, responsibility.id),
-      ),
-    );
 
   const routineIds = links.map((l) => l.routineId).filter((v): v is string => Boolean(v));
   const explicitSkillIds = links.map((l) => l.skillId).filter((v): v is string => Boolean(v));
 
+  const [routineData, readableLinkedDbIds] = await Promise.all([
+    routineIds.length > 0
+      ? Promise.all([
+          db
+            .select({
+              routine: routines,
+              projectName: projects.name,
+              projectColor: projects.color,
+            })
+            .from(routines)
+            .leftJoin(projects, eq(projects.id, routines.projectId))
+            .where(and(eq(routines.companyId, companyId), inArray(routines.id, routineIds)))
+            .orderBy(asc(routines.createdAt)),
+          db
+            .select()
+            .from(routineTriggers)
+            .where(
+              and(
+                eq(routineTriggers.companyId, companyId),
+                inArray(routineTriggers.routineId, routineIds),
+                eq(routineTriggers.archived, false),
+              ),
+            )
+            .orderBy(asc(routineTriggers.createdAt)),
+          listRoutineEventTriggersForRoutinesInTx(db, companyId, routineIds, actor),
+          db
+            .select({
+              routineId: routineRuns.routineId,
+              issueId: issues.id,
+              identifier: issues.identifier,
+              title: issues.title,
+              status: issues.status,
+              updatedAt: issues.updatedAt,
+            })
+            .from(routineRuns)
+            .innerJoin(issues, eq(issues.id, routineRuns.linkedIssueId))
+            .where(and(eq(routineRuns.companyId, companyId), inArray(routineRuns.routineId, routineIds)))
+            .orderBy(desc(routineRuns.createdAt))
+            .limit(40),
+        ])
+      : Promise.resolve(null),
+    filterReadableDatabaseIdsInTx(
+      db,
+      companyId,
+      rawDbLinkRows.map((d) => d.database.id),
+      actor,
+    ),
+  ]);
+
   const routineSummaries: ResponsibilityCoordinationRoutineSummary[] = [];
-  if (routineIds.length > 0) {
-    const [routineRows, triggerRows, eventTriggersByRoutine, recentRuns] = await Promise.all([
-      db
-        .select({
-          routine: routines,
-          projectName: projects.name,
-          projectColor: projects.color,
-        })
-        .from(routines)
-        .leftJoin(projects, eq(projects.id, routines.projectId))
-        .where(and(eq(routines.companyId, companyId), inArray(routines.id, routineIds)))
-        .orderBy(asc(routines.createdAt)),
-      db
-        .select()
-        .from(routineTriggers)
-        .where(
-          and(
-            eq(routineTriggers.companyId, companyId),
-            inArray(routineTriggers.routineId, routineIds),
-            eq(routineTriggers.archived, false),
-          ),
-        )
-        .orderBy(asc(routineTriggers.createdAt)),
-      listRoutineEventTriggersForRoutinesInTx(db, companyId, routineIds, actor),
-      db
-        .select({
-          routineId: routineRuns.routineId,
-          issueId: issues.id,
-          identifier: issues.identifier,
-          title: issues.title,
-          status: issues.status,
-          updatedAt: issues.updatedAt,
-        })
-        .from(routineRuns)
-        .innerJoin(issues, eq(issues.id, routineRuns.linkedIssueId))
-        .where(and(eq(routineRuns.companyId, companyId), inArray(routineRuns.routineId, routineIds)))
-        .orderBy(desc(routineRuns.createdAt))
-        .limit(40),
-    ]);
+  if (routineData) {
+    const [routineRows, triggerRows, eventTriggersByRoutine, recentRuns] = routineData;
 
     const triggersByRoutine = new Map<string, typeof triggerRows>();
     for (const tr of triggerRows) {
@@ -404,40 +452,13 @@ export async function getResponsibilityCoordinationOverview(
     }
   }
 
-  // Linked databases (`M:N` via responsibility_database_links), filtered by actor read permission
-  const rawDbLinkRows = await db
-    .select({
-      database: recordDatabases,
-      position: responsibilityDatabaseLinks.position,
-    })
-    .from(responsibilityDatabaseLinks)
-    .innerJoin(
-      recordDatabases,
-      and(
-        eq(recordDatabases.id, responsibilityDatabaseLinks.databaseId),
-        isNull(recordDatabases.archivedAt),
-      ),
-    )
-    .where(
-      and(
-        eq(responsibilityDatabaseLinks.companyId, companyId),
-        eq(responsibilityDatabaseLinks.responsibilityId, responsibility.id),
-      ),
-    )
-    .orderBy(asc(responsibilityDatabaseLinks.position), asc(responsibilityDatabaseLinks.createdAt));
-
-  const readableLinkedDbIds = await filterReadableDatabaseIdsInTx(
-    db,
-    companyId,
-    rawDbLinkRows.map((d) => d.database.id),
-    actor,
-  );
   const dbLinkRows = rawDbLinkRows.filter((d) => readableLinkedDbIds.has(d.database.id));
   const linkedDbIds = dbLinkRows.map((d) => d.database.id);
   const databaseSummaries: ResponsibilityCoordinationDatabaseSummary[] = [];
+  let ruleReqIds: string[] = [];
 
   if (linkedDbIds.length > 0) {
-    const [allColumns, allViews, sharedLinks, recordCountRows] = await Promise.all([
+    const [allColumns, allViews, sharedLinks, recordCountRows, linkedRuleReqIds] = await Promise.all([
       db
         .select()
         .from(recordColumns)
@@ -490,7 +511,18 @@ export async function getResponsibilityCoordinationOverview(
           ),
         )
         .groupBy(records.databaseId),
+      db
+        .select({ requirementId: databaseRequirementRules.requirementId })
+        .from(databaseRequirementRules)
+        .where(
+          and(
+            eq(databaseRequirementRules.companyId, companyId),
+            inArray(databaseRequirementRules.databaseId, linkedDbIds),
+          ),
+        )
+        .then((rows) => rows.map((r) => r.requirementId)),
     ]);
+    ruleReqIds = linkedRuleReqIds;
 
     const colsByDb = new Map<string, typeof allColumns>();
     for (const col of allColumns) {
@@ -632,21 +664,6 @@ export async function getResponsibilityCoordinationOverview(
       });
     }
   }
-
-  // Requirements owned by this responsibility OR attached as rules on linked databases
-  const ruleReqIds =
-    linkedDbIds.length > 0
-      ? await db
-          .select({ requirementId: databaseRequirementRules.requirementId })
-          .from(databaseRequirementRules)
-          .where(
-            and(
-              eq(databaseRequirementRules.companyId, companyId),
-              inArray(databaseRequirementRules.databaseId, linkedDbIds),
-            ),
-          )
-          .then((rows) => rows.map((r) => r.requirementId))
-      : [];
 
   const reqWhereClauses = [
     eq(requirements.companyId, companyId),
