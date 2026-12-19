@@ -722,6 +722,7 @@ export const FORCED_STOP_COOLDOWN_MS = 10 * 60_000;
 // request is unsettled: a late stop would otherwise kill a sandbox another
 // caller has just restarted. The entry outlives its liveness timeout until
 // the SDK request itself settles.
+const MAX_FORCED_SANDBOX_STOPS = 512;
 const forcedSandboxStops = new Map<string, { issuedAt: number; pending: Promise<void> | null }>();
 
 function forcedStopInFlight(key: string): Promise<void> | null {
@@ -737,6 +738,22 @@ function endForcedStopEpisode(key: string): void {
 function claimForcedStop(key: string, now: number): boolean {
   const previous = forcedSandboxStops.get(key);
   if (previous && (previous.pending || now - previous.issuedAt < FORCED_STOP_COOLDOWN_MS)) return false;
+  if (forcedSandboxStops.size >= MAX_FORCED_SANDBOX_STOPS) {
+    for (const [candidateKey, candidate] of forcedSandboxStops) {
+      if (candidate.pending === null && now - candidate.issuedAt >= FORCED_STOP_COOLDOWN_MS) {
+        forcedSandboxStops.delete(candidateKey);
+      }
+    }
+    if (forcedSandboxStops.size >= MAX_FORCED_SANDBOX_STOPS) {
+      for (const [candidateKey, candidate] of forcedSandboxStops) {
+        if (candidate.pending === null) {
+          forcedSandboxStops.delete(candidateKey);
+          break;
+        }
+      }
+    }
+  }
+  forcedSandboxStops.delete(key);
   forcedSandboxStops.set(key, { issuedAt: now, pending: null });
   return true;
 }
@@ -775,10 +792,15 @@ async function waitOutSandboxTransition(sandbox: Sandbox, scope: SandboxScope, d
         continue;
       }
       const pending = forcedStopInFlight(key);
-      await Promise.race([
-        new Promise(resolve => setTimeout(resolve, SANDBOX_TRANSITION_POLL_MS)),
-        ...(pending ? [pending] : []),
-      ]);
+      let pollTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          new Promise<void>(resolve => { pollTimer = setTimeout(resolve, SANDBOX_TRANSITION_POLL_MS); }),
+          ...(pending ? [pending] : []),
+        ]);
+      } finally {
+        clearTimeout(pollTimer);
+      }
       await withLivenessTimeout("sandbox.refreshData", Math.min(readTimeoutMs, Math.max(1, deadline - Date.now())),
         () => sandbox.refreshData());
     }
@@ -1706,6 +1728,8 @@ type SandboxLeaseAdmissionOptions = {
   traceLeaseWait?: boolean;
 };
 
+const MAX_SANDBOX_LEASE_ADMISSION_STATES = 2048;
+
 const sandboxHandleLeaseAdmissionStates = (() => {
   const states = new Map<string, boolean>();
 
@@ -1713,12 +1737,22 @@ const sandboxHandleLeaseAdmissionStates = (() => {
     return sandboxHandleCacheKey(scope);
   }
 
+  function setState(cacheKey: string, closed: boolean): void {
+    if (states.has(cacheKey)) {
+      states.delete(cacheKey);
+    } else if (states.size >= MAX_SANDBOX_LEASE_ADMISSION_STATES) {
+      const oldestKey = states.keys().next().value;
+      if (oldestKey !== undefined) states.delete(oldestKey);
+    }
+    states.set(cacheKey, closed);
+  }
+
   function open(scope: SandboxScope): void {
-    states.set(key(scope), false);
+    setState(key(scope), false);
   }
 
   function close(scope: SandboxScope): void {
-    states.set(key(scope), true);
+    setState(key(scope), true);
   }
 
   function isClosed(scope: SandboxScope): boolean {
@@ -1955,6 +1989,8 @@ const runnerIngressGenerationStore = (() => {
 // feedback (see `DIRECTORY-CONSTRAINT-FINDINGS.md`). The store still records the
 // read-write set, so a future isolation wrapper for the session can consume it
 // without a new sync change.
+const MAX_SANDBOX_WRITABLE_DIRS = 512;
+
 const sandboxHandleWritableDirs = (() => {
   const dirsByKey = new Map<string, Set<string>>();
 
@@ -1975,7 +2011,14 @@ const sandboxHandleWritableDirs = (() => {
       for (const mapping of operation.files) {
         if (mapping.access !== "rw") continue;
         let dirs = dirsByKey.get(key);
-        if (!dirs) {
+        if (dirs) {
+          dirsByKey.delete(key);
+          dirsByKey.set(key, dirs);
+        } else {
+          if (dirsByKey.size >= MAX_SANDBOX_WRITABLE_DIRS) {
+            const oldestKey = dirsByKey.keys().next().value;
+            if (oldestKey !== undefined) dirsByKey.delete(oldestKey);
+          }
           dirs = new Set<string>();
           dirsByKey.set(key, dirs);
         }
@@ -1988,11 +2031,15 @@ const sandboxHandleWritableDirs = (() => {
     return dirsByKey.get(sandboxHandleCacheKey(scope)) ?? new Set<string>();
   }
 
+  function clear(scope: SandboxScope): void {
+    dirsByKey.delete(sandboxHandleCacheKey(scope));
+  }
+
   function reset(): void {
     dirsByKey.clear();
   }
 
-  return { recordWritableTargets, get, reset };
+  return { recordWritableTargets, get, clear, reset };
 })();
 
 // Per-lease Daytona session-id store. It holds, per lease scope, the id of the
@@ -2003,6 +2050,8 @@ const sandboxHandleWritableDirs = (() => {
 // because a restarted sandbox loses its session shell, so the next exec must
 // open a fresh session. The store is process-memory only; it holds an id string,
 // never a handle, a credential, or a command.
+const MAX_SANDBOX_SESSION_STORE_ENTRIES = 512;
+
 const sandboxHandleSessionStore = (() => {
   const idByKey = new Map<string, string>();
   // In-flight session creates, keyed the same way as `idByKey`. A create records
@@ -2011,11 +2060,24 @@ const sandboxHandleSessionStore = (() => {
   const pendingByKey = new Map<string, Promise<string>>();
 
   function get(scope: SandboxScope): string | undefined {
-    return idByKey.get(sandboxHandleCacheKey(scope));
+    const key = sandboxHandleCacheKey(scope);
+    const id = idByKey.get(key);
+    if (id !== undefined) {
+      idByKey.delete(key);
+      idByKey.set(key, id);
+    }
+    return id;
   }
 
   function set(scope: SandboxScope, sessionId: string): void {
-    idByKey.set(sandboxHandleCacheKey(scope), sessionId);
+    const key = sandboxHandleCacheKey(scope);
+    if (idByKey.has(key)) {
+      idByKey.delete(key);
+    } else if (idByKey.size >= MAX_SANDBOX_SESSION_STORE_ENTRIES) {
+      const oldestKey = idByKey.keys().next().value;
+      if (oldestKey !== undefined) idByKey.delete(oldestKey);
+    }
+    idByKey.set(key, sessionId);
   }
 
   function clear(scope: SandboxScope): void {
@@ -2282,9 +2344,13 @@ async function executeOneShot(
   }
 }
 
-// Fallback reads full log snapshots as well as status. Limit the heavier
-// polling path while keeping output available to interactive commands.
+// Fallback reads full log snapshots as well as status. Start at 1s while
+// output is actively arriving and adaptively back off up to 5s during quiet
+// periods so long-running commands do not download full multi-MB logs every
+// second when idle.
 const SESSION_LOG_POLL_INTERVAL_MS = 1000;
+const SESSION_LOG_POLL_MAX_INTERVAL_MS = 5000;
+const SESSION_LOG_POLL_BACKOFF_AFTER_UNCHANGED_POLLS = 6;
 const SESSION_INITIAL_STATUS_TIMEOUT_MS = 500;
 // A socket can stay open after it stops delivering output. Switch to saved
 // logs after this much silence; silence never proves that the command exited.
@@ -2382,33 +2448,39 @@ function createSessionStreamBuffer(
     ) {
       const splitCode = body.charCodeAt(stream.deliveredUtf16Length - 1);
       const safeBoundary = body.length === stream.deliveredUtf16Length || splitCode < 0xd800 || splitCode > 0xdbff;
-      if (
-        safeBoundary &&
-        Buffer.byteLength(
-          body.length === stream.deliveredUtf16Length ? body : body.slice(0, stream.deliveredUtf16Length),
-          "utf8",
-        ) === stream.length
-      ) {
-        if (body.length === stream.deliveredUtf16Length) {
-          stream.connectionBytes = stream.length;
+      if (safeBoundary) {
+        const tailText = body.length === stream.deliveredUtf16Length ? "" : body.slice(stream.deliveredUtf16Length);
+        // When every previously delivered code unit was 1-byte ASCII, the
+        // immutable append-only prefix has byte length === UTF-16 length, so we
+        // can skip scanning/copying the multi-MB prefix completely. For
+        // multibyte prefixes, compare total minus tail byte length to avoid
+        // copying the prefix string.
+        const prefixMatches =
+          stream.length === stream.deliveredUtf16Length ||
+          (tailText.length === 0
+            ? Buffer.byteLength(body, "utf8") === stream.length
+            : Buffer.byteLength(body, "utf8") - Buffer.byteLength(tailText, "utf8") === stream.length);
+        if (prefixMatches) {
+          if (tailText.length === 0) {
+            stream.connectionBytes = stream.length;
+            if (stream.previousReplacement && stream.connectionBytes > stream.previousReplacement.offset) {
+              stream.previousReplacement = null;
+            }
+            return;
+          }
+          const tail = Buffer.from(tailText, "utf8");
+          stream.connectionBytes = stream.length + tail.length;
           if (stream.previousReplacement && stream.connectionBytes > stream.previousReplacement.offset) {
             stream.previousReplacement = null;
           }
+          stream.chunks.push(tail);
+          stream.length += tail.length;
+          stream.deliveredUtf16Length += tailText.length;
+          if (publish && onNewTail && tail.length > 0) {
+            onNewTail(streamName, tailText);
+          }
           return;
         }
-        const tailText = body.slice(stream.deliveredUtf16Length);
-        const tail = Buffer.from(tailText, "utf8");
-        stream.connectionBytes = stream.length + tail.length;
-        if (stream.previousReplacement && stream.connectionBytes > stream.previousReplacement.offset) {
-          stream.previousReplacement = null;
-        }
-        stream.chunks.push(tail);
-        stream.length += tail.length;
-        stream.deliveredUtf16Length += tailText.length;
-        if (publish && onNewTail && tail.length > 0) {
-          onNewTail(streamName, tailText);
-        }
-        return;
       }
     }
 
@@ -2461,6 +2533,9 @@ function createSessionStreamBuffer(
         }
         stream.previousReplacement = null;
       }
+    },
+    get totalBytes(): number {
+      return streams.stdout.length + streams.stderr.length;
     },
     get stdout(): string {
       const { chunks, length } = streams.stdout;
@@ -2595,6 +2670,11 @@ async function runSessionLogStream(
       if (stream === "stdout") buffer.onStdout(chunk);
       else buffer.onStderr(chunk);
     };
+    // Indirect through a nullable reference so that when this stream is
+    // abandoned (idle, early exit, or deadline), the SDK's uncancelable
+    // WebSocket listeners retain zero references to `buffer`, `sandbox`, or
+    // `commandDeadline`.
+    let activeReceive: ((stream: "stdout" | "stderr", chunk: string) => void) | null = receive;
     try {
       armIdleTimer();
       const observed = await withinCommandDeadline(commandDeadline, () => {
@@ -2602,8 +2682,8 @@ async function runSessionLogStream(
           idleActivity.track(() => sandbox.process.getSessionCommandLogs(
             sessionId,
             commandId,
-            (chunk) => receive("stdout", chunk),
-            (chunk) => receive("stderr", chunk),
+            (chunk) => activeReceive?.("stdout", chunk),
+            (chunk) => activeReceive?.("stderr", chunk),
           )).then(() => "closed" as const),
           idle,
         ]), async () => {
@@ -2628,8 +2708,10 @@ async function runSessionLogStream(
       // The command can still be running after a log transport failure.
     } finally {
       // The SDK exposes no cancellation handle for this socket. Session
-      // teardown owns closing it; late data cannot change a settled execution.
+      // teardown owns closing it; late data cannot change a settled execution,
+      // and nulling `activeReceive` allows GC of `buffer` once execute settles.
       acceptingOutput = false;
+      activeReceive = null;
       exitObservation?.stop();
       clearTimeout(idleTimer);
     }
@@ -2800,9 +2882,12 @@ async function executeInSession(
         throw error;
       }
     };
+    let unchangedPolls = 0;
+    let pollIntervalMs = SESSION_LOG_POLL_INTERVAL_MS;
     while (true) {
       const status = await observe(() => sandbox.process.getSessionCommand(sessionId, commandId));
       if (typeof status.exitCode === "number") confirmedExitCode = status.exitCode;
+      const bytesBefore = streamResult.buffer.totalBytes;
       const logs = await observe(() => sandbox.process.getSessionCommandLogs(sessionId, commandId));
       streamResult.buffer.resetConnectionCursors();
       streamResult.buffer.onStdout(logs.stdout ?? "");
@@ -2818,8 +2903,18 @@ async function executeInSession(
           metadata: { durationMs },
         };
       }
-      // Full log snapshots are heavier than a status read. Limit fallback
-      // traffic to one snapshot per second. Failed-stream fallback retains
+      if (streamResult.buffer.totalBytes > bytesBefore) {
+        unchangedPolls = 0;
+        pollIntervalMs = SESSION_LOG_POLL_INTERVAL_MS;
+      } else {
+        unchangedPolls += 1;
+        if (unchangedPolls >= SESSION_LOG_POLL_BACKOFF_AFTER_UNCHANGED_POLLS) {
+          pollIntervalMs = Math.min(SESSION_LOG_POLL_MAX_INTERVAL_MS, pollIntervalMs * 2);
+        }
+      }
+      // Full log snapshots are heavier than a status read. Start at 1s while
+      // output is actively arriving and adaptively back off up to 5s when
+      // consecutive snapshots are unchanged. Failed-stream fallback retains
       // its original deadline when no explicit commandDeadline overrides it;
       // when commandDeadline is active, never clamp to deadlineMs - Date.now()
       // because observe() uses commandDeadline rather than deadlineMs and a
@@ -2827,8 +2922,8 @@ async function executeInSession(
       await sleepWithinCommandDeadline(
         commandDeadline,
         streamResult.pollUntilExit || commandDeadline
-          ? SESSION_LOG_POLL_INTERVAL_MS
-          : Math.max(0, Math.min(SESSION_LOG_POLL_INTERVAL_MS, deadlineMs - Date.now())),
+          ? pollIntervalMs
+          : Math.max(0, Math.min(pollIntervalMs, deadlineMs - Date.now())),
       );
     }
   } catch (error) {
@@ -3006,6 +3101,7 @@ async function stopLease(params: PluginEnvironmentReleaseLeaseParams): Promise<P
     return confirmedTermination(scope, "stopped", cleanupProof);
   } finally {
     sandboxHandleTeardownGates.end(scope, teardownGate);
+    sandboxHandleWritableDirs.clear(scope);
     evictSandboxHandle(scope);
   }
 }
@@ -3549,6 +3645,7 @@ const plugin = definePlugin(trackDaytonaHooks({
       return confirmedTermination(scope, "destroyed", cleanupProof);
     } finally {
       sandboxHandleTeardownGates.end(scope, teardownGate);
+      sandboxHandleWritableDirs.clear(scope);
       evictSandboxHandle(scope);
     }
   },
@@ -3648,6 +3745,7 @@ const plugin = definePlugin(trackDaytonaHooks({
       return confirmedTermination(scope, "destroyed", cleanupProof);
     } finally {
       sandboxHandleTeardownGates.end(scope, teardownGate);
+      sandboxHandleWritableDirs.clear(scope);
       evictSandboxHandle(scope);
     }
   },
@@ -3900,6 +3998,7 @@ const plugin = definePlugin(trackDaytonaHooks({
       };
     } finally {
       sandboxHandleTeardownGates.end(scope, teardownGate);
+      sandboxHandleWritableDirs.clear(scope);
       evictSandboxHandle(scope);
     }
   },
@@ -4324,6 +4423,10 @@ const plugin = definePlugin(trackDaytonaHooks({
     }
     sandboxHandleCache.reset();
     resetDaytonaClientCache();
+    sandboxHandleLeaseAdmissionStates.reset();
+    sandboxHandleWritableDirs.reset();
+    forcedSandboxStops.clear();
+    sandboxHandleSessionStore.reset();
     runnerIngressGenerationStore.reset();
   },
 }, idleActivity));

@@ -4136,13 +4136,13 @@ describe("Daytona sandbox provider plugin", () => {
         vi.useFakeTimers();
         try {
           const pending = plugin.definition.onEnvironmentExecute?.(streamExecParams({ timeoutMs: 60_000, commandTimeoutMs: 60_000 }));
-          await vi.advanceTimersByTimeAsync(30_000);
+          await vi.advanceTimersByTimeAsync(35_000);
           const signal = added.mock.contexts.find((value, index) => added.mock.calls[index]?.[0] === "abort");
           expect(signal).toBeDefined();
           const count = (spy: typeof added | typeof removed) => spy.mock.calls.filter((call, index) => call[0] === "abort" && spy.mock.contexts[index] === signal).length;
           expect(count(added)).toBeGreaterThan(50);
           expect(count(added) - count(removed)).toBeLessThanOrEqual(1);
-          await vi.advanceTimersByTimeAsync(30_000);
+          await vi.advanceTimersByTimeAsync(25_000);
           expect(await pending).toMatchObject({ timedOut: true, exitCode: null, stdout: "partial;" });
           expect(count(removed)).toBe(count(added));
           expect(sandbox.process.executeSessionCommand).toHaveBeenCalledTimes(1);
