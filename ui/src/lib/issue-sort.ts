@@ -6,7 +6,8 @@ import { workflowSort } from "./workflow-sort";
 export const ISSUE_SORT_FIELDS = ["status", "priority", "title", "created", "updated", "workflow", "taskId", "createdBy", "assignee", "project", "parentTask", "tags", "worktree"] as const;
 
 export type IssueSortField = typeof ISSUE_SORT_FIELDS[number];
-export type IssueSort = { sortField: IssueSortField; sortDir: "asc" | "desc" };
+type IssueSortKey = { sortField: IssueSortField; sortDir: "asc" | "desc" };
+export type IssueSort = IssueSortKey & { thenBy?: IssueSortKey };
 
 export function readIssueSortParams(params: URLSearchParams): IssueSort | undefined {
   const field = params.get("sortField");
@@ -27,6 +28,10 @@ const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "bas
 
 /** Compare the same raw values in every interface. Missing values stay last. */
 export function sortIssues(issues: readonly Issue[], sort: IssueSort, context: (issue: Issue) => IssueSortContext = () => ({})): Issue[] {
+  const { thenBy, ...primary } = sort;
+  if (thenBy) {
+    return sortIssues(sortIssues(issues, thenBy, context), primary, context);
+  }
   if (sort.sortField === "workflow") {
     const ordered = workflowSort([...issues]);
     return sort.sortDir === "desc" ? ordered.reverse() : ordered;
