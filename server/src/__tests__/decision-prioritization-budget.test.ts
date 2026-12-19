@@ -8,6 +8,8 @@ import {
   budgetPolicies,
   budgetReservations,
   companies,
+  companyDecisionModels,
+  companyFastResponses,
   companyMemberships,
   costEvents,
   createDb,
@@ -20,6 +22,7 @@ import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded
 import { aiConnectionService } from "../services/ai-connections.js";
 import { decisionModelService } from "../services/decision-models.js";
 import {
+  attentionProfileDistillationFeature,
   attentionUserPriorityFeature,
   decisionPrioritizationService,
 } from "../services/decision-prioritization.js";
@@ -28,6 +31,7 @@ import {
   type FastResponseOutcome,
 } from "../services/fast-response-provider.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
@@ -334,7 +338,7 @@ describe("decision-prioritization budget reservation & security", () => {
 
     const decide = vi.fn();
     const service = decisionPrioritizationService(db, {
-      decisionModels: {
+      decisionModel: {
         decide,
         status: vi.fn(),
         configure: vi.fn(),
@@ -367,5 +371,203 @@ describe("decision-prioritization budget reservation & security", () => {
       .where(eq(userAttentionScores.companyId, companyId));
     expect(row!.status).toBe("failed");
     expect(row!.errorCode).toBe("rate_limited");
+  });
+
+  it("keeps reservation held on unpriced receipt and records a recoverable decision_invocation", async () => {
+    const { companyId } = await setupCompanyFixture({ policyAmountCents: 1000, reservationCents: 100 });
+    await seedBehaviorEvents(companyId, "alice", 5);
+
+    const textProvider = vi.fn(async (): Promise<FastResponseOutcome> => ({
+      errorCode: "provider_timeout",
+      noProviderWork: false,
+      receipt: fastResponseReceipt({ costStatus: "unpriced" }),
+    }));
+
+    const service = decisionPrioritizationService(db, { textProvider });
+    const result = await service.distillDueProfiles(5);
+    expect(result.distilled).toBe(1);
+
+    const reservations = await db
+      .select()
+      .from(budgetReservations)
+      .where(eq(budgetReservations.companyId, companyId));
+    expect(reservations).toHaveLength(1);
+    expect(reservations[0]!.state).toBe("held");
+
+    const invocations = await db
+      .select()
+      .from(decisionInvocations)
+      .where(eq(decisionInvocations.companyId, companyId));
+    expect(invocations).toHaveLength(1);
+    expect(invocations[0]!.id).toBe(reservations[0]!.decisionInvocationId);
+    expect(invocations[0]!.feature).toBe(attentionProfileDistillationFeature.id);
+    expect(invocations[0]!.status).toBe("unknown");
+  });
+
+  it("prevents resetUserProfile from bypassing the 24h paid LLM distillation cooldown", async () => {
+    const { companyId } = await setupCompanyFixture();
+    await seedBehaviorEvents(companyId, "alice", 5);
+
+    const textProvider = vi.fn(async (): Promise<FastResponseOutcome> => ({
+      text: "Prioritizes urgent engineering blockers and production incidents.",
+      receipt: fastResponseReceipt({
+        inputTokens: 150,
+        outputTokens: 25,
+        costCents: "0.02",
+        costStatus: "reported",
+        providerRequestId: `req-${randomUUID()}`,
+      }),
+    }));
+
+    const service = decisionPrioritizationService(db, { textProvider });
+    await service.distillDueProfiles(5);
+    expect(textProvider).toHaveBeenCalledTimes(1);
+
+    // User resets profile and triggers 5 new actions within the same 24h window.
+    await service.resetUserProfile(companyId, "alice");
+    await seedBehaviorEvents(companyId, "alice", 5);
+    await service.distillDueProfiles(5);
+
+    // Paid LLM must NOT be called again within 24h; deterministic fallback is used instead.
+    expect(textProvider).toHaveBeenCalledTimes(1);
+    const [profile] = await db
+      .select()
+      .from(userDecisionProfiles)
+      .where(eq(userDecisionProfiles.companyId, companyId));
+    expect(profile!.profileSource).toBe("fallback");
+  });
+
+  it("does not spend via Fast Responses when the company Decision Model is disabled", async () => {
+    const { companyId, binding } = await setupCompanyFixture();
+    await seedBehaviorEvents(companyId, "alice", 5);
+
+    // Disable Decision Model while enabling Fast Responses.
+    await db
+      .update(companyDecisionModels)
+      .set({ enabled: false })
+      .where(eq(companyDecisionModels.companyId, companyId));
+    await db.insert(companyFastResponses).values({
+      companyId,
+      enabled: true,
+      connectionId: binding.connectionId,
+      grantId: binding.grantId,
+      model: "gpt-4o-mini",
+    });
+
+    const textProvider = vi.fn();
+    const service = decisionPrioritizationService(db, { textProvider });
+    const result = await service.distillDueProfiles(5);
+    expect(result.distilled).toBe(0);
+    expect(textProvider).not.toHaveBeenCalled();
+  });
+
+  it("counts failed scoring calls toward the hourly cap and publishes live refresh events on success", async () => {
+    const { companyId, binding } = await setupCompanyFixture();
+    const now = new Date();
+    // Seed 99 recent invocations — only 1 slot left in the hourly cap of 100.
+    await db.insert(decisionInvocations).values(
+      Array.from({ length: 99 }, () => ({
+        id: randomUUID(),
+        companyId,
+        feature: attentionUserPriorityFeature.id,
+        actorType: "system",
+        actorId: "paperclip-decisions",
+        responsibleUserId: "alice",
+        connectionId: binding.connectionId,
+        grantId: binding.grantId,
+        provider: "openai",
+        model: "gpt-6-luna",
+        questionTypes: ["score", "boolean"],
+        status: "succeeded",
+        startedAt: now,
+        finishedAt: now,
+      })),
+    );
+
+    await db.insert(userAttentionScores).values([
+      {
+        companyId,
+        userId: "alice",
+        sourceKind: "approval",
+        sourceId: randomUUID(),
+        changeFingerprint: "fp-fail-1",
+        status: "pending",
+        cardSnapshot: { title: "Card 1" },
+      },
+      {
+        companyId,
+        userId: "alice",
+        sourceKind: "approval",
+        sourceId: randomUUID(),
+        changeFingerprint: "fp-fail-2",
+        status: "pending",
+        cardSnapshot: { title: "Card 2" },
+      },
+    ]);
+
+    const decide = vi.fn().mockResolvedValue({
+      status: "failed",
+      invocationId: randomUUID(),
+      errorCode: "provider_failed",
+      usage: { inputTokens: 0, outputTokens: 0, costCents: "0", costStatus: "reported" },
+    });
+    const service = decisionPrioritizationService(db, {
+      decisionModel: { decide } as unknown as ReturnType<typeof decisionModelService>,
+    });
+
+    await service.processPendingScores(10);
+    // Only the first card is dispatched; the second must be rate_limited within the same batch.
+    expect(decide).toHaveBeenCalledTimes(1);
+
+    const rows = await db
+      .select()
+      .from(userAttentionScores)
+      .where(eq(userAttentionScores.companyId, companyId));
+    expect(rows.map((r) => r.errorCode).sort()).toEqual(["provider_failed", "rate_limited"]);
+
+    // Now test live event publication on a fresh company with a succeeding score.
+    const { companyId: liveCompanyId } = await setupCompanyFixture();
+    await db.insert(userAttentionScores).values({
+      companyId: liveCompanyId,
+      userId: "alice",
+      sourceKind: "approval",
+      sourceId: randomUUID(),
+      changeFingerprint: "fp-live-1",
+      status: "pending",
+      cardSnapshot: { title: "Live Card" },
+    });
+    const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(liveCompanyId, (event) => {
+      events.push({ type: event.type, payload: event.payload });
+    });
+    try {
+      const liveService = decisionPrioritizationService(db, {
+        decisionModel: {
+          decide: vi.fn().mockResolvedValue({
+            status: "succeeded",
+            invocationId: randomUUID(),
+            answers: {
+              priority_for_user: { type: "score", score: 2.7 },
+              quick_unblock: { type: "boolean", value: true, probability: 0.9 },
+            },
+            usage: { inputTokens: 100, outputTokens: 10, costCents: "0.01", costStatus: "reported" },
+          }),
+        } as unknown as ReturnType<typeof decisionModelService>,
+      });
+      const liveResult = await liveService.processPendingScores(10);
+      expect(liveResult.processed).toBe(1);
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "activity.logged",
+          payload: expect.objectContaining({
+            action: "attention.prioritization_scored",
+            entityType: "company",
+            entityId: liveCompanyId,
+          }),
+        }),
+      );
+    } finally {
+      unsubscribe();
+    }
   });
 });

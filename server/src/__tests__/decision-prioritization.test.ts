@@ -220,6 +220,39 @@ describe("decision-prioritization", () => {
     }
   });
 
+  it("maintains strict transitivity across close scores with varying quickUnblockProb", () => {
+    const itemA = makeItem({
+      id: "A",
+      priority: { score: 2.0, quickUnblock: true, quickUnblockProb: 0.9, scoredAt: "2026-12-18T14:00:00.000Z", profileVersion: 1 },
+    });
+    const itemB = makeItem({
+      id: "B",
+      priority: { score: 2.1, quickUnblock: false, quickUnblockProb: 0.5, scoredAt: "2026-12-18T14:00:00.000Z", profileVersion: 1 },
+    });
+    const itemC = makeItem({
+      id: "C",
+      priority: { score: 2.2, quickUnblock: false, quickUnblockProb: 0.1, scoredAt: "2026-12-18T14:00:00.000Z", profileVersion: 1 },
+    });
+
+    const permutations = [
+      [itemA, itemB, itemC],
+      [itemA, itemC, itemB],
+      [itemB, itemA, itemC],
+      [itemB, itemC, itemA],
+      [itemC, itemA, itemB],
+      [itemC, itemB, itemA],
+    ];
+
+    const expectedOrder = [...permutations[0]!].sort((a, b) =>
+      comparePriorityItems(a, b, now, fallbackCompare),
+    ).map((item) => item.id);
+
+    for (const input of permutations) {
+      const sorted = [...input].sort((a, b) => comparePriorityItems(a, b, now, fallbackCompare));
+      expect(sorted.map((item) => item.id)).toEqual(expectedOrder);
+    }
+  });
+
   it("changes card fingerprint when updatedAt or retentionVersion changes", () => {
     const base = makeItem({ retentionVersion: 1, updatedAt: "2026-12-18T12:00:00.000Z" });
     const updated = makeItem({ retentionVersion: 1, updatedAt: "2026-12-18T13:00:00.000Z" });

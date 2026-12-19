@@ -46,10 +46,16 @@ import {
   type FastResponseOutcome,
 } from "./fast-response-provider.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { publishLiveEvent } from "./live-events.js";
 
 export const attentionUserPriorityFeature = defineDecisionFeature("attention.user_priority", {
   background: true,
 });
+
+export const attentionProfileDistillationFeature = defineDecisionFeature(
+  "attention.profile_distillation",
+  { background: true },
+);
 
 export type DecisionBehaviorAction =
   | "resolved"
@@ -63,6 +69,7 @@ const MS_PER_HOUR = 60 * 60 * 1000;
 const MS_PER_DAY = 24 * MS_PER_HOUR;
 const MAX_ENQUEUE_PER_READ = 50;
 const MAX_COMPANY_SCORES_PER_HOUR = 100;
+const MAX_COMPANY_DISTILLATIONS_PER_DAY = 100;
 const SCORE_RETRY_DELAY_MS = 30 * 60 * 1000;
 const DISTILL_MIN_ACTIONS = 5;
 const DISTILL_INTERVAL_MS = MS_PER_DAY;
@@ -212,17 +219,23 @@ export function comparePriorityItems(
 
   if (leftTier < 10 || leftTier === 99) return compareWithinBlockerTier();
 
+  // Fixed buckets guarantee a strict weak ordering (transitive across all inputs).
+  // 0.25-wide score buckets (0..12 for 0.0..3.0), then quick-unblock tier (>= 0.6),
+  // then exact score, then exact quickUnblockProb, then blocker/fallback tie-break.
   const leftScore = left.priority ? left.priority.score : 1.5;
   const rightScore = right.priority ? right.priority.score : 1.5;
-  const scoreDiff = rightScore - leftScore;
-  if (Math.abs(scoreDiff) > 0.15) return scoreDiff;
+  const leftBucket = Math.round(leftScore * 4);
+  const rightBucket = Math.round(rightScore * 4);
+  if (leftBucket !== rightBucket) return rightBucket - leftBucket;
 
   const leftQuick = left.priority ? left.priority.quickUnblockProb : 0;
   const rightQuick = right.priority ? right.priority.quickUnblockProb : 0;
-  const quickDiff = rightQuick - leftQuick;
-  if (Math.abs(quickDiff) > 0.2) return quickDiff;
+  const leftQuickTier = leftQuick >= 0.6 ? 1 : 0;
+  const rightQuickTier = rightQuick >= 0.6 ? 1 : 0;
+  if (leftQuickTier !== rightQuickTier) return rightQuickTier - leftQuickTier;
 
-  if (scoreDiff !== 0) return scoreDiff;
+  if (leftScore !== rightScore) return rightScore - leftScore;
+  if (leftQuick !== rightQuick) return rightQuick - leftQuick;
   return compareWithinBlockerTier();
 }
 
@@ -963,6 +976,7 @@ export function decisionPrioritizationService(
 
     let processed = 0;
     const hourlyCountByCompany = new Map<string, number>();
+    const scoredByCompany = new Map<string, number>();
 
     for (const row of candidates) {
       if (signal?.aborted) break;
@@ -1054,8 +1068,13 @@ export function decisionPrioritizationService(
           })
           .where(eq(userAttentionScores.id, row.id));
         hourlyCountByCompany.set(row.companyId, recentCount + 1);
+        scoredByCompany.set(row.companyId, (scoredByCompany.get(row.companyId) ?? 0) + 1);
         processed += 1;
       } else {
+        if (result.status === "failed") {
+          // Failed provider calls still created a decision_invocations row and count toward the hourly cap.
+          hourlyCountByCompany.set(row.companyId, recentCount + 1);
+        }
         const errorCode =
           result.status === "unavailable" ? result.reason : result.errorCode;
         const permanent =
@@ -1072,6 +1091,21 @@ export function decisionPrioritizationService(
           })
           .where(eq(userAttentionScores.id, row.id));
       }
+    }
+
+    for (const [companyId, scoredCount] of scoredByCompany) {
+      publishLiveEvent({
+        companyId,
+        type: "activity.logged",
+        payload: {
+          actorType: "system",
+          actorId: "paperclip-decisions",
+          action: "attention.prioritization_scored",
+          entityType: "company",
+          entityId: companyId,
+          details: { scoredCount },
+        },
+      });
     }
 
     // Check if there is remaining pending work or a scheduled retry deadline.
@@ -1114,6 +1148,10 @@ export function decisionPrioritizationService(
         .where(eq(companyDecisionModels.companyId, companyId)),
     ]);
 
+    // Profile learning requires the company's Decision Model to be enabled with background
+    // execution allowed — never spend via Fast Responses when Decision Model learning is disabled.
+    if (!dmConfig?.enabled || !dmConfig.allowBackground) return null;
+
     let connectionId: string | null = null;
     let grantId: string | null = null;
     let model: string | null = null;
@@ -1125,8 +1163,6 @@ export function decisionPrioritizationService(
       model = fastConfig.model;
       useFastResponse = true;
     } else if (
-      dmConfig?.enabled &&
-      dmConfig.allowBackground &&
       dmConfig.connectionId &&
       dmConfig.grantId &&
       dmConfig.provider &&
@@ -1202,23 +1238,42 @@ export function decisionPrioritizationService(
         }
       }
       if (signal?.aborted) return null;
-      const reservationSourceId = randomUUID();
+      const invocationId = randomUUID();
       const startedAt = nowFn();
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, companyId);
+      await tx.insert(decisionInvocations).values({
+        id: invocationId,
+        companyId,
+        feature: attentionProfileDistillationFeature.id,
+        actorType: "system",
+        actorId: "paperclip-decision-profile",
+        responsibleUserId: userId,
+        agentId: null,
+        issueId: null,
+        projectId: null,
+        runId: null,
+        identityContextId: null,
+        connectionId,
+        grantId,
+        provider: metadata.provider,
+        model,
+        questionTypes: ["text"],
+        startedAt,
+      });
       await tx.insert(budgetReservations).values({
         companyId,
-        decisionInvocationId: reservationSourceId,
+        decisionInvocationId: invocationId,
         agentId: null,
         projectId: null,
         amountCents: unitsToCents(amount),
         providerStartedAt: startedAt,
       });
       await queueBudgetEvaluation(tx, { companyId, agentId: null, projectId: null });
-      return { reservationSourceId, startedAt };
+      return { invocationId, startedAt };
     });
     if (!admission) return null;
 
-    const { reservationSourceId, startedAt } = admission;
+    const { invocationId, startedAt } = admission;
     let outcome: FastResponseOutcome;
     let providerThrew = false;
     try {
@@ -1244,12 +1299,15 @@ export function decisionPrioritizationService(
     }
 
     // Settle actual cost into the ledger and settle or release the reservation (including on failure).
+    // If the provider returned `unpriced` without proving no work ran, keep the reservation held
+    // until the charge is known, matching `decisionModelService.settle()`.
     const receipt = outcome.receipt;
     const finishedAt = nowFn();
     await withOperationAccountingTransaction(db, companyId, async (tx, publications) => {
       const releaseHold = Boolean(outcome.noProviderWork) || providerThrew;
+      let costEventId: string | null = null;
       if (!releaseHold) {
-        await createCostEventInTransaction(
+        const event = await createCostEventInTransaction(
           tx,
           companyId,
           {
@@ -1259,7 +1317,7 @@ export function decisionPrioritizationService(
             issueId: null,
             projectId: null,
             heartbeatRunId: null,
-            idempotencyKey: `decision-profile:${reservationSourceId}`,
+            idempotencyKey: `decision-profile:${invocationId}`,
             provider: metadata.provider,
             biller: metadata.provider,
             billingType: "metered_api",
@@ -1276,21 +1334,46 @@ export function decisionPrioritizationService(
           publications,
           { actorType: "system", actorId: "paperclip-decision-profile", agentId: null },
         );
+        costEventId = event.id;
       }
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, companyId);
       await tx
-        .update(budgetReservations)
+        .update(decisionInvocations)
         .set({
-          state: releaseHold ? "released" : "settled",
-          settledAt: finishedAt,
+          status: outcome.text
+            ? "succeeded"
+            : !releaseHold && receipt.costStatus === "unpriced"
+              ? "unknown"
+              : "failed",
+          errorCode: outcome.errorCode ?? null,
+          costEventId,
+          providerRequestId: receipt.providerRequestId ?? null,
+          inputTokens: receipt.inputTokens ?? null,
+          outputTokens: receipt.outputTokens ?? null,
+          finishedAt,
+          durationMs: Math.max(0, finishedAt.getTime() - startedAt.getTime()),
         })
         .where(
           and(
-            eq(budgetReservations.companyId, companyId),
-            eq(budgetReservations.decisionInvocationId, reservationSourceId),
-            eq(budgetReservations.state, "held"),
+            eq(decisionInvocations.companyId, companyId),
+            eq(decisionInvocations.id, invocationId),
           ),
         );
+      if (releaseHold || receipt.costStatus !== "unpriced") {
+        await tx
+          .update(budgetReservations)
+          .set({
+            state: releaseHold ? "released" : "settled",
+            settledAt: finishedAt,
+          })
+          .where(
+            and(
+              eq(budgetReservations.companyId, companyId),
+              eq(budgetReservations.decisionInvocationId, invocationId),
+              eq(budgetReservations.state, "held"),
+            ),
+          );
+      }
       await queueBudgetEvaluation(tx, { companyId, agentId: null, projectId: null });
     });
 
@@ -1328,9 +1411,25 @@ export function decisionPrioritizationService(
 
     let distilled = 0;
     let nextWakeAt: Date | null = null;
+    const companyActiveCache = new Map<string, boolean>();
+    const dailyDistillCountByCompany = new Map<string, number>();
 
     for (const pair of activePairs) {
       if (signal?.aborted) break;
+
+      let companyActive = companyActiveCache.get(pair.companyId);
+      if (companyActive === undefined) {
+        const [dmConfig] = await db
+          .select({
+            enabled: companyDecisionModels.enabled,
+            allowBackground: companyDecisionModels.allowBackground,
+          })
+          .from(companyDecisionModels)
+          .where(eq(companyDecisionModels.companyId, pair.companyId));
+        companyActive = Boolean(dmConfig?.enabled && dmConfig.allowBackground);
+        companyActiveCache.set(pair.companyId, companyActive);
+      }
+      if (!companyActive) continue;
 
       const [existing] = await db
         .select()
@@ -1379,6 +1478,51 @@ export function decisionPrioritizationService(
         break;
       }
 
+      // Enforce immutable 24h per-user LLM cooldown and per-company daily LLM cap from
+      // `decision_invocations`, so `POST /attention/prioritization/reset` cannot trigger
+      // repeated paid profile-distillation LLM calls.
+      const distillCooldownCutoff = new Date(now.getTime() - DISTILL_INTERVAL_MS);
+      const [recentUserInvocation] = await db
+        .select({ startedAt: decisionInvocations.startedAt })
+        .from(decisionInvocations)
+        .where(
+          and(
+            eq(decisionInvocations.companyId, pair.companyId),
+            eq(decisionInvocations.responsibleUserId, pair.userId),
+            eq(decisionInvocations.feature, attentionProfileDistillationFeature.id),
+            gte(decisionInvocations.startedAt, distillCooldownCutoff),
+          ),
+        )
+        .orderBy(desc(decisionInvocations.startedAt))
+        .limit(1);
+
+      let companyDailyCount = dailyDistillCountByCompany.get(pair.companyId);
+      if (companyDailyCount === undefined) {
+        const [{ count }] = await db
+          .select({ count: sql<number>`count(*)::int` })
+          .from(decisionInvocations)
+          .where(
+            and(
+              eq(decisionInvocations.companyId, pair.companyId),
+              eq(decisionInvocations.feature, attentionProfileDistillationFeature.id),
+              gte(decisionInvocations.startedAt, distillCooldownCutoff),
+            ),
+          );
+        companyDailyCount = count ?? 0;
+        dailyDistillCountByCompany.set(pair.companyId, companyDailyCount);
+      }
+
+      const llmAllowed =
+        !recentUserInvocation && companyDailyCount < MAX_COMPANY_DISTILLATIONS_PER_DAY;
+      if (recentUserInvocation) {
+        const cooldownEndsAt = new Date(
+          recentUserInvocation.startedAt.getTime() + DISTILL_INTERVAL_MS,
+        );
+        if (cooldownEndsAt > now && (!nextWakeAt || cooldownEndsAt < nextWakeAt)) {
+          nextWakeAt = cooldownEndsAt;
+        }
+      }
+
       const events = await db
         .select({
           action: userDecisionBehaviorEvents.action,
@@ -1404,7 +1548,12 @@ export function decisionPrioritizationService(
         existing?.profileText?.trim() || null,
         events,
       );
-      const llmText = await tryDistillWithSmallLlm(pair.companyId, pair.userId, prompt, signal);
+      const llmText = llmAllowed
+        ? await tryDistillWithSmallLlm(pair.companyId, pair.userId, prompt, signal)
+        : null;
+      if (llmAllowed) {
+        dailyDistillCountByCompany.set(pair.companyId, companyDailyCount + 1);
+      }
       const profileText = llmText ?? buildDeterministicProfileDigest(events);
       const profileSource: "llm" | "fallback" = llmText ? "llm" : "fallback";
       const completedAt = nowFn();
