@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Issue } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { issuesApi } from "@/api/issues";
+import { queryKeys } from "@/lib/queryKeys";
 import { useIssueHierarchyContext } from "./useIssueHierarchyContext";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -36,6 +37,37 @@ afterEach(async () => {
 });
 
 describe("useIssueHierarchyContext", () => {
+  it("reuses the combined rows until either side of the hierarchy changes", async () => {
+    const key = queryKeys.issues.list("company-1");
+    const ancestorKey = [...key, "hierarchy-index-ancestors", ["parent"]];
+    const childKey = [...key, "hierarchy-index-children", ["match"], [], 500];
+    const children = Array.from({ length: 400 }, (_, index) => task(`child-${index}`, "match"));
+    queryClient.setQueryData(ancestorKey, [task("parent")]);
+    queryClient.setQueryData(childKey, { issues: children, hasMore: false });
+
+    let rows: Issue[] = [];
+    function Harness() {
+      rows = useIssueHierarchyContext("company-1", [task("match", "parent")], [], true, 500).issues;
+      return null;
+    }
+    const render = () => act(async () => {
+      root.render(<QueryClientProvider client={queryClient}><Harness /></QueryClientProvider>);
+    });
+
+    await render();
+    expect(rows).toEqual([task("parent"), ...children]);
+    const initial = rows;
+    await render();
+    expect(rows).toBe(initial);
+
+    queryClient.setQueryData(ancestorKey, []);
+    await render();
+    expect(rows).toEqual(children);
+    queryClient.setQueryData(childKey, { issues: [task("new", "match")], hasMore: false });
+    await render();
+    expect(rows).toEqual([task("new", "match")]);
+  });
+
   it("stabilizes children query keys across reordered or duplicated matches and collapsedParents", async () => {
     const listCompactSpy = vi.spyOn(issuesApi, "listCompact").mockResolvedValue([] as never);
 
