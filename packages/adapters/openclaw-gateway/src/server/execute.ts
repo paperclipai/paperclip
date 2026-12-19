@@ -68,6 +68,22 @@ type GatewayEventFrame = {
   seq?: number;
 };
 
+export function accumulateAssistantStreamText(
+  current: string,
+  data: Record<string, unknown>,
+): string {
+  // A non-empty `text` is a full snapshot of the reply so far, never a fragment.
+  // OpenClaw replays it (the final result frame, `replace: true` frames), and
+  // embedded runs restart it at each assistant message. Keeping the latest
+  // snapshot therefore yields the final reply, matching the result-payload
+  // fallback; appending it is what multiplied one update in the comment body.
+  if (typeof data.text === "string" && data.text.trim().length > 0) return data.text;
+
+  // Deltas are appended untrimmed so whitespace-only or space-led fragments
+  // keep the spaces between words. The summary is trimmed once at the end.
+  return typeof data.delta === "string" ? `${current}${data.delta}` : current;
+}
+
 type PendingRequest = {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
@@ -491,11 +507,6 @@ function joinWakePayloadSections(structuredWakePrompt: string, structuredWakeJso
     "```",
   ].filter((entry) => entry.trim().length > 0);
   return sections.join("\n");
-}
-
-export function readAssistantChunk(data: Record<string, unknown>): string | null {
-  if (typeof data.delta === "string" && data.delta.length > 0) return data.delta;
-  return nonEmpty(data.text);
 }
 
 export function buildAgentParams(input: {
@@ -1211,7 +1222,7 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
 
   while (true) {
     const trackedRunIds = new Set<string>([ctx.runId]);
-    const assistantChunks: string[] = [];
+    let assistantText = "";
     let lifecycleError: string | null = null;
     let deviceIdentity: GatewayDeviceIdentity | null = null;
 
@@ -1240,8 +1251,7 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
       );
 
       if (stream === "assistant") {
-        const chunk = readAssistantChunk(data);
-        if (chunk) assistantChunks.push(chunk);
+        assistantText = accumulateAssistantStreamText(assistantText, data);
         return;
       }
 
@@ -1412,7 +1422,7 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
         }
       }
 
-      const summaryFromEvents = assistantChunks.join("").trim();
+      const summaryFromEvents = assistantText.trim();
       const summaryFromPayload =
         extractResultText(asRecord(acceptedPayload?.result)) ??
         extractResultText(acceptedPayload) ??
