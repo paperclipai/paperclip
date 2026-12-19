@@ -642,6 +642,8 @@ The shared Skill Studio edit story reports a closed `skill_studio_<step>_failed`
 code when a browser or saved-file read step fails. The code identifies opening
 the card, reading its preview, opening Studio, loading or editing the file,
 saving, saved-content verification, reload, returning to the task, or reopening
-the card. Raw browser errors, URLs and skill contents are excluded. Both classic
+the card, clicking it, loading the preview, or reading the exact saved marker.
+The return checks share up to 30 seconds within the journey deadline.
+Raw browser errors, URLs and skill contents are excluded. Both classic
 and Cloud callers use this helper. These codes locate a failed step; they do
 not establish a product cause or change the failed grade.
