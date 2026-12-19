@@ -263,8 +263,69 @@ describe.skipIf(!support.supported)("connectors.slack.resolve query budget and p
         f.endpoints[0]!.connection.id,
         f.agent.id,
         f.userId,
+        { issueId: f.issue.id, projectId: null },
       );
       expect(directRevision).toMatch(/^[0-9a-f]{64}$/);
+      expect(revisionReads[0]).toContain('"relevant_profiles"');
+
+      const otherConnId = randomUUID();
+      const [unrelatedAppProfile] = await db
+        .insert(toolProfiles)
+        .values({
+          companyId: f.company.id,
+          profileKey: `app:${otherConnId}`,
+          name: "Other app profile",
+          defaultAction: "deny",
+          status: "active",
+          metadata: { source: "app_gallery_finish", connectionId: otherConnId },
+        })
+        .returning();
+      await db.insert(toolProfileBindings).values({
+        companyId: f.company.id,
+        profileId: unrelatedAppProfile!.id,
+        targetType: "agent",
+        targetId: f.agent.id,
+      });
+      await db.insert(toolProfileEntries).values({
+        companyId: f.company.id,
+        profileId: unrelatedAppProfile!.id,
+        selectorType: "tool_name",
+        toolName: "other_app_tool",
+        effect: "include",
+      });
+      const [gatewayProfile] = await db
+        .insert(toolProfiles)
+        .values({
+          companyId: f.company.id,
+          profileKey: `gw-${randomUUID()}`,
+          name: "Gateway profile",
+          defaultAction: "allow",
+          status: "active",
+        })
+        .returning();
+      await db.insert(toolProfileBindings).values({
+        companyId: f.company.id,
+        profileId: gatewayProfile!.id,
+        targetType: "gateway",
+        targetId: randomUUID(),
+      });
+      await db.insert(toolProfileEntries).values({
+        companyId: f.company.id,
+        profileId: gatewayProfile!.id,
+        selectorType: "tool_name",
+        toolName: "gw_tool",
+        effect: "include",
+      });
+      const afterUnrelatedProfiles = await slackAuthorizationRevision(
+        db,
+        f.company.id,
+        f.endpoints[0]!.endpoint.id,
+        f.endpoints[0]!.connection.id,
+        f.agent.id,
+        f.userId,
+        { issueId: f.issue.id, projectId: null },
+      );
+      expect(afterUnrelatedProfiles).toBe(directRevision);
 
       await db
         .update(toolProfiles)

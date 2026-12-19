@@ -1555,6 +1555,17 @@ interface ToolDiscoveryScope {
     connectionsById: ReadonlyMap<string, typeof toolConnections.$inferSelect>;
     applicationsById: ReadonlyMap<string, typeof toolApplications.$inferSelect>;
     pluginApps?: Awaited<ReturnType<typeof pluginAppCatalogFor>>;
+    catalogEntries?: Array<{
+      id: string;
+      companyId: string;
+      connectionId: string | null;
+      applicationId: string | null;
+      riskLevel: typeof toolCatalogEntries.$inferSelect["riskLevel"];
+      toolName: string | null;
+      status: string;
+      versionHash: string | null;
+      schemaHash: string | null;
+    }>;
   }>>;
   connectionTools: Map<string, Promise<ToolGatewayDescriptor[]>>;
   toolsForAgent: Map<string, Promise<ToolGatewayDescriptor[]>>;
@@ -2276,6 +2287,17 @@ export function createToolGatewayService(
     connectionsById: ReadonlyMap<string, typeof toolConnections.$inferSelect>;
     applicationsById: ReadonlyMap<string, typeof toolApplications.$inferSelect>;
     pluginApps?: Awaited<ReturnType<typeof pluginAppCatalogFor>>;
+    catalogEntries?: Array<{
+      id: string;
+      companyId: string;
+      connectionId: string | null;
+      applicationId: string | null;
+      riskLevel: typeof toolCatalogEntries.$inferSelect["riskLevel"];
+      toolName: string | null;
+      status: string;
+      versionHash: string | null;
+      schemaHash: string | null;
+    }>;
   }> {
     if (scope?.connectionIds.size === 0) {
       return { tools: [], connectionsById: new Map(), applicationsById: new Map() };
@@ -2442,7 +2464,20 @@ export function createToolGatewayService(
       const applicationsById = new Map<string, typeof toolApplications.$inferSelect>(
         connectionRows.map((row) => [row.application.id, row.application]),
       );
-      return { tools, connectionsById, applicationsById, pluginApps: resolvedPluginApps };
+      const catalogEntries = runCandidates
+        ? eligibleRows.map(({ catalogEntry }) => ({
+            id: catalogEntry.id,
+            companyId: catalogEntry.companyId,
+            connectionId: catalogEntry.connectionId,
+            applicationId: catalogEntry.applicationId,
+            riskLevel: catalogEntry.riskLevel,
+            toolName: catalogEntry.toolName,
+            status: catalogEntry.status,
+            versionHash: catalogEntry.versionHash,
+            schemaHash: catalogEntry.schemaHash,
+          }))
+        : undefined;
+      return { tools, connectionsById, applicationsById, pluginApps: resolvedPluginApps, catalogEntries };
     });
   }
 
@@ -4353,6 +4388,17 @@ export function createToolGatewayService(
       status: string;
       type: string;
     }>;
+    catalogEntries: Array<{
+      id: string;
+      companyId: string;
+      connectionId: string | null;
+      applicationId: string | null;
+      riskLevel: typeof toolCatalogEntries.$inferSelect["riskLevel"];
+      toolName: string | null;
+      status: string;
+      versionHash: string | null;
+      schemaHash: string | null;
+    }>;
   };
 
   async function connectionToolsForContext(
@@ -4455,6 +4501,11 @@ export function createToolGatewayService(
                 status: application.status,
                 type: application.type,
               });
+            }
+            if (catalogResult.catalogEntries) {
+              for (const entry of catalogResult.catalogEntries) {
+                policyCatalogOut.catalogEntries.push(entry);
+              }
             }
           }
           const hasActiveGrant = new Set<string>();
@@ -4752,7 +4803,7 @@ export function createToolGatewayService(
     const channels = rows.filter(row => row.transport === "chat_sdk" || row.transport === "voice");
     const channelIds = new Set(channels.map(row => row.connectionId));
     const ordinary = rows.filter(row => !channelIds.has(row.connectionId));
-    const policyCatalog: PreloadedPolicyCatalog = { connections: [], applications: [] };
+    const policyCatalog: PreloadedPolicyCatalog = { connections: [], applications: [], catalogEntries: [] };
     const candidates = await measureToolDiscovery(work => toolDiscoveryScheduler.run(work, signal), async () => {
       const guestBotPromise = (ordinary.length || channelIds.size)
         ? measureRunPhase("connectors.discovery.github", () => githubGuestBotConnectionForSession(db, session))
@@ -4788,6 +4839,9 @@ export function createToolGatewayService(
         ...verified.verifiedRows,
         ...(policyCatalog.connections.length ? { connections: policyCatalog.connections } : {}),
         ...(policyCatalog.applications.length ? { applications: policyCatalog.applications } : {}),
+        ...(policyCatalog.catalogEntries.length ? {
+          catalogEntries: { companyId: binding.companyId, entries: policyCatalog.catalogEntries },
+        } : {}),
       },
     );
   }

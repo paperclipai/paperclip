@@ -19,8 +19,25 @@ export async function slackAuthorizationRevision(
   connectionId: string,
   agentId: string,
   userId: string,
+  scope?: { issueId?: string | null; projectId?: string | null },
 ) {
-  const bindingAppliesToAgent = sql`(${toolProfileBindings.targetType} <> 'agent' or ${toolProfileBindings.targetId} = ${agentId})`;
+  const bindingConditions = [
+    eq(toolProfileBindings.companyId, companyId),
+    sql`${toolProfileBindings.targetType} <> 'gateway'`,
+    sql`(${toolProfileBindings.targetType} <> 'agent' or ${toolProfileBindings.targetId} = ${agentId})`,
+  ];
+  if (scope?.issueId) {
+    bindingConditions.push(
+      sql`(${toolProfileBindings.targetType} <> 'issue' or ${toolProfileBindings.targetId} = ${scope.issueId})`,
+    );
+  }
+  if (scope && "projectId" in scope) {
+    bindingConditions.push(
+      scope.projectId
+        ? sql`(${toolProfileBindings.targetType} <> 'project' or ${toolProfileBindings.targetId} = ${scope.projectId})`
+        : sql`${toolProfileBindings.targetType} <> 'project'`,
+    );
+  }
   const selectorAppliesTo = (key: "connectionId" | "agentId", expected: string) => {
     const field = sql.raw(`'${key}'`);
     return sql`(
@@ -39,10 +56,33 @@ export async function slackAuthorizationRevision(
         priority: toolProfileBindings.priority,
       })
       .from(toolProfileBindings)
+      .where(and(...bindingConditions)),
+  );
+  const relevantProfiles = db.$with("relevant_profiles").as(
+    db
+      .select({
+        id: toolProfiles.id,
+        profileKey: toolProfiles.profileKey,
+        status: toolProfiles.status,
+        defaultAction: toolProfiles.defaultAction,
+        metadataSource: sql<unknown>`${toolProfiles.metadata}->'source'`.as("metadata_source"),
+        metadataConnectionId: sql<unknown>`${toolProfiles.metadata}->'connectionId'`.as("metadata_connection_id"),
+        metadataAgentId: sql<unknown>`${toolProfiles.metadata}->'agentId'`.as("metadata_agent_id"),
+      })
+      .from(toolProfiles)
       .where(
         and(
-          eq(toolProfileBindings.companyId, companyId),
-          bindingAppliesToAgent,
+          eq(toolProfiles.companyId, companyId),
+          sql`exists (select 1 from bound_bindings where bound_bindings.profile_id = ${toolProfiles.id})`,
+          sql`not (
+            coalesce(${toolProfiles.metadata}->>'source', '') in ('app_gallery_finish', 'tool_connection_install', 'connection_intent')
+            and coalesce(${toolProfiles.metadata}->>'connectionId', '') <> ''
+            and ${toolProfiles.metadata}->>'connectionId' <> ${connectionId}
+          )`,
+          sql`not (
+            ${toolProfiles.profileKey} like 'slack-bot:%'
+            and ${toolProfiles.profileKey} <> ${`slack-bot:${endpointId}`}
+          )`,
         ),
       ),
   );
@@ -122,21 +162,15 @@ export async function slackAuthorizationRevision(
       ),
     db
       .select({
-        id: toolProfiles.id,
-        profileKey: toolProfiles.profileKey,
-        status: toolProfiles.status,
-        defaultAction: toolProfiles.defaultAction,
-        metadataSource: sql<unknown>`${toolProfiles.metadata}->'source'`,
-        metadataConnectionId: sql<unknown>`${toolProfiles.metadata}->'connectionId'`,
-        metadataAgentId: sql<unknown>`${toolProfiles.metadata}->'agentId'`,
+        id: relevantProfiles.id,
+        profileKey: relevantProfiles.profileKey,
+        status: relevantProfiles.status,
+        defaultAction: relevantProfiles.defaultAction,
+        metadataSource: relevantProfiles.metadataSource,
+        metadataConnectionId: relevantProfiles.metadataConnectionId,
+        metadataAgentId: relevantProfiles.metadataAgentId,
       })
-      .from(toolProfiles)
-      .where(
-        and(
-          eq(toolProfiles.companyId, companyId),
-          sql`exists (select 1 from bound_bindings where bound_bindings.profile_id = ${toolProfiles.id})`,
-        ),
-      ),
+      .from(relevantProfiles),
     db
       .select({
         id: toolProfileEntries.id,
@@ -155,7 +189,7 @@ export async function slackAuthorizationRevision(
         and(
           eq(toolProfileEntries.companyId, companyId),
           sql`(${toolProfileEntries.selectorType} <> 'connection' or ${toolProfileEntries.connectionId} is null or ${toolProfileEntries.connectionId} = ${connectionId})`,
-          sql`exists (select 1 from bound_bindings where bound_bindings.profile_id = ${toolProfileEntries.profileId})`,
+          sql`exists (select 1 from relevant_profiles where relevant_profiles.id = ${toolProfileEntries.profileId})`,
         ),
       ),
     db
@@ -166,7 +200,8 @@ export async function slackAuthorizationRevision(
         targetId: boundBindings.targetId,
         priority: boundBindings.priority,
       })
-      .from(boundBindings),
+      .from(boundBindings)
+      .where(sql`exists (select 1 from relevant_profiles where relevant_profiles.id = ${boundBindings.profileId})`),
   ];
   const digests = queries.map(query => sql`(
     select concat_ws('|',
@@ -177,7 +212,7 @@ export async function slackAuthorizationRevision(
     from (${query.getSQL()}) as revision_row
   )`);
   const [result] = await db
-    .with(boundBindings)
+    .with(boundBindings, relevantProfiles)
     .select({
       revision: sql<string>`encode(sha256(convert_to(
         concat_ws(',', ${sql.join(digests, sql`, `)}), 'UTF8'
