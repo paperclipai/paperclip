@@ -42,11 +42,16 @@ const CLEAN_PATCH = [
 ].join("\n");
 
 describe("propose-pull-request safety gate and trust policy", () => {
-  it("requires explicit git.pr.propose in allowedToolClasses and a project boundary", () => {
+  it("defaults omitted allowedToolClasses to LOW_TRUST_TOOL_CLASSES while preserving explicit empty or narrowed lists", () => {
     expect(LOW_TRUST_TOOL_CLASSES).toContain(LOW_TRUST_PR_PROPOSE_TOOL_CLASS);
     expect(
       isLowTrustPullRequestProposalToolAllowed({
         projectIds: ["11111111-1111-4111-8111-111111111111"],
+      }),
+    ).toBe(true);
+    expect(
+      isLowTrustPullRequestProposalToolAllowed({
+        projectIds: [],
       }),
     ).toBe(false);
     expect(
@@ -429,10 +434,11 @@ describe("propose-pull-request safety gate and trust policy", () => {
       await symlink(outside, path.join(tmp, "escape-link"));
 
       const runner: Pick<CommandManagedRuntimeRunner, "execute"> = {
-        execute: async ({ command, args }) => {
+        execute: async ({ command, args, bypassSession }) => {
+          expect(bypassSession).toBe(true);
           try {
             const { stdout, stderr } = await execFileAsync(command, args ?? [], { cwd: tmp });
-            return { exitCode: 0, stdout, stderr, signal: null, timedOut: false };
+            return { exitCode: 0, stdout, stderr, signal: null, timedOut: false, pid: 1001, startedAt: new Date(0).toISOString() };
           } catch (err: unknown) {
             const e = err as { code?: unknown; stdout?: unknown; stderr?: unknown };
             return {
@@ -441,6 +447,8 @@ describe("propose-pull-request safety gate and trust policy", () => {
               stderr: String(e?.stderr ?? ""),
               signal: null,
               timedOut: false,
+              pid: 1001,
+              startedAt: new Date(0).toISOString(),
             };
           }
         },
@@ -471,6 +479,8 @@ describe("propose-pull-request safety gate and trust policy", () => {
           stderr: "",
           signal: null,
           timedOut: false,
+          pid: 1002,
+          startedAt: new Date(0).toISOString(),
         }),
       });
       await expect(oversizedStdoutExtractor({ workspacePath: "repo", baseBranch: "main" })).rejects.toThrow(
@@ -613,6 +623,60 @@ describe("propose-pull-request safety gate and trust policy", () => {
           fetchImpl: fetchMock as never,
         }),
       ).rejects.toThrow("blocked_path");
+
+      const callsBeforeCancel = calls.length;
+      await expect(
+        publishLowTrustDraftPullRequest({
+          repoUrl: bareRemote,
+          hostname: "github.com",
+          owner: "acme",
+          repo: "widget",
+          baseBranch: "main",
+          baseSha,
+          branchName: "low-trust/cancelled-before-push-1234abcd",
+          title: "Cancelled before push",
+          body: "Should abort before push",
+          patch: extracted.patch,
+          token: "test-secret-token",
+          authorName: "Low-Trust Bot",
+          authorEmail: "bot@example.com",
+          fetchImpl: fetchMock as never,
+          authorizeBeforeRemoteWrite: async () => {
+            throw new Error("Run cancelled during checkout");
+          },
+        }),
+      ).rejects.toThrow("Run cancelled during checkout");
+      const { stdout: refsAfterPushCancel } = await git(bareRemote, ["for-each-ref", "--format=%(refname)"]);
+      expect(refsAfterPushCancel).not.toContain("low-trust/cancelled-before-push-1234abcd");
+      expect(calls.slice(callsBeforeCancel).filter((c) => c.method === "POST")).toHaveLength(0);
+
+      let remoteWriteChecks = 0;
+      await expect(
+        publishLowTrustDraftPullRequest({
+          repoUrl: bareRemote,
+          hostname: "github.com",
+          owner: "acme",
+          repo: "widget",
+          baseBranch: "main",
+          baseSha,
+          branchName: "low-trust/cancelled-before-pr-1234abcd",
+          title: "Cancelled before PR create",
+          body: "Should delete pushed branch and abort",
+          patch: extracted.patch,
+          token: "test-secret-token",
+          authorName: "Low-Trust Bot",
+          authorEmail: "bot@example.com",
+          fetchImpl: fetchMock as never,
+          authorizeBeforeRemoteWrite: async () => {
+            remoteWriteChecks += 1;
+            if (remoteWriteChecks === 2) {
+              throw new Error("Run cancelled after push");
+            }
+          },
+        }),
+      ).rejects.toThrow("Run cancelled after push");
+      const { stdout: refsAfterPrCancel } = await git(bareRemote, ["for-each-ref", "--format=%(refname)"]);
+      expect(refsAfterPrCancel).not.toContain("low-trust/cancelled-before-pr-1234abcd");
 
       await expect(
         publishLowTrustDraftPullRequest({

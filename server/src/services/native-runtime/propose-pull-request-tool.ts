@@ -1,7 +1,7 @@
 import { copyFile, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { agents, heartbeatRuns, issues, issueWorkProducts, projects, projectWorkspaces, type Db } from "@paperclipai/db";
@@ -131,6 +131,7 @@ export type DraftPullRequestPublisher = (input: {
   token: string;
   authorName: string;
   authorEmail: string;
+  authorizeBeforeRemoteWrite?: () => Promise<void>;
 }) => Promise<PublishedDraftPullRequest>;
 
 export type DraftPullRequestReconciler = (input: {
@@ -142,12 +143,24 @@ export type DraftPullRequestReconciler = (input: {
   token: string;
 }) => Promise<PublishedDraftPullRequest | null>;
 
+export type DraftPullRequestLabelApplier = (input: {
+  hostname: string;
+  owner: string;
+  repo: string;
+  prNumber: number;
+  token: string;
+}) => Promise<boolean>;
+
 export interface PublishedProposalReceiptPayload {
   readonly published: PublishedDraftPullRequest;
   readonly repoFullName: string;
   readonly targetProjectId: string;
   readonly title: string;
   readonly summary: ProposedPatchValidationSummary;
+  readonly hostname?: string;
+  readonly owner?: string;
+  readonly repo?: string;
+  readonly repoUrl?: string;
 }
 
 export interface UncertainProposalReceiptPayload {
@@ -483,6 +496,7 @@ export function createRemoteGitPatchExtractor(
         String(MAX_PATCH_CAPTURE_BYTES),
       ],
       timeoutMs: GIT_READ_TIMEOUT_MS + 5_000,
+      bypassSession: true,
     });
     if (res.exitCode !== 0) {
       if (res.stderr.includes("patch_too_large")) {
@@ -593,6 +607,15 @@ async function applyLowTrustLabel(
   } catch {
     return false;
   }
+}
+
+export async function ensureLowTrustPullRequestLabel(
+  input: Parameters<DraftPullRequestLabelApplier>[0] & { fetchImpl?: typeof ghFetch },
+): Promise<boolean> {
+  const apiBase = gitHubApiBase(input.hostname);
+  const fetcher = input.fetchImpl ?? ghFetch;
+  const headers = buildGitHubHeaders(input.token);
+  return applyLowTrustLabel(fetcher, apiBase, input.owner, input.repo, input.prNumber, headers);
 }
 
 export async function findExistingLowTrustDraftPullRequest(
@@ -709,6 +732,7 @@ export async function publishLowTrustDraftPullRequest(
   };
 
   let pushedBranch = false;
+  let attemptedPrCreate = false;
   try {
     await writeFile(patchFile, input.patch, "utf8");
     await runControllerGit(
@@ -771,6 +795,9 @@ export async function publishLowTrustDraftPullRequest(
     const commitSha = (await runControllerGit(["rev-parse", "HEAD"], repoDir)).trim();
 
     assertLowTrustProposalBranchName(input.branchName);
+    if (input.authorizeBeforeRemoteWrite) {
+      await input.authorizeBeforeRemoteWrite();
+    }
     await runControllerGit(
       ["push", "origin", `refs/heads/${input.branchName}:refs/heads/${input.branchName}`],
       repoDir,
@@ -778,6 +805,17 @@ export async function publishLowTrustDraftPullRequest(
     );
     pushedBranch = true;
 
+    if (input.authorizeBeforeRemoteWrite) {
+      try {
+        await input.authorizeBeforeRemoteWrite();
+      } catch (authError) {
+        await runControllerGit(["push", "origin", `:refs/heads/${input.branchName}`], repoDir, true).catch(() => undefined);
+        pushedBranch = false;
+        throw authError;
+      }
+    }
+
+    attemptedPrCreate = true;
     const createResponse = await fetcher(
       `${apiBase}/repos/${encodeURIComponent(input.owner)}/${encodeURIComponent(input.repo)}/pulls`,
       {
@@ -819,7 +857,7 @@ export async function publishLowTrustDraftPullRequest(
       summary: controllerValidation.summary,
     };
   } catch (error) {
-    if (pushedBranch) {
+    if (pushedBranch && attemptedPrCreate) {
       const recovered = await findExistingLowTrustDraftPullRequest({
         hostname: input.hostname,
         owner: input.owner,
@@ -857,27 +895,45 @@ export async function finalizePublishedLowTrustPullRequest(
     .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)))
     .limit(1);
 
-  const [existingProduct] = await db
-    .select({ id: issueWorkProducts.id })
-    .from(issueWorkProducts)
-    .where(
-      and(
-        eq(issueWorkProducts.companyId, input.companyId),
-        eq(issueWorkProducts.issueId, input.issueId),
-        eq(issueWorkProducts.type, "pull_request"),
-        eq(issueWorkProducts.externalId, externalId),
-      ),
-    )
-    .limit(1);
+  const { workProductId, createdNew } = await db.transaction(async (tx) => {
+    const lockKey = `propose_pr_wp:${input.companyId}:${input.issueId}:${externalId}`;
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`);
+    const [existingProduct] = await tx
+      .select({ id: issueWorkProducts.id, metadata: issueWorkProducts.metadata })
+      .from(issueWorkProducts)
+      .where(
+        and(
+          eq(issueWorkProducts.companyId, input.companyId),
+          eq(issueWorkProducts.issueId, input.issueId),
+          eq(issueWorkProducts.type, "pull_request"),
+          eq(issueWorkProducts.externalId, externalId),
+        ),
+      )
+      .limit(1);
 
-  let workProductId = existingProduct?.id;
-  if (!workProductId) {
+    if (existingProduct) {
+      const existingMeta =
+        existingProduct.metadata && typeof existingProduct.metadata === "object" && !Array.isArray(existingProduct.metadata)
+          ? (existingProduct.metadata as Record<string, unknown>)
+          : {};
+      if (published.labelApplied && existingMeta.labelApplied !== true) {
+        await tx
+          .update(issueWorkProducts)
+          .set({
+            metadata: { ...existingMeta, labelApplied: true },
+            updatedAt: new Date(),
+          })
+          .where(and(eq(issueWorkProducts.id, existingProduct.id), eq(issueWorkProducts.companyId, input.companyId)));
+      }
+      return { workProductId: existingProduct.id, createdNew: false };
+    }
+
     const sourceTrust = buildLowTrustSourceTrust({
       issueId: input.issueId,
       runId: input.runId,
       agentId: input.agentId,
     });
-    const created = await workProductService(db).createForIssue(
+    const created = await workProductService(tx as unknown as Db).createForIssue(
       input.issueId,
       input.companyId,
       {
@@ -916,8 +972,10 @@ export async function finalizePublishedLowTrustPullRequest(
     if (!created) {
       throw new Error(`Failed to register proposed pull request work product for issue ${input.issueId}.`);
     }
-    workProductId = created.id;
+    return { workProductId: created.id, createdNew: true };
+  });
 
+  if (createdNew) {
     await logActivity(db, {
       companyId: input.companyId,
       actorType: "agent",
@@ -1242,6 +1300,7 @@ export async function executeProposePullRequest(
     token: credential.token,
     authorName: agent.name || "Paperclip Low-Trust Agent",
     authorEmail: "paperclip-low-trust[bot]@users.noreply.github.com",
+    authorizeBeforeRemoteWrite: input.authorizeBeforePublish,
   });
 
   const publishedPayload: PublishedProposalReceiptPayload = {
@@ -1250,6 +1309,10 @@ export async function executeProposePullRequest(
     targetProjectId,
     title: input.args.title,
     summary: published.summary ?? validation.summary,
+    hostname: selectedWorkspace.parsed.hostname,
+    owner: selectedWorkspace.parsed.owner,
+    repo: selectedWorkspace.parsed.repo,
+    repoUrl: selectedWorkspace.parsed.httpsUrl,
   };
   if (input.onPublished) {
     await input.onPublished(publishedPayload);

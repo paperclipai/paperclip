@@ -15,10 +15,12 @@ import { GENERATE_IMAGE, GENERATE_IMAGE_DEFINITION, GENERATE_IMAGE_MODEL, genera
 import {
   PROPOSE_PULL_REQUEST,
   PROPOSE_PULL_REQUEST_DEFINITION,
+  ensureLowTrustPullRequestLabel,
   executeProposePullRequest,
   finalizePublishedLowTrustPullRequest,
   findExistingLowTrustDraftPullRequest,
   proposePullRequestSchema,
+  type DraftPullRequestLabelApplier,
   type DraftPullRequestPublisher,
   type DraftPullRequestReconciler,
   type PublishedProposalReceiptPayload,
@@ -372,6 +374,7 @@ type Binding = {
   extractRemoteGitPatch?: RemoteGitPatchExtractor;
   publishDraftPullRequest?: DraftPullRequestPublisher;
   reconcileDraftPullRequest?: DraftPullRequestReconciler;
+  applyDraftPullRequestLabel?: DraftPullRequestLabelApplier;
   /** Server-derived from the run's admitted OpenAI API-key connection; never tool input. */
   imageGeneration?: { connectionId: string; grantId: string };
   readRemoteApiFile?: (path: string, maxBytes: number) => Promise<Buffer>;
@@ -672,12 +675,20 @@ export class PaperclipRunnerToolAuthority {
         return { result: receipt.result };
       }
       if (receipt.state === "published" && receipt.payload) {
-        const result = await this.#settlePublishedPullRequestProposal(key, receipt.digest as string, receipt.payload as PublishedProposalReceiptPayload);
-        return { result };
+        try {
+          const result = await this.#settlePublishedPullRequestProposal(key, receipt.digest as string, receipt.payload as PublishedProposalReceiptPayload);
+          return { result };
+        } catch {
+          return null;
+        }
       }
       if (receipt.state === "uncertain" && receipt.payload) {
-        const result = await this.#reconcileUncertainPullRequestProposal(key, receipt.digest as string, receipt.payload as UncertainProposalReceiptPayload);
-        return result ? { result } : null;
+        try {
+          const result = await this.#reconcileUncertainPullRequestProposal(key, receipt.digest as string, receipt.payload as UncertainProposalReceiptPayload);
+          return result ? { result } : null;
+        } catch {
+          return null;
+        }
       }
       return null;
     }
@@ -1798,13 +1809,61 @@ export class PaperclipRunnerToolAuthority {
     digest: string,
     payload: PublishedProposalReceiptPayload,
   ) {
+    let effectivePayload = payload;
+    if (!effectivePayload.published.labelApplied) {
+      const [ownerFromFullName, repoFromFullName] = effectivePayload.repoFullName.split("/");
+      const hostname = effectivePayload.hostname ?? "github.com";
+      const owner = effectivePayload.owner ?? ownerFromFullName;
+      const repo = effectivePayload.repo ?? repoFromFullName;
+      const repoUrl = effectivePayload.repoUrl ?? (owner && repo ? `https://${hostname}/${owner}/${repo}.git` : null);
+      if (owner && repo && repoUrl) {
+        const credential = await resolveGitHubPullRequestProposalCredentials(this.db, {
+          companyId: this.binding.companyId,
+          agentId: this.binding.agentId,
+          runId: this.binding.runId,
+          projectId: effectivePayload.targetProjectId,
+          remoteUrl: repoUrl,
+          projectAuthorized: true,
+        }).catch(() => null);
+        if (credential?.status === "available") {
+          const labelApplier = this.binding.applyDraftPullRequestLabel ?? ensureLowTrustPullRequestLabel;
+          const applied = await labelApplier({
+            hostname,
+            owner,
+            repo,
+            prNumber: effectivePayload.published.number,
+            token: credential.token,
+          }).catch(() => false);
+          if (applied) {
+            effectivePayload = {
+              ...effectivePayload,
+              published: {
+                ...effectivePayload.published,
+                labelApplied: true,
+              },
+            };
+          }
+        }
+      }
+    }
+
     const result = await finalizePublishedLowTrustPullRequest(this.db, {
       companyId: this.binding.companyId,
       issueId: this.binding.issueId,
       runId: this.binding.runId,
       agentId: this.binding.agentId,
-      payload,
+      payload: effectivePayload,
     });
+    if (!effectivePayload.published.labelApplied) {
+      await this.#writeProposePullRequestReceipt(key, digest, {
+        state: "published",
+        payload: effectivePayload,
+        error: "Failed to apply required low-trust-proposed label.",
+      });
+      throw unprocessable(
+        "Draft PR was opened and registered, but applying the required low-trust-proposed label failed. Retry propose_pull_request with the same call to apply the label without creating another PR.",
+      );
+    }
     await this.#writeProposePullRequestReceipt(key, digest, { state: "completed", result });
     return result;
   }
@@ -1839,6 +1898,10 @@ export class PaperclipRunnerToolAuthority {
       targetProjectId: payload.targetProjectId,
       title: payload.title,
       summary: existing.summary ?? payload.summary,
+      hostname: payload.hostname,
+      owner: payload.owner,
+      repo: payload.repo,
+      repoUrl: payload.repoUrl,
     };
     await this.#writeProposePullRequestReceipt(key, digest, { state: "published", payload: publishedPayload });
     return this.#settlePublishedPullRequestProposal(key, digest, publishedPayload);
@@ -1945,6 +2008,18 @@ export class PaperclipRunnerToolAuthority {
           await this.#writeProposePullRequestReceipt(key, digest, { state: "published", payload });
         },
       });
+      if (!result.pullRequest.labelApplied) {
+        if (publishedPayload) {
+          await this.#writeProposePullRequestReceipt(key, digest, {
+            state: "published",
+            payload: publishedPayload,
+            error: "Failed to apply required low-trust-proposed label.",
+          });
+        }
+        throw unprocessable(
+          "Draft PR was opened and registered, but applying the required low-trust-proposed label failed. Retry propose_pull_request with the same call to apply the label without creating another PR.",
+        );
+      }
       await this.#writeProposePullRequestReceipt(key, digest, { state: "completed", result });
       return result;
     } catch (error) {

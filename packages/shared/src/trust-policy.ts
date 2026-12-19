@@ -22,7 +22,8 @@ export function isLowTrustPullRequestProposalToolAllowed(
   boundary: Pick<LowTrustBoundary, "projectIds" | "allowedToolClasses">,
 ): boolean {
   if (!boundary.projectIds || boundary.projectIds.length === 0) return false;
-  return (boundary.allowedToolClasses ?? []).includes(LOW_TRUST_PR_PROPOSE_TOOL_CLASS);
+  const effectiveToolClasses = boundary.allowedToolClasses ?? LOW_TRUST_TOOL_CLASSES;
+  return effectiveToolClasses.includes(LOW_TRUST_PR_PROPOSE_TOOL_CLASS);
 }
 
 export interface LowTrustOutputPromotionTarget {

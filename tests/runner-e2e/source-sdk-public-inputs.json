@@ -666,7 +666,7 @@
     "packages/shared/src/tool-catalog-availability.test.ts": "74d3374cee09a3bda2923559c5417c265f4109dc",
     "packages/shared/src/tool-catalog-availability.ts": "eaaadc571761a523c743044494171c5d76fa52cd",
     "packages/shared/src/tool-policy-audience.ts": "02768e3a2bf9669eb2e80d9fca86e47080c6a053",
-    "packages/shared/src/trust-policy.ts": "af5108d4aecafe5eb6b3ca326fceaae4fc7b053f",
+    "packages/shared/src/trust-policy.ts": "165808878f2fcabee5f972e7270ca562fee65e3e",
     "packages/shared/src/types/access.ts": "015d51792da07acaebe59e0e395698d207811d0d",
     "packages/shared/src/types/activity.ts": "6f5f27417a0bb26ec4daba6ec16a04ce31e484f2",
     "packages/shared/src/types/adapter-registry.ts": "bd9b0a1f7980bf444f7f3d75a4687874014c4bca",

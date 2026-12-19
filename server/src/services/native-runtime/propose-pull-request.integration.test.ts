@@ -348,9 +348,10 @@ describe("controller-mediated propose_pull_request integration", () => {
       scenario.agentId,
     );
 
+    expect(forged).not.toBeNull();
     await expect(
       verifyNativePullRequestCompletion(db, scenario, {
-        artifacts: [{ kind: "pull_request", ref: `work_product:${forged.id}` }],
+        artifacts: [{ kind: "pull_request", ref: `work_product:${forged!.id}` }],
       }),
     ).rejects.toThrow("not been verified as merged");
   });
@@ -589,6 +590,15 @@ describe("controller-mediated propose_pull_request integration", () => {
 
     const omittedClasses = await seedLowTrustScenario({ allowedToolClasses: null });
     await writeFile(path.join(omittedClasses.workspace.dir, "src/index.ts"), "export const answer = 98;\n");
+    const defaultPublisher = vi.fn<DraftPullRequestPublisher>(async (req) => ({
+      number: 98,
+      url: "https://github.com/acme/widget/pull/98",
+      headRef: req.branchName,
+      baseRef: req.baseBranch,
+      draft: true,
+      commitSha: "e".repeat(40),
+      labelApplied: true,
+    }));
     const omittedAuthority = new PaperclipRunnerToolAuthority(db, {
       companyId: omittedClasses.companyId,
       issueId: omittedClasses.issueId,
@@ -596,16 +606,39 @@ describe("controller-mediated propose_pull_request integration", () => {
       agentId: omittedClasses.agentId,
       workspaceRoot: omittedClasses.workspace.dir,
       executionTargetKind: "local",
+      publishDraftPullRequest: defaultPublisher,
+    });
+    const omittedResult = (await omittedAuthority.execute({
+      callId: "call-omitted-classes",
+      tool: PROPOSE_PULL_REQUEST,
+      arguments: {
+        title: "Board default project-scoped agent",
+        body: "Works out-of-the-box when allowedToolClasses is omitted",
+        branchSlug: "board-default",
+      },
+    })) as { outcome: string; pullRequest: { number: number } };
+    expect(omittedResult.outcome).toBe("proposed");
+    expect(omittedResult.pullRequest.number).toBe(98);
+
+    const emptyClasses = await seedLowTrustScenario({ allowedToolClasses: [] });
+    await writeFile(path.join(emptyClasses.workspace.dir, "src/index.ts"), "export const answer = 97;\n");
+    const emptyAuthority = new PaperclipRunnerToolAuthority(db, {
+      companyId: emptyClasses.companyId,
+      issueId: emptyClasses.issueId,
+      runId: emptyClasses.runId,
+      agentId: emptyClasses.agentId,
+      workspaceRoot: emptyClasses.workspace.dir,
+      executionTargetKind: "local",
       publishDraftPullRequest: publisher,
     });
     await expect(
-      omittedAuthority.execute({
-        callId: "call-omitted-classes",
+      emptyAuthority.execute({
+        callId: "call-empty-classes",
         tool: PROPOSE_PULL_REQUEST,
         arguments: {
-          title: "Omitted classes",
-          body: "Must fail closed",
-          branchSlug: "omitted",
+          title: "Explicit empty classes",
+          body: "Must be rejected",
+          branchSlug: "empty-classes",
         },
       }),
     ).rejects.toThrow("git.pr.propose");
@@ -720,5 +753,66 @@ describe("controller-mediated propose_pull_request integration", () => {
       { artifacts: [{ kind: "pull_request", ref: proposed.workProductRef }] },
     );
     expect(followUpRefs).toEqual([]);
+  });
+
+  it("keeps label application recoverable when initial labeling fails and completes on replay without creating another PR", async () => {
+    const scenario = await seedLowTrustScenario();
+    await writeFile(path.join(scenario.workspace.dir, "src/index.ts"), "export const answer = 88;\n");
+
+    const publisher = vi.fn<DraftPullRequestPublisher>(async (req) => ({
+      number: 88,
+      url: "https://github.com/acme/widget/pull/88",
+      headRef: req.branchName,
+      baseRef: req.baseBranch,
+      draft: true,
+      commitSha: "d".repeat(40),
+      labelApplied: false,
+    }));
+    const applyLabel = vi.fn(async () => true);
+
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId: scenario.companyId,
+      issueId: scenario.issueId,
+      runId: scenario.runId,
+      agentId: scenario.agentId,
+      workspaceRoot: scenario.workspace.dir,
+      executionTargetKind: "local",
+      publishDraftPullRequest: publisher,
+      applyDraftPullRequestLabel: applyLabel,
+    });
+
+    const args = {
+      title: "Label retry proposal",
+      body: "Initial label fails transiently",
+      branchSlug: "label-retry",
+    };
+
+    await expect(
+      authority.execute({
+        callId: "call-label-retry",
+        tool: PROPOSE_PULL_REQUEST,
+        arguments: args,
+      }),
+    ).rejects.toThrow("low-trust-proposed label failed");
+    expect(publisher).toHaveBeenCalledTimes(1);
+
+    const replayed = (await authority.execute({
+      callId: "call-label-retry",
+      tool: PROPOSE_PULL_REQUEST,
+      arguments: args,
+    })) as { outcome: string; workProductId: string; pullRequest: { number: number; labelApplied: boolean } };
+
+    expect(publisher).toHaveBeenCalledTimes(1);
+    expect(applyLabel).toHaveBeenCalledTimes(1);
+    expect(replayed.outcome).toBe("proposed");
+    expect(replayed.pullRequest.number).toBe(88);
+    expect(replayed.pullRequest.labelApplied).toBe(true);
+
+    const products = await db
+      .select()
+      .from(issueWorkProducts)
+      .where(eq(issueWorkProducts.issueId, scenario.issueId));
+    expect(products).toHaveLength(1);
+    expect((products[0]!.metadata as Record<string, unknown>).labelApplied).toBe(true);
   });
 });
