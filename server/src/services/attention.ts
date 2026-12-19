@@ -1612,6 +1612,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         reviewAttentionByIssueId,
       } = await loadAttentionSourceLanes({
         readDb,
+        cacheDb: db,
         companyId,
         readCondition,
         dismissals,
