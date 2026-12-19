@@ -262,6 +262,52 @@ describe("connection usage probes", () => {
       headers: { Authorization: "Bearer boundless-eu-key" },
       redirect: "error",
     }));
+
+    // Fixed seat plan + Team credits: balance combines plan.left + team credits, while team_credits reports total_credits - total_spent.
+    const seatRequest = fixture({
+      object: "credits",
+      currency: "usd",
+      balance: 80,
+      total_credits: 100,
+      total_spent: 80,
+      key: { spent: 10, limit: null },
+      plan: {
+        name: "Pro",
+        tier: 49,
+        allowance: 100,
+        used: 40,
+        left: 60,
+        percent: 40,
+        overage: true,
+        period_end: "2027-01-01T00:00:00.000Z",
+        team_credits: 20,
+      },
+    });
+    const seat = await probeAiConnectionUsage(
+      { provider: "openai", method: "api_key", routing: { kind: "boundless", protocol: "chat", auth: "bearer", region: "us", models: [] } },
+      "boundless-seat-key",
+      { request: seatRequest },
+    );
+    expect(seat.status).toBe("ok");
+    expect(seat.planType).toBe("Pro");
+    expect(seat.limits.find((entry) => entry.id === "seat_plan")).toMatchObject({
+      label: "Pro plan",
+      used: 40,
+      limit: 100,
+      remaining: 60,
+      usedPercent: 40,
+      resetsAt: "2027-01-01T00:00:00.000Z",
+      limitReached: false,
+      unit: "USD",
+    });
+    expect(seat.limits.find((entry) => entry.id === "team_credits")).toMatchObject({
+      used: 80,
+      limit: 100,
+      remaining: 20,
+      limitReached: false,
+      unit: "USD",
+    });
+    expect(seat.overage).toMatchObject({ enabled: true, available: true, balance: 80, unit: "USD" });
   });
 
   it.each(["openai", "anthropic", "xai", "google"] as const)("makes unsupported %s API probes explicit without a request", async provider => {
