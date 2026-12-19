@@ -186,3 +186,17 @@ test("opens new-project creation with the previous or current toolbar label only
   await page.setContent(`<button>Create project template</button><button>New issue</button>`);
   await expect(newProjectButton(page)).toHaveCount(0);
 });
+
+test("property reads reopen a panel reset during workspace initialization", async ({ page }) => {
+  await page.setContent(`
+    <button aria-label="Toggle side panel" aria-pressed="false" onclick="
+      this.setAttribute('aria-pressed','true');
+      if (!this.dataset.initialized) {
+        this.dataset.initialized = 'true';
+        this.setAttribute('aria-pressed','false');
+      } else {
+        document.querySelector('aside').removeAttribute('inert');
+      }">Open</button>
+    <aside inert><div data-property-row><span data-property-label="Labels">Saved label</span></div></aside>`);
+  await expect(await showPropertyRow(page, "Labels")).toHaveText("Saved label");
+});
