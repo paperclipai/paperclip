@@ -4,13 +4,14 @@ import { agents, companies, issues } from "@paperclipai/db";
 import {
   AUTOMATION_CONVERSATION_ORIGIN_KIND,
   ONBOARDING_FIRST_TASK_ORIGIN_KIND,
+  RESPONSIBILITY_AUTOMATION_EXCLUDED_ORIGIN_KINDS,
   RESPONSIBILITY_BAR_ORIGIN_KIND,
   RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
   RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND,
 } from "@paperclipai/shared";
 import { beforeEach, expect, it } from "vitest";
 import { instanceSettingsService } from "../services/instance-settings.js";
-import { routineSuggestionService } from "../services/routine-suggestions.js";
+import { REPEATABLE_LINEAGE_RULES, routineSuggestionService } from "../services/routine-suggestions.js";
 import { captureClientQueries, type CapturedQuery } from "./helpers/query-plan.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
@@ -152,6 +153,7 @@ describeEmbeddedPostgres("routine suggestions recursive lineage performance and 
       });
     });
     expect(countLineageQueries(cycleRes.queries)).toBe(1);
+    expect(await svc.unrepeatableIssueIds(company.id, [a.id, selfCycle.id])).toEqual(new Set([a.id]));
 
     const foreignRoutine = await addIssue(otherCompany.id, otherAgent.id, { originKind: "routine_execution" });
     const crossCompanyChild = await addIssue(company.id, agent.id, { parentId: foreignRoutine.id });
@@ -162,6 +164,9 @@ describeEmbeddedPostgres("routine suggestions recursive lineage performance and 
   });
 
   it("preserves exact 422 error messages and precedence across all disallowed lineage rules", async () => {
+    expect(REPEATABLE_LINEAGE_RULES.map((rule) => rule.originKind)).toEqual([
+      ...RESPONSIBILITY_AUTOMATION_EXCLUDED_ORIGIN_KINDS,
+    ]);
     const { company, agent } = await seedCompanyAndAgent();
     const svc = routineSuggestionService(ctx.db);
 
