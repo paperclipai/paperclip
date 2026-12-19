@@ -211,7 +211,7 @@ async function prepareWorkspaceWithPolling(workers: Pick<WorkspaceWorkers, "call
   const remaining = () => {
     const ms = Math.ceil(expiresAt - performance.now());
     if (ms <= 0) throw new WorkspaceProviderFailureError({
-      kind: "provider", reason: "deadline_exceeded", retryable: true,
+      kind: "timeout", reason: "deadline_exceeded", retryable: true,
       message: "Workspace storage operation expired; retry the same workspace",
     });
     return ms;

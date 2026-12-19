@@ -232,7 +232,7 @@ const support = await getEmbeddedPostgresTestSupport();
         },
       } as unknown as WorkspaceWorkers;
       await expect(preparePluginWorkspace(db, workers, f.input)).rejects.toMatchObject({
-        kind: "provider", reason: "deadline_exceeded", retryable: true,
+        kind: "timeout", reason: "deadline_exceeded", retryable: true,
       });
     });
 
