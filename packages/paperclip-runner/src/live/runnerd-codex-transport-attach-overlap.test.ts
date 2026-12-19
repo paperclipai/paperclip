@@ -10,10 +10,7 @@ import {
   type PreparedRunnerProviderLaunch,
   type RunnerProviderLaunchRequirements,
 } from "./runner-provider-launch.js";
-import {
-  createCapabilityRunnerdCodexTransport,
-  type ControlPlaneRegistration,
-} from "./runnerd-codex-transport.js";
+import { createCapabilityRunnerdCodexTransport } from "./runnerd-codex-transport.js";
 import { defaultCapabilityRunnerdBinary, fakeCodex, fakeCodexArgs } from "../../test/support/runnerd-transport.js";
 
 function preparedLaunch(
@@ -85,7 +82,7 @@ describe("runnerd warm attach registration and prepareLaunch overlap", () => {
 
     let attachPhase = false;
     const registered = new WeakSet<object>();
-    const controlPlaneRegistration = vi.fn(async (authority): Promise<ControlPlaneRegistration> => {
+    const controlPlaneRegistration = vi.fn(async (authority: { start: () => Promise<void> }) => {
       if (attachPhase) await arrive();
       if (!registered.has(authority)) {
         await authority.start();
@@ -113,7 +110,7 @@ describe("runnerd warm attach registration and prepareLaunch overlap", () => {
     try {
       await handle.transport.request("thread/start", { cwd: root, model: "selected-model", dynamicTools: [] });
       attachPhase = true;
-      await handle.transport.attachRun({
+      await handle.transport.attachRun!({
         runId: "run-2",
         turnId: "turn-2",
         itemId: "item-2",
@@ -153,7 +150,7 @@ describe("runnerd warm attach registration and prepareLaunch overlap", () => {
     let attachPhase = false;
     const registered = new WeakSet<object>();
     const attachRelease = vi.fn();
-    const controlPlaneRegistration = vi.fn(async (authority): Promise<ControlPlaneRegistration> => {
+    const controlPlaneRegistration = vi.fn(async (authority: { start: () => Promise<void> }) => {
       if (!registered.has(authority)) {
         await authority.start();
         registered.add(authority);
@@ -181,7 +178,7 @@ describe("runnerd warm attach registration and prepareLaunch overlap", () => {
     try {
       await handle.transport.request("thread/start", { cwd: root, model: "selected-model", dynamicTools: [] });
       attachPhase = true;
-      await expect(handle.transport.attachRun({
+      await expect(handle.transport.attachRun!({
         runId: "run-2",
         turnId: "turn-2",
         itemId: "item-2",
