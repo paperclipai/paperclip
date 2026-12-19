@@ -3,7 +3,28 @@ import {
   instanceExperimentalSettingsSchema,
   patchInstanceExperimentalSettingsSchema,
   instanceExperimentalSettingsWithManagedSchema,
+  instanceGeneralSettingsSchema,
+  patchInstanceGeneralSettingsSchema,
 } from "./instance.js";
+
+describe("instance general settings validators", () => {
+  it("defaults the remote MCP response size limit to 1,000,000 bytes", () => {
+    expect(instanceGeneralSettingsSchema.parse({}).maxRemoteMcpResponseBytes).toBe(1_000_000);
+    expect(patchInstanceGeneralSettingsSchema.parse({})).not.toHaveProperty("maxRemoteMcpResponseBytes");
+  });
+
+  it("accepts a remote MCP response size limit from 262,144 to 10,000,000 bytes", () => {
+    for (const value of [262_144, 1_000_000, 2_500_000, 10_000_000]) {
+      expect(patchInstanceGeneralSettingsSchema.parse({ maxRemoteMcpResponseBytes: value })).toEqual({ maxRemoteMcpResponseBytes: value });
+    }
+  });
+
+  it("rejects a remote MCP response size limit out of range or not a whole number", () => {
+    for (const value of [262_143, 10_000_001, 0, -1, 1_000_000.5, "1000000", null, Number.NaN]) {
+      expect(patchInstanceGeneralSettingsSchema.safeParse({ maxRemoteMcpResponseBytes: value }).success).toBe(false);
+    }
+  });
+});
 
 describe("instance experimental settings validators", () => {
   it("defaults legacy composer submission off and accepts only explicit boolean patches", () => {

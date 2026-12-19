@@ -44,6 +44,11 @@ describe("parseSettingDefaults", () => {
     ).toThrow(/feedbackDataSharingPreference/);
   });
 
+  it("parses an operator default for the remote MCP response size limit", () => {
+    expect(parseSettingDefaults('{"maxRemoteMcpResponseBytes":2000000}').defaults).toEqual({ maxRemoteMcpResponseBytes: 2_000_000 });
+    expect(() => parseSettingDefaults('{"maxRemoteMcpResponseBytes":20000000}')).toThrow(/maxRemoteMcpResponseBytes/);
+  });
+
   it("keeps every registry entry a real general-settings field", () => {
     const shape = Object.keys(instanceGeneralSettingsSchema.shape);
     for (const key of DEFAULTABLE_GENERAL_SETTINGS) {
@@ -66,6 +71,12 @@ describe("applyOperatorGeneralDefaults", () => {
     expect(overlaid.feedbackDataSharingPreference).toBe("allowed");
     // Other fields are untouched.
     expect(overlaid.backupRetention).toEqual(schemaDefaults.backupRetention);
+  });
+
+  it("substitutes an operator remote MCP response size limit only while the default holds", () => {
+    expect(applyOperatorGeneralDefaults(schemaDefaults, { maxRemoteMcpResponseBytes: 5_000_000 }).maxRemoteMcpResponseBytes).toBe(5_000_000);
+    const chosen = { ...schemaDefaults, maxRemoteMcpResponseBytes: 2_000_000 };
+    expect(applyOperatorGeneralDefaults(chosen, { maxRemoteMcpResponseBytes: 5_000_000 })).toBe(chosen);
   });
 
   it("never overrides an explicit non-default choice", () => {
