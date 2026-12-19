@@ -47,6 +47,7 @@ export const emailSendSchema = z
       .regex(/^[^\r\n]+$/)
       .optional(),
     text: z.string().trim().min(1).max(100_000),
+    html: z.string().trim().min(1).max(500_000).optional(),
     attachmentIds: z.array(z.string().uuid()).max(20).default([]),
     idempotencyKey: z.string().uuid(),
   })
