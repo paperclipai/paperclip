@@ -450,7 +450,16 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
       const nextOffset = baseOffset + end;
       const artifact = captured && captured.byteSize > inlineBytes
         ? await saveResponse(captured.body, type) : undefined;
-      return { ...base, data, ...(artifact ? { artifact, guidance: "Continue reading this saved artifact with GET /api/assets/{assetId}/content and responseText.nextOffsetBytes for a stable snapshot." } : {}), responseText: { offsetBytes, nextOffsetBytes: nextOffset < totalBytes ? nextOffset : null, totalBytes } };
+      // One window holding the whole JSON body returns the parsed value, as
+      // an unpaged read does. Partial windows stay text so pages join byte
+      // for byte, and denials stay text evidence. The saved-result reader
+      // (responseTextPageBytes set) stays text here: fitRunnerToolResultPage
+      // owns its parsed-versus-paged decision under the encoded page limit.
+      let parsedData: unknown = data;
+      if (response.ok && io.responseTextPageBytes === undefined && offsetBytes === 0 && nextOffset >= totalBytes && /json/i.test(type)) {
+        try { parsedData = JSON.parse(data) as unknown; } catch { /* keep the text window */ }
+      }
+      return { ...base, data: parsedData, ...(artifact ? { artifact, guidance: "Continue reading this saved artifact with GET /api/assets/{assetId}/content and responseText.nextOffsetBytes for a stable snapshot." } : {}), responseText: { offsetBytes, nextOffsetBytes: nextOffset < totalBytes ? nextOffset : null, totalBytes } };
     }
     if (assetTextRange && response.ok && (totalBytes > inlineBytes || !/json|^text\//i.test(type))) {
       // This content is already an authorized, stable asset. Return its existing

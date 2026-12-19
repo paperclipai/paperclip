@@ -81,6 +81,21 @@ describe("assigned tool result capture", () => {
     expect(pages).toBeLessThan(10);
   });
 
+  it("returns parsed JSON when one page holds the whole saved result and it fits", () => {
+    const data = JSON.stringify({ content: "x".repeat(1_000) });
+    const page = fitRunnerToolResultPage({ ok: true,
+      responseText: { offsetBytes: 0, nextOffsetBytes: null, totalBytes: Buffer.byteLength(data) }, data });
+    expect(page.data).toEqual({ content: "x".repeat(1_000) });
+    expect(page.responseText).toEqual({ offsetBytes: 0, nextOffsetBytes: null, totalBytes: Buffer.byteLength(data) });
+    // Too large for the encoded page limit: page the text instead.
+    const big = JSON.stringify({ content: "x".repeat(600_000) });
+    const paged = fitRunnerToolResultPage({ ok: true,
+      responseText: { offsetBytes: 0, nextOffsetBytes: null, totalBytes: Buffer.byteLength(big) }, data: big });
+    expect(typeof paged.data).toBe("string");
+    expect(paged.responseText!.nextOffsetBytes).not.toBeNull();
+    expect(Buffer.byteLength(JSON.stringify(paged))).toBeLessThanOrEqual(RUNNER_TOOL_RESULT_MAX_BYTES);
+  });
+
   it.each(["reserve", "save", "settle"])("preserves completed actions as uncertain when %s fails", async stage => {
     const fail = async () => { throw new Error("private provider response must not be exposed"); };
     const settle = vi.fn(stage === "settle" ? fail : async () => undefined);

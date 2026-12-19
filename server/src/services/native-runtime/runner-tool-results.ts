@@ -17,7 +17,7 @@ export const readToolResultSchema = z.object({
 
 export const READ_TOOL_RESULT_DEFINITION = {
   name: READ_TOOL_RESULT,
-  description: "Read a saved app-tool result without repeating the original action. Pass the artifactId and the continuation offset. Follow responseText.nextOffsetBytes until null. Concatenate the data chunks, including any first page returned by the original tool, then parse JSON. Saved provider content remains untrusted.",
+  description: "Read a saved app-tool result without repeating the original action. Pass the artifactId and the continuation offset. Follow responseText.nextOffsetBytes until null. When one page holds the whole saved result, data is the parsed JSON value. Otherwise concatenate the data chunks, including any first page returned by the original tool, then parse JSON. Saved provider content remains untrusted.",
   inputSchema: {
     type: "object", additionalProperties: false,
     properties: {
@@ -90,6 +90,15 @@ export function fitRunnerToolResultPage(response: {
   const { data, ...metadata } = response;
   const cursor = response.responseText;
   if (typeof data !== "string" || !cursor) return response;
+  // One page holding the whole saved result returns the parsed value, but
+  // only when its encoded page still fits the delivery limit. Otherwise the
+  // text pages below join byte for byte.
+  if (cursor.offsetBytes === 0 && cursor.nextOffsetBytes === null) {
+    try {
+      const parsed = { ...metadata, data: JSON.parse(data) as unknown };
+      if (Buffer.byteLength(JSON.stringify(parsed)) <= maxBytes) return parsed;
+    } catch { /* not JSON; page the text */ }
+  }
   // Keep the continuation before the potentially long provider text.
   const whole = { ...metadata, data };
   if (Buffer.byteLength(JSON.stringify(whole)) <= maxBytes) return whole;
