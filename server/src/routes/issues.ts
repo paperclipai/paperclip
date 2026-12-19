@@ -319,6 +319,7 @@ import {
   dedupeSchemaBlocks,
   scanSchemaFences,
 } from "../services/schema-fence-scanner.js";
+import { parseDisplayStatusFilter, parseStatusFilter } from "../services/issue-status-filter.js";
 import {
   runnerGoalService,
   RunnerGoalActionError,
@@ -9968,8 +9969,8 @@ export function issueRoutes(
       listProjection: view === "index" || view === "rows" ? view : undefined,
       readCondition,
       attention: attention === "blocked" ? "blocked" : undefined,
-      status: req.query.status as string | string[] | undefined,
-      displayStatus: req.query.displayStatus as string | string[] | undefined,
+      status: parseStatusFilter(req.query.status as string | string[] | undefined),
+      displayStatus: parseDisplayStatusFilter(req.query.displayStatus as string | string[] | undefined),
       scope: scopeQuery.value,
       assigneeAgentId,
       participantAgentId: uuidFilters.participantAgentId,
@@ -10170,8 +10171,8 @@ export function issueRoutes(
     const blockedCountFilters = {
       readCondition: await issueReadSqlCondition(db, req.actor),
       attention: "blocked",
-      status: req.query.status as string | string[] | undefined,
-      displayStatus: req.query.displayStatus as string | string[] | undefined,
+      status: parseStatusFilter(req.query.status as string | string[] | undefined),
+      displayStatus: parseDisplayStatusFilter(req.query.displayStatus as string | string[] | undefined),
       scope: countScopeQuery.value,
       assigneeAgentId: req.query.assigneeAgentId as string | undefined,
       participantAgentId: countUuidFilters.participantAgentId,

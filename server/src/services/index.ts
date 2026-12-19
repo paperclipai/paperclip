@@ -42,6 +42,7 @@ export {
   type IssueFilters,
   type IssueListOptions,
 } from "./issues.js";
+export { parseStatusFilter } from "./issue-status-filter.js";
 export { issueThreadInteractionService } from "./issue-thread-interactions.js";
 export { expirePendingInteractionsOnClosedIssues } from "./closed-issue-interaction-sweep.js";
 export { githubConnectionEventService, type GitHubConnectionEventPollResult } from "./github-connection-events.js";

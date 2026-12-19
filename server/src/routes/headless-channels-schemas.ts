@@ -65,6 +65,7 @@ import {
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
 import { listIssueDependencyReadinessMap } from "../services/issues.js";
+import { parseStatusFilter } from "../services/issue-status-filter.js";
 import { extractClaimToken, verifyClaimToken } from "../services/headless-task-queue.js";
 import {
   buildChannelViews,
@@ -420,7 +421,7 @@ export function headlessChannelsSchemasRoutes(
         typeof req.query.channel === "string" && req.query.channel.trim()
           ? req.query.channel
           : "general";
-      const status = toStringArray(req.query.status);
+      const status = parseStatusFilter(req.query.status as string | string[] | undefined);
       const label = toStringArray(req.query.label);
       const after =
         typeof req.query.after === "string" ? req.query.after : undefined;
@@ -1338,7 +1339,7 @@ export function headlessChannelsSchemasRoutes(
         typeof req.query.channel === "string" && req.query.channel.trim()
           ? req.query.channel
           : undefined;
-      const statusFilters = toStringArray(req.query.status);
+      const statusFilters = parseStatusFilter(req.query.status as string | string[] | undefined);
       const parsedLabelFilters = labelParams.map((expr) => {
         try {
           return parseLabelFilterExpr(expr);

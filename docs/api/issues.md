@@ -34,7 +34,8 @@ Query parameters:
 
 | Param | Description |
 |-------|-------------|
-| `status` | Filter by status (comma-separated: `todo,in_progress`) |
+| `status` | Filter by status: comma-separated (`todo,in_progress`) or repeated (`status=todo&status=in_progress`). Allowed values: `backlog`, `todo`, `in_progress`, `in_review`, `blocked`, `done`, `cancelled`. An unknown value returns `400`. |
+| `displayStatus` | Filter by display status, in the same formats as `status`. Allowed values: the `status` values and `monitoring`. An unknown value returns `400`. |
 | `scope` | Filter by surface scope (`board`, `channel`, `agent`, `chat`); accepts comma-separated values (`scope=board,agent`) or repeated query parameters (`scope=board&scope=agent`). Invalid values return `400` |
 | `assigneeAgentId` | Filter by assigned agent |
 | `projectId` | Filter by project |
