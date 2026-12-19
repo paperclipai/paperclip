@@ -1,16 +1,21 @@
 import { useEffect, useRef, useState } from "react";
-import { ImagePlus, Loader2 } from "lucide-react";
+import { Loader2, Plus } from "lucide-react";
 import {
   MarkdownEditor,
   type MarkdownEditorRef,
   type MentionOption,
 } from "@/components/MarkdownEditor";
 import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
+import { cn } from "@/lib/utils";
+import { taskChatComposerPaddingClass } from "./composer-surface";
+import { useTaskChatComposerTakeoverActions } from "./TaskChatComposerTakeoverContext";
 
 interface TaskChatRichInputProps {
   value: string;
   onChange: (value: string) => void;
   placeholder?: string;
+  imagePreviewHandler?: (src: string) => Promise<string>;
   imageUploadHandler?: (file: File) => Promise<string>;
   mentions?: MentionOption[];
   disabled?: boolean;
@@ -22,6 +27,7 @@ interface TaskChatRichInputProps {
   attachAriaLabel?: string;
   showImageAttachControls?: boolean;
   questionAnswer?: boolean;
+  plainText?: boolean;
 }
 
 /** Composer-grade rich text field for takeover answers and revision notes. */
@@ -30,6 +36,7 @@ export function TaskChatRichInput({
   onChange,
   placeholder,
   imageUploadHandler,
+  imagePreviewHandler,
   mentions,
   disabled = false,
   autoFocus = false,
@@ -40,7 +47,9 @@ export function TaskChatRichInput({
   attachAriaLabel = "Attach image",
   showImageAttachControls = false,
   questionAnswer = false,
+  plainText = false,
 }: TaskChatRichInputProps) {
+  const mobile = useTaskChatComposerTakeoverActions()?.mobile ?? false;
   const editorRef = useRef<MarkdownEditorRef>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const uploadCountRef = useRef(0);
@@ -89,9 +98,23 @@ export function TaskChatRichInput({
     }
   }
 
+  if (plainText) {
+    return <Textarea aria-labelledby={ariaLabelledBy} data-testid={testId} value={value}
+      autoFocus={autoFocus} disabled={disabled} placeholder={placeholder}
+      onChange={event => onChange(event.target.value)}
+      onKeyDown={event => {
+        if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.nativeEvent.isComposing) {
+          event.preventDefault();
+          onSubmit?.();
+        }
+      }} />;
+  }
   return (
     <div
-      className="rounded-md bg-muted/35 px-3 py-2"
+      className={cn(
+        "rounded-md bg-muted/35",
+        questionAnswer ? taskChatComposerPaddingClass(mobile) : "px-3 py-2",
+      )}
       role="group"
       aria-labelledby={ariaLabelledBy}
       data-testid={testId}
@@ -102,21 +125,24 @@ export function TaskChatRichInput({
         value={value}
         onChange={onChange}
         placeholder={placeholder}
+        imagePreviewHandler={imagePreviewHandler}
         imageUploadHandler={imageUploadHandler ? uploadImage : undefined}
         mentions={mentions}
         readOnly={disabled}
         onSubmit={onSubmit}
         bordered={false}
-        contentClassName="max-h-(--sz-28dvh) min-h-(--sz-72px) overflow-y-auto px-0 py-0 text-sm scrollbar-auto-hide"
+        contentClassName={cn(
+          "max-h-(--sz-28dvh) overflow-y-auto px-0 py-0 text-sm scrollbar-auto-hide",
+          questionAnswer ? "min-h-(--sz-48px)" : "min-h-(--sz-72px)",
+        )}
       />
-      {imageUploadHandler && showImageAttachControls ? (
-        <div className="mt-1 flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
+      {imageUploadHandler && (questionAnswer || showImageAttachControls) ? (
+        <div className={cn("flex", questionAnswer ? "mt-2" : "mt-1")}>
           <input
             ref={fileInputRef}
             type="file"
             accept="image/*"
             className="hidden"
-            aria-label={attachAriaLabel}
             onChange={(event) => {
               void chooseImage(event.target.files?.[0] ?? null);
               event.target.value = "";
@@ -124,20 +150,23 @@ export function TaskChatRichInput({
           />
           <Button
             type="button"
-            size="sm"
+            size="icon"
             variant="ghost"
-            className="-ml-2 h-7 px-2"
+            className={cn(
+              "size-8 text-muted-foreground hover:text-foreground dark:hover:bg-accent",
+              !questionAnswer && "-ml-3",
+            )}
+            aria-label={attachAriaLabel}
+            title="Attach image"
             disabled={disabled || uploading}
             onClick={() => fileInputRef.current?.click()}
           >
             {uploading ? (
-              <Loader2 aria-hidden className="h-3.5 w-3.5 animate-spin" />
+              <Loader2 aria-hidden className="size-3.5 animate-spin" />
             ) : (
-              <ImagePlus aria-hidden className="h-3.5 w-3.5" />
+              <Plus aria-hidden className="size-4" />
             )}
-            Attach image
           </Button>
-          <span>or drop/paste an image into the note</span>
         </div>
       ) : null}
       {uploadError ? (

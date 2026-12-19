@@ -157,7 +157,17 @@ test.describe("native chat adapter UI catalog and management", () => {
       await expect(
         page.getByRole("heading", { name: "Plugins" }),
       ).toBeVisible({ timeout: 30_000 });
-      let connector = await findConnectorBySearch(page, provider.name, provider.slug);
+      const catalogName = provider.catalogName ?? provider.name;
+      let connector = await findConnectorBySearch(page, catalogName, provider.slug);
+      if (provider.provider === "slack") {
+        const tools = await findConnectorBySearch(page, "Slack", "slack");
+        await tools.getByRole("button", { name: "Connect Slack", exact: true }).click();
+        await expect(page).toHaveURL(/\/apps\/connect\?/);
+        expect(new URL(page.url()).searchParams.get("source")).toBe("slack");
+        await expect(page.getByRole("heading", { name: "Choose how to connect" })).toHaveCount(0);
+        await page.goto(`/${seed.prefix}/apps`);
+        connector = await findConnectorBySearch(page, catalogName, provider.slug);
+      }
       if (provider.provider === "github") {
         const tools = await findConnectorBySearch(page, "GitHub", "github");
         await tools.getByRole("button", { name: "Add key GitHub", exact: true }).click();
@@ -165,49 +175,18 @@ test.describe("native chat adapter UI catalog and management", () => {
         await expect(page.getByRole("heading", { name: "Connect GitHub as" })).toBeVisible();
         await expect(page.getByRole("heading", { name: "Choose how to connect" })).toHaveCount(0);
         await page.goto(`/${seed.prefix}/apps`);
-        connector = await findConnectorBySearch(page, provider.name, provider.slug);
+        connector = await findConnectorBySearch(page, catalogName, provider.slug);
       }
       await connector
-        .getByRole("button", { name: `Connect ${provider.provider === "github" ? "GitHub Code Review Bot" : provider.name}` })
+        .getByRole("button", { name: `Connect ${catalogName}` })
         .click();
 
-      if (provider.chatAndTool) {
-        await expect(
-          page.getByRole("heading", { name: "Choose how to connect" }),
-        ).toBeVisible();
-        await expect(
-          page.getByRole("button", { name: /Chat with an agent/ }),
-        ).toBeVisible();
-        await expect(
-          page.getByRole("button", {
-            name: /Use this connection as an agent tool/,
-          }),
-        ).toBeVisible();
-        const chatSetupUrl = page.url();
-        const toolHref = new URL(chatSetupUrl).searchParams.get("toolHref");
-        expect(toolHref).toBeTruthy();
-        await page
-          .getByRole("button", {
-            name: /Use this connection as an agent tool/,
-          })
-          .click();
-        await expect(page).toHaveURL(/\/apps\/connect\?/);
-        expect(new URL(page.url()).searchParams.get("source")).toBe(
-          provider.provider,
-        );
-        await page.goto(chatSetupUrl);
-        await expect(
-          page.getByRole("heading", { name: "Choose how to connect" }),
-        ).toBeVisible();
-        await page.getByRole("button", { name: /Chat with an agent/ }).click();
-      } else {
-        const chatOnlySetupUrl = new URL(page.url());
-        expect(chatOnlySetupUrl.searchParams.get("purpose")).toBe("chat");
-        expect(chatOnlySetupUrl.searchParams.get("toolHref")).toBeNull();
-        await expect(
-          page.getByRole("heading", { name: "Choose how to connect" }),
-        ).toHaveCount(0);
-      }
+      const chatOnlySetupUrl = new URL(page.url());
+      expect(chatOnlySetupUrl.searchParams.get("purpose")).toBe("chat");
+      expect(chatOnlySetupUrl.searchParams.get("toolHref")).toBeNull();
+      await expect(
+        page.getByRole("heading", { name: "Choose how to connect" }),
+      ).toHaveCount(0);
 
       if (provider.provider === "github") {
         await exerciseGitHubReviewSetup(page, mock, seed, provider, testInfo);
@@ -216,7 +195,10 @@ test.describe("native chat adapter UI catalog and management", () => {
 
       await expect(
         page.getByRole("heading", {
-          name: "Which agent do you want to chat with?",
+          name:
+            provider.provider === "telegram"
+              ? "Choose an agent for Telegram"
+              : "Which agent do you want to chat with?",
         }),
       ).toBeVisible();
       await expectSetupRail(page, true);
@@ -243,10 +225,7 @@ test.describe("native chat adapter UI catalog and management", () => {
       await fillProviderSetup(page, provider);
 
       if (provider.provider === "telegram") {
-        const submittedToken = "123456:e2e-redacted";
-        // The next step intentionally has its own identity-readiness alert.
-        // Assert that this failed setup attempt clears, not that all alerts
-        // disappear during the transition between two valid wizard states.
+        const submittedToken = "123456:AAH_e2e-redacted-token-0123456789abcdef";
         const setupAlert = page.getByRole("alert").filter({
           has: page.getByText("Connection failed", { exact: true }),
         });
@@ -264,10 +243,25 @@ test.describe("native chat adapter UI catalog and management", () => {
 
         await page.getByRole("button", { name: provider.setupButton }).click();
         await expect(
-          page.getByRole("heading", { name: `Try Maya in ${provider.name}` }),
+          page.getByRole("heading", { name: "Set your bot's avatar" }),
         ).toBeVisible();
         await expect(setupAlert).toHaveCount(0);
         expect(mock.setupAttempts).toBe(2);
+        await page.getByRole("button", { name: "Skip for now" }).click();
+        await expect(
+          page.getByRole("heading", { name: "Connect your Telegram account" }),
+        ).toBeVisible();
+        await expect(
+          page.getByText("/connect", { exact: true }).first(),
+        ).toBeVisible();
+        await page
+          .getByRole("button", {
+            name: "Link Test operator to my Paperclip account",
+          })
+          .click();
+        await page
+          .getByRole("button", { name: "Continue to message test" })
+          .click();
       }
 
       if (provider.provider === "slack") {
@@ -283,10 +277,16 @@ test.describe("native chat adapter UI catalog and management", () => {
       await expect(
         page.getByRole("heading", { name: `Try Maya in ${provider.name}` }),
       ).toBeVisible();
+      const finishButtonName =
+        provider.provider === "slack"
+          ? "Done"
+          : provider.provider === "telegram"
+            ? "Finish setup"
+            : "I've sent the test message";
       await expect(
-        page.getByRole("button", { name: provider.provider === "slack" ? "Done" : "I've sent the test message" }),
+        page.getByRole("button", { name: finishButtonName }),
       ).toBeVisible();
-      if (provider.provider !== "slack") {
+      if (provider.provider !== "slack" && provider.provider !== "telegram") {
         await expect(
           page.getByRole("heading", {
             name: "Link the account you’re testing",
@@ -323,7 +323,7 @@ test.describe("native chat adapter UI catalog and management", () => {
         expectedCredentialKeys(provider.provider),
       );
       await page
-        .getByRole("button", { name: provider.provider === "slack" ? "Done" : "I've sent the test message" })
+        .getByRole("button", { name: finishButtonName })
         .click();
 
       await expect(page).toHaveURL(
@@ -331,11 +331,18 @@ test.describe("native chat adapter UI catalog and management", () => {
           `/${seed.prefix}/apps/chat/endpoint-${provider.provider}/settings$`,
         ),
       );
+      const connectionHeader = page.locator("header").filter({
+        has: page.getByRole("heading", { name: "Maya", exact: true }),
+      });
       await expect(
-        page.getByRole("heading", { name: "Maya", exact: true }),
+        connectionHeader.getByRole("heading", { name: "Maya", exact: true }),
       ).toBeVisible();
+      // Scoped to the header: Telegram's setup instructions repeat the bot name.
       await expect(
-        page.getByText(provider.accountLabel, { exact: true }),
+        connectionHeader.getByText(provider.accountLabel, { exact: true }),
+      ).toHaveCount(1);
+      await expect(
+        connectionHeader.getByText(provider.accountLabel, { exact: true }),
       ).toBeVisible();
       await expect(
         page.getByRole("button", { name: "Continue setup" }),
@@ -348,7 +355,14 @@ test.describe("native chat adapter UI catalog and management", () => {
         await expect(page.getByRole("navigation", { name: "Chat connection" }).getByRole("link", { name: tab , exact: true })).toBeVisible();
       }
       await expect(
-        page.getByRole("heading", { name: provider.provider === "slack" ? "Allowed Channels" : "Destinations" }),
+        page.getByRole("heading", {
+          name:
+            provider.provider === "slack"
+              ? "Allowed Channels"
+              : provider.provider === "telegram"
+                ? "Allowed Chats & Groups"
+                : "Destinations",
+        }),
       ).toBeVisible();
       if (provider.provider === "slack") {
         await expect(page.getByRole("heading", { name: "Allowed Channels" })).toBeVisible();
@@ -425,7 +439,7 @@ test.describe("native chat adapter UI catalog and management", () => {
       await expect(
         page.getByRole("heading", { name: "People" }),
       ).toBeVisible();
-      if (provider.provider === "slack") {
+      if (provider.provider === "slack" || provider.provider === "telegram") {
         await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(page.url()).origin });
         await page.getByRole("button", { name: "Invite people", exact: true }).click();
         await page.getByRole("dialog").getByRole("button", { name: "Copy invitation" }).click();
@@ -593,7 +607,12 @@ test.describe("native chat adapter UI catalog and management", () => {
       expect(new URL(page.url()).searchParams.get("reconnect")).toBe("1");
       await expect(
         page.getByRole("heading", {
-          name: provider.provider === "slack" ? "Add Slack credentials" : provider.setupHeading,
+          name:
+            provider.provider === "slack"
+              ? "Add Slack credentials"
+              : provider.provider === "telegram"
+                ? "Reconnect Maya in Telegram"
+                : provider.setupHeading,
         }),
       ).toBeVisible();
       await expect(

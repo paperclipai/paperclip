@@ -21,6 +21,10 @@
       "description": "Module ownership, justification of shared contract changes, delivery scope, and verification across affected consumers."
     },
     {
+      "path": "rules/prefer-plugins-over-core.mdc",
+      "description": "Build paperclip-cloud (hosted-only, deployment-specific, or internal QA) capabilities as plugins instead of Core, adding only minimal generic host contracts to Core when needed; general-purpose integrations may live in Core."
+    },
+    {
       "path": "rules/feature-map-scope.mdc",
       "description": "Limit feature-map additions to substantial new user capabilities; avoid minor-update churn and keep factual corrections minimal.",
       "scope": [

@@ -18,7 +18,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 import { actionLabel, actionPermissionMutation } from "./app-detail/action-permissions";
-import { accessFrom, askFirstCatalogIds, enabledCatalogIds, formattedExtraApprovalsByCatalogId, type FormattedActionExtraApproval } from "./app-detail/saved-permissions";
+import { accessFrom, askFirstCatalogIds, connectionRequiresInstall, enabledCatalogIds, formattedExtraApprovalsByCatalogId, type FormattedActionExtraApproval } from "./app-detail/saved-permissions";
 import { useConnectionPermissionSave } from "./app-detail/useConnectionPermissionSave";
 
 export type ActionPolicy = "allowed" | "ask" | "off";
@@ -101,7 +101,7 @@ function ActionBlock({
         >
           <Chevron className="size-4 text-muted-foreground" aria-hidden />
           {title}
-          <span className="font-normal text-muted-foreground tabular-nums">{entries.length}</span>
+          <span className="count-badge font-normal text-muted-foreground tabular-nums">{entries.length}</span>
         </button>
         <PolicyMenu value={groupPolicy(ids, enabledIds, askFirstIds)} label={`All ${title.toLowerCase()}`} disabled={disabled} onChange={(next) => onChange(ids, next)} />
       </div>
@@ -175,7 +175,10 @@ function ConnectionPermissions({ companyId, connection }: { companyId: string; c
     }),
     [connectionId, connection.applicationId, active, profilesQuery.data?.profiles, policiesQuery.data?.policies],
   );
-  const savedAccess = useMemo(() => accessFrom(profile, installStateFrom(installsQuery.data?.installs ?? connection.installs)), [profile, installsQuery.data, connection.installs]);
+  const savedAccess = useMemo(() => {
+    const install = installStateFrom(installsQuery.data?.installs ?? connection.installs);
+    return accessFrom(profile, install, { requiresInstall: connectionRequiresInstall(connection, install) });
+  }, [profile, installsQuery.data, connection]);
   const enabledIds = draft?.enabled ?? savedEnabled;
   const askFirstIds = draft?.askFirst ?? savedAskFirst;
 

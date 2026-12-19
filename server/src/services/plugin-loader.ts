@@ -1,4 +1,5 @@
 import { resolveBundledPluginRuntimeLoader } from "./bundled-plugin-runtime.js";
+import { notifyPluginAvailability } from "./delivery-work-notifications.js";
 import { finishServiceShutdown } from "../shutdown.js";
 /**
  * PluginLoader — discovery, installation, and runtime activation of plugins.
@@ -2130,6 +2131,15 @@ export function pluginLoader(
         },
         "plugin-loader: loadAll complete",
       );
+
+      if (succeeded > 0) {
+        await notifyPluginAvailability(db).catch((err) => {
+          log.warn(
+            { err: err instanceof Error ? err.message : String(err) },
+            "plugin-loader: failed to wake availability notifications after loadAll",
+          );
+        });
+      }
 
       return {
         total: pluginsToLoad.length,

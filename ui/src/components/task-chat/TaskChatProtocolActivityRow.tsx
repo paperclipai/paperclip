@@ -28,7 +28,7 @@ import {
   protocolActivityPresentation,
   providerNoticeSeverity,
 } from "./task-chat-activity-presentation";
-import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS, chatReplayContent } from "@/lib/analytics/privacy";
 import { safeNavigableUrl } from "@/lib/safe-url";
 
 const COMPACT_RESEARCH_RESULT_LIMIT = 5;
@@ -224,9 +224,9 @@ function WorkspaceFileDetails({ item }: { item: TaskChatWorkspaceFileItem }) {
       <WorkspaceFileLink workspaceFileRef={workspaceFileRef} label={item.path} />
       {item.preview ? (
         item.presentation === "document" ? (
-          <div className="max-h-(--sz-64) overflow-auto rounded-sm bg-muted/30 p-2 text-foreground"><MarkdownBody>{item.preview}</MarkdownBody></div>
+          <div className="max-h-(--sz-64) overflow-auto rounded-sm bg-muted/30 p-2 text-foreground"><MarkdownBody replayContent={chatReplayContent({ partial: item.previewTruncated })}>{item.preview}</MarkdownBody></div>
         ) : (
-          <pre className={cn("max-h-(--sz-64) overflow-auto whitespace-pre-wrap rounded-sm bg-muted/50 p-2 font-mono text-(length:--text-micro) text-foreground", ANALYTICS_MASK_CLASS)}>{item.preview}</pre>
+          <pre className={cn("max-h-(--sz-64) overflow-auto whitespace-pre-wrap rounded-sm bg-muted/50 p-2 font-mono text-(length:--text-micro) text-foreground", item.previewTruncated ? ANALYTICS_MASK_CLASS : ANALYTICS_WORK_CONTENT_CLASS)}>{item.preview}</pre>
         )
       ) : <p className="text-muted-foreground">Preview unavailable.</p>}
       {item.previewTruncated ? <p className="text-muted-foreground">Preview truncated by the runner.</p> : null}

@@ -1,4 +1,5 @@
 import type { AiAuthMethod, AiProvider } from "./ai-connections.js";
+import type { AiProviderRouting } from "./ai-provider-routing.js";
 
 /** A provider observation, never an estimate from Paperclip's run costs. */
 export interface AiConnectionUsageLimit {
@@ -48,8 +49,13 @@ export interface AiConnectionUsage {
   message?: string;
 }
 
-export function supportsAiConnectionUsage(provider: AiProvider, method: AiAuthMethod): boolean {
-  return method === "subscription"
-    ? provider === "openai" || provider === "anthropic" || provider === "xai"
-    : provider === "openrouter";
+export function supportsAiConnectionUsage(
+  provider: AiProvider,
+  method: AiAuthMethod,
+  routing?: Pick<AiProviderRouting, "kind">,
+): boolean {
+  if (method === "subscription") {
+    return !routing && (provider === "openai" || provider === "anthropic" || provider === "xai");
+  }
+  return provider === "openrouter" || routing?.kind === "boundless";
 }

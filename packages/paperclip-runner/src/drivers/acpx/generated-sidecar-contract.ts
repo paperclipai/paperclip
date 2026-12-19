@@ -81,16 +81,17 @@ export type GeneratedAntigravitySwarmChannel = (typeof GENERATED_ANTIGRAVITY_SWA
 export const GENERATED_ANTIGRAVITY_SWARM_DEFAULT_CHANNEL = "provider_default";
 export const GENERATED_ANTIGRAVITY_SWARM_ACCOUNT_SHA256_PATTERN = /^[a-f0-9]{64}$/;
 
-export type GeneratedAntigravitySwarmCredentialFacts = { swarmChannel?: GeneratedAntigravitySwarmChannel; accountSha256?: string };
+export type GeneratedAntigravitySwarmCredentialFacts = { swarmChannel?: GeneratedAntigravitySwarmChannel; accountSha256?: string; usePaidCredits?: boolean };
 
 /** The closed facts, or null when the value is not exactly that shape. */
 export function readGeneratedAntigravitySwarmCredentialFacts(value: unknown): GeneratedAntigravitySwarmCredentialFacts | null {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
   const facts = value as Record<string, unknown>;
-  if (Object.keys(facts).some((key) => key !== "swarmChannel" && key !== "accountSha256")) return null;
+  if (Object.keys(facts).some((key) => key !== "swarmChannel" && key !== "accountSha256" && key !== "usePaidCredits")) return null;
   if (facts.swarmChannel !== undefined && !(GENERATED_ANTIGRAVITY_SWARM_CHANNELS as readonly unknown[]).includes(facts.swarmChannel)) return null;
   if (facts.accountSha256 !== undefined && (typeof facts.accountSha256 !== "string" || !GENERATED_ANTIGRAVITY_SWARM_ACCOUNT_SHA256_PATTERN.test(facts.accountSha256))) return null;
-  return { ...(facts.swarmChannel === undefined ? {} : { swarmChannel: facts.swarmChannel as GeneratedAntigravitySwarmChannel }), ...(facts.accountSha256 === undefined ? {} : { accountSha256: facts.accountSha256 as string }) };
+  if (facts.usePaidCredits !== undefined && typeof facts.usePaidCredits !== "boolean") return null;
+  return { ...(facts.swarmChannel === undefined ? {} : { swarmChannel: facts.swarmChannel as GeneratedAntigravitySwarmChannel }), ...(facts.accountSha256 === undefined ? {} : { accountSha256: facts.accountSha256 as string }), ...(facts.usePaidCredits === undefined ? {} : { usePaidCredits: facts.usePaidCredits }) };
 }
 
 export type GeneratedAcpxBackgroundTasks = { live: number };

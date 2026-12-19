@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@/lib/router";
@@ -47,7 +48,7 @@ export function AgentProperties({ agent, runtimeState }: AgentPropertiesProps) {
         </PropertyRow>
         {lastErrorIsActive && agent.errorReason && (
           <PropertyRow label="Error reason">
-            <span className="text-xs text-red-600 dark:text-red-400 break-words min-w-0">
+            <span className={uiStyle("text-xs text-red-600 dark:text-red-400 break-words min-w-0", "text-xs text-destructive break-words min-w-0")}>
               {agent.errorReason}
             </span>
           </PropertyRow>
@@ -80,7 +81,7 @@ export function AgentProperties({ agent, runtimeState }: AgentPropertiesProps) {
             <span
               className={
                 lastErrorIsActive
-                  ? "text-xs text-red-600 dark:text-red-400 break-words min-w-0"
+                  ? uiStyle("text-xs text-red-600 dark:text-red-400 break-words min-w-0", "text-xs text-destructive break-words min-w-0")
                   : "text-xs text-muted-foreground break-words min-w-0"
               }
             >
