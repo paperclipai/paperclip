@@ -1640,6 +1640,8 @@ export async function releaseAncestorWorkspaceBinding(tx: DbTransaction, input: 
 const WORKSPACE_COMPACTION_TRASH_STALE_MS = 60 * 60 * 1000;
 const WORKSPACE_COMPACTION_TRASH_PURGE_INTERVAL_MS = 30 * 60 * 1000;
 const TERMINAL_HOLD_RESET_LIMIT = 65_536;
+const TERMINAL_ROTATION_READINESS_TTL_MS = 60 * 1000;
+const TERMINAL_ROTATION_READINESS_MAX = 4096;
 
 export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServiceOptions = {}) {
   const destroyRemoteLease: DestroyRemoteWorkspaceLease = input => opts.destroyRemoteWorkspaceLease
@@ -2142,6 +2144,13 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   // when a sweep reaches the end of the candidate set.
   let terminalSweepCursor: { updatedAt: string; id: string } | null = null;
   const terminalInspections = new Map<string, { revision: string; issueIds: Set<string>; nextAt: number; parked?: boolean }>();
+  // Readiness inspections shared across the pages of one rotation. Many records
+  // can point at the same working tree (every shared-workspace record of a
+  // project does), so a page-scoped memo re-ran the same uncached git status on
+  // every page. Entries expire after a short window, a new rotation or any hint
+  // starts empty, and a reused result may only keep a row: anything that could
+  // archive or remove a row is decided on a fresh inspection.
+  const terminalRotationReadiness = new Map<string, { at: number; inspection: ReturnType<typeof inspectWorkspace> }>();
   // A `workspace:` or `issue:` hint ends the persisted inspection holds it names
   // that were checked at or before the hint. A sweep visit clears such a hold
   // from the row, so an entry is dropped once a full rotation that started after
@@ -3920,6 +3929,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         terminalSweepBoundary = now();
         terminalHoldRotationStartedAt = terminalSweepBoundary.getTime();
         terminalWorkspaceDeadlines.clear();
+        terminalRotationReadiness.clear();
         isolatedRehomeDeadlines.clear();
         nestedCloneMigrationDeadlines.clear();
         terminalSweepRescanRequested = false;
@@ -3988,6 +3998,27 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       };
       if (targets) for (const id of [...targets.workspaceIds, ...candidates.map(candidate => candidate.workspace.id)]) terminalWorkspaceDeadlines.delete(id);
       const readinessByWorkingTree = new Map<string, ReturnType<typeof inspectWorkspace>>();
+      // Keys whose page entry came from the rotation memo rather than a fresh inspection.
+      const rotationReadinessKeys = new Set<string>();
+      const readRotationReadiness = (key: string) => {
+        if (targets) return undefined;
+        const entry = terminalRotationReadiness.get(key);
+        if (!entry) return undefined;
+        if (entry.at + TERMINAL_ROTATION_READINESS_TTL_MS > now().getTime()) return entry;
+        terminalRotationReadiness.delete(key);
+        return undefined;
+      };
+      const rememberRotationReadiness = (key: string, inspection: ReturnType<typeof inspectWorkspace>) => {
+        if (targets) return;
+        if (terminalRotationReadiness.size >= TERMINAL_ROTATION_READINESS_MAX) terminalRotationReadiness.delete(terminalRotationReadiness.keys().next().value!);
+        const entry = { at: now().getTime(), inspection };
+        terminalRotationReadiness.set(key, entry);
+        void inspection.then(result => {
+          if (!result.statusInspectionSucceeded && terminalRotationReadiness.get(key) === entry) terminalRotationReadiness.delete(key);
+        }, () => {
+          if (terminalRotationReadiness.get(key) === entry) terminalRotationReadiness.delete(key);
+        });
+      };
       const pageWorkspaces = candidates.map(candidate => candidate.workspace);
       const [pageIssueTrees, pageActiveRunWorkspaces, pageLinkedIssueIds] = await Promise.all([
         readPageIssueTrees(pageWorkspaces), readPageActiveRunWorkspaces(pageWorkspaces),
@@ -4419,32 +4450,62 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         const readinessKey = workspace.providerType === "plugin" ? `plugin:${workspace.id}:${readExecutionWorkspaceLifecycleGeneration(workspace.metadata)}` : workspacePath
           ? JSON.stringify([workspace.companyId, workspacePath, workspace.baseRef, workspace.branchName, createdByRuntime])
           : `workspace:${workspace.id}`;
-        let inspection = readinessByWorkingTree.get(readinessKey);
-        const inspectionStartedAt = now().getTime();
-        if (!inspection) {
-          inspection = inspectWorkspace(toExecutionWorkspace(workspace), recoveryPullRequest);
+        // A result reused from an earlier page of this rotation may only keep a
+        // row. If it would let the row go further (toward archive or removal),
+        // the tree is inspected again and delivery is recomputed from the fresh
+        // result, so archive and removal never act on a cached inspection.
+        let inspectionStartedAt = now().getTime();
+        let inspected!: Awaited<ReturnType<typeof inspectWorkspace>>;
+        let assessment!: Awaited<ReturnType<typeof assessDelivery>>;
+        let skipRow = false;
+        for (let fresh = false; ; fresh = true) {
+          let inspection = fresh ? undefined : readinessByWorkingTree.get(readinessKey);
+          let reused = inspection !== undefined && rotationReadinessKeys.has(readinessKey);
+          if (!inspection && !fresh && !recoveryPullRequest) {
+            const cached = readRotationReadiness(readinessKey);
+            if (cached) {
+              inspection = cached.inspection;
+              inspectionStartedAt = cached.at;
+              reused = true;
+              rotationReadinessKeys.add(readinessKey);
+            }
+          }
+          if (!inspection) {
+            inspectionStartedAt = now().getTime();
+            inspection = inspectWorkspace(toExecutionWorkspace(workspace), recoveryPullRequest);
+            rotationReadinessKeys.delete(readinessKey);
+            if (!recoveryPullRequest) rememberRotationReadiness(readinessKey, inspection);
+          }
           readinessByWorkingTree.set(readinessKey, inspection);
+          inspected = await inspection;
+          const { git, statusInspectionSucceeded } = inspected;
+          if (!statusInspectionSucceeded) {
+            if (remoteWorkspace) terminalWorkspaceDeadlines.delete(workspace.id);
+            if ("failure" in inspected) await backOffTerminalWorkspace(workspace, inspected.failure);
+            result.skippedUndelivered += 1;
+            skipRow = true;
+            break;
+          }
+          if (workspace.metadata?.[TERMINAL_WORKSPACE_RETRY_KEY] !== undefined) {
+            await settleTerminalWorkspaceRetry(workspace);
+            const metadata = { ...workspace.metadata };
+            delete metadata[TERMINAL_WORKSPACE_RETRY_KEY];
+            workspace = { ...workspace, metadata };
+          }
+          if (deliveryCandidate && (git?.headSha !== deliveryCandidate.headSha || git.branchName !== deliveryCandidate.branchName
+            || (await workspaceDeliveryCandidate(workspace))?.operationId !== deliveryCandidate.operationId)) {
+            result.skippedUndelivered += 1;
+            skipRow = true;
+            break;
+          }
+          assessment = await assessDelivery(workspace, git, issueTree, deliveryProof);
+          const keeps = !assessment.sourceIssueTerminal || !assessment.subtreeTerminal || assessment.workspaceDirty
+            || (assessment.deliveryState !== "merged_via_pr" && assessment.deliveryState !== "merged_by_ancestry");
+          if (!reused || keeps) break;
+          terminalRotationReadiness.delete(readinessKey);
         }
-        const inspected = await inspection;
-        const { git, statusInspectionSucceeded } = inspected;
-        if (!statusInspectionSucceeded) {
-          if (remoteWorkspace) terminalWorkspaceDeadlines.delete(workspace.id);
-          if ("failure" in inspected) await backOffTerminalWorkspace(workspace, inspected.failure);
-          result.skippedUndelivered += 1;
-          continue;
-        }
-        if (workspace.metadata?.[TERMINAL_WORKSPACE_RETRY_KEY] !== undefined) {
-          await settleTerminalWorkspaceRetry(workspace);
-          const metadata = { ...workspace.metadata };
-          delete metadata[TERMINAL_WORKSPACE_RETRY_KEY];
-          workspace = { ...workspace, metadata };
-        }
-        if (deliveryCandidate && (git?.headSha !== deliveryCandidate.headSha || git.branchName !== deliveryCandidate.branchName
-          || (await workspaceDeliveryCandidate(workspace))?.operationId !== deliveryCandidate.operationId)) {
-          result.skippedUndelivered += 1;
-          continue;
-        }
-        const assessment = await assessDelivery(workspace, git, issueTree, deliveryProof);
+        if (skipRow) continue;
+        const { git } = inspected;
         if (!assessment.sourceIssueTerminal || !assessment.subtreeTerminal) {
           if (reopenPending) {
             // The source issue left the terminal state, so the reopen transition
@@ -4758,6 +4819,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         terminalSweepRescanRequested = true;
       }
       pullRequestStateCache.clear();
+      // A hint means something a cached readiness result depended on may have
+      // changed, so later pages of the rotation inspect again.
+      terminalRotationReadiness.clear();
       if (opts.taskDirectoryRetention) {
         if (!hints) taskDirectoryRowSkips.clear();
         for (const hint of hints ?? []) {
