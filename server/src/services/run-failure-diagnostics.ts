@@ -289,7 +289,8 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     execution.nativeStagedAttachmentCheck = stagedAttachment.check;
     if (stagedAttachment.refusedBy.length) execution.nativeStagedAttachmentRefusedBy = stagedAttachment.refusedBy.join(",");
   }
-  const harnessRestore = readNativeHarnessRestoreError(options.error);
+  const harnessRestore = readNativeHarnessRestoreError(options.error) ??
+    readNativeHarnessRestoreError(options.nativeCloseFailure);
   if (harnessRestore) {
     execution.nativeHarnessRestoreLimit = harnessRestore.limit;
     execution.nativeHarnessRestorePhase = harnessRestore.phase;

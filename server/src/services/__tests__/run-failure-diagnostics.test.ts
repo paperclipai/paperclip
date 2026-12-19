@@ -366,6 +366,17 @@ describe("run failure diagnostics", () => {
     expect(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { error: forged }).execution).toEqual({});
   });
 
+  it("exports the harness restore phase the executor reports as its close failure", () => {
+    const deadline = new Error("native_harness_storage_restore_deadline_exceeded");
+    attachNativeHarnessRestoreProgress(deadline, { phase: "unpack", receivedBytes: 2048, byteSize: 2048 });
+    const closeFailure = new Error("runner_harness_state_mismatch: resumed_unavailable", { cause: deadline });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "native_continuation_requires_reconciliation" }),
+      { error: new Error("native run failed"), nativeCloseFailure: closeFailure }).execution).toEqual({
+      nativeHarnessRestoreLimit: "native_harness_storage_restore_deadline_exceeded", nativeHarnessRestorePhase: "unpack",
+      nativeHarnessRestoreReceivedBytes: 2048, nativeHarnessRestoreByteSize: 2048,
+    });
+  });
+
   it("exports staged attachment refusals the executor reports as its close failure", () => {
     const closeFailure = nativeStagedAttachmentRefusal({ check: "connect_recheck", refusedBy: ["target_identity_changed"] });
     expect(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { nativeCloseFailure: closeFailure }).execution)
