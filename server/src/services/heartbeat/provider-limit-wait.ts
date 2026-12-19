@@ -4,7 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { agents, heartbeatRuns } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
-import { aiRuntimeConnectionBindingSchema } from "@paperclipai/shared";
+import { agentHarnessName, aiRuntimeConnectionBindingSchema } from "@paperclipai/shared";
 import {
   agentHasProviderLimitEvidence, agentProviderLimitCooldown, runProviderLimitCredential, runProviderQuotaScope, type ProviderLimitCredential,
 } from "../native-runtime/native-startup-retry.js";
@@ -94,7 +94,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       if (ssh === "undecided") return null;
       return agentProviderLimitCooldown(db, {
         companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
-        credential: await agentProviderLimitCredential(db, agent, run.responsibleUserId, ssh),
+        credential: await agentProviderLimitCredential(db, agent, run.responsibleUserId, ssh, quotaScope),
         quotaScope,
       });
     }).catch((err: unknown) => {
@@ -169,19 +169,40 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
   return { deferRunForProviderLimit };
 }
 
+function normalizeConfigString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function hostCredentialForAgent(agent: Agent, quotaScope: string | null = null): ProviderLimitCredential {
+  // Swarms execute on Google's Antigravity CLI regardless of the agent's primary adapter.
+  if (quotaScope === "antigravity_cli") {
+    return { kind: "host", harness: "antigravity_runtime" };
+  }
+  const config = parseObject(agent.adapterConfig);
+  const provider = normalizeConfigString(config.provider);
+  const acpxAgent = normalizeConfigString(config.acpxAgent);
+  const harness = agent.adapterType
+    ? agentHarnessName(agent.adapterType, {
+        ...(provider !== undefined ? { provider } : {}),
+        ...(acpxAgent !== undefined ? { acpxAgent } : {}),
+      })
+    : "";
+  return harness ? { kind: "host", harness } : { kind: "host" };
+}
+
 /**
  * The account the agent's next run would use, chosen by the same selection a
  * run makes when it starts.
  */
 async function agentProviderLimitCredential(
-  db: Db, agent: Agent, responsibleUserId: string | null, ssh: SshAuthentication,
+  db: Db, agent: Agent, responsibleUserId: string | null, ssh: SshAuthentication, quotaScope: string | null = null,
 ): Promise<ProviderLimitCredential> {
   const saved = parseObject(agent.runtimeConfig).aiConnection;
-  if (saved === undefined || saved === null) return { kind: "host" };
+  if (saved === undefined || saved === null) return hostCredentialForAgent(agent, quotaScope);
   // Run admission ignores the saved account when the harness uses the host's
   // own sign-in: an SSH host that keeps its login, or a preconfigured home.
   if (ssh === "host" || (ssh !== "managed" && agent.adapterType === "paperclip_runner"
-    && parseObject(agent.adapterConfig).homeMode === "preconfigured")) return { kind: "host" };
+    && parseObject(agent.adapterConfig).homeMode === "preconfigured")) return hostCredentialForAgent(agent, quotaScope);
   const parsed = aiRuntimeConnectionBindingSchema.safeParse(saved);
   if (!parsed.success || parsed.data.mode === "router") return { kind: "unresolved" };
   const binding = parsed.data;
