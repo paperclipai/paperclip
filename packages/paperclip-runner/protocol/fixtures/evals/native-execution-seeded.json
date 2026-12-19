@@ -24,7 +24,7 @@
     "prpVersion": 1,
     "nativeExecutionVersion": 1,
     "catalogVersion": 1,
-    "catalogSha256": "sha256:50d88e58e9f4fe3e96dcb4ec41e715913c3489462e3a9a168dd2df044b8fa9f1",
+    "catalogSha256": "sha256:37f6bd6f263e3e8e8f0f75f9afed456c8c5559903b0302b7942ea656d27f852f",
     "driverContractVersion": 1,
     "driverKind": "paperclip-deterministic",
     "driverVersion": "1.0.0"

@@ -87,13 +87,19 @@ describe("assigned tool result capture", () => {
       responseText: { offsetBytes: 0, nextOffsetBytes: null, totalBytes: Buffer.byteLength(data) }, data });
     expect(page.data).toEqual({ content: "x".repeat(1_000) });
     expect(page.responseText).toEqual({ offsetBytes: 0, nextOffsetBytes: null, totalBytes: Buffer.byteLength(data) });
-    // Too large for the encoded page limit: page the text instead.
     const big = JSON.stringify({ content: "x".repeat(600_000) });
     const paged = fitRunnerToolResultPage({ ok: true,
       responseText: { offsetBytes: 0, nextOffsetBytes: null, totalBytes: Buffer.byteLength(big) }, data: big });
     expect(typeof paged.data).toBe("string");
     expect(paged.responseText!.nextOffsetBytes).not.toBeNull();
     expect(Buffer.byteLength(JSON.stringify(paged))).toBeLessThanOrEqual(RUNNER_TOOL_RESULT_MAX_BYTES);
+  });
+
+  it("keeps a denied saved result as text evidence", () => {
+    const data = JSON.stringify({ error: "not found" });
+    const page = fitRunnerToolResultPage({ ok: false, status: 404,
+      responseText: { offsetBytes: 0, nextOffsetBytes: null, totalBytes: Buffer.byteLength(data) }, data });
+    expect(page.data).toBe(data);
   });
 
   it.each(["reserve", "save", "settle"])("preserves completed actions as uncertain when %s fails", async stage => {

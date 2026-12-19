@@ -90,14 +90,14 @@ export function fitRunnerToolResultPage(response: {
   const { data, ...metadata } = response;
   const cursor = response.responseText;
   if (typeof data !== "string" || !cursor) return response;
-  // One page holding the whole saved result returns the parsed value, but
-  // only when its encoded page still fits the delivery limit. Otherwise the
-  // text pages below join byte for byte.
-  if (cursor.offsetBytes === 0 && cursor.nextOffsetBytes === null) {
-    try {
-      const parsed = { ...metadata, data: JSON.parse(data) as unknown };
+  if (response.ok !== false && cursor.offsetBytes === 0 && cursor.nextOffsetBytes === null) {
+    let parsedData: unknown;
+    let isJson = true;
+    try { parsedData = JSON.parse(data) as unknown; } catch { isJson = false; }
+    if (isJson) {
+      const parsed = { ...metadata, data: parsedData };
       if (Buffer.byteLength(JSON.stringify(parsed)) <= maxBytes) return parsed;
-    } catch { /* not JSON; page the text */ }
+    }
   }
   // Keep the continuation before the potentially long provider text.
   const whole = { ...metadata, data };
