@@ -100,6 +100,8 @@ export interface WarmTurnHeavyTableWatermarks {
   toolConnections: string;
   connectionGrants: string;
   companySecrets: string;
+  toolPolicies?: string;
+  toolCatalogEntries?: string;
 }
 
 interface CacheEntry {
@@ -218,9 +220,37 @@ export type WarmTurnFingerprintReadResult =
     }
   | { ok: false; reason: "empty_row" | "agent_inactive" | "missing_agent_or_issue" | "sql_error"; errorMessage?: string; errorCode?: string };
 
+const TOOL_AUTH_POLICIES_SUBPART_NAMES = [
+  "policies",
+  "boundProfiles",
+  "managedProfiles",
+  "boundEntries",
+  "installs",
+  "catalog",
+  "gateways",
+  "applications",
+] as const;
+
+export function diffToolAuthPoliciesSubParts(a: string, b: string): string[] {
+  const partsA = a.split("|");
+  const partsB = b.split("|");
+  const changed: string[] = [];
+  for (let i = 0; i < TOOL_AUTH_POLICIES_SUBPART_NAMES.length; i += 1) {
+    if ((partsA[i] ?? "") !== (partsB[i] ?? "")) {
+      changed.push(TOOL_AUTH_POLICIES_SUBPART_NAMES[i]!);
+    }
+  }
+  return changed;
+}
+
 function splitSecretsHead(secretsRev: string): string {
   const idx = secretsRev.indexOf("|");
   return idx < 0 ? secretsRev : secretsRev.slice(0, idx);
+}
+
+function splitToolAuthPoliciesPart(rev: string, index: number): string | null {
+  const parts = rev.split("|");
+  return parts.length === TOOL_AUTH_POLICIES_SUBPART_NAMES.length ? (parts[index] ?? null) : null;
 }
 
 function buildRowWatermarkExpr(alias?: string) {
@@ -235,6 +265,11 @@ function buildRowWatermarkExpr(alias?: string) {
 const VOLATILE_TOOL_CONNECTION_CONFIG_KEYS = [
   "mcpProtocolVersion",
   "mcpSessionRequired",
+] as const;
+
+const VOLATILE_TRUST_RULE_KEYS = [
+  "hitCount",
+  "lastHitAt",
 ] as const;
 
 function buildHeavyDigestExpressions(companyId: string, agentId: string) {
@@ -254,6 +289,10 @@ function buildHeavyDigestExpressions(companyId: string, agentId: string) {
     VOLATILE_TOOL_CONNECTION_CONFIG_KEYS.map((key) => sql`${key}`),
     sql`, `,
   );
+  const volatileTrustRuleKeysSql = sql.join(
+    VOLATILE_TRUST_RULE_KEYS.map((key) => sql`${key}`),
+    sql`, `,
+  );
   const buildNormalizedOAuthObjExpr = (oauthObj: ReturnType<typeof sql>) =>
     sql`jsonb_set(jsonb_set((${oauthObj}) - ARRAY[${volatileOAuthKeysSql}], '{scopes}', CASE WHEN jsonb_typeof((${oauthObj})->'scopes') = 'array' THEN (SELECT coalesce(jsonb_agg(DISTINCT elem ORDER BY elem), '[]'::jsonb) FROM jsonb_array_elements((${oauthObj})->'scopes') elem) ELSE coalesce((${oauthObj})->'scopes', 'null'::jsonb) END, false), '{requestedScopes}', CASE WHEN jsonb_typeof((${oauthObj})->'requestedScopes') = 'array' THEN (SELECT coalesce(jsonb_agg(DISTINCT elem ORDER BY elem), '[]'::jsonb) FROM jsonb_array_elements((${oauthObj})->'requestedScopes') elem) ELSE coalesce((${oauthObj})->'requestedScopes', 'null'::jsonb) END, false)`;
   const buildNormalizedConnectionConfigExpr = (col: ReturnType<typeof sql>) =>
@@ -264,9 +303,12 @@ function buildHeavyDigestExpressions(companyId: string, agentId: string) {
   const normalizedConnConfigExpr = buildNormalizedConnectionConfigExpr(sql`tc.config`);
   const normalizedConnTransportConfigExpr = buildNormalizedConnectionConfigExpr(sql`tc.transport_config`);
   const normalizedConnExternalCredentialExpr = sql`CASE WHEN jsonb_typeof(tc.external_credential) = 'object' AND tc.external_credential->>'provider' = 'vercel_connect' THEN (tc.external_credential - ARRAY[${volatileVercelConnectKeysSql}]) ELSE tc.external_credential END`;
+  const normalizedPolicyConfigExpr = sql`CASE WHEN jsonb_typeof(config->'trustRule') = 'object' THEN jsonb_set(config, '{trustRule}', (config->'trustRule') - ARRAY[${volatileTrustRuleKeysSql}], false) ELSE config END`;
   const companySecretsDigestExpr = sql`coalesce(md5(string_agg(id::text || ':' || status || ':' || ai_session_epoch::text || ':' || coalesce(deleted_at::text, '') || ':' || coalesce(external_ref, '') || ':' || coalesce(key, ''), ',' ORDER BY id)), '') || ':' || count(*)::text`;
   const toolConnectionsDigestExpr = sql`coalesce(md5(string_agg(tc.id::text || ':' || tc.application_id::text || ':' || tc.name || ':' || tc.uid || ':' || tc.connection_kind || ':' || tc.connection_purpose || ':' || tc.ownership || ':' || tc.transport || ':' || tc.auth_kind || ':' || tc.credential_source || ':' || tc.credential_policy || ':' || tc.status || ':' || tc.health_status || ':' || tc.enabled::text || ':' || coalesce(tc.agent_instructions::text, '') || ':' || coalesce((${normalizedConnConfigExpr})::text, '') || ':' || coalesce((${normalizedConnTransportConfigExpr})::text, '') || ':' || coalesce(tc.credential_refs::text, '') || ':' || coalesce(tc.credential_secret_refs::text, '') || ':' || coalesce((${normalizedConnExternalCredentialExpr})::text, '') || ':' || coalesce(tc.credential_destinations::text, ''), ',' ORDER BY tc.id)), '') || ':' || count(*)::text`;
   const connectionGrantsDigestExpr = sql`coalesce(md5(string_agg(cg.id::text || ':' || cg.connection_id::text || ':' || cg.kind || ':' || coalesce(cg.subject_user_id, '') || ':' || coalesce(cg.subject_agent_id::text, '') || ':' || cg.status || ':' || cg.is_default::text || ':' || coalesce(cg.revoked_at::text, '') || ':' || coalesce(cg.credential_secret_refs::text, '') || ':' || coalesce((${normalizedExternalCredentialExpr})::text, '') || ':' || coalesce(jsonb_set(jsonb_set(coalesce(cg.provider_tenant, '{}'::jsonb), '{oauth}', ${normalizedOAuthTenantExpr}, false), '{github}', ${normalizedGithubTenantExpr}, false)::text, ''), ',' ORDER BY cg.id)), '') || ':' || count(*)::text`;
+  const toolPoliciesDigestExpr = sql`coalesce(md5(string_agg(id::text || ':' || policy_type || ':' || priority::text || ':' || enabled::text || ':' || coalesce(selectors::text, '') || ':' || coalesce(conditions::text, '') || ':' || coalesce((${normalizedPolicyConfigExpr})::text, ''), ',' ORDER BY id)), '') || ':' || count(*)::text`;
+  const toolCatalogEntriesDigestExpr = sql`coalesce(md5(string_agg(tce.id::text || ':' || tce.connection_id::text || ':' || coalesce(tce.application_id::text, '') || ':' || tce.entry_kind || ':' || tce.name || ':' || tce.tool_name || ':' || tce.status || ':' || tce.risk_level || ':' || tce.is_read_only::text || ':' || tce.is_write::text || ':' || tce.is_destructive::text || ':' || tce.version_hash || ':' || coalesce(tce.schema_hash, '') || ':' || coalesce(tce.quarantined_at::text, ''), ',' ORDER BY tce.id)), '') || ':' || count(*)::text`;
   const companySecretsWhere = sql`company_id = ${companyId}::uuid AND system_purpose IS NULL AND (owner_agent_id IS NULL OR owner_agent_id = ${agentId}::uuid)`;
   const toolConnectionsWhere = sql`tc.company_id = ${companyId}::uuid AND tc.connection_purpose != 'ai' AND (tc.connection_purpose != 'channel' OR tc.id NOT IN (SELECT connection_id FROM any_chat_endpoint_connections) OR tc.id IN (SELECT connection_id FROM relevant_channel_connections) OR tc.application_id IN (SELECT application_id FROM bound_profile_applications))`;
   const connectionGrantsWhere = sql`cg.company_id = ${companyId}::uuid AND (cg.kind != 'agent' OR cg.subject_agent_id = ${agentId}::uuid OR EXISTS (SELECT 1 FROM agent_delegated_grants adg WHERE adg.grant_id = cg.id))`;
@@ -274,6 +316,8 @@ function buildHeavyDigestExpressions(companyId: string, agentId: string) {
     companySecretsDigestExpr,
     toolConnectionsDigestExpr,
     connectionGrantsDigestExpr,
+    toolPoliciesDigestExpr,
+    toolCatalogEntriesDigestExpr,
     companySecretsWhere,
     toolConnectionsWhere,
     connectionGrantsWhere,
@@ -312,18 +356,46 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
     const priorToolConnectionsDigest = params.prior?.fingerprint.toolConnectionsRev ?? null;
     const priorConnectionGrantsWm = params.prior?.watermarks.connectionGrants ?? null;
     const priorConnectionGrantsDigest = params.prior?.fingerprint.connectionGrantsRev ?? null;
+    const priorToolPoliciesWm = params.prior?.watermarks.toolPolicies ?? null;
+    const priorToolPoliciesDigest = params.prior ? splitToolAuthPoliciesPart(params.prior.fingerprint.toolAuthPoliciesRev, 0) : null;
+    const priorToolCatalogEntriesWm = params.prior?.watermarks.toolCatalogEntries ?? null;
+    const priorToolCatalogEntriesDigest = params.prior ? splitToolAuthPoliciesPart(params.prior.fingerprint.toolAuthPoliciesRev, 5) : null;
 
     const rows = await db.execute<Record<string, unknown>>(sql`
       WITH
+        issue_row AS MATERIALIZED (
+          SELECT
+            project_id,
+            coalesce(project_id::text, '') || ':' || coalesce(work_mode, '') || ':' || coalesce(assignee_agent_id::text, '') || ':' || coalesce(md5(coalesce(description, '')), '') || ':' || coalesce(md5(coalesce(assignee_adapter_overrides::text, '')), '') AS issue_config_rev
+          FROM issues
+          WHERE id = ${params.issueId}::uuid AND company_id = ${params.companyId}::uuid
+        ),
+        relevant_mcp_gateways AS MATERIALIZED (
+          SELECT g.id, g.profile_id, g.status, g.name, g.slug, g.default_profile_mode, g.archived_at, g.agent_id, g.project_id, g.issue_id
+          FROM tool_mcp_gateways g
+          INNER JOIN tool_profiles tp ON tp.id = g.profile_id AND tp.company_id = g.company_id
+          WHERE g.company_id = ${params.companyId}::uuid
+            AND (g.agent_id IS NULL OR g.agent_id = ${params.agentId}::uuid)
+            AND NOT (tp.profile_key LIKE 'native:%' OR coalesce(tp.metadata->>'source', '') = 'paperclip_runner')
+        ),
         all_profile_bindings AS MATERIALIZED (
           SELECT profile_id, target_type, target_id, updated_at
           FROM tool_profile_bindings
           WHERE company_id = ${params.companyId}::uuid
         ),
+        relevant_profile_bindings AS MATERIALIZED (
+          SELECT profile_id, updated_at
+          FROM all_profile_bindings
+          WHERE target_type = 'company'
+            OR (target_type = 'agent' AND target_id = ${params.agentId}::text)
+            OR (target_type = 'issue' AND target_id = ${params.issueId}::text)
+            OR (target_type = 'project' AND target_id = (SELECT project_id::text FROM issue_row))
+            OR target_type = 'routine'
+            OR (target_type = 'gateway' AND target_id IN (SELECT id::text FROM relevant_mcp_gateways))
+        ),
         bound_profiles AS MATERIALIZED (
           SELECT DISTINCT profile_id
-          FROM all_profile_bindings
-          WHERE target_type != 'agent' OR target_id = ${params.agentId}::text
+          FROM relevant_profile_bindings
         ),
         any_bound_profiles AS MATERIALIZED (
           SELECT DISTINCT profile_id
@@ -335,21 +407,30 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
           INNER JOIN bound_profiles bp ON bp.profile_id = tpe.profile_id
           WHERE tpe.company_id = ${params.companyId}::uuid
         ),
-        any_chat_endpoint_connections AS MATERIALIZED (
-          SELECT DISTINCT connection_id
+        company_chat_endpoints AS MATERIALIZED (
+          SELECT id, connection_id, provider, status, assigned_agent_id, sponsor_user_id, publication_mode, external_execution_policy, communication_instructions, execution_defaults
           FROM chat_endpoints
-          WHERE company_id = ${params.companyId}::uuid AND connection_id IS NOT NULL
+          WHERE company_id = ${params.companyId}::uuid
         ),
-        relevant_channel_connections AS MATERIALIZED (
-          SELECT connection_id
-          FROM chat_endpoints
-          WHERE company_id = ${params.companyId}::uuid AND connection_id IS NOT NULL
-            AND (assigned_agent_id IS NULL OR assigned_agent_id = ${params.agentId}::uuid)
-          UNION
-          SELECT connection_id
+        agent_connection_installs AS MATERIALIZED (
+          SELECT id, connection_id, target_type, target_id
           FROM tool_connection_installs
           WHERE company_id = ${params.companyId}::uuid
             AND (target_type != 'agent' OR target_id = ${params.agentId}::text)
+        ),
+        any_chat_endpoint_connections AS MATERIALIZED (
+          SELECT DISTINCT connection_id
+          FROM company_chat_endpoints
+          WHERE connection_id IS NOT NULL
+        ),
+        relevant_channel_connections AS MATERIALIZED (
+          SELECT connection_id
+          FROM company_chat_endpoints
+          WHERE connection_id IS NOT NULL
+            AND (assigned_agent_id IS NULL OR assigned_agent_id = ${params.agentId}::uuid)
+          UNION
+          SELECT connection_id
+          FROM agent_connection_installs
           UNION
           SELECT connection_id
           FROM bound_profile_entries
@@ -382,15 +463,30 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
           FROM company_secrets
           WHERE ${heavy.companySecretsWhere}
         ),
-        tool_connections_wm AS MATERIALIZED (
-          SELECT ${buildRowWatermarkExpr("tc")} AS wm
+        relevant_tool_connections AS MATERIALIZED (
+          SELECT tc.id, tc.updated_at, tc.xmin, tc.ctid
           FROM tool_connections tc
           WHERE ${heavy.toolConnectionsWhere}
+        ),
+        tool_connections_wm AS MATERIALIZED (
+          SELECT ${buildRowWatermarkExpr()} AS wm
+          FROM relevant_tool_connections
         ),
         connection_grants_wm AS MATERIALIZED (
           SELECT ${buildRowWatermarkExpr("cg")} AS wm
           FROM connection_grants cg
           WHERE ${heavy.connectionGrantsWhere}
+        ),
+        tool_policies_wm AS MATERIALIZED (
+          SELECT ${buildRowWatermarkExpr()} AS wm
+          FROM tool_policies
+          WHERE company_id = ${params.companyId}::uuid
+        ),
+        tool_catalog_entries_wm AS MATERIALIZED (
+          SELECT ${buildRowWatermarkExpr("tce")} AS wm
+          FROM tool_catalog_entries tce
+          WHERE tce.company_id = ${params.companyId}::uuid
+            AND tce.connection_id IN (SELECT id FROM relevant_tool_connections)
         )
       SELECT
         (SELECT status FROM agent_row) AS agent_status,
@@ -410,7 +506,7 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
         CASE
           WHEN ${priorToolConnectionsWm}::text IS NOT NULL AND (SELECT wm FROM tool_connections_wm) = ${priorToolConnectionsWm}::text
             THEN ${priorToolConnectionsDigest}::text
-          ELSE (SELECT ${heavy.toolConnectionsDigestExpr} FROM tool_connections tc WHERE ${heavy.toolConnectionsWhere})
+          ELSE (SELECT ${heavy.toolConnectionsDigestExpr} FROM tool_connections tc WHERE tc.id IN (SELECT id FROM relevant_tool_connections))
         END AS tool_connections_rev,
         (SELECT wm FROM connection_grants_wm) AS connection_grants_wm,
         CASE
@@ -418,15 +514,25 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
             THEN ${priorConnectionGrantsDigest}::text
           ELSE (SELECT ${heavy.connectionGrantsDigestExpr} FROM connection_grants cg WHERE ${heavy.connectionGrantsWhere})
         END AS connection_grants_rev,
+        (SELECT wm FROM tool_policies_wm) AS tool_policies_wm,
+        (SELECT wm FROM tool_catalog_entries_wm) AS tool_catalog_entries_wm,
         (SELECT coalesce(md5(string_agg(grant_id::text || ':' || subject_type || ':' || subject_id, ',' ORDER BY id)), '') || ':' || count(*)::text FROM connection_grant_members WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(grant_id::text || ':' || agent_id::text, ',' ORDER BY id)), '') || ':' || count(*)::text FROM agent_delegated_grants) AS connection_grant_access_rev,
-        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM all_profile_bindings WHERE ${bindingAppliesToAgent}) AS tool_profile_bindings_rev,
-        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_policies WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(tp.updated_at)::text, '') || ':' || count(*)::text FROM tool_profiles tp INNER JOIN bound_profiles bp ON bp.profile_id = tp.id WHERE tp.company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(tp.id::text || ':' || tp.status || ':' || coalesce(tp.profile_key, '') || ':' || coalesce(tp.metadata::text, '') || ':' || (mb.profile_id IS NOT NULL)::text, ',' ORDER BY tp.id)), '') FROM tool_profiles tp LEFT JOIN any_bound_profiles mb ON mb.profile_id = tp.id WHERE tp.company_id = ${params.companyId}::uuid AND (tp.profile_key LIKE 'app:%' OR tp.metadata->>'source' = 'connection_intent')) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM bound_profile_entries) || '|' || (SELECT coalesce(md5(string_agg(connection_id::text || ':' || target_type || ':' || target_id, ',' ORDER BY id)), '') || ':' || count(*)::text FROM tool_connection_installs WHERE company_id = ${params.companyId}::uuid AND ${bindingAppliesToAgent}) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_catalog_entries WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_mcp_gateways WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_applications WHERE company_id = ${params.companyId}::uuid) AS tool_auth_policies_rev,
+        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM relevant_profile_bindings) AS tool_profile_bindings_rev,
+        CASE
+          WHEN ${priorToolPoliciesWm}::text IS NOT NULL AND ${priorToolPoliciesDigest}::text IS NOT NULL AND (SELECT wm FROM tool_policies_wm) = ${priorToolPoliciesWm}::text
+            THEN ${priorToolPoliciesDigest}::text
+          ELSE (SELECT ${heavy.toolPoliciesDigestExpr} FROM tool_policies WHERE company_id = ${params.companyId}::uuid)
+        END || '|' || (SELECT coalesce(md5(string_agg(tp.id::text || ':' || tp.status || ':' || tp.default_action || ':' || coalesce(tp.profile_key, '') || ':' || coalesce(tp.metadata::text, ''), ',' ORDER BY tp.id)), '') || ':' || count(*)::text FROM tool_profiles tp INNER JOIN bound_profiles bp ON bp.profile_id = tp.id WHERE tp.company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(tp.id::text || ':' || tp.status || ':' || coalesce(tp.profile_key, '') || ':' || coalesce(tp.metadata::text, '') || ':' || (mb.profile_id IS NOT NULL)::text, ',' ORDER BY tp.id)), '') FROM tool_profiles tp LEFT JOIN any_bound_profiles mb ON mb.profile_id = tp.id WHERE tp.company_id = ${params.companyId}::uuid AND tp.profile_key NOT LIKE 'native:%' AND (tp.profile_key LIKE 'app:%' OR tp.metadata->>'source' = 'connection_intent')) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM bound_profile_entries) || '|' || (SELECT coalesce(md5(string_agg(connection_id::text || ':' || target_type || ':' || target_id, ',' ORDER BY id)), '') || ':' || count(*)::text FROM agent_connection_installs) || '|' || CASE
+          WHEN ${priorToolCatalogEntriesWm}::text IS NOT NULL AND ${priorToolCatalogEntriesDigest}::text IS NOT NULL AND (SELECT wm FROM tool_catalog_entries_wm) = ${priorToolCatalogEntriesWm}::text
+            THEN ${priorToolCatalogEntriesDigest}::text
+          ELSE (SELECT ${heavy.toolCatalogEntriesDigestExpr} FROM tool_catalog_entries tce WHERE tce.company_id = ${params.companyId}::uuid AND tce.connection_id IN (SELECT id FROM relevant_tool_connections))
+        END || '|' || (SELECT coalesce(md5(string_agg(g.id::text || ':' || g.profile_id::text || ':' || g.status || ':' || g.name || ':' || g.slug || ':' || g.default_profile_mode || ':' || coalesce(g.archived_at::text, '') || ':' || coalesce(g.agent_id::text, '') || ':' || coalesce(g.project_id::text, '') || ':' || coalesce(g.issue_id::text, ''), ',' ORDER BY g.id)), '') || ':' || count(*)::text FROM relevant_mcp_gateways g) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_applications WHERE company_id = ${params.companyId}::uuid) AS tool_auth_policies_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_mcp_skills WHERE company_id = ${params.companyId}::uuid) AS tool_mcp_skills_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text || ':' || coalesce(md5(string_agg(principal_type || ':' || principal_id || ':' || status || ':' || coalesce(membership_role, ''), ',' ORDER BY id)), '') FROM company_memberships WHERE company_id = ${params.companyId}::uuid) AS company_memberships_rev,
-        (SELECT coalesce(md5(string_agg(id::text || ':' || coalesce(connection_id::text, '') || ':' || coalesce(provider, '') || ':' || coalesce(status, '') || ':' || coalesce(assigned_agent_id::text, '') || ':' || coalesce(sponsor_user_id, '') || ':' || coalesce(publication_mode, '') || ':' || coalesce(external_execution_policy, '') || ':' || coalesce(communication_instructions, '') || ':' || coalesce(execution_defaults::text, ''), ',' ORDER BY id)), '') || ':' || count(*)::text FROM chat_endpoints WHERE company_id = ${params.companyId}::uuid AND assigned_agent_id = ${params.agentId}::uuid) AS chat_endpoints_rev,
+        (SELECT coalesce(md5(string_agg(id::text || ':' || coalesce(connection_id::text, '') || ':' || coalesce(provider, '') || ':' || coalesce(status, '') || ':' || coalesce(assigned_agent_id::text, '') || ':' || coalesce(sponsor_user_id, '') || ':' || coalesce(publication_mode, '') || ':' || coalesce(external_execution_policy, '') || ':' || coalesce(communication_instructions, '') || ':' || coalesce(execution_defaults::text, ''), ',' ORDER BY id)), '') || ':' || count(*)::text FROM company_chat_endpoints WHERE assigned_agent_id = ${params.agentId}::uuid) AS chat_endpoints_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || coalesce(max(revision_id::text), '') || ':' || count(*)::text FROM agent_instruction_heads WHERE agent_id = ${params.agentId}::uuid AND company_id = ${params.companyId}::uuid) AS instruction_head_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM instance_settings) AS instance_settings_rev,
-        (SELECT coalesce(project_id::text, '') || ':' || coalesce(work_mode, '') || ':' || coalesce(assignee_agent_id::text, '') || ':' || coalesce(md5(coalesce(description, '')), '') || ':' || coalesce(md5(coalesce(assignee_adapter_overrides::text, '')), '') FROM issues WHERE id = ${params.issueId}::uuid AND company_id = ${params.companyId}::uuid) AS issue_config_rev,
+        (SELECT issue_config_rev FROM issue_row) AS issue_config_rev,
         (SELECT coalesce(revision::text, '') || ':' || coalesce(enabled::text, '') || ':' || coalesce(updated_at::text, '') FROM company_observability WHERE company_id = ${params.companyId}::uuid) AS observability_rev,
         (SELECT count(*)::text || ':' || coalesce(max(model_context_updated_at)::text, '') FROM tool_mcp_app_views WHERE company_id = ${params.companyId}::uuid AND issue_id = ${params.issueId}::uuid) AS mcp_app_views_rev,
         ${environmentExpr} AS environment_rev,
@@ -447,6 +553,8 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
       companySecrets: asString(row.company_secrets_wm),
       toolConnections: asString(row.tool_connections_wm),
       connectionGrants: asString(row.connection_grants_wm),
+      toolPolicies: asString(row.tool_policies_wm),
+      toolCatalogEntries: asString(row.tool_catalog_entries_wm),
     };
 
     const fingerprint: WarmTurnPrepareRevisionFingerprint = {
@@ -674,7 +782,15 @@ export class WarmTurnPrepareCache {
     const changedFields = diffFingerprints(entry.fingerprint, validation.fingerprint);
     if (changedFields.length > 0) {
       this.entries.delete(formatted);
-      return { hit: false, reason: "fingerprint_changed", changedFields };
+      const subParts = changedFields.includes("toolAuthPoliciesRev")
+        ? diffToolAuthPoliciesSubParts(entry.fingerprint.toolAuthPoliciesRev, validation.fingerprint.toolAuthPoliciesRev)
+        : [];
+      return {
+        hit: false,
+        reason: "fingerprint_changed",
+        changedFields,
+        ...(subParts.length > 0 ? { detail: `toolAuthPoliciesRev:${subParts.join(",")}` } : {}),
+      };
     }
     // A cached configuration outlives a single preparation. A lost or
     // damaged bundle must go through authorized selection and publication again.
@@ -825,7 +941,13 @@ export function resolveWarmPrepareCacheStoreSkipReason(
     };
   }
   if (afterFp.wakeCommentSkillMentions > 0) return { reason: "wake_comment_skill_mentions" };
-  return { reason: "before_after_fingerprint_changed" };
+  const subParts = beforeFp.fingerprint.toolAuthPoliciesRev !== afterFp.fingerprint.toolAuthPoliciesRev
+    ? diffToolAuthPoliciesSubParts(beforeFp.fingerprint.toolAuthPoliciesRev, afterFp.fingerprint.toolAuthPoliciesRev)
+    : [];
+  return {
+    reason: "before_after_fingerprint_changed",
+    ...(subParts.length > 0 ? { detail: `toolAuthPoliciesRev:${subParts.join(",")}` } : {}),
+  };
 }
 
 export function recordWarmPrepareCacheStoreTelemetry(params: {
