@@ -7,6 +7,7 @@ import {
   companies,
   createDb,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  heartbeatRunEvents,
   heartbeatRuns,
   issueAttachments,
   issueRecoveryActions,
@@ -30,7 +31,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { captureClientQueries } from "./helpers/query-plan.js";
+import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 
@@ -541,5 +542,145 @@ describe.skipIf(!support.supported)("R28 attention presentation, recovery lane, 
     expect(workProductQueries.length).toBeGreaterThanOrEqual(2);
     expect(res.queueRows.some((row) => row.key === "prs" && row.sourceId === firstChunkIssueId)).toBe(true);
     expect(res.queueRows.some((row) => row.key === "prs" && row.sourceId === secondChunkIssueId)).toBe(true);
+  });
+
+  it("attentionRunHistoryQuery uses index-ordered top-100 without Sort or context_snapshot TOAST reads under generic plans", async () => {
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Native History Toast Issue",
+      identifier: "R28-50",
+      status: "in_progress",
+    });
+
+    const incompressibleBlob = Array.from({ length: 16_000 }, (_, i) => ((i * 2654435761) >>> 0).toString(16).padStart(8, "0")).join("");
+    const baseTime = new Date("2025-02-10T00:00:00.000Z").getTime();
+    const historyRuns = Array.from({ length: 120 }, (_, idx) => ({
+      id: randomUUID(),
+      companyId,
+      agentId,
+      nativeIssueId: issueId,
+      status: idx % 5 === 0 ? "cancelled" : "failed",
+      errorCode: idx % 5 === 0 ? "provider_limit_wait" : "adapter_failed",
+      contextSnapshot: idx >= 80 ? { blob: incompressibleBlob } : {},
+      createdAt: new Date(baseTime + idx * 1_000),
+      updatedAt: new Date(baseTime + idx * 1_000),
+    }));
+    const toastedRunIds = historyRuns.slice(80).map((r) => r.id);
+    await db.insert(heartbeatRuns).values([
+      ...historyRuns,
+      ...Array.from({ length: 400 }, (_, idx) => ({
+        id: randomUUID(),
+        companyId,
+        agentId,
+        nativeIssueId: issueId,
+        status: "succeeded",
+        createdAt: new Date(baseTime - (idx + 1) * 1_000),
+        updatedAt: new Date(baseTime - (idx + 1) * 1_000),
+      })),
+    ]);
+    await db.$client.unsafe("ANALYZE heartbeat_runs");
+    await db.$client.unsafe("ANALYZE issues");
+
+    const query = attentionRunHistoryQuery(db, companyId, sql`true`);
+    const compiled = query.toSQL();
+    expect(compiled.sql.toLowerCase()).toContain("limit 100");
+    expect(compiled.sql.toLowerCase()).toContain("lateral (");
+
+    const planDb = createDb(database.connectionString, { maxConnections: 1 });
+    try {
+      const planNodes = await explainGenericPlan(planDb, { query: compiled.sql, params: compiled.params }, { disableSeqScan: true });
+      expect(planNodes.map((n) => ({ type: n.type, index: n.index, sortKey: n.sortKey }))).toContainEqual(
+        expect.objectContaining({ index: "heartbeat_runs_attention_history_idx" }),
+      );
+      expect(planNodes.filter((n) => (n.type === "Sort" || n.type === "Incremental Sort") && n.sortKey?.some((k) => k.includes("heartbeat_runs.created_at")))).toEqual([]);
+    } finally {
+      await planDb.$client.end();
+    }
+
+    const measureBuffers = async (queryText: string, params: unknown[]) => {
+      const explainRows = (await db.$client.unsafe(
+        `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${queryText}`,
+        params as never[],
+      )) as Array<{ "QUERY PLAN": Array<{ Plan: { "Shared Hit Blocks"?: number; "Shared Read Blocks"?: number } }> }>;
+      const rootPlan = explainRows[0]!["QUERY PLAN"][0]!.Plan;
+      return (rootPlan["Shared Hit Blocks"] ?? 0) + (rootPlan["Shared Read Blocks"] ?? 0);
+    };
+
+    const totalBuffers = await measureBuffers(compiled.sql, compiled.params);
+    const detoastBuffers = await measureBuffers(
+      `SELECT count(context_snapshot ->> 'taskId') FROM heartbeat_runs WHERE id = ANY($1::uuid[])`,
+      [toastedRunIds],
+    );
+    expect(totalBuffers).toBeLessThan(600);
+    expect(detoastBuffers - totalBuffers).toBeGreaterThanOrEqual(300);
+
+    const rows = await attentionRunHistory(db, companyId, sql`true`);
+    expect(rows.length).toBe(100);
+    const returnedIds = new Set(rows.map((r) => r.runId));
+    for (const id of toastedRunIds) expect(returnedIds.has(id)).toBe(true);
+  });
+
+  it("loadFailedRunLane skips newer-run probes for exhausted runs already suppressed by active provider holdRuns", async () => {
+    const holdIssueId = randomUUID();
+    const holdRunId = randomUUID();
+    const at = new Date("2025-02-15T00:00:00.000Z");
+    await db.insert(issues).values({
+      id: holdIssueId,
+      companyId,
+      title: "Provider Hold Issue",
+      identifier: "R28-60",
+      status: "in_progress",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: holdRunId,
+      companyId,
+      agentId,
+      nativeIssueId: holdIssueId,
+      status: "failed",
+      errorCode: "native_provider_usage_limit",
+      createdAt: at,
+      updatedAt: at,
+      finishedAt: at,
+    });
+    await db.insert(heartbeatRunEvents).values({
+      companyId,
+      agentId,
+      runId: holdRunId,
+      seq: 1,
+      eventType: "lifecycle",
+      message: "Bounded retry exhausted after 4 scheduled attempts",
+    });
+    await db.insert(issueRecoveryActions).values({
+      companyId,
+      sourceIssueId: holdIssueId,
+      kind: "execution_recovery",
+      status: "active",
+      ownerType: "board",
+      cause: "native_provider_usage_limit",
+      fingerprint: `hold-skip:${holdRunId}`,
+      nextAction: "Paperclip will retry this task automatically after quota resets.",
+      evidence: { runId: holdRunId, providerLimitResetAt: "2099-01-01T00:00:00.000Z" },
+    });
+
+    const { result, queries } = await captureClientQueries(db, () =>
+      loadAttentionSourceLanes({
+        readDb: db,
+        companyId,
+        readCondition: sql<boolean>`true`,
+        dismissals: new Map(),
+        timing: createAttentionReadTiming(),
+        summaryOnly: true,
+        countsOnly: true,
+        includeQueues: false,
+        includeApprovals: false,
+        includeAllSources: true,
+        includeJoins: false,
+        openDecisionLimit: 10,
+      }),
+    );
+    expect(result.survivingFailedRows.some((r) => r.id === holdRunId)).toBe(false);
+    expect(queries.some((q) => q.query.includes("cross join lateral"))).toBe(false);
   });
 });

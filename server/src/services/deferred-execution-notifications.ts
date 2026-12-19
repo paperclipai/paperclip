@@ -53,18 +53,45 @@ export async function notifyTaskRetrySettlement(tx: object, scope: DeferredExecu
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.taskRetryReceiptSettlement, hint(scope));
 }
 
+const PENDING_PREPARATION_CONTINUATION_NEGATIVE_TTL_MS = 10_000;
+const MAX_NEGATIVE_CACHE_ENTRIES = 512;
+const emptyPreparationContinuationUntil = new Map<string, number>();
+
+export function invalidatePendingPreparationContinuationCache(companyId?: string) {
+  if (!companyId) {
+    emptyPreparationContinuationUntil.clear();
+    return;
+  }
+  emptyPreparationContinuationUntil.delete(companyId);
+  emptyPreparationContinuationUntil.delete("*");
+}
+
 export async function notifyDeferredExecutionEligibility(tx: object, scope?: { companyId: string }) {
   // Only an actual continuation obligation may wake this passive worker.
   // Empty eligibility hints during idle drain must not keep maintenance active.
-  const pending = await (tx as Pick<Db, "execute">).execute<{ pendingPreparationContinuation: boolean }>(sql`
-    select exists (select 1 from issue_recovery_actions
-      where evidence ? 'systemRecovery' and evidence#>>'{systemRecovery,state}' = 'complete'
-        and evidence->>'bootstrapPreparationSettledAt' is not null
-        and coalesce(evidence->>'bootstrapPreparationContinuation', 'pending') in ('pending', 'deferred')
-        ${scope ? sql`and company_id = ${scope.companyId}::uuid` : sql``}
-    ) as "pendingPreparationContinuation"`);
-  if (pending[0]?.pendingPreparationContinuation === true)
-    await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery, scope ? JSON.stringify({ companyId: scope.companyId }) : "*");
+  // Avoid scanning issue_recovery_actions on every hot write when a company
+  // recently had no pending interrupted-preparation continuations.
+  const cacheKey = scope?.companyId ?? "*";
+  const now = Date.now();
+  const cachedEmptyUntil = emptyPreparationContinuationUntil.get(cacheKey);
+  if (cachedEmptyUntil === undefined || now >= cachedEmptyUntil) {
+    const pending = await (tx as Pick<Db, "execute">).execute<{ pendingPreparationContinuation: boolean }>(sql`
+      select exists (select 1 from issue_recovery_actions
+        where evidence ? 'systemRecovery' and evidence#>>'{systemRecovery,state}' = 'complete'
+          and evidence->>'bootstrapPreparationSettledAt' is not null
+          and coalesce(evidence->>'bootstrapPreparationContinuation', 'pending') in ('pending', 'deferred')
+          ${scope ? sql`and company_id = ${scope.companyId}::uuid` : sql``}
+      ) as "pendingPreparationContinuation"`);
+    if (pending[0]?.pendingPreparationContinuation === true) {
+      emptyPreparationContinuationUntil.delete(cacheKey);
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery, scope ? JSON.stringify({ companyId: scope.companyId }) : "*");
+    } else {
+      if (emptyPreparationContinuationUntil.size >= MAX_NEGATIVE_CACHE_ENTRIES) {
+        emptyPreparationContinuationUntil.clear();
+      }
+      emptyPreparationContinuationUntil.set(cacheKey, now + PENDING_PREPARATION_CONTINUATION_NEGATIVE_TTL_MS);
+    }
+  }
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeProcessSessions, scope ? JSON.stringify({ companyId: scope.companyId }) : "*");
   if (scope) {
     await notifyDeferredExecutionWork(tx, scope);

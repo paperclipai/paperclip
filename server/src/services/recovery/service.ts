@@ -1346,11 +1346,11 @@ export function recoveryService(
           and(
             eq(agentWakeupRequests.companyId, companyId),
             or(
-              eq(agentWakeupRequests.status, "deferred_issue_execution"),
+              sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
               and(
                 eq(agentWakeupRequests.requestedByActorType, "system"),
                 eq(agentWakeupRequests.requestedByActorId, NATIVE_STATUS_COMMITTER_ACTOR_ID),
-                inArray(agentWakeupRequests.status, ["queued", "claimed"]),
+                sql`${agentWakeupRequests.status} IN ('queued', 'claimed')`,
                 isNull(agentWakeupRequests.runId),
               ),
             ),
@@ -1373,9 +1373,9 @@ export function recoveryService(
             eq(nativeRunFinalizations.issueId, issueId),
             isNull(nativeRunFinalizations.resultId),
             agentId ? eq(heartbeatRuns.agentId, agentId) : sql`true`,
-            // A person's Retry or message already replaced this stopped run;
-            // the run it admitted owns the task, not this leftover state.
-            sql`not (coalesce(${nativeRunFinalizations.failureDetail}->>'replacementDenied', '') = 'explicit_user_continuation'
+            // A continuation or reconciliation already replaced this stopped run;
+            // the replacement owns the task, not this leftover state.
+            sql`not (coalesce(${nativeRunFinalizations.failureDetail}->>'replacementDenied', '') <> ''
               and ${heartbeatRuns.status} in ('failed', 'cancelled', 'timed_out', 'interrupted', 'succeeded'))`,
             or(
               inArray(nativeRunFinalizations.recoveryState, [
@@ -2121,7 +2121,7 @@ export function recoveryService(
       .where(
         and(
           eq(agentWakeupRequests.companyId, companyId),
-          eq(agentWakeupRequests.status, "queued"),
+          sql`${agentWakeupRequests.status} = 'queued'`,
           sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
           agentId ? eq(agentWakeupRequests.agentId, agentId) : sql`true`,
         ),

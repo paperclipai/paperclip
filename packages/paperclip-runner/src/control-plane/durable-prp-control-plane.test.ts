@@ -468,6 +468,49 @@ it("evicts paired settled semantic_tool.input events, does not repeat compacted 
   }
 });
 
+it("settles every orphaned source tool input even when settling compacts a full command journal", async () => {
+  // Queuing the first interrupted result compacts the oldest settled command and
+  // its paired input event. That splice must not make the next orphan skip.
+  const root = mkdtempSync(resolve(tmpdir(), "runner-orphan-source-full-journal-"));
+  const correlation = { runId: identity.runId, normalizedSessionId: identity.normalizedSessionId, turnId: identity.turnId, itemId: identity.itemId };
+  const toolCommandId = (callId: string) => `command_tool_${createHash("sha256").update(`${identity.runId}\0${callId}`).digest("hex").slice(0, 32)}`;
+  const eventId = (sourceSeq: number) => `${identity.runnerInstanceId}:${identity.runId}:${sourceSeq}`;
+  const event = (sourceSeq: number, eventType: string, payload: Record<string, unknown>) => ({
+    sourceSeq, sourceEventId: eventId(sourceSeq), eventType, priority: 0, deliveryCount: 1, logicalEffectCount: 1,
+    envelope: { payload: { runId: identity.runId, normalizedSessionId: identity.normalizedSessionId,
+      sourceEventId: eventId(sourceSeq), eventType, itemId: identity.itemId, payload } },
+  });
+  const input = (sourceSeq: number, callId: string) =>
+    event(sourceSeq, "semantic_tool.input", { semantic_tool: { callId, operationId: "search_api", input: { query: callId }, correlation } });
+  writePreviousReleaseUncompactedState(
+    root,
+    [
+      { type: "semantic_tool.result", commandId: toolCommandId("call-answered"), payload: { callId: "call-answered", operationId: "search_api",
+        sourceEventId: eventId(1), sourceEventType: "semantic_tool.input", correlation, input: { query: "call-answered" }, result: { ok: true }, isError: false } },
+      ...Array.from({ length: 499 }, (_, index) => ({ type: "session.snapshot", commandId: `cmd_fill_${index + 1}` })),
+    ],
+    {
+      committedEvents: [input(1, "call-answered"), input(2, "call-orphan-1"), input(3, "call-orphan-2"),
+        event(4, "turn.completed", {})],
+      ackedSourceSeq: 4,
+    },
+  );
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest,
+    authorityRunId: "00000000-0000-4000-8000-000000000002" });
+  try {
+    expect(core.semanticToolResultsSettled()).toBe(false);
+    const queued = await core.settleOrphanedSourceToolInputs();
+    expect(queued).toEqual([toolCommandId("call-orphan-1"), toolCommandId("call-orphan-2")]);
+    // The first result compacted the answered call and its input.
+    expect(core.store.state.committedEvents.some(saved => saved.sourceEventId === eventId(1))).toBe(false);
+    expect(core.store.state.commands).toHaveLength(500);
+    for (const commandId of queued) {
+      expect(core.getCommand(commandId)).toMatchObject({ type: "semantic_tool.result", payload: { isError: true } });
+      expect(JSON.stringify(core.getCommand(commandId)?.payload.result)).toContain(TOOL_CALLBACK_INTERRUPTED_CODE);
+    }
+  } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+});
+
 it("resets command compaction state when rotating run identity", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "runner-compact-rotate-"));
   writePreviousReleaseUncompactedState(

@@ -14,6 +14,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ConnectivityProvider, createConnectivityStore } from "@/lib/connectivity";
 import { INITIAL_TRANSCRIPT_REVEAL_BUDGET_MS, TaskChatThread } from "./TaskChatThread";
+import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
 import { STARTUP_LABEL_SHOW_DELAY_MS, startupLabelHoldMs } from "./task-chat/run-startup-stage";
 import { IssueChatThread } from "./IssueChatThread";
 import { TaskChatAgentIdentity, TaskTranscriptAgents } from "./task-chat/TaskChatBubble";
@@ -35,6 +36,7 @@ import type { HeartbeatRun } from "@paperclipai/shared";
 import { waitForStoppedRuns } from "@/lib/wait-for-stopped-runs";
 import { ApiError } from "@/api/api-error";
 import * as runAnswerVisibility from "@/lib/run-answer-visibility";
+import * as refresh from "@/lib/ui-refresh";
 
 const transcriptState = vi.hoisted(() => ({
   transcriptByRun: new Map(),
@@ -4580,6 +4582,26 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
   const props = { conversationMode, issueId: "issue-1", currentUserId: "user-board", onAdd: async () => {}, onSubmitInteractionAnswers: vi.fn() };
   const takeover = () => container.querySelector('[data-testid="task-chat-composer-takeover"]');
   const pendingIndicator = () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-pending-input-indicator"]');
+  it("keeps the paused agent action in the dock with an open question", () => {
+    vi.spyOn(refresh, "uiRefresh", "get").mockReturnValue(true);
+    const agent = { id: "agent", name: "Assistant", status: "paused", pauseReason: "manual" } as Agent;
+    const onResume = vi.fn();
+    render(<TaskChatThread
+      {...props}
+      comments={[]}
+      interactions={[newer]}
+      agentMap={new Map([[agent.id, agent]])}
+      currentAssigneeValue={`agent:${agent.id}`}
+      onResumeAssignee={onResume}
+    />);
+    const dock = takeover()?.closest('[data-testid="task-chat-composer-dock"]');
+    expect(dock).toBeTruthy();
+    const resume = dock!.querySelector<HTMLButtonElement>('[data-testid="issue-assignee-paused-resume"]');
+    expect(resume).not.toBeNull();
+    act(() => resume!.click());
+    expect(onResume).toHaveBeenCalledOnce();
+  });
+
   it.each([false, true])("removes an old plan approval as soon as the newer document arrives (coordinator=%s)", coordinator => {
     const review = planReviewInteraction();
     planState.data = planDocument();
@@ -7130,6 +7152,149 @@ it("keeps each consecutive native runner turn's progress commentary on its own r
 
 describe("fast-response causal ordering and queued-tray visibility", () => {
   const ponytail = { id: "agent-ponytail", name: "Ponytail", urlKey: "ponytail", icon: null } as unknown as Agent;
+
+  function exchange() {
+    const run = nativeRunningRun();
+    const prompt = { ...createLongThreadComments()[0], consumedByRunId: run.id, body: "Can we simplify storage?" };
+    const receipt = { ...createLongThreadComments()[1], authorType: "agent" as const, authorUserId: null,
+      authorAgentId: run.agentId, origin: "fast_response" as const, fastResponseSourceCommentId: prompt.id,
+      id: "receipt", body: "I’ll review the proposal." };
+    const finishedAt = "2026-08-25T18:00:04.000Z";
+    const answer = { ...receipt, id: "answer", body: "One store is enough.", origin: "comment" as const,
+      fastResponseSourceCommentId: undefined, runId: run.id, createdByRunId: run.id, createdAt: new Date(finishedAt) };
+    const linked = { ...run, runId: run.id, finishedAt, status: "succeeded" };
+    const props = { issueId: prompt.issueId, onAdd: async () => {}, onVote: vi.fn(),
+      agentMap: new Map([[run.agentId, { id: run.agentId, name: run.agentName } as Agent]]) };
+    return { run, linked, prompt, receipt, answer, props };
+  }
+
+  it.each([true, false])("continues the fast reply through streaming, save and reload with activity last (streamlined=%s)", async (streamlined) => {
+    streamlinedState.enabled = streamlined;
+    const { run, linked, prompt, receipt, answer, props } = exchange();
+    const progress = assistantEntry(run.startedAt, "Inspecting storage.", "progress");
+    const final = assistantEntry(linked.finishedAt, answer.body, "final");
+    const comments = [prompt, receipt];
+    const expectOneReply = () => {
+      expect(container.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(1);
+      expect(container.querySelectorAll('[data-testid="task-chat-bubble-actions"]')).toHaveLength(1);
+      expect(container.querySelectorAll('[aria-label="Message details"]')).toHaveLength(1);
+      expect(container.querySelector("#comment-receipt")?.textContent).toContain(receipt.body);
+      const text = container.textContent!;
+      expect(text.split(receipt.body)).toHaveLength(2);
+      expect(text.split(answer.body)).toHaveLength(2);
+      expect(text.indexOf(receipt.body)).toBeLessThan(text.indexOf(answer.body));
+      expect(text.indexOf(answer.body)).toBeLessThan(text.indexOf("Activity"));
+    };
+    nativeTranscriptState.transcriptByRun.set(run.id, [progress]);
+    render(<TaskChatThread {...props} comments={comments} activeRun={run} />);
+    expect(container.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(1);
+    expect(container.querySelector('#comment-receipt button')).toBeNull();
+    expect(container.textContent).toContain(progress.text);
+    nativeTranscriptState.transcriptByRun.set(run.id, [progress, final]);
+    render(<TaskChatThread {...props} comments={comments} activeRun={run} />);
+    expectOneReply();
+    for (const key of [undefined, "reload"]) {
+      render(<TaskChatThread key={key} {...props} comments={[...comments, answer]} linkedRuns={[linked]} />);
+      await settleThreadLayout();
+      expectOneReply();
+      expect(container.querySelector('#comment-answer [aria-label="Helpful"]')).not.toBeNull();
+      expandWorkedRow();
+      const text = container.textContent!;
+      expect(text.indexOf(answer.body)).toBeLessThan(text.indexOf(progress.text));
+    }
+  });
+
+  it("keeps progress and final comments together with the work below the last answer", async () => {
+    const { run, linked, prompt, receipt, answer, props } = exchange();
+    const draft = { ...answer, id: "draft", body: "Draft proposal.", createdAt: new Date(answer.createdAt.getTime() - 1000) };
+    nativeTranscriptState.transcriptByRun.set(run.id, [
+      assistantEntry(run.startedAt, "Inspecting storage.", "progress"),
+      assistantEntry(linked.finishedAt, answer.body, "final"),
+    ]);
+    render(<TaskChatThread {...props} comments={[prompt, receipt, draft, answer]} linkedRuns={[linked]} />);
+    await settleThreadLayout();
+    expect(container.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(1);
+    expect(container.querySelectorAll('[data-testid="task-chat-bubble-actions"]')).toHaveLength(1);
+    expect(container.querySelector('#comment-answer [aria-label="Helpful"]')).not.toBeNull();
+    expect(container.querySelector('#comment-answer [aria-label="Message details"]')).not.toBeNull();
+    expect(container.textContent).toContain(draft.body);
+    expect(container.textContent!.indexOf("Activity")).toBeGreaterThan(container.textContent!.indexOf(answer.body));
+  });
+
+  it("summarizes checks instead of showing a placeholder tool name in the preview", () => {
+    const at = "2026-08-25T18:00:04Z";
+    for (const name of [null, "tool", "Unnamed tool", "acp_tool"]) {
+      const tool = { at, name, kind: "tool" as const };
+      expect(compactWorkLabel([tool, { at, name: null, kind: "check" }])).toBe("Ran checks");
+      expect(compactWorkLabel([tool])).toBe("Activity");
+    }
+    expect(compactWorkLabel([{ at, name: "register_deliverable", kind: "tool" }])).toBe("Register deliverable");
+  });
+
+  it("places explicit legacy final output above the activity as it arrives", () => {
+    const { run, linked, prompt, receipt, answer, props } = exchange();
+    transcriptState.transcriptByRun.set(run.id, [
+      assistantEntry(run.startedAt, "Inspecting storage.", "progress"),
+      assistantEntry(linked.finishedAt, answer.body, "final"),
+    ]);
+    renderThread({ ...props, comments: [prompt, receipt],
+      activeRun: { ...run, runtimeMode: "legacy", adapterType: "codex_local" } });
+    expect(container.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(1);
+    expect(container.textContent).toContain(answer.body);
+    expect(container.textContent!.indexOf(answer.body)).toBeLessThan(container.textContent!.indexOf("Activity"));
+  });
+
+  it("keeps a transcript-only answer above its activity until the saved comment arrives", () => {
+    const { run, linked, prompt, receipt, answer, props } = exchange();
+    nativeTranscriptState.transcriptByRun.set(run.id, [
+      assistantEntry(run.startedAt, "Inspecting storage.", "progress"),
+      assistantEntry(linked.finishedAt, answer.body, "final"),
+    ]);
+    renderThread({ ...props, comments: [prompt, receipt], linkedRuns: [linked] });
+    expect(container.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(1);
+    expect(container.textContent).toContain(answer.body);
+    expect(container.textContent!.indexOf(answer.body)).toBeLessThan(container.textContent!.indexOf("Activity"));
+  });
+
+  it("votes on the saved answer and copies the entire reply", async () => {
+    const { prompt, receipt, answer, props } = exchange();
+    const clipboard = await import("@/lib/clipboard");
+    const write = vi.spyOn(clipboard, "copyTextToClipboard").mockResolvedValue(undefined);
+    renderThread({ ...props, comments: [prompt, receipt, answer], feedbackDataSharingPreference: "not_allowed" });
+    expect(container.querySelector('#comment-answer [aria-label="Message details"]')).not.toBeNull();
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('#comment-answer [aria-label="Copy message"]')!.click();
+      container.querySelector<HTMLButtonElement>('#comment-answer [aria-label="Helpful"]')!.click();
+    });
+    expect(write).toHaveBeenCalledExactlyOnceWith(`${receipt.body}\n\n${answer.body}`);
+    expect(props.onVote).toHaveBeenCalledExactlyOnceWith(answer.id, "up", {});
+  });
+
+  it("keeps the acknowledgement when the run stops without an answer", () => {
+    const { linked, prompt, receipt, props } = exchange();
+    renderThread({ ...props, comments: [prompt, receipt],
+      linkedRuns: [{ ...linked, status: "cancelled" }] });
+    expect(container.querySelector("#comment-receipt")?.textContent).toContain(receipt.body);
+    expect(container.querySelector('#comment-receipt [aria-label="Message details"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-final-response"]')).toBeNull();
+  });
+
+  it("leaves another run, author, intervening message or relay separate", () => {
+    const { prompt, receipt, answer, props } = exchange();
+    for (const following of [
+      [{ ...answer, runId: "other", createdByRunId: "other" }],
+      [{ ...answer, authorAgentId: "other" }],
+      [{ ...prompt, id: "new", createdAt: new Date("2026-08-16") }, answer],
+      [{ ...answer, metadata: { version: 1 as const, sections: [],
+        chatMessage: { sourceTaskIdentifier: "OTHER-1", sourceTaskId: "other", sourceRunId: "relay", contentHash: "hash" },
+      } }],
+    ]) {
+      renderThread({ ...props, comments: [prompt, receipt, ...following] });
+      expect(container.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(2);
+      expect(container.querySelector('#comment-receipt [aria-label="Helpful"]')).toBeNull();
+      expect(container.querySelector('#comment-receipt [aria-label="Message details"]')).not.toBeNull();
+    }
+  });
 
   it("keeps fast-response receipts directly after their source comment and ahead of the run turn even when the source comment anchors later at run start or drains after a previous turn", () => {
     nativeTranscriptState.transcriptByRun.set("run-spell", [

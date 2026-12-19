@@ -928,7 +928,8 @@ function isInitialOpenFreshSkippableQuery(
     // returns, stale reads (>= INITIAL_HEALTHY_OPEN_FRESH_MS), and restored
     // reads still reconcile.
     startsWithQueryKey(queryKey, ["audit", companyId]) ||
-    startsWithQueryKey(queryKey, ["artifacts", companyId])
+    startsWithQueryKey(queryKey, ["artifacts", companyId]) ||
+    (queryKey[0] === "records" && queryKey[1] === companyId && (queryKey[2] === "databases" || queryKey[2] === "database" || queryKey[2] === "query" || queryKey[2] === "list"))
   );
 }
 

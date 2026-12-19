@@ -1108,7 +1108,7 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
     listInProgress: async (db, limit, offset) => {
       const rows = await db.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId,
         runId: agentWakeupRequests.runId, updatedAt: agentWakeupRequests.updatedAt }).from(agentWakeupRequests)
-        .where(eq(agentWakeupRequests.status, "claimed")).orderBy(asc(agentWakeupRequests.id)).limit(limit + 1).offset(offset);
+        .where(sql`${agentWakeupRequests.status} = 'claimed'`).orderBy(asc(agentWakeupRequests.id)).limit(limit + 1).offset(offset);
       const result = page(rows, limit);
       return { truncated: result.truncated, records: result.rows.map(row => ({
         recordId: row.id, companyId: row.companyId, runId: row.runId, issueId: null,
@@ -1214,7 +1214,7 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
         issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'`,
         trigger: sql<string | null>`${agentWakeupRequests.payload}->'executionWait'->>'trigger'`,
         updatedAt: agentWakeupRequests.updatedAt }).from(agentWakeupRequests)
-        .where(eq(agentWakeupRequests.status, "deferred_issue_execution")).orderBy(asc(agentWakeupRequests.id))
+        .where(sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`).orderBy(asc(agentWakeupRequests.id))
         .limit(limit + 1).offset(offset);
       const result = page(rows, limit);
       return { truncated: result.truncated, records: result.rows.map(row => ({

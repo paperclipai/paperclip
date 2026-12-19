@@ -10006,4 +10006,295 @@ describe("ACPX issue #26122 regressions", () => {
       vi.useRealTimers();
     }
   });
+
+  const testCompactionLoopGuard = () => {
+    let compactions = 0;
+    return {
+      observeEvent(event: { type: string; text?: string; stream?: string; messageId?: string | null }) {
+        if (event.type === "tool_call") { compactions = 0; return null; }
+        if (event.type !== "text_delta" || event.stream === "thought") return null;
+        const text = (event.text ?? "").trim();
+        if (!event.messageId && text === "Compacting...") {
+          compactions += 1;
+          return compactions >= 2 ? { code: "context_window_exhausted", message: "Context window full." } : null;
+        }
+        if (!event.messageId && text.startsWith("Compacting failed")) {
+          if (/aborted|529|overloaded/i.test(text)) {
+            compactions = Math.max(0, compactions - 1);
+            return null;
+          }
+          return { code: "context_window_exhausted", message: "Context window full." };
+        }
+        if (text && (event.messageId || text !== "Compacting completed.")) compactions = 0;
+        return null;
+      },
+      isExhaustedFailureMessage: (message: string | null | undefined) =>
+        typeof message === "string" && /prompt is too long/i.test(message),
+    };
+  };
+
+  it("breaks a Claude ACP compaction thrashing loop mid-turn and clears the persistent session", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const cancelSpy = vi.fn(async () => {});
+    const closeSpy = vi.fn(async () => {});
+    const execute = createAcpxEngineExecutor({
+      createCompactionLoopGuard: testCompactionLoopGuard,
+      createRuntime: () => ({
+        ...buildRuntime(),
+        close: closeSpy,
+        startTurn: () => ({
+          events: (async function* () {
+            yield { type: "text_delta", text: "Compacting...", tag: "agent_message_chunk" };
+            yield { type: "text_delta", text: "\n\nCompacting completed.", tag: "agent_message_chunk" };
+            yield { type: "text_delta", text: "Compacting...", tag: "agent_message_chunk" };
+          })(),
+          cancel: cancelSpy,
+          closeStream: async () => {},
+          result: Promise.resolve({ status: "cancelled", stopReason: "cancelled" }),
+        }),
+      }) as never,
+    });
+
+    const result = await execute({
+      runId: "claude-compaction-loop",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: { agent: "claude", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    } as never);
+
+    expect(cancelSpy).toHaveBeenCalled();
+    expect(result.errorCode).toBe("context_window_exhausted");
+    expect(result.clearSession).toBe(true);
+    expect(closeSpy).toHaveBeenCalledWith(expect.objectContaining({ discardPersistentState: true }));
+  });
+
+  it("clears the persistent session and classifies context_window_exhausted on Prompt is too long", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const closeSpy = vi.fn(async () => {});
+    const execute = createAcpxEngineExecutor({
+      createCompactionLoopGuard: testCompactionLoopGuard,
+      createRuntime: () => ({
+        ...buildRuntime(),
+        close: closeSpy,
+        startTurn: () => ({
+          events: (async function* () {})(),
+          cancel: async () => {},
+          result: Promise.resolve({
+            status: "completed",
+            stopReason: "end_turn",
+            _meta: {
+              jetbrains: {
+                air: {
+                  version: 1,
+                  sessionFailure: {
+                    severity: "error",
+                    category: "request",
+                    title: "Prompt is too long",
+                  },
+                },
+              },
+            },
+          }),
+        }),
+      }) as never,
+    });
+
+    const result = await execute({
+      runId: "claude-prompt-too-long",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: { agent: "claude", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    } as never);
+
+    expect(result.errorCode).toBe("context_window_exhausted");
+    expect(result.clearSession).toBe(true);
+    expect(closeSpy).toHaveBeenCalledWith(expect.objectContaining({ discardPersistentState: true }));
+  });
+
+  it("resets the Claude ACP compaction count after a transient compaction abort so a retried compaction succeeds", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const cancelSpy = vi.fn(async () => {});
+    const execute = createAcpxEngineExecutor({
+      createCompactionLoopGuard: testCompactionLoopGuard,
+      createRuntime: () => ({
+        ...buildRuntime(),
+        startTurn: () => ({
+          events: (async function* () {
+            yield { type: "text_delta", text: "Compacting...", tag: "agent_message_chunk" };
+            yield { type: "text_delta", text: "\n\nCompacting failed: aborted", tag: "agent_message_chunk" };
+            yield { type: "text_delta", text: "Compacting...", tag: "agent_message_chunk" };
+            yield { type: "text_delta", text: "\n\nCompacting completed.", tag: "agent_message_chunk" };
+            yield { type: "text_delta", text: "Completed after retry.", messageId: "m1", tag: "agent_message_chunk" };
+          })(),
+          cancel: cancelSpy,
+          result: Promise.resolve({ status: "completed", stopReason: "end_turn" }),
+        }),
+      }) as never,
+    });
+
+    const result = await execute({
+      runId: "claude-transient-compact-abort",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: { agent: "claude", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    } as never);
+
+    expect(cancelSpy).not.toHaveBeenCalled();
+    expect(result.exitCode).toBe(0);
+    expect(result.errorCode).toBeNull();
+  });
+
+  it("retries once in a fresh session when a resumed Claude ACP session exhausts context before tool work", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    let turnCount = 0;
+    const execute = createAcpxEngineExecutor({
+      createCompactionLoopGuard: testCompactionLoopGuard,
+      createRuntime: () => ({
+        ...buildRuntime(),
+        ensureSession: vi.fn(async (input: { sessionKey: string; resumeSessionId?: string }) => ({
+          sessionKey: input.sessionKey,
+          backendSessionId: input.resumeSessionId ?? (turnCount === 0 ? "old-session-1" : "fresh-session-2"),
+          agentSessionId: input.resumeSessionId ?? (turnCount === 0 ? "old-session-1" : "fresh-session-2"),
+          runtimeSessionName: input.sessionKey,
+        })),
+        startTurn: () => {
+          turnCount += 1;
+          if (turnCount === 1) {
+            return {
+              events: (async function* () {
+                yield { type: "text_delta", text: "Initial turn done.", messageId: "m1", tag: "agent_message_chunk" };
+              })(),
+              cancel: async () => {},
+              result: Promise.resolve({ status: "completed", stopReason: "end_turn" }),
+            };
+          }
+          if (turnCount === 2) {
+            return {
+              events: (async function* () {
+                yield { type: "text_delta", text: "Compacting...", tag: "agent_message_chunk" };
+                yield { type: "text_delta", text: "\n\nCompacting completed.", tag: "agent_message_chunk" };
+                yield { type: "text_delta", text: "Compacting...", tag: "agent_message_chunk" };
+              })(),
+              cancel: async () => {},
+              closeStream: async () => {},
+              result: Promise.resolve({ status: "cancelled", stopReason: "cancelled" }),
+            };
+          }
+          return {
+            events: (async function* () {
+              yield { type: "text_delta", text: "Fresh session succeeded.", messageId: "m2", tag: "agent_message_chunk" };
+            })(),
+            cancel: async () => {},
+            result: Promise.resolve({ status: "completed", stopReason: "end_turn" }),
+          };
+        },
+      }) as never,
+    });
+
+    const baseCtx = {
+      agent: { id: "agent-1", companyId: "company-1" },
+      config: { agent: "claude", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    };
+    const established = await execute({
+      ...baseCtx,
+      runId: "claude-establish-session",
+      runtime: {},
+    } as never);
+    expect(established.exitCode).toBe(0);
+
+    const resumed = await execute({
+      ...baseCtx,
+      runId: "claude-resume-overflow-retry",
+      runtime: {
+        sessionId: established.sessionId,
+        sessionParams: established.sessionParams,
+      },
+    } as never);
+
+    expect(turnCount).toBe(3);
+    expect(resumed.exitCode).toBe(0);
+    expect(resumed.sessionId).toBe("fresh-session-2");
+  });
+
+  it("does not start a fresh-session retry if stopping the previous provider failed", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    let turnCount = 0;
+    const execute = createAcpxEngineExecutor({
+      createCompactionLoopGuard: testCompactionLoopGuard,
+      createRuntime: () => ({
+        ...buildRuntime(),
+        ensureSession: vi.fn(async (input: { sessionKey: string; resumeSessionId?: string }) => ({
+          sessionKey: input.sessionKey,
+          backendSessionId: input.resumeSessionId ?? "old-session-1",
+          agentSessionId: input.resumeSessionId ?? "old-session-1",
+          runtimeSessionName: input.sessionKey,
+        })),
+        close: vi.fn(async () => {
+          if (turnCount >= 2) throw new Error("provider close failed");
+        }),
+        startTurn: () => {
+          turnCount += 1;
+          if (turnCount === 1) {
+            return {
+              events: (async function* () {
+                yield { type: "text_delta", text: "Initial turn done.", messageId: "m1", tag: "agent_message_chunk" };
+              })(),
+              cancel: async () => {},
+              result: Promise.resolve({ status: "completed", stopReason: "end_turn" }),
+            };
+          }
+          return {
+            events: (async function* () {
+              yield { type: "text_delta", text: "Compacting...", tag: "agent_message_chunk" };
+              yield { type: "text_delta", text: "\n\nCompacting completed.", tag: "agent_message_chunk" };
+              yield { type: "text_delta", text: "Compacting...", tag: "agent_message_chunk" };
+            })(),
+            cancel: async () => {},
+            closeStream: async () => {},
+            result: Promise.resolve({ status: "cancelled", stopReason: "cancelled" }),
+          };
+        },
+      }) as never,
+    });
+
+    const baseCtx = {
+      agent: { id: "agent-1", companyId: "company-1" },
+      config: { agent: "claude", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    };
+    const established = await execute({ ...baseCtx, runId: "claude-establish-unstopped", runtime: {} } as never);
+    const resumed = await execute({
+      ...baseCtx,
+      runId: "claude-unstopped-no-retry",
+      runtime: { sessionId: established.sessionId, sessionParams: established.sessionParams },
+    } as never);
+
+    expect(turnCount).toBe(2);
+    expect(resumed.errorCode).toBe("context_window_exhausted");
+    expect(resumed.clearSession).toBe(true);
+  });
 });

@@ -483,6 +483,8 @@
   --motion-approval-pulse: 1.6s;
   --motion-plan-entry-stagger: 40ms;
   --motion-plan-check: var(--motion-duration-fast);
+  --motion-question-fold: 400ms;
+  --motion-question-fold-delay: 60ms;
   --motion-question-page-enter: var(--motion-duration-instant);
   --motion-count-tween: var(--motion-duration-slow);
   --motion-streaming-cursor-blink: 1.1s;
@@ -705,6 +707,8 @@
   --agent-detail-switch-off: color-mix(in oklab, var(--foreground) 15%, transparent);
   --agent-detail-dot-unsaved: var(--status-task-icon-todo);
   --agent-detail-dot-saved: var(--status-task-icon-done);
+  --task-browse-segment-idle: color-mix(in oklab, var(--foreground) 12%, transparent);
+  --task-browse-segment-active: 38%;
   --motion-primary-crown-pop: 598ms; /* --motion-duration-deliberate slowed by 15% */
   --motion-primary-crown-pop-delay: var(--motion-duration-fast);
   --primary-crown-bubble-size: 7px;
@@ -717,6 +721,7 @@
 
 :root:where([data-ui-refresh]) {
   --motion-duration-fast: 180ms;
+  --motion-ease-question-fold: cubic-bezier(0.33, 0, 0.22, 1);
   --motion-ease-standard: cubic-bezier(0.2, 0.7, 0.2, 1);
   --default-transition-timing-function: var(--motion-ease-standard);
   --default-transition-duration: var(--motion-duration-fast);
@@ -948,7 +953,7 @@
   --accent-foreground: var(--foreground);
   --destructive-foreground: var(--background);
   --input: color-mix(in srgb, var(--foreground) 53%, var(--background));
-  --ring: var(--interactive);
+  --ring: var(--foreground);
   --selected: var(--muted-highlight);
   --selection: color-mix(in srgb, var(--foreground) 20%, var(--background));
   --primary-sidebar-background: var(--sidebar);
@@ -1054,7 +1059,7 @@
     background: var(--selection);
     color: var(--foreground);
   }
-  :where([data-ui-refresh]) :where(input, textarea, [contenteditable]) { caret-color: var(--interactive); }
+  :where([data-ui-refresh]) :where(input, textarea, [contenteditable]) { caret-color: var(--ring); }
   :where([data-ui-refresh]) :where(code, pre, kbd, samp, .font-mono, time) { letter-spacing: normal; }
   :where([data-ui-refresh]) time { font-family: var(--font-paper-mono); font-variant-numeric: tabular-nums; }
   :where([data-ui-refresh]) :where(a) { text-underline-offset: 0.18em; }
@@ -1353,7 +1358,23 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 }
 
 [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] [data-testid="task-chat-scroller"] > .paperclip-mobile-thread {
-  padding-bottom: calc(var(--task-takeover-resting-dock-height, var(--task-composer-dock-height, 0px)) + var(--spacing) * 4);
+  padding-bottom: calc(var(--task-takeover-resting-dock-height, var(--task-composer-dock-height, 0px)) + var(--tc-takeover-thread-gap, calc(var(--spacing) * 4)));
+}
+
+:where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] {
+  --tc-takeover-thread-gap: calc(var(--spacing) * 10);
+  --tc-queued-list-max-h: min(calc(var(--spacing) * 22), 28dvh);
+}
+
+:where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
+  max-height: min(
+    var(--tc-mobile-interaction-card-max-h),
+    max(calc(var(--spacing) * 36), calc(var(--tc-takeover-room, 100dvh) - var(--spacing) * 22))
+  );
+}
+
+:where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] .paperclip-mobile-thread > [data-conversation-typography]:last-child:empty {
+  margin-top: 0;
 }
 
 [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] [data-testid="task-chat-scroller"] ~ button {
@@ -1707,6 +1728,8 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
    the literal-valued scoped tokens (staggers, loops) are zeroed explicitly. */
 @media (prefers-reduced-motion: reduce) {
   :root {
+    --motion-question-fold: 0ms;
+    --motion-question-fold-delay: 0ms;
     --motion-duration-instant: 0ms;
     --motion-duration-fast: 0ms;
     --motion-welcome-character-interval: 0ms;
@@ -1777,6 +1800,7 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   0%, 100% { box-shadow: 0 0 0 0 color-mix(in oklab, var(--primary) 0%, transparent); }
   50% { box-shadow: 0 0 0 3px color-mix(in oklab, var(--primary) 18%, transparent); }
 }
+:where([data-ui-refresh]) .tc-question-icon { color: var(--interactive); }
 .tc-question-option { transition-duration: var(--motion-duration-instant); }
 .tc-question-page { animation: tc-fade-in var(--motion-question-page-enter) var(--motion-ease-standard) both; }
 .tc-question-markdown {
@@ -5232,11 +5256,16 @@ html:has(.design-proposal-theme) [data-slot="card-title"] { color: var(--foregro
 .task-row-columns [data-column="parentTask"] .font-mono {
   font-family: var(--task-row-font-mono);
 }
-:where([data-ui-refresh]) .task-row-columns :is([data-column="taskId"], [data-column="worktree"], [data-column="lastUpdated"]),
-:where([data-ui-refresh]) .task-row-columns [data-column="parentTask"] .font-mono{
-  letter-spacing: normal;
+:where([data-ui-refresh]) .task-row-refreshed :is(.font-mono, time, [data-column="worktree"]),
+:where([data-ui-refresh]) .task-row-columns [data-column="parentTask"] .font-mono,
+:where([data-ui-refresh]) [data-testid="task-chat-thread"] time {
+  font-family: var(--font-sans);
 }
-:where([data-ui-refresh]) .task-row-columns [data-column="lastUpdated"] { font-family: var(--font-paper-mono); }
+:where([data-ui-refresh]) .task-row-refreshed :is([data-column="taskId"], [data-slot="task-row-identifier"]) {
+  font-family: var(--task-row-font-mono);
+  letter-spacing: normal;
+  &, & * { font-size: var(--text-label); }
+}
 
 .task-list-column-header [role="columnheader"] { min-width: 0; }
 .task-list-column-header [data-dragging="true"] { position: relative; z-index: 10; }
@@ -5386,6 +5415,11 @@ html:has(.design-proposal-theme) [data-slot="card-title"] { color: var(--foregro
   max-width: var(--radix-popover-content-available-width, 100vw);
   padding: var(--task-preview-padding);
 }
+.task-browse-meter-segment { background: var(--task-browse-segment-idle); }
+.task-browse-meter-segment[data-state="active"] {
+  background: color-mix(in oklab, var(--task-browse-segment-color) var(--task-browse-segment-active), transparent);
+}
+.task-browse-meter-segment[data-state="done"] { background: var(--status-task-icon-done); }
 .task-hover-card { display: flex; flex-direction: column; gap: var(--task-preview-gap); }
 .task-hover-card [data-slot="task-preview-meta"],
 .task-hover-card [data-slot="task-preview-identity"] { gap: var(--task-preview-meta-gap); }
@@ -6036,7 +6070,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 .dark .coordinator-workspace [data-question-answer] { background: var(--muted); }
 .dark[data-ui-refresh] .coordinator-workspace [data-question-answer],
 [data-ui-refresh] .dark .coordinator-workspace [data-question-answer] { background: var(--muted-highlight); }
-:where([data-ui-refresh]) [data-question-answer]:has([contenteditable="true"]:focus-visible) {
+:where([data-ui-refresh]) [data-question-answer]:has(:is([contenteditable="true"], textarea):focus-visible) {
   outline: var(--focus-ring-stroke-width) solid var(--ring);
   outline-offset: calc(-1 * var(--focus-ring-stroke-width));
 }
@@ -6074,6 +6108,17 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
     bottom: calc(var(--task-composer-dock-height, 0px) + var(--spacing) * 3);
   }
 }
+:where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] > .task-chat-composer-dock {
+  background-color: transparent;
+  backdrop-filter: none;
+}
+:where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] > .task-chat-composer-dock > :not(
+  [data-testid="task-chat-composer-stack"],
+  [data-testid="task-chat-turn-status-island"],
+  [data-testid="runner-goal-widget"]
+) {
+  background-color: var(--background);
+}
 .coordinator-workspace .task-chat-composer-dock > :last-child { border-radius: var(--coordinator-card-radius); }
 
 :where([data-ui-refresh]) .paperclip-task-chat-composer {
@@ -6081,7 +6126,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 }
 :where([data-ui-refresh]) .paperclip-task-chat-composer:has([contenteditable]:focus-visible) {
   outline: var(--focus-ring-stroke-width) solid var(--ring);
-  outline-offset: var(--task-row-rule-width);
+  outline-offset: calc(-1 * var(--focus-ring-stroke-width));
 }
 .coordinator-workspace [cmdk-root] { height: auto; flex: none; }
 .coordinator-workspace [cmdk-list] { flex: none; }
@@ -6530,7 +6575,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   background-color: var(--background);
   border-color: var(--ring);
   box-shadow: var(--focus-ring-shadow);
-  color: var(--interactive);
+  color: var(--ring);
 }
 [data-ui-refresh] [data-toolbar-search] input {
   border-radius: 0;

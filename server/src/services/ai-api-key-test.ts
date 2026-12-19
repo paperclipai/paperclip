@@ -1,4 +1,4 @@
-import type { AiProvider } from "@paperclipai/shared";
+import { boundlessApiOrigin, type AiProvider } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { AI_KEY_VERIFICATION_FAILURES, type AiKeyVerificationFailure } from "./ai-api-key-failures.js";
@@ -7,11 +7,12 @@ const KNOWN_PROVIDER_ERROR_TYPES: ReadonlySet<string> = new Set([
   "invalid_request_error", "authentication_error", "permission_error", "not_found_error", "request_too_large",
   "rate_limit_error", "api_error", "overloaded_error", "billing_error", "timeout_error",
   "insufficient_quota", "invalid_api_key", "rate_limit_exceeded", "server_error", "model_not_found", "insufficient_credits",
+  "budget_exceeded", "credits_exhausted",
   "INVALID_ARGUMENT", "FAILED_PRECONDITION", "PERMISSION_DENIED", "UNAUTHENTICATED", "NOT_FOUND",
   "RESOURCE_EXHAUSTED", "INTERNAL", "UNAVAILABLE", "DEADLINE_EXCEEDED",
 ]);
 const MAX_ERROR_BODY_BYTES = 8 * 1024;
-const BILLING_ERROR_TYPES = new Set(["billing_error", "insufficient_quota", "insufficient_credits"]);
+const BILLING_ERROR_TYPES = new Set(["billing_error", "insufficient_quota", "insufficient_credits", "budget_exceeded", "credits_exhausted"]);
 
 async function readBoundedBody(response: Response): Promise<string> {
   const reader = response.body?.getReader();
@@ -60,15 +61,17 @@ function fail(failure: AiKeyVerificationFailure): never {
 
 /** Fixed provider endpoints; credentials are never sent to a caller-supplied URL or through a redirect. */
 export async function validateAiApiKey(
-  provider: AiProvider,
+  provider: AiProvider | "boundless",
   key: string,
   request: typeof fetch = fetch,
+  options: { region?: string | null } = {},
 ) {
   if (provider === "github") throw unprocessable("Copilot requires verification in the selected execution environment.", { code: "copilot_environment_required" });
   const endpoints = {
     anthropic: "https://api.anthropic.com/v1/models?limit=1",
     openai: "https://api.openai.com/v1/models",
     openrouter: "https://openrouter.ai/api/v1/key",
+    boundless: `${boundlessApiOrigin(options.region)}/v1/models`,
     xai: "https://api.x.ai/v1/models",
     google: "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
   };

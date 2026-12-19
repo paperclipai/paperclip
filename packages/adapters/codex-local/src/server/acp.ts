@@ -377,8 +377,8 @@ export function resolveCodexAcpBillingIdentity(
   const billingType: AdapterBillingType = apiKey ? "api" : "subscription";
   const openAiCompatibleBiller = inferOpenAiCompatibleBiller(mergedEnv, "openai");
   const biller =
-    openAiCompatibleBiller === "openrouter"
-      ? "openrouter"
+    openAiCompatibleBiller === "openrouter" || openAiCompatibleBiller === "boundless"
+      ? openAiCompatibleBiller
       : billingType === "subscription"
       ? "chatgpt"
       : openAiCompatibleBiller ?? "openai";

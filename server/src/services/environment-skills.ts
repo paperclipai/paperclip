@@ -2,7 +2,7 @@ import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
 import { companySkillRepositorySnapshots, companySkillVersions, companySkills, pluginCompanySettings, pluginManagedResources, plugins, type Db } from "@paperclipai/db";
 import { readPaperclipSkillSyncPreference, resolvePaperclipDesiredSkillNames, writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { unprocessable } from "../errors.js";
-import { buildSkillRuntimeName, companySkillService, currentSkillPackage, currentSkillVersion, runtimeSkillColumns, type InstalledRuntimeSkill } from "./company-skills.js";
+import { buildSkillRuntimeName, currentSkillPackage, currentSkillVersion, runtimeSkillColumns, type InstalledRuntimeSkill } from "./company-skills.js";
 import { environmentService } from "./environments.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { pluginManagedSkillService } from "./plugin-managed-skills.js";
@@ -55,13 +55,8 @@ export async function environmentSkillConfig(db: Db, companyId: string,
   const missing = installMissing ? keys.filter(key => !selected.has(key)) : [];
   const [source] = missing.length ? await db.select({ manifestJson: plugins.manifestJson }).from(plugins)
     .where(and(eq(plugins.id, plugin.id), eq(plugins.status, "ready"))) : [];
-  if (missing.length) await companySkillService(db).refreshInventory(companyId);
   for (const key of missing) {
-    const result = await db.transaction(async tx => {
-      // Serialize first installation across concurrent agents in this company.
-      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`environment-skill:${companyId}:${plugin.id}:${key}`}, 0))`);
-      return pluginManagedSkillService(tx as unknown as Db, { pluginId: plugin.id, pluginKey, manifest: source?.manifestJson }).reconcile(key, companyId, { skipInventoryRefresh: true });
-    });
+    const result = await pluginManagedSkillService(db, { pluginId: plugin.id, pluginKey, manifest: source?.manifestJson }).reconcile(key, companyId);
     if (!result.skill) throw unprocessable("Environment skill is unavailable");
     selected.set(key, result.skill.key);
   }

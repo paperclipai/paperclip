@@ -1,5 +1,6 @@
 import type { Plugin } from "vite";
 import {
+  EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL,
   EARLY_CHAT_BOOTSTRAP_GLOBAL,
   EARLY_MINE_BOOTSTRAP_GLOBAL,
   TASK_COLLECTION_PAINTED_EVENT,
@@ -102,6 +103,24 @@ export function preloadIssueDetail(): Plugin {
                   .then(response => response.ok ? response.json() : null)
                   .catch(() => null),
               };
+            } else if (parts.length === 3 && parts[1] === "chats" && parts[0] && parts[2]) {
+              try {
+                const decodedPrefix = decodeURIComponent(parts[0]);
+                const decodedAgentRef = decodeURIComponent(parts[2]);
+                if (decodedPrefix && !decodedPrefix.includes("/") && decodedAgentRef && !decodedAgentRef.includes("/")) {
+                  window[${JSON.stringify(EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL)}] = {
+                    prefix: decodedPrefix.toUpperCase(),
+                    agentRef: decodedAgentRef,
+                    startedAt: Date.now(),
+                    promise: fetch(
+                      "/api/companies/by-prefix/" + encodeURIComponent(decodedPrefix) + "/chats/" + encodeURIComponent(decodedAgentRef) + "/bootstrap",
+                      { credentials: "include", headers: { Accept: "application/json" } },
+                    )
+                      .then(response => response.ok ? response.json() : null)
+                      .catch(() => null),
+                  };
+                }
+              } catch {}
             }
           } else {
             const currentCollection = collectionRoute(location.pathname);

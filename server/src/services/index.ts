@@ -101,7 +101,6 @@ export {
   VercelConnectClientError,
   type VercelConnectClient,
 } from "./vercel-connect.js";
-export { smokeLabService } from "./smoke-lab.js";
 export { backfillLegacyToolOAuthTokens } from "./tool-oauth-legacy-backfill.js";
 export { recordExistingCredentialDestinations } from "./connection-credential-destination-startup.js";
 export { tagConnectionOAuthTokenSecrets } from "./connection-oauth-secret-purpose.js";

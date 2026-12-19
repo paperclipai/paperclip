@@ -1,6 +1,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import { issueComments, type Db } from "@paperclipai/db";
 import { enrichIssueCommentsWithDb } from "./issue-comment-enrichment.js";
+import { conversationCommentLimit, recentReplyWindow, taskCommentLimit } from "./recent-comment-window.js";
 
 /**
  * Tasks read at the same time by one chat bootstrap request. Shared per-issue
@@ -34,7 +35,7 @@ function buildIssueChatBootstrapCommentWindow(
       comments,
       latestCommentId: comments[0]?.id ?? null,
       oldestCommentId: comments.at(-1)?.id ?? null,
-      hasMore: convRecent.length > 20,
+      hasMore: convRecent.length > comments.length,
     };
   }
   const included = new Set(comments.map((comment) => comment.id));
@@ -42,7 +43,7 @@ function buildIssueChatBootstrapCommentWindow(
     conversation: false as const,
     comments,
     latestCommentId: ordRecent[0]?.id ?? null,
-    hasMore: ordRecent.slice(4).some((comment) => !included.has(comment.id)),
+    hasMore: ordRecent.some((comment) => !included.has(comment.id)),
   };
 }
 
@@ -127,7 +128,7 @@ async function readRawRecentCommentWindowsForIssues(
         where ic.company_id = ${companyId}::uuid
           and ic.issue_id = ti.issue_id
         order by ic.created_at desc, ic.id desc
-        limit 21
+        limit ${sql.raw(String(conversationCommentLimit))}
       ) r
     `);
   }
@@ -141,7 +142,7 @@ async function readRawRecentCommentWindowsForIssues(
         where ic.company_id = ${companyId}::uuid
           and ic.issue_id = ti.issue_id
         order by ic.created_at desc, ic.id desc
-        limit 7
+        limit ${sql.raw(String(taskCommentLimit))}
       ) r
     `);
     branches.push(sql`
@@ -206,10 +207,10 @@ async function readRawRecentCommentWindowsForIssues(
   for (const issue of uniqueIssues) {
     const slices = slicesByIssue.get(issue.id)!;
     const rawWindow = issue.conversationAgentId
-      ? slices.convRecent.slice(0, 20)
+      ? recentReplyWindow(slices.convRecent, true)
       : [
           ...new Map(
-            [...slices.ordFirst, ...slices.ordHuman, ...slices.ordRecent.slice(0, 4)].map((comment) => [
+            [...slices.ordFirst, ...slices.ordHuman, ...recentReplyWindow(slices.ordRecent, false)].map((comment) => [
               comment.id,
               comment,
             ]),

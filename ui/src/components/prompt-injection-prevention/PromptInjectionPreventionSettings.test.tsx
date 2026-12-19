@@ -99,27 +99,31 @@ it("keeps a selected draft after an API save failure and allows retry", async ()
   } finally { act(() => root.unmount()); client.clear(); }
 });
 
-it("starts fetching models synchronously on the first render with saved settings without waiting for child effects", async () => {
+it("defers fetching models on passive mount until the model input is interacted with or connection changes", async () => {
   const container = document.createElement("div"), root = createRoot(container);
+  document.body.append(container);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const second = { ...choices[0]!, id: "10000000-0000-4000-8000-000000000010", grantId: "20000000-0000-4000-8000-000000000010", name: "Second OpenRouter" };
   const all = [...choices, second];
+  const savedSettings = { ...configured, model: "custom/saved-model" };
   api.settings.mockReset();
   api.models.mockReset();
-  client.setQueryData(["prompt-injection-prevention", empty.companyId], { canManage: true, settings: configured, choices: all });
-  api.settings.mockResolvedValue({ canManage: true, settings: configured, choices: all });
-  api.models.mockResolvedValue([{ id: PROMPT_INJECTION_DEFAULT_MODEL }]);
-  const addedModelKeys: unknown[][] = [];
-  const unsubscribe = client.getQueryCache().subscribe(event => {
-    if (event.type === "added" && event.query.queryKey[0] === "prompt-injection-models") {
-      addedModelKeys.push([...event.query.queryKey]);
-    }
-  });
+  client.setQueryData(["prompt-injection-prevention", empty.companyId], { canManage: true, settings: savedSettings, choices: all });
+  api.settings.mockResolvedValue({ canManage: true, settings: savedSettings, choices: all });
+  api.models.mockResolvedValue([{ id: PROMPT_INJECTION_DEFAULT_MODEL, label: "Default Model" }]);
   try {
     await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter><PromptInjectionPreventionSettingsSection companyId={empty.companyId} /></MemoryRouter></QueryClientProvider>));
-    expect(addedModelKeys).toEqual([["prompt-injection-models", empty.companyId, configured.connectionId]]);
+    expect(api.models).not.toHaveBeenCalled();
+    const input = container.querySelector<HTMLInputElement>("input[list]")!;
+    expect(input.value).toBe("custom/saved-model");
+
+    await act(async () => {
+      input.focus();
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
     expect(api.models).toHaveBeenCalledTimes(1);
     expect(api.models).toHaveBeenCalledWith(empty.companyId, configured.connectionId);
+    expect(container.querySelectorAll("datalist option")).toHaveLength(1);
 
     const click = async (label: string) => act(async () => {
       [...container.querySelectorAll("button")].find(b => b.textContent?.includes(label))!.click();
@@ -131,11 +135,36 @@ it("starts fetching models synchronously on the first render with saved settings
     const callsBeforeClear = api.models.mock.calls.length;
     await click("Clear selection");
     expect(api.models).toHaveBeenCalledTimes(callsBeforeClear);
-  } finally { unsubscribe(); act(() => root.unmount()); client.clear(); }
+  } finally { act(() => root.unmount()); container.remove(); client.clear(); }
 });
 
-it("does not fetch models for empty settings or non-managers, and isolates selection across company switches", async () => {
+it("fetches models when a user explicitly selects a connection without focusing the model input", async () => {
   const container = document.createElement("div"), root = createRoot(container);
+  document.body.append(container);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const second = { ...choices[0]!, id: "10000000-0000-4000-8000-000000000010", grantId: "20000000-0000-4000-8000-000000000010", name: "Second OpenRouter" };
+  const all = [...choices, second];
+  api.settings.mockReset();
+  api.models.mockReset();
+  client.setQueryData(["prompt-injection-prevention", empty.companyId], { canManage: true, settings: configured, choices: all });
+  api.settings.mockResolvedValue({ canManage: true, settings: configured, choices: all });
+  api.models.mockResolvedValue([{ id: PROMPT_INJECTION_DEFAULT_MODEL }]);
+  try {
+    await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter><PromptInjectionPreventionSettingsSection companyId={empty.companyId} /></MemoryRouter></QueryClientProvider>));
+    expect(api.models).not.toHaveBeenCalled();
+
+    await act(async () => {
+      [...container.querySelectorAll("button")].find(b => b.textContent?.includes("Second OpenRouter"))!.click();
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    expect(api.models).toHaveBeenCalledTimes(1);
+    expect(api.models).toHaveBeenCalledWith(empty.companyId, second.id);
+  } finally { act(() => root.unmount()); container.remove(); client.clear(); }
+});
+
+it("does not fetch models for empty settings, non-managers, or passive company switches, and isolates interaction state across companies", async () => {
+  const container = document.createElement("div"), root = createRoot(container);
+  document.body.append(container);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const otherCompanyId = "company-other";
   const otherConnId = "10000000-0000-4000-8000-000000000011";
@@ -148,15 +177,28 @@ it("does not fetch models for empty settings or non-managers, and isolates selec
   };
   api.settings.mockReset();
   api.models.mockReset();
-  client.setQueryData(["prompt-injection-prevention", empty.companyId], { canManage: true, settings: empty, choices });
+  client.setQueryData(["prompt-injection-prevention", empty.companyId], { canManage: true, settings: configured, choices });
   client.setQueryData(["prompt-injection-prevention", otherCompanyId], { canManage: true, settings: otherConfigured, choices });
   api.models.mockResolvedValue([]);
   try {
     await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter><PromptInjectionPreventionSettingsSection companyId={empty.companyId} /></MemoryRouter></QueryClientProvider>));
     expect(api.models).not.toHaveBeenCalled();
 
+    await act(async () => {
+      container.querySelector<HTMLInputElement>("input[list]")!.click();
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    expect(api.models).toHaveBeenCalledTimes(1);
+    expect(api.models).toHaveBeenCalledWith(empty.companyId, configured.connectionId);
+
     await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter><PromptInjectionPreventionSettingsSection companyId={otherCompanyId} /></MemoryRouter></QueryClientProvider>));
     expect(api.models).toHaveBeenCalledTimes(1);
-    expect(api.models).toHaveBeenCalledWith(otherCompanyId, otherConnId);
-  } finally { act(() => root.unmount()); client.clear(); }
+
+    await act(async () => {
+      container.querySelector<HTMLInputElement>("input[list]")!.focus();
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+    expect(api.models).toHaveBeenCalledTimes(2);
+    expect(api.models).toHaveBeenLastCalledWith(otherCompanyId, otherConnId);
+  } finally { act(() => root.unmount()); container.remove(); client.clear(); }
 });

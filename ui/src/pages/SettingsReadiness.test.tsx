@@ -173,10 +173,6 @@ vi.mock("../components/observability/AgentObservabilitySettings", () => ({
   AgentObservabilitySettingsSection: () => <div data-testid="observability-settings" />,
 }));
 
-vi.mock("@/components/UiRefreshSetting", () => ({
-  UiRefreshSetting: () => <div data-testid="ui-refresh-setting" />,
-}));
-
 vi.mock("@/components/ClassicWorkspaceSetting", () => ({
   ClassicWorkspaceSetting: () => <div data-testid="classic-workspace-setting" />,
 }));
@@ -336,6 +332,8 @@ describe("Settings pages content readiness", () => {
     state.getExperimental.mockReturnValue(request.promise);
 
     await renderElement(<InstanceExperimentalSettings />);
+    const legacySwitch = container.querySelector('#experimental-legacy-ui [role="switch"]');
+    expect(legacySwitch?.getAttribute("aria-checked")).toBe("false");
     expect(readPageContentGates().pendingContentCount).toBe(1);
 
     await act(async () => {
@@ -344,6 +342,7 @@ describe("Settings pages content readiness", () => {
     });
     await vi.waitFor(() => expect(readPageContentGates().pendingContentCount).toBe(0));
 
+    expect(container.querySelector('#experimental-legacy-ui [role="switch"]')).toBe(legacySwitch);
     now += 60_000;
     await remountElement(<InstanceExperimentalSettings />);
     expect(state.getExperimental).toHaveBeenCalledTimes(1);

@@ -9,7 +9,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { AttentionReviewLivenessTracer } from "../attention-read-timing.js";
-import { readInheritedGitHubReviewWaits } from "../chat-channels/github/review-wait.js";
+import { readInheritedGitHubReviewWaits, type InheritedGitHubReviewWait } from "../chat-channels/github/review-wait.js";
 import { authorizeChatConversationsForBoundRuns } from "./chat-attachment-reuse.js";
 import { EXTERNAL_CHAT_QUESTION_RESPONSE_KEY } from "./external-chat-question-response.js";
 
@@ -193,21 +193,31 @@ export async function listExternalReviewWaits(
     return rows;
   });
   if (candidates.length === 0) return [];
-  // One recursive provenance read and one combined review/publication read for
-  // every wait of the page. Each wait gets the same inherited result as before.
-  const inheritedWaits = await runSubPhase("external_waits.github_inherited", async (setAttrs) => {
-    const waits = await readInheritedGitHubReviewWaits(db, candidates.map(candidate => ({
-      id: candidate.runId, companyId, agentId: candidate.agentId, responsibleUserId: candidate.responsibleUserId,
-      activeIdentityContextId: candidate.activeIdentityContextId, nativeIssueId: candidate.issueId,
-      issueId: candidate.issueId, contextSnapshot: candidate.contextSnapshot,
-    })));
-    setAttrs({ "attention.read.review_liveness.row_count": waits.filter(Boolean).length });
-    return waits;
-  });
+  const inheritedWaits = new Array<InheritedGitHubReviewWait>(candidates.length).fill(null);
+  const identityEntries = candidates.flatMap((candidate, index) =>
+    candidate.activeIdentityContextId ? [{ index, candidate }] : [],
+  );
+  if (identityEntries.length > 0) {
+    await runSubPhase("external_waits.github_inherited", async (setAttrs) => {
+      const waits = await readInheritedGitHubReviewWaits(
+        db,
+        identityEntries.map(({ candidate }) => ({
+          id: candidate.runId, companyId, agentId: candidate.agentId, responsibleUserId: candidate.responsibleUserId,
+          activeIdentityContextId: candidate.activeIdentityContextId, nativeIssueId: candidate.issueId,
+          issueId: candidate.issueId, contextSnapshot: candidate.contextSnapshot,
+        })),
+        { lookupReviewFor: (_run, position) => identityEntries[position]!.candidate.contextDeferred },
+      );
+      let count = 0;
+      for (let i = 0; i < identityEntries.length; i += 1) {
+        const wait = waits[i] ?? null;
+        inheritedWaits[identityEntries[i]!.index] = wait;
+        if (wait) count += 1;
+      }
+      setAttrs({ "attention.read.review_liveness.row_count": count });
+    });
+  }
 
-  // Load deferred run contexts only for the rare candidate that had a GitHub
-  // review row on the task but did not resolve to a published or revoked
-  // inherited GitHub wait.
   const deferredContextRunIds = [
     ...new Set(
       candidates

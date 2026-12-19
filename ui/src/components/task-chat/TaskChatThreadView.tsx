@@ -244,6 +244,7 @@ function renderItem(
       const turn = attachedTurnItem ? (
         <TaskChatTurn
           item={attachedTurnItem}
+          hideHeader={Boolean(item.fastReplyText)}
           timestampPrefix={
             attachedTurnItem.standaloneHeader ? undefined : item.timestamp
           }
@@ -293,7 +294,8 @@ function renderItem(
           }
           queuedAction={renderQueuedAction?.(item)}
           attachedTurn={item.attachedTurn?.standaloneHeader ? undefined : turn}
-          hideAgentIdentity={Boolean(item.attachedTurn?.standaloneHeader)}
+          afterBody={item.fastReplyText && item.attachedTurn?.standaloneHeader ? turn : undefined}
+          hideAgentIdentity={Boolean(item.fastReplyText || item.attachedTurn?.standaloneHeader)}
           onTryAgainNoLiveExecutionPath={onTryAgainNoLiveExecutionPath}
           tryAgainNoLiveExecutionPathPending={
             tryAgainNoLiveExecutionPathPending
@@ -301,7 +303,7 @@ function renderItem(
           attachments={attachments}
         />
       );
-      return <>{item.attachedTurn?.standaloneHeader && turn}{appViews}{bubble}{pluginEmbeds}</>;
+      return <>{item.attachedTurn?.standaloneHeader && !item.fastReplyText && turn}{appViews}{bubble}{pluginEmbeds}</>;
     }
     case "marker":
       return (
@@ -413,11 +415,15 @@ function spacingKind(item: TaskChatItem) {
   return item.kind;
 }
 
+function followsFastReply(previous?: TaskChatItem) {
+  return previous?.kind === "message" && previous.hasContinuation;
+}
+
 function taskChatItemSpacingClass(
   current: ReturnType<typeof spacingKind>,
   previous?: TaskChatItem,
 ): string | undefined {
-  if (!previous) return undefined;
+  if (!previous || followsFastReply(previous)) return undefined;
   const preceding = spacingKind(previous);
   if (current === "system" && preceding === "system") return "mt-2";
   if (current === "system" || preceding === "system") return "mt-3";
@@ -545,6 +551,7 @@ export function TaskChatThreadView({
                 }
                 id={item.kind === "message" ? `comment-${item.id}` : undefined}
                 className={cn(
+                  followsFastReply(visibleItems[index - 1]) && "-mt-5",
                   index > 0 &&
                     item.kind === "interaction" &&
                     item.interaction.status !== "pending" &&
@@ -582,7 +589,7 @@ export function TaskChatThreadView({
         </div>
       ) : null}
       {history}
-      {tail ? <div data-conversation-typography="" className={cn(tailSpacing, replayMask && ANALYTICS_MASK_CLASS)}>{tail}</div> : null}
+      {tail ? <div data-conversation-typography="" className={cn(tailSpacing, !streamlined && followsFastReply(visibleItems.at(-1)) && "-mt-5", replayMask && ANALYTICS_MASK_CLASS)}>{tail}</div> : null}
     </div>
   );
 

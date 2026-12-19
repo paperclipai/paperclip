@@ -2,6 +2,7 @@ import { runInNewContext } from "node:vm";
 import { expect, it } from "vitest";
 import { preloadIssueDetail } from "./vite-issue-detail-preload";
 import {
+  EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL,
   EARLY_CHAT_BOOTSTRAP_GLOBAL,
   EARLY_MINE_BOOTSTRAP_GLOBAL,
   TASK_COLLECTION_PAINTED_EVENT,
@@ -220,10 +221,39 @@ it.each([["/PAP/issues/PAP-1", "PAP-1"], ["/issues/PAP-1/", "PAP-1"]])("starts t
   expect(page.win[EARLY_CHAT_BOOTSTRAP_GLOBAL]).toMatchObject({ ref });
 });
 
-it.each(["/PAP/chats/helper", "/PAP/issues", "/PAP/issues/all", "/PAP/inbox/mine"])("does not fetch chat data on a hard load of %s", pathname => {
+it.each(["/PAP/chats/helper", "/PAP/issues", "/PAP/issues/all", "/PAP/inbox/mine"])("does not fetch task chat-bootstrap on a hard load of %s", pathname => {
   const page = bootstrap(pathname);
   expect(page.fetches.filter(([url]) => String(url).includes("chat-bootstrap"))).toEqual([]);
   expect(page.win[EARLY_CHAT_BOOTSTRAP_GLOBAL]).toBeUndefined();
+});
+
+it.each([
+  ["/PAP/chats/codie", "PAP", "codie", "/api/companies/by-prefix/PAP/chats/codie/bootstrap"],
+  ["/pap/chats/codie/", "PAP", "codie", "/api/companies/by-prefix/pap/chats/codie/bootstrap"],
+  ["/PAP/chats/agent%20name", "PAP", "agent name", "/api/companies/by-prefix/PAP/chats/agent%20name/bootstrap"],
+])("starts the early agent chat bootstrap on a hard load of %s", (pathname, expectedPrefix, expectedAgentRef, expectedUrl) => {
+  const page = bootstrap(pathname);
+  expect(page.fetches).toContainEqual([
+    expectedUrl,
+    { credentials: "include", headers: { Accept: "application/json" } },
+  ]);
+  expect(page.win[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL]).toMatchObject({
+    prefix: expectedPrefix,
+    agentRef: expectedAgentRef,
+  });
+});
+
+it.each([
+  "/chats/codie",
+  "/PAP/chats",
+  "/PAP/issues/PAP-1",
+  "/PAP/inbox/mine",
+  "/PAP/chats/a%2Fb",
+  "/P%2FAP/chats/codie",
+])("does not start the early agent chat bootstrap on %s", (pathname) => {
+  const page = bootstrap(pathname);
+  expect(page.fetches.filter(([url]) => String(url).includes("/chats/") && String(url).endsWith("/bootstrap"))).toEqual([]);
+  expect(page.win[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL]).toBeUndefined();
 });
 
 it("preloads the AgentChat chunk alongside IssueDetail on a hard load of /chats/:ref", () => {

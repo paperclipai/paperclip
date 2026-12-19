@@ -549,7 +549,7 @@ export async function loadSharedAttentionLivenessFacts(
           ${heartbeatRuns.id} as "id",
           ${heartbeatRuns.companyId} as "companyId",
           ${activeRunIssueIdExpr} as "issueId",
-          ${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId' as "recoveryActionId",
+          case when exists (select 1 from issue_recovery_actions where issue_recovery_actions.company_id = ${companyId} and issue_recovery_actions.status IN ('active', 'escalated') and issue_recovery_actions.owner_agent_id is not null and issue_recovery_actions.owner_user_id is null and not (issue_recovery_actions.status = 'escalated' and issue_recovery_actions.owner_type = 'board')) then ${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId' else null::text end as "recoveryActionId",
           ${heartbeatRuns.agentId} as "agentId",
           ${heartbeatRuns.status} as "status",
           ${heartbeatRuns.createdAt} as "createdAt"
