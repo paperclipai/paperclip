@@ -136,6 +136,7 @@ export function aiConnectionService(db: Db) {
         connection.config.ai,
       );
       if (!metadata.success) return [];
+      if (connection.status === "archived") return [];
       const needsReconnect = aiSubscriptionNeedsIsolatedLogin(connection.config);
       if (!canUseCredential(grant, userId, membersByGrantId.get(grant.id) ?? []))
         return [];
