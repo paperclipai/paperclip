@@ -42,6 +42,9 @@ import {
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { workspaceRecoverySourceEligible } from "../workspace-recovery-source.js";
+import * as environmentExecutionTarget from "../environment-execution-target.js";
+import * as nativeWorkspaceSync from "./native-workspace-sync.js";
+import { RemoteWorkspaceOperationError } from "../remote-workspace-transport.js";
 import { resumeNativeWorkspaceFinalization } from "./native-workspace-finalizer.js";
 import { prepareNativeWorkspaceSync } from "./native-workspace-sync.js";
 import { nativeWorkspaceFinalizationWork } from "./native-workspace-finalization-work.js";
@@ -1228,6 +1231,72 @@ describe("native workspace finalization recovery", () => {
       expect(result).toEqual({ acquired: true, value: "copied" });
     } finally {
       await db.execute(sql`alter database ${database} reset idle_in_transaction_session_timeout`);
+    }
+  });
+
+  it("preserves redacted remote workspace failureCause when nativeWorkspaceSync export fails", async () => {
+    const executionWorkspaceId = randomUUID();
+    const seeded = await seedRun({ executionWorkspaceId, title: "Sync out failure cause" });
+    const [environment] = await db.insert(environments).values({
+      name: "Sandbox sync env",
+      driver: "sandbox",
+      status: "active",
+      config: { provider: "daytona" },
+    }).returning();
+    const [lease] = await db.insert(environmentLeases).values({
+      companyId,
+      environmentId: environment.id,
+      heartbeatRunId: seeded.runId,
+      issueId: seeded.issueId,
+      provider: "daytona",
+      providerLeaseId: `sbx-${randomUUID().slice(0, 8)}`,
+      status: "active",
+      leasePolicy: "ephemeral",
+      metadata: { remoteCwd: "/workspace" },
+    }).returning();
+    await db.update(heartbeatRuns).set({
+      runnerProfileJson: {
+        nativeWorkspaceSync: {
+          schema: "paperclip.native-workspace-sync/v3",
+          workspaceId: seeded.issueId,
+          leaseId: lease.id,
+          providerLeaseId: lease.providerLeaseId,
+          remoteCwd: "/workspace",
+          state: "prepared",
+          descriptorSha256: "a".repeat(64),
+          baselineSha256: "b".repeat(64),
+          finalHostSha256: null,
+        },
+      },
+    }).where(eq(heartbeatRuns.id, seeded.runId));
+
+    const targetSpy = vi.spyOn(environmentExecutionTarget, "resolveEnvironmentExecutionTarget").mockResolvedValue({
+      kind: "remote",
+      transport: "sandbox",
+      remoteCwd: "/workspace",
+      runner: { execute: vi.fn() },
+    } as never);
+    const syncSpy = vi.spyOn(nativeWorkspaceSync, "resumeNativeWorkspaceSync").mockRejectedValue(
+      new RemoteWorkspaceOperationError("remote_workspace_operation_failed: operation=capture exit=1"),
+    );
+    try {
+      const op = await resumeNativeWorkspaceFinalization({
+        db,
+        runId: seeded.runId,
+        environmentRuntime: {} as never,
+      });
+      expect(op).toMatchObject({
+        status: "failed",
+        metadata: {
+          workspaceSync: {
+            code: "workspace_sync_out_failed",
+            cause: "remote_workspace_operation_failed: operation=capture exit=1",
+          },
+        },
+      });
+    } finally {
+      syncSpy.mockRestore();
+      targetSpy.mockRestore();
     }
   });
 

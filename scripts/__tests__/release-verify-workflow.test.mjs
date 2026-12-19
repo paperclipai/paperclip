@@ -44,8 +44,11 @@ test("Docker Hub mirrors apply to both image builders without widening publicati
     assert.deepEqual(JSON.parse(mirrors), ["mirror.gcr.io"]);
     assert.doesNotMatch(config, /^\s*(?:http|insecure|ca|keypair)\s*=/m,
       "keep verified HTTPS and anonymous public-image pulls");
-    assert.doesNotMatch(builder, /driver-opts:|buildkitd-flags:|secrets\./,
-      "do not change bootstrap images, entitlements, or credentials");
+    const driverOpts = builder.match(/driver-opts: \|\n((?: {12,}[^\n]*(?:\n|$))+)/)?.[1]?.trim();
+    assert.equal(driverOpts, "image=mirror.gcr.io/moby/buildkit:buildx-stable-1",
+      "bootstrap BuildKit from mirror.gcr.io rather than hitting Docker Hub directly");
+    assert.doesNotMatch(builder, /buildkitd-flags:|secrets\./,
+      "do not change entitlements or credentials");
   }
 
   assert.match(docker, /platform: linux\/amd64/);
@@ -61,8 +64,23 @@ test("Docker Hub mirrors apply to both image builders without widening publicati
   assert.match(preview, /outputs: type=docker,dest=\$\{\{ runner\.temp \}\}\/preview-image\.tar/);
   assert.doesNotMatch(preview, /docker\/login-action|secrets\.|packages: write|id-token: write/);
   assert.match(releaseWorkflow, /publish_image_preview:\n[\s\S]*?needs: \[plan_preview, image_preview\]/);
-  assert.doesNotMatch(dockerWorkflow.split("  merge-and-push:\n")[1], /buildkitd-config-inline/,
-    "the registry-only manifest merge does not need a Docker Hub mirror");
+  const mergeAndPush = dockerWorkflow.split("  merge-and-push:\n")[1];
+  assert.doesNotMatch(mergeAndPush, /buildkitd-config-inline|docker\/setup-buildx-action/,
+    "the registry-only manifest merge does not need a BuildKit container or Docker Hub mirror");
+
+  const runnerImageWorkflow = readWorkflow("runner-image.yml");
+  const runnerImagePublish = runnerImageWorkflow.split("  publish:\n")[1].split("\n  cache:")[0];
+  assert.doesNotMatch(runnerImagePublish, /docker\/setup-buildx-action/,
+    "the registry-only Runner manifest publisher does not need a BuildKit container");
+  for (const wfName of ["docker.yml", "runner-image.yml", "docker-merge-group.yml", "docker-app-check.yml", "docker-runner-check.yml", "release.yml"]) {
+    const wf = readWorkflow(wfName);
+    const setupBuildxBlocks = [...wf.matchAll(/uses: docker\/setup-buildx-action@[^\n]+(?:\n {8,}[^\n]+)*/g)];
+    assert.ok(setupBuildxBlocks.length > 0, `${wfName} should keep mirror-backed BuildKit bootstrap on build jobs`);
+    for (const [block] of setupBuildxBlocks) {
+      assert.match(block, /image=mirror\.gcr\.io\/moby\/buildkit:buildx-stable-1/,
+        `${wfName} setup-buildx-action must bootstrap from mirror.gcr.io`);
+    }
+  }
 });
 
 test("source proof gates publication without occupying a publication runner", () => {
@@ -606,7 +624,7 @@ test("release verification builds native test binaries in a required Rust-cached
   ];
   assert.deepEqual(
     integrationRows.map((row) => row.slice(1).map(Number)),
-    Array.from({ length: 5 }, (_, index) => [index + 1, 5, index, 5]),
+    Array.from({ length: 8 }, (_, index) => [index + 1, 8, index, 8]),
   );
   assert.doesNotMatch(runnerJob, /continue-on-error/);
   assert.match(runnerJob, /timeout-minutes: 20/);

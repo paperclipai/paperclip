@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, statusDecisions, type Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { persistActivity, publishActivity } from "../activity-log.js";
@@ -45,8 +45,9 @@ export type RehomeWakeup = (agentId: string, options: {
  * IDs of the tasks that were moved and when the next owed wake is due.
  */
 export async function rehomeStrandedLegacyWorkspaceTasks(db: Db, wake: RehomeWakeup | null,
-  scope: { companyId?: string; issueId?: string } = {}) {
+  scope: { companyId?: string; issueId?: string; skipPendingWakes?: boolean } = {}) {
   const rehomed: string[] = [];
+  let candidateCount = 0;
   // Page by action id, so escalations the guards reject never hide later eligible ones.
   let cursor: string | null = null;
   for (;;) {
@@ -64,6 +65,7 @@ export async function rehomeStrandedLegacyWorkspaceTasks(db: Db, wake: RehomeWak
         eq(issues.status, "blocked"), isNull(issues.hiddenAt), isNull(issues.assigneeUserId),
         sql`${issues.assigneeAgentId} is not null`, sql`${issues.executionWorkspaceId} is not null`,
       )).orderBy(asc(issueRecoveryActions.id)).limit(PAGE_SIZE);
+    candidateCount += candidates.length;
     for (const candidate of candidates) {
       let moved: Awaited<ReturnType<typeof rehomeOne>>;
       try {
@@ -81,17 +83,64 @@ export async function rehomeStrandedLegacyWorkspaceTasks(db: Db, wake: RehomeWak
   }
   // The move records its wake as pending in the same transaction. Deliver every
   // due pending wake, including one that a crash after an earlier commit left behind.
-  const nextWakeRetryAt = wake ? await deliverPendingRecoveryWakes(db, wake, scope, REHOME_WAKE) : null;
-  return { rehomed, nextWakeRetryAt };
+  const nextWakeRetryAt = wake && !scope.skipPendingWakes ? await deliverPendingRecoveryWakes(db, wake, scope, REHOME_WAKE) : null;
+  return { rehomed, nextWakeRetryAt, candidateCount };
 }
 
 /** Which recovery pass owes a wake: the evidence key it records it under, and how the woken run starts. */
 export type PendingRecoveryWake = { key: string; actorId: string; forceFreshSession: boolean };
 // A session saved in the shared workspace never resumes in the new one.
-const REHOME_WAKE: PendingRecoveryWake = { key: "legacyWorkspaceRehome", actorId: "legacy-workspace-rehome", forceFreshSession: true };
+export const REHOME_RECOVERY_WAKE: PendingRecoveryWake = { key: "legacyWorkspaceRehome", actorId: "legacy-workspace-rehome", forceFreshSession: true };
+const REHOME_WAKE = REHOME_RECOVERY_WAKE;
 
 const wakeField = (key: string, field: string) => sql`(${issueRecoveryActions.evidence} #>> array[${key}::text, ${field}::text])`;
 const wakeRetryAt = (key: string) => sql`coalesce(${wakeField(key, "wakeRetryAt")}::bigint, 0)`;
+
+/**
+ * Checks multiple pending-wake keys in a single scan of resolved
+ * `issue_recovery_actions` before delivering only the keys that actually have
+ * pending rows. Returns the earliest next retry timestamp across all keys.
+ */
+export async function deliverPendingRecoveryWakesForKinds(
+  db: Db,
+  wake: RehomeWakeup,
+  scope: { companyId?: string; issueId?: string },
+  kinds: readonly PendingRecoveryWake[],
+): Promise<number | null> {
+  if (kinds.length === 0) return null;
+  if (kinds.length === 1) return deliverPendingRecoveryWakes(db, wake, scope, kinds[0]!);
+  const keyMatches = kinds.map((kind) => sql`${wakeField(kind.key, "wake")} = 'pending'`);
+  const presenceColumns = Object.fromEntries(
+    kinds.map((kind, idx) => [
+      `k${idx}`,
+      sql<boolean>`coalesce(bool_or(${wakeField(kind.key, "wake")} = 'pending'), false)`,
+    ]),
+  );
+  const [presence] = await db
+    .select(presenceColumns)
+    .from(issueRecoveryActions)
+    .where(and(
+      scope.companyId ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
+      scope.issueId ? eq(issueRecoveryActions.sourceIssueId, scope.issueId) : undefined,
+      eq(issueRecoveryActions.kind, STRANDED_KIND),
+      eq(issueRecoveryActions.status, "resolved"),
+      or(...keyMatches),
+    ));
+  if (!presence) return null;
+  const activeKinds = kinds.filter((_, idx) => Boolean(presence[`k${idx}`]));
+  if (activeKinds.length === 0) return null;
+  const retryAts: number[] = [];
+  for (const kind of activeKinds) {
+    try {
+      const next = await deliverPendingRecoveryWakes(db, wake, scope, kind);
+      if (typeof next === "number") retryAts.push(next);
+    } catch (error) {
+      logger.warn({ err: error, wakeKey: kind.key, companyId: scope.companyId }, "Pending recovery wake delivery failed; scheduling retry");
+      retryAts.push(Date.now() + RECOVERY_QUEUE_TURN_MS);
+    }
+  }
+  return retryAts.length > 0 ? Math.min(...retryAts) : null;
+}
 
 /**
  * Delivers the due wakes a stranded-escalation settlement recorded as pending
@@ -105,14 +154,23 @@ export async function deliverPendingRecoveryWakes(db: Db, wake: RehomeWakeup, sc
     scope.issueId ? eq(issueRecoveryActions.sourceIssueId, scope.issueId) : undefined,
     eq(issueRecoveryActions.kind, STRANDED_KIND), eq(issueRecoveryActions.status, "resolved"),
     sql`${wakeField(kind.key, "wake")} = 'pending'`);
-  const pending = await db.select({ actionId: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
+  const nowMs = Date.now();
+  // Read pending rows ordered by retry time without filtering `wakeRetryAt <= now`
+  // so empty or future-scheduled queues return in a single scan without a second
+  // `min(wakeRetryAt)` scan over resolved `issue_recovery_actions`.
+  const allPending = await db.select({ actionId: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
     issueId: issueRecoveryActions.sourceIssueId, agentId: issues.assigneeAgentId,
+    wakeRetryAt: sql<string>`${wakeRetryAt(kind.key)}::text`,
     wakeFailures: sql<number>`coalesce(${wakeField(kind.key, "wakeFailures")}::int, 0)`,
   }).from(issueRecoveryActions)
     .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId), eq(issues.id, issueRecoveryActions.sourceIssueId)))
-    // A wake that was refused waits for its retry time, so it cannot hold up the others.
-    .where(and(pendingIn, sql`${wakeRetryAt(kind.key)} <= ${Date.now()}::bigint`))
-    .orderBy(wakeRetryAt(kind.key), issueRecoveryActions.id).limit(PAGE_SIZE);
+    .where(pendingIn)
+    .orderBy(wakeRetryAt(kind.key), issueRecoveryActions.id).limit(PAGE_SIZE + 1);
+  if (allPending.length === 0) return null;
+  const pending = allPending.filter((row) => Number(row.wakeRetryAt) <= nowMs).slice(0, PAGE_SIZE);
+  if (pending.length === 0) {
+    return Math.max(Number(allPending[0]!.wakeRetryAt), Date.now());
+  }
   for (const row of pending) {
     // A task that changed since the settlement no longer owes this wake.
     const [task] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)

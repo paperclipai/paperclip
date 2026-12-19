@@ -12,6 +12,21 @@ export const PENDING_CLEANUP_SWEEP_ATTEMPT_CAP = 5;
 // The reaper stores its retry attempt count under this key in the lease metadata.
 export const PENDING_CLEANUP_ATTEMPTS_METADATA_KEY = "pendingCleanupRetryAttempts";
 
+/**
+ * Whether a lease's `pendingCleanupInFlight` claim is still actively fencing
+ * other callers. Missing or non-numeric expiry fails closed (treated as
+ * active); an expiry at or before `nowMs` (including one explicitly ended by
+ * `settleEnvironmentTeardownClaim`) has lapsed and may be reclaimed.
+ */
+export function isPendingCleanupInFlight(
+  metadata: Record<string, unknown> | null | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (metadata?.pendingCleanupInFlight !== true) return false;
+  const expiresAt = metadata.pendingCleanupLeaseExpiresAtMs;
+  return typeof expiresAt !== "number" || !Number.isFinite(expiresAt) || expiresAt > nowMs;
+}
+
 // Read the stored retry attempt count as a safe value, directly in SQL. A
 // provider can write a malformed value under the attempts key. The type guard
 // makes any non-number value read as zero. The reader computes as numeric and
@@ -58,7 +73,7 @@ export function recoverableSandboxCreationCondition() {
 }
 
 export function recoveredCleanupFirstAttemptSql() {
-  return sql`(${environmentLeases.failureReason} in ('orphaned_active_lease_recovered', 'retained_orphan_sandbox_released')
+  return sql`(${environmentLeases.failureReason} in ('orphaned_active_lease_recovered', 'retained_orphan_sandbox_released', 'plugin_runner_task_cleanup_unconfirmed', 'release_cleanup_failed')
     or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'recoveredOrphanedRunLease' = 'true'
     or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'warmWindowExpired' = 'true'
     or ${environmentLeases.metadata}->'workspaceRecoveryCleanup'->>'runId' = ${environmentLeases.heartbeatRunId}::text)

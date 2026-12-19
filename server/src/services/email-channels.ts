@@ -1,3 +1,4 @@
+import { managedSandboxRequired } from "./managed-sandbox-host-floor.js";
 import { assertSupportSessionMayMintCredentials, type SupportSessionActor } from "./cloud-support-session.js";
 import { budgetServiceInTransaction } from "./budgets.js";
 import {
@@ -663,7 +664,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         );
       const envs = environmentService(db);
       const local = await envs.ensureLocalEnvironment(companyId);
-      const managed = experimental.enableManagedSandboxOnly
+      const managed = managedSandboxRequired(experimental)
         ? await envs.findManagedSandboxEnvironment(companyId)
         : null;
       const selected = resolveExecutionWorkspaceEnvironmentId({
@@ -671,7 +672,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         instanceDefaultEnvironmentId:
           (await settings.get()).defaultEnvironmentId ?? null,
         localDefaultEnvironmentId: local.id,
-        managedSandboxOnly: experimental.enableManagedSandboxOnly,
+        managedSandboxOnly: managedSandboxRequired(experimental),
         managedSandboxEnvironmentId: managed?.id,
       });
       const environment = await envs.getById(selected.environmentId);

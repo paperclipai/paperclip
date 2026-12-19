@@ -18,7 +18,7 @@ import { readRequiredQualityReview } from "../required-quality-review.js";
 import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
 import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
 import { OWN_QUESTION_UNANSWERED_REASON, pendingOwnQuestionId, reportsOnlyProviderMessage } from "./own-question-wait.js";
-import { conversationTurnPresentsAnswer, pendingNativeGovernance } from "./native-governance.js";
+import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer, pendingNativeGovernance } from "./native-governance.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-admission.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
@@ -1331,9 +1331,22 @@ async function recoverCommittedNativeChatResponseInScope(
       // which a post-result failure such as copy-back can skip.
       const externalChatContext = isExternalChatPresentationContext(run.contextSnapshot);
       const externalChatTaskReply = !conversation && externalChatContext;
+      const boardResponseTaskReply = !conversation && !externalChatContext &&
+        result.reportedWorkDisposition === "yielded" &&
+        terminal.reportedWorkDisposition === "yielded" &&
+        await boardResponseWaitPresentsAnswer({
+          db: tx,
+          companyId: input.companyId,
+          issueId: input.issueId,
+          runId: run.id,
+          agentId: run.agentId,
+          finalizationPhase: coordinator.phase,
+          finalizationReasonCode: decision.reasonCode,
+        });
       const ordinaryTaskReply = (!conversation || (currentConversation && !externalChatContext)) &&
         ((result.reportedWorkDisposition === "done" && terminal.reportedWorkDisposition === "done") ||
           (!conversation && result.reportedWorkDisposition === "needs_review" && terminal.reportedWorkDisposition === "needs_review") ||
+          boardResponseTaskReply ||
           // A conversation turn can yield while an approval, an execution
           // stage or a blocker holds its task; it still answered the person.
           (currentConversation && result.reportedWorkDisposition === "yielded" && terminal.reportedWorkDisposition === "yielded"));
@@ -1357,7 +1370,7 @@ async function recoverCommittedNativeChatResponseInScope(
               sql`${heartbeatRunEvents.payload}->'prpEvent'->>'normalizedSessionId' = ${run.nativeSessionId}`) : undefined,
             sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' = ${accepted.turnId}`,
             sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}' = 'agentMessage'`,
-            currentConversation
+            currentConversation || boardResponseTaskReply
               ? inArray(sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,channel}'`, ["final", "unknown"])
               : sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,channel}' = 'final'`,
           )).orderBy(desc(heartbeatRunEvents.seq)).limit(200);
@@ -1373,7 +1386,7 @@ async function recoverCommittedNativeChatResponseInScope(
             return candidate ? [candidate] : [];
           }),
         });
-        if (!finalAgentMessage && !blockedTaskReply) return false;
+        if (!finalAgentMessage && !blockedTaskReply && !boardResponseTaskReply) return false;
         const comments = await tx.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation })
           .from(issueComments).where(and(
             eq(issueComments.companyId, input.companyId),
@@ -1388,6 +1401,7 @@ async function recoverCommittedNativeChatResponseInScope(
           conversationTurnFinished: currentConversation && await conversationTurnPresentsAnswer({
             db: tx, ...input, finalizationPhase: coordinator.phase, finalizationReasonCode: decision.reasonCode,
           }),
+          boardResponseTurnFinished: boardResponseTaskReply,
           interactionOwnsResponse: conversation && await hasChatRunOwnedProviderInteraction(tx, input),
           existingComment,
           finalAgentMessage,

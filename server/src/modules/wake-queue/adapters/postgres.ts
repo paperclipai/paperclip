@@ -622,6 +622,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
 
     async finalizePromotedWake(input) {
       await notifyChatRunMilestones(tx, { companyId: input.companyId, issueId: input.issue.id });
+      await notifyQueuedRunDispatch(tx, {
+        companyId: input.deferredAgent.companyId,
+        agentId: input.deferredAgent.id,
+      });
       const newRun = await tx
         .insert(heartbeatRuns)
         .values({
@@ -783,7 +787,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .returning()
         .then((rows) => rows[0]);
 
-      await notifyRunDispatch(tx, { companyId, issueId: issue.id });
+      await notifyRunDispatch(tx, { companyId, agentId: recoveryAgent.id, issueId: issue.id });
       const queuedRun = await tx
         .insert(heartbeatRuns)
         .values({
@@ -862,7 +866,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .returning()
         .then((rows) => rows[0]);
 
-      await notifyRunDispatch(tx, { companyId, issueId: issue.id });
+      await notifyRunDispatch(tx, { companyId, agentId: recoveryAgent.id, issueId: issue.id });
       const queuedRun = await tx
         .insert(heartbeatRuns)
         .values({
@@ -1779,6 +1783,7 @@ export function createFreshIssueRunStore(
       return notifyChatRunMilestones(tx, { companyId, issueId });
     },
     async insertQueuedRun(seed) {
+      await notifyQueuedRunDispatch(tx, { companyId, agentId: seed.agentId });
       const [run] = await tx.insert(heartbeatRuns).values({
         ...seed, companyId, status: "queued",
       }).returning();

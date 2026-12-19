@@ -2,8 +2,7 @@ import { useLocation } from "@/lib/router";
 import { ChatDetailMobileNav, ChatDetailSidebar } from "./chat/ChatDetailSidebar";
 import { ChatSetupSidebar } from "./chat/ChatSetupNavigation";
 import { Store } from "lucide-react";
-import { DEVELOPER_TABS, advancedTabHref, isExperimentalToolTab } from "@/pages/tools/tool-tabs";
-import { useSmokeLabEnabled } from "@/hooks/useSmokeLabEnabled";
+import { DEVELOPER_TABS, advancedTabHref } from "@/pages/tools/tool-tabs";
 import { MobileContextualNav } from "./MobileContextualNav";
 import { SidebarNavItem } from "./SidebarNavItem";
 import { contextualSidebarStyles } from "./contextual-sidebar-styles";
@@ -21,12 +20,8 @@ export function appsRouteHasMobileNav(pathname: string, hasDeveloperTabs: boolea
 }
 
 /** Developer tabs that are switched on for this instance; Gateways and Profiles stay hidden until they ship. */
-export function useAppsDeveloperTabs() {
-  const { enabled: smokeLabEnabled } = useSmokeLabEnabled();
-  return DEVELOPER_TABS.filter((tab) => {
-    if (tab.key === "gateways" || tab.key === "profiles") return false;
-    return !isExperimentalToolTab(tab.key) || smokeLabEnabled;
-  });
+export function useAppsDeveloperTabs(): readonly (typeof DEVELOPER_TABS)[number][] {
+  return DEVELOPER_TABS.filter((tab) => tab.key !== "gateways" && tab.key !== "profiles");
 }
 
 /**

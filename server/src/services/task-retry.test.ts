@@ -518,19 +518,20 @@ describe("durable task Retry admission", () => {
   // Staging: the Retry replaced a native session that had
   // left session state behind. The sweep treated that state as the task's live
   // path and never offered the stopped Retry run its continuation.
-  it.each(["unfinished_goal", "superseded_native_finalization"] as const)(
+  it.each(["unfinished_goal", "superseded_native_finalization", "superseded_fresh_continuation_finalization"] as const)(
     "continues a shutdown-stopped Retry whose replaced session left state behind: %s", async state => {
       const f = await seedRefusedShutdownContinuation();
       if (state === "unfinished_goal") await db.insert(agentTaskSessions).values({ companyId: f.input.companyId,
         agentId: f.parent.agentId, adapterType: "paperclip_runner", taskKey: f.input.issueId, goalStatus: "active" });
       else {
+        const isFresh = state === "superseded_fresh_continuation_finalization";
         const [native] = await db.insert(heartbeatRuns).values({ companyId: f.input.companyId, agentId: f.parent.agentId,
           status: "failed", runtimeMode: "native", errorCode: "native_continuation_requires_reconciliation", nativeIssueId: f.input.issueId,
-          nativePhase: "retryable_failure", createdAt: new Date(f.parent.createdAt.getTime() - 5000),
+          nativePhase: isFresh ? "observed" : "retryable_failure", createdAt: new Date(f.parent.createdAt.getTime() - 5000),
           finishedAt: new Date(f.parent.createdAt.getTime() - 4000), contextSnapshot: { issueId: f.input.issueId } }).returning();
         await db.insert(nativeRunFinalizations).values({ runId: native.id, companyId: f.input.companyId, issueId: f.input.issueId,
-          phase: "retryable_failure", attempt: 2, recoveryState: "resuming_session",
-          failureDetail: { replacementDenied: "explicit_user_continuation" } });
+          phase: isFresh ? "observed" : "retryable_failure", attempt: 2, recoveryState: "resuming_session",
+          failureDetail: { replacementDenied: isFresh ? "fresh_continuation" : "explicit_user_continuation" } });
       }
       await heartbeatService(db).reconcileStrandedAssignedIssues({ companyId: f.input.companyId });
       const successors = await successorsOf(f.parent.id);

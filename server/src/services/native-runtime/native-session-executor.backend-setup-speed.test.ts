@@ -6,6 +6,7 @@ import { parseNativeExecutionInput } from "@paperclipai/paperclip-runner";
 import type { Db } from "@paperclipai/db";
 import * as assignedMcpToolsModule from "./assigned-mcp-tools.js";
 import * as currentWakeCommentsModule from "./current-wake-comments.js";
+import * as nativeControllerRecoveryModule from "./native-controller-recovery.js";
 import * as nativeReviewAssignmentModule from "./native-review-participant.js";
 import * as runtimeApiModule from "../../runtime-api.js";
 import { createRunnerdBackend } from "./native-session-executor.js";
@@ -247,6 +248,110 @@ describe("backend setup speed optimizations", () => {
       });
 
       expect(closeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      env.restore();
+    }
+  });
+
+  it("overlaps read-only plugin_task_describe with assigned_mcp on cold plugin task runs and emits backend_setup sub-spans", async () => {
+    const env = await withTempStateAndWorkspace();
+    try {
+      vi.spyOn(nativeControllerRecoveryModule, "resolveNativeControllerRecovery").mockResolvedValue({
+        kind: "no_prior_execution",
+      } as never);
+      const recordedPhases: string[] = [];
+      let describeEntered!: () => void;
+      let assignedMcpEntered!: () => void;
+      const describeStarted = new Promise<void>((resolve) => { describeEntered = resolve; });
+      const assignedMcpStarted = new Promise<void>((resolve) => { assignedMcpEntered = resolve; });
+      let overlapObserved = false;
+
+      vi.spyOn(assignedMcpToolsModule, "createAssignedMcpTools").mockImplementation(async () => {
+        assignedMcpEntered();
+        await describeStarted;
+        overlapObserved = true;
+        return {
+          definitions: () => [],
+          has: () => false,
+          execute: async () => ({ result: null }),
+          close: () => {},
+        };
+      });
+
+      const runnerTask = vi.fn(async (operation: unknown) => {
+        const kind = (operation as { kind?: string }).kind;
+        if (kind === "describe") {
+          describeEntered();
+          await assignedMcpStarted;
+          return {
+            kind: "description",
+            taskId: "task-cold-1",
+            runner: {
+              version: "0.4.0",
+              digest: `sha256:${"a".repeat(64)}`,
+            },
+            launchPreparationVersion: 1,
+            projectAuthCheckVersion: 1,
+            warmTaskVersion: 1,
+            configuredEnvironmentVersion: 1,
+          };
+        }
+        throw new Error(`Unexpected pluginTask operation: ${String(kind)}`);
+      });
+
+      const runId = "10000000-0000-4000-8000-000000000005";
+      const coldExecution = makeExecution(env.workspace, runId);
+      coldExecution.session.normalizedSessionId = null;
+      coldExecution.session.lifecyclePolicy = { mode: "per_turn", idleTimeoutMs: null };
+      await createRunnerdBackend({
+        db: makeFakeDb(),
+        execution: coldExecution,
+        runnerInstanceId: "runner-5",
+        runnerIngressAuthorized: true,
+        managedAiAccountIdentity: "acct-cold-1",
+        preResolvedWakeComments: { value: null },
+        runnerEnvironment: {
+          PAPERCLIP_NATIVE_MCP_NAME: "assigned",
+          PAPERCLIP_NATIVE_MCP_URL: "http://127.0.0.1:3100/mcp/gateways/gw_123",
+          PAPERCLIP_NATIVE_MCP_TOKEN: "tok_123",
+          OPENAI_API_KEY: "sk-test-not-a-real-key",
+        },
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          providerKey: "plugin:paperclip-cloud.plugin-agent-computer:tasks",
+          environmentId: "env-1",
+          leaseId: "lease-1",
+          remoteCwd: ".",
+          runnerLifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
+          reusableLeaseConfigured: false,
+          effectiveCapabilities: {
+            reusableLeases: false,
+            nativeSyncIn: false,
+            nativeSyncOut: false,
+            persistentProcessSessions: false,
+            independentControlCommands: false,
+            incrementalSessionOutput: false,
+            concurrentSyncOperations: false,
+            duplexCommandStream: false,
+            runnerWebSocketIngress: true,
+          },
+          sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "task-cold-1" },
+          runnerTask,
+        } as never,
+        timeController: async (phase, fn) => {
+          recordedPhases.push(phase);
+          return await fn();
+        },
+      });
+
+      expect(overlapObserved).toBe(true);
+      expect(runnerTask).toHaveBeenCalledTimes(1);
+      expect(recordedPhases).toContain("assigned_mcp");
+      expect(recordedPhases).toContain("review_run");
+      expect(recordedPhases).toContain("plugin_task_describe");
+      expect(recordedPhases).toContain("plugin_task_credentials");
+      expect(recordedPhases).toContain("plugin_task_owner");
     } finally {
       env.restore();
     }

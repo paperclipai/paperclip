@@ -260,7 +260,7 @@ const DEFAULT_AUTO_STOP_INTERVAL_MINUTES = 15;
 // provider backstop always fires strictly after the host's own idle handling:
 // effective auto-stop >= ceil(warm idle) + this margin. Idle sandboxes still
 // stop; only the backstop moves later by the margin.
-export const DEFAULT_WARM_RUNNER_IDLE_TIMEOUT_MS = 300_000;
+export const DEFAULT_WARM_RUNNER_IDLE_TIMEOUT_MS = 1_800_000;
 export const WARM_IDLE_AUTO_STOP_MARGIN_MINUTES = 5;
 
 // A remote runner keeps working while its controller is offline, but Daytona
@@ -417,13 +417,51 @@ function resolveApiKey(config: DaytonaDriverConfig): string {
   return envApiKey;
 }
 
+const MAX_DAYTONA_CLIENT_CACHE_ENTRIES = 32;
+const daytonaClientCache = new Map<string, Daytona>();
+
+function disposeDaytonaClient(client: Daytona): void {
+  const disposable = client as Daytona & { dispose?: () => Promise<void> | void };
+  if (typeof disposable.dispose !== "function") return;
+  try {
+    void Promise.resolve(disposable.dispose()).catch(() => undefined);
+  } catch {
+    // Best-effort client cleanup must never throw into callers.
+  }
+}
+
+function resetDaytonaClientCache(): void {
+  for (const client of daytonaClientCache.values()) {
+    disposeDaytonaClient(client);
+  }
+  daytonaClientCache.clear();
+}
+
 function createDaytonaClient(config: DaytonaDriverConfig): Daytona {
-  const clientConfig: DaytonaConfig = {
-    apiKey: resolveApiKey(config),
-  };
+  const apiKey = resolveApiKey(config);
+  const clientConfig: DaytonaConfig = { apiKey };
   if (config.apiUrl) clientConfig.apiUrl = config.apiUrl;
   if (config.target) clientConfig.target = config.target;
-  return new Daytona(clientConfig);
+  const cacheKey = createHash("sha256")
+    .update(`{"apiKey":${JSON.stringify(apiKey)},"apiUrl":${JSON.stringify(config.apiUrl ?? null)},"target":${JSON.stringify(config.target ?? null)}}`)
+    .digest("hex");
+  const cached = daytonaClientCache.get(cacheKey);
+  if (cached) {
+    daytonaClientCache.delete(cacheKey);
+    daytonaClientCache.set(cacheKey, cached);
+    return cached;
+  }
+  const client = new Daytona(clientConfig);
+  if (daytonaClientCache.size >= MAX_DAYTONA_CLIENT_CACHE_ENTRIES) {
+    const oldestKey = daytonaClientCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      const oldest = daytonaClientCache.get(oldestKey);
+      daytonaClientCache.delete(oldestKey);
+      if (oldest) disposeDaytonaClient(oldest);
+    }
+  }
+  daytonaClientCache.set(cacheKey, client);
+  return client;
 }
 
 function buildResources(config: DaytonaDriverConfig): Resources | undefined {
@@ -1733,13 +1771,28 @@ async function withSandboxActivityGate<T>(
   }
 }
 
+const MAX_SANDBOX_HANDLE_CACHE_ENTRIES = 256;
+
 const sandboxHandleCache = (() => {
   const entries = new Map<string, SandboxHandleCacheEntry>();
 
+  function setEntry(key: string, entry: SandboxHandleCacheEntry): void {
+    if (entries.has(key)) {
+      entries.delete(key);
+    } else if (entries.size >= MAX_SANDBOX_HANDLE_CACHE_ENTRIES) {
+      const oldestKey = entries.keys().next().value;
+      if (oldestKey !== undefined) entries.delete(oldestKey);
+    }
+    entries.set(key, entry);
+  }
+
   function markFresh(scope: SandboxScope): void {
-    const entry = entries.get(sandboxHandleCacheKey(scope));
+    const key = sandboxHandleCacheKey(scope);
+    const entry = entries.get(key);
     if (entry) {
       entry.verifiedAtMs = handleFreshnessNow();
+      entries.delete(key);
+      entries.set(key, entry);
     }
   }
 
@@ -1748,6 +1801,8 @@ const sandboxHandleCache = (() => {
 
     const entry = entries.get(key);
     if (entry) {
+      entries.delete(key);
+      entries.set(key, entry);
       // The warm handle cache holds an entry, so this lookup serves the handle
       // without a `client.get` round trip. Report the cache decision now.
       options.onCacheDecision?.(true);
@@ -1789,7 +1844,7 @@ const sandboxHandleCache = (() => {
       return sandbox;
     })();
     const populated: SandboxHandleCacheEntry = { sandbox: populate, verifiedAtMs: handleFreshnessNow() };
-    entries.set(key, populated);
+    setEntry(key, populated);
     try {
       const sandbox = await populate;
       return sandbox;
@@ -1812,7 +1867,7 @@ const sandboxHandleCache = (() => {
   // handle.
   function seed(scope: SandboxScope, sandbox: Sandbox): void {
     assertHandleMatchesLease(sandbox, scope.providerLeaseId);
-    entries.set(sandboxHandleCacheKey(scope), {
+    setEntry(sandboxHandleCacheKey(scope), {
       sandbox: Promise.resolve(sandbox),
       verifiedAtMs: handleFreshnessNow(),
     });
@@ -1853,6 +1908,8 @@ const sandboxHandleCache = (() => {
 // define endpoint generation. Daytona's lifecycle revision does: refreshData
 // updates `updatedAt` after stop/start. When Daytona does not expose a
 // lifecycle revision, the in-memory generation remains stable for the worker.
+const MAX_RUNNER_INGRESS_GENERATIONS = 512;
+
 const runnerIngressGenerationStore = (() => {
   const entries = new Map<
     string,
@@ -1862,10 +1919,20 @@ const runnerIngressGenerationStore = (() => {
   function get(sandbox: Sandbox): string {
     const revision = sandbox.updatedAt ?? sandbox.createdAt ?? null;
     const current = entries.get(sandbox.id);
-    if (current && current.revision === revision) return current.generation;
+    if (current && current.revision === revision) {
+      entries.delete(sandbox.id);
+      entries.set(sandbox.id, current);
+      return current.generation;
+    }
     const generation = createHash("sha256")
       .update(`${sandbox.id}\0${revision ?? randomUUID()}`)
       .digest("hex");
+    if (entries.has(sandbox.id)) {
+      entries.delete(sandbox.id);
+    } else if (entries.size >= MAX_RUNNER_INGRESS_GENERATIONS) {
+      const oldestKey = entries.keys().next().value;
+      if (oldestKey !== undefined) entries.delete(oldestKey);
+    }
     entries.set(sandbox.id, { revision, generation });
     return generation;
   }
@@ -1991,6 +2058,7 @@ const sandboxHandleSessionStore = (() => {
 export function __resetDaytonaSandboxHandleCacheForTest(): void {
   idleActivity.resetForTest();
   sandboxHandleCache.reset();
+  resetDaytonaClientCache();
   sandboxHandleTeardownGates.reset();
   sandboxHandleActivityGates.reset();
   sandboxHandleLeaseAdmissionStates.reset();
@@ -2752,9 +2820,16 @@ async function executeInSession(
       }
       // Full log snapshots are heavier than a status read. Limit fallback
       // traffic to one snapshot per second. Failed-stream fallback retains
-      // its original deadline, including the time spent waiting between reads.
-      await sleepWithinCommandDeadline(commandDeadline, streamResult.pollUntilExit ? SESSION_LOG_POLL_INTERVAL_MS
-        : Math.max(0, Math.min(SESSION_LOG_POLL_INTERVAL_MS, deadlineMs - Date.now())));
+      // its original deadline when no explicit commandDeadline overrides it;
+      // when commandDeadline is active, never clamp to deadlineMs - Date.now()
+      // because observe() uses commandDeadline rather than deadlineMs and a
+      // negative delta would spin at 0ms until commandDeadline expires.
+      await sleepWithinCommandDeadline(
+        commandDeadline,
+        streamResult.pollUntilExit || commandDeadline
+          ? SESSION_LOG_POLL_INTERVAL_MS
+          : Math.max(0, Math.min(SESSION_LOG_POLL_INTERVAL_MS, deadlineMs - Date.now())),
+      );
     }
   } catch (error) {
     if (error instanceof SessionObservationTimeoutError ||
@@ -4248,6 +4323,7 @@ const plugin = definePlugin(trackDaytonaHooks({
       await entry.session.close().catch(() => undefined);
     }
     sandboxHandleCache.reset();
+    resetDaytonaClientCache();
     runnerIngressGenerationStore.reset();
   },
 }, idleActivity));

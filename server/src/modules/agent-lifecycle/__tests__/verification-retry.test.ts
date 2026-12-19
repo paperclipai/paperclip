@@ -259,6 +259,36 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect((await current(agent.id)).lifecycleOperation).toMatchObject({ verificationFailures: 3, retryRequired: true });
   });
 
+  it("says that setup is not getting anywhere while it keeps trying with growing pauses", async () => {
+    const [agent] = await db.insert(agents).values({ companyId, name: "Interrupted test", status: "paused",
+      lifecycleState: "verifying", lifecycleRequiredPluginIds: [],
+      lifecycleOperation: { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 0 } }).returning();
+    let host: "complete" | { pending: string; problem?: string } = { pending: "runner_hello_probe_interrupted" };
+    const work = createLifecycleWorker(createLifecycleStore(db, createAgentLifecycleEffects()),
+      { requiredPluginIds: async () => [], runPlugin: async () => "complete", runHost: async () => host }, () => {});
+    workers.push(work);
+    const pause = async () => {
+      await db.update(agents).set({ lifecycleOperation: sql`${agents.lifecycleOperation} - 'retryAt'` }).where(eq(agents.id, agent.id));
+      const startedAt = Date.now();
+      await work.process(agent.id);
+      return Date.parse((await current(agent.id)).lifecycleOperation!.retryAt!) - startedAt;
+    };
+    await pause();
+    const second = await pause();
+    expect((await current(agent.id)).lifecycleError).toBeNull();
+    host = { ...host, problem: "harness_test_interrupted" };
+    const third = await pause();
+    const shown = await current(agent.id);
+    expect(shown.lifecycleError).toContain("keeps stopping before it finishes");
+    expect(shown.lifecycleError).not.toContain("administrator");
+    expect(shown.lifecycleOperation?.retryRequired).toBeUndefined();
+    expect(third).toBeGreaterThan(second * 1.5);
+    host = "complete";
+    await db.update(agents).set({ lifecycleOperation: sql`${agents.lifecycleOperation} - 'retryAt'` }).where(eq(agents.id, agent.id));
+    await work.process(agent.id);
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "ready", lifecycleError: null });
+  });
+
   it("keeps checking an outdated remote Runner past the failure budget and becomes ready once it matches", async () => {
     const { agent, work, runHost } = await failed("runner_revision_mismatch");
     for (let check = 0; check < 5; check++) {

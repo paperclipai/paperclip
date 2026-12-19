@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import {
   activityLog,
@@ -9,6 +9,7 @@ import {
   agents,
   assets,
   authUsers,
+  chatTaskHandoffs,
   documentRevisions,
   documents,
   environmentLeases,
@@ -26,7 +27,9 @@ import { activityRoutes } from "../routes/activity.js";
 import { agentRoutes } from "../routes/agents.js";
 import { errorHandler } from "../middleware/index.js";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
+import { activityService } from "../services/activity.js";
 import { recordAntigravitySwarmRequest } from "../services/antigravity-swarm.js";
+import { createChatBootstrapConcurrencyLimiter } from "../services/issue-chat-bootstrap.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres, type BoardActor } from "./helpers/route-test-harness.js";
 
@@ -377,7 +380,15 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
       }
       process.stdout.write(`${JSON.stringify([...counts].sort((a, b) => b[1] - a[1]), null, 1)}\n`);
     }
-    expect(statements.length / 10).toBeLessThan(7);
+    const statementShapeCounts = new Map<string, number>();
+    for (const statement of statements) {
+      const key = statement.replace(/\s+/g, " ").slice(0, 140);
+      statementShapeCounts.set(key, (statementShapeCounts.get(key) ?? 0) + 1);
+    }
+    expect(statements.length / 10).toBeLessThanOrEqual(3);
+    expect(Math.max(...statementShapeCounts.values())).toBeLessThanOrEqual(2);
+    expect(statements.filter((statement) => /\bfrom "issue_comments"/i.test(statement)).length).toBeLessThanOrEqual(2);
+    expect(statements.filter((statement) => /\bfrom "instance_settings"/i.test(statement)).length).toBeLessThanOrEqual(1);
     expect(statements.some((statement) => /\bcost_events\b/i.test(statement))).toBe(false);
     expect(statements.some((statement) => /^\s*(insert|update|delete)\b/i.test(statement))).toBe(false);
 
@@ -681,22 +692,40 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
 
     // 1. Single-issue endpoints must scope issue_work_products, issue_documents, issue_attachments,
     //    and heartbeat_run_events (retry exhaustion) by company_id so composite indexes are used.
-    const single = await recordStatements(async () => {
+    //    Non-failed runs skip the exhaustion query completely; a failed run triggers the company-scoped lookup.
+    const singleHealthy = await recordStatements(async () => {
       await request(server).get(`/api/issues/${tasks[0]!.identifier}?view=core`).expect(200);
       await request(server).get(`/api/issues/${tasks[0]!.identifier}/work-products`).expect(200);
       await request(server).get(`/api/issues/${tasks[0]!.identifier}/attachments`).expect(200);
       await request(server).get(`/api/issues/${tasks[0]!.identifier}/runs?view=recent`).expect(200);
     });
-    const workProductReads = single.statements.filter((s) => /from "issue_work_products"/i.test(s));
-    const documentReads = single.statements.filter((s) => /from "issue_documents"/i.test(s));
-    const attachmentReads = single.statements.filter((s) => /from "issue_attachments"/i.test(s));
-    const exhaustionReads = single.statements.filter((s) => /from "heartbeat_run_events"/i.test(s) && /Bounded retry exhausted/i.test(s));
+    const workProductReads = singleHealthy.statements.filter((s) => /from "issue_work_products"/i.test(s));
+    const documentReads = singleHealthy.statements.filter((s) => /from "issue_documents"/i.test(s));
+    const attachmentReads = singleHealthy.statements.filter((s) => /from "issue_attachments"/i.test(s));
+    const healthyExhaustionReads = singleHealthy.statements.filter((s) => /from "heartbeat_run_events"/i.test(s) && /Bounded retry exhausted/i.test(s));
     expect(workProductReads.length).toBeGreaterThan(0);
     expect(workProductReads.every((s) => /"issue_work_products"\."company_id"\s*=/i.test(s))).toBe(true);
     expect(documentReads.length).toBeGreaterThan(0);
     expect(documentReads.every((s) => /"issue_documents"\."company_id"\s*=/i.test(s))).toBe(true);
     expect(attachmentReads.length).toBeGreaterThan(0);
     expect(attachmentReads.every((s) => /"issue_attachments"\."company_id"\s*=/i.test(s))).toBe(true);
+    expect(healthyExhaustionReads).toHaveLength(0);
+
+    await ctx.db.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId: f.companyId,
+      agentId: tasks[1]!.agentId,
+      issueId: tasks[1]!.issueId,
+      status: "failed",
+      runtimeMode: "native",
+      contextSnapshot: { issueId: tasks[1]!.issueId },
+      createdAt: new Date("2026-11-09T11:58:00.000Z"),
+      finishedAt: new Date("2026-11-09T11:58:30.000Z"),
+    });
+    const singleFailed = await recordStatements(async () => {
+      await request(server).get(`/api/issues/${tasks[1]!.identifier}/runs?view=recent`).expect(200);
+    });
+    const exhaustionReads = singleFailed.statements.filter((s) => /from "heartbeat_run_events"/i.test(s) && /Bounded retry exhausted/i.test(s));
     expect(exhaustionReads.length).toBeGreaterThan(0);
     expect(exhaustionReads.every((s) => /"heartbeat_run_events"\."company_id"\s*=/i.test(s))).toBe(true);
 
@@ -801,7 +830,7 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     }
 
     const oldSecretA = `hist-secret-a-${randomUUID()}`, legacySecretB = `legacy-secret-b-${randomUUID()}`;
-    const oldRunA = randomUUID(), legacyRunB = randomUUID();
+    const oldRunA = randomUUID(), legacyRunB = randomUUID(), withheldRunC = randomUUID();
     await ctx.db.insert(heartbeatRuns).values([
       {
         id: oldRunA, companyId: f.companyId, agentId: tasks[0]!.agentId, issueId: tasks[0]!.issueId,
@@ -812,6 +841,18 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
         id: legacyRunB, companyId: f.companyId, agentId: tasks[1]!.agentId, issueId: null,
         status: "succeeded", runtimeMode: "legacy", contextSnapshot: { paperclipIssue: { id: tasks[1]!.issueId } },
         createdAt: new Date("2026-10-02T00:00:00.000Z"), finishedAt: new Date("2026-10-02T00:05:00.000Z"),
+      },
+      {
+        id: withheldRunC, companyId: f.companyId, agentId: tasks[2]!.agentId, issueId: tasks[2]!.issueId,
+        status: "succeeded", runtimeMode: "native", contextSnapshot: { issueId: tasks[2]!.issueId },
+        resultJson: {
+          nativeResult: {
+            schema: "paperclip.run_result.v1",
+            reportedWorkDisposition: "completed",
+            summary: "Projected historical summary from native result",
+          },
+        },
+        createdAt: new Date("2026-10-03T00:00:00.000Z"), finishedAt: new Date("2026-10-03T00:05:00.000Z"),
       },
       ...Array.from({ length: 6 }, (_, idx) => ({
         id: randomUUID(), companyId: f.companyId, agentId: tasks[0]!.agentId, issueId: tasks[0]!.issueId,
@@ -828,8 +869,26 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
         authorAgentId: tasks[0]!.agentId, body: `Output leaked ${oldSecretA} in recent comment`, createdAt: new Date("2026-11-09T11:30:00.000Z"),
       },
       {
+        id: randomUUID(), companyId: f.companyId, issueId: tasks[0]!.issueId, authorType: "user",
+        authorUserId: f.userId, body: "Deleted draft with secret",
+        deletedAt: new Date("2026-11-09T11:30:30.000Z"), deletedByType: "user", deletedByUserId: f.userId,
+        createdAt: new Date("2026-11-09T11:30:20.000Z"),
+      },
+      {
         id: randomUUID(), companyId: f.companyId, issueId: tasks[1]!.issueId, authorType: "agent",
         authorAgentId: tasks[1]!.agentId, body: `Legacy leaked ${legacySecretB} in conversation`, createdAt: new Date("2026-11-09T11:31:00.000Z"),
+      },
+      {
+        id: randomUUID(), companyId: f.companyId, issueId: tasks[2]!.issueId, authorType: "agent",
+        authorAgentId: tasks[2]!.agentId, createdByRunId: withheldRunC,
+        body: "Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).",
+        createdAt: new Date("2026-11-09T11:32:00.000Z"),
+      },
+      {
+        id: randomUUID(), companyId: f.companyId, issueId: tasks[3]!.issueId,
+        authorUserId: "local-board", authorAgentId: null, createdByRunId: tasks[3]!.runId,
+        body: "Legacy board-sentinel comment from run",
+        createdAt: new Date("2026-11-09T11:33:00.000Z"),
       },
     ]);
 
@@ -915,6 +974,8 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
       expect(item, `individual endpoints parity task ${index}`).toEqual({ ref: task.issueId, ...expected });
     }
 
+    expect(batch10.statements.filter((s) => /^select\b[\s\S]*\bfrom "issue_comments"/i.test(s)).length).toBeLessThanOrEqual(2);
+    expect(batch10.statements.filter((s) => /\bfrom "instance_settings"/i.test(s)).length).toBeLessThanOrEqual(1);
     expect(batch10.statements.filter((s) => /paperclipSecretRedactions/i.test(s))).toHaveLength(1);
     expect(batch10.statements.filter((s) => /antigravity\.swarm|swarm_requested/i.test(s) || (/from "activity_log"/i.test(s) && /"actor_id",\s*"details"\s*->>\s*'commentId'/i.test(s)))).toHaveLength(1);
     expect(batch10.statements.filter((s) => /issue\.queued_comment_steered/i.test(s) || /select distinct on.*commentId/i.test(s))).toHaveLength(1);
@@ -929,5 +990,179 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     expect(zeroCommentBatch.result.body.items).toHaveLength(2);
     expect(zeroCommentBatch.statements.filter((s) => /paperclipSecretRedactions/i.test(s))).toHaveLength(0);
     expect(zeroCommentBatch.statements.filter((s) => /details"\s*->>\s*'commentId'/i.test(s))).toHaveLength(0);
+  });
+
+  it("preserves exact top-2 matched runs across duplicate activity_log run_ids and direct+activity runs", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "Bounded matched runs");
+    const taskA = await seedTask(f.companyId, { userId: f.userId });
+    const taskB = await seedTask(f.companyId, { userId: f.userId });
+
+    // Task A: remove direct run link and attach 2 activity-only runs where the newest
+    // run logged 110 duplicate activity_log rows (exceeding the 100-row fast window)
+    // before the second-newest run.
+    await ctx.db.update(issues).set({ executionRunId: null }).where(eq(issues.id, taskA.issueId));
+    await ctx.db.update(heartbeatRuns).set({ issueId: null, createdAt: new Date("2026-11-09T10:00:00.000Z") }).where(eq(heartbeatRuns.id, taskA.runId));
+    const runOlder = randomUUID();
+    const runMid = randomUUID();
+    const runNewest = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values([
+      { id: runOlder, companyId: f.companyId, agentId: taskA.agentId, issueId: null, status: "succeeded", runtimeMode: "native", createdAt: new Date("2026-11-09T10:30:00.000Z") },
+      { id: runMid, companyId: f.companyId, agentId: taskA.agentId, issueId: null, status: "succeeded", runtimeMode: "native", createdAt: new Date("2026-11-09T11:00:00.000Z") },
+      { id: runNewest, companyId: f.companyId, agentId: taskA.agentId, issueId: null, status: "succeeded", runtimeMode: "native", createdAt: new Date("2026-11-09T11:30:00.000Z") },
+    ]);
+    await ctx.db.insert(activityLog).values([
+      { companyId: f.companyId, actorType: "agent", actorId: taskA.agentId, agentId: taskA.agentId, runId: runOlder, action: "issue.updated", entityType: "issue", entityId: taskA.issueId, createdAt: new Date("2026-11-09T10:31:00.000Z") },
+      ...Array.from({ length: 10 }, (_, idx) => ({
+        companyId: f.companyId, actorType: "agent", actorId: taskA.agentId, agentId: taskA.agentId, runId: runMid,
+        action: "issue.updated", entityType: "issue", entityId: taskA.issueId, createdAt: new Date(Date.UTC(2026, 10, 9, 11, 1, idx)),
+      })),
+      ...Array.from({ length: 110 }, (_, idx) => ({
+        companyId: f.companyId, actorType: "agent", actorId: taskA.agentId, agentId: taskA.agentId, runId: runNewest,
+        action: "issue.updated", entityType: "issue", entityId: taskA.issueId, createdAt: new Date(Date.UTC(2026, 10, 9, 11, 31, Math.floor(idx / 2), (idx % 2) * 500)),
+      })),
+    ]);
+
+    // Task B: 2 direct runs plus an older activity-only run (must NOT displace top 2)
+    // and a newer activity-only run (MUST displace the older direct run).
+    await ctx.db.update(heartbeatRuns).set({ createdAt: new Date("2026-11-09T11:10:00.000Z") }).where(eq(heartbeatRuns.id, taskB.runId));
+    const direct2 = randomUUID();
+    const oldAct = randomUUID();
+    const newerAct = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values([
+      { id: direct2, companyId: f.companyId, agentId: taskB.agentId, issueId: taskB.issueId, status: "succeeded", runtimeMode: "native", createdAt: new Date("2026-11-09T11:20:00.000Z") },
+      { id: oldAct, companyId: f.companyId, agentId: taskB.agentId, issueId: null, status: "succeeded", runtimeMode: "native", createdAt: new Date("2026-11-09T09:00:00.000Z") },
+      { id: newerAct, companyId: f.companyId, agentId: taskB.agentId, issueId: null, status: "succeeded", runtimeMode: "native", createdAt: new Date("2026-11-09T11:45:00.000Z") },
+    ]);
+    await ctx.db.insert(activityLog).values([
+      { companyId: f.companyId, actorType: "agent", actorId: taskB.agentId, agentId: taskB.agentId, runId: oldAct, action: "issue.updated", entityType: "issue", entityId: taskB.issueId, createdAt: new Date("2026-11-09T09:05:00.000Z") },
+      { companyId: f.companyId, actorType: "agent", actorId: taskB.agentId, agentId: taskB.agentId, runId: newerAct, action: "issue.updated", entityType: "issue", entityId: taskB.issueId, createdAt: new Date("2026-11-09T11:46:00.000Z") },
+    ]);
+
+    const svc = activityService(ctx.db);
+    const byIssue = await svc.runsForIssues(f.companyId, [taskA.issueId, taskB.issueId], f.userId, 2, { skipLivenessBackfill: true });
+    expect(byIssue.get(taskA.issueId)?.map((r) => r.runId)).toEqual([runNewest, runMid]);
+    expect(byIssue.get(taskB.issueId)?.map((r) => r.runId)).toEqual([newerAct, direct2]);
+
+    const singleA = await svc.runsForIssue(f.companyId, taskA.issueId, f.userId, 2, undefined, { skipLivenessBackfill: true });
+    const singleB = await svc.runsForIssue(f.companyId, taskB.issueId, f.userId, 2, undefined, { skipLivenessBackfill: true });
+    expect(singleA.map((r) => r.runId)).toEqual([runNewest, runMid]);
+    expect(singleB.map((r) => r.runId)).toEqual([newerAct, direct2]);
+
+    // Task C: three activity-only runs where two older runs (09:00 and 09:30) each log
+    // 50 rows at 11:00-11:01 (filling the 100-row fast window with 2 distinct runs),
+    // while a newer run (10:00) logged 1 row at 10:59. Exact ordering by hr.created_at
+    // must still return [runC, runB].
+    const taskC = await seedTask(f.companyId, { userId: f.userId });
+    await ctx.db.update(issues).set({ executionRunId: null }).where(eq(issues.id, taskC.issueId));
+    await ctx.db.update(heartbeatRuns).set({ issueId: null, createdAt: new Date("2026-11-09T08:00:00.000Z") }).where(eq(heartbeatRuns.id, taskC.runId));
+    const runC_A = randomUUID();
+    const runC_B = randomUUID();
+    const runC_C = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values([
+      { id: runC_A, companyId: f.companyId, agentId: taskC.agentId, issueId: null, status: "succeeded", runtimeMode: "native", createdAt: new Date("2026-11-09T09:00:00.000Z") },
+      { id: runC_B, companyId: f.companyId, agentId: taskC.agentId, issueId: null, status: "succeeded", runtimeMode: "native", createdAt: new Date("2026-11-09T09:30:00.000Z") },
+      { id: runC_C, companyId: f.companyId, agentId: taskC.agentId, issueId: null, status: "succeeded", runtimeMode: "native", createdAt: new Date("2026-11-09T10:00:00.000Z") },
+    ]);
+    await ctx.db.insert(activityLog).values([
+      { companyId: f.companyId, actorType: "agent", actorId: taskC.agentId, agentId: taskC.agentId, runId: runC_C, action: "issue.updated", entityType: "issue", entityId: taskC.issueId, createdAt: new Date("2026-11-09T10:59:00.000Z") },
+      ...Array.from({ length: 50 }, (_, idx) => ({
+        companyId: f.companyId, actorType: "agent", actorId: taskC.agentId, agentId: taskC.agentId, runId: runC_A,
+        action: "issue.updated", entityType: "issue", entityId: taskC.issueId, createdAt: new Date(Date.UTC(2026, 10, 9, 11, 0, idx)),
+      })),
+      ...Array.from({ length: 50 }, (_, idx) => ({
+        companyId: f.companyId, actorType: "agent", actorId: taskC.agentId, agentId: taskC.agentId, runId: runC_B,
+        action: "issue.updated", entityType: "issue", entityId: taskC.issueId, createdAt: new Date(Date.UTC(2026, 10, 9, 11, 1, idx)),
+      })),
+    ]);
+    const byIssueC = await svc.runsForIssues(f.companyId, [taskC.issueId], f.userId, 2, { skipLivenessBackfill: true });
+    expect(byIssueC.get(taskC.issueId)?.map((r) => r.runId)).toEqual([runC_C, runC_B]);
+  });
+
+  it("serves /pending-questions with narrow conversation lookup, fail-closed auth, and zero non-question attention lanes", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "Pending questions slim");
+    const conversation = await seedTask(f.companyId, { userId: f.userId, conversation: true });
+    const handoffTask = await seedTask(f.companyId, { userId: f.userId, conversation: false });
+    await ctx.db.insert(chatTaskHandoffs).values({
+      companyId: f.companyId,
+      conversationId: conversation.issueId,
+      taskId: handoffTask.issueId,
+      agentId: conversation.agentId,
+      sessionGeneration: 0,
+    });
+
+    const ownerServer = app(f.actor);
+    const otherUserServer = app({ ...f.actor, userId: "other-user" });
+    const agentServer = app({ type: "agent", agentId: conversation.agentId, companyId: f.companyId, runId: conversation.runId });
+
+    // Fail-closed auth & validation checks.
+    await request(agentServer).get(`/api/issues/${conversation.issueId}/pending-questions`).expect(403);
+    await request(otherUserServer).get(`/api/issues/${conversation.issueId}/pending-questions`).expect(404);
+    await request(ownerServer).get(`/api/issues/${handoffTask.issueId}/pending-questions`).expect(404);
+    await request(ownerServer).get(`/api/issues/${conversation.issueId}/pending-questions?unexpected=1`).expect(400);
+
+    const recordStatements = async <T>(work: () => Promise<T>) => {
+      const statements: string[] = [];
+      const client = ctx.db.$client as unknown as { options: { debug?: ((conn: number, query: string) => void) | boolean } };
+      const previousDebug = client.options.debug;
+      client.options.debug = (_conn, query) => { statements.push(query); };
+      try {
+        return { result: await work(), statements };
+      } finally {
+        client.options.debug = previousDebug;
+      }
+    };
+
+    const observed = await recordStatements(() =>
+      request(ownerServer).get(`/api/issues/${conversation.issueId}/pending-questions`).expect(200),
+    );
+    expect(observed.result.body).toHaveLength(1);
+    expect(observed.result.body[0]).toMatchObject({
+      sourceKind: "issue_thread_interaction",
+      subject: expect.objectContaining({
+        metadata: expect.objectContaining({ issueId: handoffTask.issueId, kind: "ask_user_questions" }),
+      }),
+    });
+    // Narrow conversation lookup never loads issue_labels or TOASTed description,
+    // and taskQuestions never queries unrelated attention lanes (approvals, join_requests, budget_incidents).
+    const initialConversationLookup = observed.statements.find((s) => /\bfrom "issues"/i.test(s));
+    expect(initialConversationLookup).toBeDefined();
+    expect(initialConversationLookup).not.toMatch(/"description"/i);
+    expect(observed.statements.filter((s) => /\bfrom "issue_labels"/i.test(s))).toHaveLength(0);
+    expect(observed.statements.filter((s) => /\bfrom "approvals"/i.test(s))).toHaveLength(0);
+    expect(observed.statements.filter((s) => /\bfrom "join_requests"/i.test(s))).toHaveLength(0);
+    expect(observed.statements.filter((s) => /\bfrom "budget_incidents"/i.test(s))).toHaveLength(0);
+
+    // Identifier-based request resolves narrowly once and reuses the memoized context.
+    const byIdentifier = await recordStatements(() =>
+      request(ownerServer).get(`/api/issues/${conversation.identifier}/pending-questions`).expect(200),
+    );
+    expect(byIdentifier.result.body).toHaveLength(1);
+    const identifierLookups = byIdentifier.statements.filter((s) => /\bfrom "issues"\s+where\s+"issues"\."(?:identifier|id)"\s*=/i.test(s));
+    expect(identifierLookups).toHaveLength(1);
+    expect(identifierLookups[0]).not.toMatch(/"description"/i);
+    expect(byIdentifier.statements.filter((s) => /\bfrom "issue_labels"/i.test(s))).toHaveLength(0);
+  });
+});
+
+describe("createChatBootstrapConcurrencyLimiter", () => {
+  it("rejects queued and subsequent callers on async failure or synchronous throw without hanging", async () => {
+    const boom = new Error("first-failed");
+    const limit = createChatBootstrapConcurrencyLimiter(2);
+    let thirdStarted = false;
+    const settled = await Promise.allSettled([
+      limit(() => Promise.reject(boom)),
+      limit(() => new Promise((resolve) => setTimeout(() => resolve("second"), 5))),
+      limit(async () => { thirdStarted = true; return "third"; }),
+    ]);
+    expect(thirdStarted).toBe(false);
+    expect(settled).toEqual([
+      { status: "rejected", reason: boom }, { status: "fulfilled", value: "second" }, { status: "rejected", reason: boom },
+    ]);
+    await expect(limit(async () => "after-abort")).rejects.toBe(boom);
+    const syncErr = new Error("sync-throw");
+    const syncLimit = createChatBootstrapConcurrencyLimiter(1);
+    expect(await Promise.allSettled([syncLimit(() => { throw syncErr; }), syncLimit(async () => "never-runs")])).toEqual([
+      { status: "rejected", reason: syncErr }, { status: "rejected", reason: syncErr },
+    ]);
   });
 });

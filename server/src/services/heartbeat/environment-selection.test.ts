@@ -325,6 +325,64 @@ describe("selectHeartbeatEnvironment", () => {
     ).rejects.toBeInstanceOf(ManagedSandboxUnavailableError);
   });
 
+  it("keeps outbound-only adapters on local under managed-sandbox-only with no sandbox available, while a process adapter is refused", async () => {
+    const db = makeFakeDb();
+    const localEnv = makeEnvironment({ id: "env-local", driver: "local" });
+    const settings = makeInstanceSettings({ enableManagedSandboxOnly: true, defaultEnvironmentId: null });
+
+    const outboundOnlyTypes = ["http", "openclaw_gateway", "hermes_gateway", "cursor_cloud", "headless"];
+    for (const adapterType of outboundOnlyTypes) {
+      const findManagedSandboxEnvironment = vi.fn(async () => null);
+      const result = await selectHeartbeatEnvironment(
+        db,
+        makeBaseInput({
+          agent: { adapterType, defaultEnvironmentId: null },
+          task: { issueRef: { id: "issue-1", projectWorkspaceId: null, executionWorkspaceId: null, executionWorkspacePreference: null } },
+          services: {
+            environmentsSvc: {
+              ensureLocalEnvironment: vi.fn(async () => localEnv),
+              findManagedSandboxEnvironment,
+              findKubernetesEnvironment: vi.fn(async () => null),
+              ensureKubernetesEnvironment: vi.fn(async () => localEnv),
+              getById: vi.fn(async (id: string) => (id === localEnv.id ? localEnv : null)),
+              getLeaseById: vi.fn(async () => null),
+            },
+            instanceSettings: {
+              get: vi.fn(async () => settings),
+              getExperimental: vi.fn(async () => settings.experimental as never),
+            },
+          },
+        }),
+      );
+      expect(result.selectedEnvironmentId, `${adapterType} must stay on local`).toBe(localEnv.id);
+      expect(findManagedSandboxEnvironment, `${adapterType} must not require a managed sandbox`).toHaveBeenCalledTimes(0);
+    }
+
+    await expect(
+      selectHeartbeatEnvironment(
+        db,
+        makeBaseInput({
+          agent: { adapterType: "process", defaultEnvironmentId: null },
+          task: { issueRef: { id: "issue-1", projectWorkspaceId: null, executionWorkspaceId: null, executionWorkspacePreference: null } },
+          services: {
+            environmentsSvc: {
+              ensureLocalEnvironment: vi.fn(async () => localEnv),
+              findManagedSandboxEnvironment: vi.fn(async () => null),
+              findKubernetesEnvironment: vi.fn(async () => null),
+              ensureKubernetesEnvironment: vi.fn(async () => localEnv),
+              getById: vi.fn(async () => null),
+              getLeaseById: vi.fn(async () => null),
+            },
+            instanceSettings: {
+              get: vi.fn(async () => settings),
+              getExperimental: vi.fn(async () => settings.experimental as never),
+            },
+          },
+        }),
+      ),
+    ).rejects.toBeInstanceOf(ManagedSandboxUnavailableError);
+  });
+
   it("reuses forced kubernetes environment directly without a duplicate getById and ignores speculative candidate failure", async () => {
     const db = makeFakeDb();
     const localEnv = makeEnvironment({ id: "env-local", driver: "local" });

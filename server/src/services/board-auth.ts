@@ -11,23 +11,29 @@ import {
   companies,
   companyMemberships,
   instanceUserRoles,
+  principalPermissionGrants,
 } from "@paperclipai/db";
 import {
   AGENT_ROLES,
+  PERMISSION_KEYS,
   deriveAgentUrlKey,
   type AgentRole,
   type ClientScopes,
+  type PermissionKey,
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { createHeadlessAgentInTransaction } from "./agent-lifecycle.js";
 import { authorizationService } from "./authorization.js";
+import { grantsForHumanRole, normalizeHumanRole } from "./company-member-roles.js";
 import { logger } from "../middleware/logger.js";
 import { preparedStatement } from "./prepared-statements.js";
 import {
+  isDatabaseTransaction,
   readCachedActiveUserCompanyMemberships,
   readCachedInstanceAdmin,
 } from "./membership-read-cache.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 
 export const BOARD_API_KEY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const CLI_AUTH_CHALLENGE_TTL_MS = 10 * 60 * 1000;
@@ -180,6 +186,53 @@ function challengeStatusForRow(row: typeof cliAuthChallenges.$inferSelect): CliA
   return "pending";
 }
 
+function isUnscopedGrant(scope: Record<string, unknown> | null | undefined): boolean {
+  return !scope || Object.keys(scope).length === 0;
+}
+
+function resolveCompanyMembershipPermissionKeys(
+  membershipRole: string | null,
+  companyGrants: ReadonlyMap<string, Record<string, unknown> | null> | undefined,
+  effectiveIsInstanceAdmin: boolean,
+): PermissionKey[] {
+  if (effectiveIsInstanceAdmin) {
+    return [...PERMISSION_KEYS];
+  }
+  const roleDefaults =
+    membershipRole === "owner" || membershipRole === "admin"
+      ? new Set<string>(
+          grantsForHumanRole(normalizeHumanRole(membershipRole, "operator")).map(
+            (defaultGrant) => defaultGrant.permissionKey,
+          ),
+        )
+      : null;
+
+  const keys: PermissionKey[] = [];
+  for (const permissionKey of PERMISSION_KEYS) {
+    if (permissionKey === "tasks:assign_scope") continue;
+    if (permissionKey === "tasks:assign") {
+      if (membershipRole !== "viewer") {
+        keys.push(permissionKey);
+        continue;
+      }
+      if (companyGrants?.has("tasks:assign") && isUnscopedGrant(companyGrants.get("tasks:assign"))) {
+        keys.push(permissionKey);
+      }
+      continue;
+    }
+    if (companyGrants?.has(permissionKey)) {
+      if (isUnscopedGrant(companyGrants.get(permissionKey))) {
+        keys.push(permissionKey);
+      }
+      continue;
+    }
+    if (permissionKey.startsWith("tools:") && roleDefaults?.has(permissionKey)) {
+      keys.push(permissionKey);
+    }
+  }
+  return keys;
+}
+
 export function boardAuthService(db: Db) {
   const touchBoardApiKey = createDebouncedKeyToucher((id) =>
     db
@@ -187,8 +240,12 @@ export function boardAuthService(db: Db) {
       .set({ lastUsedAt: new Date() })
       .where(eq(boardApiKeys.id, id)),
   );
-  async function resolveBoardAccess(userId: string, authorityDb: Pick<Db, "select"> = db) {
-    const [user, memberships, isInstanceAdmin] = await Promise.all([
+  async function resolveBoardAccess(
+    userId: string,
+    authorityDb: Pick<Db, "select"> = db,
+    options?: { isInstanceAdmin?: boolean },
+  ) {
+    const readAccessRows = () => Promise.all([
       authorityDb
         .select({
           id: authUsers.id,
@@ -222,12 +279,61 @@ export function boardAuthService(db: Db) {
           .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")))
           .then((rows) => rows.length > 0),
       ),
+      authorityDb
+        .select({
+          companyId: principalPermissionGrants.companyId,
+          permissionKey: principalPermissionGrants.permissionKey,
+          scope: principalPermissionGrants.scope,
+        })
+        .from(principalPermissionGrants)
+        .where(
+          and(
+            inArray(
+              principalPermissionGrants.companyId,
+              authorityDb
+                .select({ companyId: companyMemberships.companyId })
+                .from(companyMemberships)
+                .where(
+                  and(
+                    eq(companyMemberships.principalType, "user"),
+                    eq(companyMemberships.principalId, userId),
+                    eq(companyMemberships.status, "active"),
+                  ),
+                ),
+            ),
+            eq(principalPermissionGrants.principalType, "user"),
+            eq(principalPermissionGrants.principalId, userId),
+          ),
+        ),
     ]);
+    const [user, memberships, isInstanceAdmin, grantRows] = isDatabaseTransaction(authorityDb)
+      ? await readAccessRows()
+      : await retryIdempotentDatabaseOperation(readAccessRows);
+
+    const grantsByCompany = new Map<string, Map<string, Record<string, unknown> | null>>();
+    for (const grant of grantRows) {
+      let companyGrants = grantsByCompany.get(grant.companyId);
+      if (!companyGrants) {
+        companyGrants = new Map();
+        grantsByCompany.set(grant.companyId, companyGrants);
+      }
+      companyGrants.set(grant.permissionKey, grant.scope ?? null);
+    }
+
+    const effectiveIsInstanceAdmin = options?.isInstanceAdmin ?? isInstanceAdmin;
+    const membershipsWithPermissions = memberships.map((row) => ({
+      ...row,
+      permissionKeys: resolveCompanyMembershipPermissionKeys(
+        row.membershipRole,
+        grantsByCompany.get(row.companyId),
+        effectiveIsInstanceAdmin,
+      ),
+    }));
 
     return {
       user,
-      companyIds: memberships.map((row) => row.companyId),
-      memberships,
+      companyIds: membershipsWithPermissions.map((row) => row.companyId),
+      memberships: membershipsWithPermissions,
       isInstanceAdmin,
     };
   }

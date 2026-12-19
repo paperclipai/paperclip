@@ -28,17 +28,22 @@ export async function openAgentSettingsInstructions(page: Page, url: string, ent
   await expect(entryRow).toBeVisible();
   await entryRow.click();
   const edit = page.getByRole("button", { name: `Edit ${entry}`, exact: true });
-  await expect(edit).toBeVisible();
-  if (!expectedContent.trim()) {
-    await edit.click();
+  const source = page.getByRole("button", { name: `Edit source for ${entry}`, exact: true });
+  const raw = page.getByTestId("instructions-raw-source");
+  const empty = !expectedContent.trim();
+  const legacyPreview = empty ? page.getByText("This instruction file is empty.", { exact: true }) : raw;
+  await expect(source.or(legacyPreview).first()).toBeVisible();
+  const hasSourceEditor = await source.isVisible();
+  if (hasSourceEditor || empty) {
+    const open = hasSourceEditor ? source : edit;
+    const close = hasSourceEditor ? source : page.getByRole("button", { name: `Stop editing ${entry}`, exact: true });
+    await open.click();
     const editor = page.getByRole("textbox", { name: "Instruction file editor", exact: true });
     await expect(editor).toHaveValue(expectedContent);
     const renderedContent = await editor.inputValue();
-    await page.getByRole("button", { name: `Stop editing ${entry}`, exact: true }).click();
-    return { edit, renderedContent };
+    await close.click();
+    return { edit: open, renderedContent };
   }
-  const raw = page.getByTestId("instructions-raw-source");
-  await expect(raw).toBeVisible();
   const renderedContent = await raw.textContent();
   if (renderedContent !== expectedContent) throw new JourneyError("failed", "agent_settings_rendered_source_mismatch");
   return { edit, renderedContent };
@@ -82,9 +87,6 @@ export async function runAgentSettings(context: JourneyContext, session: TargetS
     const save = context.page.getByRole("button", { name: "Save changes", exact: true });
     await expect(save).toBeEnabled();
     await save.click();
-    await expect(save).toBeDisabled({ timeout: 30_000 });
-    // Disabled can also mean saving. Confirm persisted bytes and the new audit
-    // before navigating, including during restoration.
     return waitFor(options.deadlineAt, snapshot, point => point.file.content === content
       && Boolean(matchedBoardSaveAudit(point, beforePoint, scope)), "agent_settings_save_not_persisted");
   };

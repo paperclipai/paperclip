@@ -15,7 +15,8 @@ const BOARD_ESCALATION_POLICY = "board_escalation_no_takeover_v1";
 const PAGE_SIZE = 25;
 // A block set by the stranded escalation lands right after its failed run.
 const BLOCK_OWNERSHIP_SLACK_MS = 60_000;
-const WAKE: PendingRecoveryWake = { key: "releasedWorkspaceWriter", actorId: "released-workspace-writer", forceFreshSession: false };
+export const RELEASED_WRITER_RECOVERY_WAKE: PendingRecoveryWake = { key: "releasedWorkspaceWriter", actorId: "released-workspace-writer", forceFreshSession: false };
+const WAKE = RELEASED_WRITER_RECOVERY_WAKE;
 
 export const RELEASED_WORKSPACE_WRITER_NOTE = "This task could not start while an earlier run still held its workspace. "
   + "That workspace is free again, so Paperclip continues the task.";
@@ -38,7 +39,7 @@ export const RELEASED_WORKSPACE_WRITER_NOTE = "This task could not start while a
  * leaves the task as it is.
  */
 export async function continueTasksAfterWorkspaceWriterReleased(db: Db, wake: RehomeWakeup | null,
-  scope: { companyId?: string; issueId?: string } = {}) {
+  scope: { companyId?: string; issueId?: string; skipPendingWakes?: boolean } = {}) {
   const continued: string[] = [];
   let cursor: string | null = null;
   for (;;) {
@@ -71,7 +72,7 @@ export async function continueTasksAfterWorkspaceWriterReleased(db: Db, wake: Re
     if (candidates.length < PAGE_SIZE) break;
     cursor = candidates.at(-1)!.actionId;
   }
-  const nextWakeRetryAt = wake ? await deliverPendingRecoveryWakes(db, wake, scope, WAKE) : null;
+  const nextWakeRetryAt = wake && !scope.skipPendingWakes ? await deliverPendingRecoveryWakes(db, wake, scope, WAKE) : null;
   return { continued, nextWakeRetryAt };
 }
 

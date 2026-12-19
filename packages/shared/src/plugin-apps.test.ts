@@ -58,10 +58,11 @@ describe("plugin app manifests", () => {
     expect(pluginManifestV1Schema.safeParse({ ...manifest, apps: [{ ...circleback, slug: "Not A Slug" }] }).success).toBe(false);
   });
 
-  it.each(["plugin", "aiConnectionRouter", "experimentalFeatureKey", "availability"])("rejects host-derived field %s", (field) => {
+  it.each(["plugin", "aiConnectionRouter", "aiProvider", "experimentalFeatureKey", "availability"])("rejects host-derived field %s", (field) => {
     const values: Record<string, unknown> = {
       plugin: { pluginKey: "other.plugin", appSlug: "circleback" },
       aiConnectionRouter: { pluginKey: "example.meetings" },
+      aiProvider: { pluginKey: "example.meetings", protocol: "chat" },
       experimentalFeatureKey: "enableMemoryConnectors",
       availability: { available: true },
     };

@@ -860,7 +860,7 @@
       "planning",
       "skill_test"
     ],
-    "description": "Create a typed, durable interaction on the active task.",
+    "description": "Create a typed, durable interaction on the active task. Always include Markdown links to any Paperclip Records (using their returned `href`), documents, issues, PRs, or URLs the human needs to inspect before deciding — never reference artifacts by name alone. Embed `![alt](url)` image previews when asking the human to compare or approve visual assets.",
     "effect": "write",
     "inputSchema": {
       "additionalProperties": false,
@@ -892,14 +892,14 @@
           "type": "object"
         },
         "prompt": {
-          "description": "Question or decision prompt.",
+          "description": "Question or decision prompt (supports Markdown links, issue refs, and inline image previews).",
           "maxLength": 1000,
           "minLength": 1,
           "type": "string"
         },
         "resolverPolicy": {
           "const": "human_only",
-          "description": "Optionally require an authenticated human response."
+          "description": "Optionally require an authenticated human response for confirmations, checkboxes, or item_verdicts. Disallowed for interactionKind \"questions\" (omit resolverPolicy for questions)."
         },
         "targetRevisionId": {
           "description": "Optional bound document revision.",
@@ -1114,6 +1114,77 @@
           "maxLength": 240,
           "minLength": 1,
           "type": "string"
+        },
+        "output": {
+          "additionalProperties": true,
+          "description": "Optional structured JSON object output for the completed task. When the task defines resultSchemaRef (<name>@<version>), output is validated against that schema and saved on the task's schemaBlocks.",
+          "type": "object"
+        },
+        "schemaBlocks": {
+          "description": "Optional explicit structured <name>@<version> blocks validated against company or built-in JSON schemas.",
+          "items": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "dataJson": {
+                    "description": "JSON-encoded object matching the schema.",
+                    "maxLength": 65536,
+                    "minLength": 2,
+                    "type": "string"
+                  },
+                  "schema": {
+                    "description": "Schema name without @version (for example 'test-report').",
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                    "type": "string"
+                  },
+                  "version": {
+                    "description": "Positive integer schema version (for example 1).",
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "schema",
+                  "version",
+                  "dataJson"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "data": {
+                    "additionalProperties": true,
+                    "description": "Structured JSON object payload matching the schema.",
+                    "type": "object"
+                  },
+                  "schema": {
+                    "description": "Schema name without @version (for example 'test-report').",
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                    "type": "string"
+                  },
+                  "version": {
+                    "description": "Positive integer schema version (for example 1).",
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "schema",
+                  "version",
+                  "data"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "maxItems": 32,
+          "type": "array"
         },
         "summary": {
           "description": "Completion summary.",

@@ -408,6 +408,34 @@ describe("resolveEnvironmentExecutionTarget", () => {
     });
   });
 
+  it.each(["/workspace/", "/workspace/./", "/workspace-link"])("preserves the acquired SSH identity for configured path %s", async remoteWorkspacePath => {
+    const config = { host: "worker.example.test", port: 22, username: "worker", remoteWorkspacePath,
+      privateKey: null, knownHosts: null, strictHostKeyChecking: true };
+    const providerLeaseId = "ssh://worker@worker.example.test:22/workspace";
+    const metadata = { ...config, driver: "ssh", remoteCwd: "/workspace/task" };
+    mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({ driver: "ssh", config });
+    const target = await resolveEnvironmentExecutionTarget({ db: {} as never, companyId: "company",
+      adapterType: "paperclip_runner", environment: { id: "environment", driver: "ssh", config },
+      leaseId: "lease", leaseMetadata: metadata,
+      lease: { id: "lease", companyId: "company", environmentId: "environment", provider: "ssh", providerLeaseId, metadata } as never });
+    expect(target).toMatchObject({ transport: "ssh", remoteCwd: "/workspace/task", sshLeaseBinding: {
+      providerLeaseId, host: config.host, port: config.port, username: config.username, remoteWorkspacePath,
+    } });
+  });
+
+  it.each(["id", "companyId", "environmentId", "provider"])("omits an SSH lease binding with a mismatched %s", async field => {
+    const config = { host: "worker.example.test", port: 22, username: "worker", remoteWorkspacePath: "/workspace/",
+      privateKey: null, knownHosts: null, strictHostKeyChecking: true };
+    const metadata = { ...config, driver: "ssh", remoteCwd: "/workspace/task" };
+    mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({ driver: "ssh", config });
+    const lease = { id: "lease", companyId: "company", environmentId: "environment", provider: "ssh",
+      providerLeaseId: "ssh://worker@worker.example.test:22/workspace", metadata, [field]: "different" };
+    const target = await resolveEnvironmentExecutionTarget({ db: {} as never, companyId: "company",
+      adapterType: "paperclip_runner", environment: { id: "environment", driver: "ssh", config },
+      leaseId: "lease", leaseMetadata: metadata, lease: lease as never });
+    expect(target).not.toHaveProperty("sshLeaseBinding");
+  });
+
   it("resolves SSH execution targets in bridge mode", async () => {
     mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({
       driver: "ssh",
@@ -1436,5 +1464,61 @@ describe("resolveEnvironmentExecutionTarget", () => {
     // copies the stale flag.
     expect(execSpan!.parent).toBe(stepSpan);
     expect(execSpan!.attributes[A.execCriticalPath]).toBe(false);
+  });
+
+  it("uses PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS for warm sandbox environments without runnerIdleTimeoutMs", async () => {
+    const prev = process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+    process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS = "600000";
+    try {
+      mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({
+        driver: "sandbox",
+        config: {
+          provider: "daytona",
+          reuseLease: true,
+          runnerLifecycleMode: "warm",
+        },
+      });
+      const target = await resolveEnvironmentExecutionTarget({
+        db: {} as never,
+        companyId: "company-1",
+        adapterType: "paperclip_runner",
+        environment: { id: "env-1", driver: "sandbox", config: { provider: "daytona", runnerLifecycleMode: "warm" } },
+        leaseId: "lease-1",
+        leaseMetadata: { remoteCwd: "/workspace" },
+        lease: { id: "lease-1" } as never,
+      });
+      expect(target).toMatchObject({
+        runnerLifecyclePolicy: { mode: "warm", idleTimeoutMs: 600_000 },
+      });
+
+      // Explicit runnerIdleTimeoutMs on the sandbox config still overrides the env default.
+      mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({
+        driver: "sandbox",
+        config: {
+          provider: "daytona",
+          reuseLease: true,
+          runnerLifecycleMode: "warm",
+          runnerIdleTimeoutMs: 900_000,
+        },
+      });
+      const explicitTarget = await resolveEnvironmentExecutionTarget({
+        db: {} as never,
+        companyId: "company-1",
+        adapterType: "paperclip_runner",
+        environment: { id: "env-1", driver: "sandbox", config: { provider: "daytona", runnerLifecycleMode: "warm", runnerIdleTimeoutMs: 900_000 } },
+        leaseId: "lease-1",
+        leaseMetadata: { remoteCwd: "/workspace" },
+        lease: { id: "lease-1" } as never,
+      });
+      expect(explicitTarget).toMatchObject({
+        runnerLifecyclePolicy: { mode: "warm", idleTimeoutMs: 900_000 },
+      });
+    } finally {
+      if (prev === undefined) {
+        delete process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+      } else {
+        process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS = prev;
+      }
+    }
   });
 });

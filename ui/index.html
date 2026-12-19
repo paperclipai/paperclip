@@ -31,9 +31,11 @@
     <script>
       (() => {
         const key = "paperclip.theme";
-        const darkThemeColor = "#18181b";
         const lightThemeColor = "#ffffff";
         try {
+          const refreshed = window.localStorage.getItem("paperclip.ui-refresh") === "true";
+          document.documentElement.toggleAttribute("data-ui-refresh", refreshed);
+          const darkThemeColor = refreshed ? "#212220" : "#18181b";
           const stored = window.localStorage.getItem(key);
           const prefersDark =
             typeof window.matchMedia === "function" &&

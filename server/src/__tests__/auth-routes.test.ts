@@ -111,45 +111,18 @@ describe("auth routes", () => {
     expect(res.body.session.userId).toBe(actorId);
   });
 
-  it("sends browserAnalytics only on Cloud with a PostHog token and the browser switch", async () => {
+  it("returns null browserAnalytics and browserTracing after private plugin migration", async () => {
     const actor = { type: "board", userId: "user-1", source: "session" } as Express.Request["actor"];
     vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "tenant-token");
     vi.stubEnv("PAPERCLIP_CLOUD_STACK_ID", "stack-1");
     vi.stubEnv("PAPERCLIP_POSTHOG_PROJECT_TOKEN", "phc_test");
-    vi.stubEnv("PAPERCLIP_POSTHOG_BROWSER_ENABLED", undefined);
-    vi.stubEnv("PAPERCLIP_POSTHOG_REPLAY_WORK_CONTENT_ENABLED", undefined);
-
-    const off = await request(createApp(actor, baseUser)).get("/api/auth/get-session");
-    expect(off.status).toBe(200);
-    expect(off.body.browserAnalytics).toBeNull();
-
     vi.stubEnv("PAPERCLIP_POSTHOG_BROWSER_ENABLED", "1");
     vi.stubEnv("PAPERCLIP_POSTHOG_ENVIRONMENT", "staging");
-    const on = await request(createApp(actor, baseUser)).get("/api/auth/get-session");
-    expect(on.status).toBe(200);
-    expect(on.body.browserAnalytics).toEqual({
-      token: "phc_test",
-      apiHost: "/_ph",
-      uiHost: "https://us.posthog.com",
-      environment: "staging",
-      stackId: "stack-1",
-      replayEnabled: true,
-      replayWorkContentEnabled: false,
-      consentRequired: false,
-      cloudTrialInferenceEnabled: false,
-      onboardingVariant: "baseline",
-    });
 
-    vi.stubEnv("PAPERCLIP_POSTHOG_REPLAY_WORK_CONTENT_ENABLED", "1");
-    const workContentOn = await request(createApp(actor, baseUser)).get("/api/auth/get-session");
-    expect(workContentOn.status).toBe(200);
-    expect(workContentOn.body.browserAnalytics.replayWorkContentEnabled).toBe(true);
-
-    vi.stubEnv("PAPERCLIP_POSTHOG_COUNTRY_HEADER", "cf-ipcountry");
-    const eu = await request(createApp(actor, baseUser)).get("/api/auth/get-session").set("CF-IPCountry", "FR");
-    expect(eu.body.browserAnalytics.consentRequired).toBe(false);
-    const us = await request(createApp(actor, baseUser)).get("/api/auth/get-session").set("CF-IPCountry", "US");
-    expect(us.body.browserAnalytics.consentRequired).toBe(false);
+    const res = await request(createApp(actor, baseUser)).get("/api/auth/get-session");
+    expect(res.status).toBe(200);
+    expect(res.body.browserAnalytics).toBeNull();
+    expect(res.body.browserTracing).toBeNull();
   });
 
   it("preserves the session when optional navigation bootstrap cannot load", async () => {
@@ -402,6 +375,7 @@ describe("auth routes", () => {
 
     const res = await request(app)
       .patch("/api/auth/profile")
+      .set("Origin", "http://localhost:3100")
       .send({ name: "Jane Example", image: "/api/assets/asset-1/content" });
 
     expect(res.status).toBe(200);
@@ -420,8 +394,34 @@ describe("auth routes", () => {
 
     const res = await request(app)
       .patch("/api/auth/profile")
+      .set("Origin", "http://localhost:3100")
       .send({ name: "Jane Example", image: "not-a-url" });
 
     expect(res.status).toBe(400);
+  });
+
+  it("enforces boardMutationGuard CSRF origin checks on session-backed PATCH /api/auth/profile", async () => {
+    const app = await createApp(
+      {
+        type: "board",
+        userId: "user-1",
+        source: "session",
+      },
+      baseUser,
+    );
+
+    const missingOrigin = await request(app)
+      .patch("/api/auth/profile")
+      .send({ name: "Attacker Name" });
+    expect(missingOrigin.status).toBe(403);
+    expect(missingOrigin.body).toEqual({
+      error: "Board mutation requires trusted browser origin",
+    });
+
+    const evilOrigin = await request(app)
+      .patch("/api/auth/profile")
+      .set("Origin", "https://evil.example")
+      .send({ name: "Attacker Name" });
+    expect(evilOrigin.status).toBe(403);
   });
 });
