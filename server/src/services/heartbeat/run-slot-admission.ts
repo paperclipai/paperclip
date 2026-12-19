@@ -25,4 +25,17 @@ export async function assertAgentRunSlotFree(tx: Pick<Db, "select">, run: Claimi
   const count = Number(running?.count ?? 0);
   const limit = Number(agent.limit);
   if (count >= limit) throw new AgentRunSlotsFull(run.agentId, count, limit);
+  const hostLimit = instanceMaxConcurrentRuns();
+  if (hostLimit === null) return;
+  const [hostRunning] = await tx.select({ count: sql<number>`count(*)::int` }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.status, "running"), notInArray(heartbeatRuns.id, replaced)));
+  const hostCount = Number(hostRunning?.count ?? 0);
+  if (hostCount >= hostLimit) throw new AgentRunSlotsFull(run.agentId, hostCount, hostLimit);
+}
+
+export function instanceMaxConcurrentRuns(env: NodeJS.ProcessEnv = process.env): number | null {
+  const raw = env.PAPERCLIP_MAX_CONCURRENT_RUNS?.trim() ?? "";
+  if (!/^\d+$/.test(raw)) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
 }
