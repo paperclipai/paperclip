@@ -6968,7 +6968,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     for (const reference of bundledReferences) {
       const existing = existingByKey.get(reference.key);
       if (!existing) {
-        throw unprocessable(`Built-in Paperclip skill "${reference.slug}" is not available on this instance.`, {
+        throw unprocessable(`Built-in Paperclip skill "${reference.slug}" is not installed on this instance.`, {
           skillKey: reference.key,
           reason: "bundled_skill_unavailable",
         });
