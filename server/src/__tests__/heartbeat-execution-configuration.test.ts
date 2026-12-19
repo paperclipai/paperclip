@@ -2,7 +2,7 @@ import { enableRunFailureReporting } from "./helpers/run-failure-reporting.js";
 import { createHash, randomUUID } from "node:crypto";
 import { trace } from "@opentelemetry/api";
 import { recordS3Failure } from "../storage/s3-failure.js";
-import { promises as fs } from "node:fs";
+import * as runtimeContext from "../services/native-runtime/runtime-context.js";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { access, chmod, mkdir, readdir, readFile, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1021,7 +1021,8 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     expect(inventory.some(entry => entry.key === unused.key || entry.key === restricted.key)).toBe(false);
     const delivered = inventory.find(entry => entry.key === selected.key)!;
     expect(delivered.versionId).toBe(selected.currentVersionId);
-    expect(delivered.source).toContain(selected.currentVersionId!);
+    expect(path.basename(delivered.source)).toMatch(/^[a-f0-9]{64}$/);
+    expect(finished.contextSnapshot?.skillAssetDigests).toContain(path.basename(delivered.source));
     expect(await readFile(path.join(delivered.source, "SKILL.md"), "utf8")).toContain("Use the original workflow.");
     expect(finished.contextSnapshot).toMatchObject({ skillSelectionSnapshot: true, skillVersions: { [selected.key]: selected.currentVersionId } });
     expect(Object.keys(finished.contextSnapshot!.skillVersions as object)).not.toContain(unused.key);
@@ -1043,14 +1044,14 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     const f = await seed(true);
     const skill = await companySkillService(db).createLocalSkill(f.companyId, { name: "Referenced workflow", markdown: "# Workflow\nSaved instructions.\n" });
     await db.update(issues).set({ description: `Use [workflow](skill://${skill.id}).` }).where(eq(issues.id, f.issueId));
-    const createStaging = fs.mkdtemp.bind(fs);
+    const publish = runtimeContext.publishSkillVersion;
     const error = Object.assign(new Error(`Fixture version installation failed: ${f.credential}`), {
       name: kind === "storage" ? "ServiceUnavailable" : "AccessDenied", $metadata: { httpStatusCode: kind === "storage" ? 503 : 403 } });
     recordS3Failure(error, "get_object");
-    const failure = vi.spyOn(fs, "mkdtemp").mockImplementation((async (prefix: string, options?: Parameters<typeof fs.mkdtemp>[1]) => {
-      if (String(prefix).includes(`.${skill.currentVersionId}-`)) throw error;
-      return createStaging(prefix, options);
-    }) as typeof fs.mkdtemp);
+    const failure = vi.spyOn(runtimeContext, "publishSkillVersion").mockImplementation(async (database, version) => {
+      if (version.id === skill.currentVersionId) throw error;
+      return publish(database, version);
+    });
     const { finished, input } = await execute(f);
     failure.mockRestore();
     if (kind === "storage") {

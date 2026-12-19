@@ -76,7 +76,8 @@ including the wrapper and policy. Two skills from one archive therefore have
 distinct runtime identities. A repository checkpoint reuses the source
 version's file mappings. Editable forks own a standalone portable copy.
 
-The native publisher computes this identity from the selected version and its
+The Runner, directory adapters and installed audits use one publisher.
+It computes this identity from the selected version and its
 verified package manifest before opening the archive. If a small, single-file
 manifest is absent from memory, installation can batch one query for selected
 current versions' catalog Markdown. Core uses it only if it reproduces the
@@ -94,9 +95,15 @@ policy alias, then renames the sealed tree into place and commits the manifest
 last. Inline versions, repository versions without saved wrappers and archive
 recovery use their existing verified readers.
 
-The instance runtime asset directory must be private to Core. A completed
+An authorized file preview can read a version file without mounting a bundle.
+Agent settings only probe installations whose package manifest and wrapper
+are already available locally. Cold entries wait for an actual run.
+
+The instance runtime asset directory must be private to Core. Isolate
+mutually untrusted users from the server OS identity. A process running as
+the directory owner can change read-only modes and modify nested files. A completed
 read-only directory and matching manifest identify an installed skill even
-after restart. Warm native preparation checks the root and manifest without
+after restart. Warm preparation checks the root and manifest without
 walking, copying or hashing the tree. It does not detect changes inside a
 nested directory until the file is used. The assigned skill reader checks
 requested bytes against the admitted manifest. For a missing or damaged
@@ -194,13 +201,13 @@ repository projections. Authored preparation permanently marks the storage recei
 durable, including when it joins a concurrent Git upload. Expiry checks that marker in
 its update, so a later Git import cannot weaken an authored version's retention.
 
-Native runtime assets expire after 30 days without use. An hourly coalesced filesystem
-access lease protects preparation through durable run pinning. Cleanup shares the
-publication lock, preserves assets referenced by active/recovering runs, and defers if
-an unfinished input cannot be interpreted safely. After a pin blocks cleanup, the next
-asset use or startup reconsiders it. Missing or damaged copies rebuild from verified
-source bytes. The canonical package cache retains its capacity policy below, and runtime
-version directories retain their existing pin-aware retention.
+Runtime assets expire after 30 days without use. A coalesced hourly filesystem
+lease protects preparation through durable run pinning. Cleanup shares the
+publication lock and preserves assets referenced by active or recovering
+native inputs and directory adapter run snapshots. The optional
+`skillAssetDigests` array in the latter records content identities for
+retention only. Authorization and recovery still use the saved version IDs.
+See [recoverable disk cleanup](recoverable-disk-cleanup.md#skill-version-caches).
 
 Package/version publication and deletion use transaction-aware work notifications;
 local asset use signals its filesystem worker. Both reuse the delivery coordinator,
@@ -228,8 +235,8 @@ pending delete/existence requests; incomplete cleanup retains the receipt for re
 - Selection reads current permissions and installed versions. It never scans
   linked folders or refreshes source inventories. The final read restricts public
   rows to `access_source_id IS NULL` so concurrent scope changes fail closed.
-- A cold package download is coalesced in process; the existing company cache lock
-  serializes cross-process restoration and pinning. The archive and each extracted
+- A cold package download is coalesced in process. Ordinary reads need
+  no company-wide cache lock. The archive and each extracted
   file are verified before atomic publication. Extraction rejects unexpected entries,
   path escapes, links, duplicate paths, wrong sizes, modes and digests.
 - Mutable source directories and generic runtime assets still require full
@@ -242,7 +249,7 @@ pending delete/existence requests; incomplete cleanup retains the receipt for re
   bound, so slow storage cannot prevent verified local reads. Both queues honor deadlines
   and cancellation; an overloaded local-read queue does not trigger a storage download.
   Identical cold version/file reads are coalesced. Verified scratch restores repopulate
-  the shared cache under a short, nonblocking publication lock, so subsequent reads
+  the shared cache under the package publication lock, so subsequent reads
   reuse local bytes. Eviction verification runs outside that publication lock.
   Cold administrative responses also have a two-response, 32-waiter bound held
   through post-fill cleanup, so decoded inventories cannot accumulate behind storage work.
@@ -261,7 +268,7 @@ pending delete/existence requests; incomplete cleanup retains the receipt for re
 - Shared extracted packages target 512 MiB and 64 directories per company, trimming
   on cold fills only, with at most two eviction attempts and a ten-second storage
   verification budget per fill. This is a soft limit during a storage outage: cleanup preserves
-  the last recoverable copy. Version projections retain the existing pin-aware cleanup.
+  the last recoverable copy. Runtime bundles use the separate retention policy above.
   Abandoned package staging directories receive a one-hour crash grace.
 - Internal package caches, their files, and containing directories cannot be
   imported as local skill sources. Fork the installed skill to retain its original

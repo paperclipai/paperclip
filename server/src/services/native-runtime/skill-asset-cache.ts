@@ -1,4 +1,4 @@
-import { ensureSkillCacheDirectory } from "../skill-version-cache.js";
+import { ensureSkillCacheDirectory } from "../skill-package-cache.js";
 import { runtimeAssetPaths, withRuntimeAssetUse } from "./runtime-asset-retention.js";
 import { constants as fsConstants, type BigIntStats } from "node:fs";
 import fs from "node:fs/promises";

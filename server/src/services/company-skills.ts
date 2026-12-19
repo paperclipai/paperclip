@@ -12,7 +12,6 @@ import { skillPackageStore, skillVersionMetadataColumns, withSkillPackageReadSco
 import { skillPackageRuntime } from "./skill-package-runtime.js";
 import type { SkillPackageFileMapping } from "@paperclipai/db";
 import { protectedVersions } from "./skill-version-pins.js";
-import { ensureSkillCacheDirectory } from "./skill-package-cache.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { verifyExistingBundledSkillReleases } from "./bundled-skill-release-validation.js";
 import { retainProjectSkillAccess, skillAccessService } from "./skill-access.js";
@@ -3851,7 +3850,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     if (skill.sourceType !== "catalog" && skill.sourceType !== "local_path") {
       throw unprocessable("Only local-path and catalog-managed company skills support audit.");
     }
-    return auditInstalledSkillBytes(skill, true, await skillFolder(skill, projectRootsOnce(companyId, db)));
+    return auditInstalledSkillBytes(skill, true, await skillFolder(skill, projectRootsOnce(skill.companyId, db)));
   }
 
   async function auditSkill(companyId: string, skillId: string): Promise<CompanySkillAuditResult | null> {
@@ -6074,7 +6073,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   }
 
   async function consumeRuntimeSkill(
-    { skill, version, selection, pinned }: SelectedSkill, options: RuntimeSkillEntryOptions,
+    { skill, version, receipt, selection, pinned }: SelectedSkill, options: RuntimeSkillEntryOptions,
   ): Promise<RuntimeSkillSourceResolution> {
     if (!pinned && unavailableSource(skill)) {
       return { status: "missing", source: "", detail: buildMissingRuntimeSourceDetail(skill) };
@@ -6085,17 +6084,16 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     if (options.admittedVersionsOnly) return { status: "available", source: "" };
     try {
       if (options.materializeMissing === false && !options.snapshotLatest) {
-        const { describeSkillVersion } = await import("./native-runtime/runtime-context.js");
-        const { rootPath: source } = await describeSkillVersion(packageDb, version);
-        try {
-          await ensureSkillCacheDirectory(source);
-          const entrypoint = await fs.lstat(path.join(source, "SKILL.md"));
-          if (!entrypoint.isFile() || entrypoint.isSymbolicLink()) throw unprocessable("Unsafe skill cache entrypoint.");
-          return { status: "available", source };
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-          return { status: "missing", source, detail: "The selected skill version will be materialized on the next run." };
+        const { cachedSkillSource } = await import("./native-runtime/runtime-context.js");
+        const source = await cachedSkillSource(version, receipt);
+        if (source) {
+          const entrypoint = await fs.lstat(path.join(source, "SKILL.md")).catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== "ENOENT") throw error;
+            return null;
+          });
+          if (entrypoint?.isFile()) return { status: "available", source };
         }
+        return { status: "missing", source: "", detail: "The selected skill version will be materialized on the next run." };
       }
       const publish = options.publishVersion ?? (await import("./native-runtime/runtime-context.js")).publishSkillVersion;
       const published = await measureRunPhase("skills.version.materialize", () => publish(packageDb, version));

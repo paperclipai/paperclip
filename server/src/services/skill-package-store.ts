@@ -406,6 +406,12 @@ export async function shutdownSkillPackageCacheTrims(db?: Db): Promise<void> {
 }
 
 const manifests = new Map<string, { manifest: SkillPackageManifest; bytes: number }>();
+function manifestKey(row: Descriptor, paths = skillPackagePaths(row.companyId, row.id)) {
+  return `${paths.manifest}:${row.storage?.manifestSha256 ?? row.contentHash}`;
+}
+export function cachedSkillPackageManifest(row: Descriptor) {
+  return manifests.get(manifestKey(row))?.manifest;
+}
 let manifestBytes = 0;
 const MAX_MANIFEST_CACHE = 16 * 1024 * 1024;
 function rememberManifest(key: string, manifest: SkillPackageManifest, bytes: number) {
@@ -568,7 +574,7 @@ export function skillPackageStore(
         || (map && (map.length !== 1 || map[0]!.path !== "SKILL.md" || map[0]!.sourcePath !== "SKILL.md"))) return;
       const row = await context.descriptors.get(`${item.companyId}:${item.packageSnapshotId}`);
       if (row?.storage?.fileCount !== 1 || row.storage.totalBytes > SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES) return;
-      const key = `${skillPackagePaths(row.companyId, row.id).manifest}:${row.storage.manifestSha256}`;
+      const key = manifestKey(row);
       if (!manifests.has(key)) return { key, row, receipt: row.storage };
     };
     const match = await candidate(version);
@@ -596,7 +602,7 @@ export function skillPackageStore(
   async function manifestFor(row: Descriptor, cancellation?: AbortSignal): Promise<SkillPackageManifest> {
     cancellation?.throwIfAborted();
     const paths = skillPackagePaths(row.companyId, row.id);
-    const key = `${paths.manifest}:${row.storage?.manifestSha256 ?? row.contentHash}`;
+    const key = manifestKey(row, paths);
     const cached = manifests.get(key);
     if (cached) {
       manifests.delete(key);

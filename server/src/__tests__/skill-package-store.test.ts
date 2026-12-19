@@ -768,7 +768,8 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     await fs.writeFile(target, "#!/bin/sh\necho modified\n");
     await fs.utimes(target, stat.atime, stat.mtime);
     const read = vi.spyOn(storage, "getObject");
-    await f.resolve();
+    const selected = f.skills.find(item => item.version.id === entries[0]!.versionId)!;
+    await installSkillVersion(db, selected.version, undefined, ".paperclip-repository/shared/run.sh");
     expect(await fs.readFile(target, "utf8")).toBe(files[2]!.content);
     expect(read).not.toHaveBeenCalled();
     const upstream = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
