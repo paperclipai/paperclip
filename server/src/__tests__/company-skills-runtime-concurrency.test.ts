@@ -11,7 +11,7 @@ import { PgDialect } from "drizzle-orm/pg-core";
 import { PAPERCLIP_FEEDBACK_SKILL_KEYS, PAPERCLIP_OPERATIONAL_SKILL_KEY } from "@paperclipai/adapter-utils/server-utils";
 import { companySkillService, ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
 import { writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
-import { withSkillVersionCacheLock } from "../services/skill-version-cache.js";
+import { holdLegacySkillLock } from "./helpers/legacy-skill-lock.js";
 import { readAssignedSkill } from "../services/native-runtime/runner-bridge-tools.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { skillPackageStore } from "../services/skill-package-store.js";
@@ -246,7 +246,7 @@ describeDatabase("concurrent runtime skill preparation", () => {
     await service.updateFile(companyId, skill.id, "SKILL.md", "# After");
     const held = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
-    const holder = withSkillVersionCacheLock(db, companyId, async () => { held.resolve(); await release.promise; });
+    const holder = holdLegacySkillLock(db, companyId, async () => { held.resolve(); await release.promise; });
     await held.promise;
     const inspection = vi.spyOn(fs, "lstat");
     const spies = [vi.spyOn(fs, "readdir"), vi.spyOn(fs, "open"), vi.spyOn(fs, "writeFile"), vi.spyOn(fs, "mkdir"), vi.spyOn(fs, "copyFile")];
@@ -296,16 +296,13 @@ describeDatabase("concurrent runtime skill preparation", () => {
     const svc = companySkillService(db);
     const skillA = await svc.createLocalSkill(companyId, { name: "Parallel skill A" });
     const skillB = await svc.createLocalSkill(companyId, { name: "Parallel skill B" });
-    // Clear any pre-materialized version directories so both skills must materialize.
-    await fs.rm(path.join(home, "instances", "default", "skills", companyId, "__versions__"), { recursive: true, force: true });
-
     let inFlight = 0;
     let peakConcurrency = 0;
     const bothStarted = Promise.withResolvers<void>();
     const originalMkdir = fs.mkdir.bind(fs);
     const mkdirSpy = vi.spyOn(fs, "mkdir").mockImplementation(async (target, options) => {
       const targetStr = String(target);
-      if (targetStr.includes(`__versions__${path.sep}`) && (targetStr.includes(skillA.id) || targetStr.includes(skillB.id))) {
+      if (targetStr.includes(`runtime-context-assets${path.sep}bundles`)) {
         inFlight += 1;
         peakConcurrency = Math.max(peakConcurrency, inFlight);
         if (inFlight >= 2) bothStarted.resolve();

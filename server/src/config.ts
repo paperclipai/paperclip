@@ -92,10 +92,6 @@ export interface Config extends StorageConfig {
   nestedCloneMigrationDryRun: boolean;
   workspaceReaperCooldownDays: number;
   workspaceCompactionDelayHours: number | null;
-  skillVersionRetentionEnabled: boolean;
-  skillVersionRetentionDryRun: boolean;
-  skillVersionRetentionKeepNewest: number;
-  skillVersionRetentionGraceMinutes: number;
   nativeHarnessBackupExpirationEnabled: boolean;
   nativeHarnessBackupExpirationDryRun: boolean;
   nativeHarnessBackupExpirationDays: number;
@@ -334,19 +330,11 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
           && workspaceCompactionDelayHoursRaw >= 0
         ? workspaceCompactionDelayHoursRaw
         : 1;
-  // Skill version retention removes materialized version directories under
-  // `skills/<companyId>/__versions__/` that no current version, agent pin, or
-  // live run uses. It keeps this many newest versions per skill as a warm
-  // cache. A version directory used within the grace window also stays. A
-  // removed directory is written again from its version row on next use.
-  // Negative, empty, or non-numeric values fall back to the defaults.
   const nonNegativeIntegerEnv = (name: string, fallback: number) => {
     const raw = process.env[name]?.trim();
     const value = Number(raw);
     return raw && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
   };
-  const skillVersionRetentionKeepNewest = nonNegativeIntegerEnv("PAPERCLIP_SKILL_VERSION_RETENTION_KEEP", 0);
-  const skillVersionRetentionGraceMinutes = nonNegativeIntegerEnv("PAPERCLIP_SKILL_VERSION_RETENTION_GRACE_MINUTES", 60);
   const nativeHarnessBackupExpirationDays = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_DAYS", 7));
   const nativeRunnerEvidenceRetentionDays = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_NATIVE_RUNNER_EVIDENCE_RETENTION_DAYS", 7));
   const nativeWorkspaceSyncRetentionDays = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_NATIVE_WORKSPACE_SYNC_RETENTION_DAYS", 7));
@@ -408,10 +396,6 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     nestedCloneMigrationDryRun: process.env.PAPERCLIP_NESTED_CLONE_MIGRATION_DRY_RUN === "true",
     workspaceReaperCooldownDays,
     workspaceCompactionDelayHours,
-    skillVersionRetentionEnabled: process.env.PAPERCLIP_SKILL_VERSION_RETENTION_ENABLED !== "false",
-    skillVersionRetentionDryRun: process.env.PAPERCLIP_SKILL_VERSION_RETENTION_DRY_RUN === "true",
-    skillVersionRetentionKeepNewest,
-    skillVersionRetentionGraceMinutes,
     nativeHarnessBackupExpirationEnabled: process.env.PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_ENABLED !== "false",
     nativeHarnessBackupExpirationDryRun: process.env.PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_DRY_RUN === "true",
     nativeHarnessBackupExpirationDays,

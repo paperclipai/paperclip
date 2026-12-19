@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { createS3StorageProvider } from "../storage/s3-provider.js";
 import { skillInstallationMaintenance } from "../services/skill-installation-maintenance.js";
-import { withSkillVersionCacheLock } from "../services/skill-version-cache.js";
+import { holdLegacySkillLock } from "./helpers/legacy-skill-lock.js";
 import { skillPackageStore } from "../services/skill-package-store.js";
 import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
 import { eq } from "drizzle-orm";
@@ -492,7 +492,7 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
     let acquired!: () => void;
     const ready = new Promise<void>(resolve => { acquired = resolve; });
     const barrier = new Promise<void>(resolve => { release = resolve; });
-    const holder = withSkillVersionCacheLock(db, companyId, async () => { acquired(); await barrier; });
+    const holder = holdLegacySkillLock(db, companyId, async () => { acquired(); await barrier; });
     await ready;
     const settledWithin = async <T>(work: Promise<T>, ms: number) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -655,11 +655,8 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
     const conversion = skillInstallationMaintenance(db, storage).installations({ id: skill.id, apply: true });
     try {
       await uploading;
-      // This uses the real nonblocking PostgreSQL owner, not a timing assertion.
-      await withSkillVersionCacheLock(db, companyId, async () => {
-        await db.update(heartbeatRuns).set({ status: "running", contextSnapshot: { skillVersions: { [skill.key]: version.id } } })
-          .where(eq(heartbeatRuns.id, run.id));
-      }, true);
+      await db.update(heartbeatRuns).set({ status: "running", contextSnapshot: { skillVersions: { [skill.key]: version.id } } })
+        .where(eq(heartbeatRuns.id, run.id));
     } finally { release(); await conversion; upload.mockRestore(); }
     expect((await conversion).results).toEqual([expect.objectContaining({ status: "converted" })]);
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0])

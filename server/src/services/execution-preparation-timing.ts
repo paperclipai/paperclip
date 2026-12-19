@@ -52,7 +52,7 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
 
 export type ExecutionPhase =
   | "skills.rows"
-  | "skills.cache.acquire" | "skills.version.read" | "skills.repository.read"
+  | "skills.version.read" | "skills.repository.read"
   | "skills.version.verify" | "skills.version.materialize" | "skills.consume"
   | "workspace.transaction" | "workspace.transaction.entry" | "workspace.transaction.commit" | "workspace.transaction.rollback"
   | "workspace.identity_read" | "workspace.row_lock" | "workspace.provenance" | "workspace.notification" | "workspace.write"

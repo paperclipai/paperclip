@@ -48,7 +48,6 @@ import { skillPackageManifest, validateSkillPackageManifest, writeSkillPackageAr
 import { skillFileBytes, skillSnapshotHash } from "../services/skill-snapshot.js";
 import { readCustomerSuccessResource } from "../services/customer-success-inspection.js";
 import { REPOSITORY_CONTENT_DIR, repositorySkillWrapper, repositorySkillProjection } from "../services/skill-repository-package.js";
-import { hasRestorableSnapshot } from "../services/skill-version-cache.js";
 
 function toSkill(row: typeof companySkills.$inferSelect): CompanySkill {
   return { ...row, sourceType: row.sourceType as CompanySkill["sourceType"], trustLevel: row.trustLevel as CompanySkill["trustLevel"],
@@ -86,7 +85,7 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     else process.env.PAPERCLIP_HOME = previousHome;
     await db?.$client.end({ timeout: 1 });
     await database?.cleanup();
-    if (home) await fs.rm(home, { recursive: true, force: true });
+    if (home) await removeRuntimeAssetTree(home);
   });
   async function company() {
     const id = randomUUID();
@@ -290,7 +289,7 @@ describe.skipIf(!support.supported)("external skill packages", () => {
       if (key.endsWith("files.tar.gz")) { entered(); await blocked; }
       return original(companyId, key, options);
     });
-    const cleanup = hasRestorableSnapshot(db, f.companyId, f.skills[0]!.version.id);
+    const cleanup = f.store.verifyDurable(f.companyId, f.id);
     try {
       await reading;
       const warm = await f.resolve();
@@ -773,7 +772,7 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     expect(await fs.readFile(target, "utf8")).toBe(files[2]!.content);
     expect(read).not.toHaveBeenCalled();
     const upstream = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
-    for (const entry of entries) await fs.rm(entry.source, { recursive: true });
+    for (const entry of entries) await removeRuntimeAssetTree(entry.source);
     await fs.rm(skillPackagePaths(f.companyId, f.id).directory, { recursive: true });
     expect((await f.resolve()).every(entry => entry.sourceStatus === "available")).toBe(true);
     expect(upstream).not.toHaveBeenCalled();
@@ -782,10 +781,10 @@ describe.skipIf(!support.supported)("external skill packages", () => {
   it("refuses cache eviction when durable objects are missing, even after an earlier verification", async () => {
     const f = await fixture();
     await f.resolve();
-    expect(await hasRestorableSnapshot(db, f.companyId, f.skills[0]!.version.id)).toBe(true);
+    expect(await f.store.verifyDurable(f.companyId, f.id)).toBe(true);
     const receipt = (await f.store.descriptor(f.companyId, f.id)).storage!;
     await storage.deleteObject(f.companyId, receipt.archiveKey);
-    await expect(hasRestorableSnapshot(db, f.companyId, f.skills[0]!.version.id)).rejects.toThrow();
+    await expect(f.store.verifyDurable(f.companyId, f.id)).rejects.toThrow();
     // Existing local verified files remain usable while storage is unavailable.
     expect((await f.resolve()).every(entry => entry.sourceStatus === "available")).toBe(true);
   });
@@ -1525,7 +1524,7 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     } finally { release(); await Promise.allSettled([...occupied, ...herd]); }
   });
 
-  it("trims obsolete package cache directories after releasing the outer shared lock on runtime fills", async () => {
+  it("trims obsolete packages after cold reads without removing an active directory", async () => {
     const f = await fixture();
     const paths = skillPackagePaths(f.companyId, f.id);
     await fs.rm(paths.directory, { recursive: true, force: true });
@@ -1539,14 +1538,12 @@ describe.skipIf(!support.supported)("external skill packages", () => {
       await fs.utimes(dir, oldTime, oldTime);
     }
 
-    // Runtime fill acquires the shared lock via withPackage, materializes f.id,
-    // and schedules trimSkillPackageCache after the outer shared lock releases.
-    const entries = await f.resolve();
-    expect(entries.map(entry => entry.sourceStatus)).toEqual(["available", "available"]);
-    await flushPendingSkillPackageCacheTrims(db);
-
-    // Verify that deferred trimming actually acquired the exclusive lock and removed
-    // obsolete directories (trim removes up to 2 per cold fill).
+    const held = path.join(paths.parent, orphans[0]!);
+    await packageCache.withActiveSkillPackage(held, async () => {
+      expect(await f.store.files(f.companyId, f.id)).toEqual(files);
+      await flushPendingSkillPackageCacheTrims(db);
+      expect((await fs.stat(held)).isDirectory()).toBe(true);
+    });
     const remaining = (await fs.readdir(paths.parent)).filter(name => /^[a-f0-9-]{36}$/i.test(name));
     expect(remaining).toContain(f.id);
     expect(remaining.length).toBeLessThan(66);
@@ -1730,7 +1727,7 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     let reachedCap!: () => void;
     const capReached = new Promise<void>(resolve => { reachedCap = resolve; });
     const trimSignals: AbortSignal[] = [];
-    vi.spyOn(packageCache, "trimSkillPackageCache").mockImplementation(async (_db, _companyId, _dir, _verify, _remove, signal) => {
+    vi.spyOn(packageCache, "trimSkillPackageCache").mockImplementation(async (_db, _companyId, _dir, _verify, signal) => {
       inFlight++;
       maxInFlight = Math.max(maxInFlight, inFlight);
       if (signal) trimSignals.push(signal);

@@ -12,7 +12,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { agents, authUsers, companies, companyMemberships, companySkills, companySkillTestRuns, createDb, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, projects, plugins, environments } from "@paperclipai/db";
 import { environmentSkillConfig } from "../services/environment-skills.js";
 import { companySkillService } from "../services/company-skills.js";
-import { withSkillVersionCacheLock } from "../services/skill-version-cache.js";
+import { holdLegacySkillLock } from "./helpers/legacy-skill-lock.js";
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
 import { HttpError } from "../errors.js";
 import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
@@ -796,7 +796,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     let acquired!: () => void;
     const ready = new Promise<void>(resolve => { acquired = resolve; });
     const barrier = new Promise<void>(resolve => { release = resolve; });
-    const holder = withSkillVersionCacheLock(db, f.companyId, async () => { acquired(); await barrier; });
+    const holder = holdLegacySkillLock(db, f.companyId, async () => { acquired(); await barrier; });
     await ready;
     const pending = input.prepare();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -816,7 +816,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     }
   });
 
-  it("retains the cache exclusion for legacy operational skills", async () => {
+  it("prepares legacy directory skills while an older server holds the company cache lock", async () => {
     const f = await seed();
     await companySkillService(db).syncBundledSkills(f.companyId);
     const input = await configuration(f, { paperclipSkillSync: { desiredSkills: [] } }, {}, "codex_local");
@@ -824,17 +824,25 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     let acquired!: () => void;
     const ready = new Promise<void>(resolve => { acquired = resolve; });
     const barrier = new Promise<void>(resolve => { release = resolve; });
-    const holder = withSkillVersionCacheLock(db, f.companyId, async () => { acquired(); await barrier; });
+    const holder = holdLegacySkillLock(db, f.companyId, async () => { acquired(); await barrier; });
     await ready;
-    let settled = false;
-    const pending = input.prepare().finally(() => { settled = true; });
+    const pending = input.prepare();
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await new Promise(resolve => setTimeout(resolve, 100));
-      expect(settled).toBe(false);
-    } finally { release(); await holder; }
-    const result = await pending;
-    expect(result.prepared).toBe(true);
-    if (result.prepared) expect(result.runtimeSkillEntries.some(entry => entry.key === "paperclipai/paperclip/paperclip")).toBe(true);
+      const result = await Promise.race([pending, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 5000); })]);
+      if (!result?.prepared) throw new Error("Directory preparation blocked on the retired cache lock");
+      const entry = result.runtimeSkillEntries.find(skill => skill.key === "paperclipai/paperclip/paperclip");
+      expect(entry?.sourceStatus).toBe("available");
+      expect(entry?.source).toContain("runtime-context-assets");
+      await access(path.join(entry!.source, "SKILL.md"));
+      const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.run.id));
+      expect(saved!.contextSnapshot?.skillAssetDigests).toContain(path.basename(entry!.source));
+    } finally {
+      if (timer) clearTimeout(timer);
+      release();
+      await holder;
+      await pending;
+    }
   });
 
   it("reconnects to a live remote Runner with its admitted skills without re-downloading them or waiting on the cache", async () => {
@@ -859,7 +867,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     let acquired!: () => void;
     const ready = new Promise<void>(resolve => { acquired = resolve; });
     const barrier = new Promise<void>(resolve => { release = resolve; });
-    const holder = withSkillVersionCacheLock(db, f.companyId, async () => { acquired(); await barrier; });
+    const holder = holdLegacySkillLock(db, f.companyId, async () => { acquired(); await barrier; });
     await ready;
     const adopting = await configuration(f, config, saved.contextSnapshot!, "paperclip_runner", false, "shared_workspace", null, undefined, true);
     const normal = await configuration(f, config, saved.contextSnapshot!, "paperclip_runner");

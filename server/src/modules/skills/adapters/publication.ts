@@ -6,7 +6,6 @@ import { withDedicatedDbConnection, companies, companySkills, companySkillVersio
 import type { CompanySkillVersionFileInventoryEntry } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../../../errors.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
-import { notifySkillVersionRetention } from "../../../services/skill-version-retention-notifications.js";
 import { skillPackageStore, skillPackageStorageEnabled, skillVersionFileMap, skillVersionMetadataColumns, type StoredSkillVersion } from "../../../services/skill-package-store.js";
 import { assertSkillSnapshotPath, MAX_SKILL_SNAPSHOT_BYTES, MAX_SKILL_SNAPSHOT_FILES, skillFileBytes } from "../../../services/skill-snapshot.js";
 
@@ -89,7 +88,6 @@ export function publicationAdapter(db: Db, packageDb: Db, storage: StorageServic
   async function append(tx: SkillContentTransaction, skill: SkillContentRow, candidate: PreparedSkillContent,
     actor: SkillContentActor | null, options: SkillContentPublication, fields: Partial<typeof companySkills.$inferInsert> = {}, revision: Revision = {}) {
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillPackages);
-    await notifySkillVersionRetention(tx, skill.companyId);
     if (revision.release) {
       const [existing] = await tx.select().from(companySkillVersions).where(and(
         eq(companySkillVersions.companyId, skill.companyId), eq(companySkillVersions.companySkillId, skill.id),
