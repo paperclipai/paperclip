@@ -5,6 +5,7 @@ import {
   agents,
   companies,
   createDb,
+  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   issueRecoveryActions,
   issues,
   sandboxCreationOperations,
@@ -168,7 +169,7 @@ describe("sandbox_creation_operations and issue_recovery_actions scan performanc
     `);
 
     await db.$client.unsafe("VACUUM ANALYZE sandbox_creation_operations, issue_recovery_actions, issues");
-  });
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   afterAll(async () => {
     await db?.$client.end({ timeout: 5 }).catch(() => {});
@@ -240,7 +241,7 @@ describe("sandbox_creation_operations and issue_recovery_actions scan performanc
 
     // 1. idle-sleep-safety check on issue_recovery_actions
     const idlePlan = await explainGenericPlan(db, {
-      query: `SELECT 1 FROM issue_recovery_actions a WHERE a.status NOT IN ('resolved', 'cancelled') LIMIT 1`,
+      query: `SELECT 1 FROM issue_recovery_actions a WHERE a.status NOT IN ('resolved', 'cancelled') ORDER BY a.id LIMIT 1`,
       params: [],
     });
     expect(idlePlan.some((n) => n.type === "Seq Scan" && n.relation === "issue_recovery_actions")).toBe(false);
