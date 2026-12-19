@@ -74,7 +74,8 @@ export async function historicalAdapterType(db: Db, run: Pick<typeof heartbeatRu
   return typeof adapterType === "string" ? adapterType : null;
 }
 
-export async function runUsedConversationAdapter(db: Db, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
+export async function runUsedConversationAdapter(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
+  "id" | "companyId" | "resultJson" | "runnerProfileJson">): Promise<boolean> {
   if (run.resultJson?.workspaceRestoreFailure === "restore_unsafe_archive" || hasRequiredWorkspaceRecovery(run.resultJson)) return false;
   const adapterType = await historicalAdapterType(db, run);
   if (adapterType === "hermes_gateway") return hasHermesGatewayTerminalStopProof(run.resultJson);
