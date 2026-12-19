@@ -17,20 +17,21 @@ interface ExternalObjectStatusSummaryProps {
   className?: string;
 }
 
-function dominantCategory(summary: ExternalObjectSummary): string {
-  // Prefer the first object that matches the highestSeverity tone, since the
-  // server has already ranked them server-side.
-  const match = summary.objects.find((object) => object.statusTone === summary.highestSeverity);
-  if (match) return match.statusCategory;
-  // A liveness failure can raise the tone above every object's status
-  // category. Keep that warning visible instead of showing a successful
-  // category for a refresh that failed.
+/**
+ * Category and count when no listed object matches highestSeverity. A
+ * liveness failure can raise the tone above every object's status category;
+ * keep that warning visible instead of showing a successful category for a
+ * refresh that failed, and count the objects in that liveness state. A
+ * matched object's statusCategory is also a liveness name sometimes, so only
+ * the liveness checks below return a liveness count.
+ */
+function fallbackCategory(summary: ExternalObjectSummary): { category: string; count: number } {
   if (summary.highestSeverity === "danger") {
-    if (summary.unreachableCount > 0) return "unreachable";
-    if (summary.authRequiredCount > 0) return "auth_required";
+    if (summary.unreachableCount > 0) return { category: "unreachable", count: summary.unreachableCount };
+    if (summary.authRequiredCount > 0) return { category: "auth_required", count: summary.authRequiredCount };
   }
   if (summary.highestSeverity === "warning" && (summary.byLiveness.rate_limited ?? 0) > 0) {
-    return "rate_limited";
+    return { category: "rate_limited", count: summary.byLiveness.rate_limited ?? 0 };
   }
   // When no listed object carries the summary tone (the object list is
   // truncated, or a stale count raised the tone), fall back to the most
@@ -42,25 +43,11 @@ function dominantCategory(summary: ExternalObjectSummary): string {
     category = key;
     count = value;
   }
-  return category;
+  return { category, count: 0 };
 }
 
 function dominantObject(summary: ExternalObjectSummary) {
   return summary.objects.find((object) => object.statusTone === summary.highestSeverity) ?? null;
-}
-
-/**
- * Count for a category picked by the liveness fallback (highestSeverity was
- * raised above every object's status tone). The fallback category is a
- * liveness state, so count the objects in that state. When the category came
- * from a matched object's statusCategory instead, the status-tone count is
- * the right one (unreachable/auth_required are also status categories).
- */
-function livenessCategoryCount(summary: ExternalObjectSummary, category: string): number {
-  if (category === "unreachable") return summary.unreachableCount;
-  if (category === "auth_required") return summary.authRequiredCount;
-  if (category === "rate_limited") return summary.byLiveness.rate_limited ?? 0;
-  return externalObjectDominantCount(summary);
 }
 
 function buildBreakdownTitle(summary: ExternalObjectSummary): string {
@@ -92,13 +79,11 @@ export function ExternalObjectStatusSummary({
   if (!summary || total === 0 || !tone) return null;
 
   const object = dominantObject(summary);
-  const fallbackCategory = object ? null : dominantCategory(summary);
-  const category = object?.statusCategory ?? fallbackCategory!;
+  const fallback = object ? null : fallbackCategory(summary);
+  const category = object?.statusCategory ?? fallback!.category;
   const Icon = externalObjectIconForKey(object?.statusIconKey) ?? externalObjectIconForCategory(category);
   const badgeClass = externalObjectStatusBadge[category] ?? externalObjectStatusBadgeDefault;
-  const dominantCount = fallbackCategory
-    ? livenessCategoryCount(summary, fallbackCategory)
-    : externalObjectDominantCount(summary);
+  const dominantCount = object ? externalObjectDominantCount(summary) : fallback!.count;
   const title = buildBreakdownTitle(summary);
   const animateClass = category === "running" && !reducedMotion ? "animate-spin" : "";
 

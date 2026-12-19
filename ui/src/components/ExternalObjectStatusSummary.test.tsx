@@ -152,6 +152,23 @@ describe("ExternalObjectStatusSummary", () => {
     expect(badge?.textContent).toBe(String(count));
   });
 
+  it("keeps the total for a most-common status-category fallback instead of a liveness count", () => {
+    const summary = makeSummary({
+      total: 8,
+      byStatusCategory: { unreachable: 5, succeeded: 3 },
+      byLiveness: { fresh: 8 },
+      highestSeverity: "danger",
+      unreachableCount: 0,
+      objects: [],
+    });
+    const container = document.createElement("div");
+    container.innerHTML = renderToStaticMarkup(<ExternalObjectStatusSummary summary={summary} />);
+    const badge = container.querySelector("[data-external-status]");
+
+    expect(badge?.getAttribute("data-external-status")).toBe("unreachable");
+    expect(badge?.textContent).toBe("8");
+  });
+
   it("ignores unknown and picks the most common known category for the fallback", () => {
     const summary = makeSummary({
       total: 5,
