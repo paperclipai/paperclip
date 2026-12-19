@@ -95,13 +95,13 @@ Use 36px controls for a fine pointer and 44px controls on small or touch screens
 
 Only one tooltip should be visible. Opening a task status hint dismisses the previous hint without moving keyboard focus. Preserve the link through pointer down and click. Touch taps go straight to the task.
 
+With UI Refresh enabled, keep pending questions and confirmations anchored above the composer while the conversation scrolls independently. After 78px of upward scrolling, wait 60ms (`--motion-question-fold-delay`) before folding. On the way down, start opening as soon as the last row appears above the folded card and any controls stacked above it. Queued chat messages scroll with the conversation. The task queue and file summary move with the card. Keep the dock transparent between the rounded surfaces so the conversation shows through the gaps. Both transitions finish in 400ms with `--motion-question-fold` and `--motion-ease-question-fold`, even if scrolling stops. Keep the manual controls available and switch instantly with reduced motion.
+
 ## Elevation & Depth
 
 Let rows share hairlines. Reserve `--shadow-segment` for the active segment, `--shadow-task-composer` for the composer and `--shadow-menu` for floating menus. Dialogs sit on a `--scrim` with `--shadow-dialog`.
 
 Give each inbox decision one raised surface. Apply `--shadow-decision` to the outer card only. In dark mode, `--decision-surface` is a step lighter than the page and a fine edge replaces the shadow. Use `--decision-inset` for supporting questions and documents. Selected answers use `--selected` and a filled marker.
-
-With UI Refresh enabled, keep pending questions anchored above the composer while the conversation scrolls independently. Only the collapse and expand controls should toggle the card between its full form and compact header.
 
 Task and chat composers keep the production 16px corner, padding and light shadow. The dark composer uses a borderless `--composer-surface` one step above decisions. Keep the send action neutral.
 
