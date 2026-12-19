@@ -2,30 +2,19 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import sharp from "sharp";
 import { AGENT_PALETTE_IDS, appearanceForPalette, type AgentAvatarSize, type AgentAvatarView, type AgentPaletteId } from "@paperclipai/shared";
 import {
+  buildAgentAvatarPrewarmTargets,
   createAgentAvatarService,
+  DEFAULT_AGENT_AVATAR_PREWARM_PORTRAIT_SIZES,
+  DEFAULT_AGENT_AVATAR_PREWARM_SIZES,
   DEFAULT_AGENT_AVATAR_PREWARM_TARGETS,
   defaultPrewarmConcurrency,
   type AgentAvatarRequest,
 } from "../services/agent-avatars.js";
-import { DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY, type AgentAvatarRenderOptions } from "../services/agent-avatar-pool.js";
+import { createAgentAvatarPool } from "../services/agent-avatar-pool.js";
 import { startTaskDrain, stopTaskDrain } from "../services/task-admission.js";
-
-const poolOverride = vi.hoisted(() => ({ factory: null as null | ((...args: unknown[]) => unknown) }));
-
-vi.mock("../services/agent-avatar-pool.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../services/agent-avatar-pool.js")>();
-  return {
-    ...actual,
-    createAgentAvatarPool: (...args: Parameters<typeof actual.createAgentAvatarPool>) =>
-      poolOverride.factory
-        ? (poolOverride.factory(...args) as ReturnType<typeof actual.createAgentAvatarPool>)
-        : actual.createAgentAvatarPool(...args),
-  };
-});
 
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
-  poolOverride.factory = null;
   stopTaskDrain();
   await Promise.all(cleanups.splice(0).map((fn) => fn()));
 });
@@ -41,15 +30,18 @@ function makeReq(palette: AgentPaletteId = AGENT_PALETTE_IDS[0], overrides: Part
 }
 
 describe("agent avatar prewarm ordering and bounded pipelining", () => {
-  it("warms portrait:128 and portrait:48 ahead of secondary front sizes by default", async () => {
+  it("warms portrait:128 and portrait:48 ahead of secondary front sizes from one target builder", async () => {
+    expect(DEFAULT_AGENT_AVATAR_PREWARM_TARGETS).toEqual(
+      buildAgentAvatarPrewarmTargets(DEFAULT_AGENT_AVATAR_PREWARM_SIZES, DEFAULT_AGENT_AVATAR_PREWARM_PORTRAIT_SIZES),
+    );
     expect(DEFAULT_AGENT_AVATAR_PREWARM_TARGETS).toEqual([
       { size: 24, view: "front" },
       { size: 32, view: "front" },
       { size: 128, view: "portrait" },
       { size: 48, view: "portrait" },
-      { size: 48, view: "front" },
       { size: 16, view: "front" },
       { size: 20, view: "front" },
+      { size: 48, view: "front" },
     ]);
 
     const pngByPx = new Map<number, Buffer>();
@@ -74,9 +66,29 @@ describe("agent avatar prewarm ordering and bounded pipelining", () => {
     expect(await service.prewarmCommonRest()).toBe(paletteCount * DEFAULT_AGENT_AVATAR_PREWARM_TARGETS.length);
     expect(seenTargets).toEqual(DEFAULT_AGENT_AVATAR_PREWARM_TARGETS);
     expect(render.mock.calls.findIndex(([req]) => req.view === "portrait" && req.size === 128)).toBe(paletteCount * 2);
+
+    const customSeen: Array<{ size: AgentAvatarSize; view: AgentAvatarView }> = [];
+    const customService = createAgentAvatarService(
+      null,
+      async (req) => {
+        const view: AgentAvatarView = req.view ?? "front";
+        const prev = customSeen[customSeen.length - 1];
+        if (!prev || prev.size !== req.size || prev.view !== view) customSeen.push({ size: req.size, view });
+        return pngByPx.get(req.size * req.scale) ?? makeSyntheticPng(req.size * req.scale);
+      },
+      { prewarmSizes: [24, 32, 48], prewarmPortraitSizes: [128] },
+    );
+    cleanups.push(() => customService.close());
+    await customService.prewarmCommonRest();
+    expect(customSeen).toEqual([
+      { size: 24, view: "front" },
+      { size: 32, view: "front" },
+      { size: 128, view: "portrait" },
+      { size: 48, view: "front" },
+    ]);
   });
 
-  it("reserves at least one pool slot for foreground renders and pipelines across bounded concurrency", async () => {
+  it("pipelines prewarm across bounded concurrency and enforces reserved foreground slots inside the pool", async () => {
     expect(defaultPrewarmConcurrency(1)).toBe(1);
     expect(defaultPrewarmConcurrency(2)).toBe(1);
     expect(defaultPrewarmConcurrency(3)).toBe(2);
@@ -113,78 +125,28 @@ describe("agent avatar prewarm ordering and bounded pipelining", () => {
     gates.splice(0).forEach((release) => release());
     expect(await prewarmPromise).toBe(AGENT_PALETTE_IDS.length + 1);
     expect(peak).toBe(2);
-  });
 
-  it("clamps pool prewarmConcurrency to poolPrewarmCap so foreground renders start while background renders are blocked", async () => {
-    const samplePng = await makeSyntheticPng(64);
-    const maxSlots = DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY;
-    const expectedCap = Math.max(1, maxSlots - 1);
-    let activeSlots = 0;
-    let activeLow = 0;
-    let peakLow = 0;
-    let foregroundStartedWithActiveLow = -1;
-    const lowGates: Array<() => void> = [];
-    const waitQueue: Array<() => void> = [];
+    const pool = createAgentAvatarPool({ concurrency: 2, maxQueue: 4, idleTimeoutMs: 5_000, prewarmOnCreate: false });
+    cleanups.push(() => pool.close());
+    expect(pool.concurrency).toBe(2);
 
-    poolOverride.factory = () => ({
-      render(_req: AgentAvatarRequest, opts?: AgentAvatarRenderOptions): Promise<Buffer> {
-        const priority = opts?.priority ?? "high";
-        return new Promise<Buffer>((resolve) => {
-          const start = () => {
-            activeSlots++;
-            if (priority === "low") {
-              activeLow++;
-              peakLow = Math.max(peakLow, activeLow);
-              lowGates.push(() => {
-                activeLow--;
-                activeSlots--;
-                resolve(samplePng);
-                waitQueue.shift()?.();
-              });
-            } else {
-              foregroundStartedWithActiveLow = activeLow;
-              activeSlots--;
-              resolve(samplePng);
-              waitQueue.shift()?.();
-            }
-          };
-          if (activeSlots < maxSlots) start();
-          else waitQueue.push(start);
-        });
-      },
-      promote: () => false,
-      prewarm: () => false,
-      close: async () => { lowGates.splice(0).forEach((release) => release()); },
-      dispose: async () => {},
-      workerCount: 0,
-      idleCount: 0,
-    });
+    const low1 = pool.render(makeReq(AGENT_PALETTE_IDS[0]), { priority: "low" });
+    const low2 = pool.render(makeReq(AGENT_PALETTE_IDS[1]), { priority: "low" });
+    const low3 = pool.render(makeReq(AGENT_PALETTE_IDS[2]), { priority: "low" });
+    expect(pool.workerCount).toBe(1);
 
-    const service = createAgentAvatarService(null, undefined, {
-      prewarmSizes: [24],
-      prewarmConcurrency: maxSlots + 4,
-    });
-    cleanups.push(() => service.close());
+    const high1 = pool.render(makeReq("coral-current", { size: 64, scale: 1, pose: "working" }));
+    expect(pool.workerCount).toBe(2);
 
-    const prewarmPromise = service.prewarmCommonRest();
-    await vi.waitFor(() => expect(lowGates).toHaveLength(expectedCap));
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(lowGates).toHaveLength(expectedCap);
-    expect(peakLow).toBe(expectedCap);
-    expect(activeSlots).toBe(expectedCap);
+    const poolResults = await Promise.all([low1, low2, low3, high1]);
+    expect(poolResults.every((buf) => buf.length > 0)).toBe(true);
 
-    const foreground = await service.get(
-      makeReq("coral-current", { size: 64, scale: 1, pose: "working", view: "front" }),
-      "foreground-browser",
-    );
-    expect(foregroundStartedWithActiveLow).toBe(expectedCap);
-    expect(lowGates).toHaveLength(expectedCap);
-    expect(await sharp(foreground.bytes).metadata()).toMatchObject({ width: 64, height: 64, format: "png" });
-
-    startTaskDrain({ purpose: "idle" });
-    lowGates.splice(0).forEach((release) => release());
-    expect(await prewarmPromise).toBe(expectedCap);
-  });
+    const singlePool = createAgentAvatarPool({ concurrency: 1, maxQueue: 2, idleTimeoutMs: 5_000, prewarmOnCreate: false });
+    cleanups.push(() => singlePool.close());
+    const singleLow = singlePool.render(makeReq(AGENT_PALETTE_IDS[0]), { priority: "low" });
+    expect(singlePool.workerCount).toBe(1);
+    expect((await singleLow).length).toBeGreaterThan(0);
+  }, 20_000);
 
   it("enforces prewarmBudgetBytes strictly without overshooting under concurrent prewarm", async () => {
     const samplePng = await makeSyntheticPng(48);

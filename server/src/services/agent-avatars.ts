@@ -61,16 +61,24 @@ export const DEFAULT_AGENT_AVATAR_RESIZE_MAX_QUEUE = 64;
  * 18 palettes × 5 sizes = 90 PNGs (~277 KiB total, <1% of the 32 MiB cache budget).
  */
 export const DEFAULT_AGENT_AVATAR_PREWARM_SIZES: readonly AgentAvatarSize[] = [24, 32, 16, 20, 48] as const;
-export const DEFAULT_AGENT_AVATAR_PREWARM_PORTRAIT_SIZES: readonly AgentAvatarSize[] = [48, 128] as const;
-export const DEFAULT_AGENT_AVATAR_PREWARM_TARGETS: readonly AgentAvatarPrewarmTarget[] = [
-  { size: 24, view: "front" },
-  { size: 32, view: "front" },
-  { size: 128, view: "portrait" },
-  { size: 48, view: "portrait" },
-  { size: 48, view: "front" },
-  { size: 16, view: "front" },
-  { size: 20, view: "front" },
-] as const;
+export const DEFAULT_AGENT_AVATAR_PREWARM_PORTRAIT_SIZES: readonly AgentAvatarSize[] = [128, 48] as const;
+
+export function buildAgentAvatarPrewarmTargets(
+  frontSizes: readonly AgentAvatarSize[],
+  portraitSizes: readonly AgentAvatarSize[],
+): AgentAvatarPrewarmTarget[] {
+  return [
+    ...frontSizes.slice(0, 2).map((size) => ({ size, view: "front" as const })),
+    ...portraitSizes.map((size) => ({ size, view: "portrait" as const })),
+    ...frontSizes.slice(2).map((size) => ({ size, view: "front" as const })),
+  ];
+}
+
+export const DEFAULT_AGENT_AVATAR_PREWARM_TARGETS: readonly AgentAvatarPrewarmTarget[] =
+  buildAgentAvatarPrewarmTargets(
+    DEFAULT_AGENT_AVATAR_PREWARM_SIZES,
+    DEFAULT_AGENT_AVATAR_PREWARM_PORTRAIT_SIZES,
+  );
 
 export function defaultPrewarmConcurrency(poolConcurrency = DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY): number {
   return Math.max(1, Math.min(2, Math.floor(poolConcurrency) - 1));
@@ -183,13 +191,9 @@ export function createAgentAvatarService(
     options?.prewarmWorker
     ?? (process.env.VITEST !== "true" && process.env.NODE_ENV !== "test");
   const pool = render ? undefined : createAgentAvatarPool({ prewarmOnCreate: shouldPrewarm });
-  const poolPrewarmCap = Math.max(1, DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY - 1);
   const prewarmConcurrency = options?.prewarmConcurrency !== undefined
-    ? Math.max(
-        1,
-        pool ? Math.min(Math.floor(options.prewarmConcurrency), poolPrewarmCap) : Math.floor(options.prewarmConcurrency),
-      )
-    : (pool ? defaultPrewarmConcurrency(DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY) : 1);
+    ? Math.max(1, Math.floor(options.prewarmConcurrency))
+    : (pool ? defaultPrewarmConcurrency(pool.concurrency) : 1);
   const maxCacheBytes = Math.max(0, options?.maxCacheBytes ?? DEFAULT_AGENT_AVATAR_CACHE_BYTES);
   const maxResizeConcurrency = Math.max(1, options?.maxResizeConcurrency ?? DEFAULT_AGENT_AVATAR_RESIZE_CONCURRENCY);
   const maxResizeQueue = Math.max(0, options?.maxResizeQueue ?? DEFAULT_AGENT_AVATAR_RESIZE_MAX_QUEUE);
@@ -420,22 +424,11 @@ export function createAgentAvatarService(
 
     const prewarmBudgetBytes = Math.floor(maxCacheBytes * PREWARM_CACHE_BUDGET_RATIO);
     if (prewarmBudgetBytes <= 0) return Promise.resolve(0);
-    const targets: readonly AgentAvatarPrewarmTarget[] =
-      options?.prewarmSizes === undefined && options?.prewarmPortraitSizes === undefined
-        ? DEFAULT_AGENT_AVATAR_PREWARM_TARGETS
-        : [
-            ...(options?.prewarmSizes ?? DEFAULT_AGENT_AVATAR_PREWARM_SIZES).map((size) => ({
-              size,
-              view: "front" as const,
-            })),
-            ...(
-              options?.prewarmPortraitSizes
-              ?? (options?.prewarmSizes !== undefined ? [] : DEFAULT_AGENT_AVATAR_PREWARM_PORTRAIT_SIZES)
-            ).map((size) => ({
-              size,
-              view: "portrait" as const,
-            })),
-          ];
+    const sizes = options?.prewarmSizes ?? DEFAULT_AGENT_AVATAR_PREWARM_SIZES;
+    const portraitSizes =
+      options?.prewarmPortraitSizes
+      ?? (options?.prewarmSizes !== undefined ? [] : DEFAULT_AGENT_AVATAR_PREWARM_PORTRAIT_SIZES);
+    const targets = buildAgentAvatarPrewarmTargets(sizes, portraitSizes);
     const palettes: ReadonlyArray<AgentPaletteId | "muted-dream"> = [...AGENT_PALETTE_IDS, "muted-dream"];
     const workItems: AgentAvatarRequest[] = [];
     for (const { size, view } of targets) {
