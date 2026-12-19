@@ -113,7 +113,7 @@ import { executePluginConnectionTool as executePluginConnectionWorkerTool, plugi
 import { requestConfirmationPayloadSchema } from "@paperclipai/shared";
 import { instanceSettingsService } from "./instance-settings.js";
 import { redactSensitiveText } from "../redaction.js";
-import { collectSensitiveStringValues } from "../middleware/redact-sensitive.js";
+import { collectSensitiveStringValues, redactSensitiveValueOccurrences } from "../middleware/redact-sensitive.js";
 import { mcpErrorMessage, mcpErrorRequestSecrets } from "./mcp-error-message.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
@@ -515,14 +515,21 @@ export interface ToolGatewaySession {
 
 export type ToolGatewayRuntimeSlot = ToolRuntimeSlotView;
 
-export function toolResultErrorMessage(result: Record<string, unknown>, failureInstructions?: string): string {
+export function toolResultErrorMessage(
+  result: Record<string, unknown>,
+  failureInstructions?: string,
+  sensitiveValues: readonly string[] = [],
+): string {
   const content = Array.isArray(result.content)
     ? result.content.map((item) => (item && typeof item === "object" && typeof (item as { text?: unknown }).text === "string"
       ? (item as { text: string }).text : "")).filter(Boolean).join("\n")
     : result.content;
   const error = typeof result.error === "string" ? result.error : "";
   const message = (typeof content === "string" && content) || error || "The tool returned an error.";
-  return failureInstructions ? `${message}\n\n${failureInstructions}` : message;
+  const safeMessage = sensitiveValues.length > 0
+    ? redactSensitiveValueOccurrences(message, sensitiveValues) as string
+    : message;
+  return failureInstructions ? `${safeMessage}\n\n${failureInstructions}` : safeMessage;
 }
 
 
@@ -713,6 +720,8 @@ type RemoteHttpExecutionResult = {
   failureInstructions?: string;
   headerSummary?: HeaderPolicySummary;
   execution?: RemoteHttpExecutionAudit;
+  /** Resolved credential values that the provider error text may echo. */
+  sensitiveValues?: string[];
 };
 
 type RemoteHttpExecutionAudit = {
@@ -10028,7 +10037,20 @@ export function createToolGatewayService(
           "Remote MCP server responded to tools/call.",
         );
         const errorDetails = workspaceTarget?.transport === "google_mcp" && result.data.isError ? googleWorkspaceMcpErrorDetails(callResult, { readOnly: tool.risk === "read" }) : undefined;
-        return { result, sourceTemplateKey, ...(errorDetails ? { errorDetails } : {}), failureInstructions, headerSummary, execution };
+        // Provider error text may echo the connection's resolved credential values.
+        // Strip those exact values (as the protocol-error path does) before the
+        // text is forwarded to the agent.
+        const sensitiveValues = [...new Set([
+          ...collectSensitiveStringValues(parameters),
+          ...Object.values(resolvedCredentials),
+          ...mcpErrorRequestSecrets(new URL(endpoint).searchParams),
+          ...mcpErrorRequestSecrets({ ...requestHeaders, ...headers, ...credentialHeaders }),
+          ...Object.entries({ ...requestHeaders, ...headers, ...credentialHeaders })
+            .filter(([key]) => /^(proxy-)?authorization$/i.test(key))
+            .map(([, value]) => value.replace(/^\S+\s+/, "")),
+        ].filter((value) => typeof value === "string" && value.length > 0))];
+        return { result, sourceTemplateKey, ...(errorDetails ? { errorDetails } : {}), failureInstructions, headerSummary, execution,
+          ...(sensitiveValues.length > 0 ? { sensitiveValues } : {}) };
       }
     } catch (error) {
       // The app never got the answers this call carried: the next identical call sends them.
@@ -10173,6 +10195,11 @@ export function createToolGatewayService(
     );
     return {
       result: normalizeMcpToolResult(result, template.templateId === "paperclip.cognee-cloud" ? "cognee_cloud" : "local_stdio", template.templateId !== "paperclip.cognee-cloud"),
+      ...(template.envKeys.length > 0 ? {
+        sensitiveValues: template.envKeys
+          .map((key) => env[key])
+          .filter((value): value is string => typeof value === "string" && value.length > 0),
+      } : {}),
     };
   }
 
@@ -11262,7 +11289,7 @@ export function createToolGatewayService(
       if (providerResult?.error) {
         const githubCode = isGitHubAccessErrorCode(providerResult.errorCode) ? providerResult.errorCode : null;
         throw new ToolGatewayHttpError(githubCode ? 403 : 502,
-          toolResultErrorMessage(providerResult, connectedMcpExecution.failureInstructions),
+          toolResultErrorMessage(providerResult, connectedMcpExecution.failureInstructions, connectedMcpExecution.sensitiveValues),
           githubCode ?? "tool_error",
           { execution: connectedMcpExecution.execution, ...connectedToolErrorDetails(connectedMcpExecution, providerResult) });
       }
@@ -12171,7 +12198,7 @@ export function createToolGatewayService(
         const githubCode = isGitHubAccessErrorCode(resultRecord.errorCode) ? resultRecord.errorCode : null;
         throw new ToolGatewayHttpError(
           githubCode ? 403 : 502,
-          toolResultErrorMessage(resultRecord, connectedMcpExecution?.failureInstructions),
+          toolResultErrorMessage(resultRecord, connectedMcpExecution?.failureInstructions, connectedMcpExecution?.sensitiveValues),
           githubCode ?? "tool_execution_failed",
           connectedToolErrorDetails(connectedMcpExecution, resultRecord),
         );
@@ -15407,7 +15434,7 @@ export function createToolGatewayService(
           const githubCode = isGitHubAccessErrorCode(validatedMcpResult.errorCode) ? validatedMcpResult.errorCode : null;
           throw new ToolGatewayHttpError(
             githubCode ? 403 : 502,
-            toolResultErrorMessage(validatedMcpResult, connectedMcpExecution?.failureInstructions),
+            toolResultErrorMessage(validatedMcpResult, connectedMcpExecution?.failureInstructions, connectedMcpExecution?.sensitiveValues),
             githubCode ?? "tool_error",
             { execution: connectedMcpExecution?.execution, ...connectedToolErrorDetails(connectedMcpExecution, validatedMcpResult) },
           );
