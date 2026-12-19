@@ -2317,6 +2317,13 @@ describeEmbeddedPostgres("tool access policy service", () => {
     const agentB = await createAgent(db, company.id);
     await grantStandardAgentDefaults(company.id, agentA.id);
     await grantStandardAgentDefaults(company.id, agentB.id);
+    await db.insert(principalPermissionGrants).values([agentA.id, agentB.id].map((agentId) => ({
+      companyId: company.id,
+      principalType: "agent" as const,
+      principalId: agentId,
+      permissionKey: "tools:use",
+      scope: null,
+    })));
 
     const [application] = await db.insert(toolApplications).values({
       companyId: company.id,
