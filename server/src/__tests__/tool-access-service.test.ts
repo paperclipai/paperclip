@@ -14684,6 +14684,85 @@ describeEmbeddedPostgres("tool access service", () => {
     );
   });
 
+  it("treats an empty secret on a public DCR client as no secret", async () => {
+    vi.stubEnv("PAPERCLIP_TOOL_OAUTH_MIXPANEL_CLIENT_ID", "");
+    vi.stubEnv("PAPERCLIP_TOOL_OAUTH_MIXPANEL_CLIENT_SECRET", "");
+    vi.stubEnv("PAPERCLIP_TOOL_OAUTH_CLIENT_ID", "");
+    vi.stubEnv("PAPERCLIP_TOOL_OAUTH_CLIENT_SECRET", "");
+    const company = await createCompany(db);
+    const service = createTestToolAccessService(db);
+    const connected = await service.connectGalleryApp(company.id, {
+      galleryKey: "mixpanel",
+      connectionMethodKey: "mcp-oauth",
+      name: "Mixpanel empty secret DCR",
+    });
+    const redirectUri = "https://paperclip.example/api/tools/oauth/callback";
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const href = String(url);
+      if (
+        href ===
+        "https://mcp.mixpanel.com/.well-known/oauth-protected-resource/mcp"
+      ) {
+        return mcpHttpResponse({
+          resource: "https://mcp.mixpanel.com/mcp",
+          authorization_servers: ["https://mcp.mixpanel.com/mcp"],
+        });
+      }
+      if (
+        href ===
+        "https://mcp.mixpanel.com/.well-known/oauth-authorization-server/mcp"
+      ) {
+        return mcpHttpResponse({
+          issuer: "https://mcp.mixpanel.com/mcp",
+          authorization_endpoint: "https://mixpanel.com/oauth/authorize",
+          token_endpoint: "https://mixpanel.com/oauth/token/",
+          registration_endpoint: "https://mixpanel.com/oauth/mcp/register/",
+          code_challenge_methods_supported: ["S256"],
+          token_endpoint_auth_methods_supported: ["none"],
+        });
+      }
+      if (href === "https://mixpanel.com/oauth/mcp/register/") {
+        return mcpHttpResponse({
+          client_id: "public-client-empty-secret",
+          client_secret: "",
+          client_secret_expires_at: 0,
+          redirect_uris: [redirectUri],
+          token_endpoint_auth_method: "none",
+        });
+      }
+      throw new Error(`unexpected fetch ${href}`);
+    });
+
+    const started = await service.startOAuth(
+      company.id,
+      connected.connectionId,
+      {
+        redirectUri,
+        actor: { actorType: "user", actorId: "board" },
+      },
+    );
+
+    expect(new URL(started.authorizationUrl).origin).toBe(
+      "https://mixpanel.com",
+    );
+    const [connection] = await db
+      .select()
+      .from(toolConnections)
+      .where(eq(toolConnections.id, connected.connectionId));
+    expect(connection.config).toMatchObject({
+      oauth: {
+        clientId: "public-client-empty-secret",
+        clientSecretExpiresAt: null,
+        clientTokenEndpointAuthMethod: "none",
+      },
+    });
+    expect(connection.credentialSecretRefs).not.toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ configPath: "oauth.client_secret" }),
+      ]),
+    );
+  });
+
   it.each(["new", "saved"])("starts Sentry MCP sign-in for a %s connection without a manual OAuth app", async (state) => {
     const company = await createCompany(db);
     const service = createTestToolAccessService(db);
