@@ -6091,7 +6091,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     try {
       if (options.materializeMissing === false && !options.snapshotLatest) {
         const { cachedSkillSource } = await import("./native-runtime/runtime-context.js");
-        const source = await cachedSkillSource(version, receipt);
+        const source = await cachedSkillSource(packageDb, version, receipt);
         if (source) {
           const entrypoint = await fs.lstat(path.join(source, "SKILL.md")).catch((error: NodeJS.ErrnoException) => {
             if (error.code !== "ENOENT") throw error;
