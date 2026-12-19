@@ -166,6 +166,7 @@ interface TaskChatComposerProps {
   mentions?: MentionOption[];
   enableReassign?: boolean;
   conversationMode?: boolean;
+  autoFocus?: boolean;
   reassignOptions?: InlineEntityOption[];
   agentMap?: ReadonlyMap<string, import("../AgentAvatar").AvatarAgent & { icon?: string | null }>;
   modelAgents?: ReadonlyMap<string, Agent>;
@@ -360,6 +361,7 @@ export function TaskChatComposer({
   mentions,
   enableReassign = false,
   conversationMode = false,
+  autoFocus = false,
   reassignOptions,
   agentMap,
   modelAgents,
@@ -458,6 +460,11 @@ export function TaskChatComposer({
   pendingAssigneeRef.current = pendingAssignee;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const editorRef = useRef<MarkdownEditorRef>(null);
+  useEffect(() => {
+    if (!autoFocus || disabled) return;
+    const frame = requestAnimationFrame(() => editorRef.current?.focus());
+    return () => cancelAnimationFrame(frame);
+  }, [autoFocus, disabled]);
   const bodyRef = useRef(body);
   bodyRef.current = body;
   // Only the account that made a request may replay it.
