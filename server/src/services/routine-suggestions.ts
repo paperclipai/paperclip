@@ -235,12 +235,8 @@ export function routineSuggestionService(
     const validExcludedIds = [...new Set(options.excludedIds ?? [])].filter((id) => UUID_RE.test(id));
     const visitedSeedSql =
       validExcludedIds.length > 0
-        ? sql`array[${sql.join(validExcludedIds.map((id) => sql`${id}::uuid`), sql`, `)}, i.id]`
+        ? sql`${sql.param(validExcludedIds)}::uuid[] || i.id`
         : sql`array[i.id]`;
-    const seedIdListSql = sql.join(
-      validUuidSeeds.map((id) => sql`${id}::uuid`),
-      sql`, `,
-    );
     const filterKinds = options.filterOriginKinds;
     const rows = await db.execute<{ start_id: string; depth: number; origin_kind: string }>(sql`
       with recursive lineage(start_id, id, parent_id, origin_kind, depth, visited) as (
@@ -253,7 +249,7 @@ export function routineSuggestionService(
           ${visitedSeedSql}
         from ${issues} i
         where i.company_id = ${companyId}::uuid
-          and i.id in (${seedIdListSql})
+          and i.id = any(${sql.param(validUuidSeeds)}::uuid[])
         union all
         select l.start_id, p.id, p.parent_id, p.origin_kind, l.depth + 1, l.visited || p.id
         from lineage l
@@ -265,7 +261,7 @@ export function routineSuggestionService(
       )
       select start_id, depth, origin_kind
       from lineage
-      ${filterKinds ? sql`where origin_kind in (select value from jsonb_array_elements_text(${JSON.stringify([...filterKinds])}::jsonb))` : sql``}
+      ${filterKinds ? sql`where origin_kind = any(${sql.param([...filterKinds])}::text[])` : sql``}
       order by depth asc
     `);
     return [...rows].map((row) => ({

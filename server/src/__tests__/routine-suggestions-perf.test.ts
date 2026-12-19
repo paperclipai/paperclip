@@ -100,13 +100,22 @@ describeEmbeddedPostgres("routine suggestions recursive lineage performance and 
     expect(countLineageQueries(deepAuto.queries)).toBe(1);
     expect(deepAuto.queries).toHaveLength(3);
     const cteQuery = deepAuto.queries.find((entry) => /with\s+recursive\s+lineage/i.test(entry.query))!;
-    expect(cteQuery.query).not.toMatch(/::text/i);
+    expect(cteQuery.query).not.toMatch(/i\.id::text/i);
     const planNodes = await explainGenericPlan(ctx.db, cteQuery, { disableSeqScan: true });
     const issueScans = planNodes.filter((node) => node.relation === "issues");
     expect(issueScans).toHaveLength(2);
-    expect(issueScans.every((node) => node.type === "Index Scan")).toBe(true);
+    expect(issueScans.every((node) => node.type === "Index Scan" || node.type === "Bitmap Index Scan")).toBe(true);
     expect(issueScans.some((node) => node.index === "issues_company_id_uq" || node.index === "issues_pkey")).toBe(true);
     expect(planNodes.some((node) => node.type === "Seq Scan")).toBe(false);
+
+    const batchRes = await captureClientQueries(ctx.db, () =>
+      svc.unrepeatableIssueIds(company.id, [p1.id, p2.id, p3.id, leaf.id]),
+    );
+    expect(batchRes.queries).toHaveLength(1);
+    const batchQuery = batchRes.queries[0]!;
+    expect(batchQuery.params.some((param) => Array.isArray(param) && param.length === 4)).toBe(true);
+    const batchPlan = await explainGenericPlan(ctx.db, batchQuery, { disableSeqScan: true });
+    expect(batchPlan.some((node) => node.type === "Seq Scan")).toBe(false);
 
     const [otherAgent] = await ctx.db
       .insert(agents)
