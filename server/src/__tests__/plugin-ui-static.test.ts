@@ -1,8 +1,11 @@
 import express from "express";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, request as httpRequest, type IncomingHttpHeaders } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -63,8 +66,9 @@ function boardActor(companyIds: string[]) {
 }
 
 async function createApp(actor: Record<string, unknown>) {
-  const [{ pluginUiStaticRoutes }, { errorHandler }] = await Promise.all([
+  const [{ pluginUiStaticRoutes }, { staticUiCompression }, { errorHandler }] = await Promise.all([
     import("../routes/plugin-ui-static.js"),
+    import("../middleware/static-ui-compression.js"),
     import("../middleware/index.js"),
   ]);
 
@@ -73,9 +77,25 @@ async function createApp(actor: Record<string, unknown>) {
     req.actor = actor as typeof req.actor;
     next();
   });
+  app.use("/_plugins", staticUiCompression());
   app.use(pluginUiStaticRoutes({} as never, { localPluginDir: tmpdir() }));
   app.use(errorHandler);
   return app;
+}
+
+function getRawBytes(port: number, urlPath: string, headers: Record<string, string> = {}) {
+  return new Promise<{ status: number; headers: IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
+    const req = httpRequest({ host: "127.0.0.1", port, path: urlPath, headers, method: "GET" }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+      res.on("error", reject);
+      res.on("end", () =>
+        resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }),
+      );
+    });
+    req.on("error", reject);
+    req.end();
+  });
 }
 
 describe("plugin UI static route", () => {
@@ -228,4 +248,44 @@ describe("plugin UI static route", () => {
     const prodMap = await request(prodApp).get(`/_plugins/${pluginId}/ui/index.js.map`).expect(404);
     expect(prodMap.body).toEqual({ error: "File not found" });
   });
+
+  it.each(["gzip", "br"] as const)(
+    "compresses large plugin UI bundles with %s and preserves ETag conditional requests",
+    async (encoding) => {
+      const largeBundle = "export const slotComponent = () => 'plugin-ui-fixture';\n".repeat(1500);
+      readyPlugin(createPluginPackage(largeBundle));
+      const app = await createApp({ type: "none", source: "none" });
+      const server = createServer(app);
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      try {
+        const { port } = server.address() as AddressInfo;
+        const compressed = await getRawBytes(port, `/_plugins/${pluginId}/ui/index.js`, {
+          "Accept-Encoding": encoding,
+        });
+        expect(compressed.status).toBe(200);
+        expect(compressed.headers["content-encoding"]).toBe(encoding);
+        expect(compressed.headers.vary).toContain("Accept-Encoding");
+        expect(compressed.headers["cache-control"]).toBe("public, max-age=0, must-revalidate");
+        expect(compressed.body.length).toBeLessThan(Buffer.byteLength(largeBundle) / 4);
+        const decoded =
+          encoding === "br"
+            ? brotliDecompressSync(compressed.body).toString()
+            : gunzipSync(compressed.body).toString();
+        expect(decoded).toBe(largeBundle);
+
+        const etag = compressed.headers.etag;
+        expect(typeof etag).toBe("string");
+        const notModified = await getRawBytes(port, `/_plugins/${pluginId}/ui/index.js`, {
+          "Accept-Encoding": encoding,
+          "If-None-Match": etag!,
+        });
+        expect(notModified.status).toBe(304);
+        expect(notModified.body.length).toBe(0);
+      } finally {
+        await new Promise<void>((resolve, reject) =>
+          server.close((err) => (err ? reject(err) : resolve())),
+        );
+      }
+    },
+  );
 });

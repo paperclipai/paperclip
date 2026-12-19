@@ -13,7 +13,20 @@ import path from "node:path";
  *
  * Returns undefined for files where the middleware's default TTL applies.
  */
-export function staticUiCacheControl(filePath: string): "no-cache" | undefined {
+const IMMUTABLE_FONT_CACHE_CONTROL = "public, max-age=31536000, immutable";
+
+export function staticUiCacheControl(
+  filePath: string,
+): "no-cache" | typeof IMMUTABLE_FONT_CACHE_CONTROL | undefined {
   const basename = path.basename(filePath);
-  return basename === "index.html" || basename === "sw.js" ? "no-cache" : undefined;
+  if (basename === "index.html" || basename === "sw.js") {
+    return "no-cache";
+  }
+  if (
+    path.basename(path.dirname(filePath)) === "fonts" &&
+    path.extname(basename).toLowerCase() === ".woff2"
+  ) {
+    return IMMUTABLE_FONT_CACHE_CONTROL;
+  }
+  return undefined;
 }
