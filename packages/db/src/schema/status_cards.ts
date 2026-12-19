@@ -55,6 +55,7 @@ export const statusCards = pgTable(
     lastGeneratedAt: timestamp("last_generated_at", { withTimezone: true }),
     lastModel: text("last_model"),
     generatingIssueId: uuid("generating_issue_id").references(() => issues.id, { onDelete: "set null" }),
+    generatingFingerprint: jsonb("generating_fingerprint").$type<StatusCardFingerprint>(),
     failureReason: text("failure_reason"),
     // Internal deadline ownership; null denotes a row written before provenance
     // was recorded. Membership may be rechecked at startup, retry/policy may not.

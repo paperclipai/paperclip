@@ -18,8 +18,8 @@ import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "../s
 import { assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 
 // Deadline provenance belongs to scheduling, not the public card contract.
-function publicCard<T extends { nextEvalReason?: unknown }>(card: T) {
-  const { nextEvalReason: _reason, ...result } = card;
+function publicCard<T extends { nextEvalReason?: unknown; generatingFingerprint?: unknown }>(card: T) {
+  const { nextEvalReason: _reason, generatingFingerprint: _fingerprint, ...result } = card;
   return result;
 }
 
