@@ -574,6 +574,33 @@ const support = external
       expect(mixedResult.status).toBe("unavailable");
       expect(mixedResult.env).toEqual({});
 
+      const switchedFixture = await seedLowTrustFixture();
+      const switchedDedicated = await addGitHubPatConnection(switchedFixture, {
+        kind: "agent",
+        tokenValue: "github_pat_switched_dedicated",
+        grantStatus: "revoked",
+      });
+      await db
+        .update(toolConnections)
+        .set({ credentialPolicy: "per_user" })
+        .where(eq(toolConnections.id, switchedDedicated.connectionId));
+      const switchedPersonal = await addGitHubPatConnection(switchedFixture, {
+        kind: "user",
+        tokenValue: "github_pat_personal_after_policy_switch",
+      });
+      const switchedResult = await resolveGitHubWorkspacePrepareCredentials(db, {
+        companyId: switchedFixture.companyId,
+        agentId: switchedFixture.agentId,
+        runId: switchedFixture.runId,
+        remoteUrl: switchedFixture.repoUrl,
+      });
+      expect(switchedResult.status).toBe("available");
+      expect(switchedResult.source).toBe("personal");
+      expect(switchedResult.grantId).toBe(switchedPersonal.grantId);
+      expect(switchedResult.env.PAPERCLIP_GIT_TOKEN).toBe(
+        "github_pat_personal_after_policy_switch",
+      );
+
       // Shared organization PAT with a user-restricted audience denies users outside the audience.
       const restrictedFixture = await seedLowTrustFixture({
         responsibleUserId: "user-outside-audience",
