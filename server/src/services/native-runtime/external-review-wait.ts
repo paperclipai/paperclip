@@ -194,20 +194,24 @@ export async function listExternalReviewWaits(
   });
   if (candidates.length === 0) return [];
   const inheritedWaits = new Array<InheritedGitHubReviewWait>(candidates.length).fill(null);
-  const deferredEntries = candidates.flatMap((candidate, index) =>
-    candidate.contextDeferred ? [{ index, candidate }] : [],
+  const identityEntries = candidates.flatMap((candidate, index) =>
+    candidate.activeIdentityContextId ? [{ index, candidate }] : [],
   );
-  if (deferredEntries.length > 0) {
+  if (identityEntries.length > 0) {
     await runSubPhase("external_waits.github_inherited", async (setAttrs) => {
-      const waits = await readInheritedGitHubReviewWaits(db, deferredEntries.map(({ candidate }) => ({
-        id: candidate.runId, companyId, agentId: candidate.agentId, responsibleUserId: candidate.responsibleUserId,
-        activeIdentityContextId: candidate.activeIdentityContextId, nativeIssueId: candidate.issueId,
-        issueId: candidate.issueId, contextSnapshot: candidate.contextSnapshot,
-      })));
+      const waits = await readInheritedGitHubReviewWaits(
+        db,
+        identityEntries.map(({ candidate }) => ({
+          id: candidate.runId, companyId, agentId: candidate.agentId, responsibleUserId: candidate.responsibleUserId,
+          activeIdentityContextId: candidate.activeIdentityContextId, nativeIssueId: candidate.issueId,
+          issueId: candidate.issueId, contextSnapshot: candidate.contextSnapshot,
+        })),
+        { lookupReviewFor: (_run, position) => identityEntries[position]!.candidate.contextDeferred },
+      );
       let count = 0;
-      for (let i = 0; i < deferredEntries.length; i += 1) {
+      for (let i = 0; i < identityEntries.length; i += 1) {
         const wait = waits[i] ?? null;
-        inheritedWaits[deferredEntries[i]!.index] = wait;
+        inheritedWaits[identityEntries[i]!.index] = wait;
         if (wait) count += 1;
       }
       setAttrs({ "attention.read.review_liveness.row_count": count });
@@ -216,9 +220,9 @@ export async function listExternalReviewWaits(
 
   const deferredContextRunIds = [
     ...new Set(
-      deferredEntries
-        .filter(({ index }) => inheritedWaits[index] === null)
-        .map(({ candidate }) => candidate.runId),
+      candidates
+        .filter((candidate, index) => candidate.contextDeferred && inheritedWaits[index] === null)
+        .map((candidate) => candidate.runId),
     ),
   ];
   const deferredContextByRunId = new Map<string, Record<string, unknown> | null>();

@@ -90,7 +90,7 @@ describePostgres("external review wait GitHub inheritance short-circuit", () => 
     await db.update(issues).set({ status: "in_review", lastStatusDecisionId: decisionId }).where(eq(issues.id, issueId));
   }
 
-  it("skips inherited GitHub provenance and review queries entirely for non-deferred Slack waits with active identity contexts", async () => {
+  it("skips GitHub review joins for non-deferred Slack waits while preserving identity-lineage revocation", async () => {
     const f = await seedBoundChatAuthorization(db, {
       issuePrefix: "SLK",
       providerAccountId: "slack-team-1",
@@ -105,9 +105,25 @@ describePostgres("external review wait GitHub inheritance short-circuit", () => 
       runtimeMode: "native",
       nativeIssueId: f.issueId,
       responsibleUserId: f.userId,
-      activeIdentityContextId: ctxId,
+      activeIdentityContextId: null,
       contextSnapshot: f.context,
     });
+    await seedExternalWaitDecision(f.companyId, f.issueId, f.runId);
+
+    const noIdentitySubPhases: string[] = [];
+    const noIdentity = await withCapturedSql(() =>
+      listExternalReviewWaits(db, f.companyId, [f.issueId], {
+        traceSubPhase: async (subPhase, work) => {
+          noIdentitySubPhases.push(subPhase);
+          return work(() => undefined);
+        },
+      }),
+    );
+    expect(noIdentity.result.map((wait) => wait.issueId)).toEqual([f.issueId]);
+    expect(noIdentitySubPhases).not.toContain("external_waits.github_inherited");
+    expect(noIdentity.queries.filter((q) => /with recursive walk/i.test(q.sql))).toHaveLength(0);
+    expect(noIdentity.queries.filter((q) => /inherited_github_endpoints/i.test(q.sql))).toHaveLength(0);
+
     await db.insert(runIdentityContexts).values({
       id: ctxId,
       companyId: f.companyId,
@@ -119,22 +135,16 @@ describePostgres("external review wait GitHub inheritance short-circuit", () => 
       correlationId: `slack-ctx-${ctxId}`,
       status: "accepted",
     });
-    await seedExternalWaitDecision(f.companyId, f.issueId, f.runId);
+    await db.update(heartbeatRuns).set({ activeIdentityContextId: ctxId }).where(eq(heartbeatRuns.id, f.runId));
 
-    const subPhases: string[] = [];
-    const { result, queries } = await withCapturedSql(() =>
-      listExternalReviewWaits(db, f.companyId, [f.issueId], {
-        traceSubPhase: async (subPhase, work) => {
-          subPhases.push(subPhase);
-          return work(() => undefined);
-        },
-      }),
-    );
+    const accepted = await withCapturedSql(() => listExternalReviewWaits(db, f.companyId, [f.issueId]));
+    expect(accepted.result.map((wait) => wait.issueId)).toEqual([f.issueId]);
+    expect(accepted.queries.filter((q) => /inherited_github_endpoints/i.test(q.sql))).toHaveLength(0);
 
-    expect(result.map((wait) => wait.issueId)).toEqual([f.issueId]);
-    expect(subPhases).not.toContain("external_waits.github_inherited");
-    expect(queries.filter((q) => /with recursive walk/i.test(q.sql))).toHaveLength(0);
-    expect(queries.filter((q) => /inherited_github_endpoints/i.test(q.sql))).toHaveLength(0);
+    await db.update(runIdentityContexts).set({ status: "rejected" }).where(eq(runIdentityContexts.id, ctxId));
+    const revoked = await withCapturedSql(() => listExternalReviewWaits(db, f.companyId, [f.issueId]));
+    expect(revoked.result).toEqual([]);
+    expect(revoked.queries.filter((q) => /inherited_github_endpoints/i.test(q.sql))).toHaveLength(0);
   });
 
   it("passes only contextDeferred candidates to readInheritedGitHubReviewWaits in mixed Slack and GitHub pages", async () => {
@@ -359,13 +369,13 @@ describePostgres("external review wait GitHub inheritance short-circuit", () => 
       [slack.issueId, ghPublished.issueId, slack.otherIssueId].sort(),
     );
 
-    const provenanceQueries = queries.filter((q) => /with recursive walk/i.test(q.sql));
-    expect(provenanceQueries).toHaveLength(1);
-    const serializedParams = JSON.stringify(provenanceQueries[0]!.params);
-    expect(serializedParams).not.toContain(slack.runId);
-    expect(serializedParams).toContain(ghPublished.run.id);
-    expect(serializedParams).toContain(ghRevoked.run.id);
-    expect(serializedParams).toContain(fallbackRunId);
+    const reviewLookupQueries = queries.filter((q) => /inherited_github_endpoints/i.test(q.sql));
+    expect(reviewLookupQueries).toHaveLength(1);
+    const reviewLookupParams = JSON.stringify(reviewLookupQueries[0]!.params);
+    expect(reviewLookupParams).not.toContain(slack.issueId);
+    expect(reviewLookupParams).not.toContain(slack.otherIssueId);
+    expect(reviewLookupParams).toContain(ghPublished.issueId);
+    expect(reviewLookupParams).toContain(ghRevoked.issueId);
   });
 
   it("avoids detoasting heartbeat_runs.context_snapshot in loadSharedAttentionLivenessFacts when no active agent-owned recovery actions exist", async () => {
