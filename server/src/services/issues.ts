@@ -4836,26 +4836,44 @@ async function readBlockerGraphSingleQuery(
       cross join lateral (
         select blocker_id
         from (
-          select bi.id as blocker_id
-          from ${issueRelations} ir
-          inner join ${issues} bi
-            on bi.id = ir.issue_id
-            and bi.company_id = ${companyId}::uuid
-          where ir.company_id = ${companyId}::uuid
-            and ir.type = 'blocks'
-            and ir.related_issue_id = w.node_id
-            and bi.id <> w.node_id
-            and (
-              bi.status <> 'done'
-              or ${isDoneBlockerPendingFinalizeSql(companyId, sql`bi.id`, sql`bi.execution_workspace_id`)}
-            )
+          (
+            select bi.id as blocker_id
+            from ${issueRelations} ir
+            inner join ${issues} bi
+              on bi.id = ir.issue_id
+              and bi.company_id = ${companyId}::uuid
+            where ir.company_id = ${companyId}::uuid
+              and ir.type = 'blocks'
+              and ir.related_issue_id = w.node_id
+              and bi.id <> w.node_id
+              and bi.status <> 'done'
+            limit ${sql.raw(String(walkRowCap))}
+          )
           union
-          select child.id as blocker_id
-          from ${issues} child
-          where child.company_id = ${companyId}::uuid
-            and child.parent_id = w.node_id
-            and child.id <> w.node_id
-            and ${openChildBlockerCondition("child")}
+          (
+            select bi.id as blocker_id
+            from ${issueRelations} ir
+            inner join ${issues} bi
+              on bi.id = ir.issue_id
+              and bi.company_id = ${companyId}::uuid
+            where ir.company_id = ${companyId}::uuid
+              and ir.type = 'blocks'
+              and ir.related_issue_id = w.node_id
+              and bi.id <> w.node_id
+              and bi.status = 'done'
+              and ${isDoneBlockerPendingFinalizeSql(companyId, sql`bi.id`, sql`bi.execution_workspace_id`)}
+            limit ${sql.raw(String(walkRowCap))}
+          )
+          union
+          (
+            select child.id as blocker_id
+            from ${issues} child
+            where child.company_id = ${companyId}::uuid
+              and child.parent_id = w.node_id
+              and child.id <> w.node_id
+              and ${openChildBlockerCondition("child")}
+            limit ${sql.raw(String(walkRowCap))}
+          )
         ) step_edges
         limit ${sql.raw(String(walkRowCap))}
       ) next_edge
