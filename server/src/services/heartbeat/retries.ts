@@ -513,12 +513,13 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       delayMs?: number;
       preserveWakeContext?: boolean;
       forceFreshSession?: boolean;
+      confirmAuthenticationFailure?: boolean;
     },
   ) {
     if (isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
       reason: "Review the provider account's billing and usage allowance before retrying.",
       issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
-    if (isProviderAccessActionRequired(run)) return { outcome: "not_scheduled" as const,
+    if (!opts?.confirmAuthenticationFailure && isProviderAccessActionRequired(run)) return { outcome: "not_scheduled" as const,
       reason: "Sign in or restore provider access before retrying.",
       issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     const preparation = parseObject(run.resultJson?.executionRecovery);
@@ -2238,16 +2239,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
     scheduleBoundedRetry: async (
       runId: string,
-      opts?: {
-        now?: Date;
-        random?: () => number;
-        retryReason?: string;
-        wakeReason?: string;
-        maxAttempts?: number;
-        delayMs?: number;
-        preserveWakeContext?: boolean;
-        forceFreshSession?: boolean;
-      },
+      opts?: Parameters<typeof scheduleBoundedRetryForRun>[2],
     ) => {
       const run = await getRun(runId, { unsafeFullResultJson: true });
       if (!run) return { outcome: "missing_run" as const };

@@ -1855,7 +1855,7 @@ function createConnectionIntentService(db: Db) {
     }
   }
 
-  async function requestForFailedAuthRun(runId: string, earlierFailures?: string[]) {
+  async function requestForFailedAuthRun(runId: string, earlierFailures?: string[], latchThreshold?: number) {
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     if (!run || run.status !== "failed" || !isAiAuthenticationRepairable(run) || !run.responsibleUserId) return null;
     const context = await loadRunContext({ sub: run.agentId, company_id: run.companyId, run_id: run.id, responsible_user_id: run.responsibleUserId }, "failed_auth");
@@ -1879,7 +1879,7 @@ function createConnectionIntentService(db: Db) {
       let latchedRunIds: string[] = [];
       const outcome = await aiConnectionService(db).markAuthenticationFailed({ companyId: run.companyId, runId: run.id, agentId: run.agentId,
         runStartedAt: run.startedAt ?? run.createdAt,
-        attribution: attribution as unknown as AiConnectionAttribution & { identity: string },
+        attribution: attribution as unknown as AiConnectionAttribution & { identity: string }, latchThreshold,
         onLatched: earlierFailures ? ids => { latchedRunIds = ids; } : undefined });
       if (outcome === "latched") earlierFailures?.push(...latchedRunIds.filter(id => id !== run.id));
       if (outcome === "below_threshold" || outcome === "stale_generation" || outcome === "recovered") return null;
@@ -1903,10 +1903,10 @@ function createConnectionIntentService(db: Db) {
     request,
     requestChatHandoff,
     // Controller-only entry point. Runtime tokens still require a running run.
-    requestForRunAuthFailure: async (runId: string) => {
+    requestForRunAuthFailure: async (runId: string, options?: { latchThreshold?: number }) => {
       const earlierFailures: string[] = [];
       try {
-        return await requestForFailedAuthRun(runId, earlierFailures);
+        return await requestForFailedAuthRun(runId, earlierFailures, options?.latchThreshold);
       } finally {
         for (const earlierRunId of earlierFailures) {
           await requestForFailedAuthRun(earlierRunId).catch(error => {

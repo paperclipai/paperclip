@@ -1930,6 +1930,17 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       expect(observed?.details).toMatchObject({ observedFailures: 1, threshold: 2, source: "run" });
     });
 
+    it("raises the card for one isolated failure when no follow-up run can confirm it", async () => {
+      const t = await setup("no-follow-up");
+      const failed = await t.run(t.agentIds[0]!, "failed", "claude_auth_required", await t.attributionFor(t.agentIds[0]!));
+      expect(await connectionIntentService(db).requestForRunAuthFailure(failed.runId)).toBeNull();
+      expect(await connectionIntentService(db).requestForRunAuthFailure(failed.runId, { latchThreshold: 1 }))
+        .toMatchObject({ state: "needs_user_action", service: "anthropic" });
+      expect(await t.grantStatus()).toBe("needs_reauthorization");
+      expect(await t.latches()).toBe(1);
+      expect(await t.cards(failed.issueId)).toHaveLength(1);
+    });
+
     it("latches on one genuine rejection from an explicit Test or save probe", async () => {
       const t = await setup("probe");
       expect(await aiConnectionService(db).markAuthenticationFailed({ companyId, agentId: t.agentIds[0], runStartedAt: new Date(),
