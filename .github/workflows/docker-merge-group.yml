@@ -264,11 +264,14 @@ jobs:
 
       # Same labels as a master build. The version label names master, not the
       # temporary merge-queue branch this commit is tested on.
+      - name: Compute lowercase image namespace
+        id: image-ns
+        run: echo "name=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
       - name: Docker meta
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ghcr.io/${{ steps.image-ns.outputs.name }}
           labels: |
             org.opencontainers.image.version=master
             io.github.paperclipai.schema.last-migration=${{ steps.schema.outputs.last }}
@@ -291,7 +294,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           push: false
           outputs: type=oci,dest=${{ runner.temp }}/merge-group-image/image.tar,name=paperclip-merge-group:${{ matrix.arch }}
-          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache-${{ matrix.arch }}
+          cache-from: type=registry,ref=ghcr.io/${{ steps.image-ns.outputs.name }}:buildcache-${{ matrix.arch }}
           labels: |
             ${{ steps.meta.outputs.labels }}
             ${{ needs.runner_image.outputs.labels }}

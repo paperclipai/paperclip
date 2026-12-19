@@ -243,7 +243,7 @@ test("docker.yml wires cache export policy and cache key label into Build and pu
 
   const policyStep = steps[policyIdx];
   assert.match(policyStep, /id: cache-policy/);
-  assert.match(policyStep, /CACHE_REF: ghcr\.io\/\$\{\{ github\.repository \}\}:buildcache-\$\{\{ matrix\.arch \}\}/);
+  assert.match(policyStep, /CACHE_REF: ghcr\.io\/\$\{\{ steps\.image-ns\.outputs\.name \}\}:buildcache-\$\{\{ matrix\.arch \}\}/);
   assert.match(policyStep, /PLATFORM: \$\{\{ matrix\.platform \}\}/);
   assert.match(policyStep, /RUNNER_IMAGE_MODE: \$\{\{ needs\.runner_image\.outputs\.mode \}\}/);
   assert.match(policyStep, /TOOLS_EPOCH: \$\{\{ steps\.tools-epoch\.outputs\.epoch \}\}/);
@@ -251,7 +251,7 @@ test("docker.yml wires cache export policy and cache key label into Build and pu
   assert.doesNotMatch(runBlock, /\$\{\{/, "pass workflow expressions via env, not inline in run");
 
   const buildStep = steps[buildIdx];
-  assert.match(buildStep, /cache-from: type=registry,ref=ghcr\.io\/\$\{\{ github\.repository \}\}:buildcache-\$\{\{ matrix\.arch \}\}/);
+  assert.match(buildStep, /cache-from: type=registry,ref=ghcr\.io\/\$\{\{ steps\.image-ns\.outputs\.name \}\}:buildcache-\$\{\{ matrix\.arch \}\}/);
   assert.match(buildStep, /cache-to: \$\{\{ steps\.cache-policy\.outputs\.cache_to \}\}/);
   assert.match(buildStep, /\$\{\{ steps\.cache-policy\.outputs\.cache_label \}\}/);
 });
