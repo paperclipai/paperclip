@@ -1,10 +1,20 @@
 import { type ClassValue, clsx } from "clsx";
-import { twMerge } from "tailwind-merge";
+import { uiRefresh } from "./ui-refresh";
+import { extendTailwindMerge, twMerge } from "tailwind-merge";
 import { deriveAgentUrlKey, deriveProjectUrlKey, normalizeProjectUrlKey, hasNonAsciiContent } from "@paperclipai/shared";
 import type { BillingType, FinanceDirection, FinanceEventKind } from "@paperclipai/shared";
 
+const mergeClasses = uiRefresh ? extendTailwindMerge({
+  extend: {
+    theme: {
+      text: ["nano", "micro", "compact", "label", "copy", "section", "onboarding-title"],
+      "font-weight": ["label"],
+    },
+  },
+}) : twMerge;
+
 export function cn(...inputs: ClassValue[]) {
-  return twMerge(clsx(inputs));
+  return mergeClasses(clsx(inputs));
 }
 
 export function asObject(value: unknown): Record<string, unknown> {
@@ -251,6 +261,10 @@ export function financeDirectionDisplayName(direction: FinanceDirection): string
 /** Build an issue URL using the human-readable identifier when available. */
 export function issueUrl(issue: { id: string; identifier?: string | null }): string {
   return `/issues/${issue.identifier ?? issue.id}`;
+}
+
+export function issueOriginRoutineId(issue: { originKind?: string | null; originId?: string | null } | undefined): string | null {
+  return issue?.originKind === "routine_execution" ? issue.originId || null : null;
 }
 
 /** Build an agent route URL using the short URL key when available. */

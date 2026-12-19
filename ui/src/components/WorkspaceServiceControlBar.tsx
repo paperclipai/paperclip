@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useRef, useState } from "react";
 import {
   Check,
@@ -100,8 +101,8 @@ function StatusIndicator({ entry, className }: { entry: WorkspaceServiceControlE
         "size-2 shrink-0 rounded-full",
         entry.state === "running"
           ? unhealthy
-            ? "bg-amber-500 ring-2 ring-amber-500/30"
-            : "bg-emerald-500"
+            ? uiStyle("bg-amber-500 ring-2 ring-amber-500/30", "bg-warning ring-2 ring-warning/30")
+            : uiStyle("bg-emerald-500", "bg-success")
           : "border border-muted-foreground/60 bg-transparent",
         className,
       )}

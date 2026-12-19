@@ -79,6 +79,29 @@ export const nativeRunFinalizations = pgTable(
       .where(sql`${table.resultId} is not null AND ${table.leaseOwner} is not null AND ${table.phase} not in ('committed', 'terminal_failure', 'applied')`),
     controlDeadlineIdx: index("native_run_finalizations_control_deadline_idx")
       .on(table.controlDeadlineAt).where(sql`${table.controlDeadlineAt} is not null`),
+    observedLeaseIdx: index("native_run_finalizations_observed_lease_idx")
+      .on(table.leaseExpiresAt, table.runId)
+      .where(sql`${table.phase} = 'observed' AND ${table.resultId} is null AND ${table.leaseOwner} is not null AND ${table.leaseExpiresAt} is not null`)
+      .concurrently(),
+    retryableFailureIdx: index("native_run_finalizations_retryable_failure_idx")
+      .on(table.runId, table.companyId)
+      .where(sql`${table.phase} = 'retryable_failure' AND ${table.resultId} is null`)
+      .concurrently(),
+    recoveryStateIdx: index("native_run_finalizations_recovery_state_idx")
+      .on(table.recoveryState)
+      .where(sql`${table.recoveryState} is not null`)
+      .concurrently(),
+    activeControllerBootIdx: index("native_run_finalizations_active_controller_boot_idx")
+      .on(table.controllerBootId)
+      .where(sql`${table.controllerBootId} is not null AND ${table.phase} not in ('committed', 'terminal_failure', 'applied')`)
+      .concurrently(),
+    activeLeaseOwnerIdx: index("native_run_finalizations_active_lease_owner_idx")
+      .on(table.leaseOwner)
+      .where(sql`${table.leaseOwner} is not null`)
+      .concurrently(),
+    companyIssueIdx: index("native_run_finalizations_company_issue_idx")
+      .on(table.companyId, table.issueId)
+      .concurrently(),
     issueCompanyFk: foreignKey({
       columns: [table.companyId, table.issueId],
       foreignColumns: [issues.companyId, issues.id],

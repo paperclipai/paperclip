@@ -23,6 +23,7 @@ concurrency:
 
 jobs:
   macos_runner_runtime:
+    if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event.merge_group.base_ref == 'refs/heads/master'
     uses: ./.github/workflows/macos-runner-runtime.yml
     permissions:
       contents: read
@@ -59,12 +60,14 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
-          node-version: 24
+          node-version-file: .nvmrc
           package-manager-cache: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
         with:
+          driver-opts: |
+            image=mirror.gcr.io/moby/buildkit:buildx-stable-1
           buildkitd-config-inline: |
             [registry."docker.io"]
               mirrors = ["mirror.gcr.io"]
@@ -164,7 +167,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version-file: .nvmrc
 
       - name: Refresh lockfile for Docker build context
         if: needs.runner_image.outputs.mode != 'published'
@@ -234,9 +237,21 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
         with:
+          driver-opts: |
+            image=mirror.gcr.io/moby/buildkit:buildx-stable-1
           buildkitd-config-inline: |
             [registry."docker.io"]
               mirrors = ["mirror.gcr.io"]
+
+      - name: Package the cross-arch Linux SSH runtime
+        if: needs.runner_image.outputs.mode == 'published'
+        timeout-minutes: 10
+        env:
+          ARCH: ${{ matrix.arch }}
+          RUNNER_BUILD_CONTEXTS: ${{ needs.runner_image.outputs.build_contexts }}
+          RUNNER_INPUTS_DIGEST: ${{ needs.runner_image.outputs.inputs_digest }}
+          RUNTIME_INPUTS_DIGEST: ${{ needs.macos_runner_runtime.outputs.inputs_digest }}
+        run: node scripts/macos-runner-runtime.mjs package-cross-linux "$ARCH" "$RUNNER_BUILD_CONTEXTS" "$RUNNER_INPUTS_DIGEST" "$RUNTIME_INPUTS_DIGEST" docker/remote-runtimes
 
       - name: Compute schema migration labels
         id: schema

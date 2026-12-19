@@ -22,10 +22,16 @@ import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { isExpectedMcpConnectionFailure } from "../services/mcp-connection-failure.js";
 import { isExpectedOAuthProviderFailure } from "../services/tool-access/oauth/provider-failure-diagnostics.js";
 import { isOpenRouterCatalogUnavailable } from "../services/openrouter-models.js";
+import { readAwsSecretsManagerOutage } from "../secrets/aws-secrets-manager-provider.js";
+import { isTransientUpgradeReadinessCensusMiss } from "../services/heartbeat/upgrade-readiness-census-miss.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, readTransientSandboxCreationRefusal } from "../services/environment-provider-unavailable-error.js";
 import { isEndedDbPoolError } from "../database-retry.js";
+import { isRemoteSecretProviderOutage } from "../secrets/remote-provider-outage.js";
 import { ToolGatewayHttpError } from "../services/tool-gateway.js";
+import { isSecretProviderClientError } from "../secrets/types.js";
 import { isStorageCredentialRejection, isStorageUnavailableError, recordedStorageFailureDiagnostics, STORAGE_TEMPORARILY_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
+
+const SECRET_PROVIDER_UNAVAILABLE_CODE = "secret_provider_unavailable";
 
 export interface ErrorContext {
   error: {
@@ -160,13 +166,32 @@ function clientToolGatewayErrorAsHttpError(err: unknown): unknown {
   return mapped;
 }
 
+/**
+ * A secret provider vault refusal (for example an IAM policy that denies the
+ * server's AWS credentials) is a vault configuration problem the company must
+ * fix, not a server fault. Providers classify it with a 4xx status and a fixed
+ * message without provider text, so answer with those. Provider failures with
+ * a 5xx status stay on the crash path: their messages are not always safe to
+ * return to the client.
+ */
+function clientSecretProviderErrorAsHttpError(err: unknown): unknown {
+  if (!isSecretProviderClientError(err) || err.status >= 500) return err;
+  logger.warn(
+    { provider: err.provider, operation: err.operation, providerErrorCode: err.code, status: err.status },
+    "secret provider refused a request",
+  );
+  const mapped = new HttpError(err.status, err.message, { code: err.code });
+  mapped.stack = err.stack;
+  return mapped;
+}
+
 export function errorHandler(
   thrown: unknown,
   req: Request,
   res: Response,
   _next: NextFunction,
 ) {
-  const err = clientToolGatewayErrorAsHttpError(thrown);
+  const err = clientSecretProviderErrorAsHttpError(clientToolGatewayErrorAsHttpError(thrown));
   if (err instanceof AgentLifecycleConflict) { res.status(409).json({ error: err.message }); return; }
   if (err instanceof HttpError) {
     const details =
@@ -218,14 +243,16 @@ export function errorHandler(
             },
         reportableError,
       );
-      // An unreachable public provider catalog still answers 503 with its
-      // retry guidance, but it is the provider's outage, not a server fault.
+      // An unreachable public provider catalog or company secret vault still
+      // answers 503, but it is the provider's outage, not a server fault.
       reportCrash(
         reportableError,
         req,
         !isExpectedMcpConnectionFailure(err)
           && !isOpenRouterCatalogUnavailable(err)
-          && !isExpectedOAuthProviderFailure(err),
+          && !isRemoteSecretProviderOutage(err)
+          && !isExpectedOAuthProviderFailure(err)
+          && !isTransientUpgradeReadinessCensusMiss(err),
       );
     }
     const secretSensitiveServerError =
@@ -329,6 +356,19 @@ export function errorHandler(
     return;
   }
 
+  if (isMalformedMultipartBody(rootError, req)) {
+    logger.warn(
+      { method: req.method, route: req.route?.path, contentLength: req.headers["content-length"], reason: rootError.message },
+      "Rejected a malformed multipart request body",
+    );
+    if (!res.headersSent) {
+      res.status(400).json({ error: "Malformed multipart body" });
+    } else {
+      res.end();
+    }
+    return;
+  }
+
   // A route that cancels its work when the response closes (for example a
   // storage read) rejects with AbortError after the client has gone. That
   // rejection is the cancellation, not a server fault. An AbortError while
@@ -390,6 +430,21 @@ export function errorHandler(
     return;
   }
 
+  const secretVaultOutage = readAwsSecretsManagerOutage(rootError);
+  if (secretVaultOutage) {
+    logger.warn(
+      { method: req.method, route: req.route?.path, provider: "aws_secrets_manager", operation: secretVaultOutage.operation },
+      "Secret provider vault was unreachable for a request",
+    );
+    if (!res.headersSent) {
+      res.set("Retry-After", "30");
+      res.status(503).json({ error: secretVaultOutage.message, code: SECRET_PROVIDER_UNAVAILABLE_CODE });
+    } else {
+      res.end();
+    }
+    return;
+  }
+
   const reportableError = sanitizeSecretSensitiveError(req, rootError);
   attachErrorContext(
     req,
@@ -425,6 +480,23 @@ function isMultipartClientDisconnect(error: Error, req: Request) {
     MULTIPART_CLIENT_DISCONNECT_MESSAGES.has(error.message) &&
     (error as NodeJS.ErrnoException).code === undefined &&
     req.readableAborted === true
+  );
+}
+
+const MALFORMED_MULTIPART_BODY_MESSAGES = new Set([
+  "Unexpected end of form",
+  "Unexpected end of file",
+  "Malformed part header",
+  "Multipart: Boundary not found",
+  "Malformed content type",
+]);
+
+function isMalformedMultipartBody(error: Error, req: Request) {
+  return (
+    error.name === "Error" &&
+    MALFORMED_MULTIPART_BODY_MESSAGES.has(error.message) &&
+    (error as NodeJS.ErrnoException).code === undefined &&
+    /^multipart\/form-data\b/i.test(req.headers["content-type"] ?? "")
   );
 }
 

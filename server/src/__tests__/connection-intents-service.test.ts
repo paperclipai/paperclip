@@ -44,6 +44,7 @@ import { materializeNativeInteractionResponses } from "../services/native-runtim
 import { toolAccessService } from "../services/tool-access.js";
 import { toolAccessPolicyService } from "../services/tool-access-policy.js";
 import { connectionIntentService } from "../services/connection-intents.js";
+import { connectionManagementService, createCapabilityProbeScope } from "../services/connection-management.js";
 import { resolveManagedGitHubIdentitySelection } from "../services/git-credentials.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { attentionService } from "../services/attention.js";
@@ -52,6 +53,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { recordingDb } from "./helpers/tool-gateway-listing-fixture.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -198,6 +200,39 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     return false;
   }
 
+  it("authorizes a broad search's actor once instead of once per matched service", async () => {
+    const recorder = recordingDb(db);
+    const result = await connectionIntentService(recorder.db).search(claims, "google");
+    expect(result.results.length).toBeGreaterThan(10);
+    // Every returned catalog result still describes its management capability.
+    for (const item of result.results.filter((entry) => entry.source === "catalog")) {
+      for (const method of item.methods) expect(method).toHaveProperty("management.allowed");
+    }
+    const count = (pattern: RegExp) => recorder.statements.filter((statement) => pattern.test(statement)).length;
+    // Capturing the run identity locks the task row; one capture serves every probe.
+    expect(count(/from "issues" where .* for no key update/s)).toBe(1);
+    // Before probes shared their actor reads, this search issued 293 statements.
+    expect(recorder.statements.length).toBeLessThan(120);
+  });
+
+  it("shares a probe scope's actor reads only between capability probes", async () => {
+    const recorder = recordingDb(db);
+    const management = connectionManagementService(recorder.db);
+    const actor = { type: "agent" as const, companyId: claims.company_id, agentId: claims.sub, runId, onBehalfOfUserId: claims.responsible_user_id };
+    const scope = createCapabilityProbeScope(actor);
+    const resource = (provider: string) => ({ type: "connection_management" as const, companyId: claims.company_id, purpose: "tool" as const,
+      provider, operation: "configure" });
+    const identityCaptures = () => recorder.statements.filter((statement) => /from "issues" where .* for no key update/s.test(statement)).length;
+    await management.capability(actor, "connections:configure", resource("notion"), { probeScope: scope });
+    await management.capability(actor, "connections:configure", resource("linear"), { probeScope: scope });
+    expect(identityCaptures()).toBe(1);
+    // A mutation or a human continuation always authorizes afresh.
+    await management.authorize(actor, "connections:configure", resource("notion"), { probeScope: scope }).catch(() => undefined);
+    expect(identityCaptures()).toBe(2);
+    await management.capability(actor, "connections:configure", resource("notion"), { probeScope: scope, afterHumanAction: true });
+    expect(recorder.statements.filter((statement) => /^select "id", "company_id", "name", "role", "title"/.test(statement)).length).toBe(3);
+  });
+
   it("searches first-party definitions without leaking run identity", async () => {
     const result = await connectionIntentService(db).search(claims, "notion");
     expect(result.results).toEqual([
@@ -245,6 +280,9 @@ describeEmbeddedPostgres("connectionIntentService", () => {
         expect.objectContaining({ service: "github-code-review-bot" }),
         expect.objectContaining({ service: "github" }),
       ]));
+      expect((await service.search(claims, "speko")).results).toEqual(expect.arrayContaining([
+        expect.objectContaining({ service: "speko", state: "available" }),
+      ]));
       expect((await service.search(claims, "slack")).results.some(item =>
         item.methods.some(method => method.purpose === "channel"))).toBe(false);
     } finally {
@@ -266,7 +304,8 @@ describeEmbeddedPostgres("connectionIntentService", () => {
       expect(imessage).toMatchObject({ state: "unavailable", methods: [] });
       expect(imessage?.reason).toMatch(/\[Experimental settings\]\(\/[A-Z0-9]+\/company\/settings\/instance\/experimental\)/);
       expect(off.instruction).toContain("Explain the reason");
-      expect((await service.search(claims, "slack")).results.some(item => item.state === "unavailable" && item.methods.length === 0)).toBe(false);
+      expect((await service.search(claims, "slack")).results.find(item => item.service === "slack")?.state).toBe("available");
+      expect((await service.search(claims, "slackbot")).results.find(item => item.service === "slackbot")).toMatchObject({ state: "unavailable", methods: [] });
       expect((await service.search(claims, "discord")).results.some(item => item.service === "discord" && item.state === "unavailable")).toBe(false);
       const partial = await service.search(claims, "imess");
       expect(partial.results.map(item => item.service)).toEqual(["imessage-photon"]);
@@ -275,6 +314,9 @@ describeEmbeddedPostgres("connectionIntentService", () => {
       const on = (await service.search(claims, "iMessage")).results.find(item => item.service === "imessage-photon");
       expect(on?.state).not.toBe("unavailable");
       expect(on?.methods.some(method => method.purpose === "channel")).toBe(true);
+      const slackbotOn = (await service.search(claims, "slackbot")).results.find(item => item.service === "slackbot");
+      expect(slackbotOn?.state).toBe("available");
+      expect(slackbotOn?.methods.some(method => method.purpose === "channel")).toBe(true);
     } finally {
       await settings.updateExperimental({ enableChatConnectors: previous.enableChatConnectors });
     }
@@ -1267,6 +1309,64 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     return { company, agent, otherAgent, issue, connection, catalog, service: connectionIntentService(db), claims: { ...claims, sub: agent.id, company_id: company.id, run_id: run.id, responsible_user_id: "grant-user" } };
   }
 
+  async function duplicateIdentityFixture(
+    kind: "organization" | "user" | "agent",
+    state: "first_sign_in" | "connected" | "reauthorizing" = "first_sign_in",
+  ) {
+    const f = await accessFixture("railway");
+    const [duplicate] = await db.insert(toolConnections).values({
+      companyId: f.company.id, applicationId: f.connection.applicationId, uid: randomUUID(),
+      name: "Unfinished Railway", transport: "mcp_remote", authKind: "oauth",
+      credentialPolicy: kind === "user" ? "per_user" : kind === "agent" ? "per_agent" : "shared",
+      status: state === "connected" ? "active" : "draft", enabled: state === "connected",
+      healthStatus: state === "connected" ? "ok" : "unchecked",
+      config: { sourceTemplateKey: "railway", ...(state === "first_sign_in" ? {} : { oauth: { connectedAt: new Date().toISOString() } }) },
+    }).returning();
+    await db.insert(connectionGrants).values({
+      companyId: f.company.id, connectionId: duplicate.id, kind, status: "active",
+      ...(kind === "user" ? { subjectUserId: "grant-user" } : kind === "agent" ? { subjectAgentId: f.agent.id } : {}),
+    });
+    await db.insert(toolConnectionInstalls).values({ companyId: f.company.id, connectionId: duplicate.id, targetType: "company", targetId: f.company.id });
+    const [profile] = await db.insert(toolProfiles).values({ companyId: f.company.id, profileKey: randomUUID(), name: "Railway access", defaultAction: "allow", status: "active" }).returning();
+    await db.insert(toolProfileBindings).values({ companyId: f.company.id, profileId: profile.id, targetType: "agent", targetId: f.agent.id });
+    const interaction = await issueThreadInteractionService(db).createConnectionIntent(f.issue, {
+      payload: { version: 1, serviceSlug: "railway", serviceName: "Railway", requestingAgentId: f.agent.id,
+        requestingAgentName: f.agent.name, phase: "requested" },
+      sourceRunId: f.claims.run_id, addresseeUserId: "grant-user", idempotencyKey: randomUUID(),
+    });
+    return { ...f, duplicate, interaction };
+  }
+
+  it.each(["organization", "user", "agent"] as const)("reuses a working connection despite an unfinished %s OAuth identity", async (kind) => {
+    const f = await duplicateIdentityFixture(kind);
+    expect((await toolAccessService(db).listConnections(f.company.id)).find(connection => connection.id === f.duplicate.id))
+      .toMatchObject({ firstSignInPending: true });
+    expect((await f.service.setupOptions(f.interaction.id)).existingConnections.map(connection => connection.id))
+      .toEqual([f.connection.id]);
+    await expect(f.service.complete(f.interaction.id, f.connection.id, "grant-user", { canManageOrganizationGrant: true }))
+      .resolves.toMatchObject({ status: "accepted", result: { connectionId: f.connection.id } });
+    expect((await f.service.search(f.claims, "railway")).results.find(result => result.service === "railway"))
+      .toMatchObject({ state: "ready", connectionId: f.connection.id });
+    await expect(f.service.usableConnectionForAgent({ companyId: f.company.id, agentId: f.agent.id,
+      responsibleUserId: "grant-user", serviceSlug: "railway" })).resolves.toMatchObject({ id: f.connection.id });
+  });
+
+  it.each([
+    { kind: "organization", state: "connected" },
+    { kind: "organization", state: "reauthorizing" },
+    { kind: "user", state: "reauthorizing" },
+    { kind: "agent", state: "reauthorizing" },
+  ] as const)("keeps a $state $kind identity in conflict and precedence checks", async ({ kind, state }) => {
+    const f = await duplicateIdentityFixture(kind, state);
+    expect((await toolAccessService(db).listConnections(f.company.id)).find(connection => connection.id === f.duplicate.id)?.firstSignInPending)
+      .toBeUndefined();
+    await expect(f.service.usableConnectionForAgent({ companyId: f.company.id, agentId: f.agent.id,
+      responsibleUserId: "grant-user", serviceSlug: "railway" })).resolves.toBeNull();
+    await expect(f.service.complete(f.interaction.id, f.connection.id, "grant-user", { canManageOrganizationGrant: true }))
+      .rejects.toThrow("Resolve conflicting identities before continuing");
+    expect((await f.service.loadIntent(f.interaction.id)).interaction.status).toBe("pending");
+  });
+
   it("keeps GitHub permission saves aligned with credential admission for existing and future agents", async () => {
     const f = await accessFixture("github");
     await db.update(connectionGrants).set({ kind: "user", subjectUserId: "grant-user" })
@@ -1644,6 +1744,116 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     await db.update(issues).set({ assigneeAgentId: other.otherAgent.id }).where(eq(issues.id, other.issue.id));
     await expect(other.service.complete(pending.interactionId!, other.connection.id, "grant-user", { canManageOrganizationGrant: true })).rejects.toThrow();
     expect((await toolAccessService(db).getEffectiveProfilesForAgent(other.company.id, other.agent.id)).allowedTools).toEqual([]);
+  });
+
+  it("batches connection grant eligibility queries in setupOptions without N+1 per-connection lookups", async () => {
+    const f = await accessFixture("railway");
+    const [personalConn] = await db.insert(toolConnections).values({
+      companyId: f.company.id,
+      applicationId: f.connection.applicationId,
+      uid: randomUUID(),
+      name: "Railway Personal",
+      transport: "mcp_remote",
+      authKind: "oauth",
+      credentialPolicy: "per_user",
+      enabled: true,
+      status: "active",
+      healthStatus: "ok",
+      config: { sourceTemplateKey: "railway" },
+    }).returning();
+    const [otherUserConn] = await db.insert(toolConnections).values({
+      companyId: f.company.id,
+      applicationId: f.connection.applicationId,
+      uid: randomUUID(),
+      name: "Railway Other User",
+      transport: "mcp_remote",
+      authKind: "oauth",
+      credentialPolicy: "per_user",
+      enabled: true,
+      status: "active",
+      healthStatus: "ok",
+      config: { sourceTemplateKey: "railway" },
+    }).returning();
+    await db.insert(connectionGrants).values([
+      { companyId: f.company.id, connectionId: personalConn.id, kind: "user", subjectUserId: "grant-user", status: "active" },
+      { companyId: f.company.id, connectionId: otherUserConn.id, kind: "user", subjectUserId: "someone-else", status: "active" },
+    ]);
+    const interaction = await issueThreadInteractionService(db).createConnectionIntent(f.issue, {
+      payload: {
+        version: 1,
+        serviceSlug: "railway",
+        serviceName: "Railway",
+        requestingAgentId: f.agent.id,
+        requestingAgentName: f.agent.name,
+        phase: "requested",
+      },
+      sourceRunId: f.claims.run_id,
+      addresseeUserId: "grant-user",
+      idempotencyKey: randomUUID(),
+    });
+
+    const executedSql: string[] = [];
+    const origUnsafe = db.$client.unsafe;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      if (typeof args[0] === "string") executedSql.push(args[0]);
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    let setup: Awaited<ReturnType<typeof f.service.setupOptions>>;
+    try {
+      setup = await f.service.setupOptions(interaction.id);
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+
+    expect(setup.existingConnections.map((connection) => connection.id)).toEqual([personalConn.id, f.connection.id]);
+    expect(setup.service.state).toBe("needs_user_action");
+
+    const grantQueries = executedSql.filter((q) => q.includes('from "connection_grants"'));
+    expect(grantQueries).toHaveLength(1);
+    expect(executedSql.some((q) => q.includes('"connection_grant_members"'))).toBe(false);
+    expect(executedSql.some((q) => q.includes('"connection_grant_delegations"'))).toBe(false);
+  });
+
+  it("cancels a blocked connections_search query at the database deadline and releases the pool connection", async () => {
+    const f = await accessFixture();
+    const blockerDb = createDb(connectionString, { maxConnections: 1 });
+    const boundedDb = createDb(connectionString, { maxConnections: 1 });
+    let markLockAcquired!: () => void;
+    const lockAcquired = new Promise<void>((resolve) => { markLockAcquired = resolve; });
+    let releaseLock!: () => void;
+    const holdLock = new Promise<void>((resolve) => { releaseLock = resolve; });
+    const blockerTx = blockerDb.transaction(async (tx) => {
+      await tx.execute(sql`lock table tool_connections in access exclusive mode`);
+      markLockAcquired();
+      await holdLock;
+    });
+    try {
+      await lockAcquired;
+      await expect(
+        connectionIntentService(boundedDb).search(f.claims, "github", { timeoutMs: 150 }),
+      ).rejects.toMatchObject({
+        status: 504,
+        details: { code: "connections_search_timeout" },
+      });
+      // While the lock is still held on tool_connections, the 1-connection pool
+      // must already be free to serve unrelated queries.
+      const [unrelated] = await boundedDb.execute<{ ok: number }>(sql`select 1 as ok`);
+      expect(unrelated?.ok).toBe(1);
+    } finally {
+      releaseLock();
+      await blockerTx.catch(() => undefined);
+      await Promise.all([
+        boundedDb.$client.end({ timeout: 2 }),
+        blockerDb.$client.end({ timeout: 2 }),
+      ]);
+    }
+  });
+
+  it("aborts connections_search immediately when the caller signal is already aborted", async () => {
+    const service = connectionIntentService(db);
+    const controller = new AbortController();
+    controller.abort(new Error("caller_aborted"));
+    await expect(service.search(claims, "github", { signal: controller.signal })).rejects.toThrow("caller_aborted");
   });
 
 });

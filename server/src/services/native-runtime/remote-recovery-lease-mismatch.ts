@@ -40,3 +40,9 @@ export function remoteRecoveryLeaseMismatch(
 ): Error {
   return new Error(`${NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH}: stage=${stage} field=${field}`);
 }
+
+export function isRemoteRecoveryLeaseMismatchError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return message === NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH
+    || message.startsWith(`${NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH}: `);
+}

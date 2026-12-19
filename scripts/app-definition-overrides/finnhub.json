@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "slug": "finnhub",
+  "name": "Finnhub",
+  "description": "Look up real-time stock quotes, company profiles, symbol search, market status, financial news, and analyst recommendations from Finnhub.",
+  "categories": [
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/finnhub.png"
+  },
+  "urlPatterns": [
+    "https://finnhub.io/*",
+    "https://www.finnhub.io/*"
+  ],
+  "docsUrl": "https://finnhub.io/docs/api",
+  "agentInstructions": {
+    "id": "finnhub-default-v1",
+    "version": 1,
+    "defaultEnabled": true,
+    "text": "When using Finnhub:\n- Resolve ambiguous company names into exact ticker symbols before fetching quotes, profiles, or news.\n- Keep company news date ranges narrow and respect the Free tier rate limit (60 requests/minute) by batching only the symbols needed.\n- Use market status checks when interpreting whether a quote reflects live trading or the previous close."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Finnhub",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Finnhub with an API key from your Finnhub dashboard for read-only market data.",
+      "defaults": {
+        "serverUrl": "https://finnhub.io/api/v1"
+      },
+      "guidanceMd": "Copy your API key from the [Finnhub Dashboard](https://finnhub.io/dashboard). Paperclip stores the key in its encrypted vault and authenticates requests with the `X-Finnhub-Token` header.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Finnhub API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "d7...",
+          "secret": true,
+          "helperMd": "Copy your API key from https://finnhub.io/dashboard."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://finnhub.io/dashboard",
+        "docs": "https://finnhub.io/docs/api"
+      }
+    }
+  ]
+}

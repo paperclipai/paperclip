@@ -1,3 +1,4 @@
+import type { NativeToolCatalog } from "../contracts/types.js";
 import {
   PRP_BLOCK_TOOL_NAME,
   PRP_COMPLETION_TOOL_NAME,
@@ -32,17 +33,26 @@ export const ANTIGRAVITY_EXTRA_MCP_SERVER_RESERVE_BYTES = 16_000;
 /** Floor for the bridge budget so lifecycle and essential coordination tools always fit. */
 export const ANTIGRAVITY_MIN_BRIDGE_TOOL_LIST_BYTES = 20_000;
 
-export function antigravityBridgeToolListBudget(extraMcpServerCount = 0): Readonly<Required<RunnerToolListBudget>> {
+export const ANTIGRAVITY_BRIDGE_BUDGET = Object.freeze({
+  ...ANTIGRAVITY_MCP_TOOL_LIST_BUDGET,
+  extraServerReserveBytes: ANTIGRAVITY_EXTRA_MCP_SERVER_RESERVE_BYTES,
+  minBytes: ANTIGRAVITY_MIN_BRIDGE_TOOL_LIST_BYTES,
+});
+
+export function antigravityBridgeToolListBudget(extraMcpServerCount = 0) {
+  return bridgeToolListBudget(ANTIGRAVITY_BRIDGE_BUDGET, extraMcpServerCount);
+}
+
+export function bridgeToolListBudget(
+  budget: NonNullable<NativeToolCatalog["bridge"]>,
+  extraMcpServerCount = 0,
+): Readonly<Required<RunnerToolListBudget>> {
   const extraCount = Number.isFinite(extraMcpServerCount) && extraMcpServerCount > 0
     ? Math.floor(extraMcpServerCount)
     : 0;
-  if (extraCount === 0) return ANTIGRAVITY_MCP_TOOL_LIST_BUDGET;
   return {
-    maxBytes: Math.max(
-      ANTIGRAVITY_MIN_BRIDGE_TOOL_LIST_BYTES,
-      ANTIGRAVITY_MCP_TOOL_LIST_BUDGET.maxBytes - extraCount * ANTIGRAVITY_EXTRA_MCP_SERVER_RESERVE_BYTES,
-    ),
-    perToolOverheadBytes: ANTIGRAVITY_MCP_TOOL_LIST_BUDGET.perToolOverheadBytes,
+    maxBytes: Math.max(budget.minBytes, budget.maxBytes - extraCount * budget.extraServerReserveBytes),
+    perToolOverheadBytes: budget.perToolOverheadBytes,
   };
 }
 
@@ -74,6 +84,8 @@ const HIGH_PRIORITY_CORE_TOOL_NAMES = new Set<string>([
   "connection_request",
   "search_api",
   "call_api",
+  "search_skills",
+  "load_skill",
   "register_deliverable",
   "set_task_monitor",
   "set_dependencies",
@@ -96,10 +108,9 @@ const FIRST_PARTY_CORE_TOOL_NAMES = new Set<string>([
   "list_chat_attachments",
   "reuse_chat_attachment",
   "read_chat_attachment",
-  "search_skills",
-  "load_skill",
   "download_artifact",
   "generate_image",
+  "run_paperclip_script",
 ]);
 
 function toolBudgetPriorityTier(toolName: string, canonicalizeName: (name: string) => string): 0 | 1 | 2 | 3 {

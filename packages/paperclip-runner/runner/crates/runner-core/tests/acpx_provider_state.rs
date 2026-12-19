@@ -90,7 +90,7 @@ fn accumulates_assistant_text_preserves_reasoning_and_flushes_before_terminal() 
         .unwrap();
     assert!(matches!(
         &terminal[0],
-        AcpxProviderStateEvent::AssistantMessage { turn_id, text }
+        AcpxProviderStateEvent::AssistantMessage { turn_id, text, .. }
             if turn_id == "turn-1" && text == "Hello world"
     ));
     assert!(matches!(
