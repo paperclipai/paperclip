@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { ChildProcess, execFileSync } from "node:child_process";
+import { ChildProcess, execFileSync, spawn } from "node:child_process";
+import { PassThrough } from "node:stream";
 import { createRequire } from "node:module";
 import { startLocalBrowserLogin } from "./local-ai-browser-login.js";
 import { resolveCodexCommand } from "../vendor/paperclip-runner/index.js";
@@ -10,6 +11,10 @@ import { resolveCodexCommand } from "../vendor/paperclip-runner/index.js";
 vi.mock("../vendor/paperclip-runner/index.js", () => ({
   resolveCodexCommand: vi.fn(),
 }));
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
+});
 
 const initialPath = process.env.PATH;
 const initialPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
@@ -21,6 +26,7 @@ afterEach(async () => {
   process.env.PATH = initialPath;
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
+  vi.mocked(spawn).mockReset();
   vi.clearAllMocks();
   if (root) await rm(root, { recursive: true, force: true });
   root = undefined;
@@ -61,7 +67,7 @@ function resolveFixtureCodexCommand(home: string): string {
 }
 
 describe("Windows browser subscription login", () => {
-  it.each(["anthropic", "openai"] as const)("rejects %s sign-in immediately with supported-host guidance", (provider) => {
+  it.each(["anthropic", "xai"] as const)("rejects %s sign-in immediately with supported-host guidance", (provider) => {
     targetPlatform("win32", "x64");
     const login = startLocalBrowserLogin(provider, os.tmpdir());
     expect(login.outcome).toBe("failure");
@@ -71,6 +77,108 @@ describe("Windows browser subscription login", () => {
     expect(login.submitCode).toBeUndefined();
     expect(resolveCodexCommand).not.toHaveBeenCalled();
     expect(() => login.abort()).not.toThrow();
+  });
+
+  function mockCodex(executable: string) {
+    const child = Object.assign(new ChildProcess(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+      kill: vi.fn(() => true),
+    });
+    vi.mocked(resolveCodexCommand).mockReturnValue(executable);
+    vi.mocked(spawn).mockReturnValueOnce(child);
+    return child;
+  }
+
+  async function installedCodex(arch: string, target: string, layout: string, bin = "bin/codex.js") {
+    root = await mkdtemp(path.join(os.tmpdir(), "paperclip codex "));
+    const scope = path.join(root, "node_modules", "@openai");
+    const cli = path.join(scope, "codex");
+    const native = path.join(scope, `codex-win32-${arch}`);
+    const command = path.join(cli, "bin", "codex.js");
+    const executable = path.join(native, "vendor", `${target}-pc-windows-msvc`, layout, "codex.exe");
+    await mkdir(path.dirname(command), { recursive: true });
+    await mkdir(path.dirname(executable), { recursive: true });
+    await writeFile(path.join(cli, "package.json"), JSON.stringify({ name: "@openai/codex", bin: { codex: bin } }));
+    await writeFile(path.join(native, "package.json"), JSON.stringify({ name: "@openai/codex" }));
+    await writeFile(command, "");
+    await writeFile(executable, "", { mode: 0o700 });
+    return { command, executable: await realpath(executable), home: root };
+  }
+
+  it.each([
+    ["x64", "x86_64", "bin"],
+    ["arm64", "aarch64", "codex"],
+  ])("starts the %s npm binary in vendor/%s-pc-windows-msvc/%s", async (arch, target, layout) => {
+    const { command, executable, home } = await installedCodex(arch, target, layout);
+    targetPlatform("win32", arch);
+    const child = mockCodex(command);
+    const login = startLocalBrowserLogin("openai", home);
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce());
+    expect(vi.mocked(spawn).mock.calls[0]![0]).toBe(executable);
+    child.emit("close", 0);
+    await vi.waitFor(() => expect(login.outcome).toBe("success"));
+  });
+
+  it("does not launch a shim when the package does not declare the selected Codex entry", async () => {
+    const { command, home } = await installedCodex("x64", "x86_64", "bin", "other.js");
+    targetPlatform("win32", "x64");
+    vi.mocked(resolveCodexCommand).mockReturnValue(command);
+    const login = startLocalBrowserLogin("openai", home);
+    await vi.waitFor(() => expect(login.outcome).toBe("failure"));
+    expect(spawn).not.toHaveBeenCalled();
+    expect(login.error).toContain("codex.exe");
+    expect(login.error).not.toContain(home);
+  });
+
+  it.each(["stdout", "stderr"] as const)("reads the device prompt from %s without a shell or PTY", async stream => {
+    targetPlatform("win32", "x64");
+    const executable = path.join(os.tmpdir(), "Codex CLI", "codex.exe");
+    const child = mockCodex(executable);
+    vi.stubEnv("OPENAI_API_KEY", "host-key");
+    vi.stubEnv("CODEX_API_KEY", "host-key");
+    const home = path.join(os.tmpdir(), "isolated login");
+    const login = startLocalBrowserLogin("openai", home);
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce());
+    expect(spawn).toHaveBeenCalledWith(executable, ["login", "--device-auth"], expect.objectContaining({
+      windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
+      env: expect.objectContaining({ CODEX_HOME: home, OPENAI_API_KEY: "", CODEX_API_KEY: "" }),
+    }));
+    expect(vi.mocked(spawn).mock.calls[0]![2]?.shell).toBeFalsy();
+    child[stream].write("https://auth.openai.com/codex/device\r\nEnter this one-time code\r\nABCD-");
+    child[stream].write("EFGHJ\r\n");
+    expect(login.authorizationUrl).toBe("https://auth.openai.com/codex/device");
+    expect(login.code).toBe("ABCD-EFGHJ");
+    child.emit("close", 0);
+    await vi.waitFor(() => expect(login.outcome).toBe("success"));
+  });
+
+  it("waits for the native Codex process to close on cancellation", async () => {
+    targetPlatform("win32", "arm64");
+    const child = mockCodex(path.join(os.tmpdir(), "codex.exe"));
+    const login = startLocalBrowserLogin("openai", os.tmpdir());
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce());
+    const closed = vi.fn();
+    const aborted = Promise.resolve(login.abort()).then(closed);
+    expect(child.kill).toHaveBeenCalledWith("SIGTERM");
+    await Promise.resolve();
+    expect(closed).not.toHaveBeenCalled();
+    child.emit("close", null);
+    await aborted;
+    expect(closed).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(login.outcome).toBe("failure"));
+  });
+
+  it("reports a Codex launch error without disclosing provider output or recommending Python", async () => {
+    targetPlatform("win32", "x64");
+    const child = mockCodex(path.join(os.tmpdir(), "codex.exe"));
+    const login = startLocalBrowserLogin("openai", os.tmpdir());
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce());
+    child.stderr.write("private diagnostic");
+    child.emit("error", new Error("private path"));
+    child.emit("close", -1);
+    await vi.waitFor(() => expect(login.outcome).toBe("failure"));
+    expect(login.error).toMatch(/Codex/);
+    expect(JSON.stringify(login)).not.toMatch(/private|Python/);
   });
 });
 

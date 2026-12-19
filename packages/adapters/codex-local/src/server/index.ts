@@ -34,6 +34,7 @@ export {
   type RunDeviceLoginOptions,
 } from "./device-login-runner.js";
 export { DEVICE_LOGIN_URL, parseDeviceLoginPrompt, type DeviceLoginPrompt } from "./device-login-parse.js";
+export { resolveWindowsDeviceLoginExecutable } from "./windows-device-login.js";
 export {
   promoteDeviceLoginCredential,
   checkStagedCredentialReadiness,
