@@ -1081,6 +1081,7 @@ function StandardConnectionSetupFlow({
             queryClient.invalidateQueries({ queryKey: queryKeys.tools.connection(connection.id) });
             queryClient.invalidateQueries({ queryKey: queryKeys.tools.connections(selectedCompanyId) });
             queryClient.invalidateQueries({ queryKey: queryKeys.apps.attention(selectedCompanyId) });
+            queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.prefix });
           }
           if (onComplete) onComplete({ connectionId: connection.id });
           else navigate(`/apps/${connection.id}/permissions`);
@@ -1571,6 +1572,7 @@ function StandardConnectionSetupFlow({
         void queryClient.invalidateQueries({ queryKey: queryKeys.tools.applications(selectedCompanyId) });
         void queryClient.invalidateQueries({ queryKey: queryKeys.tools.connections(selectedCompanyId) });
         void queryClient.invalidateQueries({ queryKey: queryKeys.apps.attention(selectedCompanyId) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.prefix });
       }
       if (connectionIntentId) {
         if (onComplete) onComplete({ resolvedByCallback: true });
@@ -2315,6 +2317,7 @@ function StandardConnectionSetupFlow({
       }
       await queryClient.invalidateQueries({ queryKey: ["tools"] });
       await queryClient.invalidateQueries({ queryKey: queryKeys.apps.attention(selectedCompanyId!) });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.prefix });
       setAppStep("success");
       onComplete?.({ connectionId: input.result.connectionId });
     },

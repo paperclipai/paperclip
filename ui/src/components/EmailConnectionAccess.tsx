@@ -33,6 +33,7 @@ export function EmailConnectionAccess({
       void cache.invalidateQueries({
         queryKey: queryKeys.tools.connectionInstalls(connectionId),
       });
+      void cache.invalidateQueries({ queryKey: queryKeys.aiConnections.prefix });
     },
   });
   const grantsView = useQueryView(grants);
