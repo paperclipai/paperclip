@@ -118,6 +118,31 @@ describe("personal Muse control plane",()=>{
     await db.update(bindings).set({ revokedAt: new Date() }).where(eq(bindings.id, f.binding.id));
     await expect(f.broker.authorizingUserIdForBinding(ref, { allowPaused: true })).rejects.toMatchObject({ status: 403 });
   });
+  it("refuses new Muse work on stale receiver contact and admits it after contact resumes", async () => {
+    const f = await oauthFixture(true);
+    const lastContact = new Date(Date.now() - 3 * 60_000);
+    await db.update(bindings).set({ receiverContactAt: lastContact, workerActivityAt: new Date() })
+      .where(eq(bindings.id, f.binding.id));
+
+    const snapshot = () => f.broker.snapshot(f.company.id, f.agent.id, f.binding.id);
+    await expect(snapshot()).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringContaining("Muse receiver has not checked in recently"),
+    });
+    await expect(f.broker.bindingForAgent(f.company.id, f.agent.id)).resolves.toMatchObject({
+      status: "ready", paired: true, credentialState: "active", backgroundReplyVerified: true,
+      receiverContactStale: true, lastReceiverContactAt: lastContact.toISOString(),
+    });
+
+    const receiver = museReceiver(db);
+    await receiver.signal(f.binding.id, oauthResource);
+    await receiver.flush();
+
+    await expect(f.broker.bindingForAgent(f.company.id, f.agent.id)).resolves.toMatchObject({
+      receiverContactStale: false, generation: f.binding.generation,
+    });
+    await expect(snapshot()).resolves.toMatchObject({ bindingId: f.binding.id, bindingGeneration: f.binding.generation });
+  });
   async function active(provided?:Awaited<ReturnType<typeof fixture>>,afterSettle?: (command:ExternalProviderOperation)=>Promise<void>) {
     const f=provided??await fixture(),runId=randomUUID(),session=randomUUID(),turnId="turn_"+randomUUID();
     const [issue]=await db.insert(issues).values({companyId:f.company.id,title:"Muse task",status:"in_progress",assigneeAgentId:f.agent.id,responsibleUserId:f.operatorId}).returning();
