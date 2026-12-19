@@ -147,6 +147,7 @@ export const NativeEnvironmentProbeInterruptedError = runner.NativeEnvironmentPr
 export const SemanticToolOutcomeUnknownError = runner.SemanticToolOutcomeUnknownError;
 export const dispatchToolCallback = runner.dispatchToolCallback;
 export const recoverToolCallback = runner.recoverToolCallback;
+export const interruptedToolCallbackOutcome = runner.interruptedToolCallbackOutcome;
 export const toolCallbackOwnedByThisProcess = runner.toolCallbackOwnedByThisProcess;
 export const toolCallbackRunningInThisProcess = runner.toolCallbackRunningInThisProcess;
 export type SemanticInputAdmission = import("@paperclipai/paperclip-runner").SemanticInputAdmission;
