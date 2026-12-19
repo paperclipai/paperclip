@@ -2219,6 +2219,12 @@
       "provider": "ZeroBounce",
       "catalogVisible": true,
       "localAsset": "/brands/apps/zerobounce.png"
+    },
+    {
+      "slug": "remembrance",
+      "provider": "Remembrance",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/remembrance.svg"
     }
   ]
 }
