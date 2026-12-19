@@ -23,6 +23,7 @@ import { renewNativeExecutionLeasesNow, startNativeSessionExecutionLeaseRenewal 
 import { createRunLogWriterAuthority } from "./run-log-authority.js";
 import { allowLegacyShutdownWorkspaceCleanup, beginLegacyShutdownWorkspaceSettlement, finishLegacyShutdownWorkspaceSettlement, maintainLegacyShutdownWorkspaceSettlement, legacyShutdownWorkspaceResourceProtected, sweepLegacyShutdownWorkspaceSettlements } from "../legacy-shutdown-workspace-settlement.js";
 import { adapterExecutionControls, createAdapterExecutionControl } from "../adapter-execution-control.js";
+import { runningProcesses } from "../../adapters/index.js";
 import { currentControllerProcessStamp, currentProcessSpaceHash, currentProcessStartedAtMs } from "../controller-process-identity.js";
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "../recovery/ownership-invariant-report.js";
 import { OWNABLE_KINDS } from "../recovery/ownership-registry.js";
@@ -1039,6 +1040,28 @@ describePostgres("heartbeat recovery module ownership", () => {
       control.finish();
       adapterExecutionControls.delete(run.id);
       await drain;
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    }
+  });
+
+  it("signals an SSH run's remote process group, with its SIGKILL escalation, before stopping its local ssh client on shutdown", async () => {
+    const run = await seedRun();
+    const deps = callbacks(db);
+    deps.setRunStatusIfRunning.mockImplementation(async (id, status, patch) => {
+      const [updated] = await db.update(heartbeatRuns).set({ ...patch, status }).where(eq(heartbeatRuns.id, id)).returning();
+      return { updated: true, run: updated };
+    });
+    const calls: string[] = [];
+    const remoteStop = vi.fn(async (signal: NodeJS.Signals, graceMs: number) => { calls.push(`remote:${signal}:${graceMs}`); return true; });
+    deps.terminateHeartbeatRunProcess.mockImplementation(async () => { calls.push("local"); });
+    runningProcesses.set(run.id, { child: { pid: 424243 } as never, graceSec: 1, processGroupId: 424243, remoteStop });
+    try {
+      await createHeartbeatRecovery(db, deps).drainRunningRunsForShutdown("SIGTERM", new Date(), [run.id]);
+      expect(remoteStop).toHaveBeenCalledTimes(1);
+      expect(calls).toEqual(["remote:SIGTERM:1000", "local"]);
+      expect(deps.terminateHeartbeatRunProcess).toHaveBeenCalledWith({ pid: 424243, processGroupId: 424243, graceMs: 1000 });
+    } finally {
+      runningProcesses.delete(run.id);
       await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
     }
   });
