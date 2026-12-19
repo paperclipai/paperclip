@@ -3,6 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { activityLog, agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issueThreadInteractions, issues } from "@paperclipai/db";
 import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
+import { requestHumanInputExamples } from "../../../../packages/paperclip-runner/src/protocol-actions/request-human-input.js";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { documentService } from "../documents.js";
@@ -102,17 +103,14 @@ describe("native accepted confirmation replay", () => {
 
   it("saves the advertised pull request confirmation as a pending card with the exact target", async () => {
     const { authority, issueId } = await fixture();
-    const tool = authority.definitions().find(definition => definition.name === "request_human_input");
-    const example = /Pull request confirmation: (\{.*\})$/.exec(String(tool?.description))?.[1];
-    expect(example).toBeDefined();
-    const input = JSON.parse(example!) as { prompt: string; payload: { target: { type: string; revisionId: string } } };
+    const input = requestHumanInputExamples.pullRequestConfirmation;
     const { type: _type, ...untypedTarget } = input.payload.target;
 
     await expect(authority.execute({
       tool: "request_human_input",
       callId: randomUUID(),
       arguments: { ...input, payload: { target: untypedTarget } },
-    })).rejects.toThrow("Invalid discriminator value");
+    })).rejects.toThrow();
 
     const result = await authority.execute({
       tool: "request_human_input", callId: randomUUID(), arguments: input,

@@ -32,7 +32,7 @@ export const requestHumanInputExamples = {
     interactionKind: "confirmation",
     title: "Review pull request",
     prompt: `Review example/project #42 at commit ${examplePullRequestHead}. Confirm this revision or request changes.`,
-    continuationPolicy: "wake_assignee_on_accept",
+    continuationPolicy: "wake_assignee",
     payload: {
       target: {
         type: "custom",

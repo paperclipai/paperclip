@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { PAPERCLIP_CORE_PROTOCOL_ACTIONS } from "./core.js";
 import { requestHumanInputExamples } from "./request-human-input.js";
 import { toolInputVariantError } from "../contracts/tool-input-variants.js";
+import { compactToolInputSchema } from "../drivers/re2-schema-patterns.js";
 
 describe("core Paperclip protocol action contracts", () => {
   const ajv = new Ajv2020({ allErrors: true, allowUnionTypes: true, strict: false });
@@ -44,6 +45,7 @@ describe("core Paperclip protocol action contracts", () => {
     const input = examples.find(example => "payload" in example && "target" in example.payload);
     expect(input).toMatchObject({
       interactionKind: "confirmation",
+      continuationPolicy: "wake_assignee",
       payload: {
         target: {
           type: "custom",
@@ -55,6 +57,27 @@ describe("core Paperclip protocol action contracts", () => {
       },
     });
     expect(action.live!.descriptor.description).toContain(JSON.stringify(input));
+  });
+
+  it("keeps the confirmation target type and PR fields when tool schemas are compacted", () => {
+    const action = PAPERCLIP_CORE_PROTOCOL_ACTIONS.find(action => action.id === "request_human_input")!;
+    const schema = compactToolInputSchema(action.live!.descriptor.inputSchema) as object;
+    const input = requestHumanInputExamples.pullRequestConfirmation;
+    const { type: _type, ...untypedTarget } = input.payload.target;
+    expect(schema).toMatchObject({
+      properties: { payload: { properties: { target: {
+        properties: {
+          type: { enum: ["issue_document", "issue_attachment", "custom"] },
+          key: { type: "string" },
+          label: { type: expect.anything() },
+          href: { type: expect.anything() },
+          revisionId: { type: expect.anything() },
+        },
+      } } } },
+    });
+    expect(valid(schema, input)).toBe(true);
+    expect(valid(schema, { ...input, payload: { target: untypedTarget } })).toBe(false);
+    expect(valid(schema, { ...input, payload: { target: null } })).toBe(true);
   });
 
   it("accepts the payload version forms models naturally send, because Paperclip stores version 1 itself", () => {
