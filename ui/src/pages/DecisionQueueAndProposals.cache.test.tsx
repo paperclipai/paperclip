@@ -196,7 +196,7 @@ describe("DecisionQueuePage and ProposalsTab query caching", () => {
     queryClient.clear();
   });
 
-  it("caches ProposalsTab queries, skips stale focus refetches, and refetches on expired revisit and invalidation", async () => {
+  it("caches ProposalsTab queries while fresh, refreshes on stale focus and expired revisit, and refetches on invalidation", async () => {
     let now = 1_700_000_000_000;
     vi.spyOn(Date, "now").mockImplementation(() => now);
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -226,10 +226,15 @@ describe("DecisionQueuePage and ProposalsTab query caching", () => {
     await flush();
     expect(mocks.listProposals).toHaveBeenCalledTimes(4);
 
-    now += 120_000;
+    now += 10_000;
     await triggerWindowFocus();
     expect(mocks.listProposals).toHaveBeenCalledTimes(4);
 
+    now += 180_000;
+    await triggerWindowFocus();
+    expect(mocks.listProposals).toHaveBeenCalledTimes(8);
+
+    now += 180_000;
     await act(async () => {
       root.unmount();
     });
@@ -238,13 +243,13 @@ describe("DecisionQueuePage and ProposalsTab query caching", () => {
       root.render(renderTab());
     });
     await flush();
-    expect(mocks.listProposals).toHaveBeenCalledTimes(8);
+    expect(mocks.listProposals).toHaveBeenCalledTimes(12);
 
     await act(async () => {
       await queryClient.invalidateQueries({ queryKey: ["secret-proposals", "company-1"] });
     });
     await flush();
-    expect(mocks.listProposals).toHaveBeenCalledTimes(12);
+    expect(mocks.listProposals).toHaveBeenCalledTimes(16);
 
     await act(async () => {
       root.unmount();
