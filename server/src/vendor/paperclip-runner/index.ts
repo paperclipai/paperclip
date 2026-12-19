@@ -232,6 +232,7 @@ export const parseProviderPerformanceSpans = runner.parseProviderPerformanceSpan
 export const validatePrpStructuredRunResult =
   runner.validatePrpStructuredRunResult;
 
+export const NativeFinalizationMissingError = runner.NativeFinalizationMissingError;
 export const NativeProviderTerminalFailure = runner.NativeProviderTerminalFailure;
 export const NativeGovernedWaitSettlementPendingError = runner.NativeGovernedWaitSettlementPendingError;
 export const runAttachRecoveryClass = runner.runAttachRecoveryClass;
