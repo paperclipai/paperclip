@@ -5,6 +5,9 @@ import { issuesApi } from "@/api/issues";
 import {
   awaitEarlyAgentChatBootstrap,
   consumeGlobalEarlyAgentChatBootstrap,
+  getAdoptedEarlyAgentChatIssueAliases,
+  getInFlightEarlyAgentChatBootstrapPromise,
+  hasActiveEarlyAgentChatBootstrap,
   readAdoptedEarlyAgentChatBootstrap,
   resetEarlyAgentChatBootstrapForTest,
   type AdoptedAgentChatBootstrapHandle,
@@ -200,6 +203,12 @@ function startChunk(
  */
 export const CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS = 5 * 60_000;
 /**
+ * Post-settle grace window for background chat-bootstrap warmups on `/chats`
+ * routes (or right after an early agent-chat bootstrap) so background Recents
+ * and conversation-list preloads never compete with initial chat load.
+ */
+export const CHAT_BACKGROUND_WARMUP_DEFER_MS = 2_500;
+/**
  * When each task was last preloaded in the background, per cache and per
  * account: another account (after a sign-out) starts with an empty cache and
  * must preload its own tasks.
@@ -213,6 +222,7 @@ export type BackgroundBootstrapPriority = "page" | "sidebar";
 type BackgroundWarmupSource = {
   companyId: string;
   priority: BackgroundBootstrapPriority;
+  deferMs?: number;
   getTargets: () => readonly ChatBootstrapTarget[];
 };
 
@@ -243,10 +253,20 @@ function preloadedInBackgroundRecently(queryClient: QueryClient, refs: readonly 
   });
 }
 
-function rememberBackgroundPreload(queryClient: QueryClient, refs: readonly string[], now: number) {
+function rememberBackgroundPreload(
+  queryClient: QueryClient,
+  refs: readonly string[],
+  now: number,
+  accountOverride?: string,
+) {
   const preloads = backgroundPreloads(queryClient);
   for (const [key, at] of preloads) if (now - at >= CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS) preloads.delete(key);
-  for (const ref of refs) preloads.set(backgroundKey(queryClient, ref), now);
+  for (const ref of refs) {
+    preloads.set(backgroundKey(queryClient, ref), now);
+    if (accountOverride) {
+      preloads.set(`${accountOverride}:${refKey(ref)}`, now);
+    }
+  }
 }
 
 export function rememberIssueChatBackgroundWarm(
@@ -316,7 +336,11 @@ function filterWantedTargets(
     deduped.push(entry);
     for (const ref of refs) seen.set(refKey(ref), entry);
   }
+  const earlyActiveAliases = options.background
+    ? new Set(getAdoptedEarlyAgentChatIssueAliases().map(refKey))
+    : null;
   return deduped.filter(({ refs }) => {
+    if (earlyActiveAliases && earlyActiveAliases.size > 0 && refs.some((ref) => earlyActiveAliases.has(refKey(ref)))) return false;
     if (refs.some((ref) => currentEntry(queryClient, ref, now))) return false;
     if (hasFreshIssueChatFirstFrame(queryClient, refs, now)) return false;
     if (options.background && preloadedInBackgroundRecently(queryClient, refs, now)) return false;
@@ -447,7 +471,7 @@ export function scheduleBackgroundIssueChatBootstrap(
   if (!state.cancelSettle) {
     const companyId = source.companyId;
     const currentState = state;
-    currentState.cancelSettle = whenPageSettles(queryClient, () => {
+    const dispatch = () => {
       currentState.cancelSettle = null;
       if (currentState.sources.size === 0) return;
       const controller = new AbortController();
@@ -460,7 +484,58 @@ export function scheduleBackgroundIssueChatBootstrap(
       ).finally(() => {
         currentState.controllers.delete(controller);
       });
-    });
+    };
+    const armSettle = () => {
+      if (currentState.sources.size === 0) {
+        currentState.cancelSettle = null;
+        return;
+      }
+      const inFlightEarly = getInFlightEarlyAgentChatBootstrapPromise();
+      if (inFlightEarly) {
+        let cancelled = false;
+        currentState.cancelSettle = () => {
+          cancelled = true;
+        };
+        void inFlightEarly.finally(() => {
+          if (cancelled || currentState.sources.size === 0) return;
+          armSettle();
+        });
+        return;
+      }
+      currentState.cancelSettle = whenPageSettles(queryClient, () => {
+        currentState.cancelSettle = null;
+        if (currentState.sources.size === 0) return;
+        if (getInFlightEarlyAgentChatBootstrapPromise()) {
+          armSettle();
+          return;
+        }
+        let effectiveDeferMs = hasActiveEarlyAgentChatBootstrap() ? CHAT_BACKGROUND_WARMUP_DEFER_MS : 0;
+        for (const registered of currentState.sources) {
+          if (registered.deferMs && registered.deferMs > effectiveDeferMs) {
+            effectiveDeferMs = registered.deferMs;
+          }
+        }
+        if (effectiveDeferMs > 0) {
+          const timer = setTimeout(() => {
+            currentState.cancelSettle = null;
+            if (currentState.sources.size === 0) return;
+            if (
+              (typeof document !== "undefined" && document.visibilityState !== "visible") ||
+              queryClient.isFetching() > 0 ||
+              getInFlightEarlyAgentChatBootstrapPromise() !== null
+            ) {
+              armSettle();
+              return;
+            }
+            dispatch();
+          }, effectiveDeferMs);
+          currentState.cancelSettle = () => clearTimeout(timer);
+          return;
+        }
+        dispatch();
+      });
+    };
+    armSettle();
   }
   return () => {
     state!.sources.delete(source);
@@ -519,12 +594,15 @@ function seedAndTrackEarlyIssueBootstrap(
   companyId: string,
   item: ChatBootstrapItem,
   startedAt: number,
+  userId?: string,
 ): boolean {
+  const currentAccount = sessionAccount(queryClient);
+  if (userId && currentAccount !== undefined && currentAccount !== userId) return false;
   const owner = newOwner(queryClient);
-  if (!ownerMatches(owner, sessionAccount(queryClient))) return false;
+  if (!ownerMatches(owner, currentAccount)) return false;
   if (!seedIssueChatBootstrap(queryClient, item, { companyId, requestedAt: startedAt })) return false;
-  const aliases = [item.issue.id, item.issue.identifier].filter((r): r is string => !!r);
-  rememberBackgroundPreload(queryClient, aliases, Date.now());
+  const aliases = [item.ref, item.issue.id, item.issue.identifier].filter((r): r is string => !!r);
+  rememberBackgroundPreload(queryClient, aliases, Date.now(), userId);
   track(queryClient, aliases, owner, startedAt, Promise.resolve(item));
   return true;
 }

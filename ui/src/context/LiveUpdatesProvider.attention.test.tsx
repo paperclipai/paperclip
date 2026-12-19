@@ -422,16 +422,34 @@ describe("LiveUpdatesProvider attention & scoped chat invalidations", () => {
     expect(chat2Panels.map((k) => client.getQueryState(k)?.isInvalidated)).toEqual([false, false, false]);
     expect(client.getQueryState(attentionFeedKey)?.isInvalidated).toBe(false);
 
-    // 4. Stripped authenticated event for an unknown/brand-new linked child task falls back safely to all chats.
+    // 4. Unrelated issue.created without a matching chat or subtask parent does NOT blindly invalidate all chats.
     seedPanels();
     __liveUpdatesTestUtils.invalidateActivityQueries(
       client,
       COMPANY,
-      { entityType: "issue", entityId: "brand-new-linked-task", action: "issue.created", actorType: "agent", actorId: "agent-1" },
+      { entityType: "issue", entityId: "unrelated-task-other-team", action: "issue.created", actorType: "agent", actorId: "agent-1" },
+      ACTOR,
+    );
+    expect(chat1Panels.map((k) => client.getQueryState(k)?.isInvalidated)).toEqual([false, false, false]);
+    expect(chat2Panels.map((k) => client.getQueryState(k)?.isInvalidated)).toEqual([false, false, false]);
+
+    // 5. New subtask with recentSubtaskParentIds matching chat-1 invalidates chat-1 only.
+    seedPanels();
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      COMPANY,
+      {
+        entityType: "issue",
+        entityId: "brand-new-subtask",
+        action: "issue.created",
+        actorType: "agent",
+        actorId: "agent-1",
+        recentSubtaskParentIds: ["chat-1"],
+      },
       ACTOR,
     );
     expect(chat1Panels.map((k) => client.getQueryState(k)?.isInvalidated)).toEqual([true, true, true]);
-    expect(chat2Panels.map((k) => client.getQueryState(k)?.isInvalidated)).toEqual([true, true, true]);
+    expect(chat2Panels.map((k) => client.getQueryState(k)?.isInvalidated)).toEqual([false, false, false]);
   });
 
   it("cleans up pending throttled attention invalidation timers on provider unmount", async () => {
@@ -500,6 +518,148 @@ describe("LiveUpdatesProvider attention & scoped chat invalidations", () => {
       return Array.isArray(filters?.queryKey) && filters.queryKey[0] === "attention";
     });
     expect(attentionInvalidations).toHaveLength(0);
+  });
+
+  it("prevents duplicate pending-questions, decision-receipts, and chat-handoffs fetches on initial WS open and unrelated company activity bursts", async () => {
+    vi.stubGlobal("WebSocket", MockSocket as unknown as typeof WebSocket);
+    const pendingQuestionsRead = vi.fn(async () => []);
+    const decisionReceiptsRead = vi.fn(async () => ({ pages: [{ items: [], nextCursor: null }], pageParams: [null] }));
+    const chatHandoffsRead = vi.fn(async () => ({
+      pages: [{ items: [{ id: "linked-subtask-1", identifier: "DEMO-1" }], nextCursor: null }],
+      pageParams: [null],
+    }));
+
+    function ChatPanelsView() {
+      useQuery({
+        queryKey: ["issues", "pending-questions", "chat-active", "viewer"],
+        queryFn: pendingQuestionsRead,
+        staleTime: Infinity,
+      });
+      useQuery({
+        queryKey: ["issues", "decision-receipts", "chat-active", "viewer"],
+        queryFn: decisionReceiptsRead,
+        staleTime: Infinity,
+      });
+      useQuery({
+        queryKey: ["issues", "chat-handoffs", "chat-active", "viewer"],
+        queryFn: chatHandoffsRead,
+        staleTime: Infinity,
+      });
+      return null;
+    }
+
+    const container = document.createElement("div");
+    const root: Root = createRoot(container);
+
+    try {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <LiveUpdatesProvider>
+              <ChatPanelsView />
+            </LiveUpdatesProvider>
+          </QueryClientProvider>,
+        );
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+
+      expect(pendingQuestionsRead).toHaveBeenCalledTimes(1);
+      expect(decisionReceiptsRead).toHaveBeenCalledTimes(1);
+      expect(chatHandoffsRead).toHaveBeenCalledTimes(1);
+
+      const socket = MockSocket.instances.at(-1);
+      expect(socket).toBeDefined();
+
+      // 1. Initial healthy WebSocket open right after mount must NOT double-fetch fresh decision panels.
+      await act(async () => {
+        socket!.onopen?.();
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(pendingQuestionsRead).toHaveBeenCalledTimes(1);
+      expect(decisionReceiptsRead).toHaveBeenCalledTimes(1);
+      expect(chatHandoffsRead).toHaveBeenCalledTimes(1);
+
+      // 2. A burst of unrelated company issue events (busy company with active runs) must NOT trigger duplicate fetches.
+      await act(async () => {
+        for (const [idx, action] of [
+          "issue.updated",
+          "issue.created",
+          "issue.status_decision_recorded",
+          "issue.thread_interaction_created",
+        ].entries()) {
+          socket!.onmessage?.({
+            data: JSON.stringify(
+              makeLiveEvent("activity.logged", {
+                entityType: "issue",
+                entityId: `unrelated-task-${idx}`,
+                action,
+                actorType: "agent",
+                actorId: "agent-other",
+                recentSubtaskParentIds: [],
+              }),
+            ),
+          });
+        }
+        // Also an unscoped company-wide approval event during the <2s startup window must coalesce/defer.
+        socket!.onmessage?.({
+          data: JSON.stringify(
+            makeLiveEvent("activity.logged", {
+              entityType: "approval",
+              entityId: "approval-startup-1",
+              action: "approval.created",
+              actorType: "agent",
+              actorId: "agent-other",
+            }),
+          ),
+        });
+        await vi.advanceTimersByTimeAsync(1_500);
+      });
+      expect(pendingQuestionsRead).toHaveBeenCalledTimes(1);
+      expect(decisionReceiptsRead).toHaveBeenCalledTimes(1);
+      expect(chatHandoffsRead).toHaveBeenCalledTimes(1);
+
+      // 3. An event targeting a tracked subtask of the visible chat invalidates immediately.
+      await act(async () => {
+        socket!.onmessage?.({
+          data: JSON.stringify(
+            makeLiveEvent("activity.logged", {
+              entityType: "issue",
+              entityId: "linked-subtask-1",
+              action: "issue.updated",
+              actorType: "agent",
+              actorId: "agent-1",
+            }),
+          ),
+        });
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(pendingQuestionsRead).toHaveBeenCalledTimes(2);
+      expect(decisionReceiptsRead).toHaveBeenCalledTimes(2);
+      expect(chatHandoffsRead).toHaveBeenCalledTimes(2);
+
+      // 4. issue.conversation_session_started on the visible chat invalidates immediately.
+      await act(async () => {
+        socket!.onmessage?.({
+          data: JSON.stringify(
+            makeLiveEvent("activity.logged", {
+              entityType: "issue",
+              entityId: "chat-active",
+              action: "issue.conversation_session_started",
+            }),
+          ),
+        });
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(pendingQuestionsRead).toHaveBeenCalledTimes(3);
+      expect(decisionReceiptsRead).toHaveBeenCalledTimes(3);
+      expect(chatHandoffsRead).toHaveBeenCalledTimes(3);
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+    }
   });
 
   it("never lets an older in-flight attention read hide a newer immediate approval event and cancels in-flight chat panels on session reset", async () => {
