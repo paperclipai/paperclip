@@ -109,10 +109,8 @@ export async function resolveApprovedRemoteHttpAddresses(
  */
 export function normalizeIpAddress(address: string): string {
   const lower = address.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
-  const mappedIpv4 = lower.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
-  if (mappedIpv4?.[1]) return mappedIpv4[1];
-  const mappedIpv4Hex = parseMappedIpv4Hex(lower);
-  if (mappedIpv4Hex) return mappedIpv4Hex;
+  const mappedIpv4 = parseMappedIpv4(lower);
+  if (mappedIpv4) return mappedIpv4;
   return lower;
 }
 
@@ -139,10 +137,8 @@ async function lookupWithTimeout(hostname: string, lookup: RemoteHttpEndpointLoo
 
 export function isPrivateOrReservedIp(address: string): boolean {
   const lower = address.toLowerCase();
-  const mappedIpv4 = lower.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
-  if (mappedIpv4?.[1]) return isPrivateOrReservedIpv4(mappedIpv4[1]);
-  const mappedIpv4Hex = parseMappedIpv4Hex(lower);
-  if (mappedIpv4Hex) return isPrivateOrReservedIpv4(mappedIpv4Hex);
+  const mappedIpv4 = parseMappedIpv4(lower);
+  if (mappedIpv4) return isPrivateOrReservedIpv4(mappedIpv4);
   if (isIP(address) === 4) return isPrivateOrReservedIpv4(address);
   if (isIP(address) === 6) return isPrivateOrReservedIpv6(lower);
   return true;
@@ -190,12 +186,54 @@ function parseIpv4Address(address: string): [number, number, number, number] | n
   return parsed as [number, number, number, number];
 }
 
-function parseMappedIpv4Hex(address: string): string | null {
-  const match = address.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-  if (!match) return null;
-  const hi = Number.parseInt(match[1]!, 16);
-  const lo = Number.parseInt(match[2]!, 16);
-  if (!Number.isInteger(hi) || !Number.isInteger(lo)) return null;
+function expandIpv6Hextets(address: string): number[] | null {
+  const zoneStripped = address.split("%")[0] ?? "";
+  const lower = zoneStripped.toLowerCase();
+  const parts = lower.split("::");
+  if (parts.length > 2) return null;
+  const parseGroupList = (segment: string): number[] | null => {
+    if (!segment) return [];
+    const tokens = segment.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i]!;
+      if (token.includes(".")) {
+        if (i !== tokens.length - 1) return null;
+        const octets = parseIpv4Address(token);
+        if (!octets) return null;
+        out.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
+        out.push(Number.parseInt(token, 16));
+      }
+    }
+    return out;
+  };
+  const left = parseGroupList(parts[0] ?? "");
+  if (!left) return null;
+  if (parts.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const right = parseGroupList(parts[1] ?? "");
+  if (!right) return null;
+  const missing = 8 - left.length - right.length;
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function parseMappedIpv4(address: string): string | null {
+  const hextets = expandIpv6Hextets(address);
+  if (!hextets) return null;
+  const isMapped =
+    hextets[0] === 0 &&
+    hextets[1] === 0 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0xffff;
+  if (!isMapped) return null;
+  const hi = hextets[6]!;
+  const lo = hextets[7]!;
   return `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
 }
 
