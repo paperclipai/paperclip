@@ -350,4 +350,43 @@ describe("useRecentTasks summary dedupe and delta reuse", () => {
     expect(summaries.mock.calls[1]?.[1]).toEqual(["issue-1", "issue-2", "issue-3"]);
     expect(container.textContent).toBe("Task 3,Task 2,Task 1");
   });
+
+  it("ignores garbage collection removal of stale inactive summary batches", async () => {
+    let now = 100_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const a = makeTask("issue-a", "Task A", 10);
+    const b = makeTask("issue-b", "Task B", 20);
+    const c = makeTask("issue-c", "Task C", 30);
+    const d = makeTask("issue-d", "Task D", 40);
+    const byId = new Map([[a.id, a], [b.id, b], [c.id, c], [d.id, d]]);
+    summaries.mockImplementation(async (_companyId: string, ids: string[]) =>
+      ids.flatMap((id) => (byId.has(id) ? [byId.get(id)!] : [])),
+    );
+
+    recordRecentTask(a, "user-1", 10);
+    recordRecentTask(b, "user-1", 20);
+    await act(async () => root.render(<QueryClientProvider client={cache}><Harness /></QueryClientProvider>));
+    await flush();
+    expect(summaries).toHaveBeenCalledTimes(1);
+    expect(summaries.mock.calls[0]?.[1]).toEqual(["issue-a", "issue-b"]);
+
+    now = 140_000;
+    await act(async () => { recordRecentTask(c, "user-1", 30); });
+    await flush();
+    expect(summaries).toHaveBeenCalledTimes(2);
+    expect(summaries.mock.calls[1]?.[1]).toEqual(["issue-a", "issue-b", "issue-c"]);
+
+    now = 145_000;
+    cache.removeQueries({
+      queryKey: queryKeys.issues.summaryBatch("company-1", "user-1", ["issue-a", "issue-b"]),
+      exact: true,
+    });
+
+    now = 146_000;
+    await act(async () => { recordRecentTask(d, "user-1", 40); });
+    await flush();
+    expect(summaries).toHaveBeenCalledTimes(3);
+    expect(summaries.mock.calls[2]?.[1]).toEqual(["issue-d"]);
+    expect(container.textContent).toBe("Task D,Task C,Task B,Task A");
+  });
 });

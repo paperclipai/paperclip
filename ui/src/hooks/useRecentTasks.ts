@@ -17,6 +17,7 @@ import {
   type RecentTaskEntry,
 } from "@/lib/recent-tasks";
 import {
+  RECENT_TASK_SUMMARY_STALE_TIME_MS,
   ensureNavigationSummaryInvalidationSync,
   fetchRecentTaskSummariesWithDelta,
 } from "./recentTasksSummaryCache";
@@ -28,7 +29,6 @@ type RecentTasksUpdatedDetail = {
 };
 
 const RECENT_TASK_ORDER_DEBOUNCE_MS = 1_000;
-const RECENT_TASK_SUMMARY_STALE_TIME_MS = 30_000;
 const NO_PINNED_TASK_IDS: readonly string[] = [];
 const NO_PINNED_TASKS: readonly IssueSummary[] = [];
 /** Summary chunks in flight at once for a history longer than one request. */

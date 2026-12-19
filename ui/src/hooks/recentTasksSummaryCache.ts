@@ -7,6 +7,7 @@ type ClientInvalidationTracker = {
 };
 
 const clientTrackers = new WeakMap<QueryClient, ClientInvalidationTracker>();
+export const RECENT_TASK_SUMMARY_STALE_TIME_MS = 30_000;
 
 export function navigationSummaryKey(
   companyId: string,
@@ -28,7 +29,13 @@ export function ensureNavigationSummaryInvalidationSync(
       event.type === "updated" &&
       (event.action.type === "invalidate" ||
         (event.action.type === "setState" && event.query.state.dataUpdatedAt === 0));
-    if (!isResetOrInvalidate && event.type !== "removed") return;
+    const isLiveOrWarmRemoval =
+      event.type === "removed" &&
+      (event.query.getObserversCount() > 0 ||
+        event.query.state.fetchStatus === "fetching" ||
+        (event.query.state.dataUpdatedAt > 0 &&
+          Date.now() - event.query.state.dataUpdatedAt < RECENT_TASK_SUMMARY_STALE_TIME_MS));
+    if (!isResetOrInvalidate && !isLiveOrWarmRemoval) return;
     const key = event.query.queryKey;
     if (
       key[0] !== "issues" ||
