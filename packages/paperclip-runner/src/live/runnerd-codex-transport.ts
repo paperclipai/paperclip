@@ -5552,9 +5552,75 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       turnId: input.turnId,
       itemId: input.itemId,
     };
-    const registration = this.options.controlPlaneRegistration
-      ? await measureAttachStep("runner.attach.registration", () => this.#registerControlPlane(core, desired))
-      : null;
+    const stagedCandidate = inspectStagedRunAttachment(core.store.state);
+    const staged = stagedCandidate && recoveryIdentityMatches(stagedCandidate.targetIdentity, desired) ? stagedCandidate : undefined;
+    const runAttachTemplate = staged ? structuredClone(staged.runAttachTemplate) : this.#runAttachTemplate
+      ? retargetRunAttachPayload(
+          this.#runAttachTemplate,
+          desired,
+          this.#authorizedTools,
+          // A retained transport's options belong to its first run.
+          input.completionContract ?? this.options.resumeCompletionContract,
+          currentRunGrant?.runtimeContext,
+          currentRunGrant ? { text: currentRunGrant.instructions, context: currentRunGrant.runtimeContext } : undefined,
+        )
+      : rotatedRunAttachPayload(
+          core.store.state,
+          desired,
+          this.#authorizedTools,
+          // A retained transport's options belong to its first run.
+          input.completionContract ?? this.options.resumeCompletionContract,
+          currentRunGrant?.runtimeContext,
+          currentRunGrant ? { text: currentRunGrant.instructions, context: currentRunGrant.runtimeContext } : undefined,
+        );
+    let attachLaunchRequirements: RunnerProviderLaunchRequirements | undefined;
+    if (this.options.prepareLaunch && !staged) {
+      const priorProvider = record(runAttachTemplate.provider);
+      const sourceRequirements = this.options.recoveryLaunch?.requirements;
+      const priorRequirements = new RunnerLaunchPreparationStore(this.#root).load(prior)?.requirements
+        ?? (sourceRequirements && recoveryIdentityMatches(sourceRequirements.identity, prior) ? sourceRequirements : undefined);
+      const runtimeContext = currentRunGrant ? currentRunGrant.runtimeContext : priorRequirements?.runtimeContext
+        ?? priorProvider.runtimeContext as NativeRuntimeContextSnapshot | null;
+      const instructions = currentRunGrant?.instructions ?? priorRequirements?.instructions ?? String(priorProvider.instructions ?? "");
+      let recordedRequirements: RunnerProviderLaunchRequirements | undefined;
+      if (sourceRequirements && priorRequirements
+        && priorRequirements.provider === sourceRequirements.provider
+        && prior.runnerInstanceId === sourceRequirements.identity.runnerInstanceId
+        && prior.environmentLeaseId === sourceRequirements.identity.environmentLeaseId
+        && prior.normalizedSessionId === sourceRequirements.identity.normalizedSessionId) {
+        // A recovered session keeps its frozen policy through later warm attaches.
+        const selected = runnerProviderLaunchRequirements(this.options, desired, {}, runtimeContext, instructions);
+        const settings = { ...priorRequirements.settings };
+        for (const key of Object.keys({ ...settings, ...selected.settings }) as Array<keyof RunnerProviderLaunchRequirements["settings"]>) {
+          if (this.options[key] !== undefined) Object.assign(settings, { [key]: selected.settings[key] });
+        }
+        recordedRequirements = { ...priorRequirements, identity: desired, runtimeContext, instructions };
+        if (!runnerLaunchSettingsMatch(recordedRequirements, settings)) {
+          throw new Error("native_runner_recovery_launch_policy_changed");
+        }
+      }
+      attachLaunchRequirements = this.#buildOwnedProviderRequirements(
+        runAttachTemplate, desired, runtimeContext, instructions, recordedRequirements,
+      );
+    }
+    let registration: ControlPlaneRegistration | null = null;
+    let preparedLaunchResult: PromiseSettledResult<PreparedRunnerProviderLaunch> | undefined;
+    if (this.options.controlPlaneRegistration && attachLaunchRequirements) {
+      const [registrationResult, prepareResult] = await Promise.allSettled([
+        measureAttachStep("runner.attach.registration", () => this.#registerControlPlane(core, desired)),
+        measureAttachStep("runner.attach.prepare_provider", () => this.#prepareOwnedProviderLaunch(attachLaunchRequirements!)),
+      ]);
+      if (registrationResult.status === "rejected") {
+        throw registrationResult.reason;
+      }
+      registration = registrationResult.value;
+      preparedLaunchResult = prepareResult;
+    } else if (this.options.controlPlaneRegistration) {
+      registration = await measureAttachStep("runner.attach.registration", () => this.#registerControlPlane(core, desired));
+    } else if (attachLaunchRequirements) {
+      const prepared = await measureAttachStep("runner.attach.prepare_provider", () => this.#prepareOwnedProviderLaunch(attachLaunchRequirements!));
+      preparedLaunchResult = { status: "fulfilled", value: prepared };
+    }
     const previousRelease = this.#controlPlaneRelease;
     const previousCheckpoint = this.#controlPlaneCheckpoint;
     const previousReleaseState: { promise: Promise<unknown> | null; done: boolean } = {
@@ -5564,6 +5630,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     let activationStarted = false;
     try {
       this.#assertStartupOpen();
+      if (attachLaunchRequirements) {
+        if (preparedLaunchResult?.status === "rejected") {
+          throw preparedLaunchResult.reason;
+        }
+        if (preparedLaunchResult?.status === "fulfilled") {
+          this.#commitPreparedOwnedProvider(runAttachTemplate, desired, attachLaunchRequirements, preparedLaunchResult.value);
+        }
+      }
       const connection: RunnerProcessConnection =
         registration?.connection ??
         (registration?.connectUrl
@@ -5573,56 +5647,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         .update(`${prior.runId}:${desired.runId}:${desired.turnId}`)
         .digest("hex")
         .slice(0, 32)}`;
-      const stagedCandidate = inspectStagedRunAttachment(core.store.state);
-      const staged = stagedCandidate && recoveryIdentityMatches(stagedCandidate.targetIdentity, desired) ? stagedCandidate : undefined;
-      const runAttachTemplate = staged ? structuredClone(staged.runAttachTemplate) : this.#runAttachTemplate
-        ? retargetRunAttachPayload(
-            this.#runAttachTemplate,
-            desired,
-            this.#authorizedTools,
-            // A retained transport's options belong to its first run.
-            input.completionContract ?? this.options.resumeCompletionContract,
-            currentRunGrant?.runtimeContext,
-            currentRunGrant ? { text: currentRunGrant.instructions, context: currentRunGrant.runtimeContext } : undefined,
-          )
-        : rotatedRunAttachPayload(
-            core.store.state,
-            desired,
-            this.#authorizedTools,
-            // A retained transport's options belong to its first run.
-            input.completionContract ?? this.options.resumeCompletionContract,
-            currentRunGrant?.runtimeContext,
-            currentRunGrant ? { text: currentRunGrant.instructions, context: currentRunGrant.runtimeContext } : undefined,
-          );
-      if (this.options.prepareLaunch && !staged) {
-        const priorProvider = record(runAttachTemplate.provider);
-        const sourceRequirements = this.options.recoveryLaunch?.requirements;
-        const priorRequirements = new RunnerLaunchPreparationStore(this.#root).load(prior)?.requirements
-          ?? (sourceRequirements && recoveryIdentityMatches(sourceRequirements.identity, prior) ? sourceRequirements : undefined);
-        const runtimeContext = currentRunGrant ? currentRunGrant.runtimeContext : priorRequirements?.runtimeContext
-          ?? priorProvider.runtimeContext as NativeRuntimeContextSnapshot | null;
-        const instructions = currentRunGrant?.instructions ?? priorRequirements?.instructions ?? String(priorProvider.instructions ?? "");
-        let recordedRequirements: RunnerProviderLaunchRequirements | undefined;
-        if (sourceRequirements && priorRequirements
-          && priorRequirements.provider === sourceRequirements.provider
-          && prior.runnerInstanceId === sourceRequirements.identity.runnerInstanceId
-          && prior.environmentLeaseId === sourceRequirements.identity.environmentLeaseId
-          && prior.normalizedSessionId === sourceRequirements.identity.normalizedSessionId) {
-          // A recovered session keeps its frozen policy through later warm attaches.
-          const selected = runnerProviderLaunchRequirements(this.options, desired, {}, runtimeContext, instructions);
-          const settings = { ...priorRequirements.settings };
-          for (const key of Object.keys({ ...settings, ...selected.settings }) as Array<keyof RunnerProviderLaunchRequirements["settings"]>) {
-            if (this.options[key] !== undefined) Object.assign(settings, { [key]: selected.settings[key] });
-          }
-          recordedRequirements = { ...priorRequirements, identity: desired, runtimeContext, instructions };
-          if (!runnerLaunchSettingsMatch(recordedRequirements, settings)) {
-            throw new Error("native_runner_recovery_launch_policy_changed");
-          }
-        }
-        await measureAttachStep("runner.attach.prepare_provider", () =>
-          this.#prepareOwnedProvider(runAttachTemplate, desired, runtimeContext, instructions, undefined, recordedRequirements),
-        );
-      }
       this.#assertStartupOpen();
       this.#runAttachTemplate = structuredClone(runAttachTemplate);
       if (!staged && (this.options.provider ?? "codex") === "codex" && !this.options.prepareLaunch && this.options.onStagedRunAttachment) {
@@ -6709,12 +6733,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
   }
 
-  async #prepareOwnedProvider(
+  #buildOwnedProviderRequirements(
     template: Record<string, unknown>, identity: DurableRecoveryIdentity,
     runtimeContext: NativeRuntimeContextSnapshot | null, instructions: string,
-    recovery?: PreparedRunnerProviderLaunch,
     recordedRequirements?: RunnerProviderLaunchRequirements,
-  ): Promise<PreparedRunnerProviderLaunch> {
+  ): RunnerProviderLaunchRequirements {
     const prior = record(template.provider);
     const requirements = recordedRequirements ?? runnerProviderLaunchRequirements(this.options, identity, {
       model: prior.model, approvalPolicy: prior.approvalPolicy,
@@ -6727,11 +6750,26 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       || commandDigest(requirements.identity) !== commandDigest(identity)) {
       throw new Error("runner_launch_recovery_requirements_unavailable");
     }
+    return requirements;
+  }
+
+  async #prepareOwnedProviderLaunch(
+    requirements: RunnerProviderLaunchRequirements,
+    recovery?: PreparedRunnerProviderLaunch,
+  ): Promise<PreparedRunnerProviderLaunch> {
     this.#assertStartupOpen();
     const prepared = await this.options.prepareLaunch!(requirements, recovery);
     validatePreparedRunnerLaunch(requirements, prepared);
-    this.#recordPreparedWorkingDirectory(prepared);
     this.#assertStartupOpen();
+    return prepared;
+  }
+
+  #commitPreparedOwnedProvider(
+    template: Record<string, unknown>, identity: DurableRecoveryIdentity,
+    requirements: RunnerProviderLaunchRequirements,
+    prepared: PreparedRunnerProviderLaunch,
+  ): PreparedRunnerProviderLaunch {
+    this.#recordPreparedWorkingDirectory(prepared);
     template.provider = prepared.provider;
     const sourceLaunch = this.options.recoveryLaunch
       && recoveryIdentityMatches(identity, this.options.recoveryLaunch.requirements.identity);
@@ -6740,6 +6778,19 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#core!.persistPreparedLaunchConfiguration(identity, prepared.configurationId);
     }
     return prepared;
+  }
+
+  async #prepareOwnedProvider(
+    template: Record<string, unknown>, identity: DurableRecoveryIdentity,
+    runtimeContext: NativeRuntimeContextSnapshot | null, instructions: string,
+    recovery?: PreparedRunnerProviderLaunch,
+    recordedRequirements?: RunnerProviderLaunchRequirements,
+  ): Promise<PreparedRunnerProviderLaunch> {
+    const requirements = this.#buildOwnedProviderRequirements(
+      template, identity, runtimeContext, instructions, recordedRequirements,
+    );
+    const prepared = await this.#prepareOwnedProviderLaunch(requirements, recovery);
+    return this.#commitPreparedOwnedProvider(template, identity, requirements, prepared);
   }
 
   // The prepared launch is the only source of the provider directory. Core
