@@ -2,9 +2,12 @@ import path from "node:path";
 import * as p from "@clack/prompts";
 import pc from "picocolors";
 import { formatDatabaseBackupResult, runDatabaseBackup } from "@paperclipai/db";
+import { readRunningPostmasterPort } from "@paperclipai/db/migration-runtime";
 import {
   expandHomePrefix,
   resolveDefaultBackupDir,
+  resolveDefaultEmbeddedPostgresDir,
+  resolveHomeAwarePath,
   resolvePaperclipInstanceId,
 } from "../config/home.js";
 import { readConfig, resolveConfigPath } from "../config/store.js";
@@ -18,7 +21,7 @@ type DbBackupOptions = {
   json?: boolean;
 };
 
-function resolveConnectionString(configPath?: string): { value: string; source: string } {
+export async function resolveConnectionString(configPath?: string): Promise<{ value: string; source: string }> {
   const envUrl = process.env.DATABASE_URL?.trim();
   if (envUrl) return { value: envUrl, source: "DATABASE_URL" };
 
@@ -27,7 +30,10 @@ function resolveConnectionString(configPath?: string): { value: string; source: 
     return { value: config.database.connectionString.trim(), source: "config.database.connectionString" };
   }
 
-  const port = config?.database.embeddedPostgresPort ?? 54329;
+  const livePort = await readRunningPostmasterPort(
+    resolveHomeAwarePath(config?.database.embeddedPostgresDataDir ?? resolveDefaultEmbeddedPostgresDir()),
+  );
+  const port = livePort ?? config?.database.embeddedPostgresPort ?? 54329;
   return {
     value: `postgres://paperclip:paperclip@127.0.0.1:${port}/paperclip`,
     source: `embedded-postgres@${port}`,
@@ -52,7 +58,7 @@ export async function dbBackupCommand(opts: DbBackupOptions): Promise<void> {
 
   const configPath = resolveConfigPath(opts.config);
   const config = readConfig(opts.config);
-  const connection = resolveConnectionString(opts.config);
+  const connection = await resolveConnectionString(opts.config);
   const defaultDir = resolveDefaultBackupDir(resolvePaperclipInstanceId());
   const configuredDir = opts.dir?.trim() || config?.database.backup.dir || defaultDir;
   const backupDir = resolveBackupDir(configuredDir);

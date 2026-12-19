@@ -30,6 +30,12 @@ pnpm paperclipai db:backup
 pnpm db:backup
 ```
 
+With embedded PostgreSQL, the server uses another port when the configured port
+is busy. `db:backup` and `auth bootstrap-ceo` read the running port from
+`postmaster.pid` in the embedded data directory. If that file is missing, or its
+process is not running, they use the configured port. If the database on the
+recorded port uses another data directory, they stop with an error.
+
 Environment overrides:
 
 - `PAPERCLIP_DB_BACKUP_ENABLED=true|false`
