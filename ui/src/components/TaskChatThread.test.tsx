@@ -7838,3 +7838,34 @@ it("skips tail-only deferral only when restoring an actually saved reading posit
     rafSpy.mockRestore();
   }
 });
+
+it.each([true, false])("deletes the viewer's own sent message after confirmation (streamlined=%s)", async (streamlined) => {
+  streamlinedState.enabled = streamlined;
+  const onDeleteComment = vi.fn();
+  const human = (id: string, authorUserId: string, body: string) => ({
+    id, companyId: "company", issueId: "issue", authorType: "user" as const, authorAgentId: null, authorUserId,
+    body, presentation: null, metadata: null,
+    createdAt: new Date("2026-12-18T19:50:26Z"), updatedAt: new Date("2026-12-18T19:50:26Z"),
+  });
+  render(
+    <TaskChatThread
+      comments={[human("mine", "board", "My sent message"), human("theirs", "teammate", "A teammate's message")]}
+      currentUserId="board"
+      onDeleteComment={onDeleteComment}
+      onAdd={async () => {}}
+    />,
+  );
+  const deleteButtonIn = (text: string) => Array.from(container.querySelectorAll('[data-conversation-message="human"]'))
+    .find((message) => message.textContent?.includes(text))
+    ?.querySelector<HTMLButtonElement>('button[aria-label="Delete comment"]') ?? null;
+  expect(deleteButtonIn("A teammate's message")).toBeNull();
+  const deleteButton = deleteButtonIn("My sent message");
+  expect(deleteButton).not.toBeNull();
+  act(() => deleteButton!.click());
+  expect(onDeleteComment).not.toHaveBeenCalled();
+  const confirm = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'))
+    .find((button) => button.textContent === "Delete comment");
+  expect(confirm).toBeDefined();
+  await act(async () => confirm!.click());
+  expect(onDeleteComment).toHaveBeenCalledWith("mine");
+});

@@ -82,7 +82,8 @@ interface TaskChatBubbleProps {
    * copy · 👍 · 👎 controls for an agent bubble's footer line (PAP-413).
    * Rendered here only for a runless reply (leading the bare timestamp); when
    * an attached turn is present it owns these via its `leading` slot instead,
-   * so this bubble skips them. Human/system bubbles pass nothing.
+   * so this bubble skips them. The viewer's own sent messages pass copy and
+   * delete; other human and system bubbles pass nothing.
    */
   actions?: ReactNode;
   attachments?: IssueAttachment[];
@@ -502,7 +503,7 @@ function TaskChatBubbleContent({
       ) : isOwnMessage ? (
         <div className="group/message-toolbar flex items-center gap-1">
           <div className="transition-opacity motion-reduce:transition-none sm:opacity-0 sm:group-hover/message-toolbar:opacity-100 sm:group-focus-within/message-toolbar:opacity-100 pointer-coarse:opacity-100">
-            <TaskChatBubbleActions copyText={item.text} />
+            {actions ?? <TaskChatBubbleActions copyText={item.text} />}
           </div>
           <span className="px-1 text-(length:--text-micro) text-muted-foreground">
             {footerLine}
