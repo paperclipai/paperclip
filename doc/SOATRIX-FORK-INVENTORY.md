@@ -83,6 +83,12 @@ remove its entries here in the same commit and say why in the PR.
   wakes respect an active Board escalation (`f5cde06a7`, `b9750ca4d`). Tests:
   `heartbeat-stale-queue-invalidation.test.ts`,
   `heartbeat-issue-liveness-escalation.test.ts`.
+- A hard crash or container replacement can leave a legacy run `running` with
+  `process_detached` forever when its controller boot is gone and its child's
+  process proof is unprovable due to a different container / PID namespace. The
+  reaper now treats that child as gone and finishes the run as `process_lost`
+  with `controllerReplaced`, so the restart lane requeues the task. Tests:
+  `recovery-stale-issue-lock-sweep.test.ts`.
 
 ### Authorization and chat provenance
 - A continued ancestor's message from another task withholds chat tools without

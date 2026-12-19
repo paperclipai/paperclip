@@ -1291,6 +1291,34 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
     expect(run.error).toMatch(/cannot prove child pid .* stopped .*stop the run/);
   });
 
+  // SOAA-107: when the controller of another boot is proven gone and the
+  // recorded child's process proof is unprovable only because it lived in a
+  // different container / PID namespace, the child cannot still be running
+  // here. Finish the run as process_lost with controllerReplaced so the
+  // restart lane requeues the task, instead of holding process_detached forever.
+  it("releases a legacy run whose controller-of-another-boot is gone and child is in a different PID space", async () => {
+    const { runningRunId } = await seed();
+    const otherBoot = randomUUID();
+    await db.update(heartbeatRuns).set({
+      runtimeMode: "legacy",
+      controllerBootId: otherBoot,
+      controllerProcess: {
+        bootId: otherBoot,
+        pid: 2_000_000_000,
+        hostHash: currentProcessSpaceHash(),
+        processStartedAt: null,
+      },
+      processPid: 2_000_000_001,
+      processHostHash: "another-container-pid-space",
+      controllerLeaseExpiresAt: new Date(Date.now() - 60_000),
+      updatedAt: new Date(Date.now() - 10 * 60_000),
+    }).where(eq(heartbeatRuns.id, runningRunId));
+    await heartbeatService(db).reapOrphanedRuns({ staleThresholdMs: 5 * 60_000 });
+    const [run] = await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode })
+      .from(heartbeatRuns).where(eq(heartbeatRuns.id, runningRunId));
+    expect(run).toEqual({ status: "failed", errorCode: "process_lost" });
+  });
+
   it("still clears the lock when the audit write fails after terminalization", async () => {
     const { companyId, agentId, runningRunId } = await seed();
     // The run recorded a pid that never maps to a live process, so the sweep

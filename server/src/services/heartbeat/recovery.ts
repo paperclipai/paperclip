@@ -2835,6 +2835,16 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         checksPersistedChildLiveness &&
         !!run.processGroupId &&
         isProcessGroupAlive(run.processGroupId);
+      // A controller of another boot is proven gone: its recorded child lived in
+      // a different container / PID namespace and cannot still be running on
+      // this server. An unprovable child proof for that reason never releases
+      // the run by itself, but with the controller gone the child is gone too —
+      // fall through to process_lost with controllerReplaced (restart lane)
+      // instead of holding process_detached forever.
+      const childGoneWithController = legacyControllerGone && legacyProcessProof?.verdict === "unprovable"
+        && (legacyProcessProof.reason === "different_process_space"
+          || legacyProcessProof.reason === "different_host"
+          || legacyProcessProof.reason === "unknown_process_space");
       if (
         (nativeRun ? processPidAlive || processGroupAlive : legacyProcessProof?.verdict === "alive") &&
         readHotRestartAdoptionMetadata(parseObject(run.resultJson))
@@ -2842,7 +2852,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         scope.onDeferredDeadline?.(Date.now() + 30_000);
         continue;
       }
-      if (processPidAlive || processGroupAlive) {
+      if ((processPidAlive || processGroupAlive) && !childGoneWithController) {
         if (run.errorCode !== DETACHED_PROCESS_ERROR_CODE) {
           const detachedMessage = legacyProcessProof?.verdict === "unprovable"
             ? `Lost in-memory process handle, and cannot prove child pid ${run.processPid ?? run.processGroupId} stopped (${legacyProcessProof.reason}); stop the run to release it`
