@@ -321,6 +321,7 @@ impl AcpxSidecarTransport {
                     "PAPERCLIP_GITHUB_BRIDGE_TOKEN",
                 ]);
             }
+            keys.push("PAPERCLIP_RUNNER_LOCAL_SANDBOX");
             keys.extend_from_slice(&[
                 // Launcher/controller-owned helper paths; credentials stay behind the broker.
                 "BASH_ENV",
