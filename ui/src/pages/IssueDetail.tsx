@@ -8184,7 +8184,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       {streamlinedTaskDetailEnabled ? (
         <div
           className={cn(
-            "flex min-w-0 items-start gap-2 md:items-center md:pr-8",
+            "flex min-w-0 items-start gap-2 md:items-center",
+            canArchiveFromInbox ? "md:pr-14" : "md:pr-8",
             !(isMobile && isFromInbox) ? "pr-16" : "pr-8",
           )}
         >
@@ -8493,6 +8494,22 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               title="Properties"
             >
               <SlidersHorizontal className="h-4 w-4" />
+            </Button>
+          ) : null}
+          {streamlinedTaskDetailEnabled && canArchiveFromInbox && !showInboxToolbar ? (
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              className="shrink-0"
+              onClick={() => {
+                if (!archivePending && issue?.id)
+                  archiveFromInbox.mutate(issue.id);
+              }}
+              disabled={archivePending}
+              title="Archive from inbox"
+              aria-label="Archive from inbox"
+            >
+              <Archive className={proposedTaskHeader ? "h-3 w-3" : "h-4 w-4"} />
             </Button>
           ) : null}
           <IssuePrivacyActions
