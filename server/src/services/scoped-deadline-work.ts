@@ -10,16 +10,21 @@ const MAX_TIMEOUT_MS = 2_147_483_647;
 
 class BinaryMinHeap<T> {
   private readonly items: T[] = [];
-  constructor(private readonly isBefore: (a: T, b: T) => boolean) {}
+  constructor(
+    private readonly isBefore: (a: T, b: T) => boolean,
+    private readonly onOp?: () => void,
+  ) {}
   get size() { return this.items.length; }
   peek(): T | undefined { return this.items[0]; }
   push(item: T) {
+    this.onOp?.();
     this.items.push(item);
     this.siftUp(this.items.length - 1);
   }
   pop(): T | undefined {
     const length = this.items.length;
     if (length === 0) return undefined;
+    this.onOp?.();
     const min = this.items[0]!;
     const last = this.items.pop()!;
     if (length > 1) {
@@ -63,6 +68,165 @@ class BinaryMinHeap<T> {
     }
     this.items[i] = item;
   }
+}
+
+/** @internal Pass-local indexed admission queue for concurrent deadline checks. */
+export function createAdmissionIndex<Entry extends ScheduledEntry>(options: {
+  entries: ReadonlyMap<string, Entry>;
+  owned: ReadonlySet<string>;
+  busyKeys: Map<string, number>;
+  keysOf(entry: Entry): readonly string[];
+  readyAtOf(entry: Entry): number;
+  onHeapOp?: () => void;
+}) {
+  type AdmissionNode = { entry: Entry; keys: readonly string[] | null; at: number };
+  type ParkedBucket = { ready: BinaryMinHeap<AdmissionNode>; future: BinaryMinHeap<AdmissionNode> };
+  const compareFuture = (a: AdmissionNode, b: AdmissionNode) => a.at < b.at;
+  const compareReady = (a: AdmissionNode, b: AdmissionNode) =>
+    a.entry.dueAt !== b.entry.dueAt ? a.entry.dueAt < b.entry.dueAt : a.entry.id < b.entry.id;
+
+  let initialized = false;
+  const futureHeap = new BinaryMinHeap<AdmissionNode>(compareFuture, options.onHeapOp);
+  const readyHeap = new BinaryMinHeap<AdmissionNode>(compareReady, options.onHeapOp);
+  const blockedByKey = new Map<string, ParkedBucket>();
+
+  const nodeKeys = (node: AdmissionNode): readonly string[] => {
+    if (node.keys === null) node.keys = options.keysOf(node.entry);
+    return node.keys;
+  };
+  const firstBusyKey = (keys: readonly string[]): string | undefined => {
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]!;
+      if (options.busyKeys.has(key)) return key;
+    }
+    return undefined;
+  };
+  const insertNode = (node: AdmissionNode, now: number) => {
+    if (node.at <= now) readyHeap.push(node);
+    else futureHeap.push(node);
+  };
+  const parkOnKey = (blocker: string, node: AdmissionNode, now: number, promoteOthers: boolean) => {
+    let bucket = blockedByKey.get(blocker);
+    if (!bucket) {
+      bucket = {
+        ready: new BinaryMinHeap<AdmissionNode>(compareReady, options.onHeapOp),
+        future: new BinaryMinHeap<AdmissionNode>(compareFuture, options.onHeapOp),
+      };
+      blockedByKey.set(blocker, bucket);
+    }
+    if (node.at <= now) bucket.ready.push(node);
+    else bucket.future.push(node);
+    if (!promoteOthers) return;
+    const keys = nodeKeys(node);
+    for (let i = 0; i < keys.length; i++) {
+      const other = keys[i]!;
+      if (other !== blocker && !options.busyKeys.has(other) && blockedByKey.has(other)) {
+        promoteFromKey(other, now);
+      }
+    }
+  };
+  // Promote at most one unblocked representative per released key so shared-key
+  // contention stays O(log K) per completion instead of re-parking every waiter.
+  const promoteFromKey = (key: string, now: number) => {
+    const bucket = blockedByKey.get(key);
+    if (!bucket) return;
+    while (bucket.future.size > 0 && bucket.future.peek()!.at <= now) {
+      bucket.ready.push(bucket.future.pop()!);
+    }
+    while (bucket.ready.size > 0) {
+      const node = bucket.ready.pop()!;
+      const blocker = firstBusyKey(nodeKeys(node));
+      if (blocker !== undefined) {
+        parkOnKey(blocker, node, now, false);
+        continue;
+      }
+      readyHeap.push(node);
+      if (bucket.ready.size === 0 && bucket.future.size === 0) blockedByKey.delete(key);
+      return;
+    }
+    while (bucket.future.size > 0) {
+      const node = bucket.future.pop()!;
+      const blocker = firstBusyKey(nodeKeys(node));
+      if (blocker !== undefined) {
+        parkOnKey(blocker, node, now, false);
+        continue;
+      }
+      futureHeap.push(node);
+      if (bucket.ready.size === 0 && bucket.future.size === 0) blockedByKey.delete(key);
+      return;
+    }
+    blockedByKey.delete(key);
+  };
+  const init = (now: number) => {
+    if (initialized) return;
+    initialized = true;
+    const future: AdmissionNode[] = [];
+    const ready: AdmissionNode[] = [];
+    for (const item of options.entries.values()) {
+      if (options.owned.has(item.id)) continue;
+      const node: AdmissionNode = { entry: item, keys: null, at: options.readyAtOf(item) };
+      if (node.at <= now) ready.push(node);
+      else future.push(node);
+    }
+    futureHeap.buildFrom(future);
+    readyHeap.buildFrom(ready);
+  };
+  const enqueue = (id: string, now = Date.now()) => {
+    if (!initialized) return;
+    const item = options.entries.get(id);
+    if (!item || options.owned.has(id)) return;
+    insertNode({ entry: item, keys: null, at: options.readyAtOf(item) }, now);
+  };
+  const reserve = (keys: readonly string[]) => {
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]!;
+      options.busyKeys.set(key, (options.busyKeys.get(key) ?? 0) + 1);
+    }
+  };
+  const release = (keys: readonly string[], now?: number) => {
+    let releasedAt = now;
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]!;
+      const count = (options.busyKeys.get(key) ?? 1) - 1;
+      if (count > 0) {
+        options.busyKeys.set(key, count);
+        continue;
+      }
+      options.busyKeys.delete(key);
+      if (blockedByKey.has(key)) {
+        releasedAt ??= Date.now();
+        promoteFromKey(key, releasedAt);
+      }
+    }
+  };
+  const next = (now = Date.now()): { kind: "candidate"; candidate: Entry; keys: readonly string[] } | { kind: "wait"; wakeAt: number | null } => {
+    init(now);
+    while (futureHeap.size > 0 && futureHeap.peek()!.at <= now) {
+      readyHeap.push(futureHeap.pop()!);
+    }
+    while (readyHeap.size > 0) {
+      const node = readyHeap.pop()!;
+      const keys = nodeKeys(node);
+      const blocker = firstBusyKey(keys);
+      if (blocker !== undefined) {
+        parkOnKey(blocker, node, now, true);
+        continue;
+      }
+      return { kind: "candidate", candidate: node.entry, keys };
+    }
+    while (futureHeap.size > 0) {
+      const top = futureHeap.peek()!;
+      const blocker = firstBusyKey(nodeKeys(top));
+      if (blocker !== undefined) {
+        futureHeap.pop();
+        parkOnKey(blocker, top, now, true);
+        continue;
+      }
+      return { kind: "wait", wakeAt: top.at };
+    }
+    return { kind: "wait", wakeAt: null };
+  };
+  return { enqueue, reserve, release, next };
 }
 
 /** Coalesced scope reconstruction and fair deadline dispatch. Domain owners
@@ -308,84 +472,20 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
         // sibling nor jump ahead of it. Admission never overlaps either set.
         const owned = new Set(batch.entries.map(entry => entry.id));
         const busyKeys = new Map<string, number>();
-        type AdmissionNode = { entry: Entry; keys: readonly string[] | null; at: number };
-        let admissionInitialized = false;
-        const futureHeap = new BinaryMinHeap<AdmissionNode>((a, b) => a.at < b.at);
-        const readyHeap = new BinaryMinHeap<AdmissionNode>((a, b) =>
-          a.entry.dueAt !== b.entry.dueAt ? a.entry.dueAt < b.entry.dueAt : a.entry.id < b.entry.id);
-        const blockedByKey = new Map<string, AdmissionNode[]>();
         const lastChecked = new Map<string, number>();
         const spacing = options.minimumPassIntervalMs ?? 1000;
-        const readyAtOf = (item: Entry) => Math.max(
-          item.dueAt,
-          failures.get(item.id)?.retryAt ?? 0,
-          (lastChecked.get(item.id) ?? -Infinity) + spacing,
-        );
-        const nodeKeys = (node: AdmissionNode): readonly string[] => {
-          if (node.keys === null) node.keys = keysOf(node.entry);
-          return node.keys;
-        };
-        const firstBusyKey = (keys: readonly string[]): string | undefined => {
-          for (let i = 0; i < keys.length; i++) {
-            const key = keys[i]!;
-            if (busyKeys.has(key)) return key;
-          }
-          return undefined;
-        };
-        const parkOnKey = (key: string, node: AdmissionNode) => {
-          let list = blockedByKey.get(key);
-          if (!list) { list = []; blockedByKey.set(key, list); }
-          list.push(node);
-        };
-        const insertAdmissionNode = (node: AdmissionNode, now: number) => {
-          if (node.at <= now) readyHeap.push(node);
-          else futureHeap.push(node);
-        };
-        const initAdmission = (now: number) => {
-          if (admissionInitialized) return;
-          admissionInitialized = true;
-          const future: AdmissionNode[] = [];
-          const ready: AdmissionNode[] = [];
-          for (const item of entries.values()) {
-            if (owned.has(item.id)) continue;
-            const node: AdmissionNode = { entry: item, keys: null, at: readyAtOf(item) };
-            if (node.at <= now) ready.push(node);
-            else future.push(node);
-          }
-          futureHeap.buildFrom(future);
-          readyHeap.buildFrom(ready);
-        };
-        const enqueueForAdmission = (id: string) => {
-          if (!admissionInitialized) return;
-          const item = entries.get(id);
-          if (!item || owned.has(id)) return;
-          insertAdmissionNode({ entry: item, keys: null, at: readyAtOf(item) }, Date.now());
-        };
-        const reserve = (keys: readonly string[]) => {
-          for (let i = 0; i < keys.length; i++) {
-            const key = keys[i]!;
-            busyKeys.set(key, (busyKeys.get(key) ?? 0) + 1);
-          }
-        };
-        const release = (keys: readonly string[]) => {
-          let now: number | undefined;
-          for (let i = 0; i < keys.length; i++) {
-            const key = keys[i]!;
-            const count = (busyKeys.get(key) ?? 1) - 1;
-            if (count > 0) {
-              busyKeys.set(key, count);
-              continue;
-            }
-            busyKeys.delete(key);
-            const parked = blockedByKey.get(key);
-            if (parked) {
-              blockedByKey.delete(key);
-              now ??= Date.now();
-              for (let j = 0; j < parked.length; j++) insertAdmissionNode(parked[j]!, now);
-            }
-          }
-        };
-        for (const keys of groupKeys) reserve(keys);
+        const admission = createAdmissionIndex({
+          entries,
+          owned,
+          busyKeys,
+          keysOf,
+          readyAtOf: item => Math.max(
+            item.dueAt,
+            failures.get(item.id)?.retryAt ?? 0,
+            (lastChecked.get(item.id) ?? -Infinity) + spacing,
+          ),
+        });
+        for (const keys of groupKeys) admission.reserve(keys);
         let activeChecks = 0;
         const waiters = new Set<() => void>();
         let wakeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -425,37 +525,10 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
             lastChecked.set(entry.id, Date.now());
           }
         };
-        const nextAdmission = (): { kind: "candidate"; candidate: Entry; keys: readonly string[] } | { kind: "wait"; wakeAt: number | null } => {
-          // Mid-pass settlements mark scopes dirty, but reconstruction waits for
-          // the next pass. Admission therefore relies on check() revalidating
-          // the entry against durable state, as the option requires.
-          const now = Date.now();
-          initAdmission(now);
-          while (futureHeap.size > 0 && futureHeap.peek()!.at <= now) {
-            readyHeap.push(futureHeap.pop()!);
-          }
-          while (readyHeap.size > 0) {
-            const node = readyHeap.pop()!;
-            const keys = nodeKeys(node);
-            const blocker = firstBusyKey(keys);
-            if (blocker !== undefined) {
-              parkOnKey(blocker, node);
-              continue;
-            }
-            return { kind: "candidate", candidate: node.entry, keys };
-          }
-          while (futureHeap.size > 0) {
-            const top = futureHeap.peek()!;
-            const blocker = firstBusyKey(nodeKeys(top));
-            if (blocker !== undefined) {
-              futureHeap.pop();
-              parkOnKey(blocker, top);
-              continue;
-            }
-            return { kind: "wait", wakeAt: top.at };
-          }
-          return { kind: "wait", wakeAt: null };
-        };
+        // Mid-pass settlements mark scopes dirty, but reconstruction waits for
+        // the next pass. Admission therefore relies on check() revalidating
+        // the entry against durable state, as the option requires.
+        const nextAdmission = () => admission.next();
         const waitForChange = (wakeAt: number | null) => {
           if (wakeAt !== null && wakeAt <= Date.now()) return Promise.resolve();
           return new Promise<void>(resolve => {
@@ -478,22 +551,22 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
               try {
                 for (const entry of group) {
                   if (signal.aborted || !canRun()) return;
-                  try { await checkEntry(entry); } finally { owned.delete(entry.id); enqueueForAdmission(entry.id); }
+                  try { await checkEntry(entry); } finally { owned.delete(entry.id); admission.enqueue(entry.id); }
                 }
-              } finally { activeChecks -= 1; release(groupKeys[index]!); notify(); }
+              } finally { activeChecks -= 1; admission.release(groupKeys[index]!); notify(); }
               continue;
             }
             if (!admitDueWhileActive) return;
-            const admission = nextAdmission();
-            if (admission.kind === "candidate") {
-              const { candidate, keys } = admission;
-              owned.add(candidate.id); reserve(keys);
+            const nextItem = nextAdmission();
+            if (nextItem.kind === "candidate") {
+              const { candidate, keys } = nextItem;
+              owned.add(candidate.id); admission.reserve(keys);
               activeChecks += 1;
               try { await checkEntry(candidate); } finally {
                 activeChecks -= 1;
                 owned.delete(candidate.id);
-                release(keys);
-                enqueueForAdmission(candidate.id);
+                admission.release(keys);
+                admission.enqueue(candidate.id);
                 notify();
               }
               continue;
@@ -502,7 +575,7 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
             // check still holds this pass open; otherwise the pass ends and the
             // coordinator schedules the next saved deadline as usual.
             if (activeChecks === 0) return;
-            await waitForChange(admission.wakeAt);
+            await waitForChange(nextItem.wakeAt);
           }
         };
         // With admission enabled, spare slots start too: a pass that begins with

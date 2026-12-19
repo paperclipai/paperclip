@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { installDatabaseWorkSignals } from "@paperclipai/db/work-signals";
 import { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
-import { registerScopedDeadlineWork } from "./scoped-deadline-work.js";
+import { createAdmissionIndex, registerScopedDeadlineWork } from "./scoped-deadline-work.js";
 
 function createTestOwner() {
   return installDatabaseWorkSignals({
@@ -99,15 +99,18 @@ describe("registerScopedDeadlineWork concurrent admission", () => {
     }
   });
 
-  it("does not spin when future deadlines exceed Node's 32-bit setTimeout limit", async () => {
+  it("clamps future deadlines above Node's 32-bit setTimeout limit and schedules the remainder after the boundary", async () => {
     vi.useFakeTimers();
+    const MAX_TIMEOUT_MS = 2_147_483_647;
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
     const owner = createTestOwner();
     const onError = vi.fn();
     const coordinator = createDeliveryWorkCoordinator({ owner, canRun: () => true, onError });
     try {
       const now = Date.now();
       const slow = deferred<Entry | null>();
-      const farFuture = now + 35 * 24 * 60 * 60 * 1000; // 35 days > 2^31 - 1 ms
+      const totalDelayMs = 35 * 24 * 60 * 60 * 1000; // 35 days > 2^31 - 1 ms
+      const farFuture = now + totalDelayMs;
       const entries: Entry[] = [
         { id: "slow", companyId: "c1", dueAt: now - 1000, keys: ["k:slow"] },
         ...Array.from({ length: 20 }, (_, i) => ({
@@ -118,8 +121,8 @@ describe("registerScopedDeadlineWork concurrent admission", () => {
         })),
       ];
 
-      let keyCalls = 0;
       const slowStarted = deferred();
+      const admittedFar: string[] = [];
 
       const worker = registerScopedDeadlineWork<Entry, undefined>(
         coordinator,
@@ -128,10 +131,7 @@ describe("registerScopedDeadlineWork concurrent admission", () => {
           concurrentChecks: {
             limit: 4,
             admitDueWhileActive: true,
-            key: (entry) => {
-              keyCalls += 1;
-              return entry.keys;
-            },
+            key: (entry) => entry.keys,
           },
           decodeScope: () => undefined,
           matches: () => true,
@@ -141,6 +141,7 @@ describe("registerScopedDeadlineWork concurrent admission", () => {
               slowStarted.resolve();
               return slow.promise;
             }
+            admittedFar.push(entry.id);
             return null;
           },
         },
@@ -148,18 +149,126 @@ describe("registerScopedDeadlineWork concurrent admission", () => {
       );
 
       await slowStarted.promise;
-      const callsBefore = keyCalls;
+      await Promise.resolve();
+      const admissionDelays = () =>
+        setTimeoutSpy.mock.calls.map(([, delay]) => delay).filter((d): d is number => typeof d === "number");
+
+      // The single shared admission timer is clamped to MAX_TIMEOUT_MS.
+      expect(admissionDelays()).toContain(MAX_TIMEOUT_MS);
+      const timerCallsAfterArm = setTimeoutSpy.mock.calls.length;
+
+      // Advancing 100 ms must not trigger any timer wakes or re-arms.
       await vi.advanceTimersByTimeAsync(100);
-      const callsAfter = keyCalls;
+      expect(setTimeoutSpy.mock.calls.length).toBe(timerCallsAfterArm);
+      expect(admittedFar).toEqual([]);
+
+      // Advance across the clamp boundary and verify the remaining delay is scheduled.
+      const remainingDelay = totalDelayMs - MAX_TIMEOUT_MS;
+      await vi.advanceTimersByTimeAsync(MAX_TIMEOUT_MS - 100);
+      expect(admittedFar).toEqual([]);
+      expect(admissionDelays()).toContain(remainingDelay);
+
+      // Advancing the remaining delay admits the far-future entry on schedule.
+      await vi.advanceTimersByTimeAsync(remainingDelay);
+      expect(admittedFar).toContain("far-0");
 
       slow.resolve(null);
       await worker.ready;
-
-      expect(callsAfter - callsBefore).toBe(0);
       expect(onError).not.toHaveBeenCalled();
     } finally {
+      setTimeoutSpy.mockRestore();
       await coordinator.stop();
     }
+  });
+
+  it("keeps shared-key contention O(N log N) without re-parking every waiter on each completion", () => {
+    const now = 10_000;
+    const count = 200;
+    const entries = new Map<string, Entry>();
+    for (let i = 0; i < count; i++) {
+      const id = `shared-${String(i).padStart(3, "0")}`;
+      entries.set(id, { id, companyId: "c1", dueAt: now - count + i, keys: [`issue:${i}`, "endpoint:hot"] });
+    }
+    const owned = new Set<string>();
+    const busyKeys = new Map<string, number>();
+    let heapOps = 0;
+
+    const index = createAdmissionIndex({
+      entries,
+      owned,
+      busyKeys,
+      keysOf: (entry) => entry.keys,
+      readyAtOf: (entry) => entry.dueAt,
+      onHeapOp: () => {
+        heapOps += 1;
+      },
+    });
+
+    const admittedOrder: string[] = [];
+    while (true) {
+      const first = index.next(now);
+      if (first.kind !== "candidate") break;
+      owned.add(first.candidate.id);
+      index.reserve(first.keys);
+      admittedOrder.push(first.candidate.id);
+
+      // Simulate 3 other idle workers probing while the hot endpoint key is held.
+      for (let w = 0; w < 3; w++) {
+        expect(index.next(now)).toEqual({ kind: "wait", wakeAt: null });
+      }
+
+      // Complete the entry and release its keys.
+      entries.delete(first.candidate.id);
+      owned.delete(first.candidate.id);
+      index.release(first.keys, now);
+    }
+
+    expect(admittedOrder).toHaveLength(count);
+    expect(admittedOrder[0]).toBe("shared-000");
+    expect(admittedOrder[count - 1]).toBe(`shared-${String(count - 1).padStart(3, "0")}`);
+    // Dumping all remaining waiters back into readyHeap on every release would
+    // perform ~40,000+ heap ops for 200 entries. Promoting one representative
+    // per key release keeps total heap ops linear in N (~1,000).
+    expect(heapOps).toBeLessThan(1500);
+  });
+
+  it("promotes a replacement waiter when a key representative is parked on a different busy key", () => {
+    const now = 10_000;
+    const entries = new Map<string, Entry>([
+      ["e0", { id: "e0", companyId: "c1", dueAt: now - 300, keys: ["ep:1"] }],
+      ["e1", { id: "e1", companyId: "c1", dueAt: now - 200, keys: ["ep:1", "k2"] }],
+      ["e2", { id: "e2", companyId: "c1", dueAt: now - 100, keys: ["ep:1"] }],
+    ]);
+    const owned = new Set<string>();
+    const busyKeys = new Map<string, number>();
+
+    const index = createAdmissionIndex({
+      entries,
+      owned,
+      busyKeys,
+      keysOf: (entry) => entry.keys,
+      readyAtOf: (entry) => entry.dueAt,
+    });
+
+    // e0 reserves ep:1; probing parks e1 and e2 on ep:1.
+    const a0 = index.next(now);
+    expect(a0.kind === "candidate" && a0.candidate.id).toBe("e0");
+    if (a0.kind !== "candidate") return;
+    owned.add(a0.candidate.id);
+    index.reserve(a0.keys);
+    expect(index.next(now)).toEqual({ kind: "wait", wakeAt: null });
+
+    // Release ep:1 while k2 is free: e1 is promoted to readyHeap as ep:1's representative.
+    entries.delete("e0");
+    owned.delete("e0");
+    index.release(a0.keys, now);
+
+    // Before e1 runs, another worker reserves k2.
+    index.reserve(["k2"]);
+
+    // Next admission pops e1, parks e1 on k2, and immediately promotes e2 from ep:1!
+    const a2 = index.next(now);
+    expect(a2.kind === "candidate" && a2.candidate.id).toBe("e2");
   });
 
   it("enforces multi-key mutual exclusion and unparks entries only when all blocking keys are free", async () => {
