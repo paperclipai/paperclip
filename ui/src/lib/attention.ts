@@ -356,10 +356,16 @@ export interface DeskShelf {
  * A decide-now item is only ever on the "Decide now" shelf, so the three shelves
  * are disjoint and their sizes sum to `items.length`.
  */
-export function buildDeskShelves(items: AttentionItem[], now: number): DeskShelf[] {
+export function buildDeskShelves(items: AttentionItem[], now: number, sortOrder: AttentionSortOrder = "newest"): DeskShelf[] {
+  const compareArrival = (a: AttentionItem, b: AttentionItem) => {
+    const diff = attentionArrivalTimestamp(b) - attentionArrivalTimestamp(a);
+    if (diff !== 0) return sortOrder === "oldest" ? -diff : diff;
+    return a.rank - b.rank;
+  };
   const decideNow = items
     .filter((item) => attentionIsDecideNow(item, now))
     .sort((a, b) => {
+      if (sortOrder === "oldest") return compareArrival(a, b);
       const [, aDeadline] = attentionDecideOrder(a, now);
       const [, bDeadline] = attentionDecideOrder(b, now);
       if (aDeadline !== bDeadline) return aDeadline - bDeadline;
@@ -367,11 +373,7 @@ export function buildDeskShelves(items: AttentionItem[], now: number): DeskShelf
     });
   const rest = items
     .filter((item) => !attentionIsDecideNow(item, now))
-    .sort((a, b) => {
-      const diff = attentionArrivalTimestamp(b) - attentionArrivalTimestamp(a);
-      if (diff !== 0) return diff;
-      return a.rank - b.rank;
-    });
+    .sort(compareArrival);
   const newToday = rest.filter((item) => attentionIsNewToday(item, now));
   const earlier = rest.filter((item) => !attentionIsNewToday(item, now));
 

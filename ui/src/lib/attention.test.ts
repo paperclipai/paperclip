@@ -186,6 +186,26 @@ describe("buildDeskShelves", () => {
   it("returns no shelves for an empty desk", () => {
     expect(buildDeskShelves([], NOW)).toEqual([]);
   });
+
+  it("honors oldest first within every shelf without changing shelf membership or order", () => {
+    const items = [
+      buildItem({ id: "due-new", createdAt: todayIso, decideBy: "2026-07-01" }),
+      buildItem({ id: "due-old", createdAt: earlierIso, decideBy: "today" }),
+      buildItem({ id: "today-new", createdAt: todayIso }),
+      buildItem({ id: "today-old", createdAt: "2026-07-09T02:00:00Z" }),
+      buildItem({ id: "earlier-new", createdAt: "2026-07-08T09:00:00Z" }),
+      buildItem({ id: "earlier-old", createdAt: earlierIso }),
+    ];
+
+    const shelves = buildDeskShelves(items, NOW, "oldest");
+
+    expect(shelves.map((s) => s.key)).toEqual(["desk:decide-now", "desk:new-today", "desk:earlier"]);
+    expect(shelves.map((s) => s.items.map((item) => item.id))).toEqual([
+      ["due-old", "due-new"],
+      ["today-old", "today-new"],
+      ["earlier-old", "earlier-new"],
+    ]);
+  });
 });
 
 describe("attentionIsNewToday", () => {
