@@ -10,6 +10,7 @@ import {
   isPrivateAgentObservabilityHttpRequest,
   isPrivateMuseHttpRequest,
   isPrivateDotPrincipalHttpRequest,
+  isPrivateIssueContentHttpRequest,
   isPrivateToolCallHttpRequest,
   shouldSilenceHttpSuccessLog,
 } from "./http-log-policy.js";
@@ -251,7 +252,9 @@ export function createHttpLogger(baseLogger: Logger) {
               : {}),
           };
         }
-        const toolCall = isPrivateToolCallHttpRequest(requestClassificationUrl(req));
+        const privateBody =
+          isPrivateToolCallHttpRequest(requestClassificationUrl(req)) ||
+          isPrivateIssueContentHttpRequest(req.method, requestClassificationUrl(req));
         if (ctx) {
           const secretSensitiveRoute = isSecretSensitiveHttpRequest(
             req.method,
@@ -264,14 +267,14 @@ export function createHttpLogger(baseLogger: Logger) {
             errorContext: secretSensitiveRoute
               ? { name: "Error" }
               : redactSensitive(ctx.error),
-            reqBody: toolCall ? "[REDACTED]" : redactSensitive(ctx.reqBody),
+            reqBody: privateBody ? "[REDACTED]" : redactSensitive(ctx.reqBody),
             reqParams: redactSensitive(ctx.reqParams),
-            ...(toolCall && (req as any).route?.path ? { routePath: (req as any).route.path } : {}),
+            ...(privateBody && (req as any).route?.path ? { routePath: (req as any).route.path } : {}),
           };
         }
         const props: Record<string, unknown> = {};
         const { body, params } = req as any;
-        if (toolCall) {
+        if (privateBody) {
           props.reqBody = "[REDACTED]";
         } else if (body && typeof body === "object" && Object.keys(body).length > 0) {
           props.reqBody = redactSensitive(body);
