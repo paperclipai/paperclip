@@ -1,15 +1,13 @@
 import { issueDisplayStatusSql } from "./issue-display-status.js";
 import { externalConversationStateSql } from "./slack-conversation-state.js";
-import { and, desc, eq, gte, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
   assets,
   companies,
-  documents,
   issueAttachments,
-  issueDocuments,
   issueWorkProducts,
   issues,
   projects,
@@ -23,7 +21,6 @@ import {
   ISSUE_PRIORITIES,
   ISSUE_STATUSES,
   ISSUE_DISPLAY_STATUSES,
-  SYSTEM_ISSUE_DOCUMENT_KEYS,
   type CompanyArtifact,
   type CompanySearchArtifactSummary,
   type CompanySearchCountType,
@@ -39,8 +36,8 @@ import {
 import { companyArtifactsService } from "./company-artifacts.js";
 import {
   attachmentArtifactSearchCondition,
-  documentArtifactSearchCondition,
-  probeBroadDocumentArtifactSearch,
+  countMatchingDocumentArtifacts,
+  createDocumentArtifactSearchResolver,
   workProductArtifactSearchCondition,
 } from "./company-artifact-search.js";
 import { companySearchExtractService } from "./company-search-extract.js";
@@ -732,8 +729,11 @@ export function companySearchService(db: Db) {
       const artifactContainsPattern = artifactQuery.length > 0
         ? `%${artifactQuery.replace(/[\\%_]/g, (match) => `\\${match}`)}%`
         : "__paperclip_no_match__";
-      let broadDocumentArtifactMatchPromise: Promise<boolean> | null = null;
-      const getBroadDocumentArtifactMatch = () => (broadDocumentArtifactMatchPromise ??= probeBroadDocumentArtifactSearch(db, companyId, artifactContainsPattern));
+      const resolveDocumentSearchCondition = createDocumentArtifactSearchResolver(
+        db,
+        companyId,
+        artifactContainsPattern,
+      );
 
       async function countArtifacts(filters: CompanySearchQuery = query) {
         if (options?.issueResultsOnly || !hasSearchText) return 0;
@@ -781,12 +781,13 @@ export function companySearchService(db: Db) {
           attachmentArtifactSearchCondition(companyId, artifactContainsPattern),
           ...artifactIssueConditions,
         ];
-        const [documentRows, workProductRows, attachmentRows] = await Promise.all([
-          getBroadDocumentArtifactMatch().then((broadDocumentMatch) =>
-            db.select({ count: sql<number>`count(*)::int` }).from(issueDocuments)
-              .innerJoin(documents, and(eq(issueDocuments.documentId, documents.id), eq(documents.companyId, issueDocuments.companyId)))
-              .innerJoin(issues, and(eq(issueDocuments.issueId, issues.id), eq(issues.companyId, issueDocuments.companyId)))
-              .where(and(eq(issueDocuments.companyId, companyId), eq(documents.companyId, companyId), or(isNotNull(documents.createdByAgentId), isNotNull(documents.updatedByAgentId))!, notInArray(issueDocuments.key, [...SYSTEM_ISSUE_DOCUMENT_KEYS]), documentArtifactSearchCondition(companyId, artifactContainsPattern, { broadDocumentMatch }), ...artifactIssueConditions))),
+        const [documentCount, workProductRows, attachmentRows] = await Promise.all([
+          countMatchingDocumentArtifacts(
+            db,
+            companyId,
+            resolveDocumentSearchCondition,
+            artifactIssueConditions,
+          ),
           db.select({ count: sql<number>`count(*)::int` }).from(issueWorkProducts)
             .innerJoin(issues, and(eq(issueWorkProducts.issueId, issues.id), eq(issues.companyId, issueWorkProducts.companyId)))
             .where(and(...workProductConditions)),
@@ -804,7 +805,7 @@ export function companySearchService(db: Db) {
             )
             .where(and(...attachmentConditions)),
         ]);
-        return Number(documentRows[0]?.count ?? 0)
+        return documentCount
           + Number(workProductRows[0]?.count ?? 0)
           + Number(attachmentRows[0]?.count ?? 0);
       }
@@ -839,6 +840,7 @@ export function companySearchService(db: Db) {
           issueConditions: issueFilters,
           readCondition: options?.issueReadCondition,
           includeTotalCount: true,
+          resolveDocumentSearchCondition,
         });
         const count = result.totalCount ?? result.artifacts.length;
         return { rows: result.artifacts, count };

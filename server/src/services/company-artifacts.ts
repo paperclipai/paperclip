@@ -33,9 +33,9 @@ import { sqlPositiveIntLiteral } from "../database-id-filter.js";
 import type { StorageService } from "../storage/types.js";
 import {
   attachmentArtifactSearchCondition,
+  createDocumentArtifactSearchResolver,
   dedupeWorkProductTextMatchCondition,
-  documentArtifactSearchCondition,
-  probeBroadDocumentArtifactSearch,
+  type DocumentArtifactSearchResolver,
   workProductArtifactSearchCondition,
 } from "./company-artifact-search.js";
 
@@ -612,6 +612,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
         userId?: string;
         excludeArtifactReviewDocuments?: boolean;
         includeTotalCount?: boolean;
+        resolveDocumentSearchCondition?: DocumentArtifactSearchResolver;
       } = {},
     ): Promise<CompanyArtifactsResponse & { totalCount?: number }> => {
       const query = companyArtifactsQuerySchema.parse(rawQuery);
@@ -652,9 +653,9 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
       // Always defer `documents.latest_body` TOAST reads to `hydrateArtifactPreviews`
       // so Postgres only detoasts the winning top-N page rows on both flat and grouped views.
       const deferDocumentBodies = true;
-      const broadDocumentMatchPromise = includeDocuments && q
-        ? probeBroadDocumentArtifactSearch(db, companyId, q)
-        : Promise.resolve(false);
+      const resolveDocumentSearchCondition = q
+        ? (options.resolveDocumentSearchCondition ?? createDocumentArtifactSearchResolver(db, companyId, q))
+        : undefined;
 
       const fetchDocumentRows = async (limit: number, onlyIssueIds?: string[]) => {
         if (!includeDocuments) return [];
@@ -688,9 +689,8 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
         if (onlyIssueIds) documentConditions.push(inArray(issues.id, onlyIssueIds));
         if (query.projectId) documentConditions.push(eq(issues.projectId, query.projectId));
         if (query.agentId) documentConditions.push(sql`coalesce(${createdAgent.id}, ${updatedAgent.id}) = ${query.agentId}`);
-        if (q) {
-          const broadDocumentMatch = await broadDocumentMatchPromise;
-          documentConditions.push(documentArtifactSearchCondition(companyId, q, { broadDocumentMatch }));
+        if (resolveDocumentSearchCondition) {
+          documentConditions.push(await resolveDocumentSearchCondition());
         }
 
         const baseSelect = {

@@ -1,9 +1,13 @@
-import { sql, type SQL } from "drizzle-orm";
+import { and, eq, isNotNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { assets, documents, issueAttachments, issueDocuments, issues, issueWorkProducts } from "@paperclipai/db";
+import { SYSTEM_ISSUE_DOCUMENT_KEYS } from "@paperclipai/shared";
 
-const BROAD_DOCUMENT_ARTIFACT_SAMPLE_HALF_LIMIT = 20;
-const BROAD_DOCUMENT_ARTIFACT_SAMPLE_MIN_HITS = 30;
+const BROAD_DOCUMENT_BODY_HIT_FLOOR = 40;
+const BROAD_DOCUMENT_SAMPLE_LIMIT = 24;
+const BROAD_DOCUMENT_SAMPLE_MIN_COUNT = 10;
+
+export type DocumentArtifactSearchResolver = () => Promise<SQL<boolean>>;
 
 /**
  * Shared text-search predicates for company artifacts (documents, work products,
@@ -20,11 +24,9 @@ function issueLinkedMatchArms(
   pattern: string,
   linkTable: typeof issueDocuments | typeof issueWorkProducts | typeof issueAttachments,
   linkColumn: "document_id" | "id",
-  unionOperator: "UNION" | "UNION ALL" = "UNION ALL",
 ): SQL {
   const identCol = sql.raw(`"link_ident_match"."${linkColumn}"`);
   const titleCol = sql.raw(`"link_title_match"."${linkColumn}"`);
-  const unionSql = sql.raw(unionOperator);
   return sql`SELECT ${identCol}
     FROM ${issues} AS "issue_ident_match"
     INNER JOIN ${linkTable} AS "link_ident_match"
@@ -32,7 +34,7 @@ function issueLinkedMatchArms(
       AND "link_ident_match"."company_id" = "issue_ident_match"."company_id"
     WHERE "issue_ident_match"."company_id" = ${companyId}
       AND "issue_ident_match"."identifier" ILIKE ${pattern}
-    ${unionSql}
+    UNION ALL
     SELECT ${titleCol}
     FROM ${issues} AS "issue_title_match"
     INNER JOIN ${linkTable} AS "link_title_match"
@@ -42,7 +44,15 @@ function issueLinkedMatchArms(
       AND "issue_title_match"."title" ILIKE ${pattern}`;
 }
 
-/** Sample oldest/newest documents to detect broad search terms before scanning TOASTed bodies. */
+function nonToastDocumentMatchArms(companyId: string, pattern: string): SQL {
+  return sql`SELECT "doc_title_match"."id"
+    FROM ${documents} AS "doc_title_match"
+    WHERE "doc_title_match"."company_id" = ${companyId}
+      AND "doc_title_match"."title" ILIKE ${pattern}
+    UNION ALL
+    ${issueLinkedMatchArms(companyId, pattern, issueDocuments, "document_id")}`;
+}
+
 export async function probeBroadDocumentArtifactSearch(
   db: Pick<Db, "execute">,
   companyId: string,
@@ -50,28 +60,32 @@ export async function probeBroadDocumentArtifactSearch(
 ): Promise<boolean> {
   if (typeof db?.execute !== "function") return false;
   const rows = (await db.execute(sql`
-    SELECT count(*) FILTER (
-      WHERE s.title ILIKE ${pattern} OR s.latest_body ILIKE ${pattern}
-    )::int AS matched
-    FROM (
-      (
-        SELECT body.title, body.latest_body
-        FROM ${documents} body
-        WHERE body.company_id = ${companyId}
-        ORDER BY body.created_at ASC
-        LIMIT ${sql.raw(String(BROAD_DOCUMENT_ARTIFACT_SAMPLE_HALF_LIMIT))}
-      )
-      UNION ALL
-      (
-        SELECT body.title, body.latest_body
-        FROM ${documents} body
-        WHERE body.company_id = ${companyId}
-        ORDER BY body.created_at DESC
-        LIMIT ${sql.raw(String(BROAD_DOCUMENT_ARTIFACT_SAMPLE_HALF_LIMIT))}
-      )
-    ) s
-  `)) as unknown as Array<{ matched?: number | string }> | undefined;
-  return Number(rows?.[0]?.matched ?? 0) >= BROAD_DOCUMENT_ARTIFACT_SAMPLE_MIN_HITS;
+    WITH "body_match_floor" AS (
+      SELECT 1 AS "ok"
+      FROM ${documents}
+      WHERE "company_id" = ${companyId}
+        AND "latest_body" ILIKE ${pattern}
+      LIMIT ${sql.raw(String(BROAD_DOCUMENT_BODY_HIT_FLOOR))}
+    ),
+    "sampled_ids" AS (
+      SELECT "d"."id"
+      FROM ${documents} AS "d"
+      WHERE "d"."company_id" = ${companyId}
+        AND (SELECT count(*) FROM "body_match_floor") >= ${sql.raw(String(BROAD_DOCUMENT_BODY_HIT_FLOOR))}
+      ORDER BY hashtext("d"."id"::text)
+      LIMIT ${sql.raw(String(BROAD_DOCUMENT_SAMPLE_LIMIT))}
+    )
+    SELECT
+      count(*) FILTER (WHERE "doc"."latest_body" ILIKE ${pattern})::int AS "matched",
+      count(*)::int AS "sampled"
+    FROM "sampled_ids" AS "s"
+    INNER JOIN ${documents} AS "doc"
+      ON "doc"."id" = "s"."id"
+      AND "doc"."company_id" = ${companyId}
+  `)) as unknown as Array<{ matched?: number | string; sampled?: number | string }> | undefined;
+  const matched = Number(rows?.[0]?.matched ?? 0);
+  const sampled = Number(rows?.[0]?.sampled ?? 0);
+  return sampled >= BROAD_DOCUMENT_SAMPLE_MIN_COUNT && matched * 5 >= sampled * 2;
 }
 
 export function documentArtifactSearchCondition(
@@ -82,12 +96,10 @@ export function documentArtifactSearchCondition(
   if (options?.broadDocumentMatch) {
     return sql<boolean>`${issueDocuments.documentId} IN (
       WITH "non_toast_doc_hits" AS MATERIALIZED (
-        SELECT "doc_title_match"."id"
-        FROM ${documents} AS "doc_title_match"
-        WHERE "doc_title_match"."company_id" = ${companyId}
-          AND "doc_title_match"."title" ILIKE ${pattern}
-        UNION
-        ${issueLinkedMatchArms(companyId, pattern, issueDocuments, "document_id", "UNION")}
+        SELECT DISTINCT "hit"."id"
+        FROM (
+          ${nonToastDocumentMatchArms(companyId, pattern)}
+        ) AS "hit"
       ),
       "remaining_doc_candidates" AS MATERIALIZED (
         SELECT "doc_rem"."id"
@@ -95,34 +107,72 @@ export function documentArtifactSearchCondition(
         LEFT JOIN "non_toast_doc_hits" AS "h" ON "h"."id" = "doc_rem"."id"
         WHERE "doc_rem"."company_id" = ${companyId}
           AND "h"."id" IS NULL
+      ),
+      "body_checked_candidates" AS MATERIALIZED (
+        SELECT
+          "doc_body_match"."id",
+          ("doc_body_match"."latest_body" ILIKE ${pattern}) AS "body_matched"
+        FROM "remaining_doc_candidates" AS "rem"
+        INNER JOIN ${documents} AS "doc_body_match"
+          ON "doc_body_match"."id" = "rem"."id"
+          AND "doc_body_match"."company_id" = ${companyId}
       )
       SELECT "id" FROM "non_toast_doc_hits"
       UNION ALL
-      SELECT "doc_body_match"."id"
-      FROM "remaining_doc_candidates" AS "rem"
-      INNER JOIN ${documents} AS "doc_body_match"
-        ON "doc_body_match"."id" = "rem"."id"
-        AND "doc_body_match"."company_id" = ${companyId}
-      WHERE CASE
-        WHEN "rem"."id" IS NOT NULL THEN "doc_body_match"."latest_body" ILIKE ${pattern}
-        ELSE false
-      END
+      SELECT "id" FROM "body_checked_candidates" WHERE "body_matched"
     )`;
   }
   return sql<boolean>`${issueDocuments.documentId} IN (
-    SELECT "doc_title_match"."id"
-    FROM ${documents} AS "doc_title_match"
-    WHERE "doc_title_match"."company_id" = ${companyId}
-      AND "doc_title_match"."title" ILIKE ${pattern}
+    ${nonToastDocumentMatchArms(companyId, pattern)}
     UNION ALL
     SELECT "doc_body_match"."id"
     FROM ${documents} AS "doc_body_match"
     WHERE "doc_body_match"."company_id" = ${companyId}
       AND ("doc_body_match"."title" IS NULL OR "doc_body_match"."title" NOT ILIKE ${pattern})
       AND "doc_body_match"."latest_body" ILIKE ${pattern}
-    UNION ALL
-    ${issueLinkedMatchArms(companyId, pattern, issueDocuments, "document_id")}
   )`;
+}
+
+export function createDocumentArtifactSearchResolver(
+  db: Pick<Db, "execute">,
+  companyId: string,
+  pattern: string,
+): DocumentArtifactSearchResolver {
+  let conditionPromise: Promise<SQL<boolean>> | null = null;
+  return () => {
+    conditionPromise ??= probeBroadDocumentArtifactSearch(db, companyId, pattern)
+      .then((broadDocumentMatch) => documentArtifactSearchCondition(companyId, pattern, { broadDocumentMatch }));
+    return conditionPromise;
+  };
+}
+
+export async function countMatchingDocumentArtifacts(
+  db: Db,
+  companyId: string,
+  resolveSearchCondition: DocumentArtifactSearchResolver,
+  extraIssueConditions: SQL[],
+): Promise<number> {
+  const documentArtifactConditions: SQL[] = [
+    eq(issueDocuments.companyId, companyId),
+    eq(documents.companyId, companyId),
+    or(isNotNull(documents.createdByAgentId), isNotNull(documents.updatedByAgentId))!,
+    notInArray(issueDocuments.key, [...SYSTEM_ISSUE_DOCUMENT_KEYS]),
+    await resolveSearchCondition(),
+    ...extraIssueConditions,
+  ];
+  const rows = await db
+    .select({ count: sql<number>`count(*)::int` })
+    .from(issueDocuments)
+    .innerJoin(
+      documents,
+      and(eq(issueDocuments.documentId, documents.id), eq(documents.companyId, issueDocuments.companyId)),
+    )
+    .innerJoin(
+      issues,
+      and(eq(issueDocuments.issueId, issues.id), eq(issues.companyId, issueDocuments.companyId)),
+    )
+    .where(and(...documentArtifactConditions));
+  return Number(rows[0]?.count ?? 0);
 }
 
 export function workProductArtifactSearchCondition(companyId: string, pattern: string): SQL<boolean> {
