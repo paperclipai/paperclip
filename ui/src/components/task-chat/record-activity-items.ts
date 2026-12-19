@@ -549,6 +549,11 @@ function buildReadablePresentation(
   >();
   const allEntriesByDb = new Map<string, MergedRecordMutation[]>();
   const hydratedMap = new Map(hydrated.map((pair) => [pair.entry.recordId, pair]));
+  const isEntryVisibleInTable = (entry: MergedRecordMutation): boolean => {
+    const hydratedRecord = hydratedMap.get(entry.recordId)?.record;
+    if (hydratedRecord) return hydratedRecord.archivedAt == null;
+    return entry.mutation !== "archived";
+  };
 
   for (const entry of readableEntries) {
     const pair = hydratedMap.get(entry.recordId);
@@ -596,7 +601,10 @@ function buildReadablePresentation(
       ? "--status-task-done"
       : "--status-task-in_progress";
 
-    const recordIds = allEntries.map((entry) => entry.recordId).filter(isRecordUuidLike);
+    const recordIds = allEntries
+      .filter(isEntryVisibleInTable)
+      .map((entry) => entry.recordId)
+      .filter(isRecordUuidLike);
     const tableHref = buildRecordDatabaseHref(dbRef.path, {
       ids: recordIds,
       overrideFilters: recordIds.length > 0,
@@ -630,7 +638,10 @@ function buildReadablePresentation(
       const rows = pairs.map(({ entry, record }) =>
         buildTableRow(record, entry.mutation, sourceColumns, statusCol, optionsIndex),
       );
-      const recordIds = allEntries.map((entry) => entry.recordId).filter(isRecordUuidLike);
+      const recordIds = allEntries
+        .filter(isEntryVisibleInTable)
+        .map((entry) => entry.recordId)
+        .filter(isRecordUuidLike);
       return {
         id: dbId,
         database: dbRef,

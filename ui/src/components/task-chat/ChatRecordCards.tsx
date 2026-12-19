@@ -230,7 +230,10 @@ export function CreatedRecordsTableCard({
   const resolvedHeadline =
     headline ?? `Created ${totalCreated} ${database.name.toLowerCase()}`;
   const resolvedChip = chipLabel ?? `+${totalCreated} created`;
-  const rowUuidIds = rows.map((row) => row.id).filter(isRecordUuidLike);
+  const rowUuidIds = rows
+    .filter((row) => row.mutation !== "archived")
+    .map((row) => row.id)
+    .filter(isRecordUuidLike);
   const resolvedTableHref =
     tableHref ??
     (rowUuidIds.length > 0

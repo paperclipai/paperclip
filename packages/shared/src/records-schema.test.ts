@@ -4,6 +4,7 @@ import {
   createInMemoryPaperclipBackend,
   paperclip,
 } from "./sdk/index.js";
+import { matchesMemoryRecordClause } from "./sdk/records.js";
 import {
   canonicalizeRecordViewFilters,
   computeRecordNaturalKeyHash,
@@ -11,10 +12,12 @@ import {
   deriveRecordDatabaseJsonSchema,
   findRecordDatabasePathCollision,
   flattenRecordDatabaseFolders,
+  isRecordIdFilterField,
   mergeNormalizedRecordValues,
   normalizeRecordPropertiesInput,
   projectRecordPropertiesOutput,
   projectRecordViewFilters,
+  resolveBuiltinRecordIdFilterField,
   sha256Hex,
   type RecordSchemaColumnLike,
 } from "./records-schema.js";
@@ -1297,5 +1300,123 @@ describe("@paperclipai/shared/sdk board.records", () => {
       { field: "id", operator: "eq", value: "INV-001" },
       { field: "recordId", operator: "eq", value: id1 },
     ]);
+
+    // Custom column keyed `recordid` must not be hijacked by camelCase `recordId` filters
+    const customRecordidCol: RecordSchemaColumnLike = {
+      id: "00000000-0000-0000-0000-000000000998",
+      key: "recordid",
+      name: "Legacy Record ID",
+      kind: "text",
+      config: null,
+      required: false,
+    };
+    expect(isRecordIdFilterField("recordId", [customRecordidCol])).toBe(false);
+    expect(isRecordIdFilterField("record_id", [customRecordidCol])).toBe(true);
+    expect(resolveBuiltinRecordIdFilterField([customRecordidCol])).toBe("record_id");
+    expect(
+      canonicalizeRecordViewFilters(
+        [
+          { field: "recordId", operator: "eq", value: "LEG-01" },
+          { field: "id", operator: "eq", value: id1 },
+        ],
+        [customRecordidCol],
+      ),
+    ).toEqual({
+      ok: true,
+      filters: [
+        { field: customRecordidCol.id, operator: "eq", value: "LEG-01" },
+        { field: "record_id", operator: "eq", value: id1 },
+      ],
+    });
+
+    // In-memory SDK matcher parity for eq, neq, in, not_in, and custom column shadowing
+    const memRec = {
+      id: id1,
+      companyId: "co-1",
+      databaseId: "db-1",
+      databasePath: "items",
+      recordKey: null,
+      title: "Item 1",
+      values: { [customRecordidCol.id]: "LEG-01" },
+      properties: { recordid: "LEG-01" },
+      generation: 1,
+      position: 0,
+      archivedAt: null,
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    } as unknown as Parameters<typeof matchesMemoryRecordClause>[0];
+
+    expect(
+      matchesMemoryRecordClause(memRec, [], {
+        field: "recordId",
+        operator: "eq",
+        value: ` ${id1.toUpperCase()} `,
+      }),
+    ).toBe(true);
+    expect(
+      matchesMemoryRecordClause(memRec, [], {
+        field: "recordId",
+        operator: "eq",
+        value: "not-a-uuid",
+      }),
+    ).toBe(false);
+    expect(
+      matchesMemoryRecordClause(memRec, [], {
+        field: "recordId",
+        operator: "neq",
+        value: id2,
+      }),
+    ).toBe(true);
+    expect(
+      matchesMemoryRecordClause(memRec, [], {
+        field: "recordId",
+        operator: "neq",
+        value: id1.toUpperCase(),
+      }),
+    ).toBe(false);
+    expect(
+      matchesMemoryRecordClause(memRec, [], {
+        field: "id",
+        operator: "in",
+        value: [id1.toUpperCase(), id2],
+      }),
+    ).toBe(true);
+    expect(
+      matchesMemoryRecordClause(memRec, [], {
+        field: "id",
+        operator: "not_in",
+        value: [id2],
+      }),
+    ).toBe(true);
+    expect(
+      matchesMemoryRecordClause(memRec, [], {
+        field: "id",
+        operator: "not_in",
+        value: [id1.toUpperCase()],
+      }),
+    ).toBe(false);
+    expect(
+      matchesMemoryRecordClause(
+        memRec,
+        [
+          {
+            ...customRecordidCol,
+            required: false,
+            companyId: "co-1",
+            databaseId: "db-1",
+            description: null,
+            position: 0,
+            config: {},
+            relationTargetDatabaseId: null,
+            pairedColumnId: null,
+            isCanonicalEdgeOwner: false,
+            archivedAt: null,
+            createdAt: "2026-12-01T00:00:00.000Z",
+            updatedAt: "2026-12-01T00:00:00.000Z",
+          },
+        ],
+        { field: "recordid", operator: "eq", value: "LEG-01" },
+      ),
+    ).toBe(true);
   });
 });

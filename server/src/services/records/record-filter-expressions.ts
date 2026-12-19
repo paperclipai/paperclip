@@ -1,6 +1,6 @@
 import { sql, type SQL } from "drizzle-orm";
 import {
-  BUILTIN_RECORD_ID_FILTER_FIELD,
+  matchesRecordIdFilterClause,
   type RecordFilterClause,
   type RecordSelectOption,
   type RecordStatusOption,
@@ -215,7 +215,7 @@ export function buildTimestampExpressionCondition(
 
 /**
  * Evaluates a filter clause against a record's built-in UUID when the clause
- * targets the built-in record ID (and not a custom column keyed `id`).
+ * targets the built-in record ID (and not a custom column keyed `id`, `recordid`, or `record_id`).
  * Returns `null` if the clause targets a different field.
  */
 export function matchesBuiltInRecordIdFilter(
@@ -227,44 +227,10 @@ export function matchesBuiltInRecordIdFilter(
   if (!fieldKey) return null;
   const lowerField = fieldKey.toLowerCase();
   const isBuiltInRecordId =
-    fieldKey === BUILTIN_RECORD_ID_FILTER_FIELD ||
-    ((lowerField === "id" || lowerField === "recordid" || lowerField === "record_id") &&
-      !Object.prototype.hasOwnProperty.call(props, fieldKey) &&
-      !Object.prototype.hasOwnProperty.call(props, lowerField));
+    (lowerField === "id" || lowerField === "recordid" || lowerField === "record_id") &&
+    !Object.prototype.hasOwnProperty.call(props, fieldKey) &&
+    !Object.prototype.hasOwnProperty.call(props, lowerField);
 
   if (!isBuiltInRecordId) return null;
-
-  const actualId = recordId.trim().toLowerCase();
-  switch (clause.operator) {
-    case "is_empty":
-      return false;
-    case "is_not_empty":
-      return true;
-    case "eq": {
-      if (clause.value === null) return false;
-      const target = String(clause.value ?? "").trim().toLowerCase();
-      return isUuid(target) && actualId === target;
-    }
-    case "neq": {
-      if (clause.value === null) return true;
-      const target = String(clause.value ?? "").trim().toLowerCase();
-      return !isUuid(target) || actualId !== target;
-    }
-    case "in": {
-      if (!Array.isArray(clause.value)) return false;
-      return clause.value.some((v) => {
-        const target = String(v ?? "").trim().toLowerCase();
-        return isUuid(target) && actualId === target;
-      });
-    }
-    case "not_in": {
-      if (!Array.isArray(clause.value)) return true;
-      return !clause.value.some((v) => {
-        const target = String(v ?? "").trim().toLowerCase();
-        return isUuid(target) && actualId === target;
-      });
-    }
-    default:
-      return false;
-  }
+  return matchesRecordIdFilterClause(recordId, clause);
 }

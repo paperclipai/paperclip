@@ -435,6 +435,39 @@ describeEmbeddedPostgres("records-query Wave 2 overlap and auth-before-data", ()
     );
     expect(byRecordIdUpper.records.map((r) => r.id)).toEqual([first!.id]);
 
+    const byNeq = await queryRecords(
+      db,
+      companyId,
+      "items",
+      {
+        filters: [{ field: "recordId", operator: "neq", value: first!.id }],
+        sorts: [],
+        includeBody: false,
+        includeArchived: false,
+        limit: 10,
+      },
+      openActor,
+    );
+    expect(byNeq.records.map((r) => r.id)).not.toContain(first!.id);
+    expect(byNeq.records.length).toBe(all.records.length - 1);
+
+    const byNotIn = await queryRecords(
+      db,
+      companyId,
+      "items",
+      {
+        filters: [{ field: "recordId", operator: "not_in", value: [first!.id, second!.id] }],
+        sorts: [],
+        includeBody: false,
+        includeArchived: false,
+        limit: 10,
+      },
+      openActor,
+    );
+    expect(byNotIn.records.map((r) => r.id)).not.toContain(first!.id);
+    expect(byNotIn.records.map((r) => r.id)).not.toContain(second!.id);
+    expect(byNotIn.records.length).toBe(all.records.length - 2);
+
     await expect(
       queryRecords(
         db,
@@ -506,6 +539,32 @@ describeEmbeddedPostgres("records-query Wave 2 overlap and auth-before-data", ()
     expect(
       matchesFilterClause(viewWithCustomId, {
         field: "recordId",
+        operator: "eq",
+        value: id1.toUpperCase(),
+      }),
+    ).toBe(true);
+
+    const viewWithCustomRecordid = {
+      ...baseView,
+      props: { recordid: "LEG-01" },
+    };
+    expect(
+      matchesFilterClause(viewWithCustomRecordid, {
+        field: "recordid",
+        operator: "eq",
+        value: "LEG-01",
+      }),
+    ).toBe(true);
+    expect(
+      matchesFilterClause(viewWithCustomRecordid, {
+        field: "recordId",
+        operator: "eq",
+        value: id1,
+      }),
+    ).toBe(false);
+    expect(
+      matchesFilterClause(viewWithCustomRecordid, {
+        field: "record_id",
         operator: "eq",
         value: id1.toUpperCase(),
       }),

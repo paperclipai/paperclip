@@ -568,6 +568,43 @@ describe("ChatRecordCards", () => {
     expect(breadcrumbLink?.getAttribute("href")).toBe(DB.href);
   });
 
+  it("excludes archived rows from fallback Open table link and falls back to unfiltered table for archive-only rows", () => {
+    const activeId = "11111111-1111-4111-8111-111111111111";
+    const archivedId = "22222222-2222-4222-8222-222222222222";
+    const mixedEl = mount(
+      <CreatedRecordsTableCard
+        database={DB}
+        columns={COLUMNS}
+        rows={[
+          { ...ROWS[0]!, id: activeId, mutation: "updated", href: `/records/item/${activeId}` },
+          { ...ROWS[1]!, id: archivedId, mutation: "archived", href: `/records/item/${archivedId}` },
+        ]}
+        totalCreated={2}
+      />,
+    );
+    const mixedOpenTable = Array.from(mixedEl.querySelectorAll("a")).find((a) =>
+      a.textContent?.includes("Open table"),
+    );
+    expect(mixedOpenTable?.getAttribute("href")).toBe(
+      `/records/${DB.path}?ids=${encodeURIComponent(activeId)}&filterOverride=1`,
+    );
+
+    const archiveOnlyEl = mount(
+      <CreatedRecordsTableCard
+        database={DB}
+        columns={COLUMNS}
+        rows={[
+          { ...ROWS[0]!, id: archivedId, mutation: "archived", href: `/records/item/${archivedId}` },
+        ]}
+        totalCreated={1}
+      />,
+    );
+    const archiveOnlyOpenTable = Array.from(archiveOnlyEl.querySelectorAll("a")).find((a) =>
+      a.textContent?.includes("Open table"),
+    );
+    expect(archiveOnlyOpenTable?.getAttribute("href")).toBe(DB.href);
+  });
+
   it("opens inline records in the task side panel on unmodified click and preserves modifier clicks", () => {
     const onOpenRecord = vi.fn();
     const id1 = "11111111-1111-4111-8111-111111111111";

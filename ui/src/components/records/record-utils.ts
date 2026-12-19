@@ -3,6 +3,7 @@ import {
   BUILTIN_RECORD_ID_FILTER_FIELD,
   isRecordIdFilterField,
   RECORD_FILTER_OPERATORS,
+  resolveBuiltinRecordIdFilterField,
   type CompanyRecord,
   type RecordColumn,
   type RecordColumnConfig,
@@ -780,6 +781,21 @@ export function recordFilterClauseKey(
   return `${canonicalField}|${clause.operator}|${JSON.stringify(clause.value ?? null)}`;
 }
 
+export function normalizeUrlRecordIds(rawIds: readonly string[]): string[] {
+  const validIds: string[] = [];
+  const seenIds = new Set<string>();
+  for (const rawId of rawIds) {
+    for (const part of rawId.split(",")) {
+      const trimmed = part.trim();
+      if (!trimmed || !isRecordUuidLike(trimmed) || seenIds.has(trimmed)) continue;
+      seenIds.add(trimmed);
+      validIds.push(trimmed);
+      if (validIds.length >= MAX_URL_FILTER_RECORD_IDS) return validIds;
+    }
+  }
+  return validIds;
+}
+
 export function parseRecordFiltersFromSearchParams(
   searchParams: URLSearchParams,
   columns?: readonly RecordColumn[],
@@ -794,23 +810,13 @@ export function parseRecordFiltersFromSearchParams(
   const out: RecordFilterClause[] = [];
 
   if (rawIdValues.length > 0) {
-    const ids: string[] = [];
-    const seenIds = new Set<string>();
-    for (const raw of rawIdValues) {
-      for (const part of raw.split(",")) {
-        const trimmed = part.trim();
-        if (!trimmed || !isRecordUuidLike(trimmed) || seenIds.has(trimmed)) continue;
-        seenIds.add(trimmed);
-        ids.push(trimmed);
-        if (ids.length >= MAX_URL_FILTER_RECORD_IDS) break;
-      }
-      if (ids.length >= MAX_URL_FILTER_RECORD_IDS) break;
-    }
+    const ids = normalizeUrlRecordIds(rawIdValues);
     if (ids.length > 0) {
+      const idField = resolveBuiltinRecordIdFilterField(columns);
       const clause: RecordFilterClause =
         ids.length === 1
-          ? { field: BUILTIN_RECORD_ID_FILTER_FIELD, operator: "eq", value: ids[0]! }
-          : { field: BUILTIN_RECORD_ID_FILTER_FIELD, operator: "in", value: ids };
+          ? { field: idField, operator: "eq", value: ids[0]! }
+          : { field: idField, operator: "in", value: ids };
       seen.add(recordFilterClauseKey(clause, columns));
       out.push(clause);
     }
@@ -859,15 +865,7 @@ export function buildRecordDatabaseHref(
   if (options?.view) {
     params.set("view", options.view);
   }
-  const validIds: string[] = [];
-  const seenIds = new Set<string>();
-  for (const rawId of options?.ids ?? []) {
-    const trimmed = rawId.trim();
-    if (!trimmed || !isRecordUuidLike(trimmed) || seenIds.has(trimmed)) continue;
-    seenIds.add(trimmed);
-    validIds.push(trimmed);
-    if (validIds.length >= MAX_URL_FILTER_RECORD_IDS) break;
-  }
+  const validIds = normalizeUrlRecordIds(options?.ids ?? []);
   if (validIds.length > 0) {
     params.set(RECORD_URL_IDS_PARAM, validIds.join(","));
   }

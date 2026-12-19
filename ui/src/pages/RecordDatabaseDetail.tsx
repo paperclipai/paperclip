@@ -56,6 +56,7 @@ import {
   isRecordUuidLike,
   mergeRecordFilterClauses,
   normalizeRecordViewSettings,
+  normalizeUrlRecordIds,
   parseRecordFiltersFromSearchParams,
   persistLastRecordDatabaseView,
   readLastRecordDatabaseView,
@@ -322,11 +323,13 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
               isRecordIdFilterField(clause.field, activeColumns) &&
               (clause.operator === "eq" || clause.operator === "in")
             ) {
-              const ids = Array.isArray(clause.value)
-                ? clause.value.map((v) => String(v).trim()).filter(Boolean)
-                : clause.value !== undefined && clause.value !== null
-                  ? [String(clause.value).trim()].filter(Boolean)
-                  : [];
+              const ids = normalizeUrlRecordIds(
+                Array.isArray(clause.value)
+                  ? clause.value.map((v) => String(v))
+                  : clause.value !== undefined && clause.value !== null
+                    ? [String(clause.value)]
+                    : [],
+              );
               if (ids.length > 0) {
                 next.set(RECORD_URL_IDS_PARAM, ids.join(","));
                 wroteIdsParam = true;
