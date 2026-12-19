@@ -1,3 +1,5 @@
+import { describeSkillVersion, installSkillVersion } from "../services/native-runtime/runtime-context.js";
+import { removeRuntimeAssetTree, runtimeAssetPaths } from "../services/native-runtime/runtime-asset-retention.js";
 import { skillPackageRuntime } from "../services/skill-package-runtime.js";
 import { skillPackageWork } from "../services/skill-package-work.js";
 import * as packageCache from "../services/skill-package-cache.js";
@@ -43,7 +45,7 @@ import { skillPackageManifest, validateSkillPackageManifest, writeSkillPackageAr
   verifySkillPackageDirectory } from "../services/skill-package-files.js";
 import { skillFileBytes, skillSnapshotHash } from "../services/skill-snapshot.js";
 import { readCustomerSuccessResource } from "../services/customer-success-inspection.js";
-import { repositorySkillProjection } from "../services/skill-repository-package.js";
+import { REPOSITORY_CONTENT_DIR, repositorySkillWrapper, repositorySkillProjection } from "../services/skill-repository-package.js";
 import { hasRestorableSnapshot } from "../services/skill-version-cache.js";
 
 function toSkill(row: typeof companySkills.$inferSelect): CompanySkill {
@@ -668,6 +670,62 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     } finally { unlock(); db.$client.options.debug = debug; }
     const [saved] = await db.select().from(snapshots).where(eq(snapshots.id, row!.id));
     expect(saved!.upload).toEqual(renewed);
+  });
+
+  it("installs distinct repository entrypoints directly from a shared archive and projects only mapped files", async () => {
+    const { companyId, id, skills } = await fixture();
+    const versions = skills.map(({ version }, i) => ({ ...version,
+      repositoryWrapper: repositorySkillWrapper(version.repositorySkillPath!, files[i]) }));
+    const mapped = { ...versions[0]!, repositorySnapshotId: null, repositorySkillPath: null, repositoryWrapper: null };
+    const read = vi.spyOn(storage, "getObject");
+    const descriptions = await Promise.all([...versions, mapped].map(version => describeSkillVersion(db, version)));
+    const archives = () => read.mock.calls.filter(call => call[1].endsWith("files.tar.gz"));
+    expect(archives()).toHaveLength(0);
+    expect(new Set(descriptions.map(asset => asset.digest)).size).toBe(3);
+    const copy = vi.spyOn(fs, "copyFile");
+    try {
+      await Promise.all([...versions, mapped, versions[0]!].map(async (version, index) => {
+        const asset = await installSkillVersion(db, version);
+        expect(asset).toEqual(descriptions[index % 3]);
+        expect(await fs.readFile(path.join(asset.rootPath, "SKILL.md"), "utf8")).toBe(version.repositoryWrapper ?? files[0]!.content);
+        if (!version.repositorySnapshotId) expect(await fs.readdir(asset.rootPath)).toEqual(["SKILL.md"]);
+        else {
+          const executable = path.join(asset.rootPath, REPOSITORY_CONTENT_DIR, "shared/run.sh");
+          expect((await fs.stat(executable)).mode & 0o777).toBe(0o555);
+          expect(await fs.readFile(executable, "utf8")).toBe(files[2]!.content);
+        }
+      }));
+      expect(copy).not.toHaveBeenCalled();
+      await expect(fs.stat(skillPackagePaths(companyId, id).directory)).rejects.toMatchObject({ code: "ENOENT" });
+      read.mockClear();
+      await expect(installSkillVersion(db, mapped)).resolves.toEqual(descriptions[2]);
+      expect(archives()).toHaveLength(0);
+    } finally {
+      for (const asset of descriptions) {
+        await removeRuntimeAssetTree(asset.rootPath);
+        await fs.rm(runtimeAssetPaths(asset.digest).manifest, { force: true });
+      }
+    }
+  });
+
+  it("shares verified archive bytes only while readers hold them and rejects corruption before consumption", async () => {
+    const { companyId, id, store } = await fixture();
+    const consume = vi.fn();
+    await expect(store.withArchive(await company(), id, consume)).rejects.toThrow("unavailable");
+    const read = vi.spyOn(storage, "getObject");
+    const file = await store.withArchive(companyId, id, async archive => {
+      await expect(store.withArchive(companyId, id, async peer => {
+        expect(peer).toBe(archive);
+        throw new Error("reader interrupted");
+      })).rejects.toThrow("reader interrupted");
+      expect((await fs.stat(archive)).size).toBeGreaterThan(0);
+      return archive;
+    });
+    expect(read).toHaveBeenCalledTimes(1);
+    await expect(fs.stat(file)).rejects.toMatchObject({ code: "ENOENT" });
+    await fs.truncate(path.join(home, "objects", (await store.descriptor(companyId, id)).storage!.archiveKey), 20);
+    await expect(store.withArchive(companyId, id, consume)).rejects.toThrow("checksum mismatch");
+    expect(consume).not.toHaveBeenCalled();
   });
 
   it("restores one shared archive, then prepares a warm turn without object reads or SQL file bodies", async () => {

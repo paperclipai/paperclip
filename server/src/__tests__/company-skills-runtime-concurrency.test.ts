@@ -12,7 +12,10 @@ import { PAPERCLIP_FEEDBACK_SKILL_KEYS, PAPERCLIP_OPERATIONAL_SKILL_KEY } from "
 import { companySkillService, ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
 import { writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { withSkillVersionCacheLock } from "../services/skill-version-cache.js";
-import { materializeSelectedSkills, publishSkillVersion } from "../services/native-runtime/runtime-context.js";
+import { readAssignedSkill } from "../services/native-runtime/runner-bridge-tools.js";
+import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
+import { skillPackageStore } from "../services/skill-package-store.js";
+import { installSkillVersion, materializeSelectedSkills, publishSkillVersion } from "../services/native-runtime/runtime-context.js";
 import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
 import { withSkillActor } from "../services/skill-access.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -245,14 +248,17 @@ describeDatabase("concurrent runtime skill preparation", () => {
     const release = Promise.withResolvers<void>();
     const holder = withSkillVersionCacheLock(db, companyId, async () => { held.resolve(); await release.promise; });
     await held.promise;
+    const inspection = vi.spyOn(fs, "lstat");
     const spies = [vi.spyOn(fs, "readdir"), vi.spyOn(fs, "open"), vi.spyOn(fs, "writeFile"), vi.spyOn(fs, "mkdir"), vi.spyOn(fs, "copyFile")];
     let blocked = false;
     const timeout = setTimeout(() => { blocked = true; release.resolve(); }, 3000);
     try {
       expect(await Promise.all([prepare(), prepare()])).toEqual([cold, cold]);
       for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+      expect(inspection.mock.calls.filter(([file]) => String(file).startsWith(cold.rootPath + path.sep))).toEqual([]);
       expect(blocked).toBe(false);
     } finally {
+      inspection.mockRestore();
       for (const spy of spies) spy.mockRestore();
       clearTimeout(timeout);
       release.resolve();
@@ -264,8 +270,24 @@ describeDatabase("concurrent runtime skill preparation", () => {
     const guide = path.join(cold.rootPath, "references/guide.md");
     await fs.chmod(guide, 0o644);
     await fs.writeFile(guide, "Wrong");
+    // Warm preparation trusts the installed directory. The actual read
+    // validates the requested file and can restore only the admitted version.
     expect(await prepare()).toEqual(cold);
+    const version = (await skillPackageStore(db).version(companyId, skill.id, versionId))!;
+    const assigned = { key: skill.key, runtimeName: skill.slug, versionId, bundle: cold };
+    const context = { ...nativeRuntimeContextFixture(), skills: [assigned] };
+    const repair = vi.fn(async (_skill: unknown, relative: string) =>
+      ({ ...assigned, bundle: await installSkillVersion(db, version, cold, relative) }));
+    const read = () => readAssignedSkill(context, { skill: skill.key, path: "references/guide.md" }, repair);
+    expect(await read()).toMatchObject({ text: "Guide" });
+    expect(repair).toHaveBeenCalledOnce();
     expect(await fs.readFile(guide, "utf8")).toBe("Guide");
+    await fs.chmod(path.dirname(guide), 0o755);
+    await fs.unlink(guide);
+    await fs.chmod(path.dirname(guide), 0o555);
+    expect(await read()).toMatchObject({ text: "Guide" });
+    expect(repair).toHaveBeenCalledTimes(2);
+    expect(await fs.readFile(path.join(cold.rootPath, "SKILL.md"), "utf8")).toBe("# Before");
   });
 
   it("materializes multiple versioned skills concurrently during runtime preparation", async () => {

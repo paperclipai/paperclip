@@ -138,11 +138,24 @@ async function readFilePage(file: string, offset: number) {
     return { text: page, sha256: digest(bytes), byteSize: bytes.length, nextOffset: end < text.length ? end : null };
   } finally { await handle.close(); }
 }
-export async function readAssignedSkill(context: NativeRuntimeContextSnapshot, raw: unknown) {
+type AssignedSkill = NativeRuntimeContextSnapshot["skills"][number];
+export async function readAssignedSkill(context: NativeRuntimeContextSnapshot, raw: unknown,
+  restore?: (skill: AssignedSkill, relative: string) => Promise<AssignedSkill>) {
   const args = RUNNER_BRIDGE_SCHEMAS.get("read_assigned_skill")!.parse(raw) as { skill: string; path: string; offset: number };
   const key = resolvePaperclipSkillReference(args.skill, context.skills);
   const skill = key ? context.skills.find(entry => entry.key === key) : undefined;
   if (!skill) throw new Error("runner_skill_not_assigned");
+  try {
+    return await readPinnedFile(skill, args);
+  } catch (error) {
+    // Retry only an admitted file, once, after rechecking its version and access.
+    if (!restore || !skill.versionId || ((error as NodeJS.ErrnoException).code !== "ENOENT"
+      && !(error instanceof Error && ["runner_skill_file_digest_mismatch", "runner_skill_manifest_digest_mismatch"].includes(error.message)))) throw error;
+    return readPinnedFile(await restore(skill, args.path), args);
+  }
+}
+
+async function readPinnedFile(skill: AssignedSkill, args: { path: string; offset: number }) {
   const manifestText = await fs.readFile(path.join(path.dirname(path.dirname(skill.bundle.rootPath)), "manifests", `${skill.bundle.digest}.json`), "utf8");
   if (digest(manifestText) !== skill.bundle.manifestDigest) throw new Error("runner_skill_manifest_digest_mismatch");
   const manifest = JSON.parse(manifestText);

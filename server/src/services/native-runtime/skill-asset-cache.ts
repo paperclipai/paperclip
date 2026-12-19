@@ -1,4 +1,5 @@
-import { withRuntimeAssetUse } from "./runtime-asset-retention.js";
+import { ensureSkillCacheDirectory } from "../skill-version-cache.js";
+import { runtimeAssetPaths, withRuntimeAssetUse } from "./runtime-asset-retention.js";
 import { constants as fsConstants, type BigIntStats } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -22,8 +23,7 @@ export function preparedSkillBundle(entry: { source: string; [prepared]?: Native
 export async function preparedSkillAvailable(entry: { source: string }) {
   const bundle = preparedSkillBundle(entry);
   if (!bundle) return true;
-  return withRuntimeAssetUse(bundle.digest, async () =>
-    Boolean(await verifyCachedPublishedAsset(bundle.digest, bundle.manifestDigest)));
+  return withRuntimeAssetUse(bundle.digest, () => installedSkillAvailable(bundle));
 }
 
 export type TreeSnapshotEntry = { path: string; signature: string };
@@ -38,7 +38,8 @@ type CachedSkill = {
 
 type CachedPublishedBundle = {
   bundle: NativeRuntimeAssetReference;
-  bundleSnapshot: TreeSnapshot;
+  bundleSnapshot: TreeSnapshot | null;
+  rootSignature?: string;
   manifestSignature: string;
   fileCount: number;
 };
@@ -238,6 +239,32 @@ function evictSkillEntry(key: string) {
   entries.delete(key);
 }
 
+// The manifest is committed last, after the complete read-only directory.
+// Mutable source trees and non-skill assets still require their full snapshots.
+export async function installedSkillAvailable(bundle: NativeRuntimeAssetReference): Promise<boolean> {
+  const target = runtimeAssetPaths(bundle.digest);
+  if (bundle.rootPath !== target.bundle) return false;
+  try {
+    await Promise.all([ensureSkillCacheDirectory(path.dirname(target.bundle)), ensureSkillCacheDirectory(path.dirname(target.manifest))]);
+    const [root, manifest] = await Promise.all([
+      fs.lstat(target.bundle, { bigint: true }), fs.lstat(target.manifest, { bigint: true }),
+    ]);
+    if (!root.isDirectory() || (root.mode & 0o777n) !== 0o555n || !manifest.isFile() || (manifest.mode & 0o222n)) return false;
+    const cached = publishedBundles.get(publishedKey(bundle.digest, bundle.manifestDigest));
+    const rootSignature = dirStatSignature(root);
+    if (cached?.manifestSignature === fileStatSignature(manifest)) {
+      return (cached.rootSignature ?? cached.bundleSnapshot?.directories[0]?.signature) === rootSignature;
+    }
+    const signature = await verifyAndCaptureManifestSignature(target.manifest, bundle.manifestDigest);
+    if (!signature) return false;
+    rememberPublishedAsset(bundle, null, signature, rootSignature);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 export async function verifyCachedPublishedAsset(
   digest: string,
   manifestDigest: string,
@@ -248,7 +275,7 @@ export async function verifyCachedPublishedAsset(
 } | null> {
   const key = publishedKey(digest, manifestDigest);
   const cached = publishedBundles.get(key);
-  if (!cached) return null;
+  if (!cached?.bundleSnapshot) return null;
   const manifestPath = path.join(resolvePaperclipInstanceRoot(), "runtime-context-assets", "manifests", `${digest}.json`);
   const [manifestOk, treeOk] = await Promise.all([
     verifyFileSignature(manifestPath, cached.manifestSignature),
@@ -274,10 +301,11 @@ export async function verifyCachedPublishedAsset(
 
 export function rememberPublishedAsset(
   bundle: NativeRuntimeAssetReference,
-  bundleSnapshot: TreeSnapshot,
+  bundleSnapshot: TreeSnapshot | null,
   manifestSignature: string,
+  rootSignature?: string,
 ) {
-  const count = bundleSnapshot.files.length;
+  const count = bundleSnapshot?.files.length ?? 0;
   if (count > MAX_PUBLISHED_FILES) return;
   const key = publishedKey(bundle.digest, bundle.manifestDigest);
   const previous = publishedBundles.get(key);
@@ -293,7 +321,7 @@ export function rememberPublishedAsset(
     publishedFileCount -= publishedBundles.get(first)!.fileCount;
     publishedBundles.delete(first);
   }
-  publishedBundles.set(key, { bundle, bundleSnapshot, manifestSignature, fileCount: count });
+  publishedBundles.set(key, { bundle, bundleSnapshot, manifestSignature, rootSignature, fileCount: count });
   publishedFileCount += count;
 }
 

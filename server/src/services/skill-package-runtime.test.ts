@@ -10,7 +10,7 @@ const storeMocks = vi.hoisted(() => ({
   withPackage: vi.fn(),
   readVersionFile: vi.fn(),
   descriptor: vi.fn(),
-  publication: vi.fn(),
+  withArchive: vi.fn().mockRejectedValue(new Error("Legacy package")),
   versionFiles: vi.fn(),
 }));
 
