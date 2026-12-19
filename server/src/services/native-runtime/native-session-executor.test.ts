@@ -14384,6 +14384,81 @@ describe("native warm session supervision", () => {
     expect(await closeIdleWarmNativeSessionsForRestart()).toEqual({ closed: 0, busy: 0, failed: 0, failures: [] });
   });
 
+  it("retries transient AgentDirectoryOperationBusyError during post-turn warm checkpoint and preserves the turn result", async () => {
+    const name = "warm-checkpoint-busy-retries";
+    const current = { ...execution,
+      binding: { ...execution.binding, runId: name, executionWorkspaceId: name },
+      session: { ...execution.session, normalizedSessionId: name, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 } },
+    } as NativeExecutionInputV1;
+    let attempts = 0;
+    const checkpointWarm = vi.fn(async () => {
+      attempts += 1;
+      if (attempts <= 2) throw new AgentDirectoryOperationBusyError();
+      return true;
+    });
+    const close = vi.fn(async () => undefined);
+    const collectStopped = vi.fn(async () => undefined);
+    state.execute.mockReset().mockImplementationOnce(async options => {
+      await options.onSession?.({ close });
+      return { result: { summary: "provider failed" }, terminal: { runTerminalState: "failed" },
+        turnId: name, normalizedSessionId: name, providerSessionId: name, driverKind: "test", driverVersion: "1",
+        nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
+    });
+    try {
+      await expect(executePaperclipNativeSession({ db: leaseDb(current), execution: current, runnerInstanceId: name,
+        instructionWorkingCopy: { runId: name, root: `/tmp/${name}`, checkpointWarm, collectStopped, hasChanges: vi.fn() },
+      })).resolves.toMatchObject({ exitCode: 1 });
+      expect(checkpointWarm).toHaveBeenCalledTimes(3);
+      expect(close).toHaveBeenCalledOnce();
+      expect(collectStopped).toHaveBeenCalledOnce();
+    } finally {
+      await closeIdleWarmNativeSessionsForRestart();
+    }
+  });
+
+  it("preserves the underlying failed turn outcome instead of throwing AgentDirectoryOperationBusyError when post-turn checkpoint stays busy", async () => {
+    const name = "warm-checkpoint-busy-exhausted";
+    const current = { ...execution,
+      binding: { ...execution.binding, runId: name, executionWorkspaceId: name },
+      session: { ...execution.session, normalizedSessionId: name, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 } },
+    } as NativeExecutionInputV1;
+    const checkpointWarm = vi.fn(async () => { throw new AgentDirectoryOperationBusyError(); });
+    const close = vi.fn(async () => undefined);
+    let collectAttempts = 0;
+    const collectStopped = vi.fn(async () => {
+      collectAttempts += 1;
+      if (collectAttempts === 1) throw new AgentDirectoryOperationBusyError();
+    });
+    state.execute.mockReset().mockImplementationOnce(async options => {
+      await options.onSession?.({ close });
+      return { result: { summary: "provider failed" }, terminal: { runTerminalState: "failed" },
+        turnId: name, normalizedSessionId: name, providerSessionId: name, driverKind: "test", driverVersion: "1",
+        nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
+    });
+    const prevWait = (await import("./native-session-executor.js")).postTurnInstructionDirectoryWait;
+    const saved = prevWait ? { ...prevWait } : null;
+    if (prevWait) {
+      prevWait.timeoutMs = 25;
+      prevWait.initialDelayMs = 5;
+      prevWait.maxDelayMs = 10;
+    }
+    try {
+      await expect(executePaperclipNativeSession({ db: leaseDb(current), execution: current, runnerInstanceId: name,
+        instructionWorkingCopy: { runId: name, root: `/tmp/${name}`, checkpointWarm, collectStopped, hasChanges: vi.fn() },
+      })).resolves.toMatchObject({ exitCode: 1 });
+      expect(checkpointWarm.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(close).toHaveBeenCalledOnce();
+      expect(collectStopped).toHaveBeenCalledOnce();
+      // The stopped session stays queued for deferred idle collection once the directory lock clears.
+      expect(readNativeSessionIdleWork()).toBe("present");
+      expect(await closeIdleWarmNativeSessionsForRestart()).toEqual({ closed: 1, busy: 0, failed: 0, failures: [] });
+      expect(collectStopped).toHaveBeenCalledTimes(2);
+    } finally {
+      if (prevWait && saved) Object.assign(prevWait, saved);
+      await closeIdleWarmNativeSessionsForRestart();
+    }
+  });
+
   it.each(["failed", "cancelled"] as const)("collects edits written during %s provider shutdown after the warm checkpoint", async (runTerminalState) => {
     const name = `warm-shutdown-edits-${runTerminalState}`;
     const current = { ...execution,

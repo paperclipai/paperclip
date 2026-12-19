@@ -3,7 +3,7 @@ import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
 import { and, asc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests, chatActions, chatDeliveries, chatMessageLinks, chatPublications, issueComments } from "@paperclipai/db";
+import { agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpoints, chatMessageLinks, chatPublications, issueComments, issues } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { NativeChatReviewPresentationContentionError } from "../../native-runtime/native-chat-review-presentation.js";
 import { isExternalChatWaitAuthorizationContention } from "../../native-runtime/chat-attachment-reuse.js";
@@ -142,6 +142,7 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
     const payloadUuid = (value: SQL) =>
       sql<string>`(case when ${value} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (${value})::uuid end)`;
     const payloadIssueId = payloadUuid(sql`${chatActions.payload}->>'issueId'`);
+    const payloadAgentId = payloadUuid(sql`${chatActions.payload}->>'agentId'`);
     const payloadCommentId = payloadUuid(sql`${chatActions.payload}->>'commentId'`);
     const coalescedOwnerId = sql`${agentWakeupRequests.payload}->>'coalescedIntoWakeupRequestId'`;
     const sourceRemoved = sql`exists (select 1 from issue_comments removed_comment
@@ -175,10 +176,41 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
         owner,
         sql`${owner.id} = case when ${coalescedOwnerId} is null then ${agentWakeupRequests.id} else ${payloadUuid(coalescedOwnerId)} end`,
       )
+      .innerJoin(
+        issues,
+        and(
+          eq(issues.companyId, chatActions.companyId),
+          eq(issues.id, payloadIssueId),
+        ),
+      )
+      .innerJoin(
+        chatEndpoints,
+        and(
+          eq(chatEndpoints.companyId, chatActions.companyId),
+          eq(chatEndpoints.id, chatActions.endpointId),
+        ),
+      )
+      .innerJoin(
+        chatConversations,
+        and(
+          eq(chatConversations.companyId, chatActions.companyId),
+          eq(chatConversations.id, chatActions.conversationId),
+        ),
+      )
+      .innerJoin(
+        chatDeliveries,
+        and(
+          eq(chatDeliveries.companyId, chatActions.companyId),
+          eq(chatDeliveries.id, chatActions.deliveryId),
+        ),
+      )
       .where(
         and(
           eq(chatActions.kind, "inbound_wakeup"),
+          sql`${chatActions.payload}->>'version' = '1'`,
+          sql`${chatActions.principalId} is not null`,
           sql`${payloadIssueId} is not null`,
+          sql`${payloadAgentId} is not null`,
           scope ? eq(chatActions.companyId, scope.companyId) : undefined,
           scope?.issueId
             ? and(
@@ -187,6 +219,15 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
               )
             : undefined,
           inArray(chatActions.status, ["processed", "failed"]),
+          eq(issues.assigneeAgentId, payloadAgentId),
+          sql`(${hasVisibleQueue} or ${issues.status} not in ('backlog', 'done', 'cancelled'))`,
+          eq(chatEndpoints.assignedAgentId, payloadAgentId),
+          inArray(chatEndpoints.status, ["verifying", "active"]),
+          eq(chatConversations.endpointId, chatActions.endpointId),
+          eq(chatConversations.issueId, issues.id),
+          sql`${chatConversations.sessionGeneration}::text = ${chatActions.payload}->>'sessionGeneration'`,
+          inArray(chatConversations.state, ["active", "waiting"]),
+          eq(chatDeliveries.state, "processed"),
           eq(owner.companyId, chatActions.companyId),
           sql`${owner.payload}->>${SILENT_CHAT_WAKE_SETTLEMENT_KEY} is distinct from 'true'`,
           sql`${agentWakeupRequests.payload}->>${SILENT_CHAT_WAKE_SETTLEMENT_KEY} is distinct from 'true'`,

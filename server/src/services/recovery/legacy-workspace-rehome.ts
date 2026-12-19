@@ -96,6 +96,31 @@ const REHOME_WAKE = REHOME_RECOVERY_WAKE;
 const wakeField = (key: string, field: string) => sql`(${issueRecoveryActions.evidence} #>> array[${key}::text, ${field}::text])`;
 const wakeRetryAt = (key: string) => sql`coalesce(${wakeField(key, "wakeRetryAt")}::bigint, 0)`;
 
+const PENDING_RECOVERY_WAKE_NEGATIVE_TTL_MS = 10_000;
+const MAX_PENDING_RECOVERY_WAKE_CACHE_ENTRIES = 512;
+const emptyPendingRecoveryWakesUntil = new Map<string, number>();
+const KNOWN_PENDING_RECOVERY_WAKE_KEYS = new Set(["legacyWorkspaceRehome", "releasedWorkspaceWriter"]);
+
+export function hasRecentEmptyPendingRecoveryWakes(companyId: string, now = Date.now()): boolean {
+  const until = emptyPendingRecoveryWakesUntil.get(companyId);
+  return until !== undefined && now < until;
+}
+
+export function recordEmptyPendingRecoveryWakes(companyId: string, now = Date.now()): void {
+  if (emptyPendingRecoveryWakesUntil.size >= MAX_PENDING_RECOVERY_WAKE_CACHE_ENTRIES) {
+    emptyPendingRecoveryWakesUntil.clear();
+  }
+  emptyPendingRecoveryWakesUntil.set(companyId, now + PENDING_RECOVERY_WAKE_NEGATIVE_TTL_MS);
+}
+
+export function invalidatePendingRecoveryWakeCache(companyId?: string): void {
+  if (!companyId) {
+    emptyPendingRecoveryWakesUntil.clear();
+    return;
+  }
+  emptyPendingRecoveryWakesUntil.delete(companyId);
+}
+
 /**
  * Checks multiple pending-wake keys in a single scan of resolved
  * `issue_recovery_actions` before delivering only the keys that actually have
@@ -109,6 +134,14 @@ export async function deliverPendingRecoveryWakesForKinds(
 ): Promise<number | null> {
   if (kinds.length === 0) return null;
   if (kinds.length === 1) return deliverPendingRecoveryWakes(db, wake, scope, kinds[0]!);
+  const coversAllKnownKeys =
+    Boolean(scope.companyId) &&
+    !scope.issueId &&
+    kinds.every((kind) => KNOWN_PENDING_RECOVERY_WAKE_KEYS.has(kind.key)) &&
+    KNOWN_PENDING_RECOVERY_WAKE_KEYS.size === new Set(kinds.map((kind) => kind.key)).size;
+  if (coversAllKnownKeys && hasRecentEmptyPendingRecoveryWakes(scope.companyId!)) {
+    return null;
+  }
   const keyMatches = kinds.map((kind) => sql`${wakeField(kind.key, "wake")} = 'pending'`);
   const presenceColumns = Object.fromEntries(
     kinds.map((kind, idx) => [
@@ -126,9 +159,15 @@ export async function deliverPendingRecoveryWakesForKinds(
       eq(issueRecoveryActions.status, "resolved"),
       or(...keyMatches),
     ));
-  if (!presence) return null;
+  if (!presence) {
+    if (coversAllKnownKeys) recordEmptyPendingRecoveryWakes(scope.companyId!);
+    return null;
+  }
   const activeKinds = kinds.filter((_, idx) => Boolean(presence[`k${idx}`]));
-  if (activeKinds.length === 0) return null;
+  if (activeKinds.length === 0) {
+    if (coversAllKnownKeys) recordEmptyPendingRecoveryWakes(scope.companyId!);
+    return null;
+  }
   const retryAts: number[] = [];
   for (const kind of activeKinds) {
     try {
@@ -258,6 +297,7 @@ async function rehomeOne(tx: Db, input: { actionId: string; companyId: string; i
   const previousExecutionWorkspaceId = issue.executionWorkspaceId;
   if (!await releaseAncestorWorkspaceBinding(tx as never, { companyId: input.companyId, issueId: issue.id })) return null;
   const now = new Date();
+  invalidatePendingRecoveryWakeCache(input.companyId);
   await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: now, updatedAt: now,
     ownerType: "system", ownerAgentId: null, ownerUserId: null, returnOwnerAgentId: issue.assigneeAgentId,
     resolutionNote: LEGACY_WORKSPACE_REHOME_OUTCOME, nextAction: LEGACY_WORKSPACE_REHOME_NOTE, wakePolicy: null, monitorPolicy: null,

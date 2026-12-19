@@ -4800,6 +4800,16 @@ registry.registerPath({
 
 registry.registerPath({
   method: "get",
+  path: "/api/companies/by-prefix/{companyPrefix}/chats/{agentRef}/bootstrap",
+  tags: ["issues"],
+  summary: "Get an agent chat's initial bootstrap by company issue prefix",
+  description: "User-only read-only bootstrap for a hard load of /:companyPrefix/chats/:agentRef. Resolves the company by URL issuePrefix, the agent (restricted view), the user's conversation issue (if any), and its chat-bootstrap payload in one round trip. Returns 404 when the prefix does not match an accessible company or the agent/conversation is unreadable. Private, no-store.",
+  request: { params: z.object({ companyPrefix: z.string(), agentRef: z.string() }) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
+
+registry.registerPath({
+  method: "get",
   path: "/api/companies/by-prefix/{companyPrefix}/inbox/mine",
   tags: ["issues"],
   summary: "Get the user's initial Mine inbox by company issue prefix",

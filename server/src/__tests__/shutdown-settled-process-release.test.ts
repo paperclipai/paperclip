@@ -248,9 +248,26 @@ describe("graceful shutdown releases the process identity of settled native runs
     expect(unscopedRows.map((row) => row.id)).toEqual(expectedIds);
     const scopedRows = await settledNativeProcessCandidates(db, { companyId: f.companyId, limit: 100 });
     expect(scopedRows.map((row) => row.id)).toEqual(expectedIds);
+    const exactRunRows = await settledNativeProcessCandidates(db, { companyId: f.companyId, runId: expectedIds[0], limit: 100 });
+    expect(exactRunRows.map((row) => row.id)).toEqual([expectedIds[0]]);
+    const missingRunRows = await settledNativeProcessCandidates(db, { companyId: f.companyId, runId: randomUUID(), limit: 100 });
+    expect(missingRunRows).toEqual([]);
+
+    const selectSpy = vi.spyOn(db, "select");
+    const executeSpy = vi.spyOn(db, "execute");
+    try {
+      expect((await settledNativeProcessCandidates(db, { limit: 100 })).map((row) => row.id)).toEqual(expectedIds);
+      expect((await settledNativeProcessCandidates(db, { companyId: f.companyId, limit: 100 })).map((row) => row.id)).toEqual(expectedIds);
+      expect((await settledNativeProcessCandidates(db, { companyId: f.companyId, runId: expectedIds[0], limit: 100 })).map((row) => row.id)).toEqual([expectedIds[0]]);
+      expect(selectSpy).not.toHaveBeenCalled();
+      expect(executeSpy).not.toHaveBeenCalled();
+    } finally {
+      selectSpy.mockRestore();
+      executeSpy.mockRestore();
+    }
 
     const dialect = new PgDialect();
-    const captureQuery = async (input: { companyId?: string; limit: number }) => {
+    const captureQuery = async (input: { companyId?: string; runId?: string; limit: number }) => {
       let captured: { sql: string; params: unknown[] } | null = null;
       await settledNativeProcessCandidates(
         {
@@ -285,5 +302,12 @@ describe("graceful shutdown releases the process identity of settled native runs
     const scopedPlan = await explainGenericPlan(await captureQuery({ companyId: f.companyId, limit: 100 }));
     expect(scopedPlan).not.toMatch(/Seq Scan on heartbeat_runs/);
     expect(scopedPlan).toContain("heartbeat_runs_settled_process_identity_idx");
+
+    const exactRunQuery = await captureQuery({ companyId: f.companyId, runId: expectedIds[0], limit: 100 });
+    expect(exactRunQuery.sql).not.toMatch(/union all/i);
+    const exactRunPlan = await explainGenericPlan(exactRunQuery);
+    expect(exactRunPlan).not.toMatch(/Seq Scan on heartbeat_runs/);
+    expect(exactRunPlan).not.toContain("Append");
+    expect(exactRunPlan).toMatch(/Index Scan using (heartbeat_runs_pkey|heartbeat_runs_settled_process_identity_idx)/);
   });
 });

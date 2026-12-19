@@ -563,40 +563,25 @@ describe.skipIf(!support.supported)("R28 attention presentation, recovery lane, 
       nativeIssueId: issueId,
       status: idx % 5 === 0 ? "cancelled" : "failed",
       errorCode: idx % 5 === 0 ? "provider_limit_wait" : "adapter_failed",
-      contextSnapshot: idx >= 115 ? { blob: incompressibleBlob } : {},
+      contextSnapshot: idx >= 80 ? { blob: incompressibleBlob } : {},
       createdAt: new Date(baseTime + idx * 1_000),
       updatedAt: new Date(baseTime + idx * 1_000),
     }));
-    const toastedRunIds = historyRuns.slice(115).map((r) => r.id);
-    await db.transaction(async (tx) => {
-      await tx.insert(heartbeatRuns).values([
-        ...historyRuns,
-        ...Array.from({ length: 400 }, (_, idx) => ({
-          id: randomUUID(),
-          companyId,
-          agentId,
-          nativeIssueId: issueId,
-          status: "succeeded",
-          createdAt: new Date(baseTime - (idx + 1) * 1_000),
-          updatedAt: new Date(baseTime - (idx + 1) * 1_000),
-        })),
-      ]);
-      await tx.execute(sql`select pg_stat_force_next_flush()`);
-    });
+    const toastedRunIds = historyRuns.slice(80).map((r) => r.id);
+    await db.insert(heartbeatRuns).values([
+      ...historyRuns,
+      ...Array.from({ length: 400 }, (_, idx) => ({
+        id: randomUUID(),
+        companyId,
+        agentId,
+        nativeIssueId: issueId,
+        status: "succeeded",
+        createdAt: new Date(baseTime - (idx + 1) * 1_000),
+        updatedAt: new Date(baseTime - (idx + 1) * 1_000),
+      })),
+    ]);
     await db.$client.unsafe("ANALYZE heartbeat_runs");
     await db.$client.unsafe("ANALYZE issues");
-    await db.transaction(async (tx) => {
-      await tx.execute(sql`select pg_stat_force_next_flush()`);
-    });
-
-    const readToastBlocks = async () =>
-      db.transaction(async (tx) => {
-        await tx.execute(sql`select pg_stat_clear_snapshot()`);
-        const rows = await tx.execute<{ total: string | number }>(
-          sql`select coalesce(toast_blks_read, 0) + coalesce(toast_blks_hit, 0) as total from pg_statio_user_tables where relname = 'heartbeat_runs'`,
-        );
-        return Number(rows[0]?.total ?? 0);
-      });
 
     const query = attentionRunHistoryQuery(db, companyId, sql`true`);
     const compiled = query.toSQL();
@@ -614,20 +599,27 @@ describe.skipIf(!support.supported)("R28 attention presentation, recovery lane, 
       await planDb.$client.end();
     }
 
-    await db.transaction(async (tx) => {
-      await tx.execute(sql`select pg_stat_force_next_flush()`);
-    });
-    const toastBefore = await readToastBlocks();
-    const rows = await db.transaction(async (tx) => {
-      const result = await attentionRunHistory(tx as unknown as ReturnType<typeof createDb>, companyId, sql`true`);
-      await tx.execute(sql`select pg_stat_force_next_flush()`);
-      return result;
-    });
-    const toastAfter = await readToastBlocks();
+    const measureBuffers = async (queryText: string, params: unknown[]) => {
+      const explainRows = (await db.$client.unsafe(
+        `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${queryText}`,
+        params as never[],
+      )) as Array<{ "QUERY PLAN": Array<{ Plan: { "Shared Hit Blocks"?: number; "Shared Read Blocks"?: number } }> }>;
+      const rootPlan = explainRows[0]!["QUERY PLAN"][0]!.Plan;
+      return (rootPlan["Shared Hit Blocks"] ?? 0) + (rootPlan["Shared Read Blocks"] ?? 0);
+    };
+
+    const totalBuffers = await measureBuffers(compiled.sql, compiled.params);
+    const detoastBuffers = await measureBuffers(
+      `SELECT count(context_snapshot ->> 'taskId') FROM heartbeat_runs WHERE id = ANY($1::uuid[])`,
+      [toastedRunIds],
+    );
+    expect(totalBuffers).toBeLessThan(600);
+    expect(detoastBuffers - totalBuffers).toBeGreaterThanOrEqual(300);
+
+    const rows = await attentionRunHistory(db, companyId, sql`true`);
     expect(rows.length).toBe(100);
     const returnedIds = new Set(rows.map((r) => r.runId));
     for (const id of toastedRunIds) expect(returnedIds.has(id)).toBe(true);
-    expect(toastAfter - toastBefore).toBe(0);
   });
 
   it("loadFailedRunLane skips newer-run probes for exhausted runs already suppressed by active provider holdRuns", async () => {
@@ -689,6 +681,11 @@ describe.skipIf(!support.supported)("R28 attention presentation, recovery lane, 
       }),
     );
     expect(result.survivingFailedRows.some((r) => r.id === holdRunId)).toBe(false);
-    expect(queries.some((q) => q.query.includes("cross join lateral"))).toBe(false);
+    // Exclude the `WITH RECURSIVE` blocker-graph query, which also uses `cross join lateral`.
+    expect(
+      queries.some(
+        (q) => q.query.includes("cross join lateral") && !q.query.toLowerCase().includes("with recursive"),
+      ),
+    ).toBe(false);
   });
 });
