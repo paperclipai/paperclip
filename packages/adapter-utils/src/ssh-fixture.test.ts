@@ -527,6 +527,7 @@ describe("ssh env-lab fixture", () => {
   }, SSH_FIXTURE_TEST_TIMEOUT_MS);
 
   it("builds a remote script that sources login profiles but no nvm", async () => {
+    const sentinel = "paperclip-test-env-sentinel";
     const target = await buildSshSpawnTarget({
       spec: {
         host: "ssh.example.test",
@@ -540,7 +541,7 @@ describe("ssh env-lab fixture", () => {
       },
       command: "node",
       args: ["--version"],
-      env: { FOO: "bar" },
+      env: { FOO: sentinel },
     });
 
     // The remote script travels through stdin. The SSH target is an
@@ -548,6 +549,10 @@ describe("ssh env-lab fixture", () => {
     // profile, so the wrapper sources the profiles. It no longer sources
     // `nvm.sh`; a profile that adds nvm still runs.
     const remoteScript = Buffer.from(target.stdinPrefix.trim(), "base64").toString("utf8");
+    const argv = [target.command, ...target.args].join("\0");
+    expect(argv).not.toContain(sentinel);
+    expect(argv).not.toContain(target.stdinPrefix.trim());
+    expect(remoteScript).toContain(`FOO='${sentinel}'`);
     expect(remoteScript).not.toContain("nvm.sh");
     expect(remoteScript).not.toContain("NVM_DIR");
     // Source /etc/profile so a host that exposes the PATH through
