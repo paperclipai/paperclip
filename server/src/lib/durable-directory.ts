@@ -60,9 +60,6 @@ export async function ensureDurableDirectory(directory: string) {
   });
   const created = !ancestry;
   if (!ancestry) {
-    // A cached proof describes the deleted directory. A recreated path can
-    // reuse the same inode with an equal (e.g. zero) birthtime, so it must
-    // not satisfy the cache check below.
     durableDirectories.delete(resolved);
     await fs.mkdir(resolved, { recursive: true, mode: 0o700 });
     ancestry = await directoryAncestry(resolved);
