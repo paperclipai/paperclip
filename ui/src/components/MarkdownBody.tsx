@@ -50,6 +50,8 @@ import {
   externalObjectProviderLabel,
 } from "../lib/external-objects";
 import { normalizeExternalObjectHref } from "../lib/external-object-href";
+import { decodeLocalFilePath, isLocalAbsoluteFilePath } from "../lib/local-file-path";
+import { isBoardPathWithoutPrefix } from "../lib/company-routes";
 import { safeNavigableUrl } from "../lib/safe-url";
 import { copyTextToClipboard } from "../lib/clipboard";
 import type {
@@ -463,6 +465,7 @@ function remarkSchemaCodeBlocks() {
 
 function safeMarkdownUrlTransform(url: string): string {
   if (url.startsWith(WORKSPACE_FILE_HREF_PREFIX)) return url;
+  if (isLocalAbsoluteFilePath(url)) return url;
   const mention = parseMentionChipHref(url);
   if (!mention) return defaultUrlTransform(url);
   if (mention.kind === "issue") return safeNavigableUrl(url) ?? "";
@@ -518,6 +521,15 @@ export function companyPathFromProtocolRelativeHref(href: string | undefined, kn
   const match = /^\/\/([^/?#]+)((?:[/?#].*)?)$/.exec(href.trim());
   if (!match || !knownPrefixes.includes(match[1]!)) return href;
   return `/${match[1]}${match[2] || ""}`;
+}
+
+function isCompanyIssueRoute(href: string | undefined): boolean {
+  const match = /^\/([^/?#]+)\/issues\/([A-Za-z][A-Za-z0-9]*)-\d+(?:[/?#]|$)/.exec((href ?? "").trim());
+  return Boolean(match && match[1]!.toLowerCase() === match[2]!.toLowerCase());
+}
+
+function isCompanyPluginRoute(pathRest: string): boolean {
+  return /^\/plugins\/[^/?#]+/.test(pathRest);
 }
 
 function encodeWikiLinkTarget(target: string): string | null {
@@ -880,6 +892,22 @@ const MarkdownAnchor: NonNullable<Components["a"]> = ({
     knownPrefixSet,
   } = useContext(MarkdownRenderContext);
   const href = companyPathFromProtocolRelativeHref(rawHref, knownPrefixes);
+  const issueRef = linkIssueReferences ? parseIssueReferenceFromHref(href, knownPrefixSet) : null;
+  const companyPath = (href ?? "").replace(/^\/+/, "");
+  const firstSegment = companyPath.split(/[/?#]/, 1)[0]?.toUpperCase() ?? "";
+  const companyPathRest = companyPath.slice(firstSegment.length).split(/[?#]/, 1)[0] ?? "";
+  const companyRoute = Boolean(
+    firstSegment
+      && knownPrefixSet?.has(firstSegment)
+      && (isBoardPathWithoutPrefix(companyPathRest) || isCompanyPluginRoute(companyPathRest)),
+  );
+  if (isLocalAbsoluteFilePath(href) && !companyRoute && !isCompanyIssueRoute(href)) {
+    return (
+      <span title="Local file path. It cannot be opened from the browser; attach the file to the task to share it with reviewers.">
+        {linkChildren} <code>{decodeLocalFilePath(href ?? "")}</code>
+      </span>
+    );
+  }
   const workspaceFileRef = parseWorkspaceFileHref(href);
   if (workspaceFileRef) {
     return (
@@ -906,7 +934,6 @@ const MarkdownAnchor: NonNullable<Components["a"]> = ({
     );
   }
 
-  const issueRef = linkIssueReferences ? parseIssueReferenceFromHref(href, knownPrefixSet) : null;
   const documentHash = href?.includes("#") ? href.slice(href.indexOf("#")) : null;
   const documentLink = Boolean(coordinator && documentHash && parseDocumentAnnotationHash(documentHash));
   if (documentLink && href?.startsWith("#")) {
