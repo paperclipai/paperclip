@@ -7,9 +7,15 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Issue } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
+import { queryKeys } from "@/lib/queryKeys";
 import { SidebarProjectTasks } from "./SidebarProjectTasks";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+vi.mock("@/lib/ui-refresh", () => ({
+  uiRefresh: true,
+  uiStyle: (_original: string, refresh: string) => refresh,
+}));
 
 vi.mock("@/api/issues", () => ({
   issuesApi: {
@@ -60,7 +66,7 @@ describe("SidebarProjectTasks", () => {
         status: "in_progress",
         displayStatus: "in_review",
         updatedAt: new Date(1_000),
-        isUnreadForMe: false,
+        isUnreadForMe: true,
       } as unknown as Issue,
     ]);
   });
@@ -73,7 +79,7 @@ describe("SidebarProjectTasks", () => {
     queryClient.clear();
   });
 
-  it("loads project tasks with displayStatus and AbortSignal on expand and reuses warm cache across toggles", async () => {
+  it("shows unread project tasks at regular weight and tracks live status without refetching on expand", async () => {
     await act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
@@ -107,6 +113,15 @@ describe("SidebarProjectTasks", () => {
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
     expect(container.textContent).toContain("Sidebar project task");
+    expect(container.querySelector("a .truncate")?.classList.contains("font-normal")).toBe(true);
+    expect(container.querySelector('[aria-label="Unread"]')).toBeTruthy();
+    await act(async () => {
+      queryClient.setQueryData([...queryKeys.issues.detail("TSK-1"), "core"], {
+        id: "issue-1", identifier: "TSK-1", title: "Sidebar project task", companyId: "company-1",
+        projectId: "proj-1", status: "done", updatedAt: new Date(2_000),
+      });
+    });
+    expect(container.querySelector('[aria-label="Done"]')).toBeTruthy();
 
     await act(async () => {
       toggle.click();

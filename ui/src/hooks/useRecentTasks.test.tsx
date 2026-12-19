@@ -15,6 +15,7 @@ import {
   removeRecentTask,
   resetRecentTasksForTests,
 } from "@/lib/recent-tasks";
+import { applyOptimisticIssueUpdate, rollbackOptimisticIssueUpdate } from "./useUpdateIssueMutation";
 import { RECENT_TASK_SUMMARY_CONCURRENCY, useRecentTasks } from "./useRecentTasks";
 
 const { getIssue, summaries, server } = vi.hoisted(() => {
@@ -95,7 +96,16 @@ describe("recent task synchronization", () => {
     renders += 1;
     // Fail promptly if a regression restores the cross-cache render loop.
     if (renders > 100) throw new Error("Recent Tasks did not settle");
-    return <div data-tab={name} data-pins={pinnedTasks.map(task => task.title).join(",")}>{entries.map((entry) => `${entry.title}:${entry.status}`).join(",")}</div>;
+    return (
+      <div
+        data-tab={name}
+        data-pin-status={pinnedTasks.map(task => task.status).join(",")}
+        data-display={entries[0]?.displayStatus}
+        data-pins={pinnedTasks.map(task => task.title).join(",")}
+      >
+        {entries.map((entry) => `${entry.title}:${entry.status}`).join(",")}
+      </div>
+    );
   }
 
   function client(snapshot?: ReturnType<typeof task>) {
@@ -206,6 +216,59 @@ describe("recent task synchronization", () => {
     expect(container.textContent).toBe("");
     expect(summaries).toHaveBeenCalledTimes(1);
     expect(getIssue).not.toHaveBeenCalled();
+  });
+
+  it("follows the live core task in Recents and pins without adding detail requests", async () => {
+    const opened = task(10, "Live task");
+    recordRecentTask(opened, "user-1", 10);
+    summaries.mockResolvedValue([opened]);
+    const cache = client();
+    await act(async () => root.render(
+      <QueryClientProvider client={cache}>
+        <RecentTasks name="live" pinnedTaskIds={[opened.id]} />
+      </QueryClientProvider>,
+    ));
+    await flush();
+    const key = [...queryKeys.issues.detail(opened.identifier), "core"];
+    const running = { ...opened, status: "in_progress", displayStatus: "monitoring", updatedAt: new Date(20) };
+    await act(async () => { cache.setQueryData(key, running); });
+    await flush();
+    expect(container.textContent).toBe("Live task:in_progress");
+    expect(container.firstElementChild?.getAttribute("data-pin-status")).toBe("in_progress");
+    expect(container.firstElementChild?.getAttribute("data-display")).toBe("monitoring");
+    await act(async () => { cache.setQueryData(key, { ...running, displayStatus: "in_progress" }); });
+    await flush();
+    expect(container.firstElementChild?.getAttribute("data-display")).toBe("in_progress");
+    for (const invalid of [
+      opened,
+      { ...opened, companyId: "company-2", updatedAt: new Date(30) },
+      { ...opened, hiddenAt: new Date(30), updatedAt: new Date(30) },
+    ]) {
+      await act(async () => { cache.setQueryData(queryKeys.issues.detail(opened.id), invalid); });
+    }
+    await flush();
+    expect(container.textContent).toBe("Live task:in_progress");
+    expect(getIssue).not.toHaveBeenCalled();
+    expect(summaries).toHaveBeenCalledOnce();
+  });
+
+  it("shows and rolls back an optimistic status at the same task version", async () => {
+    const opened = task(10, "Status");
+    recordRecentTask(opened, "user-1", 10);
+    const cache = client(opened);
+    await act(async () => root.render(
+      <QueryClientProvider client={cache}>
+        <RecentTasks name="edit" />
+      </QueryClientProvider>,
+    ));
+    await flush();
+    const refs = new Set([opened.id]);
+    const rollback = await act(async () => applyOptimisticIssueUpdate(cache, opened.companyId, refs, { status: "done" }));
+    await flush();
+    expect(container.textContent).toBe("Status:done");
+    await act(async () => rollbackOptimisticIssueUpdate(cache, refs, rollback));
+    await flush();
+    expect(container.textContent).toBe("Status:todo");
   });
 
   it("fetches five tasks once without activating detail queries", async () => {
