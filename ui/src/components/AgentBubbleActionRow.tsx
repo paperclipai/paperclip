@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useState, type ReactNode } from "react";
 import type {
   FeedbackDataSharingPreference,
@@ -259,7 +260,7 @@ export function IssueChatFeedbackButtons({
         className={cn(
           "inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors",
           visibleVote === "up"
-            ? "text-green-600 dark:text-green-400"
+            ? uiStyle("text-green-600 dark:text-green-400", "text-success")
             : "text-muted-foreground hover:bg-accent hover:text-foreground",
         )}
         title="Helpful"
@@ -276,7 +277,7 @@ export function IssueChatFeedbackButtons({
             className={cn(
               "inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors",
               visibleVote === "down"
-                ? "text-amber-600 dark:text-amber-400"
+                ? uiStyle("text-amber-600 dark:text-amber-400", "text-warning")
                 : "text-muted-foreground hover:bg-accent hover:text-foreground",
             )}
             title="Needs work"

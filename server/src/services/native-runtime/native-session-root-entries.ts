@@ -52,6 +52,16 @@ export const NATIVE_SESSION_ROOT_HELD_ENTRIES: readonly string[] = [
 /** Holds archived continuity state; never an owner claim by itself. */
 export const NATIVE_CONTINUITY_ARCHIVE_ENTRY = "continuity-breaks";
 
+/**
+ * Only top-level entries permitted on a state root whose prior session was
+ * already retired into `continuity-breaks/`. Active, held, or unknown entries
+ * disqualify a root from being treated as retired.
+ */
+export const NATIVE_SESSION_ROOT_RETIRED_ENTRIES: readonly string[] = [
+  NATIVE_CONTINUITY_ARCHIVE_ENTRY,
+  ...NATIVE_SESSION_ROOT_LAUNCH_ENTRIES,
+];
+
 export function isKnownNativeSessionRootEntry(name: string): boolean {
   return name === NATIVE_CONTINUITY_ARCHIVE_ENTRY ||
     NATIVE_CONTINUITY_STATE_ENTRIES.includes(name) ||

@@ -88,3 +88,70 @@ fn api_window_rejection_explains_limits_and_allows_corrected_call() {
         .begin_call("api-window".to_owned(), "call_api".to_owned(), input)
         .is_ok());
 }
+
+#[test]
+fn api_search_reports_page_size_bounds_and_accepts_a_corrected_page_request() {
+    let contract_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../generated/capability/semantic-tool-contracts.json");
+    let tools: Value = serde_json::from_str(&fs::read_to_string(contract_path).unwrap()).unwrap();
+    let tool = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "search_api")
+        .unwrap();
+    let description = tool["description"].as_str().unwrap();
+    let operation = crate::provider_bridge::AuthorizedTool {
+        operation_id: "search_api".to_owned(),
+        version: 1,
+        description: description.to_owned(),
+        input_schema: tool["inputSchema"].clone(),
+        response_schema: tool["outputSchema"].clone(),
+    };
+    let mut bridge = ProviderToolBridge::default();
+    bridge
+        .prepare(AuthorizedToolSet {
+            schema: TOOL_SET_SCHEMA.to_owned(),
+            schema_version: 1,
+            catalog_digest: authorized_tool_catalog_digest(std::slice::from_ref(&operation))
+                .unwrap(),
+            operations: vec![operation],
+        })
+        .unwrap();
+
+    for (id, limit, guidance) in [
+        ("oversized", 12, "/properties/limit/maximum (maximum 10)"),
+        ("undersized", 0, "/properties/limit/minimum (minimum 1)"),
+    ] {
+        let error = bridge
+            .begin_call(
+                id.to_owned(),
+                "search_api".to_owned(),
+                json!({"query": "PRIVATE_QUERY", "limit": limit}),
+            )
+            .unwrap_err();
+        let result = invalid_tool_call_result(id.to_owned(), "search_api".to_owned(), &error);
+        assert!(result.is_error);
+        assert_eq!(result.result["error"]["code"], "invalid_tool_call");
+        assert_eq!(result.result["error"]["retryable"], false);
+        let message = result.result["error"]["message"].as_str().unwrap();
+        assert!(message.contains(guidance), "{message}");
+        assert!(!message.contains("PRIVATE_QUERY"));
+        assert!(message.len() <= 512);
+        assert!(!bridge.has_call_receipt(id));
+    }
+
+    for (id, input) in [
+        ("first-page", json!({"query": "work-products", "limit": 10})),
+        (
+            "next-page",
+            json!({"query": "work-products", "limit": 10, "cursor": "next"}),
+        ),
+    ] {
+        bridge
+            .begin_call(id.to_owned(), "search_api".to_owned(), input)
+            .unwrap();
+        assert!(bridge.has_call_receipt(id));
+    }
+    assert!(description.contains("1 to 10"), "{description}");
+}

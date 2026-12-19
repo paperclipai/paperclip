@@ -29,4 +29,12 @@ describe("createExternalReviewWaitReader", () => {
     await expect(Promise.all([read(["a"]), read(["a", "b"])])).rejects.toBe(failure);
     expect(list).toHaveBeenCalledTimes(2);
   });
+
+  it("forwards sub-phase tracing options when provided", async () => {
+    const list = vi.fn(async (_db: Db, _companyId: string, issueIds: string[]) => issueIds.map(wait));
+    const traceSubPhase = vi.fn(async (_subPhase, work) => work(() => undefined));
+    const read = createExternalReviewWaitReader(db, "company", list, { traceSubPhase });
+    expect(await read(["a"])).toEqual([wait("a")]);
+    expect(list).toHaveBeenCalledWith(db, "company", ["a"], { traceSubPhase });
+  });
 });

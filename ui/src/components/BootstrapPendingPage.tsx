@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import type { ReactNode } from "react";
 import { Loader2, ShieldCheck, Terminal, TriangleAlert } from "lucide-react";
 import { Link } from "@/lib/router";
@@ -94,7 +95,7 @@ export function BootstrapPendingPage({
     return (
       <StateChrome>
         <div className="flex items-start gap-3">
-          <div className="mt-0.5 flex size-9 flex-shrink-0 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+          <div className={`mt-0.5 flex size-9 flex-shrink-0 items-center justify-center rounded-full ${uiStyle("bg-emerald-500/15 text-emerald-600 dark:text-emerald-400", "bg-success-surface text-success")}`}>
             <ShieldCheck className="size-5" aria-hidden />
           </div>
           <div>

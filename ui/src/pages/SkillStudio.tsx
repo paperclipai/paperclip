@@ -1,34 +1,14 @@
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { SkillsPageNavigation } from "@/components/skill-studio/SkillsNavigationTabs";
 import { interactionReadinessRefetchInterval } from "@/lib/issue-thread-interactions";
 import { SkillBinaryFile } from "../components/SkillBinaryFile";
 import { SkillSourceProvenance } from "../components/SkillSourceProvenance";
 import { AgentIdentity } from "@/components/AgentIdentity";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  AlertTriangle,
-  ArrowLeft,
-  ChevronDown,
-  ChevronRight,
-  Clock,
-  Copy,
-  FileCode,
-  FilePlus,
-  FileText,
-  FolderMinus,
-  FolderPlus,
-  FlaskConical,
-  GitFork,
-  History,
-  MoreHorizontal,
-  Pencil,
-  Play,
-  Plus,
-  RotateCcw,
-  Share2,
-  Trash2,
-} from "lucide-react";
+import { AlertTriangle, ArrowLeft, ChevronDown, ChevronRight, Clock, Copy, FileCode, FilePlus, FileText, FolderMinus, FolderPlus, FlaskConical, GitFork, History, MoreHorizontal, Pencil, Play, Plus, RotateCcw, Share2, Trash2 } from "lucide-react";
 import type {
   Agent,
   CompanySkillDetail,
@@ -52,6 +32,7 @@ import {
 } from "@/components/SearchableSelect";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
+import { trackSkillsSurfaceViewed } from "../lib/analytics/skills-analytics";
 import { useOptionalToastActions } from "../context/ToastContext";
 import { classifySkillDenial } from "@/lib/skill-policy-denial";
 import { agentsApi } from "@/api/agents";
@@ -89,6 +70,7 @@ import {
   ResizablePanelGroup,
 } from "@/components/ui/resizable-panels";
 import { Button } from "@/components/ui/button";
+import { ColorSwatch } from "@/components/ui/color-swatch";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -180,8 +162,9 @@ import {
   type SavedInputDraftState,
 } from "@/lib/skill-studio";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
-const PANE_STORAGE_KEY = "skillStudio.paneSizes";
+const PANE_STORAGE_KEY = DEVICE_STORAGE_KEYS.skillStudioPaneSizes;
 const RUN_TEMPLATE_STORAGE_KEY_PREFIX = "skillStudio.runTemplate";
 const MOBILE_BREAKPOINT = 900;
 const POLL_MS = 2000;
@@ -215,7 +198,7 @@ function useMutationErrorToast() {
 }
 
 // ---------------------------------------------------------------------------
-// Pane-size persistence (contract: persist per user `skillStudio.paneSizes`)
+// Pane-size persistence (contract: persist per user under DEVICE_STORAGE_KEYS.skillStudioPaneSizes)
 // ---------------------------------------------------------------------------
 
 type PaneLayout = { skill: number; input: number; runs: number };
@@ -279,11 +262,14 @@ export function SkillStudio() {
   const { skillId = "" } = useParams<{ skillId: string }>();
   const location = useLocation();
   const [searchParams] = useSearchParams();
-  const { selectedCompanyId } = useCompany();
+  const { selectedCompanyId, loading: companiesLoading } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const navigate = useNavigate();
   const companyId = selectedCompanyId ?? "";
   const isCreateMode = location.pathname.replace(/\/+$/, "").endsWith("/skills/studio/new");
+  useEffect(() => {
+    trackSkillsSurfaceViewed({ surface: "studio" });
+  }, [isCreateMode, Boolean(skillId)]);
   const forkFromSkillId = isCreateMode ? searchParams.get("forkFrom")?.trim() || null : null;
   // New skills created from a folder context (e.g. My Skills) carry their
   // destination folder through this query param; without it the created skill
@@ -307,7 +293,14 @@ export function SkillStudio() {
     queryFn: () => companySkillsApi.detail(companyId, forkFromSkillId!),
     enabled: Boolean(companyId && forkFromSkillId),
   });
+  const forkDetailView = useQueryView(forkDetailQuery);
   const skill = detailQuery.data ?? null;
+  const studioReady = !companyId
+    ? !companiesLoading
+    : isCreateMode
+      ? !forkFromSkillId || isQueryViewSettled(forkDetailView.kind)
+      : isQueryViewSettled(detailView.kind);
+  usePageContentReady(studioReady, null, { enabled: !companyId || isCreateMode || Boolean(skillId) });
 
   useEffect(() => {
     setBreadcrumbs(
@@ -348,8 +341,8 @@ export function SkillStudio() {
         forkFromSkillId={forkFromSkillId}
         folderId={newSkillFolderId}
         forkSkill={forkDetailQuery.data ?? null}
-        forkLoading={forkDetailQuery.isLoading}
-        forkError={forkDetailQuery.isError}
+        forkLoading={Boolean(forkFromSkillId) && !isQueryViewSettled(forkDetailView.kind)}
+        forkError={forkDetailView.kind === "error"}
         onSelectSkill={(nextSkillId) => navigate(skillStudioRoute(nextSkillId))}
       />
     );
@@ -373,7 +366,7 @@ export function SkillStudio() {
     return (
       <QueryErrorState
         size="page"
-        error={detailQuery.error}
+        error={detailView.error}
         action="load this skill"
         onRetry={detailView.retry}
         retrying={detailView.isFetching}
@@ -632,16 +625,13 @@ function StudioNewSkillPanel({
           <Label>Color</Label>
           <div className="flex flex-wrap items-center gap-2">
             {SKILL_CREATE_ACCENTS.map((color) => (
-              <button
+              <ColorSwatch
+                variant="skill"
                 key={color}
-                type="button"
-                onClick={() => patchDraft({ color })}
-                className={cn(
-                  "h-7 w-7 rounded-md border",
-                  draft.color === color ? "border-foreground" : "border-border",
-                )}
-                style={{ backgroundColor: color }}
-                aria-label={`Use ${color}`}
+                color={color}
+                selected={draft.color === color}
+                label={`Use ${color}`}
+                onSelect={() => patchDraft({ color })}
               />
             ))}
             <Input
@@ -788,6 +778,8 @@ function StudioLanding({
     queryFn: () => companySkillsApi.list(companyId, { sort: "recent", include: ["lastEditor"] }),
     enabled: Boolean(companyId),
   });
+  const recentView = useQueryView(recentQuery);
+  usePageContentReady(isQueryViewSettled(recentView.kind));
   const recentSkills = recentQuery.data ?? [];
 
   const visited = useMemo(
@@ -800,11 +792,14 @@ function StudioLanding({
   );
 
   // No skills at all (or still loading) -> today's empty/loading fallback.
+  if (recentView.kind === "error" && recentSkills.length === 0) {
+    return <QueryErrorState size="page" error={recentView.error} action="load recent skills" onRetry={recentView.retry} retrying={recentView.isFetching} />;
+  }
   if (recentSkills.length === 0) {
     return (
       <StudioEmptyState
         skills={skills}
-        skillsLoading={skillsLoading || recentQuery.isLoading}
+        skillsLoading={!isQueryViewSettled(recentView.kind)}
         onSelectSkill={onSelectSkill}
         onCreateNew={onCreateNew}
       />
@@ -1249,6 +1244,7 @@ function SkillSwitcher({
       loading={loading}
       loadingMessage="Loading skills..."
       placeholder={emptyLabel}
+      triggerAriaLabel={uiRefresh ? (skill?.name ?? emptyLabel) : undefined}
       searchPlaceholder="Search skills..."
       emptyMessage="No matching skills."
       onValueChange={(value) => {
@@ -1331,6 +1327,8 @@ function SkillPane({
     queryFn: () => companySkillsApi.file(companyId, skillId, selectedFile),
     enabled: Boolean(companyId && skillId && selectedFile),
   });
+  const fileView = useQueryView(fileQuery);
+  usePageContentReady(paths.length === 0 || isQueryViewSettled(fileView.kind));
 
   useEffect(() => {
     if (fileQuery.data) {
@@ -1521,7 +1519,7 @@ function SkillPane({
         ) : null}
         {dirty && !readOnly ? (
           <div className="flex items-start gap-2 border-b border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+            <AlertTriangle className={uiStyle("mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500", "mt-0.5 h-3.5 w-3.5 shrink-0 text-warning")} />
             <span>Unsaved edits live only in this Studio session. Save to create the next version before running tests or switching files.</span>
           </div>
         ) : null}
@@ -1546,7 +1544,7 @@ function SkillPane({
         <SkillSourceProvenance skill={skill} />
         {readOnly && (
           <div className="flex items-start gap-3 border-b border-border bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground">
-            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+            <AlertTriangle className={uiStyle("mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500", "mt-0.5 h-3.5 w-3.5 shrink-0 text-warning")} />
             <div className="min-w-0 flex-1">
               <p>
                 {skill.metadata?.skillSourceId ? "This skill is synced from GitHub and is read-only." : skill.editableReason ?? "This skill is read-only because it comes from an external source."}
@@ -1614,7 +1612,9 @@ function SkillPane({
           onPasteCapture={markBodyInteracted}
           onPointerDownCapture={markBodyInteracted}
         >
-          {fileQuery.data?.encoding === "base64" ? <SkillBinaryFile file={fileQuery.data} /> : isMarkdown && markdownBlock ? (
+          {fileView.kind === "error" ? (
+            <QueryErrorState size="panel" error={fileView.error} action="load this file" onRetry={fileView.retry} retrying={fileView.isFetching} />
+          ) : fileQuery.data?.encoding === "base64" ? <SkillBinaryFile file={fileQuery.data} /> : isMarkdown && markdownBlock ? (
             <MarkdownEditor
               key={`body:${selectedFile}`}
               value={markdownBlock.body}
@@ -3058,7 +3058,7 @@ function AgentPicker({
                     <span
                       className={cn(
                         "h-2 w-2 rounded-full",
-                        selectable ? "bg-green-500" : "bg-orange-400",
+                        selectable ? uiStyle("bg-green-500", "bg-success") : uiStyle("bg-orange-400", "bg-warning"),
                       )}
                       aria-hidden
                     />
@@ -3362,7 +3362,7 @@ function RunDocumentsSection({ documents }: { documents: IssueDocument[] }) {
       <div className="flex items-center gap-2">
         <FileText className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
         <h3 className="text-sm font-medium text-muted-foreground">Documents</h3>
-        <span className="text-xs text-muted-foreground">{documents.length}</span>
+        <span className="count-badge text-xs text-muted-foreground">{documents.length}</span>
       </div>
       <div className="space-y-2">
         {documents.map((document) => (
@@ -3617,8 +3617,8 @@ function VersionHistorySheet({
                     key={i}
                     className={cn(
                       "whitespace-pre-wrap",
-                      row.kind === "added" && "bg-green-500/10 text-green-700 dark:text-green-300",
-                      row.kind === "removed" && "bg-red-500/10 text-red-700 dark:text-red-300",
+                      row.kind === "added" && uiStyle("bg-green-500/10 text-green-700 dark:text-green-300", "bg-success-surface text-success"),
+                      row.kind === "removed" && uiStyle("bg-red-500/10 text-red-700 dark:text-red-300", "bg-danger-surface text-destructive"),
                     )}
                   >
                     {row.kind === "added" ? "+" : row.kind === "removed" ? "-" : " "}

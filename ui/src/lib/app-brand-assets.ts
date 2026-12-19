@@ -17,6 +17,7 @@ export type LocalAppBrandAssets = {
 };
 
 let manifestPromise: Promise<AppBrandManifest> | null = null;
+let cachedManifest: AppBrandManifest | null = null;
 
 function normalizedProviderKey(value: string): string {
   return value
@@ -50,6 +51,7 @@ async function loadManifest(): Promise<AppBrandManifest> {
         if (!response.ok) throw new Error(`App brand manifest request failed (${response.status})`);
         const value: unknown = await response.json();
         if (!isManifest(value)) throw new Error("App brand manifest is invalid");
+        cachedManifest = value;
         return value;
       })
       .catch((error) => {
@@ -77,10 +79,19 @@ export function resolveLocalAppBrandAssets(
   };
 }
 
+export function getCachedAppBrandManifest(): AppBrandManifest | null {
+  return cachedManifest;
+}
+
+export async function loadAppBrandManifest(): Promise<AppBrandManifest> {
+  return loadManifest();
+}
+
 export async function loadLocalAppBrandAssets(providerName: string): Promise<LocalAppBrandAssets | null> {
   return resolveLocalAppBrandAssets(await loadManifest(), providerName);
 }
 
 export function resetAppBrandManifestCacheForTests() {
   manifestPromise = null;
+  cachedManifest = null;
 }

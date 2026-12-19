@@ -171,7 +171,10 @@ async function admitFromVerifiedStore(input: NativeAcpxDistributionInput, entrie
   // The lease is taken before the store is read, so a concurrent prune either
   // sees it and keeps the store, or finishes retiring it before this reads.
   if (input.storeFamily !== undefined) await holdVerifiedStore(storeRoot, input.expectedClosureSha256, input.storeFamily);
-  let identities = await readVerifiedStore(storeDirectory, entries);
+  let [identities, unchanged] = await Promise.all([
+    readVerifiedStore(storeDirectory, entries),
+    sourceUnchanged(storeRoot, input.expectedClosureSha256, source, entries),
+  ]);
   if (identities === "invalid") {
     await retireVerifiedStore(storeRoot, storeDirectory);
     identities = "missing";
@@ -183,11 +186,13 @@ async function admitFromVerifiedStore(input: NativeAcpxDistributionInput, entrie
     if (observed !== null) {
       await writeSourceRecord(storeRoot, input.expectedClosureSha256, source, observed);
       sourceVerified = true;
+    } else {
+      unchanged = false;
     }
     identities = await readVerifiedStore(storeDirectory, entries);
     if (identities === "invalid") throw new Error("Native ACPX verified store failed its identity check");
   }
-  if (!sourceVerified && !await sourceUnchanged(storeRoot, input.expectedClosureSha256, source, entries)) {
+  if (!sourceVerified && !unchanged && !await sourceUnchanged(storeRoot, input.expectedClosureSha256, source, entries)) {
     await writeSourceRecord(storeRoot, input.expectedClosureSha256, source, await verifyNativeSource(source, entries, signal));
   }
   signal?.throwIfAborted();
@@ -410,11 +415,28 @@ async function isPrivateDirectory(path: string): Promise<boolean> {
 }
 
 async function boundedEach<T>(items: readonly T[], concurrency: number, operation: (item: T, index: number) => Promise<void>): Promise<void> {
-  for (let start = 0; start < items.length; start += concurrency) {
-    const settled = await Promise.allSettled(items.slice(start, start + concurrency).map((item, offset) => operation(item, start + offset)));
-    const failed = settled.find(result => result.status === "rejected");
-    if (failed?.status === "rejected") throw failed.reason;
-  }
+  if (items.length === 0) return;
+  let nextIndex = 0;
+  let failed = false;
+  let failure: unknown;
+  const workerCount = Math.min(concurrency, items.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (!failed) {
+      const index = nextIndex++;
+      if (index >= items.length) return;
+      try {
+        await operation(items[index]!, index);
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          failure = error;
+        }
+        return;
+      }
+    }
+  });
+  await Promise.all(workers);
+  if (failed) throw failure;
 }
 
 /** Identities recorded at verification time, "missing" when absent, "invalid" when anything differs. */
@@ -497,7 +519,24 @@ async function removeSealedTree(root: string): Promise<void> {
  * same chunks into the verified store. NONBLOCK prevents a raced-in FIFO from
  * blocking open; only a bounded regular single-link file reaches the read.
  */
-async function streamNativeEntry(path: string, entry: NativeAcpxDistributionEntry, target: string | null, signal?: AbortSignal): Promise<{ source: FileIdentity; target: FileIdentity | null }> {
+async function writeAll(output: FileHandle, chunk: Buffer, offset: number): Promise<void> {
+  for (let written = 0; written < chunk.length;) {
+    written += (await output.write(chunk, written, chunk.length - written, offset + written)).bytesWritten;
+  }
+}
+
+async function awaitAllSettledOrThrow(operations: ReadonlyArray<Promise<unknown>>): Promise<void> {
+  const results = await Promise.allSettled(operations);
+  const rejected = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+  if (rejected !== undefined) throw rejected.reason;
+}
+
+async function streamNativeEntry(
+  path: string,
+  entry: NativeAcpxDistributionEntry,
+  target: string | null,
+  signal?: AbortSignal,
+): Promise<{ source: FileIdentity; target: FileIdentity | null }> {
   signal?.throwIfAborted();
   if (await realpath(path) !== path) throw new Error("Native ACPX closure contains a symbolic link");
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -506,19 +545,45 @@ async function streamNativeEntry(path: string, entry: NativeAcpxDistributionEntr
     const before = await file.stat({ bigint: true });
     if (!before.isFile() || before.nlink !== 1n || before.size !== BigInt(entry.size) || Boolean(before.mode & 0o111n) !== entry.executable) throw new Error("Native ACPX closure file identity is invalid");
     const digest = createHash("sha256");
-    const buffer = Buffer.alloc(Math.min(entry.size, NATIVE_COPY_CHUNK_BYTES));
+    const chunkCapacity = Math.min(entry.size, NATIVE_COPY_CHUNK_BYTES);
+    let currentBuffer = Buffer.allocUnsafe(chunkCapacity);
+    let nextBuffer = entry.size > NATIVE_COPY_CHUNK_BYTES ? Buffer.allocUnsafe(chunkCapacity) : undefined;
     if (target !== null) output = await open(target, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, entry.executable ? 0o500 : 0o400);
-    let offset = 0;
-    while (offset < entry.size) {
-      signal?.throwIfAborted();
-      const read = await file.read(buffer, 0, Math.min(buffer.length, entry.size - offset), offset);
-      if (read.bytesRead === 0) throw new Error("Native ACPX closure file ended during snapshot");
-      const chunk = buffer.subarray(0, read.bytesRead);
-      digest.update(chunk);
-      for (let written = 0; output !== undefined && written < chunk.length;) {
-        written += (await output.write(chunk, written, chunk.length - written, offset + written)).bytesWritten;
+    if (entry.size > 0) {
+      let offset = 0;
+      let readResult = await file.read(currentBuffer, 0, Math.min(chunkCapacity, entry.size), 0);
+      while (offset < entry.size) {
+        signal?.throwIfAborted();
+        if (readResult.bytesRead === 0) throw new Error("Native ACPX closure file ended during snapshot");
+        const chunk = currentBuffer.subarray(0, readResult.bytesRead);
+        const nextOffset = offset + readResult.bytesRead;
+        const hasMore = nextOffset < entry.size;
+        const writePromise = output !== undefined ? writeAll(output, chunk, offset) : undefined;
+        const nextReadPromise = hasMore && nextBuffer !== undefined
+          ? file.read(nextBuffer, 0, Math.min(chunkCapacity, entry.size - nextOffset), nextOffset)
+          : undefined;
+        digest.update(chunk);
+        if (writePromise !== undefined && nextReadPromise !== undefined) {
+          const [writeSettled, readSettled] = await Promise.allSettled([writePromise, nextReadPromise]);
+          if (writeSettled.status === "rejected") throw writeSettled.reason;
+          if (readSettled.status === "rejected") throw readSettled.reason;
+          readResult = readSettled.value;
+          const swapped = currentBuffer;
+          currentBuffer = nextBuffer!;
+          nextBuffer = swapped;
+        } else {
+          if (writePromise !== undefined) await writePromise;
+          if (nextReadPromise !== undefined) {
+            readResult = await nextReadPromise;
+            const swapped = currentBuffer;
+            currentBuffer = nextBuffer!;
+            nextBuffer = swapped;
+          } else if (hasMore) {
+            readResult = await file.read(currentBuffer, 0, Math.min(chunkCapacity, entry.size - nextOffset), nextOffset);
+          }
+        }
+        offset = nextOffset;
       }
-      offset += read.bytesRead;
     }
     if (!same(before, await file.stat({ bigint: true })) || !same(before, await lstat(path, { bigint: true })) || await realpath(path) !== path) throw new Error("Native ACPX closure file changed while read");
     if (digest.digest("hex") !== entry.sha256) throw new Error(`Native ACPX closure file digest mismatch: ${entry.path}`);
@@ -548,7 +613,9 @@ async function streamNativeEntries<T>(entries: NativeAcpxDistributionEntry[], op
   let capacityAvailable: (() => void) | undefined;
   for (let index = 0; index < entries.length; index++) {
     const entry = entries[index]!;
-    const bytes = Math.min(entry.size, NATIVE_COPY_CHUNK_BYTES);
+    const bytes = entry.size > NATIVE_COPY_CHUNK_BYTES
+      ? Math.min(2 * NATIVE_COPY_CHUNK_BYTES, NATIVE_COPY_BUFFER_BYTES)
+      : entry.size;
     if (signal?.aborted && !failed) { failed = true; failure = signal.reason; }
     while (!failed && (active.size >= NATIVE_COPY_CONCURRENCY || (active.size > 0 && activeBytes + bytes > NATIVE_COPY_BUFFER_BYTES))) {
       await new Promise<void>(resolve => { capacityAvailable = resolve; });
@@ -698,8 +765,10 @@ async function createNativeLaunch(input: NativeAcpxDistributionInput, entries: N
   };
   let commandDirectory: FileHandle | undefined;
   try {
-    await mkdir(launchRoot, { mode: 0o700 });
-    if (input.isolatedCacheEnvironmentName) await mkdir(cacheRoot, { mode: 0o700 });
+    await awaitAllSettledOrThrow([
+      mkdir(launchRoot, { mode: 0o700 }),
+      ...(input.isolatedCacheEnvironmentName ? [mkdir(cacheRoot, { mode: 0o700 })] : []),
+    ]);
     // Canonical manifest order keeps the module guard and handoff stable.
     const digests: Record<string, string> = {};
     for (const entry of entries) digests[entryPath(distributionRoot, entry)] = entry.sha256;
@@ -708,6 +777,7 @@ async function createNativeLaunch(input: NativeAcpxDistributionInput, entries: N
     const executable = entryPath(distributionRoot, entries[executableIndex]!);
     const args = [...(input.entrypoint === undefined ? [] : ["--require", join(launchRoot, GUARD), join(distributionRoot, ...input.entrypoint.split("/"))]), ...input.fixedArguments];
     let copilotEntryDirectory: string | undefined;
+    const pendingWrites: Array<{ path: string; data: Buffer }> = [];
     if (input.copilotDistributionDirectory !== undefined) {
       copilotEntryDirectory = join(launchRoot, COPILOT_ENTRY);
       await mkdir(copilotEntryDirectory, { mode: 0o700 }); directories.push(copilotEntryDirectory);
@@ -716,21 +786,23 @@ async function createNativeLaunch(input: NativeAcpxDistributionInput, entries: N
         `import(require("node:url").pathToFileURL(${JSON.stringify(join(distributionRoot, input.copilotDistributionDirectory, "index.js"))}).href).catch(error=>{console.error(error);process.exitCode=1;});`,
       ].join("\n"));
       const shimPath = join(copilotEntryDirectory, "index.js");
-      await writeFile(shimPath, shim, { mode: 0o400, flag: "wx" }); digests[shimPath] = sha256(shim);
+      pendingWrites.push({ path: shimPath, data: shim });
+      digests[shimPath] = sha256(shim);
     }
     if (input.entrypoint !== undefined || copilotEntryDirectory !== undefined) {
       const guard = Buffer.from(nativeModuleGuard(digests));
-      await writeFile(join(launchRoot, GUARD), guard, { mode: 0o400, flag: "wx" });
+      pendingWrites.push({ path: join(launchRoot, GUARD), data: guard });
       digests[join(launchRoot, GUARD)] = sha256(guard);
     }
     const bootstrap = Buffer.from(nativeBootstrap(executable, entries[executableIndex]!.sha256, args, input.isolatedCacheEnvironmentName ? { name: input.isolatedCacheEnvironmentName, value: cacheRoot } : undefined, copilotEntryDirectory));
-    await writeFile(join(launchRoot, BOOTSTRAP), bootstrap, { mode: 0o400, flag: "wx" });
+    pendingWrites.push({ path: join(launchRoot, BOOTSTRAP), data: bootstrap });
     digests[join(launchRoot, BOOTSTRAP)] = sha256(bootstrap);
     // executable is null: commandLease's separately-qualified provider runtime
     // slot is unused; this distribution is spawned by the trusted bootstrap.
     const manifest = Buffer.from(JSON.stringify({ roots: [launchRoot], executable: null, digests }));
     const manifestPath = join(privateRoot, "manifest.json");
-    await writeFile(manifestPath, manifest, { mode: 0o400, flag: "wx" });
+    pendingWrites.push({ path: manifestPath, data: manifest });
+    await awaitAllSettledOrThrow(pendingWrites.map(({ path, data }) => writeFile(path, data, { mode: 0o400, flag: "wx" })));
     await boundedEach(directories, NATIVE_DIRECTORY_CONCURRENCY, path => chmod(path, 0o500));
     commandDirectory = await open(launchRoot, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
     return { commandDirectory, bootstrap, distributionRoot, snapshot: { roots: [launchRoot], executable: null, digests, handoff: { path: manifestPath, digest: sha256(manifest) }, close } };

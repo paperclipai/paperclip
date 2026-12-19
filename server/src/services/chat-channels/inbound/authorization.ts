@@ -37,9 +37,17 @@ import type {
 } from "chat";
 import { canonicalProviderResourceId, chatSurfaceKind, providerResourceLabelFromThread, providerResourceType, nonDirectDestinationAllowed } from "./surfaces.js";
 type ResourceRow = typeof chatEndpointResources.$inferSelect;
+const PRINCIPAL_LAST_SEEN_REFRESH_MS = 5 * 60_000;
+
 type InboundAuthorityOptions = {
   voiceStore: Pick<ReturnType<typeof voiceSessionStore>, "authorizePrincipal">;
-  runtimeCallbackEndpoint: (tx: DbTransaction, endpointId: string, context: LifecycleRuntimeFence, statuses: EndpointRow["status"][]) => Promise<EndpointRow | null>;
+  runtimeCallbackEndpoint: (
+    tx: DbTransaction,
+    endpointId: string,
+    context: LifecycleRuntimeFence,
+    statuses: EndpointRow["status"][],
+    lockOptions?: { lockMode?: "share" | "no key update"; lockedEndpoint?: EndpointRow },
+  ) => Promise<EndpointRow | null>;
 };
 export function createChatInboundAuthority(db: Db, options: InboundAuthorityOptions) {
   const { voiceStore, runtimeCallbackEndpoint } = options;
@@ -67,36 +75,64 @@ export function createChatInboundAuthority(db: Db, options: InboundAuthorityOpti
       author,
       raw,
     );
-    const [principal] = await db
-      .insert(chatExternalPrincipals)
-      .values({
-        companyId: endpoint.companyId,
-        provider: endpoint.provider,
-        providerAccountId,
-        externalId,
-        kind:
-          author.isBot === true ? "bot" : author.isSystem ? "system" : "user",
-        displayName: author.fullName,
-        handle: author.userName,
-        isBot: author.isBot === true || author.isMe,
-        lastSeenAt: new Date(),
-      })
-      .onConflictDoUpdate({
-        target: [
-          chatExternalPrincipals.companyId,
-          chatExternalPrincipals.provider,
-          chatExternalPrincipals.providerAccountId,
-          chatExternalPrincipals.externalId,
-        ],
-        set: {
-          displayName: author.fullName,
-          handle: author.userName,
-          isBot: author.isBot === true || author.isMe,
-          lastSeenAt: new Date(),
-          updatedAt: new Date(),
-        },
-      })
-      .returning();
+    const nextDisplayName = author.fullName ?? null;
+    const nextHandle = author.userName ?? null;
+    const nextIsBot = author.isBot === true || author.isMe;
+    const now = new Date();
+    const existing = await db
+      .select()
+      .from(chatExternalPrincipals)
+      .where(
+        and(
+          eq(chatExternalPrincipals.companyId, endpoint.companyId),
+          eq(chatExternalPrincipals.provider, endpoint.provider),
+          eq(chatExternalPrincipals.providerAccountId, providerAccountId),
+          eq(chatExternalPrincipals.externalId, externalId),
+        ),
+      )
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    const needsUpsert =
+      !existing ||
+      existing.displayName !== nextDisplayName ||
+      existing.handle !== nextHandle ||
+      existing.isBot !== nextIsBot ||
+      !existing.lastSeenAt ||
+      now.getTime() - existing.lastSeenAt.getTime() >= PRINCIPAL_LAST_SEEN_REFRESH_MS;
+    const principal = needsUpsert
+      ? (
+          await db
+            .insert(chatExternalPrincipals)
+            .values({
+              companyId: endpoint.companyId,
+              provider: endpoint.provider,
+              providerAccountId,
+              externalId,
+              kind:
+                author.isBot === true ? "bot" : author.isSystem ? "system" : "user",
+              displayName: nextDisplayName,
+              handle: nextHandle,
+              isBot: nextIsBot,
+              lastSeenAt: now,
+            })
+            .onConflictDoUpdate({
+              target: [
+                chatExternalPrincipals.companyId,
+                chatExternalPrincipals.provider,
+                chatExternalPrincipals.providerAccountId,
+                chatExternalPrincipals.externalId,
+              ],
+              set: {
+                displayName: nextDisplayName,
+                handle: nextHandle,
+                isBot: nextIsBot,
+                lastSeenAt: now,
+                updatedAt: now,
+              },
+            })
+            .returning()
+        )[0]!
+      : existing;
     if (endpoint.provider === "speko") {
       try {
         const authorization = await db.transaction((tx) => voiceStore.authorizePrincipal(tx, endpoint.companyId, endpoint.id, externalId));
@@ -110,8 +146,18 @@ export function createChatInboundAuthority(db: Db, options: InboundAuthorityOpti
       .select({
         userId: chatIdentityLinks.paperclipUserId,
         status: chatIdentityLinks.status,
+        membershipStatus: companyMemberships.status,
+        membershipRole: companyMemberships.membershipRole,
       })
       .from(chatIdentityLinks)
+      .leftJoin(
+        companyMemberships,
+        and(
+          eq(companyMemberships.companyId, endpoint.companyId),
+          eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, chatIdentityLinks.paperclipUserId),
+        ),
+      )
       .where(
         and(
           eq(chatIdentityLinks.endpointId, endpoint.id),
@@ -120,26 +166,12 @@ export function createChatInboundAuthority(db: Db, options: InboundAuthorityOpti
       )
       .then((rows) => rows[0] ?? null);
     if (link?.status === "linked" && link.userId) {
-      const membership = await db
-        .select({
-          status: companyMemberships.status,
-          membershipRole: companyMemberships.membershipRole,
-        })
-        .from(companyMemberships)
-        .where(
-          and(
-            eq(companyMemberships.companyId, endpoint.companyId),
-            eq(companyMemberships.principalType, "user"),
-            eq(companyMemberships.principalId, link.userId),
-          ),
-        )
-        .then((rows) => rows[0] ?? null);
       // External chat performs the same task mutations as the board. A linked
       // viewer therefore remains read-only instead of gaining write authority
       // merely by using a provider account.
       if (
-        membership?.status !== "active" ||
-        membership.membershipRole === "viewer"
+        link.membershipStatus !== "active" ||
+        link.membershipRole === "viewer"
       ) {
         return { principal, userId: null, linkedDenied: true };
       }
@@ -214,7 +246,7 @@ export function createChatInboundAuthority(db: Db, options: InboundAuthorityOpti
           eq(chatIdentityLinks.principalId, principalId),
         ),
       )
-      .for("update")
+      .for("share")
       .then((rows) => rows[0] ?? null);
     if (link?.status === "linked") {
       if (!link.userId) {
@@ -233,7 +265,7 @@ export function createChatInboundAuthority(db: Db, options: InboundAuthorityOpti
             eq(companyMemberships.principalId, link.userId),
           ),
         )
-        .for("update")
+        .for("share")
         .then((rows) => rows[0] ?? null);
       const allowed =
         membership?.status === "active" &&
@@ -263,7 +295,7 @@ export function createChatInboundAuthority(db: Db, options: InboundAuthorityOpti
           eq(companyMemberships.principalId, endpoint.sponsorUserId),
         ),
       )
-      .for("update")
+      .for("share")
       .then((rows) => rows[0] ?? null);
     return {
       allowed:
@@ -289,6 +321,7 @@ export function createChatInboundAuthority(db: Db, options: InboundAuthorityOpti
       input.endpointId,
       input.runtimeContext,
       ["active", "verifying"],
+      { lockMode: "share" },
     );
     // Photon setup already admits linked senders and publishes agent prompts.
     // Let those prompts resolve so a clarifying question cannot deadlock the

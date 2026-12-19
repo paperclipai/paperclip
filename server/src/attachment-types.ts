@@ -3,8 +3,9 @@
  *
  * By default a curated set of image/document/text/media types are allowed. Set the
  * `PAPERCLIP_ALLOWED_ATTACHMENT_TYPES` environment variable to a
- * comma-separated list of MIME types or wildcard patterns to expand the
- * allowed set for routes that use this allowlist.
+ * comma-separated list of MIME types or wildcard patterns to replace the
+ * allowed set for routes that use this allowlist. The value replaces the
+ * defaults rather than adding to them, so include every type you still need.
  *
  * Examples:
  *   PAPERCLIP_ALLOWED_ATTACHMENT_TYPES=image/*,application/pdf
@@ -42,6 +43,9 @@ export const DEFAULT_ALLOWED_TYPES: readonly string[] = [
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  "application/vnd.oasis.opendocument.text",
+  "application/vnd.oasis.opendocument.spreadsheet",
+  "application/vnd.oasis.opendocument.presentation",
   "video/mp4",
   "video/webm",
   "video/quicktime",
@@ -125,6 +129,40 @@ export function inferOfficeAttachmentContentTypeFromFilename(
   if (lower.endsWith(".doc")) return "application/msword";
   if (lower.endsWith(".xls")) return "application/vnd.ms-excel";
   if (lower.endsWith(".ppt")) return "application/vnd.ms-powerpoint";
+  if (lower.endsWith(".odt")) return "application/vnd.oasis.opendocument.text";
+  if (lower.endsWith(".ods")) return "application/vnd.oasis.opendocument.spreadsheet";
+  if (lower.endsWith(".odp")) return "application/vnd.oasis.opendocument.presentation";
+  return null;
+}
+
+export function inferAttachmentContentTypeFromFilename(
+  filename: string | null | undefined,
+): string | null {
+  const office = inferOfficeAttachmentContentTypeFromFilename(filename);
+  if (office) return office;
+  const lower = (filename ?? "").trim().toLowerCase();
+  if (lower.endsWith(".svg")) return SVG_CONTENT_TYPE;
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".gif")) return "image/gif";
+  if (lower.endsWith(".heic")) return "image/heic";
+  if (lower.endsWith(".heif")) return "image/heif";
+  if (lower.endsWith(".pdf")) return "application/pdf";
+  if (lower.endsWith(".zip")) return "application/zip";
+  if (lower.endsWith(".md") || lower.endsWith(".markdown")) return "text/markdown";
+  if (lower.endsWith(".txt") || lower.endsWith(".log")) return "text/plain";
+  if (lower.endsWith(".json")) return "application/json";
+  if (lower.endsWith(".csv")) return "text/csv";
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
+  if (lower.endsWith(".mp3")) return "audio/mpeg";
+  if (lower.endsWith(".m4a")) return "audio/mp4";
+  if (lower.endsWith(".ogg")) return "audio/ogg";
+  if (lower.endsWith(".wav")) return "audio/wav";
+  if (lower.endsWith(".mp4")) return "video/mp4";
+  if (lower.endsWith(".m4v")) return "video/x-m4v";
+  if (lower.endsWith(".webm")) return "video/webm";
+  if (lower.endsWith(".mov") || lower.endsWith(".qt")) return "video/quicktime";
   return null;
 }
 
@@ -132,17 +170,24 @@ export function normalizeUploadAttachmentContentType(input: {
   contentType: string | null | undefined;
   originalFilename?: string | null;
   isAllowedContentType?: (contentType: string) => boolean;
+  inferCommonExtensions?: boolean;
 }): string {
   const normalized = normalizeContentType(input.contentType);
   if (!GENERIC_ATTACHMENT_CONTENT_TYPES.includes(normalized)) return normalized;
-  const inferred = inferOfficeAttachmentContentTypeFromFilename(input.originalFilename);
+  const inferred = input.inferCommonExtensions
+    ? inferAttachmentContentTypeFromFilename(input.originalFilename)
+    : inferOfficeAttachmentContentTypeFromFilename(input.originalFilename);
   if (!inferred) return normalized;
   if (input.isAllowedContentType && !input.isAllowedContentType(inferred)) return normalized;
   return inferred;
 }
 
 export function isInlineAttachmentContentType(contentType: string): boolean {
-  return matchesContentType(contentType, [...INLINE_ATTACHMENT_TYPES]);
+  const normalized = normalizeContentType(contentType);
+  if (normalized === SVG_CONTENT_TYPE || normalized === "text/html") {
+    return false;
+  }
+  return matchesContentType(normalized, [...INLINE_ATTACHMENT_TYPES]);
 }
 
 // ---------- Module-level singletons read once at startup ----------
@@ -163,6 +208,14 @@ export function isAllowedContentType(contentType: string): boolean {
  */
 export const MAX_ATTACHMENT_BYTES =
   Number(process.env.PAPERCLIP_ATTACHMENT_MAX_BYTES) || 10 * 1024 * 1024;
+
+/**
+ * Record attachments (images, demo videos, PDFs, archives on Record `files`
+ * columns and pages) stream to disk and object storage rather than buffering
+ * in memory, so their default ceiling is 1 GB.
+ */
+export const MAX_RECORD_ATTACHMENT_BYTES =
+  Number(process.env.PAPERCLIP_RECORD_ATTACHMENT_MAX_BYTES) || 1024 * 1024 * 1024;
 
 const ATTACHMENT_SIZE_UNITS: readonly string[] = ["KB", "MB", "GB"];
 

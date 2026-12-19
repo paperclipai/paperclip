@@ -6,7 +6,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { scopedTelemetryCompanyId, scopedTelemetryPerson } from "../telemetry-company-scope.js";
+import { scopedTelemetryCompanyId, scopedTelemetryPerson, scopedTelemetryRunId } from "../telemetry-company-scope.js";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
 import { PAPERCLIP_ENUM_DESCRIPTIONS } from "@paperclipai/shared/telemetry";
 import { PAPERCLIP_RUNNER_ACPX_PROFILES, PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES } from "@paperclipai/adapter-utils";
@@ -119,18 +119,75 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
     }
   });
 
-  it("tracks agent.task_run in the run's company scope", async () => {
+  it("tracks agent.task_run in the run's company and runId scope", async () => {
     await seedCompanyAndAgent();
-    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded" }).returning();
-    const scopedCompanies: Array<string | undefined> = [];
-    const recordScope = () => scopedCompanies.push(scopedTelemetryCompanyId());
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "failed" }).returning();
+    const scoped: Array<{ companyId: string | undefined; runId: string | undefined }> = [];
+    const recordScope = () => scoped.push({ companyId: scopedTelemetryCompanyId(), runId: scopedTelemetryRunId() });
     mockTrackAgentTaskRun.mockImplementationOnce(recordScope).mockImplementationOnce(recordScope);
 
     await emitAgentTaskRun(db, run);
     await emitAgentTaskRunById(db, { runId: run.id, companyId });
 
-    expect(scopedCompanies).toEqual([companyId, companyId]);
+    expect(scoped).toEqual([
+      { companyId, runId: run.id },
+      { companyId, runId: run.id },
+    ]);
     expect(scopedTelemetryCompanyId()).toBeUndefined();
+    expect(scopedTelemetryRunId()).toBeUndefined();
+  });
+
+  it("follows canonical runBoundIssueReference precedence including paperclipIssue.id while excluding taskKey", async () => {
+    await seedCompanyAndAgent();
+    const issueId = randomUUID();
+    const nativeIssueId = randomUUID();
+    const contextTaskId = randomUUID();
+    const nestedIssueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Failed issue", createdByUserId: "user-creator" });
+    const [byNativeOverIssue] = await db
+      .insert(heartbeatRuns)
+      .values({ companyId, agentId, scopeKind: "issue", issueId, nativeIssueId, status: "failed", contextSnapshot: null })
+      .returning();
+    const [byIssueId] = await db
+      .insert(heartbeatRuns)
+      .values({ companyId, agentId, scopeKind: "issue", issueId, status: "failed", contextSnapshot: null })
+      .returning();
+    const [byContextTaskId] = await db
+      .insert(heartbeatRuns)
+      .values({ companyId, agentId, status: "failed", contextSnapshot: { taskId: contextTaskId } })
+      .returning();
+    const [byNestedPaperclipIssue] = await db
+      .insert(heartbeatRuns)
+      .values({ companyId, agentId, status: "failed", contextSnapshot: { paperclipIssue: { id: nestedIssueId } } })
+      .returning();
+    const [byTaskKeyOnly] = await db
+      .insert(heartbeatRuns)
+      .values({ companyId, agentId, status: "failed", contextSnapshot: { taskKey: "lifecycle:op-1" } })
+      .returning();
+
+    await emitAgentTaskRun(db, byNativeOverIssue);
+    await emitAgentTaskRunById(db, { companyId, runId: byNativeOverIssue.id });
+    await emitAgentTaskRun(db, byIssueId);
+    await emitAgentTaskRunById(db, { companyId, runId: byIssueId.id });
+    await emitAgentTaskRun(db, byContextTaskId);
+    await emitAgentTaskRunById(db, { companyId, runId: byContextTaskId.id });
+    await emitAgentTaskRun(db, byNestedPaperclipIssue);
+    await emitAgentTaskRunById(db, { companyId, runId: byNestedPaperclipIssue.id });
+    await emitAgentTaskRun(db, byTaskKeyOnly);
+    await emitAgentTaskRunById(db, { companyId, runId: byTaskKeyOnly.id });
+
+    expect(mockTrackAgentTaskRun.mock.calls.map((call) => call[1].taskId)).toEqual([
+      nativeIssueId,
+      nativeIssueId,
+      issueId,
+      issueId,
+      contextTaskId,
+      contextTaskId,
+      nestedIssueId,
+      nestedIssueId,
+      undefined,
+      undefined,
+    ]);
   });
 
   it.each([
@@ -426,16 +483,19 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
     const [quota] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "failed", errorCode: "adapter_failed",
       error: "provider said: secret detail", resultJson: { providerFailure: { category: "rate_limit", message: "secret detail" } } }).returning();
     const [lost] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "interrupted", errorCode: "process_lost" }).returning();
+    const [shutdown] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "interrupted", errorCode: "server_shutdown_interrupted" }).returning();
     const [done] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded", errorCode: null }).returning();
 
     await emitAgentTaskRun(db, quota);
     await emitAgentTaskRunById(db, { companyId, runId: lost.id });
+    await emitAgentTaskRunById(db, { companyId, runId: shutdown.id });
     await emitAgentTaskRun(db, done);
 
     const sent = mockTrackAgentTaskRun.mock.calls.map((call) => call[1]);
     expect(sent[0].failureCause).toBe("provider_limit");
     expect(sent[1].failureCause).toBe("platform_error");
-    expect(sent[2]).not.toHaveProperty("failureCause");
+    expect(sent[2].failureCause).toBe("task_changed");
+    expect(sent[3]).not.toHaveProperty("failureCause");
     expect(JSON.stringify(sent)).not.toContain("secret detail");
   });
 
@@ -504,13 +564,18 @@ describe("agentRunFailureCause", () => {
     [{ errorCode: "native_provider_model_rejected", providerFailureCategory: null }, "provider_error"],
     [{ errorCode: "adapter_failed", providerFailureCategory: "model_unavailable" }, "provider_error"],
     [{ errorCode: "provider_transport_failed", providerFailureCategory: "rate_limit" }, "provider_error"],
+    [{ errorCode: "environment_provider_unavailable", providerFailureCategory: null }, "provider_error"],
+    [{ errorCode: "environment_provider_unavailable", providerFailureCategory: "timeout" }, "provider_error"],
+    [{ errorCode: "environment_provider_unavailable", providerFailureCategory: "overloaded" }, "provider_error"],
     [{ errorCode: "native_provider_usage_limit", providerFailureCategory: "authentication" }, "provider_limit"],
     [{ errorCode: "budget_hard_stop", providerFailureCategory: null }, "waiting_for_person"],
     [{ errorCode: "agent_not_invokable", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "execution_reconciliation_required", providerFailureCategory: null }, "waiting_for_person"],
     [{ errorCode: "native_session_cleanup_quarantined", providerFailureCategory: null }, "waiting_for_person"],
     [{ errorCode: "issue_reassigned", providerFailureCategory: null }, "task_changed"],
+    [{ errorCode: "plugin_workspace_lifecycle_changed", providerFailureCategory: null }, "task_changed"],
     [{ errorCode: "operator_interrupted", providerFailureCategory: null }, "task_changed"],
+    [{ errorCode: "server_shutdown_interrupted", providerFailureCategory: null }, "task_changed"],
     [{ errorCode: "process_lost", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "setup_failed", providerFailureCategory: "rate_limit" }, "platform_error"],
     [{ errorCode: "adapter_failed", providerFailureCategory: null }, "agent_error"],

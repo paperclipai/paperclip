@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/postgres-js";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { activityLog, companyMemberships, issues, userRecentTasks } from "@paperclipai/db";
+import { activityLog, companyMemberships, issues, projects, userRecentTasks } from "@paperclipai/db";
 import { RECENT_TASKS_MAX_ENTRIES } from "@paperclipai/shared";
 import { recentTaskRoutes } from "../routes/recent-tasks.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
@@ -159,8 +160,8 @@ describeEmbeddedPostgres("server-side Recents", () => {
     const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
     const unsubscribe = subscribeCompanyLiveEvents(f.companyId, (event) => events.push(event as never));
     try {
-      await request(app(f.actor)).post(url(f.companyId)).send({ issueId: one!.id });
-      const removed = await request(app(f.actor)).delete(`${url(f.companyId)}/${one!.id}`);
+      await request(app(f.actor)).post(`${url(f.companyId)}?clientMutationId=mut-record-01`).send({ issueId: one!.id });
+      const removed = await request(app(f.actor)).delete(`${url(f.companyId)}/${one!.id}?clientMutationId=bad!`);
       expect(removed.status).toBe(204);
       expect((await request(app(f.actor)).get(url(f.companyId))).body.entries).toEqual([]);
       // Removing again changes nothing and logs nothing.
@@ -172,6 +173,8 @@ describeEmbeddedPostgres("server-side Recents", () => {
     const logged = await ctx.db.select({ action: activityLog.action, entityType: activityLog.entityType, details: activityLog.details })
       .from(activityLog).where(eq(activityLog.companyId, f.companyId));
     expect(logged.map((row) => row.action).sort()).toEqual(["recent_tasks.recorded", "recent_tasks.removed"]);
+    expect((logged.find((row) => row.action === "recent_tasks.recorded")?.details as { clientMutationId?: string })?.clientMutationId).toBe("mut-record-01");
+    expect((logged.find((row) => row.action === "recent_tasks.removed")?.details as { clientMutationId?: string })?.clientMutationId).toBeUndefined();
     // The company feed never names the task someone opened.
     expect(logged.every((row) => row.entityType === "company" && (row.details as { userId?: string }).userId === f.userId)).toBe(true);
     expect(JSON.stringify(logged)).not.toContain(one!.id);
@@ -209,5 +212,102 @@ describeEmbeddedPostgres("server-side Recents", () => {
     const ids = new Set(stored.map((row) => row.issueId));
     expect(ids.has(one!.id)).toBe(true);
     expect(ids.has(two!.id)).toBe(false);
+  });
+
+  it("enforces privacy, project visibility, and dashboard conversation ownership in bounded queries with Server-Timing", async () => {
+    const f = await fixture();
+    const [openTask] = f.rows;
+    const otherUserId = `user-${randomUUID()}`;
+    const privateProjectId = randomUUID();
+    await ctx.db.insert(projects).values({
+      id: privateProjectId,
+      companyId: f.companyId,
+      name: "Private Project",
+      status: "in_progress",
+      visibility: "private",
+    });
+
+    const ownedPrivateId = randomUUID();
+    const otherPrivateId = randomUUID();
+    const privateProjectTaskId = randomUUID();
+    const ownedConvId = randomUUID();
+    const otherConvId = randomUUID();
+    await ctx.db.insert(issues).values([
+      {
+        id: ownedPrivateId,
+        companyId: f.companyId,
+        title: "Owned private",
+        visibility: "private",
+        privacyRootIssueId: ownedPrivateId,
+        responsibleUserId: f.userId,
+        createdByUserId: f.userId,
+      },
+      {
+        id: otherPrivateId,
+        companyId: f.companyId,
+        title: "Other private",
+        visibility: "private",
+        privacyRootIssueId: otherPrivateId,
+        responsibleUserId: otherUserId,
+        createdByUserId: otherUserId,
+      },
+      {
+        id: privateProjectTaskId,
+        companyId: f.companyId,
+        title: "Private project task",
+        projectId: privateProjectId,
+        visibility: "open",
+        responsibleUserId: otherUserId,
+        createdByUserId: otherUserId,
+      },
+      {
+        id: ownedConvId,
+        companyId: f.companyId,
+        title: "Owned dashboard chat",
+        originKind: "responsibility_bar",
+        responsibleUserId: f.userId,
+        createdByUserId: f.userId,
+      },
+      {
+        id: otherConvId,
+        companyId: f.companyId,
+        title: "Other dashboard chat",
+        originKind: "responsibility_bar",
+        responsibleUserId: otherUserId,
+        createdByUserId: otherUserId,
+      },
+    ]);
+
+    const now = Date.now();
+    await ctx.db.insert(userRecentTasks).values([
+      { companyId: f.companyId, userId: f.userId, issueId: openTask!.id, recordedAt: new Date(now - 1000) },
+      { companyId: f.companyId, userId: f.userId, issueId: ownedPrivateId, recordedAt: new Date(now - 2000) },
+      { companyId: f.companyId, userId: f.userId, issueId: otherPrivateId, recordedAt: new Date(now - 3000) },
+      { companyId: f.companyId, userId: f.userId, issueId: privateProjectTaskId, recordedAt: new Date(now - 4000) },
+      { companyId: f.companyId, userId: f.userId, issueId: ownedConvId, recordedAt: new Date(now - 5000) },
+      { companyId: f.companyId, userId: f.userId, issueId: otherConvId, recordedAt: new Date(now - 6000) },
+    ]);
+
+    const statements: string[] = [];
+    const loggedDb = drizzle(ctx.db.$client, {
+      schema: ctx.db._.fullSchema,
+      logger: { logQuery: (query) => statements.push(query) },
+    }) as unknown as typeof ctx.db;
+    const cloudActor: BoardActor = {
+      ...f.actor,
+      source: "cloud_tenant",
+      memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }],
+    };
+
+    const res = await request(routeApp(loggedDb, cloudActor, recentTaskRoutes)).get(url(f.companyId));
+    expect(res.status).toBe(200);
+    expect(res.headers["server-timing"]).toMatch(/paperclip_recent_tasks;dur=\d+\.\d+/);
+    expect(res.body.entries.map((entry: { issueId: string }) => entry.issueId)).toEqual([
+      openTask!.id,
+      ownedPrivateId,
+      ownedConvId,
+    ]);
+    // 1 query for company_scope:read + 1 single-round-trip CTE/JOIN for readable recent tasks.
+    expect(statements.length).toBeLessThanOrEqual(2);
   });
 });
