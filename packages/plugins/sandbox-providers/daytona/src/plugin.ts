@@ -2201,22 +2201,24 @@ async function restartAfterProviderStop(
 // settles, even past the liveness bound. Every start path waits on that
 // registry, so a later resume cannot start the sandbox and then lose it to this
 // late stop. The entry is removed when the request settles, so it does not
-// start a forced-stop cooldown.
+// start a forced-stop cooldown. A caller that finds a stop already in flight
+// joins it instead of sending another, with the same liveness bound: no caller
+// waits on a hung provider request without limit.
 async function sendCompensatingStop(sandbox: Sandbox, scope: SandboxScope, stopSeconds: number): Promise<void> {
   const key = sandboxHandleCacheKey(scope);
-  const inFlight = forcedStopInFlight(key);
-  if (inFlight) {
-    await inFlight;
-    return;
+  let pending = forcedStopInFlight(key);
+  if (!pending) {
+    const entry: { issuedAt: number; pending: Promise<void> | null; compensating: true } = {
+      issuedAt: Date.now(), pending: null, compensating: true,
+    };
+    forcedSandboxStops.set(key, entry);
+    const request = Promise.resolve().then(() => sandbox.stop(stopSeconds));
+    pending = request.then(() => undefined, () => undefined)
+      .finally(() => { if (forcedSandboxStops.get(key) === entry) forcedSandboxStops.delete(key); });
+    entry.pending = pending;
   }
-  const entry: { issuedAt: number; pending: Promise<void> | null; compensating: true } = {
-    issuedAt: Date.now(), pending: null, compensating: true,
-  };
-  forcedSandboxStops.set(key, entry);
-  const request = Promise.resolve().then(() => sandbox.stop(stopSeconds));
-  entry.pending = request.then(() => undefined, () => undefined)
-    .finally(() => { if (forcedSandboxStops.get(key) === entry) forcedSandboxStops.delete(key); });
-  await withLivenessTimeout("sandbox.stop", stopSeconds * 1_000 + LIVENESS_START_TIMEOUT_MARGIN_MS, () => request)
+  const stopping = pending;
+  await withLivenessTimeout("sandbox.stop", stopSeconds * 1_000 + LIVENESS_START_TIMEOUT_MARGIN_MS, () => stopping)
     .catch(() => undefined);
 }
 

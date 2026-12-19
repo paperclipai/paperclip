@@ -6103,6 +6103,49 @@ describe("Daytona sandbox provider plugin", () => {
       });
     }, 30_000);
 
+    it("bounds every caller that joins a hung compensating stop", async () => {
+      process.env.DAYTONA_API_KEY = "host-key";
+      const sandbox = createMockSandbox({ id: "lease-a", state: "started" });
+      mockGet.mockResolvedValue(sandbox);
+      // Prime the cached handle so both commands share one sandbox.
+      await plugin.definition.onEnvironmentExecute!(execParams("lease-a"));
+      // Hold both command requests open so both fail after the provider stop.
+      const rejectCommands: Array<(error: Error) => void> = [];
+      sandbox.process.executeCommand.mockImplementation(
+        () => new Promise((_, reject) => { rejectCommands.push(reject); }),
+      );
+      // Both recoveries restart the sandbox; hold each start open.
+      const finishStarts: Array<() => void> = [];
+      sandbox.start.mockImplementation(() => new Promise<void>(resolve => {
+        finishStarts.push(() => { sandbox.state = "started"; resolve(); });
+      }));
+      let settleStop: (() => void) | undefined;
+      sandbox.stop.mockImplementationOnce(() => new Promise<void>(resolve => {
+        settleStop = () => { sandbox.state = "stopped"; resolve(); };
+      }));
+
+      // Two commands recover at once and share the single-flighted restart.
+      const first = plugin.definition.onEnvironmentExecute!(execParams("lease-a"));
+      const second = plugin.definition.onEnvironmentExecute!(execParams("lease-a"));
+      await vi.waitFor(() => expect(rejectCommands).toHaveLength(2));
+      sandbox.state = "stopped";
+      for (const reject of rejectCommands) reject(stoppedSandboxError());
+      await vi.waitFor(() => expect(finishStarts).toHaveLength(2));
+      await expect(plugin.definition.onEnvironmentReleaseLease!({
+        driverKey: "daytona", companyId: "company-1", environmentId: "env-1",
+        providerLeaseId: "lease-a", config: { timeoutMs: 300000, reuseLease: true },
+        cancelActiveWork: true,
+      })).resolves.toEqual({ providerLeaseId: "lease-a", state: "stopped" });
+      for (const finish of finishStarts) finish();
+
+      // Only one stop is sent. The caller that joins it is bounded by the same
+      // liveness limit, so neither command hangs on the stuck provider request.
+      const outcomes = await Promise.allSettled([first, second]);
+      expect(outcomes.map(outcome => outcome.status)).toEqual(["rejected", "rejected"]);
+      expect(sandbox.stop).toHaveBeenCalledTimes(1);
+      settleStop!();
+    }, 30_000);
+
     it("does not retry when the provider still reports the sandbox started", async () => {
       process.env.DAYTONA_API_KEY = "host-key";
       const sandbox = createMockSandbox({ id: "lease-a", state: "started" });
