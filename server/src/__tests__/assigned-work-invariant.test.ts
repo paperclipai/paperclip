@@ -213,6 +213,29 @@ describePostgres("assigned-work invariant sweep", () => {
       .toMatchObject({ outcome: "ok", verdict: { clause: "live_run" } });
   }, 60_000);
 
+  it("keeps an agent's own block with a live run only while the block's agent activity row exists", async () => {
+    const f = await seedCompany();
+    const blockedAt = new Date();
+    const attributed = await f.issue({ status: "blocked", blockedTransitionAt: blockedAt });
+    const unattributed = await f.issue({ status: "blocked", blockedTransitionAt: blockedAt });
+    for (const issueId of [attributed, unattributed]) {
+      await f.run(issueId, { status: "running", errorCode: null, finishedAt: null, startedAt: new Date(), livenessState: null,
+        controllerBootId: randomUUID(), controllerProcess: null, controllerLeaseExpiresAt: new Date(Date.now() + HOUR) });
+    }
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: f.agentId, agentId: f.agentId,
+      action: "issue.updated", entityType: "issue", entityId: attributed,
+      details: { status: "blocked", changes: { status: { from: "in_progress", to: "blocked" } } }, createdAt: blockedAt });
+    const queue = wakeQueue();
+    const sweep = assignedWorkSweep(db, { enqueueWakeup: queue.enqueueWakeup });
+
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId: attributed }))
+      .toMatchObject({ outcome: "ok", verdict: { kind: "ok" } });
+    expect((await db.select().from(issues).where(eq(issues.id, attributed)))[0].status).toBe("blocked");
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId: unattributed }))
+      .toMatchObject({ outcome: "repaired", verdict: { reason: "blocked_with_live_run" } });
+    expect((await db.select().from(issues).where(eq(issues.id, unattributed)))[0].status).not.toBe("blocked");
+  }, 60_000);
+
   it("continues a recent board escalation of a temporary setup failure itself, and leaves old or lasting ones", async () => {
     const f = await seedCompany();
     async function escalated(input: { endedAgoMs: number; cause: string }) {
