@@ -3206,6 +3206,7 @@ function buildManifestFromPackageFiles(
     const slug = asString(frontmatter.slug) ?? fallbackSlug;
     const extension = isPlainRecord(paperclipAgents[slug]) ? paperclipAgents[slug] : {};
     const extensionAdapter = isPlainRecord(extension.adapter) ? extension.adapter : null;
+    const explicitAdapterType = asString(extensionAdapter?.type);
     const runner = extensionAdapter?.runner;
     if (runner !== undefined && (typeof runner !== "string" || !["auto", "paperclip", "legacy"].includes(runner))) {
       throw unprocessable(`Invalid runner choice for agent ${slug}. Use auto, paperclip, or legacy.`, {
@@ -3236,7 +3237,8 @@ function buildManifestFromPackageFiles(
       reportsToExistingAgentId: asString(extension.reportsToExistingAgentId),
       reportsToExistingAgentSlug: asString(extension.reportsToExistingAgentSlug),
       runner: runner as AgentRunnerChoice | undefined,
-      adapterType: asString(extensionAdapter?.type) ?? "process",
+      adapterType: explicitAdapterType ?? "process",
+      adapterTypeExplicit: explicitAdapterType !== null,
       adapterConfig,
       runtimeConfig,
       permissions: extensionPermissions ?? {},

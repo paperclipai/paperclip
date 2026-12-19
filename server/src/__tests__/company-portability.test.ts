@@ -3247,7 +3247,27 @@ describe("company portability", () => {
     );
   });
 
-  it("imports a vendor-neutral package without .paperclip.yaml", async () => {
+  it.each([false, true])("imports a process agent (explicit adapter: %s)", async (explicitAdapter) => {
+    const processConfig = {
+      command: "node",
+      args: ["--version"],
+      env: { LOG_LEVEL: "debug" },
+    };
+    const extensionFiles: Record<string, string> = explicitAdapter ? {
+      ".paperclip.yaml": [
+        "schema: paperclip/v1",
+        "agents:",
+        "  claudecoder:",
+        "    adapter:",
+        "      type: process",
+        "      config:",
+        "        command: node",
+        '        args: ["--version"]',
+        "        env:",
+        "          LOG_LEVEL: debug",
+        "",
+      ].join("\n"),
+    } : {};
     const portability = companyPortabilityService({} as any);
 
     companySvc.create.mockResolvedValue({
@@ -3265,6 +3285,7 @@ describe("company portability", () => {
         type: "inline",
         rootPath: "paperclip-demo",
         files: {
+          ...extensionFiles,
           "COMPANY.md": [
             "---",
             'schema: "agentcompanies/v1"',
@@ -3309,6 +3330,8 @@ describe("company portability", () => {
         slug: "claudecoder",
         name: "ClaudeCoder",
         adapterType: "process",
+        adapterTypeExplicit: explicitAdapter,
+        adapterConfig: explicitAdapter ? processConfig : {},
       }),
     ]);
     expect(preview.envInputs).toEqual([]);
@@ -3318,6 +3341,7 @@ describe("company portability", () => {
         type: "inline",
         rootPath: "paperclip-demo",
         files: {
+          ...extensionFiles,
           "COMPANY.md": [
             "---",
             'schema: "agentcompanies/v1"',
@@ -3362,6 +3386,7 @@ describe("company portability", () => {
     expect(agentSvc.create).toHaveBeenCalledWith("company-imported", expect.objectContaining({
       name: "ClaudeCoder",
       adapterType: "process",
+      ...(explicitAdapter ? { adapterConfig: expect.objectContaining(processConfig) } : {}),
     }), { createdByUserId: "user-1" });
   });
 
