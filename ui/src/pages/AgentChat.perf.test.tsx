@@ -1,13 +1,16 @@
 // @vitest-environment jsdom
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, QueryObserver, focusManager } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, CompactIssue, Issue } from "@paperclipai/shared";
 import { AgentChatReadProvider, useAgentChatRead } from "@/hooks/useAgentChatRead";
 import { useOpenAgentChat } from "@/hooks/useAgentChatNavigation";
+import { AgentChatPin, agentChatPinKey } from "@/components/AgentChatPin";
+import { AgentConversationsSidebar } from "@/components/AgentConversationsSidebar";
 import { AgentTasksPanel, filterCompactAgentTasks } from "@/components/chat/AgentWorkPanels";
+import { CHAT_BOOTSTRAP_PRELOAD_LIMIT, resetIssueChatBootstrapsForTest } from "@/lib/issue-chat-bootstrap";
 import { defaultIssueFilterState } from "@/lib/issue-filters";
 import { queryKeys } from "@/lib/queryKeys";
 import { __liveUpdatesTestUtils } from "@/context/LiveUpdatesProvider";
@@ -22,6 +25,8 @@ const MSG_1 = "11111111-1111-4111-8111-111111111111";
 const MSG_2 = "22222222-2222-4222-8222-222222222222";
 const MSG_3 = "33333333-3333-4333-8333-333333333333";
 
+const EMPTY_PINS: string[] = [];
+const EMPTY_PIN_SET = new Set<string>();
 const mocks = vi.hoisted(() => ({
   markRead: vi.fn(),
   list: vi.fn(),
@@ -30,8 +35,11 @@ const mocks = vi.hoisted(() => ({
   getChat: vi.fn(),
   listChats: vi.fn(),
   listAgents: vi.fn(),
+  getAgent: vi.fn(),
   getSession: vi.fn(),
   chatBootstrap: vi.fn(),
+  pins: [] as string[],
+  pinKeys: new Set<string>(),
 }));
 
 vi.mock("@/api/issues", async (importOriginal) => {
@@ -51,7 +59,7 @@ vi.mock("@/api/issues", async (importOriginal) => {
 vi.mock("@/api/agents", () => ({
   agentsApi: {
     list: mocks.listAgents,
-    get: vi.fn(),
+    get: mocks.getAgent,
   },
 }));
 
@@ -98,6 +106,23 @@ vi.mock("@/context/CompanyContext", () => ({
   }),
 }));
 
+vi.mock("@/context/DialogContext", () => ({
+  useDialogActions: () => ({
+    openNewAgent: vi.fn(),
+  }),
+}));
+
+vi.mock("@/hooks/usePinnedNavigation", () => ({
+  usePinnedNavigation: () => ({
+    pins: mocks.pins.length > 0 ? mocks.pins : EMPTY_PINS,
+    keys: mocks.pinKeys.size > 0 ? mocks.pinKeys : EMPTY_PIN_SET,
+    canPin: true,
+    error: null,
+    toggle: vi.fn(),
+    reorder: vi.fn(),
+  }),
+}));
+
 const AGENT: Agent = {
   id: "agent-1",
   companyId: COMPANY_ID,
@@ -135,12 +160,20 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
   let rafQueue: FrameRequestCallback[];
 
   beforeEach(() => {
+    resetIssueChatBootstrapsForTest();
     rafQueue = [];
+    const cancelledRafIds = new Set<number>();
+    let nextRafId = 0;
     vi.stubGlobal("requestAnimationFrame", vi.fn((cb: FrameRequestCallback) => {
-      rafQueue.push(cb);
-      return rafQueue.length;
+      const id = ++nextRafId;
+      rafQueue.push((ts) => {
+        if (!cancelledRafIds.has(id)) cb(ts);
+      });
+      return id;
     }));
-    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+    vi.stubGlobal("cancelAnimationFrame", vi.fn((id: number) => {
+      cancelledRafIds.add(id);
+    }));
     vi.spyOn(document, "hasFocus").mockReturnValue(true);
     vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
     vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(100);
@@ -156,6 +189,7 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     mocks.getChat.mockReset().mockResolvedValue(null);
     mocks.listChats.mockReset().mockResolvedValue([]);
     mocks.listAgents.mockReset().mockResolvedValue([AGENT]);
+    mocks.getAgent.mockReset().mockResolvedValue(AGENT);
     mocks.getSession.mockReset().mockResolvedValue({
       session: { id: "s1", userId: USER_ID },
       user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
@@ -179,13 +213,15 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
   });
 
   async function flushAnimationFrameWithPerCallbackMicrotasks() {
-    const callbacks = [...rafQueue];
-    rafQueue.length = 0;
-    for (const cb of callbacks) {
-      await act(async () => {
-        cb(16);
-        await Promise.resolve();
-      });
+    while (rafQueue.length > 0) {
+      const callbacks = [...rafQueue];
+      rafQueue.length = 0;
+      for (const cb of callbacks) {
+        await act(async () => {
+          cb(16);
+          await Promise.resolve();
+        });
+      }
     }
   }
 
@@ -703,5 +739,632 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     ]);
     expect(workUnits).toBeGreaterThan(0);
     expect(workUnits).toBeLessThanOrEqual(MAX_WORK_UNITS);
+  });
+
+  it("skips read receipts for messages covered by initialLastReadAt across concealed frames while still marking uncovered new replies read before isUnreadForMe refreshes", async () => {
+    let atBottom = false;
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(() => (atBottom ? 100 : 300));
+    const renderChat = (bubbles: ReactNode, initialLastReadAt: string | null = "2026-10-30T12:01:00.000Z", id = CHAT_ID, unread = false) =>
+      root.render(
+        <QueryClientProvider client={client}>
+          <AgentChatReadProvider issueId={id} companyId={COMPANY_ID} userId={USER_ID} isUnreadForMe={unread} initialLastReadAt={initialLastReadAt}>
+            <div className="task-chat-scroll-viewport">{bubbles}</div>
+          </AgentChatReadProvider>
+        </QueryClientProvider>,
+      );
+
+    await act(async () => { renderChat(<><ChatBubble id={MSG_1} createdAt="2026-10-30T12:00:00.000Z" /><ChatBubble id={MSG_2} createdAt="2026-10-30T12:01:00.000Z" /></>); });
+    await flushAnimationFrameWithPerCallbackMicrotasks();
+    expect(mocks.markRead).not.toHaveBeenCalled();
+
+    // Before the thread settles at bottom or chat-details flips isUnreadForMe to true, a newer reply arrives and reveals at bottom
+    atBottom = true;
+    await act(async () => {
+      renderChat(<><ChatBubble id={MSG_1} createdAt="2026-10-30T12:00:00.000Z" /><ChatBubble id={MSG_2} createdAt="2026-10-30T12:01:00.000Z" /><ChatBubble id={MSG_3} createdAt="2026-10-30T12:02:00.000Z" /></>);
+    });
+    await flushAnimationFrameWithPerCallbackMicrotasks();
+    expect(mocks.markRead).toHaveBeenCalledTimes(1);
+    expect(mocks.markRead).toHaveBeenCalledWith(CHAT_ID, MSG_3);
+
+    // Initially empty chat (initialLastReadAt=null, isUnreadForMe=false) marks its first post-mount reply read even when server clock is behind browser clock
+    mocks.markRead.mockClear();
+    const emptyChatId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    const skewedPastServerIso = new Date(Date.now() - 300_000).toISOString();
+    await act(async () => { renderChat(null, null, emptyChatId); });
+    await act(async () => { renderChat(<ChatBubble id={MSG_1} createdAt={skewedPastServerIso} />, null, emptyChatId); });
+    await flushAnimationFrameWithPerCallbackMicrotasks();
+    expect(mocks.markRead).toHaveBeenCalledTimes(1);
+    expect(mocks.markRead).toHaveBeenCalledWith(emptyChatId, MSG_1);
+  });
+
+  it("marks a short unread conversation read as soon as its [inert] reveal wrapper becomes visible without requiring a scroll event", async () => {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <AgentChatReadProvider issueId={CHAT_ID} companyId={COMPANY_ID} userId={USER_ID} isUnreadForMe={true}>
+            <div data-testid="concealed-shell" inert><div className="task-chat-scroll-viewport"><ChatBubble id={MSG_1} createdAt="2026-10-30T12:01:00.000Z" /></div></div>
+          </AgentChatReadProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushAnimationFrameWithPerCallbackMicrotasks();
+    expect(mocks.markRead).not.toHaveBeenCalled();
+
+    const shell = container.querySelector('[data-testid="concealed-shell"]')!;
+    await act(async () => { shell.removeAttribute("inert"); await Promise.resolve(); });
+    await flushAnimationFrameWithPerCallbackMicrotasks();
+    expect(mocks.markRead).toHaveBeenCalledTimes(1);
+    expect(mocks.markRead).toHaveBeenCalledWith(CHAT_ID, MSG_1);
+  });
+
+  it("coalesces staggered observer/scroll callbacks across microtasks within the same animation frame into 1 POST /issues/:id/read", async () => {
+    let secondVisible = false;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.textContent === MSG_2 && !secondVisible) {
+        return { top: 200, bottom: 250, height: 50, left: 0, right: 100, width: 100, x: 0, y: 200, toJSON() {} };
+      }
+      return { top: 0, bottom: 100, height: 100, left: 0, right: 100, width: 100, x: 0, y: 0, toJSON() {} };
+    });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <AgentChatReadProvider issueId={CHAT_ID} companyId={COMPANY_ID} userId={USER_ID} isUnreadForMe={true}>
+            <div className="task-chat-scroll-viewport">
+              <ChatBubble id={MSG_1} createdAt="2026-10-30T12:01:00.000Z" />
+              <ChatBubble id={MSG_2} createdAt="2026-10-30T12:02:00.000Z" />
+            </div>
+          </AgentChatReadProvider>
+        </QueryClientProvider>,
+      );
+    });
+    const viewport = container.querySelector(".task-chat-scroll-viewport")!;
+    await act(async () => { viewport.dispatchEvent(new Event("scroll")); await Promise.resolve(); });
+    secondVisible = true;
+    await act(async () => { viewport.dispatchEvent(new Event("scroll")); await Promise.resolve(); });
+    await flushAnimationFrameWithPerCallbackMicrotasks();
+    expect(mocks.markRead).toHaveBeenCalledTimes(1);
+    expect(mocks.markRead).toHaveBeenCalledWith(CHAT_ID, MSG_2);
+  });
+
+  it("preloads top visible existing conversations in AgentConversationsSidebar and warms on 120ms hover dwell or pointerdown while ignoring brief hover sweeps", async () => {
+    void AgentChatPin;
+    vi.useFakeTimers();
+    const secondAgent: Agent = { ...AGENT, id: "agent-2", name: "Builder", urlKey: "builder" };
+    const thirdAgent: Agent = { ...AGENT, id: "agent-3", name: "Reviewer", urlKey: "reviewer" };
+    const zoeAgent: Agent = { ...AGENT, id: "agent-4", name: "Zoe", urlKey: "zoe" };
+    const emileAgent: Agent = { ...AGENT, id: "agent-5", name: "Émile", urlKey: "emile" };
+    const mkChat = (id: string, identifier: string, agentId: string, min: number) =>
+      ({ id, identifier, companyId: COMPANY_ID, conversationAgentId: agentId, conversationUserId: USER_ID, updatedAt: new Date(`2026-10-30T12:0${min}:00.000Z`) }) as Issue;
+    const firstChat = mkChat(CHAT_ID, "ACME-1", AGENT.id, 5);
+    const secondChat = mkChat("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "ACME-2", secondAgent.id, 4);
+    const thirdChat = mkChat("cccccccc-cccc-4ccc-8ccc-cccccccccccc", "ACME-3", thirdAgent.id, 3);
+    const roster = [AGENT, secondAgent, thirdAgent, zoeAgent, emileAgent];
+    let resolveBatch!: (value: unknown) => void;
+    mocks.chatBootstrap.mockImplementationOnce(() => new Promise((resolve) => { resolveBatch = resolve; }));
+
+    client.setQueryData(queryKeys.auth.session, { session: { id: "s1", userId: USER_ID }, user: { id: USER_ID, email: "user@example.test", name: "User", image: null }, sentryDsn: null });
+    client.setQueryData(queryKeys.agents.list(COMPANY_ID), roster);
+    client.setQueryData(queryKeys.agentChats.list(COMPANY_ID, USER_ID), [firstChat, secondChat, thirdChat]);
+    client.setQueryData(queryKeys.resourceMemberships.mine(COMPANY_ID), { projectMemberships: {}, agentMemberships: {}, starredProjectIds: [], starredAgentIds: [], starredDocumentIds: [], projectStarredAt: {}, agentStarredAt: {}, documentStarredAt: {}, updatedAt: null });
+    mocks.listAgents.mockResolvedValue(roster);
+    mocks.listChats.mockResolvedValue([firstChat, secondChat, thirdChat]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/chats/mayer"]}>
+            <Routes><Route path="/:companyPrefix/chats/:agentRef" element={<AgentConversationsSidebar />} /></Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    const navLinks = [...container.querySelectorAll<HTMLAnchorElement>('nav[aria-label="Agent conversations"] a[href*="/chats/"]')].map((el) => el.getAttribute("aria-label"));
+    expect(navLinks.indexOf("Open chat with Émile")).toBeGreaterThan(-1);
+    expect(navLinks.indexOf("Open chat with Émile")).toBeLessThan(navLinks.indexOf("Open chat with Zoe"));
+    await flushAnimationFrameWithPerCallbackMicrotasks();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    await flushAnimationFrameWithPerCallbackMicrotasks();
+    expect(mocks.chatBootstrap).toHaveBeenCalledTimes(1);
+    expect(mocks.chatBootstrap).toHaveBeenCalledWith(COMPANY_ID, expect.arrayContaining([firstChat.id, secondChat.id, thirdChat.id]));
+
+    // Hovering Builder while the 10-task background batch is still in flight joins the batch without starting a duplicate request
+    const builderLink = container.querySelector<HTMLAnchorElement>('a[aria-label="Open chat with Builder"]')!;
+    const reviewerLink = container.querySelector<HTMLAnchorElement>('a[aria-label="Open chat with Reviewer"]')!;
+    act(() => { builderLink.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(130); });
+    expect(mocks.chatBootstrap).toHaveBeenCalledTimes(1);
+    act(() => { builderLink.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: document.body })); });
+    await act(async () => { resolveBatch({ items: [] }); await Promise.resolve(); });
+
+    resetIssueChatBootstrapsForTest();
+    mocks.chatBootstrap.mockClear();
+
+    act(() => { builderLink.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+    act(() => { builderLink.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: document.body })); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    expect(mocks.chatBootstrap).not.toHaveBeenCalled();
+
+    act(() => { builderLink.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(130); });
+    expect(mocks.chatBootstrap).toHaveBeenCalledTimes(1);
+    expect(mocks.chatBootstrap).toHaveBeenCalledWith(COMPANY_ID, [secondChat.id]);
+
+    mocks.chatBootstrap.mockClear();
+    act(() => { reviewerLink.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true })); });
+    await act(async () => { await Promise.resolve(); });
+    expect(mocks.chatBootstrap).toHaveBeenCalledTimes(1);
+    expect(mocks.chatBootstrap).toHaveBeenCalledWith(COMPANY_ID, [thirdChat.id]);
+  });
+
+  it("keeps AgentConversationsSidebar linear across hundreds of agents and chats, prioritizes pinned preloads, and avoids collection work on unchanged rerenders", async () => {
+    vi.useFakeTimers();
+    const { createIssue, storybookAgents } = await vi.importActual<typeof import("../../storybook/fixtures/paperclipData")>(
+      "../../storybook/fixtures/paperclipData",
+    );
+    const AGENT_COUNT = 400;
+    const CHAT_COUNT = 300;
+    let chatReads = 0;
+    let agentReads = 0;
+    let chatLimit = CHAT_COUNT * 32;
+    let agentLimit = AGENT_COUNT * 64;
+
+    const agents: Agent[] = Array.from({ length: AGENT_COUNT }, (_, idx) => {
+      const seed = storybookAgents[idx % storybookAgents.length]!;
+      const base: Agent = { ...seed, id: `agent-${idx}`, companyId: COMPANY_ID, status: "idle", name: `Agent ${String(AGENT_COUNT - idx).padStart(4, "0")}`, urlKey: `agent-${idx}` };
+      return new Proxy(base, {
+        get(target, prop, receiver) {
+          if (typeof prop === "string" && ++agentReads > agentLimit) throw new Error(`Sidebar agent reads exceeded linear budget (${agentReads} > ${agentLimit})`);
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    });
+    const chats: Issue[] = Array.from({ length: CHAT_COUNT }, (_, idx) => {
+      const base = createIssue({
+        id: `00000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`, identifier: `ACME-${idx + 1}`, companyId: COMPANY_ID,
+        conversationAgentId: `agent-${idx}`, conversationUserId: USER_ID, isUnreadForMe: idx % 15 === 0,
+        unreadMessageCount: idx % 15 === 0 ? 2 : 0, conversationState: idx % 20 === 0 ? "active" : "idle",
+      } as Partial<Issue>);
+      return new Proxy(base, {
+        get(target, prop, receiver) {
+          if (typeof prop === "string" && ++chatReads > chatLimit) throw new Error(`Sidebar chat reads exceeded linear budget (${chatReads} > ${chatLimit})`);
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    });
+
+    const pinnedEntries = [agentChatPinKey(COMPANY_ID, "agent-250"), agentChatPinKey(COMPANY_ID, "agent-180")];
+    mocks.pins = pinnedEntries;
+    mocks.pinKeys = new Set(pinnedEntries);
+    client.setQueryData(queryKeys.auth.session, { session: { id: "s1", userId: USER_ID }, user: { id: USER_ID, email: "user@example.test", name: "User", image: null }, sentryDsn: null });
+    client.setQueryData(queryKeys.agents.list(COMPANY_ID), agents);
+    client.setQueryData(queryKeys.agentChats.list(COMPANY_ID, USER_ID), chats);
+    client.setQueryData(queryKeys.resourceMemberships.mine(COMPANY_ID), { projectMemberships: {}, agentMemberships: {}, starredProjectIds: [], starredAgentIds: [], starredDocumentIds: [], projectStarredAt: {}, agentStarredAt: {}, documentStarredAt: {}, updatedAt: null });
+    mocks.listAgents.mockResolvedValue(agents);
+    mocks.listChats.mockResolvedValue(chats);
+    chatReads = 0;
+    agentReads = 0;
+
+    const renderSidebar = (tick = 0) =>
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/chats/agent-0"]}>
+            <div data-tick={tick}>
+              <Routes><Route path="/:companyPrefix/chats/:agentRef" element={<AgentConversationsSidebar />} /></Routes>
+            </div>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+
+    await act(async () => { renderSidebar(0); });
+    await flushAnimationFrameWithPerCallbackMicrotasks();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    await flushAnimationFrameWithPerCallbackMicrotasks();
+
+    const expectedIds = [
+      `00000000-0000-4000-8000-${String(251).padStart(12, "0")}`,
+      `00000000-0000-4000-8000-${String(181).padStart(12, "0")}`,
+      ...Array.from({ length: CHAT_BOOTSTRAP_PRELOAD_LIMIT - 2 }, (_, idx) => `00000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`),
+    ];
+    expect(mocks.chatBootstrap).toHaveBeenCalledTimes(1);
+    expect(mocks.chatBootstrap).toHaveBeenCalledWith(COMPANY_ID, expectedIds);
+
+    const firstChatReads = chatReads;
+    const firstAgentReads = agentReads;
+    chatLimit = firstChatReads;
+    agentLimit = firstAgentReads + 5 * AGENT_COUNT * 40;
+    for (let tick = 1; tick <= 5; tick += 1) {
+      await act(async () => { renderSidebar(tick); });
+    }
+    expect(chatReads).toBe(firstChatReads);
+    expect(agentReads - firstAgentReads).toBeLessThanOrEqual(5 * AGENT_COUNT * 40);
+    expect(mocks.chatBootstrap).toHaveBeenCalledTimes(1);
+    mocks.pins = [];
+    mocks.pinKeys = new Set();
+  });
+
+  it("reuses resolved byRef GET /chats/:agentRef when it settles before agents + session and preserves detail invalidation parity", async () => {
+    const chatIssue = {
+      id: CHAT_ID,
+      identifier: "ACME-99",
+      companyId: COMPANY_ID,
+      conversationAgentId: AGENT.id,
+      conversationUserId: USER_ID,
+    } as Issue;
+
+    let resolveAgents!: (value: Agent[]) => void;
+    mocks.listAgents.mockImplementation(
+      () => new Promise<Agent[]>((resolve) => { resolveAgents = resolve; }),
+    );
+    mocks.getChat.mockResolvedValue(chatIssue);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/chats/mayer"]}>
+            <Routes>
+              <Route path="/:companyPrefix/chats/:agentRef" element={<AgentChat />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    // Let speculative byRef resolve while agents list is still pending
+    await act(async () => {
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(mocks.getChat).toHaveBeenCalledTimes(1);
+
+    // Now settle agents list so chat query enables
+    await act(async () => {
+      resolveAgents([AGENT]);
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    expect(mocks.getChat).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[data-testid="chat-surface"]')?.textContent).toBe(CHAT_ID);
+
+    // Explicit invalidation of the canonical detail key must still refetch fresh data
+    const updatedChat = { ...chatIssue, title: "Updated" } as Issue;
+    mocks.getChat.mockResolvedValueOnce(updatedChat);
+    await act(async () => {
+      await client.invalidateQueries({
+        queryKey: queryKeys.agentChats.detail(COMPANY_ID, USER_ID, AGENT.id),
+      });
+    });
+    expect(mocks.getChat).toHaveBeenCalledTimes(2);
+    expect(mocks.getChat).toHaveBeenLastCalledWith(COMPANY_ID, AGENT.id);
+  });
+
+  it("reuses a resolved null byRef draft response when it settles before agents + session", async () => {
+    let resolveAgents!: (value: Agent[]) => void;
+    mocks.listAgents.mockImplementation(
+      () => new Promise<Agent[]>((resolve) => { resolveAgents = resolve; }),
+    );
+    mocks.getChat.mockResolvedValue(null);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/chats/mayer"]}>
+            <Routes>
+              <Route path="/:companyPrefix/chats/:agentRef" element={<AgentChat />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(mocks.getChat).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveAgents([AGENT]);
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    expect(mocks.getChat).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[data-testid="chat-surface"]')?.textContent).toBe("draft");
+  });
+
+  it("refetches fresh chat detail on remount after detail invalidation instead of reusing stale byRef cache", async () => {
+    const staleChat = {
+      id: CHAT_ID,
+      identifier: "ACME-99",
+      companyId: COMPANY_ID,
+      conversationAgentId: AGENT.id,
+      conversationUserId: USER_ID,
+      title: "Before update",
+    } as Issue;
+    const freshChat = {
+      ...staleChat,
+      id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      title: "After live update",
+    } as Issue;
+
+    mocks.getChat.mockResolvedValueOnce(staleChat);
+
+    const renderAgentChat = () =>
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/chats/mayer"]}>
+            <Routes>
+              <Route path="/:companyPrefix/chats/:agentRef" element={<AgentChat />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+
+    await act(async () => { renderAgentChat(); });
+    await act(async () => {
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(mocks.getChat).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[data-testid="chat-surface"]')?.textContent).toBe(CHAT_ID);
+
+    // Navigate away (unmount), receive live update invalidating canonical detail key, then return within 30s
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    await client.invalidateQueries({
+      queryKey: queryKeys.agentChats.detail(COMPANY_ID, USER_ID, AGENT.id),
+    });
+
+    mocks.getChat.mockResolvedValueOnce(freshChat);
+    await act(async () => { renderAgentChat(); });
+    await act(async () => {
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    expect(mocks.getChat).toHaveBeenCalledTimes(2);
+    expect(mocks.getChat).toHaveBeenLastCalledWith(COMPANY_ID, AGENT.id);
+    expect(container.querySelector('[data-testid="chat-surface"]')?.textContent).toBe(freshChat.id);
+  });
+
+  it("coalesces pointerDown -> onSelect -> AgentChat render warmups to 1x chat-bootstrap per thread across A -> B -> C switches and suppresses window-focus refetches", async () => {
+    const agentA: Agent = { ...AGENT, id: "agent-a", name: "Chief of Staff", urlKey: "chief-of-staff" };
+    const agentB: Agent = { ...AGENT, id: "agent-b", name: "Codie", urlKey: "codie" };
+    const agentC: Agent = { ...AGENT, id: "agent-c", name: "Mayer", urlKey: "mayer" };
+    const chatA = {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+      identifier: "ACME-101",
+      companyId: COMPANY_ID,
+      conversationAgentId: agentA.id,
+      conversationUserId: USER_ID,
+      updatedAt: "2026-10-30T12:03:00.000Z",
+    } as unknown as Issue;
+    const chatB = {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2",
+      identifier: "ACME-102",
+      companyId: COMPANY_ID,
+      conversationAgentId: agentB.id,
+      conversationUserId: USER_ID,
+      updatedAt: "2026-10-30T12:02:00.000Z",
+    } as unknown as Issue;
+    const chatC = {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3",
+      identifier: "ACME-103",
+      companyId: COMPANY_ID,
+      conversationAgentId: agentC.id,
+      conversationUserId: USER_ID,
+      updatedAt: "2026-10-30T12:01:00.000Z",
+    } as unknown as Issue;
+
+    mocks.listAgents.mockResolvedValue([agentA, agentB, agentC]);
+    mocks.listChats.mockResolvedValue([chatA, chatB, chatC]);
+    mocks.getChat.mockImplementation(async (_companyId: string, ref: string) => {
+      if (ref === agentA.id || ref === agentA.urlKey) return chatA;
+      if (ref === agentB.id || ref === agentB.urlKey) return chatB;
+      if (ref === agentC.id || ref === agentC.urlKey) return chatC;
+      return null;
+    });
+    // Return empty items so any unguarded render-body re-trigger would fire a duplicate chat-bootstrap!
+    mocks.chatBootstrap.mockResolvedValue({ items: [] });
+
+    client.setQueryData(queryKeys.auth.session, {
+      session: { id: "s1", userId: USER_ID },
+      user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
+      sentryDsn: null,
+    });
+    client.setQueryData(queryKeys.agents.list(COMPANY_ID), [agentA, agentB, agentC]);
+    client.setQueryData(queryKeys.agentChats.list(COMPANY_ID, USER_ID), [chatA, chatB, chatC]);
+
+    const renderApp = (tick = 0) =>
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/chats/chief-of-staff"]}>
+            <div data-tick={tick}>
+              <AgentConversationsSidebar />
+              <Routes>
+                <Route path="/:companyPrefix/chats/:agentRef" element={<AgentChat />} />
+              </Routes>
+            </div>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+
+    await act(async () => { renderApp(0); });
+    await act(async () => { await Promise.resolve(); });
+    expect(mocks.chatBootstrap).toHaveBeenCalledTimes(1);
+    expect(mocks.chatBootstrap).toHaveBeenLastCalledWith(COMPANY_ID, [chatA.id]);
+
+    // Re-rendering AgentChat for the same thread must not fire another chat-bootstrap.
+    await act(async () => { renderApp(1); });
+    await act(async () => { renderApp(2); });
+    expect(mocks.chatBootstrap).toHaveBeenCalledTimes(1);
+
+    // Switch A -> B via pointerDown + click (onSelect) + AgentChat render -> 1x bootstrap for B.
+    const linkB = container.querySelector<HTMLAnchorElement>('a[href*="/chats/codie"]');
+    expect(linkB).not.toBeNull();
+    await act(async () => {
+      linkB!.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+      linkB!.click();
+      await Promise.resolve();
+    });
+    expect(container.querySelector('[data-testid="chat-surface"]')?.textContent).toBe(chatB.id);
+    expect(mocks.chatBootstrap).toHaveBeenCalledTimes(2);
+    expect(mocks.chatBootstrap).toHaveBeenLastCalledWith(COMPANY_ID, [chatB.id]);
+
+    // Switch B -> C via pointerDown + click -> 1x bootstrap for C.
+    const linkC = container.querySelector<HTMLAnchorElement>('a[href*="/chats/mayer"]');
+    expect(linkC).not.toBeNull();
+    await act(async () => {
+      linkC!.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+      linkC!.click();
+      await Promise.resolve();
+    });
+    expect(container.querySelector('[data-testid="chat-surface"]')?.textContent).toBe(chatC.id);
+    expect(mocks.chatBootstrap).toHaveBeenCalledTimes(3);
+    expect(mocks.chatBootstrap).toHaveBeenLastCalledWith(COMPANY_ID, [chatC.id]);
+
+    // Window focus must not trigger refetches for agents or chat even when stale.
+    const agentsCallsBeforeFocus = mocks.listAgents.mock.calls.length;
+    const chatCallsBeforeFocus = mocks.getChat.mock.calls.length;
+    client.invalidateQueries({ queryKey: queryKeys.agents.list(COMPANY_ID), refetchType: "none" });
+    client.invalidateQueries({ queryKey: queryKeys.agentChats.detail(COMPANY_ID, USER_ID, agentC.id), refetchType: "none" });
+    await act(async () => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+      await Promise.resolve();
+    });
+    expect(mocks.listAgents.mock.calls.length).toBe(agentsCallsBeforeFocus);
+    expect(mocks.getChat.mock.calls.length).toBe(chatCallsBeforeFocus);
+  });
+
+  it("forwards AbortSignal in AgentConversationsSidebar historyAgents useQueries", async () => {
+    const missingAgentId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    const terminatedAgent: Agent = {
+      ...AGENT,
+      id: missingAgentId,
+      name: "Former Teammate",
+      urlKey: "former-teammate",
+      status: "terminated",
+    };
+    const historyChat = {
+      id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+      identifier: "ACME-200",
+      companyId: COMPANY_ID,
+      conversationAgentId: missingAgentId,
+      conversationUserId: USER_ID,
+      updatedAt: "2026-10-30T12:00:00.000Z",
+    } as unknown as Issue;
+
+    mocks.getAgent.mockResolvedValue(terminatedAgent);
+    client.setQueryData(queryKeys.auth.session, {
+      session: { id: "s1", userId: USER_ID },
+      user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
+      sentryDsn: null,
+    });
+    client.setQueryData(queryKeys.agents.list(COMPANY_ID), [AGENT]);
+    client.setQueryData(queryKeys.agentChats.list(COMPANY_ID, USER_ID), [historyChat]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/chats/mayer"]}>
+            <Routes>
+              <Route path="/:companyPrefix/chats/:agentRef" element={<AgentConversationsSidebar />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(mocks.getAgent).toHaveBeenCalledTimes(1);
+    });
+    const callArgs = mocks.getAgent.mock.calls[0];
+    expect(callArgs?.[0]).toBe(missingAgentId);
+    expect(callArgs?.[1]).toBe(COMPANY_ID);
+    expect(callArgs?.[2]).toEqual(expect.objectContaining({ signal: expect.any(AbortSignal) }));
+  });
+
+  it("does not fire a redundant chat-bootstrap when switching back to a warm-but-stale chat", async () => {
+    const agentA: Agent = { ...AGENT, id: "agent-warm-a", name: "Codie", urlKey: "codie" };
+    const agentB: Agent = { ...AGENT, id: "agent-warm-b", name: "Dot", urlKey: "dot" };
+    const chatA = {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa11",
+      identifier: "ACME-301",
+      companyId: COMPANY_ID,
+      conversationAgentId: agentA.id,
+      conversationUserId: USER_ID,
+      updatedAt: "2026-10-30T12:03:00.000Z",
+    } as unknown as Issue;
+    const chatB = {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa12",
+      identifier: "ACME-302",
+      companyId: COMPANY_ID,
+      conversationAgentId: agentB.id,
+      conversationUserId: USER_ID,
+      updatedAt: "2026-10-30T12:02:00.000Z",
+    } as unknown as Issue;
+
+    mocks.listAgents.mockResolvedValue([agentA, agentB]);
+    mocks.listChats.mockResolvedValue([chatA, chatB]);
+    mocks.getChat.mockImplementation(async (_companyId: string, ref: string) =>
+      ref === agentA.id || ref === agentA.urlKey ? chatA : ref === agentB.id || ref === agentB.urlKey ? chatB : null,
+    );
+    mocks.chatBootstrap.mockResolvedValue({ items: [] });
+
+    client.setQueryData(queryKeys.auth.session, {
+      session: { id: "s1", userId: USER_ID },
+      user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
+      sentryDsn: null,
+    });
+    client.setQueryData(queryKeys.agents.list(COMPANY_ID), [agentA, agentB]);
+    client.setQueryData(queryKeys.agentChats.list(COMPANY_ID, USER_ID), [chatA, chatB]);
+
+    // Simulate chatA already loaded earlier in this session (all 5 history keys cached with stale timestamp = 1, >30s old).
+    client.setQueryData([...queryKeys.issues.activity(chatA.id), "recent"], [], { updatedAt: 1 });
+    client.setQueryData([...queryKeys.issues.runs(chatA.id), "recent-window"], { runs: [], hasEarlierRuns: false }, { updatedAt: 1 });
+    client.setQueryData(queryKeys.issues.interactions(chatA.id), [], { updatedAt: 1 });
+    client.setQueryData(queryKeys.issues.attachments(chatA.id), [], { updatedAt: 1 });
+    client.setQueryData(queryKeys.issues.liveRuns(chatA.id), [], { updatedAt: 1 });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/chats/codie"]}>
+            <AgentConversationsSidebar />
+            <Routes>
+              <Route path="/:companyPrefix/chats/:agentRef" element={<AgentChat />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => { await Promise.resolve(); });
+
+    // Warm-but-stale chatA must NOT fire a redundant chat-bootstrap.
+    expect(mocks.chatBootstrap).not.toHaveBeenCalled();
+
+    // Switching to cold chatB fires 1 bootstrap for chatB.
+    const linkB = container.querySelector<HTMLAnchorElement>('a[href*="/chats/dot"]');
+    expect(linkB).not.toBeNull();
+    await act(async () => {
+      linkB!.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+      linkB!.click();
+      await Promise.resolve();
+    });
+    expect(mocks.chatBootstrap).toHaveBeenCalledTimes(1);
+    expect(mocks.chatBootstrap).toHaveBeenLastCalledWith(COMPANY_ID, [chatB.id]);
+
+    // Switching back to warm-but-stale chatA fires 0 additional chat-bootstrap calls.
+    const linkA = container.querySelector<HTMLAnchorElement>('a[href*="/chats/codie"]');
+    expect(linkA).not.toBeNull();
+    await act(async () => {
+      linkA!.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+      linkA!.click();
+      await Promise.resolve();
+    });
+    expect(mocks.chatBootstrap).toHaveBeenCalledTimes(1);
   });
 });

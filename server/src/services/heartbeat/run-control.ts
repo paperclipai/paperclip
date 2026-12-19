@@ -2123,6 +2123,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                   throw conflict("Stop is recorded; the native session is still starting and will stop when it opens.",
                     { code: "native_stop_pending", runId: run.id });
                 }
+                // The run finished on its remote owner before that owner
+                // received this Stop. Answer as Stop on a finished run does.
+                if (error instanceof Error && error.message === "native_cancellation_run_settled") {
+                  const settled = await getRun(run.id);
+                  if (settled && isHeartbeatRunTerminalStatus(settled.status)) return { run: settled, updated: false };
+                }
                 throw error;
               }
             }

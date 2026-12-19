@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { serverEnvironmentForRuns } from "@paperclipai/adapter-utils/host-process-policy";
 import type {
   AdapterBillingType,
   AdapterEnvironmentCheck,
@@ -194,9 +195,10 @@ async function prepareCodexRemoteManagedHome(
   }
   // API-key runs do not rotate a subscription refresh token. Keep their
   // sandbox auth out of the shared subscription copy-back path altogether.
+  const serverEnv = await serverEnvironmentForRuns();
   const apiKeyAuth = Boolean(
     env.OPENAI_API_KEY?.trim() || env.CODEX_API_KEY?.trim()
-    || (!input.config.managedAiConnection && (process.env.OPENAI_API_KEY?.trim() || process.env.CODEX_API_KEY?.trim())),
+    || (!input.config.managedAiConnection && (serverEnv.OPENAI_API_KEY?.trim() || serverEnv.CODEX_API_KEY?.trim())),
   );
   // Curated allowlist temp dir (auth/config/skills only); caller owns cleanup.
   const stagedCodexHomeDir = await stageCodexHomeForSync(effectiveCodexHome, { runId });
@@ -465,7 +467,7 @@ async function commandIsResolvable(
         trimmed,
         target,
         resolveAdapterExecutionTargetCwd(target, asString(input?.config.cwd, ""), process.cwd()),
-        target.transport === "ssh" ? { PATH: process.env.PATH } : process.env,
+        target.transport === "ssh" ? { PATH: process.env.PATH } : {},
       );
       return true;
     } catch {

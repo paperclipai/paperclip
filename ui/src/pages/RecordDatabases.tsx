@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
@@ -19,15 +19,12 @@ import {
   type RecordDatabaseAccessMode,
   type UpdateRecordDatabaseDto,
 } from "@paperclipai/shared";
-import { accessApi } from "@/api/access";
-import { agentsApi } from "@/api/agents";
 import { describeError } from "@/api/errors";
-import { instanceSettingsApi } from "@/api/instanceSettings";
 import { recordsApi, useRecordDetailMutations } from "@/api/records";
-import { CompanyHomeRedirect } from "@/components/CompanyHomeRedirect";
 import { EmptyState } from "@/components/EmptyState";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { RecordDetailContent } from "@/components/records/RecordDetailContent";
+import { RecordsExperimentalGate } from "@/components/records/RecordsExperimentalGate";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -41,13 +38,15 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { useToastActions } from "@/context/ToastContext";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import {
   buildCompanyUserLabelMap,
   buildMarkdownMentionOptions,
 } from "@/lib/company-members";
 import { queryKeys } from "@/lib/queryKeys";
-import { Link, Navigate, Outlet, useNavigate, useParams } from "@/lib/router";
-import { formatNumber, relativeTime } from "@/lib/utils";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { Link, Navigate, useNavigate, useParams } from "@/lib/router";
+import { cn, formatNumber, relativeTime } from "@/lib/utils";
 import {
   DatabaseShareDialog,
   OpenDatabaseConfirmDialog,
@@ -60,6 +59,15 @@ import {
 } from "@/components/records/RecordPrimitives";
 import { buildRecordBreadcrumbs } from "@/components/records/record-utils";
 import { RecordDatabaseDetail } from "./RecordDatabaseDetail";
+import {
+  recordAgentsDirectoryQueryOptions,
+  recordDatabaseQueryOptions,
+  recordDetailQueryOptions,
+  recordMembersDirectoryQueryOptions,
+  recordsDatabasesQueryOptions,
+} from "./records/records-queries";
+
+export { RecordsExperimentalGate };
 
 export interface RecordDatabasesProps {
   folderPrefix?: string | null;
@@ -92,12 +100,15 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
     setBreadcrumbs(breadcrumbs);
   }, [breadcrumbs, setBreadcrumbs]);
 
-  const databasesQuery = useQuery({
-    queryKey: queryKeys.records.databases(selectedCompanyId ?? ""),
-    queryFn: () => recordsApi.listDatabases(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
-  });
+  const databasesQuery = useQuery(
+    recordsDatabasesQueryOptions(selectedCompanyId),
+  );
   const queryView = useQueryView(databasesQuery);
+  usePageContentReady(
+    isQueryViewSettled(queryView.kind),
+    null,
+    { enabled: Boolean(selectedCompanyId) },
+  );
 
   const allDatabases = databasesQuery.data?.databases ?? [];
 
@@ -234,7 +245,7 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
   }
 
   return (
-    <div className="space-y-5 pb-16 md:pb-8">
+    <div className={cn("space-y-5 pb-16 md:pb-8", ANALYTICS_WORK_CONTENT_CLASS)}>
       <div className="space-y-1">
         <h1 className="text-xl font-semibold text-foreground">
           {normalizedFolder ? normalizedFolder.split("/").pop() : "Databases"}
@@ -372,7 +383,7 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
                                 <MoreHorizontal className="size-4" />
                               </Button>
                             </DropdownMenuTrigger>
-                            <DropdownMenuContent align="end">
+                            <DropdownMenuContent align="end" className={ANALYTICS_WORK_CONTENT_CLASS}>
                               <DropdownMenuItem
                                 onClick={() => {
                                   setMutationError(null);
@@ -512,49 +523,28 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
   );
 }
 
-export function RecordsExperimentalGate({ children }: { children?: ReactNode }) {
-  const { data: experimentalSettings, isFetched } = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-  });
-
-  if (!isFetched) return null;
-  if (experimentalSettings?.enableRecords !== true) {
-    return <CompanyHomeRedirect />;
-  }
-  return children !== undefined ? <>{children}</> : <Outlet />;
-}
-
 export function RecordDetail() {
   const { recordId } = useParams<{ recordId?: string }>();
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
 
-  const recordQuery = useQuery({
-    queryKey: queryKeys.records.detail(selectedCompanyId ?? "", recordId ?? ""),
-    queryFn: () => recordsApi.getRecord(selectedCompanyId!, recordId!),
-    enabled: Boolean(selectedCompanyId && recordId),
-  });
+  const recordQuery = useQuery(
+    recordDetailQueryOptions(selectedCompanyId, recordId),
+  );
   const recordView = useQueryView(recordQuery);
 
   const dbRef = recordQuery.data?.databasePath ?? recordQuery.data?.databaseId ?? "";
-  const databaseQuery = useQuery({
-    queryKey: queryKeys.records.database(selectedCompanyId ?? "", dbRef),
-    queryFn: () => recordsApi.getDatabase(selectedCompanyId!, dbRef),
-    enabled: Boolean(selectedCompanyId && dbRef),
-  });
+  const databaseQuery = useQuery(
+    recordDatabaseQueryOptions(selectedCompanyId, dbRef),
+  );
 
-  const agentsQuery = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId ?? "__none__"),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
-  });
+  const agentsQuery = useQuery(
+    recordAgentsDirectoryQueryOptions(selectedCompanyId),
+  );
 
-  const membersQuery = useQuery({
-    queryKey: queryKeys.access.companyUserDirectory(selectedCompanyId ?? "__none__"),
-    queryFn: () => accessApi.listUserDirectory(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
-  });
+  const membersQuery = useQuery(
+    recordMembersDirectoryQueryOptions(selectedCompanyId),
+  );
 
   const agentLabels = useMemo(() => {
     const map = new Map<string, string>();
@@ -602,7 +592,7 @@ export function RecordDetail() {
 
   if (recordQuery.isLoading || recordView.kind === "reconnecting") {
     return (
-      <div className="mx-auto max-w-3xl space-y-4">
+      <div className="mx-auto w-full max-w-(--page-shell-max-w) space-y-4">
         <Skeleton className="h-5 w-48" />
         <Skeleton className="h-9 w-2/3" />
         <Skeleton className="h-40 w-full" />
@@ -627,12 +617,13 @@ export function RecordDetail() {
   const database = databaseQuery.data ?? null;
 
   return (
-    <div className="pb-20 md:pb-10">
+    <div className={cn("pb-20 md:pb-10", ANALYTICS_WORK_CONTENT_CLASS)}>
       <RecordDetailContent
         mode="page"
         companyId={selectedCompanyId!}
         record={record}
         database={database}
+        databaseLoading={Boolean(dbRef) && databaseQuery.isPending}
         columns={database?.columns ?? []}
         userLabels={userLabels}
         agentLabels={agentLabels}
@@ -660,6 +651,7 @@ export function RecordDetail() {
         onLinkTask={mutations.linkTask}
         onUnlinkTask={mutations.unlinkTask}
         onSaveDocumentBody={mutations.saveDocumentBody}
+        onRestoreDocumentRevision={mutations.restoreDocumentRevision}
         onToggleArchive={mutations.toggleArchive}
       />
     </div>
@@ -673,11 +665,11 @@ export function RecordPathRoute() {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
 
-  const databasesQuery = useQuery({
-    queryKey: queryKeys.records.databases(selectedCompanyId ?? ""),
-    queryFn: () => recordsApi.listDatabases(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId && normalizedSplat),
-  });
+  const databasesQuery = useQuery(
+    recordsDatabasesQueryOptions(selectedCompanyId, {
+      enabled: Boolean(normalizedSplat),
+    }),
+  );
   const queryView = useQueryView(databasesQuery);
 
   const resolution = useMemo(() => {
@@ -706,6 +698,19 @@ export function RecordPathRoute() {
 
     return { kind: "not_found" as const };
   }, [databasesQuery.data, normalizedSplat]);
+
+  usePageContentReady(
+    isQueryViewSettled(queryView.kind),
+    null,
+    {
+      enabled: Boolean(
+        selectedCompanyId
+        && normalizedSplat
+        && resolution?.kind !== "database"
+        && resolution?.kind !== "folder",
+      ),
+    },
+  );
 
   useEffect(() => {
     if (resolution?.kind === "not_found") {
@@ -742,7 +747,7 @@ export function RecordPathRoute() {
   }
 
   if (resolution?.kind === "database") {
-    return <RecordDatabaseDetail databasePath={resolution.path} />;
+    return <RecordDatabaseDetail key={resolution.path} databasePath={resolution.path} />;
   }
 
   if (resolution?.kind === "folder") {
@@ -750,7 +755,7 @@ export function RecordPathRoute() {
   }
 
   return (
-    <div className="space-y-4 py-8">
+    <div className={cn("space-y-4 py-8", ANALYTICS_WORK_CONTENT_CLASS)}>
       <EmptyState
         icon={Database}
         title="Database or folder not found"

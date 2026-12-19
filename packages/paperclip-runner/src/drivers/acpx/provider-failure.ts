@@ -130,7 +130,11 @@ const SESSION_ACCESS_AUTHENTICATION = new RegExp([
 ].map(pattern => pattern.source).join("|"), "i");
 
 const SESSION_ACCESS_PERMISSION =
-  /\b403\b|forbidden|(?:permission|access|authorization) denied|not authorized|insufficient permissions?|organization does not allow/i;
+  /\b403\b|forbidden|(?:permission|access|authorization) denied|not authorized|insufficient permissions?|organization (?:does not allow|has disabled)/i;
+
+const CREDIT_BALANCE_TOO_LOW = /\bcredit balance is too low\b/i;
+const OWN_CREDIT_BALANCE_TOO_LOW = /^\s*(?:your )?credit balance is too low\b/i;
+const STARTUP_AUTHENTICATION_FAILED = /^\s*authentication failed\b/i;
 
 function sessionAccessCategory(failure: AcpxTerminalSessionFailure | undefined): ProviderFailure["category"] | undefined {
   if (failure?.category !== "access") return undefined;
@@ -144,6 +148,20 @@ function ownMissingLoginCategory(ownMessage: boolean, message: string): Provider
   return ownMessage && /\bnot logged in\b|\bplease run \/login\b/i.test(message) ? "authentication" : undefined;
 }
 
+function untypedProviderCategory(
+  phase: ProviderFailure["phase"],
+  ownMessage: boolean,
+  status: unknown,
+  message: string,
+  sessionFailure: AcpxTerminalSessionFailure | undefined,
+): ProviderFailure["category"] | undefined {
+  if (sessionFailure) return undefined;
+  if (status === 400 && CREDIT_BALANCE_TOO_LOW.test(message)) return "quota_exhausted";
+  if (ownMessage && OWN_CREDIT_BALANCE_TOO_LOW.test(message)) return "quota_exhausted";
+  if (phase === "startup" && STARTUP_AUTHENTICATION_FAILED.test(message)) return "authentication";
+  return undefined;
+}
+
 /**
  * AIR's `limit` category also covers context, turn and configured budget
  * limits. Only an exhausted account allowance is a provider limit; the
@@ -153,7 +171,10 @@ function sessionLimitCategory(agent: string, failure: AcpxTerminalSessionFailure
   if (failure?.category !== "limit") return undefined;
   const text = [failure.title, failure.details].filter(value => typeof value === "string").join("\n");
   if (/\brate[- ]limit/i.test(text)) return "rate_limit";
-  if (/no available quota|usage limit|you(?:'|’)ve hit your (?:\w+ )?limit|out of (?:extra )?usage|quota (?:limit )?exceeded/i.test(text)) {
+  if (
+    /no available quota|usage limit|you(?:'|’)ve hit your (?:[\w-]+ )?limit|out of (?:extra )?usage|quota (?:limit )?exceeded/i.test(text)
+    || CREDIT_BALANCE_TOO_LOW.test(text)
+  ) {
     return "quota_exhausted";
   }
   // Pinned Claude ACP 0.73.0 maps rate_limited to AIR limit + [retry],
@@ -226,6 +247,7 @@ export function acpxProviderFailure(error: unknown, agent: string, phase: Provid
     ?? sessionAccessCategory(sessionFailure)
     ?? sessionLimitCategory(agent, sessionFailure)
     ?? sessionModelCategory(agent, sessionFailure)
+    ?? untypedProviderCategory(phase, ownMessage, status, message, sessionFailure)
     ?? ownMissingLoginCategory(ownMessage, message);
   return createProviderFailure({ provider: agent === "claude" ? "anthropic" : agent === "codex" ? "openai" : agent,
     phase, message, httpStatus: status, providerCode: code, requestId: data.request_id, category, environment });

@@ -128,8 +128,10 @@ function fixture({ runs = [baseRun], jobs = [baseJob], current = baseRun, total,
     if (path.includes("/workflows/123/runs?")) return { total_count: total ?? runs.length, workflow_runs: runs };
     if (path.includes("/attempts/")) {
       assert.ok(path.includes(`/attempts/${runs.at(-1).run_attempt}/jobs?`));
-      const page = Number(new URL("https://api.github.com" + path).searchParams.get("page"));
-      return { jobs: jobs.slice((page - 1) * 100, page * 100) };
+      const params = new URL("https://api.github.com" + path).searchParams;
+      const page = Number(params.get("page"));
+      const perPage = Number(params.get("per_page") ?? "100");
+      return { jobs: jobs.slice((page - 1) * perPage, page * perPage) };
     }
     if (path.endsWith("/runs/456")) return current;
     throw new Error(`Unexpected API path: ${path}`);
@@ -194,6 +196,32 @@ test("proof may appear after the first page of jobs", async () => {
   const { api, calls } = fixture({ jobs });
   assert.equal((await readSourceVerification(sha, api)).jobId, 789);
   assert.ok(calls.some((path) => path.endsWith("page=2")));
+});
+
+test("large job listings avoid per_page=100 gateway timeouts and step down page size on 502/504", async () => {
+  const jobs = [...Array.from({ length: 74 }, (_, index) => ({ ...baseJob, id: 1000 + index, name: `test ${index}` })), baseJob];
+  const calls = [];
+  const api = async (path) => {
+    calls.push(path);
+    if (path.endsWith("/workflows/cloud-readiness.yml")) return workflow;
+    if (path.includes("/workflows/123/runs?")) return { total_count: 1, workflow_runs: [baseRun] };
+    if (path.includes("/attempts/")) {
+      const params = new URL("https://api.github.com" + path).searchParams;
+      const page = Number(params.get("page") ?? "1");
+      const perPage = Number(params.get("per_page") ?? "100");
+      if (perPage > 10) {
+        throw Object.assign(new Error("GitHub Actions read failed (HTTP 502)."), { status: 502 });
+      }
+      return { total_count: jobs.length, jobs: jobs.slice((page - 1) * perPage, page * perPage) };
+    }
+    if (path.endsWith("/runs/456")) return baseRun;
+    throw new Error(`Unexpected API path: ${path}`);
+  };
+  const proof = await readSourceVerification(sha, api);
+  assert.equal(proof?.jobId, 789);
+  const jobCalls = calls.filter((path) => path.includes("/attempts/"));
+  assert.ok(!jobCalls.some((path) => path.includes("per_page=100")), "should not request per_page=100 for attempt jobs");
+  assert.ok(jobCalls.some((path) => path.includes("per_page=10&page=8")));
 });
 
 test("incomplete discovery and API failures cannot bless a release", async () => {
@@ -481,6 +509,44 @@ describe("image build source monitor", () => {
     assert.ok(f.messages.some(message => message.startsWith("::warning") && message.includes("120s")));
     assert.ok(f.messages.some(message => message.includes("Release runner wait: amd64")));
   });
+
+  test("transient image job snapshot skew during job materialization recovers on the next poll without cancelling", async () => {
+    const f = fixture();
+    let time = 0;
+    const waits = [];
+    const baseApi = f.api;
+    f.api = async path => {
+      if (path.includes(`/runs/${runId}/attempts/${attempt}/jobs?`) && time < 5_000) {
+        return { total_count: 8, jobs: Array.from({ length: 6 }, (_, i) => ({ id: i + 1, status: "completed", labels: [] })) };
+      }
+      return baseApi(path);
+    };
+    const result = await watchReleaseSource({
+      ...f,
+      now: () => time,
+      sleep: async ms => { waits.push(ms); time += ms; },
+    });
+    assert.equal(result.jobId, proof.id);
+    assert.deepEqual(f.cancellations, []);
+    assert.ok(waits.includes(10_000));
+  });
+
+  test("persistent incomplete image job listing still fails after bounded poll retries", async () => {
+    const f = fixture();
+    let time = 0;
+    const baseApi = f.api;
+    f.api = async path => {
+      if (path.includes(`/runs/${runId}/attempts/${attempt}/jobs?`)) {
+        return { total_count: 8, jobs: Array.from({ length: 6 }, (_, i) => ({ id: i + 1, status: "completed", labels: [] })) };
+      }
+      return baseApi(path);
+    };
+    await assert.rejects(
+      watchReleaseSource({ ...f, now: () => time, sleep: async ms => { time += ms; } }),
+      /Incomplete image job listing/,
+    );
+    assert.deepEqual(f.cancellations, []);
+  });
 });
 
 describe("release candidate admission", () => {
@@ -515,8 +581,9 @@ describe("release candidate admission", () => {
       const jobMatch = path.match(/\/runs\/(\d+)\/attempts\/(\d+)\/jobs\?/);
       if (jobMatch) {
         const page = Number(url.searchParams.get("page") ?? "1");
+        const perPage = Number(url.searchParams.get("per_page") ?? "100");
         const jobs = f.jobs[Number(jobMatch[1])] ?? [];
-        return { total_count: f.jobTotal ?? jobs.length, jobs: jobs.slice((page - 1) * 100, page * 100) };
+        return { total_count: f.jobTotal ?? jobs.length, jobs: jobs.slice((page - 1) * perPage, page * perPage) };
       }
       const currentMatch = path.match(/\/runs\/(\d+)$/);
       if (currentMatch) return f.current[Number(currentMatch[1])] ?? Object.values(f.runs).flat().find(run => run.id === Number(currentMatch[1]));

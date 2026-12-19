@@ -38,6 +38,7 @@ import type {
   AskUserQuestionsInteraction,
   RequestConfirmationInteraction,
   RequestCheckboxConfirmationInteraction,
+  RequestDecisionViewInteraction,
   CreateIssueThreadInteractionInput,
   PluginIssueOriginKind,
   IssueSurfaceVisibility,
@@ -145,6 +146,7 @@ export type {
   AskUserQuestionsInteraction,
   RequestConfirmationInteraction,
   RequestCheckboxConfirmationInteraction,
+  RequestDecisionViewInteraction,
   CreateIssueThreadInteraction,
   CreateIssueThreadInteractionInput,
   PluginIssueOriginKind,
@@ -1723,6 +1725,12 @@ export interface PluginIssuesClient {
     companyId: string,
     options?: { authorAgentId?: string },
   ): Promise<RequestCheckboxConfirmationInteraction>;
+  requestDecisionView(
+    issueId: string,
+    interaction: Omit<Extract<CreateIssueThreadInteractionInput, { kind: "request_decision_view" }>, "kind">,
+    companyId: string,
+    options?: { authorAgentId?: string },
+  ): Promise<RequestDecisionViewInteraction>;
   /**
    * List the issue-thread interactions (decision cards) on an issue.
    * Requires `issue.interactions.read`.

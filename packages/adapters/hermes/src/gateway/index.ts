@@ -59,6 +59,7 @@ Security guidance:
 export function createServerAdapter(options: { network?: () => HermesGatewayNetwork | undefined } = {}): ServerAdapterModule {
   return {
     type,
+    startsNoHostProcess: true,
     execute: (ctx) => execute(ctx, options.network?.()),
     testEnvironment: (ctx) => testEnvironment(ctx, options.network?.()),
     sessionCodec,

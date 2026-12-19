@@ -56,6 +56,12 @@
       "measuredMs": 11921
     },
     {
+      "path": "server/src/__tests__/company-search-broad-scale-perf.test.ts",
+      "category": "integration-soak",
+      "reason": "Large-scale broad-term search TOAST/GIN benchmark (5k issues, 15k comments, 2k documents; ~17s)",
+      "measuredMs": 17018
+    },
+    {
       "path": "server/src/__tests__/controller-instance-lease.test.ts",
       "category": "restart-lease-soak",
       "reason": "Heavy native-runtime continuation, lease, handoff, or multi-turn soak (26.8s in run 45238253588)",
@@ -250,8 +256,20 @@
     {
       "path": "server/src/__tests__/idle-sleep-safety.test.ts",
       "category": "recovery-idle-maintenance-soak",
-      "reason": "Idle-sleep backup checkpoint & quietness soak (88 cases, 150s); fast unit idle-sleep-diagnostics.test.ts stays on PRs",
-      "measuredMs": 150013
+      "reason": "Idle-sleep backup checkpoint, routines, and question-wake soak; fast unit idle-sleep-diagnostics.test.ts stays on PRs",
+      "measuredMs": 80000
+    },
+    {
+      "path": "server/src/__tests__/idle-sleep-safety-connections-and-leases.test.ts",
+      "category": "recovery-idle-maintenance-soak",
+      "reason": "Idle-sleep connections, login sandboxes, and failed-lease cleanup soak; fast unit idle-sleep-diagnostics.test.ts stays on PRs",
+      "measuredMs": 80000
+    },
+    {
+      "path": "server/src/__tests__/idle-sleep-safety-workspaces-and-peers.test.ts",
+      "category": "recovery-idle-maintenance-soak",
+      "reason": "Idle-sleep remote workspaces, reservations, and peer controller soak; fast unit idle-sleep-diagnostics.test.ts stays on PRs",
+      "measuredMs": 80000
     },
     {
       "path": "server/src/__tests__/issue-monitor-scheduler.test.ts",

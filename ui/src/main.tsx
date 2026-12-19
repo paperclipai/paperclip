@@ -9,7 +9,6 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { App } from "./App";
 import { AppErrorBoundary } from "./components/AppErrorBoundary";
 import { SentryGate } from "./components/SentryGate";
-import { ProductAnalyticsGate } from "./components/ProductAnalyticsGate";
 import { ReplayWorkContentVisibility } from "./lib/analytics/replay-work-content";
 import { CompanyProvider, useCompany } from "./context/CompanyContext";
 import { LinkPreviewProvider } from "./context/LinkPreviewContext";
@@ -21,6 +20,7 @@ import { DialogProvider } from "./context/DialogContext";
 import { TaskCancellationProvider } from "./context/TaskCancellationContext";
 import { EditorAutocompleteProvider } from "./context/EditorAutocompleteContext";
 import { applyLiveEventFreeQueryDefaults } from "./lib/live-reconcile";
+import { applyRootShellQueryDefaults } from "./lib/root-shell-query-defaults";
 import { PrimaryAgentProvider } from "./context/PrimaryAgentProvider";
 import { ToastProvider, useToastActions, type ToastInput } from "./context/ToastContext";
 import { ThemeProvider } from "./context/ThemeContext";
@@ -102,6 +102,8 @@ const queryClient = createAppQueryClient(
 );
 // Instance and personal preference reads have no live events; see live-reconcile.ts.
 applyLiveEventFreeQueryDefaults(queryClient);
+// Root-shell reads stay fresh across route transitions while remaining live-reconciled.
+applyRootShellQueryDefaults(queryClient);
 // Outages pause queries and replayable mutations instead of failing them, and
 // live queries refresh once when the server answers again.
 bindConnectivity(queryClient, connectivity);
@@ -149,7 +151,6 @@ getOrCreatePaperclipReactRoot(window, rootElement).render(
     <AppErrorBoundary>
       <QueryClientProvider client={queryClient}>
         <SentryGate />
-        <ProductAnalyticsGate />
         <ThemeProvider>
           <BrowserRouter>
             <CompanyProvider>

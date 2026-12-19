@@ -17,13 +17,19 @@ import {
   toolApplications,
   toolCatalogEntries,
   toolConnections,
+  toolMcpGateways,
+  toolMcpGatewayTokens,
   toolPolicies,
+  toolProfiles,
 } from "@paperclipai/db";
 import {
   createToolGatewayService,
   invalidateToolDiscoveryScope,
   withToolDiscoveryScope,
 } from "../services/tool-gateway.js";
+import { createAssignedMcpTools, registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
+import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "../services/assigned-mcp-invalidation-guard.js";
+import { revokeHeartbeatRunGatewayTokens } from "../services/heartbeat/run-preparation.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { githubBotToolsForSession, syncGitHubBotTools } from "../services/chat-github-tools.js";
 import {
@@ -322,6 +328,19 @@ async function createMcpConnectionWithTools(
       expect(allGh.length).toBeGreaterThan(0);
       expect(allSpeko.map((t) => t.upstreamToolName)).toEqual(["call_my_phone"]);
 
+      const gateway = createToolGatewayService(db, { toolActionSigningSecret: "scope-test" });
+      const sessionToken = (await gateway.createSession(session)).token;
+      const search = (query: string) => gateway.searchRunTools({ ...session, sessionToken, query, limit: 20 });
+      const companion = allGh.find(t => t.upstreamToolName === "publish_artifact")!;
+      await db.delete(toolCatalogEntries).where(eq(toolCatalogEntries.id, companion.catalogEntryId!));
+      expect((await search("publish_artifact")).tools.map(t => t.name)).toEqual([companion.name]);
+      const github = await search("GitHub");
+      expect(github.tools.map(tool => tool.name).sort()).toEqual(allGh.map(tool => tool.name).sort());
+      const voice = await search("Speko");
+      expect(voice.tools.map(tool => tool.name)).toEqual(allSpeko.map(tool => tool.name));
+      await expect(gateway.readRunToolSchema({ ...session, sessionToken, ref: voice.tools[0]!.ref, schemaOffset: 0 }))
+        .resolves.toMatchObject({ name: allSpeko[0]!.name });
+
       // Filtered to only the MCP connection: neither GitHub nor Speko returns tools.
       const onlyMcp = new Set([mcp.connection.id]);
       const selectSpy = vi.spyOn(db, "select");
@@ -351,7 +370,7 @@ async function createMcpConnectionWithTools(
       }
 
       // Filtered to matching connection IDs: returns identical descriptors to unfiltered.
-      expect(await githubBotToolsForSession(db, session, new Set([ghConn.id]))).toEqual(allGh);
+      expect(await githubBotToolsForSession(db, session, new Set([ghConn.id]))).toEqual(await githubBotToolsForSession(db, session));
       expect(await spekoToolsForSession(db, session, new Set([spekoConn.id]))).toEqual(allSpeko);
     } finally {
       unregisterVoice();
@@ -559,5 +578,413 @@ async function createMcpConnectionWithTools(
         .where(eq(toolApplications.id, aConn.application.id));
       expect(await gateway.resolveConnectionInstructionsForRun(bindingA)).not.toBeNull();
     });
+  });
+
+  it("validates named gateway tokens against nativeRuntimeAssignmentDigest and fails closed on mismatch, empty digest, wrong gateway, or revoked token", async () => {
+    const f = await createCompanyAgentRun(db, "ValidateToken");
+    const mcp = await createMcpConnectionWithTools(db, {
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      index: 0,
+      toolCount: 1,
+    });
+    const [profile] = await db
+      .select()
+      .from(toolProfiles)
+      .where(eq(toolProfiles.profileKey, `app:${mcp.connection.id}`));
+    expect(profile).toBeDefined();
+
+    const gateway = createToolGatewayService(db);
+    registerAssignedMcpGateway(db, gateway);
+    const named = await gateway.createNamedGateway({
+      companyId: f.company.id,
+      body: {
+        name: "Warm Rebind Gateway",
+        profileId: profile!.id,
+        agentId: f.agent.id,
+        issueId: f.issue.id,
+      },
+    });
+    const digest = "a".repeat(64);
+    await db
+      .update(toolProfiles)
+      .set({
+        metadata: {
+          source: "paperclip_runner",
+          agentId: f.agent.id,
+          assignmentDigest: digest,
+        },
+      })
+      .where(eq(toolProfiles.id, profile!.id));
+    await db
+      .update(toolMcpGateways)
+      .set({ metadata: { agentId: f.agent.id, nativeRuntimeAssignmentDigest: digest } })
+      .where(eq(toolMcpGateways.id, named.id));
+
+    const token = await gateway.createNamedGatewayToken({
+      companyId: f.company.id,
+      gatewayId: named.id,
+      body: {
+        name: "Warm Run Token",
+        subjectType: "heartbeat_run",
+        subjectId: f.run.id,
+        clientLabel: "Warm run client",
+        ownerNote: "",
+      },
+    });
+
+    // Valid token + matching digest -> true
+    expect(
+      await gateway.validateNamedGatewayToken({
+        gatewayPublicId: named.gatewayPublicId,
+        bearerToken: token.token,
+        expectedAssignmentDigest: digest,
+      }),
+    ).toBe(true);
+
+    // Valid token + mismatched digest -> false
+    expect(
+      await gateway.validateNamedGatewayToken({
+        gatewayPublicId: named.gatewayPublicId,
+        bearerToken: token.token,
+        expectedAssignmentDigest: "sha256:different-digest",
+      }),
+    ).toBe(false);
+
+    // Valid token + empty/whitespace digest -> false (fail closed)
+    expect(
+      await gateway.validateNamedGatewayToken({
+        gatewayPublicId: named.gatewayPublicId,
+        bearerToken: token.token,
+        expectedAssignmentDigest: "   ",
+      }),
+    ).toBe(false);
+
+    // Wrong gatewayPublicId -> rejects with ToolGatewayHttpError
+    await expect(
+      gateway.validateNamedGatewayToken({
+        gatewayPublicId: "gw_wrong_public_id",
+        bearerToken: token.token,
+        expectedAssignmentDigest: digest,
+      }),
+    ).rejects.toMatchObject({ status: expect.any(Number) });
+
+    // Revoked token -> rejects with ToolGatewayHttpError (401/403)
+    await db
+      .update(toolMcpGatewayTokens)
+      .set({ revokedAt: new Date() })
+      .where(eq(toolMcpGatewayTokens.id, token.id));
+    await expect(
+      gateway.validateNamedGatewayToken({
+        gatewayPublicId: named.gatewayPublicId,
+        bearerToken: token.token,
+        expectedAssignmentDigest: digest,
+      }),
+    ).rejects.toMatchObject({ status: expect.any(Number) });
+  });
+
+  it("skips full 120-tool discovery across fresh runs with rotated tokens via digest-indexed assigned-MCP catalog cache", async () => {
+    const f = await createCompanyAgentRun(db, "AssignedMcpDigestCache");
+    const connections = [];
+    for (let i = 0; i < 6; i += 1) {
+      connections.push(
+        await createMcpConnectionWithTools(db, {
+          companyId: f.company.id,
+          agentId: f.agent.id,
+          index: i,
+          toolCount: 20,
+        }),
+      );
+    }
+    const [profile] = await db
+      .select()
+      .from(toolProfiles)
+      .where(eq(toolProfiles.profileKey, `app:${connections[0]!.connection.id}`));
+    expect(profile).toBeDefined();
+    const digest = "b".repeat(64);
+    await db
+      .update(toolProfiles)
+      .set({
+        metadata: {
+          source: "paperclip_runner",
+          agentId: f.agent.id,
+          assignmentDigest: digest,
+        },
+      })
+      .where(eq(toolProfiles.id, profile!.id));
+
+    const gateway = createToolGatewayService(db);
+    registerAssignedMcpGateway(db, gateway);
+    const named = await gateway.createNamedGateway({
+      companyId: f.company.id,
+      body: {
+        name: "Digest Cache Gateway",
+        profileId: profile!.id,
+        agentId: f.agent.id,
+        issueId: f.issue.id,
+      },
+    });
+    await db
+      .update(toolMcpGateways)
+      .set({ metadata: { agentId: f.agent.id, nativeRuntimeAssignmentDigest: digest } })
+      .where(eq(toolMcpGateways.id, named.id));
+
+    const [run2] = await db
+      .insert(heartbeatRuns)
+      .values({
+        companyId: f.company.id,
+        agentId: f.agent.id,
+        invocationSource: "assignment",
+        status: "running",
+        responsibleUserId: f.userId,
+        contextSnapshot: { issueId: f.issue.id },
+      })
+      .returning();
+
+    const tok1 = await gateway.createNamedGatewayToken({
+      companyId: f.company.id,
+      gatewayId: named.id,
+      body: {
+        name: "Run 1 Token",
+        subjectType: "heartbeat_run",
+        subjectId: f.run.id,
+        clientLabel: "Run 1",
+        ownerNote: "",
+      },
+    });
+    const tok2 = await gateway.createNamedGatewayToken({
+      companyId: f.company.id,
+      gatewayId: named.id,
+      body: {
+        name: "Run 2 Token",
+        subjectType: "heartbeat_run",
+        subjectId: run2!.id,
+        clientLabel: "Run 2",
+        ownerNote: "",
+      },
+    });
+
+    const coldStart = performance.now();
+    const first = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: tok1.token,
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      issueId: f.issue.id,
+      expectedAssignmentDigest: digest,
+    });
+    const coldMs = performance.now() - coldStart;
+    expect(first.cacheMeta).toMatchObject({ cacheHit: false, missReason: "no_digest_entry" });
+    const firstDefs = first.definitions();
+    expect(firstDefs.length).toBeGreaterThan(0);
+    first.close();
+
+    // Run real run-end cleanup revoking Run 1's ephemeral heartbeat-run gateway token.
+    // Ephemeral heartbeat-run token cleanup must NOT evict the catalog cache for Run 2,
+    // while revoked tok1 still fails closed 401.
+    await revokeHeartbeatRunGatewayTokens({
+      db,
+      companyId: f.company.id,
+      runId: f.run.id,
+    });
+
+    // Background connection health telemetry (unchanged healthStatus omitted) and guarded
+    // OAuth refresh / lease writes must NOT evict the warm digest catalog cache across runs.
+    const now = new Date();
+    await db
+      .update(toolConnections)
+      .set({
+        healthMessage: null,
+        healthCheckedAt: now,
+        lastHealthAt: now,
+        lastError: null,
+        updatedAt: now,
+      })
+      .where(eq(toolConnections.companyId, f.company.id));
+
+    await withIgnoredAssignedMcpBackgroundRefreshInvalidation(async () => {
+      await db
+        .update(toolConnections)
+        .set({
+          config: { refreshed: true },
+          transportConfig: { refreshed: true },
+          updatedAt: now,
+        })
+        .where(eq(toolConnections.companyId, f.company.id));
+      await db
+        .update(connectionGrants)
+        .set({
+          providerTenant: { oauth: { refreshedAt: now.toISOString() } },
+          status: "active",
+          updatedAt: now,
+        })
+        .where(eq(connectionGrants.companyId, f.company.id));
+    });
+
+    // Expired-token garbage collection (`cleanupExpiredSessions`) deleting already-expired
+    // gateway tokens must NOT wipe the warm digest catalog cache across runs.
+    const expiredTok = await gateway.createNamedGatewayToken({
+      companyId: f.company.id,
+      gatewayId: named.id,
+      body: {
+        name: "Expired Token",
+        subjectType: "heartbeat_run",
+        subjectId: randomUUID(),
+        clientLabel: "Expired",
+        ownerNote: "",
+        expiresAt: new Date(Date.now() - 60_000),
+      },
+    });
+    expect(expiredTok.id).toBeTruthy();
+    await gateway.cleanupExpiredSessions({ now: new Date() });
+
+    await expect(
+      createAssignedMcpTools({
+        gateway,
+        gatewayPublicId: named.gatewayPublicId,
+        bearerToken: tok1.token,
+        companyId: f.company.id,
+        agentId: f.agent.id,
+        issueId: f.issue.id,
+        expectedAssignmentDigest: digest,
+      }),
+    ).rejects.toMatchObject({ status: 401 });
+
+    // Fresh runner (after first.close() + Run 1 token revocation) with rotated tok2 hits the digest-indexed cache.
+    const warmStart = performance.now();
+    const second = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: tok2.token,
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      issueId: f.issue.id,
+      expectedAssignmentDigest: digest,
+    });
+    const warmMs = performance.now() - warmStart;
+    expect(second.cacheMeta).toEqual({ cacheHit: true });
+    expect(second.definitions().length).toBe(firstDefs.length);
+    second.close();
+
+    // Different issueId with same company + gateway + digest must NOT reuse f.issue.id's catalog.
+    const otherIssue = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: tok2.token,
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      issueId: randomUUID(),
+      expectedAssignmentDigest: digest,
+    });
+    expect(otherIssue.cacheMeta).toMatchObject({ cacheHit: false, missReason: "no_digest_entry" });
+    otherIssue.close();
+
+    // Fail-closed: changing healthStatus (e.g. ok -> missing_secret or back) MUST invalidate
+    // because connectedMcpConnectionFilter excludes unhealthy shared connections.
+    await db
+      .update(toolConnections)
+      .set({ healthStatus: "missing_secret", updatedAt: new Date() })
+      .where(eq(toolConnections.companyId, f.company.id));
+    const afterHealthDrop = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: tok2.token,
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      issueId: f.issue.id,
+      expectedAssignmentDigest: digest,
+    });
+    expect(afterHealthDrop.cacheMeta).toMatchObject({
+      cacheHit: false,
+      missReason: "no_digest_entry",
+      lastInvalidatedBy: "local:update:tool_connections",
+    });
+    afterHealthDrop.close();
+    await db
+      .update(toolConnections)
+      .set({ healthStatus: "ok", updatedAt: new Date() })
+      .where(eq(toolConnections.companyId, f.company.id));
+    const afterHealthRecover = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: tok2.token,
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      issueId: f.issue.id,
+      expectedAssignmentDigest: digest,
+    });
+    expect(afterHealthRecover.cacheMeta).toMatchObject({
+      cacheHit: false,
+      missReason: "no_digest_entry",
+      lastInvalidatedBy: "local:update:tool_connections",
+    });
+    afterHealthRecover.close();
+
+    // Fail-closed: setting revokedAt != null inside the guard MUST still invalidate.
+    await withIgnoredAssignedMcpBackgroundRefreshInvalidation(async () => {
+      await db
+        .update(connectionGrants)
+        .set({ status: "active", revokedAt: new Date(), updatedAt: new Date() })
+        .where(eq(connectionGrants.companyId, f.company.id));
+    });
+    const afterGuardedRevokedAt = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: tok2.token,
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      issueId: f.issue.id,
+      expectedAssignmentDigest: digest,
+    });
+    expect(afterGuardedRevokedAt.cacheMeta).toMatchObject({
+      cacheHit: false,
+      missReason: "no_digest_entry",
+      lastInvalidatedBy: "local:update:connection_grants",
+    });
+    afterGuardedRevokedAt.close();
+
+    // Fail-closed: a grant transitioning to needs_reauthorization MUST invalidate the
+    // digest cache even if called inside the background-refresh guard.
+    await withIgnoredAssignedMcpBackgroundRefreshInvalidation(async () => {
+      await db
+        .update(connectionGrants)
+        .set({ status: "needs_reauthorization", updatedAt: new Date() })
+        .where(eq(connectionGrants.companyId, f.company.id));
+    });
+    const afterReauthRequired = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: tok2.token,
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      issueId: f.issue.id,
+      expectedAssignmentDigest: digest,
+    });
+    expect(afterReauthRequired.cacheMeta).toMatchObject({
+      cacheHit: false,
+      missReason: "no_digest_entry",
+      lastInvalidatedBy: "local:update:connection_grants",
+    });
+    afterReauthRequired.close();
+
+    console.log(`[assigned-mcp-digest-cache-bench] cold=${coldMs.toFixed(1)}ms -> warm=${warmMs.toFixed(1)}ms`);
+
+    // Revoking tok2 fails closed even when the catalog is warm in cache.
+    await db
+      .update(toolMcpGatewayTokens)
+      .set({ revokedAt: new Date() })
+      .where(eq(toolMcpGatewayTokens.id, tok2.id));
+    await expect(
+      createAssignedMcpTools({
+        gateway,
+        gatewayPublicId: named.gatewayPublicId,
+        bearerToken: tok2.token,
+        companyId: f.company.id,
+        agentId: f.agent.id,
+        issueId: f.issue.id,
+        expectedAssignmentDigest: digest,
+      }),
+    ).rejects.toMatchObject({ status: 401 });
   });
 });

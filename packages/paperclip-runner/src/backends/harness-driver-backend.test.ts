@@ -1320,8 +1320,35 @@ describe("HarnessDriverBackend", () => {
     const saved = await session.snapshot();
     if (terminal) expect(saved.terminal).toMatchObject(terminal);
     else expect(saved.terminal).toBeNull();
-    expect(saved.awaitingProviderTurn).toBe(stop ? undefined : true);
+    expect(saved.awaitingProviderTurn).toBeUndefined();
     await expect(session.result()).resolves.toBeNull();
+  });
+
+  it("re-enables awaitingProviderTurn on a later turn after an earlier wait ended", async () => {
+    class MultiTurnWaitingSession extends FakeHarnessSession {
+      override async *events() {
+        yield prpEvent(1, "turn.completed", { status: "completed", awaitingProviderTurn: true });
+        yield prpEvent(2, "item.completed", { kind: "interrupt_acknowledgement", status: "provider_turn_wait_ended" });
+        yield prpEvent(3, "turn.started", { status: "inProgress" });
+        yield prpEvent(4, "turn.completed", { status: "completed", awaitingProviderTurn: true });
+      }
+      override async snapshot(): Promise<PersistedHarnessSession> {
+        return { ...(await super.snapshot()), semanticResult: null, activeTurnId: null, awaitingProviderTurn: true };
+      }
+    }
+    const backend = new HarnessDriverBackend({ ...driver, async openSession() { return new MultiTurnWaitingSession(); } });
+    const session = await backend.openSession({
+      identity: { runId: "run-1", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1" },
+      workingDirectory: "/workspace",
+    });
+    const iterator = session.events()[Symbol.asyncIterator]();
+    await iterator.next();
+    await expect(session.snapshot()).resolves.toMatchObject({ awaitingProviderTurn: true });
+    await iterator.next();
+    expect((await session.snapshot()).awaitingProviderTurn).toBeUndefined();
+    await iterator.next();
+    await iterator.next();
+    await expect(session.snapshot()).resolves.toMatchObject({ awaitingProviderTurn: true });
   });
 
   it("does not synthesize a fallback after explicit run cancellation", async () => {

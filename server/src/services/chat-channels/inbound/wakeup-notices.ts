@@ -180,7 +180,12 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
           eq(chatActions.kind, "inbound_wakeup"),
           sql`${payloadIssueId} is not null`,
           scope ? eq(chatActions.companyId, scope.companyId) : undefined,
-          scope?.issueId ? eq(payloadIssueId, scope.issueId) : undefined,
+          scope?.issueId
+            ? and(
+                eq(payloadIssueId, scope.issueId),
+                sql`${chatActions.payload}->>'issueId' = ${scope.issueId}`,
+              )
+            : undefined,
           inArray(chatActions.status, ["processed", "failed"]),
           eq(owner.companyId, chatActions.companyId),
           sql`${owner.payload}->>${SILENT_CHAT_WAKE_SETTLEMENT_KEY} is distinct from 'true'`,

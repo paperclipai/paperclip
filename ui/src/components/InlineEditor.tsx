@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, useCallback, useId } from "react";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "../lib/utils";
 import { MarkdownBody, type MarkdownExternalReferenceMap } from "./MarkdownBody";
 import { MarkdownEditor, type MarkdownEditorRef, type MentionOption } from "./MarkdownEditor";
@@ -546,7 +547,7 @@ function OwnedInlineEditor({
     );
     return fitContent ? (
       <span className="inline-editor-fit">
-        <span aria-hidden className={cn("invisible whitespace-pre", pad, className)}>{draft || " "}</span>
+        <span aria-hidden className={cn("invisible whitespace-pre", pad, ANALYTICS_MASK_CLASS, className)}>{draft || " "}</span>
         {editor}
       </span>
     ) : editor;
@@ -555,6 +556,13 @@ function OwnedInlineEditor({
   // Use div instead of Tag when rendering markdown to avoid invalid nesting
   // (e.g. <p> cannot contain the <div>/<p> elements that markdown produces)
   const DisplayTag = value && multiline ? "div" : Tag;
+  const singleLineReplayClass = !value
+    ? undefined
+    : replayContent === "work"
+      ? ANALYTICS_WORK_CONTENT_CLASS
+      : replayContent === "customer"
+        ? ANALYTICS_MASK_CLASS
+        : undefined;
 
   return (
     <>
@@ -563,6 +571,7 @@ function OwnedInlineEditor({
         "cursor-pointer rounded hover:bg-accent/50 transition-colors overflow-hidden",
         pad,
         !value && "text-muted-foreground italic",
+        singleLineReplayClass,
         className,
       )}
       onClick={() => setEditing(true)}

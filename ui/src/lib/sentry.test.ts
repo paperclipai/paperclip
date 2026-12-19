@@ -679,7 +679,37 @@ describe("buildBrowserSentryInitOptions", () => {
 
     const renderError = await beforeSend(eventFor() as never, { originalException: new Error("boom") });
     expect(renderError?.tags).not.toHaveProperty("browser_chunk_reload");
+    expect(renderError?.tags).not.toHaveProperty("browser_chunk_reload_prior");
+    expect(tagged?.tags).not.toHaveProperty("browser_chunk_reload_prior");
     window.sessionStorage.clear();
+  });
+
+  it("tags a chunk-load error that surfaced after an abandoned reload with that reload's outcome", async () => {
+    const { buildBrowserSentryInitOptions } = await importFreshSentry();
+    const recovery = await import("./chunk-load-recovery");
+    window.sessionStorage.clear();
+    const beforeSend = buildBrowserSentryInitOptions(DSN).beforeSend!;
+    const eventFor = () => ({
+      exception: { values: [{ type: "TypeError", mechanism: { type: "generic", handled: true } }] },
+    });
+    vi.useFakeTimers();
+    try {
+      const first = new TypeError("Importing a module script failed.");
+      expect(recovery.reloadForChunkLoadError(first)).toBe(true);
+      vi.advanceTimersByTime(recovery.RELOAD_ABANDONED_MS);
+      expect(recovery.readChunkLoadRecoveryOutcome(first)).toBe("reload_abandoned");
+
+      const later = new TypeError("Importing a module script failed.");
+      expect(recovery.reloadForChunkLoadError(later)).toBe(false);
+      const tagged = await beforeSend(eventFor() as never, { originalException: later });
+      expect(tagged?.tags).toMatchObject({
+        browser_chunk_reload: "disabled_after_abandon",
+        browser_chunk_reload_prior: "reload_abandoned",
+      });
+    } finally {
+      vi.useRealTimers();
+      window.sessionStorage.clear();
+    }
   });
 
   it("adds diagnostics without a transaction filter", async () => {

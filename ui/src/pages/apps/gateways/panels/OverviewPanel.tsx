@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { Copy } from "lucide-react";
 import type { ToolMcpGatewayWithTokens, ToolProfileWithDetails } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
@@ -166,7 +167,7 @@ function AppRow({ app }: { app: GatewayAppRow }) {
           "shrink-0 rounded-full border px-2 py-0.5 text-xs font-medium",
           app.needsAttention
             ? "border-foreground bg-foreground text-background"
-            : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+            : uiStyle("border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300", "border-success/30 bg-success-surface text-success"),
         )}
       >
         {app.needsAttention ? "Needs attention" : "Healthy"}

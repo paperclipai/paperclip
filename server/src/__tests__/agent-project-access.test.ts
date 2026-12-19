@@ -245,7 +245,19 @@ describe("additive project access", () => {
     const sharedTask = await task(shared!.id);
     await db.update(issues).set({ privacyRootIssueId: sharedTask.id }).where(eq(issues.id, sharedTask.id));
     await expect(assertTaskWorkspaceExecutionAccess(db, actor, companyId, { issueId: sharedTask.id })).rejects.toThrow(/not an access member/);
+    await expect(assertTaskWorkspaceExecutionAccess(db, actor, companyId, { issueId: sharedTask.id })).rejects.toBeInstanceOf(ProjectAccessDeniedError);
+    await expect(assertTaskWorkspaceSourceProjectAccess(db, actor, companyId, shared!.id)).rejects.toBeInstanceOf(ProjectAccessDeniedError);
     await db.insert(projectWorkspaces).values({ companyId, projectId: personal!.id, name: "Owner files", cwd: "/tmp/personal-owner-files" });
     await expect(assertTaskWorkspaceExecutionAccess(db, actor, companyId, { issueId: personalTask.id })).rejects.toThrow(/not an access member/);
+    await expect(assertTaskWorkspaceExecutionAccess(db, actor, companyId, { issueId: personalTask.id })).rejects.toBeInstanceOf(ProjectAccessDeniedError);
+
+    // A stale or unbound workspace id fails with a typed non-retryable binding code.
+    await expect(
+      assertTaskWorkspaceExecutionAccess(db, actor, companyId, { issueId: personalTask.id, workspaceId: randomUUID() }),
+    ).rejects.toMatchObject({
+      status: 403,
+      message: "Task workspace binding is unavailable",
+      details: { code: "task_workspace_binding_unavailable" },
+    });
   });
 });

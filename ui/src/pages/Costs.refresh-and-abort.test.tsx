@@ -427,4 +427,359 @@ describe("Costs, AuditHub, and AgentBudgetsPanel network efficiency", () => {
       root.unmount();
     });
   });
+
+  it("defers finance breakdown and per-agent model breakdown queries on Costs Overview mount until Finance tab or agent expansion", async () => {
+    mockCostsByAgent.mockResolvedValue([
+      {
+        agentId: "agent-1",
+        agentName: "Builder",
+        agentAppearance: null,
+        agentStatus: "active",
+        costCents: 250,
+        costCentsExact: "250.0000000",
+        inputTokens: 1000,
+        cachedInputTokens: 200,
+        outputTokens: 300,
+        apiRunCount: 2,
+        subscriptionRunCount: 0,
+        subscriptionCachedInputTokens: 0,
+        subscriptionInputTokens: 0,
+        subscriptionOutputTokens: 0,
+        eventCount: 2,
+        estimatedEventCount: 0,
+        unpricedEventCount: 0,
+      },
+    ]);
+    mockCostsByAgentModel.mockResolvedValue([
+      {
+        agentId: "agent-1",
+        agentName: "Builder",
+        agentAppearance: null,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        model: "gpt-5",
+        costCents: 250,
+        costCentsExact: "250.0000000",
+        inputTokens: 1000,
+        cachedInputTokens: 200,
+        outputTokens: 300,
+        eventCount: 2,
+        estimatedEventCount: 0,
+        unpricedEventCount: 0,
+      },
+    ]);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AuditHub section="costs" />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(mockCostsSummary).toHaveBeenCalledTimes(1);
+      expect(mockCostsByAgent).toHaveBeenCalledTimes(1);
+      expect(mockCostsByProject).toHaveBeenCalledTimes(1);
+      expect(mockCostsByUser).toHaveBeenCalledTimes(1);
+      expect(mockFinanceSummary).toHaveBeenCalledTimes(1);
+      expect(container.querySelector('[aria-label="Builder costs"] > div')).not.toBeNull();
+    });
+
+    // Overview mount must not fire Finance-tab-only queries or unexpanded per-agent model breakdown
+    expect(mockCostsByAgentModel).toHaveBeenCalledTimes(0);
+    expect(mockFinanceByBiller).toHaveBeenCalledTimes(0);
+    expect(mockFinanceByKind).toHaveBeenCalledTimes(0);
+    expect(mockFinanceEvents).toHaveBeenCalledTimes(0);
+
+    // Expanding the agent row loads per-agent model breakdown on demand with AbortSignal
+    const agentGroup = container.querySelector('[aria-label="Builder costs"] > div');
+    expect(agentGroup).not.toBeNull();
+    await act(async () => {
+      agentGroup!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    await vi.waitFor(() => {
+      expect(mockCostsByAgentModel).toHaveBeenCalledTimes(1);
+      expect(container.textContent).toContain("gpt-5");
+    });
+    expect(mockCostsByAgentModel.mock.calls[0]?.[3]).toEqual(
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+
+    // Navigating to Finance tab loads finance breakdown queries with AbortSignal
+    mockState.searchParams = new URLSearchParams("tab=finance");
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <CostsModule.Costs />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(mockFinanceByBiller).toHaveBeenCalledTimes(1);
+      expect(mockFinanceByKind).toHaveBeenCalledTimes(1);
+      expect(mockFinanceEvents).toHaveBeenCalledTimes(1);
+    });
+    expect(mockFinanceByBiller.mock.calls[0]?.[3]).toEqual(
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("surfaces per-agent model breakdown failures both on initial expand and on background refresh", async () => {
+    mockCostsByAgent.mockResolvedValue([
+      {
+        agentId: "agent-1",
+        agentName: "Builder",
+        agentAppearance: null,
+        agentStatus: "active",
+        costCents: 250,
+        costCentsExact: "250.0000000",
+        inputTokens: 1000,
+        cachedInputTokens: 200,
+        outputTokens: 300,
+        apiRunCount: 2,
+        subscriptionRunCount: 0,
+        subscriptionCachedInputTokens: 0,
+        subscriptionInputTokens: 0,
+        subscriptionOutputTokens: 0,
+        eventCount: 2,
+        estimatedEventCount: 0,
+        unpricedEventCount: 0,
+      },
+    ]);
+    mockCostsByAgentModel.mockRejectedValueOnce(new Error("Model endpoint failed"));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AuditHub section="costs" />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[aria-label="Builder costs"] > div')).not.toBeNull();
+    });
+
+    const agentGroup = container.querySelector('[aria-label="Builder costs"] > div')!;
+    await act(async () => {
+      agentGroup.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Model breakdown could not be loaded. Please try again shortly.");
+    });
+
+    // Next refetch succeeds, then a later refresh fails while retaining loaded rows with a stale warning
+    mockCostsByAgentModel
+      .mockResolvedValueOnce([
+        {
+          agentId: "agent-1",
+          agentName: "Builder",
+          agentAppearance: null,
+          provider: "openai",
+          biller: "openai",
+          billingType: "metered_api",
+          model: "gpt-5",
+          costCents: 250,
+          costCentsExact: "250.0000000",
+          inputTokens: 1000,
+          cachedInputTokens: 200,
+          outputTokens: 300,
+          eventCount: 2,
+          estimatedEventCount: 0,
+          unpricedEventCount: 0,
+        },
+      ])
+      .mockRejectedValueOnce(new Error("Refresh failed"));
+
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["costs", "company-1"] });
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("gpt-5");
+    });
+
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["costs", "company-1"] });
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("gpt-5");
+      expect(container.textContent).toContain("Model breakdown could not be refreshed. Showing the last loaded data.");
+    });
+
+    // Collapse all rows, then let a newly active agent appear in byAgent while by-agent-model is disabled;
+    // the new agent must still be expandable and fetch fresh model breakdown rows when clicked.
+    await act(async () => {
+      agentGroup.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    mockCostsByAgent.mockResolvedValue([
+      {
+        agentId: "agent-1",
+        agentName: "Builder",
+        agentAppearance: null,
+        agentStatus: "active",
+        costCents: 250,
+        costCentsExact: "250.0000000",
+        inputTokens: 1000,
+        cachedInputTokens: 200,
+        outputTokens: 300,
+        apiRunCount: 2,
+        subscriptionRunCount: 0,
+        subscriptionCachedInputTokens: 0,
+        subscriptionInputTokens: 0,
+        subscriptionOutputTokens: 0,
+        eventCount: 2,
+        estimatedEventCount: 0,
+        unpricedEventCount: 0,
+      },
+      {
+        agentId: "agent-2",
+        agentName: "Reviewer",
+        agentAppearance: null,
+        agentStatus: "active",
+        costCents: 120,
+        costCentsExact: "120.0000000",
+        inputTokens: 500,
+        cachedInputTokens: 0,
+        outputTokens: 150,
+        apiRunCount: 1,
+        subscriptionRunCount: 0,
+        subscriptionCachedInputTokens: 0,
+        subscriptionInputTokens: 0,
+        subscriptionOutputTokens: 0,
+        eventCount: 1,
+        estimatedEventCount: 0,
+        unpricedEventCount: 0,
+      },
+    ]);
+    mockCostsByAgentModel.mockResolvedValue([
+      {
+        agentId: "agent-1",
+        agentName: "Builder",
+        agentAppearance: null,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        model: "gpt-5",
+        costCents: 250,
+        costCentsExact: "250.0000000",
+        inputTokens: 1000,
+        cachedInputTokens: 200,
+        outputTokens: 300,
+        eventCount: 2,
+        estimatedEventCount: 0,
+        unpricedEventCount: 0,
+      },
+      {
+        agentId: "agent-2",
+        agentName: "Reviewer",
+        agentAppearance: null,
+        provider: "anthropic",
+        biller: "anthropic",
+        billingType: "metered_api",
+        model: "claude-sonnet-4",
+        costCents: 120,
+        costCentsExact: "120.0000000",
+        inputTokens: 500,
+        cachedInputTokens: 0,
+        outputTokens: 150,
+        eventCount: 1,
+        estimatedEventCount: 0,
+        unpricedEventCount: 0,
+      },
+    ]);
+
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["costs", "company-1"] });
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[aria-label="Reviewer costs"] > div')).not.toBeNull();
+    });
+
+    const reviewerGroup = container.querySelector('[aria-label="Reviewer costs"] > div')!;
+    expect(reviewerGroup.className).toContain("cursor-pointer");
+    await act(async () => {
+      reviewerGroup.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("claude-sonnet-4");
+    });
+
+    // If overview event totals advance while a row is expanded and the triggered model refresh fails,
+    // previously loaded model totals remain visible alongside the stale warning instead of disappearing.
+    mockCostsByAgent.mockResolvedValue([
+      {
+        agentId: "agent-1",
+        agentName: "Builder",
+        agentAppearance: null,
+        agentStatus: "active",
+        costCents: 300,
+        costCentsExact: "300.0000000",
+        inputTokens: 1200,
+        cachedInputTokens: 200,
+        outputTokens: 350,
+        apiRunCount: 3,
+        subscriptionRunCount: 0,
+        subscriptionCachedInputTokens: 0,
+        subscriptionInputTokens: 0,
+        subscriptionOutputTokens: 0,
+        eventCount: 3,
+        estimatedEventCount: 0,
+        unpricedEventCount: 0,
+      },
+      {
+        agentId: "agent-2",
+        agentName: "Reviewer",
+        agentAppearance: null,
+        agentStatus: "active",
+        costCents: 120,
+        costCentsExact: "120.0000000",
+        inputTokens: 500,
+        cachedInputTokens: 0,
+        outputTokens: 150,
+        apiRunCount: 1,
+        subscriptionRunCount: 0,
+        subscriptionCachedInputTokens: 0,
+        subscriptionInputTokens: 0,
+        subscriptionOutputTokens: 0,
+        eventCount: 1,
+        estimatedEventCount: 0,
+        unpricedEventCount: 0,
+      },
+    ]);
+    mockCostsByAgentModel.mockRejectedValueOnce(new Error("Transient model refresh failure"));
+
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: ["costs", "company-1"],
+        predicate: (query) => query.queryKey.includes("overview"),
+      });
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("claude-sonnet-4");
+      expect(container.textContent).toContain("Model breakdown could not be refreshed. Showing the last loaded data.");
+    });
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
 });

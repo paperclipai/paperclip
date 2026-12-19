@@ -1,5 +1,6 @@
 import { useMemo } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useParams } from "@/lib/router";
 import {
   Activity,
   FileCode2,
@@ -18,9 +19,8 @@ import {
 } from "lucide-react";
 import { useAgentEnvironmentSlots } from "@/plugins/useAgentEnvironmentSlots";
 import { usePluginSlots } from "@/plugins/slots";
-import { agentsApi } from "@/api/agents";
 import { useCompany } from "@/context/CompanyContext";
-import { queryKeys } from "@/lib/queryKeys";
+import { AGENT_DETAIL_STALE_TIME_MS, agentDetailQueryKey, fetchAgentDetailWithAliases } from "@/lib/agent-detail-query";
 import { ContextualSidebarFrame } from "./ContextualSidebarFrame";
 import { MobileContextualNav, type MobileContextualNavGroup } from "./MobileContextualNav";
 import { SidebarNavItem } from "./SidebarNavItem";
@@ -62,24 +62,35 @@ function useAgentContextualNavigation({
   agentName,
   labels,
 }: AgentContextualNavigationProps) {
-  const { selectedCompanyId } = useCompany();
+  const queryClient = useQueryClient();
+  const { companyPrefix } = useParams<{ companyPrefix?: string }>();
+  const { companies, selectedCompanyId } = useCompany();
+  const routeCompanyId = useMemo(() => {
+    if (!companyPrefix || !Array.isArray(companies)) return null;
+    const requestedPrefix = companyPrefix.toUpperCase();
+    return companies.find((company) => company.issuePrefix.toUpperCase() === requestedPrefix)?.id ?? null;
+  }, [companies, companyPrefix]);
+  const lookupCompanyId = routeCompanyId ?? selectedCompanyId ?? undefined;
   const shouldResolveAgent = !agentId || !agentName;
   const { data: resolvedAgent } = useQuery({
-    queryKey: [...queryKeys.agents.detail(agentRef), selectedCompanyId ?? null, "contextual-sidebar"],
-    queryFn: () => agentsApi.get(agentRef, selectedCompanyId ?? undefined),
-    enabled: shouldResolveAgent && Boolean(agentRef && selectedCompanyId),
+    queryKey: agentDetailQueryKey(agentRef, lookupCompanyId),
+    queryFn: () => fetchAgentDetailWithAliases(queryClient, agentRef, lookupCompanyId),
+    enabled: shouldResolveAgent && Boolean(agentRef && lookupCompanyId),
+    staleTime: AGENT_DETAIL_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
   const resolvedId = agentId ?? resolvedAgent?.id;
+  const resolvedCompanyId = resolvedAgent?.companyId ?? lookupCompanyId;
   const { slots: declaredTabs } = usePluginSlots({
     slotTypes: ["detailTab"],
     entityType: "agent",
-    companyId: resolvedAgent?.companyId ?? selectedCompanyId,
+    companyId: resolvedCompanyId,
     enabled: Boolean(resolvedId),
   });
   const { slots: pluginTabs } = useAgentEnvironmentSlots(
     declaredTabs,
     resolvedId,
-    resolvedAgent?.companyId ?? selectedCompanyId,
+    resolvedCompanyId,
   );
   const resolvedName = agentName ?? resolvedAgent?.name ?? "Agent";
 

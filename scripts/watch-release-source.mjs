@@ -3,7 +3,7 @@ import { pathToFileURL } from "node:url";
 import { createActionsReader, readSourceVerification, SourceVerificationFailed, SourceVerificationDeferred } from "./cloud-source-verification.mjs";
 import { requestDeferredProducer, readMigratorPublication, sourceAdmissionJob, migratorAdmissionJob, createReleaseRerunner } from "./cloud-release-admission.mjs";
 import { createRunnerLossRetry } from "./cloud-readiness-runner-loss.mjs";
-import { GitHubActionsRateLimitError } from "./github-actions-reader.mjs";
+import { GitHubActionsRateLimitError, listAttemptJobs } from "./github-actions-reader.mjs";
 
 const repository = "paperclipai/paperclip";
 
@@ -45,6 +45,8 @@ export async function watchReleaseSource({ sha, runId, attempt, api, cancel, rer
   const deadline = now() + timeoutMs;
   const warned = new Set();
   const requested = new Set();
+  let consecutiveSkewPolls = 0;
+  const maxConsecutiveSkewPolls = 3;
   const reportWaits = async jobs => {
     for (const wait of runnerWaits(jobs, now())) {
       if (wait.seconds > 60 && !warned.has(wait.id)) {
@@ -58,9 +60,30 @@ export async function watchReleaseSource({ sha, runId, attempt, api, cancel, rer
     // Keep observing until publication, even after a build appeared admitted.
     // GitHub may transiently label a job in progress before skipping it.
     if (rerun) await requestDeferredProducer({ file: "cloud-migrator-artifacts.yml", sha, admissionJob: migratorAdmissionJob, api, rerun, requested });
-    const batch = await api(`/repos/${repository}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100`);
-    if (!Array.isArray(batch.jobs) || batch.total_count > 100) throw new Error("Incomplete image job listing.");
-    await reportWaits(batch.jobs);
+    let imageJobs;
+    try {
+      imageJobs = await listAttemptJobs({
+        api,
+        repository,
+        runId,
+        attempt,
+        maxJobs: 100,
+        requireTotal: true,
+        malformedMessage: "Incomplete image job listing.",
+        incompleteMessage: "Incomplete image job listing.",
+        sleep,
+      });
+      consecutiveSkewPolls = 0;
+    } catch (error) {
+      if (error?.snapshotSkew && consecutiveSkewPolls < maxConsecutiveSkewPolls && now() < deadline) {
+        consecutiveSkewPolls += 1;
+        log(`Transient image job snapshot skew (${error.message}); retrying on next poll (${consecutiveSkewPolls}/${maxConsecutiveSkewPolls}).`);
+        await sleep(Math.min(intervalMs, Math.max(0, deadline - now())));
+        continue;
+      }
+      throw error;
+    }
+    await reportWaits(imageJobs);
     try {
       const proof = await readSourceVerification(sha, api, { failFast: true, onJobs: reportWaits });
       if (proof && (!rerun || await readMigratorPublication(sha, api))) {

@@ -23,7 +23,22 @@ export type ConnectionManagementContext = {
 type CapturedConnectionRun = RunIdentityCapture<"task_authorization">;
 const connectionReadRuns = new WeakMap<ConnectionManagementContext, CapturedConnectionRun>();
 
-type AuthorizationOptions = { targetAgentIds?: string[]; mutation?: boolean; afterHumanAction?: boolean; expandedProfile?: boolean; gatewayContextChecked?: boolean; readContext?: ConnectionManagementContext; capabilityProbe?: boolean };
+type AuthorizationOptions = { targetAgentIds?: string[]; mutation?: boolean; afterHumanAction?: boolean; expandedProfile?: boolean; gatewayContextChecked?: boolean; readContext?: ConnectionManagementContext; capabilityProbe?: boolean; probeScope?: CapabilityProbeScope };
+
+/**
+ * Shares one actor's own reads (agent, run identity and task) across the
+ * capability probes of a single description, such as one connection search.
+ * Probes only describe what the actor may do; every mutation and human
+ * continuation still authorizes afresh. Create one per description.
+ */
+export type CapabilityProbeScope = {
+  readonly actor: AuthorizationActor;
+  reads: Map<string, Promise<unknown>>;
+};
+
+export function createCapabilityProbeScope(actor: AuthorizationActor): CapabilityProbeScope {
+  return { actor, reads: new Map() };
+}
 type PreparedAuthorization = {
   actor: AuthorizationActor;
   action: ConnectionManagementAction;
@@ -86,11 +101,25 @@ export function connectionManagementService(db: Db) {
     const responsibleUserId = responsibleConnectionUser(actor);
     let workContext: ConnectionManagementContext["workContext"] = { runId: null, issueId: null, projectId: null };
     let capturedRun: CapturedConnectionRun | undefined;
+    const probeScope = options.capabilityProbe && !options.afterHumanAction && options.probeScope?.actor === actor ? options.probeScope : undefined;
+    const probeRead = <T,>(key: string, read: () => Promise<T>): Promise<T> => {
+      if (!probeScope) return read();
+      const scoped = `${resource.companyId}\0${key}`;
+      let pending = probeScope.reads.get(scoped) as Promise<T> | undefined;
+      if (!pending) {
+        // A query builder runs once per then/catch; settle it into one promise.
+        pending = (async () => await read())();
+        probeScope.reads.set(scoped, pending);
+        pending.catch(() => { if (probeScope.reads.get(scoped) === pending) probeScope.reads.delete(scoped); });
+      }
+      return pending;
+    };
     if (actor.type === "agent") {
       if (!responsibleUserId || !actor.agentId || actor.companyId !== resource.companyId) {
         throw forbidden("Connection management requires a responsible user in this company");
       }
-      const [agent] = await db.select().from(agents).where(and(eq(agents.id, actor.agentId), eq(agents.companyId, resource.companyId)));
+      const agentId = actor.agentId;
+      const [agent] = await probeRead(`agent:${agentId}`, () => db.select().from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, resource.companyId))));
       if (!agent || ["terminated", "pending_approval", "paused"].includes(agent.status)) throw forbidden("Agent is not active");
       if (actor.keyId) {
         const [key] = await db.select().from(agentApiKeys).where(and(eq(agentApiKeys.id, actor.keyId), eq(agentApiKeys.agentId, actor.agentId), eq(agentApiKeys.companyId, resource.companyId)));
@@ -105,13 +134,13 @@ export function connectionManagementService(db: Db) {
           const [pending] = await db.select().from(runIdentityContexts).where(and(eq(runIdentityContexts.runId, run.id), eq(runIdentityContexts.status, "pending")));
           if (pending) throw forbidden("Run identity is being reconciled");
           return { run, context: null };
-        })() : await captureRunIdentity(db, { companyId: resource.companyId, agentId: actor.agentId, runId: actor.runId }, { readScope: "task_authorization" }));
+        })() : await probeRead(`run:${actor.agentId}:${actor.runId}`, () => captureRunIdentity(db, { companyId: resource.companyId, agentId: actor.agentId!, runId: actor.runId! }, { readScope: "task_authorization" })));
         capturedRun = captured;
         const { run, context } = captured;
         if ((context?.responsibleUserId ?? run.responsibleUserId) !== responsibleUserId) throw forbidden("Run responsible-user authority has changed");
         const snapshot = run.contextSnapshot ?? {};
         const issueId = run.issueId ?? (typeof snapshot.issueId === "string" ? snapshot.issueId : typeof snapshot.taskId === "string" ? snapshot.taskId : null);
-        const [issue] = issueId ? await db.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, resource.companyId))) : [];
+        const [issue] = issueId ? await probeRead(`issue:${issueId}`, () => db.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, resource.companyId)))) : [];
         workContext = { runId: run.id, issueId, projectId: issue?.projectId ?? null };
         if (issueId && (!issue || issue.assigneeAgentId !== actor.agentId || ["cancelled", "done"].includes(issue.status))) throw forbidden("Run no longer owns an eligible task");
         if (snapshot.paperclipSkillTest || issue?.workMode === "skill_test") throw forbidden("Skill tests cannot administer connections");
@@ -454,10 +483,16 @@ export function connectionManagementService(db: Db) {
       return describeRemaining(1);
     }
 
+    const targets = [...new Set([...prepared.expandedTargets, ...candidates])];
+    const companyTargets = authorizationCheckScopeActive() && targets.length
+      ? new Set((await db.select({ id: agents.id }).from(agents)
+        .where(and(eq(agents.companyId, resolved.companyId), inArray(agents.id, targets)))).map(row => row.id))
+      : undefined;
+
     let retainedDecision: AuthorizationDecision | undefined;
     try {
       for (const targetAgentId of prepared.expandedTargets) {
-        retainedDecision = await evaluateTarget(prepared, targetAgentId);
+        retainedDecision = await evaluateTarget(prepared, targetAgentId, companyTargets);
       }
     } catch (error) {
       const denied = deniedCapability(error, base.operation);
@@ -469,7 +504,7 @@ export function connectionManagementService(db: Db) {
         // target: a targetless preflight can incorrectly deny scoped grants.
         const decision = prepared.expandedTargets.has(targetAgentId)
           ? retainedDecision!
-          : await evaluateTarget(prepared, targetAgentId);
+          : await evaluateTarget(prepared, targetAgentId, companyTargets);
         results.push({ allowed: true, reason: decision.reason, operation: base.operation });
       } catch (error) {
         results.push(deniedCapability(error, base.operation));

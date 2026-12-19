@@ -21,6 +21,8 @@ import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useParams } from "@/lib/router";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 import {
   AskPrimaryAgentInput,
   ChecklistStatusGlyph,
@@ -80,7 +82,10 @@ export function RequirementInspectPopover({
         side="right"
         align="start"
         collisionPadding={16}
-        className="flex max-h-(--sz-calc-20) w-104 max-w-(--sz-calc-4) flex-col gap-0 overflow-hidden p-0"
+        className={cn(
+          "flex max-h-(--sz-calc-20) w-104 max-w-(--sz-calc-4) flex-col gap-0 overflow-hidden p-0",
+          ANALYTICS_WORK_CONTENT_CLASS,
+        )}
       >
         <div className="flex shrink-0 items-start justify-between gap-2 border-b border-border/60 px-4 pt-3.5 pb-3">
           <div className="flex min-w-0 flex-1 flex-col gap-1">
@@ -230,12 +235,14 @@ export function RecordRequirementsSection({
   recordGeneration,
   documentRevision,
   readOnly = false,
+  className,
 }: {
   companyId: string;
   recordId: string;
   recordGeneration?: number;
   documentRevision?: number | null;
   readOnly?: boolean;
+  className?: string;
 }) {
   const queryClient = useQueryClient();
   const [reviewNoteForId, setReviewNoteForId] = useState<string | null>(null);
@@ -321,7 +328,7 @@ export function RecordRequirementsSection({
     return (
       <section
         aria-label="Plan & requirements"
-        className="flex flex-col gap-2.5 rounded-lg border border-border/70 bg-muted/15 p-3.5"
+        className={cn("flex flex-col gap-2.5 rounded-lg border border-border/70 bg-muted/15 p-3.5", className)}
       >
         <QueryErrorState
           size="inline"
@@ -340,7 +347,7 @@ export function RecordRequirementsSection({
   return (
     <section
       aria-label="Plan & requirements"
-      className="flex flex-col gap-2.5 rounded-lg border border-border/70 bg-muted/15 p-3.5"
+      className={cn("flex flex-col gap-2.5 rounded-lg border border-border/70 bg-muted/15 p-3.5", className)}
     >
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">

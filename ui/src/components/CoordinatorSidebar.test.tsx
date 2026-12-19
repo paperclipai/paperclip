@@ -190,13 +190,16 @@ vi.mock("@/context/SidebarContext", () => ({
   useSidebar: () => ({ isMobile: false, setSidebarOpen: vi.fn() }),
 }));
 
+let mockSessionIsSuccess = true;
+const mockUseRecentTasksCalls: Array<{ companyId: string | null | undefined; userId: string | null | undefined }> = [];
+
 vi.mock("@/hooks/useAgentChatNavigation", () => ({
   useAgentChatNavigation: () => ({
     companyId: COMPANY_ID,
-    userId: USER_ID,
+    userId: mockSessionIsSuccess ? USER_ID : null,
     agents: { data: mockAgents },
     chats: { data: mockChats },
-    session: { isSuccess: true },
+    session: { isSuccess: mockSessionIsSuccess },
   }),
 }));
 
@@ -213,11 +216,22 @@ vi.mock("@/hooks/useResponsibilitiesEnabled", () => ({
 }));
 
 vi.mock("@/hooks/useRecentTasks", () => ({
-  useRecentTasks: ({ pinnedTaskIds = [] }: { pinnedTaskIds?: readonly string[] }) => ({
-    entries: mockRecentTasks,
-    pinnedTasks: mockTaskSummaries.filter((task) => pinnedTaskIds.includes(task.id)),
-    storageKey: `recent:${COMPANY_ID}:${USER_ID}`,
-  }),
+  useRecentTasks: ({
+    companyId,
+    userId,
+    pinnedTaskIds = [],
+  }: {
+    companyId: string | null | undefined;
+    userId: string | null | undefined;
+    pinnedTaskIds?: readonly string[];
+  }) => {
+    mockUseRecentTasksCalls.push({ companyId, userId });
+    return {
+      entries: mockRecentTasks,
+      pinnedTasks: mockTaskSummaries.filter((task) => pinnedTaskIds.includes(task.id)),
+      storageKey: `recent:${COMPANY_ID}:${USER_ID}`,
+    };
+  },
 }));
 
 vi.mock("@/hooks/useRecentTaskOpenWarmup", () => ({
@@ -253,11 +267,15 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     vi.clearAllMocks();
   });
 
-  function renderSidebar(initialPath = "/PAP/issues") {
+  function renderSidebar(
+    initialPath = "/PAP/issues",
+    experimentalSettings: Record<string, boolean> = { enableRecords: false },
+  ) {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: Infinity } },
     });
     queryClient.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), mockProjects);
+    queryClient.setQueryData(queryKeys.instance.experimentalSettings, experimentalSettings);
     root = createRoot(container);
     act(() => {
       root!.render(
@@ -335,5 +353,61 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     renderSidebar("/PAP/issues");
 
     expect(container.querySelector('[role="region"][aria-label="Recents"]')).toBeNull();
+  });
+
+  it("hides Databases from More and Pinned navigation when enableRecords is disabled", () => {
+    localStorage.setItem(PIN_STORAGE_KEY, JSON.stringify(["/records"]));
+
+    renderSidebar("/PAP/issues", { enableRecords: false });
+
+    expect(document.body.querySelector('a[href="/PAP/records"]')).toBeNull();
+
+    const moreButton = container.querySelector<HTMLButtonElement>('button[aria-label="More workspace pages"]')!;
+    act(() => {
+      moreButton.click();
+    });
+
+    expect(document.body.querySelector('a[href="/PAP/records"]')).toBeNull();
+  });
+
+  it("shows Databases under More by default and allows pinning when enableRecords is enabled", () => {
+    renderSidebar("/PAP/issues", { enableRecords: true });
+
+    expect(container.querySelector('a[href="/PAP/records"]')).toBeNull();
+
+    const moreButton = container.querySelector<HTMLButtonElement>('button[aria-label="More workspace pages"]')!;
+    act(() => {
+      moreButton.click();
+    });
+
+    const moreDatabasesLink = document.body.querySelector<HTMLAnchorElement>('a[href="/PAP/records"]');
+    expect(moreDatabasesLink?.textContent).toContain("Databases");
+
+    const pinDatabases = document.body.querySelector<HTMLButtonElement>('button[aria-label="Pin Databases"]')!;
+    act(() => {
+      pinDatabases.click();
+    });
+
+    expect(container.querySelector('a[href="/PAP/records"]')).toBeTruthy();
+    expect(container.querySelector('button[aria-label="Unpin Databases"]')).toBeTruthy();
+  });
+
+  it("defers useRecentTasks until session settles to avoid duplicate __local_board__ fetches", () => {
+    mockUseRecentTasksCalls.length = 0;
+    mockSessionIsSuccess = false;
+    try {
+      renderSidebar("/PAP/issues");
+      expect(mockUseRecentTasksCalls.at(-1)).toEqual({ companyId: null, userId: null });
+
+      act(() => {
+        root?.unmount();
+      });
+      root = null;
+      mockSessionIsSuccess = true;
+      renderSidebar("/PAP/issues");
+      expect(mockUseRecentTasksCalls.at(-1)).toEqual({ companyId: COMPANY_ID, userId: USER_ID });
+    } finally {
+      mockSessionIsSuccess = true;
+    }
   });
 });

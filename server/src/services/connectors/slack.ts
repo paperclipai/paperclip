@@ -36,6 +36,7 @@ import {
 } from "./slack-client.js";
 import {
   authorizeSlackChannel,
+  listAuthorizedSlackChannels,
   recordSlackReadBoundary,
 } from "./slack-access.js";
 
@@ -223,50 +224,12 @@ export async function executeSlackTool(
       types: "public_channel,private_channel,mpim,im",
       exclude_archived: true,
     });
-    const channels: SlackObject[] = [];
-    for (const channel of objects(result.channels)) {
-      if (channel.is_member !== true && channel.is_im !== true) continue;
-      try {
-        const authorized = await authorizeSlackChannel(
-          authority,
-          api,
-          String(channel.id),
-        );
-        if (
-          authorized.is_private === true ||
-          authorized.is_mpim === true ||
-          authorized.is_im === true
-        ) {
-          if (
-            authority.conversation &&
-            !authority.conversation.isDirectMessage &&
-            authorized.id !==
-              authority.conversation.externalConversationId.replace(
-                /^slack:/,
-                "",
-              )
-          )
-            continue;
-          await recordSlackReadBoundary(db, authority, authorized);
-        }
-        channels.push({
-          id: authorized.id,
-          name: authorized.name,
-          private: authorized.is_private,
-          direct: authorized.is_im,
-        });
-      } catch (error) {
-        // Access denials omit inaccessible channels; provider outages/rate limits
-        // must remain visible rather than masquerading as an empty directory.
-        if (!(
-          error &&
-          typeof error === "object" &&
-          "status" in error &&
-          error.status === 403
-        ))
-          throw error;
-      }
-    }
+    const channels = await listAuthorizedSlackChannels(
+      db,
+      authority,
+      api,
+      objects(result.channels),
+    );
     return {
       channels,
       nextCursor: nextCursor(result),

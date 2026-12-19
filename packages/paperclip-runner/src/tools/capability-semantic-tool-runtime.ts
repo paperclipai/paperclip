@@ -7,6 +7,7 @@ import type {
 } from "../mock-core/capability-control-plane-types.js";
 import { capabilitySemanticTool } from "./capability-semantic-tool-catalog.js";
 import { CapabilityToolAuthorizationEngine } from "./capability-tool-authorization.js";
+import { FinishTaskInputError, normalizeFinishTaskPayload } from "../protocol-actions/finish-task-payload.js";
 import type {
   CapabilityAuthorizationRecord,
   CapabilityJsonSchema,
@@ -664,13 +665,20 @@ export class CapabilitySemanticToolRuntime {
         authorization: finalAuthorization,
       });
       return { observableResult, modelResult };
-    } catch {
+    } catch (error) {
+      const isInputError = error instanceof FinishTaskInputError;
       const denied = this.#authorization.denyInvocation(
         invocation.operationId,
         context,
-        "mock_operation_rejected",
+        isInputError ? "input_schema_invalid" : "mock_operation_rejected",
       );
-      return { observableResult: this.#denial(invocation.operationId, denied, "operation_unsupported") };
+      return {
+        observableResult: this.#denial(
+          invocation.operationId,
+          denied,
+          isInputError ? "input_invalid" : "operation_unsupported",
+        ),
+      };
     }
   }
 
@@ -1516,8 +1524,10 @@ function commandForOperation(
     case "report_progress":
     case "answer_status_question":
       return { kind: "report_progress", body: requireString(input.body) };
-    case "finish_task":
-      return { kind: "finish_task", summary: requireString(input.summary) };
+    case "finish_task": {
+      const structured = normalizeFinishTaskPayload(input);
+      return { kind: "finish_task", summary: requireString(input.summary), ...structured };
+    }
     case "block_task":
       return {
         kind: "block_task",

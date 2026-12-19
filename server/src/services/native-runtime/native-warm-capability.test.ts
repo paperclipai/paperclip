@@ -3,7 +3,8 @@ import {
   defaultsRemoteSandboxRunToWarm,
   defaultsToWarmFollowUp,
   requiresPerTurnNativeSession,
-  requiresPerTurnNativeSessionForConfig,
+  requiresPerTurnOutsideTaskHost,
+  requiresPerTurnOutsideTaskHostForConfig,
   supportsManagedNativeWarmSession,
   supportsNativeWarmFiles,
 } from "./native-warm-capability.js";
@@ -25,35 +26,34 @@ describe("native warm credential and file admission", () => {
       expect(supportsManagedNativeWarmSession(copilot, attribution)).toBe(false);
     },
   );
-  it("admits Google Antigravity warm sessions for Google API-key and sign-in credentials", () => {
+  it("keeps Google Antigravity to one turn at a time outside a plugin task host", () => {
     expect(requiresPerTurnNativeSession(antigravity)).toBe(false);
-    expect(requiresPerTurnNativeSessionForConfig({ provider: "acpx", acpxAgent: "antigravity", model: "gemini-4-neon-medium" })).toBe(false);
+    expect(requiresPerTurnOutsideTaskHost(antigravity)).toBe(true);
+    // Also when the runtime refuses the configuration.
+    expect(requiresPerTurnOutsideTaskHostForConfig({ provider: "acpx", acpxAgent: "antigravity" })).toBe(true);
+    expect(requiresPerTurnOutsideTaskHostForConfig({ provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6" })).toBe(false);
     expect(supportsNativeWarmFiles(antigravity)).toBe(false);
-    expect(supportsManagedNativeWarmSession(antigravity, { provider: "google", method: "api_key" })).toBe(true);
-    expect(supportsManagedNativeWarmSession(antigravity, { provider: "google", method: "subscription" })).toBe(true);
-    expect(supportsManagedNativeWarmSession(antigravity, undefined)).toBe(true);
-    expect(defaultsToWarmFollowUp(antigravity, "local")).toBe(true);
-    expect(defaultsToWarmFollowUp(antigravity, "remote_sandbox")).toBe(true);
-    expect(defaultsRemoteSandboxRunToWarm({
-      profile: antigravity, reusableLeaseSupported: true, managedAi: { attribution: { provider: "google", method: "subscription" } },
-    })).toBe(true);
-    expect(defaultsRemoteSandboxRunToWarm({
-      profile: antigravity, reusableLeaseSupported: true, managedAi: {},
-    })).toBe(true);
-    expect(defaultsRemoteSandboxRunToWarm({
-      profile: antigravity, reusableLeaseSupported: false, managedAi: { attribution: { provider: "google", method: "api_key" } },
-    })).toBe(false);
+    expect(supportsManagedNativeWarmSession(antigravity, { provider: "google", method: "subscription" })).toBe(false);
+    expect(defaultsToWarmFollowUp(antigravity, "local")).toBe(false);
+    expect(defaultsToWarmFollowUp(antigravity, "remote_sandbox")).toBe(false);
   });
-  it.each([{ provider: "openai", method: "api_key" }, { provider: "github", method: "api_key" }, { provider: "google", method: "unknown" }])(
-    "refuses a mismatched Antigravity managed credential: %j", (attribution) => {
-      expect(supportsManagedNativeWarmSession(antigravity, attribution)).toBe(false);
-    },
-  );
-  it.each(["cursor", "pi", "claude", "grok"] as const)("preserves %s managed per-turn admission", (acpxAgent) => {
+  it.each(["cursor", "pi"] as const)("preserves %s managed per-turn admission", (acpxAgent) => {
     const profile = { ...copilot, acpxAgent };
     expect(supportsNativeWarmFiles(profile)).toBe(false);
     expect(supportsManagedNativeWarmSession(profile, { provider: "github", method: "api_key" })).toBe(false);
+    expect(defaultsToWarmFollowUp(profile, "remote_sandbox")).toBe(false);
   });
+  it.each([
+    { name: "Claude", profile: { ...copilot, acpxAgent: "claude", model: "claude-sonnet-4-6" }, attribution: { provider: "anthropic", method: "subscription" }, remoteDefault: true },
+    { name: "Grok", profile: { ...copilot, acpxAgent: "grok", model: "grok-4" }, attribution: { provider: "xai", method: "api_key" }, remoteDefault: false },
+    { name: "OpenCode", profile: { provider: "opencode", backend: "opencode_server", model: "openai/gpt-5" }, attribution: { provider: "openrouter", method: "api_key" }, remoteDefault: true },
+  ] as Array<{ name: string; profile: PaperclipRunnerProviderProfile; attribution: { provider: string; method: string }; remoteDefault: boolean }>)(
+    "keeps $name with a managed account to one turn at a time until its warm session is proven", ({ profile, attribution, remoteDefault }) => {
+      expect(supportsManagedNativeWarmSession(profile, attribution)).toBe(false);
+      expect(defaultsRemoteSandboxRunToWarm({ profile, reusableLeaseSupported: true, managedAi: { attribution } })).toBe(false);
+      // Without a managed account the measured default does not change.
+      expect(defaultsRemoteSandboxRunToWarm({ profile, reusableLeaseSupported: true, managedAi: null })).toBe(remoteDefault);
+    });
   it("preserves Codex warm support", () => {
     const profile: PaperclipRunnerProviderProfile = { provider: "codex", backend: "codex_app_server", model: "gpt-5.6-sol" };
     expect(supportsNativeWarmFiles(profile)).toBe(true);
