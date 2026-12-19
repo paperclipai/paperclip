@@ -9,6 +9,7 @@ import {
   isCloudSupportSession,
   runsHiddenFromSupportSession,
   supportSessionGoogleDataRestricted,
+  withoutAgentErrorForSupportSession,
   withoutGoogleActiveRunsForSupportSession,
   withoutGoogleActivityDetailsForSupportSession,
   withoutGoalTextForSupportSession,
@@ -21322,6 +21323,91 @@ export function issueRoutes(
         readCondition,
       }),
     );
+  });
+
+  /**
+   * Read-only early bootstrap for a hard load of `/:companyPrefix/chats/:agentRef`.
+   * Resolves the company by URL prefix, the agent, the user's conversation issue
+   * (if any), and its chat-bootstrap payload in one round trip so the page does
+   * not wait on a serial companies -> agents/session -> chat -> chat-bootstrap
+   * waterfall.
+   */
+  router.get("/companies/by-prefix/:companyPrefix/chats/:agentRef/bootstrap", async (req, res) => {
+    assertAuthenticated(req);
+    assertBoard(req);
+    if (!req.actor.userId) throw new HttpError(401, "A signed-in user is required");
+    if (Object.keys(req.query).length > 0) {
+      res.status(400).json({ error: "The chat bootstrap does not accept query parameters" });
+      return;
+    }
+    const normalizedPrefix = String(req.params.companyPrefix ?? "").trim().toUpperCase();
+    if (!normalizedPrefix || normalizedPrefix.length > 32) {
+      res.status(404).json({ error: "Company not found" });
+      return;
+    }
+    const [company] = await db
+      .select({ id: companies.id })
+      .from(companies)
+      .where(eq(companies.issuePrefix, normalizedPrefix))
+      .limit(1);
+    if (!company || !hasCompanyAccess(req, company.id)) {
+      res.status(404).json({ error: "Company not found" });
+      return;
+    }
+    const [canReadCompany, readCondition, agentReadDecision] = await Promise.all([
+      actorCanReadCompanyScope(req, company.id),
+      issueReadSqlCondition(db, effectiveChatActor(req)),
+      access.decide({
+        actor: req.actor,
+        action: "agent:read",
+        resource: { type: "company", companyId: company.id },
+      }),
+    ]);
+    if (!agentReadDecision.allowed) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
+    const agentRef = String(req.params.agentRef ?? "");
+    const resolved = await getConversationByAgentRefWithReadState(db, {
+      companyId: company.id,
+      userId: req.actor.userId,
+      agentRef,
+      readCondition,
+    });
+    if (resolved.status === "ambiguous") throw conflict("Agent reference is ambiguous");
+    if (resolved.status === "not_found") throw notFound("Agent not found");
+    const { agent: matchedAgent, conversation, readable } = resolved;
+    if (conversation && (!canReadCompany || !readable)) {
+      res.status(404).json({ error: "Issue not found" });
+      return;
+    }
+    const [fullAgent, enrichedIssue] = await Promise.all([
+      agentsSvc.getById(matchedAgent.id),
+      conversation ? svc.getById(conversation.id) : Promise.resolve(null),
+    ]);
+    if (!fullAgent || fullAgent.companyId !== company.id) {
+      throw notFound("Agent not found");
+    }
+    const bootstrapPayload = enrichedIssue ? await readChatBootstrapPayload(req, enrichedIssue) : null;
+    const {
+      harnessVerifiedDigest: _digest,
+      harnessVerifiedAt: _verifiedAt,
+      ...publicAgent
+    } = withoutAgentErrorForSupportSession(req.actor, fullAgent) as Record<string, unknown>;
+    const restrictedAgent = {
+      ...publicAgent,
+      adapterConfig: {},
+      runtimeConfig: {},
+    };
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json({
+      companyId: company.id,
+      userId: req.actor.userId,
+      agentRef,
+      agent: restrictedAgent,
+      chat: conversation,
+      bootstrap: conversation && bootstrapPayload ? { ref: conversation.id, ...bootstrapPayload } : null,
+    });
   });
 
   for (const method of ["get", "post"] as const) {

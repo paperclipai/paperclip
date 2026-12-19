@@ -1142,6 +1142,115 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     expect(identifierLookups[0]).not.toMatch(/"description"/i);
     expect(byIdentifier.statements.filter((s) => /\bfrom "issue_labels"/i.test(s))).toHaveLength(0);
   });
+
+  it("serves GET /api/companies/by-prefix/:companyPrefix/chats/:agentRef/bootstrap with redaction, parity, and auth/company isolation", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "Chat Prefix Bootstrap");
+    const foreign = await seedCompanyWithBoardAccess(ctx.db, "Foreign Prefix Bootstrap");
+    const [companyRow] = await ctx.db.execute<{ issue_prefix: string }>(
+      `select issue_prefix from companies where id = '${f.companyId}'` as never,
+    ) as unknown as Array<{ issue_prefix: string }>;
+    const [foreignRow] = await ctx.db.execute<{ issue_prefix: string }>(
+      `select issue_prefix from companies where id = '${foreign.companyId}'` as never,
+    ) as unknown as Array<{ issue_prefix: string }>;
+
+    const [codie] = await ctx.db
+      .insert(agents)
+      .values({
+        companyId: f.companyId,
+        name: "Codie",
+        role: "engineer",
+        adapterType: "process",
+        adapterConfig: { env: { SUPER_SECRET_TOKEN: "top-secret-value" } },
+        runtimeConfig: { privateNote: "hidden-runtime" },
+      })
+      .returning();
+    const [draftAgent] = await ctx.db
+      .insert(agents)
+      .values({
+        companyId: f.companyId,
+        name: "DraftBot",
+        role: "engineer",
+        adapterType: "process",
+      })
+      .returning();
+
+    const conversationId = randomUUID();
+    const convNumber = ++issueCounter;
+    const convIdentifier = `${companyRow!.issue_prefix}-${convNumber}`;
+    await ctx.db.insert(issues).values({
+      id: conversationId,
+      companyId: f.companyId,
+      identifier: convIdentifier,
+      issueNumber: convNumber,
+      title: "Chat with Codie",
+      status: "in_review",
+      assigneeAgentId: codie!.id,
+      conversationAgentId: codie!.id,
+      conversationUserId: f.userId,
+      conversationState: "waiting",
+    });
+
+    const ownerServer = app(f.actor);
+    const res = await request(ownerServer)
+      .get(`/api/companies/by-prefix/${companyRow!.issue_prefix.toLowerCase()}/chats/codie/bootstrap`)
+      .expect(200);
+
+    expect(res.headers["cache-control"]).toBe("private, no-store");
+    expect(res.body.companyId).toBe(f.companyId);
+    expect(res.body.userId).toBe(f.userId);
+    expect(res.body.agentRef).toBe("codie");
+    expect(res.body.agent).toMatchObject({
+      id: codie!.id,
+      companyId: f.companyId,
+      name: "Codie",
+      adapterConfig: {},
+      runtimeConfig: {},
+    });
+    expect(JSON.stringify(res.body)).not.toContain("top-secret-value");
+    expect(JSON.stringify(res.body)).not.toContain("hidden-runtime");
+    expect(res.body.chat).toMatchObject({
+      id: conversationId,
+      companyId: f.companyId,
+      conversationAgentId: codie!.id,
+      conversationUserId: f.userId,
+    });
+    const singleBootstrap = await request(ownerServer)
+      .get(`/api/issues/${conversationId}/chat-bootstrap`)
+      .expect(200);
+    expect(res.body.bootstrap).toEqual(singleBootstrap.body);
+
+    // Agent with no existing conversation returns chat: null and bootstrap: null.
+    const draftRes = await request(ownerServer)
+      .get(`/api/companies/by-prefix/${companyRow!.issue_prefix}/chats/draftbot/bootstrap`)
+      .expect(200);
+    expect(draftRes.body.agent).toMatchObject({ id: draftAgent!.id, name: "DraftBot" });
+    expect(draftRes.body.chat).toBeNull();
+    expect(draftRes.body.bootstrap).toBeNull();
+
+    // Query params rejected with 400.
+    await request(ownerServer)
+      .get(`/api/companies/by-prefix/${companyRow!.issue_prefix}/chats/codie/bootstrap?extra=1`)
+      .expect(400);
+
+    // Unknown or inaccessible company prefix fails closed with 404.
+    await request(ownerServer)
+      .get("/api/companies/by-prefix/NO_SUCH/chats/codie/bootstrap")
+      .expect(404);
+    await request(ownerServer)
+      .get(`/api/companies/by-prefix/${foreignRow!.issue_prefix}/chats/codie/bootstrap`)
+      .expect(404);
+
+    // Unknown agent returns 404.
+    await request(ownerServer)
+      .get(`/api/companies/by-prefix/${companyRow!.issue_prefix}/chats/no-such-agent/bootstrap`)
+      .expect(404);
+
+    // Unauthenticated requests are rejected with 401.
+    const anonServer = app({ type: "none" });
+    await request(anonServer)
+      .get(`/api/companies/by-prefix/${companyRow!.issue_prefix}/chats/codie/bootstrap`)
+      .expect(401);
+  });
 });
 
 describe("createChatBootstrapConcurrencyLimiter", () => {

@@ -10,7 +10,13 @@ import { useOpenAgentChat } from "@/hooks/useAgentChatNavigation";
 import { AgentChatPin, agentChatPinKey } from "@/components/AgentChatPin";
 import { AgentConversationsSidebar } from "@/components/AgentConversationsSidebar";
 import { AgentTasksPanel, filterCompactAgentTasks } from "@/components/chat/AgentWorkPanels";
-import { CHAT_BOOTSTRAP_PRELOAD_LIMIT, resetIssueChatBootstrapsForTest } from "@/lib/issue-chat-bootstrap";
+import {
+  adoptHardLoadChatBootstrap,
+  CHAT_BOOTSTRAP_PRELOAD_LIMIT,
+  resetIssueChatBootstrapsForTest,
+  type EarlyAgentChatBootstrapPayload,
+} from "@/lib/issue-chat-bootstrap";
+import { EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
 import { defaultIssueFilterState } from "@/lib/issue-filters";
 import { queryKeys } from "@/lib/queryKeys";
 import { __liveUpdatesTestUtils } from "@/context/LiveUpdatesProvider";
@@ -207,6 +213,7 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     act(() => root.unmount());
     container.remove();
     client.clear();
+    delete (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL];
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -1366,5 +1373,143 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
       await Promise.resolve();
     });
     expect(mocks.chatBootstrap).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders immediately from early hard-load agent chat bootstrap while agents and session are pending, with 0 duplicate chat or chat-bootstrap fetches", async () => {
+    const chatIssue = {
+      id: CHAT_ID,
+      identifier: "ACME-99",
+      companyId: COMPANY_ID,
+      conversationAgentId: AGENT.id,
+      conversationUserId: USER_ID,
+    } as Issue;
+    const earlyPayload: EarlyAgentChatBootstrapPayload = {
+      companyId: COMPANY_ID,
+      userId: USER_ID,
+      agentRef: "mayer",
+      agent: AGENT,
+      chat: chatIssue,
+      bootstrap: {
+        ref: CHAT_ID,
+        issue: chatIssue,
+        recentComments: { comments: [], latestCommentId: null, hasMore: false } as never,
+        commentInputFacts: [],
+        recentActivity: [],
+        recentRuns: [],
+        interactions: [],
+        attachments: [],
+        liveRuns: [],
+        activeRun: null,
+      },
+    };
+
+    let resolveEarly!: (value: EarlyAgentChatBootstrapPayload | null) => void;
+    let resolveAgents!: (value: Agent[]) => void;
+    let resolveSession!: (value: unknown) => void;
+    mocks.listAgents.mockImplementation(() => new Promise<Agent[]>((resolve) => { resolveAgents = resolve; }));
+    mocks.getSession.mockImplementation(() => new Promise((resolve) => { resolveSession = resolve; }));
+
+    (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL] = {
+      prefix: "ACME",
+      agentRef: "mayer",
+      startedAt: Date.now(),
+      promise: new Promise<EarlyAgentChatBootstrapPayload | null>((resolve) => { resolveEarly = resolve; }),
+    };
+    adoptHardLoadChatBootstrap(client);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/chats/mayer"]}>
+            <Routes>
+              <Route path="/:companyPrefix/chats/:agentRef" element={<AgentChat />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    // While early bootstrap is in flight, no speculative GET /chats/:agentRef or chat-bootstrap fires.
+    expect(mocks.getChat).not.toHaveBeenCalled();
+    expect(mocks.chatBootstrap).not.toHaveBeenCalled();
+
+    // Early bootstrap resolves while BOTH agents and session are still pending!
+    await act(async () => {
+      resolveEarly(earlyPayload);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // AgentChat renders TaskDetailSurface immediately without waiting for agents or session.
+    expect(container.querySelector('[data-testid="chat-surface"]')?.textContent).toBe(CHAT_ID);
+    expect(mocks.getChat).not.toHaveBeenCalled();
+    expect(mocks.chatBootstrap).not.toHaveBeenCalled();
+
+    // When agents and session later settle for the same user, no duplicate requests fire.
+    await act(async () => {
+      resolveAgents([AGENT]);
+      resolveSession({
+        session: { id: "s1", userId: USER_ID },
+        user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
+        sentryDsn: null,
+      });
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(container.querySelector('[data-testid="chat-surface"]')?.textContent).toBe(CHAT_ID);
+    expect(mocks.getChat).not.toHaveBeenCalled();
+    expect(mocks.chatBootstrap).not.toHaveBeenCalled();
+
+    // Explicit invalidation still refetches fresh data.
+    const updatedChat = { ...chatIssue, title: "Refreshed" } as Issue;
+    mocks.getChat.mockResolvedValueOnce(updatedChat);
+    await act(async () => {
+      await client.invalidateQueries({
+        queryKey: queryKeys.agentChats.detail(COMPANY_ID, USER_ID, AGENT.id),
+      });
+    });
+    expect(mocks.getChat).toHaveBeenCalledTimes(1);
+    expect(mocks.getChat).toHaveBeenLastCalledWith(COMPANY_ID, AGENT.id);
+  });
+
+  it("falls back to GET /chats/:agentRef when early bootstrap resolves to null", async () => {
+    const chatIssue = {
+      id: CHAT_ID,
+      identifier: "ACME-100",
+      companyId: COMPANY_ID,
+      conversationAgentId: AGENT.id,
+      conversationUserId: USER_ID,
+    } as Issue;
+    let resolveEarly!: (value: EarlyAgentChatBootstrapPayload | null) => void;
+    mocks.getChat.mockResolvedValue(chatIssue);
+
+    (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL] = {
+      prefix: "ACME",
+      agentRef: "mayer",
+      startedAt: Date.now(),
+      promise: new Promise<EarlyAgentChatBootstrapPayload | null>((resolve) => { resolveEarly = resolve; }),
+    };
+    adoptHardLoadChatBootstrap(client);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/chats/mayer"]}>
+            <Routes>
+              <Route path="/:companyPrefix/chats/:agentRef" element={<AgentChat />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await act(async () => {
+      resolveEarly(null);
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    expect(container.querySelector('[data-testid="chat-surface"]')?.textContent).toBe(CHAT_ID);
+    expect(mocks.getChat).toHaveBeenCalledTimes(1);
   });
 });
