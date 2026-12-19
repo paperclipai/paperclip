@@ -51,7 +51,11 @@ import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { agentInstructionsService, agentInstructionsBundleMode } from "../agent-instructions.js";
 import { agentInstructionRevisionService } from "../agent-instruction-revisions.js";
 import { readDurableAgentFileBytes, resolveDurableAgentFileEntry } from "../agent-file-durability.js";
-import { getStorageService } from "../../storage/index.js";
+import {
+  maxDurableInstructionBundleEncodedBytes,
+  persistDurableInstructionBundle,
+  readDurableInstructionBundleFiles,
+} from "./runtime-instruction-bundle-storage.js";
 import { toolAccessService } from "../tool-access.js";
 import { filterResolvedGitHubConnectionsForRun } from "../git-credentials.js";
 import { rehydratePreservedRuntimeSkill } from "./runtime-skill-preservation.js";
@@ -68,117 +72,10 @@ type MaterializedAssetResult = {
 };
 
 const inflightSkillAssets = new Map<string, Promise<NativeRuntimeAssetReference>>();
-const DURABLE_INSTRUCTION_BUNDLE_SCHEMA = "paperclip.runtime-instruction-bundle.v1";
-const persistedInstructionBundles = new Set<string>();
-
-function sharedInstructionBundleStorage() {
-  try {
-    const service = getStorageService();
-    return service.provider === "s3" ? service : null;
-  } catch {
-    return null;
-  }
-}
-
-function durableInstructionBundleObjectKey(companyId: string, digest: string) {
-  return `${companyId}/runtime-instruction-bundles/${digest}.json`;
-}
-
-async function persistDurableInstructionBundle(
-  companyId: string,
-  bundle: NativeRuntimeAssetReference,
-  files: readonly AssetFile[],
-): Promise<void> {
-  const storage = sharedInstructionBundleStorage();
-  if (!storage) return;
-  const cacheKey = `${companyId}:${bundle.digest}`;
-  if (persistedInstructionBundles.has(cacheKey)) return;
-  const objectKey = durableInstructionBundleObjectKey(companyId, bundle.digest);
-  const payload = Buffer.from(
-    JSON.stringify({
-      schema: DURABLE_INSTRUCTION_BUNDLE_SCHEMA,
-      digest: bundle.digest,
-      manifestDigest: bundle.manifestDigest,
-      fileCount: bundle.fileCount,
-      totalBytes: bundle.totalBytes,
-      files: files.map((file) => ({
-        path: file.path,
-        mode: file.mode & 0o555,
-        contentBase64: file.content.toString("base64"),
-      })),
-    }),
-    "utf8",
-  );
-  await storage.putFile({
-    companyId,
-    namespace: "runtime-instruction-bundles",
-    objectKey,
-    originalFilename: `${bundle.digest}.json`,
-    contentType: "application/json",
-    body: payload,
-  });
-  if (persistedInstructionBundles.size >= 1024) {
-    persistedInstructionBundles.delete(persistedInstructionBundles.keys().next().value!);
-  }
-  persistedInstructionBundles.add(cacheKey);
-}
-
-async function readDurableInstructionBundleFiles(
-  companyId: string,
-  pinned: NativeRuntimeAssetReference,
-): Promise<AssetFile[] | null> {
-  const storage = sharedInstructionBundleStorage();
-  if (!storage) return null;
-  try {
-    const objectKey = durableInstructionBundleObjectKey(companyId, pinned.digest);
-    const object = await storage.getObject(companyId, objectKey);
-    const chunks: Buffer[] = [];
-    let readBytes = 0;
-    const maxEncodedBytes = Math.ceil((MAX_ASSET_BYTES * 4) / 3) + 1024 * 1024;
-    for await (const chunk of object.stream) {
-      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      readBytes += buffer.byteLength;
-      if (readBytes > maxEncodedBytes) return null;
-      chunks.push(buffer);
-    }
-    const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
-      schema?: unknown;
-      digest?: unknown;
-      manifestDigest?: unknown;
-      files?: unknown;
-    };
-    if (
-      parsed.schema !== DURABLE_INSTRUCTION_BUNDLE_SCHEMA
-      || parsed.digest !== pinned.digest
-      || parsed.manifestDigest !== pinned.manifestDigest
-      || !Array.isArray(parsed.files)
-    ) {
-      return null;
-    }
-    const files: AssetFile[] = [];
-    for (const entry of parsed.files) {
-      if (
-        !entry
-        || typeof entry !== "object"
-        || typeof (entry as { path?: unknown }).path !== "string"
-        || typeof (entry as { contentBase64?: unknown }).contentBase64 !== "string"
-      ) {
-        return null;
-      }
-      const mode = typeof (entry as { mode?: unknown }).mode === "number"
-        ? ((entry as { mode: number }).mode & 0o555)
-        : 0o444;
-      files.push({
-        path: safeRelativePath((entry as { path: string }).path, "instruction path"),
-        content: Buffer.from((entry as { contentBase64: string }).contentBase64, "base64"),
-        mode,
-      });
-    }
-    return files;
-  } catch {
-    return null;
-  }
-}
+const MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES = maxDurableInstructionBundleEncodedBytes(
+  MAX_ASSET_FILES,
+  MAX_ASSET_BYTES,
+);
 
 function createConcurrencyLimiter(limit: number) {
   let active = 0;
@@ -524,7 +421,9 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFi
     const entryPath = safeRelativePath(current.revision.entryFile, "instruction entry path");
     const files = [{ path: entryPath, content: Buffer.from(current.content, "utf8"), mode: 0o444 }];
     const bundle = await materializeAsset(files);
-    await persistDurableInstructionBundle(agent.companyId, bundle, files).catch(() => undefined);
+    await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, bundle, files, {
+      maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
+    }).catch(() => undefined);
     return { entryPath, bundle };
   }
   const isManaged = agentInstructionsBundleMode(agent) === "managed";
@@ -545,7 +444,9 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFi
   if (!(entryPath in exported.files)) throw new Error(`configured instruction entry is missing: ${entryPath}`);
   const files = Object.entries(exported.files).map(([relativePath, content]) => ({ path: safeRelativePath(relativePath, "instruction path"), content: Buffer.from(content, "utf8"), mode: 0o444 }));
   const bundle = await materializeAsset(files);
-  await persistDurableInstructionBundle(agent.companyId, bundle, files).catch(() => undefined);
+  await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, bundle, files, {
+    maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
+  }).catch(() => undefined);
   return { entryPath, bundle };
 }
 
@@ -625,7 +526,9 @@ export async function rehydratePinnedInstructionAsset(
 
   // 0. Check content-addressed durable snapshot persisted at admission time.
   // This preserves exact admitted bytes even after modern saves replace agentFileRoots.
-  const preservedFiles = await readDurableInstructionBundleFiles(binding.companyId, pinned);
+  const preservedFiles = await readDurableInstructionBundleFiles(binding.companyId, pinned, safeRelativePath, {
+    maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
+  });
   if (preservedFiles) {
     const restored = await materializeIfMatching(preservedFiles);
     if (restored) return restored;

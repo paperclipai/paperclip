@@ -2,15 +2,24 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agentFileRoots, agentInstructionRevisions, agents, companies, heartbeatRuns, issues, companySkillRepositorySnapshots as snapshots,
-  nativeRunFinalizations, createDb } from "@paperclipai/db";
+import { activityLog, agentFileRoots, agentInstructionRevisions, agents, assets, companies, heartbeatRuns, issues, companySkillRepositorySnapshots as snapshots,
+  nativeRunFinalizations, storedObjectDeletions, createDb } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import * as storageModule from "../storage/index.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { buildNativeRuntimeContext, materializeAsset, prepareRuntimeContextSource, rehydratePinnedInstructionAsset, rehydratePinnedSkillAssets } from "../services/native-runtime/runtime-context.js";
+import {
+  clearPersistedInstructionBundleCacheForTests,
+  durableInstructionBundleObjectKey,
+  maxDurableInstructionBundleEncodedBytes,
+  persistDurableInstructionBundle,
+  readDurableInstructionBundleFiles,
+} from "../services/native-runtime/runtime-instruction-bundle-storage.js";
+import { requestCompanyStoredObjectDeletion } from "../services/tool-access/connections/stored-object-deletion.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { agentInstructionsService, resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
@@ -38,10 +47,13 @@ describe("admitted unversioned runtime skill preservation", () => {
   }, 90_000);
   afterEach(async () => {
     process.env.PAPERCLIP_HOME = home;
+    clearPersistedInstructionBundleCacheForTests();
+    await db.delete(storedObjectDeletions);
     await db.delete(activityLog);
     await db.delete(nativeRunFinalizations);
     await db.delete(heartbeatRuns);
     await db.delete(issues);
+    await db.delete(assets);
     await db.delete(agentFileRoots);
     await db.delete(agents);
     await db.delete(snapshots);
@@ -487,10 +499,59 @@ describe("admitted unversioned runtime skill preservation", () => {
         .toBe("# Admitted durable v1\n");
       expect(await fs.readFile(path.join(admittedContext.instructions.bundle.rootPath, "references", "guide.md"), "utf8"))
         .toBe("Durable sibling guide.\n");
+
+      // Snapshot is tracked in `assets` so company deletion queues all versions for S3 removal.
+      const expectedKey = durableInstructionBundleObjectKey(companyId, admittedContext.instructions.bundle.digest);
+      await db.transaction(async (tx) => {
+        await requestCompanyStoredObjectDeletion(tx as unknown as typeof db, companyId);
+      });
+      const queuedDeletions = await db
+        .select({ objectKey: storedObjectDeletions.objectKey })
+        .from(storedObjectDeletions)
+        .where(eq(storedObjectDeletions.companyId, companyId));
+      expect(queuedDeletions.map((row) => row.objectKey)).toContain(expectedKey);
     } finally {
       if (previousDurable === undefined) delete process.env.PAPERCLIP_DURABLE_AGENT_FILES;
       else process.env.PAPERCLIP_DURABLE_AGENT_FILES = previousDurable;
     }
+  });
+
+  it("aborts stalled durable instruction bundle uploads and downloads within the deadline and keeps write/read limits aligned", async () => {
+    const companyId = randomUUID(), agentId = randomUUID();
+    const files = [{ path: "AGENTS.md", content: Buffer.from("# Stalled test\n"), mode: 0o444 }];
+    const bundle = await materializeAsset(files);
+
+    const stalledStorage = {
+      ...storage,
+      putFile: vi.fn(async (input: Parameters<typeof storage.putFile>[0]) => new Promise<Awaited<ReturnType<typeof storage.putFile>>>((_resolve, reject) => {
+        input.signal?.addEventListener("abort", () => reject(input.signal!.reason), { once: true });
+      })),
+      getObject: vi.fn(async () => ({
+        stream: new Readable({ read() {} }),
+      })),
+    } as unknown as storageModule.StorageService;
+
+    const maxEncodedBytes = maxDurableInstructionBundleEncodedBytes(10_000, 64 * 1024 * 1024);
+    // Covers 64 MiB base64 + 10,000 long paths (~512+ chars each) + JSON overhead.
+    expect(maxEncodedBytes).toBeGreaterThan(Math.ceil((64 * 1024 * 1024 * 4) / 3) + 10_000 * 600);
+
+    await expect(
+      persistDurableInstructionBundle(db, { companyId, agentId }, bundle, files, {
+        maxEncodedBytes,
+        timeoutMs: 50,
+        storage: stalledStorage,
+      }),
+    ).rejects.toThrow();
+    expect(stalledStorage.putFile).toHaveBeenCalledTimes(1);
+
+    const startedAt = Date.now();
+    const readResult = await readDurableInstructionBundleFiles(companyId, bundle, (p) => p, {
+      maxEncodedBytes,
+      timeoutMs: 50,
+      storage: stalledStorage,
+    });
+    expect(readResult).toBeNull();
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
   });
 
   it("fast-paths warm stageNativeRuntimeSkillAssets via verified metadata and invalidates on durability or content change", async () => {
