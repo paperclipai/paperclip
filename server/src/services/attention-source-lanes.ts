@@ -382,7 +382,7 @@ async function loadBlockedGraphLane(
   options: AttentionSourceLaneOptions,
   fastRoots: Awaited<ReturnType<typeof loadBlockedAttentionRootsFast>>,
   preloaded: PreloadedBlockerAttentionFacts,
-  preloadedGraph?: PreloadedBlockerAttentionGraph | null,
+  preloadedGraph?: PreloadedBlockerAttentionGraph,
 ) {
   const { readDb, companyId, readCondition, includeAllSources, timing } = options;
   if (!includeAllSources) {
@@ -407,7 +407,7 @@ async function loadBlockedGraphLane(
     const batch = await timing.time("lane_blocker_graph", () =>
       issuesSvc.listBlockerAttentionBatch(companyId, fastRoots, readDb, {
         preloaded,
-        ...(preloadedGraph !== undefined && preloadedGraph !== null ? { preloadedGraph } : {}),
+        ...(preloadedGraph !== undefined ? { preloadedGraph } : {}),
       }),
     );
     const fitsWithinCap = batch.deferredRootIds.size === 0
@@ -422,12 +422,16 @@ async function loadBlockedGraphLane(
     }
   }
   // Graph hit the 2,000-node or 4,000-edge cap: fall back to canonical
-  // `listBlockerAttentionRoots` order so truncation admits the exact same roots.
+  // `listBlockerAttentionRoots` order and go straight to the canonical
+  // depth-by-depth traversal without repeating the capped recursive query.
   const orderedRoots = await timing.time("lane_blocked_roots", () =>
     issuesSvc.listBlockerAttentionRoots(companyId, { status: "blocked", readCondition }),
   );
   const countedBlockerAttention = await timing.time("lane_blocker_graph", () =>
-    issuesSvc.listBlockerAttention(companyId, orderedRoots, readDb, { preloaded }),
+    issuesSvc.listBlockerAttention(companyId, orderedRoots, readDb, {
+      preloaded,
+      disableRecursiveFastPath: true,
+    }),
   );
   return {
     blockedIssues: orderedRoots as BlockedAttentionIssue[],
@@ -827,22 +831,22 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
       : Promise.resolve(null);
     void sharedLivenessFactsPromise.catch(() => undefined);
 
-    const preloadedBlockedGraphPromise = includeAllSources
+    const preloadedBlockedGraphPromise: Promise<PreloadedBlockerAttentionGraph | undefined> = includeAllSources
       ? fastBlockedRootsPromise.then((roots) =>
           roots.length > 0 && roots.length < BLOCKER_ATTENTION_MAX_NODES
             ? timing.time("lane_blocker_graph", () =>
                 preloadBlockerAttentionGraph(readDb, companyId, roots),
               )
-            : null,
+            : undefined,
         )
-      : Promise.resolve(null);
+      : Promise.resolve(undefined);
     void preloadedBlockedGraphPromise.catch(() => undefined);
 
     const blockedLanePromise = reviewAndInteractionPrePromise.then(async (pre) => {
       const [shared, preloadedGraph] =
         includeAllSources && pre.fastBlockedRoots.length > 0
           ? await Promise.all([sharedLivenessFactsPromise, preloadedBlockedGraphPromise])
-          : [null, null];
+          : [null, undefined];
       return loadBlockedGraphLane(options, pre.fastBlockedRoots, {
         activeRuns: shared?.activeRuns ?? [], activeWakes: shared?.activeWakes ?? [],
         pendingInteractions: pre.pendingInteractionFacts, pendingOrRevisionApprovals: pre.pendingOrRevisionApprovalFacts,

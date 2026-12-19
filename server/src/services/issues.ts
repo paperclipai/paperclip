@@ -4288,15 +4288,15 @@ export type PreloadedBlockerAttentionFacts = {
   agents?: readonly IssueBlockerAttentionAgentRow[];
 };
 
-export type PreloadedBlockerAttentionGraph = Array<
-  IssueBlockerAttentionQueryRow & { pendingFinalize: boolean }
->;
+export type PreloadedBlockerAttentionGraph =
+  | { status: "loaded"; edges: Array<IssueBlockerAttentionQueryRow & { pendingFinalize: boolean }> }
+  | { status: "capped" };
 
 export type ListBlockerAttentionOptions = {
   preloaded?: PreloadedBlockerAttentionFacts;
-  /** Optional single-query recursive graph already preloaded for `roots` in the same read pass. */
-  preloadedGraph?: PreloadedBlockerAttentionGraph | null;
-  /** Test-only escape hatch to force the canonical depth-by-depth BFS loop for parity checks. */
+  /** Optional single-query recursive graph result already preloaded for `roots` in the same read pass. */
+  preloadedGraph?: PreloadedBlockerAttentionGraph;
+  /** Escape hatch to go straight to the canonical depth-by-depth BFS loop (e.g. after cap fallback or in parity tests). */
   disableRecursiveFastPath?: boolean;
 };
 
@@ -4792,7 +4792,7 @@ async function listIssueBlockerAttentionMap(
 
 type RecursiveBlockerGraphEdgeRow = IssueBlockerAttentionQueryRow & {
   pendingFinalize: boolean;
-  walkCapped: boolean;
+  capped: boolean;
 };
 
 /**
@@ -4802,8 +4802,11 @@ type RecursiveBlockerGraphEdgeRow = IssueBlockerAttentionQueryRow & {
  * in Postgres for `done` workspace blockers so already-finalized blockers are
  * never sent over the wire or expanded.
  *
- * Returns `null` if the graph hits the node/edge cap so callers fall back to
- * the canonical depth-by-depth BFS loop with exact per-root truncation order.
+ * Bounds both `bounded_walk` (to `remainingNodeBudget + 1`, never > 2,001 rows)
+ * and `raw_edges` (to `maxEdges + 1` = 4,001 rows) BEFORE deduplication/sorting,
+ * short-circuiting edge expansion and sorting to zero work whenever the walk
+ * caps out. Returns `null` when capped so callers fall back to the canonical
+ * depth-by-depth BFS loop with exact per-root truncation order.
  */
 async function readBlockerGraphSingleQuery(
   dbOrTx: { execute: <T>(query: ReturnType<typeof sql>) => Promise<T[]> },
@@ -4814,7 +4817,12 @@ async function readBlockerGraphSingleQuery(
   const baseNodeCount = existingNodeIds ? existingNodeIds.size : rootIds.length;
   if (rootIds.length === 0 || baseNodeCount >= BLOCKER_ATTENTION_MAX_NODES) return null;
   const maxEdges = BLOCKER_ATTENTION_MAX_NODES * 2;
-  const walkRowCap = BLOCKER_ATTENTION_MAX_NODES * (BLOCKER_ATTENTION_MAX_DEPTH + 1) + 1;
+  // Cap `(node_id, depth)` rows strictly to the remaining node budget plus
+  // `rootIds.length` (at most `BLOCKER_ATTENTION_MAX_NODES + 1` = 2,001 rows)
+  // so dense or cyclic graphs bail out quickly into the canonical fallback
+  // instead of re-expanding nodes across all 8 depths.
+  const remainingNodes = BLOCKER_ATTENTION_MAX_NODES - baseNodeCount;
+  const walkRowCap = Math.min(BLOCKER_ATTENTION_MAX_NODES, rootIds.length + remainingNodes) + 1;
   const rows = await dbOrTx.execute<RecursiveBlockerGraphEdgeRow>(sql`
     with recursive
     admitted_roots(id) as (
@@ -4826,24 +4834,30 @@ async function readBlockerGraphSingleQuery(
       select next_edge.blocker_id, w.depth + 1
       from walk w
       cross join lateral (
-        select bi.id as blocker_id
-        from ${issueRelations} ir
-        inner join ${issues} bi
-          on bi.id = ir.issue_id
-          and bi.company_id = ${companyId}::uuid
-        where ir.company_id = ${companyId}::uuid
-          and ir.type = 'blocks'
-          and ir.related_issue_id = w.node_id
-          and (
-            bi.status <> 'done'
-            or ${isDoneBlockerPendingFinalizeSql(companyId, sql`bi.id`, sql`bi.execution_workspace_id`)}
-          )
-        union all
-        select child.id as blocker_id
-        from ${issues} child
-        where child.company_id = ${companyId}::uuid
-          and child.parent_id = w.node_id
-          and ${openChildBlockerCondition("child")}
+        select blocker_id
+        from (
+          select bi.id as blocker_id
+          from ${issueRelations} ir
+          inner join ${issues} bi
+            on bi.id = ir.issue_id
+            and bi.company_id = ${companyId}::uuid
+          where ir.company_id = ${companyId}::uuid
+            and ir.type = 'blocks'
+            and ir.related_issue_id = w.node_id
+            and bi.id <> w.node_id
+            and (
+              bi.status <> 'done'
+              or ${isDoneBlockerPendingFinalizeSql(companyId, sql`bi.id`, sql`bi.execution_workspace_id`)}
+            )
+          union all
+          select child.id as blocker_id
+          from ${issues} child
+          where child.company_id = ${companyId}::uuid
+            and child.parent_id = w.node_id
+            and child.id <> w.node_id
+            and ${openChildBlockerCondition("child")}
+        ) step_edges
+        limit ${sql.raw(String(walkRowCap))}
       ) next_edge
       where w.depth < ${sql.raw(String(BLOCKER_ATTENTION_MAX_DEPTH))}
     ),
@@ -4852,63 +4866,78 @@ async function readBlockerGraphSingleQuery(
       from walk
       limit ${sql.raw(String(walkRowCap))}
     ),
+    walk_status as materialized (
+      select (count(*) >= ${sql.raw(String(walkRowCap))}) as capped
+      from bounded_walk
+    ),
     reachable_nodes as materialized (
-      select distinct node_id from bounded_walk
+      select distinct bw.node_id
+      from bounded_walk bw
+      where not (select capped from walk_status)
     ),
     expandable_nodes as materialized (
-      select distinct node_id
-      from bounded_walk
-      where depth < ${sql.raw(String(BLOCKER_ATTENTION_MAX_DEPTH))}
+      select distinct bw.node_id
+      from bounded_walk bw
+      where bw.depth < ${sql.raw(String(BLOCKER_ATTENTION_MAX_DEPTH))}
+        and not (select capped from walk_status)
     ),
-    raw_edges as (
-      select
-        ir.related_issue_id as "issueId",
-        bi.id as "blockerIssueId",
-        bi.id as "id",
-        bi.company_id as "companyId",
-        bi.parent_id as "parentId",
-        bi.identifier as "identifier",
-        bi.title as "title",
-        bi.status as "status",
-        bi.execution_run_id as "executionRunId",
-        bi.execution_workspace_id as "executionWorkspaceId",
-        bi.assignee_agent_id as "assigneeAgentId",
-        bi.assignee_user_id as "assigneeUserId",
-        (bi.status = 'done') as "pendingFinalize",
-        0 as "edgeKind"
-      from expandable_nodes en
-      inner join ${issueRelations} ir
-        on ir.company_id = ${companyId}::uuid
-        and ir.type = 'blocks'
-        and ir.related_issue_id = en.node_id
-      inner join ${issues} bi
-        on bi.id = ir.issue_id
-        and bi.company_id = ${companyId}::uuid
-      inner join reachable_nodes rn
-        on rn.node_id = bi.id
-      where bi.status <> 'done'
-        or bi.execution_workspace_id is not null
-      union all
-      select
-        child.parent_id as "issueId",
-        child.id as "blockerIssueId",
-        child.id as "id",
-        child.company_id as "companyId",
-        child.parent_id as "parentId",
-        child.identifier as "identifier",
-        child.title as "title",
-        child.status as "status",
-        child.execution_run_id as "executionRunId",
-        child.execution_workspace_id as "executionWorkspaceId",
-        child.assignee_agent_id as "assigneeAgentId",
-        child.assignee_user_id as "assigneeUserId",
-        false as "pendingFinalize",
-        1 as "edgeKind"
-      from expandable_nodes en
-      inner join ${issues} child
-        on child.company_id = ${companyId}::uuid
-        and child.parent_id = en.node_id
-        and ${openChildBlockerCondition("child")}
+    bounded_raw_edges as materialized (
+      select *
+      from (
+        select
+          ir.related_issue_id as "issueId",
+          bi.id as "blockerIssueId",
+          bi.id as "id",
+          bi.company_id as "companyId",
+          bi.parent_id as "parentId",
+          bi.identifier as "identifier",
+          bi.title as "title",
+          bi.status as "status",
+          bi.execution_run_id as "executionRunId",
+          bi.execution_workspace_id as "executionWorkspaceId",
+          bi.assignee_agent_id as "assigneeAgentId",
+          bi.assignee_user_id as "assigneeUserId",
+          (bi.status = 'done') as "pendingFinalize",
+          0 as "edgeKind"
+        from expandable_nodes en
+        inner join ${issueRelations} ir
+          on ir.company_id = ${companyId}::uuid
+          and ir.type = 'blocks'
+          and ir.related_issue_id = en.node_id
+        inner join ${issues} bi
+          on bi.id = ir.issue_id
+          and bi.company_id = ${companyId}::uuid
+        inner join reachable_nodes rn
+          on rn.node_id = bi.id
+        where bi.status <> 'done'
+          or bi.execution_workspace_id is not null
+        union all
+        select
+          child.parent_id as "issueId",
+          child.id as "blockerIssueId",
+          child.id as "id",
+          child.company_id as "companyId",
+          child.parent_id as "parentId",
+          child.identifier as "identifier",
+          child.title as "title",
+          child.status as "status",
+          child.execution_run_id as "executionRunId",
+          child.execution_workspace_id as "executionWorkspaceId",
+          child.assignee_agent_id as "assigneeAgentId",
+          child.assignee_user_id as "assigneeUserId",
+          false as "pendingFinalize",
+          1 as "edgeKind"
+        from expandable_nodes en
+        inner join ${issues} child
+          on child.company_id = ${companyId}::uuid
+          and child.parent_id = en.node_id
+          and ${openChildBlockerCondition("child")}
+      ) raw_edges
+      limit ${sql.raw(String(maxEdges + 1))}
+    ),
+    edge_status as materialized (
+      select ((select capped from walk_status) or count(*) > ${sql.raw(String(maxEdges))}) as capped
+      from bounded_raw_edges
     ),
     deduped_edges as (
       select distinct on ("issueId", "blockerIssueId")
@@ -4926,29 +4955,50 @@ async function readBlockerGraphSingleQuery(
         "assigneeUserId",
         "pendingFinalize",
         "edgeKind"
-      from raw_edges
+      from bounded_raw_edges
+      where not (select capped from edge_status)
       order by "issueId", "blockerIssueId", "edgeKind" asc
     )
-    select
-      e."issueId",
-      e."blockerIssueId",
-      e."id",
-      e."companyId",
-      e."parentId",
-      e."identifier",
-      e."title",
-      e."status",
-      e."executionRunId",
-      e."executionWorkspaceId",
-      e."assigneeAgentId",
-      e."assigneeUserId",
-      e."pendingFinalize",
-      (select count(*) from bounded_walk) >= ${sql.raw(String(walkRowCap))} as "walkCapped"
-    from deduped_edges e
-    order by e."edgeKind" asc, case when e."status" <> 'done' then 0 else 1 end, e."blockerIssueId" asc, e."issueId" asc
-    limit ${sql.raw(String(maxEdges + 1))}
+    (
+      select
+        e."issueId",
+        e."blockerIssueId",
+        e."id",
+        e."companyId",
+        e."parentId",
+        e."identifier",
+        e."title",
+        e."status",
+        e."executionRunId",
+        e."executionWorkspaceId",
+        e."assigneeAgentId",
+        e."assigneeUserId",
+        e."pendingFinalize",
+        false as "capped"
+      from deduped_edges e
+      order by e."edgeKind" asc, case when e."status" <> 'done' then 0 else 1 end, e."blockerIssueId" asc, e."issueId" asc
+    )
+    union all
+    (
+      select
+        null::uuid as "issueId",
+        null::uuid as "blockerIssueId",
+        null::uuid as "id",
+        null::uuid as "companyId",
+        null::uuid as "parentId",
+        null::text as "identifier",
+        null::text as "title",
+        null::text as "status",
+        null::uuid as "executionRunId",
+        null::uuid as "executionWorkspaceId",
+        null::uuid as "assigneeAgentId",
+        null::text as "assigneeUserId",
+        false as "pendingFinalize",
+        true as "capped"
+      where (select capped from edge_status)
+    )
   `);
-  if (rows.length >= maxEdges || rows.some((row) => row.walkCapped)) {
+  if (rows.length >= maxEdges || rows.some((row) => row.capped)) {
     return null;
   }
   const distinctNodeIds = new Set<string>(existingNodeIds ?? rootIds);
@@ -4966,19 +5016,19 @@ export async function preloadBlockerAttentionGraph(
   dbOrTx: unknown,
   companyId: string,
   roots: ReadonlyArray<Pick<IssueBlockerAttentionInputNode, "id" | "companyId" | "status">>,
-): Promise<PreloadedBlockerAttentionGraph | null> {
-  if (!dbOrTx || typeof (dbOrTx as { execute?: unknown }).execute !== "function") return null;
+): Promise<PreloadedBlockerAttentionGraph | undefined> {
+  if (!dbOrTx || typeof (dbOrTx as { execute?: unknown }).execute !== "function") return undefined;
   const blockedRootIds = roots
     .filter((row) => row.companyId === companyId && row.status === "blocked")
     .map((row) => row.id);
-  if (blockedRootIds.length === 0 || blockedRootIds.length >= BLOCKER_ATTENTION_MAX_NODES) {
-    return null;
-  }
-  return readBlockerGraphSingleQuery(
+  if (blockedRootIds.length === 0) return { status: "loaded", edges: [] };
+  if (blockedRootIds.length >= BLOCKER_ATTENTION_MAX_NODES) return { status: "capped" };
+  const edges = await readBlockerGraphSingleQuery(
     dbOrTx as { execute: <T>(query: ReturnType<typeof sql>) => Promise<T[]> },
     companyId,
     blockedRootIds,
   );
+  return edges === null ? { status: "capped" } : { status: "loaded", edges };
 }
 
 async function readIssueBlockerAttentionBatch(
@@ -5047,8 +5097,10 @@ async function readIssueBlockerAttentionBatch(
   const checkedDoneBlockerIds = new Set<string>();
   const recursiveFastEdges =
     !options?.disableRecursiveFastPath && graphRoots.length > 0
-      ? options?.preloadedGraph !== undefined && options.preloadedGraph !== null
-        ? options.preloadedGraph
+      ? options?.preloadedGraph !== undefined
+        ? options.preloadedGraph.status === "loaded"
+          ? options.preloadedGraph.edges
+          : null
         : typeof dbOrTx.execute === "function"
           ? await readBlockerGraphSingleQuery(
               dbOrTx,

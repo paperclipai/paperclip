@@ -1863,5 +1863,63 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     // Dramatic query-count reduction: 1 single SQL query vs 10+ serial BFS + finalize queries!
     expect(fast.sqls).toHaveLength(1);
     expect(canonical.sqls.length).toBeGreaterThanOrEqual(10);
+
+    // Passing a `{ status: "capped" }` preloaded graph goes straight to the canonical
+    // depth-by-depth traversal without repeating the recursive query!
+    const cappedFallback = await countQueries(() =>
+      svc.listBlockerAttentionBatch(companyId, roots, db, {
+        preloaded,
+        preloadedGraph: { status: "capped" },
+      }),
+    );
+    expect(cappedFallback.sqls.some((q) => q.toLowerCase().includes("with recursive"))).toBe(false);
+    for (const root of roots) {
+      expect(cappedFallback.res.attention.get(root.id)).toEqual(canonical.res.attention.get(root.id));
+    }
+
+    // Densely-connected cyclic graph exceeding `walkRowCap` (2,001 `(node_id, depth)` rows):
+    // `preloadBlockerAttentionGraph` caps early and returns `{ status: "capped" }`, and
+    // handing that result to `listBlockerAttentionBatch` skips re-running `with recursive`.
+    const denseRootId = await insertIssue({
+      companyId, identifier: "PAR-DENSE-ROOT", title: "Dense cyclic root", status: "blocked", assigneeAgentId: agentId,
+    });
+    const ringSize = 270;
+    const ringIds = Array.from({ length: ringSize }, () => randomUUID());
+    await db.insert(issues).values(
+      ringIds.map((id, idx) => ({
+        id,
+        companyId,
+        identifier: `PAR-RING-${idx}`,
+        title: `Ring node ${idx}`,
+        status: "blocked",
+        assigneeAgentId: agentId,
+      })),
+    );
+    await db.insert(issueRelations).values([
+      ...ringIds.map((blockerId) => ({ companyId, issueId: blockerId, relatedIssueId: denseRootId, type: "blocks" as const })),
+      ...ringIds.map((blockerId, idx) => ({
+        companyId,
+        issueId: blockerId,
+        relatedIssueId: ringIds[(idx + 1) % ringSize]!,
+        type: "blocks" as const,
+      })),
+    ]);
+    const denseRoot = {
+      id: denseRootId, companyId, parentId: null, identifier: "PAR-DENSE-ROOT",
+      title: "Dense cyclic root", status: "blocked", executionRunId: null,
+      assigneeAgentId: agentId, assigneeUserId: null,
+    };
+    const { preloadBlockerAttentionGraph } = await import("../services/issues.js");
+    const densePreload = await preloadBlockerAttentionGraph(db, companyId, [denseRoot]);
+    expect(densePreload).toEqual({ status: "capped" });
+    const denseFallback = await countQueries(() =>
+      svc.listBlockerAttentionBatch(companyId, [denseRoot], db, { preloaded, preloadedGraph: densePreload }),
+    );
+    expect(denseFallback.sqls.some((q) => q.toLowerCase().includes("with recursive"))).toBe(false);
+    const denseCanonical = await svc.listBlockerAttentionBatch(companyId, [denseRoot], db, {
+      preloaded,
+      disableRecursiveFastPath: true,
+    });
+    expect(denseFallback.res.attention.get(denseRootId)).toEqual(denseCanonical.attention.get(denseRootId));
   });
 });

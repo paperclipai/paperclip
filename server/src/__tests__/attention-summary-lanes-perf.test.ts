@@ -142,30 +142,40 @@ describeAttentionEmbeddedPostgres("attention summary lanes: review_liveness TOAS
     const genericPlan = await explainGenericPlan(db, queries[0]!, { disableSeqScan: true });
     expect(JSON.stringify(genericPlan)).toContain("heartbeat_runs_company_live_recovery_action_idx");
 
-    // Remove the recovery run and verify that reading 6 normal live runs with 128KB TOASTed
-    // context_snapshot performs ZERO TOAST buffer reads on heartbeat_runs!
+    // Remove the recovery run and measure buffer reads synchronously via
+    // EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) against an intentional control
+    // query that reads `context_snapshot ->> 'recoveryActionId'` directly.
     await db.execute(sql`delete from ${heartbeatRuns} where ${heartbeatRuns.id} = ${recoveryLiveRunId}`);
     await db.execute(sql`delete from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${companyId}`);
 
-    const toastBefore = await db.execute<{ toast_blks_hit: string; toast_blks_read: string }>(sql`
-      select
-        coalesce(toast_blks_hit, 0)::text as toast_blks_hit,
-        coalesce(toast_blks_read, 0)::text as toast_blks_read
-      from pg_statio_user_tables
-      where relname = 'heartbeat_runs'
-    `);
-    await loadSharedAttentionLivenessFacts(db, companyId, { loadActiveChatEndpoints: false, loadReviewFacts: false });
-    await db.execute(sql`select pg_stat_clear_snapshot()`);
-    const toastAfter = await db.execute<{ toast_blks_hit: string; toast_blks_read: string }>(sql`
-      select
-        coalesce(toast_blks_hit, 0)::text as toast_blks_hit,
-        coalesce(toast_blks_read, 0)::text as toast_blks_read
-      from pg_statio_user_tables
-      where relname = 'heartbeat_runs'
-    `);
-    const beforeTotal = Number(toastBefore[0]?.toast_blks_hit ?? 0) + Number(toastBefore[0]?.toast_blks_read ?? 0);
-    const afterTotal = Number(toastAfter[0]?.toast_blks_hit ?? 0) + Number(toastAfter[0]?.toast_blks_read ?? 0);
-    expect(afterTotal - beforeTotal).toBe(0);
+    const { queries: liveOnlyQueries } = await captureClientQueries(db, () =>
+      loadSharedAttentionLivenessFacts(db, companyId, { loadActiveChatEndpoints: false, loadReviewFacts: false }),
+    );
+    expect(liveOnlyQueries).toHaveLength(1);
+
+    const measureSharedBuffers = async (queryText: string, params: unknown[]) =>
+      db.$client.begin(async (tx) => {
+        // Force index plans (as on production-sized `heartbeat_runs` tables) so
+        // the tiny 6-row test table uses `heartbeat_runs_company_live_recovery_action_idx`.
+        await tx.unsafe("SET LOCAL enable_seqscan = off");
+        const rows = (await tx.unsafe(
+          `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${queryText}`,
+          params as never[],
+        )) as Array<{ "QUERY PLAN": Array<{ Plan?: { "Shared Hit Blocks"?: number; "Shared Read Blocks"?: number } }> }>;
+        const rootPlan = rows[0]?.["QUERY PLAN"]?.[0]?.Plan;
+        return (rootPlan?.["Shared Hit Blocks"] ?? 0) + (rootPlan?.["Shared Read Blocks"] ?? 0);
+      });
+
+    const optimizedBuffers = await measureSharedBuffers(liveOnlyQueries[0]!.query, liveOnlyQueries[0]!.params);
+    const controlBuffers = await measureSharedBuffers(
+      `select id, context_snapshot ->> 'recoveryActionId' from heartbeat_runs where company_id = $1 and status IN ('queued', 'running')`,
+      [companyId],
+    );
+    // 6 live runs x ~128KB TOASTed context_snapshot reads >= 80 TOAST blocks when detoasted!
+    expect(controlBuffers).toBeGreaterThanOrEqual(80);
+    // Optimized _shared_live_runs avoids detoasting context_snapshot completely:
+    expect(optimizedBuffers).toBeLessThan(controlBuffers / 3);
+    expect(optimizedBuffers).toBeLessThan(30);
   });
 
   it("skips the 7-table GitHub inherited review query when no chat_github_reviews exist while still enforcing provenance revocation", async () => {
