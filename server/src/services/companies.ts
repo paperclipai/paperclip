@@ -17,6 +17,7 @@ import { budgetServiceInTransaction, type BudgetServiceHooks } from "./budgets.j
 import { and, count, eq, gte, inArray, isNull, lt, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
+  activityLog,
   companies,
   companyLogos,
   assets,
@@ -26,19 +27,22 @@ import {
   heartbeatRuns,
   costEvents,
 } from "@paperclipai/db";
-import { conflict, notFound, unprocessable } from "../errors.js";
+import { conflict, notFound, tooManyRequests, unprocessable } from "../errors.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { notifyCloudOfPrimaryCompanyLifecycleChange } from "./cloud-lifecycle-sync.js";
 import {
   MAX_ISSUE_PREFIX_ATTEMPTS,
   deriveIssuePrefixBase,
   isIssuePrefixConflict,
+  isReservedIssuePrefix,
   issuePrefixSuffixForAttempt,
   pickAvailableIssuePrefix,
   rekeyCompanyIssueIdentifiers,
 } from "./issue-prefix.js";
 import { environmentService } from "./environments.js";
-import { logActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+
+const ISSUE_PREFIX_CHANGE_COOLDOWN_MS = 60 * 60 * 1000;
 import { builtInAgentService } from "./built-in-agents.js";
 import type { Company } from "@paperclipai/shared";
 
@@ -241,6 +245,52 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     return { fromPrefix: locked.issuePrefix, toPrefix: candidate };
   }
 
+  async function resolveExplicitIssuePrefix(
+    tx: CompanyTx,
+    companyId: string,
+    requestedPrefix: string | undefined,
+  ): Promise<{ fromPrefix: string; toPrefix: string } | null> {
+    if (requestedPrefix === undefined) return null;
+    const locked = await tx
+      .select({ issuePrefix: companies.issuePrefix })
+      .from(companies)
+      .where(eq(companies.id, companyId))
+      .for("update")
+      .then((rows) => rows[0] ?? null);
+    if (!locked || locked.issuePrefix === requestedPrefix) return null;
+    if (isCloudManagedInstance()) {
+      throw unprocessable("The issue prefix follows the company name on a managed instance");
+    }
+    if (isReservedIssuePrefix(requestedPrefix)) {
+      throw unprocessable(`Issue prefix ${requestedPrefix} is reserved for an app route`);
+    }
+    const holder = await tx
+      .select({ id: companies.id })
+      .from(companies)
+      .where(eq(companies.issuePrefix, requestedPrefix))
+      .then((rows) => rows[0] ?? null);
+    if (holder) throw conflict(`Issue prefix ${requestedPrefix} is already in use`);
+    const recentChange = await tx
+      .select({ id: activityLog.id })
+      .from(activityLog)
+      .where(and(
+        eq(activityLog.companyId, companyId),
+        eq(activityLog.entityType, "company"),
+        eq(activityLog.entityId, companyId),
+        eq(activityLog.action, "company.updated"),
+        sql`${activityLog.details} ->> 'reason' = 'issue_prefix_set'`,
+        gte(activityLog.createdAt, new Date(Date.now() - ISSUE_PREFIX_CHANGE_COOLDOWN_MS)),
+      ))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    if (recentChange) {
+      throw tooManyRequests("The issue prefix was changed in the last hour. Try again later", {
+        code: "issue_prefix_change_cooldown",
+      });
+    }
+    return { fromPrefix: locked.issuePrefix, toPrefix: requestedPrefix };
+  }
+
   async function createCompanyWithUniquePrefix(data: typeof companies.$inferInsert) {
     const base = deriveIssuePrefixBase(data.name);
     let suffix = 1;
@@ -298,6 +348,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       options: { refuseStatusChangeIfArchived?: boolean } = {},
     ) => {
       const budgetPublications: ActivityPublication[] = [];
+      const prefixPublications: ActivityPublication[] = [];
       const result = await db.transaction(async (tx) => {
         if (data.status !== undefined || data.budgetMonthlyCents !== undefined) {
           await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, id)).for("no key update");
@@ -336,7 +387,9 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           }
         }
 
-        const renamedPrefix = await resolveRenamedIssuePrefix(tx, id, companyPatch);
+        const explicitPrefix = await resolveExplicitIssuePrefix(tx, id, companyPatch.issuePrefix);
+        if (!explicitPrefix) delete companyPatch.issuePrefix;
+        const prefixChange = explicitPrefix ?? await resolveRenamedIssuePrefix(tx, id, companyPatch);
 
         if (companyPatch.status !== undefined && companyPatch.status !== existing.status) {
           if(willReactivate)await notifyMuseContactVerification(tx,{companyId:id});
@@ -359,7 +412,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           .update(companies)
           .set({
             ...companyPatch,
-            ...(renamedPrefix ? { issuePrefix: renamedPrefix.toPrefix } : {}),
+            ...(prefixChange ? { issuePrefix: prefixChange.toPrefix } : {}),
             updatedAt: new Date(),
           })
           .where(eq(companies.id, id))
@@ -368,21 +421,36 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         if (!updated) return null;
 
         let issuePrefixRederived: {
+          source: "company_rename" | "company_settings";
+          reason: "issue_prefix_rederived" | "issue_prefix_set";
           previousIssuePrefix: string;
           issuePrefix: string;
           issuesRekeyed: number;
         } | null = null;
-        if (renamedPrefix) {
+        if (prefixChange) {
           const rekeyed = await rekeyCompanyIssueIdentifiers(tx, {
             companyId: id,
-            fromPrefix: renamedPrefix.fromPrefix,
-            toPrefix: renamedPrefix.toPrefix,
+            fromPrefix: prefixChange.fromPrefix,
+            toPrefix: prefixChange.toPrefix,
           });
           issuePrefixRederived = {
-            previousIssuePrefix: renamedPrefix.fromPrefix,
-            issuePrefix: renamedPrefix.toPrefix,
+            source: explicitPrefix ? "company_settings" : "company_rename",
+            reason: explicitPrefix ? "issue_prefix_set" : "issue_prefix_rederived",
+            previousIssuePrefix: prefixChange.fromPrefix,
+            issuePrefix: prefixChange.toPrefix,
             issuesRekeyed: rekeyed.issues,
           };
+          await logActivity(tx as unknown as Db, {
+            companyId: id,
+            actorType: actor.actorType,
+            actorId: actor.actorId,
+            agentId: actor.agentId ?? null,
+            runId: actor.runId ?? null,
+            action: "company.updated",
+            entityType: "company",
+            entityId: id,
+            details: issuePrefixRederived,
+          }, prefixPublications);
         }
 
         let agentsRestored = 0;
@@ -450,23 +518,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       if (result.archiveCascade || result.unarchived) {
         void notifyCloudOfPrimaryCompanyLifecycleChange(id);
       }
-      if (result.issuePrefixRederived) {
-        await logActivity(db, {
-          companyId: id,
-          actorType: actor.actorType,
-          actorId: actor.actorId,
-          agentId: actor.agentId ?? null,
-          runId: actor.runId ?? null,
-          action: "company.updated",
-          entityType: "company",
-          entityId: id,
-          details: {
-            source: "company_rename",
-            reason: "issue_prefix_rederived",
-            ...result.issuePrefixRederived,
-          },
-        });
-      }
+      for (const publication of prefixPublications) publishActivity(publication);
       if (result.reactivated) {
         await logActivity(db, {
           companyId: id,

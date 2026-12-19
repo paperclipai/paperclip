@@ -146,6 +146,25 @@ const hash = (token: string) => createHash("sha256").update(token).digest("hex")
     await request(app()).patch(`/api/companies/${companyId}`).set(headers).send({ description: "Updated" }).expect(200);
   });
 
+  it.each([["owner", 200], ["admin", 200], ["member", 403], ["viewer", 403]] as const)(
+    "role %s changing the issue prefix returns %s",
+    async (role, expected) => {
+      const companyId = await company();
+      const headers = { "x-test-session": await user(companyId, role) };
+      const prefix = `R${role.slice(0, 3).toUpperCase()}${expected === 200 ? "Y" : "N"}`;
+      await request(app()).patch(`/api/companies/${companyId}`).set(headers).send({ issuePrefix: prefix }).expect(expected);
+      const [row] = await db.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId));
+      expect(row?.issuePrefix === prefix).toBe(expected === 200);
+    },
+  );
+
+  it("requires the role even when a member repeats the current issue prefix", async () => {
+    const companyId = await company();
+    await db.update(companies).set({ issuePrefix: "RSAME" }).where(eq(companies.id, companyId));
+    const headers = { "x-test-session": await user(companyId, "member") };
+    await request(app()).patch(`/api/companies/${companyId}`).set(headers).send({ issuePrefix: "RSAME" }).expect(403);
+  });
+
   it("reads the current role after a demotion", async () => {
     const companyId = await company();
     const userId = await user(companyId, "owner");
