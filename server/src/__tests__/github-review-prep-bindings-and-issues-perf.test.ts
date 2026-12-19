@@ -19,15 +19,18 @@ import {
   museAgentBindings,
   type Db,
 } from "@paperclipai/db";
-import { and, eq, sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { captureReviewWaitQueries, seedGitHubReviewCheck, type CapturedReviewWaitQuery } from "./helpers/github-review-wait.js";
+import { captureClientQueries, captureTransactionQueries } from "./helpers/query-plan.js";
 import { githubReviewCheckState } from "../services/chat-channels/github/review-check-state.js";
 import { heldInterruptedPreparationWhere, settleHeldInterruptedPreparation } from "../services/interrupted-preparation-hold-settlement.js";
 import { OWNABLE_KINDS } from "../services/recovery/ownership-registry.js";
 import { dotRunnerBroker } from "../modules/external-agents/dot.js";
 import { museExternalAgents } from "../modules/external-agents/muse.js";
-import { isCanonicalUuid, textAsUuid } from "../database-id-filter.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
+import { isCanonicalUuid } from "../database-id-filter.js";
 
 function planHasSeqScanOn(plan: unknown, relationName: string): boolean {
   if (!plan || typeof plan !== "object") return false;
@@ -298,13 +301,27 @@ describe("githubReviewCheckState, heldInterruptedPreparationWhere, bindingForAge
     }
   });
 
-  it("uses issues_pkey index instead of Seq Scan when joining or filtering issues.id against text keys", async () => {
+  it("uses issues_pkey index instead of Seq Scan in production callers when joining or filtering issues.id against text keys", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const targetIssueId = randomUUID();
     const targetRunId = randomUUID();
 
-    await db.insert(companies).values({ id: companyId, name: "Issues Index Co", issuePrefix: `II${companyId.slice(0, 6)}` });
+    const now = new Date();
+    await db.insert(authUsers).values({
+      id: "operator",
+      name: "Operator",
+      email: `operator-${companyId.slice(0, 8)}@paperclip.test`,
+      emailVerified: true,
+      createdAt: now,
+      updatedAt: now,
+    }).onConflictDoNothing();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Issues Index Co",
+      issuePrefix: `II${companyId.slice(0, 6)}`,
+      defaultResponsibleUserId: "operator",
+    });
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "process" });
     await db.insert(issues).values({
       id: targetIssueId,
@@ -312,6 +329,7 @@ describe("githubReviewCheckState, heldInterruptedPreparationWhere, bindingForAge
       title: "Target Issue",
       status: "in_progress",
       assigneeAgentId: agentId,
+      responsibleUserId: "operator",
     });
     await db.$client.unsafe(
       `insert into issues (company_id, title, status)
@@ -349,53 +367,71 @@ describe("githubReviewCheckState, heldInterruptedPreparationWhere, bindingForAge
     const [castPlan] = await db.$client.unsafe(`explain (format json) ${castQuery.sql}`, castQuery.params as never[]);
     expect(planHasSeqScanOn(castPlan, "issues")).toBe(true);
 
-    // 1. Direct PK lookup with eq(issues.id, taskKey) uses PK/unique index (no Seq Scan).
-    const pkQuery = db.select().from(issues).where(and(eq(issues.id, targetIssueId), eq(issues.companyId, companyId))).toSQL();
-    const [pkPlan] = await db.$client.unsafe(`explain (format json) ${pkQuery.sql}`, pkQuery.params as never[]);
-    expect(planHasSeqScanOn(pkPlan, "issues")).toBe(false);
-    expect(planHasIndexScanOn(pkPlan, "issues")).toBe(true);
-
-    // 2. Join with eq(issues.id, textAsUuid(agentTaskSessions.taskKey)) uses index scan (no Seq Scan on issues).
-    const sessionJoinQuery = db
-      .select({ id: agentTaskSessions.id, issueId: agentTaskSessions.taskKey })
-      .from(agentTaskSessions)
-      .innerJoin(
-        issues,
-        and(
-          eq(issues.id, textAsUuid(agentTaskSessions.taskKey)),
-          eq(issues.companyId, agentTaskSessions.companyId),
-          eq(issues.assigneeAgentId, agentTaskSessions.agentId),
-        ),
-      )
-      .where(and(eq(agentTaskSessions.goalDesiredState, "active"), eq(agentTaskSessions.goalStatus, "active")))
-      .toSQL();
-    const [sessionJoinPlan] = await db.$client.unsafe(
-      `explain (format json) ${sessionJoinQuery.sql}`,
-      sessionJoinQuery.params as never[],
+    // 1. Production upsertTaskSession (run-state.ts): UUID taskKey uses PK/unique index (no Seq Scan on issues),
+    // and non-UUID taskKey skips querying issues altogether.
+    const { queries: uuidUpsertQueries } = await captureTransactionQueries(db, (wrappedDb) => {
+      const runState = createHeartbeatRunState(wrappedDb, {} as never);
+      return runState.upsertTaskSession({
+        companyId,
+        agentId,
+        adapterType: "process",
+        taskKey: targetIssueId,
+        sessionParamsJson: null,
+        sessionDisplayId: null,
+        lastRunId: targetRunId,
+        lastError: null,
+      });
+    });
+    const upsertIssueQuery = uuidUpsertQueries.find((q) => q.query.includes('from "issues"') && q.query.includes("for update"));
+    expect(upsertIssueQuery).toBeDefined();
+    const [upsertIssuePlan] = await db.$client.unsafe(
+      `explain (format json) ${upsertIssueQuery!.query}`,
+      upsertIssueQuery!.params as never[],
     );
-    expect(planHasSeqScanOn(sessionJoinPlan, "issues")).toBe(false);
-    expect(planHasIndexScanOn(sessionJoinPlan, "issues")).toBe(true);
+    expect(planHasSeqScanOn(upsertIssuePlan, "issues")).toBe(false);
+    expect(planHasIndexScanOn(upsertIssuePlan, "issues")).toBe(true);
 
-    // 3. Left join from heartbeatRuns with eq(issues.id, textAsUuid(...)) uses index scan (no Seq Scan on issues).
-    const runJoinQuery = db
-      .select({ runId: heartbeatRuns.id, workMode: issues.workMode })
-      .from(heartbeatRuns)
-      .leftJoin(
-        issues,
-        and(
-          eq(issues.companyId, heartbeatRuns.companyId),
-          eq(issues.id, textAsUuid(sql`${heartbeatRuns.contextSnapshot}->>'issueId'`)),
-        ),
-      )
-      .where(and(eq(heartbeatRuns.id, targetRunId), eq(heartbeatRuns.companyId, companyId)))
-      .toSQL();
-    const [runJoinPlan] = await db.$client.unsafe(`explain (format json) ${runJoinQuery.sql}`, runJoinQuery.params as never[]);
-    expect(planHasSeqScanOn(runJoinPlan, "issues")).toBe(false);
-    expect(planHasIndexScanOn(runJoinPlan, "issues")).toBe(true);
+    const { queries: nonUuidUpsertQueries } = await captureTransactionQueries(db, (wrappedDb) => {
+      const runState = createHeartbeatRunState(wrappedDb, {} as never);
+      return runState.upsertTaskSession({
+        companyId,
+        agentId,
+        adapterType: "process",
+        taskKey: "default",
+        sessionParamsJson: null,
+        sessionDisplayId: null,
+        lastRunId: targetRunId,
+        lastError: null,
+      });
+    });
+    expect(nonUuidUpsertQueries.some((q) => q.query.includes('from "issues"'))).toBe(false);
 
-    // 4. Partial indexes on execution_run_id / checkout_run_id serve ownership_registry issue lock queries without Seq Scan.
-    const execLockQuery = db.select({ id: issues.id }).from(issues).where(sql`${issues.executionRunId} is not null`).limit(201).toSQL();
-    const [execLockPlan] = await db.$client.unsafe(`explain (format json) ${execLockQuery.sql}`, execLockQuery.params as never[]);
+    // 2. Production recoverActiveSessionGoals (scheduling.ts): captured join uses index scan (no Seq Scan on issues).
+    const { queries: goalQueries } = await captureClientQueries(db, () =>
+      heartbeatService(db).recoverActiveSessionGoals(),
+    );
+    const goalJoinQuery = goalQueries.find(
+      (q) => q.query.includes('from "agent_task_sessions"') && q.query.includes('inner join "issues"'),
+    );
+    expect(goalJoinQuery).toBeDefined();
+    const [goalJoinPlan] = await db.$client.unsafe(
+      `explain (format json) ${goalJoinQuery!.query}`,
+      goalJoinQuery!.params as never[],
+    );
+    expect(planHasSeqScanOn(goalJoinPlan, "issues")).toBe(false);
+    expect(planHasIndexScanOn(goalJoinPlan, "issues")).toBe(true);
+
+    // 3. Production ownership-registry issue_execution_lock: captured prepared query uses partial index (no Seq Scan).
+    const execLockKind = OWNABLE_KINDS.find((k) => k.id === "issue_execution_lock")!;
+    const { queries: execLockQueries } = await captureClientQueries(db, () =>
+      execLockKind.listInProgress!(db, 200, 0),
+    );
+    const execLockQuery = execLockQueries.find((q) => q.query.includes('from "issues"') && q.query.includes('"execution_run_id" is not null'));
+    expect(execLockQuery).toBeDefined();
+    const [execLockPlan] = await db.$client.unsafe(
+      `explain (format json) ${execLockQuery!.query}`,
+      execLockQuery!.params as never[],
+    );
     expect(planHasSeqScanOn(execLockPlan, "issues")).toBe(false);
     expect(planHasIndexScanOn(execLockPlan, "issues")).toBe(true);
   });
