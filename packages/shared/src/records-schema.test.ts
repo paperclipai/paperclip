@@ -1247,7 +1247,7 @@ describe("@paperclipai/shared/sdk board.records", () => {
     expect(archivedFound.archivedAt).not.toBeNull();
   });
 
-  it("canonicalizes, projects, and evaluates builtin id filters", () => {
+  it("canonicalizes, projects, and evaluates builtin recordId filters without shadowing custom id columns", () => {
     const id1 = "11111111-1111-4111-8111-111111111111";
     const id2 = "22222222-2222-4222-8222-222222222222";
     const canonical = canonicalizeRecordViewFilters(
@@ -1256,10 +1256,46 @@ describe("@paperclipai/shared/sdk board.records", () => {
     );
     expect(canonical).toEqual({
       ok: true,
-      filters: [{ field: "id", operator: "in", value: [id1, id2] }],
+      filters: [{ field: "recordId", operator: "in", value: [id1, id2] }],
     });
     expect(projectRecordViewFilters([{ field: "ID", operator: "eq", value: id1 }], [])).toEqual([
-      { field: "id", operator: "eq", value: id1 },
+      { field: "recordId", operator: "eq", value: id1 },
+    ]);
+
+    const customIdCol: RecordSchemaColumnLike = {
+      id: "00000000-0000-0000-0000-000000000999",
+      key: "id",
+      name: "External ID",
+      kind: "text",
+      config: null,
+      required: false,
+    };
+    expect(
+      canonicalizeRecordViewFilters(
+        [
+          { field: "id", operator: "eq", value: "INV-001" },
+          { field: "recordId", operator: "in", value: [id1, id2] },
+        ],
+        [customIdCol],
+      ),
+    ).toEqual({
+      ok: true,
+      filters: [
+        { field: customIdCol.id, operator: "eq", value: "INV-001" },
+        { field: "recordId", operator: "in", value: [id1, id2] },
+      ],
+    });
+    expect(
+      projectRecordViewFilters(
+        [
+          { field: customIdCol.id, operator: "eq", value: "INV-001" },
+          { field: "recordId", operator: "eq", value: id1 },
+        ],
+        [customIdCol],
+      ),
+    ).toEqual([
+      { field: "id", operator: "eq", value: "INV-001" },
+      { field: "recordId", operator: "eq", value: id1 },
     ]);
   });
 });

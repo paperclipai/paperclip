@@ -4,6 +4,7 @@ import { Database, Kanban, Lock } from "lucide-react";
 import {
   deriveRecordDatabaseFolders,
   flattenRecordDatabaseFolders,
+  isRecordIdFilterField,
   type CompanyRecord,
   type CreateRecordViewDto,
   type RecordFilterClause,
@@ -314,9 +315,11 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
           next.delete(RECORD_URL_FILTER_PARAM);
           next.delete(RECORD_URL_IDS_PARAM);
           next.delete(RECORD_URL_ID_PARAM);
+          let wroteIdsParam = false;
           for (const clause of nextUrlFilters) {
             if (
-              clause.field.trim().toLowerCase() === "id" &&
+              !wroteIdsParam &&
+              isRecordIdFilterField(clause.field, activeColumns) &&
               (clause.operator === "eq" || clause.operator === "in")
             ) {
               const ids = Array.isArray(clause.value)
@@ -326,6 +329,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
                   : [];
               if (ids.length > 0) {
                 next.set(RECORD_URL_IDS_PARAM, ids.join(","));
+                wroteIdsParam = true;
                 continue;
               }
             }
@@ -344,7 +348,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         { replace },
       );
     },
-    [setSearchParams],
+    [activeColumns, setSearchParams],
   );
 
   const sorts = useMemo(

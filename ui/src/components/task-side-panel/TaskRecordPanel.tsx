@@ -36,6 +36,7 @@ export function TaskRecordPanel({
       enabled: Boolean(companyId && databaseRef),
     }),
   );
+  const databaseQueryView = useQueryView(databaseQuery);
   const agentsQuery = useQuery(recordAgentsDirectoryQueryOptions(companyId));
   const membersQuery = useQuery(recordMembersDirectoryQueryOptions(companyId));
 
@@ -114,41 +115,52 @@ export function TaskRecordPanel({
   }
 
   return (
-    <RecordDetailContent
-      mode="drawer"
-      companyId={companyId}
-      record={record}
-      database={databaseQuery.data ?? null}
-      databaseLoading={databaseQuery.isLoading}
-      columns={databaseQuery.data?.columns ?? []}
-      userLabels={userLabels}
-      agentLabels={agentLabels}
-      mentions={mentions}
-      pending={mutations.pending}
-      uploadingFiles={mutations.uploadingFiles}
-      error={mutations.error}
-      conflictError={mutations.conflictError}
-      onReloadConflict={mutations.reloadConflict}
-      onUpdateTitle={mutations.updateTitle}
-      onUpdateRecordKey={mutations.updateRecordKey}
-      onUpdateProperty={(_rec, colKey, val) =>
-        mutations.updateProperty(colKey, val)
-      }
-      onUploadPropertyFiles={(_rec, colKey, files) =>
-        mutations.uploadPropertyFiles(colKey, files)
-      }
-      onRemovePropertyAttachment={(_rec, colKey, assetId) =>
-        mutations.removePropertyAttachment(colKey, assetId)
-      }
-      onUploadInlineAttachment={mutations.uploadInlineAttachment}
-      onRemoveInlineAttachment={mutations.removeInlineAttachment}
-      onLinkRelation={mutations.linkRelation}
-      onUnlinkRelation={mutations.unlinkRelation}
-      onLinkTask={mutations.linkTask}
-      onUnlinkTask={mutations.unlinkTask}
-      onSaveDocumentBody={mutations.saveDocumentBody}
-      onRestoreDocumentRevision={mutations.restoreDocumentRevision}
-      onToggleArchive={mutations.toggleArchive}
-    />
+    <div className="space-y-4">
+      {databaseQueryView.kind === "error" ? (
+        <QueryErrorState
+          size="inline"
+          error={databaseQuery.error}
+          action="load database fields"
+          onRetry={databaseQueryView.retry}
+          retrying={databaseQueryView.isFetching}
+        />
+      ) : null}
+      <RecordDetailContent
+        mode="drawer"
+        companyId={companyId}
+        record={record}
+        database={databaseQuery.data ?? null}
+        databaseLoading={databaseQuery.isLoading}
+        columns={databaseQuery.data?.columns ?? []}
+        userLabels={userLabels}
+        agentLabels={agentLabels}
+        mentions={mentions}
+        pending={mutations.pending}
+        uploadingFiles={mutations.uploadingFiles}
+        error={mutations.error}
+        conflictError={mutations.conflictError}
+        onReloadConflict={mutations.reloadConflict}
+        onUpdateTitle={mutations.updateTitle}
+        onUpdateRecordKey={mutations.updateRecordKey}
+        onUpdateProperty={(_rec, colKey, val) =>
+          mutations.updateProperty(colKey, val)
+        }
+        onUploadPropertyFiles={(_rec, colKey, files) =>
+          mutations.uploadPropertyFiles(colKey, files)
+        }
+        onRemovePropertyAttachment={(_rec, colKey, assetId) =>
+          mutations.removePropertyAttachment(colKey, assetId)
+        }
+        onUploadInlineAttachment={mutations.uploadInlineAttachment}
+        onRemoveInlineAttachment={mutations.removeInlineAttachment}
+        onLinkRelation={mutations.linkRelation}
+        onUnlinkRelation={mutations.unlinkRelation}
+        onLinkTask={mutations.linkTask}
+        onUnlinkTask={mutations.unlinkTask}
+        onSaveDocumentBody={mutations.saveDocumentBody}
+        onRestoreDocumentRevision={mutations.restoreDocumentRevision}
+        onToggleArchive={mutations.toggleArchive}
+      />
+    </div>
   );
 }

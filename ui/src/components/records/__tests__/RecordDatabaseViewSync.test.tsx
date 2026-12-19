@@ -337,7 +337,7 @@ describe("URL record filter serialization and parsing", () => {
     );
   });
 
-  it("parses and builds record ID URL parameters (?ids=..., ?id=..., and filter=id:in:...)", () => {
+  it("parses and builds record ID URL parameters (?ids=..., ?id=..., and filter=id:in:...) without shadowing custom id columns", () => {
     const id1 = "11111111-1111-4111-8111-111111111111";
     const id2 = "22222222-2222-4222-8222-222222222222";
 
@@ -350,21 +350,42 @@ describe("URL record filter serialization and parsing", () => {
     expect(parsedUrl.searchParams.get("ids")).toBe(`${id1},${id2}`);
     expect(parsedUrl.searchParams.get("filterOverride")).toBe("1");
     expect(parseRecordFiltersFromSearchParams(parsedUrl.searchParams, columns)).toEqual([
-      { field: "id", operator: "in", value: [id1, id2] },
+      { field: "recordId", operator: "in", value: [id1, id2] },
     ]);
 
     const singleParams = new URLSearchParams(`id=${id1}`);
     expect(parseRecordFiltersFromSearchParams(singleParams, columns)).toEqual([
-      { field: "id", operator: "eq", value: id1 },
+      { field: "recordId", operator: "eq", value: id1 },
     ]);
 
     const filterParams = new URLSearchParams(`filter=id:in:${id1},${id2}`);
     expect(parseRecordFiltersFromSearchParams(filterParams, columns)).toEqual([
-      { field: "id", operator: "in", value: [id1, id2] },
+      { field: "recordId", operator: "in", value: [id1, id2] },
     ]);
 
     expect(parseRecordFilterParam("id:eq:not-a-uuid", columns)).toBeNull();
     expect(parseRecordFilterParam(`id:contains:${id1}`, columns)).toBeNull();
+
+    const columnsWithCustomId = [
+      ...columns,
+      {
+        ...columns[0]!,
+        id: "col-custom-id",
+        key: "id",
+        name: "External ID",
+        kind: "text" as const,
+        config: {},
+        position: 6,
+      },
+    ];
+    expect(parseRecordFilterParam("id:eq:INV-001", columnsWithCustomId)).toEqual({
+      field: "id",
+      operator: "eq",
+      value: "INV-001",
+    });
+    expect(parseRecordFiltersFromSearchParams(parsedUrl.searchParams, columnsWithCustomId)).toEqual([
+      { field: "recordId", operator: "in", value: [id1, id2] },
+    ]);
   });
 });
 
@@ -1424,5 +1445,48 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       }),
       { signal: expect.any(AbortSignal) },
     );
+  });
+
+  it("preserves multiple ID filter clauses when removing an unrelated filter chip", async () => {
+    const idA = "11111111-1111-4111-8111-111111111111";
+    const idB = "22222222-2222-4222-8222-222222222222";
+    const idC = "33333333-3333-4333-8333-333333333333";
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter
+            initialEntries={[
+              `/records/marketing/assets?ids=${idA},${idB}&filter=${encodeURIComponent(`recordId:in:${idB},${idC}`)}&filter=${encodeURIComponent("title:contains:launch")}`,
+            ]}
+          >
+            <LocationObserver />
+            <Routes>
+              <Route
+                path="/records/*"
+                element={<RecordDatabaseDetail databasePath="marketing/assets" />}
+              />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushTicks();
+
+    const removeTitleBtn = container.querySelector(
+      'button[aria-label="Remove filter on Title"]',
+    ) as HTMLButtonElement | null;
+    expect(removeTitleBtn).not.toBeNull();
+    await act(async () => {
+      removeTitleBtn!.click();
+    });
+    await flushTicks();
+
+    const updatedParams = new URLSearchParams(latestSearch);
+    expect(updatedParams.get("ids")).toBe(`${idA},${idB}`);
+    expect(updatedParams.getAll("filter")).toEqual([
+      `recordId:in:${JSON.stringify([idB, idC])}`,
+    ]);
   });
 });

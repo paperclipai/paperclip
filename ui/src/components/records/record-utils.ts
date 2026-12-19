@@ -1,5 +1,7 @@
 import type { CSSProperties } from "react";
 import {
+  BUILTIN_RECORD_ID_FILTER_FIELD,
+  isRecordIdFilterField,
   RECORD_FILTER_OPERATORS,
   type CompanyRecord,
   type RecordColumn,
@@ -501,6 +503,8 @@ const ARRAY_RECORD_FILTER_OPERATORS = new Set<RecordFilterOperator>([
 ]);
 const BUILTIN_RECORD_FILTER_FIELDS = new Set([
   "id",
+  "recordid",
+  "record_id",
   "title",
   "recordkey",
   "record_key",
@@ -579,10 +583,12 @@ function isTimestampBuiltinField(lowerField: string): boolean {
 
 function isOperatorSupportedForField(
   operator: RecordFilterOperator,
-  lowerField: string,
+  field: string,
   matchedColumn: RecordColumn | undefined,
+  columns?: readonly RecordColumn[],
 ): boolean {
-  if (lowerField === "id") {
+  const lowerField = field.trim().toLowerCase();
+  if (isRecordIdFilterField(field, columns)) {
     return ID_FILTER_OPERATORS.has(operator);
   }
   if (lowerField === "haslinkedtasks" || lowerField === "has_linked_tasks") {
@@ -636,10 +642,12 @@ export function serializeRecordFilterClause(clause: RecordFilterClause): string 
 function coerceFilterScalarValue(
   rawValue: string,
   operator: RecordFilterOperator,
-  lowerField: string,
+  field: string,
   matchedColumn: RecordColumn | undefined,
+  columns?: readonly RecordColumn[],
 ): { ok: true; value: unknown } | { ok: false } {
-  if (lowerField === "id") {
+  const lowerField = field.trim().toLowerCase();
+  if (isRecordIdFilterField(field, columns)) {
     const trimmed = rawValue.trim();
     if (!isRecordUuidLike(trimmed)) return { ok: false };
     return { ok: true, value: trimmed };
@@ -688,6 +696,9 @@ export function parseRecordFilterParam(
   const matchedColumn = columns?.find(
     (col) => col.id === field || col.key.toLowerCase() === lowerField,
   );
+  const resolvedField = isRecordIdFilterField(field, columns)
+    ? BUILTIN_RECORD_ID_FILTER_FIELD
+    : field;
   if (columns && !matchedColumn && !BUILTIN_RECORD_FILTER_FIELDS.has(lowerField)) {
     return null;
   }
@@ -698,15 +709,15 @@ export function parseRecordFilterParam(
   if (secondColon === -1) {
     const operator = rest.trim() as RecordFilterOperator;
     if (!UNARY_RECORD_FILTER_OPERATORS.has(operator)) return null;
-    if (!isOperatorSupportedForField(operator, lowerField, matchedColumn)) return null;
-    return { field, operator };
+    if (!isOperatorSupportedForField(operator, field, matchedColumn, columns)) return null;
+    return { field: resolvedField, operator };
   }
 
   const operator = rest.slice(0, secondColon).trim() as RecordFilterOperator;
   if (!VALID_RECORD_FILTER_OPERATORS.has(operator)) return null;
-  if (!isOperatorSupportedForField(operator, lowerField, matchedColumn)) return null;
+  if (!isOperatorSupportedForField(operator, field, matchedColumn, columns)) return null;
   if (UNARY_RECORD_FILTER_OPERATORS.has(operator)) {
-    return { field, operator };
+    return { field: resolvedField, operator };
   }
 
   const rawValue = rest.slice(secondColon + 1);
@@ -737,19 +748,20 @@ export function parseRecordFilterParam(
       const coerced = coerceFilterScalarValue(
         String(item),
         operator,
-        lowerField,
+        field,
         matchedColumn,
+        columns,
       );
       if (!coerced.ok) return null;
       coercedItems.push(coerced.value);
     }
     if (coercedItems.length === 0) return null;
-    return { field, operator, value: coercedItems };
+    return { field: resolvedField, operator, value: coercedItems };
   }
 
-  const coerced = coerceFilterScalarValue(rawValue, operator, lowerField, matchedColumn);
+  const coerced = coerceFilterScalarValue(rawValue, operator, field, matchedColumn, columns);
   if (!coerced.ok) return null;
-  return { field, operator, value: coerced.value };
+  return { field: resolvedField, operator, value: coerced.value };
 }
 
 export function recordFilterClauseKey(
@@ -758,6 +770,9 @@ export function recordFilterClauseKey(
 ): string {
   const trimmedField = clause.field.trim();
   const lowerField = trimmedField.toLowerCase();
+  if (isRecordIdFilterField(trimmedField, columns)) {
+    return `${BUILTIN_RECORD_ID_FILTER_FIELD}|${clause.operator}|${JSON.stringify(clause.value ?? null)}`;
+  }
   const matchedColumn = columns?.find(
     (col) => col.id === trimmedField || col.key.toLowerCase() === lowerField,
   );
@@ -794,8 +809,8 @@ export function parseRecordFiltersFromSearchParams(
     if (ids.length > 0) {
       const clause: RecordFilterClause =
         ids.length === 1
-          ? { field: "id", operator: "eq", value: ids[0]! }
-          : { field: "id", operator: "in", value: ids };
+          ? { field: BUILTIN_RECORD_ID_FILTER_FIELD, operator: "eq", value: ids[0]! }
+          : { field: BUILTIN_RECORD_ID_FILTER_FIELD, operator: "in", value: ids };
       seen.add(recordFilterClauseKey(clause, columns));
       out.push(clause);
     }

@@ -1,3 +1,4 @@
+import { isRecordIdFilterField } from "../records-schema.js";
 import type {
   CompanyRecord,
   CompanyRecordDetail,
@@ -465,9 +466,48 @@ export function matchesMemoryRecordClause(
   const { field, operator, value } = clause;
   const col = dbCols.find((c) => c.key === field || c.id === field);
 
+  if (isRecordIdFilterField(field, dbCols)) {
+    const actualId = rec.id.trim().toLowerCase();
+    const uuidRe =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    switch (operator) {
+      case "is_empty":
+        return false;
+      case "is_not_empty":
+        return true;
+      case "eq": {
+        if (value === null) return false;
+        const target = String(value ?? "").trim().toLowerCase();
+        return uuidRe.test(target) && actualId === target;
+      }
+      case "neq": {
+        if (value === null) return true;
+        const target = String(value ?? "").trim().toLowerCase();
+        return !uuidRe.test(target) || actualId !== target;
+      }
+      case "in":
+        return (
+          Array.isArray(value) &&
+          value.some((v) => {
+            const target = String(v ?? "").trim().toLowerCase();
+            return uuidRe.test(target) && actualId === target;
+          })
+        );
+      case "not_in":
+        return (
+          !Array.isArray(value) ||
+          !value.some((v) => {
+            const target = String(v ?? "").trim().toLowerCase();
+            return uuidRe.test(target) && actualId === target;
+          })
+        );
+      default:
+        return false;
+    }
+  }
+
   let actual: unknown;
-  if (field === "id") actual = rec.id;
-  else if (field === "title") actual = rec.title;
+  if (field === "title") actual = rec.title;
   else if (field === "recordKey") actual = rec.recordKey;
   else if (field === "createdAt") actual = rec.createdAt;
   else if (field === "updatedAt") actual = rec.updatedAt;

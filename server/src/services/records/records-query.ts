@@ -11,14 +11,15 @@ import {
   type RecordColumnRow,
   type RecordDatabaseRow,
 } from "@paperclipai/db";
-import type {
-  ListCompanyRecordsQueryInput,
-  QueryCompanyRecordsInput,
-  QueryCompanyRecordsResponse,
-  RecordFilterClause,
-  RecordSelectOption,
-  RecordSortClause,
-  RecordStatusOption,
+import {
+  isRecordIdFilterField,
+  type ListCompanyRecordsQueryInput,
+  type QueryCompanyRecordsInput,
+  type QueryCompanyRecordsResponse,
+  type RecordFilterClause,
+  type RecordSelectOption,
+  type RecordSortClause,
+  type RecordStatusOption,
 } from "@paperclipai/shared";
 import { badRequest } from "../../errors.js";
 import { sqlPositiveIntLiteral } from "../../database-id-filter.js";
@@ -469,7 +470,7 @@ async function buildFilterConditionInTx(
   const lowerField = field.toLowerCase();
 
   // Built-in fields
-  if (lowerField === "id") {
+  if (isRecordIdFilterField(field, activeColumns)) {
     return buildUuidExpressionCondition(sql`${records.id}`, clause);
   }
   if (lowerField === "title") {

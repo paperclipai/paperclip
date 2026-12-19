@@ -6,14 +6,14 @@ import {
   type CompanyRecordRow, type Db, type RecordColumnRow, type RecordDatabaseRow, type RequirementRow,
 } from "@paperclipai/db";
 import {
-  AGENT_ROLES, COMPANY_MEMBERSHIP_ROLES, inspectAndValidateCelExpression,
+  AGENT_ROLES, BUILTIN_RECORD_ID_FILTER_FIELD, COMPANY_MEMBERSHIP_ROLES, inspectAndValidateCelExpression,
   type ApprovedRequirementSnapshot, type CanonicalRecordView, type CoordinationCollectionSource,
   type CoordinationPredicate, type CreateCoordinatedTasksInput, type RecordFilterClause, type RequirementReviewConfig,
 } from "@paperclipai/shared";
 import { badRequest, forbidden } from "../../errors.js";
 import { issueReadSqlCondition } from "../authorization.js";
 import {
-  evaluateEffectivePermissions, toAuthorizationActorForRecords,
+  evaluateEffectivePermissions, isUuid, toAuthorizationActorForRecords,
   type DbOrTx, type EvaluableRecordDatabasePermission, type RecordServiceActor,
 } from "../records/common.js";
 
@@ -227,12 +227,54 @@ export async function loadOneHopRelationsInTx(
   return result;
 }
 
-function matchesFilterClause(view: CanonicalRecordView, clause: RecordFilterClause): boolean {
-  const fieldKey = clause.field;
+export function matchesFilterClause(view: CanonicalRecordView, clause: RecordFilterClause): boolean {
+  const fieldKey = clause.field.trim();
   if (!fieldKey) return true;
+  const lowerField = fieldKey.toLowerCase();
+  const isBuiltInRecordId =
+    fieldKey === BUILTIN_RECORD_ID_FILTER_FIELD ||
+    ((lowerField === "id" || lowerField === "recordid" || lowerField === "record_id") &&
+      !Object.prototype.hasOwnProperty.call(view.props, fieldKey) &&
+      !Object.prototype.hasOwnProperty.call(view.props, lowerField));
+
+  if (isBuiltInRecordId) {
+    const actualId = view.id.trim().toLowerCase();
+    switch (clause.operator) {
+      case "is_empty":
+        return false;
+      case "is_not_empty":
+        return true;
+      case "eq": {
+        if (clause.value === null) return false;
+        const target = String(clause.value ?? "").trim().toLowerCase();
+        return isUuid(target) && actualId === target;
+      }
+      case "neq": {
+        if (clause.value === null) return true;
+        const target = String(clause.value ?? "").trim().toLowerCase();
+        return !isUuid(target) || actualId !== target;
+      }
+      case "in": {
+        if (!Array.isArray(clause.value)) return false;
+        return clause.value.some((v) => {
+          const target = String(v ?? "").trim().toLowerCase();
+          return isUuid(target) && actualId === target;
+        });
+      }
+      case "not_in": {
+        if (!Array.isArray(clause.value)) return true;
+        return !clause.value.some((v) => {
+          const target = String(v ?? "").trim().toLowerCase();
+          return isUuid(target) && actualId === target;
+        });
+      }
+      default:
+        return false;
+    }
+  }
+
   const actual =
-    fieldKey === "id" ? view.id
-      : fieldKey === "title" ? view.title
+    fieldKey === "title" ? view.title
       : fieldKey === "recordKey" ? view.recordKey
       : fieldKey === "createdAt" ? view.createdAt
       : fieldKey === "updatedAt" ? view.updatedAt

@@ -12,6 +12,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { listRecords, queryRecords } from "../services/records/records-query.js";
+import { matchesFilterClause } from "../services/coordination/canonical-record.js";
 import type { RecordServiceActor } from "../services/records/common.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -419,6 +420,21 @@ describeEmbeddedPostgres("records-query Wave 2 overlap and auth-before-data", ()
     );
     expect(byInvalidEq.records).toEqual([]);
 
+    const byRecordIdUpper = await queryRecords(
+      db,
+      companyId,
+      "items",
+      {
+        filters: [{ field: "recordId", operator: "eq", value: ` ${first!.id.toUpperCase()} ` }],
+        sorts: [],
+        includeBody: false,
+        includeArchived: false,
+        limit: 10,
+      },
+      openActor,
+    );
+    expect(byRecordIdUpper.records.map((r) => r.id)).toEqual([first!.id]);
+
     await expect(
       queryRecords(
         db,
@@ -434,5 +450,65 @@ describeEmbeddedPostgres("records-query Wave 2 overlap and auth-before-data", ()
         openActor,
       ),
     ).rejects.toMatchObject({ status: 400 });
+  });
+
+  it("matches canonical record ID filters case-insensitively without shadowing custom id columns", () => {
+    const id1 = "11111111-1111-4111-8111-111111111111";
+    const id2 = "22222222-2222-4222-8222-222222222222";
+    const baseView = {
+      id: id1,
+      databaseId: "00000000-0000-4000-8000-000000000001",
+      databasePath: "items",
+      recordKey: null,
+      title: "Item 1",
+      hasBody: false,
+      bodyRevision: 0,
+      bodyLength: 0,
+      generation: 1,
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+      props: {},
+    };
+
+    expect(
+      matchesFilterClause(baseView, {
+        field: "recordId",
+        operator: "eq",
+        value: ` ${id1.toUpperCase()} `,
+      }),
+    ).toBe(true);
+    expect(
+      matchesFilterClause(baseView, {
+        field: "id",
+        operator: "in",
+        value: [id1.toUpperCase(), id2],
+      }),
+    ).toBe(true);
+    expect(
+      matchesFilterClause(baseView, {
+        field: "recordId",
+        operator: "neq",
+        value: "not-a-uuid",
+      }),
+    ).toBe(true);
+
+    const viewWithCustomId = {
+      ...baseView,
+      props: { id: "INV-001" },
+    };
+    expect(
+      matchesFilterClause(viewWithCustomId, {
+        field: "id",
+        operator: "eq",
+        value: "INV-001",
+      }),
+    ).toBe(true);
+    expect(
+      matchesFilterClause(viewWithCustomId, {
+        field: "recordId",
+        operator: "eq",
+        value: id1.toUpperCase(),
+      }),
+    ).toBe(true);
   });
 });

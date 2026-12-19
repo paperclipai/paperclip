@@ -29,13 +29,14 @@ import {
   Users,
   X,
 } from "lucide-react";
-import type {
-  RecordColumn,
-  RecordColumnKind,
-  RecordDatabaseFolderNode,
-  RecordFilterClause,
-  RecordFilterOperator,
-  RecordSortClause,
+import {
+  isRecordIdFilterField,
+  type RecordColumn,
+  type RecordColumnKind,
+  type RecordDatabaseFolderNode,
+  type RecordFilterClause,
+  type RecordFilterOperator,
+  type RecordSortClause,
 } from "@paperclipai/shared";
 import type { Breadcrumb } from "@/context/BreadcrumbContext";
 import { Badge } from "@/components/ui/badge";
@@ -847,8 +848,7 @@ export function RecordActiveFiltersRow({
 
   const fieldLabel = (clause: RecordFilterClause): string => {
     const field = clause.field;
-    const lower = field.toLowerCase();
-    if (lower === "id") {
+    if (isRecordIdFilterField(field, columns)) {
       return Array.isArray(clause.value) && clause.value.length > 1 ? "Records" : "Record";
     }
     if (field === "title") return "Title";
@@ -892,7 +892,7 @@ export function RecordActiveFiltersRow({
     clause: RecordFilterClause,
   ): { text: string; humanLabel: boolean } | null => {
     if (clause.value === undefined) return null;
-    if (clause.field.toLowerCase() === "id") {
+    if (isRecordIdFilterField(clause.field, columns)) {
       if (Array.isArray(clause.value)) {
         if (clause.value.length === 1) {
           const id = String(clause.value[0]);

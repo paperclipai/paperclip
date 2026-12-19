@@ -677,8 +677,30 @@ export function deriveRecordDatabaseJsonSchema(
   };
 }
 
+export const BUILTIN_RECORD_ID_FILTER_FIELD = "recordId" as const;
+
+export function isRecordIdFilterField(
+  field: string,
+  activeColumns?: readonly Pick<RecordSchemaColumnLike, "id" | "key">[],
+): boolean {
+  const trimmed = field.trim();
+  if (!trimmed) return false;
+  // Exact camelCase "recordId" is always unambiguous because custom column keys
+  // are restricted to lowercase snake_case (/^[a-z][a-z0-9_]{0,63}$/).
+  if (trimmed === BUILTIN_RECORD_ID_FILTER_FIELD) return true;
+  const lower = trimmed.toLowerCase();
+  if (lower !== "id" && lower !== "recordid" && lower !== "record_id") return false;
+  if (
+    activeColumns?.some(
+      (col) => col.id === trimmed || col.key.toLowerCase() === lower,
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
+
 const BUILTIN_FILTER_FIELD_MAP: Readonly<Record<string, string>> = {
-  id: "id",
   title: "title",
   recordkey: "recordKey",
   record_key: "recordKey",
@@ -733,6 +755,10 @@ export function canonicalizeRecordViewFilters(
   for (const clause of filters) {
     const field = clause.field.trim();
     const lower = field.toLowerCase();
+    if (isRecordIdFilterField(field, activeColumns)) {
+      out.push({ ...clause, field: BUILTIN_RECORD_ID_FILTER_FIELD });
+      continue;
+    }
     const builtin = BUILTIN_FILTER_FIELD_MAP[lower];
     if (builtin) {
       out.push({ ...clause, field: builtin });
@@ -826,6 +852,10 @@ export function projectRecordViewFilters(
   for (const clause of filters) {
     const field = clause.field.trim();
     const lower = field.toLowerCase();
+    if (isRecordIdFilterField(field, activeColumns)) {
+      out.push({ ...clause, field: BUILTIN_RECORD_ID_FILTER_FIELD });
+      continue;
+    }
     const builtin = BUILTIN_FILTER_FIELD_MAP[lower];
     if (builtin) {
       out.push({ ...clause, field: builtin });
