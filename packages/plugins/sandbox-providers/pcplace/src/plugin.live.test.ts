@@ -144,7 +144,21 @@ describe.skipIf(!process.env.PCPLACE_LIVE_OUTPUT)("PC Place live output cap", ()
       const bigErr = await d.onEnvironmentExecute!({ driverKey: "pcplace", config: cfg, lease, command: "sh",
         args: ["-c", "yes 1>&2"], timeoutMs: 60000 } as never);
       expect(bigErr.metadata).toMatchObject({ outputTruncated: true, outputLimitExceeded: "stderr" });
-      await new Promise((resolve) => setTimeout(resolve, 2000));
+      // A command that ignores SIGPIPE and goes on after its output is cut off is stopped on the PC too.
+      const t1 = Date.now();
+      const stubborn = await d.onEnvironmentExecute!({ driverKey: "pcplace", config: cfg, lease, command: "sh",
+        args: ["-c", "trap '' PIPE; rm -f /tmp/after; yes | head -c 50M; sleep 8; touch /tmp/after"], timeoutMs: 120000 } as never);
+      console.log("stubborn:", Date.now() - t1, "ms", JSON.stringify(stubborn.metadata));
+      expect(stubborn.metadata).toMatchObject({ outputTruncated: true, outputLimitExceeded: "stdout" });
+      const rightAfter = await d.onEnvironmentExecute!({ driverKey: "pcplace", config: cfg, lease, command: "sh",
+        args: ["-c", "pgrep -c -x sleep || true; systemctl --user list-units --no-legend 'paperclip-cmd-*' | grep -v \"$(cat /proc/self/cgroup | sed 's#.*/##')\" | wc -l"] } as never);
+      console.log("right after the capped return (sleeps, other paperclip-cmd scopes):", JSON.stringify(rightAfter.stdout));
+      expect(rightAfter.stdout.trim().split("\n")).toEqual(["0", "0"]);
+      await new Promise((resolve) => setTimeout(resolve, 10000));
+      const after = await d.onEnvironmentExecute!({ driverKey: "pcplace", config: cfg, lease, command: "sh",
+        args: ["-c", "test -e /tmp/after && echo touched || echo absent"] } as never);
+      console.log("10 s later:", JSON.stringify(after.stdout));
+      expect(after.stdout.trim()).toBe("absent");
       const left = await d.onEnvironmentExecute!({ driverKey: "pcplace", config: cfg, lease, command: "sh",
         args: ["-c", "pgrep -c -x yes || true; pgrep -c -x head || true"], timeoutMs: 0 } as never);
       console.log("left on the PC:", JSON.stringify(left.stdout));

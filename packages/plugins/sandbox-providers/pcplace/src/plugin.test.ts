@@ -18,6 +18,7 @@ vi.mock("node:child_process", async () => {
 import plugin, {
   MAX_OUTPUT_BYTES,
   buildLoginShellScript,
+  commandUnit,
   buildPcName,
   normalizeNamePrefix,
   parseDriverConfig,
@@ -132,11 +133,20 @@ function runningPc(name: string) {
   };
 }
 
-// The remote command inside the per-lease systemd scope wrapper (inLeaseScope).
-const SCOPE_PREFIX = inLeaseScope("");
+// The remote command inside its own named systemd scope under the lease's slice (inLeaseScope), with the
+// command's id marker taken off its timeout wrapper.
+function commandIdOf(remote: string): string {
+  const id = remote.match(/--unit=paperclip-cmd-([0-9a-f]{12})\.scope /)?.[1];
+  expect(id).toBeTruthy();
+  return id as string;
+}
 function unscoped(remote: string): string {
-  expect(remote.startsWith(SCOPE_PREFIX)).toBe(true);
-  return remote.slice(SCOPE_PREFIX.length);
+  const id = commandIdOf(remote);
+  const prefix = inLeaseScope("", commandUnit(id));
+  expect(remote.startsWith(prefix)).toBe(true);
+  const inner = remote.slice(prefix.length);
+  expect(inner).toMatch(new RegExp(`^timeout -k 5 \\d+ env PAPERCLIP_PCPLACE_COMMAND_ID=${id} `));
+  return inner.replace(` env PAPERCLIP_PCPLACE_COMMAND_ID=${id} `, " ");
 }
 
 const baseConfig = { apiKey: "pcp_test", sshPrivateKey: PRIVATE_KEY, size: "4gb" };
@@ -746,6 +756,7 @@ describe("PC Place sandbox provider plugin", () => {
     const cap = 64 * 1024;
     const flood = new FloodingChildProcess("stdout", Buffer.alloc(10_000, "y"));
     spawnMock.mockImplementationOnce(() => flood);
+    queueSpawn({ code: 0 }); // the stop of the capped command on the PC
     const result = await plugin.definition.onEnvironmentExecute?.({
       driverKey: "pcplace",
       config: { ...baseConfig, maxOutputBytes: cap },
@@ -760,12 +771,20 @@ describe("PC Place sandbox provider plugin", () => {
     expect(result).toMatchObject({ exitCode: null, timedOut: false, signal: "SIGTERM" });
     expect(result?.stderr).toContain(`[pcplace] stdout exceeded the ${cap}-byte cap`);
     expect(result?.metadata).toMatchObject({ outputTruncated: true, outputLimitExceeded: "stdout", maxOutputBytes: cap });
+    // Before returning, it stopped that command on the PC: its own scope and marked wrapper, not the whole slice.
+    expect(spawnMock).toHaveBeenCalledTimes(2);
+    const id = commandIdOf((spawnMock.mock.calls[0][1] as string[]).at(-1) as string);
+    const stop = (spawnMock.mock.calls[1][1] as string[]).at(-1) as string;
+    expect(stop).toContain(`systemctl --user show -p ControlGroup --value paperclip-cmd-${id}.scope`);
+    expect(stop).toContain(`timeout -k 5 [0-9]+ env PAPERCLIP_PCPLACE_COMMAND_ID=${id} `);
+    expect(stop).not.toContain("--value paperclip.slice");
   });
 
   it("caps stderr the same way", async () => {
     const cap = 4096;
     const flood = new FloodingChildProcess("stderr", Buffer.alloc(1_000, "e"));
     spawnMock.mockImplementationOnce(() => flood);
+    queueSpawn({ code: 0 });
     const result = await plugin.definition.onEnvironmentExecute?.({
       driverKey: "pcplace",
       config: { ...baseConfig, maxOutputBytes: cap },
@@ -783,6 +802,7 @@ describe("PC Place sandbox provider plugin", () => {
   it("holds an unvalidated or oversized cap to the 8 MiB maximum, and still stops a flood", async () => {
     const flood = new FloodingChildProcess("stdout", Buffer.alloc(1024 * 1024, "y"));
     spawnMock.mockImplementationOnce(() => flood);
+    queueSpawn({ code: 0 });
     const result = await plugin.definition.onEnvironmentExecute?.({
       driverKey: "pcplace",
       config: { ...baseConfig, maxOutputBytes: 0 },
@@ -800,6 +820,38 @@ describe("PC Place sandbox provider plugin", () => {
     });
     expect(bad?.ok).toBe(false);
     expect(bad?.errors?.join("\n")).toContain("maxOutputBytes must be between 1024 and 8388608");
+  });
+
+  it("fails closed when a capped command cannot be confirmed stopped on the PC", async () => {
+    const flood = new FloodingChildProcess("stdout", Buffer.alloc(10_000, "y"));
+    spawnMock.mockImplementationOnce(() => flood);
+    queueSpawn({ code: 3, stderr: "processes still in /sys/fs/cgroup/x after SIGKILL: 42" });
+    await expect(
+      plugin.definition.onEnvironmentExecute?.({
+        driverKey: "pcplace",
+        config: { ...baseConfig, maxOutputBytes: 4096 },
+        lease: { providerLeaseId: "paperclip-abc123", metadata: { sshHost: "paperclip-abc123.on.pc.place", sshPort: 22007 } },
+        command: "yes",
+        args: [],
+      } as never),
+    ).rejects.toThrow(/went past the 4096-byte output cap.*could not confirm it stopped.*still in/);
+    // Exit 3 is a definite answer: no second try.
+    expect(spawnMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("stop script for one command: its own scope, short grace, POSIX shell", () => {
+    const script = stopActiveCommandsScript("0123456789ab");
+    const lines = script.split("\n");
+    const at = (fragment: string) => lines.findIndex((line) => line.includes(fragment));
+    expect(lines[0]).toBe("p='^timeout -k 5 [0-9]+ env PAPERCLIP_PCPLACE_COMMAND_ID=0123456789ab '");
+    expect(script).toContain("systemctl --user show -p ControlGroup --value paperclip-cmd-0123456789ab.scope");
+    expect(lines[at("$S kill -TERM $pids") + 1]).toContain("-lt 4 ]"); // 2 s grace
+    expect(script).toContain('echo 1 > "$cg/cgroup.kill"');
+    const result = spawnSync("sh", ["-n", "-c", script], { encoding: "utf8" });
+    expect(result.status).toBe(0);
+    expect(inLeaseScope("true", commandUnit("0123456789ab"))).toContain(
+      "--collect $x --unit=paperclip-cmd-0123456789ab.scope --slice=paperclip.slice --",
+    );
   });
 
   it("keeps output under the cap whole and unflagged", async () => {

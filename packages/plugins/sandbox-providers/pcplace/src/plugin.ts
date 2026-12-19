@@ -82,6 +82,11 @@ const CANCEL_RETRY_DELAY_MS = 1_000;
 const CANCEL_STATE_TIMEOUT_MS = 120_000;
 // The systemd user slice that holds the scopes of this plugin's commands on a PC. One PC is one lease.
 export const LEASE_SLICE = "paperclip.slice";
+// Each command's own scope unit and the marker on its timeout wrapper, so one command can be stopped on its own.
+const COMMAND_UNIT_PREFIX = "paperclip-cmd-";
+export const COMMAND_ID_ENV = "PAPERCLIP_PCPLACE_COMMAND_ID";
+// A command stopped at the output cap gets a short SIGTERM grace before cgroup.kill.
+const CAP_STOP_GRACE_S = 2;
 // Exit code of the stop script when the PC has no reachable systemd user manager, so it cannot confirm that
 // processes which left their session (daemons) are gone.
 const CANCEL_NO_CONTAINMENT_EXIT_CODE = 5;
@@ -537,11 +542,24 @@ async function runSshCommand(
     // Closing the SSH connection does not stop a remote command that runs without a TTY. GNU timeout on
     // the PC stops the command and its process group at the deadline. The local timer is a backstop
     // for a connection that stops responding.
+    const commandId = randomBytes(6).toString("hex");
     const result = await runProcess(
       "ssh",
-      buildSshArgs(config, pc, inLeaseScope(remoteTimeoutCommand(remoteCommand, timeoutMs)), identity.sshIdentityFile),
+      buildSshArgs(
+        config,
+        pc,
+        inLeaseScope(remoteTimeoutCommand(remoteCommand, timeoutMs, commandId), commandUnit(commandId)),
+        identity.sshIdentityFile,
+      ),
       { stdin: options.stdin, timeoutMs: timeoutMs + REMOTE_TIMEOUT_BACKSTOP_MS, maxOutputBytes },
     );
+    if (result.outputLimitExceeded) {
+      // Closing SSH only stops a command whose next write fails; one that ignores SIGPIPE or stops printing
+      // would carry on and overlap later commands. Stop its scope on the PC and confirm it is empty before
+      // returning; if that cannot be confirmed, fail closed.
+      await stopCommand(config, pc, commandId);
+      return result;
+    }
     if (result.exitCode === REMOTE_TIMEOUT_EXIT_CODE || result.exitCode === REMOTE_TIMEOUT_KILLED_EXIT_CODE) {
       return { ...result, exitCode: null, timedOut: true };
     }
@@ -560,19 +578,27 @@ async function runSshCommand(
 // up to systemd 255 (Ubuntu 24.04), but systemd's NEWS says that default will flip to expanding, so the wrapper
 // asks for --expand-environment=no wherever systemd-run knows the switch (systemd 254 and later; older versions
 // never expand for scopes and would refuse the unknown switch).
-export function inLeaseScope(command: string): string {
+// With a unit name, the scope is named so that one command can be stopped on its own (stopCommand).
+export function inLeaseScope(command: string, unit?: string): string {
+  const named = unit ? ` --unit=${unit}` : "";
   return (
     "run() { if command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then " +
     "x=; systemd-run --help 2>/dev/null | grep -q -e --expand-environment && x=--expand-environment=no; " +
-    `exec systemd-run --user --scope --quiet --collect $x --slice=${LEASE_SLICE} -- "$@"; fi; exec "$@"; }; ` +
+    `exec systemd-run --user --scope --quiet --collect $x${named} --slice=${LEASE_SLICE} -- "$@"; fi; exec "$@"; }; ` +
     `run ${command}`
   );
 }
 
-// A duration of 0 turns GNU timeout's deadline off.
-export function remoteTimeoutCommand(remoteCommand: string, timeoutMs: number): string {
+export function commandUnit(commandId: string): string {
+  return `${COMMAND_UNIT_PREFIX}${commandId}.scope`;
+}
+
+// A duration of 0 turns GNU timeout's deadline off. With a command id, the wrapper carries it
+// (env COMMAND_ID_ENV=<id>), so the command can be found without a user manager too.
+export function remoteTimeoutCommand(remoteCommand: string, timeoutMs: number, commandId?: string): string {
   const seconds = timeoutMs > 0 ? Math.max(1, Math.ceil(timeoutMs / 1000)) : 0;
-  return `timeout -k ${REMOTE_TIMEOUT_KILL_AFTER_S} ${seconds} ${remoteCommand}`;
+  const marker = commandId ? `env ${COMMAND_ID_ENV}=${commandId} ` : "";
+  return `timeout -k ${REMOTE_TIMEOUT_KILL_AFTER_S} ${seconds} ${marker}${remoteCommand}`;
 }
 
 function formatSshFailure(action: string, name: string, result: Pick<SshExecutionResult, "stdout" | "stderr">): string {
@@ -730,8 +756,15 @@ export async function destroyPcConfirmed(
 // It uses "sudo -n" when it can, so SIGTERM reaches root children too. It runs without the scope or the
 // timeout wrapper, in its own SSH session, so it neither matches its own pattern nor stops itself.
 // Exit 4: it could not look.
-export function stopActiveCommandsScript(): string {
-  const pattern = shellQuote(`^timeout -k ${REMOTE_TIMEOUT_KILL_AFTER_S} [0-9]+ `);
+// With a command id it stops that one command: its own scope (commandUnit) instead of the whole slice, and its
+// own marked timeout wrapper, with a short grace.
+export function stopActiveCommandsScript(commandId?: string): string {
+  const pattern = shellQuote(
+    commandId
+      ? `^timeout -k ${REMOTE_TIMEOUT_KILL_AFTER_S} [0-9]+ env ${COMMAND_ID_ENV}=${commandId} `
+      : `^timeout -k ${REMOTE_TIMEOUT_KILL_AFTER_S} [0-9]+ `,
+  );
+  const unit = commandId ? commandUnit(commandId) : LEASE_SLICE;
   // Lists the sessions of the given pids, of processes in the given sessions, and of all their descendants,
   // leaving out the script's own session and sessions 0 and 1.
   const collect = [
@@ -740,7 +773,7 @@ export function stopActiveCommandsScript(): string {
     "END{do{c=0;for(i=1;i<=NR;i++)if(!(p[i] in k)&&(q[i] in k)){k[p[i]]=1;c=1}}while(c);",
     "o=\"\";for(i=1;i<=NR;i++)if((p[i] in k)&&d[i]>1&&d[i]!=me&&!(d[i] in u)){u[d[i]]=1;o=o (o==\"\"?\"\":\",\") d[i]}print o}",
   ].join("");
-  const graceTicks = CANCEL_GRACE_S * 2;
+  const graceTicks = (commandId ? CAP_STOP_GRACE_S : CANCEL_GRACE_S) * 2;
   const killTicks = CANCEL_KILL_WAIT_S * 2;
   return [
     `p=${pattern}`,
@@ -751,7 +784,7 @@ export function stopActiveCommandsScript(): string {
     `contained=0`,
     `if command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then`,
     `  contained=1`,
-    `  cgp=$(systemctl --user show -p ControlGroup --value ${LEASE_SLICE}) || { echo "cannot read the ${LEASE_SLICE} cgroup" >&2; exit 4; }`,
+    `  cgp=$(systemctl --user show -p ControlGroup --value ${unit}) || { echo "cannot read the ${unit} cgroup" >&2; exit 4; }`,
     `  cg=""; [ -n "$cgp" ] && cg="/sys/fs/cgroup$cgp"`,
     `  procs() { [ -n "$cg" ] && [ -d "$cg" ] || return 0; find "$cg" -name cgroup.procs -exec cat {} + || echo unreadable; }`,
     `  pids=$(procs)`,
@@ -834,6 +867,31 @@ export async function stopActiveCommands(config: PcPlaceDriverConfig, name: stri
     if (attempt < CANCEL_SSH_ATTEMPTS) await sleep(CANCEL_RETRY_DELAY_MS);
   }
   throw new Error(failure);
+}
+
+// Stops one command that went past the output cap, on a PC known to be running, and confirms its scope is empty.
+// Throws when it cannot confirm that (fail closed), so the caller never gets a result while the command may
+// still be changing the PC.
+async function stopCommand(
+  config: PcPlaceDriverConfig,
+  pc: Pick<PcRecord, "name" | "sshHost" | "sshPort">,
+  commandId: string,
+): Promise<void> {
+  let failure = "";
+  for (let attempt = 1; attempt <= CANCEL_SSH_ATTEMPTS; attempt += 1) {
+    const result = await runSshCommand(config, pc, `sh -c ${shellQuote(stopActiveCommandsScript(commandId))}`, {
+      timeoutMs: (CAP_STOP_GRACE_S + CANCEL_KILL_WAIT_S + 30) * 1000,
+      remoteTimeout: false,
+    });
+    if (!result.timedOut && result.exitCode === 0) return;
+    failure = result.timedOut ? "SSH timed out" : result.stderr.trim() || result.stdout.trim() || `exit ${result.exitCode}`;
+    if (result.exitCode === 3 || result.exitCode === CANCEL_NO_CONTAINMENT_EXIT_CODE) break;
+    if (attempt < CANCEL_SSH_ATTEMPTS) await sleep(CANCEL_RETRY_DELAY_MS);
+  }
+  throw new Error(
+    `A command on PC Place PC ${pc.name} went past the ${effectiveOutputCap(config.maxOutputBytes)}-byte output cap, ` +
+      `and the plugin could not confirm it stopped (${failure}). It may still be running.`,
+  );
 }
 
 // Stops a PC for a cancelled or retained lease: when asked, the plugin's commands first, then a confirmed pause.

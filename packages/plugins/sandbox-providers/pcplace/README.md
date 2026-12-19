@@ -42,10 +42,11 @@ What the plugin does:
   the deadline; a local timer backs it up. A `timeoutMs` of 0 or none means the configured `timeoutMs` (default
   300000), never no deadline.
 - Output: the plugin keeps at most `maxOutputBytes` (default and maximum 8 MiB) of each of stdout and stderr. A
-  command that prints more is stopped (the SSH connection is closed, so its next write fails; `timeout` on the PC is
-  the backstop), the result keeps the first `maxOutputBytes` bytes, `stderr` ends with a `[pcplace] ... exceeded the
-  ...-byte cap` line, `exitCode` is `null`, and the metadata has `outputTruncated: true` and `outputLimitExceeded`
-  (`stdout` or `stderr`).
+  command that prints more is stopped: the plugin closes the SSH connection, then stops the command's own systemd
+  scope on the PC (`paperclip-cmd-<id>.scope`: SIGTERM, 2 seconds, `cgroup.kill`) and confirms it is empty before it
+  returns; if it cannot confirm that, execute throws. The result keeps the first `maxOutputBytes` bytes, `stderr`
+  ends with a `[pcplace] ... exceeded the ...-byte cap` line, `exitCode` is `null`, and the metadata has
+  `outputTruncated: true` and `outputLimitExceeded` (`stdout` or `stderr`).
 - Release: pause (`reuseLease: true`) or delete. Stop pauses. Release, stop and destroy return a receipt only after
   PC Place confirms the PC is paused or gone.
 - Cancel: a paused PC keeps its memory, so before release or stop pauses a cancelled run's PC
