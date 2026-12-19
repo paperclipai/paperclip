@@ -267,7 +267,14 @@ export function AgentChat() {
   // first-frame reads share it without re-triggering on subsequent renders.
   const bootstrappedChatKeyRef = useRef<string | null>(null);
   if (enabled && earlyInFlight && effectiveChat?.id) {
-    registerEarlyAgentChatBootstrapAliases(client, [effectiveChat.id, effectiveChat.identifier]);
+    registerEarlyAgentChatBootstrapAliases(
+      client,
+      [effectiveChat.id, effectiveChat.identifier],
+      {
+        companyPrefix,
+        agentRefs: [agentRef, effectiveAgent?.id, effectiveAgent ? agentRouteRef(effectiveAgent) : null],
+      },
+    );
   }
   const bootstrapKey =
     enabled &&

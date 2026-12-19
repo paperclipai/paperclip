@@ -1588,6 +1588,50 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     expect(mocks.chatBootstrap).not.toHaveBeenCalled();
   });
 
+  it("does not attach a different chat to another agent's slow in-flight early bootstrap", async () => {
+    const otherAgent: Agent = { ...AGENT, id: "agent-other", name: "Other", urlKey: "other" };
+    const otherChat = {
+      id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      identifier: "ACME-100",
+      companyId: COMPANY_ID,
+      conversationAgentId: otherAgent.id,
+      conversationUserId: USER_ID,
+    } as Issue;
+    client.setQueryData(queryKeys.agents.list(COMPANY_ID), [AGENT, otherAgent]);
+    client.setQueryData(queryKeys.auth.session, {
+      session: { id: "s1", userId: USER_ID },
+      user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
+      sentryDsn: null,
+    });
+    client.setQueryData(queryKeys.agentChats.list(COMPANY_ID, USER_ID), [otherChat]);
+
+    // Early bootstrap is in flight for "mayer", NOT "other".
+    (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL] = {
+      prefix: "ACME",
+      agentRef: "mayer",
+      startedAt: Date.now(),
+      promise: new Promise<EarlyAgentChatBootstrapPayload | null>(() => {}),
+    };
+    adoptHardLoadChatBootstrap(client);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/chats/other"]}>
+            <Routes>
+              <Route path="/:companyPrefix/chats/:agentRef" element={<AgentChat />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    // The unrelated chat must NOT be attached to mayer's pending early request;
+    // it starts its own normal chat-bootstrap immediately.
+    expect(mocks.chatBootstrap).toHaveBeenCalledTimes(1);
+    expect(mocks.chatBootstrap).toHaveBeenCalledWith(COMPANY_ID, [otherChat.id]);
+  });
+
   it("falls back to GET /chats/:agentRef when early bootstrap resolves to null", async () => {
     const chatIssue = {
       id: CHAT_ID,

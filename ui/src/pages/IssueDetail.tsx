@@ -3555,13 +3555,20 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const coreIssueKey = issueId ? [...queryKeys.issues.detail(issueId), "core"] : null;
   const earlyConversationBootstrapInFlight = Boolean(
     conversation &&
-      registerEarlyAgentChatBootstrapAliases(queryClient, [
-        issueId,
-        conversation.issue?.id,
-        conversation.issue?.identifier,
-        issueHeaderSeed?.id,
-        issueHeaderSeed?.identifier,
-      ]),
+      registerEarlyAgentChatBootstrapAliases(
+        queryClient,
+        [
+          issueId,
+          conversation.issue?.id,
+          conversation.issue?.identifier,
+          issueHeaderSeed?.id,
+          issueHeaderSeed?.identifier,
+        ],
+        {
+          companyPrefix,
+          agentRefs: [conversation.agent.id, agentRouteRef(conversation.agent)],
+        },
+      ),
   );
   if (issueId && coreIssueKey && !earlyConversationBootstrapInFlight) {
     const cachedCoreIssue = queryClient.getQueryData<Issue>(coreIssueKey);

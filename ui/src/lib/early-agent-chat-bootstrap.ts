@@ -270,13 +270,20 @@ export function awaitEarlyAgentChatBootstrap(
 }
 
 export function getInFlightEarlyAgentChatBootstrap(): {
+  prefix: string;
+  agentRef: string;
   startedAt: number;
   promise: Promise<EarlyAgentChatBootstrapPayload | null>;
 } | null {
   const adopted = adoptedAgentChatBootstrap;
   if (!adopted || adopted.settledAt !== undefined || adopted.owner.revoked) return null;
   if (Date.now() - adopted.startedAt >= ISSUE_CHAT_BOOTSTRAP_FRESH_MS) return null;
-  return { startedAt: adopted.startedAt, promise: adopted.promise };
+  return {
+    prefix: adopted.prefix,
+    agentRef: adopted.agentRef,
+    startedAt: adopted.startedAt,
+    promise: adopted.promise,
+  };
 }
 
 export function getInFlightEarlyAgentChatBootstrapPromise(): Promise<EarlyAgentChatBootstrapPayload | null> | null {

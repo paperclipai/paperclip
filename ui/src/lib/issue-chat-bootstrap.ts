@@ -535,9 +535,21 @@ export function getAdoptedEarlyAgentChatBootstrap(
 export function registerEarlyAgentChatBootstrapAliases(
   queryClient: QueryClient,
   aliases: readonly (string | null | undefined)[],
+  target: {
+    companyPrefix?: string | null;
+    agentRefs: readonly (string | null | undefined)[];
+  },
 ): boolean {
   const early = getInFlightEarlyAgentChatBootstrap();
   if (!early) return false;
+  if (target.companyPrefix && early.prefix !== target.companyPrefix.toUpperCase()) return false;
+  const candidateAgentRefs = target.agentRefs.filter((ref): ref is string => Boolean(ref));
+  if (
+    candidateAgentRefs.length === 0 ||
+    !candidateAgentRefs.some((ref) => refKey(ref) === refKey(early.agentRef))
+  ) {
+    return false;
+  }
   const validAliases = [...new Set(aliases.filter((alias): alias is string => Boolean(alias)))];
   if (validAliases.length === 0) return true;
   const missing = validAliases.filter((alias) => !currentEntry(queryClient, alias));
