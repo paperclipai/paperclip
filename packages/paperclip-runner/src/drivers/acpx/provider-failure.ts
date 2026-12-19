@@ -231,7 +231,7 @@ export function acpxProviderFailure(error: unknown, agent: string, phase: Provid
     ?? sessionLimitCategory(sessionFailure)
     ?? sessionModelCategory(agent, sessionFailure)
     ?? untypedProviderCategory(phase, ownMessage, status, message, sessionFailure)
-    ?? ownMissingLoginCategory(ownMessage, message);
+    ?? ownMissingLoginCategory(ownMessage, message)
     ?? (CREDIT_EXHAUSTED.test(message) ? "quota_exhausted" : undefined);
   return createProviderFailure({ provider: agent === "claude" ? "anthropic" : agent === "codex" ? "openai" : agent,
     phase, message, httpStatus: status, providerCode: code, requestId: data.request_id, category, environment });
