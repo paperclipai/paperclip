@@ -20,6 +20,7 @@ import {
 } from "./git-workspace-sync.js";
 import type { RunProcessResult } from "./server-utils.js";
 import type { DirectorySnapshot } from "./workspace-restore-merge.js";
+import { buildPosixAgentAmbientEnvSanitizer } from "./agent-env-isolation.js";
 
 import { throwIfRepositoryUnavailable, withRepositoryNotices, withServerGit, withServerRepositoriesHeld } from "./server-git.js";
 import { captureDirectorySnapshot, disposeDirectorySnapshot, mergeDirectoryWithBaseline } from "./workspace-restore-merge.js";
@@ -1723,6 +1724,7 @@ export async function runSshCommand(
     const envArgs = envEntries.map(([key, value]) => `${key}=${shellQuote(value)}`);
     const remoteScript = [
       ...LOGIN_PROFILE_SOURCE_LINES,
+      buildPosixAgentAmbientEnvSanitizer(),
       envArgs.length > 0
         ? `exec env ${envArgs.join(" ")} sh -c ${shellQuote(remoteCommand)}`
         : `exec sh -c ${shellQuote(remoteCommand)}`,
@@ -1781,6 +1783,7 @@ export async function buildSshSpawnTarget(input: {
   // .bashrc still resolves node without a double-run of the setup.
   const remoteScript = [
     ...LOGIN_PROFILE_SOURCE_LINES,
+    buildPosixAgentAmbientEnvSanitizer(),
     `cd ${shellQuote(input.spec.remoteCwd)}`,
     envArgs.length > 0
       ? `exec env ${envArgs.join(" ")} ${remoteCommandParts}`

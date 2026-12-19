@@ -34,6 +34,9 @@ describe("remote harness verification recovery", () => {
       kind: "remote", transport: "sandbox", remoteCwd: "/workspace", runner: {
         execute: async input => {
           const script = input.args?.join(" ") ?? "";
+          const childCommand = input.args?.[2] === "paperclip-agent-env"
+            ? input.args[3]
+            : input.command;
           const selected = check === "directory" ? script.includes("[ -d ") : script.includes("command -v ");
           if (failing && selected && fault === "transport") {
             throw Object.assign(new Error("private provider output"), { code: "ECONNRESET" });
@@ -42,7 +45,7 @@ describe("remote harness verification recovery", () => {
             exitCode: failing && selected ? fault === "timeout" ? null : 1 : 0,
             timedOut: failing && selected && fault === "timeout", signal: null, stderr: "", pid: null,
             startedAt: new Date().toISOString(),
-            stdout: input.command === "opencode" ? JSON.stringify({ type: "text", part: { text: "hello" } }) : "",
+            stdout: childCommand === "opencode" ? JSON.stringify({ type: "text", part: { text: "hello" } }) : "",
           };
         },
       },

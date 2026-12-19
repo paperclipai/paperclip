@@ -88,6 +88,7 @@ import {
   type TerminalResultCleanupOptions,
 } from "./server-utils.js";
 import { sanitizeRemoteExecutionEnv } from "./remote-execution-env.js";
+import { wrapPosixCommandWithAgentEnvIsolation } from "./agent-env-isolation.js";
 import { preferredShellForSandbox, shellCommandArgs } from "./sandbox-shell.js";
 import {
   runWithRuntimeParent,
@@ -871,9 +872,15 @@ async function ensureSandboxCommandResolvable(
         ? Math.floor(timeoutSec * 1000)
         : target.timeoutMs ?? 300_000;
     try {
-      const installResult = await runner.execute({
+      const isolatedInstall = wrapPosixCommandWithAgentEnvIsolation({
+        shell: "sh",
         command: "sh",
         args: shellCommandArgs(installCommand),
+        explicitEnvKeys: Object.keys(env),
+      });
+      const installResult = await runner.execute({
+        command: isolatedInstall.command,
+        args: isolatedInstall.args,
         cwd: target.remoteCwd,
         env,
         timeoutMs: installTimeoutMs,
@@ -970,9 +977,15 @@ export async function runAdapterExecutionTargetProcess(
       runLogTail.start(options.onLog);
     }
     try {
-      const result = await runner.execute({
+      const isolatedCommand = wrapPosixCommandWithAgentEnvIsolation({
+        shell: preferredSandboxShell(target),
         command: execCommand,
         args: execArgs,
+        explicitEnvKeys: Object.keys(env),
+      });
+      const result = await runner.execute({
+        command: isolatedCommand.command,
+        args: isolatedCommand.args,
         cwd: target.remoteCwd,
         env,
         stdin: options.stdin,
@@ -1105,9 +1118,15 @@ export async function runAdapterExecutionTargetShellCommand(
     }
 
     const shellCommand = preferredSandboxShell(target);
-    return await requireSandboxRunner(target).execute({
+    const isolatedCommand = wrapPosixCommandWithAgentEnvIsolation({
+      shell: shellCommand,
       command: shellCommand,
       args: shellCommandArgs(command),
+      explicitEnvKeys: Object.keys(env),
+    });
+    return await requireSandboxRunner(target).execute({
+      command: isolatedCommand.command,
+      args: isolatedCommand.args,
       cwd: target.remoteCwd,
       env,
       timeoutMs: (options.timeoutSec ?? 15) * 1000,
@@ -3410,7 +3429,11 @@ ${PROCESS_SESSION_READ_COMMAND}
 // Hardening (I3, not containment): the wrapper's own launch env carries the
 // session dir and the command payload. Scrub both keys before they reach the
 // spawned child, so the child never inherits a path to its own control files.
-const childEnv = { ...process.env, ...(config.env || {}) };
+const childEnv = { ...process.env };
+for (const key of Object.keys(childEnv)) {
+  if (key.toUpperCase().startsWith("LANGFUSE_")) delete childEnv[key];
+}
+Object.assign(childEnv, config.env || {});
 delete childEnv.PAPERCLIP_PROCESS_SESSION_DIR;
 delete childEnv.PAPERCLIP_PROCESS_SESSION_COMMAND_B64;
 
@@ -3501,7 +3524,11 @@ ${PROCESS_SESSION_READ_COMMAND}
 // Hardening (I3, not containment): the wrapper's own launch env carries the
 // session dir and the command payload. Scrub both keys before they reach the
 // spawned child, so the child never inherits a path to its own control files.
-const childEnv = { ...process.env, ...(config.env || {}) };
+const childEnv = { ...process.env };
+for (const key of Object.keys(childEnv)) {
+  if (key.toUpperCase().startsWith("LANGFUSE_")) delete childEnv[key];
+}
+Object.assign(childEnv, config.env || {});
 delete childEnv.PAPERCLIP_PROCESS_SESSION_DIR;
 delete childEnv.PAPERCLIP_PROCESS_SESSION_COMMAND_B64;
 
