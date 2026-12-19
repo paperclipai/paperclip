@@ -33,7 +33,8 @@ import {
   requiresPluginRunnerAiConnection,
 } from "../plugin-runner-ai-connection.js";
 import { prepareConnectionInstructionDelivery } from "../connection-instructions.js";
-import { publishSkillVersion } from "../native-runtime/runtime-context.js";
+import { describeSkillVersion, publishSkillVersion } from "../native-runtime/runtime-context.js";
+import { preparedSkillSource } from "../native-runtime/skill-asset-cache.js";
 import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments, withConnectorResources } from "../connector-runtime.js";
 import { withSlackPreparationScope } from "../connectors/slack-authority.js";
 import { withToolDiscoveryScope } from "../tool-gateway.js";
@@ -576,7 +577,10 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       if (!hasStoredVersions && pinnedSkillTest) versionSelections.set(pinnedSkillTest.key, pinnedSkillTest.versionId);
       return await withSkillActor(skillActor, () => companySkills.withRuntimeSkillEntries(agent.companyId, {
         environmentRows,
-        publishVersion: agent.adapterType === "paperclip_runner" ? publishSkillVersion : undefined,
+        publishVersion: agent.adapterType !== "paperclip_runner" ? undefined
+          : selectedEnvironmentForConfig && selectedEnvironmentForConfig.driver !== "local"
+            ? async (database, version) => preparedSkillSource(await describeSkillVersion(database, version), "runner")
+            : publishSkillVersion,
         versionSelections, ...(reuseAdmittedSkills ? { admittedVersionsOnly: true } : { snapshotLatest: true }),
         ...(hasStoredVersions
           ? { onlyKeys: new Set(Object.keys(storedVersions)) }

@@ -507,6 +507,19 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
       const reconnect = await settledWithin(prepareRuntimeContextSource(db, binding, context, { deferUntilStaged: true }), 2_000);
       expect(reconnect, "A live Runner reconnect must not wait on the skill cache").not.toBeNull();
       expect(reconnect!.value.described).toBe(context);
+      const authorized = new Map();
+      const remote = await reconnect!.value.forStaging(authorized);
+      expect(remote.skills[0]!.bundle).toEqual(selected[0]!.bundle);
+      expect(authorized.get(0).reference).toMatchObject({ index: 0, versionId: skill.currentVersionId, digest: selected[0]!.bundle.digest });
+      expect(authorized.get(0).reference).not.toHaveProperty("archiveKey");
+      await expect(fs.stat(path.join(process.env.PAPERCLIP_HOME!, "instances/default/runtime-context-assets/bundles",
+        selected[0]!.bundle.digest))).rejects.toMatchObject({ code: "ENOENT" });
+      const unrelated = await company();
+      await expect(rehydratePinnedSkillAssets(db, { ...binding, companyId: unrelated }, context, undefined, new Map()))
+        .rejects.toThrow("no matching admitted run");
+      await expect(rehydratePinnedSkillAssets(db, binding,
+        { ...context, skills: [{ ...selected[0]!, key: "not-selected" }] }, undefined, new Map()))
+        .rejects.toThrow("admitted version selection");
       staging = reconnect!.value.forStaging();
       fresh = prepareRuntimeContextSource(db, binding, context, { deferUntilStaged: false });
       // The verified catalog bytes can restore the pinned bundle without
