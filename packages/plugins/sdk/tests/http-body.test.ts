@@ -49,6 +49,13 @@ describe("http.fetch body wire encoding", () => {
     expect(Buffer.from(encoded.bodyBase64!, "base64")).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff]));
   });
 
+  it("keeps the legacy lossy text body for workers without bodyBase64 support", () => {
+    const encoded = encodeHttpBody(PNG, { base64Supported: false });
+    expect(encoded.bodyBase64).toBeUndefined();
+    expect(encoded.body.startsWith("\uFFFD")).toBe(true);
+    expect(decodeHttpBody(encoded)).toBe(encoded.body);
+  });
+
   it("falls back to the text body when bodyBase64 is malformed", () => {
     expect(decodeHttpBody({ body: "lossy", bodyBase64: "!!!not-base64!!!" })).toBe("lossy");
     expect(decodeHttpBody({ body: "lossy", bodyBase64: "AA" })).toBe("lossy");
