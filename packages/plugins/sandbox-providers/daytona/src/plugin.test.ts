@@ -6032,6 +6032,34 @@ describe("Daytona sandbox provider plugin", () => {
       expect(sandbox.start).not.toHaveBeenCalled();
     });
 
+    it("does not restart or resend after cancellation closes the lease", async () => {
+      process.env.DAYTONA_API_KEY = "host-key";
+      const sandbox = createMockSandbox({ id: "lease-a", state: "started" });
+      mockGet.mockResolvedValue(sandbox);
+      let reject!: (error: Error) => void;
+      sandbox.process.executeCommand.mockImplementationOnce(
+        () => new Promise((_, rejectCommand) => { reject = rejectCommand; }),
+      );
+      sandbox.stop.mockImplementation(async () => { sandbox.state = "stopped"; });
+      sandbox.start.mockImplementation(async () => { sandbox.state = "started"; });
+
+      const execute = plugin.definition.onEnvironmentExecute!(execParams("lease-a"));
+      await vi.waitFor(() => expect(reject).toBeTypeOf("function"));
+      // Cancellation stops the sandbox while the command request is still open.
+      await expect(plugin.definition.onEnvironmentReleaseLease!({
+        driverKey: "daytona", companyId: "company-1", environmentId: "env-1",
+        providerLeaseId: "lease-a", config: { timeoutMs: 300000, reuseLease: true },
+        cancelActiveWork: true,
+      })).resolves.toEqual({ providerLeaseId: "lease-a", state: "stopped" });
+      // The open request then fails because the sandbox is stopped.
+      reject(stoppedSandboxError());
+
+      await expect(execute).rejects.toThrow("Is the Sandbox started?");
+      expect(sandbox.start).not.toHaveBeenCalled();
+      expect(sandbox.process.executeCommand).toHaveBeenCalledTimes(1);
+      expect(sandbox.state).toBe("stopped");
+    });
+
     it("does not retry when the provider still reports the sandbox started", async () => {
       process.env.DAYTONA_API_KEY = "host-key";
       const sandbox = createMockSandbox({ id: "lease-a", state: "started" });

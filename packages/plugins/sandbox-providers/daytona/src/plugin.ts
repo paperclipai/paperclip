@@ -2166,6 +2166,11 @@ async function restartAfterProviderStop(
   error: unknown,
 ): Promise<boolean> {
   if (!isStoppedSandboxToolboxError(error)) return false;
+  // A release or stop closes admission before it stops the sandbox. A stop
+  // that the host requested is not a provider auto-stop: never undo it.
+  const leaseClosed = () => sandboxHandleLeaseAdmissionStates.isClosed(scope)
+    || sandboxHandleTeardownGates.current(scope) !== null;
+  if (leaseClosed()) return false;
   try {
     await withLivenessTimeout("sandbox.refreshData", scope.config.livenessTimeoutMs, () => sandbox.refreshData());
   } catch {
@@ -2177,7 +2182,16 @@ async function restartAfterProviderStop(
   // dead session id and duplex channels before the restart, as resume does.
   sandboxHandleSessionStore.clear(scope);
   await closeDaytonaDuplexChannelsForLease(scope.providerLeaseId);
+  if (leaseClosed()) return false;
   await ensureSandboxStarted(sandbox, timeoutSeconds, scope);
+  if (leaseClosed()) {
+    // The lease closed while the start was in flight. Its teardown has already
+    // reported the sandbox stopped, so put it back in that state and do not
+    // resend the command.
+    await withLivenessTimeout("sandbox.stop", Math.min(scope.config.livenessTimeoutMs, 30_000),
+      () => sandbox.stop(Math.min(timeoutSeconds, 30))).catch(() => undefined);
+    return false;
+  }
   return true;
 }
 
