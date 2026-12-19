@@ -1396,7 +1396,14 @@ export function AgentDetail() {
 
       {activeView === "api-keys" && (
         <div className="max-w-3xl">
-          <KeysTab agentId={agent.id} companyId={resolvedCompanyId ?? undefined} />
+          <KeysTab
+            agentId={agent.id}
+            companyId={resolvedCompanyId ?? undefined}
+            needsSetup={isNeedsSetup}
+            setupHref={`/agents/${canonicalAgentRef}/runtime`}
+            pendingApproval={isPendingApproval}
+            terminated={currentAgent.status === "terminated"}
+          />
         </div>
       )}
 
@@ -4172,13 +4179,36 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
 
 /* ---- Keys Tab ---- */
 
-export function KeysTab({ agentId, companyId }: { agentId: string; companyId?: string }) {
+export function KeysTab({
+  agentId,
+  companyId,
+  needsSetup = false,
+  setupHref,
+  pendingApproval = false,
+  terminated = false,
+}: {
+  agentId: string;
+  companyId?: string;
+  needsSetup?: boolean;
+  setupHref?: string;
+  pendingApproval?: boolean;
+  terminated?: boolean;
+}) {
   const queryClient = useQueryClient();
   const { pushToast } = useToastActions();
   const [newKeyName, setNewKeyName] = useState("");
   const [newToken, setNewToken] = useState<string | null>(null);
   const [tokenVisible, setTokenVisible] = useState(false);
   const [copied, setCopied] = useState(false);
+
+  const keyCreationBlockedReason = needsSetup
+    ? "Finish agent setup before creating keys. Configure the agent's harness settings and finish setup first."
+    : pendingApproval
+      ? "This agent is awaiting approval. Approve the agent before creating API keys."
+      : terminated
+        ? "API keys cannot be created for a terminated agent."
+        : null;
+  const keyCreationBlocked = keyCreationBlockedReason !== null;
 
   const { data: keys, isLoading } = useQuery({
     queryKey: queryKeys.agents.keys(agentId),
@@ -4193,12 +4223,20 @@ export function KeysTab({ agentId, companyId }: { agentId: string; companyId?: s
       setNewKeyName("");
       queryClient.invalidateQueries({ queryKey: queryKeys.agents.keys(agentId) });
     },
+    onError: (err) => {
+      const message = err instanceof Error ? err.message : "Failed to create API key.";
+      pushToast({ title: "Could not create API key", body: message, tone: "error" });
+    },
   });
 
   const revokeKey = useMutation({
     mutationFn: (keyId: string) => agentsApi.revokeKey(agentId, keyId, companyId),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.agents.keys(agentId) });
+    },
+    onError: (err) => {
+      const message = err instanceof Error ? err.message : "Failed to revoke API key.";
+      pushToast({ title: "Could not revoke API key", body: message, tone: "error" });
     },
   });
 
@@ -4267,25 +4305,50 @@ export function KeysTab({ agentId, companyId }: { agentId: string; companyId?: s
         <p className="text-xs text-muted-foreground">
           API keys allow this agent to authenticate calls to the Paperclip server.
         </p>
+        {keyCreationBlockedReason && (
+          <div className={`flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs ${uiStyle("border-amber-300/60 bg-amber-50 text-amber-900 dark:border-amber-400/40 dark:bg-amber-950/30 dark:text-amber-200", "border-warning/30 bg-warning-surface text-warning")}`}>
+            <span>{keyCreationBlockedReason}</span>
+            {needsSetup && setupHref && (
+              <Button variant="outline" size="sm" asChild>
+                <Link to={setupHref}>Configure harness</Link>
+              </Button>
+            )}
+          </div>
+        )}
         <div className="flex items-center gap-2">
           <Input
             placeholder="Key name (e.g. production)"
             value={newKeyName}
             onChange={(e) => setNewKeyName(e.target.value)}
             className="h-8 text-sm"
+            disabled={keyCreationBlocked || createKey.isPending}
             onKeyDown={(e) => {
-              if (e.key === "Enter") createKey.mutate();
+              if (e.key === "Enter" && !keyCreationBlocked && !createKey.isPending) {
+                createKey.mutate();
+              }
             }}
           />
           <Button
             size="sm"
-            onClick={() => createKey.mutate()}
-            disabled={createKey.isPending}
+            onClick={() => {
+              if (!keyCreationBlocked && !createKey.isPending) {
+                createKey.mutate();
+              }
+            }}
+            disabled={keyCreationBlocked || createKey.isPending}
           >
             <Plus className="h-3.5 w-3.5 mr-1" />
             Create
           </Button>
         </div>
+        {createKey.error && (
+          <div
+            role="alert"
+            className={`rounded-md border px-3 py-2 text-xs ${uiStyle("border-destructive/40 bg-destructive/5 text-destructive", "border-destructive/30 bg-danger-surface text-destructive")}`}
+          >
+            {createKey.error instanceof Error ? createKey.error.message : "Failed to create API key."}
+          </div>
+        )}
       </div>
 
       {/* Active keys */}
@@ -4300,6 +4363,14 @@ export function KeysTab({ agentId, companyId }: { agentId: string; companyId?: s
           <h3 className="text-xs font-medium text-muted-foreground mb-2">
             Active Keys
           </h3>
+          {revokeKey.error && (
+            <div
+              role="alert"
+              className={`mb-2 rounded-md border px-3 py-2 text-xs ${uiStyle("border-destructive/40 bg-destructive/5 text-destructive", "border-destructive/30 bg-danger-surface text-destructive")}`}
+            >
+              {revokeKey.error instanceof Error ? revokeKey.error.message : "Failed to revoke API key."}
+            </div>
+          )}
           <div className="border border-border rounded-lg divide-y divide-border">
             {activeKeys.map((key: AgentKey) => (
               <div key={key.id} className="flex items-center justify-between px-4 py-2.5">

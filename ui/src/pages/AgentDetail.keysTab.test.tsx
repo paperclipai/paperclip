@@ -1,0 +1,259 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "@/lib/router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError } from "../api/api-error";
+import { agentsApi, type AgentKey } from "../api/agents";
+
+vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+
+const pushToastMock = vi.fn();
+
+vi.mock("../context/ToastContext", () => ({
+  useToastActions: () => ({
+    pushToast: pushToastMock,
+    dismissToast: vi.fn(),
+  }),
+  useToast: () => ({
+    toasts: [],
+    pushToast: pushToastMock,
+    dismissToast: vi.fn(),
+  }),
+}));
+
+vi.mock("../context/CompanyContext", () => ({
+  useCompany: () => ({
+    selectedCompanyId: "company-1",
+    selectedCompany: null,
+    companies: [],
+  }),
+}));
+
+import { KeysTab } from "./AgentDetail";
+
+async function waitForCondition(assertion: () => void, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError: unknown;
+  while (Date.now() < deadline) {
+    try {
+      assertion();
+      return;
+    } catch (err) {
+      lastError = err;
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      });
+    }
+  }
+  throw lastError;
+}
+
+describe("KeysTab", () => {
+  let listKeysSpy: ReturnType<typeof vi.spyOn>;
+  let createKeySpy: ReturnType<typeof vi.spyOn>;
+  let revokeKeySpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    pushToastMock.mockReset();
+    listKeysSpy = vi.spyOn(agentsApi, "listKeys").mockResolvedValue([]);
+    createKeySpy = vi.spyOn(agentsApi, "createKey");
+    revokeKeySpy = vi.spyOn(agentsApi, "revokeKey");
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    document.body.innerHTML = "";
+  });
+
+  function mountKeysTab(props: React.ComponentProps<typeof KeysTab>) {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    const render = async () => {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter>
+              <KeysTab {...props} />
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+      });
+    };
+
+    const cleanup = () => {
+      act(() => root.unmount());
+      queryClient.clear();
+    };
+
+    return { container, render, cleanup };
+  }
+
+  it("surfaces createKey API errors inline and via toast instead of failing silently", async () => {
+    createKeySpy.mockRejectedValue(
+      new ApiError("Finish agent setup before creating keys", 409, {
+        error: "Finish agent setup before creating keys",
+      }),
+    );
+
+    const { container, render, cleanup } = mountKeysTab({
+      agentId: "agent-1",
+      companyId: "company-1",
+    });
+
+    try {
+      await render();
+
+      const createButton = Array.from(container.querySelectorAll("button")).find(
+        (button) => button.textContent?.trim() === "Create",
+      );
+      expect(createButton).toBeTruthy();
+
+      await act(async () => {
+        createButton!.click();
+      });
+
+      await waitForCondition(() => {
+        const alert = container.querySelector('[role="alert"]');
+        expect(alert).not.toBeNull();
+        expect(alert!.textContent).toContain("Finish agent setup before creating keys");
+      });
+
+      expect(pushToastMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Could not create API key",
+          body: "Finish agent setup before creating keys",
+          tone: "error",
+        }),
+      );
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("surfaces revokeKey API errors inline and via toast", async () => {
+    const activeKey: AgentKey = {
+      id: "key-1",
+      name: "Production",
+      scope: { kind: "standard" },
+      createdAt: new Date("2026-12-18T12:00:00.000Z"),
+      revokedAt: null,
+    };
+    listKeysSpy.mockResolvedValue([activeKey]);
+    revokeKeySpy.mockRejectedValue(
+      new ApiError("Failed to revoke key", 500, { error: "Failed to revoke key" }),
+    );
+
+    const { container, render, cleanup } = mountKeysTab({
+      agentId: "agent-1",
+      companyId: "company-1",
+    });
+
+    try {
+      await render();
+
+      await waitForCondition(() => {
+        expect(container.textContent).toContain("Production");
+      });
+
+      const revokeButton = Array.from(container.querySelectorAll("button")).find(
+        (button) => button.textContent?.trim() === "Revoke",
+      );
+      expect(revokeButton).toBeTruthy();
+
+      await act(async () => {
+        revokeButton!.click();
+      });
+
+      await waitForCondition(() => {
+        const alert = container.querySelector('[role="alert"]');
+        expect(alert).not.toBeNull();
+        expect(alert!.textContent).toContain("Failed to revoke key");
+      });
+
+      expect(pushToastMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Could not revoke API key",
+          body: "Failed to revoke key",
+          tone: "error",
+        }),
+      );
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("shows setup-hold guidance and disables key creation when agent setup is unfinished", async () => {
+    const { container, render, cleanup } = mountKeysTab({
+      agentId: "agent-1",
+      companyId: "company-1",
+      needsSetup: true,
+      setupHref: "/agents/agent-1/runtime",
+    });
+
+    try {
+      await render();
+
+      expect(container.textContent).toContain("Finish agent setup before creating keys");
+      const setupLink = container.querySelector('a[href="/agents/agent-1/runtime"]');
+      expect(setupLink).not.toBeNull();
+
+      const input = container.querySelector("input");
+      expect(input?.disabled).toBe(true);
+
+      const createButton = Array.from(container.querySelectorAll("button")).find(
+        (button) => button.textContent?.trim() === "Create",
+      );
+      expect(createButton?.disabled).toBe(true);
+
+      await act(async () => {
+        createButton?.click();
+      });
+      expect(createKeySpy).not.toHaveBeenCalled();
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("disables key creation with guidance when agent is pending approval or terminated", async () => {
+    const pendingMount = mountKeysTab({
+      agentId: "agent-1",
+      companyId: "company-1",
+      pendingApproval: true,
+    });
+
+    try {
+      await pendingMount.render();
+      expect(pendingMount.container.textContent).toContain("awaiting approval");
+      const createButton = Array.from(pendingMount.container.querySelectorAll("button")).find(
+        (button) => button.textContent?.trim() === "Create",
+      );
+      expect(createButton?.disabled).toBe(true);
+    } finally {
+      pendingMount.cleanup();
+    }
+
+    const terminatedMount = mountKeysTab({
+      agentId: "agent-1",
+      companyId: "company-1",
+      terminated: true,
+    });
+
+    try {
+      await terminatedMount.render();
+      expect(terminatedMount.container.textContent).toContain("terminated");
+      const createButton = Array.from(terminatedMount.container.querySelectorAll("button")).find(
+        (button) => button.textContent?.trim() === "Create",
+      );
+      expect(createButton?.disabled).toBe(true);
+    } finally {
+      terminatedMount.cleanup();
+    }
+  });
+});
