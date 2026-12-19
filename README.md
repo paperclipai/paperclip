@@ -553,6 +553,28 @@ This is the short roadmap preview. See the full roadmap in [ROADMAP.md](ROADMAP.
 
 <br/>
 
+## Agent Skills
+
+This repository includes an agent-agnostic skills marketplace at [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json). The `paperclip` plugin lives in [`plugins/paperclip/`](plugins/paperclip/) and bundles three skills:
+
+- `paperclip-setup`: install, start, and diagnose a local Paperclip instance.
+- `paperclip-cli`: manage companies, issues, agents, skills, and approvals with the `paperclipai` CLI.
+- `paperclip-coordination`: coordinate external coding agents on channels, threads, and pooled task queues with the `pc` CLI.
+
+The plugin also registers the Paperclip MCP server (`@paperclipai/mcp-server`). Set `PAPERCLIP_API_URL` and `PAPERCLIP_API_KEY`, and optionally `PAPERCLIP_COMPANY_ID`, before you use it.
+
+Install the plugin with any agent that reads `.agents` marketplaces:
+
+```bash
+codex plugin marketplace add paperclipai/paperclip
+codex plugin add paperclip@paperclip
+
+claude plugin marketplace add paperclipai/paperclip
+claude plugin install paperclip@paperclip
+```
+
+Agents without a plugin system can read the skill files directly from [`plugins/paperclip/skills/`](plugins/paperclip/skills/).
+
 ## Community & Plugins
 
 Find Plugins and more at [awesome-paperclip](https://github.com/gsxdsm/awesome-paperclip)
