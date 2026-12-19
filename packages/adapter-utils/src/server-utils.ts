@@ -4196,6 +4196,25 @@ export function buildRuntimeMountedSkillSnapshot(
   };
 }
 
+export async function syncPersistentSkillLinks(
+  skillsHome: string,
+  availableEntries: PaperclipSkillEntry[],
+  desiredSkills: string[],
+) {
+  const desired = new Set([...resolveLegacyPaperclipDesiredSkillNames({}, availableEntries), ...desiredSkills]);
+  await fs.mkdir(skillsHome, { recursive: true });
+  const installed = await readInstalledSkillTargets(skillsHome);
+  for (const entry of availableEntries) {
+    if (isPaperclipSkillSourceMissing(entry)) continue;
+    const target = path.join(skillsHome, entry.runtimeName);
+    if (desired.has(entry.key)) {
+      await ensurePaperclipSkillSymlink(entry.source, target);
+    } else if (installed.get(entry.runtimeName)?.targetPath === entry.source) {
+      await fs.unlink(target).catch(() => {});
+    }
+  }
+}
+
 export function buildPersistentSkillSnapshot(
   options: PersistentSkillSnapshotOptions,
 ): AdapterSkillSnapshot {
