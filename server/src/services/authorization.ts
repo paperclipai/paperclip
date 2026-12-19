@@ -871,7 +871,9 @@ function issuePrivacyCondition(actor: AuthorizationActor): SQL<boolean> {
     and exists (select 1 from ${companyMemberships} m where m.company_id = ${issues.companyId}
       and m.principal_type = 'user' and m.principal_id = ${userId} and m.status = 'active'))`, own);
 }
-export async function canActorReadIssuePrivacy(db: Db | DbTransaction, actor: AuthorizationActor, issue: IssuePrivacyRow) {
+export async function canActorReadIssuePrivacy(
+  db: Db | DbTransaction, actor: AuthorizationActor, issue: Pick<IssuePrivacyRow, "id" | "companyId">,
+) {
   if (supportsPreparedStatements(db)) {
     const { shape, params } = singleActorPrivacyBinding(actor);
     return authorizationCanReadIssuePrivacyStatement(db, shape)

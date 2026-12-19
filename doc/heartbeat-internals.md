@@ -112,6 +112,12 @@ queued task's parent chain by the `(company_id, id)` unique index and stopping
 at the first person-created task (at most 32 levels). It runs only when the
 agent has more than one queued run.
 
+The assigned-work sweep also checks how long the oldest queued run for each
+assignee has waited. After the same age threshold, it can notify the project
+lead, the assignee's manager, or the one company leader. The recipient must be
+able to read the task. A pending or delivered notice uses one durable wake key
+per run. The notice leaves the queue order and replacement rules in place.
+
 ## Run history authorization reads
 
 Run history reuses the authorization service's batch read API for distinct task
