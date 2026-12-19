@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFile } from "node:child_process";
+import { createReadStream } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { Readable } from "node:stream";
+import { buffer } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { transform } from "esbuild";
@@ -238,6 +240,35 @@ describe("on-demand agent avatars", () => {
     const png = await pool.render(request);
     expect(await sharp(png).metadata()).toMatchObject({ width: 48, height: 48, format: "png", hasAlpha: true });
   }, 20_000);
+
+  it("deep-imports PAPERCLIP_DARK_AVATAR_BACKGROUND and type CharacterPaletteId together from the agent-appearance subpath instead of the root shared barrel", async () => {
+    const maxSourceBytes = 16 * 1024;
+    const workerUrl = new URL("../services/agent-avatar-worker.ts", import.meta.url);
+    const bytes = await buffer(createReadStream(workerUrl, { end: maxSourceBytes }));
+    expect(bytes.length).toBeLessThanOrEqual(maxSourceBytes);
+    const source = bytes.toString("utf8");
+    expect(source).not.toMatch(/["']@paperclipai\/shared["']/);
+    expect(source).toMatch(/import\s*\{[^}]*\bPAPERCLIP_DARK_AVATAR_BACKGROUND\b[^}]*\btype\s+CharacterPaletteId\b[^}]*\}\s*from\s*["']@paperclipai\/shared\/agent-appearance["']/);
+
+    const manifest = JSON.parse(await readFile(new URL("../../../packages/shared/package.json", import.meta.url), "utf8")) as {
+      exports: Record<string, unknown>;
+      publishConfig: { exports: Record<string, unknown> };
+    };
+    // The subpath is not named explicitly; resolution goes through the wildcard.
+    expect(manifest.exports["./*"]).toBe("./src/*.ts");
+    expect(manifest.publishConfig.exports["./*"]).toEqual({ types: "./dist/*.d.ts", import: "./dist/*.js" });
+    expect(manifest.exports).not.toHaveProperty("./agent-appearance");
+    expect(manifest.publishConfig.exports).not.toHaveProperty("./agent-appearance");
+
+    const resolved = import.meta.resolve("@paperclipai/shared/agent-appearance");
+    const appearanceBytes = await buffer(createReadStream(new URL(resolved), { end: maxSourceBytes }));
+    expect(appearanceBytes.length).toBeLessThanOrEqual(maxSourceBytes);
+    const appearanceSource = appearanceBytes.toString("utf8");
+    expect(appearanceSource).toContain("export type CharacterPaletteId");
+    expect(appearanceSource).toContain("export const PAPERCLIP_DARK_AVATAR_BACKGROUND");
+    const appearance = await import("@paperclipai/shared/agent-appearance");
+    expect(appearance.PAPERCLIP_DARK_AVATAR_BACKGROUND).toEqual(expect.any(String));
+  });
 
   it("serves angled portraits separately while keeping the default front cache intact", async () => {
     const service = createAgentAvatarService(await storage()); cleanups.push(() => service.close());
