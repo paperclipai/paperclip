@@ -168,4 +168,47 @@ describe("remote agent directory checkpoint locking", () => {
     await expect(fs.stat(copy.executionRoot)).rejects.toMatchObject({ code: "ENOENT" });
     expect((await fs.readdir(path.dirname(copy.localRoot)).catch(() => [])).filter(name => name.startsWith("checkpoint-"))).toEqual([]);
   });
+
+  it("uses a single remote RPC with zero remote cleanup for unchanged warm turns", async () => {
+    const { copies, copy, executionTarget } = await warmRemoteRun();
+    runnerDelay.ms = 200;
+    calls.length = 0;
+    const startedAt = performance.now();
+    const saved = await copies.checkpointWarm({ companyId, runId: copy.runId, target: executionTarget });
+    const elapsedMs = performance.now() - startedAt;
+    expect(saved, JSON.stringify({ code: saved?.errorCode, message: saved?.errorMessage })).toMatchObject({
+      state: "warm_saved",
+      errorCode: null,
+      receipt: { checkpointState: "unchanged" },
+    });
+    console.info(JSON.stringify({
+      metric: "remote_checkpoint_unchanged_fast_path",
+      runnerCalls: calls.length,
+      runnerCallsWhileLocked: calls.filter(call => call.directoryLockHeld).length,
+      elapsedMs: Math.round(elapsedMs),
+    }));
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toEqual({ checkpointScript: true, directoryLockHeld: false });
+    expect((await fs.readdir(path.join(copy.executionRoot, ".paperclip-runtime")).catch(() => [])).filter(name => name.startsWith("checkpoint-"))).toEqual([]);
+    expect((await fs.readdir(path.dirname(copy.localRoot)).catch(() => [])).filter(name => name.startsWith("checkpoint-"))).toEqual([]);
+  });
+
+  it("applies remote deletions and empty directories through the single-RPC inline manifest path", async () => {
+    await fs.writeFile(path.join(root, "obsolete.txt"), "remove me\n");
+    const { copies, copy, executionTarget } = await warmRemoteRun();
+    await fs.rm(path.join(copy.executionRoot, "obsolete.txt"));
+    await fs.mkdir(path.join(copy.executionRoot, "notes"));
+    calls.length = 0;
+    const saved = await copies.checkpointWarm({ companyId, runId: copy.runId, target: executionTarget });
+    expect(saved, JSON.stringify({ code: saved?.errorCode, message: saved?.errorMessage })).toMatchObject({
+      state: "warm_saved",
+      errorCode: null,
+      receipt: { checkpointState: "saved" },
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toEqual({ checkpointScript: true, directoryLockHeld: false });
+    await expect(fs.stat(path.join(root, "obsolete.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect((await fs.stat(path.join(root, "notes"))).isDirectory()).toBe(true);
+    expect((await fs.readdir(path.join(copy.executionRoot, ".paperclip-runtime")).catch(() => [])).filter(name => name.startsWith("checkpoint-"))).toEqual([]);
+  });
 });

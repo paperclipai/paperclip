@@ -225,6 +225,24 @@ const support = await getEmbeddedPostgresTestSupport();
     expect((await f.access.getEffectiveProfilesForAgent(f.company.id, f.agent.id)).allowedTools).toEqual([]);
   });
 
+  it("identifies a missing Buffer sign-in link in the Plugins setup flow", async () => {
+    const f = await setupComposioRouteFixture((id) => Response.json({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        structuredContent: { data: { results: { buffer: { toolkit: "buffer", accounts: [] } } } },
+      },
+    }));
+
+    const response = await request(f.app)
+      .post(`/api/tool-connections/${f.connection.id}/composio/apps/buffer/setup`)
+      .send({ action: "start" });
+
+    expect(response.status).toBe(422);
+    expect(response.body.details).toEqual({ code: "composio_sign_in_link_missing" });
+    expect(f.operations).toEqual([{ name: "buffer", action: "list" }, { name: "buffer", action: "add" }]);
+  });
+
   it("returns 422 and failed telemetry when Composio returns no trusted link or reports a provider error", async () => {
     const missingLink = await setupComposioRouteFixture((id) =>
       Response.json({

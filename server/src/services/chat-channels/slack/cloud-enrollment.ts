@@ -6,11 +6,13 @@ import type { CredentialMutationLeaseGuard } from "../../chat-credential-mutatio
 import type { createChatCredentials } from "../credentials.js";
 import type { InternalSetupState } from "../runtime-types.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
+import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
 import { logger } from "../../../middleware/logger.js";
 import { HttpError } from "../../../errors.js";
 
 import { resolveSlackCloudSigningSecret } from "./cloud-signing-secret.js";
 import { SlackCloudReceiptError } from "./cloud-event.js";
+import { clearWaitingSlackFormPublicationDeadlines } from "./form-owner.js";
 
 type Intent = NonNullable<InternalSetupState["slackCloudIntent"]>;
 class SlackEnrollmentFailure extends Error {
@@ -63,11 +65,14 @@ export async function stageSlackCloudEnrollmentIntent(db: Db, endpointId: string
     publicId: endpoint.publicId, connectionId: endpoint.connectionId, runtimeGeneration: generation, active,
     ...(active ? { appId: appId!, teamId: endpoint.providerAccountId! } : {}), attempts: 0, nextAttemptAt: config && !blocked ? new Date().toISOString() : null,
     ...(blocked ? { failureCode: "instance_replacement_requires_retirement" } : !config ? { failureCode: "connector_configuration_unavailable" } : {}) };
+  const wakePublications = !active || !config || blocked;
   await notifyDeliveryWork(db, DELIVERY_QUEUES.connectionEvents);
+  if (wakePublications) await notifyChatPublicationWork(db);
   await db.update(chatEndpoints).set({
     lastError: config && !blocked ? sql`${chatEndpoints.lastError}` : "Slack Cloud event registration requires attention",
     setup: sql`jsonb_set(${chatEndpoints.setup}, '{slackCloudIntent}', ${JSON.stringify(intent)}::jsonb)` })
     .where(and(eq(chatEndpoints.id, endpointId), eq(chatEndpoints.companyId, endpoint.companyId)));
+  if (wakePublications) await clearWaitingSlackFormPublicationDeadlines(db, { companyId: endpoint.companyId, id: endpointId });
 }
 
 export async function reconcilePendingSlackCloudEnrollments(db: Db, now: Date): Promise<number | null> {
@@ -163,10 +168,12 @@ export function createSlackCloudEnrollment(db: Db, options: {
       await db.transaction(async tx => {
         await lease.assertOwned(tx);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.connectionEvents);
-        await tx.update(chatEndpoints).set({
+        await notifyChatPublicationWork(tx);
+        const updated = await tx.update(chatEndpoints).set({
           setup: sql`jsonb_set(${chatEndpoints.setup}, '{slackCloudIntent}', ${JSON.stringify({ ...intent, nextAttemptAt: null, failureCode: "intent_authority_changed" })}::jsonb)`,
           lastError: "Slack Cloud event registration requires attention",
-        }).where(and(eq(chatEndpoints.id, endpoint.id), eq(chatEndpoints.companyId, endpoint.companyId), sql`${chatEndpoints.setup}->'slackCloudIntent'->>'id'=${intent.id}`));
+        }).where(and(eq(chatEndpoints.id, endpoint.id), eq(chatEndpoints.companyId, endpoint.companyId), sql`${chatEndpoints.setup}->'slackCloudIntent'->>'id'=${intent.id}`)).returning({ id: chatEndpoints.id });
+        if (updated.length === 1) await clearWaitingSlackFormPublicationDeadlines(tx, { companyId: endpoint.companyId, id: endpoint.id });
         await lease.assertOwned(tx);
       });
       logger.warn({ endpointId, reason: "intent_authority_changed" }, "Slack enrollment responsibility retained");
@@ -179,7 +186,9 @@ export function createSlackCloudEnrollment(db: Db, options: {
         nextAttemptAt: change.attention ? null : new Date(Math.max(Date.now() + Math.min(300_000, 5_000 * 2 ** Math.min(intent.attempts, 6)), change.retryAt ?? 0)).toISOString() } : null;
       const field = intent.active ? "slackCloudEvents" : "slackCloudRetiredGeneration";
       const enrolled = intent.active ? { version: 1, bindingId: change.receipt?.bindingId, runtimeGeneration: intent.runtimeGeneration, teamId: intent.teamId, appId: intent.appId } : intent.runtimeGeneration;
+      const wakePublications = Boolean(change.attention || (change.receipt && (!intent.active || !options.onCommitted)));
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.connectionEvents);
+      if (wakePublications) await notifyChatPublicationWork(tx);
       const updated = await tx.update(chatEndpoints).set({
         lastError: change.attention ? "Slack Cloud event registration requires attention" : change.receipt
           ? sql`case when ${chatEndpoints.lastError} = 'Slack Cloud event registration requires attention' then null else ${chatEndpoints.lastError} end` : sql`${chatEndpoints.lastError}`,
@@ -191,6 +200,7 @@ export function createSlackCloudEnrollment(db: Db, options: {
           sql`coalesce((${chatEndpoints.setup}->>'runtimeGeneration')::integer,0)=${intent.runtimeGeneration}`)).returning({ id: chatEndpoints.id });
       if (updated.length !== 1) throw new Error("Slack configuration changed before event enrollment committed");
       if (change.receipt) await options.onCommitted?.(tx, { endpointId, active: intent.active, subject: intent.subject, instanceId: intent.instanceId, environment: config.environment });
+      if (wakePublications) await clearWaitingSlackFormPublicationDeadlines(tx, { companyId: endpoint.companyId, id: endpointId });
       await lease.assertOwned(tx);
     });
     try {

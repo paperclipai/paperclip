@@ -35,6 +35,7 @@ export interface ExecutionAgentQueue {
   agentName: string;
   /** The agent's concurrency limit (runtimeConfig.heartbeat.maxConcurrentRuns, as enforced). */
   maxConcurrentRuns: number;
+  concurrencyConfigurable?: boolean;
   /** The agent's runs that are running now. */
   runningCount: number;
   /** 1-based place among the agent's queued runs; 1 starts when the next slot frees. */
@@ -143,6 +144,17 @@ export interface ExecutionReconciliation {
 export interface TaskInterruptionPresentation {
   providerFailure?: import("../provider-failure.generated.js").ProviderFailure;
   workspaceFailure?: { message: string };
+  runtimeSecretFailure?: { body: string; nextAction: string };
+  /**
+   * The agent's run configuration (skills, instructions, connected tools, or
+   * launch arguments) exceeded a deterministic runner or provider limit before
+   * work started (`native_run_payload_too_large`). Plain-language copy only;
+   * never raw internal IDs, file paths, or stack traces.
+   */
+  configurationLimitFailure?: {
+    message: string;
+    manageSkills?: boolean;
+  };
   /**
    * A configured workspace setup command exited non-zero before the agent
    * started (`setup_failed`). Bounded and redacted: the step, the configured
@@ -174,6 +186,8 @@ export interface TaskInterruptionPresentation {
   projectAccess?: { agentId: string; projectId: string | null; ready: boolean };
   sourceRunIds: string[];
   observedRunId: string | null;
+  /** Run status when this interruption was projected. Run history can refresh independently. */
+  observedRunStatus?: string;
   /** The saved-work recovery step that must finish before the task continues. */
   recoveryStep?: "checking_previous_run" | "saving_previous_files" | "finishing_recovery";
 }

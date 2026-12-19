@@ -34,6 +34,23 @@ export interface AcpxRecoveryBinding {
   profileSessionKey: string;
 }
 
+export class AcpxRecoveryIdentityMismatch extends Error {
+  readonly code = "ACPX_PERSISTED_SESSION_IDENTITY_MISMATCH";
+
+  constructor(field: string) {
+    super(`ACPX recovery identity does not match the persisted runtime record (${field})`);
+  }
+}
+
+const sessionIdFields = ["acpxRecordId", "backendSessionId", "agentSessionId"] as const;
+type ProviderSessionIds = Pick<AcpxExpectedSessionIdentity, typeof sessionIdFields[number]>;
+
+export function assertAcpxProviderSessionIds(expected: ProviderSessionIds, observed: ProviderSessionIds): void {
+  for (const field of sessionIdFields) {
+    if (expected[field] !== observed[field]) throw new AcpxRecoveryIdentityMismatch(field);
+  }
+}
+
 export interface AcpxIdentityRecord {
   schema: typeof ACPX_IDENTITY_RECORD_SCHEMA;
   normalizedSessionId: string;
@@ -74,6 +91,7 @@ export async function createAcpxRecoveryBinding(input: {
   grokDisableWebSearch?: boolean;
   providerConfigurationDigest?: string;
   homeBinding?: Readonly<Record<string, string>>;
+  expectedRecordId?: string;
   providerPolicy?: { readOnly: boolean; readRoots?: readonly string[]; protectedPaths?: readonly string[] };
 }): Promise<AcpxRecoveryBinding> {
   validateIdentity(input.normalizedSessionId, "normalized session");
@@ -99,7 +117,7 @@ export async function createAcpxRecoveryBinding(input: {
   const harnessStateRoot = input.harnessStateDirectory === undefined
     ? undefined
     : await resolveAcpxHarnessStateRoot(input.harnessStateDirectory, input.normalizedSessionId);
-  const profileDigest = digest(
+  const digestProfile = (homeBinding: typeof input.homeBinding) => digest(
     canonicalJson({
       driverKind: input.profile.driverKind,
       protocolVersion: input.profile.protocolVersion,
@@ -112,7 +130,7 @@ export async function createAcpxRecoveryBinding(input: {
       agentRuntimeVersion: input.profile.agentRuntimeVersion,
       commandDigest: input.profile.commandDigest,
       qualificationModel: input.profile.qualificationModel,
-      ...(input.homeBinding === undefined ? {} : { homeMode: "preconfigured", homeBinding: input.homeBinding }),
+      ...(homeBinding === undefined ? {} : { homeMode: "preconfigured", homeBinding }),
       reportedModelId: input.profile.reportedModelId,
       permissionPolicy: input.profile.permissionPolicy,
       ...(input.providerConfigurationDigest === undefined ? {} : { providerConfigurationDigest: input.providerConfigurationDigest }),
@@ -123,7 +141,7 @@ export async function createAcpxRecoveryBinding(input: {
       } }),
     }),
   );
-  const profileSessionKey = digest(
+  const sessionKey = (profileDigest: string) => digest(
     canonicalJson({
       normalizedSessionId: input.normalizedSessionId,
       workspacePath,
@@ -138,6 +156,22 @@ export async function createAcpxRecoveryBinding(input: {
       ...(grokDisableWebSearch === undefined ? {} : { grokDisableWebSearch }),
     }),
   ).replace("sha256:", "paperclip-");
+  const home = input.homeBinding;
+  const { XDG_CACHE_HOME: configuredCache, ...durableHome } = home ?? {};
+  let profileDigest = digestProfile(home === undefined ? undefined : durableHome);
+  let profileSessionKey = sessionKey(profileDigest);
+  if (home?.HOME && input.expectedRecordId && profileSessionKey !== input.expectedRecordId) {
+    // Old records hashed the cache path. Reopen one only when its entire key matches.
+    for (const cache of new Set([configuredCache, join(home.HOME, ".cache")])) {
+      if (cache === undefined) continue;
+      const legacyDigest = digestProfile({ ...durableHome, XDG_CACHE_HOME: cache });
+      if (sessionKey(legacyDigest) === input.expectedRecordId) {
+        profileDigest = legacyDigest;
+        profileSessionKey = input.expectedRecordId;
+        break;
+      }
+    }
+  }
   return {
     normalizedSessionId: input.normalizedSessionId,
     workspacePath,
@@ -239,17 +273,14 @@ export function verifyExpectedAcpxIdentity(
     expected.claudeEffort !== binding.claudeEffort ||
     expected.grokEffort !== binding.grokEffort || expected.grokDisableWebSearch !== binding.grokDisableWebSearch
   ) {
-    throw new Error(
-      "ACPX recovery identity conflicts with the immutable session configuration",
-    );
+    throw new AcpxRecoveryIdentityMismatch("immutable session configuration");
   }
   if (persisted === null) return;
 
   const record = parsePersistedRecord(persisted);
+  assertAcpxProviderLifetimeFence(expected.providerLifetimeFenceCandidates, record.providerLifetimeFenceCandidates);
+  assertAcpxProviderSessionIds(expected, record);
   if (
-    record.acpxRecordId !== expected.acpxRecordId ||
-    record.backendSessionId !== expected.backendSessionId ||
-    record.agentSessionId !== expected.agentSessionId ||
     record.normalizedSessionId !== binding.normalizedSessionId ||
     record.profileDigest !== binding.profileDigest ||
     record.workspaceDigest !== binding.workspaceDigest ||
@@ -259,15 +290,9 @@ export function verifyExpectedAcpxIdentity(
     record.mode !== binding.mode ||
     record.piThinkingLevel !== binding.piThinkingLevel ||
     record.claudeEffort !== binding.claudeEffort ||
-    record.grokEffort !== binding.grokEffort || record.grokDisableWebSearch !== binding.grokDisableWebSearch ||
-    !sameFenceCandidates(
-      record.providerLifetimeFenceCandidates,
-      expected.providerLifetimeFenceCandidates,
-    )
+    record.grokEffort !== binding.grokEffort || record.grokDisableWebSearch !== binding.grokDisableWebSearch
   ) {
-    throw new Error(
-      "ACPX recovery identity does not match the persisted runtime record",
-    );
+    throw new AcpxRecoveryIdentityMismatch("session configuration");
   }
 }
 
@@ -369,11 +394,13 @@ function validateFenceCandidates(
   }
 }
 
-function sameFenceCandidates(
-  left: readonly [number, number, number],
-  right: readonly [number, number, number],
-): boolean {
-  return left.every((port, index) => port === right[index]);
+export function assertAcpxProviderLifetimeFence(
+  expected: readonly [number, number, number],
+  observed: readonly [number, number, number],
+): void {
+  if (!expected.every((port, index) => port === observed[index])) {
+    throw new AcpxRecoveryIdentityMismatch("providerLifetimeFenceCandidates");
+  }
 }
 
 async function resolveWorkspace(value: string): Promise<string> {

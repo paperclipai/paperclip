@@ -8,6 +8,7 @@ export interface InboxSourceError {
 
 /** The initial Mine rows and their structural context share one reveal boundary. */
 export interface InboxMineSnapshot {
+  companyId?: string;
   userId: string;
   issues: CompactIssue[];
   contextIssues: CompactIssue[];

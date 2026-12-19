@@ -10,7 +10,7 @@ import {
   type FileHandle,
 } from "node:fs/promises";
 import { createServer, type Server } from "node:net";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import { verifiedRuntimeExecutableHandoff } from "./verified-runtime-executable.js";
 
@@ -56,6 +56,7 @@ interface CredentialHomeLock {
 
 interface QuarantinedCredentialCleanup {
   path: string;
+  additionalCleanupPaths: readonly string[];
   home: string;
   intentPath: string;
   ownerGeneration: CredentialLeaseGeneration;
@@ -180,6 +181,8 @@ export async function stageManagedCodexCredential(input: {
   agentHomeDirectory: string;
   environment?: NodeJS.ProcessEnv;
   sourcePath?: string;
+  /** Extra sibling credential/log paths covered by this lease's durable cleanup intent and crash quarantine. */
+  additionalCleanupPaths?: readonly string[];
   validateDocument?: (bytes: Buffer) => void;
 }): Promise<ManagedCodexCredentialLease> {
   const home = await resolvePrivateAgentHome(input.agentHomeDirectory);
@@ -230,6 +233,7 @@ async function stageClaimedManagedCodexCredential(
   input: {
     environment?: NodeJS.ProcessEnv;
     sourcePath?: string;
+    additionalCleanupPaths?: readonly string[];
     validateDocument?: (bytes: Buffer) => void;
   },
   home: string,
@@ -239,10 +243,12 @@ async function stageClaimedManagedCodexCredential(
   const destination = join(home, "auth.json");
   const stagingPath = join(home, CREDENTIAL_STAGING_FILE);
   const intentPath = join(home, CREDENTIAL_CLEANUP_INTENT);
+  const additionalCleanupPaths = [...(input.additionalCleanupPaths ?? [])];
   lock.assertHeld();
   await recoverPersistedCredentialCleanup(
     destination,
     stagingPath,
+    additionalCleanupPaths,
     home,
     intentPath,
   );
@@ -250,7 +256,7 @@ async function stageClaimedManagedCodexCredential(
   // installed credential and the deterministic staging pathname before every
   // admission, even when a prior cleanup-intent entry was lost with a runner
   // crash. Only after their absence is durable may a new intent be created.
-  await removeCredentialArtifacts([destination, stagingPath], home);
+  await removeCredentialArtifacts([destination, stagingPath, ...additionalCleanupPaths], home);
   const environment = input.environment ?? {};
   const hasApiKey = Boolean(
     environment.CODEX_API_KEY || environment.OPENAI_API_KEY,
@@ -292,6 +298,7 @@ async function stageClaimedManagedCodexCredential(
     await createCredentialCleanupIntent(intentPath, home);
     return credentialLease(
       destination,
+      additionalCleanupPaths,
       home,
       intentPath,
       "api_key",
@@ -317,6 +324,7 @@ async function stageClaimedManagedCodexCredential(
       // intent so later staging must recover both before admission.
       quarantineCredentialCleanup(
         destination,
+        additionalCleanupPaths,
         home,
         intentPath,
         ownerGeneration,
@@ -329,6 +337,7 @@ async function stageClaimedManagedCodexCredential(
   }
   return credentialLease(
     destination,
+    additionalCleanupPaths,
     home,
     intentPath,
     hasInlineJson ? "inline_json" : "managed_file",
@@ -541,6 +550,7 @@ async function closeCredentialLeaseServer(server: Server): Promise<void> {
 }
 function quarantineCredentialCleanup(
   path: string,
+  additionalCleanupPaths: readonly string[],
   home: string,
   intentPath: string,
   ownerGeneration: CredentialLeaseGeneration,
@@ -550,6 +560,7 @@ function quarantineCredentialCleanup(
   if (existing !== undefined) return;
   const cleanup: QuarantinedCredentialCleanup = {
     path,
+    additionalCleanupPaths,
     home,
     intentPath,
     ownerGeneration,
@@ -575,12 +586,16 @@ function startCredentialCleanupRecovery(
         // Never let a stale cleanup callback mutate a successor's credential
         // after kernel ownership has been lost.
         assertCredentialCleanupAuthority(cleanup);
-        await removeReplaceableCredential(cleanup.path);
-        await removeReplaceableCredential(
+        const artifacts = [
+          cleanup.path,
           join(cleanup.home, CREDENTIAL_STAGING_FILE),
-        );
+          ...cleanup.additionalCleanupPaths,
+        ];
+        for (const artifact of artifacts) {
+          await removeReplaceableCredential(artifact);
+        }
         assertCredentialCleanupAuthority(cleanup);
-        await syncDirectory(cleanup.home);
+        await syncDirectoriesForArtifacts(artifacts, cleanup.home);
         assertCredentialCleanupAuthority(cleanup);
         await removeCredentialCleanupIntent(cleanup.intentPath, cleanup.home);
         assertCredentialCleanupAuthority(cleanup);
@@ -641,16 +656,18 @@ async function recoverQuarantinedCredentialCleanup(
 async function recoverPersistedCredentialCleanup(
   path: string,
   stagingPath: string,
+  additionalCleanupPaths: readonly string[],
   home: string,
   intentPath: string,
 ): Promise<void> {
   if (!(await pathExists(intentPath))) return;
-  await removeCredentialArtifacts([path, stagingPath], home);
+  await removeCredentialArtifacts([path, stagingPath, ...additionalCleanupPaths], home);
   await removeCredentialCleanupIntent(intentPath, home);
 }
 
 function credentialLease(
   path: string,
+  additionalCleanupPaths: readonly string[],
   home: string,
   intentPath: string,
   mode: ManagedCodexCredentialMode,
@@ -701,13 +718,14 @@ function credentialLease(
         }
         try {
           lock.assertHeld();
-          await removeCredential(path, home);
+          await removeCredentialArtifacts([path, ...additionalCleanupPaths], home);
           await removeCredentialCleanupIntent(intentPath, home);
           await lock.release();
           closed = true;
         } catch (error) {
           quarantineCredentialCleanup(
             path,
+            additionalCleanupPaths,
             home,
             intentPath,
             ownerGeneration,
@@ -782,7 +800,7 @@ function boundedInlineCredential(value: string): Buffer {
   return bytes;
 }
 
-async function readManagedCredential(sourcePath: string): Promise<Buffer> {
+export async function readManagedCredential(sourcePath: string): Promise<Buffer> {
   let handle: FileHandle;
   try {
     handle = await open(
@@ -925,8 +943,18 @@ async function removeReplaceableCredential(path: string): Promise<void> {
   }
 }
 
-async function removeCredential(path: string, home: string): Promise<void> {
-  await removeCredentialArtifacts([path], home);
+async function syncDirectoriesForArtifacts(
+  paths: readonly string[],
+  home: string,
+): Promise<void> {
+  const dirs = new Set<string>([home]);
+  for (const artifact of paths) {
+    const parent = dirname(artifact);
+    if (parent !== home && await pathExists(parent)) dirs.add(parent);
+  }
+  for (const dir of dirs) {
+    await syncDirectoryDurably(dir);
+  }
 }
 
 async function removeCredentialArtifacts(
@@ -939,7 +967,7 @@ async function removeCredentialArtifacts(
   // Sync even after ENOENT: a previous unlink may have succeeded before its
   // directory sync failed. Never report cleanup or finish preflight while the
   // removal can still be rolled back by a crash.
-  await syncDirectoryDurably(home);
+  await syncDirectoriesForArtifacts(paths, home);
 }
 
 async function syncDirectoryDurably(directory: string): Promise<void> {

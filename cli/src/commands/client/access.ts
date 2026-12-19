@@ -291,15 +291,15 @@ export function registerAccessCommands(program: Command): void {
   addCompanyPut(sidebar, "project-preferences:update", "Update current project sidebar preferences", "sidebar-preferences/me");
   addCompanyList(sidebar, "badges", "Get sidebar badges", "sidebar-badges");
 
-  const inbox = program.command("inbox").description("Board inbox operations");
+  const inbox = program.command("inbox").description("User inbox operations");
   addCompanyList(inbox, "dismissals", "List dismissed inbox items", "inbox-dismissals");
   addCompanyPost(inbox, "dismiss", "Dismiss an inbox item", "inbox-dismissals");
 
-  const boardClaim = program.command("board-claim").description("Board claim token operations");
+  const boardClaim = program.command("board-claim").description("Instance ownership token operations");
   addCommonClientOptions(
     boardClaim
       .command("show")
-      .description("Inspect a board claim token")
+      .description("Inspect a instance ownership token")
       .argument("<token>", "Claim token")
       .action(async (token: string, opts: BaseClientOptions) => {
         try {
@@ -313,7 +313,7 @@ export function registerAccessCommands(program: Command): void {
   addCommonClientOptions(
     boardClaim
       .command("claim")
-      .description("Claim a board claim token")
+      .description("Claim a instance ownership token")
       .argument("<token>", "Claim token")
       .option("--payload-json <json>", "Claim JSON payload", "{}")
       .action(async (token: string, opts: JsonPayloadOptions) => {

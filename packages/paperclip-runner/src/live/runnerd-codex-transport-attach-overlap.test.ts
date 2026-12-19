@@ -1,0 +1,491 @@
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import {
+  createRunnerProviderLaunch,
+  runnerLaunchRequirementsDigest,
+  type PreparedRunnerProviderLaunch,
+  type RunnerProviderLaunchRequirements,
+} from "./runner-provider-launch.js";
+import { createCapabilityRunnerdCodexTransport } from "./runnerd-codex-transport.js";
+import { defaultCapabilityRunnerdBinary, fakeCodex, fakeCodexArgs } from "../../test/support/runnerd-transport.js";
+
+function preparedLaunch(
+  requirements: RunnerProviderLaunchRequirements,
+  root: string,
+  configurationId: string,
+): PreparedRunnerProviderLaunch {
+  return {
+    configurationId,
+    requirementsDigest: runnerLaunchRequirementsDigest(requirements),
+    provider: createRunnerProviderLaunch(requirements, {
+      options: { codexArgs: fakeCodexArgs(root) },
+      root,
+      cwd: root,
+      codexHome: "/guest/.codex",
+      codexCommand: fakeCodex,
+      providerNodeCommand: process.execPath,
+      opencodeProxyPath: "",
+      acpxSidecarPath: "",
+    }),
+  };
+}
+
+function localRunnerLauncher(binary: string) {
+  return (spec: { args: readonly string[]; environment: NodeJS.ProcessEnv }) => {
+    const child = spawn(binary, [...spec.args], { env: spec.environment, stdio: "ignore" });
+    return {
+      child,
+      completion: new Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>((resolveExit, reject) => {
+        child.once("error", reject);
+        child.once("exit", (code, signal) => resolveExit({ code, signal, stdout: "", stderr: "" }));
+      }),
+    };
+  };
+}
+
+describe("runnerd warm attach registration and prepareLaunch overlap", () => {
+  it("overlaps controlPlaneRegistration and prepareLaunch concurrently during warm attachRun", async () => {
+    const root = await mkdtemp(join(tmpdir(), "runnerd-attach-overlap-"));
+    const binary = defaultCapabilityRunnerdBinary();
+    const artifact = {
+      version: "0.3.0",
+      digest: `sha256:${createHash("sha256").update(await readFile(binary)).digest("hex")}`,
+    };
+    const identity = {
+      runnerInstanceId: "attach-overlap-runner",
+      environmentLeaseId: "attach-overlap-lease",
+      runId: "run-1",
+      normalizedSessionId: "attach-overlap-session",
+      turnId: "turn-1",
+      itemId: "item-1",
+    };
+
+    let arrived = 0;
+    let releaseBoth!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      releaseBoth = resolve;
+    });
+    const arrive = async () => {
+      arrived += 1;
+      if (arrived === 2) releaseBoth();
+      await Promise.race([
+        barrier,
+        new Promise<never>((_resolve, reject) =>
+          setTimeout(() => reject(new Error("expected registration and prepareLaunch to overlap concurrently")), 1_500),
+        ),
+      ]);
+    };
+
+    let attachPhase = false;
+    const registered = new WeakSet<object>();
+    const controlPlaneRegistration = vi.fn(async (authority: { start: () => Promise<void> }) => {
+      if (attachPhase) await arrive();
+      if (!registered.has(authority)) {
+        await authority.start();
+        registered.add(authority);
+      }
+      return {
+        release: vi.fn(),
+        checkpoint: vi.fn(),
+      };
+    });
+    const prepareLaunch = vi.fn(async (requirements: RunnerProviderLaunchRequirements) => {
+      if (attachPhase) await arrive();
+      return preparedLaunch(requirements, root, attachPhase ? "cfg-run-2" : "cfg-run-1");
+    });
+
+    const handle = createCapabilityRunnerdCodexTransport({
+      provider: "codex",
+      runnerArtifact: artifact,
+      runnerProcessLauncher: localRunnerLauncher(binary),
+      stateDirectory: root,
+      prpIdentity: identity,
+      controlPlaneRegistration,
+      prepareLaunch,
+    });
+    try {
+      await handle.transport.request("thread/start", { cwd: root, model: "selected-model", dynamicTools: [] });
+      attachPhase = true;
+      await handle.transport.attachRun!({
+        runId: "run-2",
+        turnId: "turn-2",
+        itemId: "item-2",
+      });
+      expect(arrived).toBe(2);
+      expect(controlPlaneRegistration).toHaveBeenCalledTimes(2);
+      expect(prepareLaunch).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(await readFile(join(root, "launch-preparation.json"), "utf8"))).toMatchObject({
+        entries: expect.arrayContaining([
+          expect.objectContaining({
+            prepared: expect.objectContaining({ configurationId: "cfg-run-2" }),
+          }),
+        ]),
+      });
+    } finally {
+      await handle.transport.close().catch(() => undefined);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("releases the acquired control-plane registration if overlapped prepareLaunch fails", async () => {
+    const root = await mkdtemp(join(tmpdir(), "runnerd-attach-overlap-fail-"));
+    const binary = defaultCapabilityRunnerdBinary();
+    const artifact = {
+      version: "0.3.0",
+      digest: `sha256:${createHash("sha256").update(await readFile(binary)).digest("hex")}`,
+    };
+    const identity = {
+      runnerInstanceId: "attach-overlap-fail-runner",
+      environmentLeaseId: "attach-overlap-fail-lease",
+      runId: "run-1",
+      normalizedSessionId: "attach-overlap-fail-session",
+      turnId: "turn-1",
+      itemId: "item-1",
+    };
+
+    let attachPhase = false;
+    const registered = new WeakSet<object>();
+    const attachRelease = vi.fn();
+    const controlPlaneRegistration = vi.fn(async (authority: { start: () => Promise<void> }) => {
+      if (!registered.has(authority)) {
+        await authority.start();
+        registered.add(authority);
+      }
+      return {
+        release: attachPhase ? attachRelease : vi.fn(),
+        checkpoint: vi.fn(),
+      };
+    });
+    const prepareError = new Error("plugin_prepare_launch_failed");
+    const prepareLaunch = vi.fn(async (requirements: RunnerProviderLaunchRequirements) => {
+      if (attachPhase) throw prepareError;
+      return preparedLaunch(requirements, root, "cfg-run-1");
+    });
+
+    const handle = createCapabilityRunnerdCodexTransport({
+      provider: "codex",
+      runnerArtifact: artifact,
+      runnerProcessLauncher: localRunnerLauncher(binary),
+      stateDirectory: root,
+      prpIdentity: identity,
+      controlPlaneRegistration,
+      prepareLaunch,
+    });
+    try {
+      await handle.transport.request("thread/start", { cwd: root, model: "selected-model", dynamicTools: [] });
+      attachPhase = true;
+      await expect(handle.transport.attachRun!({
+        runId: "run-2",
+        turnId: "turn-2",
+        itemId: "item-2",
+      })).rejects.toBe(prepareError);
+      expect(attachRelease).toHaveBeenCalledTimes(1);
+    } finally {
+      await handle.transport.close().catch(() => undefined);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("overlaps runner.attach.readiness with registration concurrently during warm attachRun without prepareLaunch", async () => {
+    const root = await mkdtemp(join(tmpdir(), "runnerd-attach-readiness-reg-"));
+    const binary = defaultCapabilityRunnerdBinary();
+    const artifact = {
+      version: "0.3.0",
+      digest: `sha256:${createHash("sha256").update(await readFile(binary)).digest("hex")}`,
+    };
+    const identity = {
+      runnerInstanceId: "attach-readiness-reg-runner",
+      environmentLeaseId: "attach-readiness-reg-lease",
+      runId: "run-1",
+      normalizedSessionId: "attach-readiness-reg-session",
+      turnId: "turn-1",
+      itemId: "item-1",
+    };
+
+    let arrived = 0;
+    let releaseBoth!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      releaseBoth = resolve;
+    });
+    const arrive = async () => {
+      arrived += 1;
+      if (arrived === 2) releaseBoth();
+      await Promise.race([
+        barrier,
+        new Promise<never>((_resolve, reject) =>
+          setTimeout(() => reject(new Error(`expected readiness and registration to overlap concurrently (arrived=${arrived})`)), 1_500),
+        ),
+      ]);
+    };
+
+    let attachPhase = false;
+    const registered = new WeakSet<object>();
+    const controlPlaneRegistration = vi.fn(async (authority: { start: () => Promise<void> }) => {
+      if (attachPhase) await arrive();
+      if (!registered.has(authority)) {
+        await authority.start();
+        registered.add(authority);
+      }
+      return {
+        release: vi.fn(),
+        checkpoint: vi.fn(),
+      };
+    });
+    const measureOperation = async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
+      if (attachPhase && name === "runner.attach.readiness") await arrive();
+      return fn();
+    };
+
+    const handle = createCapabilityRunnerdCodexTransport({
+      provider: "codex",
+      codexCommand: fakeCodex,
+      codexArgs: fakeCodexArgs(root),
+      runnerBinary: binary,
+      runnerArtifact: artifact,
+      stateDirectory: root,
+      prpIdentity: identity,
+      controlPlaneRegistration,
+      measureOperation,
+    });
+    try {
+      await handle.transport.request("thread/start", { cwd: root, model: "selected-model", dynamicTools: [] });
+      attachPhase = true;
+      await handle.transport.attachRun!({
+        runId: "run-2",
+        turnId: "turn-2",
+        itemId: "item-2",
+      });
+      expect(arrived).toBe(2);
+    } finally {
+      await handle.transport.close().catch(() => undefined);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails fast and releases the acquired control-plane registration if overlapped runner.attach.readiness fails", async () => {
+    const root = await mkdtemp(join(tmpdir(), "runnerd-attach-readiness-fail-"));
+    const binary = defaultCapabilityRunnerdBinary();
+    const artifact = {
+      version: "0.3.0",
+      digest: `sha256:${createHash("sha256").update(await readFile(binary)).digest("hex")}`,
+    };
+    const identity = {
+      runnerInstanceId: "attach-readiness-fail-runner",
+      environmentLeaseId: "attach-readiness-fail-lease",
+      runId: "run-1",
+      normalizedSessionId: "attach-readiness-fail-session",
+      turnId: "turn-1",
+      itemId: "item-1",
+    };
+
+    let attachPhase = false;
+    const registered = new WeakSet<object>();
+    const attachRelease = vi.fn();
+    const controlPlaneRegistration = vi.fn(async (authority: { start: () => Promise<void> }) => {
+      if (!registered.has(authority)) {
+        await authority.start();
+        registered.add(authority);
+      }
+      return {
+        release: attachPhase ? attachRelease : vi.fn(),
+        checkpoint: vi.fn(),
+      };
+    });
+    const readinessError = new Error("attach_readiness_failed");
+    const measureOperation = async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
+      if (attachPhase && name === "runner.attach.readiness") throw readinessError;
+      return fn();
+    };
+
+    const handle = createCapabilityRunnerdCodexTransport({
+      provider: "codex",
+      codexCommand: fakeCodex,
+      codexArgs: fakeCodexArgs(root),
+      runnerBinary: binary,
+      runnerArtifact: artifact,
+      stateDirectory: root,
+      prpIdentity: identity,
+      controlPlaneRegistration,
+      measureOperation,
+    });
+    try {
+      await handle.transport.request("thread/start", { cwd: root, model: "selected-model", dynamicTools: [] });
+      attachPhase = true;
+      await expect(handle.transport.attachRun!({
+        runId: "run-2",
+        turnId: "turn-2",
+        itemId: "item-2",
+      })).rejects.toBe(readinessError);
+      await vi.waitFor(() => expect(attachRelease).toHaveBeenCalledTimes(1), { timeout: 1_000 });
+    } finally {
+      await handle.transport.close().catch(() => undefined);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("prefetches endpoint on adopted open, avoids immediate isAlive probes on quick warm attach, and still detects adopted runner exits on stalled waits", async () => {
+    const root = await mkdtemp(join(tmpdir(), "runnerd-adopted-probe-"));
+    const binary = defaultCapabilityRunnerdBinary();
+    const artifact = {
+      version: "0.3.0",
+      digest: `sha256:${createHash("sha256").update(await readFile(binary)).digest("hex")}`,
+    };
+    const identity = {
+      runnerInstanceId: "adopted-probe-runner",
+      environmentLeaseId: "adopted-probe-lease",
+      runId: "run-1",
+      normalizedSessionId: "adopted-probe-session",
+      turnId: "turn-1",
+      itemId: "item-1",
+    };
+
+    let sharedPort: number | undefined;
+    const firstRegistration = vi.fn(async (authority: { start: (port?: number) => Promise<void>; connectUrl: string }) => {
+      await authority.start(sharedPort);
+      sharedPort = Number(new URL(authority.connectUrl).port);
+      return {
+        release: vi.fn(),
+        checkpoint: vi.fn(),
+      };
+    });
+
+    let runnerPid: number | null = null;
+    const first = createCapabilityRunnerdCodexTransport({
+      provider: "codex",
+      codexCommand: fakeCodex,
+      codexArgs: fakeCodexArgs(root),
+      runnerBinary: binary,
+      runnerArtifact: artifact,
+      stateDirectory: root,
+      prpIdentity: identity,
+      controlPlaneRegistration: firstRegistration,
+    });
+    let adopted: ReturnType<typeof createCapabilityRunnerdCodexTransport> | null = null;
+    try {
+      const opened = await first.transport.request("thread/start", { cwd: root, model: "selected-model", dynamicTools: [] }) as {
+        thread: { id: string; sessionId: string };
+      };
+      runnerPid = first.evidence().runnerPid;
+      expect(runnerPid).toEqual(expect.any(Number));
+      const startedAt = first.transport.processInfo!().startedAt;
+      await first.detachControllerForRestart();
+
+      const callOrder: string[] = [];
+      let simulateExited = false;
+      let slowIsAlive = false;
+      let activationWaitDurationMs = 0;
+      const isAlive = vi.fn(async () => {
+        if (slowIsAlive) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 400));
+        }
+        if (simulateExited) return false;
+        try {
+          process.kill(runnerPid!, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      const registered = new WeakSet<object>();
+      const prefetchEndpoint = vi.fn(() => {
+        callOrder.push("prefetchEndpoint");
+      });
+      const controlPlaneRegistration = vi.fn(async (authority: { start: (port?: number) => Promise<void> }) => {
+        if (!registered.has(authority)) {
+          await authority.start(sharedPort);
+          registered.add(authority);
+        }
+        return {
+          prefetchEndpoint,
+          activate: vi.fn(async () => {
+            callOrder.push("activate");
+          }),
+          release: vi.fn(),
+          checkpoint: vi.fn(),
+        };
+      });
+
+      adopted = createCapabilityRunnerdCodexTransport({
+        provider: "codex",
+        codexCommand: fakeCodex,
+        codexArgs: fakeCodexArgs(root),
+        runnerBinary: binary,
+        runnerArtifact: artifact,
+        stateDirectory: root,
+        prpIdentity: identity,
+        resumeProviderSession: {
+          driverSessionId: opened.thread.id,
+          providerSessionId: opened.thread.sessionId,
+        },
+        controlPlaneRegistration,
+        measureOperation: async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
+          if (name === "runner.attach.activation_wait") {
+            const startedAtMs = Date.now();
+            try {
+              return await fn();
+            } finally {
+              activationWaitDurationMs = Date.now() - startedAtMs;
+            }
+          }
+          return fn();
+        },
+        adoptExistingRunner: {
+          pid: runnerPid!,
+          processGroupId: runnerPid,
+          startedAt,
+          isAlive,
+          signal: (sig: NodeJS.Signals) => {
+            try {
+              process.kill(runnerPid!, sig);
+              return true;
+            } catch {
+              return false;
+            }
+          },
+        },
+      });
+
+      await adopted.transport.request("thread/read", {});
+      expect(prefetchEndpoint).toHaveBeenCalledTimes(1);
+      expect(callOrder.slice(0, 2)).toEqual(["prefetchEndpoint", "activate"]);
+
+      // Quick warm attach activation_wait must not block on a slow (400ms) remote isAlive() RPC.
+      slowIsAlive = true;
+      await adopted.transport.attachRun!({
+        runId: "run-2",
+        turnId: "turn-2",
+        itemId: "item-2",
+      });
+      slowIsAlive = false;
+      expect(activationWaitDurationMs).toBeLessThan(250);
+
+      // A stalled wait when the adopted runner exits must still probe isAlive() and fail closed.
+      isAlive.mockClear();
+      simulateExited = true;
+      process.kill(runnerPid!, "SIGKILL");
+      await expect(
+        adopted.transport.attachRun!({
+          runId: "run-3",
+          turnId: "turn-3",
+          itemId: "item-3",
+        }),
+      ).rejects.toThrow(/runner_exited|exited|closed|pending/);
+      expect(isAlive).toHaveBeenCalled();
+    } finally {
+      await adopted?.transport.close().catch(() => undefined);
+      await first.transport.close().catch(() => undefined);
+      if (runnerPid !== null) {
+        try {
+          process.kill(runnerPid, "SIGKILL");
+        } catch {
+          // already exited
+        }
+      }
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});

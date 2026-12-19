@@ -515,12 +515,11 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     await f.db.update(environmentLeases).set({ metadata: { remoteExecutionTermination: {
       schema: "paperclip.remote-termination.v1", companyId: f.companyId, runId: f.runId, leaseId, provider: "daytona",
       providerLeaseId, state: "destroyed", confirmedAt: confirmedAt.toISOString() },
-      runnerTaskSourceConsumer: { leaseId: consumerLeaseId, runId: consumerRunId, accountIdentity: "owned-fixture-account", identity } } })
+      portableTaskSuccessor: { targetLeaseId: consumerLeaseId, sourceLeaseId: leaseId, operation: { identity } } } })
       .where(eq(environmentLeases.id, leaseId));
     await f.db.insert(environmentLeases).values({ id: consumerLeaseId, companyId: f.companyId, heartbeatRunId: consumerRunId,
-      issueId: f.issueId, provider: "daytona", providerLeaseId: randomUUID(), status: "active", metadata: { runnerTaskSourceRecovery: {
-        schema: "paperclip.runner.source-recovery.v1", sourceLeaseId: leaseId, consumerLeaseId, consumerRunId,
-        accountIdentity: "owned-fixture-account", controllerBootId: f.owner.bootId, controllerGeneration: 1, identity } } });
+      issueId: f.issueId, provider: "daytona", providerLeaseId: randomUUID(), status: "active", metadata: { portableTaskOwnershipReady: true,
+        portableTaskPredecessor: { targetLeaseId: consumerLeaseId, sourceLeaseId: leaseId, operation: { identity } } } });
     const lateCheckpoint = { ...checkpoint, reset: false, changedRecords: new Map([["cursor", checkpoint.records.get("cursor")!]]), removedRecords: [] };
     await expect(nativeRunnerCheckpointWriter(f.db, { ...f.owner, authorityRunId: consumerRunId, generation: 1,
       leaseOwner: "late-source-consumer" })(lateCheckpoint)).rejects.toThrow("native_runner_checkpoint_retired");
@@ -549,6 +548,23 @@ describeEmbeddedPostgres("durable native provider backups", () => {
       .toEqual({ retained: "original checkpoint" });
     expect(await f.db.select().from(nativeProviderArtifactReferences).where(eq(nativeProviderArtifactReferences.runId, f.runId))).toHaveLength(1);
   });
+  it.each(["missing", "damaged"] as const)("replaces a local backup with a %s file only after the stored copy is complete", async fault => {
+    const f = await fixture(), request = { ...f, backupRoot: join(f.home, "failover-backups") };
+    await persistNativeHarnessBackup(f);
+    const state = join(f.root, "runner", "runner-state.json"), saved = await readFile(state, "utf8");
+    if (fault === "missing") await fs.rm(state); else await writeFile(state, "damaged");
+    const local = () => readFile(state, "utf8").catch(() => "missing");
+    expect(await restoreDurableNativeHarnessBackup(request)).toBe(true);
+    expect(await local()).toBe(fault);
+    const get = vi.spyOn(f.storage, "getObject").mockRejectedValue(new Error("storage unavailable"));
+    await expect(restoreDurableNativeHarnessBackup({ ...request, replaceLocal: true })).rejects.toThrow("storage unavailable");
+    expect(await local()).toBe(fault);
+    expect(await readFile(join(f.root, "manifest.json"), "utf8")).toContain("native-harness-backup");
+    get.mockRestore();
+    expect(await restoreDurableNativeHarnessBackup({ ...request, replaceLocal: true })).toBe(true);
+    expect(await local()).toBe(saved);
+  });
+
   it("keeps the last published backup when object storage fails", async () => {
     const f = await fixture(); await persistNativeHarnessBackup(f);
     const [before] = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));

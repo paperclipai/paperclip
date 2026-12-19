@@ -110,12 +110,23 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
   return withDedicatedDbConnection(db, connection => connection.transaction(async transaction => {
     const scope: SourceLockScope = { db, companyId: input.companyId, transaction, keys: new Set<string>(), active: true };
     try {
+      let idleTimeoutMs: number;
       if (wait) {
         await acquireQueuedSourceLocks(db, transaction, keys, wait);
         for (const key of keys) scope.keys.add(key);
-      } else await acquire(scope, tryOnly);
-      const rows = await transaction.execute(sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`);
-      return await withWorkspaceLockKeepalive(transaction, Number(rows[0]?.idle_timeout_ms),
+        const rows = await transaction.execute(sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`);
+        idleTimeoutMs = Number(rows[0]?.idle_timeout_ms);
+      } else if (!tryOnly && keys.length === 1) {
+        const rows = await transaction.execute(sql`select pg_advisory_xact_lock(hashtextextended(${keys[0]!}, 0)),
+          (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms`);
+        scope.keys.add(keys[0]!);
+        idleTimeoutMs = Number(rows[0]?.idle_timeout_ms);
+      } else {
+        await acquire(scope, tryOnly);
+        const rows = await transaction.execute(sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`);
+        idleTimeoutMs = Number(rows[0]?.idle_timeout_ms);
+      }
+      return await withWorkspaceLockKeepalive(transaction, idleTimeoutMs,
         () => sourceLocks.run(scope, () => action(transaction)));
     } finally {
       scope.active = false;

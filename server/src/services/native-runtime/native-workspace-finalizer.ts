@@ -2,9 +2,10 @@ import { classifyNativeWorkspaceFailure } from "./native-workspace-failure.js";
 import { readRemoteWorkspaceAuthority, saveRemoteWorkspace } from "../remote-workspaces.js";
 import { remoteWorkspaceFailureCause } from "../remote-workspace-transport.js";
 import { recordNativeFinalizationFailure } from "./native-run-finalizer.js";
-import { inspectPluginWorkspaceForFinalization } from "./native-plugin-workspace-finalization.js";
+import { inspectPluginWorkspaceForFinalization, isPluginWorkspaceFinalizationError } from "./native-plugin-workspace-finalization.js";
 import { resolvePluginWorkspaceFinalization, type WorkspaceWorkers } from "../plugin-workspaces.js";
 import { restoreNativeWorkspaceBestEffort } from "./native-workspace-best-effort.js";
+import { nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
 import { withNativeWorkspaceFinalizationOwnership, type NativeWorkspaceFinalizationOwnership } from "./native-workspace-finalization-ownership.js";
 import { settleSupersededNativeWorkspaceFinalizations } from "./native-workspace-finalization-supersession.js";
 import { logger } from "../../middleware/logger.js";
@@ -29,6 +30,7 @@ import {
   readNativeWorkspaceSyncReference,
   resumeNativeWorkspaceSync,
 } from "./native-workspace-sync.js";
+import { readNativeReviewAssignmentContext } from "./native-review-participant.js";
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -68,6 +70,9 @@ export async function attemptNativeWorkspaceFinalization(input: {
     companyId: heartbeatRuns.companyId,
     agentId: heartbeatRuns.agentId,
     runtimeMode: heartbeatRuns.runtimeMode,
+    driverKind: heartbeatRuns.driverKind,
+    nativeIssueId: heartbeatRuns.nativeIssueId,
+    contextSnapshot: heartbeatRuns.contextSnapshot,
     runnerProfileJson: heartbeatRuns.runnerProfileJson,
     issueId: nativeRunFinalizations.issueId,
     resultId: nativeRunFinalizations.resultId,
@@ -147,10 +152,16 @@ export async function attemptNativeWorkspaceFinalization(input: {
   const nativeWorkspaceSync = readNativeWorkspaceSyncReference(
     record(bound.runnerProfileJson).nativeWorkspaceSync,
   );
+  const hasNoWorkspace = Boolean(nativeWorkspaceSync && nativeRunHasNoWorkspaceAccess({ ...bound, id: input.runId }));
   const binding = record(persistedInput.binding);
-  const workspaceId = previous?.executionWorkspaceId
-    ?? bound.issueWorkspaceId
-    ?? readString(binding.executionWorkspaceId);
+  const isNativeCompletionReview = readNativeReviewAssignmentContext(bound.contextSnapshot) !== null;
+  const workspaceId = hasNoWorkspace
+    ? null
+    : isNativeCompletionReview
+      ? previous?.executionWorkspaceId ?? readString(binding.executionWorkspaceId)
+      : previous?.executionWorkspaceId
+        ?? bound.issueWorkspaceId
+        ?? readString(binding.executionWorkspaceId);
   const workspace = workspaceId
     ? await input.db.select().from(executionWorkspaces).where(and(
         eq(executionWorkspaces.id, workspaceId),
@@ -190,12 +201,13 @@ export async function attemptNativeWorkspaceFinalization(input: {
       resumedFromOperationId: previous?.id ?? null,
       owningService: "native_workspace_finalizer",
       ...(recordedTaskLease ? { pluginWorkspaceTaskLease: recordedTaskLease } : {}),
-      observation: workspace?.strategyType === "git_worktree"
+      observation: hasNoWorkspace ? "no_workspace_access" : workspace?.strategyType === "git_worktree"
         ? "managed_git_worktree_branch"
         : "workspace_directory",
     },
     run: async () => {
       await ownership.assertHeld();
+      if (hasNoWorkspace) return { status: "succeeded", exitCode: 0, system: "The external run had no workspace files to restore.\n" };
       const remoteAuthority = readRemoteWorkspaceAuthority(workspace?.metadata);
       if (remoteAuthority && workspace) {
         if (!input.environmentRuntime || !remoteAuthority.location) {
@@ -318,7 +330,7 @@ export async function attemptNativeWorkspaceFinalization(input: {
           await ownership.assertHeld();
           const code = classifyNativeWorkspaceFailure(error).code === "workspace_sync_out_unrecoverable"
             ? "workspace_sync_out_unrecoverable" : "workspace_sync_out_failed";
-          return workspaceSyncFailure(code);
+          return workspaceSyncFailure(code, remoteWorkspaceFailureCause(error) ?? undefined);
         }
       }
       let pluginWorkspace: Record<string, unknown> | null;
@@ -334,7 +346,14 @@ export async function attemptNativeWorkspaceFinalization(input: {
         const message = error instanceof Error ? error.message : null;
         const code = message === "plugin_workspace_branch_mismatch" || message === "plugin_workspace_owner_mismatch"
           ? message : "plugin_workspace_inspection_failed";
-        return { status: "failed", exitCode: 1, stderr: `${code}\n` };
+        return {
+          status: "failed",
+          exitCode: 1,
+          stderr: `${code}\n`,
+          ...(isPluginWorkspaceFinalizationError(error)
+            ? { metadata: { pluginWorkspaceFailure: { code: error.code, ...error.details } } }
+            : {}),
+        };
       }
       await ownership.assertHeld();
       if (pluginWorkspace) return { status: "succeeded", exitCode: 0,

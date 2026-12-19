@@ -1,6 +1,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import { agentWakeupRequests, issues } from "@paperclipai/db";
 import type { Db } from "@paperclipai/db";
+import { textAsUuid } from "../database-id-filter.js";
 import type { TrustPresetResolution } from "./trust-preset-resolver.js";
 
 /**
@@ -20,11 +21,12 @@ export async function withHumanDirectedWork(
   // Reassignment cancels the old request records in the assignment transaction.
   // Neither those records nor cancelled executions can lend authority to retries.
   // UNION deduplicates rows so a malformed retry cycle terminates without a cap.
+  const runIssueId = textAsUuid(sql`coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId')`);
   const [issue] = await db.execute<{ id: string }>(sql`
     WITH RECURSIVE current_task AS (
       SELECT i.id, i.conversation_agent_id, i.conversation_user_id, r.id AS run_id
       FROM heartbeat_runs r
-      JOIN issues i ON i.id::text = coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId')
+      JOIN issues i ON i.id = ${runIssueId}
         AND i.company_id = r.company_id AND i.assignee_agent_id = r.agent_id
       WHERE r.id = ${input.runId}::uuid AND r.company_id = ${input.companyId}::uuid
         AND r.agent_id = ${input.agentId}::uuid AND r.status = 'running'
