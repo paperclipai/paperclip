@@ -99,6 +99,19 @@ export function hasExplicitTaskAssignDenial(permissions: unknown): boolean {
   return asRecord(permissions)?.canAssignTasks === false;
 }
 
+export function filterNewStandardAgentDefaultGrantKeys(permissions: unknown): PermissionKey[] {
+  const skipSkillsCreate = asRecord(permissions)?.canCreateSkills === false;
+  const skipTaskAssign = hasExplicitTaskAssignDenial(permissions);
+  if (!skipSkillsCreate && !skipTaskAssign) {
+    return [...NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS];
+  }
+  return NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS.filter((key) => {
+    if (skipSkillsCreate && key === "skills:create") return false;
+    if (skipTaskAssign && (key === "tasks:assign" || key === "tasks:assign_scope")) return false;
+    return true;
+  });
+}
+
 export function normalizeAgentPermissions(
   permissions: unknown,
   options?: { context?: AgentPermissionsContext; role?: string | null },
