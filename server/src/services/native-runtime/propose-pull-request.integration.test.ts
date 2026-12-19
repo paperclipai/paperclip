@@ -22,7 +22,7 @@ import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres
 import { resolveGitHubOperationCredentials, resolveGitHubPullRequestProposalCredentials } from "../github-operation-credentials.js";
 import { buildLowTrustSourceTrust } from "../source-trust.js";
 import { workProductService } from "../work-products.js";
-import { verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
+import { nativePullRequestCompletionReferences, verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { LOW_TRUST_PR_LABEL } from "./propose-pull-request-safety.js";
 import {
@@ -661,5 +661,64 @@ describe("controller-mediated propose_pull_request integration", () => {
       }),
     ).rejects.toThrow();
     expect(publisher).not.toHaveBeenCalled();
+  });
+
+  it("allows a follow-up low-trust run to complete using a Draft PR proposed by an earlier run on the same issue", async () => {
+    const scenario = await seedLowTrustScenario();
+    await writeFile(path.join(scenario.workspace.dir, "src/index.ts"), "export const answer = 77;\n");
+
+    const publisher = vi.fn<DraftPullRequestPublisher>(async (req) => ({
+      number: 55,
+      url: "https://github.com/acme/widget/pull/55",
+      headRef: req.branchName,
+      baseRef: req.baseBranch,
+      draft: true,
+      commitSha: "f".repeat(40),
+      labelApplied: true,
+    }));
+
+    const firstAuthority = new PaperclipRunnerToolAuthority(db, {
+      companyId: scenario.companyId,
+      issueId: scenario.issueId,
+      runId: scenario.runId,
+      agentId: scenario.agentId,
+      workspaceRoot: scenario.workspace.dir,
+      executionTargetKind: "local",
+      publishDraftPullRequest: publisher,
+    });
+    const proposed = (await firstAuthority.execute({
+      callId: "call-earlier-run",
+      tool: PROPOSE_PULL_REQUEST,
+      arguments: {
+        title: "Earlier run proposal",
+        body: "Proposed before follow-up run",
+        branchSlug: "earlier-run",
+      },
+    })) as { workProductRef: string };
+
+    const [earlierRun] = await db
+      .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, scenario.runId))
+      .limit(1);
+    const followUpRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: followUpRunId,
+      companyId: scenario.companyId,
+      agentId: scenario.agentId,
+      invocationSource: "assignment",
+      status: "running",
+      runtimeMode: "native",
+      nativeIssueId: scenario.issueId,
+      contextSnapshot: earlierRun!.contextSnapshot,
+    });
+    await db.update(issues).set({ executionRunId: followUpRunId }).where(eq(issues.id, scenario.issueId));
+
+    const followUpRefs = await nativePullRequestCompletionReferences(
+      db,
+      { companyId: scenario.companyId, issueId: scenario.issueId, runId: followUpRunId },
+      { artifacts: [{ kind: "pull_request", ref: proposed.workProductRef }] },
+    );
+    expect(followUpRefs).toEqual([]);
   });
 });

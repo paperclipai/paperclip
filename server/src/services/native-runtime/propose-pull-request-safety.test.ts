@@ -458,6 +458,25 @@ describe("propose-pull-request safety gate and trust policy", () => {
         "Could not resolve base branch",
       );
 
+      await writeFile(path.join(repoDir, "huge.txt"), `${"x".repeat(400_000)}\n`);
+      await expect(extractor({ workspacePath: "repo", baseBranch: "main" })).rejects.toThrow(
+        "maximum capture size",
+      );
+      await rm(path.join(repoDir, "huge.txt"));
+
+      const oversizedStdoutExtractor = createRemoteGitPatchExtractor(tmp, {
+        execute: async () => ({
+          exitCode: 0,
+          stdout: `BASE_SHA=${"a".repeat(40)}\nPATCH=${"A".repeat(1_500_000)}\n`,
+          stderr: "",
+          signal: null,
+          timedOut: false,
+        }),
+      });
+      await expect(oversizedStdoutExtractor({ workspacePath: "repo", baseBranch: "main" })).rejects.toThrow(
+        "maximum capture size",
+      );
+
       const pluginExtractor = createPluginGitPatchExtractor(async (filePath) => {
         expect(filePath).toBe("proposal.patch");
         return Buffer.from(CLEAN_PATCH, "utf8");

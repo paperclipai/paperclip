@@ -1,4 +1,4 @@
-import { and, eq, ne } from "drizzle-orm";
+import { and, eq, inArray, ne } from "drizzle-orm";
 import { agents, heartbeatRuns, issues, issueWorkProducts, nativeRunFinalizations, nativeRunResults, projects, type Db } from "@paperclipai/db";
 import { isConversation } from "../agent-conversations.js";
 import { createPullRequestMergeStateResolver, extractGitHubPullRequestReferences } from "../github-pull-request-merge.js";
@@ -100,6 +100,7 @@ export async function nativePullRequestCompletionReferences(db: Db, binding: Bin
     status: issueWorkProducts.status,
     metadata: issueWorkProducts.metadata,
     sourceTrust: issueWorkProducts.sourceTrust,
+    createdByRunId: issueWorkProducts.createdByRunId,
   }).from(issueWorkProducts)
     .where(and(eq(issueWorkProducts.companyId, binding.companyId), eq(issueWorkProducts.issueId, binding.issueId),
       eq(issueWorkProducts.type, "pull_request"), ne(issueWorkProducts.status, "archived"))).limit(21);
@@ -107,6 +108,43 @@ export async function nativePullRequestCompletionReferences(db: Db, binding: Bin
   if (products.length > 20) throw new NativePullRequestCompletionError("Too many pull request deliverables to verify. Keep the task active and verify a bounded delivery scope.");
 
   const verifiedReceipts = extractVerifiedLowTrustProposalReceipts(source.resultJson);
+  const originatingRunIds = Array.from(
+    new Set(
+      products
+        .filter(
+          p =>
+            p.status === "draft" &&
+            typeof p.createdByRunId === "string" &&
+            p.createdByRunId !== binding.runId &&
+            isLowTrustQuarantined(p.sourceTrust as Parameters<typeof isLowTrustQuarantined>[0]),
+        )
+        .map(p => p.createdByRunId!),
+    ),
+  );
+  if (originatingRunIds.length > 0) {
+    const originatingRunsQuery = db.select({
+      resultJson: heartbeatRuns.resultJson,
+    }).from(heartbeatRuns)
+      .where(and(
+        inArray(heartbeatRuns.id, originatingRunIds),
+        eq(heartbeatRuns.companyId, binding.companyId),
+        eq(heartbeatRuns.nativeIssueId, binding.issueId),
+      ));
+    const originatingRuns = await (binding.lockSources
+      ? originatingRunsQuery.for("share", { noWait: true })
+      : originatingRunsQuery);
+    for (const originatingRun of originatingRuns) {
+      const priorReceipts = extractVerifiedLowTrustProposalReceipts(originatingRun.resultJson);
+      for (const wpId of priorReceipts.workProductIds) {
+        verifiedReceipts.workProductIds.add(wpId);
+      }
+      for (const [wpId, prKey] of priorReceipts.prKeysByWorkProductId) {
+        if (!verifiedReceipts.prKeysByWorkProductId.has(wpId)) {
+          verifiedReceipts.prKeysByWorkProductId.set(wpId, prKey);
+        }
+      }
+    }
+  }
   let isLowTrustRun = false;
   if (verifiedReceipts.workProductIds.size > 0 && products.some(p => isLowTrustProposedDraftPullRequestProduct(p, verifiedReceipts))) {
     const [agent] = await db.select({ companyId: agents.companyId, permissions: agents.permissions })

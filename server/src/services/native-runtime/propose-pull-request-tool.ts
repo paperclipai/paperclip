@@ -412,6 +412,9 @@ export async function extractLocalWorkspaceGitPatch(input: {
   }
 }
 
+const MAX_REMOTE_EXTRACT_FIELD_BASE64_CHARS = Math.ceil((MAX_PATCH_CAPTURE_BYTES * 4) / 3) + 16;
+const MAX_REMOTE_EXTRACT_STDOUT_CHARS = MAX_REMOTE_EXTRACT_FIELD_BASE64_CHARS * 3 + 4096;
+
 const REMOTE_EXTRACT_SHELL = [
   "set -eu",
   `export PATH="${SANDBOX_SAFE_PATH}"`,
@@ -420,6 +423,8 @@ const REMOTE_EXTRACT_SHELL = [
   'ROOT=$(cd "$1" && pwd -P)',
   'SUB="$2"',
   'BASE_BRANCH="$3"',
+  'MAX_BYTES="$4"',
+  'LIMIT=$((MAX_BYTES + 1))',
   'REPO_DIR="$ROOT"',
   'if [ -n "$SUB" ]; then',
   '  REPO_DIR=$(cd "$ROOT/$SUB" && pwd -P)',
@@ -444,9 +449,13 @@ const REMOTE_EXTRACT_SHELL = [
   'if [ -n "$IDX" ] && [ -f "$IDX" ]; then cp "$IDX" "$TMPD/index"; fi',
   'export GIT_INDEX_FILE="$TMPD/index"',
   "run_git add -A",
-  'run_git diff --cached --no-ext-diff --no-textconv --numstat -z "$BASE_SHA" > "$TMPD/numstat"',
-  'run_git diff --cached --no-ext-diff --no-textconv --raw -z "$BASE_SHA" > "$TMPD/raw"',
-  'run_git diff --cached --no-ext-diff --no-textconv --full-index "$BASE_SHA" > "$TMPD/patch"',
+  'run_git diff --cached --no-ext-diff --no-textconv --numstat -z "$BASE_SHA" | head -c "$LIMIT" > "$TMPD/numstat"',
+  'run_git diff --cached --no-ext-diff --no-textconv --raw -z "$BASE_SHA" | head -c "$LIMIT" > "$TMPD/raw"',
+  'run_git diff --cached --no-ext-diff --no-textconv --full-index "$BASE_SHA" | head -c "$LIMIT" > "$TMPD/patch"',
+  'for f in "$TMPD/numstat" "$TMPD/raw" "$TMPD/patch"; do',
+  '  SZ=$(wc -c < "$f" | tr -d "[:space:]")',
+  '  if [ "$SZ" -gt "$MAX_BYTES" ]; then echo "patch_too_large" >&2; exit 4; fi',
+  "done",
   'printf "BASE_SHA=%s\\n" "$BASE_SHA"',
   'printf "NUMSTAT=%s\\n" "$(base64 < "$TMPD/numstat" | tr -d "\\r\\n")"',
   'printf "RAW=%s\\n" "$(base64 < "$TMPD/raw" | tr -d "\\r\\n")"',
@@ -464,16 +473,34 @@ export function createRemoteGitPatchExtractor(
     const validatedBase = baseBranch ? validateBaseBranchName(baseBranch) : "";
     const res = await runner.execute({
       command: "/bin/sh",
-      args: ["-c", REMOTE_EXTRACT_SHELL, "paperclip-extract-patch", workspaceRoot, validatedWorkspacePath, validatedBase],
+      args: [
+        "-c",
+        REMOTE_EXTRACT_SHELL,
+        "paperclip-extract-patch",
+        workspaceRoot,
+        validatedWorkspacePath,
+        validatedBase,
+        String(MAX_PATCH_CAPTURE_BYTES),
+      ],
       timeoutMs: GIT_READ_TIMEOUT_MS + 5_000,
     });
     if (res.exitCode !== 0) {
+      if (res.stderr.includes("patch_too_large")) {
+        throw unprocessable(
+          `Proposed diff exceeds the maximum capture size of ${MAX_PATCH_CAPTURE_BYTES} bytes.`,
+        );
+      }
       if (res.stderr.includes("missing_base_branch")) {
         throw unprocessable(
           `Could not resolve base branch "${validatedBase}" in the remote workspace. Fetch or check out "${validatedBase}" before proposing a pull request.`,
         );
       }
       throw unprocessable("Failed to read git diff from remote sandbox workspace.");
+    }
+    if (res.stdout.length > MAX_REMOTE_EXTRACT_STDOUT_CHARS) {
+      throw unprocessable(
+        `Proposed diff output exceeded the maximum capture size of ${MAX_PATCH_CAPTURE_BYTES} bytes.`,
+      );
     }
     const fields = new Map<string, string>();
     for (const line of res.stdout.split(/\r?\n/)) {
@@ -485,9 +512,24 @@ export function createRemoteGitPatchExtractor(
     if (!/^[a-f0-9]{40}$/i.test(baseSha)) {
       throw unprocessable("Remote sandbox could not resolve a valid git base commit.");
     }
-    const numstat = Buffer.from(fields.get("NUMSTAT") ?? "", "base64").toString("utf8");
-    const raw = Buffer.from(fields.get("RAW") ?? "", "base64").toString("utf8");
-    const patch = Buffer.from(fields.get("PATCH") ?? "", "base64").toString("utf8");
+    const decodeField = (name: string): string => {
+      const encoded = fields.get(name) ?? "";
+      if (encoded.length > MAX_REMOTE_EXTRACT_FIELD_BASE64_CHARS) {
+        throw unprocessable(
+          `Proposed diff exceeds the maximum capture size of ${MAX_PATCH_CAPTURE_BYTES} bytes.`,
+        );
+      }
+      const decoded = Buffer.from(encoded, "base64");
+      if (decoded.byteLength > MAX_PATCH_CAPTURE_BYTES) {
+        throw unprocessable(
+          `Proposed diff exceeds the maximum capture size of ${MAX_PATCH_CAPTURE_BYTES} bytes.`,
+        );
+      }
+      return decoded.toString("utf8");
+    };
+    const numstat = decodeField("NUMSTAT");
+    const raw = decodeField("RAW");
+    const patch = decodeField("PATCH");
     return {
       baseSha,
       baseBranch: validatedBase || null,
@@ -871,6 +913,9 @@ export async function finalizePublishedLowTrustPullRequest(
       },
       input.agentId,
     );
+    if (!created) {
+      throw new Error(`Failed to register proposed pull request work product for issue ${input.issueId}.`);
+    }
     workProductId = created.id;
 
     await logActivity(db, {
