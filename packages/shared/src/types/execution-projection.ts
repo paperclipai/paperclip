@@ -144,6 +144,7 @@ export interface ExecutionReconciliation {
 export interface TaskInterruptionPresentation {
   providerFailure?: import("../provider-failure.generated.js").ProviderFailure;
   workspaceFailure?: { message: string };
+  skillFailure?: { message: string; actionUrl: "/skills" };
   runtimeSecretFailure?: { body: string; nextAction: string };
   /**
    * The agent's run configuration (skills, instructions, connected tools, or
@@ -190,4 +191,16 @@ export interface TaskInterruptionPresentation {
   observedRunStatus?: string;
   /** The saved-work recovery step that must finish before the task continues. */
   recoveryStep?: "checking_previous_run" | "saving_previous_files" | "finishing_recovery";
+}
+
+export function describeUnavailableSkill(value: unknown): TaskInterruptionPresentation["skillFailure"] {
+  if (!value || typeof value !== "object" || !("reason" in value) || value.reason !== "skill_unavailable" ||
+      !("actionUrl" in value) || value.actionUrl !== "/skills") return undefined;
+  const slug = "skillKey" in value && typeof value.skillKey === "string" ? value.skillKey.split("/").at(-1) : null;
+  const named = slug && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(slug) &&
+    !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(slug);
+  return {
+    message: named ? `The ${slug} skill isn’t available in this workspace.` : "A required skill isn’t available in this workspace.",
+    actionUrl: value.actionUrl,
+  };
 }

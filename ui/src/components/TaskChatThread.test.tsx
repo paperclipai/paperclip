@@ -2187,6 +2187,24 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(container.textContent).not.toContain("Workspace restore failed");
   });
 
+  it.each(["legacy", "native"] as const)("explains a missing skill on a %s run", (runtimeMode) => {
+    renderThread({
+      comments: [],
+      onAdd: async () => {},
+      issueStatus: "blocked",
+      onRetryFailedRun: vi.fn(),
+      linkedRuns: [{
+        runId: "missing-skill-run", runtimeMode, status: "failed", errorCode: "configuration_incomplete",
+        agentId: "agent-1", agentName: "Worker", adapterType: "claude_local",
+        createdAt: "2026-08-25T18:00:00.000Z", startedAt: null, finishedAt: "2026-08-25T18:00:02.000Z",
+        resultJson: { configurationIncomplete: { reason: "skill_unavailable", skillKey: "worktree-preview", actionUrl: "/skills" } },
+      }],
+    });
+    expect(container.textContent).toContain("Skill unavailable");
+    expect(container.textContent).toContain("The worktree-preview skill isn’t available in this workspace.");
+    expect(container.querySelector('[data-testid="task-chat-run-failed-try-again"]')).toBeNull();
+  });
+
   it("directs a missing starting branch to repair instead of offering an unchanged retry", () => {
     renderThread({
       comments: [],

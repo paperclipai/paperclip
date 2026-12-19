@@ -208,6 +208,7 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
           ? step ? `${step}. ${retryIn}`
             : presentation.setupFailure ? `${presentation.setupFailure.message}. ${retryIn}` : retryIn
           : presentation.retryWait ? presentation.retryWait.message
+          : presentation.skillFailure ? <>{presentation.skillFailure.message} Install it or update the skill reference, then retry.</>
           : presentation.runtimeSecretFailure
             ? <>{presentation.runtimeSecretFailure.body} {presentation.canRetry && presentation.runtimeSecretFailure.nextAction}</>
           : presentation.workspaceFailure
@@ -215,6 +216,9 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
           : presentation.setupFailure
             ? <>Couldn’t set up the task workspace. {presentation.setupFailure.message}. Fix the command in the project’s workspace settings, then retry.</>
             : "Couldn’t finish this attempt. Your message is saved."}</span>
+        {presentation.state === "failed" && !presentation.retryWait && presentation.skillFailure && (
+          <Button size="sm" asChild><Link to={presentation.skillFailure.actionUrl}>Open Skills</Link></Button>
+        )}
         {canRetry && presentation.canRetry && <Button variant="outline" size="sm" className="shrink-0" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </div>
     </div>
