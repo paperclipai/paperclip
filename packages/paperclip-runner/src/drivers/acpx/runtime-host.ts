@@ -550,6 +550,7 @@ export class AcpxRuntimeHost {
     }
     let admissionSucceeded = false;
     let command: VerifiedAcpxCommandLease | null = null;
+    let prefetchedCommand: Promise<VerifiedAcpxCommandLease> | null = null;
     let credential: AcpxProviderLifetimeLease | null = null;
     let toolBridge: RunnerToolBridge | null = null;
     let runtime: AcpxRuntimePort | null = null;
@@ -690,12 +691,31 @@ export class AcpxRuntimeHost {
       if (options.agent !== "antigravity") assertAcpxProfileEnvironment(options.agent, sandbox.launchEnvironment);
       admissionStage = "configuration";
       let launchEnvironment = sandbox.launchEnvironment;
+      const openProviderCommand = () => acquireAbortableAdmissionResource({
+        signal: options.signal,
+        acquire: () => installation.openCommand({ signal: options.signal }),
+        resource: "command",
+        releaseLate: (lateCommand) => lateCommand.close(),
+        reportFailure: (failure) =>
+          dependencies.reportRetainedCleanupFailure(failure),
+      });
       if (options.agent === "antigravity") {
         antigravityStateDirectory = antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
+        // Antigravity's lazy command args only read the state-directory path;
+        // start opening the verified command closure in parallel with mkdir.
+        prefetchedCommand = openProviderCommand();
+        void prefetchedCommand.catch(() => undefined);
         await mkdir(antigravityStateDirectory, { recursive: true, mode: 0o700 });
         if (swarmRoute) {
           launchEnvironment = Object.freeze(antigravitySwarmLaunchEnvironment(launchEnvironment, { agentHomeDirectory: sandbox.agentHomeDirectory }));
         }
+      } else if (options.agent !== "pi") {
+        // Non-Pi agents have already passed environment and lifetime admission
+        // above; overlap verified command open with post-credential setup
+        // (Copilot instruction refresh, Claude/Grok/Kimi skill materialization,
+        // and tool bridge startup).
+        prefetchedCommand = openProviderCommand();
+        void prefetchedCommand.catch(() => undefined);
       }
       // This copy is registered by the authenticated controller for its company,
       // agent and run. Environment/config values cannot widen the grant. Each
@@ -788,14 +808,6 @@ export class AcpxRuntimeHost {
               dependencies.reportRetainedCleanupFailure(failure),
           })
         : Promise.resolve(null);
-      const openProviderCommand = () => acquireAbortableAdmissionResource({
-        signal: options.signal,
-        acquire: () => installation.openCommand({ signal: options.signal }),
-        resource: "command",
-        releaseLate: (lateCommand) => lateCommand.close(),
-        reportFailure: (failure) =>
-          dependencies.reportRetainedCleanupFailure(failure),
-      });
       // Pi verifies signed command bytes at the command boundary before opening
       // any tool bridge; other agents can overlap command open with tool bridge setup.
       await measureBootstrapPhase("acpx.command_and_bridge", async () => {
@@ -806,8 +818,10 @@ export class AcpxRuntimeHost {
           toolBridge = await startBridge();
         } else {
           admissionStage = "command";
+          const commandPromise = prefetchedCommand ?? openProviderCommand();
+          prefetchedCommand = null;
           const [commandResult, toolBridgeResult] = await Promise.allSettled([
-            openProviderCommand(),
+            commandPromise,
             startBridge(),
           ]);
           if (commandResult.status === "fulfilled") command = commandResult.value;
@@ -977,6 +991,27 @@ export class AcpxRuntimeHost {
     } catch (error) {
       error = classifyAcpxProfileError(options.agent, error) ?? error;
       recordAcpxAdmissionFailure(error, admissionStage);
+      if (prefetchedCommand !== null && command === null) {
+        const pending = prefetchedCommand;
+        prefetchedCommand = null;
+        const settled = await Promise.race([
+          pending.then(
+            (lease) => ({ status: "fulfilled" as const, value: lease }),
+            () => ({ status: "rejected" as const }),
+          ),
+          new Promise<{ status: "pending" }>((resolve) => setTimeout(() => resolve({ status: "pending" }), 0)),
+        ]);
+        if (settled.status === "fulfilled") {
+          command = settled.value;
+        } else if (settled.status === "pending") {
+          const lateCleanup = pending.then(
+            (lease) => lease.close().catch((failure) => { dependencies.reportRetainedCleanupFailure(failure); }),
+            () => undefined,
+          );
+          retainRuntimeHostCleanup(lateCleanup);
+          dependencies.retainAdmissionCleanup?.(lateCleanup);
+        }
+      }
       const cleanup = cleanupRuntimeResources(
         runtime,
         toolBridge,

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -571,6 +571,193 @@ describe("runnerd warm attach registration and prepareLaunch overlap", () => {
       expect(isAliveStalled).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("overlaps runner.resume.prepare_provider and runner.resume.registration concurrently during non-adopted resume and emits resume timing spans", async () => {
+    const root = await mkdtemp(join(tmpdir(), "runnerd-resume-overlap-"));
+    const binary = defaultCapabilityRunnerdBinary();
+    const artifact = {
+      version: "0.3.0",
+      digest: `sha256:${createHash("sha256").update(await readFile(binary)).digest("hex")}`,
+    };
+    const identity = {
+      runnerInstanceId: "resume-overlap-runner",
+      environmentLeaseId: "resume-overlap-lease",
+      runId: "run-1",
+      normalizedSessionId: "resume-overlap-session",
+      turnId: "turn-1",
+      itemId: "item-1",
+    };
+
+    const first = createCapabilityRunnerdCodexTransport({
+      provider: "codex",
+      runnerArtifact: artifact,
+      runnerProcessLauncher: localRunnerLauncher(binary),
+      stateDirectory: root,
+      prpIdentity: identity,
+      controlPlaneRegistration: async (authority) => {
+        await authority.start();
+        return { release: vi.fn(), checkpoint: vi.fn() };
+      },
+      prepareLaunch: async (requirements) => preparedLaunch(requirements, root, "cfg-run-1"),
+    });
+    let resumed: ReturnType<typeof createCapabilityRunnerdCodexTransport> | undefined;
+    try {
+      const opened = (await first.transport.request("thread/start", {
+        cwd: root,
+        model: "selected-model",
+        dynamicTools: [],
+      })) as { thread: { id: string; sessionId: string } };
+      await first.transport.close();
+
+      let arrived = 0;
+      let releaseBoth!: () => void;
+      const barrier = new Promise<void>((resolve) => {
+        releaseBoth = resolve;
+      });
+      const arrive = async () => {
+        arrived += 1;
+        if (arrived === 2) releaseBoth();
+        await Promise.race([
+          barrier,
+          new Promise<never>((_resolve, reject) =>
+            setTimeout(() => reject(new Error("expected resume prepareLaunch and controlPlaneRegistration to overlap concurrently")), 1_500),
+          ),
+        ]);
+      };
+
+      const observedResumeSpans: string[] = [];
+      const controlPlaneRegistration = vi.fn(async (authority: { start: () => Promise<void> }) => {
+        await arrive();
+        await authority.start();
+        return {
+          release: vi.fn(),
+          checkpoint: vi.fn(),
+          ready: async () => undefined,
+        };
+      });
+      const prepareLaunch = vi.fn(async (requirements: RunnerProviderLaunchRequirements) => {
+        await arrive();
+        return preparedLaunch(requirements, root, "cfg-run-2");
+      });
+
+      resumed = createCapabilityRunnerdCodexTransport({
+        provider: "codex",
+        runnerArtifact: artifact,
+        runnerProcessLauncher: localRunnerLauncher(binary),
+        stateDirectory: root,
+        readRunnerState: async () => JSON.parse(await readFile(join(root, "runner/runner-state.json"), "utf8")),
+        prepareExternalRunnerState: async () => undefined,
+        archiveExternalRunnerState: async () => {
+          const path = join(root, "runner/runner-state.json");
+          const prior = JSON.parse(await readFile(path, "utf8"));
+          await rename(path, join(root, "prior-runner-state.json"));
+          return prior;
+        },
+        prpIdentity: { ...identity, runId: "run-2", turnId: "turn-2", itemId: "item-2" },
+        resumeProviderSession: {
+          driverSessionId: opened.thread.id,
+          providerSessionId: opened.thread.sessionId,
+        },
+        controlPlaneRegistration,
+        prepareLaunch,
+        measureOperation: async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
+          if (name.startsWith("runner.resume.")) observedResumeSpans.push(name);
+          return fn();
+        },
+      });
+      await resumed.transport.request("thread/read", {});
+      expect(arrived).toBe(2);
+      expect(controlPlaneRegistration).toHaveBeenCalledTimes(1);
+      expect(prepareLaunch).toHaveBeenCalledTimes(1);
+      expect(observedResumeSpans).toEqual(
+        expect.arrayContaining([
+          "runner.resume.prepare_provider",
+          "runner.resume.registration",
+          "runner.resume.activate",
+          "runner.resume.registration_ready",
+          "runner.resume.attach_command",
+          "runner.resume.provider_identity",
+        ]),
+      );
+    } finally {
+      await resumed?.transport.close().catch(() => undefined);
+      await first.transport.close().catch(() => undefined);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("releases the acquired control-plane registration if overlapped prepareLaunch fails during non-adopted resume", async () => {
+    const root = await mkdtemp(join(tmpdir(), "runnerd-resume-overlap-fail-"));
+    const binary = defaultCapabilityRunnerdBinary();
+    const artifact = {
+      version: "0.3.0",
+      digest: `sha256:${createHash("sha256").update(await readFile(binary)).digest("hex")}`,
+    };
+    const identity = {
+      runnerInstanceId: "resume-overlap-fail-runner",
+      environmentLeaseId: "resume-overlap-fail-lease",
+      runId: "run-1",
+      normalizedSessionId: "resume-overlap-fail-session",
+      turnId: "turn-1",
+      itemId: "item-1",
+    };
+
+    const first = createCapabilityRunnerdCodexTransport({
+      provider: "codex",
+      runnerArtifact: artifact,
+      runnerProcessLauncher: localRunnerLauncher(binary),
+      stateDirectory: root,
+      prpIdentity: identity,
+      controlPlaneRegistration: async (authority) => {
+        await authority.start();
+        return { release: vi.fn(), checkpoint: vi.fn() };
+      },
+      prepareLaunch: async (requirements) => preparedLaunch(requirements, root, "cfg-run-1"),
+    });
+    let resumed: ReturnType<typeof createCapabilityRunnerdCodexTransport> | undefined;
+    try {
+      const opened = (await first.transport.request("thread/start", {
+        cwd: root,
+        model: "selected-model",
+        dynamicTools: [],
+      })) as { thread: { id: string; sessionId: string } };
+      await first.transport.close();
+
+      const resumeRelease = vi.fn();
+      resumed = createCapabilityRunnerdCodexTransport({
+        provider: "codex",
+        runnerArtifact: artifact,
+        runnerProcessLauncher: localRunnerLauncher(binary),
+        stateDirectory: root,
+        readRunnerState: async () => JSON.parse(await readFile(join(root, "runner/runner-state.json"), "utf8")),
+        prepareExternalRunnerState: async () => undefined,
+        archiveExternalRunnerState: async () => {
+          const path = join(root, "runner/runner-state.json");
+          const prior = JSON.parse(await readFile(path, "utf8"));
+          await rename(path, join(root, "prior-runner-state.json"));
+          return prior;
+        },
+        prpIdentity: { ...identity, runId: "run-2", turnId: "turn-2", itemId: "item-2" },
+        resumeProviderSession: {
+          driverSessionId: opened.thread.id,
+          providerSessionId: opened.thread.sessionId,
+        },
+        controlPlaneRegistration: async (authority) => {
+          await authority.start();
+          return { release: resumeRelease, checkpoint: vi.fn() };
+        },
+        prepareLaunch: async () => {
+          throw new Error("resume_prepare_launch_rejected");
+        },
+      });
+      await expect(resumed.transport.request("thread/read", {})).rejects.toThrow("resume_prepare_launch_rejected");
+      expect(resumeRelease).toHaveBeenCalledTimes(1);
+    } finally {
+      await resumed?.transport.close().catch(() => undefined);
+      await first.transport.close().catch(() => undefined);
+      await rm(root, { recursive: true, force: true });
     }
   });
 });

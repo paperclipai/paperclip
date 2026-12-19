@@ -3733,7 +3733,13 @@ it.each(["reuse", "large-instructions", "rotated-recovery", "removed-context", "
         await authority.start();
         registered.add(authority);
       }
-      return { release: releaseRoute, checkpoint };
+      return {
+        activate: () => {
+          configuration = authority.store.state.runAttachTemplate;
+        },
+        release: releaseRoute,
+        checkpoint,
+      };
     },
     runnerProcessLauncher: spec => {
       const child = spawn(binary, [...spec.args], { env: spec.environment, stdio: "ignore" });
