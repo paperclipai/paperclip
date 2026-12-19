@@ -556,8 +556,6 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     expect(steerNativeSessionMock.mock.calls).toHaveLength(calls);
   });
 
-  // Sentry PAPERCLIP-BACKEND-6A: a steer request for `/queued-comments/undefined/steer`
-  // reached the run_identity_contexts lookup and failed the uuid cast with a 500.
   it("rejects malformed queued-comment and run references before querying", async () => {
     const seeded = await seedQueue();
     await seedDispatchIdentity(seeded);

@@ -543,8 +543,6 @@ const queuedCommentMutationTargetSchema = z.object({
   queueId: z.string().min(1),
   revision: z.string().min(1),
 });
-// Queued-comment and run references are uuid columns. Reject anything else
-// before it reaches a query, where Postgres would fail the cast with a 500.
 const queuedCommentSteeringTargetSchema =
   queuedCommentMutationTargetSchema.extend({
     targetRunId: z.string().uuid(),

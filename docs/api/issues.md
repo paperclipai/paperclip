@@ -400,6 +400,21 @@ The discard removes the pending comment and its queue linkage. Removing the last
 entry also cancels its queued continuation. A changed queue or a message that is
 already being sent returns `409`; read the queue again before retrying.
 
+`{commentId}` must be the queued comment's UUID from the queue response. The
+board steer, edit and discard routes return `400` with
+`Invalid queued message reference` when it is not a UUID:
+
+```
+POST /api/issues/{issueId}/queued-comments/{commentId}/steer
+PATCH /api/issues/{issueId}/queued-comments/{commentId}
+DELETE /api/issues/{issueId}/queued-comments/{commentId}
+```
+
+The `targetRunId` body field of `POST .../queued-comments/{commentId}/steer` and
+`POST /api/issues/{issueId}/queued-comments/interrupt` must be a run UUID
+(interrupt also accepts `null`). Any other value returns `400` before the queue
+is read or changed.
+
 ## Issue-Thread Interactions
 
 Interactions are structured cards in the issue thread. Agents create them when a teammate needs to choose tasks, answer questions, or confirm a proposal through the UI instead of hidden markdown conventions.
