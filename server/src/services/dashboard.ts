@@ -38,9 +38,13 @@ export function dashboardService(db: Db) {
       const runActivityDays = getRecentUtcDateKeys(now, DASHBOARD_RUN_ACTIVITY_DAYS);
       const runActivityStart = new Date(`${runActivityDays[0]}T00:00:00.000Z`);
 
+      let budgetCountsFailed = false;
       const budgetCountsPromise = budgets.dashboardCounts(companyId).then(
         (value) => ({ status: "fulfilled" as const, value }),
-        (reason: unknown) => ({ status: "rejected" as const, reason }),
+        (reason: unknown) => {
+          budgetCountsFailed = true;
+          return { status: "rejected" as const, reason };
+        },
       );
 
       const readFactories = [
@@ -132,16 +136,18 @@ export function dashboardService(db: Db) {
         }
         if (
           companyResult.status === "fulfilled" &&
-          settled.some(
-            (entry) => entry.status === "rejected" && !isTransientDbConnectionError(entry.reason),
-          )
+          (budgetCountsFailed ||
+            settled.some(
+              (entry) => entry.status === "rejected" && !isTransientDbConnectionError(entry.reason),
+            ))
         ) {
           break;
         }
 
         const retryIndices: number[] = [];
         let hasPoolerLoginFailure = false;
-        for (let index = 0; index < settled.length; index += 1) {
+        const maxRetryIndex = budgetCountsFailed ? 1 : settled.length;
+        for (let index = 0; index < maxRetryIndex; index += 1) {
           const entry = settled[index]!;
           if (entry.status === "rejected" && isTransientDbConnectionError(entry.reason)) {
             retryIndices.push(index);
@@ -159,11 +165,16 @@ export function dashboardService(db: Db) {
         }
         await new Promise((resolve) => setTimeout(resolve, pause));
 
+        const indicesToRetry = budgetCountsFailed
+          ? retryIndices.filter((index) => index === 0)
+          : retryIndices;
+        if (indicesToRetry.length === 0) break;
+
         const retried = await Promise.allSettled(
-          retryIndices.map((index) => readFactories[index]!()),
+          indicesToRetry.map((index) => readFactories[index]!()),
         );
-        for (let i = 0; i < retryIndices.length; i += 1) {
-          settled[retryIndices[i]!] = retried[i]!;
+        for (let i = 0; i < indicesToRetry.length; i += 1) {
+          settled[indicesToRetry[i]!] = retried[i]!;
         }
       }
 

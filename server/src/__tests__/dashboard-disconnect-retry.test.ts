@@ -299,4 +299,37 @@ describe("dashboard read connection recovery", () => {
     expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
   });
 
+  it("skips sibling retries when budget counts already rejected and company succeeded", async () => {
+    const budgetError = disconnected();
+    dashboardCounts.mockRejectedValue(budgetError);
+    const agentError = disconnected();
+    const test = fixture([], {
+      readFailures: {
+        agents: [agentError],
+        issues: [disconnected()],
+      },
+    });
+    await expect(test.service.summary(companyId)).rejects.toBe(agentError);
+    expect(test.reads.filter((entry) => entry === "companies")).toHaveLength(1);
+    expect(test.reads.filter((entry) => entry === "agents")).toHaveLength(1);
+    expect(test.reads.filter((entry) => entry === "issues")).toHaveLength(1);
+    expect(dashboardCounts).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries only the company lookup for 404 priority when budget counts rejected", async () => {
+    dashboardCounts.mockRejectedValue(disconnected());
+    const test = fixture([disconnected()], {
+      missingCompany: true,
+      readFailures: {
+        agents: [disconnected()],
+        issues: [disconnected()],
+      },
+    });
+    await expect(test.service.summary(companyId)).rejects.toMatchObject({ status: 404 });
+    expect(test.reads.filter((entry) => entry === "companies")).toHaveLength(2);
+    expect(test.reads.filter((entry) => entry === "agents")).toHaveLength(1);
+    expect(test.reads.filter((entry) => entry === "issues")).toHaveLength(1);
+    expect(dashboardCounts).toHaveBeenCalledTimes(1);
+  });
+
 });
