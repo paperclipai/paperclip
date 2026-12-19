@@ -10,7 +10,7 @@ import * as storageModule from "../storage/index.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { companySkillService } from "../services/company-skills.js";
-import { currentProcessSpaceHash } from "../services/controller-process-identity.js";
+import { currentProcessSpaceHash, onControllerStamp } from "../services/controller-process-identity.js";
 import { skillPackageStore } from "../services/skill-package-store.js";
 import { skillPackageManifest } from "../services/skill-package-files.js";
 
@@ -414,5 +414,38 @@ describe.skipIf(!support.supported)("skill package upload recovery", () => {
     ).rejects.toThrow();
     const [saved] = await db.select().from(snapshots).where(eq(snapshots.id, pending!.id));
     expect(saved!.upload?.token).toBe(token);
+  });
+
+  it("does not trigger controller lease wakeups for a fast completed package upload", async () => {
+    const companyId = await company();
+    let stamps = 0;
+    const unsubscribe = onControllerStamp(() => { stamps++; });
+    try {
+      const id = await skillPackageStore(db, storage).prepare(companyId, files);
+      expect(id).toEqual(expect.any(String));
+      expect(stamps).toBe(0);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("still notifies the controller lease worker when a package upload outlives the notify delay", async () => {
+    const companyId = await company();
+    let stamps = 0;
+    const unsubscribe = onControllerStamp(() => { stamps++; });
+    const delayedStorage: typeof storage = {
+      ...storage,
+      putFile: async input => {
+        await new Promise(resolve => setTimeout(resolve, 60));
+        return storage.putFile(input);
+      },
+    };
+    try {
+      const id = await skillPackageStore(db, delayedStorage, db, { leaseNotifyDelayMs: 20 }).prepare(companyId, files);
+      expect(id).toEqual(expect.any(String));
+      expect(stamps).toBeGreaterThanOrEqual(1);
+    } finally {
+      unsubscribe();
+    }
   });
 });

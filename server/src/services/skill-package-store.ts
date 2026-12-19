@@ -15,7 +15,7 @@ import { getStorageService, type StorageService } from "../storage/index.js";
 import { isStorageUnavailableError, recordedStorageFailureDiagnostics } from "../storage/storage-unavailable.js";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { conflict, notFound } from "../errors.js";
-import { currentControllerBootId, currentControllerProcessStamp } from "./controller-process-identity.js";
+import { currentControllerBootId, currentControllerProcessStamp, readCurrentControllerProcessStamp } from "./controller-process-identity.js";
 import { proveControllerInstance } from "./controller-instance-lease.js";
 import { proveOwnerGone } from "./owner-proof.js";
 import { assertSkillSnapshotPath, skillFileBytes } from "./skill-snapshot.js";
@@ -428,7 +428,12 @@ async function readBoundedObject(storage: StorageService, companyId: string, key
  * skill/source, and must be checked even when package bytes are already cached.
  * Transaction readers supply their originating DB as cacheOwner for dedicated
  * cache locks; metadata queries remain on the caller's transaction. */
-export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cacheOwner: Db = db) {
+export function skillPackageStore(
+  db: Db,
+  suppliedStorage?: StorageService,
+  cacheOwner: Db = db,
+  options: { leaseNotifyDelayMs?: number } = {},
+) {
   const storage = () => suppliedStorage ?? getStorageService();
   const scope = (companyId: string, id: string) => and(eq(snapshots.companyId, companyId), eq(snapshots.id, id));
   async function descriptor(companyId: string, id: string): Promise<Descriptor> {
@@ -917,7 +922,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       const signal = cancellation ? AbortSignal.any([cancellation, AbortSignal.timeout(180_000)]) : AbortSignal.timeout(180_000);
       const token = randomUUID();
       const prefix = `${companyId}/skill-packages/${token}`;
-      const ownerProcess = currentControllerProcessStamp();
+      const ownerProcess = readCurrentControllerProcessStamp();
       const ownerHost = hostname();
       const makeUploadClaim = (legacy: boolean): SkillPackageUpload => {
         const nowMs = Date.now();
@@ -971,13 +976,17 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
         }).where(and(scope(companyId, existing.id),
           sql`${snapshots.storage} is null`,
           reclaimGuard)).returning(descriptorColumns);
-        if (claimed) { currentControllerProcessStamp(); existing = claimed; break; }
+        if (claimed) { existing = claimed; break; }
         try { await delay(250, undefined, { signal }); }
         catch (error) { signal.throwIfAborted(); throw error; }
         const [current] = await db.select(descriptorColumns).from(snapshots).where(scope(companyId, existing.id));
         if (!current) throw notFound("Skill package was removed during preparation");
         existing = current;
       }
+      // Fast completed uploads release their temporary upload lease immediately; defer notifying the controller
+      // lease worker so routine package checks and startup syncs do not trigger idle lease renewals.
+      const leaseNotifyTimer = setTimeout(() => { currentControllerProcessStamp(); }, options.leaseNotifyDelayMs ?? 5_000);
+      leaseNotifyTimer.unref?.();
       return withPackageIo(async () => {
         const root = skillPackagePaths(companyId, existing.id).parent;
         await ensureSkillCacheDirectory(root, true);
@@ -1021,6 +1030,8 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       }, signal).catch(async error => {
         await expireFailedUpload(companyId, existing.id, token);
         throw error;
+      }).finally(() => {
+        clearTimeout(leaseNotifyTimer);
       });
     });
     // An existing durable receipt needs no promotion. Rewriting it before
