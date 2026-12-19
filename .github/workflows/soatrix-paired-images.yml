@@ -213,9 +213,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Both reusable workflows ran against this push's GITHUB_SHA.
+          # Every regression job, the backup proof and the image pair ran against
+          # this push's GITHUB_SHA.
           # Preserve the strict all-steps-success gate, including on reruns.
-          for job in 'regression / regression' 'backup / backup-checkpoint' 'paired-images'; do
+          for job in 'regression / server' 'regression / runner-db' 'regression / runner-native' 'backup / backup-checkpoint' 'paired-images'; do
             verified=false
             for attempt in {1..5}; do
               if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
