@@ -90,7 +90,7 @@ export interface MentionOption {
 
 /* ---- Editor props ---- */
 
-interface MarkdownEditorProps {
+export interface MarkdownEditorProps {
   value: string;
   onChange: (value: string) => void;
   ariaLabel?: string;
