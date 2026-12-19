@@ -70,6 +70,7 @@ import { requestIssueConnectionContentDeletion } from "./tool-access/connections
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { recordChatHandoff, recordAcceptedChatHandoff, lockAcceptedChatHandoffSource, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply } from "./chat-completion-delivery.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
+import { preparedStatement, preparedStatements } from "./prepared-statements.js";
 import { agentRunWritesRevoked, assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
@@ -1155,24 +1156,12 @@ async function freshChatSourceAfterPublishedControl(
     } catch {
       return false;
     }
-    const [lifecycle] = await dbOrTx
-      .select({ id: chatDeliveries.id })
-      .from(chatDeliveries)
-      .where(
-        and(
-          eq(chatDeliveries.companyId, companyId),
-          eq(chatDeliveries.endpointId, binding.endpointId),
-          ne(chatDeliveries.state, "filtered"),
-          inArray(chatDeliveries.eventKind, [
-            "message_updated",
-            "message_deleted",
-            "message_restored",
-          ]),
-          sql`${chatDeliveries.normalizedEvent}->'runtimeContext' = ${JSON.stringify(fence)}::jsonb`,
-          sql`${chatDeliveries.normalizedEvent}->'message'->>'targetProviderEventId' = ${delivery.providerEventId}`,
-        ),
-      )
-      .limit(1);
+    const [lifecycle] = await freshChatSourceLifecycleStatement(dbOrTx).execute({
+      companyId,
+      endpointId: binding.endpointId,
+      runtimeContextJson: JSON.stringify(fence),
+      targetProviderEventId: delivery.providerEventId,
+    });
     if (lifecycle) return false;
   }
   try {
@@ -1198,6 +1187,214 @@ async function freshChatSourceAfterPublishedControl(
   }
 }
 
+const freshChatSourceLifecycleStatement = preparedStatement<
+  any,
+  Db
+>((db) =>
+  db
+    .select({ id: chatDeliveries.id })
+    .from(chatDeliveries)
+    .where(
+      and(
+        eq(chatDeliveries.companyId, sql.placeholder("companyId")),
+        eq(chatDeliveries.endpointId, sql.placeholder("endpointId")),
+        ne(chatDeliveries.state, "filtered"),
+        inArray(chatDeliveries.eventKind, [
+          "message_updated",
+          "message_deleted",
+          "message_restored",
+        ]),
+        sql`${chatDeliveries.normalizedEvent}->'runtimeContext' = ${sql.placeholder("runtimeContextJson")}::jsonb`,
+        sql`${chatDeliveries.normalizedEvent}->'message'->>'targetProviderEventId' = ${sql.placeholder("targetProviderEventId")}`,
+      ),
+    )
+    .limit(1)
+    .prepare("chat_origin_fresh_source_lifecycle"),
+);
+
+const explicitEmailEndpointStatement = preparedStatement<any, Db>((db) =>
+  db
+    .select({ id: chatEndpoints.id })
+    .from(chatEndpoints)
+    .innerJoin(
+      chatConversations,
+      eq(chatConversations.endpointId, chatEndpoints.id),
+    )
+    .where(
+      and(
+        eq(chatConversations.companyId, sql.placeholder("companyId")),
+        eq(chatConversations.issueId, sql.placeholder("issueId")),
+        eq(chatEndpoints.publicationMode, "explicit"),
+      ),
+    )
+    .limit(1)
+    .prepare("chat_origin_explicit_email_endpoint"),
+);
+
+const chatOriginRunLineageStatement = preparedStatement<any, Db>((db) =>
+  db
+    .select({
+      agentId: heartbeatRuns.agentId,
+      responsibleUserId: heartbeatRuns.responsibleUserId,
+      contextSnapshot: sql<Record<string, unknown> | null>`
+        case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object' then
+          (select coalesce(jsonb_object_agg(entry.key, entry.value), '{}'::jsonb)
+           from jsonb_each(${heartbeatRuns.contextSnapshot}) as entry
+           where entry.key in ('issueId', 'taskId', 'wakeCommentIds', 'wakeCommentId',
+                               'commentId', 'source', 'sourceRunId', 'interactionId', 'endpointId'))
+        else ${heartbeatRuns.contextSnapshot} end`,
+    })
+    .from(heartbeatRuns)
+    .where(
+      and(
+        eq(heartbeatRuns.id, sql.placeholder("runId")),
+        eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
+      ),
+    )
+    .prepare("chat_origin_run_lineage"),
+);
+
+const inFlightNativeInteractionsStatement = preparedStatement<any, Db>((db) =>
+  db
+    .select({
+      interactionId: issueQuestionResponseDeliveries.interactionId,
+    })
+    .from(issueQuestionResponseDeliveries)
+    .innerJoin(
+      issueThreadInteractions,
+      and(
+        eq(
+          issueThreadInteractions.companyId,
+          issueQuestionResponseDeliveries.companyId,
+        ),
+        eq(
+          issueThreadInteractions.issueId,
+          issueQuestionResponseDeliveries.issueId,
+        ),
+        eq(
+          issueThreadInteractions.id,
+          issueQuestionResponseDeliveries.interactionId,
+        ),
+      ),
+    )
+    .where(
+      and(
+        eq(
+          issueQuestionResponseDeliveries.companyId,
+          sql.placeholder("companyId"),
+        ),
+        eq(
+          issueQuestionResponseDeliveries.issueId,
+          sql.placeholder("issueId"),
+        ),
+        eq(
+          issueQuestionResponseDeliveries.sourceRunId,
+          sql.placeholder("sourceRunId"),
+        ),
+        eq(issueQuestionResponseDeliveries.status, "delivering"),
+        eq(issueThreadInteractions.kind, "ask_user_questions"),
+        eq(issueThreadInteractions.status, "answered"),
+      ),
+    )
+    .prepare("chat_origin_in_flight_native_interactions"),
+);
+
+const steeredQuestionParentsStatement = preparedStatement<any, Db>((db) =>
+  db
+    .select({
+      interactionId: issueQuestionResponseDeliveries.interactionId,
+      sourceRunId: issueQuestionResponseDeliveries.sourceRunId,
+    })
+    .from(issueQuestionResponseDeliveries)
+    .innerJoin(
+      issueThreadInteractions,
+      and(
+        eq(
+          issueThreadInteractions.companyId,
+          issueQuestionResponseDeliveries.companyId,
+        ),
+        eq(
+          issueThreadInteractions.issueId,
+          issueQuestionResponseDeliveries.issueId,
+        ),
+        eq(
+          issueThreadInteractions.id,
+          issueQuestionResponseDeliveries.interactionId,
+        ),
+        eq(
+          issueThreadInteractions.sourceRunId,
+          issueQuestionResponseDeliveries.sourceRunId,
+        ),
+      ),
+    )
+    .where(
+      and(
+        eq(
+          issueQuestionResponseDeliveries.companyId,
+          sql.placeholder("companyId"),
+        ),
+        eq(
+          issueQuestionResponseDeliveries.issueId,
+          sql.placeholder("issueId"),
+        ),
+        eq(
+          issueQuestionResponseDeliveries.targetRunId,
+          sql.placeholder("targetRunId"),
+        ),
+        inArray(issueQuestionResponseDeliveries.status, [
+          "delivered",
+          "fallback_queued",
+        ]),
+        eq(issueThreadInteractions.kind, "ask_user_questions"),
+        eq(issueThreadInteractions.status, "answered"),
+      ),
+    )
+    .prepare("chat_origin_steered_question_parents"),
+);
+
+const chatOriginSingleCommentBindingsStatement = preparedStatements<
+  "single" | "single_endpoint",
+  any,
+  Db
+>((db, shape) =>
+  db
+    .select({
+      companyId: chatConversations.companyId,
+      conversationId: chatConversations.id,
+      endpointId: chatConversations.endpointId,
+      hasControl: sql<boolean>`exists (select 1 from chat_publications control where control.company_id = ${chatConversations.companyId} and control.endpoint_id = ${chatConversations.endpointId} and control.conversation_id = ${chatConversations.id} and control.state = 'published' and (control.idempotency_key like 'control:new:%' or control.idempotency_key like 'control:close:%'))`,
+    })
+    .from(chatMessageLinks)
+    .innerJoin(
+      chatConversations,
+      and(
+        eq(chatConversations.companyId, chatMessageLinks.companyId),
+        eq(chatConversations.endpointId, chatMessageLinks.endpointId),
+        eq(chatConversations.id, chatMessageLinks.conversationId),
+      ),
+    )
+    .innerJoin(
+      chatEndpoints,
+      and(
+        eq(chatEndpoints.companyId, chatConversations.companyId),
+        eq(chatEndpoints.id, chatConversations.endpointId),
+      ),
+    )
+    .where(
+      and(
+        eq(chatMessageLinks.companyId, sql.placeholder("companyId")),
+        eq(chatMessageLinks.direction, "inbound"),
+        eq(chatMessageLinks.commentId, sql.placeholder("commentId")),
+        eq(chatConversations.issueId, sql.placeholder("issueId")),
+        eq(chatEndpoints.assignedAgentId, sql.placeholder("agentId")),
+        ...(shape === "single_endpoint"
+          ? [eq(chatConversations.endpointId, sql.placeholder("endpointId"))]
+          : []),
+      ),
+    )
+    .prepare(`chat_origin_publication_bindings_${shape}`),
+);
+
 export async function resolveChatOriginPublicationBindings(
   dbOrTx: any,
   companyId: string,
@@ -1205,9 +1402,10 @@ export async function resolveChatOriginPublicationBindings(
   runId: string | null,
 ): Promise<ChatPublicationBinding[]> {
   if (!runId) return [];
-  const explicitEmail = await dbOrTx.select({ id: chatEndpoints.id }).from(chatEndpoints)
-    .innerJoin(chatConversations, eq(chatConversations.endpointId, chatEndpoints.id))
-    .where(and(eq(chatConversations.companyId, companyId), eq(chatConversations.issueId, issueId), eq(chatEndpoints.publicationMode, "explicit"))).limit(1);
+  const explicitEmail = await explicitEmailEndpointStatement(dbOrTx).execute({
+    companyId,
+    issueId,
+  });
   if (explicitEmail.length) return [];
 
   let originRunId = runId;
@@ -1220,25 +1418,11 @@ export async function resolveChatOriginPublicationBindings(
   while (true) {
     if (visitedRunIds.has(originRunId)) return [];
     visitedRunIds.add(originRunId);
-    const run = await dbOrTx
-      .select({
-        agentId: heartbeatRuns.agentId,
-        responsibleUserId: heartbeatRuns.responsibleUserId,
-        contextSnapshot: sql<Record<string, unknown> | null>`
-          case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object' then
-            (select coalesce(jsonb_object_agg(entry.key, entry.value), '{}'::jsonb)
-             from jsonb_each(${heartbeatRuns.contextSnapshot}) as entry
-             where entry.key in ('issueId', 'taskId', 'wakeCommentIds', 'wakeCommentId',
-                                 'commentId', 'source', 'sourceRunId', 'interactionId', 'endpointId'))
-          else ${heartbeatRuns.contextSnapshot} end`,
+    const run = await chatOriginRunLineageStatement(dbOrTx)
+      .execute({
+        runId: originRunId,
+        companyId,
       })
-      .from(heartbeatRuns)
-      .where(
-        and(
-          eq(heartbeatRuns.id, originRunId),
-          eq(heartbeatRuns.companyId, companyId),
-        ),
-      )
       .then(
         (
           rows: Array<{
@@ -1269,38 +1453,11 @@ export async function resolveChatOriginPublicationBindings(
     // its terminal receipt. The source run plus the already-published native
     // prompt is a stronger causal edge than that tiny receipt-commit window.
     const inFlightNativeInteractions: Array<{ interactionId: string }> =
-      await dbOrTx
-        .select({
-          interactionId: issueQuestionResponseDeliveries.interactionId,
-        })
-        .from(issueQuestionResponseDeliveries)
-        .innerJoin(
-          issueThreadInteractions,
-          and(
-            eq(
-              issueThreadInteractions.companyId,
-              issueQuestionResponseDeliveries.companyId,
-            ),
-            eq(
-              issueThreadInteractions.issueId,
-              issueQuestionResponseDeliveries.issueId,
-            ),
-            eq(
-              issueThreadInteractions.id,
-              issueQuestionResponseDeliveries.interactionId,
-            ),
-          ),
-        )
-        .where(
-          and(
-            eq(issueQuestionResponseDeliveries.companyId, companyId),
-            eq(issueQuestionResponseDeliveries.issueId, issueId),
-            eq(issueQuestionResponseDeliveries.sourceRunId, originRunId),
-            eq(issueQuestionResponseDeliveries.status, "delivering"),
-            eq(issueThreadInteractions.kind, "ask_user_questions"),
-            eq(issueThreadInteractions.status, "answered"),
-          ),
-        );
+      await inFlightNativeInteractionsStatement(dbOrTx).execute({
+        companyId,
+        issueId,
+        sourceRunId: originRunId,
+      });
     for (const candidate of inFlightNativeInteractions) {
       const promptBindings = await resolvePublishedInteractionPromptBindings(
         dbOrTx,
@@ -1321,46 +1478,11 @@ export async function resolveChatOriginPublicationBindings(
     const steeredQuestionParents: Array<{
       interactionId: string;
       sourceRunId: string | null;
-    }> = await dbOrTx
-      .select({
-        interactionId: issueQuestionResponseDeliveries.interactionId,
-        sourceRunId: issueQuestionResponseDeliveries.sourceRunId,
-      })
-      .from(issueQuestionResponseDeliveries)
-      .innerJoin(
-        issueThreadInteractions,
-        and(
-          eq(
-            issueThreadInteractions.companyId,
-            issueQuestionResponseDeliveries.companyId,
-          ),
-          eq(
-            issueThreadInteractions.issueId,
-            issueQuestionResponseDeliveries.issueId,
-          ),
-          eq(
-            issueThreadInteractions.id,
-            issueQuestionResponseDeliveries.interactionId,
-          ),
-          eq(
-            issueThreadInteractions.sourceRunId,
-            issueQuestionResponseDeliveries.sourceRunId,
-          ),
-        ),
-      )
-      .where(
-        and(
-          eq(issueQuestionResponseDeliveries.companyId, companyId),
-          eq(issueQuestionResponseDeliveries.issueId, issueId),
-          eq(issueQuestionResponseDeliveries.targetRunId, originRunId),
-          inArray(issueQuestionResponseDeliveries.status, [
-            "delivered",
-            "fallback_queued",
-          ]),
-          eq(issueThreadInteractions.kind, "ask_user_questions"),
-          eq(issueThreadInteractions.status, "answered"),
-        ),
-      );
+    }> = await steeredQuestionParentsStatement(dbOrTx).execute({
+      companyId,
+      issueId,
+      targetRunId: originRunId,
+    });
     if (steeredQuestionParents.length > 0) {
       const parentRunIds = [
         ...new Set(
@@ -1642,41 +1764,59 @@ export async function resolveChatOriginPublicationBindings(
   const originEndpointId = readStringFromRecord(contextSnapshot, "endpointId");
 
   const bindings: Array<ChatPublicationBinding & { hasControl: boolean }> =
-    await dbOrTx
-      .select({
-        companyId: chatConversations.companyId,
-        conversationId: chatConversations.id,
-        endpointId: chatConversations.endpointId,
-        hasControl: sql<boolean>`exists (select 1 from chat_publications control where control.company_id = ${chatConversations.companyId} and control.endpoint_id = ${chatConversations.endpointId} and control.conversation_id = ${chatConversations.id} and control.state = 'published' and (control.idempotency_key like 'control:new:%' or control.idempotency_key like 'control:close:%'))`,
-      })
-      .from(chatMessageLinks)
-      .innerJoin(
-        chatConversations,
-        and(
-          eq(chatConversations.companyId, chatMessageLinks.companyId),
-          eq(chatConversations.endpointId, chatMessageLinks.endpointId),
-          eq(chatConversations.id, chatMessageLinks.conversationId),
-        ),
-      )
-      .innerJoin(
-        chatEndpoints,
-        and(
-          eq(chatEndpoints.companyId, chatConversations.companyId),
-          eq(chatEndpoints.id, chatConversations.endpointId),
-        ),
-      )
-      .where(
-        and(
-          eq(chatMessageLinks.companyId, companyId),
-          eq(chatMessageLinks.direction, "inbound"),
-          inArray(chatMessageLinks.commentId, wakeCommentIds),
-          eq(chatConversations.issueId, issueId),
-          eq(chatEndpoints.assignedAgentId, lineageAgentId),
-          ...(originEndpointId
-            ? [eq(chatConversations.endpointId, originEndpointId)]
-            : []),
-        ),
-      );
+    wakeCommentIds.length === 1
+      ? await (originEndpointId
+          ? chatOriginSingleCommentBindingsStatement(
+              dbOrTx,
+              "single_endpoint",
+            ).execute({
+              companyId,
+              commentId: wakeCommentIds[0]!,
+              issueId,
+              agentId: lineageAgentId,
+              endpointId: originEndpointId,
+            })
+          : chatOriginSingleCommentBindingsStatement(dbOrTx, "single").execute({
+              companyId,
+              commentId: wakeCommentIds[0]!,
+              issueId,
+              agentId: lineageAgentId,
+            }))
+      : await dbOrTx
+          .select({
+            companyId: chatConversations.companyId,
+            conversationId: chatConversations.id,
+            endpointId: chatConversations.endpointId,
+            hasControl: sql<boolean>`exists (select 1 from chat_publications control where control.company_id = ${chatConversations.companyId} and control.endpoint_id = ${chatConversations.endpointId} and control.conversation_id = ${chatConversations.id} and control.state = 'published' and (control.idempotency_key like 'control:new:%' or control.idempotency_key like 'control:close:%'))`,
+          })
+          .from(chatMessageLinks)
+          .innerJoin(
+            chatConversations,
+            and(
+              eq(chatConversations.companyId, chatMessageLinks.companyId),
+              eq(chatConversations.endpointId, chatMessageLinks.endpointId),
+              eq(chatConversations.id, chatMessageLinks.conversationId),
+            ),
+          )
+          .innerJoin(
+            chatEndpoints,
+            and(
+              eq(chatEndpoints.companyId, chatConversations.companyId),
+              eq(chatEndpoints.id, chatConversations.endpointId),
+            ),
+          )
+          .where(
+            and(
+              eq(chatMessageLinks.companyId, companyId),
+              eq(chatMessageLinks.direction, "inbound"),
+              inArray(chatMessageLinks.commentId, wakeCommentIds),
+              eq(chatConversations.issueId, issueId),
+              eq(chatEndpoints.assignedAgentId, lineageAgentId),
+              ...(originEndpointId
+                ? [eq(chatConversations.endpointId, originEndpointId)]
+                : []),
+            ),
+          );
   const authorized: ChatPublicationBinding[] = [];
   // A coalesced batch has one inbound link per comment. Prove each destination
   // once, not once per link (the proof itself still checks the complete batch).
