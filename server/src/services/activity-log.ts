@@ -200,19 +200,42 @@ function buildRawActivityDetails(input: LogActivityInput): Record<string, unknow
     : (input.details ?? null);
 }
 
+async function prepareActivityRows(
+  db: ActivityDb,
+  inputs: readonly LogActivityInput[],
+  options?: PersistActivityOptions,
+) {
+  if (inputs.length === 0) return [];
+  const rawDetailsList = inputs.map(buildRawActivityDetails);
+  const needsRedactor = rawDetailsList.some((raw) => raw !== null);
+  const [redactor, responsibleUserIds] = await Promise.all([
+    needsRedactor
+      ? (options?.redactor
+          ? Promise.resolve(options.redactor)
+          : createActivityDetailsRedactor(db))
+      : Promise.resolve<ActivityDetailsRedactor | null>(null),
+    Promise.all(inputs.map((input) => resolveResponsibleUserIdForActivity(db, input))),
+  ]);
+  return inputs.map((input, index) => {
+    const rawDetails = rawDetailsList[index]!;
+    if (rawDetails !== null && !redactor) {
+      throw new Error("Activity details redactor is required for non-null activity details");
+    }
+    return {
+      input,
+      redactedDetails: rawDetails === null ? null : redactor!(rawDetails),
+      responsibleUserId: responsibleUserIds[index]!,
+    };
+  });
+}
+
 async function prepareActivityRow(
   db: ActivityDb,
   input: LogActivityInput,
-  redactor?: ActivityDetailsRedactor,
+  options?: PersistActivityOptions,
 ) {
-  const rawDetails = buildRawActivityDetails(input);
-  const [redactedDetails, responsibleUserId] = await Promise.all([
-    redactor
-      ? Promise.resolve(redactor(rawDetails))
-      : redactActivityDetails(db, rawDetails),
-    resolveResponsibleUserIdForActivity(db, input),
-  ]);
-  return { input, redactedDetails, responsibleUserId };
+  const [prepared] = await prepareActivityRows(db, [input], options);
+  return prepared!;
 }
 
 async function notifyIssueActivitySideEffects(runner: Db, input: LogActivityInput) {
@@ -318,11 +341,7 @@ export async function persistActivity(
   receipt?: { id: string },
   options?: PersistActivityOptions,
 ) {
-  const prepared = await prepareActivityRow(
-    db,
-    input,
-    options?.redactor,
-  );
+  const prepared = await prepareActivityRow(db, input, options);
   const insert = (runner: Pick<Db, "insert">) =>
     runner
       .insert(activityLog)
@@ -374,20 +393,7 @@ export async function logActivitiesBatch(
     return single ? [single] : [];
   }
 
-  const rawDetailsList = inputs.map(buildRawActivityDetails);
-  const needsRedactor = !options?.redactor && rawDetailsList.some((details) => details !== null);
-  const [redactor, responsibleUserIds] = await Promise.all([
-    needsRedactor ? createActivityDetailsRedactor(db) : Promise.resolve(options?.redactor),
-    Promise.all(inputs.map((input) => resolveResponsibleUserIdForActivity(db, input))),
-  ]);
-  const preparedRows = inputs.map((input, index) => {
-    const rawDetails = rawDetailsList[index]!;
-    return {
-      input,
-      redactedDetails: redactor ? redactor(rawDetails) : null,
-      responsibleUserId: responsibleUserIds[index]!,
-    };
-  });
+  const preparedRows = await prepareActivityRows(db, inputs, options);
 
   const insertBatch = async (runner: Db) => {
     for (const { input } of preparedRows) {
