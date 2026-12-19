@@ -860,6 +860,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                   adapterEnv,
                   process.env,
                   executionWorkspace.cwd,
+                  { inheritHostTransport: executionTarget?.kind !== "remote" },
                 ),
                 ...buildAgentIdentityEnv(agentIdentity),
                 ...(input.instructions.instructionCopy && isAgentDirectoryCopy(input.instructions.instructionCopy) ? { AGENT_HOME: input.instructions.instructionCopy.executionRoot } : {}),
