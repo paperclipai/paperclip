@@ -9255,6 +9255,7 @@ export function createToolGatewayService(
       callerHeaders,
     });
     let headers = builtHeaders.headers;
+    let requestHeaders = headers;
     let headerSummary = builtHeaders.summary;
     const requestId = `paperclip-tool-${randomUUID()}`;
     const execution: RemoteHttpExecutionAudit = {
@@ -9314,6 +9315,7 @@ export function createToolGatewayService(
         credentialHeaders = { ...projectedConnectionHeaders(connection), ...resolvedCredentials };
         builtHeaders = buildRemoteHeaders({ session, connection, credentialHeaders, callerHeaders });
         headers = builtHeaders.headers;
+        requestHeaders = headers;
         headerSummary = builtHeaders.summary;
       };
       const requireExplicitRetryAfterOAuthRefresh = async (refreshedResponse: Response): Promise<never> => {
@@ -9439,7 +9441,6 @@ export function createToolGatewayService(
       // a form-deferral stub.
       const declareMcpApps = tool.risk === "read";
       const appsScope = declareMcpApps ? "mcp-apps" : "no-mcp-apps";
-      let requestHeaders = headers;
       const knownVersion = knownMcpProtocolVersion(eraKey);
       if (isModernMcpProtocolVersion(knownVersion)) {
         requestHeaders = { ...headers, "MCP-Protocol-Version": knownVersion };
@@ -10047,8 +10048,8 @@ export function createToolGatewayService(
           ...collectSensitiveStringValues(parameters),
           ...Object.values(resolvedCredentials),
           ...mcpErrorRequestSecrets(new URL(endpoint).searchParams),
-          ...mcpErrorRequestSecrets({ ...headers, ...credentialHeaders }),
-          ...Object.entries({ ...headers, ...credentialHeaders })
+          ...mcpErrorRequestSecrets({ ...requestHeaders, ...headers, ...credentialHeaders }),
+          ...Object.entries({ ...requestHeaders, ...headers, ...credentialHeaders })
             .filter(([key]) => /^(proxy-)?authorization$/i.test(key))
             .map(([, value]) => value.replace(/^\S+\s+/, "")),
         ].filter((value) => typeof value === "string" && value.length > 0))];
