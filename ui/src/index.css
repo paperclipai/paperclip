@@ -6070,7 +6070,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 .dark .coordinator-workspace [data-question-answer] { background: var(--muted); }
 .dark[data-ui-refresh] .coordinator-workspace [data-question-answer],
 [data-ui-refresh] .dark .coordinator-workspace [data-question-answer] { background: var(--muted-highlight); }
-:where([data-ui-refresh]) [data-question-answer]:has([contenteditable="true"]:focus-visible) {
+:where([data-ui-refresh]) [data-question-answer]:has(:is([contenteditable="true"], textarea):focus-visible) {
   outline: var(--focus-ring-stroke-width) solid var(--ring);
   outline-offset: calc(-1 * var(--focus-ring-stroke-width));
 }
