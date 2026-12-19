@@ -1687,7 +1687,7 @@ function StreamlinedIssuesList({
           // same way pointer hover/click does through the issue link. Mirrors
           // the inbox Enter handler.
           void prefetchIssueDetailForNavigation(queryClient, pathId, { issue, history: true });
-          navigate(createIssueDetailPath(pathId), { state: { ...detailState, transcriptKeyboardOpen: true } });
+          navigate(createIssueDetailPath(pathId), { state: detailState });
           break;
         }
         default:

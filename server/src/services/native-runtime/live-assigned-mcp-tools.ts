@@ -51,16 +51,19 @@ export async function liveAppsForExecution(db: Db, execution: NativeExecutionInp
 // accepting a warm process, even when it will bypass the fast attach path.
 export function warmAppCatalog() {
   let prepared: AssignedMcpTools | undefined;
+  let disposed = false;
   return {
     async matches(previous: AssignedMcpTools | undefined, next: AssignedMcpTools | undefined) {
+      let matched = false;
       try {
-        if (!previous?.reservedDefinitions || !next?.prepareDirectTools) return false;
+        if (disposed || !previous?.reservedDefinitions || !next?.prepareDirectTools) return false;
         await next.prepareDirectTools(previous.reservedDefinitions);
-        if (!next.catalogDigest || next.catalogDigest !== previous.catalogDigest) return false;
+        if (disposed || !next.catalogDigest || next.catalogDigest !== previous.catalogDigest) return false;
         prepared = next;
+        matched = true;
         return true;
       } finally {
-        if (!prepared) next?.close?.();
+        if (!matched) next?.close?.();
       }
     },
     take() {
@@ -68,7 +71,11 @@ export function warmAppCatalog() {
       prepared = undefined;
       return tools;
     },
-    [Symbol.dispose]() { prepared?.close?.(); },
+    [Symbol.dispose]() {
+      disposed = true;
+      prepared?.close?.();
+      prepared = undefined;
+    },
   };
 }
 

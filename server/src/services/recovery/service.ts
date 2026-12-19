@@ -1446,16 +1446,33 @@ export function recoveryService(
       gt(issues.completedAt, blockedTransitionAt),
     )).limit(1);
     if (newlyCompletedBlocker.length > 0) return false;
-    const newlyFinalizedBlocker = await db.select({ id: workspaceOperations.id }).from(workspaceOperations)
-      .innerJoin(issues, and(eq(issues.companyId, companyId), inArray(issues.id, blockerIssueIds),
+    const newlyFinalizedWorkspaceBlocker = await db.select({ id: workspaceOperations.id }).from(issues)
+      .innerJoin(workspaceOperations, and(
+        eq(workspaceOperations.companyId, issues.companyId),
+        eq(workspaceOperations.executionWorkspaceId, issues.executionWorkspaceId),
         eq(workspaceOperations.issueId, issues.id),
-        or(eq(issues.executionWorkspaceId, workspaceOperations.executionWorkspaceId),
-          and(isNull(workspaceOperations.executionWorkspaceId),
-            sql`${workspaceOperations.metadata}->>'owningService' = 'workspace_recovery'`))))
-      .where(and(eq(workspaceOperations.companyId, companyId), eq(workspaceOperations.phase, "workspace_finalize"),
-        eq(workspaceOperations.status, "succeeded"), gt(workspaceOperations.finishedAt, blockedTransitionAt)))
+      ))
+      .where(and(
+        eq(issues.companyId, companyId),
+        inArray(issues.id, blockerIssueIds),
+        eq(workspaceOperations.phase, "workspace_finalize"),
+        eq(workspaceOperations.status, "succeeded"),
+        gt(workspaceOperations.finishedAt, blockedTransitionAt),
+      ))
       .limit(1);
-    return newlyFinalizedBlocker.length === 0;
+    if (newlyFinalizedWorkspaceBlocker.length > 0) return false;
+    const newlyRecoveredBlocker = await db.select({ id: workspaceOperations.id }).from(workspaceOperations)
+      .where(and(
+        eq(workspaceOperations.companyId, companyId),
+        isNull(workspaceOperations.executionWorkspaceId),
+        inArray(workspaceOperations.issueId, blockerIssueIds),
+        eq(workspaceOperations.phase, "workspace_finalize"),
+        eq(workspaceOperations.status, "succeeded"),
+        gt(workspaceOperations.finishedAt, blockedTransitionAt),
+        sql`${workspaceOperations.metadata}->>'owningService' = 'workspace_recovery'`,
+      ))
+      .limit(1);
+    return newlyRecoveredBlocker.length === 0;
   }
 
   /**

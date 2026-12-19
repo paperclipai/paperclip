@@ -227,6 +227,8 @@ export type {
   AttentionResolverAudience,
   AttentionSeverity,
   AttentionSortMode,
+  AttentionPriorityScore,
+  AttentionPrioritizationMeta,
   AttentionSourceKind,
   AttentionStale,
   AttentionStaleReason,

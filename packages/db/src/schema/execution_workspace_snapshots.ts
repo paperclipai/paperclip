@@ -31,4 +31,8 @@ export const executionWorkspaceSnapshots = pgTable("execution_workspace_snapshot
   importedChildrenIdx: index("execution_workspace_snapshots_imported_children_idx")
     .using("gin", sql`(${table.metadata}->'importedWorkspaceChildren') jsonb_path_ops`)
     .where(sql`${table.metadata} ? 'importedWorkspaceChildren'`),
+  pendingUnpublishedIdIdx: index("execution_workspace_snapshots_pending_unpublished_id_idx")
+    .on(table.id)
+    .where(sql`${table.status} = 'pending' AND ${table.objectKey} IS NULL`)
+    .concurrently(),
 }));

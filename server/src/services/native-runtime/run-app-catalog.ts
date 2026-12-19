@@ -61,8 +61,9 @@ export function runAppCatalog(db: Db, gateway: ToolGatewayService, binding: RunT
         async *authorizedCandidates(limit) {
           const candidates = await readDirectToolCandidates(db, { companyId, agentId, limit });
           if (!candidates.length) return;
-          for (let i = 0; i < candidates.length; i += 20) {
-            const batch = candidates.slice(i, i + 20);
+          const batchSize = 256;
+          for (let i = 0; i < candidates.length; i += batchSize) {
+            const batch = candidates.slice(i, i + batchSize);
             const resolved = await gateway.resolveRunTools({
               ...await authenticate(), catalogEntryIds: batch.map(c => c.catalogEntryId),
             });

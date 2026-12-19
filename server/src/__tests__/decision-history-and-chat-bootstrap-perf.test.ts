@@ -102,6 +102,7 @@ function makeCommentBootstrapMockDb(rows: unknown[]) {
     const pass = () => chain;
     chain.from = pass;
     chain.innerJoin = pass;
+    chain.leftJoin = pass;
     chain.orderBy = pass;
     chain.then = (resolve: (value: unknown) => unknown, reject?: (err: unknown) => unknown) =>
       Promise.resolve(rows).then(resolve, reject);
@@ -252,6 +253,7 @@ describe("readRecentCommentWindowsWithSidecarsForIssues overlap and settlement",
         sliceKind: "conv_recent",
         ord: 1,
         comment: rawComment,
+        authorUserExists: true,
       },
     ]);
 

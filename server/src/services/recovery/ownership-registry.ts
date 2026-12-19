@@ -933,7 +933,7 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
     // PID is proof. Another host or a stamp without a PID space stays
     // unprovable; the pre-control sweep's heartbeat lease is its fenced takeover.
     ...operationKind("workspace_runtime_control_operation", "Managed runtime-control operation", "ownership",
-      and(eq(workspaceOperations.status, "running"), sql`${workspaceOperations.metadata} ? 'runtimeControlOwner'`),
+      and(sql`${workspaceOperations.status} = 'running'`, sql`${workspaceOperations.metadata} ? 'runtimeControlOwner'`),
       row => {
         const stamp = runtimeControlOperationOwnerStamp(row.metadata);
         return stamp ? { kind: "process", stamp } : { kind: "none" };
@@ -947,7 +947,7 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
     // settled so it cannot stay `running` forever (crash points
     // workspace.finalize.after_start_before_copyback / after_copyback_before_done).
     ...operationKind("native_workspace_finalize_attempt", "Native workspace finalize attempt (copyback export)", "workspace_preservation",
-      and(eq(workspaceOperations.phase, "workspace_finalize"), inArray(workspaceOperations.status, ["running", "pending"])),
+      and(eq(workspaceOperations.phase, "workspace_finalize"), sql`${workspaceOperations.status} in ('running', 'pending')`),
       // Rows written before `finalizeOwner` existed are owned by their run.
       row => json(row.metadata).finalizeOwner ? controllerStamp(json(row.metadata).finalizeOwner, "native_workspace_finalize_attempt")
         : runOwner(row.heartbeatRunId)),
@@ -956,21 +956,21 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
   }, versionLock(workspaceOperations)),
   ownerGoneAttestable({
     ...operationKind("workspace_command_operation", "Local workspace command (provision, prepare, teardown)", "ownership",
-      and(inArray(workspaceOperations.phase, [...LOCAL_WORKSPACE_COMMAND_PHASES]), eq(workspaceOperations.status, "running"),
+      and(inArray(workspaceOperations.phase, [...LOCAL_WORKSPACE_COMMAND_PHASES]), sql`${workspaceOperations.status} = 'running'`,
         sql`not (${workspaceOperations.metadata} ? 'runtimeControlOwner')`),
       row => json(row.metadata).commandOwner ? controllerStamp(json(row.metadata).commandOwner, "workspace_command_operation")
         : runOwner(row.heartbeatRunId)),
     settle: settleAbandonedWorkspaceCommandOperation,
   }, versionLock(workspaceOperations)),
   operationKind("remote_provision_command", "Remote provision command intent", "workspace_preservation",
-    and(eq(workspaceOperations.phase, "remote_workspace_provision"), or(eq(workspaceOperations.status, "running"),
-      sql`(${workspaceOperations.metadata}->>'uncertain')::boolean is true`)),
+    and(eq(workspaceOperations.phase, "remote_workspace_provision"),
+      sql`(${workspaceOperations.status} = 'running' or (${workspaceOperations.metadata}->>'uncertain') = 'true')`),
     row => runOwner(row.heartbeatRunId)),
   { ...operationKind("remote_snapshot_save", "Remote snapshot save", "workspace_preservation",
-    and(eq(workspaceOperations.phase, "remote_workspace_snapshot"), inArray(workspaceOperations.status, ["running", "pending"])),
+    and(eq(workspaceOperations.phase, "remote_workspace_snapshot"), sql`${workspaceOperations.status} in ('running', 'pending')`),
     remoteSnapshotSaveOwner), settle: settleAbandonedRemoteSnapshotSave },
   operationKind("remote_workspace_migration", "Remote workspace migration op", "workspace_preservation",
-    and(eq(workspaceOperations.phase, "remote_workspace_migration"), eq(workspaceOperations.status, "running")),
+    and(eq(workspaceOperations.phase, "remote_workspace_migration"), sql`${workspaceOperations.status} = 'running'`),
     () => ({ kind: "none" })),
   {
     // Shared path since Phase 2: a lease whose issue or run owner is proven
@@ -1010,7 +1010,7 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
     listInProgress: async (db, limit, offset) => {
       const rows = await db.select({ id: executionWorkspaces.id, companyId: executionWorkspaces.companyId,
         metadata: executionWorkspaces.metadata, updatedAt: executionWorkspaces.updatedAt }).from(executionWorkspaces)
-        .where(and(sql`(${executionWorkspaces.metadata}->'remoteWorkspace'->>'dirty')::boolean is true`,
+        .where(and(sql`(${executionWorkspaces.metadata}->'remoteWorkspace'->>'dirty') = 'true'`,
           preparationOnlyWriterCondition())).orderBy(asc(executionWorkspaces.id)).limit(limit + 1).offset(offset);
       const result = page(rows, limit);
       return { truncated: result.truncated, records: result.rows.map(row => {
@@ -1055,8 +1055,8 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
     listInProgress: async (db, limit, offset) => {
       const rows = await db.select({ id: executionWorkspaces.id, companyId: executionWorkspaces.companyId,
         updatedAt: executionWorkspaces.updatedAt }).from(executionWorkspaces)
-        .where(sql`${executionWorkspaces.metadata}->'gitCacheExpiration' is not null
-          and coalesce((${executionWorkspaces.metadata}->'gitCacheExpiration'->>'completed')::boolean, false) is false`)
+        .where(sql`${executionWorkspaces.metadata} ? 'gitCacheExpiration'
+          and coalesce(${executionWorkspaces.metadata}->'gitCacheExpiration'->>'completed', 'false') <> 'true'`)
         .orderBy(asc(executionWorkspaces.id)).limit(limit + 1).offset(offset);
       const result = page(rows, limit);
       return { truncated: result.truncated, records: result.rows.map(row => ({
