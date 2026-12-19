@@ -374,6 +374,11 @@ async function runPgDumpBackup(opts: {
     }
     if (child.exitCode == null) {
       child.kill("SIGTERM");
+      // Wait up to 30 s for a clean exit before SIGKILL.
+      const sigkillTimer = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch { /* already dead */ }
+      }, 30_000);
+      sigkillTimer.unref();
       try { await waitForChildExit(child, pgDumpBin); } catch { /* ignore */ }
     }
   }
