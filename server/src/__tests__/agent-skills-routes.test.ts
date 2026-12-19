@@ -8,7 +8,6 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { listClaudeSkills } from "@paperclipai/adapter-claude-local/server";
 import { listCodexSkills } from "@paperclipai/adapter-codex-local/server";
 import { listCursorSkills } from "@paperclipai/adapter-cursor-local/server";
-import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { buildSkillRuntimeName } from "../services/company-skills.js";
 import { annotateConnectorSkills, applyConnectorSkills } from "../services/connector-runtime.js";
 
@@ -978,22 +977,9 @@ describe("agent skill routes", () => {
   it("matches materialized SkillSnapshot output across ephemeral and persistent adapters including assigned connectors", async () => {
     const tempHome = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-readonly-skills-parity-"));
     const localSkillDir = path.join(tempHome, "local-custom-skill");
-    const versionedDir = path.resolve(
-      resolvePaperclipInstanceRoot(),
-      "skills",
-      "company-1",
-      "__versions__",
-      "skill-materialized",
-      "ver-materialized",
-    );
-    const unmaterializedDir = path.resolve(
-      resolvePaperclipInstanceRoot(),
-      "skills",
-      "company-1",
-      "__versions__",
-      "skill-unmaterialized",
-      "ver-unmaterialized",
-    );
+    const bundles = path.join(tempHome, "runtime-context-assets", "bundles");
+    const versionedDir = path.join(bundles, "a".repeat(64));
+    const unmaterializedDir = path.join(bundles, "b".repeat(64));
     const cursorSkillsHome = path.join(tempHome, ".cursor", "skills");
     await fs.mkdir(localSkillDir, { recursive: true });
     await fs.writeFile(path.join(localSkillDir, "SKILL.md"), "# Local skill\n", "utf8");

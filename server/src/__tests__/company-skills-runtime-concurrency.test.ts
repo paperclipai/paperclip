@@ -15,7 +15,7 @@ import { holdLegacySkillLock } from "./helpers/legacy-skill-lock.js";
 import { readAssignedSkill } from "../services/native-runtime/runner-bridge-tools.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { skillPackageStore } from "../services/skill-package-store.js";
-import { installSkillVersion, materializeSelectedSkills, publishSkillVersion } from "../services/native-runtime/runtime-context.js";
+import { installSkillVersion, materializeSelectedSkills } from "../services/native-runtime/runtime-context.js";
 import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
 import { withSkillActor } from "../services/skill-access.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -95,7 +95,7 @@ describeDatabase("concurrent runtime skill preparation", () => {
     await db.update(companySkills).set({ accessSourceId: source!.id }).where(eq(companySkills.id, skill.id));
     const read = (agentId: string) => withSkillActor({ type: "agent", companyId, agentId, source: "agent_jwt" },
       () => companySkillService(db).listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]), snapshotLatest: true,
-        versionSelections: new Map([[skill.key, skill.currentVersionId]]), publishVersion: publishSkillVersion }));
+        versionSelections: new Map([[skill.key, skill.currentVersionId]]) }));
     const [allowed, denied] = await Promise.all(readers.map(reader => read(reader.id)));
     expect(allowed!.map(entry => entry.key)).toEqual([skill.key]);
     expect(allowed![0]!.sourceStatus).toBe("available");
@@ -235,7 +235,7 @@ describeDatabase("concurrent runtime skill preparation", () => {
     const config = writePaperclipSkillSyncPreference({}, [{ key: skill.key, versionId }]);
     const prepare = async () => {
       const entries = await service.listRuntimeSkillEntries(companyId, { onlyKeys: keys, snapshotLatest: true,
-        versionSelections, publishVersion: publishSkillVersion });
+        versionSelections });
       const [result] = await materializeSelectedSkills(config, entries, true);
       expect(result!.bundle.rootPath).toBe(entries[0]!.source);
       return result!.bundle;

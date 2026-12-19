@@ -9,6 +9,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { agents, heartbeatRuns, heartbeatRunEvents, issues, issueRecoveryActions, nativeRunFinalizations, environmentLeases, companies, companySkills, companySkillVersions, companySkillRepositorySnapshots, createDb } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { companySkillService } from "../services/company-skills.js";
+import { installSkillVersion } from "../services/native-runtime/runtime-context.js";
+import { repositorySkillWrapper } from "../services/skill-repository-package.js";
 import { protectedVersions } from "../services/skill-version-pins.js";
 import { removeRuntimeAssetTree, runtimeAssetRetention, RUNTIME_ASSET_RETENTION_MS } from "../services/native-runtime/runtime-asset-retention.js";
 
@@ -47,7 +49,7 @@ describePostgres("immutable skill version cache", () => {
     await database?.cleanup();
   });
 
-  async function fixture() {
+  async function fixture(withWrapper = false) {
     const companyId = randomUUID();
     const skillId = randomUUID();
     const key = `company/${companyId}/saved-repository`;
@@ -64,7 +66,8 @@ describePostgres("immutable skill version cache", () => {
           { path: "marker.bin", kind: "reference", content: Buffer.from([0, revision, 255]).toString("base64"), encoding: "base64" },
         ] }).returning();
       const [version] = await db.insert(companySkillVersions).values({ companyId, companySkillId: skillId, revisionNumber: revision,
-        repositorySnapshotId: snapshot!.id, repositorySkillPath: "skills/example/SKILL.md" }).returning();
+        repositorySnapshotId: snapshot!.id, repositorySkillPath: "skills/example/SKILL.md",
+        repositoryWrapper: withWrapper ? repositorySkillWrapper("skills/example/SKILL.md", snapshot!.fileInventory[0]) : null }).returning();
       versions.push(version!);
     }
     await db.update(companySkills).set({ currentVersionId: versions[1]!.id }).where(eq(companySkills.id, skillId));
@@ -96,7 +99,7 @@ describePostgres("immutable skill version cache", () => {
   });
 
   it.each(["latest", "pinned"] as const)("does not materialize %s repository versions while listing agent skills", async selection => {
-    const f = await fixture();
+    const f = await fixture(true);
     const version = f.versions[selection === "pinned" ? 0 : 1]!;
     const options = {
       onlyKeys: new Set([f.key]),
@@ -107,7 +110,10 @@ describePostgres("immutable skill version cache", () => {
     const upstream = vi.fn(() => Promise.reject(new Error("Upstream is unavailable")));
     vi.stubGlobal("fetch", upstream);
 
+    const writes = vi.spyOn(fs, "mkdir");
     const cold = await service.listRuntimeSkillEntries(f.companyId, options);
+    expect(writes).not.toHaveBeenCalled();
+    writes.mockRestore();
     expect(cold).toMatchObject([{ key: f.key, versionId: version.id, sourceStatus: "missing" }]);
     await expect(fs.stat(cold[0]!.source)).rejects.toMatchObject({ code: "ENOENT" });
 
@@ -126,28 +132,30 @@ describePostgres("immutable skill version cache", () => {
     read.mockRestore();
     expect(access).not.toHaveBeenCalled();
 
-    // Full validation remains at the execution boundary, including repair.
+    // A required read repairs the pinned file without walking siblings on every mount.
     const marker = path.join(prepared.source, ".paperclip-repository/marker.bin");
     await fs.chmod(marker, 0o644);
     await fs.writeFile(marker, "corrupt");
-    await prepare();
+    await installSkillVersion(db, version, undefined, ".paperclip-repository/marker.bin");
     expect(await fs.readFile(marker)).toEqual(Buffer.from([0, selection === "pinned" ? 1 : 2, 255]));
     expect(upstream).not.toHaveBeenCalled();
   });
 
   it("rejects a symlinked cache entrypoint during read-only listing", async () => {
-    const f = await fixture();
+    const f = await fixture(true);
     const version = f.versions[1]!;
     const prepared = await f.resolve(version.id);
     const entrypoint = path.join(prepared.source, "SKILL.md");
     await fs.chmod(prepared.source, 0o700);
     await fs.unlink(entrypoint);
     await fs.symlink(path.join(prepared.source, ".paperclip-repository/scripts/example.sh"), entrypoint);
+    await fs.chmod(prepared.source, 0o555);
     const entries = await companySkillService(db).listRuntimeSkillEntries(f.companyId, {
       onlyKeys: new Set([f.key]), materializeMissing: false,
     });
-    expect(entries).toMatchObject([{ key: f.key, sourceStatus: "missing", missingDetail: expect.stringContaining("Unsafe skill cache entrypoint") }]);
+    expect(entries).toMatchObject([{ key: f.key, sourceStatus: "missing", source: "" }]);
     expect((await fs.lstat(entrypoint)).isSymbolicLink()).toBe(true);
+    await fs.chmod(prepared.source, 0o700);
     await fs.unlink(entrypoint);
   });
 
@@ -533,8 +541,9 @@ describePostgres("immutable skill version cache", () => {
     const file = path.join(entry.source, "SKILL.md");
     await fs.chmod(file, 0o600);
     await fs.writeFile(file, "corrupt");
-    const reads = await Promise.all([f.resolve(entry.versionId!), f.resolve(entry.versionId!)]);
-    expect(reads.map(row => row.source)).toEqual([entry.source, entry.source]);
+    const repair = () => installSkillVersion(db, f.versions[0]!, undefined, "SKILL.md");
+    const reads = await Promise.all([repair(), repair()]);
+    expect(reads.map(row => row.rootPath)).toEqual([entry.source, entry.source]);
     const before = await fs.stat(file);
     await f.resolve(entry.versionId!);
     expect((await fs.stat(file)).ino).toBe(before.ino);

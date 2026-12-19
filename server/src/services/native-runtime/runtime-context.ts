@@ -1,7 +1,7 @@
 import { LIVE_APP_CONTRACT, NO_APP_CONTRACT } from "./app-tool-contract.js";
-import { skillPackageRuntime } from "../skill-package-runtime.js";
-import { skillPackageStore, withSkillPackageReadScope, type StoredSkillVersion } from "../skill-package-store.js";
-import { readInstalledSkills } from "../../modules/skills/index.js";
+import { mappedFiles, repositoryRuntimeFiles, skillPackageRuntime } from "../skill-package-runtime.js";
+import { cachedSkillPackageManifest, skillPackageStore, withSkillPackageReadScope, type StoredSkillVersion } from "../skill-package-store.js";
+import { readInstalledSkills, type InstalledRuntimeSkill } from "../../modules/skills/index.js";
 import { skillAccessService } from "../skill-access.js";
 import { readFileWithinFolder } from "@paperclipai/adapter-utils/folder-files";
 import { runtimeAssetPaths, withRuntimeAssetUse, removeRuntimeAssetTree } from "./runtime-asset-retention.js";
@@ -228,7 +228,7 @@ function matchLegacyUmask<T extends { mode: number }>(files: T[], digest: string
   throw new Error("Recovered skill projection does not match its admitted digest");
 }
 
-async function describeAsset(files: AssetFile[] | SkillProjection, admitted?: NativeRuntimeAssetReference) {
+async function describeAsset(files: AssetFile[] | Pick<SkillProjection, "files">, admitted?: NativeRuntimeAssetReference) {
   return measureRunPhase("runtime_context.asset_manifest", () => {
     // A package already has verified sizes, executable bits and file digests.
     // Preserve the exact v1 field order for existing run and Runner receipts.
@@ -371,6 +371,22 @@ async function materializeAssetInternal(files: AssetFile[] | SkillProjection, ki
 
 export function materializeAsset(files: AssetFile[], kind: "asset" | "skill" = "asset"): Promise<NativeRuntimeAssetReference> {
   return materializeAssetInternal(files, kind);
+}
+
+// Agent settings must never fetch package data or install a directory. A cold
+// manifest or legacy wrapper is deferred to the next real directory consumer.
+export async function cachedSkillSource(version: StoredSkillVersion, receipt: InstalledRuntimeSkill["receipt"]) {
+  if (!receipt || receipt.companyId !== version.companyId || receipt.id !== (version.repositorySnapshotId ?? version.packageSnapshotId)) return null;
+  const manifest = cachedSkillPackageManifest(receipt);
+  if (!manifest) return null;
+  const files = version.repositorySnapshotId
+    ? version.repositorySkillPath && version.repositoryWrapper != null
+      ? repositoryRuntimeFiles(manifest, version.repositorySkillPath, version.repositoryWrapper)
+      : null
+    : mappedFiles(version, manifest);
+  if (!files) return null;
+  const { bundle } = await describeAsset({ files });
+  return await installedSkillAvailable(bundle) ? bundle.rootPath : null;
 }
 
 export async function describeSkillVersion(db: Db, version: StoredSkillVersion, admitted?: NativeRuntimeAssetReference) {

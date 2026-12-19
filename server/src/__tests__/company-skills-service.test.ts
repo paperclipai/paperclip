@@ -140,7 +140,13 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       expect(new Set(sources.map((entry) => entry.source)).size).toBe(1);
       expect(upstream).not.toHaveBeenCalled();
       const other = (await svc.listRuntimeSkillEntries(second.companyId)).find((entry) => entry.key === second.key)!;
-      expect(other.source).not.toBe(sources[0].source);
+      expect(other.source).toBe(sources[0].source);
+      expect(other.versionId).not.toBe(sources[0].versionId);
+      expect((await fs.stat(other.source)).mode & 0o222).toBe(0);
+      expect((await fs.stat(path.join(other.source, "references/0.md"))).mode & 0o222).toBe(0);
+      expect(await svc.listRuntimeSkillEntries(second.companyId, {
+        onlyKeys: new Set([second.key]), versionSelections: new Map([[second.key, sources[0].versionId!]]),
+      })).toEqual([]);
       expect(upstream).not.toHaveBeenCalled();
     } finally { vi.unstubAllGlobals(); }
   });
@@ -177,10 +183,11 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       expect(await fs.readFile(path.join(old.source, "reference.md"), "utf8")).toBe("old supporting file");
       const lockFailure = vi.spyOn(fs, "link").mockRejectedValueOnce(new Error("Publication lock unavailable"));
       try {
-        await expect(svc.deleteSkill(companyId, skill.id)).rejects.toThrow("Publication lock unavailable");
-        expect(await svc.getById(companyId, skill.id)).not.toBeNull();
+        await svc.deleteSkill(companyId, skill.id);
+        expect(lockFailure).not.toHaveBeenCalled();
+        expect(await svc.getById(companyId, skill.id)).toBeNull();
+        expect(await fs.readFile(path.join(next.source, "reference.md"), "utf8")).toBe("new supporting file");
       } finally { lockFailure.mockRestore(); }
-      await svc.deleteSkill(companyId, skill.id);
       expect(await db.select().from(companySkillVersions).where(eq(companySkillVersions.companySkillId, skill.id))).toEqual([]);
     } finally { vi.unstubAllGlobals(); }
   });
