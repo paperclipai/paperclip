@@ -1973,6 +1973,17 @@ describe("resolveClaudeAcpBillingIdentity", () => {
       ).toEqual({ provider: "openrouter", biller: "openrouter", billingType: "metered_api", preferRequestedModel: true });
     });
 
+    it("bills a Boundless connection to Boundless rather than OpenAI", () => {
+      expect(
+        resolveClaudeAcpBillingIdentity({
+          config: {
+            managedAiConnection: attribution({ provider: "openai", method: "api_key" }),
+            managedAiRouting: { kind: "boundless", protocol: "chat", auth: "bearer", region: "us" },
+          },
+        }),
+      ).toEqual({ provider: "boundless", biller: "boundless", billingType: "metered_api", preferRequestedModel: true });
+    });
+
     it("bills a local-routing connection to its provider", () => {
       expect(
         resolveClaudeAcpBillingIdentity({

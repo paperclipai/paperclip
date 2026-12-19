@@ -214,6 +214,56 @@ describe("connection usage probes", () => {
     expect(unlimited).toMatchObject({ status: "ok", overage: null, limits: [{ used: 20, limit: null, usedPercent: null, limitReached: null }] });
   });
 
+  it("reads Boundless team credits and per-key budget on US and EU origins without inventing limits", async () => {
+    const usRequest = fixture({
+      object: "credits",
+      currency: "usd",
+      balance: 18.5,
+      total_credits: 100,
+      total_spent: 81.5,
+      key: { spent: 12.25, limit: 25 },
+      plan: { name: "Builder" },
+    });
+    const us = await probeAiConnectionUsage(
+      { provider: "openai", method: "api_key", routing: { kind: "boundless", protocol: "chat", auth: "bearer", region: "us", models: [] } },
+      "boundless-secret-key",
+      { request: usRequest },
+    );
+    expect(us.status).toBe("ok");
+    expect(us.source).toBe("boundless_credits");
+    expect(us.planType).toBe("Builder");
+    expect(us.limits).toHaveLength(2);
+    expect(us.limits[0]).toMatchObject({ id: "key_credits", scope: "api_key", used: 12.25, limit: 25, remaining: 12.75, usedPercent: 49, limitReached: false, unit: "USD" });
+    expect(us.limits[1]).toMatchObject({ id: "team_credits", scope: null, used: 81.5, limit: 100, remaining: 18.5, usedPercent: 81.5, limitReached: false, unit: "USD" });
+    expect(us.overage).toMatchObject({ available: true, balance: 18.5, unit: "USD" });
+    expect(usRequest).toHaveBeenCalledWith("https://api.inference.boundless.network/v1/credits", expect.objectContaining({
+      headers: { Authorization: "Bearer boundless-secret-key" },
+      redirect: "error",
+    }));
+
+    const euRequest = fixture({
+      object: "credits",
+      currency: "usd",
+      balance: null,
+      total_credits: null,
+      total_spent: 42,
+      key: { spent: 5, limit: null },
+    });
+    const eu = await probeAiConnectionUsage(
+      { provider: "openai", method: "api_key", routing: { kind: "boundless", protocol: "chat", auth: "bearer", region: "eu", models: [] } },
+      "boundless-eu-key",
+      { request: euRequest },
+    );
+    expect(eu.status).toBe("ok");
+    expect(eu.overage).toBe(null);
+    expect(eu.limits[0]).toMatchObject({ id: "key_credits", used: 5, limit: null, limitReached: null });
+    expect(eu.limits[1]).toMatchObject({ id: "team_credits", used: 42, limit: null, remaining: null, limitReached: null });
+    expect(euRequest).toHaveBeenCalledWith("https://api.eu.inference.boundless.network/v1/credits", expect.objectContaining({
+      headers: { Authorization: "Bearer boundless-eu-key" },
+      redirect: "error",
+    }));
+  });
+
   it.each(["openai", "anthropic", "xai", "google"] as const)("makes unsupported %s API probes explicit without a request", async provider => {
     const request = fixture({});
     expect(await probeAiConnectionUsage({ provider, method: "api_key" }, "key", { request })).toMatchObject({ status: "unsupported", limits: [], overage: null });

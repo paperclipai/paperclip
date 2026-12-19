@@ -48,6 +48,7 @@ export function AgentBulkSettingsSheet({ companyId, agents, totalSelected, onClo
         const connection = resolveBulkConnection(effective, accounts);
         const routing = connection?.routing;
         const openRouter = routing?.kind === "openrouter" || (!routing && effective?.provider === "openrouter");
+        const boundless = routing?.kind === "boundless";
         const nativeCatalog = nativeTaskModelCatalogOptions(agent);
         let models: AdapterModel[];
         if (routing?.models.length) {
@@ -57,18 +58,20 @@ export function AgentBulkSettingsSheet({ companyId, agents, totalSelected, onClo
           // the existing unrestricted manual-model configuration path.
           models = [];
         } else {
-          const type = nativeCatalog ? "paperclip_runner" : openRouter ? "opencode_local" : harness;
+          const type = nativeCatalog ? "paperclip_runner" : (openRouter || boundless) ? "opencode_local" : harness;
           const options = nativeCatalog
             ? { provider: "acpx", ...nativeCatalog, aiConnection: effective, environmentId: agent.defaultEnvironmentId }
             : openRouter ? { provider: "openrouter" }
+            : boundless ? { provider: "boundless" }
             : { environmentId: agent.defaultEnvironmentId };
           const key = JSON.stringify([type, options]);
           let request = modelRequests.get(key);
           if (!request) { request = agentsApi.adapterModels(companyId, type, options); modelRequests.set(key, request); }
           models = await request;
           if (openRouter && !["opencode_local", "pi_local"].includes(harness)) models = models.map(m => ({ ...m, id: m.id.replace(/^openrouter\//, "") }));
+          if (boundless && routing) models = models.map(m => ({ ...m, id: aiRoutingModel(routing, harness, m.id) }));
         }
-        const restricted = Boolean(routing?.models.length || openRouter || harness === "copilot_runtime");
+        const restricted = Boolean(routing?.models.length || openRouter || boundless || harness === "copilot_runtime");
         return { agent, accounts, binding: effective, models, restricted } satisfies Catalog;
       });
       return results.map((result, index) => result.status === "fulfilled" ? result.value : { agent: targets[index], error: result.reason instanceof Error ? result.reason.message : "Couldn’t load connections or models" });
