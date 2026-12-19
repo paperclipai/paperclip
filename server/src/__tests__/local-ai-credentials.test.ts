@@ -60,6 +60,21 @@ describe("explicit local subscription import", () => {
     expect(mocks.readFile).toHaveBeenCalledWith("/isolated/grok/auth.json", "utf8");
     expect(fetch).toHaveBeenCalledWith("https://api.x.ai/v1/models", expect.objectContaining({ redirect: "error" }));
   });
+  it("accepts a Grok CLI Cursor session without probing api.x.ai", async () => {
+    const credential = JSON.stringify({ "cursor::session": { key: "cursor-access", refresh_token: "cursor-refresh", expires_at: "2027-01-01T00:00:00Z", auth_mode: "oidc", oidc_issuer: "https://oidc.cursor.com" } });
+    mocks.readFile.mockResolvedValue(credential);
+    const fetch = vi.fn().mockResolvedValue(new Response("{}", { status: 400 })); vi.stubGlobal("fetch", fetch);
+    await expect(readVerifiedLocalAiCredential("xai", "/isolated/grok")).resolves.toBe(credential);
+    expect(mocks.readFile).toHaveBeenCalledWith("/isolated/grok/auth.json", "utf8");
+    expect(fetch).not.toHaveBeenCalled();
+  });
+  it("still probes api.x.ai for an xAI-issued session", async () => {
+    const credential = JSON.stringify({ "https://issuer.x.ai::11111111-1111-4111-8111-111111111111": { key: "fixture-key", refresh_token: "fixture-refresh", auth_mode: "oidc", oidc_issuer: "https://issuer.x.ai" } });
+    mocks.readFile.mockResolvedValue(credential);
+    const fetch = vi.fn().mockResolvedValue(new Response("{}", { status: 401 })); vi.stubGlobal("fetch", fetch);
+    await expect(readVerifiedLocalAiCredential("xai", "/isolated/grok")).rejects.toThrow("Could not verify the local subscription");
+    expect(fetch).toHaveBeenCalledWith("https://api.x.ai/v1/models", expect.objectContaining({ redirect: "error" }));
+  });
   it("rejects missing and invalid logins with actionable, redacted errors", async () => {
     await expect(readVerifiedLocalAiCredential("anthropic")).rejects.toThrow("Start browser sign-in");
     mocks.credentialFile.mockResolvedValue(JSON.stringify({ claudeAiOauth: { accessToken: "" } }));
