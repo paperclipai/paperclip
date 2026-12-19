@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { uiRefresh } from "@/lib/ui-refresh";
 
 const DESKTOP_SCRUB_DISTANCE_PX = 240;
 const MOBILE_SCRUB_DISTANCE_PX = 180;
 const COMPACT_THRESHOLD = 0.85;
-const REDUCED_MOTION_COLLAPSE_PX = 48;
-const REDUCED_MOTION_RESTORE_PX = 16;
+const SNAP_COLLAPSE_PX = 48;
+const SNAP_RESTORE_PX = 16;
 const UNPIN_SCROLL_DELTA_PX = -4;
 const UNPIN_DISTANCE_PX = 44;
 const BOTTOM_RESET_PX = 12;
@@ -105,7 +106,6 @@ export interface UseTakeoverScrollScrubOptions {
   active: boolean;
   mobile: boolean;
   reducedMotion: boolean;
-  resizeOnScroll?: boolean;
   manualCollapsed: boolean;
   takeoverKey: string | null;
   takeoverRef: RefObject<HTMLElement | null>;
@@ -123,9 +123,9 @@ export interface UseTakeoverScrollScrubResult {
 }
 
 /**
- * Continuously scrubs a docked takeover card down to its 1-line header bar as
- * the reader scrolls up through the thread, and smoothly restores it as they
- * scroll back toward the latest message.
+ * Fold a docked card as the reader scrolls away from the latest message.
+ * UI Refresh and reduced motion use two thresholds so that scrolling stops
+ * on a complete form or a compact header, with no flicker near the boundary.
  *
  * To avoid the flex-height feedback loop (where shrinking a flex child grows
  * the scroller, clamps scrollTop, and bounces the card back open), this hook
@@ -137,7 +137,6 @@ export function useTakeoverScrollScrub({
   active,
   mobile,
   reducedMotion,
-  resizeOnScroll = true,
   manualCollapsed,
   takeoverKey,
   takeoverRef,
@@ -282,13 +281,10 @@ export function useTakeoverScrollScrub({
 
     threadRef.current = thread;
     dockRef.current = dock;
-    if (resizeOnScroll) {
-      scrollerRef.current = scroller;
-      spacingTokensRef.current = readScrubSpacingTokens(takeoverEl, headerRef.current);
-    }
+    scrollerRef.current = scroller;
+    spacingTokensRef.current = readScrubSpacingTokens(takeoverEl, headerRef.current);
 
     const measureResting = () => {
-      if (!resizeOnScroll) return updateLiveDockHeight();
       if (optsRef.current.manualCollapsed || progressRef.current > 0.01) return;
       const bodyEl = bodyRef.current;
       if (bodyEl) {
@@ -328,9 +324,9 @@ export function useTakeoverScrollScrub({
         return;
       }
 
-      if (s.reducedMotion) {
-        if (dist > REDUCED_MOTION_COLLAPSE_PX) applyProgress(1);
-        else if (dist <= REDUCED_MOTION_RESTORE_PX) applyProgress(0);
+      if (uiRefresh || s.reducedMotion) {
+        if (dist > SNAP_COLLAPSE_PX && progressRef.current !== 1) applyProgress(1);
+        else if (dist <= SNAP_RESTORE_PX && progressRef.current !== 0) applyProgress(0);
         return;
       }
 
@@ -427,15 +423,14 @@ export function useTakeoverScrollScrub({
           });
     resizeObserver?.observe(dock);
 
-    if (resizeOnScroll) {
-      scroller.addEventListener("scroll", onScroll, { passive: true });
-      syncFromScroll(0);
-    }
+    scroller.addEventListener("scroll", onScroll, { passive: true });
     takeoverEl.addEventListener("wheel", onWheel, { passive: false });
     takeoverEl.addEventListener("touchstart", onTouchStart, { passive: true });
     takeoverEl.addEventListener("touchmove", onTouchMove, { passive: false });
     takeoverEl.addEventListener("touchend", onTouchEnd, { passive: true });
     takeoverEl.addEventListener("touchcancel", onTouchEnd, { passive: true });
+
+    syncFromScroll(0);
 
     return () => {
       if (rafId !== null) cancelAnimationFrame(rafId);
@@ -453,7 +448,7 @@ export function useTakeoverScrollScrub({
       dockRef.current = null;
       scrollerRef.current = null;
     };
-  }, [active, resizeOnScroll, takeoverKey, takeoverRef, headerRef, bodyRef, applyProgress, clearInlineScrubStyles, updateLiveDockHeight]);
+  }, [active, takeoverKey, takeoverRef, headerRef, bodyRef, applyProgress, clearInlineScrubStyles, updateLiveDockHeight]);
 
   const expandFromScrub = useCallback(() => {
     pinnedExpandedRef.current = true;
