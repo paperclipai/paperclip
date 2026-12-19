@@ -15,13 +15,7 @@ export type { InvokableAgentSnapshot, IssueSnapshot, ReleaseRecoveryBlockedNotic
 export type LockedIssueExecution = {
   /** Plan bounded recovery without draining messages while the finishing owner cleans up. */
   recoveryOnly?: boolean;
-  /**
-   * The finishing run was deliberately stopped, and the issue now belongs to
-   * this other agent (a reassignment committed while that stop was settling).
-   * Promote only that assignee's deferred wake; the stopped run's own queued
-   * work stays put and no recovery is planned for it.
-   */
-  handoffAssigneeAgentId?: string;
+  otherAgentsOnly?: boolean;
   primaryIssue: IssueSnapshot;
   run: RunSnapshot;
 };
@@ -118,7 +112,14 @@ export type PromoteDeferredWakeInput = {
  */
 export interface WakeQueueTransaction {
   findInvokableAgent(input: { companyId: string; agentId: string }): Promise<InvokableAgentSnapshot | null>;
-  findNextDeferredWake(input: { companyId: string; issueId: string; excludedWakeIds?: string[] }): Promise<DeferredWakeCandidate | null>;
+  findNextDeferredWake(input: {
+    companyId: string;
+    issueId: string;
+    excludedWakeIds?: string[];
+    excludedAgentId?: string;
+    preferredAgentId?: string;
+    skipAgentsWithLiveIssueRun?: boolean;
+  }): Promise<DeferredWakeCandidate | null>;
   getQueuedCommentLiveness(input: {
     companyId: string;
     issueId: string;
