@@ -181,7 +181,9 @@ describe("local process sandbox", () => {
 
     expect(target.args).toContain("--unshare-net");
     expect(target.args).toContain("--bind");
-    expect(target.args).not.toContain("--tmpfs");
+    // Network-only workers keep the host filesystem except the server-private root.
+    const masks = target.args.flatMap((arg, index) => arg === "--tmpfs" ? [target.args[index + 1]] : []);
+    expect(masks.every(destination => destination === "/run/paperclip-private")).toBe(true);
     expect(target.env?.HTTP_PROXY).toBeUndefined();
   });
 
