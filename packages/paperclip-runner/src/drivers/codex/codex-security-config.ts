@@ -4,6 +4,7 @@ import { resolve, isAbsolute, join, dirname, delimiter, relative, sep } from "no
 import { closeSync, constants, existsSync, fstatSync, openSync, realpathSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { QUALIFIED_ACPX_PROFILES } from "../acpx/qualified-profiles.js";
+import { codexSandboxReadablePath } from "./codex-sandbox-path.js";
 
 import {
   githubCredentialEnvironmentKeys,
@@ -298,6 +299,17 @@ export function createIsolatedCodexAppServerArgs(
         .map((value) => resolve(value)),
     ),
   ];
+  const localLaunch = typeof source.CODEX_HOME === "string" && isAbsolute(source.CODEX_HOME) && existsSync(source.CODEX_HOME);
+  if (commandEnvironment.PATH !== undefined && !externalRunnerSandbox && localLaunch && !usesPreconfiguredHome(source)) {
+    commandEnvironment.PATH = codexSandboxReadablePath(commandEnvironment.PATH, [
+      ...readOnlyRoots,
+      ...gitRoots.read,
+      ...gitRoots.write,
+      ...(instructionWorkingCopyRoot ? [instructionWorkingCopyRoot] : []),
+      ...(source.PAPERCLIP_GITHUB_BROKER_TOKEN && source.GH_CONFIG_DIR ? [source.GH_CONFIG_DIR] : []),
+      ...(source.PAPERCLIP_WORKSPACE_CWD ? [source.PAPERCLIP_WORKSPACE_CWD] : []),
+    ], [...deniedHostRoots, ...protectedPaths]);
+  }
   // Codex saves built-in image results under CODEX_HOME/generated_images and
   // tells the agent to copy them into the workspace. Expose only that folder.
   // A preconfigured HOME is already granted, so add the rule only when the
