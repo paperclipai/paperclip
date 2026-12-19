@@ -2669,6 +2669,26 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   white-space: normal;
 }
 
+/* Live dictation preview: words the browser is still recognizing read as a
+   faint continuation of the draft, in the draft's own font. Lexical renders an
+   empty paragraph as <p><br></p>, so it gets the text before the <br>. */
+.paperclip-dictation-preview .paperclip-mdxeditor-content > :last-child:not(:has(> br:only-child))::after,
+.paperclip-dictation-preview .paperclip-mdxeditor-content > :last-child:has(> br:only-child)::before {
+  content: var(--dictation-preview);
+  opacity: 0.45;
+  pointer-events: none;
+  user-select: none;
+}
+
+.paperclip-dictation-preview .paperclip-mdxeditor [class*="_placeholder_"] {
+  visibility: hidden;
+}
+
+/* The inline preview above replaces the composer's fallback preview line. */
+.paperclip-dictation-preview:has(.paperclip-mdxeditor-content) ~ .paperclip-dictation-fallback {
+  display: none;
+}
+
 .paperclip-mdxeditor-content {
   font-size: inherit;
   line-height: inherit;
