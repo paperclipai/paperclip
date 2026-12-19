@@ -23,6 +23,7 @@ import { callbacks as runControlCallbacks } from "./__tests__/run-control-fixtur
 
 import { createHeartbeatQueueTestDependencies as callbacks } from "../../__tests__/helpers/heartbeat-queue.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
+import { QUEUED_RUN_AGING_MS } from "./queued-run-dispatch-order.js";
 
 function guardedDatabase() {
   const access = vi.fn(() => { throw new Error("Unexpected queue database access"); });
@@ -786,34 +787,104 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
 
   it.each([
     ["issue_continuation_needed", "cancelled"], ["issue_recovery_action_restored", "cancelled"], ["issue_children_completed", "cancelled"],
-    ["issue_commented", "running"],
   ] as const)("does not start a %s run whose task another run already finished (expected %s)", async (wakeReason, expected) => {
     // Release-swap wave t011: a delivered continuation queued while its task was open started after
     // another run marked the task done, and took an extra turn on a finished task.
     const f = await fixture("queued");
     await db.update(issues).set({ status: "done", executionRunId: null }).where(eq(issues.id, f.issue.id));
-    // A person's message wake carries the comment it answers.
-    const wakeCommentId = wakeReason === "issue_commented"
-      ? (await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id, authorAgentId: f.agent.id,
-        body: "One more thing" }).returning())[0].id
-      : undefined;
     const [queued] = await db.update(heartbeatRuns).set({ responsibleUserId: "queue-test-user",
-      contextSnapshot: { issueId: f.issue.id, wakeReason, ...(wakeCommentId ? { wakeCommentId } : {}) } })
+      contextSnapshot: { issueId: f.issue.id, wakeReason } })
       .where(eq(heartbeatRuns.id, f.run.id)).returning();
     const deps = callbacks(db);
     deps.getAgent.mockResolvedValue(f.agent);
     const queue = createHeartbeatQueue(db, deps);
     const claimed = await queue.claimQueuedRun(queued);
-    if (expected === "cancelled") {
-      expect(claimed).toBeNull();
-      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued.id)))[0])
-        .toMatchObject({ status: "cancelled", errorCode: "issue_closed_before_start" });
-    } else {
-      // A person's message on a done task still runs (and reopens it through the normal path).
-      expect(claimed).toMatchObject({ id: queued.id, status: "running" });
-      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued.id)))[0])
-        .toMatchObject({ status: "running", errorCode: null });
-    }
+    expect(claimed).toBeNull();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued.id)))[0])
+      .toMatchObject({ status: expected, errorCode: "issue_closed_before_start" });
+  });
+
+  it("cancels an issue_commented run on a closed task when the wake carries an agent comment", async () => {
+    const f = await fixture("queued");
+    await db.update(issues).set({ status: "done", executionRunId: null }).where(eq(issues.id, f.issue.id));
+    const wakeCommentId = (await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
+      authorAgentId: f.agent.id, body: "Automation follow-up" }).returning())[0].id;
+    const [queued] = await db.update(heartbeatRuns).set({ responsibleUserId: "queue-test-user",
+      contextSnapshot: { issueId: f.issue.id, wakeReason: "issue_commented", wakeCommentId } })
+      .where(eq(heartbeatRuns.id, f.run.id)).returning();
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(f.agent);
+    expect(await createHeartbeatQueue(db, deps).claimQueuedRun(queued)).toBeNull();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued.id)))[0])
+      .toMatchObject({ status: "cancelled", errorCode: "issue_closed_before_start" });
+  });
+
+  it("still starts an issue_commented run on a closed task when the wake carries a person's comment", async () => {
+    const f = await fixture("queued");
+    await db.update(issues).set({ status: "done", executionRunId: null }).where(eq(issues.id, f.issue.id));
+    const wakeCommentId = (await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
+      authorType: "user", authorUserId: "queue-test-user", body: "One more thing" }).returning())[0].id;
+    const [queued] = await db.update(heartbeatRuns).set({ responsibleUserId: "queue-test-user",
+      contextSnapshot: { issueId: f.issue.id, wakeReason: "issue_commented", wakeCommentId } })
+      .where(eq(heartbeatRuns.id, f.run.id)).returning();
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(f.agent);
+    const claimed = await createHeartbeatQueue(db, deps).claimQueuedRun(queued);
+    expect(claimed).toMatchObject({ id: queued.id, status: "running" });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued.id)))[0])
+      .toMatchObject({ status: "running", errorCode: null });
+  });
+
+  it("cancels an issue_commented run on a closed task when the person's comment was already delivered", async () => {
+    const f = await fixture("queued");
+    const [comment] = await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
+      authorType: "user", authorUserId: "queue-test-user", body: "Already read" }).returning();
+    const startedAt = new Date(comment.createdAt.getTime() + 1_000);
+    await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id, status: "succeeded",
+      invocationSource: "assignment", startedAt, finishedAt: new Date(startedAt.getTime() + 1_000),
+      contextSnapshot: { issueId: f.issue.id, wakeReason: "issue_commented", wakeCommentIds: [comment.id] } });
+    await db.update(issues).set({ status: "done", executionRunId: null }).where(eq(issues.id, f.issue.id));
+    const [queued] = await db.update(heartbeatRuns).set({ responsibleUserId: "queue-test-user",
+      contextSnapshot: { issueId: f.issue.id, wakeReason: "issue_commented", wakeCommentId: comment.id } })
+      .where(eq(heartbeatRuns.id, f.run.id)).returning();
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(f.agent);
+    expect(await createHeartbeatQueue(db, deps).claimQueuedRun(queued)).toBeNull();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued.id)))[0])
+      .toMatchObject({ status: "cancelled", errorCode: "issue_closed_before_start" });
+  });
+
+  it.each([
+    { label: "resumeIntent", context: { resumeIntent: true } },
+    { label: "followUpRequested", context: { followUpRequested: true } },
+  ])("still starts a queued run on a closed task when $label is set", async ({ context }) => {
+    const f = await fixture("queued");
+    await db.update(issues).set({ status: "done", executionRunId: null }).where(eq(issues.id, f.issue.id));
+    const [queued] = await db.update(heartbeatRuns).set({ responsibleUserId: "queue-test-user",
+      contextSnapshot: { issueId: f.issue.id, wakeReason: "issue_assigned", ...context } })
+      .where(eq(heartbeatRuns.id, f.run.id)).returning();
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(f.agent);
+    const claimed = await createHeartbeatQueue(db, deps).claimQueuedRun(queued);
+    expect(claimed).toMatchObject({ id: queued.id, status: "running" });
+  });
+
+  it("does not cancel a queued onboarding completion on a closed task before it starts", async () => {
+    const f = await fixture("queued");
+    const childId = randomUUID();
+    await db.insert(issues).values({ id: childId, companyId: f.company.id, title: "Onboarding child", status: "done",
+      parentId: f.issue.id });
+    await db.update(issues).set({ status: "done", executionRunId: null, originKind: "onboarding_first_task" })
+      .where(eq(issues.id, f.issue.id));
+    const [queued] = await db.update(heartbeatRuns).set({
+      responsibleUserId: "queue-test-user",
+      contextSnapshot: { issueId: f.issue.id, wakeReason: "issue_children_completed", onboardingCompletion: true,
+        completedChildIssueId: childId },
+    }).where(eq(heartbeatRuns.id, f.run.id)).returning();
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(f.agent);
+    const claimed = await createHeartbeatQueue(db, deps).claimQueuedRun(queued);
+    expect(claimed).toMatchObject({ id: queued.id, status: "running" });
   });
 
   it.each([
@@ -916,6 +987,48 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       executionRunId: issueBefore.executionRunId, executionLockedAt: issueBefore.executionLockedAt });
     expect(deps.setWakeupStatus).not.toHaveBeenCalled();
     expect(deps.executeRun).not.toHaveBeenCalled();
+  });
+
+  it("writes one claim_declined warning per minute for a long-queued run even when the task stamp changes", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const clockStart = new Date("2026-01-15T12:00:00.000Z");
+    vi.setSystemTime(clockStart);
+    const { successor, agent, issue, deps } = await pendingPredecessorFixture();
+    await db.update(heartbeatRuns).set({ createdAt: new Date(clockStart.getTime() - QUEUED_RUN_AGING_MS - 60_000) })
+      .where(eq(heartbeatRuns.id, successor.id));
+    const { logger } = await import("../../middleware/logger.js");
+    const warn = vi.spyOn(logger, "warn");
+    const queue = createHeartbeatQueue(db, deps);
+    const claimDeclinedMessage = "long-queued heartbeat run was offered a free slot but could not be claimed; it stays queued and the next oldest run takes its turn";
+    const claimDeclinedForRun = () => warn.mock.calls.filter(([fields, message]) => message === claimDeclinedMessage
+      && typeof fields === "object" && fields !== null && "runId" in fields && fields.runId === successor.id);
+    let stampTick = 0;
+    const bumpIssueStamp = () => {
+      stampTick += 1;
+      return db.update(issues).set({ updatedAt: new Date(clockStart.getTime() + stampTick) }).where(eq(issues.id, issue.id));
+    };
+    try {
+      expect(await queue.startNextQueuedRunForAgent(agent.id)).toEqual([]);
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, successor.id)))[0].status).toBe("queued");
+      expect(claimDeclinedForRun()).toHaveLength(1);
+      expect(claimDeclinedForRun()[0]![0]).toMatchObject({ runId: successor.id, reason: "claim_declined" });
+
+      await bumpIssueStamp();
+      expect(await queue.startNextQueuedRunForAgent(agent.id)).toEqual([]);
+      await bumpIssueStamp();
+      expect(await queue.startNextQueuedRunForAgent(agent.id)).toEqual([]);
+      expect(claimDeclinedForRun()).toHaveLength(1);
+
+      vi.setSystemTime(new Date(clockStart.getTime() + 60_001));
+      expect(await queue.startNextQueuedRunForAgent(agent.id)).toEqual([]);
+      const warnings = claimDeclinedForRun();
+      expect(warnings).toHaveLength(2);
+      expect(warnings[1]![0]).toMatchObject({ runId: successor.id, reason: "claim_declined",
+        suppressedClaimDeclinedWarnings: 2 });
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("keeps an automatic continuation queued while its legacy predecessor still owns cleanup", async () => {
