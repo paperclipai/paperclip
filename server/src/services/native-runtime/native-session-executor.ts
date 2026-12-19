@@ -955,14 +955,20 @@ export function computeWarmPluginCredentialKey(input: {
   const sortedConfiguredEnv = Object.fromEntries(
     Object.entries(input.configuredEnvironment).sort(([a], [b]) => a.localeCompare(b)),
   );
+  const stableManagedIdentity = Boolean(
+    input.hasWriteback && input.managedAiCredentialIdentity && input.managedAiAccountIdentity,
+  );
+  const normalizedTaskId = input.taskId?.trim() || null;
+  const normalizedLeaseId = input.leaseId?.trim() || null;
   return nativeSha256({
     providerKind: input.providerKind,
     providerAgent: input.providerAgent ?? null,
-    taskId: input.taskId ?? null,
-    leaseId: input.leaseId ?? null,
+    taskId: normalizedTaskId,
+    leaseId: normalizedTaskId ? null : normalizedLeaseId,
+    hasLeaseId: normalizedLeaseId !== null,
     managedAiCredentialIdentity: input.managedAiCredentialIdentity ?? null,
     managedAiAccountIdentity: input.managedAiAccountIdentity ?? null,
-    managedAiCredentialHome: input.managedAiCredentialHome ?? null,
+    managedAiCredentialHome: stableManagedIdentity ? null : (input.managedAiCredentialHome ?? null),
     hasWriteback: input.hasWriteback,
     hasGoogleWriteback: input.hasGoogleWriteback,
     projectIds: [...input.projectIds],
@@ -1008,6 +1014,7 @@ type WarmAttachReusableState = {
   targetKind: "local" | "remote";
   usesPluginTask: boolean;
   pluginTaskId?: string;
+  pluginTaskLeaseId?: string | null;
   pluginTaskDescription?: PluginTaskDescription;
   pluginTaskOwner?: ReturnType<typeof createPluginRunnerTaskOwner>;
   pluginTaskCredentialKey?: string;
@@ -15005,6 +15012,25 @@ async function executePaperclipNativeSessionAttempt(
         }
         if (input.runnerIngressAuthorized !== true) throw new Error("runner_ingress_unavailable");
         const description = warmState.pluginTaskDescription;
+        if (
+          input.managedAiCredentialWriteback &&
+          warmState.pluginTaskOwnerInputBase.accountIdentity &&
+          remoteTarget.leaseId !== warmState.pluginTaskLeaseId
+        ) {
+          if (!remoteTarget.leaseId) throw new Error("Plugin Runner credential lease unavailable");
+          await timeController("plugin_task_credential_handoff", () =>
+            registerPluginTaskCredentialHandoff(
+              input.db,
+              { companyId: input.execution.binding.companyId, leaseId: remoteTarget.leaseId! },
+              warmState.pluginTaskOwnerInputBase!.accountIdentity!,
+              input.managedAiCredentialWriteback!,
+              warmState.pluginTaskOwnerInputBase!.credential?.type === "auth-file"
+                ? warmState.pluginTaskOwnerInputBase!.credential.provider
+                : undefined,
+            ),
+          );
+          warmState.pluginTaskLeaseId = remoteTarget.leaseId;
+        }
         const harness = input.execution.provider.kind === "acpx" ? input.execution.provider.agent : input.execution.provider.kind;
         const root = runnerdStateRoot(input.execution);
         const currentGithubBroker = input.runnerEnvironment?.PAPERCLIP_GITHUB_BROKER_TOKEN
@@ -20806,6 +20832,7 @@ async function createRunnerdBackendWithinSessionClaim(
       targetKind: target.kind,
       usesPluginTask: true,
       pluginTaskId: description.taskId,
+      pluginTaskLeaseId: remoteTarget.leaseId ?? null,
       pluginTaskDescription: description,
       pluginTaskOwner: owner,
       pluginTaskCredentialKey,
