@@ -10,7 +10,6 @@ import {
   type Db,
 } from "@paperclipai/db";
 import {
-  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
   type EmbeddedPostgresTestDatabase,
@@ -20,10 +19,7 @@ import { issueThreadInteractionService } from "../services/issue-thread-interact
 import { responsibilityDashboardService } from "../services/responsibility-dashboard.js";
 
 const OWNER = "board-owner";
-const externalDatabaseUrl = process.env.DATABASE_URL;
-const embeddedSupport = externalDatabaseUrl
-  ? { supported: true, reason: null }
-  : await getEmbeddedPostgresTestSupport();
+const embeddedSupport = await getEmbeddedPostgresTestSupport();
 const describeDb = embeddedSupport.supported ? describe : describe.skip;
 
 type QueryTrace = {
@@ -58,12 +54,10 @@ describeDb("responsibilityDashboardService wave and query efficiency", () => {
   let tempDb: EmbeddedPostgresTestDatabase | null = null;
 
   beforeAll(async () => {
-    if (!externalDatabaseUrl) {
-      tempDb = await startEmbeddedPostgresTestDatabase("paperclip-resp-dash-perf-");
-    }
-    db = createDb(externalDatabaseUrl ?? tempDb!.connectionString);
+    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-resp-dash-perf-");
+    db = createDb(tempDb.connectionString);
     await instanceSettingsService(db).updateExperimental({ enableResponsibilities: true });
-  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+  }, 60_000);
 
   afterAll(async () => {
     if (tempDb) await tempDb.cleanup();
@@ -90,6 +84,20 @@ describeDb("responsibilityDashboardService wave and query efficiency", () => {
     return { company: company!, agent: agent! };
   }
 
+  function boardActor(userId: string) {
+    return {
+      userId,
+      runId: null,
+      identityContextId: null,
+      authorizationActor: {
+        type: "board" as const,
+        userId,
+        source: "local_implicit" as const,
+        isInstanceAdmin: true,
+      },
+    };
+  }
+
   it("hydrates pending proposal in one issue_thread_interactions query with exact getById parity", async () => {
     await instanceSettingsService(db).updateExperimental({ enableResponsibilities: true });
     const { company, agent } = await seedCompanyWithAgent();
@@ -100,12 +108,7 @@ describeDb("responsibilityDashboardService wave and query efficiency", () => {
       company.id,
       OWNER,
       { mode: "create", agentId: agent.id },
-      {
-        userId: OWNER,
-        runId: null,
-        identityContextId: null,
-        authorizationActor: { type: "board", userId: OWNER, source: "local_implicit", isInstanceAdmin: true },
-      },
+      boardActor(OWNER),
     );
 
     const { interaction: createdProposal } = await svc.propose(
@@ -135,6 +138,31 @@ describeDb("responsibilityDashboardService wave and query efficiency", () => {
     expect(state.proposal).toEqual(directInteraction);
   });
 
+  it("overlaps agent and company lookups in the same wave during startConversation", async () => {
+    await instanceSettingsService(db).updateExperimental({ enableResponsibilities: true });
+    const { company, agent } = await seedCompanyWithAgent();
+    const traced = createWaveTracingDb(db);
+
+    const started = await responsibilityDashboardService(traced.db).startConversation(
+      company.id,
+      OWNER,
+      { mode: "edit", agentId: agent.id },
+      boardActor(OWNER),
+    );
+
+    expect(started.created).toBe(true);
+    const agentLookup = traced.traces.find(
+      (t) => t.sql.includes('from "agents"') && t.sql.includes('"status"'),
+    );
+    const companyPrefixLookup = traced.traces.find(
+      (t) => t.sql.includes('from "companies"') && t.sql.includes('"issue_prefix"'),
+    );
+
+    expect(agentLookup).toBeDefined();
+    expect(companyPrefixLookup).toBeDefined();
+    expect(companyPrefixLookup!.wave).toBe(agentLookup!.wave);
+  });
+
   it("handles settled, declined, and absent conversations without extra interaction fetches", async () => {
     await instanceSettingsService(db).updateExperimental({ enableResponsibilities: true });
     const { company, agent } = await seedCompanyWithAgent();
@@ -148,12 +176,7 @@ describeDb("responsibilityDashboardService wave and query efficiency", () => {
       company.id,
       OWNER,
       { mode: "create", agentId: agent.id },
-      {
-        userId: OWNER,
-        runId: null,
-        identityContextId: null,
-        authorizationActor: { type: "board", userId: OWNER, source: "local_implicit", isInstanceAdmin: true },
-      },
+      boardActor(OWNER),
     );
 
     const { interaction: first } = await svc.propose(
@@ -193,12 +216,7 @@ describeDb("responsibilityDashboardService wave and query efficiency", () => {
       company.id,
       OWNER,
       { mode: "create", agentId: agent.id },
-      {
-        userId: OWNER,
-        runId: null,
-        identityContextId: null,
-        authorizationActor: { type: "board", userId: OWNER, source: "local_implicit", isInstanceAdmin: true },
-      },
+      boardActor(OWNER),
     );
 
     await instanceSettingsService(db).updateExperimental({ enableResponsibilities: false });
@@ -208,12 +226,7 @@ describeDb("responsibilityDashboardService wave and query efficiency", () => {
           company.id,
           "other-owner",
           { mode: "create", agentId: agent.id },
-          {
-            userId: "other-owner",
-            runId: null,
-            identityContextId: null,
-            authorizationActor: { type: "board", userId: "other-owner", source: "local_implicit", isInstanceAdmin: true },
-          },
+          boardActor("other-owner"),
         ),
       ).rejects.toMatchObject({ status: 404 });
 

@@ -12,13 +12,8 @@ import {
   RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
   createDashboardChangeSetSchema,
   dashboardChangesMissingDependencies,
-  legacyIssueThreadInteractionResolverPolicyAlias,
-  proposeDashboardChangesPayloadSchema,
-  proposeDashboardChangesResultSchema,
   responsibilityDashboardSentence,
   type CreateDashboardChangeSet,
-  type IssueThreadInteraction,
-  type IssueThreadInteractionResolverPolicy,
   type ProposeDashboardChangesInteraction,
   type ProposeDashboardChangesPayload,
   type ResponsibilityDashboardChange,
@@ -29,8 +24,7 @@ import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { responsibilitiesDisabledError } from "./responsibilities-disabled.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { instanceSettingsService } from "./instance-settings.js";
-import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
-import { issueThreadInteractionService } from "./issue-thread-interactions.js";
+import { hydrateInteraction, issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { issueService } from "./issues.js";
 import { agentCannotTalk, defaultConversationAgentId } from "./responsibility-bars.js";
 import { buildDashboardInterviewQuestions } from "./responsibility-dashboard-interview.js";
@@ -43,59 +37,6 @@ import {
 
 type IssueRow = typeof issues.$inferSelect;
 type AreaRow = typeof responsibilityAreas.$inferSelect;
-type IssueThreadInteractionRow = typeof issueThreadInteractions.$inferSelect;
-
-function hydrateDashboardChangesProposal(
-  row: IssueThreadInteractionRow,
-): ProposeDashboardChangesInteraction {
-  const storedRequestedResolverPolicy =
-    row.requestedResolverPolicy as IssueThreadInteractionResolverPolicy;
-  const storedEffectiveResolverPolicy =
-    row.effectiveResolverPolicy as IssueThreadInteractionResolverPolicy;
-  const resolverPolicyProvenance =
-    row.resolverPolicyProvenance ??
-    (storedRequestedResolverPolicy === "board_only" ||
-    storedRequestedResolverPolicy === "board_or_agents"
-      ? "legacy_inherited_restriction"
-      : "inherited");
-  const requestedResolverPolicy = canonicalizeStoredResolverPolicy(
-    storedRequestedResolverPolicy,
-    resolverPolicyProvenance,
-  );
-  const effectiveResolverPolicy = canonicalizeStoredResolverPolicy(
-    storedEffectiveResolverPolicy,
-    resolverPolicyProvenance,
-  );
-  const parsedResult = row.result == null
-    ? null
-    : proposeDashboardChangesResultSchema.safeParse(row.result);
-  return {
-    ...row,
-    kind: "propose_dashboard_changes",
-    idempotencyKey: row.idempotencyKey ?? null,
-    addresseeAgentId: row.addresseeAgentId ?? null,
-    addresseeUserId: row.addresseeUserId ?? null,
-    status: row.status as IssueThreadInteraction["status"],
-    continuationPolicy:
-      row.continuationPolicy as IssueThreadInteraction["continuationPolicy"],
-    resolverPolicy: requestedResolverPolicy,
-    requestedResolverPolicy,
-    effectiveResolverPolicy,
-    resolverPolicyProvenance,
-    effectiveResolverPolicySource:
-      row.effectiveResolverPolicySource ?? "requested",
-    legacyResolverPolicyAliases: {
-      requested: legacyIssueThreadInteractionResolverPolicyAlias(
-        requestedResolverPolicy,
-      ),
-      effective: legacyIssueThreadInteractionResolverPolicyAlias(
-        effectiveResolverPolicy,
-      ),
-    },
-    payload: proposeDashboardChangesPayloadSchema.parse(row.payload),
-    result: parsedResult?.success ? parsedResult.data : null,
-  };
-}
 
 const NO_AREA = "No area";
 
@@ -165,7 +106,9 @@ export function responsibilityDashboardService(db: Db) {
         eq(issueThreadInteractions.kind, "propose_dashboard_changes"),
       )).orderBy(desc(issueThreadInteractions.createdAt), desc(issueThreadInteractions.id)).limit(1);
     return {
-      proposal: latest?.status === "pending" ? hydrateDashboardChangesProposal(latest) : null,
+      proposal: latest?.status === "pending"
+        ? hydrateInteraction(latest) as ProposeDashboardChangesInteraction
+        : null,
       latestAccepted: latest?.status === "accepted",
     };
   }
