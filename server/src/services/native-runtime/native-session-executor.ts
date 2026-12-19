@@ -176,7 +176,7 @@ import { completeManagedNativeCredentialTurn } from "./managed-native-credential
 import { createLocalNativeQuestionBridge } from "./local-native-question-bridge.js";
 import { createArtifactInstaller, createPluginArtifactInstaller } from "./artifact-transfer.js";
 import { imageGenerationBindingForRun } from "./generate-image-tool.js";
-import { createRemoteGitPatchExtractor } from "./propose-pull-request-tool.js";
+import { createPluginGitPatchExtractor, createRemoteGitPatchExtractor } from "./propose-pull-request-tool.js";
 import {
   readRemoteWorkspaceApiFile,
   readVerifiedRemoteWorkspaceFile,
@@ -1017,6 +1017,7 @@ type WarmAttachReusableState = {
     readRemoteApiFile?: PaperclipRunnerToolAuthority["binding"]["readRemoteApiFile"];
     readRemoteTaskFile?: PaperclipRunnerToolAuthority["binding"]["readRemoteTaskFile"];
     installRemoteArtifact?: PaperclipRunnerToolAuthority["binding"]["installRemoteArtifact"];
+    extractRemoteGitPatch?: PaperclipRunnerToolAuthority["binding"]["extractRemoteGitPatch"];
   };
   remoteCwd?: string;
   remoteTransport?: "ssh" | "sandbox";
@@ -15048,7 +15049,9 @@ async function executePaperclipNativeSessionAttempt(
         installRemoteArtifact: usesPluginTask
           ? warmState.pluginWorkspaceBindings?.installRemoteArtifact
           : activeRemoteWorkspaceBindings?.installRemoteArtifact,
-        extractRemoteGitPatch: usesPluginTask ? undefined : activeRemoteWorkspaceBindings?.extractRemoteGitPatch,
+        extractRemoteGitPatch: usesPluginTask
+          ? warmState.pluginWorkspaceBindings?.extractRemoteGitPatch
+          : activeRemoteWorkspaceBindings?.extractRemoteGitPatch,
         imageGeneration: usesPluginTask
           ? undefined
           : imageGenerationBindingForRun({ providerKind: input.execution.provider.kind, contextSnapshot: reviewRun?.contextSnapshot }),
@@ -20580,8 +20583,10 @@ async function createRunnerdBackendWithinSessionClaim(
     if (description.workspaceFileReadVersion === 1) {
       authority.binding.readRemoteApiFile = owner.readWorkspaceFile;
       authority.binding.readRemoteTaskFile = file => owner.readWorkspaceFile(file.contentRef, file.byteSize);
+      authority.binding.extractRemoteGitPatch = createPluginGitPatchExtractor(owner.readWorkspaceFile);
       pluginWorkspaceBindings.readRemoteApiFile = authority.binding.readRemoteApiFile;
       pluginWorkspaceBindings.readRemoteTaskFile = authority.binding.readRemoteTaskFile;
+      pluginWorkspaceBindings.extractRemoteGitPatch = authority.binding.extractRemoteGitPatch;
     }
     // The plugin's create-only workspace channel is the only verified install path into
     // its task workspace; without it the run is never offered download_artifact.

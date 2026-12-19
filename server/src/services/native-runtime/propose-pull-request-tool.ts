@@ -1,8 +1,6 @@
-import { execFile } from "node:child_process";
 import { copyFile, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
@@ -14,8 +12,10 @@ import { buildGitAuthInvocation, scrubGitCredentialText } from "../git-credentia
 import { ghFetch, gitHubApiBase, isGitHubDotCom } from "../github-fetch.js";
 import { resolveGitHubPullRequestProposalCredentials } from "../github-operation-credentials.js";
 import { normalizeProjectRepositoryUrl } from "../project-repositories.js";
+import { serverGit } from "../server-git.js";
 import { buildLowTrustSourceTrust } from "../source-trust.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
+import { workProductService } from "../work-products.js";
 import {
   assertLowTrustProposalBranchName,
   buildLowTrustProposalBranchName,
@@ -23,12 +23,12 @@ import {
   deriveShortProposalId,
   LOW_TRUST_PR_LABEL,
   MAX_PROPOSED_PR_DIFF_BYTES,
+  parsePatchFileEntries,
   validateBaseBranchName,
   validateProposedPullRequestPatch,
   type ProposedPatchFileEntry,
+  type ProposedPatchValidationSummary,
 } from "./propose-pull-request-safety.js";
-
-const execFileAsync = promisify(execFile);
 
 export const PROPOSE_PULL_REQUEST = "propose_pull_request" as const;
 
@@ -36,6 +36,7 @@ const GIT_READ_TIMEOUT_MS = 30_000;
 const GIT_NETWORK_TIMEOUT_MS = 120_000;
 const GITHUB_API_TIMEOUT_MS = 30_000;
 const MAX_PATCH_CAPTURE_BYTES = MAX_PROPOSED_PR_DIFF_BYTES + 64 * 1024;
+const SANDBOX_SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 export const proposePullRequestSchema = z.object({
   title: z.string().trim().min(1).max(200).describe("Short, descriptive pull request title."),
@@ -71,6 +72,13 @@ export const proposePullRequestSchema = z.object({
     .max(500)
     .optional()
     .describe("Optional workspace-relative path to the git checkout if it is in a subdirectory of the task workspace."),
+  patchPath: z
+    .string()
+    .trim()
+    .min(1)
+    .max(500)
+    .optional()
+    .describe("Optional workspace-relative path to a unified git diff file (used in plugin-backed sandboxes that expose a file-read channel)."),
 }).strict();
 
 export type ProposePullRequestInput = z.infer<typeof proposePullRequestSchema>;
@@ -86,7 +94,7 @@ export const PROPOSE_PULL_REQUEST_DEFINITION = {
 };
 
 export interface ExtractedWorkspaceGitPatch {
-  readonly baseSha: string;
+  readonly baseSha: string | null;
   readonly baseBranch: string | null;
   readonly files: readonly ProposedPatchFileEntry[];
   readonly patch: string;
@@ -95,6 +103,7 @@ export interface ExtractedWorkspaceGitPatch {
 export type RemoteGitPatchExtractor = (input: {
   workspacePath?: string;
   baseBranch?: string;
+  patchPath?: string;
 }) => Promise<ExtractedWorkspaceGitPatch>;
 
 export interface PublishedDraftPullRequest {
@@ -105,6 +114,7 @@ export interface PublishedDraftPullRequest {
   readonly draft: true;
   readonly labelApplied: boolean;
   readonly commitSha: string;
+  readonly summary?: ProposedPatchValidationSummary;
 }
 
 export type DraftPullRequestPublisher = (input: {
@@ -113,7 +123,7 @@ export type DraftPullRequestPublisher = (input: {
   owner: string;
   repo: string;
   baseBranch: string;
-  baseSha: string;
+  baseSha: string | null;
   branchName: string;
   title: string;
   body: string;
@@ -122,6 +132,36 @@ export type DraftPullRequestPublisher = (input: {
   authorName: string;
   authorEmail: string;
 }) => Promise<PublishedDraftPullRequest>;
+
+export type DraftPullRequestReconciler = (input: {
+  hostname: string;
+  owner: string;
+  repo: string;
+  branchName: string;
+  baseBranch: string;
+  token: string;
+}) => Promise<PublishedDraftPullRequest | null>;
+
+export interface PublishedProposalReceiptPayload {
+  readonly published: PublishedDraftPullRequest;
+  readonly repoFullName: string;
+  readonly targetProjectId: string;
+  readonly title: string;
+  readonly summary: ProposedPatchValidationSummary;
+}
+
+export interface UncertainProposalReceiptPayload {
+  readonly hostname: string;
+  readonly owner: string;
+  readonly repo: string;
+  readonly repoFullName: string;
+  readonly repoUrl: string;
+  readonly branchName: string;
+  readonly baseBranch: string;
+  readonly targetProjectId: string;
+  readonly title: string;
+  readonly summary: ProposedPatchValidationSummary;
+}
 
 export interface ParsedGitHubRepo {
   readonly hostname: string;
@@ -169,23 +209,24 @@ function sanitizeCommitSubject(title: string): string {
   return title.replace(/[\r\n\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 200) || "Low-trust PR proposal";
 }
 
-function parseNumstatAndRaw(numstatOutput: string, rawOutput: string): ProposedPatchFileEntry[] {
-  const modesByPath = new Map<string, string>();
+export function parseNumstatAndRaw(numstatOutput: string, rawOutput: string): ProposedPatchFileEntry[] {
+  const modesByPath = new Map<string, { oldMode: string | null; mode: string | null }>();
   if (rawOutput) {
     const rawTokens = rawOutput.split("\0");
     for (let i = 0; i < rawTokens.length; i += 1) {
       const token = rawTokens[i];
       if (!token || !token.startsWith(":")) continue;
       const parts = token.slice(1).split(" ");
-      const newMode = parts[1] ?? null;
+      const oldMode = parts[0] && parts[0] !== "000000" ? parts[0] : null;
+      const newMode = parts[1] && parts[1] !== "000000" ? parts[1] : null;
       const status = parts[4] ?? "";
       const pathA = rawTokens[i + 1] ?? "";
       if (status.startsWith("R") || status.startsWith("C")) {
         const pathB = rawTokens[i + 2] ?? "";
-        if (newMode && pathB) modesByPath.set(pathB, newMode);
+        if (pathB) modesByPath.set(pathB, { oldMode, mode: newMode });
         i += 2;
       } else {
-        if (newMode && pathA) modesByPath.set(pathA, newMode);
+        if (pathA) modesByPath.set(pathA, { oldMode, mode: newMode });
         i += 1;
       }
     }
@@ -211,19 +252,20 @@ function parseNumstatAndRaw(numstatOutput: string, rawOutput: string): ProposedP
     let filePath = inlinePath;
     let oldPath: string | null = null;
     if (inlinePath === "") {
-      // Rename/copy entry in -z numstat: next two NUL-delimited tokens are oldPath and newPath.
       oldPath = tokens[i + 1] ?? null;
       filePath = tokens[i + 2] ?? "";
       i += 2;
     }
     if (!filePath) continue;
+    const modeInfo = modesByPath.get(filePath);
     files.push({
       path: filePath,
       oldPath,
       additions,
       deletions,
       isBinary,
-      mode: modesByPath.get(filePath) ?? null,
+      mode: modeInfo?.mode ?? null,
+      oldMode: modeInfo?.oldMode ?? null,
     });
   }
   return files;
@@ -249,15 +291,14 @@ async function runReadOnlyGit(
   args: string[],
   envOverrides: Record<string, string> = {},
 ): Promise<string> {
-  const { stdout } = await execFileAsync(
-    "git",
+  const { stdout } = await serverGit(
     [...SAFE_READONLY_GIT_ARGS, ...args],
     {
       cwd,
       timeout: GIT_READ_TIMEOUT_MS,
       maxBuffer: MAX_PATCH_CAPTURE_BYTES,
       env: {
-        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        PATH: process.env.PATH ?? SANDBOX_SAFE_PATH,
         HOME: os.tmpdir(),
         GIT_TERMINAL_PROMPT: "0",
         ...envOverrides,
@@ -267,17 +308,23 @@ async function runReadOnlyGit(
   return stdout;
 }
 
+function validateRelativeWorkspacePath(rawPath: string, label: string): string {
+  if (
+    !rawPath ||
+    rawPath.includes("\0") ||
+    rawPath.includes("\\") ||
+    path.isAbsolute(rawPath) ||
+    rawPath.split("/").some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".paperclip")
+  ) {
+    throw badRequest(`Invalid ${label}.`);
+  }
+  return rawPath;
+}
+
 async function resolveConfinedRepoDir(workspaceRoot: string, workspacePath?: string): Promise<string> {
   const canonicalRoot = await realpath(workspaceRoot);
   if (!workspacePath) return canonicalRoot;
-  if (
-    workspacePath.includes("\0") ||
-    workspacePath.includes("\\") ||
-    path.isAbsolute(workspacePath) ||
-    workspacePath.split("/").some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".paperclip")
-  ) {
-    throw badRequest("Invalid workspacePath.");
-  }
+  validateRelativeWorkspacePath(workspacePath, "workspacePath");
   const candidate = path.resolve(canonicalRoot, workspacePath);
   const canonicalCandidate = await realpath(candidate);
   const rel = path.relative(canonicalRoot, canonicalCandidate);
@@ -305,18 +352,20 @@ export async function extractLocalWorkspaceGitPatch(input: {
           break;
         }
       } catch {
-        // Try next candidate ref.
       }
     }
-  }
-  if (!baseSha) {
+    if (!baseSha) {
+      throw unprocessable(
+        `Could not resolve base branch "${baseBranch}" in the workspace. Fetch or check out "${baseBranch}" before proposing a pull request.`,
+      );
+    }
+  } else {
     try {
       const head = (await runReadOnlyGit(repoDir, ["rev-parse", "HEAD"])).trim();
       if (/^[a-f0-9]{40}$/i.test(head)) {
         baseSha = head;
       }
     } catch {
-      // Handled below.
     }
   }
   if (!baseSha) {
@@ -334,7 +383,6 @@ export async function extractLocalWorkspaceGitPatch(input: {
         await copyFile(resolvedIndex, tmpIndex);
       }
     } catch {
-      // Fresh empty index is fine; git add -A will populate it.
     }
     const indexEnv = { GIT_INDEX_FILE: tmpIndex };
     await runReadOnlyGit(repoDir, ["add", "-A"], indexEnv);
@@ -364,111 +412,221 @@ export async function extractLocalWorkspaceGitPatch(input: {
   }
 }
 
-const REMOTE_EXTRACT_SCRIPT = String.raw`
-const { execFileSync } = require('node:child_process');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-const input = JSON.parse(process.argv[1]);
-const SAFE = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'protocol.ext.allow=never', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c', 'diff.relative=false'];
-const root = fs.realpathSync(input.workspaceRoot);
-let repoDir = root;
-if (input.workspacePath) {
-  if (input.workspacePath.includes('\0') || input.workspacePath.includes('\\') || path.isAbsolute(input.workspacePath)) {
-    throw new Error('invalid_workspace_path');
-  }
-  const segs = input.workspacePath.split('/');
-  if (segs.some(s => !s || s === '.' || s === '..' || s.toLowerCase() === '.paperclip')) {
-    throw new Error('invalid_workspace_path');
-  }
-  repoDir = fs.realpathSync(path.resolve(root, input.workspacePath));
-  const rel = path.relative(root, repoDir);
-  if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('invalid_workspace_path');
-}
-const runGit = (args, extraEnv) => execFileSync('git', [...SAFE, ...args], {
-  cwd: repoDir,
-  encoding: 'utf8',
-  maxBuffer: input.maxPatchBytes,
-  timeout: 30000,
-  env: { PATH: process.env.PATH || '/usr/bin:/bin', HOME: os.tmpdir(), GIT_TERMINAL_PROMPT: '0', ...(extraEnv || {}) },
-});
-let baseSha = null;
-if (input.baseBranch) {
-  for (const ref of ['refs/remotes/origin/' + input.baseBranch, input.baseBranch]) {
-    try {
-      const m = runGit(['merge-base', 'HEAD', ref]).trim();
-      if (/^[a-f0-9]{40}$/i.test(m)) { baseSha = m; break; }
-    } catch {}
-  }
-}
-if (!baseSha) {
-  const h = runGit(['rev-parse', 'HEAD']).trim();
-  if (/^[a-f0-9]{40}$/i.test(h)) baseSha = h;
-}
-if (!baseSha) throw new Error('missing_base_sha');
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paperclip-pr-index-'));
-const tmpIndex = path.join(tmpDir, 'index');
-try {
-  try {
-    const idx = runGit(['rev-parse', '--git-path', 'index']).trim();
-    const absIdx = path.isAbsolute(idx) ? idx : path.resolve(repoDir, idx);
-    if (fs.existsSync(absIdx) && fs.statSync(absIdx).isFile()) fs.copyFileSync(absIdx, tmpIndex);
-  } catch {}
-  const env = { GIT_INDEX_FILE: tmpIndex };
-  runGit(['add', '-A'], env);
-  const numstat = runGit(['diff', '--cached', '--no-ext-diff', '--no-textconv', '--numstat', '-z', baseSha], env);
-  const raw = runGit(['diff', '--cached', '--no-ext-diff', '--no-textconv', '--raw', '-z', baseSha], env);
-  const patch = runGit(['diff', '--cached', '--no-ext-diff', '--no-textconv', '--full-index', baseSha], env);
-  process.stdout.write(JSON.stringify({ baseSha, numstat, raw, patch }));
-} finally {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-}
-`;
+const REMOTE_EXTRACT_SHELL = [
+  "set -eu",
+  `export PATH="${SANDBOX_SAFE_PATH}"`,
+  'export HOME="${TMPDIR:-/tmp}"',
+  "export GIT_TERMINAL_PROMPT=0",
+  'ROOT=$(cd "$1" && pwd -P)',
+  'SUB="$2"',
+  'BASE_BRANCH="$3"',
+  'REPO_DIR="$ROOT"',
+  'if [ -n "$SUB" ]; then',
+  '  REPO_DIR=$(cd "$ROOT/$SUB" && pwd -P)',
+  '  case "$REPO_DIR" in',
+  '    "$ROOT"|"$ROOT"/*) ;;',
+  '    *) echo "invalid_workspace_path" >&2; exit 2 ;;',
+  "  esac",
+  "fi",
+  'cd "$REPO_DIR"',
+  'run_git() { git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.ext.allow=never -c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.relative=false "$@"; }',
+  'BASE_SHA=""',
+  'if [ -n "$BASE_BRANCH" ]; then',
+  '  BASE_SHA=$(run_git merge-base HEAD "refs/remotes/origin/$BASE_BRANCH" 2>/dev/null || run_git merge-base HEAD "$BASE_BRANCH" 2>/dev/null || true)',
+  '  if [ -z "$BASE_SHA" ]; then echo "missing_base_branch" >&2; exit 3; fi',
+  "else",
+  '  BASE_SHA=$(run_git rev-parse HEAD 2>/dev/null || true)',
+  "fi",
+  'if [ -z "$BASE_SHA" ]; then echo "missing_base_sha" >&2; exit 3; fi',
+  'TMPD=$(mktemp -d "${TMPDIR:-/tmp}/paperclip-pr-index-XXXXXX")',
+  'trap \'rm -rf "$TMPD"\' EXIT',
+  'IDX=$(run_git rev-parse --git-path index 2>/dev/null || true)',
+  'if [ -n "$IDX" ] && [ -f "$IDX" ]; then cp "$IDX" "$TMPD/index"; fi',
+  'export GIT_INDEX_FILE="$TMPD/index"',
+  "run_git add -A",
+  'run_git diff --cached --no-ext-diff --no-textconv --numstat -z "$BASE_SHA" > "$TMPD/numstat"',
+  'run_git diff --cached --no-ext-diff --no-textconv --raw -z "$BASE_SHA" > "$TMPD/raw"',
+  'run_git diff --cached --no-ext-diff --no-textconv --full-index "$BASE_SHA" > "$TMPD/patch"',
+  'printf "BASE_SHA=%s\\n" "$BASE_SHA"',
+  'printf "NUMSTAT=%s\\n" "$(base64 < "$TMPD/numstat" | tr -d "\\r\\n")"',
+  'printf "RAW=%s\\n" "$(base64 < "$TMPD/raw" | tr -d "\\r\\n")"',
+  'printf "PATCH=%s\\n" "$(base64 < "$TMPD/patch" | tr -d "\\r\\n")"',
+].join("\n");
 
 export function createRemoteGitPatchExtractor(
   workspaceRoot: string,
   runner: Pick<CommandManagedRuntimeRunner, "execute">,
 ): RemoteGitPatchExtractor {
   return async ({ workspacePath, baseBranch }) => {
-    const validatedBase = baseBranch ? validateBaseBranchName(baseBranch) : undefined;
-    const payload = JSON.stringify({
-      workspaceRoot,
-      workspacePath,
-      baseBranch: validatedBase,
-      maxPatchBytes: MAX_PATCH_CAPTURE_BYTES,
-    });
+    const validatedWorkspacePath = workspacePath
+      ? validateRelativeWorkspacePath(workspacePath, "workspacePath")
+      : "";
+    const validatedBase = baseBranch ? validateBaseBranchName(baseBranch) : "";
     const res = await runner.execute({
-      command: "node",
-      args: ["-e", REMOTE_EXTRACT_SCRIPT, payload],
+      command: "/bin/sh",
+      args: ["-c", REMOTE_EXTRACT_SHELL, "paperclip-extract-patch", workspaceRoot, validatedWorkspacePath, validatedBase],
       timeoutMs: GIT_READ_TIMEOUT_MS + 5_000,
     });
     if (res.exitCode !== 0) {
+      if (res.stderr.includes("missing_base_branch")) {
+        throw unprocessable(
+          `Could not resolve base branch "${validatedBase}" in the remote workspace. Fetch or check out "${validatedBase}" before proposing a pull request.`,
+        );
+      }
       throw unprocessable("Failed to read git diff from remote sandbox workspace.");
     }
-    let parsed: { baseSha: string; numstat: string; raw: string; patch: string };
-    try {
-      parsed = JSON.parse(res.stdout) as { baseSha: string; numstat: string; raw: string; patch: string };
-    } catch {
-      throw unprocessable("Remote sandbox returned malformed git diff output.");
+    const fields = new Map<string, string>();
+    for (const line of res.stdout.split(/\r?\n/)) {
+      const eqIdx = line.indexOf("=");
+      if (eqIdx === -1) continue;
+      fields.set(line.slice(0, eqIdx), line.slice(eqIdx + 1));
     }
-    if (!parsed.baseSha || !/^[a-f0-9]{40}$/i.test(parsed.baseSha)) {
+    const baseSha = (fields.get("BASE_SHA") ?? "").trim();
+    if (!/^[a-f0-9]{40}$/i.test(baseSha)) {
       throw unprocessable("Remote sandbox could not resolve a valid git base commit.");
     }
+    const numstat = Buffer.from(fields.get("NUMSTAT") ?? "", "base64").toString("utf8");
+    const raw = Buffer.from(fields.get("RAW") ?? "", "base64").toString("utf8");
+    const patch = Buffer.from(fields.get("PATCH") ?? "", "base64").toString("utf8");
     return {
-      baseSha: parsed.baseSha,
-      baseBranch: validatedBase ?? null,
-      files: parseNumstatAndRaw(parsed.numstat ?? "", parsed.raw ?? ""),
-      patch: parsed.patch ?? "",
+      baseSha,
+      baseBranch: validatedBase || null,
+      files: parseNumstatAndRaw(numstat, raw),
+      patch,
     };
+  };
+}
+
+export function createPluginGitPatchExtractor(
+  readWorkspaceFile: (filePath: string, maxBytes: number) => Promise<Buffer>,
+): RemoteGitPatchExtractor {
+  return async ({ patchPath, baseBranch }) => {
+    const validatedBase = baseBranch ? validateBaseBranchName(baseBranch) : null;
+    if (!patchPath) {
+      throw badRequest(
+        "Plugin-backed workspaces require patchPath pointing to a workspace-relative unified git diff file (for example, run `git diff origin/main > proposal.patch` and pass patchPath: \"proposal.patch\").",
+      );
+    }
+    const safePatchPath = validateRelativeWorkspacePath(patchPath, "patchPath");
+    const bytes = await readWorkspaceFile(safePatchPath, MAX_PATCH_CAPTURE_BYTES);
+    const patch = bytes.toString("utf8");
+    return {
+      baseSha: null,
+      baseBranch: validatedBase,
+      files: parsePatchFileEntries(patch),
+      patch,
+    };
+  };
+}
+
+function buildGitHubHeaders(token: string) {
+  return {
+    Accept: "application/vnd.github+json",
+    Authorization: `Bearer ${token}`,
+    "Content-Type": "application/json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "paperclip-controller",
+  };
+}
+
+async function applyLowTrustLabel(
+  fetcher: typeof ghFetch,
+  apiBase: string,
+  owner: string,
+  repo: string,
+  prNumber: number,
+  headers: Record<string, string>,
+): Promise<boolean> {
+  try {
+    const labelResponse = await fetcher(
+      `${apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${prNumber}/labels`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ labels: [LOW_TRUST_PR_LABEL] }),
+        signal: AbortSignal.timeout(GITHUB_API_TIMEOUT_MS),
+      },
+    );
+    return labelResponse.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function findExistingLowTrustDraftPullRequest(
+  input: Parameters<DraftPullRequestReconciler>[0] & { fetchImpl?: typeof ghFetch },
+): Promise<PublishedDraftPullRequest | null> {
+  assertLowTrustProposalBranchName(input.branchName);
+  const baseBranch = validateBaseBranchName(input.baseBranch);
+  const apiBase = gitHubApiBase(input.hostname);
+  const fetcher = input.fetchImpl ?? ghFetch;
+  const headers = buildGitHubHeaders(input.token);
+  const query = new URLSearchParams({
+    state: "open",
+    head: `${input.owner}:${input.branchName}`,
+    base: baseBranch,
+  });
+  const response = await fetcher(
+    `${apiBase}/repos/${encodeURIComponent(input.owner)}/${encodeURIComponent(input.repo)}/pulls?${query.toString()}`,
+    {
+      method: "GET",
+      headers,
+      signal: AbortSignal.timeout(GITHUB_API_TIMEOUT_MS),
+    },
+  );
+  if (!response.ok) return null;
+  const rows = (await response.json()) as Array<{
+    number?: unknown;
+    html_url?: unknown;
+    draft?: unknown;
+    head?: { ref?: unknown; sha?: unknown };
+    base?: { ref?: unknown };
+    labels?: Array<{ name?: unknown }>;
+  }>;
+  if (!Array.isArray(rows)) return null;
+  const match = rows.find(
+    (row) =>
+      typeof row.number === "number" &&
+      typeof row.html_url === "string" &&
+      row.draft === true &&
+      row.head?.ref === input.branchName,
+  );
+  if (!match || typeof match.number !== "number" || typeof match.html_url !== "string") return null;
+  const hasLabel = Array.isArray(match.labels) && match.labels.some((label) => label?.name === LOW_TRUST_PR_LABEL);
+  const labelApplied = hasLabel || (await applyLowTrustLabel(fetcher, apiBase, input.owner, input.repo, match.number, headers));
+  return {
+    number: match.number,
+    url: match.html_url,
+    headRef: input.branchName,
+    baseRef: typeof match.base?.ref === "string" ? match.base.ref : baseBranch,
+    draft: true,
+    labelApplied,
+    commitSha: typeof match.head?.sha === "string" ? match.head.sha : "",
   };
 }
 
 export async function publishLowTrustDraftPullRequest(
   input: Parameters<DraftPullRequestPublisher>[0] & { fetchImpl?: typeof ghFetch },
 ): Promise<PublishedDraftPullRequest> {
-  // Defense in depth: never push anything outside the controller-enforced prefix.
   assertLowTrustProposalBranchName(input.branchName);
   const baseBranch = validateBaseBranchName(input.baseBranch);
+
+  const apiBase = gitHubApiBase(input.hostname);
+  const fetcher = input.fetchImpl ?? ghFetch;
+  const headers = buildGitHubHeaders(input.token);
+
+  const existing = await findExistingLowTrustDraftPullRequest({
+    hostname: input.hostname,
+    owner: input.owner,
+    repo: input.repo,
+    branchName: input.branchName,
+    baseBranch,
+    token: input.token,
+    fetchImpl: fetcher,
+  }).catch(() => null);
+  if (existing) {
+    return existing;
+  }
 
   const auth = buildGitAuthInvocation({
     token: input.token,
@@ -480,10 +638,9 @@ export async function publishLowTrustDraftPullRequest(
   const repoDir = path.join(tmpRoot, "repo");
   const patchFile = path.join(tmpRoot, "proposal.patch");
 
-  const runControllerGit = async (args: string[], cwd: string) => {
+  const runControllerGit = async (args: string[], cwd: string, network = false) => {
     try {
-      const { stdout } = await execFileAsync(
-        "git",
+      const { stdout } = await serverGit(
         [
           ...SAFE_READONLY_GIT_ARGS,
           ...auth.configArgs,
@@ -491,10 +648,11 @@ export async function publishLowTrustDraftPullRequest(
         ],
         {
           cwd,
+          network,
           timeout: GIT_NETWORK_TIMEOUT_MS,
           maxBuffer: 8 * 1024 * 1024,
           env: {
-            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            PATH: process.env.PATH ?? SANDBOX_SAFE_PATH,
             HOME: tmpRoot,
             GIT_TERMINAL_PROMPT: "0",
             ...auth.env,
@@ -508,25 +666,50 @@ export async function publishLowTrustDraftPullRequest(
     }
   };
 
+  let pushedBranch = false;
   try {
     await writeFile(patchFile, input.patch, "utf8");
     await runControllerGit(
       ["clone", "--depth", "1", "--branch", baseBranch, "--single-branch", input.repoUrl, repoDir],
       tmpRoot,
+      true,
     );
+    const trustedBaseSha = (await runControllerGit(["rev-parse", "HEAD"], repoDir)).trim();
     await runControllerGit(["checkout", "-b", input.branchName], repoDir);
 
     try {
       await runControllerGit(["apply", "--index", "--whitespace=nowarn", patchFile], repoDir);
     } catch {
-      if (!/^[a-f0-9]{40}$/i.test(input.baseSha)) {
-        throw unprocessable(
-          `Proposed patch does not apply cleanly to base branch "${baseBranch}". Rebase your workspace changes and retry.`,
-        );
-      }
-      await runControllerGit(["fetch", "--depth", "1", "origin", input.baseSha], repoDir);
-      await runControllerGit(["checkout", "-B", input.branchName, input.baseSha], repoDir);
-      await runControllerGit(["apply", "--index", "--whitespace=nowarn", patchFile], repoDir);
+      throw unprocessable(
+        `Proposed patch does not apply cleanly to base branch "${baseBranch}". Rebase your workspace changes onto "${baseBranch}" and retry.`,
+      );
+    }
+
+    const controllerNumstat = await runControllerGit(
+      ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--numstat", "-z", trustedBaseSha],
+      repoDir,
+    );
+    const controllerRaw = await runControllerGit(
+      ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--raw", "-z", trustedBaseSha],
+      repoDir,
+    );
+    const controllerPatch = await runControllerGit(
+      ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--full-index", trustedBaseSha],
+      repoDir,
+    );
+    const controllerFiles = parseNumstatAndRaw(controllerNumstat, controllerRaw);
+    const controllerValidation = validateProposedPullRequestPatch({
+      files: controllerFiles,
+      patch: controllerPatch,
+    });
+    if (!controllerValidation.ok) {
+      throw unprocessable(
+        `Controller safety verification rejected proposed patch (${controllerValidation.code}): ${controllerValidation.reason}`,
+        {
+          code: controllerValidation.code,
+          ...(controllerValidation.details ?? {}),
+        },
+      );
     }
 
     const commitSubject = sanitizeCommitSubject(input.title);
@@ -545,22 +728,13 @@ export async function publishLowTrustDraftPullRequest(
     );
     const commitSha = (await runControllerGit(["rev-parse", "HEAD"], repoDir)).trim();
 
-    // Never pass --force; always push to refs/heads/low-trust/*.
     assertLowTrustProposalBranchName(input.branchName);
     await runControllerGit(
       ["push", "origin", `refs/heads/${input.branchName}:refs/heads/${input.branchName}`],
       repoDir,
+      true,
     );
-
-    const apiBase = gitHubApiBase(input.hostname);
-    const fetcher = input.fetchImpl ?? ghFetch;
-    const headers = {
-      Accept: "application/vnd.github+json",
-      Authorization: `Bearer ${input.token}`,
-      "Content-Type": "application/json",
-      "X-GitHub-Api-Version": "2022-11-28",
-      "User-Agent": "paperclip-controller",
-    };
+    pushedBranch = true;
 
     const createResponse = await fetcher(
       `${apiBase}/repos/${encodeURIComponent(input.owner)}/${encodeURIComponent(input.repo)}/pulls`,
@@ -572,7 +746,6 @@ export async function publishLowTrustDraftPullRequest(
           head: input.branchName,
           base: baseBranch,
           body: input.body,
-          // Hardcoded: low-trust proposals must always open as Draft PRs.
           draft: true,
         }),
         signal: AbortSignal.timeout(GITHUB_API_TIMEOUT_MS),
@@ -580,6 +753,8 @@ export async function publishLowTrustDraftPullRequest(
     );
     const createText = await createResponse.text();
     if (!createResponse.ok) {
+      await runControllerGit(["push", "origin", `:refs/heads/${input.branchName}`], repoDir, true).catch(() => undefined);
+      pushedBranch = false;
       throw unprocessable(
         `GitHub rejected Draft PR creation (HTTP ${createResponse.status}): ${scrubGitCredentialText(createText).slice(0, 300)}`,
       );
@@ -589,21 +764,7 @@ export async function publishLowTrustDraftPullRequest(
       throw unprocessable("GitHub returned an incomplete Draft PR response.");
     }
 
-    let labelApplied = false;
-    try {
-      const labelResponse = await fetcher(
-        `${apiBase}/repos/${encodeURIComponent(input.owner)}/${encodeURIComponent(input.repo)}/issues/${created.number}/labels`,
-        {
-          method: "POST",
-          headers,
-          body: JSON.stringify({ labels: [LOW_TRUST_PR_LABEL] }),
-          signal: AbortSignal.timeout(GITHUB_API_TIMEOUT_MS),
-        },
-      );
-      labelApplied = labelResponse.ok;
-    } catch {
-      labelApplied = false;
-    }
+    const labelApplied = await applyLowTrustLabel(fetcher, apiBase, input.owner, input.repo, created.number, headers);
 
     return {
       number: created.number,
@@ -613,10 +774,154 @@ export async function publishLowTrustDraftPullRequest(
       draft: true,
       labelApplied,
       commitSha,
+      summary: controllerValidation.summary,
     };
+  } catch (error) {
+    if (pushedBranch) {
+      const recovered = await findExistingLowTrustDraftPullRequest({
+        hostname: input.hostname,
+        owner: input.owner,
+        repo: input.repo,
+        branchName: input.branchName,
+        baseBranch,
+        token: input.token,
+        fetchImpl: fetcher,
+      }).catch(() => null);
+      if (recovered) return recovered;
+    }
+    throw error;
   } finally {
     await rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined);
   }
+}
+
+export async function finalizePublishedLowTrustPullRequest(
+  db: Db,
+  input: {
+    companyId: string;
+    issueId: string;
+    runId: string;
+    agentId: string;
+    payload: PublishedProposalReceiptPayload;
+  },
+) {
+  const { published, repoFullName, targetProjectId, title, summary } = input.payload;
+  const externalId = `${repoFullName}#${published.number}`;
+  const [issue] = await db
+    .select({
+      executionWorkspaceId: issues.executionWorkspaceId,
+    })
+    .from(issues)
+    .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)))
+    .limit(1);
+
+  const [existingProduct] = await db
+    .select({ id: issueWorkProducts.id })
+    .from(issueWorkProducts)
+    .where(
+      and(
+        eq(issueWorkProducts.companyId, input.companyId),
+        eq(issueWorkProducts.issueId, input.issueId),
+        eq(issueWorkProducts.type, "pull_request"),
+        eq(issueWorkProducts.externalId, externalId),
+      ),
+    )
+    .limit(1);
+
+  let workProductId = existingProduct?.id;
+  if (!workProductId) {
+    const sourceTrust = buildLowTrustSourceTrust({
+      issueId: input.issueId,
+      runId: input.runId,
+      agentId: input.agentId,
+    });
+    const created = await workProductService(db).createForIssue(
+      input.issueId,
+      input.companyId,
+      {
+        projectId: targetProjectId,
+        executionWorkspaceId: issue?.executionWorkspaceId ?? null,
+        type: "pull_request",
+        provider: "github",
+        externalId,
+        title,
+        url: published.url,
+        status: "draft",
+        reviewState: "none",
+        isPrimary: true,
+        healthStatus: "unknown",
+        summary: `Low-trust Draft PR proposal on ${published.headRef} -> ${published.baseRef} (${summary.changedFiles} files, +${summary.additions}/-${summary.deletions})`,
+        metadata: {
+          repo: repoFullName,
+          number: published.number,
+          baseRef: published.baseRef,
+          headRef: published.headRef,
+          draft: true,
+          state: "draft",
+          proposedByLowTrust: true,
+          label: LOW_TRUST_PR_LABEL,
+          labelApplied: published.labelApplied,
+          commitSha: published.commitSha,
+          changedFiles: summary.changedFiles,
+          additions: summary.additions,
+          deletions: summary.deletions,
+        },
+        sourceTrust,
+        createdByRunId: input.runId,
+      },
+      input.agentId,
+    );
+    workProductId = created.id;
+
+    await logActivity(db, {
+      companyId: input.companyId,
+      actorType: "agent",
+      actorId: input.agentId,
+      runId: input.runId,
+      action: "runner.propose_pull_request",
+      entityType: "issue",
+      entityId: input.issueId,
+      details: {
+        workProductId,
+        repo: repoFullName,
+        number: published.number,
+        url: published.url,
+        headRef: published.headRef,
+        baseRef: published.baseRef,
+        draft: true,
+        labelApplied: published.labelApplied,
+        changedFiles: summary.changedFiles,
+        additions: summary.additions,
+        deletions: summary.deletions,
+      },
+    });
+  }
+
+  return {
+    outcome: "proposed" as const,
+    workProductId,
+    workProductRef: `work_product:${workProductId}`,
+    pullRequest: {
+      repo: repoFullName,
+      number: published.number,
+      url: published.url,
+      headRef: published.headRef,
+      baseRef: published.baseRef,
+      draft: true as const,
+      label: LOW_TRUST_PR_LABEL,
+      labelApplied: published.labelApplied,
+      commitSha: published.commitSha,
+    },
+    diff: {
+      changedFiles: summary.changedFiles,
+      additions: summary.additions,
+      deletions: summary.deletions,
+      paths: summary.paths,
+    },
+    guidance:
+      "Draft PR opened and registered as a quarantined pull_request work product. Cite work_product:" +
+      `${workProductId} in paperclip_finish. Do not attempt to mark this PR ready for review or merge it.`,
+  };
 }
 
 export async function executeProposePullRequest(
@@ -632,6 +937,10 @@ export async function executeProposePullRequest(
     executionTargetKind: "local" | "remote";
     extractRemoteGitPatch?: RemoteGitPatchExtractor;
     publishDraftPullRequest?: DraftPullRequestPublisher;
+    authorizeProject?: (projectId: string) => Promise<void>;
+    authorizeBeforePublish?: () => Promise<void>;
+    onPublishStarted?: (payload: UncertainProposalReceiptPayload) => Promise<void>;
+    onPublished?: (payload: PublishedProposalReceiptPayload) => Promise<void>;
   },
 ) {
   const [agent] = await db
@@ -676,21 +985,36 @@ export async function executeProposePullRequest(
     throw badRequest("propose_pull_request requires a projectId (either on the task or as an explicit argument).");
   }
 
-  const [project] = await db
-    .select({
-      id: projects.id,
-      companyId: projects.companyId,
-      executionWorkspacePolicy: projects.executionWorkspacePolicy,
-    })
-    .from(projects)
-    .where(and(eq(projects.id, targetProjectId), eq(projects.companyId, input.companyId)))
-    .limit(1);
-  if (!project) throw forbidden("Target project is unavailable.");
+  const [boundIssueProject] = issue.projectId
+    ? await db
+        .select({
+          id: projects.id,
+          companyId: projects.companyId,
+          executionWorkspacePolicy: projects.executionWorkspacePolicy,
+        })
+        .from(projects)
+        .where(and(eq(projects.id, issue.projectId), eq(projects.companyId, input.companyId)))
+        .limit(1)
+    : [];
+
+  const [targetProject] =
+    boundIssueProject && boundIssueProject.id === targetProjectId
+      ? [boundIssueProject]
+      : await db
+          .select({
+            id: projects.id,
+            companyId: projects.companyId,
+            executionWorkspacePolicy: projects.executionWorkspacePolicy,
+          })
+          .from(projects)
+          .where(and(eq(projects.id, targetProjectId), eq(projects.companyId, input.companyId)))
+          .limit(1);
+  if (!targetProject) throw forbidden("Target project is unavailable.");
 
   const trust = resolveCoreTrustPreset({
     companyId: input.companyId,
     agent,
-    project,
+    project: boundIssueProject ?? null,
     issue,
     run: {
       companyId: run.companyId,
@@ -707,6 +1031,12 @@ export async function executeProposePullRequest(
     }
     if (!(trust.boundary.projectIds ?? []).includes(targetProjectId)) {
       throw forbidden("Target project is outside this low-trust agent's project boundary.");
+    }
+  } else if (targetProjectId !== issue.projectId) {
+    if (input.authorizeProject) {
+      await input.authorizeProject(targetProjectId);
+    } else {
+      throw forbidden("Target project is not bound to this task.");
     }
   }
 
@@ -762,7 +1092,6 @@ export async function executeProposePullRequest(
     input.args.baseBranch ?? selectedWorkspace.defaultRef ?? selectedWorkspace.repoRef ?? "main",
   );
 
-  // Extract patch from the isolated workspace without passing any credentials into the sandbox.
   const extracted =
     input.executionTargetKind === "remote"
       ? await (async () => {
@@ -772,6 +1101,7 @@ export async function executeProposePullRequest(
           return input.extractRemoteGitPatch({
             workspacePath: input.args.workspacePath,
             baseBranch,
+            patchPath: input.args.patchPath,
           });
         })()
       : await extractLocalWorkspaceGitPatch({
@@ -812,6 +1142,7 @@ export async function executeProposePullRequest(
     runId: input.runId,
     projectId: targetProjectId,
     remoteUrl: selectedWorkspace.parsed.httpsUrl,
+    projectAuthorized: targetProjectId !== issue.projectId,
   });
   if (credential.status !== "available") {
     throw forbidden(credential.reason);
@@ -831,6 +1162,26 @@ export async function executeProposePullRequest(
     deletions: validation.summary.deletions,
   });
 
+  if (input.authorizeBeforePublish) {
+    await input.authorizeBeforePublish();
+  }
+
+  const uncertainPayload: UncertainProposalReceiptPayload = {
+    hostname: selectedWorkspace.parsed.hostname,
+    owner: selectedWorkspace.parsed.owner,
+    repo: selectedWorkspace.parsed.repo,
+    repoFullName: selectedWorkspace.parsed.fullName,
+    repoUrl: selectedWorkspace.parsed.httpsUrl,
+    branchName,
+    baseBranch,
+    targetProjectId,
+    title: input.args.title,
+    summary: validation.summary,
+  };
+  if (input.onPublishStarted) {
+    await input.onPublishStarted(uncertainPayload);
+  }
+
   const publisher = input.publishDraftPullRequest ?? publishLowTrustDraftPullRequest;
   const published = await publisher({
     repoUrl: selectedWorkspace.parsed.httpsUrl,
@@ -848,95 +1199,22 @@ export async function executeProposePullRequest(
     authorEmail: "paperclip-low-trust[bot]@users.noreply.github.com",
   });
 
-  const sourceTrust = buildLowTrustSourceTrust({
+  const publishedPayload: PublishedProposalReceiptPayload = {
+    published,
+    repoFullName: selectedWorkspace.parsed.fullName,
+    targetProjectId,
+    title: input.args.title,
+    summary: published.summary ?? validation.summary,
+  };
+  if (input.onPublished) {
+    await input.onPublished(publishedPayload);
+  }
+
+  return finalizePublishedLowTrustPullRequest(db, {
+    companyId: input.companyId,
     issueId: input.issueId,
     runId: input.runId,
     agentId: input.agentId,
+    payload: publishedPayload,
   });
-
-  const [workProduct] = await db
-    .insert(issueWorkProducts)
-    .values({
-      companyId: input.companyId,
-      projectId: targetProjectId,
-      issueId: input.issueId,
-      executionWorkspaceId: issue.executionWorkspaceId ?? null,
-      type: "pull_request",
-      provider: "github",
-      externalId: `${selectedWorkspace.parsed.fullName}#${published.number}`,
-      title: input.args.title,
-      url: published.url,
-      status: "draft",
-      reviewState: "none",
-      isPrimary: true,
-      healthStatus: "unknown",
-      summary: `Low-trust Draft PR proposal on ${published.headRef} -> ${published.baseRef} (${validation.summary.changedFiles} files, +${validation.summary.additions}/-${validation.summary.deletions})`,
-      metadata: {
-        repo: selectedWorkspace.parsed.fullName,
-        number: published.number,
-        baseRef: published.baseRef,
-        headRef: published.headRef,
-        draft: true,
-        state: "draft",
-        proposedByLowTrust: true,
-        label: LOW_TRUST_PR_LABEL,
-        labelApplied: published.labelApplied,
-        commitSha: published.commitSha,
-        changedFiles: validation.summary.changedFiles,
-        additions: validation.summary.additions,
-        deletions: validation.summary.deletions,
-      },
-      sourceTrust,
-      createdByRunId: input.runId,
-    })
-    .returning({ id: issueWorkProducts.id });
-
-  await logActivity(db, {
-    companyId: input.companyId,
-    actorType: "agent",
-    actorId: input.agentId,
-    runId: input.runId,
-    action: "runner.propose_pull_request",
-    entityType: "issue",
-    entityId: input.issueId,
-    details: {
-      workProductId: workProduct!.id,
-      repo: selectedWorkspace.parsed.fullName,
-      number: published.number,
-      url: published.url,
-      headRef: published.headRef,
-      baseRef: published.baseRef,
-      draft: true,
-      labelApplied: published.labelApplied,
-      changedFiles: validation.summary.changedFiles,
-      additions: validation.summary.additions,
-      deletions: validation.summary.deletions,
-    },
-  });
-
-  return {
-    outcome: "proposed" as const,
-    workProductId: workProduct!.id,
-    workProductRef: `work_product:${workProduct!.id}`,
-    pullRequest: {
-      repo: selectedWorkspace.parsed.fullName,
-      number: published.number,
-      url: published.url,
-      headRef: published.headRef,
-      baseRef: published.baseRef,
-      draft: true as const,
-      label: LOW_TRUST_PR_LABEL,
-      labelApplied: published.labelApplied,
-      commitSha: published.commitSha,
-    },
-    diff: {
-      changedFiles: validation.summary.changedFiles,
-      additions: validation.summary.additions,
-      deletions: validation.summary.deletions,
-      paths: validation.summary.paths,
-    },
-    guidance:
-      "Draft PR opened and registered as a quarantined pull_request work product. Cite work_product:" +
-      `${workProduct!.id} in paperclip_finish. Do not attempt to mark this PR ready for review or merge it.`,
-  };
 }

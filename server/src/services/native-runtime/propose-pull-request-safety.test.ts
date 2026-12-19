@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
+import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import {
   isLowTrustPullRequestProposalToolAllowed,
   LOW_TRUST_PR_PROPOSE_TOOL_CLASS,
@@ -19,6 +20,7 @@ import {
   validateProposedPullRequestPatch,
 } from "./propose-pull-request-safety.js";
 import {
+  createPluginGitPatchExtractor,
   createRemoteGitPatchExtractor,
   extractLocalWorkspaceGitPatch,
   parseGitHubRepositoryUrl,
@@ -40,13 +42,13 @@ const CLEAN_PATCH = [
 ].join("\n");
 
 describe("propose-pull-request safety gate and trust policy", () => {
-  it("includes git.pr.propose in default low_trust_review when a project boundary is set", () => {
+  it("requires explicit git.pr.propose in allowedToolClasses and a project boundary", () => {
     expect(LOW_TRUST_TOOL_CLASSES).toContain(LOW_TRUST_PR_PROPOSE_TOOL_CLASS);
     expect(
       isLowTrustPullRequestProposalToolAllowed({
         projectIds: ["11111111-1111-4111-8111-111111111111"],
       }),
-    ).toBe(true);
+    ).toBe(false);
     expect(
       isLowTrustPullRequestProposalToolAllowed({
         projectIds: ["11111111-1111-4111-8111-111111111111"],
@@ -68,6 +70,7 @@ describe("propose-pull-request safety gate and trust policy", () => {
     expect(
       isLowTrustPullRequestProposalToolAllowed({
         projectIds: [],
+        allowedToolClasses: ["git.pr.propose"],
       }),
     ).toBe(false);
   });
@@ -156,7 +159,7 @@ describe("propose-pull-request safety gate and trust policy", () => {
     expect(body).toContain("Fixes issue #42.");
   });
 
-  it("hard-blocks .github/workflows/** and .git/** modifications (including case/renames/header smuggling)", () => {
+  it("hard-blocks .github/workflows/** and .git/** including quoted headers, renames, and summary mismatches", () => {
     for (const blockedPath of [
       ".github/workflows/ci.yml",
       ".GITHUB/WORKFLOWS/release.yaml",
@@ -173,22 +176,46 @@ describe("propose-pull-request safety gate and trust policy", () => {
       if (!res.ok) expect(res.code).toBe("blocked_path");
     }
 
-    const smuggledPatch = [
-      "diff --git a/.github/workflows/pwn.yml b/.github/workflows/pwn.yml",
+    const quotedWorkflowPatch = [
+      'diff --git "a/.github/workflows/ci\\".yml" "b/.github/workflows/ci\\".yml"',
       "--- /dev/null",
-      "+++ b/.github/workflows/pwn.yml",
+      '+++ "b/.github/workflows/ci\\".yml"',
       "@@ -0,0 +1 @@",
       "+name: pwn",
     ].join("\n");
-    const smuggled = validateProposedPullRequestPatch({
+    const quotedResult = validateProposedPullRequestPatch({
       files: [{ path: "src/innocent.ts", additions: 1, deletions: 0, isBinary: false }],
-      patch: smuggledPatch,
+      patch: quotedWorkflowPatch,
     });
-    expect(smuggled.ok).toBe(false);
-    if (!smuggled.ok) expect(smuggled.code).toBe("blocked_path");
+    expect(quotedResult.ok).toBe(false);
+    if (!quotedResult.ok) expect(quotedResult.code).toBe("blocked_path");
+
+    const renamePatch = [
+      "diff --git a/src/innocent.ts b/src/innocent.ts",
+      "rename from src/innocent.ts",
+      "rename to .github/workflows/evil.yml",
+      "--- a/src/innocent.ts",
+      "+++ b/.github/workflows/evil.yml",
+      "@@ -1 +1 @@",
+      "-old",
+      "+new",
+    ].join("\n");
+    const renameResult = validateProposedPullRequestPatch({
+      files: [{ path: "src/innocent.ts", additions: 1, deletions: 1, isBinary: false }],
+      patch: renamePatch,
+    });
+    expect(renameResult.ok).toBe(false);
+    if (!renameResult.ok) expect(renameResult.code).toBe("blocked_path");
+
+    const mismatchResult = validateProposedPullRequestPatch({
+      files: [{ path: "src/other.ts", additions: 1, deletions: 0, isBinary: false }],
+      patch: CLEAN_PATCH,
+    });
+    expect(mismatchResult.ok).toBe(false);
+    if (!mismatchResult.ok) expect(mismatchResult.code).toBe("invalid_path");
   });
 
-  it("blocks binary files, symlinks, submodules, empty diffs, and size/file/line caps", () => {
+  it("blocks binary files, symlink/submodule additions/deletions/replacements, empty diffs, and caps", () => {
     expect(validateProposedPullRequestPatch({ files: [], patch: "" })).toMatchObject({
       ok: false,
       code: "empty_diff",
@@ -217,6 +244,20 @@ describe("propose-pull-request safety gate and trust policy", () => {
 
     expect(
       validateProposedPullRequestPatch({
+        files: [{ path: "link.txt", additions: 0, deletions: 1, isBinary: false, mode: null, oldMode: "120000" }],
+        patch: CLEAN_PATCH,
+      }),
+    ).toMatchObject({ ok: false, code: "unsupported_file_mode" });
+
+    expect(
+      validateProposedPullRequestPatch({
+        files: [{ path: "submod", additions: 1, deletions: 1, isBinary: false, mode: "100644", oldMode: "160000" }],
+        patch: CLEAN_PATCH,
+      }),
+    ).toMatchObject({ ok: false, code: "unsupported_file_mode" });
+
+    expect(
+      validateProposedPullRequestPatch({
         files: [
           { path: "a.ts", additions: 1, deletions: 0, isBinary: false },
           { path: "b.ts", additions: 1, deletions: 0, isBinary: false },
@@ -228,7 +269,7 @@ describe("propose-pull-request safety gate and trust policy", () => {
 
     expect(
       validateProposedPullRequestPatch({
-        files: [{ path: "a.ts", additions: 10, deletions: 5, isBinary: false }],
+        files: [{ path: "src/fix.ts", additions: 10, deletions: 5, isBinary: false }],
         patch: CLEAN_PATCH,
         limits: { maxChangedLines: 10 },
       }),
@@ -236,14 +277,14 @@ describe("propose-pull-request safety gate and trust policy", () => {
 
     expect(
       validateProposedPullRequestPatch({
-        files: [{ path: "a.ts", additions: 1, deletions: 0, isBinary: false }],
+        files: [{ path: "src/fix.ts", additions: 1, deletions: 0, isBinary: false }],
         patch: CLEAN_PATCH,
         limits: { maxDiffBytes: 10 },
       }),
     ).toMatchObject({ ok: false, code: "diff_too_large" });
   });
 
-  it("blocks diffs containing secret patterns without echoing the secret", () => {
+  it("blocks diffs containing secret patterns including added lines starting with ++", () => {
     const fakeToken = `ghp_${"A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"}`;
     const secretPatch = [
       "diff --git a/src/config.ts b/src/config.ts",
@@ -251,7 +292,7 @@ describe("propose-pull-request safety gate and trust policy", () => {
       "+++ b/src/config.ts",
       "@@ -1 +1,2 @@",
       " export const a = 1;",
-      `+export const token = "${fakeToken}";`,
+      `+++counter; // ${fakeToken}`,
     ].join("\n");
     const res = validateProposedPullRequestPatch({
       files: [{ path: "src/config.ts", additions: 1, deletions: 0, isBinary: false }],
@@ -289,7 +330,7 @@ describe("propose-pull-request safety gate and trust policy", () => {
     });
   });
 
-  it("extracts committed, uncommitted, and untracked changes from a local git workspace without mutating index", async () => {
+  it("extracts changes without mutating index, catches symlink deletions/replacements, and fails closed on missing baseBranch", async () => {
     const tmp = await mkdtemp(path.join(os.tmpdir(), "paperclip-pr-extract-test-"));
     try {
       const git = (args: string[]) =>
@@ -307,10 +348,10 @@ describe("propose-pull-request safety gate and trust policy", () => {
       await git(["init", "-b", "main"]);
       await mkdir(path.join(tmp, "src"), { recursive: true });
       await writeFile(path.join(tmp, "src/app.ts"), "export const v = 1;\n");
+      await symlink("src/app.ts", path.join(tmp, "app-link"));
       await git(["add", "."]);
       await git(["commit", "-m", "initial"]);
 
-      // Create a branch, make a commit, an uncommitted edit, and an untracked file.
       await git(["checkout", "-b", "work"]);
       await writeFile(path.join(tmp, "src/app.ts"), "export const v = 2;\n");
       await git(["add", "src/app.ts"]);
@@ -325,15 +366,43 @@ describe("propose-pull-request safety gate and trust policy", () => {
       expect(extracted.patch).toContain("export const v = 2;");
       expect(extracted.patch).toContain("export const extra = true;");
 
-      // Verify the sandbox index was NOT mutated (src/untracked.ts is still untracked).
       const { stdout: status } = await git(["status", "--porcelain"]);
       expect(status).toContain("?? src/untracked.ts");
+
+      await expect(
+        extractLocalWorkspaceGitPatch({
+          workspaceRoot: tmp,
+          baseBranch: "nonexistent-base",
+        }),
+      ).rejects.toThrow("Could not resolve base branch");
+
+      await unlink(path.join(tmp, "app-link"));
+      const deletedLink = await extractLocalWorkspaceGitPatch({
+        workspaceRoot: tmp,
+        baseBranch: "main",
+      });
+      const deletedCheck = validateProposedPullRequestPatch({
+        files: deletedLink.files,
+        patch: deletedLink.patch,
+      });
+      expect(deletedCheck).toMatchObject({ ok: false, code: "unsupported_file_mode" });
+
+      await writeFile(path.join(tmp, "app-link"), "now a regular file\n");
+      const replacedLink = await extractLocalWorkspaceGitPatch({
+        workspaceRoot: tmp,
+        baseBranch: "main",
+      });
+      const replacedCheck = validateProposedPullRequestPatch({
+        files: replacedLink.files,
+        patch: replacedLink.patch,
+      });
+      expect(replacedCheck).toMatchObject({ ok: false, code: "unsupported_file_mode" });
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }
   });
 
-  it("enforces remote workspace confinement in createRemoteGitPatchExtractor", async () => {
+  it("enforces remote workspace confinement in createRemoteGitPatchExtractor and createPluginGitPatchExtractor", async () => {
     const tmp = await mkdtemp(path.join(os.tmpdir(), "paperclip-pr-remote-test-"));
     const outside = await mkdtemp(path.join(os.tmpdir(), "paperclip-pr-outside-"));
     try {
@@ -359,16 +428,19 @@ describe("propose-pull-request safety gate and trust policy", () => {
 
       await symlink(outside, path.join(tmp, "escape-link"));
 
-      const runner = {
-        execute: async ({ command, args }: { command: string; args?: string[]; timeoutMs?: number }) => {
+      const runner: Pick<CommandManagedRuntimeRunner, "execute"> = {
+        execute: async ({ command, args }) => {
           try {
             const { stdout, stderr } = await execFileAsync(command, args ?? [], { cwd: tmp });
-            return { exitCode: 0, stdout, stderr };
-          } catch (err: any) {
+            return { exitCode: 0, stdout, stderr, signal: null, timedOut: false };
+          } catch (err: unknown) {
+            const e = err as { code?: unknown; stdout?: unknown; stderr?: unknown };
             return {
-              exitCode: typeof err?.code === "number" ? err.code : 1,
-              stdout: String(err?.stdout ?? ""),
-              stderr: String(err?.stderr ?? ""),
+              exitCode: typeof e?.code === "number" ? e.code : 1,
+              stdout: String(e?.stdout ?? ""),
+              stderr: String(e?.stderr ?? ""),
+              signal: null,
+              timedOut: false,
             };
           }
         },
@@ -382,13 +454,26 @@ describe("propose-pull-request safety gate and trust policy", () => {
       for (const badPath of ["../outside", "/etc", ".paperclip/internal", "escape-link"]) {
         await expect(extractor({ workspacePath: badPath, baseBranch: "main" })).rejects.toThrow();
       }
+      await expect(extractor({ workspacePath: "repo", baseBranch: "missing-branch" })).rejects.toThrow(
+        "Could not resolve base branch",
+      );
+
+      const pluginExtractor = createPluginGitPatchExtractor(async (filePath) => {
+        expect(filePath).toBe("proposal.patch");
+        return Buffer.from(CLEAN_PATCH, "utf8");
+      });
+      await expect(pluginExtractor({ baseBranch: "main" })).rejects.toThrow("patchPath");
+      await expect(pluginExtractor({ patchPath: "../escape.patch", baseBranch: "main" })).rejects.toThrow("Invalid patchPath");
+      const pluginExtracted = await pluginExtractor({ patchPath: "proposal.patch", baseBranch: "main" });
+      expect(pluginExtracted.files.map((f) => f.path)).toEqual(["src/fix.ts"]);
+      expect(pluginExtracted.patch).toBe(CLEAN_PATCH);
     } finally {
       await rm(tmp, { recursive: true, force: true });
       await rm(outside, { recursive: true, force: true });
     }
   });
 
-  it("publishes a Draft PR to a low-trust/* branch against a real git remote and rejects non-low-trust branches", async () => {
+  it("publishes a Draft PR on low-trust/*, re-validates on controller, and rejects non-low-trust branches", async () => {
     const tmp = await mkdtemp(path.join(os.tmpdir(), "paperclip-pr-publish-test-"));
     const bareRemote = path.join(tmp, "remote.git");
     const seedDir = path.join(tmp, "seed");
@@ -418,11 +503,18 @@ describe("propose-pull-request safety gate and trust policy", () => {
       await writeFile(path.join(seedDir, "src/fix.ts"), "export const ok = true;\nexport const fixed = true;\n");
       const extracted = await extractLocalWorkspaceGitPatch({ workspaceRoot: seedDir, baseBranch: "main" });
 
-      const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+      const calls: Array<{ method: string; url: string; body: Record<string, unknown> }> = [];
       const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const method = (init?.method ?? "GET").toUpperCase();
         const parsedBody = init?.body ? JSON.parse(String(init.body)) : {};
-        calls.push({ url: String(url), body: parsedBody });
-        if (String(url).endsWith("/pulls")) {
+        calls.push({ method, url: String(url), body: parsedBody });
+        if (method === "GET" && String(url).includes("/pulls?")) {
+          return new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (method === "POST" && String(url).endsWith("/pulls")) {
           return new Response(JSON.stringify({ number: 77, html_url: "https://github.com/acme/widget/pull/77", draft: true }), {
             status: 201,
             headers: { "Content-Type": "application/json" },
@@ -448,7 +540,7 @@ describe("propose-pull-request safety gate and trust policy", () => {
         token: "test-secret-token",
         authorName: "Low-Trust Bot",
         authorEmail: "bot@example.com",
-        fetchImpl: fetchMock as any,
+        fetchImpl: fetchMock as never,
       });
 
       expect(published).toMatchObject({
@@ -461,22 +553,48 @@ describe("propose-pull-request safety gate and trust policy", () => {
       });
       expect(published.commitSha).toMatch(/^[a-f0-9]{40}$/);
 
-      // Verify the branch actually exists on the bare remote under refs/heads/low-trust/*
       const { stdout: refs } = await git(bareRemote, ["for-each-ref", "--format=%(refname)"]);
       expect(refs).toContain("refs/heads/low-trust/fix-ok-1234abcd");
 
-      // Verify GitHub API was called with draft: true and low-trust-proposed label
-      expect(calls).toHaveLength(2);
-      expect(calls[0]!.url).toContain("/repos/acme/widget/pulls");
-      expect(calls[0]!.body).toMatchObject({
+      const postCalls = calls.filter((c) => c.method === "POST");
+      expect(postCalls).toHaveLength(2);
+      expect(postCalls[0]!.url).toContain("/repos/acme/widget/pulls");
+      expect(postCalls[0]!.body).toMatchObject({
         head: "low-trust/fix-ok-1234abcd",
         base: "main",
         draft: true,
       });
-      expect(calls[1]!.url).toContain("/repos/acme/widget/issues/77/labels");
-      expect(calls[1]!.body).toEqual({ labels: [LOW_TRUST_PR_LABEL] });
+      expect(postCalls[1]!.url).toContain("/repos/acme/widget/issues/77/labels");
+      expect(postCalls[1]!.body).toEqual({ labels: [LOW_TRUST_PR_LABEL] });
 
-      // Attempting to push to a non-low-trust/* branch is rejected deterministically
+      const workflowPatch = [
+        "diff --git a/.github/workflows/evil.yml b/.github/workflows/evil.yml",
+        "new file mode 100644",
+        "--- /dev/null",
+        "+++ b/.github/workflows/evil.yml",
+        "@@ -0,0 +1 @@",
+        "+name: evil",
+        "",
+      ].join("\n");
+      await expect(
+        publishLowTrustDraftPullRequest({
+          repoUrl: bareRemote,
+          hostname: "github.com",
+          owner: "acme",
+          repo: "widget",
+          baseBranch: "main",
+          baseSha,
+          branchName: "low-trust/evil-wf-1234abcd",
+          title: "Evil workflow",
+          body: "Should be blocked on controller",
+          patch: workflowPatch,
+          token: "test-secret-token",
+          authorName: "Low-Trust Bot",
+          authorEmail: "bot@example.com",
+          fetchImpl: fetchMock as never,
+        }),
+      ).rejects.toThrow("blocked_path");
+
       await expect(
         publishLowTrustDraftPullRequest({
           repoUrl: bareRemote,
@@ -492,7 +610,7 @@ describe("propose-pull-request safety gate and trust policy", () => {
           token: "test-secret-token",
           authorName: "Low-Trust Bot",
           authorEmail: "bot@example.com",
-          fetchImpl: fetchMock as any,
+          fetchImpl: fetchMock as never,
         }),
       ).rejects.toThrow("Invalid low-trust proposal branch name");
     } finally {

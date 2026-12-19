@@ -313,15 +313,6 @@ export type GitHubPullRequestProposalCredentialResult =
       reason: string;
     };
 
-/**
- * Controller-only credentials for `propose_pull_request`.
- *
- * Unlike `resolveGitHubOperationCredentials`, this never exports raw tokens
- * into an agent sandbox or mutates the runtime credential summary. For
- * `low_trust_review` runs, it verifies `git.pr.propose` and that the target
- * project and repository are inside the run's trust boundary before resolving
- * a controller-side GitHub token.
- */
 export async function resolveGitHubPullRequestProposalCredentials(
   db: Db,
   input: {
@@ -330,6 +321,7 @@ export async function resolveGitHubPullRequestProposalCredentials(
     runId: string;
     projectId: string;
     remoteUrl: string;
+    projectAuthorized?: boolean;
   },
 ): Promise<GitHubPullRequestProposalCredentialResult> {
   if (!isUuidLike(input.projectId)) {
@@ -372,6 +364,15 @@ export async function resolveGitHubPullRequestProposalCredentials(
         reason: "Target project is outside the low-trust boundary.",
       };
     }
+  } else if (
+    trustContext.projectId &&
+    trustContext.projectId !== input.projectId &&
+    !input.projectAuthorized
+  ) {
+    return {
+      status: "unavailable",
+      reason: "Target project is not bound to this run.",
+    };
   }
 
   const projectRepos = await db
@@ -412,7 +413,7 @@ export async function resolveGitHubPullRequestProposalCredentials(
   const managed = await resolveCapturedGitHubCredentials(db, run, context, {
     authorized: true,
     saveSummary: false,
-    allowAbsentFallback: true,
+    allowAbsentFallback: trustKind === "standard",
   });
   if (managed.status === "available") {
     const token = managed.env[GIT_CREDENTIAL_TOKEN_ENV_KEY]?.trim();
@@ -430,6 +431,13 @@ export async function resolveGitHubPullRequestProposalCredentials(
   }
   if (managed.status === "unavailable") {
     return { status: "unavailable", reason: managed.reason ?? "GitHub credentials are unavailable." };
+  }
+
+  if (trustKind === "low_trust_review") {
+    return {
+      status: "unavailable",
+      reason: "Low-trust pull request proposals require a run-authorized managed GitHub connection or PAT grant.",
+    };
   }
 
   const companyFallback = await resolveGitHubApiCredential(db, run.companyId);

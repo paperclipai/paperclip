@@ -12,7 +12,20 @@ import {
 } from "../task-assignee-storage-compatibility.js";
 import { DOWNLOAD_ARTIFACT, DOWNLOAD_ARTIFACT_DEFINITION, downloadArtifactSchema, createArtifactInstaller, type ArtifactInstaller } from "./artifact-transfer.js";
 import { GENERATE_IMAGE, GENERATE_IMAGE_DEFINITION, GENERATE_IMAGE_MODEL, generateImageSchema, generatedImageDestination, imageChargeCostEvent, imageIdentity, ImageGenerationProviderError, priceGeneratedImage, requestOpenAiImage, uncertainImageCharge, writeGeneratedImageLocally } from "./generate-image-tool.js";
-import { PROPOSE_PULL_REQUEST, PROPOSE_PULL_REQUEST_DEFINITION, executeProposePullRequest, proposePullRequestSchema, type DraftPullRequestPublisher, type RemoteGitPatchExtractor } from "./propose-pull-request-tool.js";
+import {
+  PROPOSE_PULL_REQUEST,
+  PROPOSE_PULL_REQUEST_DEFINITION,
+  executeProposePullRequest,
+  finalizePublishedLowTrustPullRequest,
+  findExistingLowTrustDraftPullRequest,
+  proposePullRequestSchema,
+  type DraftPullRequestPublisher,
+  type DraftPullRequestReconciler,
+  type PublishedProposalReceiptPayload,
+  type RemoteGitPatchExtractor,
+  type UncertainProposalReceiptPayload,
+} from "./propose-pull-request-tool.js";
+import { resolveGitHubPullRequestProposalCredentials } from "../github-operation-credentials.js";
 import {
   RUN_PAPERCLIP_SCRIPT,
   RUN_PAPERCLIP_SCRIPT_DEFINITION,
@@ -358,6 +371,7 @@ type Binding = {
   installRemoteArtifact?: ArtifactInstaller;
   extractRemoteGitPatch?: RemoteGitPatchExtractor;
   publishDraftPullRequest?: DraftPullRequestPublisher;
+  reconcileDraftPullRequest?: DraftPullRequestReconciler;
   /** Server-derived from the run's admitted OpenAI API-key connection; never tool input. */
   imageGeneration?: { connectionId: string; grantId: string };
   readRemoteApiFile?: (path: string, maxBytes: number) => Promise<Buffer>;
@@ -651,9 +665,21 @@ export class PaperclipRunnerToolAuthority {
     }
     if (call.tool === PROPOSE_PULL_REQUEST) {
       const input = proposePullRequestSchema.safeParse(call.arguments);
-      const receipt = record(record(run.resultJson?.proposePullRequestReceipts)[toolCallKey(call.callId)]);
+      const key = toolCallKey(call.callId);
+      const receipt = record(record(run.resultJson?.proposePullRequestReceipts)[key]);
       if (!input.success || receipt.digest !== toolInputDigest(input.data)) return null;
-      return receipt.state === "completed" && Object.hasOwn(receipt, "result") ? { result: receipt.result } : null;
+      if (receipt.state === "completed" && Object.hasOwn(receipt, "result")) {
+        return { result: receipt.result };
+      }
+      if (receipt.state === "published" && receipt.payload) {
+        const result = await this.#settlePublishedPullRequestProposal(key, receipt.digest as string, receipt.payload as PublishedProposalReceiptPayload);
+        return { result };
+      }
+      if (receipt.state === "uncertain" && receipt.payload) {
+        const result = await this.#reconcileUncertainPullRequestProposal(key, receipt.digest as string, receipt.payload as UncertainProposalReceiptPayload);
+        return result ? { result } : null;
+      }
+      return null;
     }
     if (call.tool === DOWNLOAD_ARTIFACT) {
       try { return { result: await this.#downloadArtifact(call.arguments, true) }; }
@@ -1753,6 +1779,71 @@ export class PaperclipRunnerToolAuthority {
       && (this.binding.executionTargetKind !== "remote" || Boolean(this.binding.extractRemoteGitPatch));
   }
 
+  async #writeProposePullRequestReceipt(
+    key: string,
+    digest: string,
+    receipt: Record<string, unknown>,
+    claim = false,
+  ) {
+    return this.db.update(heartbeatRuns).set({
+      resultJson: sql`jsonb_set(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb), '{proposePullRequestReceipts}',
+        coalesce(${heartbeatRuns.resultJson} -> 'proposePullRequestReceipts', '{}'::jsonb) || ${JSON.stringify({ [key]: { digest, ...receipt } })}::jsonb)`,
+    }).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId),
+      ...(claim ? [sql`not (coalesce(${heartbeatRuns.resultJson} -> 'proposePullRequestReceipts', '{}'::jsonb) ? ${key})`] : [])))
+      .returning({ id: heartbeatRuns.id });
+  }
+
+  async #settlePublishedPullRequestProposal(
+    key: string,
+    digest: string,
+    payload: PublishedProposalReceiptPayload,
+  ) {
+    const result = await finalizePublishedLowTrustPullRequest(this.db, {
+      companyId: this.binding.companyId,
+      issueId: this.binding.issueId,
+      runId: this.binding.runId,
+      agentId: this.binding.agentId,
+      payload,
+    });
+    await this.#writeProposePullRequestReceipt(key, digest, { state: "completed", result });
+    return result;
+  }
+
+  async #reconcileUncertainPullRequestProposal(
+    key: string,
+    digest: string,
+    payload: UncertainProposalReceiptPayload,
+  ) {
+    const credential = await resolveGitHubPullRequestProposalCredentials(this.db, {
+      companyId: this.binding.companyId,
+      agentId: this.binding.agentId,
+      runId: this.binding.runId,
+      projectId: payload.targetProjectId,
+      remoteUrl: payload.repoUrl,
+      projectAuthorized: true,
+    });
+    if (credential.status !== "available") return null;
+    const reconciler = this.binding.reconcileDraftPullRequest ?? findExistingLowTrustDraftPullRequest;
+    const existing = await reconciler({
+      hostname: payload.hostname,
+      owner: payload.owner,
+      repo: payload.repo,
+      branchName: payload.branchName,
+      baseBranch: payload.baseBranch,
+      token: credential.token,
+    }).catch(() => null);
+    if (!existing) return null;
+    const publishedPayload: PublishedProposalReceiptPayload = {
+      published: existing,
+      repoFullName: payload.repoFullName,
+      targetProjectId: payload.targetProjectId,
+      title: payload.title,
+      summary: existing.summary ?? payload.summary,
+    };
+    await this.#writeProposePullRequestReceipt(key, digest, { state: "published", payload: publishedPayload });
+    return this.#settlePublishedPullRequestProposal(key, digest, publishedPayload);
+  }
+
   async #proposePullRequest(callId: string, value: unknown): Promise<unknown> {
     const input = proposePullRequestSchema.parse(value);
     const initial = await this.#boundContext({ tool: PROPOSE_PULL_REQUEST, includeResultJson: true });
@@ -1761,30 +1852,74 @@ export class PaperclipRunnerToolAuthority {
     }
     const key = toolCallKey(callId);
     const digest = toolInputDigest(input);
-    const priorReceipt = (resultJson: unknown) => {
+    const resolvePriorReceipt = async (resultJson: unknown): Promise<{ resolved: true; value: unknown } | { resolved: false }> => {
       const receipt = record(record(record(resultJson).proposePullRequestReceipts)[key]);
-      if (!Object.keys(receipt).length) return undefined;
+      if (!Object.keys(receipt).length) return { resolved: false };
       if (receipt.digest !== digest) throw badRequest("This tool call ID was already used for a different pull request proposal.");
-      if (receipt.state === "completed" && Object.hasOwn(receipt, "result")) return receipt.result;
+      if (receipt.state === "completed" && Object.hasOwn(receipt, "result")) {
+        return { resolved: true, value: receipt.result };
+      }
+      if (receipt.state === "published" && receipt.payload) {
+        const settled = await this.#settlePublishedPullRequestProposal(key, digest, receipt.payload as PublishedProposalReceiptPayload);
+        return { resolved: true, value: settled };
+      }
+      if (receipt.state === "uncertain" && receipt.payload) {
+        const reconciled = await this.#reconcileUncertainPullRequestProposal(key, digest, receipt.payload as UncertainProposalReceiptPayload);
+        if (reconciled) return { resolved: true, value: reconciled };
+        throw new SemanticToolOutcomeUnknownError("An earlier attempt of this propose_pull_request call had an uncertain remote outcome and could not be reconciled yet.");
+      }
       if (receipt.state === "failed") throw badRequest(String(receipt.error ?? "Pull request proposal failed."));
       throw new SemanticToolOutcomeUnknownError("An earlier attempt of this propose_pull_request call did not finish.");
     };
-    const replay = priorReceipt(initial.run.resultJson);
-    if (replay !== undefined) return replay;
+    const replay = await resolvePriorReceipt(initial.run.resultJson);
+    if (replay.resolved) return replay.value;
 
-    const setReceipt = (receipt: Record<string, unknown>, claim = false) => this.db.update(heartbeatRuns).set({
-      resultJson: sql`jsonb_set(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb), '{proposePullRequestReceipts}',
-        coalesce(${heartbeatRuns.resultJson} -> 'proposePullRequestReceipts', '{}'::jsonb) || ${JSON.stringify({ [key]: { digest, ...receipt } })}::jsonb)`,
-    }).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId),
-      ...(claim ? [sql`not (coalesce(${heartbeatRuns.resultJson} -> 'proposePullRequestReceipts', '{}'::jsonb) ? ${key})`] : [])))
-      .returning({ id: heartbeatRuns.id });
+    const authorize = async (projectIdOverride?: string) => {
+      const current = await this.#boundContext({ tool: PROPOSE_PULL_REQUEST });
+      if (!this.#proposePullRequestAdvertised(current.issue.workMode) || current.issue.workMode !== "standard") {
+        throw forbidden("propose_pull_request is unavailable to this run or workspace.");
+      }
+      const actor = this.#privacyActor(current.run);
+      const issueDecision = await authorizationService(this.db).decide({
+        actor,
+        action: "issue:mutate",
+        resource: { type: "issue", companyId: this.binding.companyId, issueId: current.issue.id },
+      });
+      if (!issueDecision.allowed) {
+        throw forbidden(issueDecision.explanation, authorizationDeniedDetails(issueDecision));
+      }
+      const targetProjectId = projectIdOverride ?? current.issue.projectId;
+      if (projectIdOverride && projectIdOverride !== current.issue.projectId) {
+        const projectDecision = await authorizationService(this.db).decide({
+          actor,
+          action: "project:read",
+          resource: { type: "project", companyId: this.binding.companyId, projectId: projectIdOverride },
+        });
+        if (!projectDecision.allowed) {
+          throw forbidden(projectDecision.explanation, authorizationDeniedDetails(projectDecision));
+        }
+      }
+      if (
+        targetProjectId &&
+        await budgetServiceInTransaction(this.db).getInvocationBlock(this.binding.companyId, this.binding.agentId, {
+          issueId: current.issue.id,
+          projectId: targetProjectId,
+        })
+      ) {
+        throw forbidden("Company or budget authority unavailable");
+      }
+    };
 
-    if (!(await setReceipt({ state: "started" }, true)).length) {
+    if (!(await this.#writeProposePullRequestReceipt(key, digest, { state: "started" }, true)).length) {
       const [row] = await this.db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, this.binding.runId));
-      const raced = priorReceipt(row?.resultJson);
-      if (raced !== undefined) return raced;
+      const raced = await resolvePriorReceipt(row?.resultJson);
+      if (raced.resolved) return raced.value;
       throw new SemanticToolOutcomeUnknownError("This propose_pull_request call is already in progress.");
     }
+
+    let publishStarted = false;
+    let publishedPayload: PublishedProposalReceiptPayload | null = null;
+    let uncertainPayload: UncertainProposalReceiptPayload | null = null;
 
     try {
       const result = await executeProposePullRequest(this.db, {
@@ -1798,12 +1933,37 @@ export class PaperclipRunnerToolAuthority {
         executionTargetKind: this.binding.executionTargetKind ?? "local",
         extractRemoteGitPatch: this.binding.extractRemoteGitPatch,
         publishDraftPullRequest: this.binding.publishDraftPullRequest,
+        authorizeProject: async (projectId) => authorize(projectId),
+        authorizeBeforePublish: async () => authorize(input.projectId),
+        onPublishStarted: async (payload) => {
+          publishStarted = true;
+          uncertainPayload = payload;
+          await this.#writeProposePullRequestReceipt(key, digest, { state: "uncertain", payload });
+        },
+        onPublished: async (payload) => {
+          publishedPayload = payload;
+          await this.#writeProposePullRequestReceipt(key, digest, { state: "published", payload });
+        },
       });
-      await setReceipt({ state: "completed", result });
+      await this.#writeProposePullRequestReceipt(key, digest, { state: "completed", result });
       return result;
     } catch (error) {
       const message = error instanceof Error ? error.message.slice(0, 500) : "Pull request proposal failed.";
-      await setReceipt({ state: "failed", error: message }).catch(() => undefined);
+      if (publishedPayload) {
+        await this.#writeProposePullRequestReceipt(key, digest, {
+          state: "published",
+          payload: publishedPayload,
+          error: message,
+        }).catch(() => undefined);
+      } else if (publishStarted && uncertainPayload) {
+        await this.#writeProposePullRequestReceipt(key, digest, {
+          state: "uncertain",
+          payload: uncertainPayload,
+          error: message,
+        }).catch(() => undefined);
+      } else {
+        await this.#writeProposePullRequestReceipt(key, digest, { state: "failed", error: message }).catch(() => undefined);
+      }
       throw error;
     }
   }

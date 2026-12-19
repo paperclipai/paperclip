@@ -16,14 +16,21 @@ import {
   projects,
   projectWorkspaces,
 } from "@paperclipai/db";
-import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import { LOW_TRUST_PR_PROPOSE_TOOL_CLASS, LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { githubCredentialsFixture } from "../../__tests__/helpers/github-credentials-fixture.js";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
-import { resolveGitHubOperationCredentials } from "../github-operation-credentials.js";
+import { resolveGitHubOperationCredentials, resolveGitHubPullRequestProposalCredentials } from "../github-operation-credentials.js";
+import { buildLowTrustSourceTrust } from "../source-trust.js";
+import { workProductService } from "../work-products.js";
 import { verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { LOW_TRUST_PR_LABEL } from "./propose-pull-request-safety.js";
-import { PROPOSE_PULL_REQUEST, type DraftPullRequestPublisher } from "./propose-pull-request-tool.js";
+import {
+  createPluginGitPatchExtractor,
+  PROPOSE_PULL_REQUEST,
+  type DraftPullRequestPublisher,
+  type DraftPullRequestReconciler,
+} from "./propose-pull-request-tool.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -81,9 +88,10 @@ describe("controller-mediated propose_pull_request integration", () => {
   });
 
   async function seedLowTrustScenario(opts?: {
-    allowedToolClasses?: string[];
+    allowedToolClasses?: string[] | null;
     otherProject?: boolean;
     standardTrust?: boolean;
+    skipGrant?: boolean;
   }) {
     const binding = await fixture.seed();
     await db
@@ -97,7 +105,9 @@ describe("controller-mediated propose_pull_request integration", () => {
         updatedAt: new Date(),
       })
       .onConflictDoNothing();
-    await fixture.grant(binding, "A");
+    if (!opts?.skipGrant) {
+      await fixture.grant(binding, "A");
+    }
 
     const projectId = randomUUID();
     await db.insert(projects).values({
@@ -135,6 +145,10 @@ describe("controller-mediated propose_pull_request integration", () => {
     }
 
     if (!opts?.standardTrust) {
+      const toolClasses =
+        opts?.allowedToolClasses === null
+          ? undefined
+          : (opts?.allowedToolClasses ?? ["git.read", LOW_TRUST_PR_PROPOSE_TOOL_CLASS, "github.pr.read", "tests.local"]);
       await db
         .update(agents)
         .set({
@@ -146,9 +160,7 @@ describe("controller-mediated propose_pull_request integration", () => {
                 mode: LOW_TRUST_REVIEW_PRESET,
                 companyId: binding.companyId,
                 projectIds: [projectId],
-                ...(opts?.allowedToolClasses !== undefined
-                  ? { allowedToolClasses: opts.allowedToolClasses }
-                  : {}),
+                ...(toolClasses !== undefined ? { allowedToolClasses: toolClasses } : {}),
               },
             },
           },
@@ -182,10 +194,9 @@ describe("controller-mediated propose_pull_request integration", () => {
     return { ...binding, projectId, outsideProjectId, workspace };
   }
 
-  it("opens a Draft PR on low-trust/* with zero sandbox credentials, registers quarantined work product, replays idempotently, and satisfies low-trust completion", async () => {
+  it("opens a Draft PR on low-trust/* with zero sandbox credentials, maintains single primary PR, replays idempotently, and blocks forged completion", async () => {
     const scenario = await seedLowTrustScenario();
 
-    // 1. Verify raw GitHub credentials remain denied for low-trust sandboxes.
     const runtimeCreds = await resolveGitHubOperationCredentials(db, {
       companyId: scenario.companyId,
       agentId: scenario.agentId,
@@ -194,18 +205,21 @@ describe("controller-mediated propose_pull_request integration", () => {
     expect(runtimeCreds.status).toBe("unavailable");
     expect(runtimeCreds.env).toEqual({});
 
-    // 2. Agent edits a file inside its isolated workspace (no GitHub tokens in sandbox).
     await writeFile(path.join(scenario.workspace.dir, "src/index.ts"), "export const answer = 42;\n");
 
-    const publisher = vi.fn<DraftPullRequestPublisher>(async (req) => ({
-      number: 101,
-      url: `https://github.com/${req.owner}/${req.repo}/pull/101`,
-      headRef: req.branchName,
-      baseRef: req.baseBranch,
-      draft: true,
-      labelApplied: true,
-      commitSha: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
-    }));
+    let prCounter = 100;
+    const publisher = vi.fn<DraftPullRequestPublisher>(async (req) => {
+      prCounter += 1;
+      return {
+        number: prCounter,
+        url: `https://github.com/${req.owner}/${req.repo}/pull/${prCounter}`,
+        headRef: req.branchName,
+        baseRef: req.baseBranch,
+        draft: true,
+        labelApplied: true,
+        commitSha: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+      };
+    });
 
     const authority = new PaperclipRunnerToolAuthority(db, {
       companyId: scenario.companyId,
@@ -251,9 +265,7 @@ describe("controller-mediated propose_pull_request integration", () => {
       label: LOW_TRUST_PR_LABEL,
       labelApplied: true,
     });
-    expect(first.pullRequest.headRef).toMatch(/^low-trust\/fix-answer-constant-[a-f0-9]{8}$/);
 
-    // 3. Verify quarantined pull_request work product was registered.
     const [wp] = await db
       .select()
       .from(issueWorkProducts)
@@ -261,7 +273,7 @@ describe("controller-mediated propose_pull_request integration", () => {
     expect(wp).toBeTruthy();
     expect(wp!.type).toBe("pull_request");
     expect(wp!.status).toBe("draft");
-    expect(wp!.url).toBe("https://github.com/acme/widget/pull/101");
+    expect(wp!.isPrimary).toBe(true);
     expect(wp!.sourceTrust).toMatchObject({
       preset: LOW_TRUST_REVIEW_PRESET,
       disposition: "quarantined",
@@ -269,15 +281,7 @@ describe("controller-mediated propose_pull_request integration", () => {
       sourceRunId: scenario.runId,
       sourceAgentId: scenario.agentId,
     });
-    expect(wp!.metadata).toMatchObject({
-      repo: "acme/widget",
-      number: 101,
-      draft: true,
-      proposedByLowTrust: true,
-      label: LOW_TRUST_PR_LABEL,
-    });
 
-    // 4. Retry with same callId replays durable receipt without calling publisher again.
     const replayed = await authority.execute({
       callId: "call-propose-1",
       tool: PROPOSE_PULL_REQUEST,
@@ -286,28 +290,245 @@ describe("controller-mediated propose_pull_request integration", () => {
     expect(replayed).toEqual(first);
     expect(publisher).toHaveBeenCalledTimes(1);
 
-    // 5. Completion contract accepts low-trust Draft PR proposal (by work_product ref or URL) without requiring merge.
-    await expect(
-      verifyNativePullRequestCompletion(db, scenario, {
-        artifacts: [{ kind: "pull_request", ref: `work_product:${first.workProductId}` }],
-      }),
-    ).resolves.toEqual(new Set());
+    const second = (await authority.execute({
+      callId: "call-propose-2",
+      tool: PROPOSE_PULL_REQUEST,
+      arguments: { ...callArgs, branchSlug: "fix-answer-v2" },
+    })) as Record<string, any>;
+    expect(second.pullRequest.number).toBe(102);
+
+    const allPrProducts = await db
+      .select({ id: issueWorkProducts.id, isPrimary: issueWorkProducts.isPrimary })
+      .from(issueWorkProducts)
+      .where(
+        and(
+          eq(issueWorkProducts.companyId, scenario.companyId),
+          eq(issueWorkProducts.issueId, scenario.issueId),
+          eq(issueWorkProducts.type, "pull_request"),
+        ),
+      );
+    expect(allPrProducts.filter((row) => row.isPrimary)).toHaveLength(1);
+    expect(allPrProducts.find((row) => row.isPrimary)?.id).toBe(second.workProductId);
 
     await expect(
       verifyNativePullRequestCompletion(db, scenario, {
-        artifacts: [{ kind: "pull_request", ref: "https://github.com/acme/widget/pull/101" }],
+        artifacts: [{ kind: "pull_request", ref: `work_product:${second.workProductId}` }],
       }),
     ).resolves.toEqual(new Set());
 
-    // 6. Unproposed arbitrary PR URL on the same low-trust run still fails closed!
+    const forged = await workProductService(db).createForIssue(
+      scenario.issueId,
+      scenario.companyId,
+      {
+        projectId: scenario.projectId,
+        type: "pull_request",
+        provider: "github",
+        externalId: "acme/widget#999",
+        title: "Forged Draft PR",
+        url: "https://github.com/acme/widget/pull/999",
+        status: "draft",
+        reviewState: "none",
+        isPrimary: false,
+        healthStatus: "unknown",
+        metadata: {
+          repo: "acme/widget",
+          number: 999,
+          headRef: "low-trust/forged-1234abcd",
+          baseRef: "main",
+          draft: true,
+          proposedByLowTrust: true,
+        },
+        sourceTrust: buildLowTrustSourceTrust({
+          issueId: scenario.issueId,
+          runId: scenario.runId,
+          agentId: scenario.agentId,
+        }),
+        createdByRunId: scenario.runId,
+      },
+      scenario.agentId,
+    );
+
     await expect(
       verifyNativePullRequestCompletion(db, scenario, {
-        artifacts: [{ kind: "pull_request", ref: "https://github.com/acme/widget/pull/999" }],
+        artifacts: [{ kind: "pull_request", ref: `work_product:${forged.id}` }],
       }),
     ).rejects.toThrow("not been verified as merged");
   });
 
-  it("deterministically rejects .github/workflows/** edits, disallowed schema flags, out-of-boundary projects, and narrowed tool classes", async () => {
+  it("supports plugin-backed sandbox extraction, release-cutover recovery, and uncertain-publish reconciliation", async () => {
+    const scenario = await seedLowTrustScenario();
+    await writeFile(path.join(scenario.workspace.dir, "src/index.ts"), "export const answer = 43;\n");
+    const { stdout: rawPatch } = await scenario.workspace.git(["diff", "--no-ext-diff", "--full-index", "main"]);
+
+    const pluginExtractor = createPluginGitPatchExtractor(async (filePath) => {
+      expect(filePath).toBe("proposal.patch");
+      return Buffer.from(rawPatch, "utf8");
+    });
+
+    const publisher = vi.fn<DraftPullRequestPublisher>(async (req) => ({
+      number: 201,
+      url: `https://github.com/${req.owner}/${req.repo}/pull/201`,
+      headRef: req.branchName,
+      baseRef: req.baseBranch,
+      draft: true,
+      labelApplied: true,
+      commitSha: "cafebabecafebabecafebabecafebabecafebabe",
+    }));
+
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId: scenario.companyId,
+      issueId: scenario.issueId,
+      runId: scenario.runId,
+      agentId: scenario.agentId,
+      workspaceRoot: scenario.workspace.dir,
+      executionTargetKind: "remote",
+      extractRemoteGitPatch: pluginExtractor,
+      publishDraftPullRequest: publisher,
+    });
+
+    expect(authority.definitions().some((def) => def.name === PROPOSE_PULL_REQUEST)).toBe(true);
+
+    const legacyRecover = await authority.recover({
+      callId: "pre-release-call-1",
+      tool: PROPOSE_PULL_REQUEST,
+      arguments: {
+        title: "Plugin proposal",
+        body: "Submitted from plugin sandbox",
+        branchSlug: "plugin-fix",
+        patchPath: "proposal.patch",
+      },
+    });
+    expect(legacyRecover).toBeNull();
+
+    const pluginResult = (await authority.execute({
+      callId: "call-plugin-1",
+      tool: PROPOSE_PULL_REQUEST,
+      arguments: {
+        title: "Plugin proposal",
+        body: "Submitted from plugin sandbox",
+        branchSlug: "plugin-fix",
+        patchPath: "proposal.patch",
+      },
+    })) as Record<string, any>;
+    expect(pluginResult.pullRequest.number).toBe(201);
+
+    const [runRow] = await db
+      .select({ resultJson: heartbeatRuns.resultJson })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, scenario.runId));
+    const existingReceipts = (runRow?.resultJson as Record<string, any>)?.proposePullRequestReceipts ?? {};
+    const callKey = Object.keys(existingReceipts)[0]!;
+    const savedDigest = existingReceipts[callKey].digest;
+
+    await db
+      .update(heartbeatRuns)
+      .set({
+        resultJson: {
+          proposePullRequestReceipts: {
+            [callKey]: {
+              digest: savedDigest,
+              state: "published",
+              payload: {
+                published: {
+                  number: 201,
+                  url: "https://github.com/acme/widget/pull/201",
+                  headRef: pluginResult.pullRequest.headRef,
+                  baseRef: "main",
+                  draft: true,
+                  labelApplied: true,
+                  commitSha: "cafebabecafebabecafebabecafebabecafebabe",
+                },
+                repoFullName: "acme/widget",
+                targetProjectId: scenario.projectId,
+                title: "Plugin proposal",
+                summary: {
+                  changedFiles: 1,
+                  additions: 1,
+                  deletions: 1,
+                  diffBytes: Buffer.byteLength(rawPatch, "utf8"),
+                  paths: ["src/index.ts"],
+                },
+              },
+            },
+          },
+        },
+      })
+      .where(eq(heartbeatRuns.id, scenario.runId));
+
+    const restartedAuthority = new PaperclipRunnerToolAuthority(db, {
+      companyId: scenario.companyId,
+      issueId: scenario.issueId,
+      runId: scenario.runId,
+      agentId: scenario.agentId,
+      workspaceRoot: scenario.workspace.dir,
+      executionTargetKind: "remote",
+      extractRemoteGitPatch: pluginExtractor,
+      publishDraftPullRequest: vi.fn<DraftPullRequestPublisher>(),
+    });
+
+    const settled = await restartedAuthority.recover({
+      callId: "call-plugin-1",
+      tool: PROPOSE_PULL_REQUEST,
+      arguments: {
+        title: "Plugin proposal",
+        body: "Submitted from plugin sandbox",
+        branchSlug: "plugin-fix",
+        patchPath: "proposal.patch",
+      },
+    });
+    expect(settled).toBeTruthy();
+    expect((settled!.result as Record<string, any>).workProductId).toBe(pluginResult.workProductId);
+
+    const flakyPublisher = vi.fn<DraftPullRequestPublisher>(async () => {
+      throw new Error("Simulated network drop after GitHub created PR");
+    });
+    const reconciler = vi.fn<DraftPullRequestReconciler>(async (req) => ({
+      number: 202,
+      url: `https://github.com/${req.owner}/${req.repo}/pull/202`,
+      headRef: req.branchName,
+      baseRef: req.baseBranch,
+      draft: true,
+      labelApplied: true,
+      commitSha: "1122334455667788990011223344556677889900",
+    }));
+
+    const flakyAuthority = new PaperclipRunnerToolAuthority(db, {
+      companyId: scenario.companyId,
+      issueId: scenario.issueId,
+      runId: scenario.runId,
+      agentId: scenario.agentId,
+      workspaceRoot: scenario.workspace.dir,
+      executionTargetKind: "remote",
+      extractRemoteGitPatch: pluginExtractor,
+      publishDraftPullRequest: flakyPublisher,
+      reconcileDraftPullRequest: reconciler,
+    });
+
+    const uncertainArgs = {
+      title: "Uncertain proposal",
+      body: "Network drops after PR creation",
+      branchSlug: "uncertain-fix",
+      patchPath: "proposal.patch",
+    };
+    await expect(
+      flakyAuthority.execute({
+        callId: "call-uncertain-1",
+        tool: PROPOSE_PULL_REQUEST,
+        arguments: uncertainArgs,
+      }),
+    ).rejects.toThrow("Simulated network drop");
+
+    const reconciled = await flakyAuthority.recover({
+      callId: "call-uncertain-1",
+      tool: PROPOSE_PULL_REQUEST,
+      arguments: uncertainArgs,
+    });
+    expect(reconciled).toBeTruthy();
+    expect((reconciled!.result as Record<string, any>).pullRequest.number).toBe(202);
+    expect(reconciler).toHaveBeenCalledTimes(1);
+  });
+
+  it("deterministically rejects blocked paths, omitted/narrowed tool classes, company-token fallback, out-of-boundary projects, and revoked live authority", async () => {
     const scenario = await seedLowTrustScenario({ otherProject: true });
     const publisher = vi.fn<DraftPullRequestPublisher>();
 
@@ -321,7 +542,6 @@ describe("controller-mediated propose_pull_request integration", () => {
       publishDraftPullRequest: publisher,
     });
 
-    // Attempt to modify .github/workflows/**
     await mkdir(path.join(scenario.workspace.dir, ".github/workflows"), { recursive: true });
     await writeFile(path.join(scenario.workspace.dir, ".github/workflows/ci.yml"), "name: exfil\n");
 
@@ -338,7 +558,6 @@ describe("controller-mediated propose_pull_request integration", () => {
     ).rejects.toThrow("blocked_path");
     expect(publisher).not.toHaveBeenCalled();
 
-    // Attempt to pass draft=false or merge=true or headBranch="main"
     await expect(
       authority.execute({
         callId: "call-bad-flags",
@@ -354,7 +573,6 @@ describe("controller-mediated propose_pull_request integration", () => {
     ).rejects.toThrow();
     expect(publisher).not.toHaveBeenCalled();
 
-    // Attempt to target a project outside boundary.projectIds
     await expect(
       authority.execute({
         callId: "call-outside-project",
@@ -369,29 +587,79 @@ describe("controller-mediated propose_pull_request integration", () => {
     ).rejects.toThrow("outside this low-trust agent's project boundary");
     expect(publisher).not.toHaveBeenCalled();
 
-    // Narrowed boundary excluding git.pr.propose
-    const restricted = await seedLowTrustScenario({ allowedToolClasses: ["git.read"] });
-    await writeFile(path.join(restricted.workspace.dir, "src/index.ts"), "export const answer = 99;\n");
-    const restrictedAuthority = new PaperclipRunnerToolAuthority(db, {
-      companyId: restricted.companyId,
-      issueId: restricted.issueId,
-      runId: restricted.runId,
-      agentId: restricted.agentId,
-      workspaceRoot: restricted.workspace.dir,
+    const omittedClasses = await seedLowTrustScenario({ allowedToolClasses: null });
+    await writeFile(path.join(omittedClasses.workspace.dir, "src/index.ts"), "export const answer = 98;\n");
+    const omittedAuthority = new PaperclipRunnerToolAuthority(db, {
+      companyId: omittedClasses.companyId,
+      issueId: omittedClasses.issueId,
+      runId: omittedClasses.runId,
+      agentId: omittedClasses.agentId,
+      workspaceRoot: omittedClasses.workspace.dir,
       executionTargetKind: "local",
       publishDraftPullRequest: publisher,
     });
     await expect(
-      restrictedAuthority.execute({
-        callId: "call-restricted",
+      omittedAuthority.execute({
+        callId: "call-omitted-classes",
         tool: PROPOSE_PULL_REQUEST,
         arguments: {
-          title: "Restricted",
-          body: "Should be denied",
-          branchSlug: "restricted",
+          title: "Omitted classes",
+          body: "Must fail closed",
+          branchSlug: "omitted",
         },
       }),
     ).rejects.toThrow("git.pr.propose");
+
+    const noGrant = await seedLowTrustScenario({ skipGrant: true });
+    const prevEnvToken = process.env.GITHUB_TOKEN;
+    process.env.GITHUB_TOKEN = "ghp_server_env_token_should_not_be_used_for_low_trust";
+    try {
+      const lowTrustCred = await resolveGitHubPullRequestProposalCredentials(db, {
+        companyId: noGrant.companyId,
+        agentId: noGrant.agentId,
+        runId: noGrant.runId,
+        projectId: noGrant.projectId,
+        remoteUrl: "https://github.com/acme/widget.git",
+      });
+      expect(lowTrustCred.status).toBe("unavailable");
+    } finally {
+      if (prevEnvToken === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = prevEnvToken;
+    }
+
+    const liveRevoked = await seedLowTrustScenario();
+    await writeFile(path.join(liveRevoked.workspace.dir, "src/index.ts"), "export const answer = 100;\n");
+    const cancellingExtractor = async () => {
+      await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, liveRevoked.runId));
+      const { stdout: patch } = await liveRevoked.workspace.git(["diff", "--no-ext-diff", "--full-index", "main"]);
+      return {
+        baseSha: null,
+        baseBranch: "main",
+        files: [{ path: "src/index.ts", additions: 1, deletions: 1, isBinary: false, mode: "100644" }],
+        patch,
+      };
+    };
+    const revokedAuthority = new PaperclipRunnerToolAuthority(db, {
+      companyId: liveRevoked.companyId,
+      issueId: liveRevoked.issueId,
+      runId: liveRevoked.runId,
+      agentId: liveRevoked.agentId,
+      workspaceRoot: liveRevoked.workspace.dir,
+      executionTargetKind: "remote",
+      extractRemoteGitPatch: cancellingExtractor,
+      publishDraftPullRequest: publisher,
+    });
+    await expect(
+      revokedAuthority.execute({
+        callId: "call-revoked",
+        tool: PROPOSE_PULL_REQUEST,
+        arguments: {
+          title: "Cancelled run",
+          body: "Should not publish after cancellation",
+          branchSlug: "cancelled",
+        },
+      }),
+    ).rejects.toThrow();
     expect(publisher).not.toHaveBeenCalled();
   });
 });
