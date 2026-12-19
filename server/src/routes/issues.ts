@@ -11565,6 +11565,7 @@ export function issueRoutes(
         resolutionNote,
         executionReconciliation,
         workspaceBaseRef,
+        legacyHoldOnly,
       } = req.body;
       if (outcome === "false_positive" || outcome === "cancelled") {
         assertBoard(req);
@@ -11632,6 +11633,44 @@ export function issueRoutes(
             resolutionNote: resolutionNote ?? null, resolvedAt: new Date(), updatedAt: new Date(),
           }).where(eq(issueRecoveryActions.id, workspaceRepairAction.id)).returning();
           return { issue: lockedIssue, recoveryAction, chatRetry: null, workspaceRepairOnly: true };
+        }
+
+        if (legacyHoldOnly) {
+          // Board-only reconciliation of a legacy hold whose failed execution
+          // belongs to a previous task owner. Record verified outcomes and clear
+          // the derived execution blocker without replaying the run, changing the
+          // task, or waking a new one.
+          assertBoard(req);
+          if (!actionId || outcome !== "restored" || sourceIssueStatus !== lockedIssue.status || workspaceBaseRef) {
+            throw conflict("Legacy hold reconciliation must target the exact recovery action, keep the task unchanged, and record verified outcomes.");
+          }
+          const [legacyTarget] = await tx
+            .select()
+            .from(issueRecoveryActions)
+            .where(and(eq(issueRecoveryActions.companyId, lockedIssue.companyId), eq(issueRecoveryActions.sourceIssueId, lockedIssue.id), eq(issueRecoveryActions.id, actionId)))
+            .limit(1)
+            .for("update");
+          if (!legacyTarget) throw notFound("Active recovery action not found");
+          await requireRecoveryActionAuthority(req, lockedIssue, issueRecoveryActionReadModel(legacyTarget), { source: "recovery_action_resolution" });
+          await validateExecutionReconciliation({
+            db: tx as unknown as Db,
+            telemetryDb: db,
+            companyId: lockedIssue.companyId,
+            issueId: lockedIssue.id,
+            agentId: lockedIssue.assigneeAgentId,
+            sourceRunId:
+              legacyTarget.evidence.runId ??
+              legacyTarget.evidence.sourceRunId,
+            decision: executionReconciliation,
+            legacyHoldOnly: true,
+          });
+          await markExecutionReconciliation(tx as unknown as Db, legacyTarget, executionReconciliation, actor.actorId, undefined, { legacyHoldOnly: true });
+          const [resolvedLegacy] = await tx
+            .update(issueRecoveryActions)
+            .set({ status: "resolved", outcome: "restored", resolutionNote: resolutionNote ?? null, resolvedAt: new Date(), updatedAt: new Date() })
+            .where(eq(issueRecoveryActions.id, legacyTarget.id))
+            .returning();
+          return { issue: lockedIssue, recoveryAction: resolvedLegacy, chatRetry: null };
         }
 
         let activeRecoveryAction = await recoveryActionsSvc.getActiveForIssue(
