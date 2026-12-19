@@ -214,7 +214,15 @@ describe.skipIf(!support.supported)("wakeup requests and heartbeat_runs scope qu
     const dueRetriesCaptured = await captureClientQueries(db, () =>
       runDispatch.listDueRetries({ now, cutoff: null, limit: 25 }),
     );
-    expect(dueRetriesCaptured.result).toEqual([{ runId: dueRetryRunId, companyId }]);
+    expect(dueRetriesCaptured.result).toEqual([
+      {
+        runId: dueRetryRunId,
+        companyId,
+        agentId,
+        scheduledRetryAt: pastDue,
+        scheduledRetryReason: null,
+      },
+    ]);
     const dueRetriesQuery = dueRetriesCaptured.queries.find((q) => q.query.includes('from "heartbeat_runs"'));
     expect(dueRetriesQuery).toBeDefined();
     const dueRetriesTree = await explainGenericPlanTree(db, dueRetriesQuery!);

@@ -35,6 +35,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "../../../__tests__/helpers/embedded-postgres.js";
 import { createPostgresRunDispatchAdapter } from "./postgres.js";
+import { QUOTA_RECOVERY_RETRY_REASON } from "../domain/quota-recovery-release.js";
 import { settleUnrecoverableExecutions } from "../../../services/execution-recovery-resolution.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
 import { projectTaskInterruption } from "../../../services/task-interruption-presentation.js";
@@ -1841,6 +1842,221 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
     expect(await getExecutionBlocker(db, companyId, issueId)).toMatchObject({ agentId: null });
     await db.update(issueRecoveryActions).set({ evidence: { runId: "invalid" } }).where(eq(issueRecoveryActions.id, action!.id));
     expect(await getExecutionBlocker(db, companyId, issueId)).toMatchObject({ runId: null, agentId: null });
+  });
+
+  describe("quota-recovery retry reads and deferral", () => {
+    async function seedScheduledRetryRow(input: {
+      companyId: string;
+      agentId: string;
+      dueAt: Date;
+      reason: string | null;
+    }) {
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId: input.companyId,
+        agentId: input.agentId,
+        invocationSource: "retry",
+        status: "scheduled_retry",
+        scheduledRetryAt: input.dueAt,
+        scheduledRetryReason: input.reason,
+        createdAt: input.dueAt,
+        updatedAt: input.dueAt,
+      });
+      return runId;
+    }
+
+    async function seedInflightRow(input: {
+      companyId: string;
+      agentId: string;
+      status: "queued" | "running";
+      reason: string | null;
+    }) {
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId: input.companyId,
+        agentId: input.agentId,
+        invocationSource: "retry",
+        status: input.status,
+        scheduledRetryReason: input.reason,
+      });
+      return runId;
+    }
+
+    it("defers a due quota-recovery retry only while its due time is unchanged", async () => {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const now = new Date("2026-01-01T00:00:00.000Z");
+      const runId = await seedScheduledRetryRow({
+        companyId,
+        agentId,
+        dueAt: now,
+        reason: QUOTA_RECOVERY_RETRY_REASON,
+      });
+      const adapter = createPostgresRunDispatchAdapter(db);
+
+      const postponed = new Date(now.getTime() + 60_000);
+      expect(
+        await adapter.deferScheduledRetry({
+          runId,
+          companyId,
+          scheduledRetryAt: postponed,
+          previousScheduledRetryAt: now,
+          now,
+        }),
+      ).toEqual({ deferred: true });
+      let [row] = await db
+        .select({ at: heartbeatRuns.scheduledRetryAt })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, runId));
+      expect(row?.at?.toISOString()).toBe(postponed.toISOString());
+
+      const released = new Date(now.getTime() + 5_000);
+      await db
+        .update(heartbeatRuns)
+        .set({ scheduledRetryAt: released })
+        .where(eq(heartbeatRuns.id, runId));
+      expect(
+        await adapter.deferScheduledRetry({
+          runId,
+          companyId,
+          scheduledRetryAt: new Date(now.getTime() + 120_000),
+          previousScheduledRetryAt: postponed,
+          now,
+        }),
+      ).toEqual({ deferred: false });
+      [row] = await db
+        .select({ at: heartbeatRuns.scheduledRetryAt })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, runId));
+      expect(row?.at?.toISOString()).toBe(released.toISOString());
+
+      await db.update(heartbeatRuns).set({ status: "queued" }).where(eq(heartbeatRuns.id, runId));
+      expect(
+        await adapter.deferScheduledRetry({
+          runId,
+          companyId,
+          scheduledRetryAt: new Date(now.getTime() + 180_000),
+          previousScheduledRetryAt: released,
+          now,
+        }),
+      ).toEqual({ deferred: false });
+    });
+
+    it("reads the quota-recovery class and other retries under separate limits", async () => {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const now = new Date("2026-01-01T00:00:00.000Z");
+      for (let index = 0; index < 3; index += 1) {
+        await seedScheduledRetryRow({
+          companyId,
+          agentId,
+          dueAt: new Date(now.getTime() + index * 1_000),
+          reason: QUOTA_RECOVERY_RETRY_REASON,
+        });
+      }
+      for (let index = 0; index < 3; index += 1) {
+        await seedScheduledRetryRow({
+          companyId,
+          agentId,
+          dueAt: new Date(now.getTime() + 60_000 + index * 1_000),
+          reason: "max_turns_continuation",
+        });
+      }
+      const adapter = createPostgresRunDispatchAdapter(db);
+
+      const due = await adapter.listDueRetries({
+        now: new Date(now.getTime() + 600_000),
+        cutoff: null,
+        limit: 2,
+      });
+
+      expect(due).toHaveLength(4);
+      expect(
+        due.filter((run) => run.scheduledRetryReason === QUOTA_RECOVERY_RETRY_REASON),
+      ).toHaveLength(2);
+      expect(
+        due.filter((run) => run.scheduledRetryReason === "max_turns_continuation"),
+      ).toHaveLength(2);
+      for (let index = 1; index < due.length; index += 1) {
+        expect(due[index - 1]!.scheduledRetryAt.getTime()).toBeLessThanOrEqual(
+          due[index]!.scheduledRetryAt.getTime(),
+        );
+      }
+      expect(due.every((run) => run.agentId === agentId)).toBe(true);
+    });
+
+    it("excludes the parked quota-recovery class from the generic next wake time", async () => {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const now = new Date("2026-01-01T00:00:00.000Z");
+      await seedScheduledRetryRow({
+        companyId,
+        agentId,
+        dueAt: now,
+        reason: QUOTA_RECOVERY_RETRY_REASON,
+      });
+      const nullReasonDue = new Date(now.getTime() + 30_000);
+      await seedScheduledRetryRow({
+        companyId,
+        agentId,
+        dueAt: nullReasonDue,
+        reason: null,
+      });
+      await seedScheduledRetryRow({
+        companyId,
+        agentId,
+        dueAt: new Date(now.getTime() + 60_000),
+        reason: "max_turns_continuation",
+      });
+      const adapter = createPostgresRunDispatchAdapter(db);
+
+      expect(await adapter.nextScheduledRetryAt({ cutoff: null })).toBe(now.getTime());
+      expect(
+        await adapter.nextScheduledRetryAt({
+          cutoff: null,
+          excludeReason: QUOTA_RECOVERY_RETRY_REASON,
+        }),
+      ).toBe(nullReasonDue.getTime());
+    });
+
+    it("counts queued and running quota-recovery retries per agent", async () => {
+      const first = await seedCompanyAndAgent();
+      const second = await seedCompanyAndAgent();
+      await seedInflightRow({
+        ...first,
+        status: "queued",
+        reason: QUOTA_RECOVERY_RETRY_REASON,
+      });
+      await seedInflightRow({
+        ...first,
+        status: "running",
+        reason: QUOTA_RECOVERY_RETRY_REASON,
+      });
+      await seedInflightRow({
+        ...first,
+        status: "queued",
+        reason: "max_turns_continuation",
+      });
+      await seedScheduledRetryRow({
+        companyId: first.companyId,
+        agentId: first.agentId,
+        dueAt: new Date("2026-01-01T00:00:00.000Z"),
+        reason: QUOTA_RECOVERY_RETRY_REASON,
+      });
+      await seedInflightRow({
+        ...second,
+        status: "running",
+        reason: QUOTA_RECOVERY_RETRY_REASON,
+      });
+      const adapter = createPostgresRunDispatchAdapter(db);
+
+      const counts = await adapter.countInflightQuotaRecoveryRetries();
+
+      expect(counts).not.toBeNull();
+      expect(Object.fromEntries(counts!)).toEqual({
+        [first.agentId]: 2,
+        [second.agentId]: 1,
+      });
+    });
   });
 
 });
