@@ -12,43 +12,9 @@ import { uiStyle } from "@/lib/ui-refresh";
 import { cn, formatDate } from "../../lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import type { KeyCreationBlockReason } from "../../components/AgentLifecycleStatus";
 
-export type KeyCreationBlockReason = "setup" | "pending_approval" | "terminated";
-
-export interface AgentKeyLifecycleInput {
-  status: string;
-  pauseReason?: string | null;
-  lifecycleState?: string | null;
-  lifecycleHolds?: readonly string[] | null;
-}
-
-const TERMINAL_LIFECYCLE_STATES = new Set([
-  "terminating",
-  "cleaning_up",
-  "terminated",
-  "rejected",
-]);
-
-export function keyCreationBlockReasonFor(
-  agent: AgentKeyLifecycleInput,
-): KeyCreationBlockReason | null {
-  const isTerminalLifecycle =
-    agent.status === "terminated" ||
-    (agent.lifecycleState != null && TERMINAL_LIFECYCLE_STATES.has(agent.lifecycleState));
-  const hasSetupHold =
-    agent.lifecycleHolds?.includes("setup") || agent.pauseReason === "setup";
-
-  if (hasSetupHold && !isTerminalLifecycle) {
-    return "setup";
-  }
-  if (agent.status === "pending_approval") {
-    return "pending_approval";
-  }
-  if (agent.status === "terminated") {
-    return "terminated";
-  }
-  return null;
-}
+export type { KeyCreationBlockReason };
 
 export interface KeysTabProps {
   agentId: string;

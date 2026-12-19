@@ -31,7 +31,9 @@ vi.mock("../../context/CompanyContext", () => ({
   }),
 }));
 
-import { KeysTab, keyCreationBlockReasonFor, type KeysTabProps } from "./KeysTab";
+import type { Agent } from "@paperclipai/shared";
+import { KeysTab, type KeysTabProps } from "./KeysTab";
+import { keyCreationBlockReasonFor, useAgentLifecycleStatus } from "../../components/AgentLifecycleStatus";
 
 async function waitForCondition(assertion: () => void, timeoutMs = 2000) {
   const deadline = Date.now() + timeoutMs;
@@ -92,7 +94,7 @@ describe("KeysTab", () => {
       queryClient.clear();
     };
 
-    return { container, render, cleanup };
+    return { container, queryClient, render, cleanup };
   }
 
   it("surfaces createKey API errors inline and via toast instead of failing silently", async () => {
@@ -300,7 +302,7 @@ describe("KeysTab", () => {
           }),
       );
 
-    const { container, render, cleanup } = mountKeysTab({
+    const { container, queryClient, render, cleanup } = mountKeysTab({
       agentId: "agent-1",
       companyId: "company-1",
     });
@@ -326,7 +328,15 @@ describe("KeysTab", () => {
           token: "pcp_secret_inflight_agent_1",
           createdAt: new Date("2026-12-18T12:00:00.000Z"),
         });
-        await Promise.resolve();
+      });
+
+      await waitForCondition(() => {
+        const mutations = queryClient.getMutationCache().getAll();
+        expect(mutations).toHaveLength(1);
+        expect(mutations[0].state.status).toBe("success");
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
       });
 
       expect(container.textContent).not.toContain("pcp_secret_inflight_agent_1");
@@ -344,13 +354,89 @@ describe("KeysTab", () => {
             error: "Finish agent setup before creating keys",
           }),
         );
-        await Promise.resolve();
+      });
+
+      await waitForCondition(() => {
+        const mutations = queryClient.getMutationCache().getAll();
+        expect(mutations).toHaveLength(2);
+        expect(mutations[1].state.status).toBe("error");
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
       });
 
       expect(container.querySelector('[role="alert"]')).toBeNull();
       expect(pushToastMock).not.toHaveBeenCalled();
     } finally {
       cleanup();
+    }
+  });
+
+  it("refreshes lifecycleHolds in useAgentLifecycleStatus so cleared setup holds unblock key creation", async () => {
+    const cachedAgent = {
+      id: "agent-setup-1",
+      companyId: "company-1",
+      name: "Setup Agent",
+      urlKey: "setup-agent",
+      status: "paused",
+      pauseReason: "setup",
+      pausedAt: new Date("2026-12-18T12:00:00.000Z"),
+      lifecycleState: "paused",
+      lifecycleHolds: ["setup"],
+      lifecycleVersion: 1,
+      lifecycleError: null,
+    } as Agent;
+
+    const refreshedAgent = {
+      ...cachedAgent,
+      status: "idle",
+      pauseReason: null,
+      pausedAt: null,
+      lifecycleState: "ready",
+      lifecycleHolds: [],
+      lifecycleVersion: 2,
+    } as Agent;
+
+    const getSpy = vi.spyOn(agentsApi, "get").mockResolvedValue(refreshedAgent as never);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    function LifecycleProbe() {
+      const lifecycle = useAgentLifecycleStatus(cachedAgent);
+      const currentAgent =
+        lifecycle.data && (lifecycle.data.lifecycleVersion ?? 0) >= (cachedAgent.lifecycleVersion ?? 0)
+          ? { ...cachedAgent, ...lifecycle.data }
+          : cachedAgent;
+      return (
+        <div
+          data-reason={keyCreationBlockReasonFor(currentAgent) ?? "none"}
+          data-holds={(currentAgent.lifecycleHolds ?? []).join(",")}
+        />
+      );
+    }
+
+    try {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <LifecycleProbe />
+          </QueryClientProvider>,
+        );
+      });
+
+      await waitForCondition(() => {
+        expect(getSpy).toHaveBeenCalledTimes(1);
+        const probe = container.querySelector("div");
+        expect(probe?.getAttribute("data-holds")).toBe("");
+        expect(probe?.getAttribute("data-reason")).toBe("none");
+      });
+    } finally {
+      act(() => root.unmount());
+      queryClient.clear();
     }
   });
 

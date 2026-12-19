@@ -32,7 +32,7 @@ import {
   type ClaudeLoginResult,
   type AgentPermissionUpdate,
 } from "../api/agents";
-import { KeysTab, keyCreationBlockReasonFor } from "./agent-detail/KeysTab";
+import { KeysTab } from "./agent-detail/KeysTab";
 export { KeysTab };
 import { builtInAgentsApi, type BuiltInManagedResourceKind } from "../api/builtInAgents";
 import { heartbeatsApi } from "../api/heartbeats";
@@ -75,7 +75,7 @@ import {
 } from "./agent-detail/AgentInstructionFileView";
 import { assetsApi } from "../api/assets";
 import { StatusBadge } from "../components/StatusBadge";
-import { AgentPausePill, AgentLifecycleStatus, useAgentLifecycleStatus } from "../components/AgentLifecycleStatus";
+import { AgentPausePill, AgentLifecycleStatus, keyCreationBlockReasonFor, useAgentLifecycleStatus } from "../components/AgentLifecycleStatus";
 import { MarkdownBody } from "../components/MarkdownBody";
 import { CopyText } from "../components/CopyText";
 import { IssueRow } from "../components/IssueRow";
