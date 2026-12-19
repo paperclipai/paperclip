@@ -778,7 +778,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
           connectionId: endpoint.connectionId,
           targetAgentId: endpoint.assignedAgentId,
         },
-        { mutation: false, readContext: requestContext, capabilityProbe: true },
+        { mutation: false, readContext: requestContext },
       );
     }
     res.json(binding);
