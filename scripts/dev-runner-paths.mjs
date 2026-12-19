@@ -16,6 +16,14 @@ const ignoredTestConfigBasenames = new Set([
 
 const nodeDiagnosticReportPattern = /^report\.\d{8}\.\d{6}\.\d+\.\d+\.\d+\.json$/i;
 
+const ignoredOsJunkBasenameLower = new Set([
+  ".ds_store",
+  "thumbs.db",
+  "desktop.ini",
+  ".appledouble",
+  ".lsoverride",
+]);
+
 export function shouldTrackDevServerPath(relativePath) {
   const normalizedPath = String(relativePath).replaceAll("\\", "/").replace(/^\.\/+/, "");
   if (normalizedPath.length === 0) return false;
@@ -24,6 +32,13 @@ export function shouldTrackDevServerPath(relativePath) {
   const basename = segments.at(-1) ?? normalizedPath;
 
   if (nodeDiagnosticReportPattern.test(basename)) {
+    return false;
+  }
+  if (
+    ignoredOsJunkBasenameLower.has(basename.toLowerCase()) ||
+    basename.startsWith("._") ||
+    segments.includes(".AppleDouble")
+  ) {
     return false;
   }
   if (segments.includes(".paperclip")) {
