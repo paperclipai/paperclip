@@ -8,6 +8,7 @@ import { filterRunMessageInteractionDelivery, hasAutomaticInteractionDeliveryHol
 import { createHeartbeatQueue } from "./heartbeat/queue.js";
 import { createHeartbeatQueueTestDependencies } from "../__tests__/helpers/heartbeat-queue.js";
 import { withPluginInteractionOrigin } from "./plugin-interaction-context.js";
+import { postgresErrorCode } from "./transient-lock-contention.js";
 import { recoveryService } from "./recovery/service.js";
 import { createWakeAdmissionWriter } from "../modules/wake-queue/adapters/postgres.js";
 
@@ -384,6 +385,119 @@ describe.skipIf(!support.supported)("pending agent interaction delivery", () => 
     expect(await hasAutomaticInteractionDeliveryHold(db, {
       companyId: f.companyId, issueId: f.issueId, agentId: f.recipient, payload: {}, context: { wakeCommentId: humanMessage }, actorType: "system",
     })).toBe(false);
+  });
+  describe("transient lock contention", () => {
+    const deadlock = () => Object.assign(new Error("deadlock detected"), { code: "40P01" });
+    const spyTransaction = (failWith: () => Error | null) => {
+      const real = db.transaction.bind(db);
+      const attempts: unknown[] = [];
+      const spy = vi.spyOn(db, "transaction").mockImplementation(async (callback, ...options) => {
+        const error = failWith();
+        if (error) { attempts.push(error); throw error; }
+        attempts.push(null);
+        return real(callback, ...options);
+      });
+      return { attempts, restore: () => spy.mockRestore() };
+    };
+
+    it("retries a queued run recheck that loses a real Postgres deadlock", async () => {
+      const f = await seed(); await wake(f);
+      await restriction(f.sender, { canAssignTasksToAgents: false });
+      const run = await readRun(f.run.id);
+      const control = createDb(database.connectionString, { maxConnections: 1 });
+      const real = db.transaction.bind(db);
+      const outcomes: unknown[] = [];
+      const spy = vi.spyOn(db, "transaction").mockImplementation(async (callback, ...options) => {
+        try { const value = await real(callback, ...options); outcomes.push(null); return value; }
+        catch (error) { outcomes.push(error); throw error; }
+      });
+      let controlOpen = false;
+      try {
+        await control.$client.unsafe("SET deadlock_timeout = '30s'");
+        await control.$client.unsafe("BEGIN");
+        controlOpen = true;
+        await control.$client.unsafe("SELECT id FROM agents WHERE id = $1 FOR NO KEY UPDATE", [f.sender]);
+        const recheck = recheckQueuedRunInteractions(db, run);
+        const deadline = Date.now() + 10_000;
+        for (;;) {
+          const waiting = await db.$client.unsafe(
+            "SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid()");
+          if (waiting.length) break;
+          if (Date.now() > deadline) throw new Error("recheck never waited on the agent row lock");
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        await control.$client.unsafe("SELECT id FROM heartbeat_runs WHERE id = $1 FOR NO KEY UPDATE", [f.run.id]);
+        await control.$client.unsafe("COMMIT");
+        controlOpen = false;
+        const result = await recheck;
+        expect(result.denied).toBe(true);
+        expect(result.denials.assignment).toMatchObject({ code: "agent_interaction_denied", direction: "outgoing" });
+        expect(outcomes.length).toBeGreaterThanOrEqual(2);
+        expect(outcomes.slice(0, -1).map(postgresErrorCode)).toContain("40P01");
+        expect(outcomes.at(-1)).toBeNull();
+      } finally {
+        spy.mockRestore();
+        if (controlOpen) await control.$client.unsafe("ROLLBACK").catch(() => undefined);
+        await control.$client.end({ timeout: 5 });
+      }
+    }, 30_000);
+
+    it("gives up after five deadlocked attempts and rethrows the last error", async () => {
+      const f = await seed(); await wake(f);
+      const run = await readRun(f.run.id);
+      const spy = spyTransaction(deadlock);
+      try {
+        const error = await recheckQueuedRunInteractions(db, run).then(() => undefined, error => error);
+        expect(spy.attempts).toHaveLength(5);
+        expect(error).toBe(spy.attempts[4]);
+        expect(postgresErrorCode(error)).toBe("40P01");
+      } finally { spy.restore(); }
+    }, 30_000);
+
+    it("does not retry a non-retryable error on the run path", async () => {
+      const f = await seed(); await wake(f);
+      const run = await readRun(f.run.id);
+      const failure = Object.assign(new Error("syntax"), { code: "42601" });
+      const spy = spyTransaction(() => failure);
+      try {
+        await expect(recheckQueuedRunInteractions(db, run)).rejects.toBe(failure);
+        expect(spy.attempts).toHaveLength(1);
+      } finally { spy.restore(); }
+    });
+
+    it("gives up after five deadlocked attempts on the comment path", async () => {
+      const f = await seed(); const message = await comment(f, "agent"); const receipt = await wake(f, { commentIds: [message] });
+      const input = { companyId: f.companyId, issueId: f.issueId, agentId: f.recipient, commentId: message, queueId: receipt.id };
+      const spy = spyTransaction(deadlock);
+      try {
+        const error = await recheckQueuedCommentInteractionDelivery(db, input).then(() => undefined, error => error);
+        expect(spy.attempts).toHaveLength(5);
+        expect(error).toBe(spy.attempts[4]);
+      } finally { spy.restore(); }
+    }, 30_000);
+
+    it("does not retry a non-retryable error on the comment path", async () => {
+      const f = await seed(); const message = await comment(f, "agent"); const receipt = await wake(f, { commentIds: [message] });
+      const input = { companyId: f.companyId, issueId: f.issueId, agentId: f.recipient, commentId: message, queueId: receipt.id };
+      const failure = Object.assign(new Error("syntax"), { code: "42601" });
+      const spy = spyTransaction(() => failure);
+      try {
+        await expect(recheckQueuedCommentInteractionDelivery(db, input)).rejects.toBe(failure);
+        expect(spy.attempts).toHaveLength(1);
+      } finally { spy.restore(); }
+    });
+
+    it("retries a comment recheck once and keeps the denial permanent", async () => {
+      const f = await seed(); const message = await comment(f, "agent"); const receipt = await wake(f, { commentIds: [message] });
+      await restriction(f.sender, { canCommentOnOtherTasks: false });
+      const input = { companyId: f.companyId, issueId: f.issueId, agentId: f.recipient, commentId: message, queueId: receipt.id };
+      let failures = 1;
+      const spy = spyTransaction(() => (failures-- > 0 ? deadlock() : null));
+      try {
+        await expect(recheckQueuedCommentInteractionDelivery(db, input)).rejects.toMatchObject({ status: 403 });
+        expect(spy.attempts.map(entry => (entry ? "fail" : "ok"))).toEqual(["fail", "ok"]);
+      } finally { spy.restore(); }
+    });
   });
 });
 
