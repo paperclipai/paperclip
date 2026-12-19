@@ -3,18 +3,36 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { queryKeys } from "@/lib/queryKeys";
 import { PluginSkills } from "./PluginSkills";
 
-const api = vi.hoisted(() => ({ published: vi.fn(), catalog: vi.fn(), installed: vi.fn() }));
+const api = vi.hoisted(() => ({
+  published: vi.fn(),
+  catalog: vi.fn(),
+  installedFull: vi.fn(),
+  installedAutocomplete: vi.fn(),
+  installCatalog: vi.fn(),
+}));
 vi.mock("@/api/mcpSkills", () => ({ mcpSkillsApi: { list: api.published } }));
-vi.mock("@/api/companySkills", () => ({ companySkillsApi: { catalogList: api.catalog, list: api.installed, installCatalog: vi.fn() } }));
+vi.mock("@/api/companySkills", () => ({
+  companySkillsApi: {
+    catalogList: api.catalog,
+    list: api.installedFull,
+    installCatalog: api.installCatalog,
+  },
+}));
+vi.mock("@/api/client", () => ({
+  api: {
+    get: api.installedAutocomplete,
+  },
+}));
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
-async function render(slug: string, connectionIds: string[]) {
+async function render(slug: string, connectionIds: string[], existingClient?: QueryClient) {
   const host = document.createElement("div");
   document.body.append(host);
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const client = existingClient ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const root = createRoot(host);
   await act(async () => {
     root.render(
@@ -24,7 +42,7 @@ async function render(slug: string, connectionIds: string[]) {
     );
   });
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
-  return { host, unmount: () => act(() => root.unmount()) };
+  return { host, client, unmount: () => act(() => root.unmount()) };
 }
 
 afterEach(() => {
@@ -62,7 +80,7 @@ describe("PluginSkills", () => {
 
   it("ignores a failed read that this plugin does not use", async () => {
     api.catalog.mockRejectedValue(new Error("boom"));
-    api.installed.mockRejectedValue(new Error("boom"));
+    api.installedAutocomplete.mockRejectedValue(new Error("boom"));
     const github = await render("github", []);
     expect(github.host.textContent).toContain("Skills");
     await github.unmount();
@@ -74,11 +92,65 @@ describe("PluginSkills", () => {
 
   it("does not offer Add skill while the installed list failed to load", async () => {
     api.catalog.mockResolvedValue([{ id: "paperclipai:bundled:software-development:github-pr-workflow", key: "github-pr-workflow", name: "github-pr-workflow", description: "Prepare a pull request." }]);
-    api.installed.mockRejectedValue(new Error("boom"));
+    api.installedAutocomplete.mockRejectedValue(new Error("boom"));
     const view = await render("github", []);
     expect(view.host.textContent).toContain("github-pr-workflow");
     expect(view.host.textContent).not.toContain("Add skill");
     expect([...view.host.querySelectorAll("button")].some((button) => button.textContent?.includes("Retry"))).toBe(true);
+    await view.unmount();
+  });
+
+  it("reads installed skills via the lightweight ?view=autocomplete endpoint and shares the autocomplete cache key", async () => {
+    api.catalog.mockResolvedValue([
+      { id: "paperclipai:bundled:software-development:github-pr-workflow", key: "github-pr-workflow", name: "github-pr-workflow", description: "Prepare a pull request." },
+    ]);
+    api.installedAutocomplete.mockResolvedValue([
+      { id: "skill-1", key: "github-pr-workflow", name: "github-pr-workflow", slug: "github-pr-workflow", description: null },
+    ]);
+
+    const view = await render("github", []);
+    expect(api.installedAutocomplete).toHaveBeenCalledWith("/companies/company-1/skills?view=autocomplete");
+    expect(api.installedFull).not.toHaveBeenCalled();
+    expect(view.host.textContent).toContain("Added · choose agents");
+
+    // Pre-populated autocomplete cache is reused without refetching
+    api.installedAutocomplete.mockClear();
+    const secondView = await render("github", [], view.client);
+    expect(api.installedAutocomplete).not.toHaveBeenCalled();
+    expect(secondView.host.textContent).toContain("Added · choose agents");
+
+    await secondView.unmount();
+    await view.unmount();
+  });
+
+  it("invalidates the autocomplete query after installing a catalog skill", async () => {
+    api.catalog.mockResolvedValue([
+      { id: "paperclipai:bundled:software-development:github-pr-workflow", key: "github-pr-workflow", name: "github-pr-workflow", description: "Prepare a pull request." },
+    ]);
+    api.installedAutocomplete
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        { id: "skill-1", key: "github-pr-workflow", name: "github-pr-workflow", slug: "github-pr-workflow", description: null },
+      ]);
+    api.installCatalog.mockResolvedValue({ id: "skill-1", key: "github-pr-workflow" });
+
+    const view = await render("github", []);
+    const addButton = [...view.host.querySelectorAll("button")].find((button) => button.textContent?.includes("Add skill"));
+    expect(addButton).toBeDefined();
+
+    await act(async () => {
+      addButton!.click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+
+    expect(api.installCatalog).toHaveBeenCalledWith("company-1", {
+      catalogSkillId: "paperclipai:bundled:software-development:github-pr-workflow",
+    });
+    expect(api.installedAutocomplete).toHaveBeenCalledTimes(2);
+    expect(view.client.getQueryState([...queryKeys.companySkills.list("company-1"), "autocomplete"])?.data).toHaveLength(1);
+    expect(view.host.textContent).toContain("Added · choose agents");
     await view.unmount();
   });
 });

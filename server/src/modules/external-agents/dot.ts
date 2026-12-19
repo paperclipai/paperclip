@@ -9,13 +9,13 @@ import { authorizeExternalBotBinding, authorizeExternalBotOperator, externalBotE
 import { updateAgentConfigurationInTransaction } from "../../services/agent-configuration-transaction.js";
 import type { heartbeatService } from "../../services/heartbeat.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, asc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, notExists, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { DOT_AGENT_TOOL_GUIDANCE, GROK_BOT_AGENT_TOOL_GUIDANCE, setAgentAvatarSchema, type SetAgentAvatarInput } from "@paperclipai/shared";
 import { setAgentProfileAvatar } from "../../services/agent-profile-avatar.js";
 import { consumeDotHistoryReceipt } from "../../services/dot-assignment-follow-up.js";
 import { getStorageService } from "../../storage/index.js";
-import { agents, companies, heartbeatRuns, issues, agentWakeupRequests, nativeRunFinalizations, mcpOauthGrants,
+import { agents, companies, heartbeatRuns, issues, issueAttachments, issueComments, agentWakeupRequests, nativeRunFinalizations, mcpOauthGrants,
   mcpEventSubscriptions, dotAgentBindings as bindings, dotRunnerAssignments as assignments,
   dotRunnerOperations as operations, dotMailboxItems as mailbox, grokBotRoutines, type Db } from "@paperclipai/db";
 import { CAPABILITY_SEMANTIC_TOOL_CATALOG, externalOperationDigest, type DotBindingSnapshot, type ExternalProviderPort, type ExternalProviderOperation } from "../../vendor/paperclip-runner/index.js";
@@ -26,6 +26,8 @@ import { logActivity } from "../../services/activity-log.js";
 import { authorizationService } from "../../services/authorization.js";
 import { canConfigureAgentConnection } from "../agent-lifecycle/index.js";
 import { issueService } from "../../services/issues.js";
+import { directHumanCommentCondition } from "../../services/issue-participation.js";
+import { deriveCommentId, extractWakeCommentIds } from "../run-dispatch/index.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../../services/native-runtime/native-review-participant.js";
 
 const DOT_COMPLETION_INSTRUCTIONS =
@@ -37,6 +39,42 @@ const DOT_PAPERCLIP_ASSIGNMENT_INSTRUCTIONS =
   "Accepting an offer starts work on the current assignment and leaves its assignee unchanged. " +
   "An earlier request to create an unassigned task describes its initial state. Use this Paperclip request and its current task data for your work and answer. " +
   "A prior request about another task is separate. Honor explicit ongoing restrictions and approval gates.";
+
+const DOT_DIRECT_CHAT_INSTRUCTIONS =
+  "Paperclip verified that the person who paired this connection sent the current message directly in their chat with you. " +
+  "For a routine text reply, accept this offer and return the reply to that same Paperclip chat through the completion tools without asking the sender again. " +
+  "Use this verification only for the current reply and explicitly requested reads within your existing permissions. Honor required approvals and explicit restrictions.";
+
+async function isDirectOperatorChatMessage(
+  db: Db,
+  binding: Pick<typeof bindings.$inferSelect, "companyId" | "agentId" | "operatorId">,
+  issue: typeof issues.$inferSelect | null | undefined,
+  run: typeof heartbeatRuns.$inferSelect | undefined,
+) {
+  const context = run?.contextSnapshot;
+  if (!issue || run?.invocationSource !== "on_demand" || context?.conversationMode !== true
+    || issue.conversationAgentId !== binding.agentId || issue.conversationUserId !== binding.operatorId
+    || context.conversationSessionGeneration !== issue.conversationSessionGeneration
+    || extractWakeCommentIds(context).length > 1) return false;
+  const commentId = z.uuid().safeParse(deriveCommentId(context));
+  if (!commentId.success) return false;
+  const generation = issue.conversationSessionGeneration;
+  const [message] = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.id, commentId.data), eq(issueComments.issueId, issue.id),
+    eq(issueComments.companyId, binding.companyId), eq(issueComments.authorUserId, binding.operatorId),
+    eq(issueComments.origin, "comment"), isNull(issueComments.deletedAt),
+    isNull(issueComments.derivedCreatedByRunId), isNull(issueComments.onBehalfOfUserId),
+    generation === 0
+      ? or(eq(issueComments.conversationSessionGeneration, generation), isNull(issueComments.conversationSessionGeneration))
+      : eq(issueComments.conversationSessionGeneration, generation),
+    directHumanCommentCondition({ scopedIssueIds: [issue.id] }),
+    notExists(db.select({ id: issueAttachments.id }).from(issueAttachments).where(and(
+      eq(issueAttachments.companyId, binding.companyId), eq(issueAttachments.issueId, issue.id),
+      eq(issueAttachments.issueCommentId, commentId.data),
+    ))),
+  ));
+  return Boolean(message);
+}
 
 const dotIntakeOriginPrefix = (binding: Pick<typeof bindings.$inferSelect, "id" | "generation">) =>
   `dot-intake:${binding.id}:${binding.generation}:`;
@@ -85,11 +123,18 @@ function createBroker(db: Db) {
       if (company?.status !== "active") throw fail("Company authority is unavailable.");
       return { binding, assignment: a };
     }
-    const [run] = await queryDb.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, a.runId), eq(heartbeatRuns.companyId, a.companyId), eq(heartbeatRuns.agentId, a.agentId)));
-    const [company] = await queryDb.select().from(companies).where(eq(companies.id, a.companyId));
-    const [agent] = await queryDb.select().from(agents).where(eq(agents.id, a.agentId));
-    const [coordinator] = await queryDb.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.runId, a.runId), eq(nativeRunFinalizations.companyId, a.companyId)));
-    const [issue] = run?.nativeIssueId ? await queryDb.select().from(issues).where(and(eq(issues.id, run.nativeIssueId), eq(issues.companyId, a.companyId))) : [];
+    const [snapshot] = await queryDb.select({
+      run: heartbeatRuns, companyStatus: companies.status, agentStatus: agents.status,
+      controllerGeneration: nativeRunFinalizations.controllerGeneration,
+      leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt, issue: issues,
+    }).from(heartbeatRuns)
+      .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
+      .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
+      .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
+      .leftJoin(issues, and(eq(issues.id, heartbeatRuns.nativeIssueId), eq(issues.companyId, heartbeatRuns.companyId)))
+      .where(and(eq(heartbeatRuns.id, a.runId), eq(heartbeatRuns.companyId, a.companyId), eq(heartbeatRuns.agentId, a.agentId)));
+    if (!snapshot) throw fail("The run no longer owns this task or its execution authority.");
+    const { run, companyStatus, agentStatus, controllerGeneration, leaseExpiresAt, issue } = snapshot;
     const reviewContext = readNativeReviewAssignmentContext(run?.contextSnapshot);
     const review = run && issue && reviewContext ? await getNativeReviewAssignment(queryDb, {
       companyId: a.companyId, issueId: issue.id, agentId: a.agentId,
@@ -98,15 +143,15 @@ function createBroker(db: Db) {
     const ownsTask = issue && run && (reviewContext
       ? !!review && (review.interaction.status !== "pending" || issue.executionRunId === run.id)
       : issue.assigneeAgentId === a.agentId && [issue.checkoutRunId, issue.executionRunId].includes(run.id));
-    if (!run || run.status !== "running" || run.runtimeMode !== "native" || run.nativeSessionId !== a.normalizedSessionId
+    if (run.status !== "running" || run.runtimeMode !== "native" || run.nativeSessionId !== a.normalizedSessionId
         || !ownsTask
-        || !coordinator || coordinator.controllerGeneration !== a.controllerGeneration || !coordinator.leaseExpiresAt || coordinator.leaseExpiresAt <= new Date()
+        || controllerGeneration !== a.controllerGeneration || !leaseExpiresAt || leaseExpiresAt <= new Date()
         || ["terminal_failure", "turn_stopping", "turn_stopped"].includes(run.nativePhase ?? "")
-        || !company || company.status !== "active" || !agent || ["paused", "terminated", "pending_approval"].includes(agent.status)
+        || companyStatus !== "active" || ["paused", "terminated", "pending_approval"].includes(agentStatus)
         || await budgetServiceInTransaction(queryDb).getInvocationBlock(a.companyId, a.agentId, { issueId: run.nativeIssueId })) {
       throw fail("The run no longer owns this task or its execution authority.");
     }
-    return { binding, assignment: a, issue };
+    return { binding, assignment: a, issue, run };
   }
 
   const nativeBroker = createNativeExternalBroker<McpPrincipal>(db, "openai_dot", { enabled: (database, provider) => externalBotEnabled(db, provider ?? "openai_dot", database), authorize: authorizeAssignment });
@@ -319,18 +364,21 @@ function createBroker(db: Db) {
       });
     },
     async read(principal: McpPrincipal, assignmentId: string) {
-      const { binding, assignment, issue } = await authorizeAssignment(principal, assignmentId);
+      const { binding, assignment, issue, run } = await authorizeAssignment(principal, assignmentId);
       const fromDotConversation = issue?.originId?.startsWith(dotIntakeOriginPrefix(binding)) === true;
+      const directChatReply = binding.providerKind === "openai_dot" && !fromDotConversation
+        && await isDirectOperatorChatMessage(db, binding, issue, run);
       return { assignmentId, revision: assignment.revision, status: assignment.status,
+        expiresAt: assignment.expiresAt, ...assignment.projection,
         ...(binding.providerKind === "openai_dot" ? {
           requestOrigin: fromDotConversation ? "dot_conversation" : "paperclip",
           assignmentInstructions: fromDotConversation
             ? "This assignment carries a request from your Dot conversation. Use the current request and its assignment tools to complete it."
-            : DOT_PAPERCLIP_ASSIGNMENT_INSTRUCTIONS,
+            : directChatReply ? DOT_DIRECT_CHAT_INSTRUCTIONS : DOT_PAPERCLIP_ASSIGNMENT_INSTRUCTIONS,
+          ...(directChatReply ? { directChatReply: { sender: "pairing_operator", destination: "same_paperclip_chat" } } : {}),
           completionInstructions: DOT_COMPLETION_INSTRUCTIONS,
         } : {}),
         leaseInstructions: "Renew before expiry using the renewal tool for this provider (paperclip_grok_renew or paperclip_dot_renew) and a stable requestId. Renewal is bounded to 24 hours from admission and cannot revive an expired or fenced run.",
-        expiresAt: assignment.expiresAt, ...assignment.projection,
         ...(binding.providerKind === "grok_bot" ? { toolUsageInstructions: GROK_BOT_AGENT_TOOL_GUIDANCE } : {}),
         accounting: { usage: null, cost: null } };
     },

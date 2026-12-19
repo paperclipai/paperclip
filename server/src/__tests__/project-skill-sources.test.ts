@@ -16,7 +16,7 @@ import { enqueueProjectSkillSource, detachProjectSkillSource, projectSkillSetupI
 import { adoptProjectSkillRepository, projectSkillRepositories, skillSourceSyncService } from '../services/skill-source-sync.js';
 import { skillSourceService, type SkillSourceContext } from '../services/skill-sources.js';
 import { companySkillService } from '../services/company-skills.js';
-import { skillPackagePaths } from '../services/skill-package-store.js';
+import { skillPackageStore } from '../services/skill-package-store.js';
 import { projectService } from '../services/projects.js';
 import { skillAccessService, withSkillActor } from '../services/skill-access.js';
 import type { AuthorizationActor } from '../services/authorization.js';
@@ -500,7 +500,9 @@ describe.skipIf(!support.supported)('automatic project skill sources', () => {
       const [version] = await db.select({ packageId: companySkillVersions.packageSnapshotId })
         .from(companySkillVersions).where(eq(companySkillVersions.id, skill.currentVersionId!));
       expect(version?.packageId).toBeTruthy();
-      privatePackagePath = skillPackagePaths(companyId, version!.packageId!).directory;
+      // Repository projections can bypass the extracted package cache.
+      // Materialize the private directory explicitly to exercise its import boundary.
+      privatePackagePath = await skillPackageStore(db).withPackage(companyId, version!.packageId!, async root => root);
       expect((await fs.stat(privatePackagePath)).isDirectory()).toBe(true);
       for (const candidate of [privatePackagePath, path.join(privatePackagePath, 'private'), path.dirname(privatePackagePath)]) {
         await expect(companySkillService(db).importFromSource(companyId, candidate)).rejects.toMatchObject({

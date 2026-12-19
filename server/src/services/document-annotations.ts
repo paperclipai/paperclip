@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import type { Db } from "@paperclipai/db";
 import {
@@ -17,12 +17,22 @@ import {
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import {
+  commentSelect,
+  getThreadForRoutineDocumentRead,
+  groupReactionSummaries,
+  listThreadsForIssueDocumentRead,
+  listThreadsForRoutineDocumentRead,
+  loadCommentsWithReactionsForThreads,
+  threadSelect,
+  type ListThreadOptions,
+  type ReactionViewer,
+} from "./document-annotations-read.js";
+import {
   anchorSnapshotToSelector,
   remapDocumentAnchor,
   selectorToAnchorSnapshot,
   verifyDocumentAnchorSelector,
   type DocumentAnnotationAnchorSnapshot,
-  DOCUMENT_ANNOTATION_COMMENT_REACTIONS,
   type DocumentAnnotationComment,
   type DocumentAnnotationCommentReactionName,
   type DocumentAnnotationCommentReactionSummary,
@@ -43,14 +53,6 @@ type ActorInput = {
   agentId?: string | null;
   userId?: string | null;
   runId?: string | null;
-};
-
-type ReactionViewer = { actorType: "agent" | "user"; actorId: string } | null | undefined;
-
-type ListThreadOptions = {
-  status?: "open" | "resolved" | "all";
-  includeComments?: boolean;
-  viewer?: ReactionViewer;
 };
 
 export type DocumentAnnotationReactionTarget =
@@ -75,54 +77,6 @@ type RoutineDocumentRow = {
   latestBody: string;
   latestRevisionId: string | null;
   latestRevisionNumber: number;
-};
-
-const threadSelect = {
-  id: documentAnnotationThreads.id,
-  companyId: documentAnnotationThreads.companyId,
-  issueId: documentAnnotationThreads.issueId,
-  routineId: documentAnnotationThreads.routineId,
-  documentId: documentAnnotationThreads.documentId,
-  documentKey: documentAnnotationThreads.documentKey,
-  status: documentAnnotationThreads.status,
-  anchorState: documentAnnotationThreads.anchorState,
-  anchorConfidence: documentAnnotationThreads.anchorConfidence,
-  originalRevisionId: documentAnnotationThreads.originalRevisionId,
-  originalRevisionNumber: documentAnnotationThreads.originalRevisionNumber,
-  currentRevisionId: documentAnnotationThreads.currentRevisionId,
-  currentRevisionNumber: documentAnnotationThreads.currentRevisionNumber,
-  selectedText: documentAnnotationThreads.selectedText,
-  prefixText: documentAnnotationThreads.prefixText,
-  suffixText: documentAnnotationThreads.suffixText,
-  normalizedStart: documentAnnotationThreads.normalizedStart,
-  normalizedEnd: documentAnnotationThreads.normalizedEnd,
-  markdownStart: documentAnnotationThreads.markdownStart,
-  markdownEnd: documentAnnotationThreads.markdownEnd,
-  anchorSelector: documentAnnotationThreads.anchorSelector,
-  createdByAgentId: documentAnnotationThreads.createdByAgentId,
-  createdByUserId: documentAnnotationThreads.createdByUserId,
-  resolvedByAgentId: documentAnnotationThreads.resolvedByAgentId,
-  resolvedByUserId: documentAnnotationThreads.resolvedByUserId,
-  resolvedAt: documentAnnotationThreads.resolvedAt,
-  createdAt: documentAnnotationThreads.createdAt,
-  updatedAt: documentAnnotationThreads.updatedAt,
-};
-
-const commentSelect = {
-  id: documentAnnotationComments.id,
-  companyId: documentAnnotationComments.companyId,
-  threadId: documentAnnotationComments.threadId,
-  issueId: documentAnnotationComments.issueId,
-  routineId: documentAnnotationComments.routineId,
-  documentId: documentAnnotationComments.documentId,
-  body: documentAnnotationComments.body,
-  authorType: documentAnnotationComments.authorType,
-  authorAgentId: documentAnnotationComments.authorAgentId,
-  authorUserId: documentAnnotationComments.authorUserId,
-  createdByRunId: documentAnnotationComments.createdByRunId,
-  issueCommentId: documentAnnotationComments.issueCommentId,
-  createdAt: documentAnnotationComments.createdAt,
-  updatedAt: documentAnnotationComments.updatedAt,
 };
 
 function snapshotFromThread(thread: Pick<DocumentAnnotationThread, "selectedText" | "prefixText" | "suffixText" | "normalizedStart" | "normalizedEnd" | "markdownStart" | "markdownEnd">): DocumentAnnotationAnchorSnapshot {
@@ -223,8 +177,7 @@ export function documentAnnotationService(db: Db) {
     viewer: ReactionViewer,
     dbOrTx: any = db,
   ): Promise<Map<string, DocumentAnnotationCommentReactionSummary[]>> {
-    const byComment = new Map<string, DocumentAnnotationCommentReactionSummary[]>();
-    if (commentIds.length === 0) return byComment;
+    if (commentIds.length === 0) return new Map();
     const rows: Array<{
       commentId: string;
       reaction: DocumentAnnotationCommentReactionName;
@@ -243,27 +196,7 @@ export function documentAnnotationService(db: Db) {
         isNull(documentAnnotationCommentReactions.removedAt),
       ))
       .orderBy(asc(documentAnnotationCommentReactions.createdAt), asc(documentAnnotationCommentReactions.id));
-    const grouped = new Map<string, Map<DocumentAnnotationCommentReactionName, DocumentAnnotationCommentReactionSummary>>();
-    for (const row of rows) {
-      const perComment = grouped.get(row.commentId) ?? new Map();
-      grouped.set(row.commentId, perComment);
-      const summary = perComment.get(row.reaction) ?? { reaction: row.reaction, count: 0, reactedByMe: false, actors: [] };
-      perComment.set(row.reaction, summary);
-      summary.count += 1;
-      summary.actors.push({
-        actorType: row.actorType,
-        agentId: row.actorType === "agent" ? row.actorId : null,
-        userId: row.actorType === "user" ? row.actorId : null,
-      });
-      if (viewer && viewer.actorType === row.actorType && viewer.actorId === row.actorId) summary.reactedByMe = true;
-    }
-    for (const [commentId, perComment] of grouped) {
-      byComment.set(
-        commentId,
-        DOCUMENT_ANNOTATION_COMMENT_REACTIONS.flatMap((reaction) => perComment.get(reaction) ?? []),
-      );
-    }
-    return byComment;
+    return groupReactionSummaries(rows, viewer);
   }
 
   async function withReactions(
@@ -273,20 +206,6 @@ export function documentAnnotationService(db: Db) {
   ): Promise<DocumentAnnotationComment[]> {
     const reactions = await reactionsForComments(comments.map((comment) => comment.id), viewer, dbOrTx);
     return comments.map((comment) => ({ ...comment, reactions: reactions.get(comment.id) ?? [] }));
-  }
-
-  async function commentsForThreads(
-    threadIds: string[],
-    dbOrTx: any = db,
-    viewer?: ReactionViewer,
-  ): Promise<DocumentAnnotationComment[]> {
-    if (threadIds.length === 0) return [];
-    const comments: DocumentAnnotationComment[] = await dbOrTx
-      .select(commentSelect)
-      .from(documentAnnotationComments)
-      .where(inArray(documentAnnotationComments.threadId, threadIds))
-      .orderBy(asc(documentAnnotationComments.createdAt), asc(documentAnnotationComments.id));
-    return withReactions(comments, viewer, dbOrTx);
   }
 
   async function getThreadForReactionTarget(
@@ -322,88 +241,27 @@ export function documentAnnotationService(db: Db) {
   }
 
   return {
-    listThreadsForIssueDocument: async (
+    listThreadsForIssueDocument: (
       issueId: string,
       key: string,
       options: ListThreadOptions = {},
-    ) => {
-      const doc = await getIssueDocument(issueId, key);
-      if (!doc) throw notFound("Document not found");
-      const conditions = [
-        eq(documentAnnotationThreads.issueId, issueId),
-        eq(documentAnnotationThreads.documentId, doc.documentId),
-      ];
-      if (options.status && options.status !== "all") {
-        conditions.push(eq(documentAnnotationThreads.status, options.status));
-      }
-      const threads: DocumentAnnotationThread[] = await db
-        .select(threadSelect)
-        .from(documentAnnotationThreads)
-        .where(and(...conditions))
-        .orderBy(desc(documentAnnotationThreads.updatedAt), desc(documentAnnotationThreads.id));
-      if (!options.includeComments) return threads;
-      const comments = await commentsForThreads(threads.map((thread) => thread.id), db, options.viewer);
-      const commentsByThread = new Map<string, DocumentAnnotationComment[]>();
-      for (const comment of comments) {
-        const existing = commentsByThread.get(comment.threadId) ?? [];
-        existing.push(comment);
-        commentsByThread.set(comment.threadId, existing);
-      }
-      return threads.map((thread) => ({
-        ...thread,
-        comments: commentsByThread.get(thread.id) ?? [],
-      }));
-    },
+    ) => listThreadsForIssueDocumentRead(db, issueId, key, options),
 
-    listThreadsForRoutineDocument: async (
+    listThreadsForRoutineDocument: (
       routineId: string,
       key: string,
       options: ListThreadOptions = {},
-    ) => {
-      const doc = await getRoutineDocument(routineId, key);
-      if (!doc) throw notFound("Document not found");
-      const conditions = [
-        eq(documentAnnotationThreads.companyId, doc.companyId),
-        eq(documentAnnotationThreads.routineId, routineId),
-        eq(documentAnnotationThreads.documentId, doc.documentId),
-      ];
-      if (options.status && options.status !== "all") {
-        conditions.push(eq(documentAnnotationThreads.status, options.status));
-      }
-      const threads: DocumentAnnotationThread[] = await db
-        .select(threadSelect)
-        .from(documentAnnotationThreads)
-        .where(and(...conditions))
-        .orderBy(desc(documentAnnotationThreads.updatedAt), desc(documentAnnotationThreads.id));
-      if (!options.includeComments) return threads;
-      const comments = await commentsForThreads(threads.map((thread) => thread.id), db, options.viewer);
-      const commentsByThread = new Map<string, DocumentAnnotationComment[]>();
-      for (const comment of comments) {
-        const existing = commentsByThread.get(comment.threadId) ?? [];
-        existing.push(comment);
-        commentsByThread.set(comment.threadId, existing);
-      }
-      return threads.map((thread) => ({
-        ...thread,
-        comments: commentsByThread.get(thread.id) ?? [],
-      }));
-    },
+    ) => listThreadsForRoutineDocumentRead(db, routineId, key, options),
 
     getThreadForIssueDocument: async (issueId: string, key: string, threadId: string, viewer?: ReactionViewer) => {
       const thread = await getThreadForIssue(issueId, key, threadId);
       if (!thread) return null;
-      const comments = await commentsForThreads([thread.id], db, viewer);
+      const comments = await loadCommentsWithReactionsForThreads(db, [thread.id], thread.companyId, viewer);
       return { ...thread, comments };
     },
 
-    getThreadForRoutineDocument: async (routineId: string, key: string, threadId: string, viewer?: ReactionViewer) => {
-      const doc = await getRoutineDocument(routineId, key);
-      if (!doc) return null;
-      const thread = await getThreadForRoutine(routineId, key, threadId, doc.companyId, doc.documentId);
-      if (!thread) return null;
-      const comments = await commentsForThreads([thread.id], db, viewer);
-      return { ...thread, comments };
-    },
+    getThreadForRoutineDocument: (routineId: string, key: string, threadId: string, viewer?: ReactionViewer) =>
+      getThreadForRoutineDocumentRead(db, routineId, key, threadId, viewer),
 
     createThread: async (
       issueId: string,

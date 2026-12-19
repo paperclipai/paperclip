@@ -63,6 +63,7 @@ import {
   execute as cursorCloudExecute,
   getConfigSchema as getCursorCloudConfigSchema,
   sessionCodec as cursorCloudSessionCodec,
+  startsNoHostProcess as cursorCloudStartsNoHostProcess,
   testEnvironment as cursorCloudTestEnvironment,
 } from "@paperclipai/adapter-cursor-cloud/server";
 import { agentConfigurationDoc as cursorCloudAgentConfigurationDoc } from "@paperclipai/adapter-cursor-cloud";
@@ -120,12 +121,14 @@ import {
 } from "@paperclipai/adapter-opencode-local";
 import {
   execute as openclawGatewayExecute,
+  startsNoHostProcess as openclawGatewayStartsNoHostProcess,
   testEnvironment as openclawGatewayTestEnvironment,
 } from "@paperclipai/adapter-openclaw-gateway/server";
 import {
   agentConfigurationDoc as openclawGatewayAgentConfigurationDoc,
   models as openclawGatewayModels,
 } from "@paperclipai/adapter-openclaw-gateway";
+import { gatewayAdapterNetwork } from "./gateway-network.js";
 import { listCodexModels, refreshCodexModels } from "./codex-models.js";
 import { listCursorModels } from "./cursor-models.js";
 import {
@@ -300,7 +303,7 @@ const claudeLocalAdapter: ServerAdapterModule = {
       packages: ["@agentclientprotocol/claude-agent-acp"],
     },
   },
-  listSkills: listClaudeSkills,
+  listSkills: listClaudeSkills, skillListingEnvKeys: ["HOME"],
   syncSkills: syncClaudeSkills,
   sessionCodec: claudeSessionCodec,
   sessionManagement: getAdapterSessionManagement("claude_local") ?? undefined,
@@ -376,7 +379,7 @@ const codexLocalAdapter: ServerAdapterModule = {
       packages: ["@agentclientprotocol/codex-acp"],
     },
   },
-  listSkills: listCodexSkills,
+  listSkills: listCodexSkills, skillListingEnvKeys: [],
   syncSkills: syncCodexSkills,
   sessionCodec: codexSessionCodec,
   sessionManagement: getAdapterSessionManagement("codex_local") ?? undefined,
@@ -609,7 +612,7 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
     const result = await openCodeTestEnvironment(context);
     return { ...result, adapterType: "paperclip_runner" };
   },
-  listSkills: listCodexSkills,
+  listSkills: listCodexSkills, skillListingEnvKeys: [],
   syncSkills: syncCodexSkills,
   sessionCodec: codexSessionCodec,
   models: [
@@ -645,7 +648,7 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
           "opencode",
           `opencode-ai@${QUALIFIED_OPENCODE_RUNNER_VERSION}`,
         )
-      : buildNpmRuntimeCommandSpec(config, "codex", "@openai/codex@0.170.0"),
+      : buildNpmRuntimeCommandSpec(config, "codex", "@openai/codex@0.177.4"),
   agentConfigurationDoc:
     "# Paperclip Runner\n\nAdapter: paperclip_runner\n\nRuns Codex, OpenCode, Claude Managed, AWS AgentCore, or ACPX Claude/Grok Build/Cursor/Pi through the Rust Paperclip runner and authenticated PRP transport. Pi accepts an explicit provider/model ID and uses the company credentials bound to the agent environment. GitHub Copilot requires a saved GitHub token and an explicitly selected available model. Managed providers use company-scoped qualified profiles, explicit retention acknowledgement, and spend limits. A user creates each Claude Managed (Anthropic managed agent) profile through POST /api/companies/{companyId}/managed-agent-profiles; agent credentials cannot create, qualify or list one.\n",
   getConfigSchema: () => ({
@@ -837,7 +840,7 @@ const cursorLocalAdapter: ServerAdapterModule = {
   runtimeToolDelivery: "environment",
   execute: cursorExecute,
   testEnvironment: cursorTestEnvironment,
-  listSkills: listCursorSkills,
+  listSkills: listCursorSkills, skillListingEnvKeys: ["HOME"],
   syncSkills: syncCursorSkills,
   sessionCodec: cursorSessionCodec,
   sessionManagement: getAdapterSessionManagement("cursor") ?? undefined,
@@ -854,6 +857,7 @@ const cursorLocalAdapter: ServerAdapterModule = {
 
 const cursorCloudAdapter: ServerAdapterModule = {
   type: "cursor_cloud",
+  startsNoHostProcess: cursorCloudStartsNoHostProcess,
   runtimeToolDelivery: "invocation_context",
   execute: cursorCloudExecute,
   testEnvironment: cursorCloudTestEnvironment,
@@ -881,7 +885,7 @@ const geminiLocalAdapter: ServerAdapterModule = {
       packages: ["@google/gemini-cli"],
     },
   },
-  listSkills: listGeminiSkills,
+  listSkills: listGeminiSkills, skillListingEnvKeys: ["HOME"],
   syncSkills: syncGeminiSkills,
   sessionCodec: geminiSessionCodec,
   sessionManagement: getAdapterSessionManagement("gemini_local") ?? undefined,
@@ -902,7 +906,7 @@ const grokLocalAdapter: ServerAdapterModule = {
   runtimeToolDelivery: "environment",
   execute: grokExecute,
   testEnvironment: grokTestEnvironment,
-  listSkills: listGrokSkills,
+  listSkills: listGrokSkills, skillListingEnvKeys: [],
   syncSkills: syncGrokSkills,
   sessionCodec: grokSessionCodec,
   sessionManagement: getAdapterSessionManagement("grok_local") ?? undefined,
@@ -934,7 +938,7 @@ const kimiLocalAdapter: ServerAdapterModule = {
       packages: ["@moonshot-ai/kimi-code"],
     },
   },
-  listSkills: listKimiSkills,
+  listSkills: listKimiSkills, skillListingEnvKeys: ["KIMI_CODE_HOME", "HOME"],
   syncSkills: syncKimiSkills,
   sessionCodec: kimiSessionCodec,
   sessionManagement: getAdapterSessionManagement("kimi_local") ?? undefined,
@@ -950,7 +954,8 @@ const kimiLocalAdapter: ServerAdapterModule = {
 };
 
 const hermesGatewayAdapter: ServerAdapterModule = {
-  ...createHermesGatewayServerAdapter(),
+  ...createHermesGatewayServerAdapter({ network: gatewayAdapterNetwork }),
+  needsNoManagedSandbox: true,
   runtimeToolDelivery: "invocation_context",
 };
 
@@ -961,9 +966,11 @@ const hermesLocalAdapter: ServerAdapterModule = {
 
 const openclawGatewayAdapter: ServerAdapterModule = {
   type: "openclaw_gateway",
+  startsNoHostProcess: openclawGatewayStartsNoHostProcess,
+  needsNoManagedSandbox: true,
   runtimeToolDelivery: "invocation_context",
-  execute: openclawGatewayExecute,
-  testEnvironment: openclawGatewayTestEnvironment,
+  execute: (ctx) => openclawGatewayExecute(ctx, gatewayAdapterNetwork()),
+  testEnvironment: (ctx) => openclawGatewayTestEnvironment(ctx, gatewayAdapterNetwork()),
   models: openclawGatewayModels,
   supportsLocalAgentJwt: false,
   supportsInstructionsBundle: false,
@@ -976,7 +983,7 @@ const openCodeLocalAdapter: ServerAdapterModule = {
   runtimeToolDelivery: "environment",
   execute: openCodeExecute,
   testEnvironment: openCodeTestEnvironment,
-  listSkills: listOpenCodeSkills,
+  listSkills: listOpenCodeSkills, skillListingEnvKeys: ["HOME"],
   syncSkills: syncOpenCodeSkills,
   sessionCodec: openCodeSessionCodec,
   models: openCodeModels,
@@ -996,7 +1003,7 @@ const piLocalAdapter: ServerAdapterModule = {
   runtimeToolDelivery: "environment",
   execute: piExecute,
   testEnvironment: piTestEnvironment,
-  listSkills: listPiSkills,
+  listSkills: listPiSkills, skillListingEnvKeys: ["HOME"],
   syncSkills: syncPiSkills,
   sessionCodec: piSessionCodec,
   sessionManagement: getAdapterSessionManagement("pi_local") ?? undefined,
@@ -1014,6 +1021,8 @@ const piLocalAdapter: ServerAdapterModule = {
 
 const headlessAdapter: ServerAdapterModule = {
   type: "headless",
+  startsNoHostProcess: true,
+  needsNoManagedSandbox: true,
   runtimeToolDelivery: "invocation_context",
   execute: async (ctx) => {
     ctx.onDispatch?.();
@@ -1036,6 +1045,8 @@ Pull-only headless identity. Headless agents pull tasks and subscribe to board e
 };
 
 const adaptersByType = new Map<string, ServerAdapterModule>();
+
+const shippedAdapters = new WeakSet<ServerAdapterModule>();
 
 // For builtin types that are overridden by an external adapter, we keep the
 // original builtin so it can be restored when the override is deactivated.
@@ -1067,10 +1078,45 @@ function registerBuiltInAdapters() {
     headlessAdapter,
   ]) {
     adaptersByType.set(adapter.type, adapter);
+    shippedAdapters.add(adapter);
   }
 }
 
 registerBuiltInAdapters();
+
+export function adapterStartsNoHostProcess(type: string): boolean {
+  const adapter = findActiveServerAdapter(type);
+  return adapter !== null && shippedAdapters.has(adapter) && adapter.startsNoHostProcess === true;
+}
+
+export function adapterNeedsNoManagedSandbox(type: string): boolean {
+  const adapter = findActiveServerAdapter(type);
+  return adapter !== null && shippedAdapters.has(adapter) && adapter.needsNoManagedSandbox === true;
+}
+
+const DEFAULT_INSTRUCTIONS_PATH_KEYS: Record<string, string> = {
+  claude_local: "instructionsFilePath",
+  codex_local: "instructionsFilePath",
+  droid_local: "instructionsFilePath",
+  gemini_local: "instructionsFilePath",
+  kimi_local: "instructionsFilePath",
+  opencode_local: "instructionsFilePath",
+  cursor: "instructionsFilePath",
+  pi_local: "instructionsFilePath",
+};
+
+export const DEFAULT_MANAGED_INSTRUCTIONS_ADAPTER_TYPES: ReadonlySet<string> = new Set(
+  Object.keys(DEFAULT_INSTRUCTIONS_PATH_KEYS),
+);
+
+export function adapterInstructionsPathKey(adapterType: string | null | undefined): string | null {
+  if (!adapterType) return null;
+  const adapter = findActiveServerAdapter(adapterType);
+  if (adapter?.instructionsPathKey) return adapter.instructionsPathKey;
+  if (adapter?.supportsInstructionsBundle === true) return "instructionsFilePath";
+  if (adapter?.supportsInstructionsBundle === false) return null;
+  return DEFAULT_INSTRUCTIONS_PATH_KEYS[adapterType] ?? null;
+}
 
 // ---------------------------------------------------------------------------
 // Load external adapter plugins (e.g. droid_local)

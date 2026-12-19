@@ -8,6 +8,7 @@ import { notifyNativeStatusReassessment } from "./native-status-reassessment-not
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { beginIdleTrackedWork } from "./task-admission.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { isPendingCleanupInFlight } from "./environment-cleanup-state.js";
 import { resumePreservedResultFinalization } from "./preserved-result-finalization.js";
 import { reclaimInactiveNativeProviderCache } from "./native-runtime/retained-provider-cache.js";
 import { reclaimManagedSandboxCaches } from "./sandbox-cache-reclaim.js";
@@ -304,12 +305,12 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           const pending = await db.transaction(async tx => {
             const [fresh] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
               eq(environmentLeases.id, lease.id))).for("update");
-            if (!fresh || fresh.metadata?.pendingCleanupInFlight === true) return null;
+            if (!fresh || isPendingCleanupInFlight(fresh.metadata)) return null;
             const prepared = hasStopOnlyCleanup(fresh) ? fresh : fresh.status === "released"
               ? await prepareHistoricalSandboxStopVerification(tx as unknown as Db, fresh)
               : await prepareSandboxStopAndRetain(tx as unknown as Db, fresh);
             if (!prepared) return null;
-            const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} ||
+            const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') ||
               ${JSON.stringify({ pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true,
                 pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000 })}::jsonb` })
               .where(eq(environmentLeases.id, lease.id)).returning();
@@ -345,7 +346,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
           const pending = await prepareStoppedSandboxForRecovery(tx as unknown as Db, fresh);
           if (!pending) throw workspaceSourceBindingFailure("recovery_stop_intent_invalid");
-          const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({
+          const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') || ${JSON.stringify({
             pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000,
           })}::jsonb` }).where(eq(environmentLeases.id, fresh.id)).returning();
           return claimed;

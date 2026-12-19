@@ -68,3 +68,5 @@ export function getConfigSchema(): AdapterConfigSchema {
     ],
   };
 }
+
+export const startsNoHostProcess = true as const;

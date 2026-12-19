@@ -24,8 +24,7 @@ import { safeChatTaskUrl } from "./chat-task-url.js";
 import { hasChatRunOwnedProviderInteraction } from "./chat-interaction-arbitration.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON } from "./heartbeat-run-summary.js";
 import { resolveChatOriginPublicationBindings } from "./issues.js";
-import { boundRunIssueIdSql } from "./run-task-binding.js";
-import { chatRunMilestoneSource } from "./chat-run-milestone-candidates.js";
+import { chatRunMilestoneBoundIssueId, chatRunMilestoneSource } from "./chat-run-milestone-candidates.js";
 import { authorizeNativeChatReviewPresentation } from "./native-runtime/native-chat-review-presentation.js";
 
 type SafeRunMilestone =
@@ -131,8 +130,8 @@ export async function githubLatestTaskResponseUrl(
   )).where(and(
     eq(chatActions.companyId, input.companyId),
     eq(chatActions.endpointId, input.endpointId),
-    eq(chatActions.kind, "github_review_publication"),
-    eq(chatActions.status, "processed"),
+    sql`${chatActions.kind} = 'github_review_publication'`,
+    sql`${chatActions.status} = 'processed'`,
     sql`${chatActions.payload}->'session'->>'companyId' = ${input.companyId}`,
     sql`${chatActions.payload}->'session'->>'issueId' = ${input.issueId}`,
     sql`${chatActions.payload}->'session'->>'agentId' = (select ${chatEndpoints.assignedAgentId}::text from ${chatEndpoints}
@@ -176,7 +175,7 @@ export async function githubRunReplyState(
     .where(and(
       eq(chatActions.companyId, input.companyId),
       eq(chatActions.endpointId, input.endpointId),
-      eq(chatActions.kind, "github_review_publication"),
+      sql`${chatActions.kind} = 'github_review_publication'`,
       sql`${chatActions.payload}->'session'->>'companyId' = ${input.companyId}`,
       sql`${chatActions.payload}->'session'->>'issueId' = ${input.issueId}`,
       sql`${chatActions.payload}->'session'->>'runId' = ${input.runId}`,
@@ -305,7 +304,7 @@ const explicitlyAuthoredCommentReason = sql<boolean>`(
   )`;
 
 function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneScope) {
-  const issueIdFromContext = boundRunIssueIdSql();
+  const issueIdFromContext = sql<string>`${chatRunMilestoneBoundIssueId}::text`;
   const milestoneFromStatus = sql<string>`case
     when ${heartbeatRuns.status} = 'queued' then 'queued'
     when ${heartbeatRuns.status} = 'running'
@@ -432,13 +431,13 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
         conversationId: chatConversations.id,
         agentName: agents.name,
       })
-      .from(chatRunMilestoneSource(since))
+      .from(chatRunMilestoneSource(since, scope))
       .innerJoin(
         chatConversations,
         and(
           eq(chatConversations.companyId, heartbeatRuns.companyId),
-          sql`${issueIdFromContext} = ${chatConversations.issueId}::text`,
-          inArray(chatConversations.state, ["active", "waiting"]),
+          sql`${chatConversations.issueId} = ${chatRunMilestoneBoundIssueId}`,
+          sql`${chatConversations.state} in ('active', 'waiting')`,
         ),
       )
       .innerJoin(
@@ -472,118 +471,129 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
           ]),
           or(allowsAutomaticRunPublication(),
             inArray(heartbeatRuns.status, ["succeeded", "interrupted", "failed", "timed_out", "cancelled"])),
-          or(
-            and(
-              sql`${heartbeatRuns.contextSnapshot} ->> 'source' like 'chat:%'`,
-              sql`not (${hasQuestionContinuationTarget})`,
-            ),
-            and(
-              inArray(
-                sql<string>`${heartbeatRuns.contextSnapshot} ->> 'source'`,
-                [
-                  "issue.interaction.respond",
-                  "issue.interaction.accept",
-                  "issue.interaction.reject",
-                  "issue.interaction.verdicts",
-                  "issue.interaction.cancel",
-                  "issue.interaction.withdraw",
-                  "external_chat.interaction.resolve",
-                ],
+          // Evaluate expensive filters in strict short-circuit order via a single
+          // CASE expression referencing the nullable LEFT JOIN side (`chat_publications.id`):
+          // 1. Already-published runs short-circuit before ANY context_snapshot/result_json
+          //    TOAST detoast or correlated EXISTS subquery.
+          // 2. Unpublished runs verify source, conversation lineage, and authored-final
+          //    exclusion before touching result_json TOAST blocks.
+          sql`case
+            when ${chatPublications.id} is not null then false
+            when (${or(
+              and(
+                sql`${heartbeatRuns.contextSnapshot} ->> 'source' like 'chat:%'`,
+                sql`not (${hasQuestionContinuationTarget})`,
               ),
-              hasDirectInteractionContinuation,
-            ),
-            hasQuestionContinuationTarget,
-            hasConnectionContinuation,
-            hasMonitorContinuation,
-            hasTaskContinuation,
-          ),
-          // Heartbeat marks a run succeeded before the presentation resolver
-          // finishes. Waiting for its durable decision prevents a generic
-          // completion from racing an explicitly authored final comment.
-          sql`case when ${chatPublications.id} is null then (
-            ${heartbeatRuns.status} <> 'succeeded'
-            or ${heartbeatRuns.resultJson} -> 'presentationDecision' is not null
-          ) else false end`,
-          sql`case when ${chatPublications.id} is null then (${heartbeatRuns.status} <> 'succeeded' or coalesce(
-            ${heartbeatRuns.resultJson}->'nativeResult'->>'reportedWorkDisposition',
-            ${heartbeatRuns.resultJson}->'acceptedResult'->>'reportedWorkDisposition',
-            ${heartbeatRuns.resultJson}->'semanticResult'->'result'->>'reportedWorkDisposition', ''
-          ) <> 'yielded') else false end`,
-          // A successful or interrupted run's selected final remains its
-          // authoritative response. Filter it before LIMIT so a page of settled
-          // runs cannot starve later milestones.
-          or(
-            and(
-              ne(heartbeatRuns.status, "succeeded"),
-              ne(heartbeatRuns.status, "interrupted"),
-            ),
-            notExists(
-              db
-                .select({ id: chatPublications.id })
-                .from(chatPublications)
-                .innerJoin(
-                  issueComments,
-                  and(
-                    eq(issueComments.companyId, chatPublications.companyId),
-                    eq(issueComments.id, chatPublications.commentId),
-                  ),
-                )
-                .where(
-                  and(
-                    eq(chatPublications.companyId, heartbeatRuns.companyId),
-                    eq(
-                      chatPublications.endpointId,
-                      chatConversations.endpointId,
-                    ),
-                    eq(chatPublications.conversationId, chatConversations.id),
-                    eq(issueComments.authorType, "agent"),
-                    eq(issueComments.createdByRunId, heartbeatRuns.id),
-                    explicitlyAuthoredCommentReason,
-                  ),
+              and(
+                inArray(
+                  sql<string>`${heartbeatRuns.contextSnapshot} ->> 'source'`,
+                  [
+                    "issue.interaction.respond",
+                    "issue.interaction.accept",
+                    "issue.interaction.reject",
+                    "issue.interaction.verdicts",
+                    "issue.interaction.cancel",
+                    "issue.interaction.withdraw",
+                    "external_chat.interaction.resolve",
+                  ],
                 ),
-            ),
-          ),
-          or(
-            hasConnectionContinuation,
-            hasMonitorContinuation,
-            hasTaskContinuation,
-            sql`exists (
-              select 1
-              from ${chatMessageLinks}
-              where ${chatMessageLinks.companyId} = ${heartbeatRuns.companyId}
-                and ${chatMessageLinks.conversationId} = ${chatConversations.id}
-                and ${chatMessageLinks.direction} = 'inbound'
-                and (
-                  ${chatMessageLinks.commentId}::text = (${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId')
-                  or ${chatMessageLinks.commentId}::text = (${heartbeatRuns.contextSnapshot} ->> 'commentId')
-                  or (${heartbeatRuns.contextSnapshot} -> 'wakeCommentIds') ? ${chatMessageLinks.commentId}::text
-                )
-            )`,
-            sql`exists (
-              select 1
-              from chat_publications prompt
-              where prompt.company_id = ${heartbeatRuns.companyId}
-                and prompt.conversation_id = ${chatConversations.id}
-                and prompt.issue_id = ${chatConversations.issueId}
-                and prompt.state = 'published'
-                and prompt.payload ->> 'interactionId' = ${heartbeatRuns.contextSnapshot} ->> 'interactionId'
-                and prompt.idempotency_key = 'interaction:' || (prompt.payload ->> 'interactionId') || ':' || prompt.endpoint_id::text
-            )`,
-            sql`exists (
-              select 1
-              from issue_question_response_deliveries target_delivery
-              inner join chat_publications target_prompt
-                on target_prompt.company_id = target_delivery.company_id
-                and target_prompt.issue_id = target_delivery.issue_id
-                and target_prompt.conversation_id = ${chatConversations.id}
-                and target_prompt.payload ->> 'interactionId' = target_delivery.interaction_id::text
-                and target_prompt.idempotency_key = 'interaction:' || target_delivery.interaction_id::text || ':' || target_prompt.endpoint_id::text
-                and target_prompt.state = 'published'
-              where target_delivery.company_id = ${heartbeatRuns.companyId}
-                and target_delivery.target_run_id = ${heartbeatRuns.id}
-                and target_delivery.status in ('delivered', 'fallback_queued')
-            )`,
-          ),
+                hasDirectInteractionContinuation,
+              ),
+              hasQuestionContinuationTarget,
+              hasConnectionContinuation,
+              hasMonitorContinuation,
+              hasTaskContinuation,
+            )}) is not true then false
+            when (${or(
+              hasConnectionContinuation,
+              hasMonitorContinuation,
+              hasTaskContinuation,
+              sql`exists (
+                select 1
+                from ${chatMessageLinks}
+                where ${chatMessageLinks.companyId} = ${heartbeatRuns.companyId}
+                  and ${chatMessageLinks.conversationId} = ${chatConversations.id}
+                  and ${chatMessageLinks.direction} = 'inbound'
+                  and (
+                    ${chatMessageLinks.commentId}::text = (${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId')
+                    or ${chatMessageLinks.commentId}::text = (${heartbeatRuns.contextSnapshot} ->> 'commentId')
+                    or (${heartbeatRuns.contextSnapshot} -> 'wakeCommentIds') ? ${chatMessageLinks.commentId}::text
+                  )
+              )`,
+              sql`exists (
+                select 1
+                from chat_publications prompt
+                where prompt.company_id = ${heartbeatRuns.companyId}
+                  and prompt.conversation_id = ${chatConversations.id}
+                  and prompt.issue_id = ${chatConversations.issueId}
+                  and prompt.state = 'published'
+                  and prompt.payload ->> 'interactionId' = ${heartbeatRuns.contextSnapshot} ->> 'interactionId'
+                  and prompt.idempotency_key = 'interaction:' || (prompt.payload ->> 'interactionId') || ':' || prompt.endpoint_id::text
+              )`,
+              sql`exists (
+                select 1
+                from issue_question_response_deliveries target_delivery
+                inner join chat_publications target_prompt
+                  on target_prompt.company_id = target_delivery.company_id
+                  and target_prompt.issue_id = target_delivery.issue_id
+                  and target_prompt.conversation_id = ${chatConversations.id}
+                  and target_prompt.payload ->> 'interactionId' = target_delivery.interaction_id::text
+                  and target_prompt.idempotency_key = 'interaction:' || target_delivery.interaction_id::text || ':' || target_prompt.endpoint_id::text
+                  and target_prompt.state = 'published'
+                where target_delivery.company_id = ${heartbeatRuns.companyId}
+                  and target_delivery.target_run_id = ${heartbeatRuns.id}
+                  and target_delivery.status in ('delivered', 'fallback_queued')
+              )`,
+            )}) is not true then false
+            when (${or(
+              and(
+                ne(heartbeatRuns.status, "succeeded"),
+                ne(heartbeatRuns.status, "interrupted"),
+              ),
+              notExists(
+                db
+                  .select({ id: chatPublications.id })
+                  .from(chatPublications)
+                  .innerJoin(
+                    issueComments,
+                    and(
+                      eq(issueComments.companyId, chatPublications.companyId),
+                      eq(issueComments.id, chatPublications.commentId),
+                    ),
+                  )
+                  .where(
+                    and(
+                      eq(chatPublications.companyId, heartbeatRuns.companyId),
+                      eq(
+                        chatPublications.endpointId,
+                        chatConversations.endpointId,
+                      ),
+                      eq(chatPublications.conversationId, chatConversations.id),
+                      eq(issueComments.authorType, "agent"),
+                      eq(issueComments.createdByRunId, heartbeatRuns.id),
+                      explicitlyAuthoredCommentReason,
+                    ),
+                  ),
+              ),
+            )}) is not true then false
+            else (
+              -- Heartbeat marks a run succeeded before the presentation resolver
+              -- finishes. Waiting for its durable decision prevents a generic
+              -- completion from racing an explicitly authored final comment.
+              (
+                ${heartbeatRuns.status} <> 'succeeded'
+                or ${heartbeatRuns.resultJson} -> 'presentationDecision' is not null
+              )
+              and (
+                ${heartbeatRuns.status} <> 'succeeded'
+                or coalesce(
+                  ${heartbeatRuns.resultJson}->'nativeResult'->>'reportedWorkDisposition',
+                  ${heartbeatRuns.resultJson}->'acceptedResult'->>'reportedWorkDisposition',
+                  ${heartbeatRuns.resultJson}->'semanticResult'->'result'->>'reportedWorkDisposition', ''
+                ) <> 'yielded'
+              )
+            )
+          end`,
           scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
           scope?.issueId ? eq(chatConversations.issueId, scope.issueId) : undefined,
           gte(heartbeatRuns.updatedAt, since),

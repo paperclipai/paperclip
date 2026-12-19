@@ -22,6 +22,7 @@ import {
 import { and, eq } from "drizzle-orm";
 import { badRequest, forbidden } from "../../errors.js";
 import {
+  invalidateSlackPreparationAuthority,
   resolveSlackTaskAuthority,
   slackEndpointCandidates,
   type SlackTaskBinding,
@@ -35,6 +36,7 @@ import {
 } from "./slack-client.js";
 import {
   authorizeSlackChannel,
+  listAuthorizedSlackChannels,
   recordSlackReadBoundary,
 } from "./slack-access.js";
 
@@ -44,49 +46,71 @@ async function slackAssignedEndpoint(
   endpoint: { id: string; connectionId: string },
 ) {
   if (!binding.runId || !binding.issueId) return [];
+  let cachedAuthority: Awaited<ReturnType<typeof resolveSlackTaskAuthority>> | null | undefined;
   const authorize = async () => {
+    if (cachedAuthority !== undefined) return cachedAuthority;
     try {
-      return await measureRunPhase("connectors.slack.authority", () => resolveSlackTaskAuthority(db, binding as SlackTaskBinding));
+      cachedAuthority = await measureRunPhase("connectors.slack.authority", () => resolveSlackTaskAuthority(db, binding as SlackTaskBinding));
+      return cachedAuthority;
     } catch (error) {
-      if (error && typeof error === "object" && "status" in error && error.status === 403) return null;
+      if (error && typeof error === "object" && "status" in error && error.status === 403) {
+        cachedAuthority = null;
+        return null;
+      }
       throw error;
     }
   };
-  if (!await slackBotCatalogIsCurrent(db, { ...endpoint, companyId: binding.companyId })) {
+  const readEnabledProfile = () =>
+    measureRunPhase("connectors.slack.profile", () => db
+      .select({ id: toolProfiles.id })
+      .from(toolProfiles)
+      .innerJoin(
+        toolProfileBindings,
+        and(
+          eq(toolProfileBindings.profileId, toolProfiles.id),
+          eq(toolProfileBindings.companyId, binding.companyId),
+          eq(toolProfileBindings.targetType, "agent"),
+          eq(toolProfileBindings.targetId, binding.agentId),
+        ),
+      )
+      .innerJoin(
+        toolProfileEntries,
+        and(
+          eq(toolProfileEntries.profileId, toolProfiles.id),
+          eq(toolProfileEntries.connectionId, endpoint.connectionId),
+          eq(toolProfileEntries.effect, "include"),
+        ),
+      )
+      .where(
+        and(
+          eq(toolProfiles.companyId, binding.companyId),
+          eq(toolProfiles.profileKey, `slack-bot:${endpoint.id}`),
+          eq(toolProfiles.status, "active"),
+        ),
+      )
+      .limit(1)
+      .then((rows) => rows[0] ?? null));
+  const [catalogCurrent, initialProfile] = await Promise.all([
+    slackBotCatalogIsCurrent(db, { ...endpoint, companyId: binding.companyId }),
+    readEnabledProfile(),
+  ]);
+  let enabledProfile = initialProfile;
+  if (!catalogCurrent) {
     const authority = await authorize();
     if (!authority || authority.endpoint.connectionId !== endpoint.connectionId) return [];
     await measureRunTransaction(db, "connectors.slack.catalog", (tx) =>
       syncSlackBotTools(tx, authority.endpoint, authority.userId, true),
     );
+    // Syncing the Slack bot catalog can update the authorization revision and
+    // create the default profile; re-resolve fresh authority afterwards.
+    cachedAuthority = undefined;
+    invalidateSlackPreparationAuthority(db, {
+      companyId: binding.companyId,
+      agentId: binding.agentId,
+      runId: binding.runId,
+    });
+    if (!enabledProfile) enabledProfile = await readEnabledProfile();
   }
-  const [enabledProfile] = await measureRunPhase("connectors.slack.profile", () => db
-    .select({ id: toolProfiles.id })
-    .from(toolProfiles)
-    .innerJoin(
-      toolProfileBindings,
-      and(
-        eq(toolProfileBindings.profileId, toolProfiles.id),
-        eq(toolProfileBindings.companyId, binding.companyId),
-        eq(toolProfileBindings.targetType, "agent"),
-        eq(toolProfileBindings.targetId, binding.agentId),
-      ),
-    )
-    .innerJoin(
-      toolProfileEntries,
-      and(
-        eq(toolProfileEntries.profileId, toolProfiles.id),
-        eq(toolProfileEntries.connectionId, endpoint.connectionId),
-        eq(toolProfileEntries.effect, "include"),
-      ),
-    )
-    .where(
-      and(
-        eq(toolProfiles.companyId, binding.companyId),
-        eq(toolProfiles.profileKey, `slack-bot:${endpoint.id}`),
-        eq(toolProfiles.status, "active"),
-      ),
-    )
-    .limit(1));
   if (!enabledProfile) return [];
   const authority = await authorize();
   if (!authority || authority.endpoint.connectionId !== endpoint.connectionId) return [];
@@ -200,50 +224,12 @@ export async function executeSlackTool(
       types: "public_channel,private_channel,mpim,im",
       exclude_archived: true,
     });
-    const channels: SlackObject[] = [];
-    for (const channel of objects(result.channels)) {
-      if (channel.is_member !== true && channel.is_im !== true) continue;
-      try {
-        const authorized = await authorizeSlackChannel(
-          authority,
-          api,
-          String(channel.id),
-        );
-        if (
-          authorized.is_private === true ||
-          authorized.is_mpim === true ||
-          authorized.is_im === true
-        ) {
-          if (
-            authority.conversation &&
-            !authority.conversation.isDirectMessage &&
-            authorized.id !==
-              authority.conversation.externalConversationId.replace(
-                /^slack:/,
-                "",
-              )
-          )
-            continue;
-          await recordSlackReadBoundary(db, authority, authorized);
-        }
-        channels.push({
-          id: authorized.id,
-          name: authorized.name,
-          private: authorized.is_private,
-          direct: authorized.is_im,
-        });
-      } catch (error) {
-        // Access denials omit inaccessible channels; provider outages/rate limits
-        // must remain visible rather than masquerading as an empty directory.
-        if (!(
-          error &&
-          typeof error === "object" &&
-          "status" in error &&
-          error.status === 403
-        ))
-          throw error;
-      }
-    }
+    const channels = await listAuthorizedSlackChannels(
+      db,
+      authority,
+      api,
+      objects(result.channels),
+    );
     return {
       channels,
       nextCursor: nextCursor(result),

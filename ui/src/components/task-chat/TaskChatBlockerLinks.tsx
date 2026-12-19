@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import type {
   IssueBlockerAttentionIssueSummary,
   IssueRelationIssueSummary,
@@ -113,23 +114,23 @@ function BlockerRow({
   return streamlined ? (
     <Link
       to={createIssueDetailPath(issuePathId)}
-      className="flex min-w-0 items-baseline gap-1.5 rounded px-1 py-0.5 text-amber-800 underline-offset-2 transition-colors hover:bg-accent/50 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:text-amber-200"
+      className={`flex min-w-0 items-baseline gap-1.5 rounded px-1 py-0.5 ${uiStyle("text-amber-800 underline-offset-2 transition-colors hover:bg-accent/50 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:text-amber-200", "text-warning underline-offset-2 transition-colors hover:bg-accent/50 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring")}`}
       title={`${blocker.identifier ?? blocker.id.slice(0, 8)} — ${blocker.title}`}
     >
       <span className="shrink-0 font-medium">{label}</span>
       <span className="shrink-0 font-mono">{blocker.identifier ?? blocker.id.slice(0, 8)}</span>
-      <span className="truncate text-amber-700/80 dark:text-amber-300/80">{blocker.title}</span>
+      <span className={uiStyle("truncate text-amber-700/80 dark:text-amber-300/80", "truncate text-warning")}>{blocker.title}</span>
     </Link>
   ) : (
     <div className="flex min-w-0 items-baseline gap-1.5 whitespace-nowrap">
       <span className="shrink-0 font-medium">{label}</span>
       <Link
         to={createIssueDetailPath(issuePathId)}
-        className="flex min-w-0 items-baseline gap-1 text-amber-800 underline-offset-2 hover:underline dark:text-amber-200"
+        className={`flex min-w-0 items-baseline gap-1 ${uiStyle("text-amber-800 underline-offset-2 hover:underline dark:text-amber-200", "text-warning underline-offset-2 hover:underline")}`}
         title={`${blocker.identifier ?? blocker.id.slice(0, 8)} — ${blocker.title}`}
       >
         <span className="shrink-0 font-mono">{blocker.identifier ?? blocker.id.slice(0, 8)}</span>
-        <span className="truncate text-amber-700/80 dark:text-amber-300/80">{blocker.title}</span>
+        <span className={uiStyle("truncate text-amber-700/80 dark:text-amber-300/80", "truncate text-warning")}>{blocker.title}</span>
       </Link>
     </div>
   );
@@ -193,14 +194,14 @@ function LiveWorkLink({
     <Link
       to={createIssueDetailPath(issuePathId)}
       className={streamlined
-        ? "flex min-w-0 items-center gap-1.5 rounded px-1 py-0.5 text-blue-800 underline-offset-2 transition-colors hover:bg-accent/50 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:text-blue-200"
-        : "flex min-w-0 items-baseline gap-1 text-blue-800 underline-offset-2 hover:underline dark:text-blue-200"}
+        ? `flex min-w-0 items-center gap-1.5 rounded px-1 py-0.5 ${uiStyle("text-blue-800 underline-offset-2 transition-colors hover:bg-accent/50 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:text-blue-200", "text-info underline-offset-2 transition-colors hover:bg-accent/50 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring")}`
+        : `flex min-w-0 items-baseline gap-1 ${uiStyle("text-blue-800 underline-offset-2 hover:underline dark:text-blue-200", "text-info underline-offset-2 hover:underline")}`}
       title={`${blocker.identifier ?? blocker.id.slice(0, 8)} — ${blocker.title}`}
     >
       {streamlined && label ? <span className="shrink-0 font-medium">{label}</span> : null}
       {streamlined ? <LiveWorkGlyph presentation={presentation} /> : null}
       <span className="shrink-0 font-mono">{blocker.identifier ?? blocker.id.slice(0, 8)}</span>
-      <span className="truncate text-blue-700/80 dark:text-blue-300/80">{blocker.title}</span>
+      <span className={uiStyle("truncate text-blue-700/80 dark:text-blue-300/80", "truncate text-info")}>{blocker.title}</span>
     </Link>
   );
 }
@@ -224,7 +225,7 @@ export function TaskChatBlockerLinks({
       aria-label="Task blockers"
       data-placement={placement}
       data-testid="task-chat-blocker-links"
-      className="flex min-w-0 flex-col gap-1 overflow-hidden text-(length:--text-micro) leading-4 text-amber-700 dark:text-amber-300"
+      className={`flex min-w-0 flex-col gap-1 overflow-hidden text-(length:--text-micro) leading-4 ${uiStyle("text-amber-700 dark:text-amber-300", "text-warning")}`}
     >
       <BlockerRow label={directLabel} blocker={directBlocker} />
       {ultimateBlocker ? (
@@ -255,11 +256,11 @@ export function TaskChatLiveWorkLinks({
       aria-label="Tasks waiting on live work"
       data-placement={placement}
       data-testid="task-chat-live-work-links"
-      className="flex min-w-0 flex-col gap-1.5 overflow-hidden text-(length:--text-micro) leading-4 text-blue-700 dark:text-blue-300"
+      className={`flex min-w-0 flex-col gap-1.5 overflow-hidden text-(length:--text-micro) leading-4 ${uiStyle("text-blue-700 dark:text-blue-300", "text-info")}`}
     >
       <div className="flex items-center gap-1.5 font-medium">
         <span className="flex h-3.5 w-3.5 items-center justify-center" aria-hidden>
-          <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-blue-400" />
+          <span className={uiStyle("h-2.5 w-2.5 animate-pulse rounded-full bg-blue-400", "h-2.5 w-2.5 animate-pulse rounded-full bg-interactive")} />
         </span>
         {heading}
       </div>
@@ -272,7 +273,7 @@ export function TaskChatLiveWorkLinks({
           >
             {!streamlined ? (
               <>
-                <span className="w-4 shrink-0 text-right font-mono text-blue-500/80" aria-hidden>
+                <span className={uiStyle("w-4 shrink-0 text-right font-mono text-blue-500/80", "w-4 shrink-0 text-right font-mono text-info")} aria-hidden>
                   {index + 1}.
                 </span>
                 <LiveWorkGlyph presentation={presentationFor(blocker)} />

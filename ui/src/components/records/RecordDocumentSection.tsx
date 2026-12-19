@@ -1,18 +1,26 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import { useInfiniteQuery } from "@tanstack/react-query";
 import {
   Download,
+  FileDiff,
   FilePenLine,
   FileText,
   Film,
+  History,
   ImageIcon,
   Music,
   Paperclip,
+  RotateCcw,
   X,
 } from "lucide-react";
 import type {
+  DocumentRevision,
+  RecordDocumentRevisionSummary,
   RecordDocumentSummary,
   RecordHydratedAttachment,
 } from "@paperclipai/shared";
+import { recordsApi } from "@/api/records";
+import { DocumentDiffModal } from "@/components/DocumentDiffModal";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import {
   MarkdownEditor,
@@ -20,21 +28,54 @@ import {
   type MentionOption,
 } from "@/components/MarkdownEditor";
 import { Button } from "@/components/ui/button";
-import { RecordMediaPreviewDialog } from "./RecordTableView";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
+  stripArtifactThumbnailSize,
+  withArtifactThumbnailSize,
+} from "@/components/artifacts/thumbnail-url";
+import { useResolvedTheme } from "@/context/ThemeContext";
+import { queryKeys } from "@/lib/queryKeys";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { cn, relativeTime } from "@/lib/utils";
+import { RecordMediaPreviewDialog } from "./RecordMediaPreviewDialog";
+import { RecordUnresolvedImagePlaceholder } from "./RecordUnresolvedImagePlaceholder";
 import { formatRecordByteSize } from "./record-utils";
+import {
+  buildRecordMarkdownImageIndex,
+  extractResolvedMarkdownImageAssetIds,
+  isRelativeMarkdownImagePath,
+  resolveRelativeRecordImage,
+  type RecordMarkdownImageCandidate,
+} from "./record-markdown-images";
 
 const RECORD_DOCUMENT_CONTENT_CLASS =
   "paperclip-edit-in-place-content min-h-(--sz-220px) text-sm leading-7";
 
+export interface RecordDocumentDiffRequest {
+  leftRevisionNumber?: number | null;
+  rightRevisionNumber?: number | null;
+  nonce: number;
+}
+
 interface RecordDocumentSectionProps {
+  companyId?: string;
   recordId: string;
   body: string | null;
   document: RecordDocumentSummary | null;
   attachments?: readonly RecordHydratedAttachment[];
+  relatedImageCandidates?: readonly RecordMarkdownImageCandidate[];
+  userLabels?: ReadonlyMap<string, string>;
+  agentLabels?: ReadonlyMap<string, string>;
   mentions?: MentionOption[];
   pending?: boolean;
   readOnly?: boolean;
+  externalDiffRequest?: RecordDocumentDiffRequest | null;
   onSaveBody: (nextBody: string, changeSummary: string | null) => void | Promise<void>;
+  onRestoreRevision?: (revisionId: string) => void | Promise<void>;
   onUploadInlineAttachment?: (file: File) => Promise<RecordHydratedAttachment>;
   onRemoveInlineAttachment?: (assetId: string) => void | Promise<void>;
 }
@@ -130,18 +171,314 @@ function InlineAttachmentMetaRow({
   );
 }
 
+function resolveRevisionAuthor(
+  revision: RecordDocumentRevisionSummary,
+  userLabels?: ReadonlyMap<string, string>,
+  agentLabels?: ReadonlyMap<string, string>,
+): string {
+  if (revision.createdByAgentId) {
+    return agentLabels?.get(revision.createdByAgentId) ?? "Agent";
+  }
+  if (revision.createdByUserId) {
+    return userLabels?.get(revision.createdByUserId) ?? "User";
+  }
+  return "System";
+}
+
+function toDocumentDiffRevisions(
+  companyId: string,
+  revisions: readonly RecordDocumentRevisionSummary[],
+): DocumentRevision[] {
+  return revisions.map((rev) => ({
+    id: rev.id,
+    companyId,
+    documentId: rev.documentId,
+    issueId: rev.documentId,
+    key: "notes",
+    revisionNumber: rev.revisionNumber,
+    title: rev.title,
+    format: "markdown" as const,
+    body: rev.body ?? "",
+    changeSummary: rev.changeSummary,
+    createdByAgentId: rev.createdByAgentId,
+    createdByUserId: rev.createdByUserId,
+    createdByRunId: rev.createdByRunId,
+    createdAt: new Date(rev.createdAt),
+  }));
+}
+
+function RecordDocumentHistoryMenu({
+  companyId,
+  recordId,
+  latestRevNumber,
+  userLabels,
+  agentLabels,
+  pending,
+  readOnly,
+  externalDiffRequest,
+  onRestoreRevision,
+}: {
+  companyId: string;
+  recordId: string;
+  latestRevNumber: number;
+  userLabels?: ReadonlyMap<string, string>;
+  agentLabels?: ReadonlyMap<string, string>;
+  pending: boolean;
+  readOnly: boolean;
+  externalDiffRequest?: RecordDocumentDiffRequest | null;
+  onRestoreRevision?: (revisionId: string) => void | Promise<void>;
+}) {
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [diffSelection, setDiffSelection] = useState<{
+    left?: number | null;
+    right?: number | null;
+  }>({});
+  const [restoringRevisionId, setRestoringRevisionId] = useState<string | null>(null);
+
+  const revisionsQuery = useInfiniteQuery({
+    queryKey: queryKeys.records.documentRevisions(companyId, recordId, false),
+    queryFn: ({ pageParam }) =>
+      recordsApi.listDocumentRevisions(companyId, recordId, {
+        includeBody: false,
+        limit: 30,
+        cursor: typeof pageParam === "string" ? pageParam : undefined,
+      }),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+    enabled: historyOpen,
+  });
+
+  const revisions = useMemo(
+    () => revisionsQuery.data?.pages.flatMap((page) => page.revisions) ?? [],
+    [revisionsQuery.data],
+  );
+
+  useEffect(() => {
+    if (!externalDiffRequest) return;
+    setDiffSelection({
+      left: externalDiffRequest.leftRevisionNumber ?? null,
+      right: externalDiffRequest.rightRevisionNumber ?? null,
+    });
+    setDiffOpen(true);
+  }, [externalDiffRequest]);
+
+  const handleOpenDiff = (leftRev?: number | null, rightRev?: number | null) => {
+    setHistoryOpen(false);
+    setDiffSelection({ left: leftRev ?? null, right: rightRev ?? null });
+    setDiffOpen(true);
+  };
+
+  const handleRestore = async (revisionId: string) => {
+    if (!onRestoreRevision || restoringRevisionId) return;
+    setRestoringRevisionId(revisionId);
+    try {
+      await onRestoreRevision(revisionId);
+      setHistoryOpen(false);
+    } finally {
+      setRestoringRevisionId(null);
+    }
+  };
+
+  return (
+    <>
+      <DropdownMenu open={historyOpen} onOpenChange={setHistoryOpen}>
+        <DropdownMenuTrigger asChild>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            aria-label="Document history"
+            className="font-mono text-xs text-muted-foreground hover:text-foreground"
+          >
+            <History className="size-3.5" />
+            <span>v{latestRevNumber}</span>
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className={cn("w-80 p-1.5", ANALYTICS_WORK_CONTENT_CLASS)}>
+          <div className="flex items-center justify-between border-b border-border/60 px-2 py-1.5">
+            <span className="text-xs font-medium text-foreground">
+              Document revisions
+            </span>
+            {latestRevNumber >= 2 ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={() => handleOpenDiff(latestRevNumber - 1, latestRevNumber)}
+                className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
+              >
+                <FileDiff className="size-3" />
+                Compare
+              </Button>
+            ) : null}
+          </div>
+
+          <div className="max-h-72 overflow-y-auto py-1">
+            {revisions.length > 0 ? (
+              <>
+                <ul className="space-y-0.5">
+                  {revisions.map((rev) => {
+                    const author = resolveRevisionAuthor(rev, userLabels, agentLabels);
+                    const isRestoringThis = restoringRevisionId === rev.id;
+                    return (
+                      <li
+                        key={rev.id}
+                        className="flex items-start justify-between gap-2 rounded-md px-2 py-1.5 text-xs hover:bg-muted/50"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono font-medium text-foreground">
+                              v{rev.revisionNumber}
+                            </span>
+                            {rev.isLatest ? (
+                              <span className="rounded bg-muted px-1 py-0.5 text-xs font-medium text-muted-foreground">
+                                Latest
+                              </span>
+                            ) : null}
+                            <span className="truncate text-muted-foreground">
+                              {author}
+                            </span>
+                            <span className="shrink-0 text-muted-foreground">
+                              · {relativeTime(rev.createdAt)}
+                            </span>
+                          </div>
+                          {rev.changeSummary ? (
+                            <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                              {rev.changeSummary}
+                            </p>
+                          ) : null}
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1">
+                          {rev.revisionNumber > 1 ? (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              aria-label={`Diff revision v${rev.revisionNumber}`}
+                              onClick={() =>
+                                handleOpenDiff(rev.revisionNumber - 1, rev.revisionNumber)
+                              }
+                              className="h-6 px-1.5 text-xs text-muted-foreground hover:text-foreground"
+                            >
+                              Diff
+                            </Button>
+                          ) : null}
+                          {!rev.isLatest && !readOnly && onRestoreRevision ? (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              disabled={pending || Boolean(restoringRevisionId)}
+                              aria-label={`Restore revision v${rev.revisionNumber}`}
+                              onClick={() => void handleRestore(rev.id)}
+                              className="h-6 px-1.5 text-xs text-muted-foreground hover:text-foreground"
+                            >
+                              <RotateCcw className="size-3" />
+                              {isRestoringThis ? "…" : "Restore"}
+                            </Button>
+                          ) : null}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+                {revisionsQuery.hasNextPage ? (
+                  <div className="border-t border-border/60 px-2 pt-1.5">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      disabled={revisionsQuery.isFetchingNextPage}
+                      onClick={() => void revisionsQuery.fetchNextPage()}
+                      className="w-full text-xs text-muted-foreground hover:text-foreground"
+                    >
+                      {revisionsQuery.isFetchingNextPage
+                        ? "Loading older revisions…"
+                        : "Load older revisions"}
+                    </Button>
+                  </div>
+                ) : null}
+              </>
+            ) : revisionsQuery.isLoading ? (
+              <div className="px-2 py-4 text-center text-xs text-muted-foreground">
+                Loading revisions…
+              </div>
+            ) : revisionsQuery.error ? (
+              <div className="px-2 py-4 text-center text-xs text-destructive">
+                Could not load revisions.
+              </div>
+            ) : (
+              <div className="px-2 py-4 text-center text-xs text-muted-foreground">
+                No revisions yet.
+              </div>
+            )}
+          </div>
+        </DropdownMenuContent>
+      </DropdownMenu>
+
+      <DocumentDiffModal
+        documentKey="notes"
+        latestRevisionNumber={latestRevNumber}
+        open={diffOpen}
+        onOpenChange={setDiffOpen}
+        initialLeftRevisionNumber={diffSelection.left}
+        initialRightRevisionNumber={diffSelection.right}
+        revisionsQueryKey={[
+          ...queryKeys.records.documentRevisions(companyId, recordId, true),
+          diffSelection.left ?? null,
+          diffSelection.right ?? null,
+        ]}
+        revisionsQueryFn={async () => {
+          const collected: RecordDocumentRevisionSummary[] = [];
+          let cursor: string | undefined;
+          const targetMin =
+            diffSelection.left != null && diffSelection.right != null
+              ? Math.min(diffSelection.left, diffSelection.right)
+              : diffSelection.left ?? diffSelection.right ?? null;
+
+          for (let page = 0; page < 10; page += 1) {
+            const res = await recordsApi.listDocumentRevisions(companyId, recordId, {
+              includeBody: true,
+              limit: 50,
+              cursor,
+            });
+            collected.push(...res.revisions);
+            if (!res.nextCursor) break;
+            const loadedMin = collected.reduce(
+              (min, r) => Math.min(min, r.revisionNumber),
+              Number.POSITIVE_INFINITY,
+            );
+            if (targetMin === null || loadedMin <= targetMin) break;
+            cursor = res.nextCursor;
+          }
+          return toDocumentDiffRevisions(companyId, collected);
+        }}
+      />
+    </>
+  );
+}
+
 export function RecordDocumentSection({
+  companyId,
   recordId,
   body,
   document,
   attachments = [],
+  relatedImageCandidates = [],
+  userLabels,
+  agentLabels,
   mentions,
   pending = false,
   readOnly = false,
+  externalDiffRequest,
   onSaveBody,
+  onRestoreRevision,
   onUploadInlineAttachment,
   onRemoveInlineAttachment,
 }: RecordDocumentSectionProps) {
+  const theme = useResolvedTheme();
   const savedBody = document?.body ?? body ?? "";
   const [editing, setEditing] = useState(false);
   const [draftBody, setDraftBody] = useState(savedBody);
@@ -152,6 +489,10 @@ export function RecordDocumentSection({
   const attachInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeRecordIdRef = useRef(recordId);
+
+  const canShowHistory = Boolean(
+    companyId && document && document.latestRevisionNumber >= 1,
+  );
 
   useEffect(() => {
     if (activeRecordIdRef.current !== recordId) {
@@ -173,37 +514,83 @@ export function RecordDocumentSection({
     return () => cancelAnimationFrame(frame);
   }, [editing]);
 
+  const markdownImageIndex = useMemo(
+    () => buildRecordMarkdownImageIndex(attachments, relatedImageCandidates),
+    [attachments, relatedImageCandidates],
+  );
+
   const attachmentByContentPath = useMemo(() => {
-    const map = new Map<string, RecordHydratedAttachment>();
+    const map = new Map<string, RecordHydratedAttachment>(markdownImageIndex.byContentPath);
     for (const att of attachments) {
       map.set(att.contentPath, att);
     }
     return map;
-  }, [attachments]);
+  }, [attachments, markdownImageIndex]);
+
+  const resolveRecordMarkdownImageSrc = useCallback(
+    (src: string): string | null => {
+      if (isRelativeMarkdownImagePath(src)) {
+        const matched = resolveRelativeRecordImage(src, markdownImageIndex, {
+          theme: theme === "dark" ? "dark" : "light",
+        });
+        if (!matched) return null;
+        return withArtifactThumbnailSize(matched.contentPath, 512) ?? matched.contentPath;
+      }
+      return withArtifactThumbnailSize(src, 512) ?? src;
+    },
+    [markdownImageIndex, theme],
+  );
+
+  const renderUnresolvedRecordImage = useCallback(
+    ({ src, alt, title }: { src: string; alt: string; title?: string }) => {
+      if (!isRelativeMarkdownImagePath(src)) return null;
+      return <RecordUnresolvedImagePlaceholder src={src} alt={alt} title={title} />;
+    },
+    [],
+  );
 
   /**
-   * Inline note media embeds to render below/with the Markdown prose:
-   * - Any non-image attachment (`video`, `audio`, `document`, `file`) either bound to the
-   *   page (`columnId === null`) or explicitly linked by `contentPath` in `savedBody`.
-   * - Any unreferenced inline image (`columnId === null`) that isn't already rendered via `![...](path)`.
+   * Unified notes gallery list: all unique attachments bound to the page
+   * (`columnId === null`) or explicitly referenced in `savedBody`.
    */
-  const inlineMediaAttachments = useMemo(() => {
+  const notesGalleryAttachments = useMemo(() => {
     const seen = new Set<string>();
     const items: RecordHydratedAttachment[] = [];
     for (const att of attachments) {
       const referencedInBody = savedBody.includes(att.contentPath);
       const isPageLevel = att.columnId === null;
       if (!isPageLevel && !referencedInBody) continue;
-      if (att.mediaKind === "image" && referencedInBody) {
-        // MarkdownBody already renders `![alt](contentPath)` inline.
-        continue;
-      }
       if (seen.has(att.assetId)) continue;
       seen.add(att.assetId);
       items.push(att);
     }
     return items;
   }, [attachments, savedBody]);
+
+  const resolvedInlineAssetIds = useMemo(
+    () =>
+      extractResolvedMarkdownImageAssetIds(savedBody, markdownImageIndex, {
+        theme: theme === "dark" ? "dark" : "light",
+      }),
+    [markdownImageIndex, savedBody, theme],
+  );
+
+  /**
+   * Inline note media embeds to render below/with the Markdown prose:
+   * excludes images already rendered inline via `![...](path)` in `savedBody`
+   * (whether referenced by canonical contentPath or resolved relative path).
+   */
+  const inlineMediaAttachments = useMemo(
+    () =>
+      notesGalleryAttachments.filter(
+        (att) =>
+          !(
+            att.mediaKind === "image" &&
+            (savedBody.includes(att.contentPath) || resolvedInlineAssetIds.has(att.assetId))
+          ),
+      ),
+    [notesGalleryAttachments, resolvedInlineAssetIds, savedBody],
+  );
 
   const handleCancel = () => {
     setDraftBody(savedBody);
@@ -258,20 +645,24 @@ export function RecordDocumentSection({
   };
 
   const handleImageClick = (src: string) => {
-    const matched = attachmentByContentPath.get(src);
+    const normalizedSrc = stripArtifactThumbnailSize(src);
+    const matched =
+      attachmentByContentPath.get(src) ??
+      attachmentByContentPath.get(normalizedSrc);
     if (matched) {
       setPreviewAttachment(matched);
       return;
     }
+    const filenameSegment = normalizedSrc.split(/[?#]/, 1)[0]?.split("/").pop();
     setPreviewAttachment({
-      id: src,
-      assetId: src,
+      id: normalizedSrc,
+      assetId: normalizedSrc,
       columnId: null,
-      filename: src.split("/").pop() || "Image",
+      filename: filenameSegment || "Image",
       contentType: "image/png",
       byteSize: 0,
       mediaKind: "image",
-      contentPath: src,
+      contentPath: normalizedSrc,
       createdAt: "",
     });
   };
@@ -389,30 +780,61 @@ export function RecordDocumentSection({
     );
   }
 
-  if (savedBody.trim() || inlineMediaAttachments.length > 0) {
+  if (savedBody.trim() || inlineMediaAttachments.length > 0 || canShowHistory) {
+    const latestRevNumber = document?.latestRevisionNumber ?? 0;
+    const isEmptyNotes = !savedBody.trim() && inlineMediaAttachments.length === 0;
     return (
       <section aria-label="Record notes" className="group/doc space-y-3">
-        {!readOnly ? (
-          <div className="flex items-center justify-end">
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              aria-label="Edit notes"
-              onClick={startEditing}
-              className="text-muted-foreground hover:text-foreground"
-            >
-              <FilePenLine className="size-3.5" />
-              Edit
-            </Button>
+        {!readOnly || canShowHistory ? (
+          <div className="flex items-center justify-end gap-1">
+            {canShowHistory && companyId ? (
+              <RecordDocumentHistoryMenu
+                companyId={companyId}
+                recordId={recordId}
+                latestRevNumber={latestRevNumber}
+                userLabels={userLabels}
+                agentLabels={agentLabels}
+                pending={pending}
+                readOnly={readOnly}
+                externalDiffRequest={externalDiffRequest}
+                onRestoreRevision={onRestoreRevision}
+              />
+            ) : null}
+
+            {!readOnly && !isEmptyNotes ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                aria-label="Edit notes"
+                onClick={startEditing}
+                className="text-muted-foreground hover:text-foreground"
+              >
+                <FilePenLine className="size-3.5" />
+                Edit
+              </Button>
+            ) : null}
           </div>
+        ) : null}
+
+        {isEmptyNotes && !readOnly ? (
+          <button
+            type="button"
+            onClick={startEditing}
+            className="min-h-24 w-full rounded-md px-1.5 py-2 text-left text-sm text-muted-foreground/60 transition-colors hover:bg-muted/25 hover:text-muted-foreground"
+          >
+            Add notes…
+          </button>
         ) : null}
 
         {savedBody.trim() ? (
           <div className="px-1.5">
             <MarkdownBody
+              replayContent="work"
               className="paperclip-edit-in-place-content text-sm leading-7"
               linkIssueReferences
+              resolveImageSrc={resolveRecordMarkdownImageSrc}
+              renderUnresolvedImage={renderUnresolvedRecordImage}
               onImageClick={handleImageClick}
             >
               {savedBody}
@@ -471,8 +893,10 @@ export function RecordDocumentSection({
                       className="block w-full bg-muted/20 p-2"
                     >
                       <img
-                        src={att.contentPath}
+                        src={withArtifactThumbnailSize(att.contentPath, 512) ?? att.contentPath}
                         alt={att.filename}
+                        loading="lazy"
+                        decoding="async"
                         className="mx-auto max-h-80 w-auto max-w-full rounded object-contain"
                       />
                     </button>
@@ -534,7 +958,22 @@ export function RecordDocumentSection({
         ) : null}
 
         <RecordMediaPreviewDialog
-          attachment={previewAttachment}
+          {...(() => {
+            if (!previewAttachment) {
+              return { attachment: null };
+            }
+            const galleryIdx = notesGalleryAttachments.findIndex(
+              (item) => item.assetId === previewAttachment.assetId,
+            );
+            if (galleryIdx >= 0) {
+              return {
+                attachments: notesGalleryAttachments,
+                initialIndex: galleryIdx,
+                contextLabel: "Attachments",
+              };
+            }
+            return { attachment: previewAttachment };
+          })()}
           open={Boolean(previewAttachment)}
           onOpenChange={(nextOpen) => {
             if (!nextOpen) setPreviewAttachment(null);

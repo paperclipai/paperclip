@@ -31,6 +31,12 @@ import {
   hydrateCompanyRecordDetailInTx,
   loadActiveColumnsForDatabase,
 } from "./records-hydrate.js";
+import { reconcileDependentsForEntityInTx } from "../coordination/evaluation.js";
+import { loadOneHopRelationsInTx, onRecordPatchedInTx } from "../coordination/index.js";
+import {
+  appendRecordChangeInTx,
+  extractRelationTargetIdsByColId,
+} from "./records-history.js";
 
 export async function validateCompanyPrincipalsInValues(params: {
   tx: DbOrTx;
@@ -639,9 +645,11 @@ export async function modifyRecordRelationsInTx(params: {
   input: ModifyRecordRelationsInput;
   action: "add" | "remove";
   actor?: RecordServiceActor;
+  newlySatisfiedIds?: string[];
 }): Promise<CompanyRecordDetail> {
   const { tx, companyId, database, recordRow, input, action, actor } = params;
-  await assertDatabasePermission(tx, database, actor, "update");
+  const permissionRows = await loadDatabasePermissionRows(tx, companyId, database.id);
+  await assertDatabasePermission(tx, database, actor, "update", permissionRows);
 
   const activeColumns = await loadActiveColumnsForDatabase(tx, companyId, database.id);
 
@@ -670,6 +678,13 @@ export async function modifyRecordRelationsInTx(params: {
   if (col.kind !== "relation") {
     throw badRequest(`Column "${col.name}" (${col.key}) is not a relation column`);
   }
+
+  const beforeRelations = await loadOneHopRelationsInTx(
+    tx,
+    companyId,
+    recordRow.id,
+    activeColumns,
+  );
 
   await applyRelationOperationsInTx({
     tx,
@@ -720,6 +735,68 @@ export async function modifyRecordRelationsInTx(params: {
     throw new RecordGenerationConflictError(currentDetail);
   }
 
+  const afterRelations = await loadOneHopRelationsInTx(
+    tx,
+    companyId,
+    updatedRecord.id,
+    activeColumns,
+  );
+  const beforeColIds =
+    extractRelationTargetIdsByColId(beforeRelations, activeColumns).get(col.id) ?? [];
+  const afterColIds =
+    extractRelationTargetIdsByColId(afterRelations, activeColumns).get(col.id) ?? [];
+  const beforeSet = new Set(beforeColIds);
+  const afterSet = new Set(afterColIds);
+  const addedRelIds = afterColIds.filter((id) => !beforeSet.has(id));
+  const removedRelIds = beforeColIds.filter((id) => !afterSet.has(id));
+  if (addedRelIds.length > 0 || removedRelIds.length > 0) {
+    await appendRecordChangeInTx({
+      tx,
+      companyId,
+      databaseId: database.id,
+      recordId: updatedRecord.id,
+      generation: updatedRecord.generation,
+      eventKind: "relations_changed",
+      changes: [
+        {
+          colId: col.id,
+          colKey: col.key,
+          colName: col.name,
+          kind: "relation",
+          added: addedRelIds,
+          removed: removedRelIds,
+        },
+      ],
+      actor,
+      createdAt: now,
+    });
+  }
+
+  const patchedCoord = await onRecordPatchedInTx({
+    tx,
+    companyId,
+    database,
+    beforeRow: recordRow,
+    beforeRelations,
+    afterRow: updatedRecord,
+    activeColumns,
+    afterDocMeta: "unchanged",
+    afterRelations,
+  });
+  const targetUuids = input.targetRecords.filter((id) => isUuid(id));
+  const targetDepRes =
+    targetUuids.length > 0
+      ? await reconcileDependentsForEntityInTx({
+          tx,
+          companyId,
+          recordIds: targetUuids,
+        })
+      : { newlySatisfiedRecordRequirementIds: [] };
+  params.newlySatisfiedIds?.push(
+    ...patchedCoord.newlySatisfiedRecordRequirementIds,
+    ...targetDepRes.newlySatisfiedRecordRequirementIds,
+  );
+
   return hydrateCompanyRecordDetailInTx({
     tx,
     companyId,
@@ -727,5 +804,6 @@ export async function modifyRecordRelationsInTx(params: {
     recordRow: updatedRecord,
     activeColumns,
     actor,
+    permissionRows,
   });
 }

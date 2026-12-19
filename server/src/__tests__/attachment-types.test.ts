@@ -7,6 +7,7 @@ import {
   isInlineAttachmentContentType,
   matchesContentType,
   MAX_ATTACHMENT_BYTES,
+  MAX_RECORD_ATTACHMENT_BYTES,
   normalizeContentType,
   normalizeUploadAttachmentContentType,
   parseAllowedTypes,
@@ -224,13 +225,38 @@ describe("normalizeUploadAttachmentContentType", () => {
       }),
     ).toBe("application/octet-stream");
   });
+
+  it("keeps non-Office generic binary downloads generic unless inferCommonExtensions is enabled", () => {
+    expect(
+      normalizeUploadAttachmentContentType({
+        contentType: "application/octet-stream",
+        originalFilename: "sample.txt",
+      }),
+    ).toBe("application/octet-stream");
+    expect(
+      normalizeUploadAttachmentContentType({
+        contentType: "application/octet-stream",
+        originalFilename: "sample.txt",
+        inferCommonExtensions: true,
+      }),
+    ).toBe("text/plain");
+    expect(
+      normalizeUploadAttachmentContentType({
+        contentType: "application/octet-stream",
+        originalFilename: "diagram.svg",
+        inferCommonExtensions: true,
+      }),
+    ).toBe("image/svg+xml");
+  });
 });
 
 describe("isInlineAttachmentContentType", () => {
-  it("allows the configured inline-safe types", () => {
-    for (const contentType of ["image/png", "image/svg+xml", "application/pdf", "text/plain", "video/mp4"]) {
+  it("allows the configured inline-safe types while excluding SVG and HTML", () => {
+    for (const contentType of ["image/png", "application/pdf", "text/plain", "video/mp4"]) {
       expect(isInlineAttachmentContentType(contentType)).toBe(true);
     }
+    expect(isInlineAttachmentContentType("image/svg+xml")).toBe(false);
+    expect(isInlineAttachmentContentType("image/svg+xml; charset=utf-8")).toBe(false);
   });
 
   it("rejects potentially unsafe or binary download types", () => {
@@ -244,6 +270,8 @@ describe("formatAttachmentSize", () => {
   it("renders the default deployment cap as a round megabyte figure", () => {
     expect(MAX_ATTACHMENT_BYTES).toBe(10 * 1024 * 1024);
     expect(formatAttachmentSize(MAX_ATTACHMENT_BYTES)).toBe("10 MB");
+    expect(MAX_RECORD_ATTACHMENT_BYTES).toBe(1024 * 1024 * 1024);
+    expect(formatAttachmentSize(MAX_RECORD_ATTACHMENT_BYTES)).toBe("1 GB");
   });
 
   it("keeps one decimal place for fractional sizes and drops a trailing .0", () => {
