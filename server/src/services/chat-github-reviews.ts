@@ -62,7 +62,7 @@ import {
   githubCompleteCoverageGap,
   githubReviewConclusion,
   githubReviewPathIsExcluded,
-  githubReviewLineIsInPatch,
+  githubReviewLineMatcher,
   githubReviewFindingIsEnabled,
   githubReviewSummaryWithFindings,
   validateGitHubReviewAssessment,
@@ -1033,8 +1033,9 @@ export function githubChatReviewService(
         throw conflict(coverageGap, {
           reasonCode: "github_review_coverage_incomplete",
         });
+      const isAnchored = githubReviewLineMatcher(byPath);
       const unanchoredFindingIndexes = assessment.findings.flatMap((finding, index) =>
-        githubReviewLineIsInPatch(byPath.get(finding.path)?.patch, finding.line, finding.side) ? [] : [index],
+        isAnchored(finding.path, finding.line, finding.side) ? [] : [index],
       );
       const summaryFindingIndexes = unanchoredFindingIndexes
         .filter(index => githubReviewFindingIsEnabled(assessment.findings[index], source.policy));
