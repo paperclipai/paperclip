@@ -5,11 +5,13 @@ import { posix, resolve } from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import {
   materializeNativeRuntimeSkills,
+  remoteSkillNameFormatter,
   type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
 import { redactSensitiveText } from "../../redaction.js";
 import type { NativeRunTrace } from "./native-run-trace.js";
 import { isSandboxDiskFullText, remoteStagingFailure } from "./remote-runner-disk-reserve.js";
+import { deliverSkillPackages, type RemoteSkillDelivery } from "./remote-skill-delivery.js";
 
 type StageAsset = {
   sourcePath: string;
@@ -32,6 +34,8 @@ type LaunchAssetsInput = {
     source: NativeRuntimeContextSnapshot;
     target: NativeRuntimeContextSnapshot;
     filesystemRoot: string;
+    skillDelivery?: RemoteSkillDelivery;
+    deferredSkills?: boolean;
   } | null;
   caBundleMapping: { sourcePath: string; targetPath: string } | null;
   stageFile: (input: StageAsset) => Promise<void>;
@@ -318,7 +322,7 @@ for (const name of ["auth.json", "config.toml"]) {
 }
 `;
 
-const clearRemoteCodexSkills = `${validateRemoteCodexHome}
+const resetSkills = `
 const skills = path.join(current, "skills");
 function unseal(directory) {
   const stat = fs.lstatSync(directory);
@@ -337,6 +341,63 @@ if (fs.lstatSync(skills, { throwIfNoEntry: false })) {
 // mode. Create the private discovery root before their mkdir/extract step.
 fs.mkdirSync(skills, { mode: 0o700 });
 fs.chmodSync(skills, 0o700);
+`;
+const clearRemoteCodexSkills = validateRemoteCodexHome + resetSkills;
+
+// The discovery directory is writable by Codex. Keep it separate from the
+// Runner's sealed packages. An unchanged assignment needs no enumeration,
+// transfer or copy. A changed assignment replaces the entire discovery set.
+const projectInstalledSkills = `${validateRemoteCodexHome}
+const root = path.join(current, "skills");
+const context = path.resolve(process.argv[3]);
+if (fs.realpathSync(context) !== path.join(fs.realpathSync(workspace), path.relative(workspace, context))) throw Error("unsafe_context");
+const receipt = path.join(context, ".codex-skills");
+const assignments = JSON.parse(fs.readFileSync(0, "utf8"));
+function signature() {
+  const stat = fs.lstatSync(root, { throwIfNoEntry: false });
+  if (!stat || !stat.isDirectory()) return null;
+  const selected = [];
+  for (const [name, digest] of assignments) {
+    const folder = path.join(root, name);
+    if (fs.realpathSync(folder) !== folder) return null;
+    const entry = fs.lstatSync(path.join(folder, "SKILL.md"));
+    if (!entry.isFile() || (entry.mode & 0o222)) return null;
+    selected.push([name, digest, entry.ino]);
+  }
+  return JSON.stringify([stat.ino, stat.ctimeMs, selected]);
+}
+const previous = fs.lstatSync(receipt, { throwIfNoEntry: false });
+if (previous) {
+  if (!previous.isFile() || previous.nlink !== 1) throw Error("unsafe_assignment_receipt");
+  try {
+    const expected = signature();
+    if (expected && previous.size === Buffer.byteLength(expected) && fs.readFileSync(receipt, "utf8") === expected) process.exit(0);
+  } catch { /* Disposable discovery root or entrypoint was removed. */ }
+  fs.unlinkSync(receipt);
+}
+${resetSkills}
+for (const [index, [name, digest]] of assignments.entries()) {
+  const src = path.join(context, "skills", index + "-" + digest.slice(0,12));
+  if (fs.realpathSync(src) !== path.join(fs.realpathSync(context), "skills", path.basename(src))) throw Error("unsafe_skill_source");
+  const dest = path.join(root, name);
+  fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
+  fs.cpSync(src, dest, { recursive: true, mode: fs.constants.COPYFILE_FICLONE, filter(file) {
+    const st = fs.lstatSync(file);
+    if (!st.isDirectory() && (!st.isFile() || st.nlink !== 1)) throw Error("unsafe_skill_source");
+    return true;
+  }});
+  const entry = path.join(dest, "SKILL.md");
+  const text = fs.readFileSync(entry, "utf8"), aligned = formatName(text, name);
+  if (aligned !== text) {
+    fs.chmodSync(entry, 0o600);
+    fs.writeFileSync(entry, aligned);
+    fs.chmodSync(entry, 0o444);
+  }
+  fs.chmodSync(dest, 0o555);
+}
+const completed = signature();
+if (!completed) throw Error("invalid_skill_assignment");
+fs.writeFileSync(receipt, completed, { flag: "wx", mode: 0o400 });
 `;
 
 const prepareRemoteCodexRecoveryHome = `${validateRemoteCodexHome}
@@ -614,6 +675,8 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
     }
     return;
   }
+  const delivery = input.runtimeContext?.skillDelivery;
+  const usePackages = Boolean(delivery?.packages.size);
   const stageRuntimeContext = async () => {
     const context = input.runtimeContext;
     if (!context) return;
@@ -623,12 +686,13 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
         targetPath: context.target.instructions.bundle.rootPath,
         mode: 0o555,
       });
-      const retained = await retainedSkillDigests(input, context);
+      if (delivery) await deliverSkillPackages(delivery, context.filesystemRoot, input.runner, input.stageFile);
+      const retained = usePackages ? [] : await retainedSkillDigests(input, context);
       await runWithConcurrency(
         context.source.skills,
         allowConcurrent ? RUNTIME_CONTEXT_STAGE_CONCURRENCY : 1,
         async (skill, index) => {
-          if (retained[index] === skill.bundle.digest) return;
+          if (delivery?.packages.has(index) || retained[index] === skill.bundle.digest) return;
           await input.stageDirectory({
             sourcePath: skill.bundle.rootPath,
             targetPath: context.target.skills[index]!.bundle.rootPath,
@@ -654,7 +718,10 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
     };
   })();
   const verifyCodexSkills = async () => {
-    if (!codexSkillsContext) return;
+    if (!codexSkillsContext || usePackages) return;
+    if (input.runtimeContext?.deferredSkills) {
+      await materializeNativeRuntimeSkills(input.runtimeContext.source, codexSkillsContext.sourcePath);
+    }
     await measure("stage.asset.codex_skills.verify", () =>
       assertSelectedSkillsTree(
         codexSkillsContext.sourcePath,
@@ -665,7 +732,8 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
     if (!codexSkillsContext) return;
     const cleared = await input.runner.execute({
       command: "node",
-      args: ["-e", clearRemoteCodexSkills, codexSkillsContext.targetPath, codexSkillsContext.workspaceRoot],
+      args: ["-e", usePackages ? validateRemoteCodexHome : clearRemoteCodexSkills,
+        codexSkillsContext.targetPath, codexSkillsContext.workspaceRoot],
       bypassSession: true,
       timeoutMs: 10_000,
     });
@@ -688,6 +756,17 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
     const context = input.runtimeContext;
     if (!context || context.source.skills.length === 0) {
       await uploadCodexSkills();
+      return;
+    }
+    if (usePackages) {
+      const format = remoteSkillNameFormatter(context.target, codexSkillsContext.targetPath);
+      const projected = await input.runner.execute({
+        command: "node", args: ["-e", `const formatName = ${format};\n${projectInstalledSkills}`,
+          codexSkillsContext.targetPath, codexSkillsContext.workspaceRoot, posix.join(context.filesystemRoot, "context")],
+        stdin: JSON.stringify(context.target.skills.map(skill => [skill.runtimeName, skill.bundle.digest])),
+        bypassSession: true, timeoutMs: 30_000,
+      });
+      if (projected.exitCode !== 0 || projected.timedOut) throw remoteCodexCommandFailure("runner_skill_assignment_failed", projected);
       return;
     }
     const mirrorable: Array<{ runtimeName: string; sourceRemotePath: string; files: ApprovedMirrorFile[]; skillMdBase64?: string }> = [];
