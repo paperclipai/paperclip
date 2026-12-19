@@ -3634,6 +3634,7 @@ describe("agent issue mutation checkout ownership", () => {
       mockIssueService.removeComment.mockResolvedValue({ id: "comment-handoff" });
       mockResolveActorSourceTrustForIssue
         .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce(undefined)
         .mockRejectedValueOnce(new Error("source trust lookup failed"));
 
       const res = await request(createApp({ ...ownerActor(), source: "agent_jwt" }))
