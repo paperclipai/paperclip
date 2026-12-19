@@ -397,6 +397,7 @@ export async function assertCodexCredentialsLaunchable(input: {
   companyId: string;
   configuredCodexHome: string | null;
   configuredApiKey: string | null;
+  configuredEnv?: Record<string, unknown> | null;
   effectiveCodexHome: string;
   target: MaybeResolvedExecutionTarget;
   cwd: string;
@@ -408,6 +409,7 @@ export async function assertCodexCredentialsLaunchable(input: {
     companyId: input.companyId,
     configuredCodexHome: input.configuredCodexHome,
     configuredApiKey: input.configuredApiKey,
+    configuredEnv: input.configuredEnv,
   });
   if (!credentialReadiness.managed || credentialReadiness.ready) return;
 
@@ -766,6 +768,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     companyId: agent.companyId,
     configuredCodexHome,
     configuredApiKey: configuredOpenAiApiKey,
+    configuredEnv: envConfig,
     effectiveCodexHome,
     target: executionTarget,
     cwd,
