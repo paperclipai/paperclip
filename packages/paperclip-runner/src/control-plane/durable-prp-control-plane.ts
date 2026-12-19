@@ -109,6 +109,10 @@ export function isRunnerRecoveryMaintenanceCommand(type: string): boolean {
   return ["session.snapshot", "session.goal.get", "runner.drain", "runner.suspend", "runner.shutdown", "turn.stop"].includes(type);
 }
 const orderIndependentResultTypes = new Set(["session.snapshot", "session.goal.get", "runner.drain", "semantic_tool.result"]);
+// A confirmed cancellation receipt cannot change what earlier events meant, so
+// it may close the command ahead of a slow commit and release the next queued
+// command. Failed, rejected and indeterminate outcomes stay ordered.
+const completedResultAheadTypes = new Set(["turn.interrupt", "turn.stop"]);
 const attachBurstCoalescibleEventTypes = new Set([
   "session.started",
   "session.resumed",
@@ -120,10 +124,11 @@ function isQuiesceWarmAttachSnapshot(command: DurableRecoveryCoreCommand | undef
   return command !== undefined && command.type === "session.snapshot" && command.payload.quiesceForWarmAttach === true;
 }
 function answersAheadOfEvents(command: DurableRecoveryCoreCommand | undefined, result: unknown): boolean {
-  if (command === undefined || command.status !== "pending" || !orderIndependentResultTypes.has(command.type)) return false;
+  if (command === undefined || command.status !== "pending") return false;
   if (isQuiesceWarmAttachSnapshot(command)) return false;
   const status = isRecord(result) ? result.status : undefined;
-  return status === "completed" || status === "rejected";
+  if (orderIndependentResultTypes.has(command.type)) return status === "completed" || status === "rejected";
+  return completedResultAheadTypes.has(command.type) && status === "completed";
 }
 
 function isDeferredQuiesceSnapshotResult(command: DurableRecoveryCoreCommand | undefined): boolean {

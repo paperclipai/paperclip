@@ -2804,6 +2804,101 @@ it("keeps a failed command result behind the events the Runner sent before it", 
   }
 }, 30_000);
 
+for (const type of ["turn.interrupt", "turn.stop"]) {
+  it(`answers a completed ${type} receipt ahead of a held event commit`, async () => {
+    const root = mkdtempSync(resolve(tmpdir(), `runner-${type.replace(".", "-")}-ahead-`));
+    let release!: () => void;
+    const barrier = new Promise<void>(resolveCommit => { release = resolveCommit; });
+    const commits = vi.fn(async () => barrier);
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity,
+      expectedRunnerVersion, expectedRunnerDigest, onCommittedEvent: commits });
+    const cancel = core.queueCommand(type, {}, `command_${type.replace(".", "_")}`);
+    const drain = core.queueCommand("runner.drain", {}, "command_drain_after_cancel");
+    const suspend = core.queueCommand("runner.suspend", {}, "command_suspend_after_cancel");
+    try {
+      await core.start();
+      const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+      const pending = (client.welcome.payload as { pendingCommands: Array<{ commandId: string }> }).pendingCommands;
+      expect(pending.map(command => command.commandId)).toContain(cancel.commandId);
+      sendSecure(client, ordinaryOutput(1));
+      await vi.waitFor(() => expect(commits).toHaveBeenCalledTimes(1));
+      sendSecure(client, commandResultFrame(client, cancel));
+      sendSecure(client, commandResultFrame(client, drain, { status: "completed", retainedEventsDrained: false }));
+      sendSecure(client, commandResultFrame(client, suspend));
+      await vi.waitFor(() => expect(core.commandOutcome(cancel.commandId)?.status).toBe("completed"), { timeout: 10_000 });
+      expect(core.commandOutcome(drain.commandId)?.status).toBe("completed");
+      expect(core.commandOutcome(suspend.commandId)?.status ?? "pending").toBe("pending");
+      expect(core.store.state.ackedSourceSeq).toBe(0);
+      release();
+      await vi.waitFor(() => expect(core.commandOutcome(suspend.commandId)?.status).toBe("completed"), { timeout: 10_000 });
+      expect(core.store.state.ackedSourceSeq).toBe(1);
+      client.socket.destroy();
+    } finally {
+      release();
+      await core.stop();
+      await core.drainPendingConnectionProcessing();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it.each(["failed", "rejected", "indeterminate"] as const)(
+    `keeps a %s ${type} result behind a held event commit`,
+    async status => {
+      const root = mkdtempSync(resolve(tmpdir(), `runner-${type.replace(".", "-")}-${status}-ordered-`));
+      let release!: () => void;
+      const barrier = new Promise<void>(resolveCommit => { release = resolveCommit; });
+      const commits = vi.fn(async () => barrier);
+      const core = new DurablePrpControlPlane({ stateDirectory: root, identity,
+        expectedRunnerVersion, expectedRunnerDigest, onCommittedEvent: commits });
+      const cancel = core.queueCommand(type, {}, `command_${type.replace(".", "_")}_${status}`);
+      try {
+        await core.start();
+        const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+        sendSecure(client, ordinaryOutput(1));
+        await vi.waitFor(() => expect(commits).toHaveBeenCalledTimes(1));
+        const detail = status === "indeterminate" ? { code: "execution_indeterminate" } : { code: "command_execution_failed" };
+        sendSecure(client, commandResultFrame(client, cancel, detail, status));
+        await new Promise(resolveDelay => setTimeout(resolveDelay, 500));
+        expect(core.commandOutcome(cancel.commandId)?.status ?? "pending").toBe("pending");
+        release();
+        await vi.waitFor(() => expect(core.commandOutcome(cancel.commandId)?.status).toBe(status), { timeout: 10_000 });
+        client.socket.destroy();
+      } finally {
+        release();
+        await core.stop();
+        await core.drainPendingConnectionProcessing();
+        rmSync(root, { recursive: true, force: true });
+      }
+    }, 30_000);
+}
+
+it("keeps a completed turn.start result behind a held event commit", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-turn-start-ordered-"));
+  let release!: () => void;
+  const barrier = new Promise<void>(resolveCommit => { release = resolveCommit; });
+  const commits = vi.fn(async () => barrier);
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity,
+    expectedRunnerVersion, expectedRunnerDigest, onCommittedEvent: commits });
+  const turn = core.queueCommand("turn.start", { text: "ordered work" }, "command_turn_start_ordered");
+  try {
+    await core.start();
+    const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    sendSecure(client, ordinaryOutput(1));
+    await vi.waitFor(() => expect(commits).toHaveBeenCalledTimes(1));
+    sendSecure(client, commandResultFrame(client, turn));
+    await new Promise(resolveDelay => setTimeout(resolveDelay, 500));
+    expect(core.commandOutcome(turn.commandId)?.status ?? "pending").toBe("pending");
+    release();
+    await vi.waitFor(() => expect(core.commandOutcome(turn.commandId)?.status).toBe("completed"), { timeout: 10_000 });
+    client.socket.destroy();
+  } finally {
+    release();
+    await core.stop();
+    await core.drainPendingConnectionProcessing();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
 function staleToolResult(core: DurablePrpControlPlane) {
   return core.queueCommand("semantic_tool.result", { callId: "call-earlier-generation", operationId: "get_task_context",
     sourceEventId: "tool-input-earlier-generation", sourceEventType: "semantic_tool.input", inputDigest: "digest",
