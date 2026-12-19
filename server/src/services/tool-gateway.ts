@@ -4574,6 +4574,35 @@ export function createToolGatewayService(
             if (actingUserId) {
               activeMemberRolesByUserId.set(actingUserId, membershipRows[0]?.role ?? null);
             }
+            if (delegatedRows && delegatedRows.length > 0) {
+              const missingDelegatedUserIds = [
+                ...new Set(
+                  delegatedRows
+                    .map((row) => row.grant.subjectUserId)
+                    .filter((id): id is string => Boolean(id) && !activeMemberRolesByUserId.has(id!)),
+                ),
+              ];
+              if (missingDelegatedUserIds.length > 0) {
+                const delegatedMemberships = await db
+                  .select({
+                    principalId: companyMemberships.principalId,
+                    role: companyMemberships.membershipRole,
+                  })
+                  .from(companyMemberships)
+                  .where(and(
+                    eq(companyMemberships.companyId, session.companyId),
+                    eq(companyMemberships.principalType, "user"),
+                    inArray(companyMemberships.principalId, missingDelegatedUserIds),
+                    eq(companyMemberships.status, "active"),
+                  ));
+                for (const id of missingDelegatedUserIds) {
+                  activeMemberRolesByUserId.set(id, null);
+                }
+                for (const member of delegatedMemberships) {
+                  activeMemberRolesByUserId.set(member.principalId, member.role ?? "member");
+                }
+              }
+            }
             batchContext = {
               pluginCatalog,
               run: runRow,
@@ -6755,19 +6784,26 @@ export function createToolGatewayService(
       }
       userGrant = delegated[0]?.grant;
       if (userGrant?.subjectUserId) {
-        const [membership] = await db
-          .select({ id: companyMemberships.id })
-          .from(companyMemberships)
-          .where(
-            and(
-              eq(companyMemberships.companyId, connection.companyId),
-              eq(companyMemberships.principalType, "user"),
-              eq(companyMemberships.principalId, userGrant.subjectUserId),
-              eq(companyMemberships.status, "active"),
-            ),
-          )
-          .limit(1);
-        if (!membership) {
+        let hasActiveOwnerMembership: boolean;
+        if (batchContext && batchContext.activeMemberRolesByUserId.has(userGrant.subjectUserId)) {
+          hasActiveOwnerMembership = batchContext.activeMemberRolesByUserId.get(userGrant.subjectUserId) !== null;
+        } else {
+          const [membership] = await db
+            .select({ id: companyMemberships.id })
+            .from(companyMemberships)
+            .where(
+              and(
+                eq(companyMemberships.companyId, connection.companyId),
+                eq(companyMemberships.principalType, "user"),
+                eq(companyMemberships.principalId, userGrant.subjectUserId),
+                eq(companyMemberships.status, "active"),
+              ),
+            )
+            .limit(1);
+          hasActiveOwnerMembership = Boolean(membership);
+          batchContext?.activeMemberRolesByUserId.set(userGrant.subjectUserId, membership ? "member" : null);
+        }
+        if (!hasActiveOwnerMembership) {
           throw new ToolGatewayHttpError(
             403,
             "The delegated personal grant owner is not an active company member",

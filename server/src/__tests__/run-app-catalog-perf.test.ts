@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   companyMemberships,
+  connectionGrantDelegations,
   connectionGrantMembers,
   connectionGrants,
   createDb,
@@ -19,7 +20,7 @@ import { createToolGatewayService } from "../services/tool-gateway.js";
 import { runAppCatalog } from "../services/native-runtime/run-app-catalog.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { captureClientQueries } from "./helpers/query-plan.js";
-import { createListingFixture } from "./helpers/tool-gateway-listing-fixture.js";
+import { createListingFixture, recordingDb } from "./helpers/tool-gateway-listing-fixture.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 
@@ -193,9 +194,10 @@ describe.skipIf(!support.supported)("runAppCatalog direct-tool batching and quer
       })),
     );
 
-    const gateway = createToolGatewayService(db);
+    const recorded = recordingDb(db);
+    const gateway = createToolGatewayService(recorded.db);
     const binding = { companyId, agentId, runId: f.run.id, issueId: f.issue.id };
-    const catalog = runAppCatalog(db, gateway, binding);
+    const catalog = runAppCatalog(recorded.db, gateway, binding);
 
     const { result, queries } = await captureClientQueries(db, () =>
       catalog.select(
@@ -234,20 +236,66 @@ describe.skipIf(!support.supported)("runAppCatalog direct-tool batching and quer
     expect(splitPartQueries).toHaveLength(0);
 
     await db.execute(sql`analyze tool_catalog_entries`);
-    const samplePrefix = allConnections[0]!.id.slice(0, 8).toLowerCase();
-    const explainRows = await db.execute<{ "QUERY PLAN": unknown }>(sql`
-      explain (analyze, format json)
-      select id from tool_catalog_entries
-      where company_id = ${companyId}
-        and entry_kind = 'tool'
-        and status = 'active'
-        and quarantined_at is null
-        and connection_id >= ${`${samplePrefix}-0000-0000-0000-000000000000`}::uuid
-        and connection_id <= ${`${samplePrefix}-ffff-ffff-ffff-ffffffffffff`}::uuid
-    `);
+    const catalogIndex = recorded.statements.findIndex(
+      (stmt) =>
+        stmt.includes('"input_schema"') &&
+        stmt.includes('order by "tool_connections"."name", "tool_catalog_entries"."name"'),
+    );
+    expect(catalogIndex).toBeGreaterThanOrEqual(0);
+    const catalogSql = recorded.statements[catalogIndex]!;
+    const catalogParams = recorded.statementParams[catalogIndex]!;
+    expect(catalogSql).toContain('"tool_catalog_entries"."connection_id" >=');
+    expect(catalogSql).toContain('"tool_catalog_entries"."connection_id" <=');
+    expect(catalogSql).not.toContain("split_part(");
+    const explainRows = await db.$client.unsafe(
+      `explain (analyze, format json) ${catalogSql}`,
+      catalogParams as never[],
+    );
     const planText = JSON.stringify(explainRows);
-    expect(planText).toContain("Index Scan");
-    expect(planText).not.toContain("Seq Scan");
+    expect(planText).toMatch(/Index Scan|Bitmap Index Scan/);
+    expect(planText).toContain("connection_id >=");
+    expect(planText).toContain("connection_id <=");
+
+    const userGrants = await db
+      .select()
+      .from(connectionGrants)
+      .where(eq(connectionGrants.companyId, companyId))
+      .then((rows) => rows.filter((row) => row.kind === "user"));
+    await db.insert(connectionGrantDelegations).values(
+      userGrants.map((grant) => ({
+        companyId,
+        grantId: grant.id,
+        agentId,
+        createdByUserId: userId,
+      })),
+    );
+    await db
+      .update(heartbeatRuns)
+      .set({ responsibleUserId: null, invocationSource: "automation" })
+      .where(eq(heartbeatRuns.id, f.run.id));
+    const delegatedCatalog = runAppCatalog(db, gateway, binding);
+    const { result: delegatedResult, queries: delegatedQueries } = await captureClientQueries(db, () =>
+      delegatedCatalog.select(
+        {
+          toolCatalog: {
+            maxOperations: 200,
+            maxBytes: 512 * 1024,
+          },
+        },
+        [],
+      ),
+    );
+    expect(delegatedResult.definitions).toHaveLength(120);
+    const delegatedMembershipReads = delegatedQueries.filter((q) =>
+      q.query.includes('from "company_memberships"'),
+    );
+    expect(delegatedMembershipReads).toHaveLength(1);
+    delegatedCatalog.close();
+
+    await db
+      .update(heartbeatRuns)
+      .set({ responsibleUserId: userId, invocationSource: "assignment" })
+      .where(eq(heartbeatRuns.id, f.run.id));
 
     const restrictedOrgConn = allConnections[0]!;
     const [restrictedOrgGrant] = await db
