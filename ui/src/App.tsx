@@ -1,3 +1,4 @@
+import { TranscriptEntryFocusProvider } from "@/components/task-chat/TranscriptEntryFocus";
 import { AnnouncementVisitProvider } from "./context/AnnouncementVisitContext";
 import { useCoordinatorWorkspaceEnabled } from "./hooks/useCoordinatorWorkspaceEnabled";
 import { AgentChats } from "./pages/AgentChats";
@@ -23,9 +24,10 @@ import {
 } from "./components/UnprefixedExecutionWorkspaceRedirect";
 import { useHiddenSettings } from "./hooks/useHiddenSettings";
 import { OnboardingWizardVariant } from "./components/OnboardingWizardVariant";
+import { PluginAppShellOverlays } from "./components/PluginAppShellOverlays";
+import { healthApi } from "./api/health";
 import { CloudAccessGate } from "./components/CloudAccessGate";
 import { ConnectionStatusBanner } from "./components/ConnectionStatusBanner";
-import { PageLoadTracker } from "./components/PageLoadTracker";
 import { ShellConfigurationGate } from "./components/ShellConfigurationGate";
 import { PaperclipLoading } from "./components/AnimatedPaperclipIcon";
 import { QueryErrorState } from "./components/QueryView";
@@ -51,6 +53,7 @@ import { useCloudInstance } from "./hooks/useCloudInstance";
 import { useStreamlinedUiEnabled } from "./hooks/useStreamlinedUiEnabled";
 import { cloudStackCreateUrl } from "./lib/cloudLinks";
 import { navigateTopLevel } from "@/lib/browserNavigation";
+import { preloadRouteChunkForPathname } from "./lib/route-chunk-preload";
 
 const AuthPage = lazy(() => import("./pages/Auth").then((module) => ({ default: module.AuthPage })));
 const BoardClaimPage = lazy(() => import("./pages/BoardClaim").then((module) => ({ default: module.BoardClaimPage })));
@@ -70,7 +73,10 @@ let issueDetailLoad: Promise<{ default: typeof import("./pages/IssueDetail").Iss
 const loadIssueDetail = () =>
   (issueDetailLoad ??= import("./pages/IssueDetail").then((module) => ({ default: module.IssueDetail })));
 const IssueDetail = lazy(loadIssueDetail);
-const AgentChat = lazy(() => import("./pages/AgentChat").then((module) => ({ default: module.AgentChat })));
+let agentChatLoad: Promise<{ default: typeof import("./pages/AgentChat").AgentChat }> | undefined;
+const loadAgentChat = () =>
+  (agentChatLoad ??= import("./pages/AgentChat").then((module) => ({ default: module.AgentChat })));
+const AgentChat = lazy(loadAgentChat);
 const IssueChatLongThreadPerf = lazy(() => import("./pages/IssueChatLongThreadPerf").then((module) => ({ default: module.IssueChatLongThreadPerf })));
 const loadInbox = () => import("./pages/Inbox").then((module) => ({ default: module.Inbox }));
 const Inbox = lazy(loadInbox);
@@ -797,6 +803,20 @@ function NoCompaniesStartPage() {
   );
 }
 
+function AppSessionOverlays() {
+  const healthQuery = useQuery({
+    queryKey: queryKeys.health,
+    queryFn: () => healthApi.get(),
+    enabled: false,
+  });
+  return (
+    <PluginAppShellOverlays
+      scope="session"
+      localTrusted={healthQuery.data?.deploymentMode === "local_trusted"}
+    />
+  );
+}
+
 export function App() {
   const { pathname, search } = useLocation();
   const queryClient = useContext(QueryClientContext);
@@ -825,10 +845,7 @@ export function App() {
     userId,
   ]);
   useEffect(() => {
-    // Download the requested collection while access/company checks run. Detail
-    // code is already prefetched by row intent; don't compete with the cold list.
-    if (/^\/[^/]+\/inbox(?:\/|$)/.test(pathname)) void loadInbox().catch(() => undefined);
-    else if (/^\/[^/]+\/(issues|tasks)\/?$/.test(pathname)) void loadIssues().catch(() => undefined);
+    preloadRouteChunkForPathname(pathname, { loadInbox, loadIssues, loadAgentChat });
   }, [pathname]);
   useEffect(() => {
     // Start the Mine snapshot request as soon as company + identity resolve,
@@ -887,7 +904,7 @@ export function App() {
         <Route path="ux-lab/cross-issue-collaboration" element={<CrossIssueCollaborationUxLab />} />
 
         <Route element={<CloudAccessGate />}>
-          <Route element={<ShellConfigurationGate loaded={streamlinedUiLoaded} allowPendingTaskDetail={classicStreamlinedUiLoaded && !coordinatorWorkspaceLoaded} />}>
+          <Route element={<ShellConfigurationGate loaded={streamlinedUiLoaded} allowPendingTaskDetail={classicStreamlinedUiLoaded && !coordinatorWorkspaceLoaded} allowPendingAgentChatReveal={classicStreamlinedUiLoaded && classicStreamlinedUiEnabled} />}>
           <Route index element={<CompanyRootRedirect />} />
           <Route path="onboarding" element={<OnboardingRoutePage />} />
           <Route path="instance" element={<LegacySettingsRedirect />} />
@@ -970,9 +987,11 @@ export function App() {
   return (
     <AnnouncementVisitProvider userId={userId}>
       <ConnectionStatusBanner />
-      <PageLoadTracker routes={routeTree} />
-      <Suspense fallback={<PaperclipLoading />}><Routes>{routeTree}</Routes></Suspense>
+      <TranscriptEntryFocusProvider pathname={pathname}>
+        <Suspense fallback={<PaperclipLoading />}><Routes>{routeTree}</Routes></Suspense>
+      </TranscriptEntryFocusProvider>
       <OnboardingWizardVariant />
+      {queryClient ? <AppSessionOverlays /> : null}
     </AnnouncementVisitProvider>
   );
 }

@@ -2,7 +2,7 @@
 
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
+import { focusManager, QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CompactIssue, IssueSummary } from "@paperclipai/shared";
 import type { LiveRunForIssue } from "@/api/heartbeats";
@@ -67,7 +67,6 @@ vi.mock("@/hooks/useSharedPolling", () => ({
   usePublishSharedQueryData: () => {},
 }));
 vi.mock("@/plugins/slots", () => ({ PluginSlotOutlet: () => null }));
-vi.mock("@/components/SmokeLabDashboardCard", () => ({ SmokeLabDashboardCard: () => null }));
 vi.mock("@/components/ActivityCharts", () => ({
   ChartCard: ({ children }: { children: ReactNode }) => <div>{children}</div>,
   RunActivityChart: () => null,
@@ -606,5 +605,71 @@ describe("Dashboard and ActiveAgentsPanel waterfall elimination", () => {
 
     expect(container.textContent).toContain("Agents (rerendered)");
     expect(idReads).toBe(readsAfterInitialRender);
+  });
+
+  it("does not duplicate dashboard summary or activity fetches across remount while fresh or window focus once stale", async () => {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const controlFetch = vi.fn().mockResolvedValue("ok");
+    api.dashboardSummary.mockResolvedValue(makeDashboardSummary());
+    api.listActivity.mockResolvedValue([]);
+    api.liveRuns.mockResolvedValue([]);
+
+    function FocusControlQuery() {
+      useQuery({
+        queryKey: ["dashboard-focus-control"],
+        queryFn: controlFetch,
+        staleTime: 30_000,
+      });
+      return null;
+    }
+
+    try {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <Dashboard />
+            <FocusControlQuery />
+          </QueryClientProvider>,
+        );
+      });
+
+      await vi.waitFor(() => {
+        expect(client.getQueryData(queryKeys.dashboard(COMPANY_ID))).toBeDefined();
+        expect(client.getQueryData([...queryKeys.activity(COMPANY_ID), { limit: 10 }])).toBeDefined();
+        expect(client.getQueryData(["dashboard-focus-control"])).toBe("ok");
+      });
+      expect(api.dashboardSummary).toHaveBeenCalledTimes(1);
+      expect(api.listActivity).toHaveBeenCalledTimes(1);
+      expect(controlFetch).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        root.render(<QueryClientProvider client={client}><div /></QueryClientProvider>);
+      });
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <Dashboard />
+            <FocusControlQuery />
+          </QueryClientProvider>,
+        );
+      });
+      expect(api.dashboardSummary).toHaveBeenCalledTimes(1);
+      expect(api.listActivity).toHaveBeenCalledTimes(1);
+
+      now += 31_000;
+      await act(async () => {
+        focusManager.setFocused(false);
+        focusManager.setFocused(true);
+      });
+
+      await vi.waitFor(() => {
+        expect(controlFetch).toHaveBeenCalledTimes(2);
+      });
+      expect(api.dashboardSummary).toHaveBeenCalledTimes(1);
+      expect(api.listActivity).toHaveBeenCalledTimes(1);
+    } finally {
+      focusManager.setFocused(undefined);
+    }
   });
 });

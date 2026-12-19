@@ -1,7 +1,7 @@
 import { useState, type CSSProperties } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, userEvent, within } from "storybook/test";
-import type { IssueThreadInteraction, IssueWorkMode } from "@paperclipai/shared";
+import { ONBOARDING_WELCOME_CHOICE_KEY_PREFIX, type IssueThreadInteraction, type IssueWorkMode } from "@paperclipai/shared";
 import { ChevronLeft, Ellipsis } from "lucide-react";
 import { MobileBottomNav } from "@/components/MobileBottomNav";
 import { TaskChatComposer } from "@/components/task-chat/TaskChatComposer";
@@ -170,6 +170,22 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const AskUserQuestions: Story = {};
+export const OnboardingStartingPoint: Story = {
+  args: {
+    interaction: {
+      ...pendingAskUserQuestionsInteraction,
+      id: "interaction-onboarding-starting-point",
+      idempotencyKey: `${ONBOARDING_WELCOME_CHOICE_KEY_PREFIX}${pendingAskUserQuestionsInteraction.issueId}`,
+      title: "Choose a starting point",
+    },
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const interview = canvas.getByRole("radio", { name: "Interview me about my goals Recommended" });
+    await expect(within(interview).getByText("Recommended", { exact: true })).toBeVisible();
+    await expect(canvas.getAllByText("Recommended", { exact: true })).toHaveLength(1);
+  },
+};
 export const AskUserQuestionsAndSend: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);

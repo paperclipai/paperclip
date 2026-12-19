@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import { workspaceOperations } from "@paperclipai/db";
 import type { WorkspaceOperation, WorkspaceOperationPhase, WorkspaceOperationStatus } from "@paperclipai/shared";
-import { asc, desc, eq, gte, inArray, isNull, lt, and } from "drizzle-orm";
+import { asc, desc, eq, gte, inArray, isNull, lt, and, sql } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
 import { conflict, notFound } from "../errors.js";
 import { redactCurrentUserText, redactCurrentUserValue } from "../log-redaction.js";
@@ -449,9 +449,9 @@ export function workspaceOperationService(db: Db) {
         executionWorkspaceId
           ? and(
               eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId),
-              eq(workspaceOperations.status, "running"),
+              sql`${workspaceOperations.status} = 'running'`,
             )
-          : eq(workspaceOperations.status, "running"),
+          : sql`${workspaceOperations.status} = 'running'`,
       );
 
     const reconciledIds: string[] = [];

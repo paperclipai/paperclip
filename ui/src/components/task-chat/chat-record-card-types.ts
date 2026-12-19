@@ -93,9 +93,11 @@ export interface ChatRecordFieldDiff {
 export interface ChatRecordBulkGroup {
   id: string;
   database: ChatRecordDatabaseRef;
+  tableHref?: string;
   createdCount: number;
   updatedCount: number;
   archivedCount: number;
+  visibleCount?: number;
   columns: ChatRecordTableColumn[];
   rows: ChatRecordTableRow[];
   totalCount: number;

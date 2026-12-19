@@ -1,12 +1,16 @@
-import { and, asc, eq, getTableColumns, inArray, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, inArray, sql, type SQL } from "drizzle-orm";
 import {
   activityLog,
   agents,
+  environmentLeases,
+  environments,
+  heartbeatRunEvents,
   heartbeatRuns,
   issues,
   type Db,
 } from "@paperclipai/db";
-import { sqlPositiveIntLiteral } from "../database-id-filter.js";
+import { inUuidArray, sqlPositiveIntLiteral } from "../database-id-filter.js";
+import { preparedStatement } from "./prepared-statements.js";
 
 export async function queryActivityInputFactsForIssues(
   db: Db,
@@ -134,6 +138,25 @@ export function buildRankedActivityForIssuesSubquery(
   ) as ranked`;
 }
 
+function directIssueConversationPredicateSql(isConversationExpr: SQL, issueIdTextExpr: SQL) {
+  return sql`(
+    not (${isConversationExpr})
+    or coalesce(hr2.native_issue_id::text, hr2.issue_id::text) = ${issueIdTextExpr}
+  )`;
+}
+
+function activityIssueConversationPredicateSql(isConversationExpr: SQL, issueIdTextExpr: SQL) {
+  return sql`(
+    not (${isConversationExpr})
+    or coalesce(
+      hr2.native_issue_id::text,
+      hr2.issue_id::text,
+      hr2.context_snapshot ->> 'issueId',
+      hr2.context_snapshot ->> 'taskId'
+    ) = ${issueIdTextExpr}
+  )`;
+}
+
 function buildMatchedRunsUnionSql(input: {
   companyId: string;
   issueIdUuidExpr: SQL;
@@ -142,7 +165,6 @@ function buildMatchedRunsUnionSql(input: {
   limitPerIssue?: number;
   limitClause: SQL;
   selectedFilter: SQL;
-  activitySelectedFilter: SQL;
   hasSelectedRunIds: boolean;
 }) {
   const {
@@ -153,10 +175,39 @@ function buildMatchedRunsUnionSql(input: {
     limitPerIssue,
     limitClause,
     selectedFilter,
-    activitySelectedFilter,
     hasSelectedRunIds,
   } = input;
-  if (limitPerIssue !== undefined && !hasSelectedRunIds) {
+  const directConversationPredicate = directIssueConversationPredicateSql(isConversationExpr, issueIdTextExpr);
+  const activityConversationPredicate = activityIssueConversationPredicateSql(isConversationExpr, issueIdTextExpr);
+  if (hasSelectedRunIds) {
+    return sql`
+      select hr2.id as run_id
+      from ${heartbeatRuns} hr2
+      inner join ${agents} ag2
+        on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
+      where hr2.company_id = ${companyId}::uuid${selectedFilter}
+        and (
+          (
+            hr2.issue_id = ${issueIdUuidExpr}
+            and ${directConversationPredicate}
+          )
+          or (
+            hr2.issue_id is distinct from ${issueIdUuidExpr}
+            and ${activityConversationPredicate}
+            and exists (
+              select 1
+              from ${activityLog} al
+              where al.company_id = ${companyId}::uuid
+                and al.run_id = hr2.id
+                and al.entity_type = 'issue'
+                and al.entity_id = ${issueIdTextExpr}
+            )
+          )
+        )
+      order by hr2.created_at desc, hr2.id desc${limitClause}
+    `;
+  }
+  if (limitPerIssue !== undefined) {
     const limitLiteral = sqlPositiveIntLiteral(limitPerIssue);
     const activityScanLimitLiteral = sqlPositiveIntLiteral(Math.max(limitPerIssue * 32, 100));
     return sql`
@@ -167,10 +218,7 @@ function buildMatchedRunsUnionSql(input: {
           on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
         where hr2.company_id = ${companyId}::uuid
           and hr2.issue_id = ${issueIdUuidExpr}
-          and (
-            not (${isConversationExpr})
-            or coalesce(hr2.native_issue_id::text, hr2.issue_id::text) = ${issueIdTextExpr}
-          )
+          and ${directConversationPredicate}
         order by hr2.created_at desc, hr2.id desc
         limit ${limitLiteral}
       ),
@@ -229,15 +277,7 @@ function buildMatchedRunsUnionSql(input: {
           inner join ${agents} ag2
             on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
           where hr2.issue_id is distinct from ${issueIdUuidExpr}
-            and (
-              not (${isConversationExpr})
-              or coalesce(
-                hr2.native_issue_id::text,
-                hr2.issue_id::text,
-                hr2.context_snapshot ->> 'issueId',
-                hr2.context_snapshot ->> 'taskId'
-              ) = ${issueIdTextExpr}
-            )
+            and ${activityConversationPredicate}
           order by hr2.created_at desc, hr2.id desc
           limit ${limitLiteral}
         )
@@ -255,11 +295,8 @@ function buildMatchedRunsUnionSql(input: {
         inner join ${agents} ag2
           on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
         where hr2.company_id = ${companyId}::uuid
-          and hr2.issue_id = ${issueIdUuidExpr}${selectedFilter}
-          and (
-            not (${isConversationExpr})
-            or coalesce(hr2.native_issue_id::text, hr2.issue_id::text) = ${issueIdTextExpr}
-          )
+          and hr2.issue_id = ${issueIdUuidExpr}
+          and ${directConversationPredicate}
         order by hr2.created_at desc, hr2.id desc${limitClause}
       )
       union
@@ -271,22 +308,14 @@ function buildMatchedRunsUnionSql(input: {
           where al.company_id = ${companyId}::uuid
             and al.entity_type = 'issue'
             and al.entity_id = ${issueIdTextExpr}
-            and al.run_id is not null${activitySelectedFilter}
+            and al.run_id is not null
         ) al_runs
         inner join ${heartbeatRuns} hr2
           on hr2.id = al_runs.run_id and hr2.company_id = ${companyId}::uuid
         inner join ${agents} ag2
           on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
-        where hr2.issue_id is distinct from ${issueIdUuidExpr}${selectedFilter}
-          and (
-            not (${isConversationExpr})
-            or coalesce(
-              hr2.native_issue_id::text,
-              hr2.issue_id::text,
-              hr2.context_snapshot ->> 'issueId',
-              hr2.context_snapshot ->> 'taskId'
-            ) = ${issueIdTextExpr}
-          )
+        where hr2.issue_id is distinct from ${issueIdUuidExpr}
+          and ${activityConversationPredicate}
         order by hr2.created_at desc, hr2.id desc${limitClause}
       )
     ) combined_runs
@@ -301,19 +330,16 @@ export function buildMatchedRunsForIssuesSubquery(input: {
   conversationIssueIds?: ReadonlySet<string>;
   selectedRunIds?: readonly string[];
 }) {
-  const { companyId, validIssueIds, conversationIssueIds, selectedRunIds } = input;
-  const hasSelectedRunIds = Boolean(selectedRunIds && selectedRunIds.length > 0);
+  const { companyId, validIssueIds, conversationIssueIds } = input;
+  const uniqueSelectedRunIds = input.selectedRunIds ? [...new Set(input.selectedRunIds)] : undefined;
+  const hasSelectedRunIds = Boolean(uniqueSelectedRunIds && uniqueSelectedRunIds.length > 0);
   const limitClause =
     input.limitPerIssue !== undefined
       ? sql` limit ${sqlPositiveIntLiteral(input.limitPerIssue)}`
       : sql``;
   const selectedFilter =
     hasSelectedRunIds
-      ? sql` and hr2.id = any(${sql.param([...selectedRunIds!])}::uuid[])`
-      : sql``;
-  const activitySelectedFilter =
-    hasSelectedRunIds
-      ? sql` and al.run_id = any(${sql.param([...selectedRunIds!])}::uuid[])`
+      ? sql` and hr2.id = any(${sql.param(uniqueSelectedRunIds!)}::uuid[])`
       : sql``;
 
   if (validIssueIds.length === 1) {
@@ -339,7 +365,6 @@ export function buildMatchedRunsForIssuesSubquery(input: {
         limitPerIssue: input.limitPerIssue,
         limitClause,
         selectedFilter,
-        activitySelectedFilter,
         hasSelectedRunIds,
       })}) single_runs
     ) as matched_runs`;
@@ -376,8 +401,138 @@ export function buildMatchedRunsForIssuesSubquery(input: {
       limitPerIssue: input.limitPerIssue,
       limitClause,
       selectedFilter,
-      activitySelectedFilter,
       hasSelectedRunIds,
     })}) top_runs
   ) as matched_runs`;
+}
+
+function supportsPreparedStatements(db: Db): boolean {
+  return typeof db === "object" && db !== null && typeof (db as { transaction?: unknown }).transaction === "function" && "_" in db;
+}
+
+const activityLeaseColumns = {
+  id: environmentLeases.id,
+  heartbeatRunId: environmentLeases.heartbeatRunId,
+  status: environmentLeases.status,
+  leasePolicy: environmentLeases.leasePolicy,
+  provider: environmentLeases.provider,
+  providerLeaseId: environmentLeases.providerLeaseId,
+  executionWorkspaceId: environmentLeases.executionWorkspaceId,
+  failureReason: environmentLeases.failureReason,
+  cleanupStatus: environmentLeases.cleanupStatus,
+  acquiredAt: environmentLeases.acquiredAt,
+  releasedAt: environmentLeases.releasedAt,
+  workspacePath: sql<string | null>`coalesce(
+    nullif(btrim(${environmentLeases.metadata}->>'remoteCwd'), ''),
+    nullif(btrim(${environmentLeases.metadata}->>'remoteWorkspacePath'), '')
+  )`,
+};
+
+const environmentLeasesForRunsStatement = preparedStatement((db: Db) =>
+  db
+    .select({
+      lease: activityLeaseColumns,
+      environment: { id: environments.id, name: environments.name, driver: environments.driver },
+    })
+    .from(environmentLeases)
+    .innerJoin(environments, eq(environmentLeases.environmentId, environments.id))
+    .where(
+      and(
+        eq(environmentLeases.companyId, sql.placeholder("companyId")),
+        sql`${environmentLeases.heartbeatRunId} = any(${sql.placeholder("runIds")}::uuid[])`,
+      ),
+    )
+    .orderBy(desc(environmentLeases.lastUsedAt), desc(environmentLeases.createdAt), desc(environmentLeases.id))
+    .prepare("activity_environment_leases_for_runs"),
+);
+
+const retryExhaustionForRunsStatement = preparedStatement((db: Db) =>
+  db
+    .select({ runId: heartbeatRunEvents.runId, message: heartbeatRunEvents.message })
+    .from(heartbeatRunEvents)
+    .where(
+      and(
+        eq(heartbeatRunEvents.companyId, sql.placeholder("companyId")),
+        sql`${heartbeatRunEvents.runId} = any(${sql.placeholder("runIds")}::uuid[])`,
+        sql`${heartbeatRunEvents.eventType} = 'lifecycle'`,
+        sql`${heartbeatRunEvents.message} like 'Bounded retry exhausted%'`,
+      ),
+    )
+    .orderBy(asc(heartbeatRunEvents.runId), desc(heartbeatRunEvents.id))
+    .prepare("activity_retry_exhaustion_for_runs"),
+);
+
+const livenessEventStatsForRunsStatement = preparedStatement((db: Db) =>
+  db
+    .select({
+      runId: heartbeatRunEvents.runId,
+      count: sql<number>`count(*) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))::int`,
+      latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt}) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))`,
+    })
+    .from(heartbeatRunEvents)
+    .where(
+      and(
+        eq(heartbeatRunEvents.companyId, sql.placeholder("companyId")),
+        sql`${heartbeatRunEvents.runId} = any(${sql.placeholder("runIds")}::uuid[])`,
+      ),
+    )
+    .groupBy(heartbeatRunEvents.runId)
+    .prepare("activity_liveness_event_stats_for_runs"),
+);
+
+export async function queryActivityEnvironmentLeasesForRuns(db: Db, companyId: string, runIds: string[]) {
+  if (supportsPreparedStatements(db)) {
+    return await environmentLeasesForRunsStatement(db).execute({ companyId, runIds });
+  }
+  return await db
+    .select({
+      lease: activityLeaseColumns,
+      environment: { id: environments.id, name: environments.name, driver: environments.driver },
+    })
+    .from(environmentLeases)
+    .innerJoin(environments, eq(environmentLeases.environmentId, environments.id))
+    .where(and(eq(environmentLeases.companyId, companyId), inUuidArray(environmentLeases.heartbeatRunId, runIds)))
+    .orderBy(desc(environmentLeases.lastUsedAt), desc(environmentLeases.createdAt), desc(environmentLeases.id));
+}
+
+export async function queryActivityRetryExhaustionForRuns(db: Db, companyId: string, runIds: string[]) {
+  if (supportsPreparedStatements(db)) {
+    return await retryExhaustionForRunsStatement(db).execute({ companyId, runIds });
+  }
+  return await db
+    .select({ runId: heartbeatRunEvents.runId, message: heartbeatRunEvents.message })
+    .from(heartbeatRunEvents)
+    .where(
+      and(
+        eq(heartbeatRunEvents.companyId, companyId),
+        inUuidArray(heartbeatRunEvents.runId, runIds),
+        sql`${heartbeatRunEvents.eventType} = 'lifecycle'`,
+        sql`${heartbeatRunEvents.message} like 'Bounded retry exhausted%'`,
+      ),
+    )
+    .orderBy(asc(heartbeatRunEvents.runId), desc(heartbeatRunEvents.id));
+}
+
+export async function queryActivityLivenessEventStatsForRuns(
+  db: Db,
+  companyId: string,
+  runIds: string[],
+): Promise<Map<string, { count: number; latestAt: Date | null }>> {
+  if (runIds.length === 0) return new Map();
+  if (supportsPreparedStatements(db)) {
+    const rows = await livenessEventStatsForRunsStatement(db).execute({ companyId, runIds });
+    return new Map(rows.map((row) => [row.runId, { count: row.count, latestAt: row.latestAt }]));
+  }
+  const byRunId = new Map<string, { count: number; latestAt: Date | null }>();
+  for (const runId of runIds) {
+    const [stats] = await db
+      .select({
+        count: sql<number>`count(*) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))::int`,
+        latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt}) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))`,
+      })
+      .from(heartbeatRunEvents)
+      .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId)));
+    if (stats) byRunId.set(runId, stats);
+  }
+  return byRunId;
 }

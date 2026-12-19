@@ -26,6 +26,10 @@ interface DecisionResolverProps {
   initialDecision?: DecisionOutcome;
   /** Fresh, authorized terminal record owned by an enclosing detail query. */
   recordedDecision?: DecisionOutcome;
+  /** Called synchronously when the decide mutation starts, for optimistic UI. */
+  onResolving?: (optimistic?: { label?: string; outcome?: string }) => void;
+  /** Called if an optimistic decide fails so the card can roll back. */
+  onResolveFailed?: (error?: unknown) => void;
   /** Called after a decide so the parent can refresh the feed row. */
   onResolved?: () => void;
   /** A Needs You card's task link (PAP-775). Passing it renders the compact
@@ -144,7 +148,7 @@ function CompactDecision({ decision, resolveIssue, targetChanged, busy, errorMes
   );
 }
 
-export function DecisionResolver({ companyId, decisionId, originIssue, agentMap, initialDecision, recordedDecision, onResolved, leading }: DecisionResolverProps) {
+export function DecisionResolver({ companyId, decisionId, originIssue, agentMap, initialDecision, recordedDecision, onResolving, onResolveFailed, onResolved, leading }: DecisionResolverProps) {
   const queryClient = useQueryClient();
   const { selectedCompany } = useCompany();
   const prefix = selectedCompany?.issuePrefix ?? "";
@@ -252,6 +256,8 @@ export function DecisionResolver({ companyId, decisionId, originIssue, agentMap,
     mutationFn: (input: { optionId: string; inputValues: Record<string, string>; idempotencyKey?: string | null }) =>
       decisionsApi.decide(decisionId, input),
     retry: 2,
+    onMutate: () => onResolving?.({ label: "Decision submitted", outcome: "decided" }),
+    onError: (err) => onResolveFailed?.(err),
     onSuccess: (data) => {
       queryClient.setQueryData(queryKeys.decisions.detail(decisionId), data);
       invalidate();

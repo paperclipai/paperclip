@@ -1109,10 +1109,125 @@ fn codex_delegation_event_type(action: &str, status: &str) -> &'static str {
     }
 }
 
+const MAX_CODEX_SUBAGENT_METADATA: usize = 4_096;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodexSubagentMetadata {
+    pub role: Option<String>,
+    pub model: Option<String>,
+    pub summary: Option<String>,
+    pub prompt: Option<String>,
+    pub activity_summary: Option<String>,
+    pub result: Option<String>,
+    pub last_child_turn_id: Option<String>,
+    pub reasoning_item_id: Option<String>,
+    pub reasoning_summary_buffer: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_codex_subagent_metadata(
+    subagents: Option<&mut std::collections::BTreeMap<String, CodexSubagentMetadata>>,
+    child_id: &str,
+    role: Option<String>,
+    model: Option<String>,
+    summary: Option<String>,
+    prompt: Option<String>,
+    activity_summary: Option<String>,
+    result: Option<String>,
+    child_turn_id: Option<String>,
+    reset_turn_progress: bool,
+) -> CodexSubagentMetadata {
+    let existing = subagents
+        .as_deref()
+        .and_then(|map| map.get(child_id))
+        .cloned();
+    let child_turn_changed = child_turn_id
+        .as_deref()
+        .zip(
+            existing
+                .as_ref()
+                .and_then(|e| e.last_child_turn_id.as_deref()),
+        )
+        .is_some_and(|(incoming, previous)| incoming != previous);
+    let reset_turn = reset_turn_progress || child_turn_changed;
+    let merged = CodexSubagentMetadata {
+        role: role.or_else(|| existing.as_ref().and_then(|e| e.role.clone())),
+        model: model.or_else(|| existing.as_ref().and_then(|e| e.model.clone())),
+        summary: summary.or_else(|| existing.as_ref().and_then(|e| e.summary.clone())),
+        prompt: prompt.or_else(|| existing.as_ref().and_then(|e| e.prompt.clone())),
+        activity_summary: activity_summary.or_else(|| {
+            if reset_turn {
+                None
+            } else {
+                existing.as_ref().and_then(|e| e.activity_summary.clone())
+            }
+        }),
+        result: result.or_else(|| {
+            if reset_turn {
+                None
+            } else {
+                existing.as_ref().and_then(|e| e.result.clone())
+            }
+        }),
+        last_child_turn_id: child_turn_id.or_else(|| {
+            if reset_turn_progress {
+                None
+            } else {
+                existing.as_ref().and_then(|e| e.last_child_turn_id.clone())
+            }
+        }),
+        reasoning_item_id: if reset_turn {
+            None
+        } else {
+            existing.as_ref().and_then(|e| e.reasoning_item_id.clone())
+        },
+        reasoning_summary_buffer: if reset_turn {
+            String::new()
+        } else {
+            existing
+                .as_ref()
+                .map(|e| e.reasoning_summary_buffer.clone())
+                .unwrap_or_default()
+        },
+    };
+    if let Some(map) = subagents {
+        if map.contains_key(child_id) || map.len() < MAX_CODEX_SUBAGENT_METADATA {
+            map.insert(child_id.to_owned(), merged.clone());
+        }
+    }
+    merged
+}
+
+fn codex_delegation_child_payload(
+    child_id: &str,
+    status: &str,
+    meta: &CodexSubagentMetadata,
+) -> Value {
+    let mut child = json!({
+        "childId": child_id,
+        "role": meta.role,
+        "model": meta.model,
+        "status": status,
+        "summary": meta.summary,
+        "activitySummary": meta.activity_summary,
+    });
+    if let Some(prompt_value) = &meta.prompt {
+        child["prompt"] = Value::String(prompt_value.clone());
+    }
+    if !matches!(status, "running" | "waiting") {
+        if let Some(result_value) = &meta.result {
+            child["result"] = Value::String(result_value.clone());
+        }
+    }
+    child
+}
+
 fn codex_delegation_events(
     provider_item: &Value,
     item_id: &str,
     completed: bool,
+    updated: bool,
+    mut subagents: Option<&mut std::collections::BTreeMap<String, CodexSubagentMetadata>>,
 ) -> Vec<(&'static str, Value)> {
     let item_type = string(provider_item.get("type"));
     if item_type == "subAgentActivity" {
@@ -1126,7 +1241,11 @@ fn codex_delegation_events(
             string(provider_item.get("kind")),
             if completed { "completed" } else { "running" },
         );
-        let event_type = codex_delegation_event_type("spawn", child_status);
+        let event_type = if updated && child_status == "running" {
+            "delegation.updated"
+        } else {
+            codex_delegation_event_type("spawn", child_status)
+        };
         let (role, path_summary) = codex_agent_path_summary(string(provider_item.get("agentPath")));
         let prompt = optional_bounded_string(provider_item.get("prompt"), MAX_TEXT_CHARS);
         let summary = optional_bounded_string(provider_item.get("summary"), MAX_TEXT_CHARS)
@@ -1138,24 +1257,34 @@ fn codex_delegation_events(
             optional_bounded_string(provider_item.get("activitySummary"), MAX_TEXT_CHARS)
                 .or_else(|| optional_bounded_string(provider_item.get("message"), MAX_TEXT_CHARS));
         let result = optional_bounded_string(provider_item.get("result"), MAX_TEXT_CHARS);
-        let children = if agent_thread_id.is_empty() {
-            Vec::new()
+        let merged = if agent_thread_id.is_empty() {
+            None
         } else {
-            let mut child = json!({
-                "childId": delegation_id,
-                "role": role,
-                "model": model,
-                "status": child_status,
-                "summary": summary,
-                "activitySummary": activity_summary,
-            });
-            if let Some(prompt_value) = prompt {
-                child["prompt"] = Value::String(prompt_value);
-            }
-            if let Some(result_value) = result {
-                child["result"] = Value::String(result_value);
-            }
-            vec![child]
+            Some(merge_codex_subagent_metadata(
+                subagents,
+                &delegation_id,
+                role,
+                model,
+                summary,
+                prompt,
+                activity_summary,
+                result,
+                None,
+                child_status == "running" && !completed,
+            ))
+        };
+        // Codex emits both item/started and item/completed for each subAgentActivity
+        // phase (kind:"started" and kind:"completed"). Emit once per transition.
+        if (child_status == "running" && completed) || (child_status != "running" && !completed) {
+            return Vec::new();
+        }
+        let children = match merged {
+            Some(meta) => vec![codex_delegation_child_payload(
+                &delegation_id,
+                child_status,
+                &meta,
+            )],
+            None => Vec::new(),
         };
         return vec![(
             event_type,
@@ -1209,6 +1338,9 @@ fn codex_delegation_events(
         }
     }
     if child_ids.is_empty() {
+        if action == "wait" {
+            return Vec::new();
+        }
         return vec![(
             if completed {
                 "delegation.completed"
@@ -1249,20 +1381,19 @@ fn codex_delegation_events(
             });
             let result =
                 optional_bounded_string(state.and_then(|s| s.get("result")), MAX_TEXT_CHARS);
-            let mut child = json!({
-                "childId": child_id,
-                "role": role,
-                "model": model,
-                "status": child_status,
-                "summary": summary,
-                "activitySummary": activity_summary,
-            });
-            if let Some(prompt_value) = &item_prompt {
-                child["prompt"] = Value::String(prompt_value.clone());
-            }
-            if let Some(result_value) = result {
-                child["result"] = Value::String(result_value);
-            }
+            let merged = merge_codex_subagent_metadata(
+                subagents.as_deref_mut(),
+                &child_id,
+                role,
+                model,
+                summary,
+                item_prompt.clone(),
+                activity_summary,
+                result,
+                None,
+                matches!(action, "spawn" | "message" | "resume") && child_status == "running",
+            );
+            let child = codex_delegation_child_payload(&child_id, child_status, &merged);
             (
                 codex_delegation_event_type(action, child_status),
                 json!({
@@ -1277,6 +1408,290 @@ fn codex_delegation_events(
         .collect()
 }
 
+/// Maps Codex descendant-thread notifications (`threadId != rootThreadId`) into
+/// nested tool executions (`parentItemId: <childThreadId>`) and delegation
+/// progress/result updates without granting root turn authority.
+pub fn normalize_codex_descendant_notification_in(
+    method: &str,
+    params: &Value,
+    cwd: Option<&str>,
+    mut subagents: Option<&mut std::collections::BTreeMap<String, CodexSubagentMetadata>>,
+) -> Vec<NormalizedProviderEvent> {
+    let child_thread_id = params
+        .get("threadId")
+        .or_else(|| params.pointer("/thread/id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if child_thread_id.is_empty() {
+        return Vec::new();
+    }
+    let delegation_id = stable_id(child_thread_id, "codex-child");
+    let child_turn_id = params
+        .get("turnId")
+        .or_else(|| params.pointer("/turn/id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    let provider_item = item(params);
+    let item_type = string(provider_item.get("type"));
+
+    if matches!(
+        method,
+        "item/commandExecution/outputDelta" | "item/mcpToolCall/progress"
+    ) {
+        let item_id = stable_id(
+            string(params.get("itemId").or_else(|| provider_item.get("id"))),
+            "codex-item",
+        );
+        let delta = string(params.get("delta").or_else(|| params.get("message")));
+        let progress = optional_bounded_string(
+            params.get("delta").or_else(|| params.get("message")),
+            MAX_TEXT_CHARS,
+        );
+        let is_mcp = method == "item/mcpToolCall/progress";
+        let mut payload = json!({
+            "schema": "paperclip.tool.execution.v1",
+            "executionId": item_id,
+            "transport": if is_mcp { "mcp" } else { "process" },
+            "operation": if is_mcp { "unknown" } else { "execute" },
+            "name": provider_item.get("tool").or_else(|| provider_item.get("command")).and_then(Value::as_str).map(|value| bounded_text(value, 240)),
+            "target": Value::Null,
+            "namespace": provider_item.get("server").and_then(Value::as_str).map(|value| bounded_text(value, 240)),
+            "readOnly": provider_item.get("readOnlyHint").and_then(Value::as_bool),
+            "status": "running",
+            "durationMs": Value::Null,
+            "exitCode": Value::Null,
+            "progress": progress,
+            "parentItemId": delegation_id,
+        });
+        if let (Some(object), Value::Object(output)) =
+            (payload.as_object_mut(), bounded_output(delta))
+        {
+            object.extend(output);
+        }
+        return vec![NormalizedProviderEvent {
+            event_type: "tool.execution.progressed".to_owned(),
+            priority: EventPriority::P2,
+            payload,
+        }];
+    }
+
+    if matches!(method, "item/started" | "item/completed")
+        && matches!(item_type, "commandExecution" | "fileChange" | "mcpToolCall")
+    {
+        return normalize_codex_notification_in(method, params, cwd)
+            .into_iter()
+            .filter(|event| event.event_type.starts_with("tool.execution."))
+            .map(|mut event| {
+                if let Some(obj) = event.payload.as_object_mut() {
+                    obj.insert(
+                        "parentItemId".to_owned(),
+                        Value::String(delegation_id.clone()),
+                    );
+                }
+                event
+            })
+            .collect();
+    }
+
+    if method == "item/completed" && item_type == "agentMessage" {
+        let Some(message_text) = optional_bounded_string(provider_item.get("text"), MAX_TEXT_CHARS)
+        else {
+            return Vec::new();
+        };
+        let phase = string(provider_item.get("phase"));
+        if phase == "final_answer" {
+            let merged = merge_codex_subagent_metadata(
+                subagents,
+                &delegation_id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(message_text),
+                child_turn_id,
+                false,
+            );
+            return vec![NormalizedProviderEvent {
+                event_type: "delegation.completed".to_owned(),
+                priority: EventPriority::P1,
+                payload: json!({
+                    "schema": "paperclip.delegation.v1",
+                    "delegationId": delegation_id,
+                    "action": "spawn",
+                    "status": "completed",
+                    "children": [codex_delegation_child_payload(&delegation_id, "completed", &merged)],
+                }),
+            }];
+        }
+        if phase == "commentary" || phase.is_empty() {
+            let merged = merge_codex_subagent_metadata(
+                subagents,
+                &delegation_id,
+                None,
+                None,
+                None,
+                None,
+                Some(message_text),
+                None,
+                child_turn_id,
+                false,
+            );
+            return vec![NormalizedProviderEvent {
+                event_type: "delegation.updated".to_owned(),
+                priority: EventPriority::P2,
+                payload: json!({
+                    "schema": "paperclip.delegation.v1",
+                    "delegationId": delegation_id,
+                    "action": "spawn",
+                    "status": "running",
+                    "children": [codex_delegation_child_payload(&delegation_id, "running", &merged)],
+                }),
+            }];
+        }
+        return Vec::new();
+    }
+
+    if method == "item/reasoning/summaryPartAdded" {
+        if params
+            .get("summaryIndex")
+            .and_then(Value::as_u64)
+            .is_some_and(|index| index > 0)
+        {
+            if let Some(entry) = subagents.and_then(|map| map.get_mut(&delegation_id)) {
+                if !entry.reasoning_summary_buffer.is_empty()
+                    && entry.reasoning_summary_buffer.chars().count() < MAX_TEXT_CHARS
+                {
+                    entry.reasoning_summary_buffer = bounded_text(
+                        &format!("{}\n\n", entry.reasoning_summary_buffer),
+                        MAX_TEXT_CHARS,
+                    );
+                }
+            }
+        }
+        return Vec::new();
+    }
+
+    if method == "item/reasoning/summaryTextDelta" {
+        let delta = string(params.get("delta"));
+        if delta.is_empty() {
+            return Vec::new();
+        }
+        let item_id = params
+            .get("itemId")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        let activity_summary = if let Some(map) = subagents.as_deref_mut() {
+            if !map.contains_key(&delegation_id) && map.len() < MAX_CODEX_SUBAGENT_METADATA {
+                map.insert(delegation_id.clone(), CodexSubagentMetadata::default());
+            }
+            if let Some(entry) = map.get_mut(&delegation_id) {
+                if child_turn_id
+                    .as_deref()
+                    .zip(entry.last_child_turn_id.as_deref())
+                    .is_some_and(|(incoming, previous)| incoming != previous)
+                {
+                    entry.activity_summary = None;
+                    entry.result = None;
+                    entry.reasoning_item_id = None;
+                    entry.reasoning_summary_buffer.clear();
+                }
+                if child_turn_id.is_some() {
+                    entry.last_child_turn_id = child_turn_id.clone();
+                }
+                if item_id.is_some() && entry.reasoning_item_id != item_id {
+                    entry.reasoning_item_id = item_id;
+                    entry.reasoning_summary_buffer.clear();
+                }
+                entry.reasoning_summary_buffer = bounded_text(
+                    &format!("{}{}", entry.reasoning_summary_buffer, delta),
+                    MAX_TEXT_CHARS,
+                );
+                let trimmed = entry.reasoning_summary_buffer.trim();
+                (!trimmed.is_empty()).then(|| bounded_text(trimmed, MAX_TEXT_CHARS))
+            } else {
+                let trimmed = delta.trim();
+                (!trimmed.is_empty()).then(|| bounded_text(trimmed, MAX_TEXT_CHARS))
+            }
+        } else {
+            let trimmed = delta.trim();
+            (!trimmed.is_empty()).then(|| bounded_text(trimmed, MAX_TEXT_CHARS))
+        };
+        let Some(activity_summary) = activity_summary else {
+            return Vec::new();
+        };
+        let merged = merge_codex_subagent_metadata(
+            subagents,
+            &delegation_id,
+            None,
+            None,
+            None,
+            None,
+            Some(activity_summary),
+            None,
+            child_turn_id,
+            false,
+        );
+        return vec![NormalizedProviderEvent {
+            event_type: "delegation.updated".to_owned(),
+            priority: EventPriority::P2,
+            payload: json!({
+                "schema": "paperclip.delegation.v1",
+                "delegationId": delegation_id,
+                "action": "spawn",
+                "status": "running",
+                "children": [codex_delegation_child_payload(&delegation_id, "running", &merged)],
+            }),
+        }];
+    }
+
+    if method == "item/completed" && item_type == "reasoning" {
+        let buffered = subagents
+            .as_deref_mut()
+            .and_then(|map| map.get_mut(&delegation_id))
+            .map(|entry| {
+                entry.reasoning_item_id = None;
+                let text = entry.reasoning_summary_buffer.trim().to_owned();
+                entry.reasoning_summary_buffer.clear();
+                text
+            })
+            .filter(|text| !text.is_empty());
+        let summary_text = reasoning_summary_text(provider_item)
+            .or_else(|| optional_bounded_string(provider_item.get("text"), MAX_TEXT_CHARS))
+            .or(buffered);
+        let Some(summary_text) = summary_text else {
+            return Vec::new();
+        };
+        let merged = merge_codex_subagent_metadata(
+            subagents,
+            &delegation_id,
+            None,
+            None,
+            None,
+            None,
+            Some(summary_text),
+            None,
+            child_turn_id,
+            false,
+        );
+        return vec![NormalizedProviderEvent {
+            event_type: "delegation.updated".to_owned(),
+            priority: EventPriority::P2,
+            payload: json!({
+                "schema": "paperclip.delegation.v1",
+                "delegationId": delegation_id,
+                "action": "spawn",
+                "status": "running",
+                "children": [codex_delegation_child_payload(&delegation_id, "running", &merged)],
+            }),
+        }];
+    }
+
+    Vec::new()
+}
+
 pub fn normalize_codex_notification(method: &str, params: &Value) -> Vec<NormalizedProviderEvent> {
     normalize_codex_notification_in(method, params, None)
 }
@@ -1287,6 +1702,17 @@ pub fn normalize_codex_notification_in(
     method: &str,
     params: &Value,
     cwd: Option<&str>,
+) -> Vec<NormalizedProviderEvent> {
+    normalize_codex_notification_with_subagents(method, params, cwd, None)
+}
+
+/// As [`normalize_codex_notification_in`], also preserving per-subagent metadata
+/// (such as non-null `model`, `role`, `summary`, and `result`) across delegation updates.
+pub fn normalize_codex_notification_with_subagents(
+    method: &str,
+    params: &Value,
+    cwd: Option<&str>,
+    subagents: Option<&mut std::collections::BTreeMap<String, CodexSubagentMetadata>>,
 ) -> Vec<NormalizedProviderEvent> {
     let mut events = Vec::new();
     let push = |events: &mut Vec<NormalizedProviderEvent>,
@@ -1754,6 +2180,16 @@ pub fn normalize_codex_notification_in(
                         payload["subject"] = Value::String(subject);
                     }
                 }
+                if let Some(parent_raw) = provider_item
+                    .get("parentItemId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                {
+                    let parent_item_id = stable_id(parent_raw, "tool-parent");
+                    if parent_item_id != item_id {
+                        payload["parentItemId"] = Value::String(parent_item_id);
+                    }
+                }
                 push(
                     &mut events,
                     if completed {
@@ -1771,9 +2207,13 @@ pub fn normalize_codex_notification_in(
                     payload,
                 );
             } else if matches!(item_type, "collabAgentToolCall" | "subAgentActivity") {
-                for (event_type, payload) in
-                    codex_delegation_events(provider_item, &item_id, completed)
-                {
+                for (event_type, payload) in codex_delegation_events(
+                    provider_item,
+                    &item_id,
+                    completed,
+                    method == "item/updated",
+                    subagents,
+                ) {
                     push(
                         &mut events,
                         event_type,
@@ -4055,7 +4495,8 @@ mod tests {
     #[test]
     fn normalizes_codex_sub_agent_activity_and_collab_tool_calls_to_delegation_events() {
         let child_id = "01a28640-cd7f-7762-82b1-0092c1a26169";
-        let started = normalize_codex_notification(
+        let mut subagents = std::collections::BTreeMap::new();
+        let started = normalize_codex_notification_with_subagents(
             "item/started",
             &json!({
                 "threadId": "root",
@@ -4070,6 +4511,8 @@ mod tests {
                     "agentPath": "/root/read_alpha"
                 }
             }),
+            None,
+            Some(&mut subagents),
         );
         assert_eq!(started.len(), 1);
         assert_eq!(started[0].event_type, "delegation.started");
@@ -4083,7 +4526,8 @@ mod tests {
         assert_eq!(started[0].payload["children"][0]["status"], "running");
         assert_eq!(started[0].payload["children"][0]["summary"], "read_alpha");
 
-        let started_completed_item = normalize_codex_notification(
+        // Duplicate item/completed for kind:"started" and item/started for kind:"completed" are deduplicated.
+        let started_completed_item = normalize_codex_notification_with_subagents(
             "item/completed",
             &json!({
                 "threadId": "root",
@@ -4098,11 +4542,197 @@ mod tests {
                     "agentPath": "/root/read_alpha"
                 }
             }),
+            None,
+            Some(&mut subagents),
         );
-        assert_eq!(started_completed_item[0].event_type, "delegation.started");
-        assert_eq!(started_completed_item[0].payload["status"], "running");
+        assert!(started_completed_item.is_empty());
 
-        let completed = normalize_codex_notification(
+        let completed_started_item = normalize_codex_notification_with_subagents(
+            "item/started",
+            &json!({
+                "threadId": "root",
+                "turnId": "turn-1",
+                "item": {
+                    "type": "subAgentActivity",
+                    "model": null,
+                    "reasoningEffort": null,
+                    "id": "subagent-completed-1",
+                    "kind": "completed",
+                    "agentThreadId": child_id,
+                    "agentPath": "/root/read_alpha"
+                }
+            }),
+            None,
+            Some(&mut subagents),
+        );
+        assert!(completed_started_item.is_empty());
+
+        // Descendant child tools carry parentItemId matching delegationId.
+        let cmd_started = normalize_codex_descendant_notification_in(
+            "item/started",
+            &json!({
+                "threadId": child_id,
+                "turnId": "child-turn-1",
+                "item": {
+                    "id": "cmd-1",
+                    "type": "commandExecution",
+                    "command": "cat alpha.txt",
+                    "status": "inProgress"
+                }
+            }),
+            None,
+            Some(&mut subagents),
+        );
+        assert_eq!(cmd_started.len(), 1);
+        assert_eq!(cmd_started[0].event_type, "tool.execution.started");
+        assert_eq!(cmd_started[0].payload["executionId"], "cmd-1");
+        assert_eq!(cmd_started[0].payload["parentItemId"], child_id);
+
+        let cmd_progressed = normalize_codex_descendant_notification_in(
+            "item/commandExecution/outputDelta",
+            &json!({
+                "threadId": child_id,
+                "turnId": "child-turn-1",
+                "itemId": "cmd-1",
+                "delta": "COBALT-"
+            }),
+            None,
+            Some(&mut subagents),
+        );
+        assert_eq!(cmd_progressed.len(), 1);
+        assert_eq!(cmd_progressed[0].event_type, "tool.execution.progressed");
+        assert_eq!(cmd_progressed[0].payload["executionId"], "cmd-1");
+        assert_eq!(cmd_progressed[0].payload["parentItemId"], child_id);
+        assert_eq!(cmd_progressed[0].payload["progress"], "COBALT-");
+
+        let mcp_progressed = normalize_codex_descendant_notification_in(
+            "item/mcpToolCall/progress",
+            &json!({
+                "threadId": child_id,
+                "turnId": "child-turn-1",
+                "itemId": "mcp-1",
+                "message": "Fetching docs"
+            }),
+            None,
+            Some(&mut subagents),
+        );
+        assert_eq!(mcp_progressed.len(), 1);
+        assert_eq!(mcp_progressed[0].event_type, "tool.execution.progressed");
+        assert_eq!(mcp_progressed[0].payload["executionId"], "mcp-1");
+        assert_eq!(mcp_progressed[0].payload["parentItemId"], child_id);
+        assert_eq!(mcp_progressed[0].payload["progress"], "Fetching docs");
+
+        let file_completed = normalize_codex_descendant_notification_in(
+            "item/completed",
+            &json!({
+                "threadId": child_id,
+                "turnId": "child-turn-1",
+                "item": {
+                    "id": "patch-1",
+                    "type": "fileChange",
+                    "status": "completed",
+                    "changes": [{ "path": "notes.txt", "kind": "update", "diff": "+ok" }]
+                }
+            }),
+            None,
+            Some(&mut subagents),
+        );
+        assert_eq!(file_completed.len(), 1);
+        assert_eq!(file_completed[0].event_type, "tool.execution.completed");
+        assert_eq!(file_completed[0].payload["parentItemId"], child_id);
+
+        let mcp_completed = normalize_codex_descendant_notification_in(
+            "item/completed",
+            &json!({
+                "threadId": child_id,
+                "turnId": "child-turn-1",
+                "item": {
+                    "id": "mcp-1",
+                    "type": "mcpToolCall",
+                    "server": "docs",
+                    "tool": "lookup",
+                    "status": "completed"
+                }
+            }),
+            None,
+            Some(&mut subagents),
+        );
+        assert_eq!(mcp_completed.len(), 1);
+        assert_eq!(mcp_completed[0].event_type, "tool.execution.completed");
+        assert_eq!(mcp_completed[0].payload["parentItemId"], child_id);
+
+        // Descendant reasoning summary delta, reasoning item/completed, commentary, and final_answer.
+        let reasoning_delta = normalize_codex_descendant_notification_in(
+            "item/reasoning/summaryTextDelta",
+            &json!({
+                "threadId": child_id,
+                "turnId": "child-turn-1",
+                "itemId": "rs-1",
+                "delta": "Reading alpha.txt"
+            }),
+            None,
+            Some(&mut subagents),
+        );
+        assert_eq!(reasoning_delta.len(), 1);
+        assert_eq!(reasoning_delta[0].event_type, "delegation.updated");
+        assert_eq!(
+            reasoning_delta[0].payload["children"][0]["activitySummary"],
+            "Reading alpha.txt"
+        );
+        assert_eq!(
+            reasoning_delta[0].payload["children"][0]["model"],
+            "gpt-5.6-sol"
+        );
+
+        let commentary = normalize_codex_descendant_notification_in(
+            "item/completed",
+            &json!({
+                "threadId": child_id,
+                "turnId": "child-turn-1",
+                "item": {
+                    "id": "msg-1",
+                    "type": "agentMessage",
+                    "phase": "commentary",
+                    "text": "Found token in alpha.txt"
+                }
+            }),
+            None,
+            Some(&mut subagents),
+        );
+        assert_eq!(commentary.len(), 1);
+        assert_eq!(commentary[0].event_type, "delegation.updated");
+        assert_eq!(
+            commentary[0].payload["children"][0]["activitySummary"],
+            "Found token in alpha.txt"
+        );
+
+        let final_answer = normalize_codex_descendant_notification_in(
+            "item/completed",
+            &json!({
+                "threadId": child_id,
+                "turnId": "child-turn-1",
+                "item": {
+                    "id": "msg-2",
+                    "type": "agentMessage",
+                    "phase": "final_answer",
+                    "text": "alpha.txt: COBALT-FALCON-42"
+                }
+            }),
+            None,
+            Some(&mut subagents),
+        );
+        assert_eq!(final_answer.len(), 1);
+        assert_eq!(final_answer[0].event_type, "delegation.completed");
+        assert_eq!(
+            final_answer[0].payload["children"][0]["result"],
+            "alpha.txt: COBALT-FALCON-42"
+        );
+        assert_eq!(
+            final_answer[0].payload["children"][0]["model"],
+            "gpt-5.6-sol"
+        );
+
+        let completed = normalize_codex_notification_with_subagents(
             "item/completed",
             &json!({
                 "threadId": "root",
@@ -4117,12 +4747,48 @@ mod tests {
                     "agentPath": "/root/read_alpha"
                 }
             }),
+            None,
+            Some(&mut subagents),
         );
         assert_eq!(completed.len(), 1);
         assert_eq!(completed[0].event_type, "delegation.completed");
         assert_eq!(completed[0].payload["delegationId"], child_id);
         assert_eq!(completed[0].payload["status"], "completed");
         assert_eq!(completed[0].payload["children"][0]["status"], "completed");
+        assert_eq!(completed[0].payload["children"][0]["model"], "gpt-5.6-sol");
+        assert_eq!(
+            completed[0].payload["children"][0]["result"],
+            "alpha.txt: COBALT-FALCON-42"
+        );
+
+        // Follow-up sendInput on the completed child preserves role/model but clears prior result/progress.
+        let followup = normalize_codex_notification_with_subagents(
+            "item/completed",
+            &json!({
+                "threadId": "root",
+                "turnId": "turn-2",
+                "item": {
+                    "type": "collabAgentToolCall",
+                    "id": "call_send_2",
+                    "tool": "sendInput",
+                    "status": "completed",
+                    "senderThreadId": "root",
+                    "receiverThreadIds": [child_id],
+                    "agentsStates": {}
+                }
+            }),
+            None,
+            Some(&mut subagents),
+        );
+        assert_eq!(followup.len(), 1);
+        assert_eq!(followup[0].event_type, "delegation.updated");
+        assert_eq!(followup[0].payload["children"][0]["role"], "read_alpha");
+        assert_eq!(followup[0].payload["children"][0]["model"], "gpt-5.6-sol");
+        assert_eq!(
+            followup[0].payload["children"][0]["activitySummary"],
+            Value::Null
+        );
+        assert!(followup[0].payload["children"][0].get("result").is_none());
 
         let collab_spawn = normalize_codex_notification(
             "item/completed",
@@ -4182,5 +4848,75 @@ mod tests {
             collab_wait[0].payload["children"][0]["activitySummary"],
             "Done"
         );
+
+        // Empty-children collabAgentToolCall(tool: "wait") is suppressed.
+        for method in ["item/started", "item/completed"] {
+            let empty_wait = normalize_codex_notification(
+                method,
+                &json!({
+                    "threadId": "root",
+                    "turnId": "turn-1",
+                    "item": {
+                        "type": "collabAgentToolCall",
+                        "id": "call_wait_empty",
+                        "tool": "wait",
+                        "status": if method == "item/completed" { "completed" } else { "inProgress" },
+                        "senderThreadId": "root",
+                        "receiverThreadIds": [],
+                        "agentsStates": {}
+                    }
+                }),
+            );
+            assert!(empty_wait.is_empty());
+        }
+    }
+
+    #[test]
+    fn preserves_parent_item_id_on_tool_items_and_maps_sub_agent_activity_updates() {
+        let updated = normalize_codex_notification(
+            "item/updated",
+            &json!({
+                "threadId": "ses_parent",
+                "turnId": "turn-1",
+                "item": {
+                    "type": "subAgentActivity",
+                    "id": "prt_task_1",
+                    "agentThreadId": "prt_task_1",
+                    "kind": "running",
+                    "agentPath": "explore",
+                    "model": "opencode/big-pickle",
+                    "summary": "Read alpha.txt",
+                    "activitySummary": "Scanning alpha.txt"
+                }
+            }),
+        );
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].event_type, "delegation.updated");
+        assert_eq!(updated[0].payload["delegationId"], "prt_task_1");
+        assert_eq!(
+            updated[0].payload["children"][0]["model"],
+            "opencode/big-pickle"
+        );
+
+        let child_tool = normalize_codex_notification(
+            "item/completed",
+            &json!({
+                "threadId": "ses_parent",
+                "turnId": "turn-1",
+                "item": {
+                    "type": "builtinToolCall",
+                    "id": "prt_child_read_1",
+                    "tool": "read",
+                    "readOnlyHint": true,
+                    "status": "completed",
+                    "parentItemId": "prt_task_1",
+                    "output": "secret=COBALT"
+                }
+            }),
+        );
+        assert_eq!(child_tool.len(), 1);
+        assert_eq!(child_tool[0].event_type, "tool.execution.completed");
+        assert_eq!(child_tool[0].payload["executionId"], "prt_child_read_1");
+        assert_eq!(child_tool[0].payload["parentItemId"], "prt_task_1");
     }
 }

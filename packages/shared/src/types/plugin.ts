@@ -564,6 +564,16 @@ export interface PluginUiSlotDeclaration {
    * Defaults to host-defined ordering if omitted.
    */
   order?: number;
+  /**
+   * Lifecycle scope for `appShellOverlay` slots.
+   * - `"shell"` (default): mounted inside the company application shell,
+   *   disposed on account/company changes, sign-out, and during onboarding.
+   * - `"session"`: mounted once at the signed-in app root across routes
+   *   (including onboarding and company switches), disposed only on account
+   *   change or sign-out. Intended for headless runtime slots such as
+   *   analytics or observability.
+   */
+  mountScope?: "shell" | "session";
 }
 
 /**

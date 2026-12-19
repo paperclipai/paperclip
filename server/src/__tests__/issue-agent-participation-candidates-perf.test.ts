@@ -282,6 +282,8 @@ describeEmbeddedPostgres("issue-agent-participation-candidates perf & parity", (
         q.query.includes("agent_participant_ids AS MATERIALIZED"),
       );
       expect(overviewCandidateQuery).toBeDefined();
+      expect(overviewCandidateQuery!.query).not.toMatch(/LIMIT\s+\$\d+/i);
+      expect(overviewCandidateQuery!.query).not.toContain("NOT IN (SELECT s.id FROM seed_top");
       const overviewPlanNodes = collectPlanNodes(
         await explainGenericPlanTree(planDb, overviewCandidateQuery!),
       );
@@ -326,6 +328,8 @@ describeEmbeddedPostgres("issue-agent-participation-candidates perf & parity", (
         q.query.includes("agent_participant_ids AS MATERIALIZED"),
       );
       expect(priorityCandidateQuery).toBeDefined();
+      expect(priorityCandidateQuery!.query).not.toMatch(/LIMIT\s+\$\d+/i);
+      expect(priorityCandidateQuery!.query).not.toContain("NOT IN (SELECT s.id FROM boundary_seed");
       const priorityPlanNodes = collectPlanNodes(
         await explainGenericPlanTree(planDb, priorityCandidateQuery!),
       );
@@ -693,6 +697,127 @@ describeEmbeddedPostgres("issue-agent-participation-candidates perf & parity", (
         q.query.includes("recent_comment_scan AS MATERIALIZED"),
       );
       expect(earlyStopScanQueries).toHaveLength(1);
+    } finally {
+      await planDb.$client.end();
+    }
+  });
+
+  it("avoids per-issue lateral storms when remaining_cnt is 301..3000 and company recent logs exceed scan cap", async () => {
+    const companyId = randomUUID();
+    const userId = `mid-overflow-user-${randomUUID()}`;
+    await ctx.db.insert(companies).values({
+      id: companyId,
+      name: "Mid Overflow Co",
+      issuePrefix: `MO${companyId.slice(0, 5).toUpperCase()}`,
+    });
+    const [targetAgent, otherAgent] = await ctx.db
+      .insert(agents)
+      .values([
+        { companyId, name: "Mid Volume Agent", adapterType: "process", status: "active" },
+        { companyId, name: "Peer Actor", adapterType: "process", status: "active" },
+      ])
+      .returning();
+
+    await ctx.db.$client.unsafe(
+      `insert into issues(id, company_id, title, status, priority, assignee_agent_id, created_by_agent_id, created_at, updated_at)
+       select gen_random_uuid(), $1::uuid, 'Mid ' || n, 'done', 'medium', $2::uuid, $3::uuid,
+              '2026-01-01T00:00:00Z'::timestamptz + n * interval '1 second',
+              '2026-01-01T00:00:00Z'::timestamptz + n * interval '1 second'
+       from generate_series(1, 600) n`,
+      [companyId, targetAgent!.id, otherAgent!.id],
+    );
+
+    const [boostedOldIssue] = await ctx.db
+      .insert(issues)
+      .values({
+        companyId,
+        title: "Old mid-volume issue boosted by peer comment",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: targetAgent!.id,
+        createdByAgentId: otherAgent!.id,
+        createdAt: new Date("2025-10-01T00:00:00Z"),
+        updatedAt: new Date("2025-10-01T00:00:00Z"),
+      })
+      .returning();
+    await ctx.db.insert(issueComments).values({
+      companyId,
+      issueId: boostedOldIssue!.id,
+      authorAgentId: otherAgent!.id,
+      body: "Peer comment above overflow",
+      createdAt: new Date("2026-06-10T00:00:00Z"),
+    });
+
+    const [noiseIssue] = await ctx.db
+      .insert(issues)
+      .values({
+        companyId,
+        title: "Noise issue flooding recent logs",
+        status: "done",
+        priority: "low",
+        assigneeAgentId: otherAgent!.id,
+        createdByAgentId: otherAgent!.id,
+        createdAt: new Date("2026-01-01T00:00:00Z"),
+        updatedAt: new Date("2026-01-01T00:00:00Z"),
+      })
+      .returning();
+
+    await ctx.db.$client.unsafe(
+      `insert into activity_log(company_id, entity_type, entity_id, actor_type, actor_id, agent_id, action, details, created_at)
+       select $1::uuid, 'issue', $2::text, 'agent', $3::text, $3::uuid, 'issue.updated', '{}'::jsonb,
+              '2026-06-01T00:00:00Z'::timestamptz + n * interval '1 second'
+       from generate_series(1, 10200) n`,
+      [companyId, noiseIssue!.id, otherAgent!.id],
+    );
+    await ctx.db.$client.unsafe("VACUUM ANALYZE issues, issue_comments, activity_log");
+
+    const planDb = createDb(ctx.connectionString, { maxConnections: 1 });
+    try {
+      const svc = issueService(planDb);
+      const readCondition = await issueReadSqlCondition(planDb, {
+        type: "board",
+        source: "session",
+        userId,
+        authorizingUserId: userId,
+      } as never);
+      const baseFilters: IssueFilters = {
+        readCondition,
+        participantAgentId: targetAgent!.id,
+        listProjection: "index",
+        includeRoutineExecutions: true,
+        includeAgentCreatedTasks: true,
+        sortField: "updated",
+        sortDir: "desc",
+      };
+
+      const fullRef = await svc.list(companyId, {
+        ...baseFilters,
+        participantAgentId: undefined,
+        limit: undefined,
+        offset: 0,
+      });
+      const expected = fullRef.filter((row) => row.id !== noiseIssue!.id);
+      expect(expected[0]!.id).toBe(boostedOldIssue!.id);
+
+      const { result: top5, queries } = await captureClientQueries(planDb, () =>
+        svc.list(companyId, {
+          ...baseFilters,
+          limit: 5,
+          offset: 0,
+        }),
+      );
+      expect(JSON.parse(JSON.stringify(top5))).toEqual(
+        JSON.parse(JSON.stringify(expected.slice(0, 5))),
+      );
+
+      const candidateQuery = queries.find((q) =>
+        q.query.includes("agent_participant_ids AS MATERIALIZED"),
+      );
+      expect(candidateQuery).toBeDefined();
+      expect(candidateQuery!.query).not.toMatch(/LIMIT\s+\$\d+/i);
+      const planNodes = collectPlanNodes(await explainGenericPlanTree(planDb, candidateQuery!));
+      expect(sumLoopsForIndex(planNodes, "issue_comments_company_issue_created_at_idx")).toBeLessThanOrEqual(15);
+      expect(sumLoopsForIndex(planNodes, "activity_log_company_entity_created_idx")).toBeLessThanOrEqual(15);
     } finally {
       await planDb.$client.end();
     }

@@ -1,3 +1,4 @@
+import { LIVE_APP_CONTRACT, NO_APP_CONTRACT } from "./app-tool-contract.js";
 import { skillPackageRuntime } from "../skill-package-runtime.js";
 import { skillPackageStore, withSkillPackageReadScope, type StoredSkillVersion } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
@@ -29,7 +30,7 @@ import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { and, desc, eq, inArray } from "drizzle-orm";
-import { agentInstructionRevisions, agents, companySkills, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agentFileRoots, agentInstructionRevisions, agents, companySkills, heartbeatRuns, type Db } from "@paperclipai/db";
 import type { PaperclipSkillEntry } from "@paperclipai/adapter-utils/server-utils";
 import { isToolConnectionAttentionHealth } from "@paperclipai/shared";
 import {
@@ -49,6 +50,12 @@ import {
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { agentInstructionsService, agentInstructionsBundleMode } from "../agent-instructions.js";
 import { agentInstructionRevisionService } from "../agent-instruction-revisions.js";
+import { readDurableAgentFileBytes, resolveDurableAgentFileEntry } from "../agent-file-durability.js";
+import {
+  maxDurableInstructionBundleEncodedBytes,
+  persistDurableInstructionBundle,
+  readDurableInstructionBundleFiles,
+} from "./runtime-instruction-bundle-storage.js";
 import { toolAccessService } from "../tool-access.js";
 import { filterResolvedGitHubConnectionsForRun } from "../git-credentials.js";
 import { rehydratePreservedRuntimeSkill } from "./runtime-skill-preservation.js";
@@ -65,6 +72,10 @@ type MaterializedAssetResult = {
 };
 
 const inflightSkillAssets = new Map<string, Promise<NativeRuntimeAssetReference>>();
+const MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES = maxDurableInstructionBundleEncodedBytes(
+  MAX_ASSET_FILES,
+  MAX_ASSET_BYTES,
+);
 
 function createConcurrencyLimiter(limit: number) {
   let active = 0;
@@ -86,6 +97,13 @@ function createConcurrencyLimiter(limit: number) {
 }
 
 const withAssetIoSlot = createConcurrencyLimiter(MAX_ASSET_IO_CONCURRENCY);
+
+async function awaitAllSettledOrThrow(promises: readonly Promise<unknown>[]): Promise<void> {
+  const results = await Promise.allSettled(promises);
+  for (const result of results) {
+    if (result.status === "rejected") throw result.reason;
+  }
+}
 
 const sha256 = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 const safeRelativePath = (value: string, label: string) => {
@@ -203,13 +221,13 @@ async function collectDirectoryFilesWithSnapshot(
 }
 
 async function makeDirectoriesReadOnly(directory: string): Promise<void> {
-  const entries = await fs.readdir(directory, { withFileTypes: true });
-  await Promise.all(
+  const entries = await withAssetIoSlot(() => fs.readdir(directory, { withFileTypes: true }));
+  await awaitAllSettledOrThrow(
     entries
       .filter((entry) => entry.isDirectory())
       .map((entry) => makeDirectoriesReadOnly(path.join(directory, entry.name))),
   );
-  await fs.chmod(directory, 0o555);
+  await withAssetIoSlot(() => fs.chmod(directory, 0o555));
 }
 
 async function verifyMaterializedAsset(
@@ -309,8 +327,10 @@ async function materializeAssetInternal(files: AssetFile[] | SkillProjection, ad
             const dir = path.dirname(path.join(stagingRoot, file.path));
             if (dir !== stagingRoot) parentDirs.add(dir);
           }
-          await Promise.all([...parentDirs].map((dir) => fs.mkdir(dir, { recursive: true, mode: 0o700 })));
-          await Promise.all(files.map((file) =>
+          await awaitAllSettledOrThrow([...parentDirs].map((dir) =>
+            withAssetIoSlot(() => fs.mkdir(dir, { recursive: true, mode: 0o700 })),
+          ));
+          await awaitAllSettledOrThrow(files.map((file) =>
             withAssetIoSlot(async () => {
               const target = path.join(stagingRoot, file.path);
               await fs.writeFile(target, file.content, { mode: file.mode & 0o555 });
@@ -320,7 +340,9 @@ async function materializeAssetInternal(files: AssetFile[] | SkillProjection, ad
         } else {
           await files.populate(stagingRoot);
           if (legacyModes) {
-            for (const file of manifestFiles) await fs.chmod(path.join(stagingRoot, file.path), file.mode);
+            await awaitAllSettledOrThrow(manifestFiles.map((file) =>
+              withAssetIoSlot(() => fs.chmod(path.join(stagingRoot, file.path), file.mode)),
+            ));
           }
         }
         let publishedRoot = false;
@@ -397,7 +419,12 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFi
     const current = await agentInstructionRevisionService(db).readCommittedForRuntime({ companyId: agent.companyId, agentId: agent.id });
     if (!current) throw new Error("Configured instruction entry is missing");
     const entryPath = safeRelativePath(current.revision.entryFile, "instruction entry path");
-    return { entryPath, bundle: await materializeAsset([{ path: entryPath, content: Buffer.from(current.content, "utf8"), mode: 0o444 }]) };
+    const files = [{ path: entryPath, content: Buffer.from(current.content, "utf8"), mode: 0o444 }];
+    const bundle = await materializeAsset(files);
+    await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, bundle, files, {
+      maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
+    }).catch(() => undefined);
+    return { entryPath, bundle };
   }
   const isManaged = agentInstructionsBundleMode(agent) === "managed";
   const [exported, current] = await Promise.all([
@@ -416,7 +443,11 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFi
   const entryPath = safeRelativePath(exported.entryFile, "instruction entry path");
   if (!(entryPath in exported.files)) throw new Error(`configured instruction entry is missing: ${entryPath}`);
   const files = Object.entries(exported.files).map(([relativePath, content]) => ({ path: safeRelativePath(relativePath, "instruction path"), content: Buffer.from(content, "utf8"), mode: 0o444 }));
-  return { entryPath, bundle: await materializeAsset(files) };
+  const bundle = await materializeAsset(files);
+  await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, bundle, files, {
+    maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
+  }).catch(() => undefined);
+  return { entryPath, bundle };
 }
 
 async function materializeSkillAsset(source: string) {
@@ -441,15 +472,30 @@ async function materializeSkillAsset(source: string) {
   }
 }
 
-async function localRuntimeAssetPresent(asset: NativeRuntimeAssetReference) {
+async function localRuntimeAssetPresent(asset: NativeRuntimeAssetReference, entryPath?: string) {
   const root = path.join(resolvePaperclipInstanceRoot(), "runtime-context-assets");
   const manifest = await fs.readFile(path.join(root, "manifests", `${asset.digest}.json`), "utf8").catch(() => null);
-  return manifest !== null && sha256(manifest) === asset.manifestDigest
-    && (await fs.lstat(path.join(root, "bundles", asset.digest)).catch(() => null))?.isDirectory() === true;
+  if (manifest === null || sha256(manifest) !== asset.manifestDigest) return false;
+  const bundleRoot = path.join(root, "bundles", asset.digest);
+  const bundleStat = await fs.lstat(bundleRoot).catch(() => null);
+  if (!bundleStat?.isDirectory() || bundleStat.isSymbolicLink()) return false;
+  if (entryPath !== undefined) {
+    const safeEntry = safeRelativePath(entryPath, "instruction entry path");
+    const entryStat = await fs.lstat(path.join(bundleRoot, safeEntry)).catch(() => null);
+    if (!entryStat?.isFile() || entryStat.isSymbolicLink()) return false;
+  }
+  return true;
+}
+
+function manifestFilesDigest(entries: ReadonlyArray<{ path: string; sha256: string; size: number }>) {
+  const sorted = [...entries]
+    .map((entry) => ({ path: entry.path, sha256: entry.sha256, mode: 0o444, size: entry.size }))
+    .sort((a, b) => a.path.localeCompare(b.path));
+  return sha256(JSON.stringify(sorted));
 }
 
 function singleFileAssetDigest(entryPath: string, content: Buffer) {
-  return sha256(JSON.stringify([{ path: entryPath, sha256: sha256(content), mode: 0o444, size: content.byteLength }]));
+  return manifestFilesDigest([{ path: entryPath, sha256: sha256(content), size: content.byteLength }]);
 }
 
 export async function rehydratePinnedInstructionAsset(
@@ -458,28 +504,215 @@ export async function rehydratePinnedInstructionAsset(
   context: NativeRuntimeContextSnapshot,
 ): Promise<NativeRuntimeContextSnapshot> {
   const pinned = context.instructions.bundle;
-  if (pinned.rootPath !== path.join(resolvePaperclipInstanceRoot(), "runtime-context-assets", "bundles", pinned.digest)) return context;
-  if (await localRuntimeAssetPresent(pinned)) return context;
+  const expectedRoot = path.join(resolvePaperclipInstanceRoot(), "runtime-context-assets", "bundles", pinned.digest);
+  if (path.resolve(pinned.rootPath) !== path.resolve(expectedRoot)) return context;
+  const entryPath = safeRelativePath(context.instructions.entryPath, "instruction entry path");
+  if (await localRuntimeAssetPresent(pinned, entryPath)) return context;
   const matches = (bundle: NativeRuntimeAssetReference) => bundle.digest === pinned.digest
     && bundle.manifestDigest === pinned.manifestDigest && bundle.fileCount === pinned.fileCount && bundle.totalBytes === pinned.totalBytes;
-  if (pinned.fileCount === 1) {
-    const rows = await db.select({ contentBase64: agentInstructionRevisions.contentBase64 }).from(agentInstructionRevisions)
+  const materializeIfMatching = async (files: AssetFile[]): Promise<NativeRuntimeContextSnapshot | null> => {
+    if (files.length !== pinned.fileCount) return null;
+    const totalBytes = files.reduce((sum, file) => sum + file.content.byteLength, 0);
+    if (totalBytes !== pinned.totalBytes) return null;
+    const digest = manifestFilesDigest(files.map((file) => ({
+      path: file.path,
+      sha256: sha256(file.content),
+      size: file.content.byteLength,
+    })));
+    if (digest !== pinned.digest) return null;
+    const bundle = await materializeAsset(files);
+    return matches(bundle) ? { ...context, instructions: { ...context.instructions, bundle } } : null;
+  };
+
+  // 0. Check content-addressed durable snapshot persisted at admission time.
+  // This preserves exact admitted bytes even after modern saves replace agentFileRoots.
+  const preservedFiles = await readDurableInstructionBundleFiles(binding.companyId, pinned, safeRelativePath, {
+    maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
+  });
+  if (preservedFiles) {
+    const restored = await materializeIfMatching(preservedFiles);
+    if (restored) return restored;
+  }
+
+  // 1. Check durable agentFileRoots directly (read-only, no exclusive lock or full disk restore).
+  const durableHead = await db.select({ entries: agentFileRoots.entries }).from(agentFileRoots)
+    .where(and(eq(agentFileRoots.companyId, binding.companyId), eq(agentFileRoots.agentId, binding.agentId)))
+    .limit(1)
+    .then((rows) => rows[0] ?? null)
+    .catch(() => null);
+  const durableFiles = durableHead
+    ? durableHead.entries
+        .filter((entry): entry is Extract<typeof entry, { kind: "file" }> => entry.kind === "file")
+        .flatMap((entry) => {
+          try {
+            return [{ path: safeRelativePath(entry.path, "instruction path"), entry }];
+          } catch {
+            return [];
+          }
+        })
+    : [];
+  if (durableHead && pinned.fileCount === 1) {
+    try {
+      const resolved = resolveDurableAgentFileEntry(durableHead, entryPath);
+      if (
+        resolved
+        && resolved.entry.size === pinned.totalBytes
+        && manifestFilesDigest([{ path: entryPath, sha256: resolved.entry.sha256, size: resolved.entry.size }]) === pinned.digest
+      ) {
+        const content = await readDurableAgentFileBytes({ companyId: binding.companyId }, resolved.entry);
+        const restored = await materializeIfMatching([{ path: entryPath, content, mode: 0o444 }]);
+        if (restored) return restored;
+      }
+    } catch {
+      // Fall through to revision history and bundle export sources.
+    }
+  } else if (durableFiles.length === pinned.fileCount && durableFiles.some((file) => file.path === entryPath)) {
+    const durableTotalBytes = durableFiles.reduce((sum, file) => sum + file.entry.size, 0);
+    if (
+      durableTotalBytes === pinned.totalBytes
+      && manifestFilesDigest(durableFiles.map((file) => ({ path: file.path, sha256: file.entry.sha256, size: file.entry.size }))) === pinned.digest
+    ) {
+      try {
+        const files = await Promise.all(durableFiles.map((file) =>
+          withAssetIoSlot(async () => ({
+            path: file.path,
+            content: await readDurableAgentFileBytes({ companyId: binding.companyId }, file.entry),
+            mode: 0o444,
+          })),
+        ));
+        const restored = await materializeIfMatching(files);
+        if (restored) return restored;
+      } catch {
+        // Fall through to bundle export and revision overlay sources.
+      }
+    }
+  }
+
+  // 2. Check legacy single-file revision history.
+  let revisionRows: Array<{ contentBase64: string }> | null = null;
+  const loadRevisionRows = async () => {
+    if (revisionRows !== null) return revisionRows;
+    revisionRows = await db.select({ contentBase64: agentInstructionRevisions.contentBase64 }).from(agentInstructionRevisions)
       .where(and(eq(agentInstructionRevisions.companyId, binding.companyId), eq(agentInstructionRevisions.agentId, binding.agentId),
-        eq(agentInstructionRevisions.entryFile, context.instructions.entryPath)))
-      .orderBy(desc(agentInstructionRevisions.createdAt)).limit(500);
-    for (const row of rows) {
+        eq(agentInstructionRevisions.entryFile, entryPath)))
+      .orderBy(desc(agentInstructionRevisions.createdAt)).limit(500)
+      .catch(() => []);
+    return revisionRows;
+  };
+  if (pinned.fileCount === 1) {
+    for (const row of await loadRevisionRows()) {
       const content = Buffer.from(row.contentBase64, "base64");
-      if (singleFileAssetDigest(context.instructions.entryPath, content) !== pinned.digest) continue;
-      const bundle = await materializeAsset([{ path: context.instructions.entryPath, content, mode: 0o444 }]);
+      if (singleFileAssetDigest(entryPath, content) !== pinned.digest) continue;
+      const bundle = await materializeAsset([{ path: entryPath, content, mode: 0o444 }]);
       if (matches(bundle)) return { ...context, instructions: { ...context.instructions, bundle } };
     }
   }
+
+  // 3. Rebuild from current agent configuration / managed bundle (including saved revisions fallback).
   const [agent] = await db.select().from(agents).where(and(eq(agents.companyId, binding.companyId), eq(agents.id, binding.agentId)));
+  let exportedFiles: Record<string, string> | null = null;
   if (agent) {
-    for (const agentFiles of [true, false]) {
-      const rebuilt = await materializeInstructionBundle(db, agent, agentFiles).catch(() => null);
-      if (rebuilt && rebuilt.entryPath === context.instructions.entryPath && matches(rebuilt.bundle)) {
+    if (pinned.fileCount === 1) {
+      const rebuilt = await materializeInstructionBundle(db, agent, true).catch(() => null);
+      if (rebuilt && rebuilt.entryPath === entryPath && matches(rebuilt.bundle)) {
         return { ...context, instructions: { ...context.instructions, bundle: rebuilt.bundle } };
+      }
+    }
+    const exported = await agentInstructionsService(db).exportFiles(agent, { rejectSymlinks: true })
+      .catch(() => agentInstructionsService(db).exportFiles(agent, { rejectSymlinks: true, savedRevisionsWhenFilesUnavailable: true }))
+      .catch(() => null);
+    if (exported) {
+      exportedFiles = exported.files;
+      const toAssetFiles = (record: Record<string, string>): AssetFile[] =>
+        Object.entries(record).map(([relativePath, content]) => ({
+          path: safeRelativePath(relativePath, "instruction path"),
+          content: Buffer.from(content, "utf8"),
+          mode: 0o444,
+        }));
+      try {
+        const restored = await materializeIfMatching(toAssetFiles(exported.files));
+        if (restored) return restored;
+      } catch {
+        // Ignore invalid paths and try committed head overlay below.
+      }
+      if (agentInstructionsBundleMode(agent) === "managed") {
+        const current = await agentInstructionRevisionService(db)
+          .readCommittedForRuntime({ companyId: agent.companyId, agentId: agent.id })
+          .catch(() => null);
+        if (current) {
+          try {
+            const overlaid = { ...exported.files, [current.revision.entryFile]: current.content };
+            const restored = await materializeIfMatching(toAssetFiles(overlaid));
+            if (restored) return restored;
+          } catch {
+            // Fall through to multi-file revision overlay.
+          }
+        }
+      }
+    }
+  }
+
+  // 4. For multi-file bundles whose entry file was edited after admission, overlay historical
+  // entry revisions onto the current sibling files and materialize only on exact digest match.
+  if (pinned.fileCount > 1) {
+    const exportedSiblings: Array<{ path: string; content: Buffer; sha256: string; size: number }> = [];
+    if (exportedFiles) {
+      for (const [relativePath, content] of Object.entries(exportedFiles)) {
+        try {
+          const normalized = safeRelativePath(relativePath, "instruction path");
+          if (normalized === entryPath) continue;
+          const buffer = Buffer.from(content, "utf8");
+          exportedSiblings.push({ path: normalized, content: buffer, sha256: sha256(buffer), size: buffer.byteLength });
+        } catch {
+          // Ignore invalid sibling paths.
+        }
+      }
+    }
+    const durableSiblings = durableFiles.filter((file) => file.path !== entryPath);
+    const hasExportedCandidate = exportedSiblings.length + 1 === pinned.fileCount;
+    const hasDurableCandidate = durableSiblings.length + 1 === pinned.fileCount;
+    if (hasExportedCandidate || hasDurableCandidate) {
+      const exportedSiblingBytes = exportedSiblings.reduce((sum, file) => sum + file.size, 0);
+      const durableSiblingBytes = durableSiblings.reduce((sum, file) => sum + file.entry.size, 0);
+      for (const row of await loadRevisionRows()) {
+        const content = Buffer.from(row.contentBase64, "base64");
+        const entryMeta = { path: entryPath, sha256: sha256(content), size: content.byteLength };
+        if (
+          hasExportedCandidate
+          && exportedSiblingBytes + content.byteLength === pinned.totalBytes
+          && manifestFilesDigest([entryMeta, ...exportedSiblings]) === pinned.digest
+        ) {
+          const restored = await materializeIfMatching([
+            { path: entryPath, content, mode: 0o444 },
+            ...exportedSiblings.map((sibling) => ({ path: sibling.path, content: sibling.content, mode: 0o444 })),
+          ]);
+          if (restored) return restored;
+        }
+        if (
+          hasDurableCandidate
+          && durableSiblingBytes + content.byteLength === pinned.totalBytes
+          && manifestFilesDigest([
+            entryMeta,
+            ...durableSiblings.map((sibling) => ({ path: sibling.path, sha256: sibling.entry.sha256, size: sibling.entry.size })),
+          ]) === pinned.digest
+        ) {
+          try {
+            const siblingFiles = await Promise.all(durableSiblings.map((sibling) =>
+              withAssetIoSlot(async () => ({
+                path: sibling.path,
+                content: await readDurableAgentFileBytes({ companyId: binding.companyId }, sibling.entry),
+                mode: 0o444,
+              })),
+            ));
+            const restored = await materializeIfMatching([
+              { path: entryPath, content, mode: 0o444 },
+              ...siblingFiles,
+            ]);
+            if (restored) return restored;
+          } catch {
+            // Continue checking other revisions.
+          }
+        }
       }
     }
   }
@@ -557,10 +790,14 @@ export async function prepareRuntimeContextSource(
           && context.skills.every(skill => skill.versionId && (pins as Record<string, unknown>)[skill.key] === skill.versionId));
       })
     : options.deferUntilStaged;
-  let staged = pinned ? null : await rehydratePinnedSkillAssets(db, binding, context);
+  const rehydrateContext = async () => {
+    const withInstructions = await rehydratePinnedInstructionAsset(db, binding, context);
+    return rehydratePinnedSkillAssets(db, binding, withInstructions);
+  };
+  let staged = pinned ? null : await rehydrateContext();
   return {
     described: staged ?? context,
-    forStaging: async () => (staged ??= await rehydratePinnedSkillAssets(db, binding, context)),
+    forStaging: async () => (staged ??= await rehydrateContext()),
   };
 }
 
@@ -647,13 +884,18 @@ export async function resolveNativeRuntimeMcpSnapshot(input: { db: Db; agent: Pi
   return { assignmentSetId: `sha256:${assignmentDigest}`, digest: assignmentDigest, bindingId: assignment.connections.length ? `native-mcp:${input.runId}` : null };
 }
 
-export async function buildNativeRuntimeContext(input: { db: Db; agent: RuntimeAgent; runId: string; runtimeConfig: Record<string, unknown>; runtimeSkillEntries: PaperclipSkillEntry[]; instructionWorkingCopy?: { rootPath: string; entryPath: string; kind?: "agent_files" } }): Promise<NativeRuntimeContextSnapshot> {
+export async function buildNativeRuntimeContext(input: { appTools?: "live" | "disabled"; db: Db; agent: RuntimeAgent; runId: string; runtimeConfig: Record<string, unknown>; runtimeSkillEntries: PaperclipSkillEntry[]; instructionWorkingCopy?: { rootPath: string; entryPath: string; kind?: "agent_files" } }): Promise<NativeRuntimeContextSnapshot> {
   const preconfigured = input.runtimeConfig.homeMode === "preconfigured";
   const emptyMcpDigest = sha256("preconfigured");
   const [instructions, skills, mcp] = await Promise.all([
     measureRunPhase("runtime_context.instructions", () => materializeInstructionBundle(input.db, input.agent, input.instructionWorkingCopy?.kind === "agent_files")),
     measureRunPhase("runtime_context.skills", () => preconfigured ? [] : materializeSelectedSkills(input.runtimeConfig, input.runtimeSkillEntries, input.agent.adapterType === "paperclip_runner")),
-    measureRunPhase("runtime_context.mcp", () => preconfigured ? { assignmentSetId: `sha256:${emptyMcpDigest}`, digest: emptyMcpDigest, bindingId: null } : resolveNativeRuntimeMcpSnapshot({ db: input.db, agent: input.agent, runId: input.runId })),
+    measureRunPhase("runtime_context.mcp", () => {
+      if (preconfigured) return { assignmentSetId: `sha256:${emptyMcpDigest}`, digest: emptyMcpDigest, bindingId: null };
+      if (!input.appTools) return resolveNativeRuntimeMcpSnapshot({ db: input.db, agent: input.agent, runId: input.runId });
+      const assignmentSetId = input.appTools === "live" ? LIVE_APP_CONTRACT : NO_APP_CONTRACT;
+      return { assignmentSetId, digest: sha256(assignmentSetId), bindingId: null };
+    }),
   ]);
   const snapshot = {
     prompt: { revision: PAPERCLIP_EXECUTION_PROMPT_REVISION, text: PAPERCLIP_EXECUTION_PROMPT, digest: nativeRuntimePromptDigest() },

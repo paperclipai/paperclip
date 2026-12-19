@@ -1,13 +1,13 @@
 diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index eb2ff399..eadce44c 100644
+index eadce44c..33175269 100644
 --- a/pnpm-lock.yaml
 +++ b/pnpm-lock.yaml
 @@ -39,7 +39,7 @@ overrides:
  
  patchedDependencies:
    '@agentclientprotocol/claude-agent-acp@0.73.0':
--    hash: wnht4big7mwol7j2skbsa5mefq
-+    hash: 26k5shcixfgt3mqvkz7z2olknm
+-    hash: 26k5shcixfgt3mqvkz7z2olknm
++    hash: ecat3bzliui2ri6vzqslwnv7sq
      path: patches/@agentclientprotocol__claude-agent-acp@0.73.0.patch
    '@agentclientprotocol/codex-acp@1.6.2':
      hash: bvbb42pki4fievxllq5kgmahxa
@@ -15,8 +15,8 @@ index eb2ff399..eadce44c 100644
      dependencies:
        '@agentclientprotocol/claude-agent-acp':
          specifier: ^0.73.0
--        version: 0.73.0(patch_hash=wnht4big7mwol7j2skbsa5mefq)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
-+        version: 0.73.0(patch_hash=26k5shcixfgt3mqvkz7z2olknm)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
+-        version: 0.73.0(patch_hash=26k5shcixfgt3mqvkz7z2olknm)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
++        version: 0.73.0(patch_hash=ecat3bzliui2ri6vzqslwnv7sq)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
        '@anthropic-ai/sdk':
          specifier: 0.129.0
          version: 0.129.0(zod@4.6.7)
@@ -24,8 +24,8 @@ index eb2ff399..eadce44c 100644
      dependencies:
        '@agentclientprotocol/claude-agent-acp':
          specifier: 0.73.0
--        version: 0.73.0(patch_hash=wnht4big7mwol7j2skbsa5mefq)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
-+        version: 0.73.0(patch_hash=26k5shcixfgt3mqvkz7z2olknm)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
+-        version: 0.73.0(patch_hash=26k5shcixfgt3mqvkz7z2olknm)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
++        version: 0.73.0(patch_hash=ecat3bzliui2ri6vzqslwnv7sq)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
        '@agentclientprotocol/codex-acp':
          specifier: 1.6.2
          version: 1.6.2(patch_hash=bvbb42pki4fievxllq5kgmahxa)
@@ -33,68 +33,17 @@ index eb2ff399..eadce44c 100644
          version: 0.5.0
        '@agentclientprotocol/claude-agent-acp':
          specifier: 0.73.0
--        version: 0.73.0(patch_hash=wnht4big7mwol7j2skbsa5mefq)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
-+        version: 0.73.0(patch_hash=26k5shcixfgt3mqvkz7z2olknm)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
+-        version: 0.73.0(patch_hash=26k5shcixfgt3mqvkz7z2olknm)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
++        version: 0.73.0(patch_hash=ecat3bzliui2ri6vzqslwnv7sq)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
        '@agentclientprotocol/codex-acp':
          specifier: 1.6.2
          version: 1.6.2(patch_hash=bvbb42pki4fievxllq5kgmahxa)
-@@ -1222,8 +1222,8 @@ importers:
-         specifier: 7.6.6
-         version: 7.6.6
-       supertest:
--        specifier: ^7.0.0
--        version: 7.2.2
-+        specifier: ^7.3.2
-+        version: 7.3.2
-       typescript:
-         specifier: ^7.0.2
-         version: 7.0.2
-@@ -9073,12 +9073,12 @@ packages:
-   stylis@4.4.0:
-     resolution: {integrity: sha512-5Z9ZpRzfuH6l/UAvCPAPUo3665Nk2wLaZU3x+TLHKVzIz33+sbJqbtrYoC3KD4/uVOr2Zp+L0LySezP9OHV9yA==}
- 
--  superagent@10.3.0:
--    resolution: {integrity: sha512-B+4Ik7ROgVKrQsXTV0Jwp2u+PXYLSlqtDAhYnkkD+zn3yg8s/zjA2MeGayPoY/KICrbitwneDHrjSotxKL+0XQ==}
-+  superagent@10.4.2:
-+    resolution: {integrity: sha512-u+PFV+VKiAKKzJqnCvveNya3N+pR/8jUZs/ek6jRfE41fpSCNdFY61L7NYmSgB6I9TTFM50ywoPXRKgw2k3wKw==}
-     engines: {node: '>=14.18.0'}
- 
--  supertest@7.2.2:
--    resolution: {integrity: sha512-oK8WG9diS3DlhdUkcFn4tkNIiIbBx9lI2ClF8K+b2/m8Eyv47LSawxUzZQSNKUrVb2KsqeTDCcjAAVPYaSLVTA==}
-+  supertest@7.3.2:
-+    resolution: {integrity: sha512-hR0dKRUE+PwZhHLdq/GRhf97HbUQte+AhbpWBQ9nh02tpjujVJj0GY4aygd1dAKdNZ7UZexWHpeItyJi/jLsgw==}
-     engines: {node: '>=14.18.0'}
- 
-   supports-preserve-symlinks-flag@1.0.0:
 @@ -9670,7 +9670,7 @@ snapshots:
  
    '@adobe/css-tools@4.5.0': {}
  
--  '@agentclientprotocol/claude-agent-acp@0.73.0(patch_hash=wnht4big7mwol7j2skbsa5mefq)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))':
-+  '@agentclientprotocol/claude-agent-acp@0.73.0(patch_hash=26k5shcixfgt3mqvkz7z2olknm)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))':
+-  '@agentclientprotocol/claude-agent-acp@0.73.0(patch_hash=26k5shcixfgt3mqvkz7z2olknm)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))':
++  '@agentclientprotocol/claude-agent-acp@0.73.0(patch_hash=ecat3bzliui2ri6vzqslwnv7sq)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))':
      dependencies:
        '@agentclientprotocol/sdk': 1.4.0(zod@4.6.7)
        '@anthropic-ai/claude-agent-sdk': 0.3.328(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(zod@4.6.7)
-@@ -17835,7 +17835,7 @@ snapshots:
- 
-   stylis@4.4.0: {}
- 
--  superagent@10.3.0:
-+  superagent@10.4.2:
-     dependencies:
-       component-emitter: 1.3.1
-       cookiejar: 2.1.4
-@@ -17849,11 +17849,11 @@ snapshots:
-     transitivePeerDependencies:
-       - supports-color
- 
--  supertest@7.2.2:
-+  supertest@7.3.2:
-     dependencies:
-       cookie-signature: 1.2.2
-       methods: 1.1.2
--      superagent: 10.3.0
-+      superagent: 10.4.2
-     transitivePeerDependencies:
-       - supports-color
- 

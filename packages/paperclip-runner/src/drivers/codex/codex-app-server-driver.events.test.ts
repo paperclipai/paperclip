@@ -963,4 +963,500 @@ describe("Codex app-server Codex driver", () => {
     await session.close({ reason: "fixture complete" });
   });
 
+  it("forwards descendant child tools, progress, and results without descendant diagnostic floods or duplicate subAgentActivity events", async () => {
+    const transport = new FakeCodexTransport();
+    const session = await makeDriver([transport]).openSession({
+      runId: "run-codex-subagent-rich",
+      normalizedSessionId: "normalized-codex-subagent-rich",
+      workingDirectory: WORKSPACE,
+    });
+    const turn = await session.startTurn({
+      message: { role: "user", text: "Run helper agent." },
+    });
+    const childA = "01a28640-cd7f-7762-82b1-0092c1a26169";
+
+    transport.push("turn/started", {
+      threadId: "thread-1",
+      turn: { id: turn.turnId, status: "inProgress" },
+    });
+    // Both item/started and item/completed for kind:"started" -> only 1 delegation.started
+    for (const method of ["item/started", "item/completed"] as const) {
+      transport.push(method, {
+        threadId: "thread-1",
+        turnId: turn.turnId,
+        item: {
+          type: "subAgentActivity",
+          model: "gpt-5.6-sol",
+          reasoningEffort: "high",
+          id: "call_alpha",
+          kind: "started",
+          agentThreadId: childA,
+          agentPath: "/root/read_alpha",
+        },
+      });
+    }
+    // Empty wait must not emit a children:[] delegation event
+    for (const method of ["item/started", "item/completed"] as const) {
+      transport.push(method, {
+        threadId: "thread-1",
+        turnId: turn.turnId,
+        item: {
+          type: "collabAgentToolCall",
+          id: "call_wait_empty",
+          tool: "wait",
+          status: method === "item/completed" ? "completed" : "inProgress",
+          senderThreadId: "thread-1",
+          receiverThreadIds: [],
+          agentsStates: {},
+        },
+      });
+    }
+    transport.push("turn/started", {
+      threadId: childA,
+      turn: { id: "child-turn-a", status: "inProgress" },
+    });
+    transport.push("item/reasoning/summaryTextDelta", {
+      threadId: childA,
+      turnId: "child-turn-a",
+      itemId: "rs-child-1",
+      delta: "Reading alpha.txt",
+    });
+    transport.push("item/started", {
+      threadId: childA,
+      turnId: "child-turn-a",
+      item: { id: "cmd-child-1", type: "commandExecution", command: "cat alpha.txt", status: "inProgress" },
+    });
+    transport.push("item/completed", {
+      threadId: childA,
+      turnId: "child-turn-a",
+      item: {
+        id: "cmd-child-1",
+        type: "commandExecution",
+        command: "cat alpha.txt",
+        status: "completed",
+        exitCode: 0,
+        aggregatedOutput: "COBALT-FALCON-42",
+      },
+    });
+    transport.push("item/completed", {
+      threadId: childA,
+      turnId: "child-turn-a",
+      item: {
+        id: "msg-child-1",
+        type: "agentMessage",
+        phase: "commentary",
+        text: "Checked alpha.txt",
+      },
+    });
+    transport.push("item/completed", {
+      threadId: childA,
+      turnId: "child-turn-a",
+      item: {
+        id: "msg-child-2",
+        type: "agentMessage",
+        phase: "final_answer",
+        text: "alpha.txt: COBALT-FALCON-42",
+      },
+    });
+    transport.push("turn/completed", {
+      threadId: childA,
+      turn: { id: "child-turn-a", status: "completed", items: [] },
+    });
+    // Both item/started and item/completed for kind:"completed" with model:null
+    for (const method of ["item/started", "item/completed"] as const) {
+      transport.push(method, {
+        threadId: "thread-1",
+        turnId: turn.turnId,
+        item: {
+          type: "subAgentActivity",
+          model: null,
+          reasoningEffort: null,
+          id: "subagent-completed-a",
+          kind: "completed",
+          agentThreadId: childA,
+          agentPath: "/root/read_alpha",
+        },
+      });
+    }
+    transport.push("paperclip/runResult", {
+      threadId: "thread-1",
+      turnId: turn.turnId,
+      result,
+    });
+    transport.push("turn/completed", {
+      threadId: "thread-1",
+      turn: { id: turn.turnId, status: "completed", items: [] },
+    });
+
+    const events = await collectUntilTerminal(session.events());
+    expect(events.some((event) => event.eventType === "session.failed")).toBe(false);
+    expect(
+      events.filter(
+        (event) =>
+          event.eventType === "harness.diagnostic" &&
+          event.payload.code === "provider_notification_identity" &&
+          event.payload.classification === "descendant",
+      ),
+    ).toEqual([]);
+    expect(
+      events.filter(
+        (event) =>
+          event.eventType.startsWith("delegation.") &&
+          Array.isArray(event.payload.children) &&
+          event.payload.children.length === 0,
+      ),
+    ).toEqual([]);
+    expect(
+      events.filter(
+        (event) =>
+          event.eventType === "delegation.started" &&
+          event.payload.delegationId === childA,
+      ),
+    ).toHaveLength(1);
+    expect(
+      events.filter(
+        (event) =>
+          event.eventType === "tool.execution.started" &&
+          event.payload.executionId === "cmd-child-1" &&
+          event.payload.parentItemId === childA &&
+          event.turnId === turn.turnId,
+      ),
+    ).toHaveLength(1);
+    expect(
+      events.filter(
+        (event) =>
+          event.eventType === "tool.execution.completed" &&
+          event.payload.executionId === "cmd-child-1" &&
+          event.payload.parentItemId === childA &&
+          event.turnId === turn.turnId,
+      ),
+    ).toHaveLength(1);
+    const updates = events.filter(
+      (event) =>
+        event.eventType === "delegation.updated" &&
+        event.payload.delegationId === childA,
+    );
+    expect(
+      updates.some((event) => {
+        const child = (event.payload.children as Array<Record<string, unknown>>)[0];
+        return child?.activitySummary === "Reading alpha.txt" && child?.model === "gpt-5.6-sol";
+      }),
+    ).toBe(true);
+    expect(
+      updates.some((event) => {
+        const child = (event.payload.children as Array<Record<string, unknown>>)[0];
+        return child?.activitySummary === "Checked alpha.txt" && child?.model === "gpt-5.6-sol";
+      }),
+    ).toBe(true);
+    const completions = events.filter(
+      (event) =>
+        event.eventType === "delegation.completed" &&
+        event.payload.delegationId === childA,
+    );
+    expect(completions.length).toBeGreaterThanOrEqual(1);
+    const lastCompletionChild = (
+      completions.at(-1)?.payload.children as Array<Record<string, unknown>>
+    )[0];
+    expect(lastCompletionChild).toMatchObject({
+      childId: childA,
+      role: "read_alpha",
+      model: "gpt-5.6-sol",
+      status: "completed",
+      result: "alpha.txt: COBALT-FALCON-42",
+    });
+    await session.close({ reason: "fixture complete" });
+  });
+
+  it("preserves the spawning root turnId on delayed descendant events after a later root turn starts", async () => {
+    const transport = new FakeCodexTransport();
+    const session = await makeDriver([transport], { conversationMode: "direct" }).openSession({
+      runId: "run-codex-subagent-turn-binding",
+      normalizedSessionId: "normalized-codex-subagent-turn-binding",
+      workingDirectory: WORKSPACE,
+    });
+    const turnA = await session.startTurn({
+      message: { role: "user", text: "Start turn A." },
+    });
+    const childA = "01a28640-cd7f-7762-82b1-0092c1a26169";
+
+    transport.push("turn/started", {
+      threadId: "thread-1",
+      turn: { id: turnA.turnId, status: "inProgress" },
+    });
+    transport.push("item/started", {
+      threadId: "thread-1",
+      turnId: turnA.turnId,
+      item: {
+        type: "subAgentActivity",
+        model: "gpt-5.6-sol",
+        id: "call_alpha",
+        kind: "started",
+        agentThreadId: childA,
+        agentPath: "/root/read_alpha",
+      },
+    });
+    transport.push("turn/started", {
+      threadId: childA,
+      turn: { id: "child-turn-a", status: "inProgress" },
+    });
+    transport.push("turn/completed", {
+      threadId: "thread-1",
+      turn: { id: turnA.turnId, status: "completed", items: [] },
+    });
+
+    const eventsA = await collectUntilTerminal(session.events());
+    expect(eventsA.at(-1)?.eventType).toBe("turn.completed");
+
+    transport.turnStartResponse = Promise.resolve({
+      turn: { id: "turn-2", status: "inProgress", items: [] },
+    });
+    const turnB = await session.startTurn({
+      message: { role: "user", text: "Start turn B." },
+    });
+    transport.push("turn/started", {
+      threadId: "thread-1",
+      turn: { id: turnB.turnId, status: "inProgress" },
+    });
+    // Delayed child final_answer from turn A arrives while turn B is active
+    transport.push("item/completed", {
+      threadId: childA,
+      turnId: "child-turn-a",
+      item: {
+        id: "msg-delayed",
+        type: "agentMessage",
+        phase: "final_answer",
+        text: "late result from turn A",
+      },
+    });
+    // Follow-up sendInput on turn B starts a new child turn -> must bind to turn B
+    // and must NOT inherit delayed child-turn-a's result on turn B completion.
+    transport.push("item/completed", {
+      threadId: "thread-1",
+      turnId: turnB.turnId,
+      item: {
+        type: "collabAgentToolCall",
+        id: "call_followup",
+        tool: "sendInput",
+        status: "completed",
+        senderThreadId: "thread-1",
+        receiverThreadIds: [childA],
+      },
+    });
+    // Even if a delayed child-turn-a final_answer arrives AFTER sendInput, it
+    // must stay on turn A and must not pollute turn B's subAgentActivity completion.
+    transport.push("item/completed", {
+      threadId: childA,
+      turnId: "child-turn-a",
+      item: {
+        id: "msg-delayed-after-send",
+        type: "agentMessage",
+        phase: "final_answer",
+        text: "late result from turn A after sendInput",
+      },
+    });
+    transport.push("item/completed", {
+      threadId: "thread-1",
+      turnId: turnB.turnId,
+      item: {
+        type: "subAgentActivity",
+        model: null,
+        id: "subagent-completed-b",
+        kind: "completed",
+        agentThreadId: childA,
+        agentPath: "/root/read_alpha",
+      },
+    });
+    transport.push("turn/started", {
+      threadId: childA,
+      turn: { id: "child-turn-b", status: "inProgress" },
+    });
+    transport.push("item/completed", {
+      threadId: childA,
+      turnId: "child-turn-b",
+      item: {
+        id: "msg-followup",
+        type: "agentMessage",
+        phase: "final_answer",
+        text: "follow-up result for turn B",
+      },
+    });
+    transport.push("turn/completed", {
+      threadId: "thread-1",
+      turn: { id: turnB.turnId, status: "completed", items: [] },
+    });
+
+    const eventsB = await collectUntilTerminal(session.events());
+    const delayed = eventsB.find(
+      (event) =>
+        event.eventType === "delegation.completed" &&
+        (event.payload.children as Array<Record<string, unknown>>)?.[0]?.result === "late result from turn A",
+    );
+    const turnBSubagentCompletion = eventsB.find(
+      (event) =>
+        event.eventType === "delegation.completed" &&
+        event.turnId === turnB.turnId &&
+        !(event.payload.children as Array<Record<string, unknown>>)?.[0]?.result,
+    );
+    const followup = eventsB.find(
+      (event) =>
+        event.eventType === "delegation.completed" &&
+        (event.payload.children as Array<Record<string, unknown>>)?.[0]?.result === "follow-up result for turn B",
+    );
+    expect(delayed?.turnId).toBe(turnA.turnId);
+    expect(turnBSubagentCompletion).toBeDefined();
+    expect(followup?.turnId).toBe(turnB.turnId);
+    await session.close({ reason: "fixture complete" });
+  });
+
+  it("preserves per-child turn ownership across recovery when earlier turns settled before a live turn", async () => {
+    const childA = "01a28640-cd7f-7762-82b1-0092c1a26169";
+    const childB = "01a28640-d5a3-7e11-8755-25b9f0bfa083";
+    const first = new FakeCodexTransport();
+    const second = new FakeCodexTransport();
+    const driver = makeDriver([first, second], { conversationMode: "direct" });
+    const original = await driver.openSession({
+      runId: "run-codex-subagent-recovery",
+      normalizedSessionId: "normalized-codex-subagent-recovery",
+      workingDirectory: WORKSPACE,
+    });
+    const turnA = await original.startTurn({
+      message: { role: "user", text: "Delegate turn A helper." },
+    });
+    first.push("turn/started", {
+      threadId: "thread-1",
+      turn: { id: turnA.turnId, status: "inProgress" },
+    });
+    first.push("item/started", {
+      threadId: "thread-1",
+      turnId: turnA.turnId,
+      item: {
+        type: "subAgentActivity",
+        model: "gpt-5.6-sol",
+        id: "call_alpha",
+        kind: "started",
+        agentThreadId: childA,
+        agentPath: "/root/read_alpha",
+      },
+    });
+    first.push("turn/completed", {
+      threadId: "thread-1",
+      turn: { id: turnA.turnId, status: "completed", items: [] },
+    });
+    await collectUntilTerminal(original.events());
+
+    first.turnStartResponse = Promise.resolve({
+      turn: { id: "turn-2", status: "inProgress", items: [] },
+    });
+    const turnB = await original.startTurn({
+      message: { role: "user", text: "Delegate turn B helper." },
+    });
+    first.push("turn/started", {
+      threadId: "thread-1",
+      turn: { id: turnB.turnId, status: "inProgress" },
+    });
+    first.push("item/started", {
+      threadId: "thread-1",
+      turnId: turnB.turnId,
+      item: {
+        type: "subAgentActivity",
+        model: "gpt-5.6-sol",
+        id: "call_beta",
+        kind: "started",
+        agentThreadId: childB,
+        agentPath: "/root/read_beta",
+      },
+    });
+    // Drain until turn B's delegation.started is recorded before taking snapshot
+    const iter = original.events()[Symbol.asyncIterator]();
+    while (true) {
+      const next = await iter.next();
+      if (next.done) break;
+      if (next.value.eventType === "delegation.started" && next.value.payload.delegationId === childB) {
+        break;
+      }
+    }
+    const snapshot = await original.snapshot();
+    expect(snapshot.descendantOwnerTurns).toEqual({
+      [childA]: turnA.turnId,
+      [childB]: turnB.turnId,
+    });
+    await original.close({ reason: "controller disconnected" });
+
+    second.readResponse = {
+      thread: {
+        id: "thread-1",
+        sessionId: "provider-session-1",
+        cwd: WORKSPACE,
+        turns: [
+          { id: turnA.turnId, status: "completed", items: [] },
+          { id: turnB.turnId, status: "inProgress", items: [] },
+        ],
+      },
+    };
+    const recovery = await driver.recoverSession(snapshot);
+    expect(recovery.recovered).toBe(true);
+    const resumed = recovery.session!;
+
+    // Delayed childA completion from settled turn A must stay on turn A, NOT turn B
+    second.push("item/completed", {
+      threadId: childA,
+      turnId: "child-turn-a",
+      item: {
+        id: "msg-delayed-a",
+        type: "agentMessage",
+        phase: "final_answer",
+        text: "delayed childA result",
+      },
+    });
+    // Live childB tool + final_answer must land on adopted live turn B
+    second.push("item/started", {
+      threadId: childB,
+      turnId: "child-turn-b",
+      item: { id: "cmd-recovered-b", type: "commandExecution", command: "cat beta.txt", status: "inProgress" },
+    });
+    second.push("item/completed", {
+      threadId: childB,
+      turnId: "child-turn-b",
+      item: {
+        id: "msg-recovered-b",
+        type: "agentMessage",
+        phase: "final_answer",
+        text: "recovered childB result",
+      },
+    });
+    second.push("turn/completed", {
+      threadId: "thread-1",
+      turn: { id: turnB.turnId, status: "completed", items: [] },
+    });
+
+    const events = await collectUntilTerminal(resumed.events());
+    expect(
+      events.some(
+        (event) =>
+          event.eventType === "delegation.completed" &&
+          event.payload.delegationId === childA &&
+          event.turnId === turnA.turnId,
+      ),
+    ).toBe(true);
+    expect(
+      events.some(
+        (event) =>
+          event.eventType === "tool.execution.started" &&
+          event.payload.executionId === "cmd-recovered-b" &&
+          event.payload.parentItemId === childB &&
+          event.turnId === turnB.turnId,
+      ),
+    ).toBe(true);
+    expect(
+      events.some(
+        (event) =>
+          event.eventType === "delegation.completed" &&
+          event.payload.delegationId === childB &&
+          (event.payload.children as Array<Record<string, unknown>>)?.[0]?.result === "recovered childB result" &&
+          event.turnId === turnB.turnId,
+      ),
+    ).toBe(true);
+    await resumed.close({ reason: "fixture complete" });
+  });
+
 });

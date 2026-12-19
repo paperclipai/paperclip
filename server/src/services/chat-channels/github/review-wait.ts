@@ -376,7 +376,11 @@ export async function readInheritedGitHubReviewWait(db: Db, run: WaitRun): Promi
  * decision. All lineage walks share one recursive statement, and the reviews
  * and publications of one company share one combined statement, so the
  * statement count stays constant regardless of run count or lineage depth. */
-export async function readInheritedGitHubReviewWaits(db: Db, runs: WaitRun[]): Promise<InheritedGitHubReviewWait[]> {
+export async function readInheritedGitHubReviewWaits(
+  db: Db,
+  runs: WaitRun[],
+  options?: { lookupReviewFor?: (run: WaitRun, index: number) => boolean },
+): Promise<InheritedGitHubReviewWait[]> {
   if (runs.length === 0) return [];
   const sources = await inheritedSourceComments(db, runs);
   const results: InheritedGitHubReviewWait[] = sources.map(source => source && !("commentId" in source) ? source : null);
@@ -384,6 +388,7 @@ export async function readInheritedGitHubReviewWaits(db: Db, runs: WaitRun[]): P
   runs.forEach((run, index) => {
     const source = sources[index];
     if (!source || !("commentId" in source)) return;
+    if (options?.lookupReviewFor && !options.lookupReviewFor(run, index)) return;
     const entries = byCompany.get(run.companyId) ?? [];
     entries.push({ index, run, commentId: source.commentId });
     byCompany.set(run.companyId, entries);

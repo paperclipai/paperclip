@@ -172,7 +172,7 @@ export const heartbeatsApi = {
       content: string;
       nextOffset?: number;
     }>(
-      `/heartbeat-runs/${runId}/log?offset=${encodeURIComponent(String(offset))}&limitBytes=${encodeURIComponent(String(limitBytes))}${options?.alignStartToRecord ? "&alignStartToRecord=true" : ""}`,
+      `/heartbeat-runs/${runId}/log?offset=${encodeURIComponent(String(offset))}&limitBytes=${encodeURIComponent(String(limitBytes))}${options?.alignStartToRecord && offset > 0 ? "&alignStartToRecord=true" : ""}`,
       options,
     ),
   workspaceOperations: (runId: string, options?: RequestOptions) =>

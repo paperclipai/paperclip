@@ -4,7 +4,7 @@ import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { createHash } from "node:crypto";
 import { adoptAgentFiles, agentFileToken, isAgentFileSaveRecorded } from "./agent-file-store.js";
-import { readDurableAgentFileBytes, resolveDurableAgentFileEntry, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead } from "./agent-file-durability.js";
+import { createDurableGenerationCache, readDurableAgentFileBytes, resolveDurableAgentFileEntry, tagSnapshotDurableGeneration, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead } from "./agent-file-durability.js";
 import { invalidateAgentFileProjection, persistDurableAgentFiles } from "./agent-file-durability.js";
 import { and, desc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import {
@@ -87,8 +87,14 @@ function headOwner(target: InstructionTarget, entryFile: string) {
   );
 }
 
+type SaveRecord = typeof activityLog.$inferSelect;
+const SAVE_RECORD_CACHE_TTL_MS = 300_000;
+const SAVE_RECORD_EMPTY_TTL_MS = 30_000;
+const getSaveRecordCache = createDurableGenerationCache<SaveRecord | undefined>();
+
 export function agentInstructionRevisionService(db: Db) {
   db = fileStorageDb(db);
+  const saveRecordCache = getSaveRecordCache(db);
   async function lockTarget(
     tx: Tx,
     target: InstructionTarget,
@@ -196,7 +202,6 @@ export function agentInstructionRevisionService(db: Db) {
       sql`${activityLog.details}->>'source' is distinct from 'adopted'`,
     );
   }
-  type SaveRecord = typeof activityLog.$inferSelect;
   function saveSource(source: unknown): AgentInstructionSource {
     if (source === "legacy_restore") return "restore";
     return source === "board" || source === "api" || source === "tool" || source === "cleanup" ? source : "api";
@@ -211,10 +216,17 @@ export function agentInstructionRevisionService(db: Db) {
       actorUserId: save.actorType === "user" ? save.actorId : null,
       responsibleUserId: save.responsibleUserId, sourceRunId: save.runId, createdAt: save.createdAt };
   }
-  async function findSaveRecord(tx: Pick<Db, "select">, target: InstructionTarget, entryFile: string, contentHash: string): Promise<SaveRecord | undefined> {
+  async function findSaveRecord(tx: Pick<Db, "select">, target: InstructionTarget, entryFile: string, contentHash: string, generation?: string): Promise<SaveRecord | undefined> {
+    if (generation) {
+      const cached = saveRecordCache.get(target.companyId, target.agentId, generation, entryFile, contentHash);
+      if (cached.hit) return cached.value;
+    }
     const [saved] = await tx.select().from(activityLog)
       .where(and(saveRecords(target, entryFile), eq(sql<string>`${activityLog.details}->>'contentHash'`, contentHash)))
       .orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
+    if (generation) {
+      saveRecordCache.set(target.companyId, target.agentId, generation, entryFile, contentHash, saved, saved ? SAVE_RECORD_CACHE_TTL_MS : SAVE_RECORD_EMPTY_TTL_MS);
+    }
     return saved;
   }
   function applySaveRecord(row: Revision, saved: SaveRecord | undefined): Revision {
@@ -224,8 +236,8 @@ export function agentInstructionRevisionService(db: Db) {
   }
   // The content ETag carries no history. Its writer is the latest save of these
   // exact bytes, never the reader; bytes with no recorded save have no writer.
-  async function withSaveRecord(tx: Pick<Db, "select">, row: Revision): Promise<Revision> {
-    return applySaveRecord(row, await findSaveRecord(tx, row, row.entryFile, row.contentHash));
+  async function withSaveRecord(tx: Pick<Db, "select">, row: Revision, generation?: string): Promise<Revision> {
+    return applySaveRecord(row, await findSaveRecord(tx, row, row.entryFile, row.contentHash, generation));
   }
   // A history ID is a legacy revision, a save record, or the current content
   // ETag. A save's bytes are kept only while they are still current.
@@ -261,14 +273,16 @@ export function agentInstructionRevisionService(db: Db) {
         }
         return resolveManagedInstructionsRoot(agent);
       },
-      async (tx, agent, root) => {
+      async (tx, agent, root, _head, headGeneration) => {
         if (enforceReadAuthz) {
           await authorizeRead(tx, actor, target);
         }
         const entryFile = instructionPath(deriveBundleState(agent).entryFile);
         const bytes = await readInstructionBytes(root, entryFile);
         if (bytes === null) return null;
-        return snapshot(await withSaveRecord(tx, currentRow(target, entryFile, bytes)));
+        const result = snapshot(await withSaveRecord(tx, currentRow(target, entryFile, bytes), headGeneration));
+        if (headGeneration) tagSnapshotDurableGeneration(result, headGeneration);
+        return result;
       },
       () => withAgentFilesRestoredBeforeLock(() => db.transaction(async (tx) => {
         const lockedState = await lockTarget(tx, target, actor);
@@ -294,10 +308,12 @@ export function agentInstructionRevisionService(db: Db) {
         return async () => {
           const [raw, saved] = await Promise.all([
             readDurableAgentFileBytes(agent, entry, { maxBytes: MAX_INSTRUCTION_BYTES }),
-            findSaveRecord(db, target, entryFile, entry.sha256),
+            findSaveRecord(db, target, entryFile, entry.sha256, durableHead.generation),
           ]);
           const bytes = instructionBytes(raw);
-          return snapshot(applySaveRecord(currentRow(target, entryFile, bytes), saved));
+          const result = snapshot(applySaveRecord(currentRow(target, entryFile, bytes), saved));
+          tagSnapshotDurableGeneration(result, durableHead.generation);
+          return result;
         };
       },
       {
@@ -455,6 +471,9 @@ export function agentInstructionRevisionService(db: Db) {
       await bindEntry();
       return { row, changed: true };
     });
+    if (result.changed) {
+      saveRecordCache.invalidateAgent(input.companyId, input.agentId);
+    }
     return { ...snapshot(result.row), changed: result.changed, materialization: "current" };
   }
 

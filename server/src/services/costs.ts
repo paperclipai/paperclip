@@ -553,47 +553,52 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       if (range?.from) conditions.push(gte(costEvents.occurredAt, range.from));
       if (range?.to) conditions.push(lte(costEvents.occurredAt, range.to));
 
+      const agg = db
+        .select({
+          agentId: costEvents.agentId,
+          eventCount: sql<number>`count(*)::int`.as("event_count"),
+          estimatedEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'estimated')::int`.as("estimated_event_count"),
+          unpricedEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included')::int`.as("unpriced_event_count"),
+          costCentsNumeric: sql<string>`coalesce(sum(${costEvents.costCents}), 0)`.as("cost_cents_numeric"),
+          inputTokens: sumAsNumber(ordinaryInputTokens).as("input_tokens"),
+          cachedInputTokens: sumAsNumber(costEvents.cachedInputTokens).as("cached_input_tokens"),
+          outputTokens: sumAsNumber(costEvents.outputTokens).as("output_tokens"),
+          subscriptionCachedInputTokens: sql<number>`coalesce(sum(${costEvents.cachedInputTokens}) filter (where ${costEvents.billingType} in ('subscription_included', 'subscription_overage')), 0)::double precision`.as("subscription_cached_input_tokens"),
+          subscriptionInputTokens: sql<number>`coalesce(sum(${ordinaryInputTokens}) filter (where ${costEvents.billingType} in ('subscription_included', 'subscription_overage')), 0)::double precision`.as("subscription_input_tokens"),
+          subscriptionOutputTokens: sql<number>`coalesce(sum(${costEvents.outputTokens}) filter (where ${costEvents.billingType} in ('subscription_included', 'subscription_overage')), 0)::double precision`.as("subscription_output_tokens"),
+        })
+        .from(costEvents)
+        .where(and(...conditions))
+        .groupBy(costEvents.agentId)
+        .as("agg");
+
       const byRun = db
         .select({
           agentId: costEvents.agentId,
           heartbeatRunId: costEvents.heartbeatRunId,
-          eventCount: sql<number>`count(*)`.as("event_count"),
-          estimatedEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'estimated')`.as("estimated_event_count"),
-          unpricedEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included')`.as("unpriced_event_count"),
-          costCentsNumeric: sql<string>`sum(${costEvents.costCents})`.as("cost_cents_numeric"),
-          inputTokens: sql<number>`sum(${ordinaryInputTokens})`.as("input_tokens"),
-          cachedInputTokens: sql<number>`sum(${costEvents.cachedInputTokens})`.as("cached_input_tokens"),
-          outputTokens: sql<number>`sum(${costEvents.outputTokens})`.as("output_tokens"),
           hasApiRun: sql<boolean>`bool_or(${costEvents.billingType} = 'metered_api')`.as("has_api_run"),
           hasSubscriptionRun: sql<boolean>`bool_or(${costEvents.billingType} in ('subscription_included', 'subscription_overage'))`.as("has_subscription_run"),
-          subscriptionCachedInputTokens: sql<number>`sum(${costEvents.cachedInputTokens}) filter (where ${costEvents.billingType} in ('subscription_included', 'subscription_overage'))`.as("subscription_cached_input_tokens"),
-          subscriptionInputTokens: sql<number>`sum(${ordinaryInputTokens}) filter (where ${costEvents.billingType} in ('subscription_included', 'subscription_overage'))`.as("subscription_input_tokens"),
-          subscriptionOutputTokens: sql<number>`sum(${costEvents.outputTokens}) filter (where ${costEvents.billingType} in ('subscription_included', 'subscription_overage'))`.as("subscription_output_tokens"),
         })
         .from(costEvents)
-        .where(and(...conditions))
+        .where(
+          and(
+            ...conditions,
+            sql`${costEvents.heartbeatRunId} is not null`,
+            sql`${costEvents.billingType} in ('metered_api', 'subscription_included', 'subscription_overage')`,
+          ),
+        )
         .groupBy(costEvents.agentId, costEvents.heartbeatRunId)
         .as("by_run");
 
-      const agg = db
+      const runCounts = db
         .select({
           agentId: byRun.agentId,
-          eventCount: sql<number>`sum(${byRun.eventCount})::int`.as("event_count"),
-          estimatedEventCount: sql<number>`sum(${byRun.estimatedEventCount})::int`.as("estimated_event_count"),
-          unpricedEventCount: sql<number>`sum(${byRun.unpricedEventCount})::int`.as("unpriced_event_count"),
-          costCentsNumeric: sql<string>`coalesce(sum(${byRun.costCentsNumeric}), 0)`.as("cost_cents_numeric"),
-          inputTokens: sql<number>`coalesce(sum(${byRun.inputTokens}), 0)::double precision`.as("input_tokens"),
-          cachedInputTokens: sql<number>`coalesce(sum(${byRun.cachedInputTokens}), 0)::double precision`.as("cached_input_tokens"),
-          outputTokens: sql<number>`coalesce(sum(${byRun.outputTokens}), 0)::double precision`.as("output_tokens"),
-          apiRunCount: sql<number>`count(*) filter (where ${byRun.heartbeatRunId} is not null and ${byRun.hasApiRun})::int`.as("api_run_count"),
-          subscriptionRunCount: sql<number>`count(*) filter (where ${byRun.heartbeatRunId} is not null and ${byRun.hasSubscriptionRun})::int`.as("subscription_run_count"),
-          subscriptionCachedInputTokens: sql<number>`coalesce(sum(${byRun.subscriptionCachedInputTokens}), 0)::double precision`.as("subscription_cached_input_tokens"),
-          subscriptionInputTokens: sql<number>`coalesce(sum(${byRun.subscriptionInputTokens}), 0)::double precision`.as("subscription_input_tokens"),
-          subscriptionOutputTokens: sql<number>`coalesce(sum(${byRun.subscriptionOutputTokens}), 0)::double precision`.as("subscription_output_tokens"),
+          apiRunCount: sql<number>`count(*) filter (where ${byRun.hasApiRun})::int`.as("api_run_count"),
+          subscriptionRunCount: sql<number>`count(*) filter (where ${byRun.hasSubscriptionRun})::int`.as("subscription_run_count"),
         })
         .from(byRun)
         .groupBy(byRun.agentId)
-        .as("agg");
+        .as("run_counts");
 
       const costCentsExpr = sql<number>`${agg.costCentsNumeric}::double precision`;
 
@@ -611,13 +616,17 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           inputTokens: agg.inputTokens,
           cachedInputTokens: agg.cachedInputTokens,
           outputTokens: agg.outputTokens,
-          apiRunCount: agg.apiRunCount,
-          subscriptionRunCount: agg.subscriptionRunCount,
+          apiRunCount: sql<number>`coalesce(${runCounts.apiRunCount}, 0)::int`,
+          subscriptionRunCount: sql<number>`coalesce(${runCounts.subscriptionRunCount}, 0)::int`,
           subscriptionCachedInputTokens: agg.subscriptionCachedInputTokens,
           subscriptionInputTokens: agg.subscriptionInputTokens,
           subscriptionOutputTokens: agg.subscriptionOutputTokens,
         })
         .from(agg)
+        .leftJoin(
+          runCounts,
+          sql`coalesce(${agg.agentId}::text, '') = coalesce(${runCounts.agentId}::text, '')`,
+        )
         .leftJoin(agents, eq(agg.agentId, agents.id))
         .orderBy(desc(costCentsExpr));
 
@@ -706,52 +715,73 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
      * purely internal consumption data, no external rate-limit sources.
      */
     windowSpend: async (companyId: string) => {
-      const windows = [
-        { label: "5h", hours: 5 },
-        { label: "24h", hours: 24 },
-        { label: "7d", hours: 168 },
-      ] as const;
-
       const now = new Date();
-      const results = await Promise.all(
-        windows.map(async ({ label, hours }) => {
-          const since = new Date(now.getTime() - hours * 60 * 60 * 1000);
-          const rows = await db
-            .select({
-              provider: costEvents.provider,
-              biller: sql<string>`case when count(distinct ${costEvents.biller}) = 1 then min(${costEvents.biller}) else 'mixed' end`,
-              costCents: sumAsNumber(costEvents.costCents),
-          costCentsExact: sql<string>`coalesce(sum(${costEvents.costCents}), 0)::text`,
-              inputTokens: sumAsNumber(ordinaryInputTokens),
-              cachedInputTokens: sumAsNumber(costEvents.cachedInputTokens),
-              outputTokens: sumAsNumber(costEvents.outputTokens),
-            })
-            .from(costEvents)
-            .where(
-              and(
-                eq(costEvents.companyId, companyId),
-                gte(costEvents.occurredAt, since),
-                lte(costEvents.occurredAt, now),
-              ),
-            )
-            .groupBy(costEvents.provider)
-            .orderBy(desc(sumAsNumber(costEvents.costCents)));
+      const since5h = new Date(now.getTime() - 5 * 60 * 60 * 1000).toISOString();
+      const since24h = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+      const since7d = new Date(now.getTime() - 168 * 60 * 60 * 1000).toISOString();
+      const nowIso = now.toISOString();
 
-          return rows.map((row) => ({
-            provider: row.provider,
-            biller: row.biller,
-            window: label as string,
-            windowHours: hours,
-            costCents: row.costCents,
-            costCentsExact: normalizeCents(row.costCentsExact),
-            inputTokens: row.inputTokens,
-            cachedInputTokens: row.cachedInputTokens,
-            outputTokens: row.outputTokens,
-          }));
-        }),
-      );
+      const rows = await db.execute<{
+        provider: string;
+        biller: string;
+        window: string;
+        windowHours: number;
+        costCents: number;
+        costCentsExact: string;
+        inputTokens: number;
+        cachedInputTokens: number;
+        outputTokens: number;
+      }>(sql`
+        WITH bucket_totals AS MATERIALIZED (
+          SELECT
+            ${costEvents.provider} AS provider,
+            CASE
+              WHEN ${costEvents.occurredAt} >= ${since5h}::timestamptz THEN 5
+              WHEN ${costEvents.occurredAt} >= ${since24h}::timestamptz THEN 24
+              ELSE 168
+            END AS bucket_hours,
+            min(${costEvents.biller}) AS min_biller,
+            max(${costEvents.biller}) AS max_biller,
+            coalesce(sum(${costEvents.costCents}), 0) AS cost_cents_numeric,
+            coalesce(sum(${ordinaryInputTokens}), 0) AS input_tokens_numeric,
+            coalesce(sum(${costEvents.cachedInputTokens}), 0) AS cached_input_tokens_numeric,
+            coalesce(sum(${costEvents.outputTokens}), 0) AS output_tokens_numeric
+          FROM ${costEvents}
+          WHERE ${costEvents.companyId} = ${companyId}
+            AND ${costEvents.occurredAt} >= ${since7d}::timestamptz
+            AND ${costEvents.occurredAt} <= ${nowIso}::timestamptz
+          GROUP BY 1, 2
+        )
+        SELECT
+          b.provider AS "provider",
+          CASE WHEN min(b.min_biller) = max(b.max_biller) THEN min(b.min_biller) ELSE 'mixed' END AS "biller",
+          win.window_label AS "window",
+          win.window_hours AS "windowHours",
+          coalesce(sum(b.cost_cents_numeric), 0)::double precision AS "costCents",
+          coalesce(sum(b.cost_cents_numeric), 0)::text AS "costCentsExact",
+          coalesce(sum(b.input_tokens_numeric), 0)::double precision AS "inputTokens",
+          coalesce(sum(b.cached_input_tokens_numeric), 0)::double precision AS "cachedInputTokens",
+          coalesce(sum(b.output_tokens_numeric), 0)::double precision AS "outputTokens"
+        FROM bucket_totals AS b
+        INNER JOIN (
+          VALUES ('5h'::text, 5::int), ('24h'::text, 24::int), ('7d'::text, 168::int)
+        ) AS win(window_label, window_hours)
+          ON b.bucket_hours <= win.window_hours
+        GROUP BY win.window_hours, win.window_label, b.provider
+        ORDER BY win.window_hours ASC, coalesce(sum(b.cost_cents_numeric), 0)::double precision DESC
+      `);
 
-      return results.flat();
+      return Array.from(rows).map((row) => ({
+        provider: row.provider,
+        biller: row.biller,
+        window: row.window,
+        windowHours: Number(row.windowHours),
+        costCents: Number(row.costCents),
+        costCentsExact: normalizeCents(row.costCentsExact),
+        inputTokens: Number(row.inputTokens),
+        cachedInputTokens: Number(row.cachedInputTokens),
+        outputTokens: Number(row.outputTokens),
+      }));
     },
 
     byAgentModel: async (companyId: string, range?: CostDateRange) => {

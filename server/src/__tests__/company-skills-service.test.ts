@@ -22,6 +22,8 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { withSkillActor } from "../services/skill-access.js";
+import { companyService } from "../services/companies.js";
 import { companySkillService } from "../services/company-skills.ts";
 import { removeRuntimeSkillCache } from "../services/runtime-skill-cache.js";
 import { folderService } from "../services/folders.js";
@@ -680,6 +682,8 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       sourceType: "github", markdown: savedMarkdown,
       metadata: { unused, ...(index === 0 ? { sourceKind: " paperclip_bundled " } : {}) },
     }))).returning();
+    await svc.syncBundledSkills(companyId);
+    await svc.syncBundledSkills(catalogOnlyCompanyId);
     const before = await svc.list(companyId);
     expect(before.find(item => item.id === inserted[0]!.id)?.folderPath).toBe("bundled/paperclip-core");
     const catalogBefore = await svc.list(catalogOnlyCompanyId);
@@ -706,6 +710,32 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     expect(stored?.metadata).toEqual({ unused, sourceKind: " paperclip_bundled " });
   });
 
+  it("publishes before the first assignment, upgrades changed bundles and preserves pins after retirement", async () => {
+    const key = "paperclipai/paperclip/paperclip";
+    const id = await withSkillActor({ type: "agent", companyId: randomUUID(), agentId: randomUUID() }, async () => {
+      const destination = await companyService(db).create({ name: "First assignment", issuePrefix: "FIRST" });
+      expect(await svc.getByKey(destination.id, key)).toBeNull();
+      await expect(svc.syncBundledSkills(destination.id)).rejects.toThrow("Company not found");
+      return destination.id;
+    });
+    const first = await svc.listRuntimeSkillEntries(id, { onlyKeys: new Set([key]), snapshotLatest: true });
+    expect(first).toHaveLength(1);
+    const installed = (await svc.getByKey(id, key))!;
+    const retired = (await db.select().from(companySkills).where(eq(companySkills.companyId, id)))
+      .find(skill => skill.key !== key)!;
+    const retiredKey = "paperclipai/paperclip/retired";
+    await db.update(companySkills).set({ key: retiredKey }).where(eq(companySkills.id, retired.id));
+    await db.update(companySkills).set({ metadata: { ...installed.metadata, snapshotHash: "older-release" } })
+      .where(eq(companySkills.id, installed.id));
+    await svc.syncBundledSkills(id);
+    expect((await svc.getByKey(id, key))?.metadata?.snapshotHash).toBe(installed.metadata?.snapshotHash);
+    const selection = { onlyKeys: new Set([retiredKey]), snapshotLatest: true };
+    expect(await svc.listRuntimeSkillEntries(id, selection)).toEqual([]);
+    expect(await svc.listRuntimeSkillEntries(id, {
+      ...selection, versionSelections: new Map([[retiredKey, retired.currentVersionId]]),
+    })).toHaveLength(1);
+  });
+
   it("does not retouch unchanged bundled skills during list refresh", async () => {
     const companyId = randomUUID();
     await db.insert(companies).values({
@@ -715,6 +745,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       requireBoardApprovalForNewAgents: false,
     });
 
+    await svc.syncBundledSkills(companyId);
     const initialList = await svc.list(companyId, { sort: "recent" });
     const bundledSkill = initialList.find((skill) => skill.key.startsWith("paperclipai/paperclip/"));
     expect(bundledSkill).toBeDefined();
@@ -747,6 +778,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       issuePrefix: `T${companyId.slice(0, 6)}`,
     });
     const key = "paperclipai/paperclip/first-task";
+    await svc.syncBundledSkills(companyId);
     // Assignment resolves before the company has ever opened its skill library.
     expect(await svc.resolveRequestedSkillEntries(companyId, [key])).toEqual({
       resolved: [{ key, versionId: null }],
@@ -767,10 +799,10 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     expect(refreshed.filter((skill) => skill.key === key)).toHaveLength(1);
   });
 
-  it("validates warm bundled releases without returning their stored file bodies", async () => {
+  it("lists skills without reading or validating any release rows", async () => {
     const companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Release read checks", issuePrefix: "RRC" });
-    await svc.list(companyId);
+    await svc.syncBundledSkills(companyId);
     const expected = await svc.list(companyId);
     const before = await db.select().from(companySkillVersions).where(eq(companySkillVersions.companyId, companyId))
       .orderBy(companySkillVersions.id);
@@ -782,7 +814,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     finally { capture.flush(); }
     const reads = events.filter(event => event.event === "paperclip.test_db_response_capture.entry.v1"
       && event.table === "company_skill_versions" && event.operation === "select");
-    expect(reads.reduce((sum, event) => sum + Number(event.calls), 0)).toBeGreaterThan(0);
+    expect(reads).toEqual([]);
     expect(reads.reduce((sum, event) => sum + Number(event.responseValueBytes), 0)).toBeLessThan(4096);
     expect(await db.select().from(companySkillVersions).where(eq(companySkillVersions.companyId, companyId))
       .orderBy(companySkillVersions.id)).toEqual(before);
@@ -791,8 +823,8 @@ describeEmbeddedPostgres("companySkillService.list", () => {
   it.each(["agent", "board"] as const)("checks %s company access before using a warm release validation", async type => {
     const companyId = randomUUID(), otherCompanyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Release access checks", issuePrefix: "RAC" });
-    await svc.list(companyId);
-    await svc.list(companyId);
+    await svc.syncBundledSkills(companyId);
+    await svc.syncBundledSkills(companyId);
     const actor = type === "agent"
       ? { type, companyId: otherCompanyId, agentId: randomUUID() }
       : { type, companyIds: [otherCompanyId] };
@@ -807,12 +839,14 @@ describeEmbeddedPostgres("companySkillService.list", () => {
   it("restores a deleted release after warm validation", async () => {
     const companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Release deletion checks", issuePrefix: "RDC" });
-    await svc.list(companyId);
-    await svc.list(companyId);
+    await svc.syncBundledSkills(companyId);
+    await svc.syncBundledSkills(companyId);
     const before = await db.select().from(companySkillVersions).where(eq(companySkillVersions.companyId, companyId));
     const original = before.find(version => version.releaseId)!;
+    expect(original.packageSnapshotId).toBeTruthy();
+    expect(original.fileInventory.length).toBeGreaterThan(0);
     await db.delete(companySkillVersions).where(eq(companySkillVersions.id, original.id));
-    await companySkillService(db).list(companyId);
+    await companySkillService(db).syncBundledSkills(companyId);
     const after = await db.select().from(companySkillVersions).where(eq(companySkillVersions.companyId, companyId));
     expect(after).toHaveLength(before.length);
     expect(after.find(version => version.releaseId === original.releaseId)).toMatchObject({
@@ -824,12 +858,12 @@ describeEmbeddedPostgres("companySkillService.list", () => {
   it("rejects a changed bundled snapshot after warm validation without overwriting it", async () => {
     const companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Release integrity checks", issuePrefix: "RIC" });
-    await svc.list(companyId);
-    await svc.list(companyId);
+    await svc.syncBundledSkills(companyId);
+    await svc.syncBundledSkills(companyId);
     const version = (await db.select().from(companySkillVersions).where(eq(companySkillVersions.companyId, companyId))).find(row => row.releaseId)!;
     const changed = [{ path: "SKILL.md", kind: "skill" as const, content: "Changed stored snapshot" }];
     await db.update(companySkillVersions).set({ fileInventory: changed }).where(eq(companySkillVersions.id, version!.id));
-    await expect(companySkillService(db).list(companyId)).rejects.toThrow("does not match its seeded snapshot");
+    await expect(companySkillService(db).syncBundledSkills(companyId)).rejects.toThrow("does not match its seeded snapshot");
     expect((await db.select().from(companySkillVersions).where(eq(companySkillVersions.id, version!.id)))[0]!.fileInventory)
       .toEqual(changed);
   });
@@ -843,8 +877,9 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       requireBoardApprovalForNewAgents: false,
     });
 
+    await svc.syncBundledSkills(companyId);
     const initialList = await svc.list(companyId);
-    await svc.list(companyId);
+    await svc.syncBundledSkills(companyId);
     const paperclipSkill = initialList.find((skill) => skill.key === "paperclipai/paperclip/paperclip");
     expect(paperclipSkill).toBeDefined();
     if (!paperclipSkill) throw new Error("Expected bundled Paperclip skill");
@@ -902,7 +937,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     expect(materializedHashes).not.toHaveProperty("EDITS.md");
   });
 
-  it("repairs a squatted bundled root during bundled-skill list refresh", async () => {
+  it("repairs a squatted bundled root during bundled-skill upgrade", async () => {
     const companyId = randomUUID();
     await db.insert(companies).values({
       id: companyId,
@@ -919,6 +954,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       position: 0,
     }).returning();
 
+    await svc.syncBundledSkills(companyId);
     const listed = await svc.list(companyId);
     const folderRows = await db.select().from(folders).where(eq(folders.companyId, companyId));
     const bundledRoot = folderRows.find((folder) => folder.systemKey === "bundled");
@@ -939,6 +975,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       requireBoardApprovalForNewAgents: false,
     });
 
+    await svc.syncBundledSkills(companyId);
     const initialList = await svc.list(companyId, { sort: "recent" });
     const bundledSkill = initialList.find((skill) => skill.key.startsWith("paperclipai/paperclip/"));
     expect(bundledSkill).toBeDefined();
@@ -2205,6 +2242,28 @@ describeEmbeddedPostgres("companySkillService.list", () => {
 
     const rows = await db.select().from(companySkills);
     expect(rows.some((row) => row.companyId === companyId && row.slug === "evil")).toBe(false);
+  });
+
+  it("resolves a portable bundled reference without publishing its stub on replace", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Portable references", issuePrefix: "PORT" });
+    const key = "paperclipai/paperclip/paperclip";
+    const stub = { "skills/paperclip/SKILL.md": [
+      "---", "name: paperclip", "metadata:", `  skillKey: ${key}`, "  sources:",
+      "    - kind: github-dir", "      repo: paperclipai/paperclip", "      path: skills/paperclip",
+      `      commit: ${"a".repeat(40)}`, "---", "",
+    ].join("\n") };
+    const local = await svc.createLocalSkill(companyId, { name: "paperclip", markdown: "# Local" });
+    await expect(svc.importPackageFiles(companyId, stub, { onConflict: "replace" })).rejects.toThrow(/not installed/);
+    expect(await svc.getByKey(companyId, local.key)).toMatchObject({ id: local.id, currentVersionId: local.currentVersionId });
+    await db.delete(companySkills).where(eq(companySkills.id, local.id));
+    expect(await svc.getByKey(companyId, key)).toBeNull();
+    await svc.syncBundledSkills(companyId);
+    const original = (await svc.getByKey(companyId, key))!;
+    expect(original.fileInventory.length).toBeGreaterThan(1);
+    expect(await svc.importPackageFiles(companyId, stub, { onConflict: "replace" }))
+      .toMatchObject([{ action: "skipped", skill: { id: original.id } }]);
+    expect(await svc.getByKey(companyId, key)).toEqual(original);
   });
 
   it("rejects unbundled package imports that claim reserved Paperclip skill keys", async () => {

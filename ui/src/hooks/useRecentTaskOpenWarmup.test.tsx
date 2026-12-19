@@ -207,7 +207,7 @@ describe("useRecentTaskOpenWarmup", () => {
     await settle();
     act(() => root.unmount());
     root = createRoot(container);
-    render({ tasks: tasks(2), navigationKey: "/PAP/dashboard" });
+    render({ tasks: tasks(2), navigationKey: "/ACME/tasks" });
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(1);
   });
@@ -219,7 +219,7 @@ describe("useRecentTaskOpenWarmup", () => {
     expect(chatBootstrap).toHaveBeenCalledTimes(1);
     queryClient.clear();
     vi.setSystemTime(Date.now() + CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS + 1);
-    render({ tasks: tasks(2), navigationKey: "/PAP/dashboard" });
+    render({ tasks: tasks(2), navigationKey: "/ACME/tasks" });
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(2);
     expect(chatBootstrap.mock.calls[1]![1]).toEqual(["id-0", "id-1"]);
@@ -540,6 +540,10 @@ describe("useRecentTaskOpenWarmup", () => {
       );
     });
     await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_600);
+    });
     expect(chatBootstrap).toHaveBeenCalledTimes(2);
     expect(chatBootstrap.mock.calls[1]![1]).toEqual(tasks(20).slice(10).map((t) => t.id));
   });
@@ -647,7 +651,7 @@ describe("useRecentTaskOpenWarmup", () => {
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(1);
 
-    render({ tasks: tasks(2), navigationKey: "/ACME/dashboard" });
+    render({ tasks: tasks(2), navigationKey: "/ACME/tasks" });
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(2);
     expect(queryClient.getQueryData([...queryKeys.issues.detail("PAP-0"), "core"])).toMatchObject({ id: "id-0" });
@@ -689,6 +693,14 @@ describe("useRecentTaskOpenWarmup", () => {
     await settle();
     expect(chatBootstrap).not.toHaveBeenCalled();
 
+    render({ tasks: tasks(4), navigationKey: "/ACME/dashboard" });
+    await settle();
+    expect(chatBootstrap).not.toHaveBeenCalled();
+
+    render({ tasks: tasks(4), navigationKey: "/ACME/dashboard/live" });
+    await settle();
+    expect(chatBootstrap).not.toHaveBeenCalled();
+
     render({ tasks: tasks(4), navigationKey: "/ACME/issues?view=mine" });
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(1);
@@ -706,8 +718,6 @@ describe("useRecentTaskOpenWarmup", () => {
       "/ACME/inbox/mine",
       "/chats",
       "/ACME/chats/agent-1",
-      "/dashboard",
-      "/ACME/dashboard/live",
     ]) {
       expect(isTaskFocusedWarmupRoute(path), path).toBe(true);
     }
@@ -715,6 +725,9 @@ describe("useRecentTaskOpenWarmup", () => {
     for (const path of [
       "/",
       "/ACME",
+      "/dashboard",
+      "/ACME/dashboard",
+      "/ACME/dashboard/live",
       "/decisions",
       "/ACME/decisions/queues/approvals",
       "/agents/agent-1/permissions",
@@ -742,5 +755,28 @@ describe("useRecentTaskOpenWarmup", () => {
     ]) {
       expect(isTaskFocusedWarmupRoute(path), path).toBe(false);
     }
+  });
+
+  it("defers background chat-bootstrap on /chats routes past the initial 2s load window and excludes the active chat", async () => {
+    render({
+      tasks: [
+        { id: "id-0", identifier: "DEMO-0" },
+        { id: "id-1", identifier: "DEMO-1" },
+      ],
+      navigationKey: "/DEMO/chats/agent-1",
+    });
+
+    // Must not compete with initial chat load within 2 seconds.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(chatBootstrap).not.toHaveBeenCalled();
+
+    // Once the post-settle defer window completes, background warmup runs once.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_500);
+    });
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+    expect(chatBootstrap).toHaveBeenCalledWith("company-1", ["id-0", "id-1"]);
   });
 });

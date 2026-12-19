@@ -19,7 +19,7 @@
  * retires the connections through the normal connection removal path.
  */
 import { createHash } from "node:crypto";
-import { and, eq, like, or, sql } from "drizzle-orm";
+import { and, eq, inArray, like, or, sql } from "drizzle-orm";
 import { plugins, toolConnections, type Db } from "@paperclipai/db";
 import {
   appDefinitionSchema,
@@ -36,12 +36,37 @@ import { inferToolRisk } from "./tool-risk-inference.js";
 
 export interface PluginAppCatalog {
   /** Catalog entries for every app of every ready plugin, namespaced. */
-  definitions: AppDefinition[];
+  definitions: readonly AppDefinition[];
   /** False only for a plugin connector whose plugin or app is not available. */
   isAvailable(sourceSlug: string | null | undefined): boolean;
 }
 
-const parsedDefinitions = new Map<string, AppDefinition[]>();
+const parsedDefinitions = new Map<string, readonly AppDefinition[]>();
+const catalogByStamp = new Map<string, PluginAppCatalog>();
+const inFlightCatalogByDb = new WeakMap<object, Promise<PluginAppCatalog>>();
+
+function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== "object" || Object.isFrozen(value)) {
+    return value;
+  }
+  Object.freeze(value);
+  for (const entry of Object.values(value as Record<string, unknown>)) {
+    deepFreeze(entry);
+  }
+  return value;
+}
+
+function cacheParsedDefinitions(cacheKey: string, definitions: readonly AppDefinition[]): readonly AppDefinition[] {
+  if (parsedDefinitions.size >= 500 && !parsedDefinitions.has(cacheKey)) {
+    parsedDefinitions.clear();
+  }
+  parsedDefinitions.set(cacheKey, definitions);
+  return definitions;
+}
+
+function digestManifestFallback(manifestJson: PluginManifestFields | null | undefined): string {
+  return createHash("md5").update(JSON.stringify(manifestJson ?? null)).digest("hex");
+}
 
 type PluginManifestFields = {
   displayName?: string;
@@ -51,7 +76,10 @@ type PluginManifestFields = {
   tools?: ReadonlyArray<{ name: string; displayName: string; description: string; parametersSchema?: Record<string, unknown> }>;
 };
 
-const ALL_AVAILABLE: PluginAppCatalog = { definitions: [], isAvailable: () => true };
+const ALL_AVAILABLE: PluginAppCatalog = Object.freeze({
+  definitions: Object.freeze([] as AppDefinition[]),
+  isAvailable: () => true,
+});
 
 export const LEGACY_PLUGIN_TOOLS_APP_SLUG = "default";
 
@@ -127,32 +155,130 @@ export function pluginRowAppDefinitions(row: {
   return definitions;
 }
 
-/** Read every ready plugin's apps and refresh the shared catalog lookups. */
-export async function loadPluginAppCatalog(db: Db): Promise<PluginAppCatalog> {
-  const rows = await db
-    .select({ pluginKey: plugins.pluginKey, status: plugins.status, manifestJson: plugins.manifestJson })
+type PluginStampRow = {
+  pluginKey: string;
+  status: string;
+  manifestDigest?: string | null;
+  manifestJson?: PluginManifestFields | null;
+};
+
+async function fetchPluginAppCatalog(db: Db): Promise<PluginAppCatalog> {
+  const stamps = (await db
+    .select({
+      pluginKey: plugins.pluginKey,
+      status: plugins.status,
+      manifestDigest: sql<string>`md5(${plugins.manifestJson}::text)`,
+    })
     .from(plugins)
     .where(and(
       eq(plugins.status, "ready"),
       sql`(${plugins.manifestJson}->'capabilities' @> '["connectors.provide"]'::jsonb or ${plugins.manifestJson}->'capabilities' @> '["agent.tools.register"]'::jsonb)`,
-    ));
-  const definitions = rows.flatMap((row) => {
-    // Parsing is the costly part; reuse it while the manifest is unchanged.
-    const key = `${row.pluginKey}\u0000${createHash("sha256").update(JSON.stringify(row.manifestJson)).digest("hex")}`;
-    let cached = parsedDefinitions.get(key);
-    if (!cached) {
-      cached = pluginRowAppDefinitions(row);
-      if (parsedDefinitions.size > 500) parsedDefinitions.clear();
-      parsedDefinitions.set(key, cached);
+    ))
+    .orderBy(plugins.pluginKey)) as PluginStampRow[];
+
+  const stampEntries: Array<{
+    pluginKey: string;
+    cacheKey: string | null;
+    cached: readonly AppDefinition[] | undefined;
+  }> = [];
+  const missingKeySet = new Set<string>();
+
+  for (const row of stamps) {
+    const digest = typeof row.manifestDigest === "string" && row.manifestDigest.length > 0
+      ? row.manifestDigest
+      : row.manifestJson !== undefined
+        ? digestManifestFallback(row.manifestJson)
+        : null;
+    if (digest === null) {
+      missingKeySet.add(row.pluginKey);
+      stampEntries.push({ pluginKey: row.pluginKey, cacheKey: null, cached: undefined });
+      continue;
     }
-    return cached;
+    const cacheKey = `${row.pluginKey}\u0000${digest}`;
+    let cached = parsedDefinitions.get(cacheKey);
+    if (!cached && row.manifestJson !== undefined) {
+      cached = cacheParsedDefinitions(
+        cacheKey,
+        deepFreeze(pluginRowAppDefinitions({
+          pluginKey: row.pluginKey,
+          status: row.status,
+          manifestJson: row.manifestJson,
+        })),
+      );
+    }
+    if (!cached) {
+      missingKeySet.add(row.pluginKey);
+    }
+    stampEntries.push({ pluginKey: row.pluginKey, cacheKey, cached });
+  }
+
+  const fetchedByKey = new Map<string, { cacheKey: string; definitions: readonly AppDefinition[] }>();
+  if (missingKeySet.size > 0) {
+    const missingKeys = Array.from(missingKeySet);
+    const fetchedRows = await db
+      .select({
+        pluginKey: plugins.pluginKey,
+        status: plugins.status,
+        manifestJson: plugins.manifestJson,
+        manifestDigest: sql<string>`md5(${plugins.manifestJson}::text)`,
+      })
+      .from(plugins)
+      .where(and(
+        eq(plugins.status, "ready"),
+        inArray(plugins.pluginKey, missingKeys),
+      ));
+    for (const row of fetchedRows) {
+      const digest = typeof row.manifestDigest === "string" && row.manifestDigest.length > 0
+        ? row.manifestDigest
+        : digestManifestFallback(row.manifestJson);
+      const cacheKey = `${row.pluginKey}\u0000${digest}`;
+      const definitions = parsedDefinitions.get(cacheKey)
+        ?? cacheParsedDefinitions(cacheKey, deepFreeze(pluginRowAppDefinitions(row)));
+      fetchedByKey.set(row.pluginKey, { cacheKey, definitions });
+    }
+  }
+
+  const resolvedEntries: Array<{ cacheKey: string; definitions: readonly AppDefinition[] }> = [];
+  for (const entry of stampEntries) {
+    if (entry.cached !== undefined && entry.cacheKey !== null) {
+      resolvedEntries.push({ cacheKey: entry.cacheKey, definitions: entry.cached });
+      continue;
+    }
+    const fetched = fetchedByKey.get(entry.pluginKey);
+    if (fetched) {
+      resolvedEntries.push(fetched);
+    }
+  }
+
+  const catalogStamp = resolvedEntries.map((entry) => entry.cacheKey).join("\u0001");
+  let catalog = catalogByStamp.get(catalogStamp);
+  if (!catalog) {
+    const definitions = Object.freeze(resolvedEntries.flatMap((entry) => entry.definitions));
+    const available = new Set(definitions.map((app) => app.slug));
+    catalog = Object.freeze({
+      definitions,
+      isAvailable: (sourceSlug: string | null | undefined) => !isPluginAppSlug(sourceSlug) || available.has(sourceSlug!),
+    });
+    if (catalogByStamp.size >= 32) {
+      catalogByStamp.clear();
+    }
+    catalogByStamp.set(catalogStamp, catalog);
+  }
+  setPluginAppDefinitions(catalog.definitions);
+  return catalog;
+}
+
+/** Read every ready plugin's apps and refresh the shared catalog lookups. */
+export async function loadPluginAppCatalog(db: Db): Promise<PluginAppCatalog> {
+  const existing = inFlightCatalogByDb.get(db as object);
+  if (existing) return existing;
+  const promise = fetchPluginAppCatalog(db).finally(() => {
+    if (inFlightCatalogByDb.get(db as object) === promise) {
+      inFlightCatalogByDb.delete(db as object);
+    }
   });
-  setPluginAppDefinitions(definitions);
-  const available = new Set(definitions.map((app) => app.slug));
-  return {
-    definitions,
-    isAvailable: (sourceSlug) => !isPluginAppSlug(sourceSlug) || available.has(sourceSlug!),
-  };
+  inFlightCatalogByDb.set(db as object, promise);
+  return promise;
 }
 
 /**

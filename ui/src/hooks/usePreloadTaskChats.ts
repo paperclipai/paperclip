@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
+  CHAT_BACKGROUND_WARMUP_DEFER_MS,
   CHAT_BOOTSTRAP_PRELOAD_LIMIT,
   hasBackgroundChatBootstrapWork,
   scheduleBackgroundIssueChatBootstrap,
@@ -116,10 +117,11 @@ export function usePreloadTaskChats(
   companyId: string | null | undefined,
   targets: readonly ChatBootstrapTarget[],
   ready: boolean,
-  options?: { cooldownScope?: string },
+  options?: { cooldownScope?: string; deferMs?: number },
 ) {
   const queryClient = useQueryClient();
   const cooldownScope = options?.cooldownScope ?? DEFAULT_PRELOAD_COOLDOWN_SCOPE;
+  const deferMs = options?.deferMs ?? (cooldownScope === "agent-conversations" ? CHAT_BACKGROUND_WARMUP_DEFER_MS : 0);
   const hasTargets = targets.length > 0;
   const latestTargets = useRef(targets);
   latestTargets.current = targets;
@@ -160,6 +162,7 @@ export function usePreloadTaskChats(
     cleanupRef.current = scheduleBackgroundIssueChatBootstrap(queryClient, {
       companyId,
       priority: "page",
+      deferMs,
       getTargets: () => {
         const settleNow = Date.now();
         if (isCompanyOnPreloadCooldown(queryClient, companyId, cooldownScope, settleNow)) {
