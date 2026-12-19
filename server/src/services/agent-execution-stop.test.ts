@@ -44,12 +44,23 @@ describePostgres("agent stop blockers over long run histories", () => {
   it("skips terminal history and projects only bounded stop-check columns", async () => {
     const { companyId, agent } = await fixture();
     const bulk = "x".repeat(256 * 1024);
-    await db.insert(heartbeatRuns).values(Array.from({ length: 64 }, (_, index) => ({
+    const [issue] = await db.insert(issues).values({ companyId, title: "Settled history" }).returning();
+    const terminal = await db.insert(heartbeatRuns).values(Array.from({ length: 64 }, (_, index) => ({
       companyId, agentId: agent.id, status: index % 2 === 0 ? "succeeded" : "failed",
-      runtimeMode: "legacy", finishedAt: new Date(),
+      runtimeMode: "legacy", finishedAt: new Date(), nativeIssueId: issue.id,
       contextSnapshot: { issueId: randomUUID(), bulk },
       runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" }, bulk },
       resultJson: { bulk },
+    }))).returning({ id: heartbeatRuns.id });
+    // Settled leases and committed finalizations must not keep a terminal run
+    // in the stop check.
+    await db.insert(environmentLeases).values(terminal.map(run => ({
+      companyId, heartbeatRunId: run.id, provider: "local",
+      status: "released", releasedAt: new Date(), cleanupStatus: "success",
+      metadata: { agentId: agent.id },
+    })));
+    await db.insert(nativeRunFinalizations).values(terminal.map(run => ({
+      companyId, issueId: issue.id, runId: run.id, phase: "committed",
     })));
     const [queued] = await db.insert(heartbeatRuns).values({
       companyId, agentId: agent.id, status: "queued",
