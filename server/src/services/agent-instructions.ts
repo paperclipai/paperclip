@@ -1,11 +1,11 @@
 import { adoptAgentFiles, inspectAgentFile, fileHash, agentFilePath, isAgentFilesMigrationRequired, AgentFileLimitError, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
-import { createDurableGenerationCache, invalidateAgentFileProjection, persistDurableAgentFiles, readDurableAgentFileBytes, resolveDurableAgentFileEntry, restoreDurableAgentFiles, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead, type DurableAgentFileHead } from "./agent-file-durability.js";
+import { backfillLegacyDurableBinaryFlags, createDurableGenerationCache, invalidateAgentFileProjection, persistDurableAgentFiles, readDurableAgentFileBytes, resolveDurableAgentFileEntry, restoreDurableAgentFiles, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead, type DurableAgentFileHead } from "./agent-file-durability.js";
 import fs from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import path from "node:path";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { activityLog, agentFileRoots, agentInstructionHeads, agentInstructionRevisions, agents, fileStorageDb, type Db, type DurableAgentFileEntry } from "@paperclipai/db";
-import { instructionPath, assertInstructionPathSafe, instructionBytes, MAX_INSTRUCTION_BYTES, readInstructionBytes } from "./agent-instruction-files.js";
+import { instructionPath, assertInstructionPathSafe, instructionBytes, isBinaryInstructionBuffer, MAX_INSTRUCTION_BYTES, readInstructionBytes } from "./agent-instruction-files.js";
 import { notFound, unprocessable } from "../errors.js";
 import { expandHomePrefix, resolveHomeAwarePath, resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { canonicalRelativeWithin, hostCommandsRestricted } from "./managed-sandbox-host-floor.js";
@@ -307,31 +307,12 @@ async function readFileSummary(rootPath: string, relativePath: string, entryFile
   return { ...summarizeFile(relativePath, entryFile, file?.size ?? stat.size, file?.bytes ?? null, file?.hash), ...mtime };
 }
 
-const KNOWN_BINARY_EXTENSIONS = new Set([
-  ".7z", ".avif", ".bin", ".bmp", ".bz2", ".class", ".db", ".dll", ".doc", ".docx",
-  ".dylib", ".eot", ".exe", ".gif", ".gz", ".heic", ".ico", ".jar", ".jpeg", ".jpg",
-  ".mov", ".mp3", ".mp4", ".ogg", ".otf", ".parquet", ".pdf", ".png", ".ppt", ".pptx",
-  ".rar", ".so", ".sqlite", ".sqlite3", ".tar", ".tgz", ".tif", ".tiff", ".ttf",
-  ".wasm", ".wav", ".webm", ".webp", ".woff", ".woff2", ".xls", ".xlsx", ".xz", ".zip",
-]);
-
-function isBinaryBuffer(bytes: Buffer | null): boolean {
-  if (bytes === null || bytes.includes(0)) return true;
-  try {
-    new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    return false;
-  } catch {
-    return true;
-  }
-}
-
 function summarizeDurableEntry(
   relativePath: string,
   entryFile: string,
   entry: Extract<DurableAgentFileEntry, { kind: "file" }>,
 ): AgentInstructionsFileSummary {
-  const ext = path.posix.extname(relativePath).toLowerCase();
-  const binary = entry.binary ?? (entry.size > MAX_INSTRUCTION_BYTES || (entry.size > 0 && KNOWN_BINARY_EXTENSIONS.has(ext)));
+  const binary = entry.binary ?? entry.size > MAX_INSTRUCTION_BYTES;
   return {
     path: relativePath,
     size: entry.size,
@@ -347,7 +328,7 @@ function summarizeDurableEntry(
 }
 
 function summarizeFile(relativePath: string, entryFile: string, size: number, bytes: Buffer | null, hash?: string): AgentInstructionsFileSummary {
-  const binary = isBinaryBuffer(bytes);
+  const binary = isBinaryInstructionBuffer(bytes);
   return {
     path: relativePath,
     size,
@@ -1182,10 +1163,13 @@ export function agentInstructionsService(db?: Db) {
     const state = await resolveDurableBundleState(current, head.entries);
     if (!state.rootPath) return async () => toBundle(current, state, []);
     instructionPath(state.entryFile);
-    const summaries = head.entries
-      .filter((entry): entry is Extract<DurableAgentFileEntry, { kind: "file" }> => entry.kind === "file")
-      .map((entry) => summarizeDurableEntry(instructionPath(entry.path), state.entryFile, entry));
-    return async () => toBundle(current, state, summaries);
+    return async () => {
+      const resolvedHead = db ? await backfillLegacyDurableBinaryFlags(db, current, head) : head;
+      const summaries = resolvedHead.entries
+        .filter((entry): entry is Extract<DurableAgentFileEntry, { kind: "file" }> => entry.kind === "file")
+        .map((entry) => summarizeDurableEntry(instructionPath(entry.path), state.entryFile, entry));
+      return toBundle(current, state, summaries);
+    };
   }
 
   async function readDurableFile(

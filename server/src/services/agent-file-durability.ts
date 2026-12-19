@@ -9,7 +9,7 @@ import { and, eq } from "drizzle-orm";
 import { agentFileRoots, agents, type Db, type DurableAgentFileEntry } from "@paperclipai/db";
 import { HttpError, notFound, unprocessable } from "../errors.js";
 import { getStorageService } from "../storage/index.js";
-import { assertInstructionPathSafe, instructionPath, MAX_INSTRUCTION_BYTES } from "./agent-instruction-files.js";
+import { assertInstructionPathSafe, instructionPath, isBinaryInstructionBuffer, MAX_INSTRUCTION_BYTES } from "./agent-instruction-files.js";
 import { cachedAgentFileManifest } from "./agent-file-checkpoints.js";
 import { AgentFileLimitError, MAX_AGENT_DIRECTORY_BYTES, MAX_AGENT_DIRECTORY_ENTRIES, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
 
@@ -31,22 +31,6 @@ export type DurableGenerationCache<V> = {
   invalidateAgent(companyId: string, agentId: string): void;
 };
 
-const registeredDurableCaches = new Set<WeakRef<Map<string, unknown>>>();
-
-function invalidateDurableGenerationCaches(companyId: string, agentId: string): void {
-  const prefix = `${companyId}\0${agentId}\0`;
-  for (const ref of registeredDurableCaches) {
-    const map = ref.deref();
-    if (!map) {
-      registeredDurableCaches.delete(ref);
-      continue;
-    }
-    for (const key of map.keys()) {
-      if (key.startsWith(prefix)) map.delete(key);
-    }
-  }
-}
-
 export function createDurableGenerationCache<V>(options?: { maxEntries?: number }): (db: Db) => DurableGenerationCache<V> {
   const maxEntries = options?.maxEntries ?? 512;
   const caches = new WeakMap<Db, Map<string, { value: V; expiresAt: number }>>();
@@ -57,7 +41,6 @@ export function createDurableGenerationCache<V>(options?: { maxEntries?: number 
     if (!cache) {
       cache = new Map();
       caches.set(db, cache);
-      registeredDurableCaches.add(new WeakRef(cache));
     }
     return {
       get(companyId, agentId, generation, relativePath, contentHash) {
@@ -399,6 +382,10 @@ export async function withSharedAgentFileProjectionRead<T>(
       }
       const [head] = await tx.select().from(agentFileRoots).where(where(current));
       if (await isLocalProjectionCurrent(head, root)) {
+        if (options?.prefetchHeadForWarmRead && head) {
+          const finalize = await durableRead(tx, current, root, head);
+          if (finalize !== null) return { kind: "deferred", finalize };
+        }
         return { kind: "value", value: await read(tx, current, root, head, head?.generation) };
       }
       if (head) {
@@ -658,19 +645,63 @@ export async function uploadAgentFilesBeforeCommit(db: Db, owner: { companyId: s
   return prepared;
 }
 
-async function isBinaryAgentFile(filename: string, size: number): Promise<boolean> {
-  if (size === 0) return false;
-  if (size > MAX_INSTRUCTION_BYTES) return true;
+export async function backfillLegacyDurableBinaryFlags(
+  db: Db,
+  owner: { companyId: string; id: string },
+  head: Head,
+): Promise<Head> {
+  if (head.entries.every((entry) => entry.kind !== "file" || entry.binary !== undefined)) {
+    return head;
+  }
+  const healedEntries: DurableAgentFileEntry[] = [...head.entries];
+  const pendingIndexes: number[] = [];
+  for (let index = 0; index < healedEntries.length; index++) {
+    const entry = healedEntries[index]!;
+    if (entry.kind !== "file" || entry.binary !== undefined) continue;
+    if (entry.size === 0) {
+      healedEntries[index] = { ...entry, binary: false };
+    } else if (entry.size > MAX_INSTRUCTION_BYTES) {
+      healedEntries[index] = { ...entry, binary: true };
+    } else {
+      pendingIndexes.push(index);
+    }
+  }
+  for (let offset = 0; offset < pendingIndexes.length; offset += 8) {
+    await Promise.all(pendingIndexes.slice(offset, offset + 8).map(async (index) => {
+      const entry = healedEntries[index] as Extract<DurableAgentFileEntry, { kind: "file" }>;
+      const bytes = await readDurableAgentFileBytes(owner, entry, { maxBytes: MAX_INSTRUCTION_BYTES });
+      healedEntries[index] = { ...entry, binary: isBinaryInstructionBuffer(bytes) };
+    }));
+  }
+  await db
+    .update(agentFileRoots)
+    .set({ entries: healedEntries })
+    .where(and(where(owner), eq(agentFileRoots.generation, head.generation)));
+  return { ...head, entries: healedEntries };
+}
+
+async function classifyAgentFileBinary(filename: string, expectedSize: number, expectedSha256: string): Promise<boolean> {
+  if (expectedSize === 0) return false;
+  if (expectedSize > MAX_INSTRUCTION_BYTES) return true;
   const handle = await fs.open(filename, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
-    const bytes = await handle.readFile();
-    if (bytes.length > MAX_INSTRUCTION_BYTES || bytes.includes(0)) return true;
-    try {
-      new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-      return false;
-    } catch {
-      return true;
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size !== expectedSize) {
+      throw new Error("Agent file changed during upload");
     }
+    const buffer = Buffer.alloc(expectedSize + 1);
+    let length = 0;
+    while (length <= expectedSize) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, null);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    if (length !== expectedSize) throw new Error("Agent file changed during upload");
+    const bytes = buffer.subarray(0, length);
+    if (createHash("sha256").update(bytes).digest("hex") !== expectedSha256) {
+      throw new Error("Agent file changed during upload");
+    }
+    return isBinaryInstructionBuffer(bytes);
   } finally {
     await handle.close();
   }
@@ -715,7 +746,7 @@ export async function persistDurableAgentFiles(tx: Tx, owner: Owner, root: strin
         ? false
         : entry.size > MAX_INSTRUCTION_BYTES
           ? true
-          : await isBinaryAgentFile(safeFilename ?? await assertInstructionPathSafe(root, relative), entry.size);
+          : await classifyAgentFileBinary(safeFilename ?? await assertInstructionPathSafe(root, relative), entry.size, entry.hash);
     entries.push({ path: relative, kind: "file", mode: entry.mode, size: entry.size, sha256: entry.hash, objectKey, binary });
   }
   if (previous && JSON.stringify(previous.entries) === JSON.stringify(entries)) {
@@ -732,5 +763,4 @@ export async function persistDurableAgentFiles(tx: Tx, owner: Owner, root: strin
   await tx.insert(agentFileRoots).values({ companyId: owner.companyId, agentId: owner.id, generation, entries })
     .onConflictDoUpdate({ target: [agentFileRoots.companyId, agentFileRoots.agentId], set: { generation, entries, updatedAt: new Date() } });
   await mark(root, generation);
-  invalidateDurableGenerationCaches(owner.companyId, owner.id);
 }

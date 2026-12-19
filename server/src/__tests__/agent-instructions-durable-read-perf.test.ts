@@ -7,6 +7,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { and, eq } from "drizzle-orm";
 import {
   activityLog,
+  agentFileRoots,
   agents,
   authUsers,
   closeFileStorageDb,
@@ -317,6 +318,31 @@ describe("agent instructions durable read performance caches and coalescing", ()
       const corruptMdDetail = await instructions.readFile(agentRow!, "corrupt.md");
       expect(textBinDetail).toMatchObject({ binary: false, editable: true, content: "plain utf8 text\n" });
       expect(corruptMdDetail).toMatchObject({ binary: true, editable: false, content: "" });
+
+      const [beforeLegacy] = await db.select().from(agentFileRoots)
+        .where(and(eq(agentFileRoots.companyId, companyId), eq(agentFileRoots.agentId, agentId)));
+      const strippedEntries = beforeLegacy!.entries.map((entry) => {
+        if (entry.kind !== "file") return entry;
+        const { binary: _binary, ...legacy } = entry;
+        return legacy;
+      });
+      await db.update(agentFileRoots)
+        .set({ entries: strippedEntries })
+        .where(and(eq(agentFileRoots.companyId, companyId), eq(agentFileRoots.agentId, agentId)));
+
+      const { result: healedBundle, queries: healQueries } = await captureQueries(() => instructions.getBundle(agentRow!));
+      expect(healedBundle).toEqual(warmBundle);
+      expect(healQueries.some((q) => /update\s+"agent_file_roots"/i.test(q))).toBe(true);
+      const [afterHeal] = await db.select().from(agentFileRoots)
+        .where(and(eq(agentFileRoots.companyId, companyId), eq(agentFileRoots.agentId, agentId)));
+      expect(afterHeal!.generation).toBe(beforeLegacy!.generation);
+      expect(afterHeal!.entries.every((e) => e.kind !== "file" || typeof e.binary === "boolean")).toBe(true);
+
+      objects.downloads.length = 0;
+      const { result: repeatHealedBundle, queries: repeatHealQueries } = await captureQueries(() => instructions.getBundle(agentRow!));
+      expect(repeatHealedBundle).toEqual(warmBundle);
+      expect(objects.downloads).toEqual([]);
+      expect(repeatHealQueries.some((q) => /update\s+"agent_file_roots"/i.test(q))).toBe(false);
     } finally {
       readdirSpy.mockRestore();
       openSpy.mockRestore();
@@ -397,8 +423,8 @@ describe("agent instructions durable read performance caches and coalescing", ()
     const { result: delayedG1Dates, queries: delayedG1Queries } = await captureQueries(() =>
       instructions.getFileDates(agentRow!, entryFile, g1Snapshot!.revision.contentHash, g1Generation),
     );
-    expect(delayedG1Dates.updatedAt).toBe(revertedToV1.revision.createdAt);
-    expect(delayedG1Queries.filter((q) => /activity_log/i.test(q))).toHaveLength(1);
+    expect(delayedG1Dates).toEqual(g1Dates);
+    expect(delayedG1Queries.filter((q) => /activity_log/i.test(q))).toHaveLength(0);
 
     const { result: g3Dates, queries: revertedDatesQueries } = await captureQueries(() =>
       instructions.getFileDates(agentRow!, entryFile, g3Snapshot!.revision.contentHash, g3Generation),
