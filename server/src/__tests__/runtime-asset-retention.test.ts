@@ -109,6 +109,7 @@ describe("runtime asset retention pin-read hold", () => {
   }, 60_000);
 
   it("sends no SQL when nothing has expired", async () => {
+    await fs.mkdir(ASSETS(), { recursive: true });
     const retention = runtimeAssetRetention(countingDb);
     pinReads = 0;
     await retention.tick(new AbortController().signal);
