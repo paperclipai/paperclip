@@ -4171,7 +4171,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const { data: treeControlState, error: treeControlStateError } = useQuery({
     queryKey: ["issues", "tree-control-state", issueId ?? "pending"],
     queryFn: () => issuesApi.getTreeControlState(issueId!),
-    enabled: !!issueId && postPaintReady && !isConversationMode,
+    enabled: !!issueId && secondaryQueriesReady,
   });
   const { data: activeRootPauseHolds = [] } = useQuery({
     queryKey: [
