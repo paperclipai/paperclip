@@ -190,6 +190,9 @@ export function CodexLocalConfigFields({
     extraArgs: eff("adapterConfig", "extraArgs", config.extraArgs),
     args: eff("adapterConfig", "args", config.args),
   }).bypass;
+  const bypassChecked = isCreate
+    ? resolveCodexLocalCliPolicy(buildCodexRunnerConfig(values!)).bypass
+    : bypassEnabled;
   const fastModeEnabled = isCreate
     ? Boolean(values!.fastMode)
     : eff("adapterConfig", "fastMode", Boolean(config.fastMode));
@@ -841,11 +844,7 @@ export function CodexLocalConfigFields({
           <ToggleField
             label="Bypass sandbox"
             hint={help.dangerouslyBypassSandbox}
-            checked={
-              isCreate
-                ? resolveCodexLocalCliPolicy(buildCodexRunnerConfig(values!)).bypass
-                : bypassEnabled
-            }
+            checked={bypassChecked}
             onChange={(v) =>
               isCreate
                 ? set!({ dangerouslyBypassSandbox: v, codexLegacySandboxBypass: v })
@@ -856,6 +855,11 @@ export function CodexLocalConfigFields({
                   )
             }
           />
+          {bypassChecked && engine === "cli" && (
+            <div className="rounded-md border border-(--status-task-todo)/30 bg-(--status-task-todo)/10 px-3 py-2 text-sm">
+              This agent runs unsandboxed: Codex skips its own sandbox and approval prompts for every command.
+            </div>
+          )}
           <ToggleField
             label="Enable search"
             hint={help.search}
