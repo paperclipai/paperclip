@@ -93,6 +93,9 @@ export {
   _resetIdCounter,
 } from "./protocol.js";
 
+export { encodeHttpBody, decodeHttpBody } from "./http-body.js";
+export type { HttpBodyResult, HttpBodyWireFields } from "./http-body.js";
+
 // ---------------------------------------------------------------------------
 // Type exports
 // ---------------------------------------------------------------------------

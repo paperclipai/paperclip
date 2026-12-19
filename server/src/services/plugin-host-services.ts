@@ -98,7 +98,7 @@ import {
 } from "./authorization.js";
 import { redactEventPayload, sanitizeRecord } from "../redaction.js";
 import type { WorkerHostCallContext } from "@paperclipai/plugin-sdk";
-import { WORKSPACE_OPERATION_FAILURE_REASONS } from "@paperclipai/plugin-sdk";
+import { encodeHttpBody, WORKSPACE_OPERATION_FAILURE_REASONS } from "@paperclipai/plugin-sdk";
 import {
   normalizeProviderFamily,
   SANDBOX_STARTUP_SPAN_ATTRS,
@@ -126,11 +126,11 @@ export type PluginHttpFetchGuardOverrides = Pick<
   "lookup" | "socketFactory" | "unpinnedFetch" | "connectTimeoutMs"
 >;
 
-async function readBoundedResponseText(
+async function readBoundedResponseBytes(
   response: Response,
   maxBytes: number,
-): Promise<string> {
-  if (!response.body) return "";
+): Promise<Buffer> {
+  if (!response.body) return Buffer.alloc(0);
   const reader = response.body.getReader();
   const chunks: Buffer[] = [];
   let totalBytes = 0;
@@ -150,7 +150,7 @@ async function readBoundedResponseText(
   } finally {
     reader.releaseLock();
   }
-  return Buffer.concat(chunks).toString("utf8");
+  return Buffer.concat(chunks);
 }
 
 async function executePluginGuardedFetch(
@@ -163,6 +163,7 @@ async function executePluginGuardedFetch(
   statusText: string;
   headers: Record<string, string>;
   body: string;
+  bodyBase64?: string;
 }> {
   let endpoint: URL;
   try {
@@ -243,7 +244,7 @@ async function executePluginGuardedFetch(
       status: response.status,
       statusText: response.statusText,
       headers: responseHeaders,
-      body: await readBoundedResponseText(response, MAX_PLUGIN_FETCH_RESPONSE_BYTES),
+      ...encodeHttpBody(await readBoundedResponseBytes(response, MAX_PLUGIN_FETCH_RESPONSE_BYTES)),
     };
   } catch (error) {
     controller.abort();
