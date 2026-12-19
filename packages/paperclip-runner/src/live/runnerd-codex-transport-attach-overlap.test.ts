@@ -189,4 +189,146 @@ describe("runnerd warm attach registration and prepareLaunch overlap", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("overlaps runner.attach.readiness with registration and prepareLaunch concurrently during warm attachRun", async () => {
+    const root = await mkdtemp(join(tmpdir(), "runnerd-attach-3way-"));
+    const binary = defaultCapabilityRunnerdBinary();
+    const artifact = {
+      version: "0.3.0",
+      digest: `sha256:${createHash("sha256").update(await readFile(binary)).digest("hex")}`,
+    };
+    const identity = {
+      runnerInstanceId: "attach-3way-runner",
+      environmentLeaseId: "attach-3way-lease",
+      runId: "run-1",
+      normalizedSessionId: "attach-3way-session",
+      turnId: "turn-1",
+      itemId: "item-1",
+    };
+
+    let arrived = 0;
+    let releaseAll!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      releaseAll = resolve;
+    });
+    const arrive = async () => {
+      arrived += 1;
+      if (arrived === 3) releaseAll();
+      await Promise.race([
+        barrier,
+        new Promise<never>((_resolve, reject) =>
+          setTimeout(() => reject(new Error(`expected readiness, registration, and prepareLaunch to overlap concurrently (arrived=${arrived})`)), 1_500),
+        ),
+      ]);
+    };
+
+    let attachPhase = false;
+    const registered = new WeakSet<object>();
+    const controlPlaneRegistration = vi.fn(async (authority: { start: () => Promise<void> }) => {
+      if (attachPhase) await arrive();
+      if (!registered.has(authority)) {
+        await authority.start();
+        registered.add(authority);
+      }
+      return {
+        release: vi.fn(),
+        checkpoint: vi.fn(),
+      };
+    });
+    const prepareLaunch = vi.fn(async (requirements: RunnerProviderLaunchRequirements) => {
+      if (attachPhase) await arrive();
+      return preparedLaunch(requirements, root, attachPhase ? "cfg-run-2" : "cfg-run-1");
+    });
+    const measureOperation = async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
+      if (attachPhase && name === "runner.attach.readiness") await arrive();
+      return fn();
+    };
+
+    const handle = createCapabilityRunnerdCodexTransport({
+      provider: "codex",
+      runnerArtifact: artifact,
+      runnerProcessLauncher: localRunnerLauncher(binary),
+      stateDirectory: root,
+      prpIdentity: identity,
+      controlPlaneRegistration,
+      prepareLaunch,
+      measureOperation,
+    });
+    try {
+      await handle.transport.request("thread/start", { cwd: root, model: "selected-model", dynamicTools: [] });
+      attachPhase = true;
+      await handle.transport.attachRun!({
+        runId: "run-2",
+        turnId: "turn-2",
+        itemId: "item-2",
+      });
+      expect(arrived).toBe(3);
+    } finally {
+      await handle.transport.close().catch(() => undefined);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("releases the acquired control-plane registration if overlapped runner.attach.readiness fails", async () => {
+    const root = await mkdtemp(join(tmpdir(), "runnerd-attach-readiness-fail-"));
+    const binary = defaultCapabilityRunnerdBinary();
+    const artifact = {
+      version: "0.3.0",
+      digest: `sha256:${createHash("sha256").update(await readFile(binary)).digest("hex")}`,
+    };
+    const identity = {
+      runnerInstanceId: "attach-readiness-fail-runner",
+      environmentLeaseId: "attach-readiness-fail-lease",
+      runId: "run-1",
+      normalizedSessionId: "attach-readiness-fail-session",
+      turnId: "turn-1",
+      itemId: "item-1",
+    };
+
+    let attachPhase = false;
+    const registered = new WeakSet<object>();
+    const attachRelease = vi.fn();
+    const controlPlaneRegistration = vi.fn(async (authority: { start: () => Promise<void> }) => {
+      if (!registered.has(authority)) {
+        await authority.start();
+        registered.add(authority);
+      }
+      return {
+        release: attachPhase ? attachRelease : vi.fn(),
+        checkpoint: vi.fn(),
+      };
+    });
+    const prepareLaunch = vi.fn(async (requirements: RunnerProviderLaunchRequirements) =>
+      preparedLaunch(requirements, root, attachPhase ? "cfg-run-2" : "cfg-run-1"),
+    );
+    const readinessError = new Error("attach_readiness_failed");
+    const measureOperation = async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
+      if (attachPhase && name === "runner.attach.readiness") throw readinessError;
+      return fn();
+    };
+
+    const handle = createCapabilityRunnerdCodexTransport({
+      provider: "codex",
+      runnerArtifact: artifact,
+      runnerProcessLauncher: localRunnerLauncher(binary),
+      stateDirectory: root,
+      prpIdentity: identity,
+      controlPlaneRegistration,
+      prepareLaunch,
+      measureOperation,
+    });
+    try {
+      await handle.transport.request("thread/start", { cwd: root, model: "selected-model", dynamicTools: [] });
+      attachPhase = true;
+      await expect(handle.transport.attachRun!({
+        runId: "run-2",
+        turnId: "turn-2",
+        itemId: "item-2",
+      })).rejects.toBe(readinessError);
+      expect(attachRelease).toHaveBeenCalledTimes(1);
+    } finally {
+      await handle.transport.close().catch(() => undefined);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
