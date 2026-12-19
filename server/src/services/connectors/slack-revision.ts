@@ -4,12 +4,14 @@ import {
   chatIdentityLinks,
   connectionGrants,
   toolCatalogEntries,
+  toolMcpGateways,
   toolPolicies,
   toolProfileBindings,
   toolProfileEntries,
   toolProfiles,
   type Db,
 } from "@paperclipai/db";
+import { memoizeSlackPreparationRevision } from "./slack-authority.js";
 
 /** Only authorization fields participate: receiving messages must not reset sessions. */
 export async function slackAuthorizationRevision(
@@ -21,31 +23,70 @@ export async function slackAuthorizationRevision(
   userId: string,
   scope?: { issueId?: string | null; projectId?: string | null; gatewayId?: string | null },
 ) {
-  const bindingConditions = [
-    eq(toolProfileBindings.companyId, companyId),
-    sql`(${toolProfileBindings.targetType} <> 'agent' or ${toolProfileBindings.targetId} = ${agentId})`,
-  ];
-  if (scope && "gatewayId" in scope) {
-    bindingConditions.push(
-      scope.gatewayId
-        ? sql`(${toolProfileBindings.targetType} <> 'gateway' or ${toolProfileBindings.targetId} = ${scope.gatewayId})`
-        : sql`${toolProfileBindings.targetType} <> 'gateway'`,
-    );
-  }
-  if (scope && "issueId" in scope) {
-    bindingConditions.push(
-      scope.issueId
-        ? sql`(${toolProfileBindings.targetType} <> 'issue' or ${toolProfileBindings.targetId} = ${scope.issueId})`
-        : sql`${toolProfileBindings.targetType} <> 'issue'`,
-    );
-  }
-  if (scope && "projectId" in scope) {
-    bindingConditions.push(
-      scope.projectId
-        ? sql`(${toolProfileBindings.targetType} <> 'project' or ${toolProfileBindings.targetId} = ${scope.projectId})`
-        : sql`${toolProfileBindings.targetType} <> 'project'`,
-    );
-  }
+  const encodeScopeField = (key: "issueId" | "projectId" | "gatewayId") =>
+    scope && key in scope ? [true, scope[key] ?? null] : [false, null];
+  const scopeKey = JSON.stringify([
+    companyId,
+    endpointId,
+    connectionId,
+    agentId,
+    userId,
+    encodeScopeField("issueId"),
+    encodeScopeField("projectId"),
+    encodeScopeField("gatewayId"),
+  ]);
+  return memoizeSlackPreparationRevision(db, { companyId, agentId }, scopeKey, async () => {
+    const bindingConditions = [
+      eq(toolProfileBindings.companyId, companyId),
+      sql`(${toolProfileBindings.targetType} <> 'agent' or ${toolProfileBindings.targetId} = ${agentId})`,
+    ];
+    if (scope && "gatewayId" in scope) {
+      bindingConditions.push(
+        scope.gatewayId
+          ? sql`(${toolProfileBindings.targetType} <> 'gateway' or ${toolProfileBindings.targetId} = ${scope.gatewayId})`
+          : sql`${toolProfileBindings.targetType} <> 'gateway'`,
+      );
+    } else {
+      const excludedGatewayPredicates = [
+        sql`(${toolMcpGateways.agentId} is not null and ${toolMcpGateways.agentId} <> ${agentId})`,
+      ];
+      if (scope && "issueId" in scope) {
+        excludedGatewayPredicates.push(
+          scope.issueId
+            ? sql`(${toolMcpGateways.issueId} is not null and ${toolMcpGateways.issueId} <> ${scope.issueId})`
+            : sql`${toolMcpGateways.issueId} is not null`,
+        );
+      }
+      if (scope && "projectId" in scope) {
+        excludedGatewayPredicates.push(
+          scope.projectId
+            ? sql`(${toolMcpGateways.projectId} is not null and ${toolMcpGateways.projectId} <> ${scope.projectId})`
+            : sql`${toolMcpGateways.projectId} is not null`,
+        );
+      }
+      bindingConditions.push(
+        sql`(${toolProfileBindings.targetType} <> 'gateway' or not exists (
+          select 1 from ${toolMcpGateways}
+          where ${toolMcpGateways.companyId} = ${companyId}
+            and ${toolMcpGateways.id}::text = ${toolProfileBindings.targetId}
+            and (${sql.join(excludedGatewayPredicates, sql` or `)})
+        ))`,
+      );
+    }
+    if (scope && "issueId" in scope) {
+      bindingConditions.push(
+        scope.issueId
+          ? sql`(${toolProfileBindings.targetType} <> 'issue' or ${toolProfileBindings.targetId} = ${scope.issueId})`
+          : sql`${toolProfileBindings.targetType} <> 'issue'`,
+      );
+    }
+    if (scope && "projectId" in scope) {
+      bindingConditions.push(
+        scope.projectId
+          ? sql`(${toolProfileBindings.targetType} <> 'project' or ${toolProfileBindings.targetId} = ${scope.projectId})`
+          : sql`${toolProfileBindings.targetType} <> 'project'`,
+      );
+    }
   const selectorAppliesTo = (key: "connectionId" | "agentId", expected: string) => {
     const field = sql.raw(`'${key}'`);
     return sql`(
@@ -223,5 +264,6 @@ export async function slackAuthorizationRevision(
       )), 'hex')`,
     })
     .from(sql`(values (1)) as revision_scope(value)`);
-  return result!.revision;
+    return result!.revision;
+  });
 }
