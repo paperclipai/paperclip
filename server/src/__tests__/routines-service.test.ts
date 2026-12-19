@@ -2210,6 +2210,48 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     });
   });
 
+  it("interpolates a declared optional variable that resolves empty instead of leaving the placeholder literal", async () => {
+    const { companyId, agentId, projectId, svc } = await seedFixture();
+    const emptyVariableRoutine = await svc.create(
+      companyId,
+      {
+        projectId,
+        goalId: null,
+        parentIssueId: null,
+        title: "daily run for {{day}}",
+        description: "Day: {{day}} (empty = yesterday)\nDry run: no",
+        assigneeAgentId: agentId,
+        priority: "medium",
+        status: "active",
+        concurrencyPolicy: "skip_if_active",
+        catchUpPolicy: "skip_missed",
+        variables: [
+          { name: "day", label: null, type: "text", defaultValue: "", required: false, options: [] },
+        ],
+      },
+      {},
+    );
+
+    const run = await svc.runRoutine(emptyVariableRoutine.id, { source: "manual" });
+
+    const storedIssue = await db
+      .select({ title: issues.title, description: issues.description })
+      .from(issues)
+      .where(eq(issues.id, run.linkedIssueId!))
+      .then((rows) => rows[0] ?? null);
+    const storedRun = await db
+      .select({ triggerPayload: routineRuns.triggerPayload })
+      .from(routineRuns)
+      .where(eq(routineRuns.id, run.id))
+      .then((rows) => rows[0] ?? null);
+
+    expect(storedIssue?.title).toBe("daily run for ");
+    expect(storedIssue?.description).toBe("Day:  (empty = yesterday)\nDry run: no");
+    expect(storedIssue?.description).not.toContain("{{");
+    // Rendering fills the empty value; nothing empty is persisted as a resolved variable.
+    expect(storedRun?.triggerPayload ?? null).toBeNull();
+  });
+
   it("infers capital-Date variables, preserves builtin date, and validates submitted date values", async () => {
     const { companyId, agentId, projectId, svc } = await seedFixture();
     const dateRoutine = await svc.create(
