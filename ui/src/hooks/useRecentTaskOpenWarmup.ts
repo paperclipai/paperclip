@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS } from "@paperclipai/shared";
 import {
+  CHAT_BACKGROUND_WARMUP_DEFER_MS,
   CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS,
   scheduleBackgroundIssueChatBootstrap,
 } from "@/lib/issue-chat-bootstrap";
@@ -23,13 +24,21 @@ const TASK_FOCUSED_WARMUP_ROUTE_ROOTS = new Set([
  * records, activity, costs, artifacts, apps, routines, org) still warm
  * individual tasks on hover or focus via `RecentTaskNavItem`.
  */
-export function isTaskFocusedWarmupRoute(pathname: string): boolean {
+function routeRootFromPath(pathname: string): string | undefined {
   const cleanPath = pathname.split(/[?#]/, 1)[0] ?? "";
   const segments = cleanPath.split("/").filter(Boolean);
-  if (segments.length === 0) return false;
+  if (segments.length === 0) return undefined;
   const hasCompanyPrefix = extractCompanyPrefixFromPath(cleanPath) !== null;
-  const routeRoot = (hasCompanyPrefix ? segments[1] : segments[0])?.toLowerCase();
+  return (hasCompanyPrefix ? segments[1] : segments[0])?.toLowerCase();
+}
+
+export function isTaskFocusedWarmupRoute(pathname: string): boolean {
+  const routeRoot = routeRootFromPath(pathname);
   return routeRoot ? TASK_FOCUSED_WARMUP_ROUTE_ROOTS.has(routeRoot) : false;
+}
+
+function isChatsWarmupRoute(pathname: string | undefined): boolean {
+  return pathname !== undefined && routeRootFromPath(pathname) === "chats";
 }
 
 export type RecentTaskOpenWarmupTask = { id: string; identifier: string | null };
@@ -131,6 +140,7 @@ export function useRecentTaskOpenWarmup({
     cleanupRef.current = scheduleBackgroundIssueChatBootstrap(queryClient, {
       companyId,
       priority: "sidebar",
+      deferMs: isChatsWarmupRoute(navigationKey) ? CHAT_BACKGROUND_WARMUP_DEFER_MS : 0,
       getTargets: () => {
         const currentTargets = latestTasks.current.slice(0, ISSUE_CHAT_BOOTSTRAP_MAX_IDS);
         const dispatchNow = Date.now();

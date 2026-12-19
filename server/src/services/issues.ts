@@ -10561,6 +10561,11 @@ export function issueService(db: Db) {
     getByRefsInCompany: async (companyId: string, refs: readonly string[]) =>
       getIssuesByRefsInCompany(companyId, refs),
 
+    enrichIssueWithLabels: async <T extends IssueListInputRow>(row: T) => {
+      const [enriched] = await withIssueLabels(db, [row]);
+      return enriched as T & Pick<IssueWithLabels, "kvLabels" | "labels" | "labelIds" | "watchdog">;
+    },
+
     getByIdForUpdate: async (id: string, dbOrTx: any) => {
       return dbOrTx
         .select()

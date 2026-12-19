@@ -448,7 +448,7 @@ type ResolvedInteractionResult = {
   continuationIssue?: IssueWakeTarget | null;
 };
 
-type IssueThreadInteractionRow = typeof issueThreadInteractions.$inferSelect;
+export type IssueThreadInteractionRow = typeof issueThreadInteractions.$inferSelect;
 type IssueTouchDb = Pick<Db, "update" | "transaction">;
 
 function isNativeCompletionReview(
@@ -805,7 +805,7 @@ function hydrateInteractionForIssue(
   );
 }
 
-function hydrateInteraction(
+export function hydrateInteraction(
   row: IssueThreadInteractionRow,
 ): IssueThreadInteraction {
   const storedRequestedResolverPolicy =

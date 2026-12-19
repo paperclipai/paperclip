@@ -1,5 +1,6 @@
 import { and, eq, sql } from "drizzle-orm";
 import { authUsers, issueComments, type Db } from "@paperclipai/db";
+import type { ChatBootstrapTiming } from "./chat-bootstrap-timing.js";
 import { enrichIssueCommentsWithDb } from "./issue-comment-enrichment.js";
 import { conversationCommentLimit, recentReplyWindow, taskCommentLimit } from "./recent-comment-window.js";
 
@@ -341,22 +342,25 @@ export async function readRecentCommentWindowsWithSidecarsForIssues<TSwarm, TRed
     prepareRedactor: (inputs: ChatBootstrapCommentSidecarInputs) => Promise<TRedactor>;
     loadInputFacts: (inputs: ChatBootstrapCommentSidecarInputs) => Promise<TFacts>;
   },
+  timing?: Pick<ChatBootstrapTiming, "timeSpanOnly">,
 ): Promise<{
   commentWindowsByIssue: Map<string, IssueChatBootstrapCommentWindow>;
   swarmMarkers: TSwarm;
   redactor: TRedactor;
   inputFacts: TFacts;
 }> {
-  const rawWindows = await readRawRecentCommentWindowsForIssues(db, companyId, issues);
+  const span = <T>(name: Parameters<ChatBootstrapTiming["timeSpanOnly"]>[0], work: () => Promise<T>) =>
+    timing ? timing.timeSpanOnly(name, work) : work();
+  const rawWindows = await span("comments.raw", () => readRawRecentCommentWindowsForIssues(db, companyId, issues));
   const inputs = collectChatBootstrapCommentSidecarInputs(
     rawWindows.uniqueIssues,
     rawWindows.rawCommentsByIssue,
   );
   const [enrichResult, swarmResult, redactorResult, factsResult] = await Promise.allSettled([
-    Promise.resolve().then(() => enrichRawRecentCommentWindows(db, rawWindows)),
-    Promise.resolve().then(() => loaders.loadSwarmMarkers(inputs)),
-    Promise.resolve().then(() => loaders.prepareRedactor(inputs)),
-    Promise.resolve().then(() => loaders.loadInputFacts(inputs)),
+    Promise.resolve().then(() => span("comments.enrich", () => enrichRawRecentCommentWindows(db, rawWindows))),
+    Promise.resolve().then(() => span("comments.swarm", () => loaders.loadSwarmMarkers(inputs))),
+    Promise.resolve().then(() => span("comments.redactor", () => loaders.prepareRedactor(inputs))),
+    Promise.resolve().then(() => span("comments.input_facts", () => loaders.loadInputFacts(inputs))),
   ]);
   if (enrichResult.status === "rejected") throw enrichResult.reason;
   if (swarmResult.status === "rejected") throw swarmResult.reason;
