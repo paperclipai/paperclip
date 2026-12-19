@@ -5338,6 +5338,7 @@ export function recoveryService(
       successfulRunHandoffEscalated: 0,
       successfulRunHandoffRetried: 0,
       reviewParticipantRequeued: 0,
+      reviewParticipantRecoveryResolved: 0,
       escalated: 0,
       waitingOnReviewResolved: 0,
       providerQuotaMonitored: 0,
@@ -5626,8 +5627,31 @@ export function recoveryService(
         issue.id,
       );
       if (activeRecoveryAction?.ownerType === "board") {
-        result.skipped += 1;
-        continue;
+        const reviewParticipantInvokable =
+          issue.status === "in_review" &&
+          participantAgentId !== null &&
+          agentInvokable &&
+          !(await hasUnverifiedNativeWorkspaceFinalizationOwner(
+            db,
+            activeRecoveryAction,
+          ));
+        const resolved = reviewParticipantInvokable
+          ? await recoveryActionsSvc.resolveActiveForIssue({
+              companyId: issue.companyId,
+              sourceIssueId: issue.id,
+              actionId: activeRecoveryAction.id,
+              status: "cancelled",
+              outcome: "cancelled",
+              resolutionNote:
+                "Recovery action became stale because the source issue now has a typed review participant.",
+            })
+          : null;
+        if (!resolved) {
+          result.skipped += 1;
+          continue;
+        }
+        result.reviewParticipantRecoveryResolved += 1;
+        result.issueIds.push(issue.id);
       }
 
       if (
