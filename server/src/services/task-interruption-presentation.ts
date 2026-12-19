@@ -8,7 +8,7 @@ import { unidentifiedLocalLaunchRefusals } from "./native-local-process-stop.js"
 import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { agents, agentWakeupRequests, chatActions, companies, environmentLeases, heartbeatRuns, issueRecoveryActions,
   issues, nativeRunFinalizations, projects, type Db } from "@paperclipai/db";
-import { HEARTBEAT_RUN_STATUSES, readProviderFailure, type TaskInterruptionPresentation } from "@paperclipai/shared";
+import { describeUnavailableSkill, HEARTBEAT_RUN_STATUSES, readProviderFailure, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { captureTaskInterruptionFailure } from "../sentry.js";
 import { isAiAuthenticationActionRequired, isAiAuthenticationBlocked, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks, describeClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
@@ -324,6 +324,8 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       && typeof run.error === "string" && run.error.trim()) base.workspaceFailure = { message: run.error };
   if (run.status === "failed" && run.resultJson?.savedCommitsNotRestored === true) base.workspaceFailure = { message: SAVED_COMMITS_NOT_RESTORED_MESSAGE };
   if (!aiAuthRepaired && run.status === "failed" && run.errorCode === "configuration_incomplete") {
+    const skill = describeUnavailableSkill(run.resultJson?.configurationIncomplete);
+    if (skill) base.skillFailure = skill;
     const unavailable = describeUnavailableCompanySecret(run.resultJson?.configurationIncomplete);
     if (unavailable) base.runtimeSecretFailure = unavailable;
   }

@@ -188,3 +188,15 @@ it("renders plain-language skill/configuration limit guidance with a Manage agen
   expect(instructionsOnly).not.toContain("Manage agent skills");
   expect(instructionsOnly).toContain("Retry");
 });
+
+it("opens Skills before offering Retry for an unavailable skill", () => {
+  const message = "The worktree-preview skill isn’t available in this workspace.";
+  const html = renderBlocker({
+    intentId: null, responsibility: "system", state: "failed", nextRetryAt: null,
+    canRetry: true, userAction: null, sourceRunIds: ["run"], observedRunId: "run",
+    skillFailure: { message, actionUrl: "/skills" },
+  });
+  expect(html).toContain(message);
+  expect(html).toContain('href="/skills"');
+  expect(html).toMatch(/Open Skills.*Retry/);
+});

@@ -62,7 +62,10 @@ export function humanizeSystemNotice(input: {
       tone: presentationTone ?? "warning",
     };
   }
-  if (code === "configuration_incomplete" || body.includes("secret/env bindings are missing")) {
+  if (code === "configuration_incomplete" && !body.includes("secret/env bindings are missing")) {
+    return { title: "Task paused — check the configuration", tone: presentationTone ?? "warning" };
+  }
+  if (body.includes("secret/env bindings are missing")) {
     return {
       title: "Task paused — a secret/config binding is missing",
       tone: presentationTone ?? "warning",

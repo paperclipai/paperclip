@@ -988,3 +988,15 @@ describe("repaired AI authentication failure presentation", () => {
     expect(exhaustedRecovery?.providerFailure).toBeUndefined();
   });
 });
+
+it.each([
+  ["team/worktree-preview", "The worktree-preview skill isn’t available in this workspace."],
+  [undefined, "A required skill isn’t available in this workspace."],
+  ["11111111-1111-4111-8111-111111111111", "A required skill isn’t available in this workspace."],
+])("explains an unavailable skill safely (%s)", (skillKey, message) => {
+  const configurationIncomplete = { reason: "skill_unavailable", actionUrl: "/skills", skillKey };
+  expect(projectTaskInterruption(issue, {
+    run: { ...run, errorCode: "configuration_incomplete", resultJson: { configurationIncomplete } },
+    agent, paused: false, approval: false,
+  })).toMatchObject({ state: "failed", skillFailure: { message, actionUrl: "/skills" } });
+});

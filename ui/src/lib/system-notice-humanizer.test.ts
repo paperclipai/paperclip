@@ -106,3 +106,8 @@ describe("humanizeSystemNotice", () => {
     });
   });
 });
+
+it("does not infer a missing secret from a configuration code alone", () => {
+  expect(humanizeSystemNotice({ body: "Latest retry failure: `configuration_incomplete`." }).title)
+    .toBe("Task paused — check the configuration");
+});
