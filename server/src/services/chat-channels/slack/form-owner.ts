@@ -6,7 +6,6 @@ import { HttpError } from "../../../errors.js";
 import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv, PaperclipCloudConnectorError } from "../../paperclip-cloud-connector.js";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
-import { type AnyPgColumn } from "drizzle-orm/pg-core";
 import { chatActions, chatEndpoints, chatPublications, issueThreadInteractions, toolConnections, type Db } from "@paperclipai/db";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "../../delivery-work-notifications.js";
 import { resolveChatQuestionFormOpen, type ResolvedChatQuestionFormOpen } from "../../chat-question-forms.js";
@@ -16,22 +15,16 @@ import { SlackCloudReceiptError } from "./cloud-event.js";
 import { slackFormSetupRecord, parseSlackFormBinding, parseSlackFormPublicEnrollment, projectSlackIssuedFormGrant,
   type SlackFormPublicEnrollment, type SlackFormBinding } from "./cloud-forms.js";
 import { slackFormConnectorIdentity, type SlackFormConnectorIdentity } from "./cloud-consumer.js";
+import {
+  SLACK_FORM_ENROLLMENT_PENDING_REASON,
+  isDeferredSlackFormEnrollmentPublication,
+} from "./form-enrollment-wait.js";
 
 type Tx = Pick<Db, "select" | "insert" | "update">;
-export const SLACK_FORM_ENROLLMENT_PENDING_REASON = "form_publication_enrollment_pending";
-export function isDeferredSlackFormEnrollmentPublication(table: {
-  state: AnyPgColumn;
-  redactedError: AnyPgColumn;
-  nextAttemptAt: AnyPgColumn;
-  payload: AnyPgColumn;
-}) {
-  return sql<boolean>`coalesce(${and(
-    eq(table.state, "retry"),
-    eq(table.redactedError, SLACK_FORM_ENROLLMENT_PENDING_REASON),
-    isNotNull(table.nextAttemptAt),
-    sql`${table.payload}->>'interactionId' is not null`,
-  )}, false)`;
-}
+export {
+  SLACK_FORM_ENROLLMENT_PENDING_REASON,
+  isDeferredSlackFormEnrollmentPublication,
+};
 export async function clearWaitingSlackFormPublicationDeadlines(
   tx: Pick<Db, "update">,
   endpoint: { companyId: string; id: string },
