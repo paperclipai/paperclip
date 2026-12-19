@@ -1792,8 +1792,8 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     const companyId = await seedCompany();
     const agentId = await seedAgent({ companyId });
     const otherRunId = await seedRun({ companyId, agentId, contextSnapshot: {}, status: "queued" });
-    const finishingRunId = await seedRun({ companyId, agentId, contextSnapshot: { issueId: "issue-id" }, status: "failed" });
     const issueId = await seedIssue({ companyId, assigneeAgentId: agentId, executionRunId: otherRunId, identifier: "T-1" });
+    const finishingRunId = await seedRun({ companyId, agentId, contextSnapshot: { issueId }, status: "failed" });
 
     const adapter = createPostgresWakeQueueAdapter(db, stubDeps);
     const recoveryAgent = { id: agentId, companyId, name: "CodexCoder", invokable: true };
@@ -1820,8 +1820,8 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     const companyId = await seedCompany();
     const agentId = await seedAgent({ companyId });
     const otherRunId = await seedRun({ companyId, agentId, contextSnapshot: {}, status: "queued" });
-    const finishingRunId = await seedRun({ companyId, agentId, contextSnapshot: { issueId: "issue-id" }, status: "failed" });
     const issueId = await seedIssue({ companyId, assigneeAgentId: agentId, executionRunId: otherRunId, identifier: "T-2" });
+    const finishingRunId = await seedRun({ companyId, agentId, contextSnapshot: { issueId }, status: "failed" });
 
     const adapter = createPostgresWakeQueueAdapter(db, stubDeps);
     const recoveryAgent = { id: agentId, companyId, name: "CodexCoder", invokable: true };
