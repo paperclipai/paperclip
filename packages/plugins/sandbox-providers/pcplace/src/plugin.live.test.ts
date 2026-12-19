@@ -118,3 +118,46 @@ describe.skipIf(!process.env.PCPLACE_LIVE_CANCEL)("PC Place live cancel", () => 
     }
   }, 900000);
 });
+
+// Live: a command that prints far more than the cap is stopped, its output truncated to the cap, and nothing of it
+// keeps running on the PC; timeoutMs 0 still runs under a deadline.
+describe.skipIf(!process.env.PCPLACE_LIVE_OUTPUT)("PC Place live output cap", () => {
+  it("caps a 200 MB stdout, stops the command, and keeps a deadline for timeoutMs 0", async () => {
+    const d = plugin.definition;
+    const cap = 1024 * 1024;
+    const cfg = { apiKey: process.env.PCPLACE_API_TOKEN, sshIdentityFile: process.env.PCPLACE_LIVE_KEY, size: "2gb",
+      namePrefix: "paperclip-output", maxOutputBytes: cap };
+    const lease = await d.onEnvironmentAcquireLease!({ driverKey: "pcplace", config: cfg } as never);
+    try {
+      const rss0 = process.memoryUsage().rss;
+      const t0 = Date.now();
+      const big = await d.onEnvironmentExecute!({ driverKey: "pcplace", config: cfg, lease, command: "sh",
+        args: ["-c", "yes | head -c 200M"], timeoutMs: 0 } as never);
+      console.log("big:", Date.now() - t0, "ms", big.exitCode, big.signal, big.stdout.length, JSON.stringify(big.stderr.slice(-200)),
+        JSON.stringify(big.metadata), "rss grew MB", Math.round((process.memoryUsage().rss - rss0) / 1e6));
+      expect(big.exitCode).toBeNull();
+      expect(big.timedOut).toBe(false);
+      expect(Buffer.byteLength(big.stdout)).toBe(cap);
+      expect(big.stdout.startsWith("y\ny\n")).toBe(true);
+      expect(big.stderr).toContain(`stdout exceeded the ${cap}-byte cap`);
+      expect(big.metadata).toMatchObject({ outputTruncated: true, outputLimitExceeded: "stdout", maxOutputBytes: cap });
+      const bigErr = await d.onEnvironmentExecute!({ driverKey: "pcplace", config: cfg, lease, command: "sh",
+        args: ["-c", "yes 1>&2"], timeoutMs: 60000 } as never);
+      expect(bigErr.metadata).toMatchObject({ outputTruncated: true, outputLimitExceeded: "stderr" });
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      const left = await d.onEnvironmentExecute!({ driverKey: "pcplace", config: cfg, lease, command: "sh",
+        args: ["-c", "pgrep -c -x yes || true; pgrep -c -x head || true"], timeoutMs: 0 } as never);
+      console.log("left on the PC:", JSON.stringify(left.stdout));
+      expect(left.exitCode).toBe(0);
+      expect(left.stdout.trim().split("\n")).toEqual(["0", "0"]);
+      expect(left.metadata).not.toHaveProperty("outputTruncated");
+      // timeoutMs 0 runs under the configured deadline on the PC too.
+      const wrapped = await d.onEnvironmentExecute!({ driverKey: "pcplace", config: cfg, lease, command: "sh",
+        args: ["-c", "ps -o args= -p $(ps -o ppid= -p $$) | head -c 200"], timeoutMs: 0 } as never);
+      console.log("parent:", JSON.stringify(wrapped.stdout));
+    } finally {
+      await d.onEnvironmentDestroyLease!({ driverKey: "pcplace", providerLeaseId: lease.providerLeaseId, config: cfg } as never);
+      console.log("destroyed", lease.providerLeaseId);
+    }
+  }, 900000);
+});

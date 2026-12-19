@@ -16,6 +16,7 @@ vi.mock("node:child_process", async () => {
 });
 
 import plugin, {
+  MAX_OUTPUT_BYTES,
   buildLoginShellScript,
   buildPcName,
   normalizeNamePrefix,
@@ -61,6 +62,49 @@ class MockChildProcess extends EventEmitter {
       this.emit("close", input.code ?? 0, null);
     });
   }
+}
+
+// A child that keeps printing until it is killed, like `yes` behind SSH. Reports close with the kill signal.
+class FloodingChildProcess extends EventEmitter {
+  stdout = new EventEmitter();
+  stderr = new EventEmitter();
+  stdin = new MockStdin();
+  emittedBytes = 0;
+  killed: string[] = [];
+  private closed = false;
+  kill = vi.fn((signal: string) => {
+    this.killed.push(signal);
+    if (!this.closed) {
+      this.closed = true;
+      setImmediate(() => this.emit("close", null, signal));
+    }
+    return true;
+  });
+
+  constructor(stream: "stdout" | "stderr", chunk: Buffer) {
+    super();
+    const pump = () => {
+      if (this.closed) return;
+      // Several chunks per turn, as a fast pipe delivers them.
+      for (let i = 0; i < 8 && !this.closed; i++) {
+        this.emittedBytes += chunk.length;
+        this[stream].emit("data", chunk);
+      }
+      setImmediate(pump);
+    };
+    setImmediate(pump);
+  }
+}
+
+// A child that never answers until it is killed (a hung connection).
+class HungChildProcess extends EventEmitter {
+  stdout = new EventEmitter();
+  stderr = new EventEmitter();
+  stdin = new MockStdin();
+  kill = vi.fn((signal: string) => {
+    queueMicrotask(() => this.emit("close", null, signal));
+    return true;
+  });
 }
 
 const children: MockChildProcess[] = [];
@@ -658,20 +702,117 @@ describe("PC Place sandbox provider plugin", () => {
     expect(result).toMatchObject({ exitCode: null, timedOut: true });
   });
 
-  it("marks a command with no deadline too, so a cancelled run can find it", async () => {
-    expect(remoteTimeoutCommand("sh -c 'sleep 99'", 0)).toBe("timeout -k 5 0 sh -c 'sleep 99'");
-    queueSpawn({ code: 124 });
+  it("reads a timeoutMs of 0 as the configured timeout, on the PC and locally, never as no deadline", async () => {
+    queueSpawn({ code: 0, stdout: "ok" });
     const result = await plugin.definition.onEnvironmentExecute?.({
       driverKey: "pcplace",
-      config: baseConfig,
+      config: { ...baseConfig, timeoutMs: 120_000 },
       lease: { providerLeaseId: "paperclip-abc123", metadata: { sshHost: "paperclip-abc123.on.pc.place", sshPort: 22007 } },
       command: "sleep",
       args: ["99"],
       timeoutMs: 0,
     } as never);
-    expect(unscoped((spawnMock.mock.calls[0][1] as string[]).at(-1) as string)).toMatch(/^timeout -k 5 0 sh -c /);
-    // With no deadline, exit 124 is the command's own code, not a timeout.
-    expect(result).toMatchObject({ exitCode: 124, timedOut: false });
+    expect(unscoped((spawnMock.mock.calls[0][1] as string[]).at(-1) as string)).toMatch(/^timeout -k 5 120 sh -c /);
+    expect(result).toMatchObject({ exitCode: 0, timedOut: false, stdout: "ok" });
+
+    // A hung SSH connection with timeoutMs 0 is still stopped by the local timer.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const hung = new HungChildProcess();
+      let spawned!: () => void;
+      const spawnedNow = new Promise<void>((resolve) => (spawned = resolve));
+      spawnMock.mockImplementationOnce(() => {
+        spawned();
+        return hung;
+      });
+      const pending = plugin.definition.onEnvironmentExecute?.({
+        driverKey: "pcplace",
+        config: { ...baseConfig, timeoutMs: 1_000 },
+        lease: { providerLeaseId: "paperclip-abc123", metadata: { sshHost: "paperclip-abc123.on.pc.place", sshPort: 22007 } },
+        command: "sleep",
+        args: ["99"],
+        timeoutMs: 0,
+      } as never);
+      await spawnedNow;
+      await vi.advanceTimersByTimeAsync(1_000 + 15_000 + 1_000);
+      await expect(pending).resolves.toMatchObject({ exitCode: null, timedOut: true });
+      expect(hung.kill).toHaveBeenCalledWith("SIGTERM");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("caps stdout: keeps the first maxOutputBytes, kills SSH, flags the result (more than the cap streamed)", async () => {
+    const cap = 64 * 1024;
+    const flood = new FloodingChildProcess("stdout", Buffer.alloc(10_000, "y"));
+    spawnMock.mockImplementationOnce(() => flood);
+    const result = await plugin.definition.onEnvironmentExecute?.({
+      driverKey: "pcplace",
+      config: { ...baseConfig, maxOutputBytes: cap },
+      lease: { providerLeaseId: "paperclip-abc123", metadata: { sshHost: "paperclip-abc123.on.pc.place", sshPort: 22007 } },
+      command: "yes",
+      args: [],
+    } as never);
+    expect(flood.emittedBytes).toBeGreaterThan(cap);
+    expect(flood.kill).toHaveBeenCalledWith("SIGTERM");
+    expect(Buffer.byteLength(result?.stdout ?? "")).toBe(cap);
+    expect(result?.stdout).toBe("y".repeat(cap));
+    expect(result).toMatchObject({ exitCode: null, timedOut: false, signal: "SIGTERM" });
+    expect(result?.stderr).toContain(`[pcplace] stdout exceeded the ${cap}-byte cap`);
+    expect(result?.metadata).toMatchObject({ outputTruncated: true, outputLimitExceeded: "stdout", maxOutputBytes: cap });
+  });
+
+  it("caps stderr the same way", async () => {
+    const cap = 4096;
+    const flood = new FloodingChildProcess("stderr", Buffer.alloc(1_000, "e"));
+    spawnMock.mockImplementationOnce(() => flood);
+    const result = await plugin.definition.onEnvironmentExecute?.({
+      driverKey: "pcplace",
+      config: { ...baseConfig, maxOutputBytes: cap },
+      lease: { providerLeaseId: "paperclip-abc123", metadata: { sshHost: "paperclip-abc123.on.pc.place", sshPort: 22007 } },
+      command: "sh",
+      args: ["-c", "yes >&2"],
+    } as never);
+    expect(flood.emittedBytes).toBeGreaterThan(cap);
+    expect(flood.kill).toHaveBeenCalledWith("SIGTERM");
+    expect(result?.stderr.startsWith("e".repeat(cap) + "\n[pcplace] stderr exceeded the 4096-byte cap")).toBe(true);
+    expect(result).toMatchObject({ exitCode: null, timedOut: false, stdout: "" });
+    expect(result?.metadata).toMatchObject({ outputTruncated: true, outputLimitExceeded: "stderr" });
+  });
+
+  it("holds an unvalidated or oversized cap to the 8 MiB maximum, and still stops a flood", async () => {
+    const flood = new FloodingChildProcess("stdout", Buffer.alloc(1024 * 1024, "y"));
+    spawnMock.mockImplementationOnce(() => flood);
+    const result = await plugin.definition.onEnvironmentExecute?.({
+      driverKey: "pcplace",
+      config: { ...baseConfig, maxOutputBytes: 0 },
+      lease: { providerLeaseId: "paperclip-abc123", metadata: { sshHost: "paperclip-abc123.on.pc.place", sshPort: 22007 } },
+      command: "yes",
+      args: [],
+    } as never);
+    expect(flood.emittedBytes).toBeGreaterThan(MAX_OUTPUT_BYTES);
+    expect(result?.stdout.length).toBe(MAX_OUTPUT_BYTES);
+    expect(result?.metadata).toMatchObject({ outputTruncated: true, maxOutputBytes: MAX_OUTPUT_BYTES });
+
+    const bad = await plugin.definition.onEnvironmentValidateConfig?.({
+      driverKey: "pcplace",
+      config: { ...baseConfig, maxOutputBytes: 64 * 1024 * 1024 },
+    });
+    expect(bad?.ok).toBe(false);
+    expect(bad?.errors?.join("\n")).toContain("maxOutputBytes must be between 1024 and 8388608");
+  });
+
+  it("keeps output under the cap whole and unflagged", async () => {
+    queueSpawn({ code: 0, stdout: "x".repeat(2048) });
+    const result = await plugin.definition.onEnvironmentExecute?.({
+      driverKey: "pcplace",
+      config: { ...baseConfig, maxOutputBytes: 2048 },
+      lease: { providerLeaseId: "paperclip-abc123", metadata: { sshHost: "paperclip-abc123.on.pc.place", sshPort: 22007 } },
+      command: "true",
+      args: [],
+    } as never);
+    expect(result).toMatchObject({ exitCode: 0, stdout: "x".repeat(2048), stderr: "" });
+    expect(result?.metadata).not.toHaveProperty("outputTruncated");
   });
 
   it("fails the probe and names the PC when the probe PC cannot be deleted", async () => {

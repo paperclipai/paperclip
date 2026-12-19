@@ -33,6 +33,7 @@ export interface PcPlaceDriverConfig {
   namePrefix: string;
   setupScript: string | null;
   timeoutMs: number;
+  maxOutputBytes: number;
   reuseLease: boolean;
   sshPrivateKey: string | null;
   sshIdentityFile: string | null;
@@ -54,10 +55,19 @@ interface SshExecutionResult {
   timedOut: boolean;
   stdout: string;
   stderr: string;
+  /** Set when a stream went past the byte cap: the child was killed and that stream holds its first maxOutputBytes. */
+  outputLimitExceeded?: "stdout" | "stderr";
 }
 
 const DEFAULT_API_URL = "https://api.pc.place";
 const DEFAULT_TIMEOUT_MS = 300_000;
+// Hard cap on the bytes kept from each of stdout and stderr of one command. The PC is the sandbox: whatever runs
+// there controls how much it prints, and an unbounded buffer would exhaust the worker's memory or hit V8's maximum
+// string length (a RangeError inside a stream listener crashes the worker). The result goes back to the host as one
+// JSON-RPC line, which the host drops past 128 Mi characters; JSON escaping can grow a byte up to 6 characters, so
+// two streams of 8 MiB each stay below that bound.
+export const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+const MIN_OUTPUT_BYTES = 1024;
 const DEFAULT_SIZE: Size = "4gb";
 const API_REQUEST_TIMEOUT_MS = 60_000;
 const POLL_INTERVAL_MS = 3_000;
@@ -158,6 +168,7 @@ export class PcPlaceCleanupError extends Error {
 
 export function parseDriverConfig(raw: Record<string, unknown>): PcPlaceDriverConfig {
   const timeoutMs = Number(raw.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const maxOutputBytes = Number(raw.maxOutputBytes ?? MAX_OUTPUT_BYTES);
   return {
     apiKey: parseOptionalString(raw.apiKey),
     apiUrl: (parseOptionalString(raw.apiUrl) ?? DEFAULT_API_URL).replace(/\/+$/, ""),
@@ -165,6 +176,7 @@ export function parseDriverConfig(raw: Record<string, unknown>): PcPlaceDriverCo
     namePrefix: normalizeNamePrefix(parseOptionalString(raw.namePrefix)),
     setupScript: parseOptionalString(raw.setupScript),
     timeoutMs: Number.isFinite(timeoutMs) ? Math.trunc(timeoutMs) : DEFAULT_TIMEOUT_MS,
+    maxOutputBytes: Number.isFinite(maxOutputBytes) ? Math.trunc(maxOutputBytes) : MAX_OUTPUT_BYTES,
     reuseLease: raw.reuseLease === true,
     sshPrivateKey: parseOptionalString(raw.sshPrivateKey),
     sshIdentityFile: parseOptionalString(raw.sshIdentityFile),
@@ -347,42 +359,109 @@ async function prepareSshIdentity(config: PcPlaceDriverConfig): Promise<{
   };
 }
 
+// A cap outside (0, MAX_OUTPUT_BYTES] (an unvalidated config) falls back to the hard maximum, never to "no cap".
+export function effectiveOutputCap(maxOutputBytes: number | undefined): number {
+  return typeof maxOutputBytes === "number" && Number.isFinite(maxOutputBytes) && maxOutputBytes > 0
+    ? Math.min(Math.trunc(maxOutputBytes), MAX_OUTPUT_BYTES)
+    : MAX_OUTPUT_BYTES;
+}
+
+// Every child gets a local deadline. 0, a negative or a missing value means "the default", never "wait forever"
+// (the same reading as the Kubernetes and boxd providers).
+export function effectiveTimeoutMs(...candidates: Array<number | undefined>): number {
+  for (const value of candidates) {
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) return Math.trunc(value);
+  }
+  return DEFAULT_TIMEOUT_MS;
+}
+
+export function outputLimitMarker(stream: "stdout" | "stderr", maxOutputBytes: number): string {
+  return `[pcplace] ${stream} exceeded the ${maxOutputBytes}-byte cap; output was truncated and the command was stopped.`;
+}
+
 function runProcess(
   command: string,
   args: string[],
-  options: { stdin?: string; timeoutMs?: number } = {},
+  options: { stdin?: string; timeoutMs?: number; maxOutputBytes?: number } = {},
 ): Promise<SshExecutionResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       stdio: [options.stdin != null ? "pipe" : "ignore", "pipe", "pipe"],
     });
-    let stdout = "";
-    let stderr = "";
+    const cap = effectiveOutputCap(options.maxOutputBytes);
+    // Raw chunks with a byte count, decoded once at the end: no string grows per chunk, and nothing past the cap is
+    // ever kept.
+    const captured = {
+      stdout: { chunks: [] as Buffer[], bytes: 0 },
+      stderr: { chunks: [] as Buffer[], bytes: 0 },
+    };
+    let outputLimitExceeded: "stdout" | "stderr" | undefined;
     let timedOut = false;
     let killTimer: NodeJS.Timeout | null = null;
-    const timeoutMs = options.timeoutMs ?? 0;
-    const timer = timeoutMs > 0
-      ? setTimeout(() => {
-          timedOut = true;
-          child.kill("SIGTERM");
-          killTimer = setTimeout(() => child.kill("SIGKILL"), SSH_SIGKILL_GRACE_MS);
-        }, timeoutMs)
-      : null;
-    child.stdout?.on("data", (chunk) => {
-      stdout += String(chunk);
-    });
-    child.stderr?.on("data", (chunk) => {
-      stderr += String(chunk);
-    });
+    const stopChild = () => {
+      if (killTimer) return;
+      child.kill("SIGTERM");
+      killTimer = setTimeout(() => child.kill("SIGKILL"), SSH_SIGKILL_GRACE_MS);
+    };
+    const timeoutMs = effectiveTimeoutMs(options.timeoutMs);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      stopChild();
+    }, timeoutMs);
+    const collect = (stream: "stdout" | "stderr") => (chunk: Buffer | string) => {
+      if (outputLimitExceeded) return;
+      try {
+        const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+        const store = captured[stream];
+        const room = cap - store.bytes;
+        if (bytes.length > room) {
+          // Fail closed: keep what fits, drop the rest, and stop the child. For SSH, closing the connection makes
+          // the remote command's next write fail (SIGPIPE); timeout on the PC is the backstop.
+          if (room > 0) store.chunks.push(bytes.subarray(0, room));
+          store.bytes = cap;
+          outputLimitExceeded = stream;
+          stopChild();
+          return;
+        }
+        store.chunks.push(bytes);
+        store.bytes += bytes.length;
+      } catch {
+        // Never let an allocation error escape a stream listener (that would crash the worker).
+        outputLimitExceeded = stream;
+        stopChild();
+      }
+    };
+    child.stdout?.on("data", collect("stdout"));
+    child.stderr?.on("data", collect("stderr"));
     child.on("error", (error) => {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
       reject(error);
     });
     child.on("close", (code, signal) => {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
-      resolve({ exitCode: timedOut ? null : code, signal, timedOut, stdout, stderr });
+      const decode = (stream: "stdout" | "stderr") => {
+        try {
+          return Buffer.concat(captured[stream].chunks).toString("utf8");
+        } catch {
+          return "";
+        }
+      };
+      const stdout = decode("stdout");
+      let stderr = decode("stderr");
+      if (outputLimitExceeded) {
+        const marker = outputLimitMarker(outputLimitExceeded, cap);
+        stderr = stderr && !stderr.endsWith("\n") ? `${stderr}\n${marker}` : `${stderr}${marker}`;
+      }
+      resolve({
+        exitCode: timedOut || outputLimitExceeded ? null : code,
+        signal,
+        timedOut,
+        stdout,
+        stderr,
+        ...(outputLimitExceeded ? { outputLimitExceeded } : {}),
+      });
     });
     if (options.stdin != null && child.stdin) {
       // SSH can exit before it reads all of stdin (EPIPE). The exit code on "close" reports that failure,
@@ -443,20 +522,16 @@ async function runSshCommand(
   remoteCommand: string,
   options: { stdin?: string; timeoutMs?: number; remoteTimeout?: boolean } = {},
 ): Promise<SshExecutionResult> {
-  const timeoutMs = options.timeoutMs ?? config.timeoutMs;
+  // Always a deadline, on the PC and locally: 0 or a missing value means the configured timeout.
+  const timeoutMs = effectiveTimeoutMs(options.timeoutMs, config.timeoutMs);
+  const maxOutputBytes = effectiveOutputCap(config.maxOutputBytes);
   const identity = await prepareSshIdentity(config);
   try {
     if (options.remoteTimeout === false) {
       return await runProcess("ssh", buildSshArgs(config, pc, remoteCommand, identity.sshIdentityFile), {
         stdin: options.stdin,
-        timeoutMs: timeoutMs > 0 ? timeoutMs : undefined,
-      });
-    }
-    if (!(timeoutMs > 0)) {
-      // No deadline: "timeout -k 5 0" never fires, but it still marks the command as this plugin's, so a
-      // cancelled run can find and stop it (stopActiveCommandsScript).
-      return await runProcess("ssh", buildSshArgs(config, pc, inLeaseScope(remoteTimeoutCommand(remoteCommand, 0)), identity.sshIdentityFile), {
-        stdin: options.stdin,
+        timeoutMs,
+        maxOutputBytes,
       });
     }
     // Closing the SSH connection does not stop a remote command that runs without a TTY. GNU timeout on
@@ -465,7 +540,7 @@ async function runSshCommand(
     const result = await runProcess(
       "ssh",
       buildSshArgs(config, pc, inLeaseScope(remoteTimeoutCommand(remoteCommand, timeoutMs)), identity.sshIdentityFile),
-      { stdin: options.stdin, timeoutMs: timeoutMs + REMOTE_TIMEOUT_BACKSTOP_MS },
+      { stdin: options.stdin, timeoutMs: timeoutMs + REMOTE_TIMEOUT_BACKSTOP_MS, maxOutputBytes },
     );
     if (result.exitCode === REMOTE_TIMEOUT_EXIT_CODE || result.exitCode === REMOTE_TIMEOUT_KILLED_EXIT_CODE) {
       return { ...result, exitCode: null, timedOut: true };
@@ -804,6 +879,9 @@ const plugin = definePlugin({
     if (config.timeoutMs < 1 || config.timeoutMs > 86_400_000) {
       errors.push("timeoutMs must be between 1 and 86400000.");
     }
+    if (config.maxOutputBytes < MIN_OUTPUT_BYTES || config.maxOutputBytes > MAX_OUTPUT_BYTES) {
+      errors.push(`maxOutputBytes must be between ${MIN_OUTPUT_BYTES} and ${MAX_OUTPUT_BYTES}.`);
+    }
     const rawSize = parseOptionalString(params.config.size);
     if (rawSize && !normalizeSize(rawSize)) {
       errors.push(`size must be one of ${SIZES.join(", ")}. 64 GB and up are set up by hand: support@pc.place.`);
@@ -968,7 +1046,8 @@ const plugin = definePlugin({
     });
     const result = await runSshCommand(config, pc, `sh -c ${shellQuote(command)}`, {
       stdin: params.stdin,
-      timeoutMs: params.timeoutMs ?? config.timeoutMs,
+      // 0 or no value: the configured timeout (as the Kubernetes and boxd providers read it), never no deadline.
+      timeoutMs: effectiveTimeoutMs(params.timeoutMs, config.timeoutMs),
     });
     return {
       exitCode: result.exitCode,
@@ -976,7 +1055,18 @@ const plugin = definePlugin({
       timedOut: result.timedOut,
       stdout: result.stdout,
       stderr: result.stderr,
-      metadata: { provider: "pcplace", pcName: pc.name, sshHost: pc.sshHost },
+      metadata: {
+        provider: "pcplace",
+        pcName: pc.name,
+        sshHost: pc.sshHost,
+        ...(result.outputLimitExceeded
+          ? {
+              outputTruncated: true,
+              outputLimitExceeded: result.outputLimitExceeded,
+              maxOutputBytes: effectiveOutputCap(config.maxOutputBytes),
+            }
+          : {}),
+      },
     };
   },
 });

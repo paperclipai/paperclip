@@ -98,6 +98,14 @@ const manifest: PaperclipPluginManifestV1 = {
             "x-paperclip-advanced": true,
             "x-paperclip-group": "API + runtime",
           },
+          maxOutputBytes: {
+            type: "number",
+            description:
+              "Most bytes kept from each of stdout and stderr of one command (1024 to 8388608). A command that prints more is stopped and its output truncated.",
+            default: 8388608,
+            "x-paperclip-advanced": true,
+            "x-paperclip-group": "API + runtime",
+          },
         },
       },
     },
