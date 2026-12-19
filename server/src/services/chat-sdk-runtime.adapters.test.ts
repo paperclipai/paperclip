@@ -2381,27 +2381,19 @@ describe("Chat SDK published adapter integration", () => {
       const adapter = runtime.getProviderAdapter();
       const app = (
         adapter as unknown as {
-          app: {
-            api: {
-              serviceUrl: string;
-              http: {
-                put(url: string, body: unknown): Promise<{ data: unknown }>;
-              };
-            };
-            activitySender: {
-              client: {
-                post(url: string, body: unknown): Promise<{ data: unknown }>;
-              };
-            };
-          };
+          app: { api: { serviceUrl: string; http: object } };
         }
       ).app;
+      const http = Object.getPrototypeOf(app.api.http) as {
+        post(url: string, body: unknown): Promise<{ data: unknown }>;
+        put(url: string, body: unknown): Promise<{ data: unknown }>;
+      };
       const post = vi
-        .spyOn(app.activitySender.client, "post")
+        .spyOn(http, "post")
         .mockResolvedValueOnce({ data: { id: "authored-answer" } })
         .mockResolvedValueOnce({ data: { id: "owned-progress" } });
       const put = vi
-        .spyOn(app.api.http, "put")
+        .spyOn(http, "put")
         .mockResolvedValue({ data: { id: "owned-progress" } });
       const conversation =
         scope === "personal"
@@ -2476,9 +2468,12 @@ describe("Chat SDK published adapter integration", () => {
         expect(post).toHaveBeenCalledTimes(2);
         expect(network).not.toHaveBeenCalled();
       } finally {
-        await runtime.shutdown();
-        vi.restoreAllMocks();
-        vi.unstubAllGlobals();
+        try {
+          await runtime.shutdown();
+        } finally {
+          vi.restoreAllMocks();
+          vi.unstubAllGlobals();
+        }
       }
     },
   );
@@ -3561,6 +3556,76 @@ describe("Chat SDK published adapter integration", () => {
       ]),
     );
     expect(observed).toHaveLength(4);
+  });
+
+  it("scopes direct Teams calls through the SDK fromServiceUrl factory when it exists", async () => {
+    const runtime = createChatSdkEndpointRuntime({
+      callbacks: { onMessage() {} },
+      companyId: "company-teams-from-service-url",
+      endpointId: "endpoint-teams-from-service-url",
+      logger: "silent",
+      persistence,
+      providerConfig: {
+        provider: "microsoft-teams",
+        userName: "Paperclip Agent",
+        credentials: {
+          appId: "00000000-0000-0000-0000-000000000000",
+          appPassword: "secret",
+        },
+      },
+    });
+    const adapter = runtime.getProviderAdapter() as unknown as {
+      app: { api: unknown };
+      editMessage: (
+        threadId: string,
+        messageId: string,
+        message: { markdown: string },
+      ) => Promise<unknown>;
+    };
+    const defaultHttp = { token: "token-provider-token" };
+    const factoryCalls: string[] = [];
+    const observed: Array<{ serviceUrl: string; http: unknown }> = [];
+    let constructed = 0;
+    class FactoryApi {
+      readonly conversations;
+
+      constructor(
+        readonly serviceUrl: string,
+        readonly http: unknown,
+      ) {
+        constructed += 1;
+        if (constructed > 1 && http === defaultHttp) {
+          throw new Error(
+            "Cannot use both a token provider and an HTTP client token.",
+          );
+        }
+        this.conversations = {
+          activities: () => ({
+            update: async () => {
+              observed.push({ serviceUrl, http });
+            },
+          }),
+        };
+      }
+
+      fromServiceUrl(options: { serviceUrl: string }): FactoryApi {
+        factoryCalls.push(options.serviceUrl);
+        return new FactoryApi(options.serviceUrl, { clonedFrom: this.http });
+      }
+    }
+    adapter.app.api = new FactoryApi(
+      "https://smba.trafficmanager.net/teams",
+      defaultHttp,
+    );
+    const gccHigh = "https://smba.infra.gov.teams.microsoft.us/teams";
+    const gccHighThread = `teams:${Buffer.from("19:gcc-high@thread.tacv2;messageid=2101").toString("base64url")}:${Buffer.from(gccHigh).toString("base64url")}:channel`;
+
+    await adapter.editMessage(gccHighThread, "2101", { markdown: "updated" });
+
+    expect(factoryCalls).toEqual([gccHigh]);
+    expect(observed).toEqual([
+      { serviceUrl: gccHigh, http: { clonedFrom: defaultHttp } },
+    ]);
   });
 
   it("isolates concurrent Teams openDM calls by cached user service URL", async () => {
