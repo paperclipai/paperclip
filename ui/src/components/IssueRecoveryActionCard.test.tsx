@@ -1132,9 +1132,9 @@ describe("IssueRecoveryActionCard owner-sticky retry lineage", () => {
     expect(section?.getAttribute("data-recovery-lane")).toBe("board");
     expect(node.textContent).toContain("Automatic recovery is exhausted");
     expect(node.textContent).toContain("Waiting for you");
-    expect(node.textContent).not.toContain("Board decision required");
+    expect(node.textContent).not.toContain("Decision required");
     const recoveryOwner = node.querySelector("[data-testid='recovery-recovery-owner']");
-    expect(recoveryOwner?.textContent).toContain("Board");
+    expect(recoveryOwner?.textContent).toContain("User input");
     expect(recoveryOwner?.textContent).toContain("decides the next step only");
     expect(
       node.querySelector("[data-testid='recovery-source-owner']")?.textContent,

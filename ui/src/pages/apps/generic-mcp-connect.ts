@@ -306,6 +306,7 @@ export function genericConnectGuidance(
     case "oauth_dcr_not_supported":
     case "oauth_dcr_client_auth_unsupported":
     case "oauth_client_registration_unavailable":
+    case "oauth_client_not_configured":
     case "oauth_manual_client_required":
     case "oauth_manual_client_rebinding_required":
       return {

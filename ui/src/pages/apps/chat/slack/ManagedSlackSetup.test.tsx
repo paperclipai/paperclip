@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatEndpoint } from "@/api/chatEndpoints";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { ManagedSlackSetup } from "./ManagedSlackSetup";
 
 const authWindowMock = {
@@ -80,7 +81,14 @@ afterEach(() => {
   container.remove();
 });
 
-async function renderSetup(endpoint: ChatEndpoint, props: { autoStart?: boolean } = {}) {
+async function renderSetup(
+  endpoint: ChatEndpoint,
+  props: {
+    autoStart?: boolean;
+    onSaved?: (endpoint: ChatEndpoint) => void;
+    onBusy?: (busy: boolean) => void;
+  } = {},
+) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   await act(async () => {
     root.render(
@@ -91,8 +99,8 @@ async function renderSetup(endpoint: ChatEndpoint, props: { autoStart?: boolean 
           disabled={false}
           autoStart={props.autoStart}
           saveDetails={vi.fn(async () => {})}
-          onSaved={vi.fn()}
-          onBusy={vi.fn()}
+          onSaved={props.onSaved ?? vi.fn()}
+          onBusy={props.onBusy ?? vi.fn()}
           onManual={vi.fn()}
           onContinue={vi.fn()}
           onSaveExit={vi.fn()}
@@ -137,7 +145,7 @@ describe("ManagedSlackSetup popup handling", () => {
 
   it("still reserves an authorization window when explicitly authorizing a new Slack workspace", async () => {
     await renderSetup(makeEndpoint());
-    const connectAnother = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("Connect another Slack workspace"));
+    const connectAnother = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("Pick another workspace"));
     expect(connectAnother).toBeTruthy();
 
     await act(async () => { connectAnother!.click(); });
@@ -151,8 +159,19 @@ describe("ManagedSlackSetup popup handling", () => {
 
     expect(apiMock.provisionManagedSlack).not.toHaveBeenCalled();
     expect(apiMock.authorizeSlackManager).not.toHaveBeenCalled();
-    expect(container.textContent).toContain("Add Codie to Dotta.");
-    expect(container.textContent).toContain("Connect another Slack workspace");
+    expect(container.textContent).toContain("Add Codie to Dotta");
+    expect(container.textContent).toContain("Not what you want?");
+    expect(container.textContent).toContain("Pick another workspace");
+    const maskSelector = ANALYTICS_MASK_CLASS.split(/\s+/).map(token => `.${token}`).join("");
+    const avatar = container.querySelector('[data-slot="agent-avatar"]');
+    expect(avatar).toBeTruthy();
+    expect(avatar?.closest(maskSelector)).toBeTruthy();
+    const avatarImg = avatar?.querySelector("img");
+    expect(avatarImg).toBeTruthy();
+    await act(async () => { avatarImg!.dispatchEvent(new Event("error")); });
+    expect(avatar?.textContent?.trim()).toBeTruthy();
+    expect(avatar?.closest(maskSelector)).toBeTruthy();
+    expect(container.querySelector('img[src="/brands/apps/slack.svg"]')).toBeTruthy();
   });
 
   it("still auto-starts Slack workspace authorization when no workspace is connected yet", async () => {
@@ -203,5 +222,61 @@ describe("ManagedSlackSetup popup handling", () => {
 
     expect(apiMock.authorizeSlackManager).toHaveBeenCalledTimes(1);
     expect(authWindowMock.reserve).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders the centered animated connecting card with agent avatar and wait notice while connecting, then dismisses it when provisioning settles", async () => {
+    let resolveProvision: (() => void) | undefined;
+    apiMock.provisionManagedSlack.mockImplementationOnce(
+      () => new Promise<Record<string, never>>(resolve => { resolveProvision = () => resolve({}); }),
+    );
+    const onSaved = vi.fn();
+    const onBusy = vi.fn();
+
+    await renderSetup(makeEndpoint(), { onSaved, onBusy });
+    const continueButton = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("Continue"));
+    expect(continueButton).toBeTruthy();
+
+    await act(async () => { continueButton!.click(); });
+
+    const statusCard = container.querySelector('[data-slot="card"][role="status"]');
+    expect(statusCard).toBeTruthy();
+    expect(statusCard?.textContent).toContain("Connecting");
+    expect(statusCard?.textContent).toContain("Please don't close this window");
+    const maskSelector = ANALYTICS_MASK_CLASS.split(/\s+/).map(token => `.${token}`).join("");
+    const avatar = statusCard?.querySelector('[data-slot="agent-avatar"]');
+    expect(avatar).toBeTruthy();
+    expect(avatar?.closest(maskSelector)).toBeTruthy();
+    expect(statusCard?.querySelector('img[src="/brands/apps/slack.svg"]')).toBeTruthy();
+    expect(statusCard?.querySelector(".slack-connecting-track")).toBeTruthy();
+
+    await act(async () => {
+      resolveProvision?.();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+    expect(container.querySelector('[data-slot="card"][role="status"]')).toBeNull();
+    expect(container.textContent).not.toContain("Please don't close this window");
+    expect(container.textContent).toContain("Add Codie to Dotta");
+    expect(onSaved).toHaveBeenCalledTimes(1);
+    expect(onBusy).toHaveBeenNthCalledWith(1, true);
+    expect(onBusy).toHaveBeenLastCalledWith(false);
+    const settledContinue = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("Continue"));
+    expect(settledContinue?.disabled).toBe(false);
+  });
+
+  it("renders the animated card while a Slack app registration is creating", async () => {
+    await renderSetup(makeEndpoint({
+      slackRegistration: {
+        status: "creating",
+        managerGrantId: GRANT_ID,
+      },
+    }));
+
+    const statusCard = container.querySelector('[data-slot="card"][role="status"]');
+    expect(statusCard).toBeTruthy();
+    expect(statusCard?.textContent).toContain("Setting up your Slack app");
+    expect(statusCard?.textContent).toContain("Please don't close this window");
+    expect(statusCard?.querySelector('[data-slot="agent-avatar"]')).toBeTruthy();
   });
 });

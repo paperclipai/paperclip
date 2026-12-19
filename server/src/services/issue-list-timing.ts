@@ -20,6 +20,29 @@ export type IssueListRoutePhase =
   | "channels"
   | IssueListPhase;
 
+export type IssueListInterruptionSubphase =
+  | "wave1_runs"
+  | "wave1_waits"
+  | "wave1_gates"
+  | "wave2"
+  | "fresh_continuation"
+  | "restore_holds"
+  | "redaction";
+
+export type IssueListHandoffSubphase =
+  | "activity"
+  | "liveness";
+
+export type IssueListSubphase =
+  | `interruptions.${IssueListInterruptionSubphase}`
+  | `handoff.${IssueListHandoffSubphase}`;
+
+export type ObservedSubphaseRunner<Phase extends string> = <T>(
+  phase: Phase,
+  read: () => Promise<T>,
+  attributes?: ObservedPhaseAttributes,
+) => Promise<T>;
+
 export type IssueSummariesPhase =
   | "access"
   | "summaries"
@@ -30,7 +53,14 @@ export type IssueSummariesPhase =
 export type IssueListPhaseDurations = ReadonlyArray<readonly [IssueListRoutePhase, number]>;
 export type IssueSummariesPhaseDurations = ReadonlyArray<readonly [IssueSummariesPhase, number]>;
 
-export type ObservedPhaseAttributes = Readonly<Record<string, string | number | boolean>>;
+// Closed, content-free span-attribute allowlist for issue-list and summary OTel spans.
+export type ObservedPhaseAttributes = Readonly<{
+  "paperclip.issue_list.view"?: IssueListViewDimension;
+  "paperclip.issue_list.has_ids"?: boolean;
+  "paperclip.issue_list.issue_count"?: number;
+  "paperclip.issue_summaries.navigation"?: boolean;
+  "paperclip.issue_summaries.id_count"?: number;
+}>;
 
 export function isIssueListOtelEnabled(): boolean {
   return Boolean(process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim());
@@ -119,8 +149,25 @@ export function createIssueListTiming(options?: {
     );
   };
 
+  /**
+   * Emits a folded OTel child span (`issue.list.<subphase>`) without appending
+   * to `Server-Timing`, keeping the response header compact.
+   */
+  const subphase = <T>(
+    phase: IssueListSubphase,
+    read: () => Promise<T>,
+    extraAttributes?: ObservedPhaseAttributes,
+  ): Promise<T> => {
+    const attrs =
+      baseAttributes && extraAttributes
+        ? { ...baseAttributes, ...extraAttributes }
+        : (extraAttributes ?? baseAttributes);
+    return runObservedPhase(`issue.list.${phase}`, read, attrs);
+  };
+
   return {
     time,
+    subphase,
     listPhases: <T>(phase: IssueListPhase, read: () => Promise<T>) => time(phase, read),
     phases(): IssueListPhaseDurations {
       return [...durations];

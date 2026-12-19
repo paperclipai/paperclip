@@ -7,6 +7,8 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { uiRefresh } from "@/lib/ui-refresh";
+import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
 type Theme = "light" | "dark";
 
@@ -16,9 +18,8 @@ interface ThemeContextValue {
   toggleTheme: () => void;
 }
 
-const THEME_STORAGE_KEY = "paperclip.theme";
-const DARK_THEME_COLOR = "#18181b";
-const LIGHT_THEME_COLOR = "#ffffff";
+const THEME_STORAGE_KEY = DEVICE_STORAGE_KEYS.theme;
+let themeFrame: number | undefined;
 const ThemeContext = createContext<ThemeContextValue | undefined>(undefined);
 
 function resolveThemeFromDocument(): Theme {
@@ -40,11 +41,19 @@ function applyTheme(theme: Theme) {
   if (typeof document === "undefined") return;
   const isDark = theme === "dark";
   const root = document.documentElement;
+  if (uiRefresh && root.classList.contains("dark") !== isDark && typeof requestAnimationFrame === "function") {
+    root.dataset.themeSwitching = "";
+    if (themeFrame !== undefined) cancelAnimationFrame(themeFrame);
+    themeFrame = requestAnimationFrame(() => {
+      themeFrame = requestAnimationFrame(() => { delete root.dataset.themeSwitching; });
+    });
+  }
   root.classList.toggle("dark", isDark);
   root.style.colorScheme = isDark ? "dark" : "light";
   const themeColorMeta = document.querySelector('meta[name="theme-color"]');
   if (themeColorMeta instanceof HTMLMetaElement) {
-    themeColorMeta.setAttribute("content", isDark ? DARK_THEME_COLOR : LIGHT_THEME_COLOR);
+    const paper = uiRefresh ? getComputedStyle(root).getPropertyValue("--background").trim() : (isDark ? "#18181b" : "#ffffff");
+    if (paper) themeColorMeta.setAttribute("content", paper);
   }
 }
 

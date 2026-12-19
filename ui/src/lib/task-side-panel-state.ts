@@ -38,6 +38,7 @@ export type TaskSidePanelTabPayload =
   | { kind: "agent-tasks" }
   | { kind: "attachment"; attachmentId: string }
   | { kind: "skill"; skillId: string }
+  | { kind: "task"; taskRef: string }
   | { kind: "issue-document"; documentKey: string; revisionId?: string; documentIssueId?: string }
   | {
       kind: "files-browser";
@@ -104,6 +105,9 @@ function parsePayload(value: unknown): TaskSidePanelTabPayload | null {
   }
   if (kind === "skill") {
     return typeof input.skillId === "string" && input.skillId.length > 0 ? { kind, skillId: input.skillId } : null;
+  }
+  if (kind === "task") {
+    return typeof input.taskRef === "string" && input.taskRef.length > 0 ? { kind, taskRef: input.taskRef } : null;
   }
   if (kind === "issue-document") {
     return typeof input.documentKey === "string" && input.documentKey.length > 0
@@ -243,6 +247,21 @@ export function taskPanelSkillTab(skillId: string, label = "Skill"): SidePanelTa
   return { id: `skill:${skillId}`, type: "skill", label, closable: true, contentMode: "prose", payload: { kind: "skill", skillId } };
 }
 
+const TASK_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function taskPanelTaskTab(taskRef: string, title?: string | null): SidePanelTabRecord<TaskSidePanelTabPayload> {
+  const label = TASK_UUID_PATTERN.test(taskRef) ? title?.trim() || "Task" : taskRef;
+  return {
+    id: `task:${taskRef}`,
+    type: "task",
+    label,
+    ariaLabel: title?.trim() && label !== title.trim() ? `${label}: ${title.trim()}` : undefined,
+    closable: true,
+    contentMode: "padded",
+    payload: { kind: "task", taskRef },
+  };
+}
+
 export function taskPanelDocumentTab(documentKey: string, label: string, revisionId?: string, documentIssueId?: string): SidePanelTabRecord<TaskSidePanelTabPayload> {
   return {
     id: `document:${documentIssueId ? `${documentIssueId}:` : ""}${documentKey}${revisionId ? `:${revisionId}` : ""}`,
@@ -305,4 +324,56 @@ export function taskPanelBrowserTab(browserId: string): SidePanelTabRecord<TaskS
 
 export function taskPanelPluginTab(panel: { entityId: string; slot: { pluginKey: string; id: string; displayName: string } }): SidePanelTabRecord<TaskSidePanelTabPayload> {
   return { id: `plugin:${panel.slot.pluginKey}:${panel.slot.id}:${panel.entityId}`, type: "plugin-panel", label: panel.slot.displayName, closable: true, contentMode: "padded", payload: { kind: "plugin-panel", pluginKey: panel.slot.pluginKey, slotId: panel.slot.id, entityId: panel.entityId } };
+}
+
+type TaskPanelTabsState = SidePanelTabsState<TaskSidePanelTabPayload>;
+
+export function carryableTaskPanelState(
+  state: TaskPanelTabsState,
+  source: { id: string },
+): TaskPanelTabsState {
+  const idMap = new Map<string, string>();
+  const tabs = state.tabs.flatMap((tab) => {
+    const { payload } = tab;
+    if (payload.kind === "properties" || payload.kind === "subtasks" || payload.kind === "artifacts"
+      || payload.kind === "task" || payload.kind === "skill") {
+      idMap.set(tab.id, tab.id);
+      return [tab];
+    }
+    if (payload.kind === "issue-document") {
+      const pinned = taskPanelDocumentTab(payload.documentKey, tab.label, payload.revisionId, payload.documentIssueId ?? source.id);
+      idMap.set(tab.id, pinned.id);
+      return [pinned];
+    }
+    return [];
+  });
+  return { tabs, activeTabId: (state.activeTabId && idMap.get(state.activeTabId)) ?? null };
+}
+
+const CARRY_WINDOW_MS = 10_000;
+let carriedTaskPanelState: { taskRef: string; state: TaskPanelTabsState; at: number } | null = null;
+
+export function carryTaskPanelStateTo(taskRef: string, state: TaskPanelTabsState, source: { id: string }): void {
+  carriedTaskPanelState = { taskRef, state: carryableTaskPanelState(state, source), at: Date.now() };
+}
+
+export function readCarriedTaskPanelState(task: { id: string; identifier?: string | null }): TaskPanelTabsState | null {
+  const carried = carriedTaskPanelState;
+  if (!carried || Date.now() - carried.at >= CARRY_WINDOW_MS) return null;
+  if (carried.taskRef !== task.id && carried.taskRef !== task.identifier) return null;
+  const tabs = carried.state.tabs.filter((tab) =>
+    !(tab.payload.kind === "task" && (tab.payload.taskRef === task.id || tab.payload.taskRef === task.identifier)));
+  const activeTabId = tabs.some((tab) => tab.id === carried.state.activeTabId)
+    ? carried.state.activeTabId
+    : tabs.find((tab) => tab.id === "subtasks")?.id ?? tabs[0]?.id ?? null;
+  return { tabs, activeTabId };
+}
+
+export function retireCarriedTaskPanelState(task: { id: string; identifier?: string | null }): void {
+  const carried = carriedTaskPanelState;
+  if (carried && (carried.taskRef === task.id || carried.taskRef === task.identifier)) carriedTaskPanelState = null;
+}
+
+export function resetCarriedTaskPanelStateForTests(): void {
+  carriedTaskPanelState = null;
 }

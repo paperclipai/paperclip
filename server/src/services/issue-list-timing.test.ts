@@ -43,11 +43,15 @@ describe("issue list, inbox mine, and issue summaries timing", () => {
 
     expect(await listTiming.time("access", async () => "ok-list")).toBe("ok-list");
     expect(await listTiming.listPhases("query", async () => 15)).toBe(15);
+    expect(await listTiming.subphase("interruptions.wave1_runs", async () => "ok-sub")).toBe("ok-sub");
+    expect(await listTiming.subphase("handoff.activity", async () => "ok-handoff")).toBe("ok-handoff");
     expect(await summariesTiming.time("summaries", async () => "ok-summaries")).toBe("ok-summaries");
     expect(await inboxTiming.time("issues", () => inboxTiming.listPhases("candidates", async () => "ok-inbox"))).toBe("ok-inbox");
 
     expect(exporter.getFinishedSpans()).toHaveLength(0);
     expect(listTiming.header()).toMatch(/^paperclip_issues;dur=\d+\.\d, issues_access;dur=\d+\.\d, issues_query;dur=\d+\.\d$/);
+    expect(listTiming.header()).not.toContain("wave1_runs");
+    expect(listTiming.header()).not.toContain("handoff");
     expect(summariesTiming.header()).toMatch(/^paperclip_summaries;dur=\d+\.\d, summaries_summaries;dur=\d+\.\d$/);
     expect(inboxTiming.header()).toMatch(/^paperclip_inbox;dur=\d+\.\d, inbox_issues_candidates;dur=\d+\.\d, inbox_issues;dur=\d+\.\d$/);
   });
@@ -66,6 +70,25 @@ describe("issue list, inbox mine, and issue summaries timing", () => {
           await timing.listPhases("review_attention", async () => undefined);
         });
       });
+      await timing.time("interruptions", async () => {
+        await timing.subphase("interruptions.wave1_runs", async () => undefined, {
+          "paperclip.issue_list.issue_count": 25,
+        });
+        await timing.subphase("interruptions.wave1_waits", async () => undefined);
+        await timing.subphase("interruptions.wave2", async () => undefined);
+      });
+      await timing.time("handoff", async () => {
+        await timing.subphase("handoff.activity", async () => undefined, {
+          "paperclip.issue_list.issue_count": 25,
+        });
+        await timing.subphase("handoff.liveness", async () => undefined, {
+          "paperclip.issue_list.issue_count": 2,
+        });
+      });
+      expect(timing.header()).not.toContain("wave1_runs");
+      expect(timing.header()).not.toContain("handoff.activity");
+      expect(timing.header()).toContain("issues_interruptions;dur=");
+      expect(timing.header()).toContain("issues_handoff;dur=");
       httpSpan.end();
     });
 
@@ -101,6 +124,30 @@ describe("issue list, inbox mine, and issue summaries timing", () => {
     expect(listRoot.attributes).toEqual({
       "paperclip.issue_list.view": "rows",
       "paperclip.issue_list.has_ids": true,
+    });
+
+    const interruptionsSpan = byName.get("issue.list.interruptions")!;
+    const wave1RunsSpan = byName.get("issue.list.interruptions.wave1_runs")!;
+    const wave2Span = byName.get("issue.list.interruptions.wave2")!;
+    expect(interruptionsSpan.parentSpanContext?.spanId).toBe(listHttp.spanContext().spanId);
+    expect(wave1RunsSpan.parentSpanContext?.spanId).toBe(interruptionsSpan.spanContext().spanId);
+    expect(wave2Span.parentSpanContext?.spanId).toBe(interruptionsSpan.spanContext().spanId);
+    expect(wave1RunsSpan.attributes).toEqual({
+      "paperclip.issue_list.view": "rows",
+      "paperclip.issue_list.has_ids": true,
+      "paperclip.issue_list.issue_count": 25,
+    });
+
+    const handoffSpan = byName.get("issue.list.handoff")!;
+    const handoffActivitySpan = byName.get("issue.list.handoff.activity")!;
+    const handoffLivenessSpan = byName.get("issue.list.handoff.liveness")!;
+    expect(handoffSpan.parentSpanContext?.spanId).toBe(listHttp.spanContext().spanId);
+    expect(handoffActivitySpan.parentSpanContext?.spanId).toBe(handoffSpan.spanContext().spanId);
+    expect(handoffLivenessSpan.parentSpanContext?.spanId).toBe(handoffSpan.spanContext().spanId);
+    expect(handoffLivenessSpan.attributes).toEqual({
+      "paperclip.issue_list.view": "rows",
+      "paperclip.issue_list.has_ids": true,
+      "paperclip.issue_list.issue_count": 2,
     });
 
     const inboxHttp = byName.get("GET /api/companies/:companyId/inbox/mine")!;

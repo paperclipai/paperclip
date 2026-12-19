@@ -12210,6 +12210,73 @@ describeEmbeddedPostgres("tool access service", () => {
     ).toHaveLength(2);
   });
 
+  it("answers a health check with 422 when the OAuth client a grant needs to refresh is no longer configured", async () => {
+    vi.stubEnv("PAPERCLIP_TOOL_OAUTH_SLACK_CLIENT_ID", "slack-client-id");
+    vi.stubEnv("PAPERCLIP_TOOL_OAUTH_SLACK_CLIENT_SECRET", "slack-client-secret");
+    const company = await createCompany(db);
+    const userId = `oauth-client-missing-${randomUUID()}`;
+    await grantBoardUser(db, company.id, userId, [], "owner");
+    const service = createTestToolAccessService(db);
+    const actor = { actorType: "user" as const, actorId: userId };
+    const connected = await service.connectGalleryApp(
+      company.id,
+      { galleryKey: "slack", name: "OAuth client removed", grantKind: "user" },
+      actor,
+    );
+    const started = await service.startOAuth(company.id, connected.connectionId, {
+      redirectUri: "https://paperclip.example/api/tools/oauth/callback",
+      actor,
+      subjectUserId: userId,
+    });
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const href = String(url);
+      if (href === "https://slack.com/api/oauth.v2.user.access") {
+        return mcpHttpResponse(oauthToken("personal-access-token", "personal-refresh-token"));
+      }
+      if (href === "https://mcp.slack.com/mcp") {
+        return mcpHttpResponse(catalogResponse([{ name: "search_messages", annotations: { readOnlyHint: true } }]));
+      }
+      throw new Error(`unexpected fetch ${href}`);
+    });
+    await service.completeOAuthCallback({
+      state: new URL(started.authorizationUrl).searchParams.get("state")!,
+      code: "personal-code",
+      redirectUri: "https://paperclip.example/api/tools/oauth/callback",
+      actor,
+    });
+    const [grant] = await db
+      .select()
+      .from(connectionGrants)
+      .where(and(eq(connectionGrants.connectionId, connected.connectionId), eq(connectionGrants.subjectUserId, userId)));
+    await db
+      .update(connectionGrants)
+      .set({
+        providerTenant: {
+          ...(grant.providerTenant ?? {}),
+          oauth: { ...(grant.providerTenant?.oauth ?? {}), accessTokenExpiresAt: "2000-01-01T00:00:00.000Z" },
+        },
+      })
+      .where(eq(connectionGrants.id, grant.id));
+    // The server no longer has the sign-in app the grant was issued with.
+    vi.unstubAllEnvs();
+    vi.stubEnv("PAPERCLIP_TOOL_OAUTH_SLACK_CLIENT_ID", undefined);
+    vi.stubEnv("PAPERCLIP_TOOL_OAUTH_CLIENT_ID", undefined);
+    fetchMock.mockClear();
+
+    await expect(service.checkHealth(connected.connectionId, { actorType: "system", actorId: "health-check" }))
+      .rejects.toMatchObject({
+        status: 422,
+        message: "OAuth client id is not configured for slack",
+        details: { code: "oauth_client_not_configured" },
+      });
+    expect(fetchMock).not.toHaveBeenCalled();
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connected.connectionId));
+    expect(connection).toMatchObject({
+      healthStatus: "error",
+      healthMessage: "OAuth client id is not configured for slack",
+    });
+  });
+
   // A refresh has no fresh authorization request, so the standing grant is the baseline the
   // provider's response is judged against. A provider that widens at refresh must not be able
   // to do it quietly.
@@ -14325,7 +14392,7 @@ describeEmbeddedPostgres("tool access service", () => {
           expect(new Headers(init?.headers).get("authorization")).toBe(
             "Bearer miro-access-token",
           );
-          return mcpHttpResponse(catalogResponse([{ name: "whoami", annotations: { readOnlyHint: true } }]));
+          return mcpHttpResponse(catalogResponse([{ name: "board_get_space", annotations: { readOnlyHint: true } }]));
         }
         throw new Error(`unexpected fetch ${href}`);
       });
@@ -14348,7 +14415,7 @@ describeEmbeddedPostgres("tool access service", () => {
       });
 
       expect(completed.actions.readOnly).toEqual([
-        expect.objectContaining({ toolName: "whoami", riskLevel: "read" }),
+        expect.objectContaining({ toolName: "board_get_space", riskLevel: "read" }),
       ]);
       const [connection] = await db
         .select()
@@ -15037,6 +15104,35 @@ describeEmbeddedPostgres("tool access service", () => {
       galleryKey: "mem0", credentialValues: { "credentials.authorization": "invalid-key" },
     })).rejects.toMatchObject({ status: 422, details: { code: "memory_api_key_rejected" } });
     expect(await db.select().from(companySecrets).where(eq(companySecrets.companyId, company.id))).toHaveLength(0);
+  });
+
+  it("answers a REST connector token the provider refuses with 422, so it is not reported as a server crash", async () => {
+    for (const upstreamStatus of [401, 403]) {
+      const company = await createCompany(db);
+      const service = createTestToolAccessService(db);
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: upstreamStatus }));
+      await expect(service.connectGalleryApp(company.id, {
+        galleryKey: "vercel",
+        credentialValues: { "credentials.authorization": "vercel-rejected-token" },
+        configValues: { teamId: "team_fixture" },
+      })).rejects.toMatchObject({
+        status: 422,
+        message: "Vercel denied access. Check the access token's team scope, expiration and role, then reconnect.",
+        details: { code: "connector_credential_rejected" },
+      });
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("keeps a REST connector provider outage as a gateway failure", async () => {
+    const company = await createCompany(db);
+    const service = createTestToolAccessService(db);
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 503 }));
+    await expect(service.connectGalleryApp(company.id, {
+      galleryKey: "vercel",
+      credentialValues: { "credentials.authorization": "vercel-fixture-token" },
+      configValues: { teamId: "team_fixture" },
+    })).rejects.toMatchObject({ status: 502 });
   });
 
   it("vaults Cognee environment credentials and verifies Cloud access before exposing its reviewed tools", async () => {
@@ -16848,20 +16944,11 @@ describeEmbeddedPostgres("tool access service", () => {
       actor,
     );
     await service.archiveConnection(first.connectionId, company.id, actor);
+    const archived = await service.listConnectionGrants(first.connectionId, company.id);
+    let changedGrantId: string | undefined;
     fetchMock.mockImplementation(async () => {
-      const [organizationGrant] = await db
-        .select()
-        .from(connectionGrants)
-        .where(
-          and(
-            eq(connectionGrants.connectionId, first.connectionId),
-            eq(connectionGrants.kind, "organization"),
-          ),
-        )
-        .limit(1);
-      expect(organizationGrant).toMatchObject({ status: "active" });
       const concurrentUpdateAt = new Date(Date.now() + 2_000);
-      await db
+      const [changed] = await db
         .update(connectionGrants)
         .set({
           status: "revoked",
@@ -16869,7 +16956,13 @@ describeEmbeddedPostgres("tool access service", () => {
           revokedAt: concurrentUpdateAt,
           updatedAt: concurrentUpdateAt,
         })
-        .where(eq(connectionGrants.id, organizationGrant!.id));
+        .where(and(
+          eq(connectionGrants.connectionId, first.connectionId),
+          eq(connectionGrants.kind, "organization"),
+          eq(connectionGrants.status, "active"),
+        ))
+        .returning({ id: connectionGrants.id });
+      if (changed) changedGrantId = changed.id;
       throw new Error("provider unavailable");
     });
 
@@ -16900,13 +16993,15 @@ describeEmbeddedPostgres("tool access service", () => {
       first.connectionId,
       company.id,
     );
-    // The concurrent change is newer than this attempt, so rollback keeps it.
+    expect(changedGrantId).toBeDefined();
     expect(afterGrants.grants).toEqual([
       expect.objectContaining({
+        id: changedGrantId,
         kind: "organization",
         status: "revoked",
         credentialSecretRefs: [],
       }),
+      ...archived.grants,
     ]);
   });
 
@@ -20763,7 +20858,7 @@ describeEmbeddedPostgres("tool access service", () => {
       added: 2,
       removed: 0,
     });
-    expect(byType.disconnected?.actorDisplayName).toBe("The board");
+    expect(byType.disconnected?.actorDisplayName).toBe("User");
     expect(byType.actions_quarantined?.details).toMatchObject({ count: 3 });
   });
 
@@ -21847,8 +21942,10 @@ describe("classifyRisk", () => {
   it("classifies Fireflies reads and mutations without changing action defaults", () => {
     for (const name of ["fireflies_get_transcripts", "fireflies_get_transcript", "fireflies_get_summary"])
       expect(classifyRisk({ name }, "fireflies")).toBe("read");
-    for (const name of ["fireflies_share_meeting", "fireflies_revoke_meeting_access", "fireflies_move_meeting", "fireflies_create_soundbite", "fireflies_update_meeting_title"])
+    for (const name of ["fireflies_share_meeting", "fireflies_create_soundbite"])
       expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, "fireflies")).toBe("write");
+    for (const name of ["fireflies_revoke_meeting_access", "fireflies_move_meeting", "fireflies_update_meeting_title", "fireflies_update_meeting_privacy"])
+      expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, "fireflies")).toBe("destructive");
     expect(classifyRisk({ name: "fireflies_share_meeting", annotations: { destructiveHint: true } }, "fireflies")).toBe("destructive");
   });
 
@@ -21993,6 +22090,8 @@ describe("classifyRisk", () => {
       "notion-create-view",
       "notion-update-view",
       "notion-create-comment",
+      "notion-create-attachment",
+      "notion-create-file-upload",
     ];
 
     for (const toolName of readTools) expect(notionRisk(toolName)).toBe("read");

@@ -80,7 +80,7 @@ test.describe("native chat adapter UI", () => {
     await page.goto(`/${seed.prefix}/apps/chat/connect?provider=slack&purpose=chat`);
     await selectMaya(page);
     await expect(page.getByRole("navigation", { name: "Connection setup progress" }).getByRole("button")).toHaveCount(2);
-    await expect(page.getByRole("button", { name: "Connect another Slack workspace", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Pick another workspace", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Send a message to your agent", exact: true })).toBeVisible();
     await expect(page.getByLabel("App configuration access token", { exact: true })).toHaveCount(0);
@@ -178,7 +178,7 @@ test.describe("native chat adapter UI", () => {
     await expect(retryButton).toBeEnabled();
     available = true;
     await retryButton.click();
-    await expect(page.getByRole("button", { name: "Connect another Slack workspace", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Pick another workspace", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Send a message to your agent", exact: true })).toBeVisible();
   });
@@ -195,7 +195,7 @@ test.describe("native chat adapter UI", () => {
     await expect(page.getByRole("heading", { name: "App configuration access token", exact: true })).toBeVisible();
     await page.getByText("Advanced", { exact: true }).click();
     await page.getByRole("button", { name: "Use managed setup" }).click();
-    await expect(page.getByRole("button", { name: "Connect another Slack workspace", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Pick another workspace", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Send a message to your agent", exact: true })).toBeVisible();
   });
@@ -429,7 +429,6 @@ test.describe("iMessage Photon setup and management", () => {
     externalUrl: "https://app.photon.codes/",
     setupHeading: /Connect iMessage Photon/,
     setupButton: "Connect selected number",
-    chatAndTool: false,
   };
   test.beforeAll(async ({ request }) => {
     seed = await seedCompanyAndAgent(request);

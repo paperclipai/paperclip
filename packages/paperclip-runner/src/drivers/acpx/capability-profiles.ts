@@ -1,3 +1,5 @@
+import type { NativeToolCatalog } from "../../contracts/types.js";
+import { ANTIGRAVITY_BRIDGE_BUDGET } from "../tool-list-budget.js";
 import { QUALIFIED_ACPX_PROFILES, type QualifiedAcpxAgent } from "./qualified-profiles.js";
 
 /** Antigravity's interactive claims follow its declaration: 1.5.2 questions
@@ -16,6 +18,7 @@ export interface AcpxCapabilityProfile {
   readonly tools: "authenticated-mcp" | "owned-extension" | "unverified";
   readonly recovery: "session-load" | "unverified";
   readonly toolRefreshOnResume?: boolean;
+  readonly toolCatalog?: NativeToolCatalog;
   readonly usage: "reported" | "unverified";
   readonly steering: "unsupported" | "owned-extension-pending";
   readonly followUp: "controller-queue" | "owned-extension-pending";
@@ -27,6 +30,7 @@ export interface AcpxCapabilityProfile {
 /** These are runner integration claims, not a proxy for everything a harness can do. */
 export const ACPX_CAPABILITY_PROFILES: Readonly<Record<QualifiedAcpxAgent, AcpxCapabilityProfile>> = {
   antigravity: {
+    toolCatalog: Object.freeze({ bridge: ANTIGRAVITY_BRIDGE_BUDGET }),
     displayName: "Google Antigravity", qualification: ANTIGRAVITY_RELEASED ? "qualified" : "pending",
     models: ANTIGRAVITY_RELEASED ? "explicit-provider-verified" : "unverified",
     permissions: ANTIGRAVITY_RELEASED ? "interactive" : "unverified", questions: ANTIGRAVITY_RELEASED ? "form" : "not-exposed",

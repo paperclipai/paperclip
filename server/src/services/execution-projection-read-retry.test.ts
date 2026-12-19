@@ -86,7 +86,7 @@ describe("execution projection read retries", () => {
     expect(reads[1]).toEqual(reads[0]);
     expect(reads[2]).toEqual(reads[0]);
     expect(reads[0].params).toContain(companyId);
-    expect(reads[0].params).toContain(table === "heartbeat_runs" || table === "native_run_finalizations" ? runId : issueId);
+    expect(reads[0].params).toContainEqual([table === "heartbeat_runs" || table === "native_run_finalizations" ? runId : issueId]);
     if (table === "issue_thread_interactions") expect(reads[0].params).toContain("pending");
     if (table === "issue_recovery_actions") expect(reads[0].order).toEqual(['"issue_recovery_actions"."updated_at" desc']);
     expect(test.update).not.toHaveBeenCalled();
@@ -151,8 +151,8 @@ describe("execution projection read retries", () => {
     for (const key of ["run_list", "liveness_backfill", "heartbeat_runs", "native_run_finalizations", "environment_leases", "issue_recovery_actions"]) {
       expect(test.count(key)).toBe(1);
     }
-    // One retry-exhaustion lookup plus the independent backfill's event count.
-    expect(test.count("heartbeat_run_events")).toBe(2);
+    // Only the independent backfill's event count; succeeded runs skip the retry-exhaustion lookup.
+    expect(test.count("heartbeat_run_events")).toBe(1);
     expect(test.update).toHaveBeenCalledTimes(1);
     expect(test.updateWhere).toHaveBeenCalledTimes(1);
     expect(test.transaction).not.toHaveBeenCalled();
