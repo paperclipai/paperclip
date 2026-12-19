@@ -314,7 +314,7 @@ describe("TaskChatThreadView plugin embeds on standalone settled turns", () => {
     expect(host.textContent).toContain("Opened the browser view for you.");
   });
 
-  it("does not duplicate PluginChatTurnEmbeds when a settled turn is attached to an agent reply or owned by activeTailRunId", () => {
+  it("does not duplicate PluginChatTurnEmbeds when a settled turn is attached to an agent reply or owned by activeTailRunId", async () => {
     const items: TaskChatItem[] = [
       {
         id: "msg-1",
@@ -329,8 +329,10 @@ describe("TaskChatThreadView plugin embeds on standalone settled turns", () => {
     ];
 
     const host = renderView(items, "run-live");
-    const embeds = host.querySelectorAll('[data-testid="mock-plugin-chat-embed"]');
-    expect(embeds).toHaveLength(1);
-    expect(embeds[0]?.getAttribute("data-run-id")).toBe("run-1");
+    await vi.waitFor(() => {
+      const embeds = host.querySelectorAll('[data-testid="mock-plugin-chat-embed"]');
+      expect(embeds).toHaveLength(1);
+      expect(embeds[0]?.getAttribute("data-run-id")).toBe("run-1");
+    });
   });
 });

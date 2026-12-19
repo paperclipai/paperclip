@@ -31,6 +31,7 @@ import { TaskChatActivityPhase } from "./TaskChatActivityPhase";
 import { TaskChatThinking } from "./TaskChatThinking";
 import { TaskMessageScroller, type ScrollingHistory } from "./TaskMessageScroller";
 import { TaskChatProtocolActivityRow } from "./TaskChatProtocolActivityRow";
+import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { compactAdjacentErrors, isRetryableFailureMarker } from "./adjacent-errors";
 import { CoordinatorChatTaskHandoff } from "@/components/coordinator/CoordinatorChatTaskHandoffs";
 import { CoordinatorChatDecisionReceipt } from "@/components/coordinator/CoordinatorChatDecisionReceipts";
@@ -49,11 +50,6 @@ const LazyTaskChatRecordActivityCard = lazy(() =>
 const LazyTaskChatProtocolCard = lazy(() =>
   import("./TaskChatProtocolCard").then((m) => ({
     default: m.TaskChatProtocolCard,
-  })),
-);
-const LazyTaskChatPlanPreviewCard = lazy(() =>
-  import("./TaskChatPlanPreviewCard").then((m) => ({
-    default: m.TaskChatPlanPreviewCard,
   })),
 );
 
@@ -369,16 +365,14 @@ function renderItem(
       return renderInteraction ? renderInteraction(item) : null;
     case "plan_document":
       return (
-        <Suspense fallback={null}>
-          <LazyTaskChatPlanPreviewCard
-            source={{ kind: "saved", document: item.document }}
-            testId={
-              item.placement === "fallback"
-                ? "task-chat-plan-preview-fallback"
-                : "task-chat-plan-preview"
-            }
-          />
-        </Suspense>
+        <TaskChatPlanPreviewCard
+          source={{ kind: "saved", document: item.document }}
+          testId={
+            item.placement === "fallback"
+              ? "task-chat-plan-preview-fallback"
+              : "task-chat-plan-preview"
+          }
+        />
       );
     case "brief":
       return renderBrief ? renderBrief() : null;

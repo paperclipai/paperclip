@@ -6933,9 +6933,20 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   }), [feedbackVotes, feedbackDataSharingPreference, mentionOptions, externalObjectsState.isEnabled,
     externalObjectsState.markdownReferences, uploadAttachment.mutateAsync, feedbackVoteMutation.mutateAsync, agentMap, userProfileMap]);
 
+  const [desktopPanelActivated, setDesktopPanelActivated] = useState(panelVisible);
+  useEffect(() => {
+    if (panelVisible && !desktopPanelActivated) {
+      setDesktopPanelActivated(true);
+    }
+  }, [panelVisible, desktopPanelActivated]);
+
   useLayoutEffect(() => {
     // An unsaved chat has no issue to edit, so its panel lists tasks only.
     if (taskInterfaceSettingsLoaded && conversation && !conversation.issue && taskChatShellEnabled && !isMobile) {
+      if (!panelVisible && !desktopPanelActivated) {
+        openPanel(<div aria-hidden="true" />);
+        return () => closePanel();
+      }
       openPanel(
         <Suspense fallback={null}>
           <LazyAgentChatDraftTasksPanel
@@ -6950,6 +6961,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     if (!taskInterfaceSettingsLoaded || !panelIssue || suppressPanelUntilPlan || (conversation && !conversation.issue) || (taskChatShellEnabled && isMobile)) {
       closePanel();
       return;
+    }
+    if (!panelVisible && !desktopPanelActivated) {
+      openPanel(
+        <div aria-hidden="true" />,
+        taskChatShellEnabled ? { contentMode: "full-bleed" } : undefined,
+      );
+      return () => closePanel();
     }
     const sharedProps = {
       issue: panelIssue,
@@ -7041,6 +7059,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     closePluginPanelRequest,
     handleClosePluginPanelRequestHandled,
     panelVisible,
+    desktopPanelActivated,
     isMobile,
     taskPanelAccountScope,
     openBrowserId,

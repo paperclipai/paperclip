@@ -23,6 +23,7 @@ import { formatTaskChatTimestamp, replyCopyText } from "./task-chat-adapter";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatSubagentTree } from "./TaskChatSubagentCard";
 import { TaskChatRunHealthBanner, partitionRunHealthItems } from "./TaskChatRunHealthBanner";
+import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { TaskChatMarker } from "./TaskChatMarker";
 import { TaskChatShimmerScope, useTaskChatShimmer } from "./TaskChatShimmer";
 
@@ -34,11 +35,6 @@ const LazyPluginChatTurnEmbeds = lazy(() =>
 const LazyTaskChatProtocolCard = lazy(() =>
   import("./TaskChatProtocolCard").then((m) => ({
     default: m.TaskChatProtocolCard,
-  })),
-);
-const LazyTaskChatPlanPreviewCard = lazy(() =>
-  import("./TaskChatPlanPreviewCard").then((m) => ({
-    default: m.TaskChatPlanPreviewCard,
   })),
 );
 import {
@@ -360,16 +356,14 @@ export function TaskChatRunnerTurn({
     renderChild={row => row.kind === "activity_phase" ? (
       <TaskChatRunnerActivityGroup item={row} />
     ) : row.kind === "plan_document" ? (
-      <Suspense fallback={null}>
-        <LazyTaskChatPlanPreviewCard
-          source={{ kind: "saved", document: row.document }}
-          testId={
-            row.placement === "fallback"
-              ? "task-chat-plan-preview-fallback"
-              : "task-chat-plan-preview"
-          }
-        />
-      </Suspense>
+      <TaskChatPlanPreviewCard
+        source={{ kind: "saved", document: row.document }}
+        testId={
+          row.placement === "fallback"
+            ? "task-chat-plan-preview-fallback"
+            : "task-chat-plan-preview"
+        }
+      />
     ) : row.kind === "marker" ? (
       <TaskChatMarker item={row} />
     ) : row.kind === "subagent_group" ? (

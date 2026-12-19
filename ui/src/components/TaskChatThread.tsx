@@ -114,11 +114,18 @@ import {
   latestPendingRuntimeRequest,
   runtimeRequestReplacesComposerSkip,
 } from "@/components/task-chat/task-chat-model";
-const LazyTaskChatInteractionCard = lazy(() =>
-  import("@/components/task-chat/TaskChatInteractionCard").then((m) => ({
-    default: m.TaskChatInteractionCard,
-  })),
-);
+let taskChatInteractionCardLoaded = false;
+let taskChatInteractionCardPromise: Promise<{ default: typeof import("@/components/task-chat/TaskChatInteractionCard").TaskChatInteractionCard }> | null = null;
+function loadTaskChatInteractionCard() {
+  if (!taskChatInteractionCardPromise) {
+    taskChatInteractionCardPromise = import("@/components/task-chat/TaskChatInteractionCard").then((m) => {
+      taskChatInteractionCardLoaded = true;
+      return { default: m.TaskChatInteractionCard };
+    });
+  }
+  return taskChatInteractionCardPromise;
+}
+const LazyTaskChatInteractionCard = lazy(loadTaskChatInteractionCard);
 const LazyTaskChatProtocolCard = lazy(() =>
   import("@/components/task-chat/TaskChatProtocolCard").then((m) => ({
     default: m.TaskChatProtocolCard,
@@ -3208,7 +3215,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     : null;
   const renderInteraction = useCallback(
     (item: TaskChatInteractionItem) => item.interaction.id === mobileComposerInteractionId ? null : (
-      <Suspense fallback={null}>
+      <Suspense fallback={<div id={`interaction-${item.interaction.id}`} data-interaction-id={item.interaction.id} />}>
         <LazyTaskChatInteractionCard
           item={item}
           onReviewRequest={reopenToolReview}
@@ -3458,9 +3465,29 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // are fetched outside the early chat bootstrap and render incrementally when
   // they arrive, so they must not hold the initial conversation + composer
   // reveal behind the loading shell.
+  const needsInteractionCard =
+    (interactions?.length ?? 0) > 0 ||
+    selectedPendingInput?.kind === "durable";
+  const [interactionCardLoaded, setInteractionCardLoaded] = useState(
+    taskChatInteractionCardLoaded,
+  );
+  useEffect(() => {
+    if (!needsInteractionCard || interactionCardLoaded) return;
+    let cancelled = false;
+    void loadTaskChatInteractionCard().then(() => {
+      if (!cancelled) setInteractionCardLoaded(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [needsInteractionCard, interactionCardLoaded]);
   const coreHistoryPending = initialHistoryPending || planLoading || transcriptHistoryPending;
+  const sawPendingHistoryRef = useRef(coreHistoryPending);
+  if (coreHistoryPending) sawPendingHistoryRef.current = true;
+  const interactionCardPending =
+    sawPendingHistoryRef.current && needsInteractionCard && !interactionCardLoaded;
   const savedHistoryPending = initialHistoryPending || planLoading;
-  const historyPending = savedHistoryPending || transcriptHistoryPending;
+  const historyPending = savedHistoryPending || transcriptHistoryPending || interactionCardPending;
   useEffect(() => {
     recordIssueDetailReadiness({ plan: !planLoading, transcripts: !transcriptHistoryPending, history: !historyPending });
   }, [issueId, planLoading, transcriptHistoryPending, historyPending]);
