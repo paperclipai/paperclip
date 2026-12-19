@@ -12,7 +12,7 @@ import { readPaperclipSkillSyncPreference, resolvePaperclipDesiredSkillNames, re
   writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { parseObject } from "../../adapters/utils.js";
 import { logger } from "../../middleware/logger.js";
-import { AI_CONNECTION_BUSY_RETRY_REASON, deriveCommentId, extractWakeCommentIds, isNonAssigneeWorkspaceBusyRetry } from "../../modules/run-dispatch/index.js";
+import { AI_CONNECTION_BUSY_RETRY_REASON, isNonAssigneeWorkspaceBusyRetry } from "../../modules/run-dispatch/index.js";
 import { createAgentIdentityRedactor, secretEnvironmentValues } from "../agent-identity-redaction.js";
 import { permittedInstructionsConfig } from "../agent-instructions-policy.js";
 import { permittedWorkingFolderConfig } from "../managed-sandbox-host-floor.js";
@@ -56,12 +56,15 @@ import {
 import { buildExecutionWorkspaceConfigSnapshot, stripWorkspaceRuntimeFromExecutionRunConfig } from "./workspaces.js";
 import type { HeartbeatWorkspacePreparationInput } from "./workspace-preparation.js";
 import {
+  resolveWarmPrepareInputState,
+  startWarmPrepareSpeculation,
+  type WarmPrepareSpeculation,
+} from "./warm-prepare-speculation.js";
+import {
   cloneRuntimeConfigWithPreparedSkills,
-  computeWarmTurnPrepareInputDigest,
   defaultWarmTurnPrepareCache,
   diffFingerprints,
   fingerprintsEqual,
-  getWarmTurnPrepareCacheIneligibilityReason,
   readWarmTurnPrepareRevisionFingerprintDetailed,
   recordWarmPrepareCacheLookupTelemetry,
   recordWarmPrepareCacheStoreTelemetry,
@@ -128,6 +131,7 @@ export interface HeartbeatExecutionConfigurationInput {
   onManagedAiRuntimeAcquired: (runtime: ManagedAiRuntime) => void;
   onCloudTrialRuntimeCleanup?: (cleanup: () => Promise<void>) => void;
   onIdentityRedactorPrepared: (redactor: ReturnType<typeof createAgentIdentityRedactor>) => void;
+  prefetchedWarm?: WarmPrepareSpeculation | null;
 }
 
 export function buildHeartbeatWorkspaceConfiguration(
@@ -218,65 +222,42 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     ? { companyId: agent.companyId, agentId: agent.id, issueId }
     : null;
   const isCloudTrial = !aiBinding && isAgentUsingCloudTrialInference(agent.runtimeConfig);
-  const storedVersions = parseObject(run.contextSnapshot?.skillVersions);
-  const hasStoredVersions = Object.prototype.hasOwnProperty.call(run.contextSnapshot ?? {}, "skillVersions");
-  const storedVersionsInvalid = hasStoredVersions && (!run.contextSnapshot?.skillVersions
-    || typeof run.contextSnapshot.skillVersions !== "object"
-    || Array.isArray(run.contextSnapshot.skillVersions)
-    || Object.values(storedVersions).some(value =>
-      typeof value !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)));
-  const normalizedStoredSkillVersions: Record<string, string | null> | null =
-    hasStoredVersions && !storedVersionsInvalid
-      ? Object.fromEntries(
-          Object.entries(storedVersions).filter((entry): entry is [string, string | null] => entry[1] === null || typeof entry[1] === "string"),
-        )
-      : null;
-  const savedShadowedSkills = Array.isArray(run.contextSnapshot?.shadowedSkills)
-    ? run.contextSnapshot.shadowedSkills.flatMap(value => {
-      const saved = parseObject(value);
-      return typeof saved.key === "string" && typeof saved.shadowedBy === "string" && Object.hasOwn(storedVersions, saved.shadowedBy)
-        ? [{ key: saved.key, shadowedBy: saved.shadowedBy }] : [];
-    }) : [];
-  const warmIneligibilityReason = getWarmTurnPrepareCacheIneligibilityReason({
+  const {
+    storedVersions,
+    hasStoredVersions,
+    storedVersionsInvalid,
+    normalizedStoredSkillVersions,
+    savedShadowedSkills,
+    warmIneligibilityReason,
+    warmEligible,
+    wakeCommentIds,
+    warmInputDigest,
+  } = resolveWarmPrepareInputState({
+    run,
+    agent,
     issueId,
     context,
-    hasStoredSkillVersions: hasStoredVersions,
-    storedSkillVersionsInvalid: storedVersionsInvalid,
-    agentStatus: agent.status,
-    trustPresetKind: trustPreset.kind,
-    pinnedSkillTest,
-    persistedNativeExecutionInput,
-    adoptingLiveRunner: input.task.adoptingLiveRunner,
+    responsibleUserId,
     acceptedPlanContinuationWake,
-    routineId: routineEnvContext.routineId,
-    usesCloudTrialInference: isCloudTrial,
+    taskProjectContext,
+    routineEnvContext,
+    pinnedSkillTest,
+    adoptingLiveRunner: input.task.adoptingLiveRunner,
+    sourceWorkspaceConfig,
+    aiBinding,
+    isCloudTrial,
+    policy: input.policy,
+    environment: input.environment,
   });
-  const warmEligible = warmIneligibilityReason === null;
-  const derivedWakeCommentId = deriveCommentId(context);
-  const wakeCommentIds = [
-    ...new Set([
-      ...extractWakeCommentIds(context),
-      ...(derivedWakeCommentId ? [derivedWakeCommentId] : []),
-    ]),
-  ];
-  const warmInputDigest = warmEligible
-    ? computeWarmTurnPrepareInputDigest({
-        responsibleUserId,
-        selectedEnvironmentId,
-        selectedEnvironmentForConfig,
-        aiBinding,
-        sourceWorkspaceConfig,
-        trustPreset,
-        useIsolatedTaskDirectory: input.policy.useIsolatedTaskDirectory,
-        explicitTaskDirectory: input.policy.explicitTaskDirectory,
-        requestedExecutionWorkspaceMode: input.policy.requestedExecutionWorkspaceMode,
-        projectEnv: taskProjectContext?.env ?? null,
-        routineId: routineEnvContext.routineId,
-        routineEnv: routineEnvContext.env,
-      })
-    : "";
   if (!warmEligible && warmCacheKey) {
     warmCache.invalidate(warmCacheKey);
+  }
+  const reusablePrefetch =
+    warmEligible && warmCacheKey && input.prefetchedWarm && input.prefetchedWarm.inputDigest === warmInputDigest
+      ? input.prefetchedWarm
+      : null;
+  if (input.prefetchedWarm && !reusablePrefetch) {
+    await input.prefetchedWarm.dispose();
   }
   const reportUnavailableObservability = async (snapshot: ResolvedAgentObservability) => {
     if (snapshot.state !== "unavailable") return;
@@ -299,14 +280,33 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       startedAtMs: nowMs, endedAtMs: nowMs, outcome: "miss", reason: `ineligible:${warmIneligibilityReason}`,
     }));
   } else if (warmCacheKey) {
-    const lookupStartedAtMs = Date.now();
-    const lookup = await warmCache.getValidatedDetailed(db, warmCacheKey, warmInputDigest, {
+    const speculation = reusablePrefetch ?? startWarmPrepareSpeculation({
+      db,
+      warmCache,
+      key: warmCacheKey,
+      inputDigest: warmInputDigest,
       wakeCommentIds,
       selectedEnvironmentId,
       storedSkillVersions: normalizedStoredSkillVersions,
       savedShadowedSkills,
-    });
-    const lookupEndedAtMs = Date.now();
+      runId: run.id,
+      companyId: agent.companyId,
+      agentId: agent.id,
+      issueId: warmCacheKey.issueId,
+      responsibleUserId,
+      adapterType: agent.adapterType,
+      aiBinding,
+      pluginWorkerManager: input.services.pluginWorkerManager,
+      unsupportedObservability,
+      time,
+    })!;
+    const {
+      lookup,
+      lookupStartedAtMs,
+      lookupEndedAtMs,
+      aiRuntimePromise: prefetchedAiPromise,
+      observabilityPromise: prefetchedObsPromise,
+    } = await speculation.consume();
     warmCacheSpans.push(recordWarmPrepareCacheLookupTelemetry({
       runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
       startedAtMs: lookupStartedAtMs, endedAtMs: lookupEndedAtMs,
@@ -324,13 +324,13 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       onFailureSecretsResolved(() => collectRunFailureSecretValues(cached.resolvedConfig.env, secretKeys));
       let aiConnectionSnapshotPatch: Record<string, unknown> | null = null;
       const cachedObs = cached.observabilityCache;
-      const observabilityPromise = cachedObs.mode === "enabled"
+      const observabilityPromise = prefetchedObsPromise ?? (cachedObs.mode === "enabled"
         ? agentObservabilityService(db).resolve(agent.companyId, { runId: run.id, agentId: agent.id, responsibleUserId, issueId, unavailableReason: unsupportedObservability })
             .catch(() => unavailableAgentObservability(agent.companyId, "configuration_invalid"))
-        : Promise.resolve(null);
+        : Promise.resolve(null));
       if (aiBinding) {
         try {
-          managedAiRuntime = await time("configuration_ai_runtime", () => prepareManagedAiRuntime(db, {
+          managedAiRuntime = await (prefetchedAiPromise ?? time("configuration_ai_runtime", () => prepareManagedAiRuntime(db, {
             companyId: agent.companyId,
             agentId: agent.id,
             responsibleUserId,
@@ -338,7 +338,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
             binding: aiBinding,
             pluginWorkerManager: input.services.pluginWorkerManager,
             config: { ...cached.resolvedConfig },
-          }));
+          })));
           onManagedAiRuntimeAcquired(managedAiRuntime);
         } catch (error) {
           if (isAiConnectionBusy(error) && !persistedNativeExecutionInput) {

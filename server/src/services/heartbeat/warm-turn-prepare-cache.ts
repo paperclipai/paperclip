@@ -234,6 +234,34 @@ export class WarmTurnPrepareCache {
     return this.entries.has(formatWarmTurnPrepareCacheKey(key));
   }
 
+  peekCandidate(
+    key: WarmTurnPrepareCacheKey,
+    inputDigest: string,
+    options?: {
+      storedSkillVersions?: Record<string, string | null> | null;
+      savedShadowedSkills?: ReadonlyArray<{ key: string; shadowedBy: string }>;
+    },
+  ): { resolvedConfig: Record<string, unknown>; observabilityCache: WarmTurnObservabilityCacheState } | null {
+    const entry = this.entries.get(formatWarmTurnPrepareCacheKey(key));
+    if (!entry) return null;
+    if (this.now() - entry.cachedAtMs > this.ttlMs) return null;
+    if (entry.inputDigest !== inputDigest) return null;
+    if (options?.storedSkillVersions) {
+      const cachedVersions = entry.snapshot.resolvedSkillVersions;
+      if (
+        !cachedVersions ||
+        canonicalSkillVersionsKey(options.storedSkillVersions) !== canonicalSkillVersionsKey(cachedVersions) ||
+        canonicalShadowedSkillsKey(options.savedShadowedSkills) !== canonicalShadowedSkillsKey(entry.snapshot.shadowedSkills)
+      ) {
+        return null;
+      }
+    }
+    return {
+      resolvedConfig: structuredClone(entry.snapshot.resolvedConfig),
+      observabilityCache: entry.snapshot.observabilityCache,
+    };
+  }
+
   set(
     key: WarmTurnPrepareCacheKey,
     inputDigest: string,
