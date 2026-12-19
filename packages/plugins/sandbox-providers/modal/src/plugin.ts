@@ -21,6 +21,7 @@ import type {
   PluginEnvironmentRealizeWorkspaceResult,
   PluginEnvironmentReleaseLeaseParams,
   PluginEnvironmentResumeLeaseParams,
+  PluginEnvironmentTerminationReceipt,
   PluginEnvironmentValidateConfigParams,
   PluginEnvironmentValidationResult,
 } from "@paperclipai/plugin-sdk";
@@ -536,6 +537,29 @@ const plugin = definePlugin({
         return;
       }
       await sandbox.terminate();
+    } finally {
+      client.close();
+    }
+  },
+
+  async onEnvironmentStopLease(
+    params: PluginEnvironmentReleaseLeaseParams,
+  ): Promise<PluginEnvironmentTerminationReceipt> {
+    const providerLeaseId = params.providerLeaseId;
+    if (!providerLeaseId) {
+      throw new Error("No provider lease ID available to stop.");
+    }
+    const config = parseDriverConfig(params.config);
+    const client = createModalClient(config);
+    try {
+      const sandbox = await getSandboxOrNull(client, providerLeaseId);
+      if (!sandbox) return { providerLeaseId, state: "destroyed" };
+      const exitCode = await sandbox.poll();
+      if (exitCode !== null) return { providerLeaseId, state: "destroyed" };
+      sandbox.detach();
+      throw new Error(
+        `Modal sandbox ${providerLeaseId} is still running. Modal cannot stop a sandbox and keep its files, so the stop is confirmed only after the sandbox exits at its idle or sandbox timeout.`,
+      );
     } finally {
       client.close();
     }
