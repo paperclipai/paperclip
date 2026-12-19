@@ -6,6 +6,7 @@ import {
   type CurrentUserProfile,
   type UpdateCurrentUserProfile,
 } from "@paperclipai/shared";
+import { consumeEarlySessionBootstrap } from "@/lib/early-shell-bootstrap";
 import { redactUrlSecrets } from "@/lib/redact-url-secrets";
 import { tenantSessionRecovery } from "@/lib/tenant-session-recovery";
 import { apiFetch } from "./client";
@@ -164,6 +165,18 @@ async function authPatch<T>(path: string, body: Record<string, unknown>, parse: 
 
 export const authApi = {
   getSession: async (): Promise<BoardBootstrapSession | null> => {
+    const earlySession = consumeEarlySessionBootstrap();
+    if (earlySession) {
+      const earlyPayload = await earlySession;
+      if (earlyPayload) {
+        const direct = toSession(earlyPayload);
+        if (direct) return direct;
+        const nested = typeof earlyPayload === "object"
+          ? toSession((earlyPayload as Record<string, unknown>).data)
+          : null;
+        if (nested) return nested;
+      }
+    }
     const res = await apiFetch("/api/auth/get-session", {
       credentials: "include",
       headers: { Accept: "application/json" },
