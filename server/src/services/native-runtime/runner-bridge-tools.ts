@@ -119,12 +119,16 @@ export async function openWorkspaceUploadFile(root: string, name: string, maxByt
     throw error;
   }
 }
-async function readFilePage(file: string, offset: number) {
+async function readFilePage(file: string, offset: number, expected?: { sha256: string; size: number }) {
   const handle = await openRunnerApiWorkspaceFile(file);
   try {
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size > 16 * 1024 * 1024) throw new Error("runner_bridge_file_size_limit");
     const bytes = await handle.readFile();
+    const sha256 = digest(bytes);
+    if (expected && (sha256 !== expected.sha256 || bytes.length !== expected.size)) {
+      throw new Error("runner_skill_file_digest_mismatch");
+    }
     // Offsets remain UTF-16 units, but page boundaries preserve complete code points.
     const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     const splitsCharacter = (at: number) => {
@@ -135,7 +139,7 @@ async function readFilePage(file: string, offset: number) {
     let end = Math.min(offset + 6000, text.length);
     if (splitsCharacter(end)) end--;
     const page = text.slice(offset, end);
-    return { text: page, sha256: digest(bytes), byteSize: bytes.length, nextOffset: end < text.length ? end : null };
+    return { text: page, sha256, byteSize: bytes.length, nextOffset: end < text.length ? end : null };
   } finally { await handle.close(); }
 }
 type AssignedSkill = NativeRuntimeContextSnapshot["skills"][number];
@@ -162,8 +166,7 @@ async function readPinnedFile(skill: AssignedSkill, args: { path: string; offset
   if (manifest.digest !== skill.bundle.digest || digest(JSON.stringify(manifest.files)) !== skill.bundle.digest) throw new Error("runner_skill_bundle_digest_mismatch");
   const expected = manifest.files.find((file: { path: string }) => file.path === args.path);
   if (!expected) throw new Error("runner_skill_file_not_pinned");
-  const result = await readFilePage(await confined(skill.bundle.rootPath, args.path), args.offset);
-  if (result.sha256 !== expected.sha256 || result.byteSize !== expected.size) throw new Error("runner_skill_file_digest_mismatch");
+  const result = await readFilePage(await confined(skill.bundle.rootPath, args.path), args.offset, expected);
   return { skill: skill.key, versionId: skill.versionId, path: args.path, ...result };
 }
 // Read failures have no ambiguous external effect. Return a bounded terminal
