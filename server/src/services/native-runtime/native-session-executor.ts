@@ -14453,9 +14453,13 @@ async function executePaperclipNativeSessionAttempt(
     }
     if (entry) {
       const syncPostDescribeIncompatible =
-        entry.pluginTaskId !== undefined && pluginTaskDescription?.configuredEnvironmentVersion === 1
-        && pluginTaskSessionOwners.get(entry.session)?.configuredEnvironmentDelivered() === false
-        && Object.keys(pluginTaskConfiguredEnvironment(input.runnerEnvironment)).length > 0;
+        (entry.providerLeaseId !== undefined && entry.providerLeaseId !== sandboxProviderLeaseId(input.runnerExecutionTarget)) ||
+        (entry.pluginTaskId !== undefined && (input.runnerExecutionTarget?.kind !== "remote" || input.runnerExecutionTarget.transport !== "sandbox" ||
+          entry.pluginTaskId !== input.runnerExecutionTarget.sandboxLeaseAcquisition?.providerLeaseId)) ||
+        entry.closeOnReleaseReason !== undefined ||
+        (entry.pluginTaskId !== undefined && pluginTaskDescription?.configuredEnvironmentVersion === 1
+          && pluginTaskSessionOwners.get(entry.session)?.configuredEnvironmentDelivered() === false
+          && Object.keys(pluginTaskConfiguredEnvironment(input.runnerEnvironment)).length > 0);
       let liveAppsIncompatible = false;
       if (!syncPreDescribeIncompatible && !syncPostDescribeIncompatible && usesLiveApps(input.execution)) {
         if (toolCatalogStartup.mode === "deferred" || !previousWarmApps?.reservedDefinitions) {
