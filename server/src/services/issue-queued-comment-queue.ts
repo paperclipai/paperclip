@@ -10,6 +10,7 @@ import {
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 
 export {
+  messageIdsFromRunContext,
   queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInRunContext,
