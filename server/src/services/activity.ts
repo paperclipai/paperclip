@@ -828,6 +828,38 @@ export function activityService(db: Db) {
       return result;
     },
 
+    forIssueWithActorNames: async (companyId: string, issueId: string, limit = 50) => {
+      if (!issueId) return [] as Array<typeof activityLog.$inferSelect & { actorName: string }>;
+      const rankedSubquery = buildRankedActivityForIssuesSubquery(companyId, [issueId], limit);
+      const actorAgentUuid = sql<string | null>`case when ${activityLog.actorType} = 'agent' then ${textAsUuid(sql`lower(${activityLog.actorId})`)} else null end`;
+      const rows = await db
+        .select({ activity: activityLog, agentName: agents.name, userName: authUsers.name })
+        .from(activityLog)
+        .innerJoin(rankedSubquery, sql`${activityLog.id} = ranked.activity_id`)
+        .leftJoin(
+          agents,
+          and(
+            eq(activityLog.actorType, "agent"),
+            eq(agents.companyId, activityLog.companyId),
+            sql`${agents.id} = ${actorAgentUuid}`,
+          ),
+        )
+        .leftJoin(
+          authUsers,
+          and(
+            eq(activityLog.actorType, "user"),
+            sql`${activityLog.actorId} <> 'local-board'`,
+            eq(authUsers.id, activityLog.actorId),
+          ),
+        )
+        .where(eq(activityLog.companyId, companyId))
+        .orderBy(desc(activityLog.createdAt), desc(activityLog.id));
+      return rows.map((row) => ({
+        ...row.activity,
+        actorName: resolveActivityActorName(row.activity, row.agentName, row.userName),
+      }));
+    },
+
     runsForIssue: async (
       companyId: string,
       issueId: string,
@@ -840,6 +872,7 @@ export function activityService(db: Db) {
       options: {
         skipLivenessBackfill?: boolean;
         precomputedExecutionProjections?: PrecomputedExecutionProjections;
+        conversationIssueIds?: ReadonlySet<string>;
       } = {},
     ) => {
       if (selectedRunIds && !selectedRunIds.length) return [];
@@ -851,6 +884,7 @@ export function activityService(db: Db) {
         validIssueIds: [issueId],
         limitPerIssue: limit,
         selectedRunIds: uniqueSelectedRunIds,
+        conversationIssueIds: options.conversationIssueIds,
       });
       const localExecutionProjections =
         !options.precomputedExecutionProjections && uniqueSelectedRunIds
