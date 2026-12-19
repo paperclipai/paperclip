@@ -237,6 +237,49 @@ describe("parsePiJsonl", () => {
     expect(parsed.errors).toEqual([]);
   });
 
+  it("drops per-attempt errors collected during a recovered auto-retry", () => {
+    const stdout = [
+      JSON.stringify({ type: "auto_retry_start", attempt: 1 }),
+      JSON.stringify({ type: "error", message: "rate limited, retrying" }),
+      JSON.stringify({ type: "auto_retry_end", success: true, attempt: 2 }),
+    ].join("\n");
+
+    const parsed = parsePiJsonl(stdout);
+    expect(parsed.errors).toEqual([]);
+  });
+
+  it("keeps errors emitted before and after a recovered auto-retry window", () => {
+    const stdout = [
+      JSON.stringify({ type: "error", message: "startup warning" }),
+      JSON.stringify({ type: "auto_retry_start", attempt: 1 }),
+      JSON.stringify({ type: "error", message: "rate limited, retrying" }),
+      JSON.stringify({ type: "auto_retry_end", success: true, attempt: 2 }),
+      JSON.stringify({ type: "error", message: "post-run failure" }),
+    ].join("\n");
+
+    const parsed = parsePiJsonl(stdout);
+    expect(parsed.errors).toEqual(["startup warning", "post-run failure"]);
+  });
+
+  it("keeps per-attempt errors when auto-retry ends in failure", () => {
+    const stdout = [
+      JSON.stringify({ type: "auto_retry_start", attempt: 1 }),
+      JSON.stringify({ type: "error", message: "rate limited, retrying" }),
+      JSON.stringify({
+        type: "auto_retry_end",
+        success: false,
+        attempt: 3,
+        finalError: "Cloud Code Assist API error (429): RESOURCE_EXHAUSTED",
+      }),
+    ].join("\n");
+
+    const parsed = parsePiJsonl(stdout);
+    expect(parsed.errors).toEqual([
+      "rate limited, retrying",
+      "Cloud Code Assist API error (429): RESOURCE_EXHAUSTED",
+    ]);
+  });
+
   it("surfaces standalone error events", () => {
     const stdout = [
       JSON.stringify({
