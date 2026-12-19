@@ -46,10 +46,6 @@ vi.mock("../hooks/usePageContentReady", () => ({
   usePageContentReady: vi.fn(),
 }));
 
-vi.mock("../components/DecisionQueueRail", () => ({
-  DecisionQueueRail: () => null,
-}));
-
 vi.mock("../api/decisionQueues", () => ({
   decisionQueuesApi: { list: mocks.decisionQueuesList, update: vi.fn() },
 }));
@@ -81,6 +77,9 @@ async function flush() {
       await Promise.resolve();
     });
   }
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
 }
 
 async function triggerWindowFocus() {
@@ -147,6 +146,7 @@ describe("DecisionQueuePage and ProposalsTab query caching", () => {
       root.render(renderPage());
     });
     await flush();
+    expect(container.querySelector("[data-decision-queue-rail]")).not.toBeNull();
     expect(mocks.decisionQueuesList).toHaveBeenCalledTimes(1);
     expect(mocks.attentionList).toHaveBeenCalledTimes(1);
     expect(mocks.getSession).toHaveBeenCalledTimes(0);
@@ -159,11 +159,12 @@ describe("DecisionQueuePage and ProposalsTab query caching", () => {
       root.render(renderPage());
     });
     await flush();
+    expect(container.querySelector("[data-decision-queue-rail]")).not.toBeNull();
     expect(mocks.decisionQueuesList).toHaveBeenCalledTimes(1);
     expect(mocks.attentionList).toHaveBeenCalledTimes(1);
     expect(mocks.getSession).toHaveBeenCalledTimes(0);
 
-    now += 120_000;
+    now += 180_000;
     await triggerWindowFocus();
     expect(mocks.decisionQueuesList).toHaveBeenCalledTimes(1);
     expect(mocks.attentionList).toHaveBeenCalledTimes(1);

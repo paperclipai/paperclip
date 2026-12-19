@@ -46,7 +46,7 @@ import { describeError } from "../api/errors";
 import { AttentionQueueRow } from "../components/AttentionQueueRow";
 import { DecisionsToolbar } from "../components/DecisionsToolbar";
 import { Curtain, AgingItemRow } from "../components/DecisionShelf";
-import { DecisionQueueRail } from "../components/DecisionQueueRail";
+import { DecisionQueueRail, decisionQueuesListQueryOptions } from "../components/DecisionQueueRail";
 import { DecisionDateChips, type AttentionCustomRange } from "../components/DecisionDateChips";
 import { IssueGroupHeader } from "../components/IssueGroupHeader";
 import { Button } from "../components/ui/button";
@@ -95,11 +95,8 @@ export function DecisionQueuePage() {
   );
 
   const { data: queues } = useQuery({
-    queryKey: queryKeys.decisionQueues.list(selectedCompanyId!),
-    queryFn: () => decisionQueuesApi.list(selectedCompanyId!),
+    ...decisionQueuesListQueryOptions(selectedCompanyId ?? ""),
     enabled: !!selectedCompanyId,
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
   });
   const queue = useMemo(() => queues?.find((q) => q.key === queueKey) ?? null, [queues, queueKey]);
 
