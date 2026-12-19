@@ -216,18 +216,51 @@ it("refuses out-of-scope requests and cleans up an interrupted archive transfer"
 });
 
 it("falls back to an authorized directory only when archive acquisition fails", async () => {
-  const { input } = fixture();
-  const recover = vi.fn(async () => {});
-  const packages = new Map<number, AuthorizedSkillPackage>([[0, {
-    reference: { index: 0, versionId: "v", digest: "d", fileCount: 1, totalBytes: 1, archiveSha256: "a", archiveBytes: 1 },
-    stage: async () => { throw new Error("missing archive"); }, recover,
-  }]]);
-  input.runner.execute = async () => ({ exitCode: 0, timedOut: false, signal: null, pid: null, startedAt: null,
-    stdout: JSON.stringify({ missing: [0] }), stderr: "" });
-  input.runtimeContext!.skillDelivery = { binary: "runner", workspace: "/session", packages };
-  await stageRemoteLaunchAssets(input);
-  expect(recover).toHaveBeenCalledOnce();
-  expect(input.stageDirectory).toHaveBeenCalledWith(expect.objectContaining({ sourcePath: input.runtimeContext!.source.skills[0]!.bundle.rootPath }));
+  const { input, root, remote } = await filesystemFixture();
+  vi.stubEnv("PAPERCLIP_HOME", root);
+  try {
+    const context = input.runtimeContext!;
+    context.filesystemRoot = dirname(remote);
+    writeFileSync(join(root, "runtime-context.json"), "{}");
+    const { materializeAsset } = await import("./runtime-context.js");
+    const bundle = await materializeAsset([{ path: "SKILL.md", content: Buffer.from("Approved"), mode: 0o444 }], "skill");
+    const slot = join(context.filesystemRoot, "context/skills", "0-" + bundle.digest.slice(0, 12));
+    context.source.skills[0]!.bundle = bundle;
+    context.target.skills[0]!.bundle = { ...bundle, rootPath: slot };
+    mkdirSync(join(slot, "stale"), { recursive: true });
+    writeFileSync(join(slot, "stale/SKILL.md"), "Unassigned");
+    const recover = vi.fn(async () => {});
+    const packages = new Map<number, AuthorizedSkillPackage>([[0, {
+      reference: { index: 0, versionId: "v", digest: bundle.digest, fileCount: 1, totalBytes: 8, archiveSha256: "a", archiveBytes: 1 },
+      stage: async () => { throw new Error("missing archive"); }, recover,
+    }]]);
+    // A second slot is installed by Runner from its retained archive.
+    const digest = "a".repeat(64);
+    const archiveSlot = join(context.filesystemRoot, "context/skills", "1-" + digest.slice(0, 12));
+    const archive = { ...context.source.skills[0]!, key: "archive", runtimeName: "archive", bundle: { ...bundle, digest, rootPath: archiveSlot } };
+    context.source.skills.push(archive);
+    context.target.skills.push(archive);
+    mkdirSync(archiveSlot);
+    writeFileSync(join(archiveSlot, "SKILL.md"), "Archived", { mode: 0o444 });
+    const fallback = packages.get(0)!;
+    packages.set(1, { reference: { ...fallback.reference, index: 1, digest }, stage: async () => { throw new Error("unexpected transfer"); } });
+    const execute = input.runner.execute;
+    input.runner.execute = async request => request.command === "runner"
+      ? { exitCode: 0, timedOut: false, signal: null, pid: null, startedAt: null, stdout: '{"missing":[0]}', stderr: "" }
+      : execute(request);
+    context.skillDelivery = { binary: "runner", workspace: root, packages };
+    await stageRemoteLaunchAssets(input);
+    expect(recover).toHaveBeenCalledOnce();
+    expect(input.stageDirectory).toHaveBeenCalledWith(expect.objectContaining({ sourcePath: bundle.rootPath }));
+    expect(readFileSync(join(remote, "skills/archive/SKILL.md"), "utf8")).toContain("Archived");
+    expect(readdirSync(join(remote, "skills/test"))).toEqual(["SKILL.md"]);
+    expect(readFileSync(join(remote, "skills/test/SKILL.md"), "utf8")).toContain("Approved");
+    chmodSync(join(slot, "SKILL.md"), 0o600);
+    writeFileSync(join(slot, "SKILL.md"), "Tampered");
+    input.stageDirectory = vi.fn(async () => {});
+    packages.set(0, fallback);
+    await expect(stageRemoteLaunchAssets(input)).rejects.toThrow("runner_skill_assignment_failed");
+  } finally { vi.unstubAllEnvs(); }
 });
 
 it("settles concurrent missing archives before cleanup and never uploads a hit or duplicate", async () => {
