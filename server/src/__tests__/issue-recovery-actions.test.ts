@@ -3461,6 +3461,24 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       .from(issueRecoveryActions)
       .where(eq(issueRecoveryActions.sourceIssueId, sourceIssueId))).toHaveLength(1);
     expect(wokenKeys).toHaveLength(1);
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, managerId));
+    const resumed = await recovery.reconcileStrandedAssignedIssues();
+    expect(resumed).toMatchObject({
+      escalated: 0,
+      reviewParticipantRecoveryResolved: 1,
+    });
+    const [resolvedAction] = await db
+      .select()
+      .from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.id, actions[0]!.id));
+    expect(resolvedAction).toMatchObject({
+      status: "cancelled",
+      outcome: "cancelled",
+      resolutionNote: "Recovery action became stale because the source issue now has a typed review participant.",
+    });
+    const resumedDetail = await request(app).get(`/api/issues/${sourceIssueId}`).expect(200);
+    expect(resumedDetail.body.activeRecoveryAction).toBeNull();
+    expect(wokenKeys).toHaveLength(1);
   });
 
   it("folds stale recovery during read projection after the source issue reaches done", async () => {
