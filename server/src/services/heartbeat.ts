@@ -37,6 +37,7 @@ import { registerAutomaticCompletionReviewWork } from "./native-runtime/automati
 import { registerObsoletePolicyReviewWork } from "./native-runtime/obsolete-policy-reviews.js";
 import { registerCancelledWorkspacePreservationWork } from "./native-runtime/native-failed-workspace-recovery.js";
 import { readUpgradeReadiness } from "./heartbeat/upgrade-readiness.js";
+import { EXECUTION_STAGE_FOLLOW_UP_AGENT_ID_KEY } from "../lib/queued-comment-context.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
 import { readFreshWorkspaceReadiness, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
@@ -786,6 +787,11 @@ export function shouldAutoCheckoutIssueForWake(input: {
 
   // A compaction run does no task work, so it never claims a parked task.
   if (isContextCompactionRun(input.contextSnapshot)) return false;
+  if (
+    readNonEmptyString(input.contextSnapshot?.[EXECUTION_STAGE_FOLLOW_UP_AGENT_ID_KEY]) === input.agentId
+  ) {
+    return false;
+  }
   const wakeReason = readNonEmptyString(input.contextSnapshot?.wakeReason);
   if (!wakeReason) return false;
   if (wakeReason === "issue_comment_mentioned") return false;
