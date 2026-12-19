@@ -1403,6 +1403,12 @@ struct CodexProviderState {
     /// the restart. Cleared when the runner itself interrupts the turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restored_active_provider_turn_id: Option<String>,
+    /// The active turn the runner asked the provider to interrupt. Saved
+    /// before the interrupt reaches the provider so a restore that still
+    /// finds the turn active keeps treating its interruption as the requested
+    /// stop. Cleared when that turn settles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runner_interrupted_provider_turn_id: Option<String>,
     #[serde(default)]
     ambiguous_turn_start_pending: bool,
     #[serde(default)]
@@ -1526,6 +1532,7 @@ impl CodexProviderState {
             provider_session_id: None,
             active_provider_turn_id: None,
             restored_active_provider_turn_id: None,
+            runner_interrupted_provider_turn_id: None,
             ambiguous_turn_start_pending: false,
             completed_turn_authoritative: false,
             provider_process_generation: 0,
@@ -3119,8 +3126,12 @@ impl CodexCommandExecutor {
                 state.settled_provider_turn_ids = settled_provider_turn_ids;
                 state.settled_provider_turn_filter = settled_provider_turn_filter;
                 // This process generation only resumed the thread. Any turn it
-                // reports active was started by a process that is gone.
-                state.restored_active_provider_turn_id = recovered_active_turn_id.clone();
+                // reports active was started by a process that is gone, unless
+                // the runner had already asked to stop that turn.
+                state.restored_active_provider_turn_id =
+                    recovered_active_turn_id.clone().filter(|turn_id| {
+                        state.runner_interrupted_provider_turn_id.as_ref() != Some(turn_id)
+                    });
                 if ambiguous_start_never_created {
                     state.ambiguous_turn_start_pending = false;
                     state.push_event(NormalizedProviderEvent {
@@ -4498,6 +4509,7 @@ impl CodexCommandExecutor {
         // The runner asked for this interruption: its terminal is a requested
         // stop, not a turn lost to an earlier restart.
         next_state.restored_active_provider_turn_id = None;
+        next_state.runner_interrupted_provider_turn_id = provider_turn_id.clone();
         next_state
             .tool_bridge
             .cancel_pending_calls("provider_turn_stopped")
@@ -4579,6 +4591,7 @@ impl CodexCommandExecutor {
         }
         state.active_provider_turn_id = None;
         state.restored_active_provider_turn_id = None;
+        state.runner_interrupted_provider_turn_id = None;
         state.ambiguous_turn_start_pending = false;
         state.completed_turn_authoritative = false;
         state.completed_turn_process_generation = None;
@@ -6002,6 +6015,7 @@ impl CodexCommandExecutor {
                     let mut terminal_goal_events = Vec::new();
                     if terminal_event_type.is_some() {
                         state.restored_active_provider_turn_id = None;
+                        state.runner_interrupted_provider_turn_id = None;
                         state.settle_active_provider_turn_identity()?;
                         let settled = state
                             .tool_bridge
@@ -8788,6 +8802,7 @@ done
             provider_session_id: None,
             active_provider_turn_id: None,
             restored_active_provider_turn_id: None,
+            runner_interrupted_provider_turn_id: None,
             ambiguous_turn_start_pending: false,
             completed_turn_authoritative: false,
             provider_process_generation: 0,
