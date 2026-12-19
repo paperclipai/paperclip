@@ -18,6 +18,7 @@ import {
   type EarlyAgentChatBootstrapPayload,
 } from "@/lib/issue-chat-bootstrap";
 import { EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
+import { markAgentChatPainted, resetAgentChatPaintedForTest } from "@/hooks/useChatInitialLoadSettled";
 import { defaultIssueFilterState } from "@/lib/issue-filters";
 import { queryKeys } from "@/lib/queryKeys";
 import { __liveUpdatesTestUtils } from "@/context/LiveUpdatesProvider";
@@ -216,6 +217,7 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     mocks.chatBootstrap.mockReset().mockResolvedValue({ items: [] });
 
     client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 30_000 } } });
+    resetAgentChatPaintedForTest();
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -225,6 +227,7 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     act(() => root.unmount());
     container.remove();
     client.clear();
+    resetAgentChatPaintedForTest();
     delete (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL];
     vi.useRealTimers();
     vi.restoreAllMocks();
@@ -883,8 +886,12 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     await flushAnimationFrameWithPerCallbackMicrotasks();
     await act(async () => { await vi.advanceTimersByTimeAsync(250); });
     await flushAnimationFrameWithPerCallbackMicrotasks();
-    // Background conversation preload stays deferred during the initial chat load window.
+    // Background conversation preload stays deferred until conversation paint + post-settle defer window.
     expect(mocks.chatBootstrap).not.toHaveBeenCalled();
+    await act(async () => { markAgentChatPainted(); });
+    await flushAnimationFrameWithPerCallbackMicrotasks();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    await flushAnimationFrameWithPerCallbackMicrotasks();
     await act(async () => { await vi.advanceTimersByTimeAsync(2_600); });
     await flushAnimationFrameWithPerCallbackMicrotasks();
     expect(mocks.chatBootstrap).toHaveBeenCalledTimes(1);
@@ -984,6 +991,10 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     await act(async () => { await vi.advanceTimersByTimeAsync(250); });
     await flushAnimationFrameWithPerCallbackMicrotasks();
     expect(mocks.chatBootstrap).not.toHaveBeenCalled();
+    await act(async () => { markAgentChatPainted(); });
+    await flushAnimationFrameWithPerCallbackMicrotasks();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    await flushAnimationFrameWithPerCallbackMicrotasks();
     await act(async () => { await vi.advanceTimersByTimeAsync(2_600); });
     await flushAnimationFrameWithPerCallbackMicrotasks();
 
@@ -1489,6 +1500,78 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     });
     expect(mocks.getChat).toHaveBeenCalledTimes(1);
     expect(mocks.getChat).toHaveBeenLastCalledWith(COMPANY_ID, AGENT.id);
+  });
+
+  it("does not fire chat-bootstrap while early agent-chat bootstrap is in flight even when agentChats.list seeds initialData", async () => {
+    const chatIssue = {
+      id: CHAT_ID,
+      identifier: "ACME-99",
+      companyId: COMPANY_ID,
+      conversationAgentId: AGENT.id,
+      conversationUserId: USER_ID,
+    } as Issue;
+    const earlyPayload: EarlyAgentChatBootstrapPayload = {
+      companyId: COMPANY_ID,
+      userId: USER_ID,
+      agentRef: "mayer",
+      agent: AGENT,
+      chat: chatIssue,
+      bootstrap: {
+        ref: CHAT_ID,
+        issue: chatIssue,
+        recentComments: { comments: [], latestCommentId: null, hasMore: false } as never,
+        commentInputFacts: [],
+        recentActivity: [],
+        recentRuns: [],
+        interactions: [],
+        attachments: [],
+        liveRuns: [],
+        activeRun: null,
+      },
+    };
+
+    // Simulate reload where agents, session, and agentChats.list are already cached
+    // (e.g. from persisted saved reads) so useQuery(chat).initialData resolves immediately
+    // while the inline early agent-chat bootstrap is still in flight.
+    client.setQueryData(queryKeys.agents.list(COMPANY_ID), [AGENT]);
+    client.setQueryData(queryKeys.auth.session, {
+      session: { id: "s1", userId: USER_ID },
+      user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
+      sentryDsn: null,
+    });
+    client.setQueryData(queryKeys.agentChats.list(COMPANY_ID, USER_ID), [chatIssue]);
+
+    let resolveEarly!: (value: EarlyAgentChatBootstrapPayload | null) => void;
+    (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL] = {
+      prefix: "ACME",
+      agentRef: "mayer",
+      startedAt: Date.now(),
+      promise: new Promise<EarlyAgentChatBootstrapPayload | null>((resolve) => { resolveEarly = resolve; }),
+    };
+    adoptHardLoadChatBootstrap(client);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/chats/mayer"]}>
+            <Routes>
+              <Route path="/:companyPrefix/chats/:agentRef" element={<AgentChat />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    // Must NOT fire chat-bootstrap while early agent-chat bootstrap is in flight!
+    expect(mocks.chatBootstrap).not.toHaveBeenCalled();
+
+    // Once early bootstrap resolves and seeds the cache, still 0 chat-bootstrap calls.
+    await act(async () => {
+      resolveEarly(earlyPayload);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mocks.chatBootstrap).not.toHaveBeenCalled();
   });
 
   it("falls back to GET /chats/:agentRef when early bootstrap resolves to null", async () => {

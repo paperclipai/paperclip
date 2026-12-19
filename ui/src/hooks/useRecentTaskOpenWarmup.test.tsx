@@ -2,6 +2,7 @@
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TASK_COLLECTION_PAINTED_EVENT } from "@/lib/issue-detail-preload-events";
@@ -10,6 +11,10 @@ import { seedIssueChatBootstrap, type IssueChatBootstrapEntry } from "@/lib/issu
 import { queryKeys } from "@/lib/queryKeys";
 import { CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS, resetIssueChatBootstrapsForTest } from "@/lib/issue-chat-bootstrap";
 import { usePreloadTaskChats } from "./usePreloadTaskChats";
+import {
+  markAgentChatPainted,
+  resetAgentChatPaintedForTest,
+} from "./useChatInitialLoadSettled";
 import {
   isTaskFocusedWarmupRoute,
   useRecentTaskOpenWarmup,
@@ -778,5 +783,55 @@ describe("useRecentTaskOpenWarmup", () => {
     });
     expect(chatBootstrap).toHaveBeenCalledTimes(1);
     expect(chatBootstrap).toHaveBeenCalledWith("company-1", ["id-0", "id-1"]);
+  });
+
+  it("blocks both useRecentTaskOpenWarmup and usePreloadTaskChats on /chats/:agentRef until markAgentChatPainted fires", async () => {
+    resetAgentChatPaintedForTest();
+    try {
+      const recentTargets = [{ id: "recent-1", identifier: "DEMO-10" }];
+      const convoTargets = [{ id: "convo-1", identifier: "DEMO-11" }];
+
+      function BothWarmups() {
+        useRecentTaskOpenWarmup({
+          companyId: "company-1",
+          userId: "user-1",
+          tasks: recentTargets,
+          navigationKey: "/DEMO/chats",
+        });
+        usePreloadTaskChats("company-1", convoTargets, true, {
+          cooldownScope: "agent-conversations",
+        });
+        return null;
+      }
+
+      act(() => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter initialEntries={["/DEMO/chats/builder"]}>
+              <BothWarmups />
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+      });
+
+      // Even after 3.5 seconds (past the 2.5s defer), ZERO chat-bootstrap may fire before paint!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_500);
+      });
+      expect(chatBootstrap).not.toHaveBeenCalled();
+
+      // Once conversation messages paint, warmup schedules and completes cleanly after settle + defer.
+      await act(async () => {
+        markAgentChatPainted();
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_500);
+      });
+      expect(chatBootstrap).toHaveBeenCalledTimes(1);
+      expect(chatBootstrap).toHaveBeenCalledWith("company-1", ["convo-1", "recent-1"]);
+    } finally {
+      resetAgentChatPaintedForTest();
+    }
   });
 });

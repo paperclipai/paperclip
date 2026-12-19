@@ -120,6 +120,7 @@ import {
   sameIds,
   startIssueChatBootstrap,
 } from "../lib/issue-chat-bootstrap";
+import { getInFlightEarlyAgentChatBootstrapPromise } from "../lib/early-agent-chat-bootstrap";
 import { hasFreshIssueChatFirstFrame, ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
 import { recordTaskOpen } from "../lib/persisted-query-cache";
 import {
@@ -3552,7 +3553,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // chat history saved, so it opens like a cold one.
   const bootstrapCompanyId = companies.find((company) => company.issuePrefix === companyPrefix?.toUpperCase())?.id ?? selectedCompanyId;
   const coreIssueKey = issueId ? [...queryKeys.issues.detail(issueId), "core"] : null;
-  if (issueId && coreIssueKey) {
+  const earlyConversationBootstrapInFlight = Boolean(
+    conversation && getInFlightEarlyAgentChatBootstrapPromise(),
+  );
+  if (issueId && coreIssueKey && !earlyConversationBootstrapInFlight) {
     const cachedCoreIssue = queryClient.getQueryData<Issue>(coreIssueKey);
     const bootstrapAliases = [
       cachedCoreIssue?.id,
@@ -3626,22 +3630,42 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const cachedRecentRunWindow = issueId
     ? queryClient.getQueryData<RecentIssueRunWindow>(recentIssueRunWindowQueryKey(issueId))
     : undefined;
-  const recentRunMayNeedRecovery = knownRecentIssueRuns(cachedRecentRunWindow).some(
+  const cachedLiveRuns = issueId
+    ? queryClient.getQueryData<LiveRunForIssue[]>(queryKeys.issues.liveRuns(issueId))
+    : undefined;
+  const cachedActiveRun = issueId
+    ? queryClient.getQueryData<ActiveRunForIssue | null>(queryKeys.issues.activeRun(issueId))
+    : undefined;
+  const isRecoveryRunStatus = (status: string | undefined) =>
+    status === "failed" ||
+    status === "timed_out" ||
+    status === "cancelled" ||
+    status === "scheduled_retry";
+  const hasActiveRunNeedingRecovery =
+    Boolean(cachedActiveRun && isRecoveryRunStatus(cachedActiveRun.status)) ||
+    Boolean(cachedLiveRuns?.some((run) => isRecoveryRunStatus(run.status))) ||
+    knownRecentIssueRuns(cachedRecentRunWindow).some(
+      (run) => run.status === "scheduled_retry" || Boolean(run.scheduledRetryAt),
+    );
+  const hasHistoricalFailedRecentRun = knownRecentIssueRuns(cachedRecentRunWindow).some(
     (run) =>
       run.status === "failed" ||
       run.status === "timed_out" ||
       run.status === "cancelled" ||
-      run.status === "scheduled_retry" ||
-      Boolean(run.errorCode || run.scheduledRetryAt),
+      Boolean(run.errorCode),
   );
-  const skipFullDetailForFreshConversation =
+  const freshNonBlockedConversation =
     paginatedConversation &&
     Boolean(issueId) &&
     coreIssueQuery.isFetched &&
     !coreIssueQuery.isStale &&
     coreIssueQuery.data?.status !== "blocked" &&
-    !recentRunMayNeedRecovery &&
+    !hasActiveRunNeedingRecovery &&
     !queryClient.getQueryState(queryKeys.issues.detail(issueId!))?.isInvalidated;
+  const skipFullDetailForFreshConversation =
+    freshNonBlockedConversation && !hasHistoricalFailedRecentRun;
+  const deferFullDetailUntilConversationSettled =
+    freshNonBlockedConversation && hasHistoricalFailedRecentRun;
   const issueQuery = useQuery({
     ...getIssueDetailQueryOptions(queryClient, issueId!, {
       placeholderIssue: issueHeaderSeed
@@ -3655,6 +3679,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       !!issueId &&
       postPaintReady &&
       !skipFullDetailForFreshConversation &&
+      (!deferFullDetailUntilConversationSettled || conversationSecondaryReady) &&
       (coreIssueQuery.isFetched || !!queryClient.getQueryData(queryKeys.issues.detail(issueId))),
   });
   const {

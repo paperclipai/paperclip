@@ -1,4 +1,5 @@
-import { useEffect, useRef } from "react";
+import { useContext, useEffect, useRef } from "react";
+import { UNSAFE_LocationContext } from "react-router-dom";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS } from "@paperclipai/shared";
 import {
@@ -9,6 +10,7 @@ import {
 import { hasFreshIssueChatFirstFrame } from "@/lib/issueChatBootstrapCache";
 import { extractCompanyPrefixFromPath } from "@/lib/company-routes";
 import { queryKeys } from "@/lib/queryKeys";
+import { isAgentChatRoute } from "./useChatInitialLoadSettled";
 import { useWarmTaskDetailCode } from "./useWarmTaskDetailCode";
 
 const TASK_FOCUSED_WARMUP_ROUTE_ROOTS = new Set([
@@ -86,6 +88,10 @@ export function useRecentTaskOpenWarmup({
   navigationKey?: string;
   enabled?: boolean;
 }) {
+  const locationContext = useContext(UNSAFE_LocationContext);
+  const pathname = locationContext?.location?.pathname
+    ?? (typeof window !== "undefined" ? window.location.pathname : "");
+  const waitForAgentChatPaint = isAgentChatRoute(pathname);
   const effectiveEnabled =
     enabled ?? (navigationKey !== undefined ? isTaskFocusedWarmupRoute(navigationKey) : true);
   const queryClient = useQueryClient();
@@ -141,6 +147,7 @@ export function useRecentTaskOpenWarmup({
       companyId,
       priority: "sidebar",
       deferMs: isChatsWarmupRoute(navigationKey) ? CHAT_BACKGROUND_WARMUP_DEFER_MS : 0,
+      waitForAgentChatPaint,
       getTargets: () => {
         const currentTargets = latestTasks.current.slice(0, ISSUE_CHAT_BOOTSTRAP_MAX_IDS);
         const dispatchNow = Date.now();
@@ -151,7 +158,7 @@ export function useRecentTaskOpenWarmup({
         return currentTargets;
       },
     });
-  }, [companyId, effectiveEnabled, hasTasks, queryClient, scopeKey, navigationKey]);
+  }, [companyId, effectiveEnabled, hasTasks, queryClient, scopeKey, navigationKey, waitForAgentChatPaint]);
 
   useEffect(() => {
     return () => {

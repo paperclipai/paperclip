@@ -1,4 +1,5 @@
-import { useEffect, useRef } from "react";
+import { useContext, useEffect, useRef } from "react";
+import { UNSAFE_LocationContext } from "react-router-dom";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   CHAT_BACKGROUND_WARMUP_DEFER_MS,
@@ -8,6 +9,7 @@ import {
   type ChatBootstrapTarget,
 } from "@/lib/issue-chat-bootstrap";
 import { queryKeys } from "@/lib/queryKeys";
+import { isAgentChatRoute } from "./useChatInitialLoadSettled";
 
 export const TASK_LIST_PRELOAD_COOLDOWN_MS = 60_000;
 const DEFAULT_PRELOAD_COOLDOWN_SCOPE = "task-list";
@@ -120,6 +122,10 @@ export function usePreloadTaskChats(
   options?: { cooldownScope?: string; deferMs?: number },
 ) {
   const queryClient = useQueryClient();
+  const locationContext = useContext(UNSAFE_LocationContext);
+  const pathname = locationContext?.location?.pathname
+    ?? (typeof window !== "undefined" ? window.location.pathname : "");
+  const waitForAgentChatPaint = isAgentChatRoute(pathname);
   const cooldownScope = options?.cooldownScope ?? DEFAULT_PRELOAD_COOLDOWN_SCOPE;
   const deferMs = options?.deferMs ?? (cooldownScope === "agent-conversations" ? CHAT_BACKGROUND_WARMUP_DEFER_MS : 0);
   const hasTargets = targets.length > 0;
@@ -163,6 +169,7 @@ export function usePreloadTaskChats(
       companyId,
       priority: "page",
       deferMs,
+      waitForAgentChatPaint,
       getTargets: () => {
         const settleNow = Date.now();
         if (isCompanyOnPreloadCooldown(queryClient, companyId, cooldownScope, settleNow)) {
@@ -176,7 +183,7 @@ export function usePreloadTaskChats(
         return candidates;
       },
     });
-  }, [companyId, cooldownScope, hasTargets, queryClient, ready]);
+  }, [companyId, cooldownScope, hasTargets, queryClient, ready, waitForAgentChatPaint]);
 
   useEffect(() => {
     return () => {

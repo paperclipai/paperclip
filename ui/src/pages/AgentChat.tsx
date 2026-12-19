@@ -267,6 +267,7 @@ export function AgentChat() {
   const bootstrappedChatKeyRef = useRef<string | null>(null);
   const bootstrapKey =
     enabled &&
+    !earlyInFlight &&
     effectiveCompanyId &&
     effectiveChat?.id &&
     effectiveChat.companyId === effectiveCompanyId
