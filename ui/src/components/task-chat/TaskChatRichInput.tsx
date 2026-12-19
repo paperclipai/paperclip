@@ -20,8 +20,6 @@ interface TaskChatRichInputProps {
   mentions?: MentionOption[];
   disabled?: boolean;
   autoFocus?: boolean;
-  /** Defer mounting the heavy MarkdownEditor until the user interacts with the field. Defaults to `!autoFocus`. */
-  lazyMount?: boolean;
   onSubmit?: () => void;
   onUploadingChange?: (uploading: boolean) => void;
   ariaLabelledBy?: string;
@@ -42,7 +40,6 @@ export function TaskChatRichInput({
   mentions,
   disabled = false,
   autoFocus = false,
-  lazyMount,
   onSubmit,
   onUploadingChange,
   ariaLabelledBy,
@@ -60,7 +57,10 @@ export function TaskChatRichInput({
   latestValueRef.current = value;
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
-  const shouldLazyMount = (lazyMount ?? !autoFocus) && !autoFocus;
+  // Defer mounting MarkdownEditor for untouched empty fields without autoFocus.
+  // Non-empty saved drafts mount eagerly so rich markdown renders and clicks
+  // land at the exact caret position instead of jumping to rootEnd.
+  const shouldLazyMount = !autoFocus && value.length === 0;
   const [editorMounted, setEditorMounted] = useState(() => !shouldLazyMount);
   const [focusOnMount, setFocusOnMount] = useState(false);
 
@@ -120,12 +120,40 @@ export function TaskChatRichInput({
       if (editorRef.current) {
         editorRef.current.insertMarkdown(markdown);
       } else {
-        onChange(`${latestValueRef.current}${markdown}`);
+        const nextValue = `${latestValueRef.current}${markdown}`;
+        latestValueRef.current = nextValue;
+        onChange(nextValue);
+        setFocusOnMount(true);
         setEditorMounted(true);
       }
     } catch {
       // uploadImage owns the visible error state.
     }
+  }
+
+  function handlePlaceholderDragOver(event: React.DragEvent<HTMLTextAreaElement>) {
+    if (!imageUploadHandler || disabled) return;
+    const items = event.dataTransfer?.items;
+    const hasImage = items
+      ? Array.from(items).some((item) => item.kind === "file" && item.type.startsWith("image/"))
+      : Array.from(event.dataTransfer?.files ?? []).some((file) => file.type.startsWith("image/"));
+    if (hasImage) {
+      event.preventDefault();
+    }
+  }
+
+  function handlePlaceholderDrop(event: React.DragEvent<HTMLTextAreaElement>) {
+    if (!imageUploadHandler || disabled) return;
+    const imageFiles = Array.from(event.dataTransfer?.files ?? []).filter((file) =>
+      file.type.startsWith("image/"),
+    );
+    if (imageFiles.length === 0) return;
+    event.preventDefault();
+    void (async () => {
+      for (const file of imageFiles) {
+        await chooseImage(file);
+      }
+    })();
   }
 
   if (plainText) {
@@ -190,6 +218,8 @@ export function TaskChatRichInput({
             onChange(event.target.value);
             activateEditor();
           }}
+          onDragOver={handlePlaceholderDragOver}
+          onDrop={handlePlaceholderDrop}
           onKeyDown={(event) => {
             if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.nativeEvent.isComposing) {
               event.preventDefault();

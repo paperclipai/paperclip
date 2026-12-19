@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, forwardRef, useEffect, useImperativeHandle } from "react";
+import { act, forwardRef, useEffect, useImperativeHandle, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -276,31 +276,49 @@ describe("TaskChatRichInput lazy MarkdownEditor mounting", () => {
     );
   });
 
-  it("preserves existing draft text and typed input when activating the lazy editor", async () => {
+  it("preserves typed input in a controlled wrapper when activating the lazy editor, and mounts saved drafts eagerly", async () => {
     const onChange = vi.fn();
 
-    await act(async () => {
-      root.render(
+    function ControlledInput({ initial = "" }: { initial?: string }) {
+      const [val, setVal] = useState(initial);
+      return (
         <TaskChatRichInput
           questionAnswer
-          value="Saved draft"
-          onChange={onChange}
+          value={val}
+          onChange={(next) => {
+            onChange(next);
+            setVal(next);
+          }}
           placeholder="Add context for the agent…"
-        />,
+        />
       );
+    }
+
+    await act(async () => {
+      root.render(<ControlledInput />);
     });
 
     expect(editorSpy.mounts).toBe(0);
     const placeholder = container.querySelector<HTMLTextAreaElement>("textarea")!;
-    expect(placeholder.value).toBe("Saved draft");
+    expect(placeholder.value).toBe("");
 
     await act(async () => {
-      setTextareaValue(placeholder, "Saved draft + more");
+      setTextareaValue(placeholder, "Typed before focus");
     });
 
-    expect(onChange).toHaveBeenCalledWith("Saved draft + more");
+    expect(onChange).toHaveBeenCalledWith("Typed before focus");
     expect(editorSpy.mounts).toBe(1);
-    expect(container.querySelector('[data-testid="mock-markdown-editor"]')).not.toBeNull();
+    const mountedEditor = container.querySelector<HTMLTextAreaElement>('[data-testid="mock-markdown-editor"]');
+    expect(mountedEditor).not.toBeNull();
+    expect(mountedEditor?.value).toBe("Typed before focus");
+
+    // Pre-existing saved drafts mount MarkdownEditor eagerly so clicking preserves caret position.
+    editorSpy.mounts = 0;
+    await act(async () => {
+      root.render(<ControlledInput key="saved" initial="Saved draft" />);
+    });
+    expect(editorSpy.mounts).toBe(1);
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="mock-markdown-editor"]')?.value).toBe("Saved draft");
   });
 
   it("mounts MarkdownEditor immediately when autoFocus is true and stays unmounted when disabled", async () => {
@@ -341,20 +359,28 @@ describe("TaskChatRichInput lazy MarkdownEditor mounting", () => {
     expect(editorSpy.mounts).toBe(0);
   });
 
-  it("uploads and appends markdown when attaching an image before focusing the lazy editor", async () => {
+  it("uploads, focuses, and appends markdown when attaching or dropping an image before focusing the lazy editor", async () => {
     const onChange = vi.fn();
     const imageUploadHandler = vi.fn().mockResolvedValue("/uploads/pic.png");
 
-    await act(async () => {
-      root.render(
+    function ControlledWithUpload() {
+      const [val, setVal] = useState("");
+      return (
         <TaskChatRichInput
           questionAnswer
-          value="Draft"
-          onChange={onChange}
+          value={val}
+          onChange={(next) => {
+            onChange(next);
+            setVal(next);
+          }}
           imageUploadHandler={imageUploadHandler}
           placeholder="Add context for the agent…"
-        />,
+        />
       );
+    }
+
+    await act(async () => {
+      root.render(<ControlledWithUpload />);
     });
 
     expect(editorSpy.mounts).toBe(0);
@@ -368,7 +394,40 @@ describe("TaskChatRichInput lazy MarkdownEditor mounting", () => {
     });
 
     expect(imageUploadHandler).toHaveBeenCalledWith(file);
-    expect(onChange).toHaveBeenCalledWith("Draft\n\n![shot.png](/uploads/pic.png)\n\n");
+    expect(onChange).toHaveBeenCalledWith("\n\n![shot.png](/uploads/pic.png)\n\n");
     expect(editorSpy.mounts).toBe(1);
+    expect(editorSpy.focusCalls).toBeGreaterThanOrEqual(1);
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="mock-markdown-editor"]')?.value).toBe(
+      "\n\n![shot.png](/uploads/pic.png)\n\n",
+    );
+
+    // Dropping an image file onto an untouched lazy textarea also uploads, mounts, and focuses.
+    editorSpy.mounts = 0;
+    editorSpy.focusCalls = 0;
+    imageUploadHandler.mockClear();
+    onChange.mockClear();
+
+    await act(async () => {
+      root.render(<ControlledWithUpload key="drop-test" />);
+    });
+    expect(editorSpy.mounts).toBe(0);
+
+    const dropTarget = container.querySelector<HTMLTextAreaElement>("textarea")!;
+    const droppedFile = new File(["img2"], "dropped.png", { type: "image/png" });
+    const dropEvent = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(dropEvent, "dataTransfer", {
+      value: { files: [droppedFile] },
+      configurable: true,
+    });
+
+    await act(async () => {
+      dropTarget.dispatchEvent(dropEvent);
+    });
+
+    expect(dropEvent.defaultPrevented).toBe(true);
+    expect(imageUploadHandler).toHaveBeenCalledWith(droppedFile);
+    expect(onChange).toHaveBeenCalledWith("\n\n![dropped.png](/uploads/pic.png)\n\n");
+    expect(editorSpy.mounts).toBe(1);
+    expect(editorSpy.focusCalls).toBeGreaterThanOrEqual(1);
   });
 });
