@@ -114,19 +114,7 @@ import {
   latestPendingRuntimeRequest,
   runtimeRequestReplacesComposerSkip,
 } from "@/components/task-chat/task-chat-model";
-type TaskChatInteractionCardComponent = typeof import("@/components/task-chat/TaskChatInteractionCard").TaskChatInteractionCard;
-let LoadedTaskChatInteractionCard: TaskChatInteractionCardComponent | null = null;
-let taskChatInteractionCardPromise: Promise<{ default: TaskChatInteractionCardComponent }> | null = null;
-function loadTaskChatInteractionCard() {
-  if (!taskChatInteractionCardPromise) {
-    taskChatInteractionCardPromise = import("@/components/task-chat/TaskChatInteractionCard").then((m) => {
-      LoadedTaskChatInteractionCard = m.TaskChatInteractionCard;
-      return { default: m.TaskChatInteractionCard };
-    });
-  }
-  return taskChatInteractionCardPromise;
-}
-const LazyTaskChatInteractionCard = lazy(loadTaskChatInteractionCard);
+import { TaskChatInteractionCard } from "@/components/task-chat/TaskChatInteractionCard";
 const LazyTaskChatProtocolCard = lazy(() =>
   import("@/components/task-chat/TaskChatProtocolCard").then((m) => ({
     default: m.TaskChatProtocolCard,
@@ -3214,39 +3202,36 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     && scrollTarget !== `interaction-${selectedPendingInput.interaction.id}`
     ? selectedPendingInput.interaction.id
     : null;
-  const InteractionCardComponent = LoadedTaskChatInteractionCard ?? LazyTaskChatInteractionCard;
   const renderInteraction = useCallback(
     (item: TaskChatInteractionItem) => item.interaction.id === mobileComposerInteractionId ? null : (
-      <Suspense fallback={<div id={`interaction-${item.interaction.id}`} data-interaction-id={item.interaction.id} />}>
-        <InteractionCardComponent
-          item={item}
-          onReviewRequest={reopenToolReview}
-          showUnansweredQuestion
-          showPendingRequest
-          planDocument={planDocument}
-          showPlanPreview={
-            !threadOwnsPlanPreview(
-              item.interaction,
-              planDocument,
-              planDocumentSourceRunId,
-              settledRunIds,
-              tailRunId,
-            )
-          }
-          agentMap={agentMap}
-          currentUserId={currentUserId}
-          userLabelMap={userLabelMap}
-          onAcceptInteraction={onAcceptInteraction}
-          onRejectInteraction={onRejectInteraction}
-          onSubmitInteractionAnswers={onSubmitInteractionAnswers}
-          onCancelInteraction={onCancelInteraction}
-          onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
-          onSubmitInteractionDecision={onSubmitInteractionDecision}
-          onUploadImage={imageUploadHandler}
-          mentions={mentions}
-          externalReferences={externalReferences}
-        />
-      </Suspense>
+      <TaskChatInteractionCard
+        item={item}
+        onReviewRequest={reopenToolReview}
+        showUnansweredQuestion
+        showPendingRequest
+        planDocument={planDocument}
+        showPlanPreview={
+          !threadOwnsPlanPreview(
+            item.interaction,
+            planDocument,
+            planDocumentSourceRunId,
+            settledRunIds,
+            tailRunId,
+          )
+        }
+        agentMap={agentMap}
+        currentUserId={currentUserId}
+        userLabelMap={userLabelMap}
+        onAcceptInteraction={onAcceptInteraction}
+        onRejectInteraction={onRejectInteraction}
+        onSubmitInteractionAnswers={onSubmitInteractionAnswers}
+        onCancelInteraction={onCancelInteraction}
+        onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
+        onSubmitInteractionDecision={onSubmitInteractionDecision}
+        onUploadImage={imageUploadHandler}
+        mentions={mentions}
+        externalReferences={externalReferences}
+      />
     ),
     [
       agentMap,
@@ -3267,7 +3252,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       tailRunId,
       reopenToolReview,
       mobileComposerInteractionId,
-      InteractionCardComponent,
     ],
   );
 
@@ -3307,30 +3291,28 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         />
       </Suspense>
     ) : (
-      <Suspense fallback={null}>
-        <InteractionCardComponent
-          key={selectedPendingInput.key}
-          item={{
-            id: `interaction:${selectedPendingInput.interaction.id}`,
-            kind: "interaction",
-            interaction: selectedPendingInput.interaction,
-          }}
-          presentation="takeover"
-          draftKey={interactionDraftKey}
-          planDocument={planDocument}
-          agentMap={agentMap}
-          currentUserId={currentUserId}
-          userLabelMap={userLabelMap}
-          onAcceptInteraction={onAcceptInteraction}
-          onRejectInteraction={onRejectInteraction}
-          onSubmitInteractionAnswers={onSubmitInteractionAnswers}
-          onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
-          onSubmitInteractionDecision={onSubmitInteractionDecision}
-          onUploadImage={imageUploadHandler}
-          mentions={mentions}
-          externalReferences={externalReferences}
-        />
-      </Suspense>
+      <TaskChatInteractionCard
+        key={selectedPendingInput.key}
+        item={{
+          id: `interaction:${selectedPendingInput.interaction.id}`,
+          kind: "interaction",
+          interaction: selectedPendingInput.interaction,
+        }}
+        presentation="takeover"
+        draftKey={interactionDraftKey}
+        planDocument={planDocument}
+        agentMap={agentMap}
+        currentUserId={currentUserId}
+        userLabelMap={userLabelMap}
+        onAcceptInteraction={onAcceptInteraction}
+        onRejectInteraction={onRejectInteraction}
+        onSubmitInteractionAnswers={onSubmitInteractionAnswers}
+        onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
+        onSubmitInteractionDecision={onSubmitInteractionDecision}
+        onUploadImage={imageUploadHandler}
+        mentions={mentions}
+        externalReferences={externalReferences}
+      />
     )
   ) : null;
   const isQuestion = selectedPendingInput?.kind === "durable"
@@ -3468,29 +3450,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // are fetched outside the early chat bootstrap and render incrementally when
   // they arrive, so they must not hold the initial conversation + composer
   // reveal behind the loading shell.
-  const needsInteractionCard =
-    (interactions?.length ?? 0) > 0 ||
-    selectedPendingInput?.kind === "durable";
-  const [interactionCardLoaded, setInteractionCardLoaded] = useState(
-    () => LoadedTaskChatInteractionCard !== null,
-  );
-  useEffect(() => {
-    if (!needsInteractionCard || interactionCardLoaded) return;
-    let cancelled = false;
-    void loadTaskChatInteractionCard().then(() => {
-      if (!cancelled) setInteractionCardLoaded(true);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [needsInteractionCard, interactionCardLoaded]);
-  const baseCoreHistoryPending = initialHistoryPending || planLoading || transcriptHistoryPending;
-  const sawPendingHistoryRef = useRef(baseCoreHistoryPending);
-  if (baseCoreHistoryPending) sawPendingHistoryRef.current = true;
-  const interactionCardPending =
-    sawPendingHistoryRef.current && needsInteractionCard && !interactionCardLoaded;
-  const coreHistoryPending = baseCoreHistoryPending || interactionCardPending;
-  const savedHistoryPending = initialHistoryPending || planLoading || interactionCardPending;
+  const coreHistoryPending = initialHistoryPending || planLoading || transcriptHistoryPending;
+  const savedHistoryPending = initialHistoryPending || planLoading;
   const historyPending = savedHistoryPending || transcriptHistoryPending;
   useEffect(() => {
     recordIssueDetailReadiness({ plan: !planLoading, transcripts: !transcriptHistoryPending, history: !historyPending });

@@ -49,10 +49,9 @@ describe("IssueDetail bundle code-splitting boundaries", () => {
     }
   });
 
-  it("keeps classic IssueChatThread and conditional interaction/protocol/embed cards lazy in TaskChatThread", () => {
+  it("keeps classic IssueChatThread and conditional protocol/embed cards lazy in TaskChatThread", () => {
     const threadSource = readSource("components/TaskChatThread.tsx");
     expect(hasStaticValueImport(threadSource, "IssueChatThread")).toBe(false);
-    expect(hasStaticValueImport(threadSource, "TaskChatInteractionCard")).toBe(false);
     expect(hasStaticValueImport(threadSource, "TaskChatProtocolCard")).toBe(false);
     expect(hasStaticValueImport(threadSource, "PluginChatTurnEmbeds")).toBe(false);
 
