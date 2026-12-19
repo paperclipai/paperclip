@@ -350,7 +350,8 @@ import { lockSourceRecoveryCoordinators } from "./native-source-recovery-ownersh
 import { inspectPriorRemoteSandboxLeases, nativeRunNeverOpened, nativeRunStartNeverReachedRunner } from "./native-never-opened-run.js";
 import { nativeToolTelemetryOperation, PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import {
-  dispatchToolCallback, recoverToolCallback, toolCallbackRunningInThisProcess, type SemanticInputAdmission,
+  dispatchToolCallback, interruptedToolCallbackOutcome, recoverToolCallback, toolCallbackRunningInThisProcess,
+  type SemanticInputAdmission,
 } from "../../vendor/paperclip-runner/index.js";
 import { usesLiveApps } from "./app-tool-contract.js";
 import { liveAppsForExecution, warmAppCatalog } from "./live-assigned-mcp-tools.js";
@@ -3180,9 +3181,19 @@ function createSessionSemanticToolInputRecovery(input: {
       return current.recover({ tool: call.operationId, callId: call.callId, arguments: call.input }, call.admission);
     }
     // During remoteWarmRecovery, recoverSession runs under the prior settled run's
-    // PRP identity before attachRun rotates to this run's authority epoch. Leave
-    // any earlier-controller prior-run semantic input untouched instead of failing
-    // transport recovery or executing it under the new run's authority.
+    // PRP identity before attachRun rotates to this run's authority epoch. Never
+    // execute a prior-run input under the new run's authority.
+    //
+    // Remote warm recovery admits only a prior run that succeeded, whose
+    // finalization committed and whose controller is proven stopped, from a
+    // checkpoint with no active turn. That run's provider already moved past
+    // any input still unanswered here (for example a callback the provider
+    // abandoned after its own timeout), so no live owner can journal a result.
+    // Left pending, the input can never settle: every later close fails its
+    // drain proof ("runner did not durably suspend before checkpoint") and
+    // every later attach requires source reconciliation. Settle it once as
+    // interrupted with an unknown outcome. A callback this process is still
+    // executing keeps its owner and stays pending.
     if (
       current === input.authorityEpoch &&
       call.admission === "earlier_controller" &&
@@ -3191,7 +3202,9 @@ function createSessionSemanticToolInputRecovery(input: {
       call.correlation.runId === input.remoteWarmRecoveryIdentity.runId &&
       call.correlation.normalizedSessionId === input.remoteWarmRecoveryIdentity.normalizedSessionId
     ) {
-      return null;
+      return toolCallbackRunningInThisProcess(call.correlation.runId, call.callId)
+        ? null
+        : interruptedToolCallbackOutcome();
     }
     throw new Error("native_tool_authority_epoch_revoked");
   };
