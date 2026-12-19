@@ -271,10 +271,12 @@ Examples:
 ```sh
 pnpm paperclipai onboard --yes
 npx paperclipai onboard --yes --bind lan
-npx paperclipai run --bind tailnet
+npx paperclipai configure --section server
 ```
 
-`configure --section server` follows the same interactive behavior.
+The reachability and authentication choices made during onboarding are saved in the instance `config.json`. Later `paperclipai run` invocations, including background-service starts, reuse that saved configuration without repeating Tailnet or authenticated/private flags. Use `configure --section server` to change the saved server settings.
+
+`configure --section server` follows the same interactive behavior and saves the updated server configuration. It preserves the existing `auth.disableSignUp` setting, including when account registration is disabled.
 
 ## 5. Doctor UX Contract
 
