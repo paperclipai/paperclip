@@ -2917,6 +2917,18 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(agentRunFailureCause({ errorCode: sourceCode, providerFailureCategory: null })).toBe("platform_error");
   });
 
+  it.each([
+    "runner_remote_artifact_verification_timed_out: build metadata check timed out (exitCode=null; timedOut=true)",
+    "runner_remote_artifact_verification_failed: build metadata check failed (exitCode=null; timedOut=true)",
+  ])("keeps remote artifact verification timeouts retryable (%s)", (message) => {
+    const sourceCode = nativeSessionFailureSourceCode(new Error(message));
+    expect(sourceCode).toBe("native_session_interrupted");
+    expect(nativeSessionFailureDisposition(1, new Date(), sourceCode)).toMatchObject({
+      phase: "retryable_failure",
+      failureCode: "native_session_interrupted",
+    });
+  });
+
   it("routes pre-turn native plugin storage_pending failures through bounded workspace_storage_pending retry", async () => {
     const f = await fixture({ runtimeMode: "native" });
     f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "not_scheduled", reason: "Fixture scheduler boundary", issueId: null });

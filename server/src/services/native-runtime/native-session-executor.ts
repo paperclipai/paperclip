@@ -1450,12 +1450,19 @@ function formatRemoteArtifactVerificationError(
   result: { exitCode: number | null; timedOut?: boolean; signal?: string | null; stderr?: string },
   detail?: string,
 ): string {
-  const parts = [`exitCode=${result.exitCode ?? "null"}`, `timedOut=${result.timedOut === true}`];
+  const timedOut = result.timedOut === true;
+  const incomplete = timedOut || result.exitCode === null || Boolean(result.signal);
+  const parts = [`exitCode=${result.exitCode ?? "null"}`, `timedOut=${timedOut}`];
   if (result.signal) parts.push(`signal=${result.signal}`);
   const stderr = typeof result.stderr === "string" ? result.stderr.trim().replace(/\s+/g, " ") : "";
   if (stderr) parts.push(`stderr=${stderr.slice(0, 240)}`);
   const reason = detail ? `${detail} (${parts.join("; ")})` : parts.join("; ");
-  return `runner_remote_artifact_verification_failed: ${stage} check failed (${reason})`;
+  const code = timedOut
+    ? "runner_remote_artifact_verification_timed_out"
+    : incomplete
+      ? "runner_remote_artifact_verification_unavailable"
+      : "runner_remote_artifact_verification_failed";
+  return `${code}: ${stage} check ${timedOut ? "timed out" : "failed"} (${reason})`;
 }
 
 /**
@@ -11079,7 +11086,7 @@ function classifyNativeSessionFailure(
   if (/runner_remote_codex_artifact_unavailable/i.test(message)) {
     return "runner_remote_codex_artifact_unavailable";
   }
-  if (/runner_remote_artifact_verification_failed/i.test(message)) {
+  if (/runner_remote_artifact_verification_failed/i.test(message) && !/\btimedOut=true\b/i.test(message)) {
     return "runner_remote_artifact_verification_failed";
   }
   if (/runner_remote_provider_verification_unavailable/i.test(message)) {
