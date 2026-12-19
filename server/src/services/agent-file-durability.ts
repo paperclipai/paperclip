@@ -587,21 +587,24 @@ export async function withAgentFilesRestoredBeforeLock<T>(
 }
 
 /** Objects uploaded before the agent row lock, by content (`sha256:size`). */
-export type PreparedAgentFileObjects = ReadonlyMap<string, string>;
+export type PreparedAgentFileObjects = ReadonlyMap<string, { objectKey: string; binary: boolean }>;
 const contentKey = (sha256: string, size: number) => `${sha256}:${size}`;
 
 /** Stream one file to object storage. The upload fails unless the bytes match
  * the expected size and digest, so a stored object always has that content. */
 async function uploadAgentFile(service: ReturnType<typeof storage>, owner: { companyId: string; id: string },
-  filename: string, size: number, sha256: string, signal: AbortSignal): Promise<string> {
+  filename: string, size: number, sha256: string, signal: AbortSignal): Promise<{ objectKey: string; binary: boolean }> {
   const handle = await fs.open(filename, constants.O_RDONLY | constants.O_NOFOLLOW);
   const source = handle.createReadStream();
   const hash = createHash("sha256");
+  const chunks: Buffer[] | null = size <= MAX_INSTRUCTION_BYTES ? [] : null;
   let read = 0;
   const body = new Transform({ transform(chunk: Buffer, _encoding, callback) {
     read += chunk.length;
     if (read > size) return callback(new Error("Agent file changed during upload"));
-    hash.update(chunk); callback(null, chunk);
+    hash.update(chunk);
+    chunks?.push(chunk);
+    callback(null, chunk);
   }, flush(callback) {
     callback(read === size && hash.digest("hex") === sha256 ? null : new Error("Agent file changed during upload"));
   } });
@@ -609,7 +612,7 @@ async function uploadAgentFile(service: ReturnType<typeof storage>, owner: { com
     const [result] = await Promise.all([service.putFile({ companyId: owner.companyId, namespace: `agent-files/${owner.id}`,
       originalFilename: null, contentType: "application/octet-stream", body,
       byteSize: size, sha256, signal }), pipeline(source, body, { signal })]);
-    return result.objectKey;
+    return { objectKey: result.objectKey, binary: chunks ? isBinaryInstructionBuffer(Buffer.concat(chunks)) : true };
   } finally { source.destroy(); body.destroy(); await handle.close(); }
 }
 
@@ -624,7 +627,7 @@ async function uploadAgentFile(service: ReturnType<typeof storage>, owner: { com
  */
 export async function uploadAgentFilesBeforeCommit(db: Db, owner: { companyId: string; id: string }, sourceDir: string,
   files: ReadonlyArray<{ path: string; size: number; sha256: string }>): Promise<PreparedAgentFileObjects> {
-  const prepared = new Map<string, string>();
+  const prepared = new Map<string, { objectKey: string; binary: boolean }>();
   if (files.length === 0) return prepared;
   try {
     const [head] = await db.select({ entries: agentFileRoots.entries }).from(agentFileRoots).where(where(owner));
@@ -645,6 +648,8 @@ export async function uploadAgentFilesBeforeCommit(db: Db, owner: { companyId: s
   return prepared;
 }
 
+const inFlightLegacyBinaryBackfills = new WeakMap<Db, Map<string, Promise<Head>>>();
+
 export async function backfillLegacyDurableBinaryFlags(
   db: Db,
   owner: { companyId: string; id: string },
@@ -654,51 +659,68 @@ export async function backfillLegacyDurableBinaryFlags(
   if (head.entries.every((entry) => entry.kind !== "file" || entry.binary !== undefined)) {
     return head;
   }
-  const healedEntries: DurableAgentFileEntry[] = [...head.entries];
-  const pendingIndexes: number[] = [];
-  let changed = false;
-  for (let index = 0; index < healedEntries.length; index++) {
-    const entry = healedEntries[index]!;
-    if (entry.kind !== "file" || entry.binary !== undefined) continue;
-    if (entry.size === 0) {
-      healedEntries[index] = { ...entry, binary: false };
-      changed = true;
-    } else if (entry.size > MAX_INSTRUCTION_BYTES) {
-      healedEntries[index] = { ...entry, binary: true };
-      changed = true;
-    } else {
-      pendingIndexes.push(index);
-    }
+  let byKey = inFlightLegacyBinaryBackfills.get(db);
+  if (!byKey) {
+    byKey = new Map();
+    inFlightLegacyBinaryBackfills.set(db, byKey);
   }
-  for (let offset = 0; offset < pendingIndexes.length; offset += 8) {
-    await Promise.all(pendingIndexes.slice(offset, offset + 8).map(async (index) => {
-      const entry = healedEntries[index] as Extract<DurableAgentFileEntry, { kind: "file" }>;
-      if (localRoot) {
+  const key = `${owner.companyId}\0${owner.id}\0${head.generation}`;
+  const existing = byKey.get(key);
+  if (existing) return existing;
+
+  const pending = (async (): Promise<Head> => {
+    const healedEntries: DurableAgentFileEntry[] = [...head.entries];
+    const pendingIndexes: number[] = [];
+    let changed = false;
+    for (let index = 0; index < healedEntries.length; index++) {
+      const entry = healedEntries[index]!;
+      if (entry.kind !== "file" || entry.binary !== undefined) continue;
+      if (entry.size === 0) {
+        healedEntries[index] = { ...entry, binary: false };
+        changed = true;
+      } else if (entry.size > MAX_INSTRUCTION_BYTES) {
+        healedEntries[index] = { ...entry, binary: true };
+        changed = true;
+      } else {
+        pendingIndexes.push(index);
+      }
+    }
+    for (let offset = 0; offset < pendingIndexes.length; offset += 8) {
+      await Promise.all(pendingIndexes.slice(offset, offset + 8).map(async (index) => {
+        const entry = healedEntries[index] as Extract<DurableAgentFileEntry, { kind: "file" }>;
+        if (localRoot) {
+          try {
+            const filename = await assertInstructionPathSafe(localRoot, instructionPath(entry.path));
+            const binary = await classifyAgentFileBinary(filename, entry.size, entry.sha256);
+            healedEntries[index] = { ...entry, binary };
+            changed = true;
+            return;
+          } catch {
+          }
+        }
         try {
-          const filename = await assertInstructionPathSafe(localRoot, instructionPath(entry.path));
-          const binary = await classifyAgentFileBinary(filename, entry.size, entry.sha256);
-          healedEntries[index] = { ...entry, binary };
+          const bytes = await readDurableAgentFileBytes(owner, entry, { maxBytes: MAX_INSTRUCTION_BYTES });
+          healedEntries[index] = { ...entry, binary: isBinaryInstructionBuffer(bytes) };
           changed = true;
-          return;
         } catch {
         }
-      }
-      try {
-        const bytes = await readDurableAgentFileBytes(owner, entry, { maxBytes: MAX_INSTRUCTION_BYTES });
-        healedEntries[index] = { ...entry, binary: isBinaryInstructionBuffer(bytes) };
-        changed = true;
-      } catch {
-      }
-    }));
-  }
-  if (changed) {
-    await db
-      .update(agentFileRoots)
-      .set({ entries: healedEntries })
-      .where(and(where(owner), eq(agentFileRoots.generation, head.generation)))
-      .catch(() => {});
-  }
-  return { ...head, entries: healedEntries };
+      }));
+    }
+    if (changed) {
+      await db
+        .update(agentFileRoots)
+        .set({ entries: healedEntries })
+        .where(and(where(owner), eq(agentFileRoots.generation, head.generation)))
+        .catch(() => {});
+    }
+    return { ...head, entries: healedEntries };
+  })().finally(() => {
+    if (byKey.get(key) === pending) {
+      byKey.delete(key);
+    }
+  });
+  byKey.set(key, pending);
+  return pending;
 }
 
 async function classifyAgentFileBinary(filename: string, expectedSize: number, expectedSha256: string): Promise<boolean> {
@@ -755,19 +777,23 @@ export async function persistDurableAgentFiles(tx: Tx, owner: Owner, root: strin
     if (entry.size === undefined || entry.mode === undefined || !entry.hash) throw new Error("Agent file metadata is incomplete");
     const old = before.get(relative);
     const sameContent = old?.kind === "file" && old.sha256 === entry.hash && old.size === entry.size;
-    let objectKey = sameContent ? old.objectKey : prepared.get(contentKey(entry.hash, entry.size)) ?? null;
+    const preparedEntry = sameContent ? undefined : prepared.get(contentKey(entry.hash, entry.size));
+    let objectKey = sameContent ? old.objectKey : preparedEntry?.objectKey ?? null;
+    let binary: boolean | undefined = sameContent ? old.binary : preparedEntry?.binary;
     let safeFilename: string | null = null;
     if (!objectKey && entry.size !== 0) {
       safeFilename = await assertInstructionPathSafe(root, relative);
-      objectKey = await uploadAgentFile(service, owner, safeFilename, entry.size, entry.hash, signal);
+      const uploaded = await uploadAgentFile(service, owner, safeFilename, entry.size, entry.hash, signal);
+      objectKey = uploaded.objectKey;
+      binary = uploaded.binary;
     }
-    const binary = sameContent && old.binary !== undefined
-      ? old.binary
-      : entry.size === 0
+    if (binary === undefined) {
+      binary = entry.size === 0
         ? false
         : entry.size > MAX_INSTRUCTION_BYTES
           ? true
           : await classifyAgentFileBinary(safeFilename ?? await assertInstructionPathSafe(root, relative), entry.size, entry.hash);
+    }
     entries.push({ path: relative, kind: "file", mode: entry.mode, size: entry.size, sha256: entry.hash, objectKey, binary });
   }
   if (previous && JSON.stringify(previous.entries) === JSON.stringify(entries)) {
