@@ -931,8 +931,7 @@ Ask only when missing input materially blocks the request. A direct request or s
 Choose the input control from the answer you need: use a **text field** for a name, description, constraint, or other open answer; use choices only for an actual decision with at least two meaningful alternatives. Do not turn an open question into invented categories.
 
 Omit `addresseeUserId` for ordinary questions.
-Agent Chat uses its conversation owner automatically. On ordinary tasks, explicitly set `addresseeUserId` only when a particular person must answer, using their exact Paperclip user ID, including any prefix. The server validates that the named user can respond in the company before saving the interaction. A chat question cannot name a different user.
-For agent-directed questions, set `addresseeAgentId`. Do not infer permissions from a title or reporting line.
+Agent Chat uses its conversation owner automatically. On ordinary tasks, explicitly set `addresseeUserId` only when a particular person must answer, using their exact Paperclip user ID, including any prefix. The server validates that the named user can respond in the company before saving the interaction. A chat question cannot name a different user. For agent-directed questions, set `addresseeAgentId`. Do not infer permissions from a title or reporting line.
 Use confirmations for concrete yes/no decisions, not comment-then-confirm steps for open input.
 
 **Text answer (copy this complete payload)**
@@ -963,8 +962,7 @@ POST /api/issues/{issueId}/interactions
 
 **Multiple choice**
 
-Use `ask_user_questions` for a short question card. Use `payload.questionSet` with `answerMode: "single_select"` or `"multi_select"`, an explicit `required` flag, and options with `id` and `label`. Use `customAnswer: { "enabled": true }` to offer a written alternative. Choice questions must offer at least two distinct, meaningful choices; use the canonical text presentation above for open-ended questions.
-Do not send `question`/`type: "text"` or an empty options array in a `payload.questions` entry.
+Use `ask_user_questions` for a short question card. Use `payload.questionSet` with `answerMode: "single_select"` or `"multi_select"`, an explicit `required` flag, and options with `id` and `label`. Use `customAnswer: { "enabled": true }` to offer a written alternative. Choice questions must offer at least two distinct, meaningful choices; use the canonical text presentation above for open-ended questions. Do not send `question`/`type: "text"` or an empty options array in a `payload.questions` entry.
 
 All text fields (`description`, `prompt`, `helpText`, and each option's `label` and `description`) render rich Markdown, including clickable links, Paperclip Record hover previews (`[Title](/<PREFIX>/records/item/<recordId>)`), issue references, and inline image thumbnails (`![alt](url)`). Always link every Record, document, issue, PR, or URL the human needs to inspect before deciding — never refer to an artifact by name alone — and embed image previews when asking the human to compare or approve visual assets.
 
