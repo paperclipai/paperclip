@@ -1392,7 +1392,7 @@ export function TaskChatComposer({
             )}
             data-testid="task-chat-composer-takeover-header"
           >
-            {(mobileSummary || scrubbedCompact) && <CircleHelp aria-hidden className={cn("shrink-0 text-muted-foreground", mobileSummary ? "size-5" : "size-4")} />}
+            {(mobileSummary || scrubbedCompact) && <CircleHelp aria-hidden className={cn("tc-question-icon shrink-0 text-muted-foreground", mobileSummary ? "size-5" : "size-4")} />}
             <div className="min-w-0 flex-1">
               {mobileSummary && <div className="text-xs text-muted-foreground">Pending decision</div>}
               {mobileSummary ? (
@@ -1516,7 +1516,7 @@ export function TaskChatComposer({
           onClick={pendingTakeover?.onOpen}
           data-testid="task-chat-pending-input-indicator"
         >
-          <CircleHelp className="h-4 w-4 shrink-0" aria-hidden />
+          <CircleHelp className="tc-question-icon h-4 w-4 shrink-0" aria-hidden />
           <span className="min-w-0 flex-1 truncate">
             {pendingTakeover?.label ?? takeover?.label ?? "Pending input"}
           </span>
