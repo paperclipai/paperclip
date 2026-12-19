@@ -19,6 +19,7 @@ import {
 import * as agentObservability from "../services/agent-observability.js";
 import * as connectorRuntime from "../services/connector-runtime.js";
 import { secretService } from "../services/secrets.js";
+import { saveMcpNegotiation } from "../services/tool-access/mcp-protocol-config.js";
 import {
   WarmTurnPrepareCache,
   diffFingerprints,
@@ -750,5 +751,240 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
     });
     const afterOwnAgentGrant = await readFp();
     expect(diffFingerprints(afterGrantStatusChange, afterOwnAgentGrant)).toEqual(["connectionGrantsRev"]);
+  });
+
+  it("scopes toolConnectionsRev to agent-relevant connections and ignores volatile OAuth/MCP-negotiation/Vercel config churn", async () => {
+    const f = await harness.seedFixture();
+    const { db } = harness;
+    const otherAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: otherAgentId,
+      companyId: f.companyId,
+      name: "Other Discord Bot",
+      adapterType: "paperclip_runner",
+      status: "idle",
+      adapterConfig: { provider: "codex" },
+      runtimeConfig: {},
+    });
+
+    const [toolApp] = await db.insert(toolApplications).values({
+      companyId: f.companyId,
+      name: "MCP App",
+      type: "mcp_http",
+    }).returning();
+    const [channelApp] = await db.insert(toolApplications).values({
+      companyId: f.companyId,
+      name: "Discord App",
+      type: "mcp_http",
+    }).returning();
+    const [aiApp] = await db.insert(toolApplications).values({
+      companyId: f.companyId,
+      name: "AI App",
+      type: "mcp_http",
+    }).returning();
+
+    const initialOwnConfig = {
+      url: "https://mcp.example.com/v1",
+      oauth: {
+        strategy: "oauth2",
+        scopes: ["read", "write"],
+        requestedScopes: ["read", "write"],
+        scope: "read write",
+        scopeSource: "requested_fallback",
+        expiresAt: "2026-12-19T10:00:00Z",
+        refreshedAt: "2026-12-19T09:00:00Z",
+        refreshLease: { id: "lease-1", expiresAt: "2026-12-19T09:01:00Z" },
+      },
+      providerMetadata: {
+        oauth: {
+          strategy: "oauth2",
+          scopes: ["read"],
+          scopeSource: "provider",
+          expiresAt: "2026-12-19T10:00:00Z",
+        },
+      },
+      github: {
+        login: "octocat",
+        accessRevision: "rev-1",
+        lastWebhookAt: "2026-12-19T09:00:00Z",
+      },
+    };
+    const [ownConn] = await db.insert(toolConnections).values({
+      companyId: f.companyId,
+      applicationId: toolApp!.id,
+      name: "Shared MCP",
+      uid: `shared-mcp-${randomUUID().slice(0, 8)}`,
+      connectionPurpose: "tool",
+      transport: "mcp_remote",
+      credentialSource: "vercel_connect",
+      externalCredential: {
+        provider: "vercel_connect",
+        subjectType: "project",
+        subjectId: "prj-1",
+        teamId: "team-1",
+        expiresAt: "2026-12-19T10:00:00Z",
+        lastVerifiedAt: "2026-12-19T09:00:00Z",
+      } as never,
+      status: "active",
+      enabled: true,
+      healthStatus: "healthy",
+      config: initialOwnConfig,
+      transportConfig: initialOwnConfig,
+    }).returning();
+
+    const [otherChannelConn] = await db.insert(toolConnections).values({
+      companyId: f.companyId,
+      applicationId: channelApp!.id,
+      name: "Other Bot Discord",
+      uid: `other-discord-${randomUUID().slice(0, 8)}`,
+      connectionPurpose: "channel",
+      transport: "chat_sdk",
+      status: "active",
+      enabled: true,
+      healthStatus: "healthy",
+      config: { provider: "discord" },
+      transportConfig: { provider: "discord" },
+    }).returning();
+    const [otherEndpoint] = await db.insert(chatEndpoints).values({
+      companyId: f.companyId,
+      connectionId: otherChannelConn!.id,
+      provider: "discord",
+      publicId: `ep-${randomUUID().slice(0, 8)}`,
+      status: "active",
+      assignedAgentId: otherAgentId,
+    }).returning();
+
+    const [aiConn] = await db.insert(toolConnections).values({
+      companyId: f.companyId,
+      applicationId: aiApp!.id,
+      name: "AI Runtime Auth",
+      uid: `ai-auth-${randomUUID().slice(0, 8)}`,
+      connectionPurpose: "ai",
+      transport: "runtime_auth",
+      status: "active",
+      enabled: true,
+      healthStatus: "healthy",
+      config: { provider: "openai" },
+      transportConfig: { provider: "openai" },
+    }).returning();
+
+    const readFp = async () => {
+      const res = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
+        companyId: f.companyId,
+        agentId: f.agentId,
+        issueId: f.issueId,
+      });
+      expect(res.ok).toBe(true);
+      if (!res.ok) throw new Error(res.reason);
+      return res.fingerprint;
+    };
+
+    const cache = new WarmTurnPrepareCache();
+    const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
+    const turn1 = await harness.runPrepare(f, cache);
+    expect(turn1.prepared.prepared).toBe(true);
+    expect(cache.size).toBe(1);
+    connectorSpy.mockClear();
+
+    const base = await readFp();
+
+    await saveMcpNegotiation(db, ownConn!, {
+      mcpProtocolVersion: "2025-03-26",
+      mcpSessionRequired: true,
+    });
+    const refreshedOwnConfig = {
+      url: "https://mcp.example.com/v1",
+      mcpProtocolVersion: "2025-03-26",
+      mcpSessionRequired: true,
+      oauth: {
+        strategy: "oauth2",
+        scopes: ["write", "read", "read"],
+        requestedScopes: ["write", "read"],
+        scope: "write read",
+        scopeSource: "requested_fallback",
+        unrequestedScopes: ["offline_access"],
+        expiresAt: "2026-12-19T14:00:00Z",
+        accessTokenExpiresAt: "2026-12-19T14:00:00Z",
+        refreshedAt: "2026-12-19T13:00:00Z",
+        refreshLease: { id: "lease-2", expiresAt: "2026-12-19T13:01:00Z" },
+      },
+      providerMetadata: {
+        oauth: {
+          strategy: "oauth2",
+          scopes: ["read"],
+          scopeSource: "provider",
+          expiresAt: "2026-12-19T14:00:00Z",
+          refreshedAt: "2026-12-19T13:00:00Z",
+        },
+      },
+      github: {
+        login: "octocat",
+        accessRevision: "rev-2-rotated",
+        lastWebhookAt: "2026-12-19T13:00:00Z",
+        webhookHealth: { status: "ok" },
+      },
+    };
+    await db.update(toolConnections).set({
+      config: refreshedOwnConfig,
+      transportConfig: refreshedOwnConfig,
+      externalCredential: {
+        provider: "vercel_connect",
+        subjectType: "project",
+        subjectId: "prj-1",
+        teamId: "team-1",
+        expiresAt: "2026-12-19T14:00:00Z",
+        lastVerifiedAt: "2026-12-19T13:00:00Z",
+      } as never,
+      updatedAt: new Date(Date.now() + 5_000),
+    }).where(eq(toolConnections.id, ownConn!.id));
+
+    await db.update(toolConnections).set({
+      healthStatus: "degraded",
+      status: "disabled",
+      enabled: false,
+      config: { provider: "discord", reconnectCount: 9 },
+      updatedAt: new Date(Date.now() + 5_000),
+    }).where(eq(toolConnections.id, otherChannelConn!.id));
+
+    await db.update(toolConnections).set({
+      healthStatus: "degraded",
+      config: { provider: "openai", refreshedAt: "2026-12-19T13:00:00Z" },
+      updatedAt: new Date(Date.now() + 5_000),
+    }).where(eq(toolConnections.id, aiConn!.id));
+
+    expect(diffFingerprints(base, await readFp())).toEqual([]);
+
+    const turn2 = await harness.runPrepare(f, cache);
+    expect(turn2.prepared.prepared).toBe(true);
+    expect(connectorSpy).not.toHaveBeenCalled();
+
+    await db.update(toolConnections).set({
+      config: { ...refreshedOwnConfig, url: "https://mcp.example.com/v2" },
+      transportConfig: { ...refreshedOwnConfig, url: "https://mcp.example.com/v2" },
+      updatedAt: new Date(Date.now() + 10_000),
+    }).where(eq(toolConnections.id, ownConn!.id));
+    const afterUrlChange = await readFp();
+    expect(diffFingerprints(base, afterUrlChange)).toEqual(["toolConnectionsRev"]);
+
+    await db.update(toolConnections).set({
+      config: {
+        ...refreshedOwnConfig,
+        url: "https://mcp.example.com/v2",
+        oauth: { ...refreshedOwnConfig.oauth, scopeSource: "provider" },
+      },
+      updatedAt: new Date(Date.now() + 11_000),
+    }).where(eq(toolConnections.id, ownConn!.id));
+    const afterScopeSourceChange = await readFp();
+    expect(diffFingerprints(afterUrlChange, afterScopeSourceChange)).toEqual(["toolConnectionsRev"]);
+
+    await db.update(chatEndpoints).set({
+      assignedAgentId: f.agentId,
+      updatedAt: new Date(Date.now() + 12_000),
+    }).where(eq(chatEndpoints.id, otherEndpoint!.id));
+    const afterChannelAssigned = await readFp();
+    expect(diffFingerprints(afterScopeSourceChange, afterChannelAssigned).sort()).toEqual([
+      "chatEndpointsRev",
+      "toolConnectionsRev",
+    ]);
   });
 });
