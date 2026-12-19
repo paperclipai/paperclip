@@ -417,8 +417,7 @@ export function useLiveRunTranscripts({
         }
   });
 
-  const streamHealthyRef = useRef(stream.healthy);
-  streamHealthyRef.current = stream.healthy;
+  const streamHealthyRef = useRef(Boolean(enabled && visible && stream.healthy));
 
   useEffect(() => {
     if (!visible || !enabled) return;
@@ -570,33 +569,37 @@ export function useLiveRunTranscripts({
     return () => window.clearInterval(interval);
   }, [visible, enabled, stream.healthy, enableRealtimeUpdates, logPollIntervalMs, normalizedRuns]);
 
-  const pendingReconnectCatchupRef = useRef(false);
-  const previousStreamRef = useRef({
-    healthy: stream.healthy,
-    epoch: stream.epoch,
-    hasBeenHealthy: stream.healthy,
+  const streamLifecycleRef = useRef<{
+    wasActive: boolean;
+    wasHealthy: boolean;
+    lastHealthyEpoch: number | null;
+  }>({
+    wasActive: false,
+    wasHealthy: false,
+    lastHealthyEpoch: null,
   });
   useEffect(() => {
-    const previous = previousStreamRef.current;
-    const becameHealthy = !previous.healthy && stream.healthy;
-    const lostHealth = previous.healthy && !stream.healthy;
-    const epochAdvancedAfterConnect =
-      stream.epoch !== previous.epoch && (previous.hasBeenHealthy || previous.epoch > 0);
-    if (lostHealth || epochAdvancedAfterConnect) {
-      pendingReconnectCatchupRef.current = true;
+    streamHealthyRef.current = Boolean(enabled && visible && stream.healthy);
+    const prev = streamLifecycleRef.current;
+    if (!enabled || !visible) {
+      streamLifecycleRef.current = { wasActive: false, wasHealthy: false, lastHealthyEpoch: null };
+      return;
     }
-    previousStreamRef.current = {
-      healthy: stream.healthy,
-      epoch: stream.epoch,
-      hasBeenHealthy: previous.hasBeenHealthy || stream.healthy,
+    const becameHealthy = !prev.wasHealthy && stream.healthy;
+    const reconnectedAfterPriorHealthyEpoch =
+      stream.healthy &&
+      stream.epoch > 0 &&
+      prev.lastHealthyEpoch !== null &&
+      stream.epoch !== prev.lastHealthyEpoch;
+    streamLifecycleRef.current = {
+      wasActive: true,
+      wasHealthy: stream.healthy,
+      lastHealthyEpoch: stream.healthy && stream.epoch > 0 ? stream.epoch : prev.lastHealthyEpoch,
     };
-    if (!visible || !enabled || !stream.healthy) return;
-
-    const shouldCatchUpActive = pendingReconnectCatchupRef.current;
-    pendingReconnectCatchupRef.current = false;
+    if (!stream.healthy) return;
 
     for (const run of normalizedRuns) {
-      if (shouldCatchUpActive && run.status === "running") {
+      if (reconnectedAfterPriorHealthyEpoch && run.status === "running") {
         refreshByRunRef.current.get(run.id)?.(true);
       } else if (becameHealthy && failedRunIdsRef.current.has(run.id)) {
         refreshByRunRef.current.get(run.id)?.(true);

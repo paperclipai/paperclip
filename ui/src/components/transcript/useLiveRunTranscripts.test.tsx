@@ -8,13 +8,14 @@ import { instanceSettingsApi } from "@/api/instanceSettings";
 import { useLiveRunTranscripts, type RunTranscriptSource } from "./useLiveRunTranscripts";
 
 const streamState = { healthy: false, epoch: 0 };
+const visibilityState = { visible: true };
 
 vi.mock("@/context/LiveUpdatesProvider", () => ({
   useTranscriptLiveStream: () => ({ healthy: streamState.healthy, epoch: streamState.epoch }),
 }));
 
 vi.mock("@/lib/page-visibility", () => ({
-  usePageVisibility: () => ({ visible: true }),
+  usePageVisibility: () => ({ visible: visibilityState.visible }),
 }));
 
 function TranscriptHarness({ runs, enableRealtimeUpdates = false }: { runs: RunTranscriptSource[]; enableRealtimeUpdates?: boolean }) {
@@ -30,6 +31,7 @@ describe("useLiveRunTranscripts abort lifecycle", () => {
   afterEach(() => {
     streamState.healthy = false;
     streamState.epoch = 0;
+    visibilityState.visible = true;
     vi.restoreAllMocks();
   });
 
@@ -293,6 +295,140 @@ describe("useLiveRunTranscripts abort lifecycle", () => {
       expect(failedRunAttempts).toBe(2);
     });
     expect(okRunAttempts).toBe(1);
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    queryClient.clear();
+  });
+
+  it("issues only one log read on tab resume when visibility transitions through disconnected stream state", async () => {
+    vi.spyOn(instanceSettingsApi, "getGeneral").mockResolvedValue({
+      censorUsernameInLogs: false,
+    } as Awaited<ReturnType<typeof instanceSettingsApi.getGeneral>>);
+
+    const logSpy = vi.spyOn(heartbeatsApi, "log").mockResolvedValue({
+      runId: "run-live",
+      store: "local_file",
+      logRef: "live.log",
+      content: "",
+    });
+
+    streamState.healthy = true;
+    streamState.epoch = 1;
+    visibilityState.visible = true;
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+
+    const runs: RunTranscriptSource[] = [
+      { id: "run-live", status: "running", adapterType: "codex_local" },
+    ];
+
+    const renderHarness = () =>
+      act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <TranscriptHarness runs={runs} enableRealtimeUpdates />
+          </QueryClientProvider>,
+        );
+      });
+
+    await renderHarness();
+    await vi.waitFor(() => {
+      expect(logSpy).toHaveBeenCalledTimes(1);
+    });
+
+    visibilityState.visible = false;
+    streamState.healthy = false;
+    streamState.epoch = 0;
+    await renderHarness();
+    expect(logSpy).toHaveBeenCalledTimes(1);
+
+    visibilityState.visible = true;
+    streamState.healthy = false;
+    streamState.epoch = 2;
+    await renderHarness();
+    await vi.waitFor(() => {
+      expect(logSpy).toHaveBeenCalledTimes(2);
+    });
+
+    streamState.healthy = true;
+    await renderHarness();
+    expect(logSpy).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    queryClient.clear();
+  });
+
+  it("does not duplicate reads on same-epoch interest re-ack but still catches up on active epoch advance", async () => {
+    vi.spyOn(instanceSettingsApi, "getGeneral").mockResolvedValue({
+      censorUsernameInLogs: false,
+    } as Awaited<ReturnType<typeof instanceSettingsApi.getGeneral>>);
+
+    const logSpy = vi.spyOn(heartbeatsApi, "log").mockImplementation(async (runId) => ({
+      runId,
+      store: "local_file",
+      logRef: `${runId}.log`,
+      content: "",
+    }));
+
+    streamState.healthy = true;
+    streamState.epoch = 1;
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+
+    const initialRuns: RunTranscriptSource[] = [
+      { id: "run-1", status: "running", adapterType: "codex_local" },
+    ];
+    const expandedRuns: RunTranscriptSource[] = [
+      { id: "run-1", status: "running", adapterType: "codex_local" },
+      { id: "run-2", status: "running", adapterType: "codex_local" },
+    ];
+
+    const renderWithRuns = (runs: RunTranscriptSource[]) =>
+      act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <TranscriptHarness runs={runs} enableRealtimeUpdates />
+          </QueryClientProvider>,
+        );
+      });
+
+    await renderWithRuns(initialRuns);
+    await vi.waitFor(() => {
+      expect(logSpy).toHaveBeenCalledTimes(1);
+    });
+
+    streamState.healthy = false;
+    await renderWithRuns(expandedRuns);
+    await vi.waitFor(() => {
+      expect(logSpy.mock.calls.filter(([id]) => id === "run-2")).toHaveLength(1);
+    });
+
+    const callsBeforeReAck = logSpy.mock.calls.length;
+    streamState.healthy = true;
+    await renderWithRuns(expandedRuns);
+    expect(logSpy).toHaveBeenCalledTimes(callsBeforeReAck);
+    expect(logSpy.mock.calls.filter(([id]) => id === "run-2")).toHaveLength(1);
+
+    streamState.healthy = false;
+    streamState.epoch = 2;
+    await renderWithRuns(expandedRuns);
+    expect(logSpy).toHaveBeenCalledTimes(callsBeforeReAck);
+
+    streamState.healthy = true;
+    await renderWithRuns(expandedRuns);
+    await vi.waitFor(() => {
+      expect(logSpy).toHaveBeenCalledTimes(callsBeforeReAck + 2);
+    });
 
     await act(async () => {
       root.unmount();
