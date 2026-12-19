@@ -5329,6 +5329,9 @@ export function recoveryService(
           issue.status === "in_review" &&
           participantAgentId !== null &&
           agentInvokable &&
+          activeRecoveryAction.cause === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON &&
+          readNonEmptyString(parseObject(activeRecoveryAction.evidence).retryReason) !==
+            EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON &&
           !(await hasUnverifiedNativeWorkspaceFinalizationOwner(
             db,
             activeRecoveryAction,

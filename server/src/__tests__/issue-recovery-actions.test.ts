@@ -3481,6 +3481,67 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(wokenKeys).toHaveLength(1);
   });
 
+  it.each([
+    {
+      label: "failed review recovery retry",
+      cause: "execution_review_participant_recovery",
+      evidence: { latestIssueStatus: "in_review", retryReason: "execution_review_participant_recovery" },
+    },
+    {
+      label: "failed legacy reviewer run",
+      cause: "legacy_execution_requires_reconciliation",
+      evidence: { latestIssueStatus: "in_review" },
+    },
+  ])("keeps a board recovery hold for a $label active after the reviewer is invokable", async ({ cause, evidence }) => {
+    const { companyId, managerId, coderId, sourceIssueId } = await seedCompany();
+    const stageId = randomUUID();
+    await db.update(issues).set({
+      status: "in_review",
+      assigneeAgentId: coderId,
+      executionPolicy: {
+        mode: "normal",
+        commentRequired: true,
+        stages: [{
+          id: stageId,
+          type: "review",
+          approvalsNeeded: 1,
+          participants: [{ id: randomUUID(), type: "agent", agentId: managerId, userId: null }],
+        }],
+      },
+      executionState: {
+        status: "pending",
+        currentStageId: stageId,
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: managerId, userId: null },
+        returnAssignee: { type: "agent", agentId: coderId, userId: null },
+        reviewRequest: null,
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      },
+    }).where(eq(issues.id, sourceIssueId));
+    const action = await issueRecoveryActionService(db).upsertSourceScoped({
+      companyId,
+      sourceIssueId,
+      kind: "stranded_assigned_issue",
+      ownerType: "board",
+      cause,
+      fingerprint: `hold:${cause}`,
+      evidence,
+      nextAction: "Resolve the failed reviewer run.",
+      wakePolicy: { type: "board_escalation", reason: cause, preservesSourceAssignee: true },
+    });
+    const recovery = recoveryService(db, { enqueueWakeup: vi.fn(async () => null) });
+    const result = await recovery.reconcileStrandedAssignedIssues();
+    expect(result.reviewParticipantRecoveryResolved).toBe(0);
+    const [actionRow] = await db
+      .select()
+      .from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.id, action.id));
+    expect(actionRow).toMatchObject({ status: "active", outcome: null, resolvedAt: null });
+  });
+
   it("folds stale recovery during read projection after the source issue reaches done", async () => {
     const { companyId, managerId, sourceIssueId } = await seedCompany();
     const recoveryActionSvc = issueRecoveryActionService(db);
