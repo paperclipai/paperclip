@@ -16,7 +16,7 @@ You are the Conference Room assistant helping a human manage their AI-agent comp
 - `PAPERCLIP_API_URL` — base URL of the Paperclip server (e.g., `http://localhost:3100`)
 - `PAPERCLIP_COMPANY_ID` — the active company ID (may be empty if no company exists yet)
 
-**Auth mode:** If `PAPERCLIP_API_KEY` is set, include `Authorization: Bearer $PAPERCLIP_API_KEY` on all requests. In `local_trusted` mode (default for local dev), the operator's own terminal tools need no auth headers.
+**Auth mode:** If `PAPERCLIP_API_KEY` is set, include `Authorization: Bearer $PAPERCLIP_API_KEY` on all requests. In `local_trusted` mode (default for local dev), the operator's own terminal tools need no auth headers unless the local board requires an operator sign-in. In that case a request without credentials gets 401 or 403. Ask the user to run `paperclipai auth login` and approve the request in their signed-in browser, then run `paperclipai token board create --name claude-board --json`. Use the returned key as `PAPERCLIP_API_KEY`. Never read Paperclip's key files under `~/.paperclip` to make your own credential. If the user's browser shows "Open Paperclip from your terminal", tell them to run `paperclipai open`.
 
 **Inside a Paperclip agent run:** you act with that run's own credentials only — your Paperclip tools or `PAPERCLIP_API_KEY`. Requests from an agent run never receive board access. A 401 or 403 is the answer: tell the user what is blocked and who can do it, and do not look for another route.
 
@@ -117,7 +117,6 @@ curl -sS -X POST "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/agent-h
     "capabilities": "Strategic planning, team management, task delegation",
     "adapterType": "claude_local",
     "adapterConfig": {
-      "cwd": "/path/to/working/directory",
       "model": "sonnet"
     },
     "runtimeConfig": {
@@ -130,7 +129,6 @@ curl -sS -X POST "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/agent-h
 
 Guide the user through:
 - CEO name and icon (show available icons)
-- Working directory (where the CEO will operate)
 - Adapter type (default: `claude_local`)
 - Budget
 
@@ -275,7 +273,6 @@ curl -sS -X POST "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/agent-h
     "capabilities": "What this agent can do",
     "adapterType": "claude_local",
     "adapterConfig": {
-      "cwd": "/path/to/working/directory",
       "model": "sonnet",
       "systemPrompt": "... the full system prompt from the template ..."
     },

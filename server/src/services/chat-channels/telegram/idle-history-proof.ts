@@ -18,8 +18,8 @@ export function completedTelegramAction(a: string): string {
     OR (${a}.kind IN ('telegram_card_control', 'telegram_reply_question', 'telegram_reply_prompt')
       AND ${a}.status IN ('processed', 'expired'))
     OR (${a}.kind = 'telegram_reply_question_dedupe' AND ${a}.status = 'processed')
-    OR (${a}.kind = 'telegram_draft' AND (
+    OR (${a}.kind = 'telegram_publication_draft' AND (
       (${a}.status = 'processed' AND ${a}.result->>'phase' = 'published' AND length(${a}.result->>'providerMessageId') > 0)
-      OR (${a}.status = 'cancelled' AND (${a}.result->>'phase' = 'stopped'
-        OR ${a}.result->>'code' = 'telegram_draft_presentation_stopped'))))`;
+      OR (${a}.status = 'cancelled' AND (${a}.result->>'phase' IN ('stopped', 'aborted')
+        OR ${a}.result->>'code' IN ('telegram_draft_presentation_stopped', 'telegram_draft_attempt_aborted')))))`;
 }

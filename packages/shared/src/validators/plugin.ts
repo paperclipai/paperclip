@@ -33,6 +33,7 @@ import { CONNECTABLE_APP_DEFINITIONS } from "../app-definitions.js";
 import { PLUGIN_APP_SLUG_MAX_LENGTH, pluginAppSlug } from "../plugin-apps.js";
 import { jsonSchemaSchema } from "./json-schema.js";
 import { externalObjectProviderKeySchema, externalObjectTypeSchema } from "./external-object.js";
+import { aiProviderPluginDescriptorSchema } from "../ai-provider-plugin.js";
 
 // ---------------------------------------------------------------------------
 // JSON Schema placeholder – a permissive validator for JSON Schema objects
@@ -174,6 +175,7 @@ export const pluginEnvironmentDriverDeclarationSchema = z.object({
   freshWorkspaceVersion: z.literal(1).optional(),
   creationOperationVersion: z.literal(1).optional(),
   warmTaskVersion: z.literal(1).optional(),
+  warmAdapters: z.array(z.string().regex(/^[a-z0-9][a-z0-9_:-]{0,63}$/)).max(64).optional(),
   sessionHandoffVersion: z.literal(1).optional(),
   protectedEnvironmentKeys: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/)).max(64).optional(),
   driverKey: z.string().min(1).regex(
@@ -204,6 +206,18 @@ export const pluginEnvironmentDriverDeclarationSchema = z.object({
   supportsSetupTokenLogin: z.boolean().optional(),
   configSchema: jsonSchemaSchema,
 }).strict().superRefine((driver, ctx) => {
+  if (driver.warmAdapters) {
+    if (new Set(driver.warmAdapters).size !== driver.warmAdapters.length) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Warm adapters must be unique", path: ["warmAdapters"] });
+    }
+    const unsupported = driver.supportedAdapters ? driver.warmAdapters.filter((adapter) => !driver.supportedAdapters!.includes(adapter)) : [];
+    if (unsupported.length > 0) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Warm adapters must be listed in supportedAdapters (${unsupported.join(", ")})`, path: ["warmAdapters"] });
+    }
+    if (driver.supportsTasks !== true || driver.warmTaskVersion !== 1) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Only a Runner task environment driver with warmTaskVersion 1 declares warm adapters", path: ["warmAdapters"] });
+    }
+  }
   if (driver.supportedAdapters) {
     const adapters = driver.supportedAdapters;
     if (new Set(adapters).size !== adapters.length) {
@@ -415,16 +429,33 @@ export const pluginUiSlotDeclarationSchema = z.object({
     closePath: taskSidePanelPathSchema.optional(),
     activation: z.object({ namespace: runtimeActivityIdentifierSchema, activityKey: runtimeActivityIdentifierSchema }).strict().optional(),
   }).strict().optional(),
+  chatEmbed: z.object({
+    availabilityPath: taskSidePanelPathSchema,
+    closePath: taskSidePanelPathSchema.optional(),
+    activation: z.object({ namespace: runtimeActivityIdentifierSchema, activityKey: runtimeActivityIdentifierSchema }).strict(),
+    preferInline: z.boolean().optional(),
+  }).strict().optional(),
   routePath: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, {
     message: "routePath must be a lowercase single-segment slug (letters, numbers, hyphens)",
   }).optional(),
   order: z.number().int().optional(),
+  mountScope: z.enum(["shell", "session"]).optional(),
 }).superRefine((value, ctx) => {
+  if (value.mountScope && value.type !== "appShellOverlay") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "mountScope is only supported for appShellOverlay slots",
+      path: ["mountScope"],
+    });
+  }
   if (value.agentEnvironmentDriver && (value.type !== "detailTab" || value.entityTypes?.length !== 1 || value.entityTypes[0] !== "agent")) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: "agentEnvironmentDriver requires an agent-only detailTab", path: ["agentEnvironmentDriver"] });
   }
   if (value.taskSidePanel && (value.type !== "detailTab" || !value.entityTypes?.includes("agent"))) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: "taskSidePanel requires an agent detailTab", path: ["taskSidePanel"] });
+  }
+  if (value.chatEmbed && (value.type !== "detailTab" || !value.entityTypes?.includes("agent"))) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "chatEmbed requires an agent detailTab", path: ["chatEmbed"] });
   }
   // context-sensitive slots require explicit entity targeting.
   const entityScopedTypes = ["detailTab", "taskDetailView", "contextMenuItem", "commentAnnotation", "commentContextMenuItem", "projectSidebarItem"];
@@ -841,6 +872,7 @@ export const pluginManifestV1Schema = z.object({
   }).strict().optional(),
   resourceLifecycle: z.array(z.enum(["agent", "project", "agent_runtime"])).min(1).max(3).optional(),
   aiConnectionRouter: z.object({ name: z.string().trim().min(1).max(100), description: z.string().trim().min(1).max(500) }).strict().optional(),
+  aiProvider: aiProviderPluginDescriptorSchema.optional(),
   entrypoints: z.object({
     worker: z.string().min(1),
     ui: z.string().min(1).optional(),
@@ -917,6 +949,9 @@ export const pluginManifestV1Schema = z.object({
   if (manifest.aiConnectionRouter && !manifest.capabilities.includes("ai.connections.route")) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: "ai.connections.route is required for aiConnectionRouter", path: ["capabilities"] });
   }
+  if (manifest.aiProvider && !manifest.capabilities.includes("ai.providers.provide")) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "ai.providers.provide is required for aiProvider", path: ["capabilities"] });
+  }
 
   // Connector types require connectors.provide. A plugin app only adds a
   // connector type to the Connectors catalog; tool access still comes from
@@ -933,7 +968,7 @@ export const pluginManifestV1Schema = z.object({
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Duplicate app slug "${app.slug}"`, path: ["apps", index, "slug"] });
     }
     appSlugs.add(app.slug);
-    for (const field of ["plugin", "aiConnectionRouter", "experimentalFeatureKey", "availability"] as const) {
+    for (const field of ["plugin", "aiConnectionRouter", "aiProvider", "experimentalFeatureKey", "availability"] as const) {
       if (app[field] !== undefined) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Plugin apps cannot set ${field}; the host derives it`, path: ["apps", index, field] });
       }
@@ -1071,14 +1106,16 @@ export const pluginManifestV1Schema = z.object({
   }
 
   for (const [index, slot] of (manifest.ui?.slots ?? []).entries()) {
-    if (!slot.taskSidePanel) continue;
-    const required = [{ name: "availability", path: slot.taskSidePanel.availabilityPath, method: "GET" }];
-    if (slot.taskSidePanel.closePath) required.push({ name: "close", path: slot.taskSidePanel.closePath, method: "POST" });
-    for (const { name, path, method } of required) {
-      const route = manifest.apiRoutes?.find(route => route.path === path && route.method === method);
-      if (!route || route.auth !== "board" || route.transport
-        || route.companyResolution?.from !== "agent" || route.companyResolution.param !== "entityId") {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, message: `taskSidePanel ${name} requires a declared board ${method} route scoped to agent :entityId`, path: ["ui", "slots", index, "taskSidePanel"] });
+    for (const [field, surface] of [["taskSidePanel", slot.taskSidePanel], ["chatEmbed", slot.chatEmbed]] as const) {
+      if (!surface) continue;
+      const required = [{ name: "availability", path: surface.availabilityPath, method: "GET" }];
+      if (surface.closePath) required.push({ name: "close", path: surface.closePath, method: "POST" });
+      for (const { name, path, method } of required) {
+        const route = manifest.apiRoutes?.find(route => route.path === path && route.method === method);
+        if (!route || route.auth !== "board" || route.transport
+          || route.companyResolution?.from !== "agent" || route.companyResolution.param !== "entityId") {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, message: `${field} ${name} requires a declared board ${method} route scoped to agent :entityId`, path: ["ui", "slots", index, field] });
+        }
       }
     }
   }

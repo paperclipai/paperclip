@@ -32,7 +32,7 @@ describe("qualified ACPX profiles", () => {
   it("binds Codex ACP to the CLI runtime it launches", () => {
     expect(QUALIFIED_ACPX_PROFILES.codex).toMatchObject({
       agentRuntimePackage: "@openai/codex",
-      agentRuntimeVersion: "0.170.0",
+      agentRuntimeVersion: "0.177.4",
     });
   });
 

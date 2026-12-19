@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql as sqlTag } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { enableReattachPhase, joinReattachPhase, resetReattachPhaseForTests, settleReattachRun } from "../services/heartbeat/run-admission.js";
 import {
   activityLog, agents, agentTaskSessions, agentWakeupRequests, approvals, companies, createDb, heartbeatRuns, issueApprovals,
@@ -9,6 +9,7 @@ import {
 import { recoveryService } from "../services/recovery/service.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION, ASSIGNED_WORK_REPAIRS_PER_MINUTE } from "../services/recovery/assigned-work-sweep.js";
+import { automaticFollowUpPacing, createAutomaticFollowUpPacing } from "../services/recovery/automatic-follow-up-pacing.js";
 import { CONTINUATION_CAP } from "../services/recovery/assigned-work-invariant.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
@@ -31,6 +32,8 @@ describePostgres("assigned-work invariant sweep", () => {
     temporary = await startRecoveryPostgres("assigned-work-invariant-");
     db = createDb(temporary.connectionString);
   }, 240_000);
+
+  beforeEach(() => automaticFollowUpPacing(db).clear());
 
   afterAll(async () => {
     await db?.$client.end({ timeout: 0 });
@@ -472,6 +475,25 @@ describePostgres("assigned-work invariant sweep", () => {
     expect(await sweep.checkIssue({ companyId: f.companyId, issueId: governed }))
       .toMatchObject({ outcome: "ok", verdict: { clause: "waiting", reason: "question" } });
     expect(queue.calls.map(call => call.issueId)).toEqual([ordinary]);
+  }, 60_000);
+
+  it("repairs checked at the same moment share the last free start, and a repair that does not start gives it back", async () => {
+    const f = await seedCompany();
+    const [first, second, held] = [await f.issue(), await f.issue(), await f.issue()];
+    for (const issueId of [first, second, held]) await f.run(issueId);
+    const queue = wakeQueue();
+    const at = new Date();
+    const pacing = createAutomaticFollowUpPacing();
+    for (let used = 1; used < ASSIGNED_WORK_REPAIRS_PER_MINUTE; used += 1) pacing.record(at);
+    const sweep = assignedWorkSweep(db, { pacing, now: () => at, enqueueWakeup: queue.enqueueWakeup });
+    const failing = vi.spyOn(db, "transaction").mockRejectedValueOnce(new Error("Claim unavailable"));
+    await expect(sweep.checkIssue({ companyId: f.companyId, issueId: held })).rejects.toThrow("Claim unavailable");
+    failing.mockRestore();
+    expect(pacing.heldUntil(at)).toBeNull();
+
+    const outcomes = await Promise.all([first, second].map(issueId => sweep.checkIssue({ companyId: f.companyId, issueId })));
+    expect(outcomes.map(result => result?.outcome).sort()).toEqual(["deferred_rate_limit", "repaired"]);
+    expect(queue.calls).toHaveLength(1);
   }, 60_000);
 
   it("two servers sweeping the same violation at once create one wake", async () => {
@@ -1460,6 +1482,121 @@ describePostgres("assigned-work invariant sweep", () => {
       });
       expect(escalated.continuationRequeued).toBe(0);
       expect(escalated.escalated).toBe(1);
+    }, 60_000);
+  });
+
+  describe("assignedWorkSweep leaves succeeded legacy runs to bounded legacy continuation (#26126)", () => {
+    it("does not enqueue unbounded issue_continuation_needed wakes for in_progress or todo issues after a succeeded legacy run by the same assignee", async () => {
+      const f = await seedCompany();
+      const staleAt = new Date(Date.now() - 20 * 60_000);
+      const inProgressIssueId = await f.issue({
+        status: "in_progress",
+        checkoutRunId: null,
+        executionRunId: null,
+        updatedAt: staleAt,
+      });
+      await f.run(inProgressIssueId, {
+        runtimeMode: "legacy",
+        status: "succeeded",
+        errorCode: null,
+        livenessState: null,
+        createdAt: staleAt,
+        startedAt: staleAt,
+        finishedAt: staleAt,
+        updatedAt: staleAt,
+        contextSnapshot: { issueId: inProgressIssueId, taskId: inProgressIssueId },
+      });
+
+      const todoIssueId = await f.issue({
+        status: "todo",
+        checkoutRunId: null,
+        executionRunId: null,
+        updatedAt: staleAt,
+      });
+      await f.run(todoIssueId, {
+        runtimeMode: "legacy",
+        status: "succeeded",
+        errorCode: null,
+        livenessState: null,
+        createdAt: staleAt,
+        startedAt: staleAt,
+        finishedAt: staleAt,
+        updatedAt: staleAt,
+        contextSnapshot: { issueId: todoIssueId, taskId: todoIssueId },
+      });
+
+      const queue = wakeQueue();
+      const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup });
+
+      const inProgressCheck = await recovery.assignedWork.checkIssue({
+        companyId: f.companyId,
+        issueId: inProgressIssueId,
+      });
+      expect(inProgressCheck).toMatchObject({
+        outcome: "left_to_hold_owner",
+        retryAt: null,
+        verdict: { kind: "violation", reason: "no_pending_path" },
+      });
+
+      const todoCheck = await recovery.assignedWork.checkIssue({
+        companyId: f.companyId,
+        issueId: todoIssueId,
+      });
+      expect(todoCheck).toMatchObject({
+        outcome: "left_to_hold_owner",
+        retryAt: null,
+        verdict: { kind: "violation", reason: "no_pending_path" },
+      });
+      expect(queue.calls).toHaveLength(0);
+    }, 60_000);
+
+    it("still repairs an in_progress issue after a succeeded legacy run when reassigned to a different agent", async () => {
+      const f = await seedCompany();
+      const staleAt = new Date(Date.now() - 20 * 60_000);
+      const [newAgent] = await db.insert(agents).values({
+        companyId: f.companyId,
+        name: "New Assignee",
+        role: "engineer",
+        status: "idle",
+        adapterType: "claude_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+      }).returning();
+
+      const issueId = await f.issue({
+        status: "in_progress",
+        assigneeAgentId: newAgent!.id,
+        checkoutRunId: null,
+        executionRunId: null,
+        updatedAt: staleAt,
+      });
+      // Latest succeeded run belongs to the previous assignee (f.agentId).
+      await f.run(issueId, {
+        agentId: f.agentId,
+        runtimeMode: "legacy",
+        status: "succeeded",
+        errorCode: null,
+        livenessState: null,
+        createdAt: staleAt,
+        startedAt: staleAt,
+        finishedAt: staleAt,
+        updatedAt: staleAt,
+        contextSnapshot: { issueId, taskId: issueId },
+      });
+
+      const queue = wakeQueue();
+      const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup });
+      const check = await recovery.assignedWork.checkIssue({
+        companyId: f.companyId,
+        issueId,
+      });
+      expect(check).toMatchObject({
+        outcome: "repaired",
+        verdict: { kind: "violation", reason: "no_pending_path" },
+      });
+      expect(queue.calls).toEqual([
+        { agentId: newAgent!.id, issueId, source: "issue.assigned_work_invariant" },
+      ]);
     }, 60_000);
   });
 });

@@ -2,13 +2,15 @@ import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import type { Agent } from "@paperclipai/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, api, detachInflightGets } from "@/api/client";
+import { sidebarBadgesJoinsQueryKey } from "@/api/sidebarBadges";
 import { bindAccount } from "./account-scope";
 import { hasUnverifiedSession, markCachedSession } from "./cached-session";
 import { queryKeys } from "./queryKeys";
+import { applyLiveEventFreeQueryDefaults, LIVE_EVENT_FREE_STALE_TIME_MS } from "./live-reconcile";
 import { mineRevealSourcesQueryKey } from "./inbox-mine-reveal-sources";
 import { readComposerRunSettings } from "../components/task-chat/composer-run-settings";
 import { agentConnection, agentDefaultModel } from "./bulk-agent-settings";
-import { clearPersistedQueryCache, persistedQueryScope, QUERY_CACHE_ACTIVE, QUERY_CACHE_CLEARED, QUERY_CACHE_MAX_AGE, QUERY_CACHE_PREFIX, revokeSavedReads, startPersistedQueryCache } from "./persisted-query-cache";
+import { clearPersistedQueryCache, persistedQueryScope, QUERY_CACHE_ACTIVE, QUERY_CACHE_CLEARED, QUERY_CACHE_MAX_AGE, QUERY_CACHE_PREFIX, QUERY_CACHE_WRITE_BYTES_PER_SECOND, revokeSavedReads, startPersistedQueryCache } from "./persisted-query-cache";
 
 const auth = vi.hoisted(() => ({ getSession: vi.fn() }));
 vi.mock("@/api/auth", () => ({ authApi: auth }));
@@ -52,6 +54,59 @@ describe("persisted read cache", () => {
     expect(restored.client.getQueryData(key)).toEqual(result);
     expect(restored.client.getQueryData(absentKey)).toEqual({ preview: null, maxAgeMs: 60_000 });
     expect(restored.client.getQueryState(key)).toMatchObject({ dataUpdatedAt: updatedAt, isInvalidated: false });
+  });
+
+  it("keeps fresh live-event-free reads valid on warm restore while invalidating stale, explicitly invalidated, and live-domain reads", async () => {
+    vi.useFakeTimers();
+    let now = Date.now();
+    const first = setup(undefined, () => now);
+    seed(first.client);
+    const liveEventFreeEntries: Array<[readonly unknown[], unknown]> = [
+      [queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true }],
+      [queryKeys.instance.generalSettings, { censorUsernameInLogs: false }],
+      [queryKeys.plugins.uiContributions, [{ pluginId: "p1", displayName: "Ext" }]],
+      [queryKeys.workspacePreferences.mine("alice"), { userId: "alice", coordinatorWorkspaceEnabled: true }],
+      [queryKeys.sidebarPreferences.companyOrder("alice"), ["company-one"]],
+    ];
+    for (const [key, value] of liveEventFreeEntries) {
+      first.client.setQueryData(key, value, { updatedAt: now });
+    }
+    await first.client.invalidateQueries({ queryKey: queryKeys.instance.generalSettings, refetchType: "none" });
+    first.handle.flush();
+
+    now += 30_000;
+    const warmClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    applyLiveEventFreeQueryDefaults(warmClient);
+    setup(first.storage, () => now, warmClient);
+
+    for (const [key] of liveEventFreeEntries) {
+      const expectedInvalidated = key === queryKeys.instance.generalSettings;
+      expect(warmClient.getQueryState(key)?.isInvalidated, JSON.stringify(key)).toBe(expectedInvalidated);
+    }
+    expect(warmClient.getQueryState(queryKeys.auth.session)?.isInvalidated).toBe(true);
+    expect(warmClient.getQueryState(queryKeys.companies.list("alice"))?.isInvalidated).toBe(true);
+    expect(warmClient.getQueryState([...queryKeys.issues.detail("task-one"), "core"])?.isInvalidated).toBe(true);
+
+    const fetchExperimental = vi.fn().mockResolvedValue({ enableIsolatedWorkspaces: false });
+    const observer = new QueryObserver(warmClient, {
+      queryKey: queryKeys.instance.experimentalSettings,
+      queryFn: fetchExperimental,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    try {
+      await Promise.resolve();
+      expect(fetchExperimental).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+    }
+
+    now += LIVE_EVENT_FREE_STALE_TIME_MS;
+    const staleClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    applyLiveEventFreeQueryDefaults(staleClient);
+    setup(first.storage, () => now, staleClient);
+    for (const [key] of liveEventFreeEntries) {
+      expect(staleClient.getQueryState(key)?.isInvalidated, JSON.stringify(key)).toBe(true);
+    }
   });
 
   it("persists PR reads only for the active viewer and an accessible company", () => {
@@ -331,7 +386,9 @@ describe("persisted read cache", () => {
         write(QUERY_CACHE_ACTIVE, "bob");
       }
     });
+    first.client.setQueryData(queryKeys.health, { status: "ok", deploymentMode: "local_trusted" });
     first.handle.flush();
+    expect(published).toBe(true);
     expect(first.storage.getItem(bobKey)).toBe(bobRecord);
     expect(first.storage.getItem(QUERY_CACHE_ACTIVE)).toBe("bob");
     expect(first.client.getQueryData(queryKeys.auth.session)).toBeNull();
@@ -716,5 +773,126 @@ describe("persisted read cache", () => {
     events.dispatchEvent(Object.assign(new Event("storage"), { key: QUERY_CACHE_CLEARED, newValue: token }));
     expect(first.storage.getItem(QUERY_CACHE_ACTIVE)).toBe("bob");
     expect(first.storage.getItem(`${QUERY_CACHE_PREFIX}bob:root`)).toContain('"bob"');
+  });
+});
+
+describe("persisted read cache write rate", () => {
+  const rootRecord = `${QUERY_CACHE_PREFIX}alice:root`;
+  const companyRecord = `${QUERY_CACHE_PREFIX}alice:company-one`;
+  const taskKey = [...queryKeys.issues.detail("task-one"), "core"];
+  const largeBody = "x".repeat(500_000);
+  function busyTab(page?: EventTarget & { visibilityState: DocumentVisibilityState }) {
+    const storage = new MemoryStorage();
+    const saves: string[] = [];
+    const setItem = storage.setItem.bind(storage);
+    storage.setItem = (key: string, value: string) => { if (key.startsWith(QUERY_CACHE_PREFIX)) saves.push(value); setItem(key, value); };
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const events = Object.assign(new EventTarget(), page ? { document: page } : {});
+    const handle = startPersistedQueryCache(client, { storage, buildId: "build-one", eventTarget: events as unknown as Window });
+    handles.push(() => { handle.dispose(); client.clear(); });
+    seed(client);
+    return { client, storage, saves, events };
+  }
+  const update = (client: QueryClient, title: string, body = "") => client.setQueryData(taskKey, { id: "task-one", companyId: "company-one", title, body });
+  const saved = (storage: MemoryStorage) => [...storage.values.values()].join(" ");
+  const bytes = (saves: string[]) => saves.reduce((total, value) => total + value.length, 0);
+  const visiblePage = () => Object.assign(new EventTarget(), { visibilityState: "visible" as DocumentVisibilityState });
+
+  it("limits the bytes a busy tab writes and keeps the latest reads", async () => {
+    vi.useFakeTimers();
+    const tab = busyTab();
+    for (let i = 0; i < 240; i += 1) { update(tab.client, `Run ${i}`, largeBody); await vi.advanceTimersByTimeAsync(250); }
+    expect(bytes(tab.saves)).toBeLessThanOrEqual(QUERY_CACHE_WRITE_BYTES_PER_SECOND * 60 + largeBody.length * 2);
+    expect(tab.saves.length).toBeLessThanOrEqual(14);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(saved(tab.storage)).toContain("Run 239");
+  });
+
+  it("saves small reads soon after each change", async () => {
+    vi.useFakeTimers();
+    const tab = busyTab();
+    await vi.advanceTimersByTimeAsync(250);
+    update(tab.client, "First edit");
+    await vi.advanceTimersByTimeAsync(300);
+    expect(saved(tab.storage)).toContain("First edit");
+    update(tab.client, "Second edit");
+    await vi.advanceTimersByTimeAsync(300);
+    expect(saved(tab.storage)).toContain("Second edit");
+  });
+
+  it("does not rewrite records whose reads did not change", async () => {
+    vi.useFakeTimers();
+    const tab = busyTab();
+    await vi.advanceTimersByTimeAsync(250);
+    const count = tab.saves.length;
+    expect(count).toBeGreaterThan(0);
+    for (let i = 0; i < 20; i += 1) { tab.client.setQueryData(["unsaved-scratch"], i); await vi.advanceTimersByTimeAsync(250); }
+    expect(tab.saves).toHaveLength(count);
+    expect(saved(tab.storage)).not.toContain("unsaved-scratch");
+  });
+
+  it("saves a hidden tab once as it hides, not while hidden, and again once visible", async () => {
+    vi.useFakeTimers();
+    const page = visiblePage();
+    const tab = busyTab(page);
+    await vi.advanceTimersByTimeAsync(250);
+    const initial = tab.saves.length;
+    update(tab.client, "Before hiding");
+    page.visibilityState = "hidden";
+    page.dispatchEvent(new Event("visibilitychange"));
+    expect(saved(tab.storage)).toContain("Before hiding");
+    const hidden = tab.saves.length;
+    expect(hidden).toBeGreaterThan(initial);
+    for (let i = 0; i < 240; i += 1) { update(tab.client, `Hidden ${i}`); await vi.advanceTimersByTimeAsync(250); }
+    expect(tab.saves).toHaveLength(hidden);
+    page.visibilityState = "visible";
+    page.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(250);
+    expect(tab.saves.length).toBeGreaterThan(hidden);
+    expect(saved(tab.storage)).toContain("Hidden 239");
+  });
+
+  it("saves at once on pagehide while a large save is still spacing out writes", async () => {
+    vi.useFakeTimers();
+    const tab = busyTab(visiblePage());
+    update(tab.client, "Large", largeBody);
+    await vi.advanceTimersByTimeAsync(250);
+    const count = tab.saves.length;
+    update(tab.client, "Closing", largeBody);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(tab.saves).toHaveLength(count);
+    tab.events.dispatchEvent(new Event("pagehide"));
+    expect(tab.saves.length).toBeGreaterThan(count);
+    expect(saved(tab.storage)).toContain("Closing");
+  });
+
+  it.each(["visible", "hidden"] as const)("removes a lost company's saved reads at once from a %s tab", async visibility => {
+    vi.useFakeTimers();
+    const page = visiblePage();
+    const tab = busyTab(page);
+    update(tab.client, "Private", largeBody);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(tab.storage.getItem(companyRecord)).toContain("Private");
+    page.visibilityState = visibility;
+    if (visibility === "hidden") page.dispatchEvent(new Event("visibilitychange"));
+    tab.client.setQueryData(queryKeys.companies.list("alice"), { companies: [], unauthorized: false });
+    expect(tab.storage.getItem(companyRecord)).toBeNull();
+    expect(tab.storage.getItem(rootRecord)).toContain('"companies":[]');
+  });
+
+  it("persists and restores joins-scoped sidebar badges only for accessible companies", () => {
+    const first = setup();
+    seed(first.client);
+    const joinsKey = sidebarBadgesJoinsQueryKey("company-one");
+    const joinsValue = { inbox: 2, approvals: 0, failedRuns: 0, joinRequests: 2, unreadIssueIds: [] };
+    expect(persistedQueryScope(joinsKey, joinsValue, "alice", ["company-one"])).toBe("company-one");
+    expect(persistedQueryScope(sidebarBadgesJoinsQueryKey("other-company"), joinsValue, "alice", ["company-one"])).toBeUndefined();
+    expect(persistedQueryScope(["sidebar-badges", "company-one", "unknown"], joinsValue, "alice", ["company-one"])).toBeUndefined();
+
+    first.client.setQueryData(joinsKey, joinsValue);
+    first.handle.flush();
+
+    const restored = setup(first.storage);
+    expect(restored.client.getQueryData(joinsKey)).toEqual(joinsValue);
   });
 });

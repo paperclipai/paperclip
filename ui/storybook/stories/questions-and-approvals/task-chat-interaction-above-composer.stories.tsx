@@ -1,14 +1,16 @@
 import { useState, type CSSProperties } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, userEvent, within } from "storybook/test";
-import type { IssueThreadInteraction, IssueWorkMode } from "@paperclipai/shared";
+import { ONBOARDING_WELCOME_CHOICE_KEY_PREFIX, type IssueThreadInteraction, type IssueWorkMode } from "@paperclipai/shared";
 import { ChevronLeft, Ellipsis } from "lucide-react";
 import { MobileBottomNav } from "@/components/MobileBottomNav";
 import { TaskChatComposer } from "@/components/task-chat/TaskChatComposer";
 import { TaskChatComposerDock } from "@/components/task-chat/TaskChatComposerDock";
 import { TaskChatInteractionCard } from "@/components/task-chat/TaskChatInteractionCard";
 import { TaskChatProtocolCard } from "@/components/task-chat/TaskChatProtocolCard";
-import type { TaskChatRuntimeRequestItem } from "@/components/task-chat/task-chat-model";
+import { TaskChatThreadView } from "@/components/task-chat/TaskChatThreadView";
+import type { TaskChatItem, TaskChatRuntimeRequestItem } from "@/components/task-chat/task-chat-model";
+import { useMobileNavVisibility } from "@/hooks/useMobileNavVisibility";
 import {
   genericPendingRequestConfirmationInteraction,
   pendingAskUserQuestionsInteraction,
@@ -168,6 +170,22 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const AskUserQuestions: Story = {};
+export const OnboardingStartingPoint: Story = {
+  args: {
+    interaction: {
+      ...pendingAskUserQuestionsInteraction,
+      id: "interaction-onboarding-starting-point",
+      idempotencyKey: `${ONBOARDING_WELCOME_CHOICE_KEY_PREFIX}${pendingAskUserQuestionsInteraction.issueId}`,
+      title: "Choose a starting point",
+    },
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const interview = canvas.getByRole("radio", { name: "Interview me about my goals Recommended" });
+    await expect(within(interview).getByText("Recommended", { exact: true })).toBeVisible();
+    await expect(canvas.getAllByText("Recommended", { exact: true })).toHaveLength(1);
+  },
+};
 export const AskUserQuestionsAndSend: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
@@ -310,4 +328,100 @@ export const PendingRequestMarkdownSummary: Story = {
     await expect(row).toHaveTextContent("The creative-brief document is saved on this task. It covers: Brand voice and audience:");
     await expect(row.textContent).not.toMatch(/[`*]/);
   },
+};
+
+const longThreadItems: TaskChatItem[] = [
+  { id: "scrub-1", kind: "message", author: "agent", authorName: "Mayer", text: "### Stage 1 — Positioning summary\n\n- **Option A:** Multi-harness access directly inside Slack.\n- **Option B:** Governed approvals in channel threads.\n- **Option C:** Every agent lives in Slack as a team member." },
+  { id: "scrub-2", kind: "message", author: "human", text: "Let's lead with Option A as primary and weave Option C into Waves 2 and 3. Tier 1 marquee launch." },
+  { id: "scrub-3", kind: "message", author: "agent", authorName: "Mayer", text: "### Stage 2 — Locked Messaging Brief & Tier 1 Campaign Plan\n\n#### Wave 1 — Launch Day\n- Hero 90s launch film showing multi-harness collaboration in `#product-launch`.\n- Blog post and changelog announcement.\n- Three interactive thread GIFs (handoff, approval card, background progress).\n- Social pack: X thread, LinkedIn clip, Discord release note, newsletter.\n\n#### Wave 2 — Day +3\n- Deep-dive video on setting up specialized channel bots.\n- Customer spotlight walkthrough.\n- Four one-click Slack team templates.\n\n#### Wave 3 — Day +7\n- Technical architecture post on syncing Slack threads with issue state and budgets.\n- Enterprise security one-pager.\n\nReview the Wave 1 scope above and confirm below when you want me to start Stage 3 media production." },
+];
+
+function ScrollScrubThreadStory({ interaction, mobile = false }: { interaction: IssueThreadInteraction; mobile?: boolean }) {
+  const [workMode, setWorkMode] = useState<IssueWorkMode>("standard");
+  const [open, setOpen] = useState(true);
+  const navVisible = useMobileNavVisibility(mobile, "/PAPER/issues/PAPER-104");
+  const composer = (
+    <TaskChatComposer
+      onAdd={async () => {}}
+      workMode={workMode}
+      onWorkModeChange={setWorkMode}
+      enableReassign
+      currentAssigneeValue="agent:codex"
+      reassignOptions={assignees}
+      agentMap={agentMap}
+      mobile={mobile}
+      takeover={open ? {
+        id: interaction.id,
+        label: interaction.title ?? "Pending input",
+        pendingCount: 1,
+        content: (
+          <TaskChatInteractionCard
+            item={{ id: `interaction:${interaction.id}`, kind: "interaction", interaction }}
+            presentation="takeover"
+            agentMap={storybookAgentMap}
+            currentUserId={issueThreadInteractionFixtureMeta.currentUserId}
+            onAcceptInteraction={async () => setOpen(false)}
+            onRejectInteraction={async () => setOpen(false)}
+            onSubmitInteractionAnswers={async () => setOpen(false)}
+            onSubmitInteractionVerdicts={async () => setOpen(false)}
+          />
+        ),
+        onDismiss: () => setOpen(false),
+        onSkip: () => setOpen(false),
+        inlineSkip: interaction.kind === "ask_user_questions",
+        hideSkip: interaction.kind !== "ask_user_questions",
+      } : null}
+    />
+  );
+
+  if (mobile) {
+    return (
+      <div data-mobile="true" className="paperclip-app-shell flex h-dvh flex-col overflow-x-clip bg-background text-foreground">
+        <header className="flex h-12 shrink-0 items-center gap-3 border-b border-border/70 px-4 text-sm">
+          <ChevronLeft className="size-4 text-muted-foreground" aria-hidden />
+          <span className="min-w-0 flex-1 truncate font-medium">PAPER-104 · Launch Slack in Paperclip</span>
+          <Ellipsis className="size-4 text-muted-foreground" aria-hidden />
+        </header>
+        <main
+          id="main-content"
+          data-mobile-nav={navVisible ? "visible" : "hidden"}
+          style={{ "--tc-composer-bottom": navVisible ? "var(--tc-composer-visible-nav-offset)" : "var(--tc-composer-hidden-nav-offset)" } as CSSProperties}
+          className="flex min-h-0 flex-1 flex-col pb-(--tc-composer-visible-nav-offset)"
+        >
+          <div data-task-chat-shell="" className="flex min-h-0 flex-1 flex-col">
+            <div data-testid="task-chat-thread" className="relative flex min-h-0 flex-1 flex-col">
+              <TaskChatThreadView items={longThreadItems} />
+              <TaskChatComposerDock mobile streamlined={false}>{composer}</TaskChatComposerDock>
+            </div>
+          </div>
+        </main>
+        <MobileBottomNav visible={navVisible} />
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex h-dvh flex-col bg-background text-foreground">
+      <header className="flex h-11 shrink-0 items-center justify-between border-b border-border/70 px-4 text-xs">
+        <span className="font-medium">TASKS · Launch Slack in Paperclip</span>
+        <span className="font-mono text-muted-foreground">PAPER-104</span>
+      </header>
+      <div data-testid="task-chat-thread" className="relative flex min-h-0 flex-1 flex-col" style={{ "--tc-shell-max-w": "48rem" } as CSSProperties}>
+        <TaskChatThreadView items={longThreadItems} />
+        <TaskChatComposerDock mobile={false} streamlined={false}>{composer}</TaskChatComposerDock>
+      </div>
+    </div>
+  );
+}
+
+/** Scrolling up through the thread continuously scrubs a large takeover card into a 1-line bar. */
+export const ScrollScrubInThread: Story = {
+  render: ({ interaction }) => <ScrollScrubThreadStory interaction={interaction} />,
+};
+
+/** Mobile thread with scroll-scrubbed takeover card and touch passthrough. */
+export const MobileScrollScrubInThread: Story = {
+  args: { interaction: mobileDetailedQuestionInteraction, mobile: true },
+  globals: { viewport: { value: "mobile1", isRotated: false } },
+  render: ({ interaction }) => <ScrollScrubThreadStory interaction={interaction} mobile />,
 };

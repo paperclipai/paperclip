@@ -131,6 +131,13 @@ describe("company routes", () => {
     expect(toCompanyRelativePath("/PAP/records/aeo/competitors")).toBe("/records/aeo/competitors");
   });
 
+  it("treats /requirements detail routes as board routes that need a company prefix", () => {
+    expect(isBoardPathWithoutPrefix("/requirements/req-1")).toBe(true);
+    expect(extractCompanyPrefixFromPath("/requirements/req-1")).toBeNull();
+    expect(applyCompanyPrefix("/requirements/req-1", "PAP")).toBe("/PAP/requirements/req-1");
+    expect(toCompanyRelativePath("/PAP/requirements/req-1")).toBe("/requirements/req-1");
+  });
+
   it("treats /tools routes as board routes that need a company prefix", () => {
     expect(isBoardPathWithoutPrefix("/tools")).toBe(true);
     expect(isBoardPathWithoutPrefix("/tools/runtime")).toBe(true);

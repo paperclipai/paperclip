@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "slug": "htmlcss-to-image",
+  "name": "HTML/CSS to Image",
+  "description": "Render HTML/CSS markup or webpages into PNG images, manage reusable templates, check render usage, and delete rendered images via the HCTI API.",
+  "categories": [
+    "content"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/htmlcss-to-image.png",
+    "darkLogoUrl": "/brands/apps/htmlcss-to-image-dark.png"
+  },
+  "urlPatterns": [
+    "https://htmlcsstoimage.com/*",
+    "https://hcti.io/*"
+  ],
+  "docsUrl": "https://docs.htmlcsstoimage.com/",
+  "agentInstructions": {
+    "id": "htmlcss-to-image-default-v1",
+    "version": 1,
+    "summary": "Guide agents on checking HCTI usage/templates first and rendering HTML/CSS images safely.",
+    "text": "Use HTML/CSS to Image (HCTI) to inspect render usage and saved templates, render HTML/CSS markup or public URLs into hosted images, create templates, and delete images.\n\n- Start with `hcti_get_usage` and `hcti_list_templates` to check remaining monthly render credits and reusable templates before creating new images.\n- Provide either `html` or a public `http://`/`https://` `url` when calling `hcti_create_image`.\n- If `hcti_create_image` or `hcti_create_template` fails or times out, call `hcti_get_usage` or `hcti_list_templates` before retrying to avoid duplicate renders or templates."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Use User ID and API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect HCTI using your User ID and vaulted API key from the HTML/CSS to Image Dashboard.",
+      "defaults": {
+        "serverUrl": "https://hcti.io/v1"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "HCTI API Key",
+          "type": "password",
+          "secret": true,
+          "required": true,
+          "placeholder": "Paste your HCTI API key",
+          "helperMd": "Copy your API key from the HTML/CSS to Image Dashboard. Paperclip stores it in the vault and authenticates using HTTP Basic Auth with your User ID."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "tenantFields": [
+        {
+          "key": "userId",
+          "label": "HCTI User ID",
+          "type": "text",
+          "required": true,
+          "placeholder": "e.g. 01HXXXXXXXXXXXXXXXXXXXXXXX",
+          "helperMd": "Copy your User ID from the HTML/CSS to Image Dashboard.",
+          "validation": {
+            "pattern": "^[A-Za-z0-9_-]{4,128}$",
+            "maxLength": 128
+          }
+        }
+      ],
+      "guidanceMd": "In HTML/CSS to Image, open your Dashboard, copy both your User ID and API Key, and paste them below.",
+      "riskTier": "S3",
+      "consoleLinks": {
+        "keys": "https://htmlcsstoimage.com/dashboard",
+        "docs": "https://docs.htmlcsstoimage.com/"
+      }
+    }
+  ]
+}

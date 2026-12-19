@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { uiStyle } from "@/lib/ui-refresh";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { QueryKey } from "@tanstack/react-query";
 import type { DocumentRevision } from "@paperclipai/shared";
@@ -40,6 +41,8 @@ export function DocumentDiffModal({
   onOpenChange,
   revisionsQueryKey,
   revisionsQueryFn,
+  initialLeftRevisionNumber,
+  initialRightRevisionNumber,
 }: {
   issueId?: string;
   documentKey: string;
@@ -48,6 +51,8 @@ export function DocumentDiffModal({
   onOpenChange: (open: boolean) => void;
   revisionsQueryKey?: QueryKey;
   revisionsQueryFn?: () => Promise<DocumentRevision[]>;
+  initialLeftRevisionNumber?: number | null;
+  initialRightRevisionNumber?: number | null;
 }) {
   const { data: revisions } = useQuery({
     queryKey: revisionsQueryKey ?? queryKeys.issues.documentRevisions(issueId ?? "", documentKey),
@@ -60,16 +65,27 @@ export function DocumentDiffModal({
     return [...revisions].sort((a, b) => b.revisionNumber - a.revisionNumber);
   }, [revisions]);
 
-  // Default: compare previous (latestRevisionNumber - 1) with current (latestRevisionNumber)
+  // Default: compare previous (latestRevisionNumber - 1) with current (latestRevisionNumber),
+  // or explicit initialLeftRevisionNumber / initialRightRevisionNumber when supplied.
   const [leftRevisionId, setLeftRevisionId] = useState<string | null>(null);
   const [rightRevisionId, setRightRevisionId] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!open) {
+      setLeftRevisionId(null);
+      setRightRevisionId(null);
+    }
+  }, [open, initialLeftRevisionNumber, initialRightRevisionNumber]);
+
+  const targetLeftNumber = initialLeftRevisionNumber ?? latestRevisionNumber - 1;
+  const targetRightNumber = initialRightRevisionNumber ?? latestRevisionNumber;
+
   const effectiveLeftId = leftRevisionId ?? sortedRevisions.find(
-    (r) => r.revisionNumber === latestRevisionNumber - 1,
+    (r) => r.revisionNumber === targetLeftNumber,
   )?.id ?? null;
 
   const effectiveRightId = rightRevisionId ?? sortedRevisions.find(
-    (r) => r.revisionNumber === latestRevisionNumber,
+    (r) => r.revisionNumber === targetRightNumber,
   )?.id ?? null;
 
   const leftRevision = sortedRevisions.find((r) => r.id === effectiveLeftId) ?? null;
@@ -81,8 +97,8 @@ export function DocumentDiffModal({
 
   const lineClassesByKind: Record<DiffRow["kind"], string> = {
     context: "bg-transparent",
-    removed: "bg-red-500/10 text-red-900 dark:text-red-100",
-    added: "bg-green-500/10 text-green-900 dark:text-green-100",
+    removed: uiStyle("bg-red-500/10 text-red-900 dark:text-red-100", "bg-danger-surface text-destructive"),
+    added: uiStyle("bg-green-500/10 text-green-900 dark:text-green-100", "bg-success-surface text-success"),
   };
 
   const markerByKind: Record<DiffRow["kind"], string> = {
@@ -103,7 +119,7 @@ export function DocumentDiffModal({
 
           <div className="flex items-center gap-4 shrink-0">
             <div className="flex items-center gap-2">
-              <Badge variant="outline" className="border-red-500/30 bg-red-500/10 text-(length:--text-nano) uppercase tracking-wider text-red-400">Old</Badge>
+              <Badge variant="outline" className={uiStyle("border-red-500/30 bg-red-500/10 text-(length:--text-nano) uppercase tracking-wider text-red-400", "border-destructive/30 bg-danger-surface text-(length:--text-nano) uppercase tracking-wider text-destructive")}>Old</Badge>
               <Select
                 value={effectiveLeftId ?? ""}
                 onValueChange={(value) => setLeftRevisionId(value)}
@@ -121,7 +137,7 @@ export function DocumentDiffModal({
               </Select>
             </div>
             <div className="flex items-center gap-2">
-              <Badge variant="outline" className="border-green-500/30 bg-green-500/10 text-(length:--text-nano) uppercase tracking-wider text-green-400">New</Badge>
+              <Badge variant="outline" className={uiStyle("border-green-500/30 bg-green-500/10 text-(length:--text-nano) uppercase tracking-wider text-green-400", "border-success/30 bg-success-surface text-(length:--text-nano) uppercase tracking-wider text-success")}>New</Badge>
               <Select
                 value={effectiveRightId ?? ""}
                 onValueChange={(value) => setRightRevisionId(value)}

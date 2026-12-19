@@ -22,6 +22,7 @@ import {
   evaluateEffectivePermissions,
   isUuid,
   loadDatabasePermissionRows,
+  loadDatabasePermissionRowsByDatabaseIds,
   RecordGenerationConflictError,
   RecordPropertiesValidationError,
   type DbOrTx,
@@ -31,6 +32,12 @@ import {
   hydrateCompanyRecordDetailInTx,
   loadActiveColumnsForDatabase,
 } from "./records-hydrate.js";
+import { reconcileDependentsForEntityInTx } from "../coordination/evaluation.js";
+import { loadOneHopRelationsInTx, onRecordPatchedInTx } from "../coordination/index.js";
+import {
+  appendRecordChangeInTx,
+  extractRelationTargetIdsByColId,
+} from "./records-history.js";
 
 export async function validateCompanyPrincipalsInValues(params: {
   tx: DbOrTx;
@@ -272,6 +279,33 @@ export async function resolveTargetRecordIdsInTx(params: {
   return resolvedIds;
 }
 
+type CrossDbRelationAccessMode = "none" | "assert_read" | "evaluate_read";
+
+function classifyCrossDbRelationAccess(
+  col: RecordColumnRow | undefined,
+  op: RecordRelationInputOperation,
+  actor: RecordServiceActor | undefined,
+): CrossDbRelationAccessMode {
+  if (!actor || !col || col.kind !== "relation" || !col.relationTargetDatabaseId) {
+    return "none";
+  }
+  if (col.relationTargetDatabaseId === col.databaseId) {
+    return "none";
+  }
+  const hasOutgoingTargetLookup =
+    (op.mode === "replace" && op.targets.length > 0) ||
+    (op.mode === "patch" && op.add.length > 0);
+  const hasNonUuidRemovalLookup =
+    op.mode === "patch" && op.remove.some((r) => !isUuid(r.trim()));
+  if (hasOutgoingTargetLookup || hasNonUuidRemovalLookup) {
+    return "assert_read";
+  }
+  if (op.mode === "patch" && op.remove.length > 0) {
+    return "evaluate_read";
+  }
+  return "none";
+}
+
 export async function applyRelationOperationsInTx(params: {
   tx: DbOrTx;
   companyId: string;
@@ -285,8 +319,42 @@ export async function applyRelationOperationsInTx(params: {
   if (entries.length === 0) return;
 
   const colById = new Map(activeColumns.map((c) => [c.id, c]));
+  const entryAccessModes = entries.map(([columnId, op]) =>
+    classifyCrossDbRelationAccess(colById.get(columnId), op, actor),
+  );
+  const crossDbTargetIds = [
+    ...new Set(
+      entries.flatMap(([columnId], idx) => {
+        if (entryAccessModes[idx] === "none") return [];
+        const targetDbId = colById.get(columnId)?.relationTargetDatabaseId;
+        return targetDbId ? [targetDbId] : [];
+      }),
+    ),
+  ];
 
-  for (const [columnId, op] of entries) {
+  const targetDbById = new Map<string, RecordDatabaseRow>();
+  let targetPermRowsByDbId = new Map<string, Awaited<ReturnType<typeof loadDatabasePermissionRows>>>();
+  if (crossDbTargetIds.length > 0) {
+    const [targetDbRows, loadedPermRowsByDbId] = await Promise.all([
+      tx
+        .select()
+        .from(recordDatabases)
+        .where(
+          and(
+            eq(recordDatabases.companyId, companyId),
+            inArray(recordDatabases.id, crossDbTargetIds),
+          ),
+        ),
+      loadDatabasePermissionRowsByDatabaseIds(tx, companyId, crossDbTargetIds),
+    ]);
+    for (const row of targetDbRows) {
+      targetDbById.set(row.id, row);
+    }
+    targetPermRowsByDbId = loadedPermRowsByDbId;
+  }
+
+  for (let entryIdx = 0; entryIdx < entries.length; entryIdx += 1) {
+    const [columnId, op] = entries[entryIdx]!;
     const col = colById.get(columnId);
     if (!col || col.kind !== "relation" || !col.relationTargetDatabaseId) {
       throw badRequest(`Invalid relation column "${columnId}"`);
@@ -347,33 +415,24 @@ export async function applyRelationOperationsInTx(params: {
           )
           .orderBy(asc(recordRelations.toPosition), asc(recordRelations.createdAt));
 
-    const hasOutgoingTargetLookup =
-      (op.mode === "replace" && op.targets.length > 0) ||
-      (op.mode === "patch" && op.add.length > 0);
-    const hasNonUuidRemovalLookup =
-      op.mode === "patch" && op.remove.some((r) => !isUuid(r.trim()));
-
+    const accessMode = entryAccessModes[entryIdx]!;
     let canReadTargetDatabase = true;
-    if (actor && col.relationTargetDatabaseId !== col.databaseId) {
-      const [targetDb] = await tx
-        .select()
-        .from(recordDatabases)
-        .where(
-          and(
-            eq(recordDatabases.companyId, companyId),
-            eq(recordDatabases.id, col.relationTargetDatabaseId),
-          ),
-        )
-        .limit(1);
+    if (accessMode !== "none") {
+      const targetDb = targetDbById.get(col.relationTargetDatabaseId);
       if (targetDb) {
-        if (hasOutgoingTargetLookup || hasNonUuidRemovalLookup) {
-          await assertDatabasePermission(tx, targetDb, actor, "read");
-        } else if (op.mode === "patch" && op.remove.length > 0) {
-          const permRows = await loadDatabasePermissionRows(tx, companyId, targetDb.id);
+        const targetPermRows = targetPermRowsByDbId.get(targetDb.id);
+        if (targetPermRows === undefined) {
+          throw new Error(
+            `Missing preloaded permission rows for relation target database "${targetDb.id}"`,
+          );
+        }
+        if (accessMode === "assert_read") {
+          await assertDatabasePermission(tx, targetDb, actor, "read", targetPermRows);
+        } else {
           canReadTargetDatabase = evaluateEffectivePermissions(
             actor,
             targetDb,
-            permRows,
+            targetPermRows,
           ).read;
         }
       }
@@ -639,11 +698,14 @@ export async function modifyRecordRelationsInTx(params: {
   input: ModifyRecordRelationsInput;
   action: "add" | "remove";
   actor?: RecordServiceActor;
+  newlySatisfiedIds?: string[];
 }): Promise<CompanyRecordDetail> {
   const { tx, companyId, database, recordRow, input, action, actor } = params;
-  await assertDatabasePermission(tx, database, actor, "update");
-
-  const activeColumns = await loadActiveColumnsForDatabase(tx, companyId, database.id);
+  const [permissionRows, activeColumns] = await Promise.all([
+    loadDatabasePermissionRows(tx, companyId, database.id),
+    loadActiveColumnsForDatabase(tx, companyId, database.id),
+  ]);
+  await assertDatabasePermission(tx, database, actor, "update", permissionRows);
 
   if (
     input.expectedGeneration !== undefined &&
@@ -670,6 +732,13 @@ export async function modifyRecordRelationsInTx(params: {
   if (col.kind !== "relation") {
     throw badRequest(`Column "${col.name}" (${col.key}) is not a relation column`);
   }
+
+  const beforeRelations = await loadOneHopRelationsInTx(
+    tx,
+    companyId,
+    recordRow.id,
+    activeColumns,
+  );
 
   await applyRelationOperationsInTx({
     tx,
@@ -720,6 +789,68 @@ export async function modifyRecordRelationsInTx(params: {
     throw new RecordGenerationConflictError(currentDetail);
   }
 
+  const afterRelations = await loadOneHopRelationsInTx(
+    tx,
+    companyId,
+    updatedRecord.id,
+    activeColumns,
+  );
+  const beforeColIds =
+    extractRelationTargetIdsByColId(beforeRelations, activeColumns).get(col.id) ?? [];
+  const afterColIds =
+    extractRelationTargetIdsByColId(afterRelations, activeColumns).get(col.id) ?? [];
+  const beforeSet = new Set(beforeColIds);
+  const afterSet = new Set(afterColIds);
+  const addedRelIds = afterColIds.filter((id) => !beforeSet.has(id));
+  const removedRelIds = beforeColIds.filter((id) => !afterSet.has(id));
+  if (addedRelIds.length > 0 || removedRelIds.length > 0) {
+    await appendRecordChangeInTx({
+      tx,
+      companyId,
+      databaseId: database.id,
+      recordId: updatedRecord.id,
+      generation: updatedRecord.generation,
+      eventKind: "relations_changed",
+      changes: [
+        {
+          colId: col.id,
+          colKey: col.key,
+          colName: col.name,
+          kind: "relation",
+          added: addedRelIds,
+          removed: removedRelIds,
+        },
+      ],
+      actor,
+      createdAt: now,
+    });
+  }
+
+  const patchedCoord = await onRecordPatchedInTx({
+    tx,
+    companyId,
+    database,
+    beforeRow: recordRow,
+    beforeRelations,
+    afterRow: updatedRecord,
+    activeColumns,
+    afterDocMeta: "unchanged",
+    afterRelations,
+  });
+  const targetUuids = input.targetRecords.filter((id) => isUuid(id));
+  const targetDepRes =
+    targetUuids.length > 0
+      ? await reconcileDependentsForEntityInTx({
+          tx,
+          companyId,
+          recordIds: targetUuids,
+        })
+      : { newlySatisfiedRecordRequirementIds: [] };
+  params.newlySatisfiedIds?.push(
+    ...patchedCoord.newlySatisfiedRecordRequirementIds,
+    ...targetDepRes.newlySatisfiedRecordRequirementIds,
+  );
+
   return hydrateCompanyRecordDetailInTx({
     tx,
     companyId,
@@ -727,5 +858,6 @@ export async function modifyRecordRelationsInTx(params: {
     recordRow: updatedRecord,
     activeColumns,
     actor,
+    permissionRows,
   });
 }

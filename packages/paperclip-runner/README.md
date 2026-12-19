@@ -480,24 +480,33 @@ this setting. Cursor configuration requires an explicit model. Pending providers
 operator-controlled qualification admission.
 
 
-Remote Codex sessions relay assigned app tools through the server's configured
-gateway. Small catalogs are sent directly. When a catalog would exceed the
-runner's 256-operation or 768 KiB contract limit, the server exposes
-`paperclip_search_assigned_tools` and `paperclip_call_assigned_tool` instead.
-The server does the same when one tool description is over the runner's
-16 KiB contract limit.
-Search accepts a `limit` from 1 to 20 and defaults to 5 results per page.
-Use the returned `nextOffset` as `offset` to read the next page. The tool and
-parameter descriptions include these bounds for providers that render numeric
-schema constraints as plain number types.
-Search returns bounded pages of names, descriptions, and input schemas. Each
-page intersects the session's pinned assignments with current gateway grants.
-An individual schema that exceeds a page returns an `inputSchemaRef`. The same
-search tool retrieves that schema in chunks via `schemaTool` and
-`schemaOffset`; discovery can continue past the large tool.
-Calls retain task ownership, work-mode restrictions, gateway authorization,
-approvals, and audit. Core task tools and the runner's completion tools keep
-their reserved space; no assigned tools are silently removed to fit the limit.
+New native sessions that support apps expose `paperclip_search_assigned_tools`
+and `paperclip_call_assigned_tool`, even before the first grant. The model
+can use a direct action immediately. Search covers direct actions, inherited
+access and overflow. Restricted runs keep their existing limits.
+
+Core reserves space for required tools and the execution context. It then
+selects authorized actions that fit the harness and Runner limits. Individual
+agent grants take priority, followed by connections assigned to the agent,
+newest first. Deferred-only harnesses receive just the two app wrappers.
+
+Search with `{"query":"github"}` or browse with an empty query. Free-text search
+treats hyphens, underscores and spaces as word separators. For example,
+`pull-request-read`, `pull_request_read` and `pull request read` give the same
+matches. Full gateway names and direct aliases use exact lookup. The default
+limit is 5 and the maximum is 20. Only pages with a non-null `nextCursor`
+include `guidance` on continuing or refining the search. To continue, pass
+`nextCursor` as `cursor` with the same query, even after an empty page.
+Start again to see new matches before the
+cursor. For a large schema, pass `inputSchemaRef` as `schemaTool` with an empty
+query. Follow `nextSchemaOffset` as `schemaOffset` and concatenate the JSON
+chunks. Call with the returned `name`, `ref` and matching `arguments`.
+
+Each call checks current permissions, work mode, required instructions and
+operation identity. Approvals and audit still apply. Rediscover a changed
+operation. Earlier sessions keep their original contract. A confirmed initial
+capacity rejection permits one attempt without direct app definitions if the
+server can safely retire the rejected launch before any work starts.
 
 Native Claude skill assignments travel in the runtime-context snapshot through
 runnerd to the ACPX sidecar. After acquiring the provider lifetime lease, the
@@ -1227,12 +1236,14 @@ rules and hooks apply. Native Codex tools can read and modify the execution home
 (read-only for planning); credentials in that home are not isolated from tools.
 Native Codex separately denies Runner-owned protocol state; ACPX Claude retains
 its existing provider trust boundary. Execution is unattended: native Codex uses `never`, and
-ACPX rejects requests for approval. When Claude starts in its home directory,
+ACPX honors `acpxPermissionMode: "approve-all"` so default Claude Code permission
+settings can run shell and workspace tools without stalling on interactive prompts,
+while local deny rules and hooks still apply. When Claude starts in its home directory,
 its native user settings retain user trust even if the SDK also reports that
 same file as project settings. Other project settings keep the native trust filter.
 The initial ACPX mode requires the Runner
 setting `acpxPermissionMode: "approve-all"` (its default); other Runner modes are
-unqualified here and fail before launch. Local permission rules still apply.
+unqualified here and fail before launch. Local deny rules and hooks still apply.
 Preconfigured ACPX read-only/planning tasks also fail before provider launch
 until a read-only launch is qualified; use isolated mode or native Codex for planning.
 If local settings block a task, change them
@@ -1282,7 +1293,7 @@ ACPX adapters use the existing ACPX permission policy. Explicit native Codex too
 deny/prompt rules remain effective; requested approvals use the existing PRP
 permission request, bound to the active thread and turn. Only one-time accept, decline or cancel
 decisions are accepted. Shell escalation stays disabled.
-Preconfigured Claude remains unattended and rejects approval requests.
+Preconfigured Claude remains unattended under `acpxPermissionMode: "approve-all"`, while local deny rules and hooks still apply.
 
 The relay forwards tool schemas and native MCP content. For native Codex
 0.160/0.162, image-bearing results put structured metadata in a text block instead of

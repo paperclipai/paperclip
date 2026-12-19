@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { useReducedMotion } from "motion/react";
 import { TaskChatMessageBody } from "./TaskChatBubble";
+import { MarkdownWordStreaming } from "../MarkdownWordStreaming";
 import { cn } from "@/lib/utils";
 import { useTaskChatExpansion } from "./expansion-state";
 import type { TaskChatActivityPhaseItem, TaskChatAutoReview } from "./task-chat-model";
@@ -684,7 +685,9 @@ export function TaskChatRunnerActivityGroup({
       data-expanded={expanded}
     >
       {item.interstitial ? (
-        <TaskChatMessageBody item={item.interstitial} testId="task-chat-phase-interstitial" />
+        <MarkdownWordStreaming.Provider value={Boolean(item.interstitial.streaming)}>
+          <TaskChatMessageBody item={item.interstitial} testId="task-chat-phase-interstitial" />
+        </MarkdownWordStreaming.Provider>
       ) : null}
       {latest ? (
         <div className="min-w-0">

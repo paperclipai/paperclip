@@ -14,6 +14,7 @@ import { nativeRunnerCheckpointWriter } from "../native-runtime/native-runner-ch
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import { HttpError } from "../../errors.js";
 import { readUpgradeReadiness, summarizeUpgradeReadiness } from "./upgrade-readiness.js";
+import { isTransientUpgradeReadinessCensusMiss } from "./upgrade-readiness-census-miss.js";
 const idle = { activeRuns: 0, pendingWakes: 0, draining: false };
 const report = (patch: Partial<Parameters<typeof summarizeUpgradeReadiness>[0]> = {}) =>
   summarizeUpgradeReadiness({ rows: [{ id: "remote", recoverable: true }],
@@ -32,6 +33,39 @@ describe("upgrade readiness", () => {
     const refused = Object.assign(new Error("Failed query: select ..."), { cause: Object.assign(new Error("relation missing"), { code: "42P01" }) });
     const other = { transaction: async () => { throw refused; } } as unknown as Db;
     expect(await readUpgradeReadiness(other, { activeRunIds: new Set(), counters: () => idle }).then(() => null, error => error)).toBe(refused);
+  });
+  it("treats one budget miss as transient and a repeated miss with no completed census as a fault", async () => {
+    const timeout = Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+    const failedQuery = Object.assign(new Error("Failed query: select ..."), { cause: timeout });
+    const refused = Object.assign(new Error("Failed query: select ..."), { cause: Object.assign(new Error("relation missing"), { code: "42P01" }) });
+    let outcome: "miss" | "complete" | "other" = "miss";
+    const db = { transaction: async () => {
+      if (outcome === "miss") throw failedQuery;
+      if (outcome === "other") throw refused;
+      return [];
+    } } as unknown as Db;
+    const probe = () => readUpgradeReadiness(db, { activeRunIds: new Set(), counters: () => idle }).then(() => null, error => error);
+    const first = await probe();
+    expect(first).toMatchObject({ status: 503, details: { code: "upgrade_readiness_census_unavailable", consecutiveMisses: 1 } });
+    expect(isTransientUpgradeReadinessCensusMiss(first)).toBe(true);
+    const second = await probe();
+    expect(second).toMatchObject({ status: 503, details: { consecutiveMisses: 2 } });
+    expect(isTransientUpgradeReadinessCensusMiss(second)).toBe(false);
+    outcome = "other";
+    expect(await probe()).toBe(refused);
+    outcome = "miss";
+    expect(await probe()).toMatchObject({ details: { consecutiveMisses: 3 } });
+    outcome = "complete";
+    expect(await probe()).toBeNull();
+    outcome = "miss";
+    const afterReport = await probe();
+    expect(afterReport).toMatchObject({ details: { consecutiveMisses: 1 } });
+    expect(isTransientUpgradeReadinessCensusMiss(afterReport)).toBe(true);
+    const otherDb = { transaction: async () => { throw failedQuery; } } as unknown as Db;
+    const separate = await readUpgradeReadiness(otherDb, { activeRunIds: new Set(), counters: () => idle }).then(() => null, error => error);
+    expect(separate).toMatchObject({ details: { consecutiveMisses: 1 } });
+    expect(isTransientUpgradeReadinessCensusMiss(separate)).toBe(true);
+    expect(isTransientUpgradeReadinessCensusMiss(new HttpError(503, "other", { code: "upgrade_readiness_census_unavailable" }))).toBe(false);
   });
   it("allows a known recoverable execution without stopping admission", () => {
     expect(report()).toMatchObject({ ready: true, activeRuns: 1, recoverableRuns: 1, blockingRuns: 0, draining: false });

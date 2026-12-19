@@ -1,21 +1,24 @@
 import { stripSecretBearingUrlParts } from "./credential-names.js";
 
 const URL_ATTRIBUTE_KEYS = ["http.url", "http.target", "url.full", "url.original", "url.path"] as const;
-const QUERY_ATTRIBUTE_KEYS = ["url.query"] as const;
+const QUERY_ATTRIBUTE_KEY = "url.query";
+const SCRUB_CANDIDATE = /[?#@]|invite/i;
 
 export function scrubSpanUrlAttributes(
   attributes: Readonly<Record<string, unknown>>,
 ): Record<string, unknown> {
   let scrubbed: Record<string, unknown> | null = null;
-  const edit = () => (scrubbed ??= { ...attributes });
   for (const key of URL_ATTRIBUTE_KEYS) {
     const value = attributes[key];
-    if (typeof value !== "string") continue;
+    if (typeof value !== "string" || !SCRUB_CANDIDATE.test(value)) continue;
     const stripped = stripSecretBearingUrlParts(value);
-    if (stripped !== value) edit()[key] = stripped;
+    if (stripped === value) continue;
+    scrubbed ??= { ...attributes };
+    scrubbed[key] = stripped;
   }
-  for (const key of QUERY_ATTRIBUTE_KEYS) {
-    if (key in attributes) delete edit()[key];
+  if (QUERY_ATTRIBUTE_KEY in attributes) {
+    scrubbed ??= { ...attributes };
+    delete scrubbed[QUERY_ATTRIBUTE_KEY];
   }
   return scrubbed ?? (attributes as Record<string, unknown>);
 }

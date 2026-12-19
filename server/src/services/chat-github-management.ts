@@ -1,3 +1,5 @@
+import { managedSandboxRequired } from "./managed-sandbox-host-floor.js";
+import { assertSupportSessionMayMintCredentials, type SupportSessionActor } from "./cloud-support-session.js";
 import type { ConnectionManagementContext } from "./connection-management.js";
 import { githubBotCredentials } from "./chat-github-client.js";
 import { toolAccessPolicyService } from "./tool-access-policy.js";
@@ -264,6 +266,7 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
     endpointId: string,
     connectionId: string,
     userId: string,
+    requester: SupportSessionActor | null,
     confirmedGithubUserId?: string,
   ) {
     const bot = await endpoint(endpointId);
@@ -280,10 +283,11 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
       throw conflict(
         "The connected GitHub account changed. Check and confirm its identity again.",
       );
-    await linkObservedIdentity(endpointId, userId, verified);
+    await linkObservedIdentity(endpointId, userId, verified, requester);
     return verified;
   }
-  async function linkObservedIdentity(endpointId: string, userId: string, verified: { githubUserId: string; login: string; avatarUrl?: string | null; grantId?: string; connectionId?: string }) {
+  async function linkObservedIdentity(endpointId: string, userId: string, verified: { githubUserId: string; login: string; avatarUrl?: string | null; grantId?: string; connectionId?: string }, requester: SupportSessionActor | null) {
+    assertSupportSessionMayMintCredentials(requester);
     const bot = await endpoint(endpointId);
     await member(bot.companyId, userId);
     if (!bot.providerAccountId) throw conflict("Verify the App installation first");
@@ -646,7 +650,7 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
         const experimental = await settings.getExperimental();
         const environments = environmentService(db);
         const local = await environments.ensureLocalEnvironment(bot.companyId);
-        const managed = experimental.enableManagedSandboxOnly
+        const managed = managedSandboxRequired(experimental)
           ? await environments.findManagedSandboxEnvironment(bot.companyId)
           : null;
         const selected = resolveExecutionWorkspaceEnvironmentId({
@@ -654,7 +658,7 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
           instanceDefaultEnvironmentId:
             (await settings.get()).defaultEnvironmentId ?? null,
           localDefaultEnvironmentId: local.id,
-          managedSandboxOnly: experimental.enableManagedSandboxOnly,
+          managedSandboxOnly: managedSandboxRequired(experimental),
           managedSandboxEnvironmentId: managed?.id,
         });
         const environment = await environments.getById(selected.environmentId);
@@ -686,8 +690,13 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
             eq(toolCatalogEntries.status, "active"),
           ),
         );
+      const optionalTools = new Set([
+        "formal_review",
+        "read_artifacts",
+        "publish_artifact",
+      ]);
       const requiredTools = GITHUB_BOT_TOOLS.filter(
-        (tool) => tool.name !== "formal_review",
+        (tool) => !optionalTools.has(tool.name),
       );
       const denied: string[] = requiredTools
         .filter(
@@ -723,7 +732,7 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
           },
         });
         if (
-          entry.toolName !== "formal_review" &&
+          !optionalTools.has(entry.toolName) &&
           !decision.allowed &&
           decision.decision !== "require_approval"
         ) {

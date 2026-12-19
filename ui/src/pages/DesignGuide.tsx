@@ -1,3 +1,5 @@
+import { ToolbarSearch } from "@/components/ToolbarSearch";
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { SpekoPhoneLineForm } from "@/components/voice/SpekoPhoneLine";
 import { SpekoIncomingCallCard } from "@/components/voice/SpekoIncomingCalls";
 import { SpekoCallHistoryView, SpekoCallActivityItem, SpekoUnapprovedCallActivityItem } from "@/components/voice/SpekoCallHistory";
@@ -72,6 +74,7 @@ import { Button } from "@/components/ui/button";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { Badge } from "@/components/ui/badge";
 import { InlineBanner } from "@/components/InlineBanner";
+import { RecoveredAttemptNotice, RecoveredRetryDisclosure } from "@/components/RecoveredRetryDisclosure";
 import { BuiltInLifecycleChip } from "@/components/BuiltInAgentBadges";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -174,7 +177,7 @@ import { EnforcementBanner } from "@/components/EnforcementBanner";
 import { ActionCard, ActionCardMobile, BindingsTable } from "@/components/actions/ActionCard";
 import { PriorityIcon } from "@/components/PriorityIcon";
 import { SHOW_TASK_PRIORITY_UI } from "@/lib/ui-flags";
-import { agentStatusDot, agentStatusDotDefault } from "@/lib/status-colors";
+import { agentStatusDot, agentStatusDotDefault, brandChipBadge } from "@/lib/status-colors";
 import { EntityRow } from "@/components/EntityRow";
 import { EmptyState } from "@/components/EmptyState";
 import { MetricCard } from "@/components/MetricCard";
@@ -512,6 +515,7 @@ export function DesignGuide() {
   const [agentmailDemoKey, setAgentmailDemoKey] = useState("");
   const [wizardStep, setWizardStep] = useState(0);
   const [status, setStatus] = useState("todo");
+  const [taskQuery, setTaskQuery] = useState("");
   const [priority, setPriority] = useState("medium");
   const [selectValue, setSelectValue] = useState("in_progress");
   const [menuChecked, setMenuChecked] = useState(true);
@@ -605,9 +609,11 @@ export function DesignGuide() {
         </p>
         <CollectionToolbar
           context={<span className="text-sm font-medium">Recent tasks</span>}
-          search={<Input aria-label="Search task collection example" placeholder="Search tasks..." />}
+          search={uiRefresh
+            ? <ToolbarSearch query={taskQuery} onQueryChange={setTaskQuery} label="Search task collection example" placeholder="Search tasks…" />
+            : <Input aria-label="Search task collection example" placeholder="Search tasks..." />}
           controls={<Button variant="outline" size="sm">Filter</Button>}
-          actions={<Button size="sm">New task</Button>}
+          actions={<Button size="sm" data-toolbar-primary={uiRefresh || undefined}>New task</Button>}
           feedback={<span className="text-xs text-muted-foreground">1 task · Updated newest first</span>}
         />
         <div className="overflow-hidden rounded-lg border border-border">
@@ -652,6 +658,27 @@ export function DesignGuide() {
           </div>
         </SubSection>
 
+        {uiRefresh && (
+          <SubSection title="Selection and feedback">
+            <p className="text-sm text-muted-foreground">
+              Use gray for hover, keyboard highlights and selection in both themes. Keep focus rings blue.
+              Only the viewer’s own messages use the solid chat blue.
+              Primary actions use the foreground and background pair.
+            </p>
+            <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
+              <Swatch name="Row hover" cssVar="--muted" />
+              <Swatch name="Selected item" cssVar="--selected" />
+              <Swatch name="Text selection and matches" cssVar="--selection" />
+              <Swatch name="Interactive" cssVar="--interactive" />
+              <Swatch name="Your message" cssVar="--liveness-blue" />
+              <Swatch name="Information" cssVar="--info" />
+              <Swatch name="Success" cssVar="--success" />
+              <Swatch name="Warning" cssVar="--warning" />
+              <Swatch name="Review" cssVar="--review" />
+            </div>
+          </SubSection>
+        )}
+
         <SubSection title="Sidebar">
           <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
             <Swatch name="Sidebar" cssVar="--sidebar" />
@@ -686,7 +713,11 @@ export function DesignGuide() {
 
       <Section title="Typography">
         <div className="space-y-3">
-          <h2 className="text-xl font-bold">Page Title — text-xl font-bold</h2>
+          {uiRefresh ? <>
+            <h2 className="text-section font-semibold tracking-title">Page title</h2>
+            <p className="text-copy">Conversation text</p>
+            <p className="text-label font-label">Control label</p>
+          </> : <h2 className="text-xl font-bold">Page Title — text-xl font-bold</h2>}
           <h2 className="text-lg font-semibold">Section Title — text-lg font-semibold</h2>
           <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide">
             Section Heading — text-sm font-semibold uppercase tracking-wide
@@ -785,6 +816,16 @@ export function DesignGuide() {
       {/*  BADGES                                                       */}
       {/* ============================================================ */}
       <Section title="Badges">
+        {uiRefresh && (
+          <SubSection title="Counts">
+            <div className="flex flex-wrap items-center gap-2">
+              {[0, 1, 9, 16, "99+"].map(count => <Badge key={count} variant="secondary">{count}</Badge>)}
+              <Badge className="count-unread">1</Badge>
+              <Badge className="count-unread">16</Badge>
+              <Badge className="count-filter count-compact">2</Badge>
+            </div>
+          </SubSection>
+        )}
         <SubSection title="Variants">
           <div className="flex items-center gap-2 flex-wrap">
             <Badge variant="default">Default</Badge>
@@ -883,10 +924,10 @@ export function DesignGuide() {
         <SubSection title="Run invocation badges">
           <div className="flex items-center gap-2 flex-wrap">
             {[
-              ["timer", "bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300"],
-              ["assignment", "bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300"],
-              ["on_demand", "bg-cyan-100 text-cyan-700 dark:bg-cyan-900/50 dark:text-cyan-300"],
-              ["automation", "bg-muted text-muted-foreground"],
+              ["timer", uiStyle("bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300", brandChipBadge.blue)],
+              ["assignment", uiStyle("bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300", brandChipBadge.violet)],
+              ["on_demand", uiStyle("bg-cyan-100 text-cyan-700 dark:bg-cyan-900/50 dark:text-cyan-300", brandChipBadge.blue)],
+              ["automation", uiStyle("bg-muted text-muted-foreground", brandChipBadge.gray)],
             ].map(([label, cls]) => (
               <Badge variant="ghost" key={label} className={`px-1.5 text-(length:--text-nano) ${cls}`}>
                 {label}
@@ -1552,11 +1593,22 @@ export function DesignGuide() {
       {/*  IDENTITY                                                     */}
       {/* ============================================================ */}
       <Section title="Agent personas">
+        {uiRefresh && (
+          <SubSection title="Compact 3D portraits">
+            <div className="flex flex-wrap gap-3">
+              {AGENT_PALETTE_IDS.map(palette => (
+                <AgentAvatar key={palette} agent={{ appearance: appearanceForPalette(palette) }} size={32} label={palette} />
+              ))}
+            </div>
+          </SubSection>
+        )}
         <SubSection title="Stable palette identities">
           <div className="flex flex-wrap gap-3">{AGENT_PALETTE_IDS.map(palette => <AgentAvatar key={palette} appearance={appearanceForPalette(palette)} size={48} label={palette} />)}</div>
         </SubSection>
         <SubSection title="Onboarding and live character">
-          <p className="text-sm text-muted-foreground">Place one live character beside the agent name. Onboarding uses a larger padded frame. Onboarding and agent headers follow the pointer across the page; other placements track within their region. Full-page examples are in Storybook under Agents / Personas / Full pages.</p>
+          <p className="text-sm text-muted-foreground">Place one live character beside the agent name. Onboarding uses a larger padded frame. {uiRefresh
+            ? "Onboarding, agent headers and the selected chat contact follow the pointer across the page. Other chat contacts stay still."
+            : "Onboarding and agent headers follow the pointer across the page; other placements track within their region."} Full-page examples are in Storybook under Agents / Personas / Full pages.</p>
           <div className="flex gap-4"><AgentCharacter muted state="sleepy" motion="still" size={128} /><AgentCharacter size={128} /></div>
         </SubSection>
       </Section>
@@ -2491,6 +2543,8 @@ export function DesignGuide() {
           <InlineBanner tone="info" compact>
             Compact variant for embedding inside dialogs and modals.
           </InlineBanner>
+          <RecoveredRetryDisclosure count={1} expanded={false} onToggle={() => {}} />
+          <RecoveredAttemptNotice winnerRunId="8f4a21c9-0000-0000-0000-000000000000" agentRouteId="codie" />
         </div>
       </Section>
 

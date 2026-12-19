@@ -1,5 +1,6 @@
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
+  documents,
   issues,
   recordDatabasePermissions,
   records,
@@ -9,6 +10,7 @@ import {
   type RecordDatabaseRow,
 } from "@paperclipai/db";
 import type {
+  BatchHydrateCompanyRecordsInput,
   CompanyRecordDetail,
   CreateCompanyRecordInput,
   CreateRecordColumnInput,
@@ -19,12 +21,15 @@ import type {
   LinkRecordIssueInput,
   ListCompanyRecordsQueryInput,
   ListRecordDatabasesQueryInput,
+  ListRecordDocumentRevisionsQueryInput,
+  ListRecordHistoryQueryInput,
   ModifyRecordRelationsInput,
   PutRecordDatabasePermissionsInput,
   PutRecordDocumentBodyInput,
   PutRecordDocumentBodyResponse,
   QueryCompanyRecordsInput,
   RenameRecordDatabaseFolderInput,
+  RestoreRecordDocumentRevisionInput,
   UpdateCompanyRecordInput,
   UpdateRecordColumnInput,
   UpdateRecordDatabaseInput,
@@ -33,11 +38,16 @@ import type {
 } from "@paperclipai/shared";
 import { notFound } from "../errors.js";
 import {
+  flushCoordinationUnblocksAfterRecordTx,
+  onRecordPatchedInTx,
+} from "./coordination/index.js";
+import {
   assertDatabasePermission,
   decodeRefParam,
   evaluateEffectivePermissions,
   getPermissionsForDatabase,
   isUuid,
+  loadDatabasePermissionRows,
   putPermissionsForDatabase,
   RecordGenerationConflictError,
   RecordPropertiesValidationError,
@@ -45,6 +55,7 @@ import {
   type DbOrTx,
   type RecordServiceActor,
 } from "./records/common.js";
+import { redactUnauthorizedRecordActivityRows } from "./records/activity-redaction.js";
 import {
   createViewForDatabase,
   deleteViewForDatabase,
@@ -75,6 +86,7 @@ import {
   unlinkIssueFromRecordInTx,
   upsertRecordDocumentInTx,
 } from "./records/records-hydrate.js";
+import { batchHydrateRecords } from "./records/records-batch-hydrate.js";
 import { listRecords, queryRecords } from "./records/records-query.js";
 import { modifyRecordRelationsInTx } from "./records/records-relations.js";
 import {
@@ -82,10 +94,18 @@ import {
   attachUploadedAssetToRecord,
   removeAttachmentFromRecord,
 } from "./records/records-attachments.js";
+import {
+  appendRecordChangeInTx,
+  getRecordDocumentRevision,
+  listRecordDocumentRevisions,
+  listRecordHistory,
+  restoreRecordDocumentRevision,
+} from "./records/records-history.js";
 
 export {
   RecordGenerationConflictError,
   RecordPropertiesValidationError,
+  redactUnauthorizedRecordActivityRows,
   resolveRecordServiceActor,
   evaluateEffectivePermissions,
   type RecordServiceActor,
@@ -304,20 +324,24 @@ export function recordsService(db: Db) {
       opts?: { includeArchived?: boolean },
     ): Promise<CompanyRecordDetail> => {
       const databaseRow = await resolveDatabaseOrThrow(db, companyId, dbRef);
-      await assertDatabasePermission(db, databaseRow, actor, "read");
-      const recordRow = await findRecordInDatabaseByRefOrThrow(
-        db,
-        companyId,
-        databaseRow,
-        recordRef,
-        opts,
-      );
+      // Load grants and the record concurrently, but always decide permission
+      // first so a denied caller never learns whether the record exists.
+      const [permissionResult, recordResult] = await Promise.allSettled([
+        loadDatabasePermissionRows(db, companyId, databaseRow.id),
+        findRecordInDatabaseByRefOrThrow(db, companyId, databaseRow, recordRef, opts),
+      ]);
+      if (permissionResult.status === "rejected") throw permissionResult.reason;
+      const permissionRows = permissionResult.value;
+      await assertDatabasePermission(db, databaseRow, actor, "read", permissionRows);
+      if (recordResult.status === "rejected") throw recordResult.reason;
+      const recordRow = recordResult.value;
       return hydrateCompanyRecordDetailInTx({
         tx: db,
         companyId,
         database: databaseRow,
         recordRow,
         actor,
+        permissionRows,
       });
     },
 
@@ -333,15 +357,23 @@ export function recordsService(db: Db) {
         recordId,
         opts,
       );
-      await assertDatabasePermission(db, databaseRow, actor, "read");
+      const permissionRows = await loadDatabasePermissionRows(db, companyId, databaseRow.id);
+      await assertDatabasePermission(db, databaseRow, actor, "read", permissionRows);
       return hydrateCompanyRecordDetailInTx({
         tx: db,
         companyId,
         database: databaseRow,
         recordRow,
         actor,
+        permissionRows,
       });
     },
+
+    batchHydrateRecords: (
+      companyId: string,
+      input: BatchHydrateCompanyRecordsInput,
+      actor?: RecordServiceActor,
+    ) => batchHydrateRecords(db, companyId, input, actor),
 
     updateRecord: (
       companyId: string,
@@ -350,13 +382,14 @@ export function recordsService(db: Db) {
       actor?: RecordServiceActor,
     ) => updateRecord(db, companyId, recordId, input, actor),
 
-    putRecordDocumentBody: (
+    putRecordDocumentBody: async (
       companyId: string,
       recordId: string,
       input: PutRecordDocumentBodyInput,
       actor?: RecordServiceActor,
-    ): Promise<PutRecordDocumentBodyResponse> =>
-      db.transaction(async (rawTx) => {
+    ): Promise<PutRecordDocumentBodyResponse> => {
+      const newlySatisfiedIds: string[] = [];
+      const res = await db.transaction(async (rawTx) => {
         const tx = rawTx as unknown as DbOrTx;
         const { recordRow, databaseRow } = await findRecordWithDatabaseByIdOrThrow(
           tx,
@@ -383,7 +416,21 @@ export function recordsService(db: Db) {
           throw new RecordGenerationConflictError(currentDetail);
         }
 
-        const { documentId, document } = await upsertRecordDocumentInTx({
+        const beforeDocMeta = recordRow.documentId
+          ? await tx
+              .select({
+                latestBody: documents.latestBody,
+                latestRevisionNumber: documents.latestRevisionNumber,
+              })
+              .from(documents)
+              .where(
+                and(eq(documents.companyId, companyId), eq(documents.id, recordRow.documentId)),
+              )
+              .limit(1)
+              .then((rows) => rows[0] ?? null)
+          : null;
+
+        const { documentId, document, revisionId, revisionNumber, changed } = await upsertRecordDocumentInTx({
           tx,
           companyId,
           existingDocumentId: recordRow.documentId,
@@ -428,6 +475,39 @@ export function recordsService(db: Db) {
           throw new RecordGenerationConflictError(currentDetail);
         }
 
+        if (changed) {
+          await appendRecordChangeInTx({
+            tx,
+            companyId,
+            databaseId: databaseRow.id,
+            recordId: updatedRow.id,
+            generation: updatedRow.generation,
+            eventKind: "document_updated",
+            documentRevisionId: revisionId,
+            changes: [
+              {
+                field: "document",
+                fromRevisionNumber: beforeDocMeta?.latestRevisionNumber ?? null,
+                toRevisionNumber: revisionNumber,
+                ...(input.changeSummary ? { changeSummary: input.changeSummary } : {}),
+              },
+            ],
+            actor,
+            createdAt: now,
+          });
+        }
+
+        const coordRes = await onRecordPatchedInTx({
+          tx,
+          companyId,
+          database: databaseRow,
+          beforeRow: recordRow,
+          beforeDocMeta,
+          afterRow: updatedRow,
+          activeColumns,
+        });
+        newlySatisfiedIds.push(...coordRes.newlySatisfiedRecordRequirementIds);
+
         const recordDetail = await hydrateCompanyRecordDetailInTx({
           tx,
           companyId,
@@ -441,7 +521,43 @@ export function recordsService(db: Db) {
           record: recordDetail,
           document,
         };
-      }),
+      });
+      await flushCoordinationUnblocksAfterRecordTx({
+        db,
+        companyId,
+        newlySatisfiedRecordRequirementIds: newlySatisfiedIds,
+      });
+      return res;
+    },
+
+    listRecordDocumentRevisions: (
+      companyId: string,
+      recordId: string,
+      query: ListRecordDocumentRevisionsQueryInput,
+      actor?: RecordServiceActor,
+    ) => listRecordDocumentRevisions(db, companyId, recordId, query, actor),
+
+    getRecordDocumentRevision: (
+      companyId: string,
+      recordId: string,
+      revisionId: string,
+      actor?: RecordServiceActor,
+    ) => getRecordDocumentRevision(db, companyId, recordId, revisionId, actor),
+
+    restoreRecordDocumentRevision: (
+      companyId: string,
+      recordId: string,
+      revisionId: string,
+      input: RestoreRecordDocumentRevisionInput,
+      actor?: RecordServiceActor,
+    ) => restoreRecordDocumentRevision(db, companyId, recordId, revisionId, input, actor),
+
+    listRecordHistory: (
+      companyId: string,
+      recordId: string,
+      query: ListRecordHistoryQueryInput,
+      actor?: RecordServiceActor,
+    ) => listRecordHistory(db, companyId, recordId, query, actor),
 
     assertCanUploadToRecord: (params: {
       companyId: string;
@@ -471,13 +587,14 @@ export function recordsService(db: Db) {
     }) => removeAttachmentFromRecord({ db, ...params }),
 
     // Bidirectional Relations & Issue Links
-    addRecordRelations: (
+    addRecordRelations: async (
       companyId: string,
       recordId: string,
       input: ModifyRecordRelationsInput,
       actor?: RecordServiceActor,
-    ): Promise<CompanyRecordDetail> =>
-      db.transaction(async (rawTx) => {
+    ): Promise<CompanyRecordDetail> => {
+      const newlySatisfiedIds: string[] = [];
+      const detail = await db.transaction(async (rawTx) => {
         const tx = rawTx as unknown as DbOrTx;
         const { recordRow, databaseRow } = await findRecordWithDatabaseByIdOrThrow(
           tx,
@@ -493,16 +610,25 @@ export function recordsService(db: Db) {
           input,
           action: "add",
           actor,
+          newlySatisfiedIds,
         });
-      }),
+      });
+      await flushCoordinationUnblocksAfterRecordTx({
+        db,
+        companyId,
+        newlySatisfiedRecordRequirementIds: newlySatisfiedIds,
+      });
+      return detail;
+    },
 
-    removeRecordRelations: (
+    removeRecordRelations: async (
       companyId: string,
       recordId: string,
       input: ModifyRecordRelationsInput,
       actor?: RecordServiceActor,
-    ): Promise<CompanyRecordDetail> =>
-      db.transaction(async (rawTx) => {
+    ): Promise<CompanyRecordDetail> => {
+      const newlySatisfiedIds: string[] = [];
+      const detail = await db.transaction(async (rawTx) => {
         const tx = rawTx as unknown as DbOrTx;
         const { recordRow, databaseRow } = await findRecordWithDatabaseByIdOrThrow(
           tx,
@@ -518,8 +644,16 @@ export function recordsService(db: Db) {
           input,
           action: "remove",
           actor,
+          newlySatisfiedIds,
         });
-      }),
+      });
+      await flushCoordinationUnblocksAfterRecordTx({
+        db,
+        companyId,
+        newlySatisfiedRecordRequirementIds: newlySatisfiedIds,
+      });
+      return detail;
+    },
 
     linkRecordIssue: (
       companyId: string,

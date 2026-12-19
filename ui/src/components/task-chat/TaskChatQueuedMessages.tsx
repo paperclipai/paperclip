@@ -27,6 +27,7 @@ import {
 import type {
   IssueQueuedCommentEntry,
   IssueQueuedCommentQueue,
+  IssueAttachment,
 } from "@paperclipai/shared";
 import { cn } from "@/lib/utils";
 import type { CompanyUserProfile } from "@/lib/company-members";
@@ -41,6 +42,7 @@ import {
 } from "@/components/CommentStructuredMeta";
 import { deriveInitials } from "@/components/Identity";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import {
   Tooltip,
@@ -49,6 +51,9 @@ import {
 } from "@/components/ui/tooltip";
 import { extractImageRefs, stripStandaloneImageEmbeds } from "./task-chat-attachments";
 import { TaskChatComposerBar } from "./TaskChatComposerBar";
+import { TaskChatBubble } from "./TaskChatBubble";
+import { commentsToTaskChatItems } from "./task-chat-adapter";
+import type { TaskChatMessageItem } from "./task-chat-model";
 import {
   queuedMessageAutoSteerDeadline,
   queuedMessageAutoSteerEligible,
@@ -89,6 +94,12 @@ export function queuedMessageLabel(entry: IssueQueuedCommentEntry): string {
   return summary || entry.comment.body.split("\n")[0] || "Saved response";
 }
 
+type VisibleQueueError = {
+  message: string;
+  commentIds: ReadonlySet<string>;
+  seenInQueue: boolean;
+};
+
 function queueActionErrorCode(error: unknown): string | null {
   if (typeof error !== "object" || error === null) return null;
   const body = (error as { body?: unknown }).body;
@@ -99,6 +110,28 @@ function queueActionErrorCode(error: unknown): string | null {
   if (typeof details !== "object" || details === null) return null;
   const detailCode = (details as { code?: unknown }).code;
   return typeof detailCode === "string" ? detailCode : null;
+}
+
+function queueRowActionErrorMessage(
+  action: Exclude<QueueAction, null>,
+  code: string | null,
+  hasTargetRun: boolean,
+): string | null {
+  if (code === "queued_comment_not_pending") return null;
+  if (action === "discard") {
+    if (code === "queued_comment_already_dispatching") {
+      return "Too late to discard: this message is already being sent.";
+    }
+    if (code === "queued_comment_revision_conflict") {
+      return "The queue changed in another session. Review it and try again.";
+    }
+    return "Couldn’t discard. Message is still queued.";
+  }
+  if (code === "queued_comment_already_dispatching") return null;
+  if (action === "steer") return "Couldn’t steer. Message is still queued.";
+  return hasTargetRun
+    ? "Couldn’t interrupt. Message is still queued."
+    : "Couldn’t send. Message is still queued.";
 }
 
 export type QueuedMessageSender =
@@ -212,6 +245,8 @@ export interface TaskChatQueuedMessagesProps {
   editingCommentId?: string | null;
   /** Steer eligible queued messages automatically after this delay; null keeps every message queued. */
   autoSteerDelayMs?: number | null;
+  presentation?: "composer" | "conversation";
+  attachments?: IssueAttachment[];
 }
 
 function SortableQueuedMessage({
@@ -222,6 +257,8 @@ function SortableQueuedMessage({
   queueMutationDisabled,
   action,
   autoSteerSecondsLeft,
+  messageItem,
+  attachments,
   onEdit,
   onSteer,
   onInterrupt,
@@ -236,6 +273,8 @@ function SortableQueuedMessage({
   action: QueueAction;
   /** Seconds until this message is steered automatically, or null when it waits in the queue. */
   autoSteerSecondsLeft: number | null;
+  messageItem?: TaskChatMessageItem;
+  attachments?: IssueAttachment[];
   onEdit: () => void;
   onSteer: () => void;
   onInterrupt?: () => void;
@@ -269,12 +308,23 @@ function SortableQueuedMessage({
       ref={sortable.setNodeRef}
       style={style}
       className={cn(
-        "group flex min-h-11 min-w-0 flex-wrap items-center gap-1 border-b border-border/55 bg-card/95 px-2.5 py-1 text-sm last:border-b-0",
+        messageItem
+          ? "group flex min-w-0 flex-col gap-1"
+          : "group flex min-h-11 min-w-0 flex-wrap items-center gap-1 border-b border-border/55 bg-card/95 px-2.5 py-1 text-sm last:border-b-0",
         sortable.isDragging &&
           "relative z-20 rounded-lg border border-border shadow-lg",
       )}
       data-testid={`task-chat-queued-message-${entry.comment.id}`}
     >
+      {messageItem ? (
+        <TaskChatBubble
+          item={messageItem}
+          attachments={attachments}
+          animateEntry={false}
+          queuedLabel={entry.comment.id.startsWith("optimistic-") ? "Sending…" : "Waiting for agent…"}
+        />
+      ) : null}
+      <div className={messageItem ? cn("flex flex-wrap items-center gap-1", messageItem.isCurrentUser && "justify-end") : "contents"}>
       <button
         type="button"
         ref={sortable.setActivatorNodeRef}
@@ -287,7 +337,7 @@ function SortableQueuedMessage({
         <GripVertical className="h-3.5 w-3.5" aria-hidden />
       </button>
 
-      <CornerDownRight
+      {!messageItem ? <><CornerDownRight
         className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
         aria-hidden
       />
@@ -300,12 +350,16 @@ function SortableQueuedMessage({
         >{label}</MarkdownBody> : null}
         {images.length ? <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1" role="group" aria-label="Queued images">
           {images.slice(0, 3).map(image => <img
-            key={image.url} src={image.url} alt={image.name} loading="lazy"
+            key={image.url}
+            src={withArtifactThumbnailSize(image.url, 64) ?? image.url}
+            alt={image.name}
+            loading="lazy"
+            decoding="async"
             className="size-8 shrink-0 rounded-md border border-border object-cover"
           />)}
           {images.length > 3 ? <span className="text-xs text-muted-foreground">+{images.length - 3}</span> : null}
         </div> : null}
-      </div>
+      </div></> : null}
 
       {sender ? (
         <Tooltip>
@@ -428,11 +482,11 @@ function SortableQueuedMessage({
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu> : null}
+      </div>
     </div>
   );
 }
 
-/** Compact production queue shown immediately above the default task composer. */
 export function TaskChatQueuedMessages({
   queue,
   currentUserId = null,
@@ -446,8 +500,17 @@ export function TaskChatQueuedMessages({
   onDiscard,
   editingCommentId = null,
   autoSteerDelayMs = null,
+  presentation = "composer",
+  attachments,
 }: TaskChatQueuedMessagesProps) {
   const [entries, setEntries] = useState(queue.entries);
+  const conversationMessages = useMemo(() => {
+    if (presentation !== "conversation") return new Map<string, TaskChatMessageItem>();
+    const items = commentsToTaskChatItems(entries.filter(entry => !entry.source).map(entry => ({
+      ...entry.comment, queueState: "queued" as const,
+    })), { currentUserId, agentMap, userLabelMap, userProfileMap });
+    return new Map(items.flatMap(item => item.kind === "message" ? [[item.id, item] as const] : []));
+  }, [entries, presentation, currentUserId, agentMap, userLabelMap, userProfileMap]);
   // Automatic steering: Cancel keeps a message queued for this view; each
   // message revision gets at most one automatic attempt, so a failure falls
   // back to the ordinary queue instead of retrying in a loop.
@@ -467,7 +530,7 @@ export function TaskChatQueuedMessages({
   } | null>(null);
   const [reordering, setReordering] = useState(false);
   const [announcement, setAnnouncement] = useState("");
-  const [visibleError, setVisibleError] = useState<string | null>(null);
+  const [visibleError, setVisibleError] = useState<VisibleQueueError | null>(null);
   const [deferredStatus, setDeferredStatus] = useState<{ queueId: string | null; message: string } | null>(null);
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
@@ -491,6 +554,20 @@ export function TaskChatQueuedMessages({
       return current.message === message ? current : { ...current, message };
     });
   }, [queue.state, queue.queueId, queue.entries.length, queue.executionWait?.message]);
+
+  useEffect(() => {
+    setVisibleError((current) => {
+      if (!current) return null;
+      const stillInQueue = queue.entries.some((entry) =>
+        current.commentIds.has(entry.comment.id),
+      );
+      if (stillInQueue) {
+        return current.seenInQueue ? current : { ...current, seenInQueue: true };
+      }
+      if (current.seenInQueue || queue.entries.length > 0) return null;
+      return current;
+    });
+  }, [queue.entries, queue.revision]);
 
   const ids = useMemo(
     () => entries.map((entry) => entry.comment.id),
@@ -560,7 +637,6 @@ export function TaskChatQueuedMessages({
       pending
     )
       return;
-    const previous = entries;
     const next = reorderQueuedMessageEntries(
       entries,
       String(active.id),
@@ -579,13 +655,33 @@ export function TaskChatQueuedMessages({
     try {
       await onReorder(orderedIds, queue.revision);
     } catch (error) {
-      setEntries(previous);
-      setAnnouncement("");
-      setVisibleError(
-        queueActionErrorCode(error) === "queued_comment_revision_conflict"
-          ? "The queue changed in another session. Its latest order has been restored."
-          : "Couldn’t reorder. Previous order restored.",
+      setEntries(
+        latestQueue.current.entries.filter(
+          (entry) => !optimisticDeliveryIds.current.has(entry.comment.id),
+        ),
       );
+      setAnnouncement("");
+      const code = queueActionErrorCode(error);
+      const orderedIdSet = new Set(orderedIds);
+      const stillInQueue = latestQueue.current.entries.some((entry) =>
+        orderedIdSet.has(entry.comment.id),
+      );
+      if (
+        !stillInQueue ||
+        code === "queued_comment_not_pending" ||
+        code === "queued_comment_already_dispatching"
+      ) {
+        setVisibleError(null);
+      } else {
+        setVisibleError({
+          commentIds: orderedIdSet,
+          seenInQueue: true,
+          message:
+            code === "queued_comment_revision_conflict"
+              ? "The queue changed in another session. Its latest order has been restored."
+              : "Couldn’t reorder. Previous order restored.",
+        });
+      }
     } finally {
       setReordering(false);
     }
@@ -657,17 +753,23 @@ export function TaskChatQueuedMessages({
       }
       setAnnouncement("");
       const code = queueActionErrorCode(error);
-      setVisibleError(
-        code === "queued_comment_already_dispatching"
-          ? "Too late to discard: this message is already being sent."
-          : action === "steer"
-            ? "Couldn’t steer. Message is still queued."
-            : action === "interrupt"
-              ? queue.targetRunId ? "Couldn’t interrupt. Message is still queued." : "Couldn’t send. Message is still queued."
-              : code === "queued_comment_revision_conflict"
-                ? "The queue changed in another session. Review it and try again."
-                : "Couldn’t discard. Message is still queued.",
+      const message = queueRowActionErrorMessage(
+        action,
+        code,
+        Boolean(queue.targetRunId),
       );
+      if (!message) {
+        setVisibleError(null);
+      } else {
+        const errorCommentIds = new Set(deliveredIds.length ? deliveredIds : [commentId]);
+        setVisibleError({
+          message,
+          commentIds: errorCommentIds,
+          seenInQueue: latestQueue.current.entries.some((entry) =>
+            errorCommentIds.has(entry.comment.id),
+          ),
+        });
+      }
     } finally {
       setPending(null);
     }
@@ -680,12 +782,21 @@ export function TaskChatQueuedMessages({
     ?? (queue.state === "deferred" && !queue.queueId && !queue.targetRunId && entries.length > 0
       ? queue.executionWait?.message ?? null : null);
 
-  if (entries.length === 0 && !visibleError && !statusMessage) return null;
+  const displayedError = useMemo(() => {
+    if (!visibleError || entries.length === 0) return null;
+    return entries.some((entry) => visibleError.commentIds.has(entry.comment.id))
+      ? visibleError.message
+      : null;
+  }, [entries, visibleError]);
 
+  if (entries.length === 0 && !displayedError && !statusMessage) return null;
+
+  const Container = presentation === "conversation" ? "div" : TaskChatComposerBar;
   return (
-    <TaskChatComposerBar
+    <Container
       data-testid="task-chat-queued-messages"
       aria-label="Queued messages"
+      className={presentation === "conversation" ? "flex flex-col gap-4" : undefined}
     >
       <DndContext
         sensors={sensors}
@@ -695,7 +806,7 @@ export function TaskChatQueuedMessages({
         <SortableContext items={ids} strategy={verticalListSortingStrategy}>
           {/* Bounded so a long queue scrolls here instead of covering the conversation. */}
           <div
-            className="max-h-(--tc-queued-list-max-h) overflow-y-auto overscroll-contain"
+            className={presentation === "conversation" ? "flex flex-col gap-6" : "max-h-(--tc-queued-list-max-h) overflow-y-auto overscroll-contain"}
             data-testid="task-chat-queued-messages-list"
           >
           {entries.map((entry) => {
@@ -721,6 +832,8 @@ export function TaskChatQueuedMessages({
                 busy={busy}
                 queueMutationDisabled={queueMutationDisabled}
                 action={action}
+                messageItem={conversationMessages.get(entry.comment.id)}
+                attachments={attachments}
                 autoSteerSecondsLeft={(() => {
                   const deadline = autoSteerDeadlines.get(entry.comment.id);
                   return deadline === undefined ? null : Math.max(0, Math.ceil((deadline - now) / 1000));
@@ -741,18 +854,18 @@ export function TaskChatQueuedMessages({
         </SortableContext>
       </DndContext>
       {statusMessage ? <p role="status" className="border-t border-border px-3 py-1.5 text-xs text-muted-foreground">{statusMessage}</p> : null}
-      {visibleError ? (
+      {displayedError ? (
         <div
           role="status"
           aria-live="polite"
           className="border-t border-destructive/20 bg-destructive/5 px-3 py-1.5 text-xs text-destructive"
         >
-          {visibleError}
+          {displayedError}
         </div>
       ) : null}
       <div className="sr-only" aria-live="polite" aria-atomic="true">
         {announcement}
       </div>
-    </TaskChatComposerBar>
+    </Container>
   );
 }
