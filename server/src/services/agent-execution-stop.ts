@@ -1,11 +1,12 @@
 import { readProcessStartedAt } from "./hot-restart.js";
 import { readLeaseReleaseDeferral } from "./environment-lease-release-deferral.js";
 import { runUsedConversationAdapter } from "./conversation-continuation.js";
-import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, eq, exists, gt, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { hasNativeLocalProcessStop } from "./native-local-process-stop.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
+import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./heartbeat/terminal-status.js";
 
 /** Cancellation changes admission. Process and lease evidence controls cleanup. */
 export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
@@ -14,18 +15,82 @@ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
 
 export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Promise<string | null> {
   if (!agentIds.length) return null;
-  const runs = await db.select().from(heartbeatRuns).where(inArray(heartbeatRuns.agentId, agentIds));
-  const runIds = db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(inArray(heartbeatRuns.agentId, agentIds));
-  const leases = await db.select().from(environmentLeases).where(or(
-    inArray(environmentLeases.heartbeatRunId, runIds),
-    inArray(sql`${environmentLeases.metadata}->>'agentId'`, agentIds),
+  const now = new Date();
+  // Stop checks only need the columns their proof helpers read. Historical
+  // runs without any stop evidence are filtered out so the query and the
+  // projection stay bounded by active/provable evidence, not run history.
+  const runs = await db.select({
+    id: heartbeatRuns.id,
+    companyId: heartbeatRuns.companyId,
+    status: heartbeatRuns.status,
+    startedAt: heartbeatRuns.startedAt,
+    finishedAt: heartbeatRuns.finishedAt,
+    runtimeMode: heartbeatRuns.runtimeMode,
+    runtimeModeResolvedAt: heartbeatRuns.runtimeModeResolvedAt,
+    errorCode: heartbeatRuns.errorCode,
+    error: heartbeatRuns.error,
+    resultJson: heartbeatRuns.resultJson,
+    runnerProfileJson: sql<Record<string, unknown> | null>`case when ${heartbeatRuns.runnerProfileJson} is null then null else jsonb_build_object(
+      'adapterDispatch', ${heartbeatRuns.runnerProfileJson}->'adapterDispatch',
+      'nativeExecutionInput', ${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput',
+      'nativeWorkspaceSync', ${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync',
+      'remoteWorkspace', ${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'
+    ) end`,
+    contextSnapshot: sql<Record<string, unknown> | null>`case when ${heartbeatRuns.contextSnapshot} is null then null else jsonb_build_object(
+      'issueId', ${heartbeatRuns.contextSnapshot}->'issueId',
+      'connectionIntentResolution', ${heartbeatRuns.contextSnapshot}->'connectionIntentResolution',
+      'source', ${heartbeatRuns.contextSnapshot}->'source',
+      'interactionKind', ${heartbeatRuns.contextSnapshot}->'interactionKind',
+      'interactionStatus', ${heartbeatRuns.contextSnapshot}->'interactionStatus',
+      'mutation', ${heartbeatRuns.contextSnapshot}->'mutation',
+      'interactionId', ${heartbeatRuns.contextSnapshot}->'interactionId'
+    ) end`,
+    processPid: heartbeatRuns.processPid,
+    processGroupId: heartbeatRuns.processGroupId,
+    processStartedAt: heartbeatRuns.processStartedAt,
+    sessionIdAfter: heartbeatRuns.sessionIdAfter,
+    issueId: heartbeatRuns.issueId,
+    nativeIssueId: heartbeatRuns.nativeIssueId,
+    nativeSessionId: heartbeatRuns.nativeSessionId,
+    executionStage: heartbeatRuns.executionStage,
+    controllerBootId: heartbeatRuns.controllerBootId,
+    controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt,
+    controllerProcess: heartbeatRuns.controllerProcess,
+    runnerInstanceId: heartbeatRuns.runnerInstanceId,
+  }).from(heartbeatRuns).where(and(
+    inArray(heartbeatRuns.agentId, agentIds),
+    or(
+      notInArray(heartbeatRuns.status, [...HEARTBEAT_RUN_TERMINAL_STATUSES]),
+      isNotNull(heartbeatRuns.processPid),
+      isNotNull(heartbeatRuns.processGroupId),
+      gt(heartbeatRuns.controllerLeaseExpiresAt, now),
+      exists(db.select({ id: environmentLeases.id }).from(environmentLeases)
+        .where(eq(environmentLeases.heartbeatRunId, heartbeatRuns.id))),
+      exists(db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, heartbeatRuns.id))),
+      and(
+        eq(heartbeatRuns.status, "cancelled"),
+        isNotNull(heartbeatRuns.startedAt),
+        or(
+          sql`${heartbeatRuns.runtimeMode} <> 'legacy'`,
+          sql`coalesce(${heartbeatRuns.resultJson}->'executionCancellation'->>'state', '') <> 'acknowledged'`,
+        ),
+      ),
+    ),
   ));
+  const runIds = runs.map(run => run.id);
+  const leases = await db.select().from(environmentLeases).where(runIds.length
+    ? or(
+        inArray(environmentLeases.heartbeatRunId, runIds),
+        inArray(sql`${environmentLeases.metadata}->>'agentId'`, agentIds),
+      )
+    : inArray(sql`${environmentLeases.metadata}->>'agentId'`, agentIds));
   const deferred = leases.find(lease => lease.status === "active" && readLeaseReleaseDeferral(lease.metadata));
   if (deferred) return `environment_lease_release_deferred:${readLeaseReleaseDeferral(deferred.metadata)!.reason}`;
   if (leases.some(lease => (!lease.releasedAt && !(lease.status === "retained" && lease.cleanupStatus === "success")) || lease.status === "pending_cleanup" || lease.cleanupStatus === "failed")) return "environment_lease_unreleased";
-  const coordinators = await db.select().from(nativeRunFinalizations)
-    .where(inArray(nativeRunFinalizations.runId, runIds));
-  const now = new Date();
+  const coordinators = runIds.length
+    ? await db.select().from(nativeRunFinalizations).where(inArray(nativeRunFinalizations.runId, runIds))
+    : [];
   const abandoned = coordinators.filter(row => row.leaseOwner);
   if (abandoned.some(row => !row.leaseExpiresAt || row.leaseExpiresAt > now || row.resultId ||
       runs.find(run => run.id === row.runId)?.status !== "cancelled")) return "native_finalization_owned";
