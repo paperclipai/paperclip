@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { promises as fs } from "node:fs";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import {
   agents,
   authUsers,
@@ -234,6 +234,55 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     expect(await read(path.join(next!.source, "SKILL.md"), "utf8")).toContain("New local instructions");
     await svc.refreshInventory(companyId);
     expect(await svc.listVersions(companyId, skill.id)).toHaveLength(2);
+  });
+
+  it("keeps the company lock free while confirming a missing link and skips stale cleanup", async () => {
+    const { companyId, key } = await createPinnedRuntimeFixture();
+    const directory = await createManagedSkillDir(companyId, "linked-cleanup-");
+    const source = path.join(directory, "SKILL.md");
+    await fs.writeFile(source, "# Linked skill");
+    const skill = (await svc.importFromSource(companyId, directory)).imported[0]!;
+    await fs.unlink(source);
+    const checking = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const validate = projectFiles.isSkillPathOutside;
+    let checks = 0;
+    const gate = vi.spyOn(projectFiles, "isSkillPathOutside").mockImplementation(async (folder, relative) => {
+      if (folder.directory === directory && ++checks === 2) {
+        checking.resolve();
+        await release.promise;
+      }
+      return validate(folder, relative);
+    });
+    const refresh = svc.refreshLocalSkills(companyId, [skill.id]);
+    try {
+      await Promise.race([checking.promise, refresh.then(() => { throw new Error("Missing link was not confirmed"); })]);
+      // Probe the same database lock without making a regression hang the test.
+      const [probe] = await db.execute<{ available: boolean }>(sql`
+        select pg_try_advisory_xact_lock_shared(hashtextextended(${`skill_version_cache:${companyId}`}, 0)) as available`);
+      expect(probe?.available).toBe(true);
+      const [other] = await svc.listRuntimeSkillEntries(companyId, { onlyKeys: new Set([key]) });
+      expect(other?.sourceStatus).toBe("available");
+      await db.update(companySkills).set({ name: "Changed during cleanup" }).where(eq(companySkills.id, skill.id));
+    } finally {
+      release.resolve();
+      gate.mockRestore();
+      await refresh;
+    }
+    expect(await svc.getById(companyId, skill.id)).toMatchObject({ name: "Changed during cleanup" });
+    // A competing publication may own the name or row when cleanup returns.
+    for (const lock of [
+      sql`select pg_advisory_xact_lock(hashtextextended(${`${companyId}:${skill.slug}`}, 0))`,
+      sql`select id from company_skills where id = ${skill.id} for update`,
+    ]) {
+      await db.transaction(async tx => {
+        await tx.execute(lock);
+        await svc.refreshLocalSkills(companyId, [skill.id]);
+        expect(await svc.getById(companyId, skill.id)).not.toBeNull();
+      });
+    }
+    await svc.refreshLocalSkills(companyId, [skill.id]);
+    expect(await svc.getById(companyId, skill.id)).toBeNull();
   });
 
   it("keeps a complete installation through failed reads and a competing save", async () => {

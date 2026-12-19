@@ -13,7 +13,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { descriptorColumns, skillPackageStore, skillVersionMetadataColumns, withSkillPackageReadScope, type StoredSkillVersion } from "./skill-package-store.js";
 import { skillPackageRuntime } from "./skill-package-runtime.js";
 import type { SkillPackageFileMapping } from "@paperclipai/db";
-import { ensureSkillCacheDirectory, protectedVersions, withSkillVersionCacheLock } from "./skill-version-cache.js";
+import { ensureSkillCacheDirectory, protectedVersions, SkillCacheBusy, withSkillVersionCacheLock } from "./skill-version-cache.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { verifyExistingBundledSkillReleases } from "./bundled-skill-release-validation.js";
 import { retainProjectSkillAccess, skillAccessService } from "./skill-access.js";
@@ -3398,8 +3398,9 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     // Reuse the ordinary deletion path so assignments, in-flight runs and
     // recovery pins are checked again under the same locks as a manual delete.
     try {
-      await deleteSkills(skill.companyId, [skill.id], undefined, undefined, { skill, signal });
+      await deleteSkills(skill.companyId, [skill.id], undefined, undefined, { token, signal });
     } catch (error) {
+      if (error instanceof SkillCacheBusy) return;
       if (!(error instanceof HttpError && error.status === 422)) throw error;
       if (getMissingSourceMarker(skill.metadata) || !await isLocalSkillMissing(folder)) return;
       signal?.throwIfAborted();
@@ -7419,7 +7420,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     companyId: string, skillIds: string[],
     onDelete?: (tx: DbTransaction, deleted: CompanySkill[]) => Promise<void>,
     beforeDelete?: (tx: DbTransaction) => Promise<void>,
-    missing?: { skill: CompanySkill; signal?: AbortSignal },
+    missing?: { token: string; signal?: AbortSignal },
   ): Promise<CompanySkill[]> {
     const initial = (await Promise.all([...new Set(skillIds)].sort().map(id => getById(companyId, id))))
       .filter((skill): skill is CompanySkill => Boolean(skill));
@@ -7438,7 +7439,17 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         { skillId: skill.id, skillKey: skill.key, usedByAgents: usedByAgents.map(({ id, name, urlKey, adapterType }) => ({ id, name, urlKey, adapterType })) },
       );
     }
-    for (const skill of initial) await assertUnused(skill);
+    for (const skill of initial) {
+      await assertUnused(skill);
+      if (missing) {
+        // A mount syscall may outlive the refresh deadline. Confirm absence
+        // before acquiring any cache lock or opening the deletion transaction.
+        missing.signal?.throwIfAborted();
+        const folder = await skillFolder(skill, projectRootsOnce(companyId, db));
+        if (!folder || await isSkillPathOutside(folder) || !await isLocalSkillMissing(folder)) return [];
+        missing.signal?.throwIfAborted();
+      }
+    }
     const managedRoot = resolveManagedSkillsRoot(companyId);
     const moved: Array<{ source: string; quarantine: string }> = [];
     async function restoreSources() {
@@ -7454,24 +7465,33 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       }
       try {
         return await db.transaction(async tx => {
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillPackages);
-          if (initial.some(skill => skill.sourceType === "local_path")) await notifyDeliveryWork(tx, DELIVERY_QUEUES.localSkills, companyId);
-          if (initial.length) await notifySkillVersionRetention(tx, companyId);
           await beforeDelete?.(tx);
           const deleted: CompanySkill[] = [];
           for (const before of initial) {
-            await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${companyId}:${before.slug}`}, 0))`);
+            const slugKey = sql`hashtextextended(${`${companyId}:${before.slug}`}, 0)`;
+            if (missing) {
+              // Do not queue behind a publisher with an obsolete observation.
+              // A changed or busy link can be reconsidered on the next scan.
+              const [lock] = await tx.execute<{ acquired: boolean }>(sql`select pg_try_advisory_xact_lock(${slugKey}) as acquired`);
+              if (!lock?.acquired) continue;
+              const [unchanged] = await tx.select({ id: companySkills.id }).from(companySkills).where(and(
+                eq(companySkills.companyId, companyId), eq(companySkills.id, before.id), linkedSource,
+                sql`xmin::text = ${missing.token}`)).for("update", { skipLocked: true });
+              if (!unchanged) continue;
+            } else {
+              await tx.execute(sql`select pg_advisory_xact_lock(${slugKey})`);
+            }
             const skill = await getById(companyId, before.id, tx);
             if (!skill) continue;
             if (skill.slug !== before.slug) throw conflict("Skill changed during deletion. Retry the request.");
-            if (missing) {
-              const folder = await skillFolder(skill, projectRootsOnce(companyId, tx));
-              missing.signal?.throwIfAborted();
-              if (skill.currentVersionId !== missing.skill.currentVersionId || skill.sourceLocator !== missing.skill.sourceLocator
-                || !folder || await isSkillPathOutside(folder) || !await isLocalSkillMissing(folder)) continue;
-            }
             await assertUnused(skill, tx);
             missing?.signal?.throwIfAborted();
+            // A stale or busy cleanup must not wake another scan of itself.
+            if (!deleted.length) {
+              await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillPackages);
+              if (initial.some(item => item.sourceType === "local_path")) await notifyDeliveryWork(tx, DELIVERY_QUEUES.localSkills, companyId);
+              await notifySkillVersionRetention(tx, companyId);
+            }
             if (skill.sourceType !== "managed") {
               await fs.rm(resolveRuntimeSkillMaterializedPath(companyId, skill), { recursive: true, force: true });
             }
@@ -7501,7 +7521,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       }
     }
     let deleted: CompanySkill[];
-    try { deleted = await withSkillVersionCacheLock(db, companyId, () => withCacheLocks(0)); }
+    try { deleted = await withSkillVersionCacheLock(db, companyId, () => withCacheLocks(0), Boolean(missing)); }
     catch (error) { await restoreSources(); throw error; }
     for (const item of moved) {
       await fs.rm(item.quarantine, { recursive: true, force: true }).catch(error => {
