@@ -11,6 +11,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "@paperclipai/db";
 import { sidebarBadgeService } from "../services/sidebar-badges.js";
+import { explainGenericPlan } from "./helpers/query-plan.js";
 import {
   captureSidebarQueries,
   cleanupSidebarFixture,
@@ -22,19 +23,6 @@ import {
 const externalUrl = process.env.PAPERCLIP_SIDEBAR_TEST_DATABASE_URL;
 const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
-
-type PlanNode = {
-  "Node Type": string;
-  Plans?: PlanNode[];
-};
-
-function collectPlanNodeTypes(node: PlanNode): string[] {
-  const types = [node["Node Type"]];
-  for (const child of node.Plans ?? []) {
-    types.push(...collectPlanNodeTypes(child));
-  }
-  return types;
-}
 
 describePostgres("sidebar badge query optimization and null-user short-circuit", () => {
   let db: ReturnType<typeof createDb>;
@@ -93,7 +81,7 @@ describePostgres("sidebar badge query optimization and null-user short-circuit",
     expect(companyWide.failedRuns).toBeGreaterThan(0);
   });
 
-  it("collapses double WindowAgg ranking into DISTINCT ON Unique with literal LIMIT 200", async () => {
+  it("uses DISTINCT ON Unique with zero WindowAgg nodes and index scan on heartbeat_runs_company_created_at_desc_idx under force_generic_plan", async () => {
     const queries: CapturedQuery[] = [];
     await sidebarBadgeService(captureSidebarQueries(db, queries)).get(fixture.companyId, {
       currentUserId: "user-1",
@@ -102,28 +90,35 @@ describePostgres("sidebar badge query optimization and null-user short-circuit",
     const captured = queries[0]!;
     expect(captured.sql).toMatch(/distinct on/i);
     expect(captured.sql).toMatch(/limit 200\b/i);
+    expect(captured.sql).not.toMatch(/row_number\s*\(/i);
 
-    const explainRows = await db.$client.unsafe(
-      `EXPLAIN (FORMAT JSON) ${captured.sql}`,
-      captured.params as never[],
+    const nodes = await explainGenericPlan(
+      db,
+      { query: captured.sql, params: captured.params },
+      { disableSeqScan: true },
     );
-    const planJson = (explainRows[0] as unknown as { "QUERY PLAN": Array<{ Plan: PlanNode }> })["QUERY PLAN"];
-    const nodeTypes = collectPlanNodeTypes(planJson[0]!.Plan);
 
-    const windowAggCount = nodeTypes.filter((type) => type === "WindowAgg").length;
-    const uniqueCount = nodeTypes.filter((type) => type === "Unique").length;
-    expect(windowAggCount).toBeLessThanOrEqual(1);
+    const windowAggCount = nodes.filter((node) => node.type === "WindowAgg").length;
+    const uniqueCount = nodes.filter((node) => node.type === "Unique").length;
+    const heartbeatRunsScan = nodes.find((node) => node.relation === "heartbeat_runs");
+    expect(windowAggCount).toBe(0);
     expect(uniqueCount).toBeGreaterThanOrEqual(1);
+    expect(heartbeatRunsScan?.index).toBe("heartbeat_runs_company_created_at_desc_idx");
   });
 
-  it("matches baseline semantics across equal timestamps, terminated agents, local-board, and user-scoped runs", async () => {
+  it("matches baseline semantics and deterministic id DESC tie-breaking across equal timestamps, terminated agents, local-board, and user-scoped runs", async () => {
     const scopedCompanyId = randomUUID();
     const activeAgent = randomUUID();
-    const tiedAgent = randomUUID();
+    const tiedFailedWinsAgent = randomUUID();
+    const tiedSucceededWinsAgent = randomUUID();
     const terminatedAgent = randomUUID();
     const localBoardAgent = randomUUID();
     const t0 = new Date("2026-10-02T00:00:00.000Z");
     const t1 = new Date("2026-10-02T00:01:00.000Z");
+    const lowUuidA = "00000000-0000-4000-8000-000000000001";
+    const highUuidA = "ffffffff-ffff-4fff-8fff-fffffffffff1";
+    const lowUuidB = "00000000-0000-4000-8000-000000000002";
+    const highUuidB = "ffffffff-ffff-4fff-8fff-fffffffffff2";
 
     await db.insert(companies).values({
       id: scopedCompanyId,
@@ -133,7 +128,8 @@ describePostgres("sidebar badge query optimization and null-user short-circuit",
     try {
       await db.insert(agents).values([
         { id: activeAgent, companyId: scopedCompanyId, name: "Active", role: "engineer" },
-        { id: tiedAgent, companyId: scopedCompanyId, name: "Tied", role: "engineer" },
+        { id: tiedFailedWinsAgent, companyId: scopedCompanyId, name: "TiedFailedWins", role: "engineer" },
+        { id: tiedSucceededWinsAgent, companyId: scopedCompanyId, name: "TiedSucceededWins", role: "engineer" },
         { id: terminatedAgent, companyId: scopedCompanyId, name: "Terminated", role: "engineer", status: "terminated" },
         { id: localBoardAgent, companyId: scopedCompanyId, name: "LocalBoard", role: "engineer" },
       ]);
@@ -147,11 +143,16 @@ describePostgres("sidebar badge query optimization and null-user short-circuit",
       await db.insert(heartbeatRuns).values([
         { companyId: scopedCompanyId, agentId: activeAgent, status: "failed", responsibleUserId: "user-1", createdAt: t0, invocationSource: "manual" },
         { companyId: scopedCompanyId, agentId: activeAgent, status: "succeeded", responsibleUserId: "user-2", createdAt: t1, invocationSource: "manual" },
-        { companyId: scopedCompanyId, agentId: tiedAgent, status: "failed", responsibleUserId: "user-1", createdAt: t1, invocationSource: "manual" },
-        { companyId: scopedCompanyId, agentId: tiedAgent, status: "succeeded", responsibleUserId: "user-1", createdAt: t1, invocationSource: "manual" },
+        { id: lowUuidA, companyId: scopedCompanyId, agentId: tiedFailedWinsAgent, status: "succeeded", responsibleUserId: "user-1", createdAt: t1, invocationSource: "manual" },
+        { id: highUuidA, companyId: scopedCompanyId, agentId: tiedFailedWinsAgent, status: "failed", responsibleUserId: "user-1", createdAt: t1, invocationSource: "manual" },
+        { id: lowUuidB, companyId: scopedCompanyId, agentId: tiedSucceededWinsAgent, status: "failed", responsibleUserId: "user-1", createdAt: t1, invocationSource: "manual" },
+        { id: highUuidB, companyId: scopedCompanyId, agentId: tiedSucceededWinsAgent, status: "succeeded", responsibleUserId: "user-1", createdAt: t1, invocationSource: "manual" },
         { companyId: scopedCompanyId, agentId: terminatedAgent, status: "failed", responsibleUserId: "user-1", createdAt: t1, invocationSource: "manual" },
         { companyId: scopedCompanyId, agentId: localBoardAgent, status: "timed_out", responsibleUserId: null, createdAt: t1, invocationSource: "manual" },
       ]);
+
+      const user1Badges = await sidebarBadgeService(db).get(scopedCompanyId, { currentUserId: "user-1" });
+      expect(user1Badges.failedRuns).toBe(1);
 
       for (const currentUserId of [undefined, null, "", "user-1", "user-2", "local-board", "nobody"] as const) {
         const expected = await observedSidebarFailures(db, scopedCompanyId, currentUserId);
