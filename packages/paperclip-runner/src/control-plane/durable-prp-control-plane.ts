@@ -3688,16 +3688,24 @@ export class DurablePrpControlPlane {
     const lastTurnEnd = events.findLastIndex((event) =>
       ["turn.completed", "turn.failed", "turn.interrupted", "turn.cancelled"].includes(event.eventType));
     if (lastTurnEnd < 0 || lastTurnStart > lastTurnEnd) return [];
-    const queued: string[] = [];
-    for (const [index, saved] of events.entries()) {
-      if (index > lastTurnEnd || !this.#restoredToolInputEventIds.has(saved.sourceEventId)) continue;
+    // Select every eligible input from a snapshot before queuing any result:
+    // queuing can compact a full command journal and splice settled events out
+    // of the live array, which would shift later inputs past a live iterator.
+    const correlation = canonicalJson({ runId: identity.runId, normalizedSessionId: identity.normalizedSessionId,
+      turnId: identity.turnId, itemId: identity.itemId });
+    const candidates: Array<{ event: PrpEvent; semantic: Record<string, unknown> & { callId: string; operationId: string } }> = [];
+    for (const saved of events.slice(0, lastTurnEnd + 1)) {
+      if (!this.#restoredToolInputEventIds.has(saved.sourceEventId)) continue;
       if (!unsettledSemanticInput(saved, this.#store.state)) continue;
       const event = saved.envelope.payload as PrpEvent;
       const semantic = (event.payload as Record<string, unknown>).semantic_tool as Record<string, unknown> | undefined;
       if (!semantic || event.runId !== identity.runId || event.normalizedSessionId !== identity.normalizedSessionId) continue;
       if (typeof semantic.callId !== "string" || typeof semantic.operationId !== "string") continue;
-      if (canonicalJson(semantic.correlation) !== canonicalJson({ runId: identity.runId,
-        normalizedSessionId: identity.normalizedSessionId, turnId: identity.turnId, itemId: identity.itemId })) continue;
+      if (canonicalJson(semantic.correlation) !== correlation) continue;
+      candidates.push({ event, semantic: semantic as Record<string, unknown> & { callId: string; operationId: string } });
+    }
+    const queued: string[] = [];
+    for (const { event, semantic } of candidates) {
       const commandId = semanticToolCommandId(identity.runId, semantic.callId);
       if (this.#pendingSemanticCalls.has(commandId) || this.#getCommand(commandId)) continue;
       if (toolCallbackOwnedByThisProcess(identity.runId, semantic.callId)) continue;

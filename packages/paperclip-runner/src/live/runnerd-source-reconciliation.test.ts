@@ -357,7 +357,7 @@ it("settles a source tool call that a restart orphaned after its turn closed, th
     expect(input).toBeDefined();
     expect(source.commands.some((command: { type: string }) => command.type === "semantic_tool.result")).toBe(false);
     const queued = vi.spyOn(DurablePrpControlPlaneClass.prototype, "queueCommand");
-    const resumed = fixture.recover(), dispatch = vi.fn(async () => ({ success: true, contentItems: [] }));
+    const resumed = fixture.recover(), dispatch = vi.fn(async (_request: unknown) => ({ success: true, contentItems: [] }));
     resumed.transport.setServerRequestHandler(dispatch);
     await resumed.transport.request("thread/read", {});
     const target = { ...fixture.identity, runId: "run-target", turnId: "turn-target", itemId: "item-target" };
