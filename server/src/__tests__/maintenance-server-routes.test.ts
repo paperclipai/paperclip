@@ -720,6 +720,7 @@ describeMaintenanceDatabase("assembled maintenance server production wiring", ()
         expect(startupStorage.errors).toEqual([]);
         expect(startupStorage.requests.length).toBeGreaterThan(0);
         for (const req of startupStorage.requests) {
+          expect(req.status).toBeLessThan(300);
           expect(req.path.startsWith(`/maintenance-test/${companyId}/skill-packages/`)).toBe(true);
         }
         const routine = await server.api<{ id: string }>("POST", `/companies/${companyId}/routines`, {
