@@ -201,8 +201,10 @@ export async function readProcessStartedAt(
 
   if (platform === "win32") {
     const script = [
-      `$process = Get-Process -Id ${pid} -ErrorAction Stop`,
-      "$process.StartTime.ToUniversalTime().ToString('o')",
+      "$startedAt = $null",
+      `try { $process = Get-Process -Id ${pid} -ErrorAction Stop; $startedAt = $process.StartTime.ToUniversalTime().ToString('o') } catch { $startedAt = $null }`,
+      `if (-not $startedAt) { $process = Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId = ${pid}' -ErrorAction Stop; if ($process) { $startedAt = $process.CreationDate.ToUniversalTime().ToString('o') } }`,
+      "if ($startedAt) { $startedAt }",
     ].join("; ");
     let stdout: string;
     try {
