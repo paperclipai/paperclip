@@ -1585,7 +1585,7 @@ export function TaskChatComposer({
               if (image) retryUpload(image);
             }}
           />
-          <div data-testid="task-chat-composer-input">
+          <div data-testid="task-chat-composer-input" className="min-h-(--sz-48px)">
             <LazyMarkdownEditor
               ref={editorRef}
               deferLoad="idle-or-focus"

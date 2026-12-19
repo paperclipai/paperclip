@@ -69,11 +69,20 @@ export interface LazyMarkdownEditorProps extends MarkdownEditorProps {
 function isSubmitKeyEvent(
   event: KeyboardEvent<HTMLTextAreaElement>,
   submitKey: "enter" | "mod-enter",
+  composing: boolean,
 ): boolean {
-  if (event.key !== "Enter" || event.nativeEvent.isComposing) return false;
-  if (event.metaKey || event.ctrlKey) return true;
-  if (submitKey === "enter" && !event.shiftKey && !event.altKey) return true;
-  return false;
+  if (
+    event.key !== "Enter" ||
+    composing ||
+    event.nativeEvent.isComposing ||
+    event.keyCode === 229 ||
+    event.shiftKey ||
+    event.altKey
+  ) {
+    return false;
+  }
+  if (submitKey === "enter") return true;
+  return event.metaKey || event.ctrlKey;
 }
 
 function schedulePostPaintIdle(callback: () => void): () => void {
@@ -141,16 +150,21 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
     } = props;
 
     const [Editor, setEditor] = useState<MarkdownEditorComponent | null>(() => loadedEditor);
+    const [uploadError, setUploadError] = useState<string | null>(null);
     const innerRef = useRef<MarkdownEditorRef>(null);
     const fallbackRef = useRef<HTMLTextAreaElement>(null);
     const focusedFallbackRef = useRef(false);
     const pendingFocusRef = useRef(false);
+    const composingRef = useRef(false);
+    const pendingUpgradeRef = useRef(false);
     const loadingStartedRef = useRef(Boolean(loadedEditor));
     const mountedRef = useRef(true);
     const latestValueRef = useRef(value);
     latestValueRef.current = value;
     const latestOnChangeRef = useRef(onChange);
     latestOnChangeRef.current = onChange;
+    const latestReadOnlyRef = useRef(readOnly);
+    latestReadOnlyRef.current = readOnly;
 
     useEffect(() => {
       mountedRef.current = true;
@@ -159,34 +173,42 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
       };
     }, []);
 
+    const applyLoadedEditor = useCallback((mod: MarkdownEditorComponent) => {
+      if (!mountedRef.current) return;
+      if (composingRef.current) {
+        pendingUpgradeRef.current = true;
+        return;
+      }
+      pendingUpgradeRef.current = false;
+      setEditor((current: MarkdownEditorComponent | null) => current ?? mod);
+    }, []);
+
     const startLoading = useCallback(() => {
       if (loadedEditor) {
-        setEditor((current: MarkdownEditorComponent | null) => current ?? loadedEditor);
+        applyLoadedEditor(loadedEditor);
         return;
       }
       if (loadingStartedRef.current) return;
       loadingStartedRef.current = true;
       void loadMarkdownEditor()
         .then((mod) => {
-          if (mountedRef.current) {
-            setEditor(() => mod);
-          }
+          applyLoadedEditor(mod);
         })
         .catch(() => {
           // Keep the interactive textarea fallback usable if the chunk fails to load.
           loadingStartedRef.current = false;
         });
-    }, []);
+    }, [applyLoadedEditor]);
 
     useEffect(() => {
       if (Editor) return;
       if (loadedEditor) {
-        setEditor(() => loadedEditor);
+        applyLoadedEditor(loadedEditor);
         return;
       }
       const onLoaded = () => {
-        if (mountedRef.current && loadedEditor) {
-          setEditor(() => loadedEditor);
+        if (loadedEditor) {
+          applyLoadedEditor(loadedEditor);
         }
       };
       loadListeners.add(onLoaded);
@@ -203,7 +225,7 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
         loadListeners.delete(onLoaded);
         cancelIdle();
       };
-    }, [Editor, deferLoad, startLoading]);
+    }, [Editor, applyLoadedEditor, deferLoad, startLoading]);
 
     // When the rich editor mounts after the user focused or interacted with the
     // fallback textarea (or called ref.focus()), seamlessly transfer focus.
@@ -235,18 +257,22 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
           startLoading();
         },
         insertMarkdown: (markdown: string) => {
+          if (latestReadOnlyRef.current) return;
           if (innerRef.current) {
             innerRef.current.insertMarkdown(markdown);
             return;
           }
           const textarea = fallbackRef.current;
           const current = latestValueRef.current;
-          const start = textarea?.selectionStart ?? current.length;
-          const end = textarea?.selectionEnd ?? current.length;
+          const isFocused = Boolean(
+            textarea && typeof document !== "undefined" && document.activeElement === textarea,
+          );
+          const start = isFocused ? (textarea!.selectionStart ?? current.length) : current.length;
+          const end = isFocused ? (textarea!.selectionEnd ?? current.length) : current.length;
           const next = `${current.slice(0, start)}${markdown}${current.slice(end)}`;
           latestValueRef.current = next;
           latestOnChangeRef.current(next);
-          if (textarea) {
+          if (textarea && isFocused) {
             const caret = start + markdown.length;
             requestAnimationFrame(() => {
               if (fallbackRef.current) {
@@ -285,6 +311,7 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
       const files = Array.from(event.dataTransfer?.files ?? []);
       if (files.length === 0) return;
       event.preventDefault();
+      setUploadError(null);
       startLoading();
       void (async () => {
         for (const file of files) {
@@ -300,40 +327,61 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
                 latestValueRef.current = next;
                 latestOnChangeRef.current(next);
               }
-            } catch {
-              // Caller owns image upload error reporting.
+            } catch (error) {
+              if (mountedRef.current) {
+                setUploadError(
+                  error instanceof Error && error.message
+                    ? error.message
+                    : "Failed to upload image",
+                );
+              }
             }
           } else if (onDropFile) {
             try {
               await onDropFile(file);
-            } catch {
-              // Caller owns file drop error reporting.
+            } catch (error) {
+              if (mountedRef.current) {
+                setUploadError(
+                  error instanceof Error && error.message
+                    ? error.message
+                    : "Failed to upload file",
+                );
+              }
             }
           }
         }
       })();
     }
 
+    const uploadErrorNotice = uploadError ? (
+      <p className="mt-1 px-1 text-xs text-destructive" role="alert">
+        {uploadError}
+      </p>
+    ) : null;
+
     if (Editor) {
       return (
-        <Editor
-          ref={innerRef}
-          value={value}
-          onChange={onChange}
-          ariaLabel={ariaLabel}
-          placeholder={placeholder}
-          className={className}
-          contentClassName={contentClassName}
-          onBlur={onBlur}
-          imageUploadHandler={imageUploadHandler}
-          onDropFile={onDropFile}
-          fileDropTarget={fileDropTarget}
-          bordered={bordered}
-          onSubmit={onSubmit}
-          submitKey={submitKey}
-          readOnly={readOnly}
-          {...restProps}
-        />
+        <>
+          <Editor
+            ref={innerRef}
+            value={value}
+            onChange={onChange}
+            ariaLabel={ariaLabel}
+            placeholder={placeholder}
+            className={className}
+            contentClassName={contentClassName}
+            onBlur={onBlur}
+            imageUploadHandler={imageUploadHandler}
+            onDropFile={onDropFile}
+            fileDropTarget={fileDropTarget}
+            bordered={bordered}
+            onSubmit={onSubmit}
+            submitKey={submitKey}
+            readOnly={readOnly}
+            {...restProps}
+          />
+          {uploadErrorNotice}
+        </>
       );
     }
 
@@ -355,7 +403,7 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
           value={value}
           placeholder={placeholder}
           readOnly={readOnly}
-          rows={2}
+          rows={1}
           onPointerDown={() => {
             if (!readOnly) startLoading();
           }}
@@ -365,7 +413,17 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
           }}
           onBlur={() => {
             focusedFallbackRef.current = false;
+            pendingFocusRef.current = false;
             onBlur?.();
+          }}
+          onCompositionStart={() => {
+            composingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            composingRef.current = false;
+            if (pendingUpgradeRef.current && loadedEditor) {
+              applyLoadedEditor(loadedEditor);
+            }
           }}
           onChange={(event) => {
             if (readOnly) return;
@@ -375,13 +433,13 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
           onDragOver={handleDragOver}
           onDrop={handleDrop}
           onKeyDown={(event) => {
-            if (onSubmit && isSubmitKeyEvent(event, submitKey)) {
+            if (readOnly) return;
+            if (onSubmit && isSubmitKeyEvent(event, submitKey, composingRef.current)) {
               event.preventDefault();
               event.stopPropagation();
               onSubmit();
               return;
             }
-            if (readOnly) return;
             const textarea = event.currentTarget;
             const next = applyTextareaListKeyDown(
               {
@@ -395,7 +453,7 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
                 metaKey: event.metaKey,
                 ctrlKey: event.ctrlKey,
                 altKey: event.altKey,
-                isComposing: event.nativeEvent.isComposing,
+                isComposing: composingRef.current || event.nativeEvent.isComposing,
                 keyCode: event.keyCode,
               },
               { submitKey },
@@ -415,6 +473,7 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
             contentClassName,
           )}
         />
+        {uploadErrorNotice}
       </div>
     );
   },

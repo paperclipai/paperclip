@@ -4,7 +4,8 @@ import type { ComponentProps, ReactElement } from "react";
 import { act, forwardRef, useImperativeHandle, type ForwardedRef } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadMarkdownEditor } from "@/components/LazyMarkdownEditor";
 
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
   useCoordinatorWorkspaceEnabled: () => ({ enabled: false, loaded: true }),
@@ -136,6 +137,10 @@ vi.mock("@/components/MarkdownEditor", () => ({
 let container: HTMLDivElement;
 let root: Root | null = null;
 let queryClient: QueryClient;
+
+beforeAll(async () => {
+  await loadMarkdownEditor();
+});
 
 beforeEach(() => {
   localStorage.clear();
@@ -973,7 +978,11 @@ describe.each(["legacy", "native"] as const)("%s task history readiness", (runti
     startedAt: null,
   };
 
-  beforeEach(() => {
+  beforeAll(async () => {
+  await loadMarkdownEditor();
+});
+
+beforeEach(() => {
     transcriptState.hydratedRunIds = new Set();
     nativeTranscriptState.hydratedRunIds = new Set();
   });

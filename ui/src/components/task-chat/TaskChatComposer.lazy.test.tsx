@@ -1,11 +1,15 @@
 // @vitest-environment jsdom
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { act, useEffect, useImperativeHandle } from "react";
+import { act, createRef, useEffect, useImperativeHandle } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MarkdownEditorRef } from "@/components/MarkdownEditor";
-import { __resetLazyMarkdownEditorForTest } from "@/components/LazyMarkdownEditor";
+import {
+  LazyMarkdownEditor,
+  __resetLazyMarkdownEditorForTest,
+  loadMarkdownEditor,
+} from "@/components/LazyMarkdownEditor";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { TaskChatComposer } from "./TaskChatComposer";
 
@@ -14,14 +18,9 @@ import { TaskChatComposer } from "./TaskChatComposer";
 const mockControl = vi.hoisted(() => ({
   mounts: 0,
   focusCalls: 0,
-  gate: null as Promise<void> | null,
-  release: null as (() => void) | null,
 }));
 
 vi.mock("@/components/MarkdownEditor", async () => {
-  if (mockControl.gate) {
-    await mockControl.gate;
-  }
   const React = await import("react");
   const MarkdownEditor = React.forwardRef<
     MarkdownEditorRef,
@@ -85,8 +84,6 @@ describe("TaskChatComposer lazy MarkdownEditor shell", () => {
     __resetLazyMarkdownEditorForTest();
     mockControl.mounts = 0;
     mockControl.focusCalls = 0;
-    mockControl.gate = null;
-    mockControl.release = null;
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -201,6 +198,109 @@ describe("TaskChatComposer lazy MarkdownEditor shell", () => {
 
     expect(mockControl.mounts).toBe(1);
     expect(container.querySelector('[data-testid="upgraded-markdown-editor"]')).not.toBeNull();
+  });
+
+  it("defers upgrade during active IME composition, blocks keyCode 229 / readOnly submit, and upgrades on compositionend", async () => {
+    const onSubmit = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <LazyMarkdownEditor
+          deferLoad="idle-or-focus"
+          value="nihon"
+          onChange={vi.fn()}
+          onSubmit={onSubmit}
+          submitKey="enter"
+        />,
+      );
+    });
+
+    const fallback = container.querySelector<HTMLTextAreaElement>(
+      '[data-testid="lazy-markdown-editor-fallback"]',
+    )!;
+    expect(fallback).not.toBeNull();
+
+    // Start IME composition and press Enter with keyCode 229 — must not submit or swap textarea.
+    await act(async () => {
+      fallback.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      const imeEnter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+      Object.defineProperty(imeEnter, "keyCode", { value: 229 });
+      fallback.dispatchEvent(imeEnter);
+      await loadMarkdownEditor();
+    });
+
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(mockControl.mounts).toBe(0);
+    expect(container.querySelector('[data-testid="lazy-markdown-editor-fallback"]')).not.toBeNull();
+
+    // Ending composition immediately completes the deferred upgrade.
+    await act(async () => {
+      fallback.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    });
+    expect(mockControl.mounts).toBe(1);
+    expect(container.querySelector('[data-testid="upgraded-markdown-editor"]')).not.toBeNull();
+  });
+
+  it("does not steal focus on upgrade after the user blurs the fallback textarea", async () => {
+    const editorRef = createRef<MarkdownEditorRef>();
+
+    await act(async () => {
+      root.render(
+        <LazyMarkdownEditor
+          ref={editorRef}
+          deferLoad="idle-or-focus"
+          value=""
+          onChange={vi.fn()}
+        />,
+      );
+    });
+
+    const fallback = container.querySelector<HTMLTextAreaElement>(
+      '[data-testid="lazy-markdown-editor-fallback"]',
+    )!;
+
+    // Call ref.focus() (which starts loading the chunk) and blur before the
+    // dynamic import microtask resolves.
+    await act(async () => {
+      editorRef.current?.focus();
+      fallback.blur();
+    });
+
+    expect(mockControl.mounts).toBe(1);
+    expect(mockControl.focusCalls).toBe(0);
+  });
+
+  it("surfaces image upload errors visibly when dropping an image onto the fallback", async () => {
+    const imageUploadHandler = vi.fn().mockRejectedValue(new Error("Upload rejected"));
+
+    await act(async () => {
+      root.render(
+        <LazyMarkdownEditor
+          deferLoad="idle-or-focus"
+          value=""
+          onChange={vi.fn()}
+          imageUploadHandler={imageUploadHandler}
+        />,
+      );
+    });
+
+    const fallback = container.querySelector<HTMLTextAreaElement>(
+      '[data-testid="lazy-markdown-editor-fallback"]',
+    )!;
+    const file = new File(["img"], "shot.png", { type: "image/png" });
+    const dropEvent = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(dropEvent, "dataTransfer", {
+      value: { files: [file] },
+      configurable: true,
+    });
+
+    await act(async () => {
+      fallback.dispatchEvent(dropEvent);
+      await Promise.resolve();
+    });
+
+    const alert = container.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain("Upload rejected");
   });
 });
 
