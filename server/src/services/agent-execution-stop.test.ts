@@ -52,8 +52,6 @@ describePostgres("agent stop blockers over long run histories", () => {
       runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" }, bulk },
       resultJson: { bulk },
     }))).returning({ id: heartbeatRuns.id });
-    // Settled leases and committed finalizations must not keep a terminal run
-    // in the stop check.
     await db.insert(environmentLeases).values(terminal.map(run => ({
       companyId, heartbeatRunId: run.id, provider: "local",
       status: "released", releasedAt: new Date(), cleanupStatus: "success",
