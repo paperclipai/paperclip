@@ -41,6 +41,68 @@ import { workspacePreferenceService } from "./workspace-preferences.js";
 const MAX_ANCESTOR_DEPTH = 64;
 const ROUTINE_EXECUTION_ORIGIN_KIND = "routine_execution";
 
+type LineageRule = {
+  originKind: string;
+  message: string;
+  code: string;
+};
+
+const TASK_ELIGIBLE_LINEAGE_RULES: readonly LineageRule[] = [
+  {
+    originKind: ROUTINE_EXECUTION_ORIGIN_KIND,
+    message: "This task already comes from a routine",
+    code: "routine_suggestion_routine_task",
+  },
+  {
+    originKind: ONBOARDING_FIRST_TASK_ORIGIN_KIND,
+    message: "Routines are not offered for the onboarding task",
+    code: "routine_suggestion_onboarding_task",
+  },
+  {
+    originKind: RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND,
+    message: "Routines are not offered for a status update request",
+    code: "routine_suggestion_status_update",
+  },
+  {
+    originKind: RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
+    message: "Routines are not offered for a dashboard conversation",
+    code: "routine_suggestion_dashboard_conversation",
+  },
+];
+
+const REPEATABLE_LINEAGE_RULES: readonly LineageRule[] = [
+  {
+    originKind: ROUTINE_EXECUTION_ORIGIN_KIND,
+    message: "This task already comes from a routine",
+    code: "routine_suggestion_routine_task",
+  },
+  {
+    originKind: ONBOARDING_FIRST_TASK_ORIGIN_KIND,
+    message: "The onboarding task cannot become a routine",
+    code: "routine_suggestion_onboarding_task",
+  },
+  {
+    originKind: RESPONSIBILITY_BAR_ORIGIN_KIND,
+    message: "A bar conversation cannot become a routine",
+    code: "routine_from_task_bar_conversation",
+  },
+  {
+    originKind: AUTOMATION_CONVERSATION_ORIGIN_KIND,
+    message: "An automation conversation cannot itself be automated",
+    code: "routine_from_task_automation_conversation",
+  },
+  {
+    originKind: RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND,
+    message: "A request for a status update cannot become a routine",
+    code: "routine_from_task_status_update",
+  },
+  {
+    originKind: RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
+    message: "A dashboard conversation cannot become a routine",
+    code: "routine_from_task_dashboard_conversation",
+  },
+];
+
 /**
  * Where a new routine is filed when the task it repeats sits under
  * responsibilities. The responsibilities module owns these links; this is the
@@ -156,25 +218,56 @@ export function routineSuggestionService(
     if (experimental.enableResponsibilities !== true) throw notFound("Routine suggestions are not enabled");
   }
 
-  /** True when the task or any ancestor matches `predicate`. */
-  async function lineageMatches(
-    companyId: string,
-    issueId: string,
-    predicate: (row: { originKind: string }) => boolean,
-  ) {
-    let currentId: string | null = issueId;
-    const seen = new Set<string>();
-    for (let depth = 0; currentId && depth < MAX_ANCESTOR_DEPTH && !seen.has(currentId); depth += 1) {
-      seen.add(currentId);
-      const [row] = await db
-        .select({ originKind: issues.originKind, parentId: issues.parentId })
-        .from(issues)
-        .where(and(eq(issues.id, currentId), eq(issues.companyId, companyId)));
-      if (!row) return false;
-      if (predicate(row)) return true;
-      currentId = row.parentId;
+  async function loadIssueLineage(issue: {
+    id: string;
+    companyId: string;
+    originKind: string;
+    parentId: string | null;
+  }): Promise<Array<{ originKind: string }>> {
+    const chain: Array<{ originKind: string }> = [{ originKind: issue.originKind }];
+    if (!issue.parentId || issue.parentId === issue.id) {
+      return chain;
     }
-    return false;
+    const rows = await db.execute<{ origin_kind: string }>(sql`
+      with recursive lineage(id, parent_id, origin_kind, depth, visited) as (
+        select i.id, i.parent_id, i.origin_kind, 1, array[${issue.id}::uuid, i.id]
+        from ${issues} i
+        where i.id = ${issue.parentId}::uuid
+          and i.company_id = ${issue.companyId}::uuid
+        union all
+        select p.id, p.parent_id, p.origin_kind, l.depth + 1, l.visited || p.id
+        from lineage l
+        join ${issues} p
+          on p.id = l.parent_id
+         and p.company_id = ${issue.companyId}::uuid
+        where l.depth + 1 < ${MAX_ANCESTOR_DEPTH}
+          and not (p.id = any(l.visited))
+      )
+      select origin_kind
+      from lineage
+      order by depth asc
+    `);
+    for (const row of rows) {
+      chain.push({ originKind: String(row.origin_kind) });
+    }
+    return chain;
+  }
+
+  async function assertLineageAllowed(
+    issue: { id: string; companyId: string; originKind: string; parentId: string | null },
+    rules: readonly LineageRule[],
+  ) {
+    const firstRule = rules[0];
+    if (firstRule && issue.originKind === firstRule.originKind) {
+      throw unprocessable(firstRule.message, { code: firstRule.code });
+    }
+    const lineage = await loadIssueLineage(issue);
+    const originKinds = new Set(lineage.map((row) => row.originKind));
+    for (const rule of rules) {
+      if (originKinds.has(rule.originKind)) {
+        throw unprocessable(rule.message, { code: rule.code });
+      }
+    }
   }
 
   /**
@@ -190,6 +283,8 @@ export function routineSuggestionService(
     companyId: string;
     status: string;
     assigneeAgentId: string | null;
+    originKind: string;
+    parentId: string | null;
   }) {
     await assertEnabled();
     if (issue.status === "cancelled") {
@@ -202,26 +297,7 @@ export function routineSuggestionService(
         code: "routine_suggestion_no_agent",
       });
     }
-    if (await lineageMatches(issue.companyId, issue.id, (row) => row.originKind === ROUTINE_EXECUTION_ORIGIN_KIND)) {
-      throw unprocessable("This task already comes from a routine", {
-        code: "routine_suggestion_routine_task",
-      });
-    }
-    if (await lineageMatches(issue.companyId, issue.id, (row) => row.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND)) {
-      throw unprocessable("Routines are not offered for the onboarding task", {
-        code: "routine_suggestion_onboarding_task",
-      });
-    }
-    if (await lineageMatches(issue.companyId, issue.id, (row) => row.originKind === RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND)) {
-      throw unprocessable("Routines are not offered for a status update request", {
-        code: "routine_suggestion_status_update",
-      });
-    }
-    if (await lineageMatches(issue.companyId, issue.id, (row) => row.originKind === RESPONSIBILITY_DASHBOARD_ORIGIN_KIND)) {
-      throw unprocessable("Routines are not offered for a dashboard conversation", {
-        code: "routine_suggestion_dashboard_conversation",
-      });
-    }
+    await assertLineageAllowed(issue, TASK_ELIGIBLE_LINEAGE_RULES);
   }
 
   /**
@@ -249,26 +325,14 @@ export function routineSuggestionService(
     }
   }
 
-  async function assertRepeatable(issue: { id: string; companyId: string }) {
+  async function assertRepeatable(issue: {
+    id: string;
+    companyId: string;
+    originKind: string;
+    parentId: string | null;
+  }) {
     await assertNotPrivate(issue);
-    if (await lineageMatches(issue.companyId, issue.id, (row) => row.originKind === ROUTINE_EXECUTION_ORIGIN_KIND)) {
-      throw unprocessable("This task already comes from a routine", { code: "routine_suggestion_routine_task" });
-    }
-    if (await lineageMatches(issue.companyId, issue.id, (row) => row.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND)) {
-      throw unprocessable("The onboarding task cannot become a routine", { code: "routine_suggestion_onboarding_task" });
-    }
-    if (await lineageMatches(issue.companyId, issue.id, (row) => row.originKind === RESPONSIBILITY_BAR_ORIGIN_KIND)) {
-      throw unprocessable("A bar conversation cannot become a routine", { code: "routine_from_task_bar_conversation" });
-    }
-    if (await lineageMatches(issue.companyId, issue.id, (row) => row.originKind === AUTOMATION_CONVERSATION_ORIGIN_KIND)) {
-      throw unprocessable("An automation conversation cannot itself be automated", { code: "routine_from_task_automation_conversation" });
-    }
-    if (await lineageMatches(issue.companyId, issue.id, (row) => row.originKind === RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND)) {
-      throw unprocessable("A request for a status update cannot become a routine", { code: "routine_from_task_status_update" });
-    }
-    if (await lineageMatches(issue.companyId, issue.id, (row) => row.originKind === RESPONSIBILITY_DASHBOARD_ORIGIN_KIND)) {
-      throw unprocessable("A dashboard conversation cannot become a routine", { code: "routine_from_task_dashboard_conversation" });
-    }
+    await assertLineageAllowed(issue, REPEATABLE_LINEAGE_RULES);
   }
 
   async function loadIssue(issueId: string, companyId: string) {
@@ -282,6 +346,8 @@ export function routineSuggestionService(
         identifier: issues.identifier,
         title: issues.title,
         description: issues.description,
+        originKind: issues.originKind,
+        parentId: issues.parentId,
       })
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)));
