@@ -202,6 +202,7 @@ import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON,
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
 import { AgentRunSlotsFull, assertAgentRunSlotFree } from "./run-slot-admission.js";
+import { assertRunClaimGateOpen, RunClaimGateClosed } from "./claim-gate.js";
 import {
   evaluateAgentInvokability,
   shouldCancelRunsForNonInvokableAgent,
@@ -1428,6 +1429,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     });
   }
 
+  function holdRunAtClaimGate(run: typeof heartbeatRuns.$inferSelect, gate: RunClaimGateClosed, slots?: { full: boolean }) {
+    if (slots) slots.full = true;
+    logger.info({ runId: run.id, agentId: run.agentId, companyId: run.companyId,
+      expectedAdapterType: gate.expectedAdapterType, currentAdapterType: gate.currentAdapterType },
+    "queued heartbeat run held because the agent adapter changed during the claim; it stays queued");
+    void startNextQueuedRunForAgent(run.agentId);
+  }
+
   async function claimQueuedRun(
     run: typeof heartbeatRuns.$inferSelect,
     companyAgents?: AgentOrgRow[],
@@ -2183,6 +2192,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
                   await Promise.all([
                     assertNoExternalOverlap(tx, run.companyId, run.agentId),
+                    assertRunClaimGateOpen(tx, run, agent.adapterType),
                     assertAgentRunSlotFree(tx, run),
                   ]);
                 });
@@ -2271,6 +2281,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
                 await Promise.all([
                   assertNoExternalOverlap(tx, run.companyId, run.agentId),
+                  assertRunClaimGateOpen(tx, run, agent.adapterType),
                   assertAgentRunSlotFree(tx, run),
                 ]);
               });
@@ -2320,6 +2331,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .catch((error) => {
               if (isExternalChatWaitAuthorizationContention(error) || error instanceof RunAdmissionClosedDuringClaim)
                 return { kind: "stale" as const, run: null };
+              if (error instanceof RunClaimGateClosed) {
+                holdRunAtClaimGate(run, error, slots);
+                return { kind: "stale" as const, run: null };
+              }
               if (error instanceof AgentRunSlotsFull) {
                 if (slots) slots.full = true;
                 return { kind: "stale" as const, run: null };
@@ -2379,7 +2394,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
             return tx.transaction(async (reviewTx) => {
               const reviewClaim = await claimQueuedNativeReviewRun(reviewTx as unknown as Db, {
-                run, claimedAt, claimValues,
+                run, claimedAt, claimValues, expectedAdapterType: agent.adapterType,
                 agentNameKey: normalizeAgentNameKey(agent.name),
               });
               confirmRunAdmissionStillOpen(reviewClaim);
@@ -2399,6 +2414,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             await withExternalAdmissionGuard(claimTx, run.companyId, run.agentId, async () => {
               await Promise.all([
                 assertNoExternalOverlap(claimTx, run.companyId, run.agentId),
+                assertRunClaimGateOpen(claimTx, run, agent.adapterType),
                 assertAgentRunSlotFree(claimTx, run),
               ]);
             });
@@ -2412,6 +2428,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           });
         }).catch((error: unknown) => {
           if (error instanceof RunAdmissionClosedDuringClaim) return null;
+          if (error instanceof RunClaimGateClosed) {
+            holdRunAtClaimGate(run, error, slots);
+            return null;
+          }
           if (error instanceof AgentRunSlotsFull) {
             if (slots) slots.full = true;
             return null;
