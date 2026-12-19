@@ -76,6 +76,54 @@ describe("ExternalObjectStatusSummary", () => {
     expect(badge?.getAttribute("data-external-tone")).toBe("danger");
   });
 
+  it("counts only the unreachable objects when a mixed summary shows unreachable", () => {
+    const fresh: ExternalObjectSummaryItem = {
+      ...closedMutedObject,
+      id: "obj-fresh",
+      statusCategory: "succeeded",
+      statusTone: "success",
+      liveness: "fresh",
+      isTerminal: false,
+    };
+    const summary = makeSummary({
+      total: 10,
+      byStatusCategory: { succeeded: 10 },
+      byLiveness: { fresh: 9, unreachable: 1 },
+      highestSeverity: "danger",
+      unreachableCount: 1,
+      objects: [
+        ...Array.from({ length: 9 }, (_, index) => ({ ...fresh, id: `obj-fresh-${index}` })),
+        { ...fresh, id: "obj-unreachable", liveness: "unreachable" },
+      ],
+    });
+    const container = document.createElement("div");
+    container.innerHTML = renderToStaticMarkup(<ExternalObjectStatusSummary summary={summary} />);
+    const badge = container.querySelector("[data-external-status]");
+
+    expect(badge?.getAttribute("data-external-status")).toBe("unreachable");
+    expect(badge?.textContent).toBe("1");
+  });
+
+  it.each([
+    ["auth_required", "danger", { fresh: 8, auth_required: 2 }, 2],
+    ["rate_limited", "warning", { fresh: 7, rate_limited: 3 }, 3],
+  ] as const)("counts the %s liveness category when a mixed summary shows it", (category, tone, byLiveness, count) => {
+    const summary = makeSummary({
+      total: 10,
+      byStatusCategory: { succeeded: 10 },
+      byLiveness,
+      highestSeverity: tone,
+      authRequiredCount: category === "auth_required" ? count : 0,
+      objects: [{ ...closedMutedObject, statusCategory: "succeeded", statusTone: "success", liveness: "fresh", isTerminal: false }],
+    });
+    const container = document.createElement("div");
+    container.innerHTML = renderToStaticMarkup(<ExternalObjectStatusSummary summary={summary} />);
+    const badge = container.querySelector("[data-external-status]");
+
+    expect(badge?.getAttribute("data-external-status")).toBe(category);
+    expect(badge?.textContent).toBe(String(count));
+  });
+
   it("ignores unknown and picks the most common known category for the fallback", () => {
     const summary = makeSummary({
       total: 5,

@@ -49,6 +49,19 @@ function dominantObject(summary: ExternalObjectSummary) {
   return summary.objects.find((object) => object.statusTone === summary.highestSeverity) ?? null;
 }
 
+/**
+ * Count matching the category the badge shows. A liveness category (picked
+ * when a refresh failure raised the tone above every object's status tone)
+ * must count the objects in that liveness state, not the objects with the
+ * summary tone (they are none) and not the total.
+ */
+function categoryCount(summary: ExternalObjectSummary, category: string): number {
+  if (category === "unreachable") return summary.unreachableCount;
+  if (category === "auth_required") return summary.authRequiredCount;
+  if (category === "rate_limited") return summary.byLiveness.rate_limited ?? 0;
+  return externalObjectDominantCount(summary);
+}
+
 function buildBreakdownTitle(summary: ExternalObjectSummary): string {
   const parts: string[] = [];
   for (const [category, count] of Object.entries(summary.byStatusCategory)) {
@@ -81,7 +94,7 @@ export function ExternalObjectStatusSummary({
   const category = object?.statusCategory ?? dominantCategory(summary);
   const Icon = externalObjectIconForKey(object?.statusIconKey) ?? externalObjectIconForCategory(category);
   const badgeClass = externalObjectStatusBadge[category] ?? externalObjectStatusBadgeDefault;
-  const dominantCount = externalObjectDominantCount(summary);
+  const dominantCount = categoryCount(summary, category);
   const title = buildBreakdownTitle(summary);
   const animateClass = category === "running" && !reducedMotion ? "animate-spin" : "";
 
