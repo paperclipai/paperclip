@@ -521,7 +521,9 @@ describe.skipIf(!support.supported)("documentAnnotationService read query budget
         actorId: "user-1",
       }),
     );
-    expect(issueHit.queries).toHaveLength(2);
+    expect(issueHit.queries).toHaveLength(1);
     expect(issueHit.result?.comments).toHaveLength(2);
+    expect(issueHit.result?.comments[0]!.createdAt).toBeInstanceOf(Date);
+    expect(issueHit.result?.comments[0]!.reactions?.[0]?.reactedByMe).toBe(true);
   });
 });

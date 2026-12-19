@@ -18,11 +18,11 @@ import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import {
   commentSelect,
+  getThreadForIssueDocumentRead,
   getThreadForRoutineDocumentRead,
   groupReactionSummaries,
   listThreadsForIssueDocumentRead,
   listThreadsForRoutineDocumentRead,
-  loadCommentsWithReactionsForThreads,
   threadSelect,
   type ListThreadOptions,
   type ReactionViewer,
@@ -253,12 +253,8 @@ export function documentAnnotationService(db: Db) {
       options: ListThreadOptions = {},
     ) => listThreadsForRoutineDocumentRead(db, routineId, key, options),
 
-    getThreadForIssueDocument: async (issueId: string, key: string, threadId: string, viewer?: ReactionViewer) => {
-      const thread = await getThreadForIssue(issueId, key, threadId);
-      if (!thread) return null;
-      const comments = await loadCommentsWithReactionsForThreads(db, [thread.id], thread.companyId, viewer);
-      return { ...thread, comments };
-    },
+    getThreadForIssueDocument: (issueId: string, key: string, threadId: string, viewer?: ReactionViewer) =>
+      getThreadForIssueDocumentRead(db, issueId, key, threadId, viewer),
 
     getThreadForRoutineDocument: (routineId: string, key: string, threadId: string, viewer?: ReactionViewer) =>
       getThreadForRoutineDocumentRead(db, routineId, key, threadId, viewer),

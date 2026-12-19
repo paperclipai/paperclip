@@ -56,67 +56,36 @@ type ReactionRow = {
   actorId: string;
 };
 type AggregatedReactionRow = Omit<ReactionRow, "commentId">;
-type AggregatedCommentRow = Omit<DocumentAnnotationComment, "createdAt" | "updatedAt" | "reactions"> & {
-  createdAt: Date | string;
-  updatedAt: Date | string;
-  reactionRows?: AggregatedReactionRow[] | null;
+type CommentWithReactionRows = {
+  comment: DocumentAnnotationComment;
+  reactionRows?: AggregatedReactionRow[] | string | null;
 };
+type ThreadCommentJoinRow = {
+  documentId?: string;
+  thread: DocumentAnnotationThread | null;
+  comment?: DocumentAnnotationComment | null;
+  reactionRows?: AggregatedReactionRow[] | string | null;
+};
+type DocumentLinkSpec =
+  | { kind: "issue"; issueId: string; key: string }
+  | { kind: "routine"; routineId: string; key: string };
 
-function threadCommentsJsonExpr() {
+function commentReactionRowsExpr() {
   const r = documentAnnotationCommentReactions;
-  return sql<AggregatedCommentRow[]>`case when ${t}."id" is null then '[]'::jsonb else coalesce((
+  return sql<AggregatedReactionRow[]>`case when ${c}."id" is null then '[]'::jsonb else coalesce((
     select jsonb_agg(
-      jsonb_build_object(
-        'id', c.id,
-        'companyId', c.company_id,
-        'threadId', c.thread_id,
-        'issueId', c.issue_id,
-        'routineId', c.routine_id,
-        'documentId', c.document_id,
-        'body', c.body,
-        'authorType', c.author_type,
-        'authorAgentId', c.author_agent_id,
-        'authorUserId', c.author_user_id,
-        'createdByRunId', c.created_by_run_id,
-        'issueCommentId', c.issue_comment_id,
-        'createdAt', c.created_at,
-        'updatedAt', c.updated_at,
-        'reactionRows', coalesce((
-          select jsonb_agg(
-            jsonb_build_object('reaction', r.reaction, 'actorType', r.actor_type, 'actorId', r.actor_id)
-            order by r.created_at asc, r.id asc
-          )
-          from ${r} r
-          where r.comment_id = c.id and r.company_id = c.company_id and r.removed_at is null
-        ), '[]'::jsonb)
-      )
-      order by c.created_at asc, c.id asc
+      jsonb_build_object('reaction', r.reaction, 'actorType', r.actor_type, 'actorId', r.actor_id)
+      order by r.created_at asc, r.id asc
     )
-    from ${c} c
-    where c.company_id = ${t}."company_id" and c.thread_id = ${t}."id"
-  ), '[]'::jsonb) end`.as("comment_rows");
+    from ${r} r
+    where r.comment_id = ${c}."id" and r.company_id = ${c}."company_id" and r.removed_at is null
+  ), '[]'::jsonb) end`.as("reaction_rows");
 }
 
-function mapAggregatedComments(
-  raw: AggregatedCommentRow[] | string | null | undefined,
-  viewer?: ReactionViewer,
-): DocumentAnnotationComment[] {
-  const parsed: AggregatedCommentRow[] =
-    typeof raw === "string" ? (JSON.parse(raw) as AggregatedCommentRow[]) : (raw ?? []);
-  if (parsed.length === 0) return [];
-  const reactionRows: ReactionRow[] = [];
-  for (const entry of parsed) {
-    for (const reaction of entry.reactionRows ?? []) {
-      reactionRows.push({ commentId: entry.id, ...reaction });
-    }
-  }
-  const reactionsByComment = groupReactionSummaries(reactionRows, viewer);
-  return parsed.map(({ reactionRows: _reactionRows, createdAt, updatedAt, ...comment }) => ({
-    ...comment,
-    createdAt: createdAt instanceof Date ? createdAt : new Date(createdAt),
-    updatedAt: updatedAt instanceof Date ? updatedAt : new Date(updatedAt),
-    reactions: reactionsByComment.get(comment.id) ?? [],
-  }));
+function parseReactionRows(
+  raw: AggregatedReactionRow[] | string | null | undefined,
+): AggregatedReactionRow[] {
+  return typeof raw === "string" ? (JSON.parse(raw) as AggregatedReactionRow[]) : (raw ?? []);
 }
 
 export function groupReactionSummaries(
@@ -146,40 +115,13 @@ export function groupReactionSummaries(
   return byComment;
 }
 
-export async function loadCommentsWithReactionsForThreads(
-  dbOrTx: any,
-  threadIds: string[],
-  companyId: string,
+function attachReactionsToComments(
+  rows: CommentWithReactionRows[],
   viewer?: ReactionViewer,
-): Promise<DocumentAnnotationComment[]> {
-  if (threadIds.length === 0) return [];
-  const r = documentAnnotationCommentReactions;
-  const rows: Array<{
-    comment: DocumentAnnotationComment;
-    reactionRows: AggregatedReactionRow[] | string | null;
-  }> = await dbOrTx
-    .select({
-      comment: commentSelect,
-      reactionRows: sql<AggregatedReactionRow[]>`coalesce((
-        select jsonb_agg(
-          jsonb_build_object('reaction', r.reaction, 'actorType', r.actor_type, 'actorId', r.actor_id)
-          order by r.created_at asc, r.id asc
-        )
-        from ${r} r
-        where r.comment_id = ${c}."id" and r.company_id = ${c}."company_id" and r.removed_at is null
-      ), '[]'::jsonb)`.as("reaction_rows"),
-    })
-    .from(c)
-    .where(and(eq(c.companyId, companyId), inArray(c.threadId, threadIds)))
-    .orderBy(asc(c.createdAt), asc(c.id));
-
+): DocumentAnnotationComment[] {
   const reactionRows: ReactionRow[] = [];
   for (const row of rows) {
-    const parsed: AggregatedReactionRow[] =
-      typeof row.reactionRows === "string"
-        ? (JSON.parse(row.reactionRows) as AggregatedReactionRow[])
-        : (row.reactionRows ?? []);
-    for (const entry of parsed) {
+    for (const entry of parseReactionRows(row.reactionRows)) {
       reactionRows.push({ commentId: row.comment.id, ...entry });
     }
   }
@@ -187,22 +129,96 @@ export async function loadCommentsWithReactionsForThreads(
   return rows.map((row) => ({ ...row.comment, reactions: reactionsByComment.get(row.comment.id) ?? [] }));
 }
 
-type ThreadListRow = {
-  documentId: string;
-  thread: DocumentAnnotationThread | null;
-  commentRows?: AggregatedCommentRow[] | string | null;
-};
+function assembleThreadsWithComments(
+  rows: ThreadCommentJoinRow[],
+  viewer?: ReactionViewer,
+): Array<DocumentAnnotationThread & { comments: DocumentAnnotationComment[] }> {
+  const threads: DocumentAnnotationThread[] = [];
+  const seenThreads = new Set<string>();
+  const commentRows: CommentWithReactionRows[] = [];
+  const seenComments = new Set<string>();
 
-function finalizeThreadList(rows: ThreadListRow[], options: ListThreadOptions) {
+  for (const row of rows) {
+    if (row.thread?.id && !seenThreads.has(row.thread.id)) {
+      seenThreads.add(row.thread.id);
+      threads.push(row.thread);
+    }
+    if (row.comment?.id && !seenComments.has(row.comment.id)) {
+      seenComments.add(row.comment.id);
+      commentRows.push({ comment: row.comment, reactionRows: row.reactionRows });
+    }
+  }
+
+  const commentsByThread = new Map<string, DocumentAnnotationComment[]>();
+  for (const comment of attachReactionsToComments(commentRows, viewer)) {
+    const existing = commentsByThread.get(comment.threadId) ?? [];
+    existing.push(comment);
+    commentsByThread.set(comment.threadId, existing);
+  }
+
+  return threads.map((thread) => ({ ...thread, comments: commentsByThread.get(thread.id) ?? [] }));
+}
+
+export async function loadCommentsWithReactionsForThreads(
+  dbOrTx: any,
+  threadIds: string[],
+  companyId: string,
+  viewer?: ReactionViewer,
+): Promise<DocumentAnnotationComment[]> {
+  if (threadIds.length === 0) return [];
+  const rows: CommentWithReactionRows[] = await dbOrTx
+    .select({
+      comment: commentSelect,
+      reactionRows: commentReactionRowsExpr(),
+    })
+    .from(c)
+    .where(and(eq(c.companyId, companyId), inArray(c.threadId, threadIds)))
+    .orderBy(asc(c.createdAt), asc(c.id));
+
+  return attachReactionsToComments(rows, viewer);
+}
+
+async function listThreadsForDocumentLink(
+  db: Db,
+  link: DocumentLinkSpec,
+  options: ListThreadOptions,
+) {
+  const statusFilter = options.status && options.status !== "all" ? [eq(t.status, options.status)] : [];
+  const docTable = link.kind === "issue" ? issueDocuments : routineDocuments;
+  const docLinkJoin = and(eq(docTable.documentId, documents.id), eq(docTable.companyId, documents.companyId));
+  const threadJoin = link.kind === "issue"
+    ? and(eq(t.companyId, documents.companyId), eq(t.issueId, issueDocuments.issueId), eq(t.documentId, documents.id), ...statusFilter)
+    : and(eq(t.companyId, documents.companyId), eq(t.routineId, routineDocuments.routineId), eq(t.documentId, documents.id), ...statusFilter);
+  const whereClause = link.kind === "issue"
+    ? and(eq(issueDocuments.issueId, link.issueId), eq(issueDocuments.key, link.key))
+    : and(eq(routineDocuments.routineId, link.routineId), eq(routineDocuments.key, link.key));
+
+  const query = db
+    .select(
+      options.includeComments
+        ? { documentId: documents.id, thread: threadSelect, comment: commentSelect, reactionRows: commentReactionRowsExpr() }
+        : { documentId: documents.id, thread: threadSelect },
+    )
+    .from(docTable)
+    .innerJoin(documents, docLinkJoin)
+    .leftJoin(t, threadJoin);
+
+  const rows = (
+    options.includeComments
+      ? await query
+          .leftJoin(c, and(eq(c.companyId, t.companyId), eq(c.threadId, t.id)))
+          .where(whereClause)
+          .orderBy(desc(t.updatedAt), desc(t.id), asc(c.createdAt), asc(c.id))
+      : await query
+          .where(whereClause)
+          .orderBy(desc(t.updatedAt), desc(t.id))
+  ) as ThreadCommentJoinRow[];
+
   if (rows.length === 0) throw notFound("Document not found");
   if (!options.includeComments) {
     return rows.flatMap((row) => (row.thread?.id ? [row.thread] : []));
   }
-  return rows.flatMap((row) =>
-    row.thread?.id
-      ? [{ ...row.thread, comments: mapAggregatedComments(row.commentRows, options.viewer) }]
-      : [],
-  );
+  return assembleThreadsWithComments(rows, options.viewer);
 }
 
 export async function listThreadsForIssueDocumentRead(
@@ -211,23 +227,7 @@ export async function listThreadsForIssueDocumentRead(
   key: string,
   options: ListThreadOptions = {},
 ) {
-  const statusFilter = options.status && options.status !== "all" ? [eq(t.status, options.status)] : [];
-  const rows: ThreadListRow[] = options.includeComments
-    ? await db
-        .select({ documentId: documents.id, thread: threadSelect, commentRows: threadCommentsJsonExpr() })
-        .from(issueDocuments)
-        .innerJoin(documents, and(eq(issueDocuments.documentId, documents.id), eq(issueDocuments.companyId, documents.companyId)))
-        .leftJoin(t, and(eq(t.companyId, documents.companyId), eq(t.issueId, issueDocuments.issueId), eq(t.documentId, documents.id), ...statusFilter))
-        .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, key)))
-        .orderBy(desc(t.updatedAt), desc(t.id))
-    : await db
-        .select({ documentId: documents.id, thread: threadSelect })
-        .from(issueDocuments)
-        .innerJoin(documents, and(eq(issueDocuments.documentId, documents.id), eq(issueDocuments.companyId, documents.companyId)))
-        .leftJoin(t, and(eq(t.companyId, documents.companyId), eq(t.issueId, issueDocuments.issueId), eq(t.documentId, documents.id), ...statusFilter))
-        .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, key)))
-        .orderBy(desc(t.updatedAt), desc(t.id));
-  return finalizeThreadList(rows, options);
+  return listThreadsForDocumentLink(db, { kind: "issue", issueId, key }, options);
 }
 
 export async function listThreadsForRoutineDocumentRead(
@@ -236,23 +236,23 @@ export async function listThreadsForRoutineDocumentRead(
   key: string,
   options: ListThreadOptions = {},
 ) {
-  const statusFilter = options.status && options.status !== "all" ? [eq(t.status, options.status)] : [];
-  const rows: ThreadListRow[] = options.includeComments
-    ? await db
-        .select({ documentId: documents.id, thread: threadSelect, commentRows: threadCommentsJsonExpr() })
-        .from(routineDocuments)
-        .innerJoin(documents, and(eq(routineDocuments.documentId, documents.id), eq(routineDocuments.companyId, documents.companyId)))
-        .leftJoin(t, and(eq(t.companyId, documents.companyId), eq(t.routineId, routineDocuments.routineId), eq(t.documentId, documents.id), ...statusFilter))
-        .where(and(eq(routineDocuments.routineId, routineId), eq(routineDocuments.key, key)))
-        .orderBy(desc(t.updatedAt), desc(t.id))
-    : await db
-        .select({ documentId: documents.id, thread: threadSelect })
-        .from(routineDocuments)
-        .innerJoin(documents, and(eq(routineDocuments.documentId, documents.id), eq(routineDocuments.companyId, documents.companyId)))
-        .leftJoin(t, and(eq(t.companyId, documents.companyId), eq(t.routineId, routineDocuments.routineId), eq(t.documentId, documents.id), ...statusFilter))
-        .where(and(eq(routineDocuments.routineId, routineId), eq(routineDocuments.key, key)))
-        .orderBy(desc(t.updatedAt), desc(t.id));
-  return finalizeThreadList(rows, options);
+  return listThreadsForDocumentLink(db, { kind: "routine", routineId, key }, options);
+}
+
+export async function getThreadForIssueDocumentRead(
+  db: Db,
+  issueId: string,
+  key: string,
+  threadId: string,
+  viewer?: ReactionViewer,
+) {
+  const rows: ThreadCommentJoinRow[] = await db
+    .select({ thread: threadSelect, comment: commentSelect, reactionRows: commentReactionRowsExpr() })
+    .from(t)
+    .leftJoin(c, and(eq(c.companyId, t.companyId), eq(c.threadId, t.id)))
+    .where(and(eq(t.id, threadId), eq(t.issueId, issueId), eq(t.documentKey, key)))
+    .orderBy(asc(c.createdAt), asc(c.id));
+  return assembleThreadsWithComments(rows, viewer)[0] ?? null;
 }
 
 export async function getThreadForRoutineDocumentRead(
@@ -262,8 +262,8 @@ export async function getThreadForRoutineDocumentRead(
   threadId: string,
   viewer?: ReactionViewer,
 ) {
-  const [row] = await db
-    .select({ thread: threadSelect, commentRows: threadCommentsJsonExpr() })
+  const rows: ThreadCommentJoinRow[] = await db
+    .select({ thread: threadSelect, comment: commentSelect, reactionRows: commentReactionRowsExpr() })
     .from(routineDocuments)
     .innerJoin(documents, and(eq(routineDocuments.documentId, documents.id), eq(routineDocuments.companyId, documents.companyId)))
     .innerJoin(
@@ -276,8 +276,8 @@ export async function getThreadForRoutineDocumentRead(
         eq(t.documentKey, routineDocuments.key),
       ),
     )
+    .leftJoin(c, and(eq(c.companyId, t.companyId), eq(c.threadId, t.id)))
     .where(and(eq(routineDocuments.routineId, routineId), eq(routineDocuments.key, key)))
-    .limit(1);
-  if (!row) return null;
-  return { ...row.thread, comments: mapAggregatedComments(row.commentRows, viewer) };
+    .orderBy(asc(c.createdAt), asc(c.id));
+  return assembleThreadsWithComments(rows, viewer)[0] ?? null;
 }
