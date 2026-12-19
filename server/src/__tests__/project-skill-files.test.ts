@@ -129,6 +129,25 @@ describe.skipIf(!support.supported)("project skill files", () => {
     actor = member();
   });
 
+  it("publishes changed links without checking the workspace inside a database transaction", async () => {
+    await fs.writeFile(path.join(skillDir, "references/note.md"), "republished");
+    const before = (await installation()).currentVersionId;
+    const transaction = db.transaction.bind(db);
+    const paths = vi.spyOn(fs, "realpath");
+    const checked: string[] = [];
+    const transactions = vi.spyOn(db, "transaction").mockImplementation((action, config) => transaction(async tx => {
+      const start = paths.mock.calls.length;
+      try { return await action(tx); }
+      finally {
+        for (const [file] of paths.mock.calls.slice(start)) if (String(file).startsWith(workspace)) checked.push(String(file));
+      }
+    }, config));
+    try { await companySkillService(db).refreshLocalSkills(companyId, [skillId]); }
+    finally { transactions.mockRestore(); paths.mockRestore(); }
+    expect((await installation()).currentVersionId).not.toBe(before);
+    expect(checked).toEqual([]);
+  });
+
   const replace = async (target: string, link: string) => {
     await fs.rm(target, { recursive: true, force: true });
     await fs.symlink(link, target);
