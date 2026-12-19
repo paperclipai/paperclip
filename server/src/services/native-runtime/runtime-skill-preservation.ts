@@ -81,7 +81,7 @@ async function preservedAssetDurable(store: ReturnType<typeof skillPackageStore>
   if (!preservedAssetRowDurable(asset, row)) return false;
   return verify === "metadata" || await store.verifyDurable(companyId, asset.packageSnapshotId, signal);
 }
-async function readLocalManifest(asset: NativeRuntimeAssetReference) {
+export async function readLocalManifest(asset: NativeRuntimeAssetReference) {
   const root = path.join(resolvePaperclipInstanceRoot(), "runtime-context-assets");
   const expected = path.join(root, "bundles", asset.digest);
   if (asset.rootPath !== expected) throw new RuntimeSkillSourceAbsent("path_mismatch");
