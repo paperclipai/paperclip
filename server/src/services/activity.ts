@@ -1,5 +1,4 @@
 import { queryWorkPreviewsForRuns, type WorkMark } from "./heartbeat/run-work-preview.js";
-import { preparedStatement } from "./prepared-statements.js";
 import { dashboardActivityCondition, dashboardAuditConversationCondition, isDashboardActivity } from "./responsibility-privacy.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { skillAccessService } from "./skill-access.js";
@@ -9,7 +8,10 @@ import { executionProjectionsForRuns } from "./execution-projection.js";
 import {
   buildMatchedRunsForIssuesSubquery,
   buildRankedActivityForIssuesSubquery,
+  queryActivityEnvironmentLeasesForRuns,
   queryActivityInputFactsForIssues,
+  queryActivityLivenessEventStatsForRuns,
+  queryActivityRetryExhaustionForRuns,
 } from "./activity-issue-queries.js";
 import { queryIssuesForRun, type KnownRunForIssues } from "./activity-run-issues.js";
 import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
@@ -53,80 +55,6 @@ export interface ActivityFilters {
 
 const DEFAULT_ACTIVITY_LIMIT = 100;
 const MAX_ACTIVITY_LIMIT = 500;
-
-function supportsPreparedStatements(db: Db): boolean {
-  return typeof db === "object" && db !== null && typeof (db as { transaction?: unknown }).transaction === "function" && "_" in db;
-}
-
-const activityLeaseColumns = {
-  id: environmentLeases.id,
-  heartbeatRunId: environmentLeases.heartbeatRunId,
-  status: environmentLeases.status,
-  leasePolicy: environmentLeases.leasePolicy,
-  provider: environmentLeases.provider,
-  providerLeaseId: environmentLeases.providerLeaseId,
-  executionWorkspaceId: environmentLeases.executionWorkspaceId,
-  failureReason: environmentLeases.failureReason,
-  cleanupStatus: environmentLeases.cleanupStatus,
-  acquiredAt: environmentLeases.acquiredAt,
-  releasedAt: environmentLeases.releasedAt,
-  workspacePath: sql<string | null>`coalesce(
-    nullif(btrim(${environmentLeases.metadata}->>'remoteCwd'), ''),
-    nullif(btrim(${environmentLeases.metadata}->>'remoteWorkspacePath'), '')
-  )`,
-};
-
-const environmentLeasesForRunsStatement = preparedStatement((db: Db) =>
-  db
-    .select({
-      lease: activityLeaseColumns,
-      environment: { id: environments.id, name: environments.name, driver: environments.driver },
-    })
-    .from(environmentLeases)
-    .innerJoin(environments, eq(environmentLeases.environmentId, environments.id))
-    .where(
-      and(
-        eq(environmentLeases.companyId, sql.placeholder("companyId")),
-        sql`${environmentLeases.heartbeatRunId} = any(${sql.placeholder("runIds")}::uuid[])`,
-      ),
-    )
-    .orderBy(desc(environmentLeases.lastUsedAt), desc(environmentLeases.createdAt), desc(environmentLeases.id))
-    .prepare("activity_environment_leases_for_runs"),
-);
-
-const retryExhaustionForRunsStatement = preparedStatement((db: Db) =>
-  db
-    .select({ runId: heartbeatRunEvents.runId, message: heartbeatRunEvents.message })
-    .from(heartbeatRunEvents)
-    .where(
-      and(
-        eq(heartbeatRunEvents.companyId, sql.placeholder("companyId")),
-        sql`${heartbeatRunEvents.runId} = any(${sql.placeholder("runIds")}::uuid[])`,
-        sql`${heartbeatRunEvents.eventType} = 'lifecycle'`,
-        sql`${heartbeatRunEvents.message} like 'Bounded retry exhausted%'`,
-      ),
-    )
-    .orderBy(asc(heartbeatRunEvents.runId), desc(heartbeatRunEvents.id))
-    .prepare("activity_retry_exhaustion_for_runs"),
-);
-
-const livenessEventStatsForRunsStatement = preparedStatement((db: Db) =>
-  db
-    .select({
-      runId: heartbeatRunEvents.runId,
-      count: sql<number>`count(*) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))::int`,
-      latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt}) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))`,
-    })
-    .from(heartbeatRunEvents)
-    .where(
-      and(
-        eq(heartbeatRunEvents.companyId, sql.placeholder("companyId")),
-        sql`${heartbeatRunEvents.runId} = any(${sql.placeholder("runIds")}::uuid[])`,
-      ),
-    )
-    .groupBy(heartbeatRunEvents.runId)
-    .prepare("activity_liveness_event_stats_for_runs"),
-);
 
 export function normalizeActivityLimit(limit: number | undefined) {
   if (!Number.isFinite(limit)) return DEFAULT_ACTIVITY_LIMIT;
@@ -375,19 +303,11 @@ export function activityService(db: Db) {
       .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
       .then((rows) => rows[0] ?? null);
 
-    const runIds = runs.map((run) => run.id);
-    const eventStatsRows = supportsPreparedStatements(db)
-      ? await livenessEventStatsForRunsStatement(db).execute({ companyId, runIds })
-      : await db
-          .select({
-            runId: heartbeatRunEvents.runId,
-            count: sql<number>`count(*) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))::int`,
-            latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt}) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))`,
-          })
-          .from(heartbeatRunEvents)
-          .where(and(eq(heartbeatRunEvents.companyId, companyId), inUuidArray(heartbeatRunEvents.runId, runIds)))
-          .groupBy(heartbeatRunEvents.runId);
-    const eventStatsByRunId = new Map(eventStatsRows.map((row) => [row.runId, row]));
+    const eventStatsByRunId = await queryActivityLivenessEventStatsForRuns(
+      db,
+      companyId,
+      runs.map((run) => run.id),
+    );
 
     for (const run of runs) {
       const context = asRecord(run.contextSnapshot);
@@ -566,17 +486,8 @@ export function activityService(db: Db) {
       .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)));
   type ProjectedRunRow = Awaited<ReturnType<typeof sampleProjectedRunSelect>>[number];
 
-  async function queryEnvironmentLeasesForRuns(companyId: string, runIds: string[]) {
-    if (supportsPreparedStatements(db)) {
-      return await environmentLeasesForRunsStatement(db).execute({ companyId, runIds });
-    }
-    return await db.select({
-      lease: activityLeaseColumns,
-      environment: { id: environments.id, name: environments.name, driver: environments.driver },
-    }).from(environmentLeases)
-      .innerJoin(environments, eq(environmentLeases.environmentId, environments.id))
-      .where(and(eq(environmentLeases.companyId, companyId), inUuidArray(environmentLeases.heartbeatRunId, runIds)))
-      .orderBy(desc(environmentLeases.lastUsedAt), desc(environmentLeases.createdAt), desc(environmentLeases.id));
+  function queryEnvironmentLeasesForRuns(companyId: string, runIds: string[]) {
+    return queryActivityEnvironmentLeasesForRuns(db, companyId, runIds);
   }
 
   type PrecomputedLeaseRows = ReturnType<typeof queryEnvironmentLeasesForRuns>;
@@ -603,13 +514,7 @@ export function activityService(db: Db) {
         .map((run) => run.runId),
     )];
     const exhaustionRowsQuery = exhaustionCandidateRunIds.length
-      ? (supportsPreparedStatements(db)
-          ? retryExhaustionForRunsStatement(db).execute({ companyId, runIds: exhaustionCandidateRunIds })
-          : db.select({ runId: heartbeatRunEvents.runId, message: heartbeatRunEvents.message })
-              .from(heartbeatRunEvents)
-              .where(and(eq(heartbeatRunEvents.companyId, companyId), inUuidArray(heartbeatRunEvents.runId, exhaustionCandidateRunIds),
-                sql`${heartbeatRunEvents.eventType} = 'lifecycle'`, sql`${heartbeatRunEvents.message} like 'Bounded retry exhausted%'`))
-              .orderBy(asc(heartbeatRunEvents.runId), desc(heartbeatRunEvents.id)))
+      ? queryActivityRetryExhaustionForRuns(db, companyId, exhaustionCandidateRunIds)
       : Promise.resolve([]);
 
     const nativeRunIds = [...new Set(

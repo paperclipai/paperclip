@@ -127,17 +127,17 @@ export function softlyHeldSql(now?: Date) {
       and (other.issue_id = ${issue} or other.native_issue_id = ${issue})))`;
 }
 
-/** Local metadata-only holds that require zero correlated table scans. */
+/** Pure row-local metadata holds that require zero table/workspace lookups. */
 function localAlwaysHeldSql() {
   return sql`(${environmentLeases.metadata} ?| array['nativeWorkspaceExportResume', 'sandboxStopAndRetain',
       'workspaceRestoreRecovery', 'workspaceRecoveryCleanup', ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}]
-    or ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}
     or coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') = 'true'
     or coalesce(${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,state}' = 'pending', false))`;
 }
 
 function alwaysHeldSql() {
   return sql`(${localAlwaysHeldSql()}
+    or ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}
     or coalesce((select run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted')
     -- A prepared native workspace bound to this exact sandbox, for a run with
     -- workspace access. This is deliberately no wider than the settle's own
