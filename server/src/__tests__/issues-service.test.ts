@@ -7248,6 +7248,78 @@ describeEmbeddedPostgres("issueService.assertCheckoutOwner stale checkout adopti
     ).rejects.toMatchObject({ status: 409 });
   });
 
+  it("does not steal the execution lock from a run that is actively executing during stale checkout adoption", async () => {
+    const seeded = await seedOwnershipIssue({ checkoutStatus: "failed" });
+    const holderRunId = randomUUID();
+    const [issueRow] = await db
+      .select({ companyId: issues.companyId })
+      .from(issues)
+      .where(eq(issues.id, seeded.issueId));
+
+    // A different live running run currently holds the execution lock.
+    await db.insert(heartbeatRuns).values({
+      id: holderRunId,
+      companyId: issueRow!.companyId,
+      agentId: seeded.assigneeAgentId,
+      status: "running",
+      invocationSource: "manual",
+      startedAt: new Date(),
+      finishedAt: null,
+    });
+    await db
+      .update(issues)
+      .set({ executionRunId: holderRunId, executionLockedAt: new Date() })
+      .where(eq(issues.id, seeded.issueId));
+
+    await expect(
+      svc.assertCheckoutOwner(seeded.issueId, seeded.actorAgentId, seeded.actorRunId),
+    ).rejects.toMatchObject({ status: 409 });
+
+    const row = await db
+      .select({
+        checkoutRunId: issues.checkoutRunId,
+        executionRunId: issues.executionRunId,
+      })
+      .from(issues)
+      .where(eq(issues.id, seeded.issueId))
+      .then((rows) => rows[0]);
+    expect(row).toEqual({
+      checkoutRunId: seeded.staleRunId,
+      executionRunId: holderRunId,
+    });
+  });
+
+  it("still supersedes a queued execution holder during stale checkout adoption", async () => {
+    const seeded = await seedOwnershipIssue({ checkoutStatus: "failed" });
+    const queuedRunId = randomUUID();
+    const [issueRow] = await db
+      .select({ companyId: issues.companyId })
+      .from(issues)
+      .where(eq(issues.id, seeded.issueId));
+
+    // A queued holder has not started executing, so stale checkout adoption
+    // may replace it with the adopting run (the re-lock helper path relies
+    // on this).
+    await db.insert(heartbeatRuns).values({
+      id: queuedRunId,
+      companyId: issueRow!.companyId,
+      agentId: seeded.assigneeAgentId,
+      status: "queued",
+      invocationSource: "manual",
+    });
+    await db
+      .update(issues)
+      .set({ executionRunId: queuedRunId, executionLockedAt: new Date() })
+      .where(eq(issues.id, seeded.issueId));
+
+    const ownership = await svc.assertCheckoutOwner(seeded.issueId, seeded.actorAgentId, seeded.actorRunId);
+
+    expect(ownership).toMatchObject({
+      checkoutRunId: seeded.actorRunId,
+      executionRunId: seeded.actorRunId,
+    });
+  });
+
   it("does not let terminal actor runs adopt stale checkout ownership", async () => {
     const seeded = await seedOwnershipIssue({ checkoutStatus: "failed", actorRunStatus: "succeeded" });
 
