@@ -3,11 +3,13 @@ import {
   agents,
   companyMemberships,
   recordColumns,
+  recordDatabasePermissions,
   recordDatabases,
   recordRelations,
   records,
   type CompanyRecordRow,
   type RecordColumnRow,
+  type RecordDatabasePermissionRow,
   type RecordDatabaseRow,
 } from "@paperclipai/db";
 import type {
@@ -292,6 +294,66 @@ export async function applyRelationOperationsInTx(params: {
 
   const colById = new Map(activeColumns.map((c) => [c.id, c]));
 
+  const crossDbTargetIds = actor
+    ? [
+        ...new Set(
+          entries.flatMap(([columnId, op]) => {
+            const col = colById.get(columnId);
+            if (!col || col.kind !== "relation" || !col.relationTargetDatabaseId) {
+              return [];
+            }
+            if (col.relationTargetDatabaseId === col.databaseId) {
+              return [];
+            }
+            const needsPermCheck =
+              (op.mode === "replace" && op.targets.length > 0) ||
+              (op.mode === "patch" && (op.add.length > 0 || op.remove.length > 0));
+            return needsPermCheck ? [col.relationTargetDatabaseId] : [];
+          }),
+        ),
+      ]
+    : [];
+
+  const targetDbById = new Map<string, RecordDatabaseRow>();
+  const targetPermRowsByDbId = new Map<string, RecordDatabasePermissionRow[]>();
+  if (crossDbTargetIds.length > 0) {
+    const [targetDbRows, targetPermRows] = await Promise.all([
+      tx
+        .select()
+        .from(recordDatabases)
+        .where(
+          and(
+            eq(recordDatabases.companyId, companyId),
+            inArray(recordDatabases.id, crossDbTargetIds),
+          ),
+        ),
+      tx
+        .select()
+        .from(recordDatabasePermissions)
+        .where(
+          and(
+            eq(recordDatabasePermissions.companyId, companyId),
+            inArray(recordDatabasePermissions.databaseId, crossDbTargetIds),
+          ),
+        )
+        .orderBy(
+          asc(recordDatabasePermissions.principalType),
+          asc(recordDatabasePermissions.principalId),
+        ),
+    ]);
+    for (const row of targetDbRows) {
+      targetDbById.set(row.id, row);
+    }
+    for (const row of targetPermRows) {
+      const list = targetPermRowsByDbId.get(row.databaseId);
+      if (list) {
+        list.push(row);
+      } else {
+        targetPermRowsByDbId.set(row.databaseId, [row]);
+      }
+    }
+  }
+
   for (const [columnId, op] of entries) {
     const col = colById.get(columnId);
     if (!col || col.kind !== "relation" || !col.relationTargetDatabaseId) {
@@ -361,21 +423,12 @@ export async function applyRelationOperationsInTx(params: {
 
     let canReadTargetDatabase = true;
     if (actor && col.relationTargetDatabaseId !== col.databaseId) {
-      const [targetDb] = await tx
-        .select()
-        .from(recordDatabases)
-        .where(
-          and(
-            eq(recordDatabases.companyId, companyId),
-            eq(recordDatabases.id, col.relationTargetDatabaseId),
-          ),
-        )
-        .limit(1);
+      const targetDb = targetDbById.get(col.relationTargetDatabaseId);
       if (targetDb) {
+        const permRows = targetPermRowsByDbId.get(targetDb.id) ?? [];
         if (hasOutgoingTargetLookup || hasNonUuidRemovalLookup) {
-          await assertDatabasePermission(tx, targetDb, actor, "read");
+          await assertDatabasePermission(tx, targetDb, actor, "read", permRows);
         } else if (op.mode === "patch" && op.remove.length > 0) {
-          const permRows = await loadDatabasePermissionRows(tx, companyId, targetDb.id);
           canReadTargetDatabase = evaluateEffectivePermissions(
             actor,
             targetDb,
@@ -648,10 +701,11 @@ export async function modifyRecordRelationsInTx(params: {
   newlySatisfiedIds?: string[];
 }): Promise<CompanyRecordDetail> {
   const { tx, companyId, database, recordRow, input, action, actor } = params;
-  const permissionRows = await loadDatabasePermissionRows(tx, companyId, database.id);
+  const [permissionRows, activeColumns] = await Promise.all([
+    loadDatabasePermissionRows(tx, companyId, database.id),
+    loadActiveColumnsForDatabase(tx, companyId, database.id),
+  ]);
   await assertDatabasePermission(tx, database, actor, "update", permissionRows);
-
-  const activeColumns = await loadActiveColumnsForDatabase(tx, companyId, database.id);
 
   if (
     input.expectedGeneration !== undefined &&
