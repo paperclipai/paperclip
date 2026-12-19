@@ -10047,8 +10047,8 @@ export function createToolGatewayService(
           ...collectSensitiveStringValues(parameters),
           ...Object.values(resolvedCredentials),
           ...mcpErrorRequestSecrets(new URL(endpoint).searchParams),
-          ...mcpErrorRequestSecrets({ ...requestHeaders, ...headers, ...credentialHeaders }),
-          ...Object.entries({ ...requestHeaders, ...headers, ...credentialHeaders })
+          ...mcpErrorRequestSecrets({ ...headers, ...credentialHeaders }),
+          ...Object.entries({ ...headers, ...credentialHeaders })
             .filter(([key]) => /^(proxy-)?authorization$/i.test(key))
             .map(([, value]) => value.replace(/^\S+\s+/, "")),
         ].filter((value) => typeof value === "string" && value.length > 0))];
