@@ -1434,9 +1434,10 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     }
 
     // Runtime fill acquires the shared lock via withPackage, materializes f.id,
-    // and defers trimSkillPackageCache until the outer shared lock releases.
+    // and schedules trimSkillPackageCache after the outer shared lock releases.
     const entries = await f.resolve();
     expect(entries.map(entry => entry.sourceStatus)).toEqual(["available", "available"]);
+    await flushPendingSkillPackageCacheTrims(db);
 
     // Verify that deferred trimming actually acquired the exclusive lock and removed
     // obsolete directories (trim removes up to 2 per cold fill).
