@@ -1000,7 +1000,7 @@ function IssueChatSkeleton() {
   );
 }
 
-function useTaskDetailInterfaceMode(conversationMode = false) {
+export function useTaskDetailInterfaceMode(conversationMode = false) {
   const {
     enabled: classicTaskInterfacePreferenceEnabled,
     loaded: classicTaskInterfaceLoaded,
@@ -1018,7 +1018,10 @@ function useTaskDetailInterfaceMode(conversationMode = false) {
     taskChatShellEnabled,
     streamlinedTaskDetailEnabled: streamlinedUiEnabled && taskChatShellEnabled,
     streamlinedUiEnabled,
-    loaded: classicTaskInterfaceLoaded && streamlinedUiLoaded && coordinatorLoaded,
+    // Agent conversations always render in the chat shell regardless of the
+    // classic task interface or workspace preference, so they never need to
+    // block first paint waiting on session or experimental-settings reads.
+    loaded: conversationMode || (classicTaskInterfaceLoaded && streamlinedUiLoaded && coordinatorLoaded),
   };
 }
 

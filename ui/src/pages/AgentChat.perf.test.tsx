@@ -1579,9 +1579,9 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     await act(async () => {
       ensureBtn!.click();
       await Promise.resolve();
-      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 0));
     });
-    expect(container.querySelector('[data-testid="chat-surface"]')?.textContent).toContain(CHAT_ID);
+    expect(container.querySelector('[data-testid="chat-surface"]')?.textContent).toBe(CHAT_ID);
   });
 
   it("falls back to canonical GET /chats/:agentId when the early bootstrap request stalls past deadline", async () => {
