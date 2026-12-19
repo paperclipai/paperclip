@@ -198,6 +198,23 @@ describe("Retry after native finalization runs out of retries", () => {
     expect(await runCount(issueId)).toBe(1);
   });
 
+  it("offers and admits saved-result recovery on backlog without starting execution", async () => {
+    const { issueId, runId } = await seedAcceptedRun({ brokenResult: true });
+    await exhaustFinalization(runId);
+    await db.update(issues).set({ status: "backlog" }).where(eq(issues.id, issueId));
+    await expect(presentation(issueId)).resolves.toMatchObject({ canRetry: true, observedRunId: runId });
+    const receipt = await retry(issueId, runId, "backlog-finalize");
+    expect(receipt).toMatchObject({ accepted: true, finalizeRunId: runId });
+    await expect(retry(issueId, runId, "backlog-finalize-join"))
+      .resolves.toMatchObject({ accepted: true, requestId: receipt.requestId, finalizeRunId: runId });
+    await expect(coordinator(runId)).resolves.toMatchObject({ phase: "workspace_finalizing", failureCode: null });
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+    expect(wakes.filter(wake => wake.payload?.issueId === issueId)).toEqual([
+      expect.objectContaining({ status: "coalesced", runId }), expect.objectContaining({ status: "coalesced", runId }),
+    ]);
+    expect(await runCount(issueId)).toBe(1);
+  });
+
   it("keeps a Retry whose re-finalization fails again bounded and visible", async () => {
     const { issueId, runId } = await seedAcceptedRun({ brokenResult: true });
     await exhaustFinalization(runId);

@@ -304,6 +304,7 @@ async function deliverOne(db: Db, delivery: BudgetResumeDelivery, now: Date, run
   let receipt: Awaited<ReturnType<typeof requestTaskRetry>>;
   try {
     receipt = await requestTaskRetry({ db, companyId: run.companyId, issueId: run.issueId,
+      admissionSource: "budget_resume",
       observedRunId: run.id, idempotencyKey: `budget-resume:${run.id}`, actorId: claim.actorUserId,
       ...(claim.actorSource ? { actorSource: claim.actorSource } : {}),
       ...(delivery.prepareChatRetry ? { prepareChatRetry: delivery.prepareChatRetry } : {}) });

@@ -245,6 +245,7 @@ type TaskRetryRequest = {
   db: Db; companyId: string; issueId: string; actorId: string;
   idempotencyKey: string; observedRunId: string | null; actorSource?: string;
   retryAction?: "move_forward";
+  admissionSource?: "budget_resume";
   /** Paperclip requests the user's Retry itself: after a restart lost an
    * unstarted turn, or once a provider usage limit it waited on has reset. */
   initiatedBy?: "restart_recovery" | "provider_limit_reset";
@@ -377,6 +378,8 @@ function admitTaskRetry(input: TaskRetryRequest) {
       return { requestId: canonicalId ?? finalizeId, accepted: true, stale: false, observedRunId: latest.id,
         chatActionId: undefined, ...(finalizing ? { finalizeRunId: latest.id } : {}) };
     }
+    if (issue.status === "backlog" && !input.initiatedBy && input.admissionSource !== "budget_resume")
+      throw conflict("Move this task to todo before retrying.", { code: "task_retry_backlog" });
     const busy = ["queued", "running", "scheduled_retry"].includes(latest.status);
     if (!busy) {
       await preserveTaskRemoteWorkspaceWriter(db, issue.companyId, issue.id);

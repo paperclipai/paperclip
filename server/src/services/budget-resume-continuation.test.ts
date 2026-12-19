@@ -132,6 +132,17 @@ describe.skipIf(!support.supported)("resuming after a budget hard stop", () => {
       payload: expect.objectContaining({ issueId: task.issue.id }) })]);
   });
 
+  it("keeps a budget resume on backlog as a deferred continuation rather than abandoning its claim", async () => {
+    const scope = await seedScope("backlog");
+    const task = await seedTask(scope, { issueStatus: "backlog" });
+    await resume(scope);
+    await deliverBudgetResumeContinuations(db);
+    const wakes = await continuations(scope.company.id);
+    expect(wakes).toEqual([expect.objectContaining({ status: "deferred_issue_execution", runId: null,
+      payload: expect.objectContaining({ issueId: task.issue.id }) })]);
+    expect(await claimOf(task.run.id)).toMatchObject({ state: "delivered", requestId: wakes[0].id });
+  });
+
   it("dispatches the continuation through the real Retry path into a queued run", async () => {
     const scope = await seedScope("dispatch");
     const task = await seedTask(scope, { issueStatus: "blocked" });
