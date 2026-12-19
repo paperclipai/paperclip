@@ -127,15 +127,22 @@ describe("Routines, Approvals, and OrgChart focus & revisit cache", () => {
     expect(mocks.listIssues).toHaveBeenCalledTimes(1);
     expect(mocks.listLiveRuns).toHaveBeenCalledTimes(1);
 
+    await act(async () => { root.render(<QueryClientProvider client={client}><div /></QueryClientProvider>); });
+    await act(async () => { root.render(renderRoutines()); });
+    await flush();
+    expect(mocks.listRoutines).toHaveBeenCalledTimes(4);
+    expect(mocks.listIssues).toHaveBeenCalledTimes(2);
+    expect(mocks.listLiveRuns).toHaveBeenCalledTimes(2);
+
     await act(async () => {
       await client.invalidateQueries({ queryKey: queryKeys.routines.list(COMPANY_ID) });
       await client.invalidateQueries({ queryKey: queryKeys.issues.list(COMPANY_ID) });
       await client.invalidateQueries({ queryKey: queryKeys.liveRuns(COMPANY_ID) });
     });
     await flush();
-    expect(mocks.listRoutines).toHaveBeenCalledTimes(4);
-    expect(mocks.listIssues).toHaveBeenCalledTimes(2);
-    expect(mocks.listLiveRuns).toHaveBeenCalledTimes(2);
+    expect(mocks.listRoutines).toHaveBeenCalledTimes(6);
+    expect(mocks.listIssues).toHaveBeenCalledTimes(3);
+    expect(mocks.listLiveRuns).toHaveBeenCalledTimes(3);
   });
 
   it("suppresses focus and revisit refetches on Approvals, forwards signal, and refetches on invalidation", async () => {
@@ -162,11 +169,16 @@ describe("Routines, Approvals, and OrgChart focus & revisit cache", () => {
     await flush();
     expect(mocks.listApprovals).toHaveBeenCalledTimes(1);
 
+    await act(async () => { root.render(<QueryClientProvider client={client}><div /></QueryClientProvider>); });
+    await act(async () => { root.render(renderApprovals()); });
+    await flush();
+    expect(mocks.listApprovals).toHaveBeenCalledTimes(2);
+
     await act(async () => {
       await client.invalidateQueries({ queryKey: queryKeys.approvals.list(COMPANY_ID) });
     });
     await flush();
-    expect(mocks.listApprovals).toHaveBeenCalledTimes(2);
+    expect(mocks.listApprovals).toHaveBeenCalledTimes(3);
   });
 
   it("suppresses focus, background polling, and revisit refetches on OrgChart task runs while preserving invalidation", async () => {
@@ -205,10 +217,16 @@ describe("Routines, Approvals, and OrgChart focus & revisit cache", () => {
     await flush();
     expect(mocks.listLiveRuns).toHaveBeenCalledTimes(1);
 
+    await act(async () => { root.render(<QueryClientProvider client={client}><div /></QueryClientProvider>); });
+    await act(async () => { root.render(renderOrg()); });
+    await flush();
+    await enableTasks();
+    expect(mocks.listLiveRuns).toHaveBeenCalledTimes(2);
+
     await act(async () => {
       await client.invalidateQueries({ queryKey: queryKeys.liveRuns(COMPANY_ID) });
     });
     await flush();
-    expect(mocks.listLiveRuns).toHaveBeenCalledTimes(2);
+    expect(mocks.listLiveRuns).toHaveBeenCalledTimes(3);
   });
 });
