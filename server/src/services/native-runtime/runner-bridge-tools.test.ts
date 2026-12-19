@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { materializeAsset } from "./runtime-context.js";
 import { taskBridgeApiRequest } from "./paperclip-runner-tool-authority.js";
@@ -205,6 +205,23 @@ if sys.argv[1] != "completion":
     expect(restore).not.toHaveBeenCalled();
     await expect(readAssignedSkill({ ...context, skills: [{ ...context.skills[0], bundle: { ...bundle, manifestDigest: createHash("sha256").update("different").digest("hex") } }] }, { skill: "assigned" }, restore)).rejects.toThrow("manifest_digest");
     expect(restore).toHaveBeenCalledTimes(1);
+  });
+
+  it("repairs a pinned file with invalid UTF-8 before decoding it", async () => {
+    const content = Buffer.from("# Original skill");
+    const bundle = await materializeAsset([{ path: "SKILL.md", content, mode: 0o444 }], "skill");
+    const directory = await root();
+    const rootPath = join(directory, "bundles", bundle.digest);
+    const manifest = join("manifests", `${bundle.digest}.json`);
+    await mkdir(rootPath, { recursive: true });
+    await mkdir(join(directory, "manifests"));
+    await copyFile(join(bundle.rootPath, "..", "..", manifest), join(directory, manifest));
+    await writeFile(join(rootPath, "SKILL.md"), Buffer.alloc(content.length, 0xff));
+    const context = { skills: [{ key: "assigned", runtimeName: "assigned", versionId: "v1", bundle: { ...bundle, rootPath } }] } as Parameters<typeof readAssignedSkill>[0];
+    const restore = vi.fn(async () => ({ ...context.skills[0], bundle }));
+    await expect(readAssignedSkill(context, { skill: "assigned" }, restore)).resolves.toMatchObject({ text: content.toString() });
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(restore).toHaveBeenCalledWith(context.skills[0], "SKILL.md");
   });
 
   it("settles missing-file reads without disclosing host paths or leaving an unknown effect", async () => {
