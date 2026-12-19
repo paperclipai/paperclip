@@ -71,14 +71,25 @@ export async function ensureLinuxSharedLibraryAliases(libDir: string): Promise<s
   return created;
 }
 
+export async function resolveEmbeddedPostgresNativeRoot(
+  packageRoot: string,
+  nativePackageName: string,
+): Promise<string | null> {
+  for (let dir = packageRoot; dir !== path.dirname(dir); dir = path.dirname(dir)) {
+    const candidate = path.join(dir, "node_modules", "@embedded-postgres", nativePackageName);
+    if (await pathExists(path.join(candidate, "native", "lib"))) return candidate;
+  }
+  return null;
+}
+
 export async function prepareEmbeddedPostgresNativeRuntime(): Promise<void> {
   const nativePackageName = resolveNativePackageName();
   const packageRoot = resolveEmbeddedPostgresPackageRoot();
   if (!nativePackageName || !packageRoot) return;
 
-  const nativeRoot = path.resolve(packageRoot, "..", "@embedded-postgres", nativePackageName);
+  const nativeRoot = await resolveEmbeddedPostgresNativeRoot(packageRoot, nativePackageName);
+  if (!nativeRoot) return;
   const libDir = path.join(nativeRoot, "native", "lib");
-  if (!(await pathExists(libDir))) return;
 
   prependPathEnv("LD_LIBRARY_PATH", libDir);
   await ensureLinuxSharedLibraryAliases(libDir);
