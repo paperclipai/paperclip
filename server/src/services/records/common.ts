@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Request } from "express";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
 import {
   companyMemberships,
   recordDatabasePermissions,
@@ -841,24 +841,26 @@ export function evaluateEffectivePermissions(
   };
 }
 
-export async function loadDatabasePermissionRows(
+export async function loadDatabasePermissionRows(tx: DbOrTx, companyId: string, databaseId: string): Promise<RecordDatabasePermissionRow[]> {
+  return tx.select().from(recordDatabasePermissions)
+    .where(and(eq(recordDatabasePermissions.companyId, companyId), eq(recordDatabasePermissions.databaseId, databaseId)))
+    .orderBy(asc(recordDatabasePermissions.principalType), asc(recordDatabasePermissions.principalId));
+}
+
+export async function loadDatabasePermissionRowsByDatabaseIds(
   tx: DbOrTx,
   companyId: string,
-  databaseId: string,
-): Promise<RecordDatabasePermissionRow[]> {
-  return tx
-    .select()
-    .from(recordDatabasePermissions)
-    .where(
-      and(
-        eq(recordDatabasePermissions.companyId, companyId),
-        eq(recordDatabasePermissions.databaseId, databaseId),
-      ),
-    )
-    .orderBy(
-      asc(recordDatabasePermissions.principalType),
-      asc(recordDatabasePermissions.principalId),
-    );
+  databaseIds: readonly string[],
+): Promise<Map<string, RecordDatabasePermissionRow[]>> {
+  const rowsByDatabaseId = new Map<string, RecordDatabasePermissionRow[]>();
+  const uniqueIds = [...new Set(databaseIds)];
+  if (uniqueIds.length === 0) return rowsByDatabaseId;
+  for (const id of uniqueIds) rowsByDatabaseId.set(id, []);
+  const rows = await tx.select().from(recordDatabasePermissions)
+    .where(and(eq(recordDatabasePermissions.companyId, companyId), inArray(recordDatabasePermissions.databaseId, uniqueIds)))
+    .orderBy(asc(recordDatabasePermissions.principalType), asc(recordDatabasePermissions.principalId));
+  for (const row of rows) rowsByDatabaseId.get(row.databaseId)?.push(row);
+  return rowsByDatabaseId;
 }
 
 export async function assertDatabasePermission(
