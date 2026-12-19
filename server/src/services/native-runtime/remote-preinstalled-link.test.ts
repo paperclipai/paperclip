@@ -317,9 +317,13 @@ describe("remote preinstalled link timeout recovery and diagnostics", () => {
     expect(
       f.requests.some((r) => r.args?.[2] === "paperclip-runner-link-verify"),
     ).toBe(true);
-    expect((err as Error).message).toContain(
-      "runner_remote_preinstalled_link_failed: exit=null timedOut=true",
-    );
+    expect(
+      f.requests.some(
+        (r) => r.command === f.paths.remoteBinary && r.args?.[0] === "--build-metadata",
+      ),
+    ).toBe(false);
+    expect(f.logs.join("")).not.toContain("using preinstalled runnerd from the sandbox image");
+    expect((err as Error).message).toContain("runner_remote_artifact_unavailable");
   });
 
   it("refuses a regular runner file instead of a symlink during real timeout readback", async () => {
@@ -341,9 +345,13 @@ describe("remote preinstalled link timeout recovery and diagnostics", () => {
     expect(
       f.requests.some((r) => r.args?.[2] === "paperclip-runner-link-verify"),
     ).toBe(true);
-    expect((err as Error).message).toContain(
-      "runner_remote_preinstalled_link_failed: exit=null timedOut=true",
-    );
+    expect(
+      f.requests.some(
+        (r) => r.command === f.paths.remoteBinary && r.args?.[0] === "--build-metadata",
+      ),
+    ).toBe(false);
+    expect(f.logs.join("")).not.toContain("using preinstalled runnerd from the sandbox image");
+    expect((err as Error).message).toContain("runner_remote_artifact_unavailable");
   });
 
   it("skips timeout readback and preserves redacted stderr on nonzero exit", async () => {
