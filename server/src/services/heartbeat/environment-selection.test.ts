@@ -576,4 +576,181 @@ describe("selectHeartbeatEnvironment", () => {
       access.mockImplementation(async () => undefined as never);
     }
   });
+
+  it.each([
+    { label: "restores", detach: false, status: "archived" },
+    { label: "detaches", detach: true, status: "archived" },
+    { label: "restores", detach: false, status: "cleanup_failed" },
+  ] as const)("reopens an own $status plugin isolated workspace with cleanupReason=null when reopen $label it", async ({ detach, status }) => {
+    const issueRow = { id: "issue-1", companyId: "company-1", projectId: "project-1" };
+    const db = {
+      select: () => ({
+        from: () => ({
+          where: () => ({
+            limit: async () => [issueRow],
+            then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve([issueRow]).then(resolve),
+          }),
+        }),
+      }),
+    } as unknown as Db;
+    const archived = {
+      ...makeExecutionWorkspace("ws-1", "company-1"),
+      projectId: "project-1",
+      projectWorkspaceId: "source-1",
+      sourceIssueId: "issue-1",
+      mode: "isolated_workspace",
+      providerType: "plugin",
+      status,
+      closedAt: new Date("2026-12-07T00:00:00.000Z"),
+      cleanupReason: null,
+    } as ExecutionWorkspace;
+    const reopen = vi.fn(async () =>
+      detach
+        ? ({ ok: true, reopened: false, detached: true, workspace: archived, generation: 1 } as never)
+        : ({ ok: true, reopened: true, workspace: { ...archived, status: "active", closedAt: null }, generation: 2 } as never),
+    );
+    const clearReopenPending = vi.fn(async () => undefined as never);
+    const validateStoredSelectionForRun = vi.fn(async () => ({}) as never);
+
+    const result = await selectHeartbeatEnvironment(db, makeBaseInput({
+      run: { runtimeMode: "legacy" },
+      task: {
+        executionProjectId: "project-1",
+        boundSourceWorkspace: archived,
+        taskWorkspaceIntent: {
+          source: "project",
+          version: 1,
+          selection: { kind: "configured_source", mode: "managed_isolated", projectWorkspaceId: "source-1" },
+        } as never,
+      },
+      services: {
+        executionWorkspacesSvc: {
+          getStoredById: vi.fn(async () =>
+            detach || reopen.mock.calls.length === 0
+              ? archived
+              : ({ ...archived, status: "active", closedAt: null, cleanupReason: null } as ExecutionWorkspace),
+          ),
+          validateStoredSelectionForRun,
+          reopenClosedIsolatedExecutionWorkspaceForIssue: reopen,
+          clearReopenPendingConsumptionForUnconsumedReopen: clearReopenPending,
+        },
+      },
+    }));
+
+    expect(reopen).toHaveBeenCalledTimes(1);
+    expect(reopen).toHaveBeenCalledWith(expect.objectContaining({ workspaceId: "ws-1" }));
+    if (detach) {
+      expect(clearReopenPending).not.toHaveBeenCalled();
+      expect(result.existingExecutionWorkspace).toBeNull();
+      expect(result.reusableExistingExecutionWorkspace).toBeNull();
+      expect(validateStoredSelectionForRun).toHaveBeenCalledTimes(1);
+    } else {
+      expect(clearReopenPending).toHaveBeenCalledWith(expect.objectContaining({ workspaceId: "ws-1", expectedGeneration: 2 }));
+      expect(result.reusableExistingExecutionWorkspace).toMatchObject({ id: "ws-1", status: "active" });
+      expect(validateStoredSelectionForRun).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([
+    {
+      label: "retired plugin workspace",
+      overrides: { providerType: "plugin", metadata: { workspaceProviderRetired: true } },
+    },
+    {
+      label: "plugin workspace awaiting removal",
+      overrides: { providerType: "plugin", metadata: { workspaceProviderRemoval: { generation: 1, operation: { kind: "remove" } } } },
+    },
+    {
+      label: "plugin workspace with non-terminal cleanupReason",
+      overrides: { providerType: "plugin", cleanupReason: "branch_name_collision" },
+    },
+    {
+      label: "foreign plugin workspace owned by another issue",
+      overrides: { providerType: "plugin", sourceIssueId: "issue-other" },
+    },
+    {
+      label: "non-isolated plugin workspace",
+      overrides: { providerType: "plugin", mode: "shared_workspace" },
+    },
+    {
+      label: "non-plugin archived workspace with cleanupReason=null",
+      overrides: { providerType: "cloud_sandbox" },
+    },
+  ] as const)("does not auto-reopen a $label", async ({ overrides }) => {
+    const db = makeFakeDb();
+    const archived = {
+      ...makeExecutionWorkspace("ws-1", "company-1"),
+      projectId: "project-1",
+      projectWorkspaceId: "source-1",
+      sourceIssueId: "issue-1",
+      mode: "isolated_workspace",
+      status: "archived",
+      closedAt: new Date("2026-12-07T00:00:00.000Z"),
+      cleanupReason: null,
+      ...overrides,
+    } as ExecutionWorkspace;
+    const reopen = vi.fn(async () => ({ ok: true, reopened: true, workspace: { ...archived, status: "active" }, generation: 2 }) as never);
+
+    const result = await selectHeartbeatEnvironment(db, makeBaseInput({
+      run: { runtimeMode: "legacy" },
+      task: { executionProjectId: "project-1" },
+      services: {
+        executionWorkspacesSvc: {
+          getStoredById: vi.fn(async () => archived),
+          validateStoredSelectionForRun: vi.fn(async () => ({}) as never),
+          reopenClosedIsolatedExecutionWorkspaceForIssue: reopen,
+          clearReopenPendingConsumptionForUnconsumedReopen: vi.fn(async () => undefined as never),
+        },
+      },
+    }));
+
+    expect(reopen).not.toHaveBeenCalled();
+    expect(result.reusableExistingExecutionWorkspace).toBeNull();
+  });
+
+  it("fails closed when reopening an archived plugin workspace with cleanupReason=null reports not_reopenable", async () => {
+    const issueRow = { id: "issue-1", companyId: "company-1", projectId: "project-1" };
+    const db = {
+      select: () => ({
+        from: () => ({
+          where: () => ({
+            limit: async () => [issueRow],
+            then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve([issueRow]).then(resolve),
+          }),
+        }),
+      }),
+    } as unknown as Db;
+    const archived = {
+      ...makeExecutionWorkspace("ws-1", "company-1"),
+      projectId: "project-1",
+      projectWorkspaceId: "source-1",
+      sourceIssueId: "issue-1",
+      mode: "isolated_workspace",
+      providerType: "plugin",
+      status: "archived",
+      closedAt: new Date("2026-12-07T00:00:00.000Z"),
+      cleanupReason: null,
+    } as ExecutionWorkspace;
+    const reopen = vi.fn(async () => ({
+      ok: false as const,
+      code: "not_reopenable" as const,
+      message: "Workspace source changed",
+    }));
+
+    await expect(
+      selectHeartbeatEnvironment(db, makeBaseInput({
+        run: { runtimeMode: "legacy" },
+        task: { executionProjectId: "project-1" },
+        services: {
+          executionWorkspacesSvc: {
+            getStoredById: vi.fn(async () => archived),
+            validateStoredSelectionForRun: vi.fn(async () => ({}) as never),
+            reopenClosedIsolatedExecutionWorkspaceForIssue: reopen,
+            clearReopenPendingConsumptionForUnconsumedReopen: vi.fn(async () => undefined as never),
+          },
+        },
+      })),
+    ).rejects.toThrow("Workspace source changed");
+    expect(reopen).toHaveBeenCalledTimes(1);
+  });
 });
