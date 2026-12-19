@@ -3081,6 +3081,7 @@ export function recoveryService(
               taskId: input.issue.id,
               wakeReason: "provider_quota_recovery",
               retryReason: "provider_quota_recovery",
+              executionRetryAccounting: executionRetryAccounting(input.latestRun ?? {}),
               providerQuotaRetryNotBefore: retryAt.toISOString(),
             },
             "normal_model",
