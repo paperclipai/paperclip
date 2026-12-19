@@ -20,6 +20,8 @@ export interface RuntimeSkillPackage {
   totalBytes: number;
   archiveSha256: string;
   archiveBytes: number;
+  wrapper?: string;
+  policy?: string;
 }
 
 export interface RuntimeSkillDelivery {
@@ -31,7 +33,6 @@ export interface RuntimeSkillDelivery {
   uploads?: Array<{
     archiveSha256: string;
     id: string;
-    projections: Array<{ index: number; wrapper?: string; policy?: string }>;
   }>;
   discard?: string[];
 }

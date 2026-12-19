@@ -156,7 +156,7 @@ it.runIf(process.platform !== "win32" && existsSync(binary))("installs only miss
     context.target.skills[index] = { key: runtimeName, runtimeName, versionId, bundle: { ...bundle, rootPath: target } };
     packages.set(index, { reference: { index, versionId, digest, fileCount: bundle.fileCount, totalBytes: bundle.totalBytes,
       archiveSha256: createHash("sha256").update(raw).digest("hex"), archiveBytes: raw.length },
-      projection: { index }, stage: async consume => { installs.push(versionId); await consume(archive); } });
+      stage: async consume => { installs.push(versionId); await consume(archive); } });
     return target;
   };
   const first = await assign(0, "v1");
@@ -165,13 +165,19 @@ it.runIf(process.platform !== "win32" && existsSync(binary))("installs only miss
   expect(installs).toEqual(["v1"]);
   const discovery = join(remote, "skills", "assigned-0");
   const entry = join(discovery, "SKILL.md");
-  const inode = statSync(entry).ino;
+
   expect(readFileSync(entry, "utf8")).toContain("name: assigned-0");
   expect(readFileSync(join(first, "SKILL.md"), "utf8")).toBe(markdown);
   expect(statSync(join(discovery, "scripts/tool")).mode & 0o777).toBe(0o555);
+  for (const target of [first, discovery]) {
+    const script = join(target, "scripts/tool");
+    chmodSync(script, 0o755);
+    writeFileSync(script, "modified!");
+    chmodSync(script, 0o555);
+  }
   await stageRemoteLaunchAssets(input);
   expect(installs).toEqual(["v1"]);
-  expect(statSync(entry).ino).toBe(inode);
+  for (const target of [first, discovery]) expect(readFileSync(join(target, "scripts/tool"), "utf8")).toBe("#!/bin/sh");
   const second = await assign(1, "v2");
   await stageRemoteLaunchAssets(input);
   expect(installs).toEqual(["v1", "v2"]);
@@ -191,7 +197,7 @@ it("refuses out-of-scope requests and cleans up an interrupted archive transfer"
   const stage = vi.fn(async (consume: (path: string) => Promise<void>) => consume("authorized"));
   const delivery = { workspace: "/session", binary: "runner", packages: new Map([[1, {
     reference: { index: 1, versionId: "v", digest: "d", fileCount: 1, totalBytes: 1, archiveSha256: "a", archiveBytes: 1 },
-    projection: { index: 1 }, stage,
+    stage,
   }]]) };
   const calls: Array<{ discard?: string[] }> = [];
   let missing = [0];
@@ -209,6 +215,21 @@ it("refuses out-of-scope requests and cleans up an interrupted archive transfer"
   expect(calls.at(-1)?.discard).toHaveLength(1);
 });
 
+it("falls back to an authorized directory only when archive acquisition fails", async () => {
+  const { input } = fixture();
+  const recover = vi.fn(async () => {});
+  const packages = new Map<number, AuthorizedSkillPackage>([[0, {
+    reference: { index: 0, versionId: "v", digest: "d", fileCount: 1, totalBytes: 1, archiveSha256: "a", archiveBytes: 1 },
+    stage: async () => { throw new Error("missing archive"); }, recover,
+  }]]);
+  input.runner.execute = async () => ({ exitCode: 0, timedOut: false, signal: null, pid: null, startedAt: null,
+    stdout: JSON.stringify({ missing: [0] }), stderr: "" });
+  input.runtimeContext!.skillDelivery = { binary: "runner", workspace: "/session", packages };
+  await stageRemoteLaunchAssets(input);
+  expect(recover).toHaveBeenCalledOnce();
+  expect(input.stageDirectory).toHaveBeenCalledWith(expect.objectContaining({ sourcePath: input.runtimeContext!.source.skills[0]!.bundle.rootPath }));
+});
+
 it("settles concurrent missing archives before cleanup and never uploads a hit or duplicate", async () => {
   const { input } = fixture({ concurrent: true });
   const packages = new Map<number, AuthorizedSkillPackage>();
@@ -224,7 +245,7 @@ it("settles concurrent missing archives before cleanup and never uploads a hit o
   };
   for (const [index, sha] of ["one", "installed", "two", "one"].entries()) {
     packages.set(index, { reference: { index, versionId: "v" + index, digest: sha, fileCount: 1,
-      totalBytes: 1, archiveSha256: sha, archiveBytes: 1 }, projection: { index },
+      totalBytes: 1, archiveSha256: sha, archiveBytes: 1 },
       stage: async consume => { stages.push(sha); await consume(sha); } });
   }
   input.runtimeContext!.skillDelivery = { binary: "runner", workspace: "/session", packages };

@@ -9,7 +9,7 @@ import { repositoryPolicyPath } from "../skill-repository-package.js";
 type Upload = NonNullable<RuntimeSkillDelivery["uploads"]>[number];
 export type AuthorizedSkillPackage = {
   reference: RuntimeSkillPackage;
-  projection: Upload["projections"][number];
+  recover?: () => Promise<void>;
   stage: (consume: (archive: string, signal?: AbortSignal) => Promise<void>) => Promise<void>;
 };
 
@@ -23,7 +23,7 @@ export async function authorizedSkillPackage(
   const store = skillPackageStore(db);
   const { storage } = await store.descriptor(version.companyId, id);
   if (!storage) return null;
-  const projection: AuthorizedSkillPackage["projection"] = { index };
+  const projection: Pick<RuntimeSkillPackage, "wrapper" | "policy"> = {};
   if (version.repositorySnapshotId) {
     if (version.repositoryWrapper == null || !version.repositorySkillPath) return null;
     projection.wrapper = version.repositoryWrapper;
@@ -40,8 +40,7 @@ export async function authorizedSkillPackage(
   const { archiveSha256, archiveBytes } = storage;
   const { digest, fileCount, totalBytes } = bundle;
   return {
-    reference: { index, versionId: version.id, digest, fileCount, totalBytes, archiveSha256, archiveBytes },
-    projection,
+    reference: { index, versionId: version.id, digest, fileCount, totalBytes, archiveSha256, archiveBytes, ...projection },
     stage: consume => store.withArchive(version.companyId, id, consume),
   };
 }
@@ -81,23 +80,42 @@ export async function deliverSkillPackages(
 
   const missing = await exchange(request);
   if (!missing.length) return;
-  const uploads = new Map<string, { upload: Upload; stage: AuthorizedSkillPackage["stage"] }>();
+  const groups = new Map<string, AuthorizedSkillPackage[]>();
   for (const index of missing) {
-    const { reference: { archiveSha256 }, projection, stage } = packages.get(index)!;
-    const item = uploads.get(archiveSha256) ?? { upload: { archiveSha256, id: randomUUID(), projections: [] }, stage };
-    item.upload.projections.push(projection);
-    uploads.set(archiveSha256, item);
+    const item = packages.get(index)!;
+    const hash = item.reference.archiveSha256;
+    const group = groups.get(hash) ?? [];
+    group.push(item);
+    groups.set(hash, group);
   }
+  const uploads: Upload[] = [];
   try {
-    await stageBatch([...uploads.values()].map(({ stage, upload }) => () =>
-      stage((sourcePath, signal) => stageFile({ sourcePath, signal,
-        targetPath: posix.join(filesystemRoot, "context", "skill-uploads", upload.id), mode: 0o600 }))));
-    const outstanding = await exchange({ ...request, uploads: [...uploads.values()].map(item => item.upload) });
+    await stageBatch([...groups].map(([archiveSha256, group]) => async () => {
+      let transferring = false;
+      try {
+        await group[0]!.stage(async (sourcePath, signal) => {
+          transferring = true;
+          const id = randomUUID();
+          uploads.push({ archiveSha256, id });
+          await stageFile({ sourcePath, signal, targetPath: posix.join(filesystemRoot, "context", "skill-uploads", id), mode: 0o600 });
+        });
+      } catch (error) {
+        // Only acquisition failures can use the pinned directory recovery path.
+        if (transferring) throw error;
+        for (const item of group) {
+          if (!item.recover) throw error;
+          await item.recover();
+          packages.delete(item.reference.index);
+        }
+      }
+    }));
+    if (!uploads.length) return;
+    const requested = missing.flatMap(index => packages.has(index) ? [packages.get(index)!.reference] : []);
+    const outstanding = await exchange({ ...request, packages: requested, uploads });
     if (outstanding.length) throw new Error("runner_skill_delivery_incomplete");
   } catch (error) {
-    // The receiver unlinks each transfer before decoding. Release any other
-    // staged archives from this attempt without touching concurrent uploads.
-    await exchange({ ...request, packages: [], discard: [...uploads.values()].map(item => item.upload.id) }).catch(() => {});
+    // Release unused or interrupted uploads from this request.
+    await exchange({ ...request, packages: [], discard: uploads.map(item => item.id) }).catch(() => {});
     throw error;
   }
 }
