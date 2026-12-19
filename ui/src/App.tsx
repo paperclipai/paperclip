@@ -72,7 +72,10 @@ let issueDetailLoad: Promise<{ default: typeof import("./pages/IssueDetail").Iss
 const loadIssueDetail = () =>
   (issueDetailLoad ??= import("./pages/IssueDetail").then((module) => ({ default: module.IssueDetail })));
 const IssueDetail = lazy(loadIssueDetail);
-const AgentChat = lazy(() => import("./pages/AgentChat").then((module) => ({ default: module.AgentChat })));
+let agentChatLoad: Promise<{ default: typeof import("./pages/AgentChat").AgentChat }> | undefined;
+const loadAgentChat = () =>
+  (agentChatLoad ??= import("./pages/AgentChat").then((module) => ({ default: module.AgentChat })));
+const AgentChat = lazy(loadAgentChat);
 const IssueChatLongThreadPerf = lazy(() => import("./pages/IssueChatLongThreadPerf").then((module) => ({ default: module.IssueChatLongThreadPerf })));
 const loadInbox = () => import("./pages/Inbox").then((module) => ({ default: module.Inbox }));
 const Inbox = lazy(loadInbox);
@@ -841,10 +844,12 @@ export function App() {
     userId,
   ]);
   useEffect(() => {
-    // Download the requested collection while access/company checks run. Detail
-    // code is already prefetched by row intent; don't compete with the cold list.
+    // Download the requested collection or agent chat while access/company
+    // checks run so <RouteErrorBoundary> does not suspend on a spinner inside
+    // <main> after the shell opens.
     if (/^\/[^/]+\/inbox(?:\/|$)/.test(pathname)) void loadInbox().catch(() => undefined);
     else if (/^\/[^/]+\/(issues|tasks)\/?$/.test(pathname)) void loadIssues().catch(() => undefined);
+    else if (/^\/[^/]+\/chats\/[^/]+(?:\/|$)/.test(pathname)) void loadAgentChat().catch(() => undefined);
   }, [pathname]);
   useEffect(() => {
     // Start the Mine snapshot request as soon as company + identity resolve,
