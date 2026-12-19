@@ -21,6 +21,22 @@ snapshot. GitHub installation, scheduled refresh and manual updates share the
 same publication path. Standalone URL and catalog imports retain their own
 source policy and update checks. Project access still controls selection.
 
+The Core host reconciles linked folders at startup, when links change and
+after native filesystem events settle for 200 ms. A periodic scan covers
+missed events and unavailable watches. Set `PAPERCLIP_LOCAL_SKILL_POLL_SECONDS`
+to change the default of 60 seconds. At `0`, polling is off and a missed
+event requires another event, an explicit refresh or a restart. Project roots
+and permissions are resolved again on refresh. Only link directories on the
+host that owns them. Servers sharing a database must agree on the contents
+of any linked paths they can access.
+
+First install and explicit saves return after publication. Ordinary reads,
+including run preparation, use the last committed version while a new one
+is being prepared. A legacy link without a version must reconcile before it
+can run. Changes to supporting files and executable bits count as changes
+even when `SKILL.md` is unchanged. A confirmed deletion under an accessible
+parent removes an unused link or marks it unavailable while it is referenced.
+
 A successful scan that confirms removal retires unpinned delivery. Existing
 pins keep their exact contents subject to Paperclip access checks. A failed
 refresh or loss of upstream access leaves the last publication available
@@ -188,11 +204,9 @@ pending delete/existence requests; incomplete cleanup retains the receipt for re
   SHA-256 values. PostgreSQL stores keys, hashes, sizes and ownership metadata.
 - Preparation uses metadata-only version/package queries. Multiple selected versions
   are batched, and a shared repository descriptor is read once per preparation.
-- Known selected repository skills skip unrelated library reconciliation. Selected
-  rows and project visibility are still read fresh. Public rows are constrained with
-  `access_source_id IS NULL` at the final read, so a concurrent scope change fails closed.
-  Aliases, legacy operational skills, missing installations and mutable local sources
-  retain the discovery/reconciliation path.
+- Selection reads current permissions and installed versions. It never scans
+  linked folders or refreshes source inventories. The final read restricts public
+  rows to `access_source_id IS NULL` so concurrent scope changes fail closed.
 - A cold package download is coalesced in process; the existing company cache lock
   serializes cross-process restoration and pinning. The archive and each extracted
   file are verified before atomic publication. Extraction rejects unexpected entries,

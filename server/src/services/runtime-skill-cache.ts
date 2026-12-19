@@ -1,71 +1,12 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
-import type { CompanySkill, CompanySkillVersionFileInventoryEntry } from "@paperclipai/shared";
 import { currentControllerProcessStamp, readControllerProcess } from "./controller-process-identity.js";
-import { skillSnapshotHash } from "./skill-snapshot.js";
 import { proveOwnerGone, type LocalOwnerStamp, type OwnerProof } from "./owner-proof.js";
 
 /** Bounds one lock-holder proof, which can read the database across process spaces. */
 const LOCK_PROOF_TIMEOUT_MS = 5_000;
 
-const FORMAT = 1;
-const inFlight = new Map<string, Promise<string>>();
-const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
-
-type FileRecord = { path: string; size: number; digest: string };
-type CacheSpec = { root: string; entry: string; fingerprint: string; paths: string[]; executables?: string[] };
-
-function filePath(value: string): string {
-  const normalized = value.replace(/\\/g, "/");
-  if (!normalized || normalized.startsWith("/") || /^[a-z]:/i.test(normalized)
-    || normalized.split("/").some((part) => !part || part === "." || part === "..")
-    || normalized.includes("\0")) throw new Error("Invalid runtime skill file path");
-  return normalized;
-}
-
-export function runtimeSkillCacheRoot(managedRoot: string, skillId: string): string {
-  if (!/^[a-zA-Z0-9_-]+$/.test(skillId)) throw new Error("Invalid runtime skill ID");
-  // A sibling of __runtime__: old runtime cleanup cannot remove published revisions.
-  return path.resolve(managedRoot, `__runtime_cache_v${FORMAT}__`, skillId);
-}
-
-export function runtimeSkillCacheSpec(managedRoot: string, skill: CompanySkill): CacheSpec | null {
-  if ((skill.sourceType === "github" || skill.sourceType === "skills_sh")
-    && !/^[a-f0-9]{40}$/i.test(skill.sourceRef ?? "")) return null;
-  const metadata = skill.metadata ?? {};
-  const inventory = skill.fileInventory.map((entry) => ({ path: filePath(entry.path), kind: entry.kind }))
-    .sort((a, b) => a.path.localeCompare(b.path));
-  const paths = inventory.map((entry) => entry.path);
-  if (!paths.includes("SKILL.md")) throw new Error("Company skill could not be materialized because its stored SKILL.md copy is missing.");
-  if (new Set(paths).size !== paths.length) throw new Error("Invalid runtime skill file inventory");
-  // Local supporting files are mutable outside the DB as well as through the
-  // editor. Existing directories are used directly; missing-source fallback
-  // must reread its files rather than reuse an immutable revision fingerprint.
-  if (skill.sourceType === "local_path") return null;
-  const fingerprint = digest(JSON.stringify({
-    format: FORMAT, companyId: skill.companyId, skillId: skill.id,
-    sourceType: skill.sourceType, sourceLocator: skill.sourceLocator, sourceRef: skill.sourceRef,
-    // These are the only metadata fields used by the source reader. slug is its fallback directory.
-    source: { owner: metadata.owner, repo: metadata.repo, hostname: metadata.hostname,
-      ref: skill.sourceRef ? undefined : metadata.ref, repoSkillDir: metadata.repoSkillDir,
-      fallbackDirectory: typeof metadata.repoSkillDir === "string" ? undefined : skill.slug },
-    markdown: digest(skill.markdown), inventory,
-  }));
-  const root = runtimeSkillCacheRoot(managedRoot, skill.id);
-  return { root, entry: path.join(root, fingerprint), fingerprint, paths };
-}
-
-export function runtimeSkillFilesCacheSpec(
-  managedRoot: string, skillId: string, files: CompanySkillVersionFileInventoryEntry[],
-): CacheSpec {
-  const root = runtimeSkillCacheRoot(managedRoot, skillId);
-  const fingerprint = skillSnapshotHash(files);
-  return { root, entry: path.join(root, fingerprint), fingerprint, paths: files.map((file) => filePath(file.path)),
-    executables: files.filter((file) => file.executable).map((file) => filePath(file.path)) };
-}
-
-// Check every ancestor before traversing it, including the configured cache root.
 async function assertDirectories(directory: string, trustedRoot: string, create = false): Promise<void> {
   const absolute = path.resolve(directory);
   let cursor = path.resolve(trustedRoot);
@@ -82,48 +23,6 @@ async function assertDirectories(directory: string, trustedRoot: string, create 
     const stat = await fs.lstat(cursor);
     if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("Unsafe runtime skill cache directory");
   }
-}
-
-async function readRegularFile(filename: string): Promise<Buffer> {
-  const handle = await fs.open(filename, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    if (!(await handle.stat()).isFile()) throw new Error("Unsafe runtime skill cache file");
-    return await handle.readFile();
-  } finally { await handle.close(); }
-}
-
-async function inventory(directory: string, base = ""): Promise<string[]> {
-  const out: string[] = [];
-  if ((await fs.lstat(directory)).mode & 0o222) throw new Error("Writable runtime skill cache directory");
-  for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
-    const relative = base ? `${base}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) out.push(...await inventory(path.join(directory, entry.name), relative));
-    else if (entry.isFile()) out.push(relative);
-    else throw new Error("Symlink or special file in runtime skill cache");
-  }
-  return out.sort();
-}
-
-async function matches(spec: CacheSpec, entry = spec.entry): Promise<boolean> {
-  try {
-    await assertDirectories(path.join(entry, "files"), path.dirname(path.dirname(spec.root)));
-    const manifest = JSON.parse((await readRegularFile(path.join(entry, "manifest.json"))).toString("utf8"));
-    if (manifest.format !== FORMAT || manifest.fingerprint !== spec.fingerprint || !Array.isArray(manifest.files)
-      || manifest.files.length !== spec.paths.length) return false;
-    const actual = await inventory(path.join(entry, "files"));
-    if (JSON.stringify(actual) !== JSON.stringify([...spec.paths].sort())) return false;
-    const seen = new Set<string>();
-    for (const record of manifest.files as FileRecord[]) {
-      if (!record || typeof record.path !== "string" || filePath(record.path) !== record.path
-        || !spec.paths.includes(record.path) || seen.has(record.path)
-        || !Number.isSafeInteger(record.size) || record.size < 0 || !/^[a-f0-9]{64}$/.test(record.digest)) return false;
-      seen.add(record.path);
-      const content = await readRegularFile(path.join(entry, "files", record.path));
-      if ((await fs.lstat(path.join(entry, "files", record.path))).mode & 0o222) return false;
-      if (content.length !== record.size || digest(content) !== record.digest) return false;
-    }
-    return true;
-  } catch { return false; }
 }
 
 /**
@@ -232,14 +131,14 @@ export async function releaseExitedRuntimeSkillCacheLock(root: string, lock: str
   if (current?.ino === stale.inode) await fs.unlink(lock);
 }
 
-// Serialize builds and cleanup for one skill across processes as well as callers.
+// Older servers can still publish this cache during a rolling upgrade.
+// Keep their lock protocol until deletion commits.
 // A hard link publishes complete lock ownership atomically. A lock whose holder
 // provably exited is released at once; any other holder is waited for.
-async function publishLocked<T>(root: string, fingerprint: string, action: () => Promise<T>): Promise<T> {
-  const lock = path.join(root, `${fingerprint}.lock`);
+async function withLegacyLock(root: string, skillId: string, action: () => Promise<void>) {
+  const lock = path.join(root, `${skillId}.lock`);
   const token = randomUUID();
   const owner = path.join(root, `.owner-${token}`);
-  // The stamp does no I/O, so preparation adds no wait before the turn.
   await fs.writeFile(owner, JSON.stringify({ token, controller: currentControllerProcessStamp() }), { flag: "wx" });
   let acquired = false;
   // A live holder is re-proved at most once a second, not on every 20 ms poll.
@@ -284,94 +183,26 @@ async function publishLocked<T>(root: string, fingerprint: string, action: () =>
   }
 }
 
-async function setTreeMode(directory: string, readonly: boolean): Promise<void> {
-  const stat = await fs.lstat(directory).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return null;
-    throw error;
-  });
-  if (!stat || stat.isSymbolicLink()) return;
-  if (!stat.isDirectory()) {
-    if (readonly && stat.isFile()) await fs.chmod(directory, 0o444);
-    return;
-  }
-  if (!readonly) await fs.chmod(directory, 0o700);
-  for (const entry of await fs.readdir(directory)) await setTreeMode(path.join(directory, entry), readonly);
-  if (readonly) await fs.chmod(directory, 0o555);
-}
-
-// Darwin requires a directory being renamed to be writable by its owner.
-// Change only the directory itself, while the publication lock is held; the
-// contents remain read-only. Restore the mode even when publication fails.
-async function renameCacheDirectory(source: string, destination: string) {
-  const stat = await fs.lstat(source);
-  const directory = stat.isDirectory() && !stat.isSymbolicLink();
-  if (directory) await fs.chmod(source, 0o700);
-  let moved = false;
-  try { await fs.rename(source, destination); moved = true; }
-  finally { if (directory) await fs.chmod(moved ? destination : source, stat.mode & 0o777); }
-}
-
-async function removeTree(directory: string): Promise<void> {
-  await setTreeMode(directory, false);
-  await fs.rm(directory, { recursive: true, force: true });
-}
-
-export async function resolveRuntimeSkillCache(
-  spec: CacheSpec, read: (relativePath: string) => Promise<string | Buffer>, materialize = true,
-  stillInstalled: () => Promise<boolean> = async () => true,
-): Promise<string | null> {
-  if (await matches(spec)) return path.join(spec.entry, "files");
-  if (!materialize) return null;
-  const active = inFlight.get(spec.entry);
-  if (active) return active;
-  const build = (async () => {
-    const namespace = path.dirname(spec.root);
-    await assertDirectories(namespace, path.dirname(namespace), true);
-    // The lock lives outside the skill directory, so cleanup cannot unlink an active lock.
-    return publishLocked(namespace, path.basename(spec.root), async () => {
-      if (!await stillInstalled()) throw new Error("Skill was renamed or removed during preparation");
-      await assertDirectories(spec.root, path.dirname(namespace), true);
-      if (await matches(spec)) return path.join(spec.entry, "files");
-      const staging = await fs.mkdtemp(path.join(spec.root, ".staging-"));
-      try {
-        await fs.mkdir(path.join(staging, "files"));
-        const files: FileRecord[] = [];
-        for (const relative of spec.paths) {
-          const value = await read(relative);
-          const content = typeof value === "string" ? Buffer.from(value, "utf8") : value;
-          const target = path.join(staging, "files", relative);
-          await fs.mkdir(path.dirname(target), { recursive: true });
-          await fs.writeFile(target, content, { flag: "wx" });
-          files.push({ path: relative, size: content.length, digest: digest(content) });
-        }
-        await fs.writeFile(path.join(staging, "manifest.json"), JSON.stringify({ format: FORMAT, fingerprint: spec.fingerprint, files }));
-        await setTreeMode(staging, true);
-        for (const relative of spec.executables ?? []) await fs.chmod(path.join(staging, "files", relative), 0o555);
-        if (!await matches(spec, staging)) throw new Error("Runtime skill cache validation failed");
-        // Lifecycle mutations can update the DB while this builder owns the filesystem lock.
-        if (!await stillInstalled()) throw new Error("Skill was renamed or removed during preparation");
-        await renameCacheDirectory(spec.entry, path.join(spec.root, `.invalid-${spec.fingerprint}-${randomUUID()}`))
-          .catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
-        await renameCacheDirectory(staging, spec.entry);
-        return path.join(spec.entry, "files");
-      } finally { await removeTree(staging); }
-    });
-  })();
-  inFlight.set(spec.entry, build);
-  try { return await build; } finally { if (inFlight.get(spec.entry) === build) inFlight.delete(spec.entry); }
+async function makeWritable(directory: string): Promise<void> {
+  const stat = await fs.lstat(directory);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) return;
+  await fs.chmod(directory, 0o700);
+  for (const entry of await fs.readdir(directory)) await makeWritable(path.join(directory, entry));
 }
 
 export async function removeRuntimeSkillCache(
   managedRoot: string, skillId: string, afterRemove?: () => Promise<void>,
 ): Promise<void> {
-  const root = runtimeSkillCacheRoot(managedRoot, skillId);
-  const namespace = path.dirname(root);
+  if (!/^[a-zA-Z0-9_-]+$/.test(skillId)) throw new Error("Invalid runtime skill ID");
+  const namespace = path.resolve(managedRoot, "__runtime_cache_v1__");
+  const root = path.join(namespace, skillId);
   try { await assertDirectories(namespace, managedRoot, Boolean(afterRemove)); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT" && !afterRemove) return; throw error; }
-  await publishLocked(namespace, skillId, async () => {
+  await withLegacyLock(namespace, skillId, async () => {
     try {
       await assertDirectories(root, managedRoot);
-      await removeTree(root);
+      await makeWritable(root);
+      await fs.rm(root, { recursive: true, force: true });
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     // Commit deletion while builders remain excluded. Lock/cleanup failures leave the row intact.
     await afterRemove?.();

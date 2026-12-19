@@ -79,6 +79,11 @@ describeDatabase("selected runtime skill reconciliation", () => {
       });
       expect(selected.map(entry => entry.key)).toEqual([initial[0]!.key]);
       expect(selected[0]!.versionId).toBe(initial[0]!.versionId);
+      const byName = await service.listRuntimeSkillEntries(companyId, {
+        selectionConfig: { paperclipSkillSync: { desiredSkills: [initial[0]!.runtimeName] } },
+        snapshotLatest: true,
+      });
+      expect(byName).toEqual(selected);
       expect(insert).not.toHaveBeenCalled();
       expect(update).not.toHaveBeenCalled();
     } finally { insert.mockRestore(); update.mockRestore(); }

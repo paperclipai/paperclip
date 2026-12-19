@@ -78,9 +78,9 @@ describeDatabase("runtime skill observability", () => {
     return { companyId, service, options };
   }
 
-  it.each([false,true])("parents real preparation work and ends acquisition before the consumer settles (reuse=%s)", async reused => {
+  it.each([false, true])("parents real preparation work and ends acquisition before the consumer settles (missing key=%s)", async missing => {
     const f = await fixture();
-    if (!reused) f.options.onlyKeys.add("fixture/missing-selection");
+    if (missing) f.options.onlyKeys.add("fixture/missing-selection");
     exporter.reset();
     lifecycle.length = 0;
     const entered = deferred(), release = deferred();
@@ -108,12 +108,7 @@ describeDatabase("runtime skill observability", () => {
       ["skills.version.verify", "skills.version.materialize"],
       ["skills.consume", "heartbeat.prepare.configuration_skills"],
     ]) expect(span(child!).parentSpanContext?.spanId, child).toBe(span(parent!).spanContext().spanId);
-    if (reused) expect(spans.some(value => value.name.startsWith("skills.inventory"))).toBe(false);
-    else for (const [child,parent] of [
-      ["skills.inventory", "heartbeat.prepare.configuration_skills"],
-      ["skills.inventory.local_sources", "skills.inventory"],
-    ]) expect(span(child!).parentSpanContext?.spanId,child).toBe(span(parent!).spanContext().spanId);
-    expect(spans.some(value => /^skills\.inventory\.(bundled|releases|folders)$/.test(value.name))).toBe(false);
+    expect(spans.some(value => value.name.startsWith("skills.inventory"))).toBe(false);
     const acquisition = span("skills.cache.acquire");
     expect(acquisition.status.code).not.toBe(SpanStatusCode.ERROR);
     // SDK timestamps can differ by less than a millisecond at this boundary.
