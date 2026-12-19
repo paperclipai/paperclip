@@ -19,13 +19,19 @@ export async function slackAuthorizationRevision(
   connectionId: string,
   agentId: string,
   userId: string,
-  scope?: { issueId?: string | null; projectId?: string | null },
+  scope?: { issueId?: string | null; projectId?: string | null; gatewayId?: string | null },
 ) {
   const bindingConditions = [
     eq(toolProfileBindings.companyId, companyId),
-    sql`${toolProfileBindings.targetType} <> 'gateway'`,
     sql`(${toolProfileBindings.targetType} <> 'agent' or ${toolProfileBindings.targetId} = ${agentId})`,
   ];
+  if (scope && "gatewayId" in scope) {
+    bindingConditions.push(
+      scope.gatewayId
+        ? sql`(${toolProfileBindings.targetType} <> 'gateway' or ${toolProfileBindings.targetId} = ${scope.gatewayId})`
+        : sql`${toolProfileBindings.targetType} <> 'gateway'`,
+    );
+  }
   if (scope && "issueId" in scope) {
     bindingConditions.push(
       scope.issueId
