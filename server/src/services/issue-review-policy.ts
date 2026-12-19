@@ -1,6 +1,7 @@
 import { and, desc, eq, sql } from "drizzle-orm";
 import { activityLog, type Db } from "@paperclipai/db";
-import type { IssueReviewPolicy } from "@paperclipai/shared";
+import type { IssueReviewPolicy, IssueThreadInteractionCanonicalResolverPolicy } from "@paperclipai/shared";
+import type { IssueThreadInteractionResolverRestriction } from "./issue-thread-interaction-resolution.js";
 import { forbidden } from "../errors.js";
 
 export interface IssueReviewVerdictActor {
@@ -21,7 +22,7 @@ interface ReviewPolicyIssue {
 }
 
 export async function resolveIssueReviewRequester(
-  db: Db,
+  db: Pick<Db, "select">,
   issue: ReviewPolicyIssue,
 ): Promise<IssueReviewRequester | null> {
   const transition = await db
@@ -80,21 +81,75 @@ export async function isIssueReviewVerdictInteraction(
     };
   },
 ): Promise<boolean> {
-  const requester = await resolveIssueReviewRequester(db, input.issue);
+  return matchesReviewRequester(await resolveIssueReviewRequester(db, input.issue), input.interaction);
+}
+
+function matchesReviewRequester(
+  requester: IssueReviewRequester | null,
+  interaction: { id: string; createdByAgentId?: string | null; createdByUserId?: string | null },
+) {
   if (!requester) return false;
-  if (requester.reviewInteractionId && requester.reviewInteractionId !== input.interaction.id) return false;
+  if (requester.reviewInteractionId && requester.reviewInteractionId !== interaction.id) return false;
   // Older review transitions did not persist the interaction binding. In that
   // case, an unattributed confirmation is ambiguous and must fail closed.
   // Confirmations attributed to an unrelated writer remain independently
   // resolvable, while requester-created confirmations inherit the issue policy.
   if (!requester.reviewInteractionId
-    && !input.interaction.createdByAgentId
-    && !input.interaction.createdByUserId) {
+    && !interaction.createdByAgentId
+    && !interaction.createdByUserId) {
     return true;
   }
   return requester.type === "agent"
-    ? input.interaction.createdByAgentId === requester.id
-    : input.interaction.createdByUserId === requester.id;
+    ? interaction.createdByAgentId === requester.id
+    : interaction.createdByUserId === requester.id;
+}
+
+export async function resolvePendingReviewInteractionRestriction(
+  db: Pick<Db, "select">,
+  issue: ReviewPolicyIssue & { status: string },
+  interaction: {
+    id: string;
+    kind: string;
+    status: string;
+    createdByAgentId?: string | null;
+    createdByUserId?: string | null;
+  },
+): Promise<{
+  restriction:
+    | IssueThreadInteractionCanonicalResolverPolicy
+    | IssueThreadInteractionResolverRestriction;
+  binding: "explicit" | "legacy";
+} | null> {
+  if (
+    issue.status !== "in_review" ||
+    interaction.status !== "pending" ||
+    (interaction.kind !== "request_confirmation" &&
+      interaction.kind !== "request_checkbox_confirmation")
+  )
+    return null;
+  const requester = await resolveIssueReviewRequester(db, issue);
+  if (!matchesReviewRequester(requester, interaction)) return null;
+  const binding =
+    requester?.reviewInteractionId === interaction.id ? "explicit" : "legacy";
+  if (issue.reviewPolicy == null || issue.reviewPolicy === "anyone") {
+    return { restriction: "anyone", binding };
+  }
+  if (issue.reviewPolicy === "human_only") {
+    return {
+      restriction: { policy: "human_only", source: "issue_review" },
+      binding,
+    };
+  }
+  return {
+    restriction: {
+      policy: "not_creator",
+      source: "issue_review",
+      excludedActor: requester
+        ? { type: requester.type, id: requester.id }
+        : null,
+    },
+    binding,
+  };
 }
 
 export async function assertIssueReviewVerdictActorAllowed(

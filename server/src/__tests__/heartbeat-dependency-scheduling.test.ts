@@ -41,6 +41,8 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { heartbeatService } from "../services/heartbeat.ts";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
 import { runningProcesses } from "../adapters/index.ts";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
@@ -196,6 +198,104 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     await tempDb?.cleanup();
   });
 
+
+  it.each(["blocked", "quota", "answer"])("delivers an addressed question without taking the owner's lock (%s)", async (scenario) => {
+    const companyId = randomUUID();
+    const owner = randomUUID();
+    const recipient = randomUUID();
+    const issueId = randomUUID();
+    const blockerId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId, name: "Questions", issuePrefix: "QST", defaultResponsibleUserId: "responsible-user",
+    });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user",
+      status: "active", membershipRole: "member" });
+    for (const id of [owner, recipient]) {
+      await db.insert(agents).values({ id, companyId, name: id, role: "engineer", status: "active",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: { heartbeat: { wakeOnDemand: true } }, permissions: {} });
+    }
+    await db.insert(issues).values([
+      { id: blockerId, companyId, title: "Not ready", status: "todo", responsibleUserId: "responsible-user" },
+      { id: issueId, companyId, title: "Waiting", status: scenario === "blocked" ? "blocked" : "in_review", assigneeAgentId: owner, responsibleUserId: "responsible-user" },
+    ]);
+    if (scenario === "quota") {
+      await db.insert(heartbeatRuns).values({
+        companyId, agentId: recipient, invocationSource: "automation", triggerDetail: "system", status: "failed",
+        startedAt: new Date(Date.now() - 180_000), finishedAt: new Date(Date.now() - 60_000),
+        errorCode: "provider_session_open_rejected",
+        resultJson: { providerFailure: { schema: "paperclip.provider-failure.v1", provider: "anthropic",
+          phase: "startup", category: "rate_limit", httpStatus: 429, retryability: "unknown",
+          message: "API error: 429 This request would exceed your account's rate limit. Please try again later" } },
+      });
+    } else if (scenario === "blocked") {
+      await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: issueId, type: "blocks" });
+    }
+    const sourceRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId: owner, invocationSource: "automation",
+      status: "succeeded", runtimeMode: "legacy", contextSnapshot: { issueId }, finishedAt: new Date() });
+    const interactions = issueThreadInteractionService(db);
+    const { id: interactionId } = await interactions.create({ id: issueId, companyId }, {
+      kind: "ask_user_questions", sourceRunId, addresseeAgentId: recipient, continuationPolicy: "wake_assignee",
+      payload: { version: 1, questionSet: { schema: "paperclip.question_set.v1",
+        questions: [{ id: "q", prompt: "Which label?", answerMode: "text", required: true }] } },
+    }, { agentId: owner, runId: sourceRunId });
+    if (scenario === "answer") {
+      mockAdapterExecute.mockImplementationOnce(async () => {
+        const [answerRun] = await db.select().from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.agentId, recipient), eq(heartbeatRuns.status, "running"),
+        ));
+        await interactions.answerQuestions({ id: issueId, companyId, status: "in_review" }, interactionId,
+          { answers: [{ questionId: "q", optionIds: [], otherText: "Blue" }] },
+          { agentId: recipient, runId: answerRun!.id });
+        await questionResponseDeliveryService(db, { heartbeat }).deliver(interactionId);
+        return { exitCode: 0, signal: null, timedOut: false, errorMessage: null,
+          summary: "Answered the card.", provider: "test", model: "test-model" };
+      });
+    }
+    const card = { issueId, interactionId, interactionKind: "ask_user_questions", sourceRunId };
+    const wake = await heartbeat.wakeup(recipient, {
+      source: "automation", triggerDetail: "system", reason: "interaction_pending",
+      requestedByActorType: "agent", requestedByActorId: owner,
+      payload: { ...card, mutation: "interaction" },
+      contextSnapshot: { ...card, taskId: issueId, wakeReason: "interaction_pending", source: "issue.interaction.created" },
+    });
+    expect(wake).not.toBeNull();
+    await heartbeat.drainActiveRunExecutions();
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake!.id));
+    if (scenario === "answer") {
+      expect(run).toMatchObject({ status: "succeeded", agentId: recipient });
+      const [answered] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interactionId));
+      expect(answered).toMatchObject({ status: "answered", resolvedByAgentId: recipient, resolvedByRunId: wake!.id });
+      const resumed = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, owner),
+        sql`${heartbeatRuns.contextSnapshot} ->> 'interactionId' = ${interactionId}`));
+      expect(resumed).toHaveLength(1);
+      expect(resumed[0]).toMatchObject({ status: "succeeded", contextSnapshot: { issueId, interactionStatus: "answered" } });
+      const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(task?.assigneeAgentId).toBe(owner);
+      return;
+    }
+    if (scenario === "quota") {
+      expect(run).toMatchObject({ status: "cancelled", errorCode: "provider_limit_wait" });
+      const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, wake!.id));
+      expect(retry).toMatchObject({ status: "scheduled_retry", agentId: recipient,
+        contextSnapshot: { wakeReason: "interaction_pending", interactionId } });
+      const commentId = randomUUID();
+      await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorType: "user",
+        authorUserId: "responsible-user", body: "A separate note for the owner." });
+      await heartbeat.wakeup(owner, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        payload: { issueId, commentId }, contextSnapshot: { issueId, wakeReason: "issue_commented" } });
+      const [retained] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, retry!.id));
+      expect(retained?.status).toBe("scheduled_retry");
+      const [waiting] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(waiting).toMatchObject({ status: "in_review", assigneeAgentId: owner, checkoutRunId: null, executionRunId: null });
+      return;
+    }
+    expect(run).toMatchObject({ status: "succeeded", agentId: recipient, contextSnapshot: {
+      interactionId, dependencyBlockedInteraction: true, unresolvedBlockerIssueIds: [blockerId],
+    } });
+    const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(task).toMatchObject({ status: "blocked", assigneeAgentId: owner, executionRunId: null, checkoutRunId: null });
+  });
 
   it("keeps blocked descendants idle until their blockers resolve", async () => {
     const companyId = randomUUID();

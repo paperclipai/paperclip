@@ -56,6 +56,7 @@ import {
 } from "../chat-completion-delivery.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { isVerifiedDependencyInteractionResponse, readQueuedInteractionResponse } from "../queued-interaction-response.js";
+import { pendingInteractionWake } from "../pending-interaction-wake.js";
 import {
   isConversation,
   isWaitingConversation,
@@ -1461,6 +1462,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           context,
           ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
           blockerStallVerified,
+          await pendingInteractionWake(db, { companyId: run.companyId, issueId, agentId: run.agentId, context }) === "verified" ||
           await isVerifiedDependencyInteractionResponse(db, { companyId: run.companyId,
             issueId, agentId: run.agentId, context }),
           monitorWakeVerified,
@@ -4525,7 +4527,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (
               scheduledRun.status !== "scheduled_retry" ||
               (scheduledRun.agentId === issue.assigneeAgentId &&
-                !issueCancelled)
+                !issueCancelled) ||
+              (!issueCancelled && issue.status !== "done" &&
+                await pendingInteractionWake(tx, { companyId: issue.companyId, issueId: issue.id,
+                  agentId: scheduledRun.agentId, context: scheduledRun.contextSnapshot }) === "verified")
             ) {
               return false;
             }
@@ -4679,7 +4684,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             !manualExecutionHold &&
             activeExecutionRun.status !== "running" &&
             issue.assigneeAgentId &&
-            activeExecutionRun.agentId !== issue.assigneeAgentId
+            activeExecutionRun.agentId !== issue.assigneeAgentId &&
+            await pendingInteractionWake(tx, { companyId: issue.companyId, issueId: issue.id,
+              agentId: activeExecutionRun.agentId, context: activeExecutionRun.contextSnapshot }) !== "verified"
           ) {
             await notifyInstructionCollection(tx, { companyId: activeExecutionRun.companyId, runId: activeExecutionRun.id });
             await notifyExternalAgentSettlement(tx, { companyId: activeExecutionRun.companyId, runId: activeExecutionRun.id });
@@ -4763,6 +4770,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (legacyRun) {
               if (await cancelStaleScheduledRetry(legacyRun)) {
                 activeExecutionRun = null;
+              } else if (legacyRun.agentId !== issue.assigneeAgentId && legacyRun.contextSnapshot?.wakeReason === "interaction_pending") {
+                // Serialize against a card answer without assigning the owner's execution lock to the recipient.
+                activeExecutionRun = legacyRun;
               } else {
                 activeExecutionRun = legacyRun;
                 const legacyAgent = await tx
@@ -4836,6 +4846,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
               await verifyBlockerStallWake(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
                 contextSnapshot: enrichedContextSnapshot, requestedByActorType: opts.requestedByActorType }),
+              await pendingInteractionWake(tx, { companyId: issue.companyId, issueId: issue.id,
+                agentId, context: enrichedContextSnapshot }) === "verified" ||
               await isVerifiedDependencyInteractionResponse(tx, { companyId: issue.companyId,
                 issueId: issue.id, agentId, context: enrichedContextSnapshot }),
             );

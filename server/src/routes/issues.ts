@@ -239,7 +239,6 @@ import {
   type IssueRelationIssueSummary,
   type IssueLockedStub,
   type IssueReviewPolicy,
-  type IssueThreadInteractionCanonicalResolverPolicy,
   type IssueComment,
   type IssueCommentPresentation,
   type IssueWatchdogDiscoveryKind,
@@ -495,7 +494,7 @@ import { deliverAgentUnblockNotification } from "../services/routable-blocked.js
 import {
   assertIssueReviewVerdictActorAllowed,
   isIssueReviewVerdictInteraction,
-  resolveIssueReviewRequester,
+  resolvePendingReviewInteractionRestriction,
 } from "../services/issue-review-policy.js";
 import {
   addressedHumanOnlyDenialMessage,
@@ -503,7 +502,6 @@ import {
   conversationInteractionResponderAllowed,
   issueThreadInteractionAttentionAgentAllowed,
   type IssueThreadInteractionResolverAudienceDecision,
-  type IssueThreadInteractionResolverRestriction,
 } from "../services/issue-thread-interaction-resolution.js";
 import { resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js";
 import { presentReviewQuestion } from "../services/question-interaction-answers.js";
@@ -6670,6 +6668,7 @@ export function issueRoutes(
     relayedHumanUserId?: string | null,
   ) {
     const reviewRestriction = await resolvePendingReviewInteractionRestriction(
+      db,
       issue,
       interaction,
     );
@@ -6930,61 +6929,6 @@ export function issueRoutes(
       }
     }
     return true;
-  }
-
-  async function resolvePendingReviewInteractionRestriction(
-    issue: {
-      id: string;
-      companyId: string;
-      status: string;
-      reviewPolicy?: IssueReviewPolicy | null;
-      createdByAgentId?: string | null;
-      createdByUserId?: string | null;
-    },
-    interaction: {
-      id: string;
-      kind: string;
-      status: string;
-      createdByAgentId?: string | null;
-      createdByUserId?: string | null;
-    },
-  ): Promise<{
-    restriction:
-      | IssueThreadInteractionCanonicalResolverPolicy
-      | IssueThreadInteractionResolverRestriction;
-    binding: "explicit" | "legacy";
-  } | null> {
-    if (
-      issue.status !== "in_review" ||
-      interaction.status !== "pending" ||
-      (interaction.kind !== "request_confirmation" &&
-        interaction.kind !== "request_checkbox_confirmation")
-    )
-      return null;
-    if (!(await isIssueReviewVerdictInteraction(db, { issue, interaction })))
-      return null;
-    const requester = await resolveIssueReviewRequester(db, issue);
-    const binding =
-      requester?.reviewInteractionId === interaction.id ? "explicit" : "legacy";
-    if (issue.reviewPolicy == null || issue.reviewPolicy === "anyone") {
-      return { restriction: "anyone", binding };
-    }
-    if (issue.reviewPolicy === "human_only") {
-      return {
-        restriction: { policy: "human_only", source: "issue_review" },
-        binding,
-      };
-    }
-    return {
-      restriction: {
-        policy: "not_creator",
-        source: "issue_review",
-        excludedActor: requester
-          ? { type: requester.type, id: requester.id }
-          : null,
-      },
-      binding,
-    };
   }
 
   async function assertPendingReviewInteractionVerdictAllowed(

@@ -46,6 +46,7 @@ import { lockRunBudgetRecoveryOwnerInTransaction, recheckRunBudgetReservationInT
 import { isCompletedOnboardingHandoffWake } from "../../../services/chat-completion-delivery.js";
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
 import { isVerifiedDependencyInteractionResponse } from "../../../services/queued-interaction-response.js";
+import { pendingInteractionWake } from "../../../services/pending-interaction-wake.js";
 import { agentBlockingQuestionState } from "../../../services/blocked-question-answer.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-policy.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
@@ -455,11 +456,15 @@ export function createPostgresRunDispatchAdapter(
     facts.continuesNoWorkRunOnBlockedTask = retryReasonKind === "native_safe_replacement" && issue.status === "blocked"
       && await continuesNoWorkRunOnBlockedTask(dbOrTx as unknown as Db, { companyId: input.companyId, runId: input.runId });
     facts.issueAssigneeAgentId = issue.assigneeAgentId;
+    facts.pendingInteraction = await pendingInteractionWake(dbOrTx, {
+      companyId: input.companyId, issueId, agentId: input.agentId, context: input.contextSnapshot,
+    });
     facts.issueExecutionRunId = issue.executionRunId;
     facts.issueCheckoutRunId = issue.checkoutRunId;
     if (input.conversationContinuation || retryReason === "interrupted_preparation") {
       facts.pendingResponse = await connectionContinuationPendingResponse(dbOrTx as unknown as Db,
-        issue, input.responsibleUserId, input.runId);
+        issue, input.responsibleUserId, input.runId,
+        facts.pendingInteraction === "verified" ? String(input.contextSnapshot.interactionId) : undefined);
     }
     facts.reviewParticipant = await readNativeReviewParticipantFacts(dbOrTx, {
       companyId: input.companyId, issueId, agentId: input.agentId,
@@ -673,6 +678,9 @@ export function createPostgresRunDispatchAdapter(
     const hasResolvedInteractionEvidence =
       interactionResolvedAt !== null && !Number.isNaN(Date.parse(interactionResolvedAt));
     const isResolvedInteractionContinuation = isResolvedInteractionContinuationWakeContext(context);
+    const pendingInteraction = issue && await pendingInteractionWake(dbOrTx, {
+      companyId: input.companyId, issueId, agentId: input.agentId, context,
+    });
 
     const continuationParkApplies = Boolean(
       issue &&
@@ -751,7 +759,8 @@ export function createPostgresRunDispatchAdapter(
         unresolvedBlockerCount: readiness.unresolvedBlockerCount,
       } : null,
       pendingResponse: issue && (input.conversationContinuation || retryReason === "interrupted_preparation" || context.connectionIntentResolution === "existing_connection")
-        ? await connectionContinuationPendingResponse(dbOrTx as unknown as Db, issue, input.responsibleUserId, input.runId)
+        ? await connectionContinuationPendingResponse(dbOrTx as unknown as Db, issue, input.responsibleUserId, input.runId,
+          pendingInteraction === "verified" ? String(context.interactionId) : undefined)
         : null,
       issueFound: issue !== null,
       issueStatus: issue?.status ?? null,
@@ -771,6 +780,7 @@ export function createPostgresRunDispatchAdapter(
       isConnectionContinuation: (isResolvedInteractionContinuation && context.interactionKind === "connection_intent")
         || context.source === "connection_tools.refreshed",
       isInteractionWake,
+      pendingInteraction,
       isAuthorizedSourceScopedRecovery,
       isNonAssigneeWorkspaceBusyRetry: isNonAssigneeWorkspaceBusyRetry(retryReason, context),
       resumeIntent,
@@ -1459,7 +1469,7 @@ export function createPostgresRunDispatchAdapter(
       if (run.status !== input.expectedStatus) return { outcome: "lost_race" as const };
       const { issueId, facts, decision, executionBlocker } = await decideCurrentRunStaleness(tx, run, input.now, publications);
       if (!decision.stale || !issueId) {
-        if (input.expectedStatus === "queued" && facts?.isInteractionWake) {
+        if (input.expectedStatus === "queued" && (facts?.isInteractionWake || facts?.pendingInteraction === "verified")) {
           const existingProfile = parseObject(run.runnerProfileJson);
           const nextNonAssigneeCommentWake = facts.issueAssigneeAgentId !== run.agentId;
           if (existingProfile.aiConnectionNonAssigneeCommentWake !== nextNonAssigneeCommentWake) {

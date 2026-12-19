@@ -441,12 +441,14 @@ export async function findSatisfiedConnection(db: Db, task: Task, intent: Intent
 
 /** Recheck both live requests and system-retired cards against the next run. */
 export async function connectionContinuationPendingResponse(db: Db, task: Task, responsibleUserId: string | null,
-  policyRunId?: string | null): Promise<"interaction" | "approval" | null> {
+  policyRunId?: string | null, verifiedAnswerTarget?: string): Promise<"interaction" | "approval" | null> {
   const interactions = await db.select().from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, task.companyId), eq(issueThreadInteractions.issueId, task.id),
     or(eq(issueThreadInteractions.status, "pending"), and(eq(issueThreadInteractions.kind, "connection_intent"), eq(issueThreadInteractions.status, "expired"))),
   ));
   for (const interaction of interactions) {
+    // The recipient is waiting to answer this exact card. All other waits still apply.
+    if (interaction.id === verifiedAnswerTarget) continue;
     const retired = isRetiredSatisfiedConnectionIntent(interaction);
     if (interaction.status !== "pending" && !retired) continue;
     if (retired && (interaction.payload as { requestingAgentId?: string }).requestingAgentId !== task.assigneeAgentId) continue;
