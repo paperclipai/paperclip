@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -17,6 +18,7 @@ import plugin, {
   normalizeNamePrefix,
   parseDriverConfig,
   remoteTimeoutCommand,
+  stopActiveCommandsScript,
 } from "./plugin.js";
 import manifest from "./manifest.js";
 
@@ -185,6 +187,19 @@ describe("PC Place sandbox provider plugin", () => {
     });
   });
 
+  it("takes a PC that PC Place hands over ready at once (201)", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(201, runningPc("paperclip-ccc333")))
+      .mockResolvedValueOnce(jsonResponse(200, runningPc("paperclip-ccc333")));
+    queueSpawn({ stdout: PUBLIC_KEY }); // ssh-keygen -y
+    queueSpawn(); // ssh true
+    queueSpawn(); // setup
+    queueSpawn(); // mkdir
+    const lease = await plugin.definition.onEnvironmentAcquireLease?.({ driverKey: "pcplace", config: baseConfig } as never);
+    expect(lease?.providerLeaseId).toBe("paperclip-ccc333");
+    expect(fetchCalls().some((call) => call.method === "DELETE")).toBe(false);
+  });
+
   it("picks a new name when one is taken", async () => {
     fetchMock
       .mockResolvedValueOnce(jsonResponse(409, { error: "the name is taken" }))
@@ -257,7 +272,7 @@ describe("PC Place sandbox provider plugin", () => {
 
   it("stops the plugin's commands before a cancelled run pauses the PC", async () => {
     fetchMock
-      .mockResolvedValueOnce(jsonResponse(200, runningPc("paperclip-abc123"))) // GET before pkill
+      .mockResolvedValueOnce(jsonResponse(200, runningPc("paperclip-abc123"))) // GET before the stop script
       .mockResolvedValueOnce(jsonResponse(200, { name: "paperclip-abc123", state: "paused" }))
       .mockResolvedValueOnce(jsonResponse(200, { ...runningPc("paperclip-abc123"), state: "paused" }));
     queueSpawn();
@@ -269,14 +284,44 @@ describe("PC Place sandbox provider plugin", () => {
     } as never);
     const script = (spawnMock.mock.calls[0][1] as string[]).at(-1) as string;
     expect(script.startsWith("sh -c ")).toBe(true); // not wrapped in timeout, so it cannot match its own pattern
-    expect(script).toContain("pkill -TERM -u pc");
-    expect(script).toContain("pkill -KILL -u pc");
     expect(receipt).toEqual({ providerLeaseId: "paperclip-abc123", state: "stopped" });
+    expect(fetchCalls().map((call) => `${call.method} ${call.url.replace("https://api.pc.place", "")}`)).toEqual([
+      "GET /v1/pcs/paperclip-abc123",
+      "POST /v1/pcs/paperclip-abc123/pause",
+      "GET /v1/pcs/paperclip-abc123",
+    ]);
+  });
+
+  it("stop script: signals the commands' whole sessions, waits, escalates to SIGKILL and fails if anything survives", () => {
+    const script = stopActiveCommandsScript();
+    const lines = script.split("\n");
+    const at = (fragment: string) => lines.findIndex((line) => line.includes(fragment));
+    expect(lines[0]).toBe("p='^timeout -k 5 [0-9]+ '");
+    // Finds the commands by the timeout wrapper every command runs under, then their sessions and descendants.
+    expect(at('pgrep -u pc -f "$p"')).toBeGreaterThan(0);
+    expect(script).toContain("ps -e -o pid=,ppid=,sid=");
+    // SIGTERM first, a bounded wait, then SIGKILL, a bounded wait, then a non-zero exit.
+    expect(at("pkill -TERM")).toBeGreaterThan(lines.indexOf("alive || exit 0"));
+    expect(at("pkill -TERM")).toBeLessThan(at("pkill -KILL"));
+    expect(lines[at("pkill -TERM") + 1]).toMatch(/^i=0; while \[ "\$i" -lt 20 \]; do sleep 0\.5; collect; alive \|\| exit 0;/);
+    expect(lines[at("pkill -KILL")]).toMatch(/while \[ "\$i" -lt 10 \]/);
+    expect(lines.at(-1)).toBe("exit 3");
+    // It never signals its own session, nor sessions 0 and 1.
+    expect(script).toContain("d[i]>1&&d[i]!=me");
+    expect(script).toContain("me=$(ps -o sid= -p $$");
+    // When it cannot look at all, it fails instead of reporting success.
+    expect(script).toContain('[ "$rc" -gt 1 ] && { echo "pgrep failed ($rc)" >&2; exit 4; }');
+  });
+
+  it("stop script: runs in a POSIX shell", () => {
+    const result = spawnSync("sh", ["-n", "-c", stopActiveCommandsScript()], { encoding: "utf8" });
+    expect(result.status).toBe(0);
+    expect(result.stderr).toBe("");
   });
 
   it("does not pause when it cannot confirm that cancelled commands stopped", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, runningPc("paperclip-abc123")));
-    queueSpawn({ code: 3, stderr: "commands still running" });
+    queueSpawn({ code: 3, stderr: "commands still running after SIGKILL" });
     await expect(
       plugin.definition.onEnvironmentStopLease?.({
         driverKey: "pcplace",
@@ -285,6 +330,122 @@ describe("PC Place sandbox provider plugin", () => {
         config: baseConfig,
       } as never),
     ).rejects.toThrow("commands still running");
+    expect(spawnMock).toHaveBeenCalledTimes(1); // a definite answer is not retried
+    expect(fetchCalls().some((call) => call.url.endsWith("/pause"))).toBe(false);
+  });
+
+  it("treats an SSH timeout or a dropped connection as a failure: retries once, then throws without pausing", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, runningPc("paperclip-abc123")));
+    queueSpawn({ code: 255, stderr: "Connection reset" });
+    queueSpawn({ code: 255, stderr: "Connection reset" });
+    await expect(
+      plugin.definition.onEnvironmentStopLease?.({
+        driverKey: "pcplace",
+        providerLeaseId: "paperclip-abc123",
+        cancelActiveWork: true,
+        config: baseConfig,
+      } as never),
+    ).rejects.toThrow("Connection reset");
+    expect(spawnMock).toHaveBeenCalledTimes(2);
+    expect(fetchCalls().some((call) => call.url.endsWith("/pause"))).toBe(false);
+
+    fetchMock.mockReset();
+    spawnMock.mockReset();
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(200, runningPc("paperclip-abc123")))
+      .mockResolvedValueOnce(jsonResponse(200, { name: "paperclip-abc123", state: "paused" }))
+      .mockResolvedValueOnce(jsonResponse(200, { ...runningPc("paperclip-abc123"), state: "paused" }));
+    queueSpawn({ code: 255, stderr: "Connection reset" });
+    queueSpawn(); // the retry confirms the commands are gone
+    expect(
+      await plugin.definition.onEnvironmentStopLease?.({
+        driverKey: "pcplace",
+        providerLeaseId: "paperclip-abc123",
+        cancelActiveWork: true,
+        config: baseConfig,
+      } as never),
+    ).toEqual({ providerLeaseId: "paperclip-abc123", state: "stopped" });
+  });
+
+  it("honours cancelActiveWork on stop: stops commands only when asked, then pauses", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(200, { name: "paperclip-abc123", state: "paused" }))
+      .mockResolvedValueOnce(jsonResponse(200, { ...runningPc("paperclip-abc123"), state: "paused" }));
+    expect(
+      await plugin.definition.onEnvironmentStopLease?.({ driverKey: "pcplace", providerLeaseId: "paperclip-abc123", config: baseConfig } as never),
+    ).toEqual({ providerLeaseId: "paperclip-abc123", state: "stopped" });
+    expect(spawnMock).not.toHaveBeenCalled();
+
+    fetchMock.mockReset();
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(200, runningPc("paperclip-abc123")))
+      .mockResolvedValueOnce(jsonResponse(200, { name: "paperclip-abc123", state: "paused" }))
+      .mockResolvedValueOnce(jsonResponse(200, { ...runningPc("paperclip-abc123"), state: "paused" }));
+    queueSpawn();
+    expect(
+      await plugin.definition.onEnvironmentStopLease?.({
+        driverKey: "pcplace",
+        providerLeaseId: "paperclip-abc123",
+        cancelActiveWork: true,
+        config: baseConfig,
+      } as never),
+    ).toEqual({ providerLeaseId: "paperclip-abc123", state: "stopped" });
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    expect((spawnMock.mock.calls[0][1] as string[]).at(-1)).toContain("pkill -KILL");
+  });
+
+  it("starts a paused PC to stop commands frozen in it, then pauses it again", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(200, { ...runningPc("paperclip-abc123"), state: "paused" })) // GET: paused
+      .mockResolvedValueOnce(jsonResponse(200, { name: "paperclip-abc123", state: "running" })) // POST start
+      .mockResolvedValueOnce(jsonResponse(200, runningPc("paperclip-abc123"))) // GET: running
+      .mockResolvedValueOnce(jsonResponse(200, { name: "paperclip-abc123", state: "paused" })) // POST pause
+      .mockResolvedValueOnce(jsonResponse(200, { ...runningPc("paperclip-abc123"), state: "paused" })); // GET: paused
+    queueSpawn(); // ssh true
+    queueSpawn(); // stop script
+    expect(
+      await plugin.definition.onEnvironmentStopLease?.({
+        driverKey: "pcplace",
+        providerLeaseId: "paperclip-abc123",
+        cancelActiveWork: true,
+        config: baseConfig,
+      } as never),
+    ).toEqual({ providerLeaseId: "paperclip-abc123", state: "stopped" });
+    expect(fetchCalls().map((call) => `${call.method} ${call.url.replace("https://api.pc.place", "")}`)).toEqual([
+      "GET /v1/pcs/paperclip-abc123",
+      "POST /v1/pcs/paperclip-abc123/start",
+      "GET /v1/pcs/paperclip-abc123",
+      "POST /v1/pcs/paperclip-abc123/pause",
+      "GET /v1/pcs/paperclip-abc123",
+    ]);
+    expect((spawnMock.mock.calls[1][1] as string[]).at(-1)).toContain("pkill -KILL");
+  });
+
+  it("cancelling on a PC that is gone returns a destroyed receipt; one with no SSH address fails", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(404, { error: "no such PC" })) // GET before the stop script
+      .mockResolvedValueOnce(jsonResponse(404, { error: "no such PC" })) // POST pause
+      .mockResolvedValueOnce(jsonResponse(404, { error: "no such PC" })); // GET after pause
+    expect(
+      await plugin.definition.onEnvironmentStopLease?.({
+        driverKey: "pcplace",
+        providerLeaseId: "paperclip-gone",
+        cancelActiveWork: true,
+        config: baseConfig,
+      } as never),
+    ).toEqual({ providerLeaseId: "paperclip-gone", state: "destroyed" });
+    expect(spawnMock).not.toHaveBeenCalled();
+
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { ...runningPc("paperclip-abc123"), ssh_host: null, ssh_port: null }));
+    await expect(
+      plugin.definition.onEnvironmentStopLease?.({
+        driverKey: "pcplace",
+        providerLeaseId: "paperclip-abc123",
+        cancelActiveWork: true,
+        config: baseConfig,
+      } as never),
+    ).rejects.toThrow("no SSH address");
     expect(fetchCalls().some((call) => call.url.endsWith("/pause"))).toBe(false);
   });
 
@@ -388,6 +549,22 @@ describe("PC Place sandbox provider plugin", () => {
     } as never);
     expect((spawnMock.mock.calls[0][1] as string[]).at(-1)).toMatch(/^timeout -k 5 2 sh -c /);
     expect(result).toMatchObject({ exitCode: null, timedOut: true });
+  });
+
+  it("marks a command with no deadline too, so a cancelled run can find it", async () => {
+    expect(remoteTimeoutCommand("sh -c 'sleep 99'", 0)).toBe("timeout -k 5 0 sh -c 'sleep 99'");
+    queueSpawn({ code: 124 });
+    const result = await plugin.definition.onEnvironmentExecute?.({
+      driverKey: "pcplace",
+      config: baseConfig,
+      lease: { providerLeaseId: "paperclip-abc123", metadata: { sshHost: "paperclip-abc123.on.pc.place", sshPort: 22007 } },
+      command: "sleep",
+      args: ["99"],
+      timeoutMs: 0,
+    } as never);
+    expect((spawnMock.mock.calls[0][1] as string[]).at(-1)).toMatch(/^timeout -k 5 0 sh -c /);
+    // With no deadline, exit 124 is the command's own code, not a timeout.
+    expect(result).toMatchObject({ exitCode: 124, timedOut: false });
   });
 
   it("fails the probe and names the PC when the probe PC cannot be deleted", async () => {

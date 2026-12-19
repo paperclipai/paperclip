@@ -65,6 +65,11 @@ const SSH_READY_TIMEOUT_MS = 180_000;
 const SSH_SIGKILL_GRACE_MS = 250;
 const DELETE_ATTEMPTS = 3;
 const CANCEL_GRACE_S = 10;
+// After SIGKILL, how long the stop script waits for the kernel to reap what it killed.
+const CANCEL_KILL_WAIT_S = 5;
+const CANCEL_SSH_ATTEMPTS = 2;
+const CANCEL_RETRY_DELAY_MS = 1_000;
+const CANCEL_STATE_TIMEOUT_MS = 120_000;
 const DELETE_RETRY_DELAY_MS = 1_000;
 // GNU timeout exits 124 when the deadline stops the command, and 137 when the -k grace period kills it.
 const REMOTE_TIMEOUT_EXIT_CODE = 124;
@@ -261,7 +266,8 @@ export async function createPc(config: PcPlaceDriverConfig, publicKey: string): 
       name,
       ssh_key: publicKey,
     });
-    if (status === 202 || status === 200) {
+    // 202: being made. 201: a ready PC was handed over at once. 200: older servers.
+    if (status >= 200 && status < 300) {
       name = parseOptionalString(json.name) ?? name;
       break;
     }
@@ -419,10 +425,17 @@ async function runSshCommand(
   const timeoutMs = options.timeoutMs ?? config.timeoutMs;
   const identity = await prepareSshIdentity(config);
   try {
-    if (!(timeoutMs > 0) || options.remoteTimeout === false) {
+    if (options.remoteTimeout === false) {
       return await runProcess("ssh", buildSshArgs(config, pc, remoteCommand, identity.sshIdentityFile), {
         stdin: options.stdin,
         timeoutMs: timeoutMs > 0 ? timeoutMs : undefined,
+      });
+    }
+    if (!(timeoutMs > 0)) {
+      // No deadline: "timeout -k 5 0" never fires, but it still marks the command as this plugin's, so a
+      // cancelled run can find and stop it (stopActiveCommandsScript).
+      return await runProcess("ssh", buildSshArgs(config, pc, remoteTimeoutCommand(remoteCommand, 0), identity.sshIdentityFile), {
+        stdin: options.stdin,
       });
     }
     // Closing the SSH connection does not stop a remote command that runs without a TTY. GNU timeout on
@@ -442,8 +455,9 @@ async function runSshCommand(
   }
 }
 
+// A duration of 0 turns GNU timeout's deadline off.
 export function remoteTimeoutCommand(remoteCommand: string, timeoutMs: number): string {
-  const seconds = Math.max(1, Math.ceil(timeoutMs / 1000));
+  const seconds = timeoutMs > 0 ? Math.max(1, Math.ceil(timeoutMs / 1000)) : 0;
   return `timeout -k ${REMOTE_TIMEOUT_KILL_AFTER_S} ${seconds} ${remoteCommand}`;
 }
 
@@ -590,40 +604,95 @@ export async function destroyPcConfirmed(
   return { providerLeaseId: name, state: "destroyed" };
 }
 
-// Before a cancelled run pauses a PC, stop the commands this plugin started, and confirm they exited. Each
-// runs under "timeout -k 5 <seconds>" (remoteTimeoutCommand), and GNU timeout passes SIGTERM to its process
-// group. After a grace period the rest get SIGKILL. A command that is still there makes this throw, so the
-// PC is not paused with the command frozen in it. This script runs without the timeout wrapper, so it does
-// not match its own pattern.
+// Before a cancelled run pauses a PC, stop every process the plugin's commands started, and confirm they are
+// gone. PC Place keeps a paused PC's memory, so a process left running would be frozen and carry on when the PC
+// resumes. Each command runs under "timeout -k 5 <seconds>" (remoteTimeoutCommand, which sets up its own
+// process group). The script finds those, then the sessions of the commands and of everything they started
+// (a process can leave its group, and "sudo" starts a new session), and:
+//   1. sends SIGTERM to those sessions and waits up to CANCEL_GRACE_S for them to exit;
+//   2. sends SIGKILL to whatever is left (and anything started meanwhile), and waits up to CANCEL_KILL_WAIT_S;
+//   3. exits 3 if any process is still there, so the caller does not pause the PC.
+// It uses "sudo -n" when it can, so commands run with sudo stop too. It runs without the timeout wrapper, in
+// its own SSH session, so it neither matches its own pattern nor stops itself. Exit 4: it could not look.
 export function stopActiveCommandsScript(): string {
   const pattern = shellQuote(`^timeout -k ${REMOTE_TIMEOUT_KILL_AFTER_S} [0-9]+ `);
-  const graceTicks = CANCEL_GRACE_S * 2;
+  // Lists the sessions of the given pids, of processes in the given sessions, and of all their descendants,
+  // leaving out the script's own session and sessions 0 and 1.
+  const collect = [
+    "BEGIN{n=split(a,x,\" \");for(i=1;i<=n;i++)k[x[i]]=1;m=split(s,y,\",\");for(i=1;i<=m;i++)if(y[i]!=\"\")t[y[i]]=1}",
+    "{p[NR]=$1;q[NR]=$2;d[NR]=$3;if($3 in t)k[$1]=1}",
+    "END{do{c=0;for(i=1;i<=NR;i++)if(!(p[i] in k)&&(q[i] in k)){k[p[i]]=1;c=1}}while(c);",
+    "o=\"\";for(i=1;i<=NR;i++)if((p[i] in k)&&d[i]>1&&d[i]!=me&&!(d[i] in u)){u[d[i]]=1;o=o (o==\"\"?\"\":\",\") d[i]}print o}",
+  ].join("");
   return [
     `p=${pattern}`,
-    `pkill -TERM -u ${SSH_USER} -f "$p" || exit 0`,
-    `i=0; while pgrep -u ${SSH_USER} -f "$p" >/dev/null && [ "$i" -lt ${graceTicks} ]; do sleep 0.5; i=$((i+1)); done`,
-    `pgrep -u ${SSH_USER} -f "$p" >/dev/null || exit 0`,
-    `pkill -KILL -u ${SSH_USER} -f "$p"`,
-    `sleep 1`,
-    `pgrep -u ${SSH_USER} -f "$p" >/dev/null && { echo "commands still running" >&2; exit 3; }`,
-    `exit 0`,
+    `me=$(ps -o sid= -p $$ | tr -d ' ')`,
+    `S=""; U="-u ${SSH_USER}"`,
+    `if sudo -n true >/dev/null 2>&1; then S="sudo -n"; U=""; fi`,
+    `anchors=$(pgrep -u ${SSH_USER} -f "$p"); rc=$?`,
+    `[ "$rc" -gt 1 ] && { echo "pgrep failed ($rc)" >&2; exit 4; }`,
+    `[ -z "$anchors" ] && exit 0`,
+    `anchors=$(echo $anchors)`,
+    `sids=""`,
+    `collect() { sids=$(ps -e -o pid=,ppid=,sid= | awk -v a="$anchors" -v s="$sids" -v me="$me" ${shellQuote(collect)}); }`,
+    `alive() { [ -n "$sids" ] && ps -o stat= -s "$sids" 2>/dev/null | grep -qv '^Z'; }`,
+    `collect`,
+    `alive || exit 0`,
+    `$S pkill -TERM $U -s "$sids"`,
+    `i=0; while [ "$i" -lt ${CANCEL_GRACE_S * 2} ]; do sleep 0.5; collect; alive || exit 0; i=$((i+1)); done`,
+    `i=0; while [ "$i" -lt ${CANCEL_KILL_WAIT_S * 2} ]; do collect; alive || exit 0; $S pkill -KILL $U -s "$sids"; sleep 0.5; i=$((i+1)); done`,
+    `collect; alive || exit 0`,
+    `echo "commands still running after SIGKILL: $(ps -o pid=,user=,args= -s "$sids" | head -5 | tr '\n' ';')" >&2`,
+    `exit 3`,
   ].join("\n");
 }
 
-async function stopActiveCommands(config: PcPlaceDriverConfig, name: string): Promise<void> {
-  const pc = await lookupPc(config, name);
-  if (!pc || pc.state !== "running" || !pc.sshHost || !pc.sshPort) return;
-  const result = await runSshCommand(config, pc, `sh -c ${shellQuote(stopActiveCommandsScript())}`, {
-    timeoutMs: (CANCEL_GRACE_S + 30) * 1000,
-    remoteTimeout: false,
-  });
-  if (result.timedOut || result.exitCode !== 0) {
-    throw new Error(
-      result.timedOut
-        ? `Could not confirm that the commands on PC Place PC ${name} stopped: SSH timed out.`
-        : formatSshFailure("stop active commands on", name, result),
-    );
+// Finds the PC in a state where its commands can be stopped: running with SSH. A paused PC keeps its memory,
+// so a command frozen in it would carry on after resume: start it so the command can be stopped. Returns null
+// when the PC is gone (nothing left to stop).
+async function pcForCancel(config: PcPlaceDriverConfig, name: string): Promise<PcRecord | null> {
+  const deadline = Date.now() + CANCEL_STATE_TIMEOUT_MS;
+  for (;;) {
+    const pc = await lookupPc(config, name);
+    if (!pc) return null;
+    if (pc.state === "running") {
+      if (!pc.sshHost || !pc.sshPort) throw new Error(`PC Place PC ${name} is running but has no SSH address, so its commands cannot be stopped.`);
+      return pc;
+    }
+    if (pc.state === "paused") {
+      const started = await startPc(config, name);
+      if (!started) return null;
+      await waitForSsh(config, started);
+      return started;
+    }
+    if (pc.state === "failed") throw new Error(`PC Place PC ${name} failed (${pc.error ?? "no detail"}), so its commands cannot be stopped.`);
+    if (Date.now() > deadline) {
+      throw new Error(`Could not stop the commands on PC Place PC ${name}: it stayed ${pc.state} for ${CANCEL_STATE_TIMEOUT_MS} ms.`);
+    }
+    await sleep(POLL_INTERVAL_MS);
   }
+}
+
+// Stops the plugin's commands on the PC and confirms they are gone. Throws (so the caller does not pause) when
+// it cannot confirm it, including when SSH times out or the connection fails on every attempt.
+export async function stopActiveCommands(config: PcPlaceDriverConfig, name: string): Promise<void> {
+  const pc = await pcForCancel(config, name);
+  if (!pc) return;
+  let failure = "";
+  for (let attempt = 1; attempt <= CANCEL_SSH_ATTEMPTS; attempt += 1) {
+    const result = await runSshCommand(config, pc, `sh -c ${shellQuote(stopActiveCommandsScript())}`, {
+      timeoutMs: (CANCEL_GRACE_S + CANCEL_KILL_WAIT_S + 30) * 1000,
+      remoteTimeout: false,
+    });
+    if (!result.timedOut && result.exitCode === 0) return;
+    failure = result.timedOut
+      ? `Could not confirm that the commands on PC Place PC ${name} stopped: SSH timed out.`
+      : formatSshFailure("stop active commands on", name, result);
+    // Exit 3 is a definite answer (a process survived SIGKILL); retry only when the script could not finish.
+    if (result.exitCode === 3) break;
+    if (attempt < CANCEL_SSH_ATTEMPTS) await sleep(CANCEL_RETRY_DELAY_MS);
+  }
+  throw new Error(failure);
 }
 
 // Stops a PC for a cancelled or retained lease: when asked, the plugin's commands first, then a confirmed pause.

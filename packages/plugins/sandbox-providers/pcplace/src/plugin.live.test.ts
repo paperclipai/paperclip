@@ -64,3 +64,42 @@ describe.skipIf(!process.env.PCPLACE_LIVE_CREATE)("PC Place live create", () => 
     }
   }, 900000);
 });
+
+// Live: a cancelled run must not leave any of its processes to carry on after the PC resumes (PC Place keeps a
+// paused PC's memory). The command ignores SIGTERM, starts a process in a new session and one under sudo.
+describe.skipIf(!process.env.PCPLACE_LIVE_CANCEL)("PC Place live cancel", () => {
+  it("stop with cancelActiveWork stops every process the command started, then pauses", async () => {
+    const d = plugin.definition;
+    const cfg = { apiKey: process.env.PCPLACE_API_TOKEN, sshIdentityFile: process.env.PCPLACE_LIVE_KEY, size: "2gb", namePrefix: "paperclip-cancel", reuseLease: true };
+    const lease = await d.onEnvironmentAcquireLease!({ driverKey: "pcplace", config: cfg } as never);
+    const name = lease.providerLeaseId as string;
+    try {
+      const script = [
+        "trap '' TERM",
+        "rm -f /tmp/cancel-marker",
+        "(trap '' TERM; while :; do date +%s >> /tmp/cancel-marker; sleep 1; done) &",
+        "setsid sh -c 'trap \"\" TERM; while :; do sleep 1; done' &",
+        "sudo -n sh -c 'trap \"\" TERM; while :; do sleep 1; done' &",
+        "wait",
+      ].join("\n");
+      const running = d.onEnvironmentExecute!({ driverKey: "pcplace", config: cfg, lease, command: "sh", args: ["-c", script], timeoutMs: 600000 } as never);
+      await new Promise((resolve) => setTimeout(resolve, 5000));
+      const t0 = Date.now();
+      const receipt = await d.onEnvironmentStopLease!({ driverKey: "pcplace", providerLeaseId: name, cancelActiveWork: true, config: cfg } as never);
+      console.log("cancelled and paused in", Date.now() - t0, "ms");
+      expect(receipt).toEqual({ providerLeaseId: name, state: "stopped" });
+      const ended = await running;
+      console.log("the cancelled command returned", ended.exitCode, ended.signal);
+      const again = await d.onEnvironmentResumeLease!({ driverKey: "pcplace", providerLeaseId: name, leaseMetadata: lease.metadata, config: cfg } as never);
+      const look = "a=$(wc -l < /tmp/cancel-marker); sleep 3; b=$(wc -l < /tmp/cancel-marker); echo grew=$((b-a)); " +
+        "pgrep -c -f '^(sudo -n )?sh -c trap' || true";
+      const after = await d.onEnvironmentExecute!({ driverKey: "pcplace", config: cfg, lease: again, command: "sh", args: ["-c", look] } as never);
+      console.log("after resume:", JSON.stringify(after.stdout));
+      expect(after.stdout).toContain("grew=0");
+      expect(after.stdout.trim().split("\n").at(-1)).toBe("0");
+    } finally {
+      await d.onEnvironmentDestroyLease!({ driverKey: "pcplace", providerLeaseId: name, config: cfg } as never);
+      console.log("destroyed", name);
+    }
+  }, 900000);
+});
