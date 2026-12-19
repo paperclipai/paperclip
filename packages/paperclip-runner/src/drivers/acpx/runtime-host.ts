@@ -1005,7 +1005,14 @@ export class AcpxRuntimeHost {
           command = settled.value;
         } else if (settled.status === "pending") {
           const lateCleanup = pending.then(
-            (lease) => lease.close().catch((failure) => { dependencies.reportRetainedCleanupFailure(failure); }),
+            (lease) =>
+              releaseRetainedAdmissionResource({
+                resource: lease,
+                resourceKind: "command",
+                release: (lateCommand) => lateCommand.close(),
+                reportFailure: (failure) =>
+                  dependencies.reportRetainedCleanupFailure(failure),
+              }),
             () => undefined,
           );
           retainRuntimeHostCleanup(lateCleanup);
