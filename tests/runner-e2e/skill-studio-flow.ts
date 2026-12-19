@@ -56,8 +56,6 @@ export async function editCreatedSkillThroughStudio(input: {
     await page.goBack();
     await expect(page).toHaveURL(/\/issues\//);
     step = "reopen_card";
-    // A Studio reload makes Back a cold task load. Share one bounded wait
-    // across task activity, the card action and the fresh skill query.
     const reopenBy = Math.min(input.deadlineAt, Date.now() + 30_000);
     const remaining = () => ({ timeout: Math.max(1, reopenBy - Date.now()) });
     await expect(card).toBeVisible(remaining());

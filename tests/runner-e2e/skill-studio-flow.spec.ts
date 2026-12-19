@@ -2,6 +2,7 @@ import { expect, test } from "@playwright/test";
 import { editCreatedSkillThroughStudio } from "./skill-studio-flow.js";
 
 for (const [hydrationMs, returnMs] of [[0, 0], [1500, 0], [0, 5500]]) test(`Studio preserves the loaded file (${hydrationMs}ms editor, ${returnMs}ms return)`, async ({ page }) => {
+  test.setTimeout(10_000 + returnMs);
   const skillId = "owned-skill", skillName = "owned-qa-skill", marker = "Studio edit marker: owned-campaign";
   let saved = "Verify checks.", saves = 0;
   await page.exposeFunction("saveSkill", (body: string) => { saved = body; saves++; });
@@ -23,7 +24,7 @@ for (const [hydrationMs, returnMs] of [[0, 0], [1500, 0], [0, 5500]]) test(`Stud
     await route.fulfill({ contentType: "text/html", body });
   });
   await page.goto("https://fixture.test/QA/issues/QA-1");
-  await editCreatedSkillThroughStudio({ page, skillId, skillName, marker, deadlineAt: Date.now() + 8000,
+  await editCreatedSkillThroughStudio({ page, skillId, skillName, marker, deadlineAt: Date.now() + 8000 + returnMs,
     read: async () => ({ content: saved }) });
   expect(saves).toBe(1);
   expect(saved).toContain("Verify checks.");
@@ -35,7 +36,7 @@ test("Studio never edits or saves an unhydrated file", async ({ page }) => {
   await page.exposeFunction("savedUnloadedFile", () => { saves++; });
   await page.exposeFunction("editedUnloadedFile", () => { inputs++; });
   await page.route("https://fixture.test/**", route => route.fulfill({ contentType: "text/html", body:
-    `<article ${saves && returnMs ? "hidden" : ""} aria-label="Skill created: owned"><button onclick="document.querySelector('section').hidden=false">View</button></article>
+    `<article aria-label="Skill created: owned"><button onclick="document.querySelector('section').hidden=false">View</button></article>
     <section hidden><h2>owned</h2><p>Verify checks.</p><a role="button" href="/QA/skills/studio/id">Open in Skill Studio</a></section>
     <button role="combobox">owned</button><div contenteditable="true" role="textbox" aria-label="editable markdown" oninput="window.editedUnloadedFile()"></div>
     <button onclick="window.savedUnloadedFile()">Save</button>` }));
