@@ -49,6 +49,12 @@ export class ManagedSandboxUnavailableForTestError extends Error {
  * gap: under the policy a resolved id that names no visible environment is the
  * hidden local row, or a stale reference, so the function redirects it to the
  * managed sandbox too. Omit the list to skip this visibility check.
+ * Shipped outbound adapters (`needsNoManagedSandbox: true`) contact an external
+ * service directly from the server and never execute inside a managed sandbox.
+ * When `needsNoManagedSandbox` is true, this resolver skips the
+ * managed-sandbox-only redirect/throw and returns the resolved configured/local
+ * environment id (or `null`), preserving environment `envVars` and secret
+ * binding validation on the server.
  */
 export function resolveAdapterTestEnvironmentId(input: {
   agentDefaultEnvironmentId: string | null | undefined;
@@ -57,13 +63,14 @@ export function resolveAdapterTestEnvironmentId(input: {
   managedSandboxOnly?: boolean;
   managedSandboxEnvironmentId?: string | null | undefined;
   visibleEnvironmentIds?: readonly string[] | null | undefined;
+  needsNoManagedSandbox?: boolean;
 }): string | null {
   const resolved =
     input.agentDefaultEnvironmentId ||
     input.instanceDefaultEnvironmentId ||
     input.localDefaultEnvironmentId ||
     null;
-  if (input.managedSandboxOnly !== true) {
+  if (input.managedSandboxOnly !== true || input.needsNoManagedSandbox === true) {
     return resolved;
   }
   const localDefaultId = input.localDefaultEnvironmentId || null;

@@ -27,6 +27,7 @@ import {
   listServerAdapters,
   findServerAdapter,
   findActiveServerAdapter,
+  isShippedServerAdapter,
   registerServerAdapter,
   resolveExternalAdapterRegistration,
   unregisterServerAdapter,
@@ -109,6 +110,8 @@ interface AdapterCapabilities {
   supportsLocalAgentJwt: boolean;
   requiresMaterializedRuntimeSkills: boolean;
   supportsAcp: boolean;
+  /** True only for shipped outbound adapters that contact external services directly without a managed sandbox. */
+  needsNoManagedSandbox: boolean;
   /**
    * The projected login capability. It is present only when the adapter
    * declares an interactive login capability. It is absent otherwise.
@@ -179,6 +182,7 @@ export function buildAdapterCapabilities(adapter: ServerAdapterModule): AdapterC
     supportsLocalAgentJwt: adapter.supportsLocalAgentJwt ?? false,
     requiresMaterializedRuntimeSkills: adapter.requiresMaterializedRuntimeSkills ?? false,
     supportsAcp: Boolean(adapter.acp),
+    needsNoManagedSandbox: isShippedServerAdapter(adapter) && adapter.needsNoManagedSandbox === true,
     ...(login
       ? {
           login: {

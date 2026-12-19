@@ -1053,6 +1053,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   // resolution catches that case and resolves no login environment. The Test
   // mutation surfaces the same case as a fail-closed error.
   const savedDefaultEnvironmentId = isCreate ? null : props.agent.defaultEnvironmentId ?? null;
+  const fieldsAdapterNeedsNoManagedSandbox =
+    getCapabilities(fieldsAdapterType).needsNoManagedSandbox === true;
   const { effectiveLoginEnvironmentId, savedLoginEnvironmentId } = useMemo(() => {
     const resolve = (agentDefaultEnvironmentId: string | null) => {
       try {
@@ -1067,6 +1069,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
           // visible ids so the resolver redirects that stale local default to the
           // managed sandbox instead of the hidden local id.
           visibleEnvironmentIds: environments.map((environment) => environment.id),
+          needsNoManagedSandbox: fieldsAdapterNeedsNoManagedSandbox,
         });
       } catch {
         return null;
@@ -1082,6 +1085,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     instanceSettings?.defaultEnvironmentId,
     environments,
     experimentalSettings?.enableManagedSandboxOnly,
+    fieldsAdapterNeedsNoManagedSandbox,
   ]);
   const effectiveLoginEnvironment = useMemo(
     () => environments.find((environment) => environment.id === effectiveLoginEnvironmentId) ?? null,
@@ -1499,6 +1503,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
         // visible ids so the resolver redirects that stale local default to the
         // managed sandbox instead of sending the hidden local id to the server.
         visibleEnvironmentIds: environmentList.map((environment) => environment.id),
+        needsNoManagedSandbox: getCapabilities(adapterType).needsNoManagedSandbox === true,
       });
       const adapterConfig = buildAdapterConfigForTest(adapterConfigPatch);
       const agentId = isCreate ? undefined : props.agent.id;

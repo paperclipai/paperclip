@@ -197,6 +197,85 @@ describe("resolveAdapterTestEnvironmentId", () => {
       }),
     ).toBe("ssh-env");
   });
+
+  it("skips managed-sandbox-only redirect and throw for adapters with needsNoManagedSandbox", () => {
+    // No managed sandbox exists: outbound adapter must not throw before reaching the server.
+    expect(
+      resolveAdapterTestEnvironmentId({
+        agentDefaultEnvironmentId: null,
+        instanceDefaultEnvironmentId: null,
+        localDefaultEnvironmentId: null,
+        managedSandboxOnly: true,
+        managedSandboxEnvironmentId: null,
+        visibleEnvironmentIds: [],
+        needsNoManagedSandbox: true,
+      }),
+    ).toBeNull();
+
+    // Managed sandbox exists, but no agent/instance default: keep the local default rather than
+    // redirecting to the managed sandbox so Test matches real outbound runs.
+    expect(
+      resolveAdapterTestEnvironmentId({
+        agentDefaultEnvironmentId: null,
+        instanceDefaultEnvironmentId: null,
+        localDefaultEnvironmentId: "local-env",
+        managedSandboxOnly: true,
+        managedSandboxEnvironmentId: "managed-env",
+        visibleEnvironmentIds: ["managed-env"],
+        needsNoManagedSandbox: true,
+      }),
+    ).toBe("local-env");
+
+    // Explicit configured environment is preserved so server envVars and secret validation still run.
+    expect(
+      resolveAdapterTestEnvironmentId({
+        agentDefaultEnvironmentId: "hidden-local-env",
+        instanceDefaultEnvironmentId: "managed-env",
+        localDefaultEnvironmentId: null,
+        managedSandboxOnly: true,
+        managedSandboxEnvironmentId: "managed-env",
+        visibleEnvironmentIds: ["managed-env"],
+        needsNoManagedSandbox: true,
+      }),
+    ).toBe("hidden-local-env");
+    expect(
+      resolveAdapterTestEnvironmentId({
+        agentDefaultEnvironmentId: null,
+        instanceDefaultEnvironmentId: "managed-env",
+        localDefaultEnvironmentId: null,
+        managedSandboxOnly: true,
+        managedSandboxEnvironmentId: "managed-env",
+        visibleEnvironmentIds: ["managed-env"],
+        needsNoManagedSandbox: true,
+      }),
+    ).toBe("managed-env");
+  });
+
+  it("enforces managed-sandbox-only and preserves explicit local environments when needsNoManagedSandbox is false (e.g. external override)", () => {
+    expect(() =>
+      resolveAdapterTestEnvironmentId({
+        agentDefaultEnvironmentId: null,
+        instanceDefaultEnvironmentId: null,
+        localDefaultEnvironmentId: null,
+        managedSandboxOnly: true,
+        managedSandboxEnvironmentId: null,
+        visibleEnvironmentIds: [],
+        needsNoManagedSandbox: false,
+      }),
+    ).toThrow(ManagedSandboxUnavailableForTestError);
+
+    expect(
+      resolveAdapterTestEnvironmentId({
+        agentDefaultEnvironmentId: "local-env",
+        instanceDefaultEnvironmentId: "managed-env",
+        localDefaultEnvironmentId: "local-env",
+        managedSandboxOnly: false,
+        managedSandboxEnvironmentId: "managed-env",
+        visibleEnvironmentIds: ["local-env", "managed-env"],
+        needsNoManagedSandbox: false,
+      }),
+    ).toBe("local-env");
+  });
 });
 
 describe("resolveManagedSandboxEnvironmentId", () => {

@@ -20,6 +20,8 @@ export interface AdapterCapabilities {
   supportsLocalAgentJwt: boolean;
   requiresMaterializedRuntimeSkills: boolean;
   supportsAcp: boolean;
+  /** True only for shipped outbound adapters that do not need a managed sandbox. */
+  needsNoManagedSandbox?: boolean;
   /** Present only when the adapter declares an interactive login capability. */
   login?: AdapterLoginProjection;
 }
