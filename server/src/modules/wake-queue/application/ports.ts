@@ -32,9 +32,8 @@ export type ReleaseTransactionResult = {
 };
 
 /**
- * The three host callbacks the release use case needs. These members do
- * not run on the module's own transaction, which is why two of them take
- * the transaction-scoped issue snapshot instead of an issue id.
+ * The three host callbacks the release use case needs. Two of them take the
+ * transaction-scoped issue snapshot instead of an issue id.
  */
 export interface WakeQueueHost {
   /**
