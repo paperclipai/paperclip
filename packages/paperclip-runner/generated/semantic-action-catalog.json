@@ -861,7 +861,7 @@
       "planning",
       "skill_test"
     ],
-    "description": "Create a typed, durable interaction on the active task.",
+    "description": "Create a typed, durable interaction on the active task. Always include Markdown links to any Paperclip Records (using their returned `href`), documents, issues, PRs, or URLs the human needs to inspect before deciding — never reference artifacts by name alone. Embed `![alt](url)` image previews when asking the human to compare or approve visual assets.",
     "effect": "write",
     "inputSchema": {
       "additionalProperties": false,
@@ -893,14 +893,14 @@
           "type": "object"
         },
         "prompt": {
-          "description": "Question or decision prompt.",
+          "description": "Question or decision prompt (supports Markdown links, issue refs, and inline image previews).",
           "maxLength": 1000,
           "minLength": 1,
           "type": "string"
         },
         "resolverPolicy": {
           "const": "human_only",
-          "description": "Optionally require an authenticated human response."
+          "description": "Optionally require an authenticated human response for confirmations, checkboxes, or item_verdicts. Disallowed for interactionKind \"questions\" (omit resolverPolicy for questions)."
         },
         "targetRevisionId": {
           "description": "Optional bound document revision.",
@@ -1115,6 +1115,77 @@
           "maxLength": 240,
           "minLength": 1,
           "type": "string"
+        },
+        "output": {
+          "additionalProperties": true,
+          "description": "Optional structured JSON object output for the completed task. When the task defines resultSchemaRef (<name>@<version>), output is validated against that schema and saved on the task's schemaBlocks.",
+          "type": "object"
+        },
+        "schemaBlocks": {
+          "description": "Optional explicit structured <name>@<version> blocks validated against company or built-in JSON schemas.",
+          "items": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "dataJson": {
+                    "description": "JSON-encoded object matching the schema.",
+                    "maxLength": 65536,
+                    "minLength": 2,
+                    "type": "string"
+                  },
+                  "schema": {
+                    "description": "Schema name without @version (for example 'test-report').",
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                    "type": "string"
+                  },
+                  "version": {
+                    "description": "Positive integer schema version (for example 1).",
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "schema",
+                  "version",
+                  "dataJson"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "data": {
+                    "additionalProperties": true,
+                    "description": "Structured JSON object payload matching the schema.",
+                    "type": "object"
+                  },
+                  "schema": {
+                    "description": "Schema name without @version (for example 'test-report').",
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                    "type": "string"
+                  },
+                  "version": {
+                    "description": "Positive integer schema version (for example 1).",
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "schema",
+                  "version",
+                  "data"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "maxItems": 32,
+          "type": "array"
         },
         "summary": {
           "description": "Completion summary.",
@@ -2422,7 +2493,7 @@
       "planning",
       "skill_test"
     ],
-    "description": "Read one responsibility in full: its bar and health, area, the projects, tasks and routines under it (with link IDs for items filed directly, and items under it through a filed project), its skills (filed by hand, with a link ID, and computed from the agents doing its work), and its latest status report.",
+    "description": "Read one responsibility in full. Includes bar, area, linked work, skills, and status report.",
     "effect": "read",
     "inputSchema": {
       "additionalProperties": false,
@@ -2456,7 +2527,7 @@
       "planning",
       "skill_test"
     ],
-    "description": "List the proposed and active responsibilities a project, task, routine or company skill is filed under, directly or (for a task or routine) through its project. An empty list means it is uncovered.",
+    "description": "List responsibilities an item is filed under. Empty means uncovered.",
     "effect": "read",
     "inputSchema": {
       "additionalProperties": false,
@@ -2473,7 +2544,8 @@
             "project",
             "task",
             "routine",
-            "skill"
+            "skill",
+            "record_database"
           ],
           "type": "string"
         }
@@ -2652,69 +2724,8 @@
           "type": "string"
         },
         "bar": {
-          "additionalProperties": false,
-          "description": "The metric that measures the bar. volume and percentage need target; range needs low and high; yes_no needs only name (the statement that should be true).",
-          "properties": {
-            "current": {
-              "description": "The latest reading; true or false for yes_no.",
-              "type": [
-                "number",
-                "boolean",
-                "null"
-              ]
-            },
-            "direction": {
-              "enum": [
-                "at_least",
-                "at_most"
-              ],
-              "type": "string"
-            },
-            "high": {
-              "type": [
-                "number",
-                "null"
-              ]
-            },
-            "kind": {
-              "description": "Default: percentage when unit is %, otherwise volume.",
-              "enum": [
-                "volume",
-                "percentage",
-                "yes_no",
-                "range"
-              ],
-              "type": "string"
-            },
-            "low": {
-              "type": [
-                "number",
-                "null"
-              ]
-            },
-            "name": {
-              "description": "What is measured, e.g. Investors contacted.",
-              "maxLength": 200,
-              "minLength": 1,
-              "type": "string"
-            },
-            "target": {
-              "type": [
-                "number",
-                "null"
-              ]
-            },
-            "unit": {
-              "maxLength": 40,
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "name"
-          ],
+          "additionalProperties": true,
+          "description": "Optional evaluation metric { name, kind?: volume|percentage|yes_no|range, unit?, target?, low?, high?, direction?: at_least|at_most, current? }.",
           "type": "object"
         },
         "description": {
@@ -2734,29 +2745,9 @@
           ]
         },
         "fileItems": {
-          "description": "What to file: each a project, task, routine or company skill by ID. A task can also be an identifier such as PAP-12.",
+          "description": "Items to file: each { kind: project|task|routine|skill|record_database, id }.",
           "items": {
-            "additionalProperties": false,
-            "properties": {
-              "id": {
-                "maxLength": 200,
-                "minLength": 1,
-                "type": "string"
-              },
-              "kind": {
-                "enum": [
-                  "project",
-                  "task",
-                  "routine",
-                  "skill"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "id"
-            ],
+            "additionalProperties": true,
             "type": "object"
           },
           "maxItems": 50,
@@ -2777,6 +2768,13 @@
         "standard": {
           "description": "The bar as one sentence: what must be true.",
           "maxLength": 10000,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "standardsMarkdown": {
+          "description": "Revisioned Standards markdown document for workflow coordination.",
           "type": [
             "string",
             "null"
@@ -2816,7 +2814,7 @@
     "allowedModes": [
       "standard"
     ],
-    "description": "Change a responsibility: its title, description, bar sentence (standard), metric (bar; null clears it), area (areaId, null for none, or areaTitle), the agent that runs it, order, health override and note, or status (active, proposed, let_go to stop it, dismissed for a proposal). When the person this run works for directed it (it is their own chat or task, or their message woke you), you act for them and may do what they could; each change is saved in their Dashboard history, where they can undo it. Otherwise the change is saved as a proposal for a person to confirm.",
+    "description": "Update a responsibility's title, standards, optional bar, area, or status. When the person this run works for directed it (it is their own chat or task, or their message woke you), you act for them and may do what they could; each change is saved in their Dashboard history, where they can undo it. Otherwise the change is saved as a proposal for a person to confirm.",
     "effect": "write",
     "inputSchema": {
       "additionalProperties": false,
@@ -2836,69 +2834,8 @@
           "type": "string"
         },
         "bar": {
-          "additionalProperties": false,
-          "description": "The metric that measures the bar. volume and percentage need target; range needs low and high; yes_no needs only name (the statement that should be true).",
-          "properties": {
-            "current": {
-              "description": "The latest reading; true or false for yes_no.",
-              "type": [
-                "number",
-                "boolean",
-                "null"
-              ]
-            },
-            "direction": {
-              "enum": [
-                "at_least",
-                "at_most"
-              ],
-              "type": "string"
-            },
-            "high": {
-              "type": [
-                "number",
-                "null"
-              ]
-            },
-            "kind": {
-              "description": "Default: percentage when unit is %, otherwise volume.",
-              "enum": [
-                "volume",
-                "percentage",
-                "yes_no",
-                "range"
-              ],
-              "type": "string"
-            },
-            "low": {
-              "type": [
-                "number",
-                "null"
-              ]
-            },
-            "name": {
-              "description": "What is measured, e.g. Investors contacted.",
-              "maxLength": 200,
-              "minLength": 1,
-              "type": "string"
-            },
-            "target": {
-              "type": [
-                "number",
-                "null"
-              ]
-            },
-            "unit": {
-              "maxLength": 40,
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "name"
-          ],
+          "additionalProperties": true,
+          "description": "Optional evaluation metric { name, kind?: volume|percentage|yes_no|range, unit?, target?, low?, high?, direction?: at_least|at_most, current? }.",
           "type": [
             "object",
             "null"
@@ -2952,6 +2889,13 @@
         "standard": {
           "description": "The bar as one sentence.",
           "maxLength": 10000,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "standardsMarkdown": {
+          "description": "Revisioned Standards markdown document for workflow coordination.",
           "type": [
             "string",
             "null"
@@ -3033,29 +2977,9 @@
       "additionalProperties": false,
       "properties": {
         "items": {
-          "description": "What to file: each a project, task, routine or company skill by ID. A task can also be an identifier such as PAP-12.",
+          "description": "Items to file: each { kind: project|task|routine|skill|record_database, id }.",
           "items": {
-            "additionalProperties": false,
-            "properties": {
-              "id": {
-                "maxLength": 200,
-                "minLength": 1,
-                "type": "string"
-              },
-              "kind": {
-                "enum": [
-                  "project",
-                  "task",
-                  "routine",
-                  "skill"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "id"
-            ],
+            "additionalProperties": true,
             "type": "object"
           },
           "maxItems": 50,
@@ -3099,29 +3023,9 @@
       "additionalProperties": false,
       "properties": {
         "items": {
-          "description": "What to file: each a project, task, routine or company skill by ID. A task can also be an identifier such as PAP-12.",
+          "description": "Items to file: each { kind: project|task|routine|skill|record_database, id }.",
           "items": {
-            "additionalProperties": false,
-            "properties": {
-              "id": {
-                "maxLength": 200,
-                "minLength": 1,
-                "type": "string"
-              },
-              "kind": {
-                "enum": [
-                  "project",
-                  "task",
-                  "routine",
-                  "skill"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "id"
-            ],
+            "additionalProperties": true,
             "type": "object"
           },
           "maxItems": 50,
@@ -3228,7 +3132,7 @@
     "allowedModes": [
       "standard"
     ],
-    "description": "Change a routine: its title, instructions, agent, project, status (active, paused, archived) or priority; set its schedule in plain terms (no cron), or null to turn its schedule off; and file it under a responsibility. You may change your own routines, and those the person who directed your run (their own chat or task, or their message woke you) is responsible for; on a routine you do not run, changing its agent, turning it on or changing its schedule needs that person to be allowed to assign work. The routine and its schedule change together as one routine revision the person can restore from the routine's history; filing is saved separately in their Dashboard history (see filedUnder.undo).",
+    "description": "Update a routine's title, instructions, agent, project, status, schedule, event triggers, or responsibility. You may change your own routines, and those the person who directed your run is responsible for.",
     "effect": "write",
     "inputSchema": {
       "additionalProperties": false,
@@ -3240,6 +3144,21 @@
             "string",
             "null"
           ]
+        },
+        "deleteEventTriggerIds": {
+          "description": "Event trigger UUIDs to delete.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "eventTriggers": {
+          "description": "Record/review event triggers: each { triggerId?, kind: record_event|review_event, watchDatabase, watchRequirementId?, eventTypes: string[], enteredCel?, filterCel?, batchWindowSeconds?, maxBatchSize?, enabled? }.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
         },
         "fileUnder": {
           "description": "A responsibility ID to file the routine under.",
@@ -3276,53 +3195,8 @@
           "type": "string"
         },
         "schedule": {
-          "additionalProperties": false,
-          "description": "When it runs, in the person's local time. null turns its schedule off.",
-          "properties": {
-            "dayOfMonth": {
-              "description": "For monthly.",
-              "maximum": 28,
-              "minimum": 1,
-              "type": "integer"
-            },
-            "dayOfWeek": {
-              "description": "For weekly.",
-              "enum": [
-                "monday",
-                "tuesday",
-                "wednesday",
-                "thursday",
-                "friday",
-                "saturday",
-                "sunday"
-              ],
-              "type": "string"
-            },
-            "frequency": {
-              "enum": [
-                "daily",
-                "weekdays",
-                "weekly",
-                "monthly"
-              ],
-              "type": "string"
-            },
-            "time": {
-              "description": "24-hour HH:MM.",
-              "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$",
-              "type": "string"
-            },
-            "timezone": {
-              "description": "IANA zone such as Europe/Berlin. Default: the routine's current schedule zone, else the person's own time zone.",
-              "maxLength": 100,
-              "minLength": 1,
-              "type": "string"
-            }
-          },
-          "required": [
-            "frequency",
-            "time"
-          ],
+          "additionalProperties": true,
+          "description": "When it runs: { frequency: daily|weekdays|weekly|monthly, dayOfWeek?, dayOfMonth?, time: HH:MM, timezone? }, or null to turn schedule off.",
           "type": [
             "object",
             "null"
@@ -3413,7 +3287,7 @@
       "planning",
       "skill_test"
     ],
-    "description": "List company Record Databases and slash-path folders. Call first to reuse existing trackers.",
+    "description": "List company Record Databases and slash-path folders.",
     "effect": "read",
     "inputSchema": {
       "additionalProperties": false,
@@ -3450,7 +3324,7 @@
       "planning",
       "skill_test"
     ],
-    "description": "Read a Record Database's columns, options, relations, views, natural keys, and instructions.",
+    "description": "Read a Record Database schema, columns, views, and instructions.",
     "effect": "read",
     "inputSchema": {
       "additionalProperties": false,
@@ -3487,7 +3361,7 @@
     "allowedModes": [
       "standard"
     ],
-    "description": "Create a company Record Database at a slash-path with typed columns, natural keys, and sharing.",
+    "description": "Create a Record Database at a slash-path with columns and natural keys.",
     "effect": "write",
     "inputSchema": {
       "additionalProperties": false,
@@ -3577,7 +3451,7 @@
     "allowedModes": [
       "standard"
     ],
-    "description": "Update a Record Database's metadata, columns, Table/Board views, permissions, or folder prefix.",
+    "description": "Update a Record Database schema, views, permissions, or folder prefix.",
     "effect": "write",
     "inputSchema": {
       "additionalProperties": false,
@@ -3695,7 +3569,7 @@
       "planning",
       "skill_test"
     ],
-    "description": "Filter and sort records in database, or omit database to list records linked to taskId (active task).",
+    "description": "Filter and sort records in a database or linked to a task.",
     "effect": "read",
     "inputSchema": {
       "additionalProperties": false,
@@ -3762,7 +3636,7 @@
       "planning",
       "skill_test"
     ],
-    "description": "Read one record: properties, generation, Markdown page body, relations, files, and task links.",
+    "description": "Read one record with properties, page body, relations, tasks, and requirements.",
     "effect": "read",
     "inputSchema": {
       "additionalProperties": false,
@@ -3799,7 +3673,7 @@
     "allowedModes": [
       "standard"
     ],
-    "description": "Idempotently create or update a record matched by id, recordKey, externalRef, or natural key.",
+    "description": "Idempotently create or update a record by id, recordKey, externalRef, or natural key.",
     "effect": "write",
     "inputSchema": {
       "additionalProperties": false,
@@ -3869,7 +3743,7 @@
     "allowedModes": [
       "standard"
     ],
-    "description": "Update a record's properties, Markdown page body, archive state, relations, or task links.",
+    "description": "Update a record's properties, page body, relations, or task links.",
     "effect": "write",
     "inputSchema": {
       "additionalProperties": false,
@@ -3961,7 +3835,7 @@
     "allowedModes": [
       "standard"
     ],
-    "description": "Upload a workspace file (path) or artifact (artifactId) to a record's files column or page.",
+    "description": "Upload a workspace file or artifact to a record.",
     "effect": "write",
     "inputSchema": {
       "additionalProperties": false,
@@ -4267,7 +4141,7 @@
           ]
         },
         "kvLabels": {
-          "description": "Optional key-value metadata attached to the created task (max 64 entries). Keys must match ^[a-z0-9][a-z0-9_.-]{0,63}$ and cannot start with 'paperclip.'.",
+          "description": "Optional array of up to 64 label entries, for example [{\"key\":\"stage\",\"value\":\"implement\"}]. Each entry has a string key and value. Keys must match ^[a-z0-9][a-z0-9_.-]{0,63}$ and cannot start with 'paperclip.'.",
           "items": {
             "additionalProperties": false,
             "properties": {

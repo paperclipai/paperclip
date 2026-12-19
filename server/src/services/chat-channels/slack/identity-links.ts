@@ -1,3 +1,4 @@
+import { assertSupportSessionMayMintCredentials, type SupportSessionActor } from "../../cloud-support-session.js";
 import { notifyRetentionWork } from "../../retention-work-notifications.js";
 import { createHash, randomBytes } from "node:crypto";
 import { and, desc, eq, gt, or, sql } from "drizzle-orm";
@@ -73,7 +74,8 @@ export function createSlackIdentityLinks(db: Db, { previewIdentityLink, stagePro
     return effect.id;
   }
 
-  async function requestIdentityAccess(token: string, userId: string, requestIp: string) {
+  async function requestIdentityAccess(token: string, userId: string, requestIp: string, requester: SupportSessionActor | null) {
+    assertSupportSessionMayMintCredentials(requester);
     const preview = await previewIdentityLink(token, userId);
     if (!preview.selfService) throw forbidden("This identity link cannot request access");
     if (preview.canConfirm) return { status: "member" as const };

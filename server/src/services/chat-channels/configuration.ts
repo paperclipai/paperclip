@@ -1,3 +1,4 @@
+import { assertSupportSessionMayMintCredentials, type SupportSessionActor } from "../cloud-support-session.js";
 import { isLeasedChatEndpoint } from "./runtime/receiver-policy.js";
 import { notifyChatEndpointConfiguration } from "./configuration-work-notifications.js";
 import { notifyChatConnectionHealth } from "./connection-health-notifications.js";
@@ -113,7 +114,11 @@ type ChatConfigurationOptions = Pick<ReturnType<typeof createChatCredentials>, "
 export function createChatConfiguration(db: Db, options: ChatConfigurationOptions) {
   const { endpointRecord, get, withCredentialMutationLease, getWebhookPublicBaseUrl, invalidateRuntime, nativeBotIdentityMatches, assertNativeBotIdentityAvailable, isNativeBotIdentityUniqueViolation, nativeBotIdentityConflict, legacyGitHubLabelsMatchVerifiedCredentials, normalizedCredentials, verifyCredentials, persistCredentials, clearCredentials, resolveCredentials, prepareProviderInventory, reconcileProviderResourceRows, reconcileDiscordCommands, runtimeFor, runtimeContextForRecord, stageTelegramMaintenance, processTelegramMaintenance, recordTelegramStopSubscription, fetchImpl, redactError, runtimeGeneration, PROVIDER_LABELS, SUPPLIED_CREDENTIAL_KEYS, PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS, isSupportedTelegramWebhookBaseUrl } = options;
   const { persistPhotonConfiguration } = createPhotonConfiguration(db, { invalidateRuntime });
-  const { registerTelegramWebhook, configureTelegramPolling } = createTelegramSetup(db, { fetchImpl, getWebhookPublicBaseUrl, PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS, runtimeContextForRecord, recordTelegramStopSubscription, stageTelegramMaintenance, processTelegramMaintenance });
+  const {
+    registerTelegramWebhook,
+    configureTelegramPolling,
+    dropTelegramPendingUpdatesOnResume,
+  } = createTelegramSetup(db, { fetchImpl, getWebhookPublicBaseUrl, PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS, runtimeContextForRecord, recordTelegramStopSubscription, stageTelegramMaintenance, processTelegramMaintenance });
   const { repairGitHubCloudSetup, repairGitHubWebhookSetup } = createGitHubSetup(db, { fetchImpl, getWebhookPublicBaseUrl, get githubWizard() { return options.githubWizard; } });
   const { installSpekoVoiceTools, configureSpekoTools } = createSpekoSetup(db, { fetchImpl, getWebhookPublicBaseUrl, get allowLocalVoiceBoard() { return options.allowLocalVoiceBoard; } });
 
@@ -180,6 +185,8 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
     credentialLease: CredentialMutationLeaseGuard,
     actorUserId?: string | null,
     managementContext?: ConnectionManagementContext,
+    /** Who asked. `null` when the provider or the server itself did. */
+    requester: SupportSessionActor | null = managementContext?.actor ?? null,
   ) {
     await managementContext?.reauthorize();
     const record = await endpointRecord(endpointId);
@@ -316,6 +323,7 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
           prepared.credentials,
           credentialLease,
           actorUserId,
+          requester,
           managementContext ? async () => managementContext.reauthorize() : undefined,
         );
       }
@@ -329,7 +337,14 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
       let activatedEndpoint!: EndpointRow;
       try {
         await managementContext?.reauthorize();
-      await mutate(async (tx) => {
+        if (endpoint.provider === "telegram") {
+          await dropTelegramPendingUpdatesOnResume(
+            endpoint,
+            credentials,
+            credentialLease,
+          );
+        }
+        await mutate(async (tx) => {
           await credentialLease.assertOwned(tx);
           const resumedAt = new Date();
           const current = await tx
@@ -773,6 +788,9 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
       endpoint.provider === "github" &&
       prepared.credentials.installationId !== credentials.installationId;
     credentials = prepared.credentials;
+    // Refuse before the bot identity is claimed, not when the credentials are saved.
+    if ((input.credentials && Object.keys(input.credentials).length > 0) || credentialsChangedByDiscovery)
+      assertSupportSessionMayMintCredentials(requester);
     await options.nativeBotIdentityClaimBarrier?.();
     // Claim a fresh provider identity before any newly supplied secrets are
     // persisted. The provider-global unique indexes are the multi-process
@@ -854,6 +872,7 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
         credentials,
         credentialLease,
         actorUserId,
+        requester,
         managementContext || commitProviderConfiguration ? async tx => {
           await managementContext?.reauthorize();
           await commitProviderConfiguration?.credentialsCommitted(tx);

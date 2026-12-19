@@ -1,3 +1,5 @@
+import { brandChipBadge } from "./status-colors";
+import { uiStyle } from "./ui-refresh";
 import { formatDateTime } from "./utils";
 
 type RetryAwareRun = {
@@ -29,6 +31,17 @@ const RETRY_REASON_LABELS: Record<string, string> = {
   assignment_recovery: "Assignment recovery",
   issue_continuation_needed: "Continuation needed",
   max_turns_continuation: "Max-turn continuation",
+  interrupted_preparation: "Interrupted setup",
+  server_restart: "Server update",
+  storage_unavailable_wait: "Waiting for storage",
+  ai_connection_busy: "Waiting for AI connection",
+  agent_directory_wait: "Waiting for agent files",
+  workspace_busy: "Waiting for workspace",
+  runtime_update_wait: "Waiting for computer update",
+  runner_revision_wait: "Waiting for Runner update",
+  environment_provider_wait: "Waiting for sandbox provider",
+  interaction_continuation_infra_retry: "Temporary interruption",
+  native_safe_replacement: "Fresh session continuation",
 };
 
 function readNonEmptyString(value: unknown) {
@@ -82,7 +95,7 @@ export function describeRunRetryState(run: RetryAwareRun): RunRetryStateSummary 
           : isMaxTurnContinuation
             ? "Continuation scheduled"
             : "Retry scheduled",
-      tone: "border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300",
+      tone: uiStyle("border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300", brandChipBadge.blue),
       detail: joinFragments([attemptLabel, reasonLabel]),
       secondary: dueAt
         ? `${isMaxTurnContinuation ? "Next continuation" : "Next retry"} ${dueAt}`
@@ -95,7 +108,7 @@ export function describeRunRetryState(run: RetryAwareRun): RunRetryStateSummary 
     return {
       kind: "exhausted",
       badgeLabel: isMaxTurnContinuation ? "Continuation exhausted" : "Retry exhausted",
-      tone: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+      tone: uiStyle("border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300", brandChipBadge.amber),
       detail: joinFragments([attemptLabel, reasonLabel, "Automatic retries exhausted"]),
       secondary: exhaustedReason.includes("Manual intervention required")
         ? exhaustedReason
@@ -107,7 +120,7 @@ export function describeRunRetryState(run: RetryAwareRun): RunRetryStateSummary 
   return {
     kind: "attempted",
     badgeLabel: isMaxTurnContinuation ? "Continued run" : "Retried run",
-    tone: "border-slate-500/20 bg-slate-500/10 text-slate-700 dark:text-slate-300",
+    tone: uiStyle("border-slate-500/20 bg-slate-500/10 text-slate-700 dark:text-slate-300", brandChipBadge.gray),
     detail: joinFragments([attemptLabel, reasonLabel]),
     secondary: null,
     retryOfRunId,

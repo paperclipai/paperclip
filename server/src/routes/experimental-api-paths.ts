@@ -3,21 +3,6 @@ import { z } from "zod";
 import * as sharedSchemas from "@paperclipai/shared";
 
 export const experimentalApiPaths: readonly [string, string, z.ZodTypeAny | undefined][] = [
-  ["get", "/api/companies/{companyId}/smoke-lab/oauth/authorize", undefined],
-  ["post", "/api/companies/{companyId}/smoke-lab/oauth/authorize", undefined],
-  ["post", "/api/companies/{companyId}/smoke-lab/oauth/token", undefined],
-  ["get", "/api/companies/{companyId}/smoke-lab/oauth/userinfo", undefined],
-  ["post", "/api/companies/{companyId}/smoke-lab/oauth/revoke", undefined],
-  ["get", "/api/companies/{companyId}/smoke-lab/services", undefined],
-  ["post", "/api/companies/{companyId}/smoke-lab/services/start", undefined],
-  ["post", "/api/companies/{companyId}/smoke-lab/services/stop", undefined],
-  ["post", "/api/companies/{companyId}/smoke-lab/install-fixtures", undefined],
-  ["get", "/api/companies/{companyId}/smoke-lab/runs", undefined],
-  ["post", "/api/companies/{companyId}/smoke-lab/runs", sharedSchemas.createSmokeRunSchema],
-  ["get", "/api/companies/{companyId}/smoke-lab/runs/{runId}", undefined],
-  ["patch", "/api/companies/{companyId}/smoke-lab/runs/{runId}", sharedSchemas.updateSmokeRunSchema],
-  ["post", "/api/companies/{companyId}/smoke-lab/runs/{runId}/steps", sharedSchemas.recordSmokeRunStepSchema],
-  ["post", "/api/companies/{companyId}/smoke-lab/reset", undefined],
   ["get", "/api/companies/{companyId}/responsibilities", undefined],
   ["post", "/api/companies/{companyId}/responsibilities", sharedSchemas.createResponsibilitySchema],
   ["get", "/api/responsibilities/{id}", undefined],

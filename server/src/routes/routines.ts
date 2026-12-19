@@ -37,6 +37,7 @@ const listRoutinesQuerySchema = z.object({
   responsibleUserId: z.string().trim().min(1).max(200).optional(),
   responsibilityId: z.string().guid().optional(),
   unfiled: z.enum(["true", "false"]).optional(),
+  view: z.enum(["autocomplete", "list"]).optional(),
 });
 
 export function routineRoutes(
@@ -208,14 +209,20 @@ export function routineRoutes(
   router.get("/companies/:companyId/routines", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const { q, unfiled, ...filters } = listRoutinesQuerySchema.parse(req.query);
+    const { q, unfiled, view, ...filters } = listRoutinesQuerySchema.parse(req.query);
     // The responsibility filters read filed work, which is part of the Responsibilities experiment.
     if ((filters.responsibilityId || unfiled === "true")
       && (await experimentSettings(db).getExperimental()).enableResponsibilities !== true) {
       throw responsibilitiesDisabledError();
     }
     const ownerUserId = filters.responsibilityId || unfiled === "true" ? await dashboardOwner(db, req, companyId) : undefined;
-    const result = await svc.list(companyId, { ...filters, ownerUserId, ...(q ? { query: q } : {}), ...(unfiled === "true" ? { unfiled: true } : {}) });
+    const listFilters = { ...filters, ownerUserId, ...(q ? { query: q } : {}), ...(unfiled === "true" ? { unfiled: true } : {}) };
+    if (view === "autocomplete") {
+      const result = await svc.listAutocomplete(companyId, listFilters);
+      res.json(result);
+      return;
+    }
+    const result = await svc.list(companyId, { ...listFilters, ...(view ? { view } : {}) });
     res.json(result);
   });
 
@@ -260,7 +267,18 @@ export function routineRoutes(
   });
 
   router.get("/routines/:id", async (req, res) => {
-    const detail = await getAccessibleResource(req, res, svc.getDetail(req.params.id as string), "Routine not found");
+    const id = req.params.id as string;
+    if (typeof svc.hydrateDetail === "function") {
+      const routine = await getAccessibleResource(req, res, svc.get(id), "Routine not found");
+      if (!routine) return;
+      const [detail, allowedToChangeResponsibleUser] = await Promise.all([
+        svc.hydrateDetail(routine),
+        canChangeResponsibleUser(req, routine.companyId),
+      ]);
+      res.json({ ...detail, canChangeResponsibleUser: allowedToChangeResponsibleUser });
+      return;
+    }
+    const detail = await getAccessibleResource(req, res, svc.getDetail(id), "Routine not found");
     if (!detail) return;
     res.json({ ...detail, canChangeResponsibleUser: await canChangeResponsibleUser(req, detail.companyId) });
   });
@@ -271,7 +289,7 @@ export function routineRoutes(
       res.status(404).json({ error: "Routine not found" });
       return;
     }
-    const revisions = await svc.listRevisions(routine.id);
+    const revisions = await svc.listRevisionsForRoutine(routine);
     res.json(revisions);
   });
 
@@ -576,6 +594,7 @@ export function routineRoutes(
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
       runId: req.actor.runId ?? null,
+      requester: req.actor,
     });
     const actor = getActorInfo(req);
     await logActivity(db, {
@@ -604,7 +623,7 @@ export function routineRoutes(
     const routine = await getAccessibleResource(req, res, svc.get(req.params.id as string), "Routine not found");
     if (!routine) return;
     const limit = Number(req.query.limit ?? 50);
-    const result = await svc.listRuns(routine.id, Number.isFinite(limit) ? limit : 50);
+    const result = await svc.listRunsForRoutine(routine, Number.isFinite(limit) ? limit : 50);
     res.json(result);
   });
 
@@ -625,6 +644,7 @@ export function routineRoutes(
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
       runId: req.actor.runId ?? null,
+      requester: req.actor,
     });
     const actor = getActorInfo(req);
     await logActivity(db, {
@@ -756,6 +776,7 @@ export function routineRoutes(
         agentId: req.actor.type === "agent" ? req.actor.agentId : null,
         userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
         runId: req.actor.runId ?? null,
+        requester: req.actor,
       });
       const actor = getActorInfo(req);
       await logActivity(db, {

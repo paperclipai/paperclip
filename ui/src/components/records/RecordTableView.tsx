@@ -9,7 +9,6 @@ import {
 import {
   ArrowDown,
   ArrowUp,
-  Download,
   EyeOff,
   FileText,
   Film,
@@ -19,7 +18,6 @@ import {
   Paperclip,
   Play,
   Plus,
-  Trash2,
   Upload,
   X,
 } from "lucide-react";
@@ -31,19 +29,15 @@ import type {
 } from "@paperclipai/shared";
 import { Button } from "@/components/ui/button";
 import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
+import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
+import { RecordMediaPreviewDialog } from "./RecordMediaPreviewDialog";
 import { RecordColumnIcon, RecordHorizontalScrollArea } from "./RecordPrimitives";
 import { RecordPropertyCell } from "./RecordPropertyCell";
 import {
@@ -53,13 +47,19 @@ import {
   getRecordAttachmentItems,
   type ColumnOptionsMap,
 } from "./record-utils";
+import {
+  RECORD_TABLE_TITLE_COLUMN_KEY,
+  useRecordTableColumnWidths,
+} from "./useRecordTableColumnWidths";
 
 export interface RecordTableViewProps {
+  databaseId?: string;
   records: readonly CompanyRecord[];
   columns: readonly RecordColumn[];
   companyId?: string;
   primaryTitleLabel?: string;
   wrapContent?: boolean;
+  scrollable?: boolean;
   sorts?: readonly RecordSortClause[];
   selectedRecordId?: string | null;
   readOnly?: boolean;
@@ -165,11 +165,11 @@ const RecordTableRow = memo(function RecordTableRow({
     >
       <td
         className={cn(
-          "max-w-80 min-w-56 border-r border-border/50 px-2.5 py-1.5 align-middle last:border-r-0",
-          !wrapContent && "h-9 whitespace-nowrap",
+          "border-r border-border/50 px-2.5 py-1.5 align-middle",
+          !wrapContent && "h-9 overflow-hidden whitespace-nowrap",
         )}
       >
-        <div className="flex items-center justify-between gap-2">
+        <div className="relative flex items-center">
           <button
             type="button"
             onClick={() => onOpenRecord(record.id)}
@@ -197,7 +197,7 @@ const RecordTableRow = memo(function RecordTableRow({
             size="xs"
             aria-label={`Open ${record.title}`}
             onClick={() => onOpenRecord(record.id)}
-            className="h-6 shrink-0 gap-1 px-1.5 text-xs text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:text-foreground"
+            className="pointer-events-none absolute top-1/2 right-0 z-10 hidden h-6 -translate-y-1/2 gap-1 bg-background px-1.5 text-xs text-muted-foreground opacity-0 shadow-xs transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 hover:bg-accent hover:text-foreground dark:bg-background dark:hover:bg-accent sm:inline-flex"
           >
             <PanelRightOpen className="size-3" />
             <span>Open</span>
@@ -209,7 +209,7 @@ const RecordTableRow = memo(function RecordTableRow({
         <td
           key={col.id}
           className={cn(
-            "max-w-64 min-w-36 border-r border-border/50 px-2.5 py-1 align-middle last:border-r-0",
+            "border-r border-border/50 px-2.5 py-1 align-middle",
             !wrapContent && "h-9 overflow-hidden whitespace-nowrap",
             col.kind === "number" && "text-right",
           )}
@@ -232,16 +232,47 @@ const RecordTableRow = memo(function RecordTableRow({
           />
         </td>
       ))}
+      <td aria-hidden="true" className="p-0" />
     </tr>
   );
 });
 
+function ColumnResizeHandle({
+  handleProps,
+  isLast,
+}: {
+  handleProps: ReturnType<ReturnType<typeof useRecordTableColumnWidths>["getResizeHandleProps"]>;
+  isLast: boolean;
+}) {
+  const { isDragging, ...divProps } = handleProps;
+  return (
+    <div
+      {...divProps}
+      className={cn(
+        "pane-resize-handle group/resize absolute inset-y-0 z-10 w-2 cursor-col-resize touch-none outline-none",
+        isLast ? "right-0" : "-right-1",
+      )}
+    >
+      <div
+        className={cn(
+          "mx-auto h-full w-0.5 transition-colors",
+          isDragging
+            ? "bg-ring"
+            : "bg-transparent group-hover/resize:bg-ring group-focus-visible/resize:bg-ring",
+        )}
+      />
+    </div>
+  );
+}
+
 export function RecordTableView({
+  databaseId,
   records,
   columns,
   companyId,
   primaryTitleLabel = "Name",
   wrapContent = false,
+  scrollable = true,
   sorts = [],
   selectedRecordId,
   readOnly = false,
@@ -272,6 +303,8 @@ export function RecordTableView({
     [activeColumns, onOptionIndexEntry],
   );
 
+  const { getColumnWidth, getResizeHandleProps } = useRecordTableColumnWidths(databaseId);
+
   const primarySort = sorts[0] ?? null;
 
   const ariaSortFor = (field: string): "ascending" | "descending" | "none" => {
@@ -279,42 +312,74 @@ export function RecordTableView({
     return primarySort.direction === "asc" ? "ascending" : "descending";
   };
 
-  const totalColSpan = activeColumns.length + 1;
+  // Title column + active property columns + trailing unsized spacer column.
+  const totalColSpan = activeColumns.length + 2;
+  const titleWidth = getColumnWidth(RECORD_TABLE_TITLE_COLUMN_KEY);
+  const totalTableWidth =
+    titleWidth + activeColumns.reduce((sum, col) => sum + getColumnWidth(col.id), 0);
 
-  return (
-    <RecordHorizontalScrollArea>
-      <table className="w-full border-collapse border-t border-b border-border text-left text-sm">
+  const tableElement = (
+    <table
+      className={cn(
+        "table-fixed border-collapse border-t border-b border-border text-left text-sm",
+        ANALYTICS_WORK_CONTENT_CLASS,
+      )}
+      style={{ width: `${totalTableWidth}px`, minWidth: "100%" }}
+    >
+        <colgroup>
+          <col
+            data-column-key={RECORD_TABLE_TITLE_COLUMN_KEY}
+            style={{ width: `${titleWidth}px` }}
+          />
+          {activeColumns.map((col) => (
+            <col
+              key={col.id}
+              data-column-key={col.id}
+              style={{ width: `${getColumnWidth(col.id)}px` }}
+            />
+          ))}
+          <col aria-hidden="true" data-column-spacer="true" />
+        </colgroup>
         <thead>
           <tr className="border-b border-border text-xs text-muted-foreground">
             <th
               aria-sort={ariaSortFor("title")}
-              className="max-w-80 min-w-56 border-r border-border/50 px-2.5 py-2 font-normal last:border-r-0"
+              className="relative border-r border-border/50 px-2.5 py-2 font-normal"
             >
-              {onSortColumn ? (
-                <button
-                  type="button"
-                  onClick={() => onSortColumn("title")}
-                  className="inline-flex items-center gap-1.5 text-muted-foreground transition-colors hover:text-foreground"
-                >
-                  <RecordColumnIcon kind="title" />
-                  <span className="capitalize">{primaryTitleLabel}</span>
-                  {primarySort?.field === "title" ? (
-                    primarySort.direction === "asc" ? (
-                      <ArrowUp className="size-3" />
-                    ) : (
-                      <ArrowDown className="size-3" />
-                    )
-                  ) : null}
-                </button>
-              ) : (
-                <span className="inline-flex items-center gap-1.5">
-                  <RecordColumnIcon kind="title" />
-                  <span className="capitalize">{primaryTitleLabel}</span>
-                </span>
-              )}
+              <div className="flex min-w-0 items-center overflow-hidden">
+                {onSortColumn ? (
+                  <button
+                    type="button"
+                    onClick={() => onSortColumn("title")}
+                    className="inline-flex min-w-0 items-center gap-1.5 truncate text-muted-foreground transition-colors hover:text-foreground"
+                  >
+                    <RecordColumnIcon kind="title" />
+                    <span className="truncate capitalize">{primaryTitleLabel}</span>
+                    {primarySort?.field === "title" ? (
+                      primarySort.direction === "asc" ? (
+                        <ArrowUp className="size-3 shrink-0" />
+                      ) : (
+                        <ArrowDown className="size-3 shrink-0" />
+                      )
+                    ) : null}
+                  </button>
+                ) : (
+                  <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                    <RecordColumnIcon kind="title" />
+                    <span className="truncate capitalize">{primaryTitleLabel}</span>
+                  </span>
+                )}
+              </div>
+              <ColumnResizeHandle
+                handleProps={getResizeHandleProps(
+                  RECORD_TABLE_TITLE_COLUMN_KEY,
+                  primaryTitleLabel,
+                )}
+                isLast={activeColumns.length === 0}
+              />
             </th>
 
-            {activeColumns.map((col) => {
+            {activeColumns.map((col, colIndex) => {
               const sortable =
                 col.kind !== "relation" && col.kind !== "json" && col.kind !== "files";
               const isSorted =
@@ -325,9 +390,9 @@ export function RecordTableView({
                 <th
                   key={col.id}
                   aria-sort={sortable ? ariaSortFor(col.key) : undefined}
-                  className="group/th max-w-64 min-w-36 border-r border-border/50 px-2.5 py-2 font-normal last:border-r-0"
+                  className="group/th relative border-r border-border/50 px-2.5 py-2 font-normal"
                 >
-                  <div className="flex items-center justify-between gap-1">
+                  <div className="flex min-w-0 items-center justify-between gap-1 overflow-hidden">
                     {sortable && onSortColumn ? (
                       <button
                         type="button"
@@ -362,12 +427,12 @@ export function RecordTableView({
                             variant="ghost"
                             size="icon-xs"
                             aria-label={`Column menu for ${col.name}`}
-                            className="shrink-0 opacity-0 transition-opacity group-hover/th:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100"
+                            className="shrink-0 opacity-100 transition-opacity sm:opacity-0 sm:group-hover/th:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100"
                           >
                             <MoreHorizontal className="size-3.5" />
                           </Button>
                         </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end">
+                        <DropdownMenuContent align="end" className={ANALYTICS_WORK_CONTENT_CLASS}>
                           {sortable && onSortColumn ? (
                             <>
                               <DropdownMenuItem onClick={() => onSortColumn(col.key, "asc")}>
@@ -390,9 +455,14 @@ export function RecordTableView({
                       </DropdownMenu>
                     ) : null}
                   </div>
+                  <ColumnResizeHandle
+                    handleProps={getResizeHandleProps(col.id, col.name)}
+                    isLast={colIndex === activeColumns.length - 1}
+                  />
                 </th>
               );
             })}
+            <th aria-hidden="true" className="p-0" />
           </tr>
         </thead>
 
@@ -439,132 +509,16 @@ export function RecordTableView({
           </tfoot>
         ) : null}
       </table>
-    </RecordHorizontalScrollArea>
+  );
+
+  return scrollable ? (
+    <RecordHorizontalScrollArea>{tableElement}</RecordHorizontalScrollArea>
+  ) : (
+    tableElement
   );
 }
 
-export function RecordMediaPreviewDialog({
-  attachment,
-  open,
-  onOpenChange,
-  onRemove,
-  removeDisabled = false,
-}: {
-  attachment: RecordHydratedAttachment | null;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  onRemove?: (attachment: RecordHydratedAttachment) => void;
-  removeDisabled?: boolean;
-}) {
-  if (!attachment) return null;
-  const formattedSize = formatRecordByteSize(attachment.byteSize);
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-2xl" aria-describedby={undefined}>
-        <DialogHeader>
-          <DialogTitle className="flex flex-wrap items-baseline gap-2 pr-6 text-base">
-            <span className="truncate">{attachment.filename}</span>
-            {formattedSize ? (
-              <span className="shrink-0 font-mono text-xs font-normal text-muted-foreground">
-                {formattedSize}
-              </span>
-            ) : null}
-          </DialogTitle>
-        </DialogHeader>
-
-        <div className="flex min-h-40 items-center justify-center rounded-lg border border-border bg-muted/20 p-3">
-          {attachment.mediaKind === "image" ? (
-            <img
-              src={attachment.contentPath}
-              alt={attachment.filename}
-              className="max-h-96 w-auto max-w-full rounded-md object-contain"
-            />
-          ) : attachment.mediaKind === "video" ? (
-            <video
-              src={attachment.contentPath}
-              controls
-              playsInline
-              preload="auto"
-              onLoadedMetadata={(e) => {
-                try {
-                  if (e.currentTarget.currentTime === 0) {
-                    e.currentTarget.currentTime = 0.25;
-                  }
-                } catch {
-                  // Ignore seek errors on synthetic test streams.
-                }
-              }}
-              aria-label={`Video player for ${attachment.filename}`}
-              className="max-h-96 w-full rounded-md bg-muted/40"
-            />
-          ) : attachment.mediaKind === "audio" ? (
-            <audio
-              src={attachment.contentPath}
-              controls
-              aria-label={`Audio player for ${attachment.filename}`}
-              className="w-full"
-            />
-          ) : (
-            <div className="flex flex-col items-center gap-2 py-6 text-center">
-              {attachment.mediaKind === "document" ? (
-                <FileText className="size-8 text-muted-foreground" aria-hidden="true" />
-              ) : (
-                <Paperclip className="size-8 text-muted-foreground" aria-hidden="true" />
-              )}
-              <div className="space-y-0.5">
-                <p className="text-sm font-medium text-foreground">{attachment.filename}</p>
-                <p className="font-mono text-xs text-muted-foreground">
-                  {[attachment.contentType, formattedSize].filter(Boolean).join(" · ")}
-                </p>
-              </div>
-            </div>
-          )}
-        </div>
-
-        <DialogFooter className="flex-row items-center justify-between gap-3 border-t border-border pt-4 sm:flex-row sm:justify-between">
-          <div className="flex items-center gap-2">
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() => onOpenChange(false)}
-            >
-              Close
-            </Button>
-            {onRemove && !removeDisabled ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={() => {
-                  onRemove(attachment);
-                  onOpenChange(false);
-                }}
-                className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-              >
-                <Trash2 className="size-3.5" />
-                Remove
-              </Button>
-            ) : null}
-          </div>
-
-          <Button asChild size="sm">
-            <a
-              href={attachment.contentPath}
-              download={attachment.filename}
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              <Download className="size-3.5" />
-              Download
-            </a>
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
+export { RecordMediaPreviewDialog } from "./RecordMediaPreviewDialog";
 
 function AttachmentMediaGlyph({
   attachment,
@@ -620,7 +574,7 @@ export function RecordFilesCell({
   const items = getRecordAttachmentItems(record, column);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [dragActive, setDragActive] = useState(false);
-  const [previewItem, setPreviewItem] = useState<RecordHydratedAttachment | null>(null);
+  const [previewIndex, setPreviewIndex] = useState<number | null>(null);
 
   const allowMultiple = column.config?.multiple !== false;
   const acceptAttr = acceptAttributeForFilesColumn(column.config?.accept);
@@ -696,7 +650,7 @@ export function RecordFilesCell({
 
         {items.length > 0 ? (
           <div className="flex flex-wrap items-center gap-2">
-            {items.map((item) => {
+            {items.map((item, idx) => {
               const sizeText = formatRecordByteSize(item.byteSize);
               return (
                 <div
@@ -706,13 +660,15 @@ export function RecordFilesCell({
                   <button
                     type="button"
                     aria-label={`Preview ${item.filename}`}
-                    onClick={() => setPreviewItem(item)}
+                    onClick={() => setPreviewIndex(idx)}
                     className="inline-flex min-w-0 items-center gap-2 text-left"
                   >
                     {item.mediaKind === "image" ? (
                       <img
-                        src={item.contentPath}
+                        src={withArtifactThumbnailSize(item.contentPath, 96) ?? item.contentPath}
                         alt=""
+                        loading="lazy"
+                        decoding="async"
                         className="h-9 w-12 shrink-0 rounded border border-border/60 bg-muted/30 object-cover"
                       />
                     ) : item.mediaKind === "video" ? (
@@ -774,11 +730,13 @@ export function RecordFilesCell({
         ) : null}
 
         <RecordMediaPreviewDialog
-          attachment={previewItem}
-          open={Boolean(previewItem)}
+          attachments={items}
+          initialIndex={previewIndex ?? 0}
+          open={previewIndex !== null && items.length > 0}
           onOpenChange={(nextOpen) => {
-            if (!nextOpen) setPreviewItem(null);
+            if (!nextOpen) setPreviewIndex(null);
           }}
+          contextLabel={column.name}
           onRemove={
             canRemove
               ? (att) => void onRemoveAttachment?.(record, column.key, att.assetId)
@@ -832,7 +790,7 @@ export function RecordFilesCell({
         ) : null
       ) : (
         <>
-          {shown.map((item) => (
+          {shown.map((item, idx) => (
             <span
               key={`${column.id}-${item.assetId}`}
               className="group/chip inline-flex max-w-44 items-center gap-1 rounded border border-border/70 bg-muted/35 px-1.5 py-0.5 text-xs text-foreground transition-colors hover:bg-accent/60"
@@ -842,14 +800,16 @@ export function RecordFilesCell({
                 aria-label={`Preview ${item.filename}`}
                 onClick={(e) => {
                   e.stopPropagation();
-                  setPreviewItem(item);
+                  setPreviewIndex(idx);
                 }}
                 className="inline-flex min-w-0 items-center gap-1.5 text-left"
               >
                 {item.mediaKind === "image" ? (
                   <img
-                    src={item.contentPath}
+                    src={withArtifactThumbnailSize(item.contentPath, 32) ?? item.contentPath}
                     alt=""
+                    loading="lazy"
+                    decoding="async"
                     className="size-4 shrink-0 rounded-xs object-cover"
                   />
                 ) : (
@@ -900,11 +860,13 @@ export function RecordFilesCell({
       )}
 
       <RecordMediaPreviewDialog
-        attachment={previewItem}
-        open={Boolean(previewItem)}
+        attachments={items}
+        initialIndex={previewIndex ?? 0}
+        open={previewIndex !== null && items.length > 0}
         onOpenChange={(nextOpen) => {
-          if (!nextOpen) setPreviewItem(null);
+          if (!nextOpen) setPreviewIndex(null);
         }}
+        contextLabel={column.name}
         onRemove={
           canRemove
             ? (att) => void onRemoveAttachment?.(record, column.key, att.assetId)

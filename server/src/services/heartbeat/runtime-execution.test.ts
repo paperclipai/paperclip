@@ -6,7 +6,7 @@ import { createNativeUsageDelivery } from "../native-runtime/native-usage-delive
 import { flushBudgetEvaluationWork } from "../budgets.js";
 import { NativeSessionCloseUnrecoverableError, type PrpEvent } from "../../vendor/paperclip-runner/index.js";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agents, budgetPolicies, companies, completionContracts, nativeRunResults, costEvents, agentWakeupRequests, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, issueRecoveryActions, issues, executionWorkspaces, nativeRunFinalizations, plugins, runUsageReceipts, statusDecisions, workspaceOperations, type Db } from "@paperclipai/db";
@@ -35,7 +35,7 @@ import { buildNativeExecutionInput } from "../native-runtime/native-execution-in
 import { nativeRuntimeContextFixture } from "../native-runtime/runtime-context.test-fixture.js";
 import { createHeartbeatRunState } from "./run-state.js";
 import { buildEffectiveRunSessionConfigMetadata } from "./workspaces.js";
-import { revokeHeartbeatRunGatewayTokens } from "./run-preparation.js";
+import { buildPaperclipRuntimeMcpServers, revokeHeartbeatRunGatewayTokens } from "./run-preparation.js";
 import { executeHeartbeatRuntime, type HeartbeatRuntimeExecutionInput } from "./runtime-execution.js";
 import { liveNativeFinalizationReserved } from "../native-runtime/live-native-finalization.js";
 import { onNativeWorkspaceFinalizationRelease } from "../native-workspace-finalization-notifications.js";
@@ -619,24 +619,39 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
       pricingProvenance: { source: "rate_card" }, usage: { inputTokens: 1000, outputTokens: 100000 } });
   });
 
-  it.each(["expected", "wrong"])("finalizes a plugin worktree through its owner (branch: %s)", async branch => {
+  it.each(["expected", "renamed", "detached", "pinned-mismatch"] as const)("finalizes a plugin worktree through its owner (branch: %s)", async branch => {
     const { input } = await fixture(true);
     const [workspace] = await db.insert(executionWorkspaces).values({ companyId: input.agent.companyId,
       name: "Plugin worktree", providerType: "plugin", providerRef: "provider:opaque-worktree", cwd: "/workspaces/plugin-only",
-      mode: "isolated_workspace", strategyType: "git_worktree", branchName: "task-branch" }).returning();
+      mode: "isolated_workspace", strategyType: "git_worktree", branchName: "task-branch",
+      ...(branch === "pinned-mismatch" ? { metadata: { workspaceProviderBranchMode: "existing" } } : {}) }).returning();
     input.workspace.persistedExecutionWorkspace = workspace;
     const plan = vi.spyOn(pluginWorkspaces, "resolvePluginWorkspaceFinalization").mockResolvedValue({ kind: "inspect" });
+    const inspectedBranchName = branch === "expected" ? "task-branch"
+      : branch === "renamed" ? "fix/descriptive-branch"
+        : branch === "detached" ? null : "other-branch";
     const inspect = vi.spyOn(pluginWorkspaces, "finalizePluginWorkspace").mockResolvedValue({ kind: "inspection",
-      branchName: branch === "expected" ? "task-branch" : "other-branch", headSha: "a".repeat(40),
+      branchName: inspectedBranchName, headSha: "a".repeat(40),
       hasDirtyTrackedFiles: true, hasUntrackedFiles: false, hasLocalOnlyData: true, isMergedIntoBase: false, remotelyRecoverable: false });
     try {
       const result = executeHeartbeatRuntime(db, input);
-      if (branch === "expected") {
+      if (branch === "expected" || branch === "renamed") {
         await expect(result).resolves.toMatchObject({ dispatched: true });
         expect(await finalizations()).toMatchObject([{ status: "succeeded" }]);
       } else {
         await expect(result).rejects.toThrow("plugin_workspace_branch_mismatch");
-        expect((await finalizations()).some(row => row.status === "succeeded")).toBe(false);
+        expect(await finalizations()).toMatchObject([{
+          status: "failed",
+          stderrExcerpt: "plugin_workspace_branch_mismatch\n",
+          metadata: {
+            pluginWorkspaceFailure: {
+              code: "plugin_workspace_branch_mismatch",
+              expectedBranchName: "task-branch",
+              actualBranchName: inspectedBranchName,
+              pinnedBranch: branch === "pinned-mismatch",
+            },
+          },
+        }]);
       }
       expect(inspect).toHaveBeenCalledWith(db, undefined, expect.objectContaining({ id: workspace.id, providerRef: workspace.providerRef }),
         expect.objectContaining({ agentId: input.agent.id, runId: input.run.id }));
@@ -748,7 +763,10 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     const binding = { pluginId: storage.pluginId, projectId: storage.input.projectId, executionWorkspaceId: workspaceId, projectWorkspaceId: storage.input.projectWorkspaceId, sourceRevision: "revision", workspaceRef: "provider:remote-vm-worktree" };
     const [workspace] = await db.insert(executionWorkspaces).values({ id: workspaceId, companyId: input.agent.companyId, projectId: binding.projectId, projectWorkspaceId: binding.projectWorkspaceId, sourceIssueId: issue.id,
       name: "Remote VM plugin worktree", providerType: runnerTaskOwned ? "adapter_managed" : "plugin", providerRef: runnerTaskOwned ? null : binding.workspaceRef, cwd: runnerTaskOwned ? home : null,
-      mode: "isolated_workspace", strategyType: "git_worktree", branchName: "task-branch", metadata: runnerTaskOwned ? { runnerTaskWorkspaceOwner: { agentId: input.agent.id, pluginId: storage.pluginId } } : { workspaceProvider: binding } }).returning();
+      mode: "isolated_workspace", strategyType: "git_worktree", branchName: "task-branch",
+      metadata: runnerTaskOwned
+        ? { runnerTaskWorkspaceOwner: { agentId: input.agent.id, pluginId: storage.pluginId } }
+        : { workspaceProvider: binding, ...(mode === "plugin-branch-mismatch" ? { workspaceProviderBranchMode: "existing" } : {}) } }).returning();
     input.workspace.persistedExecutionWorkspace = workspace;
     await input.workspace.workspaceOperationRecorder.attachExecutionWorkspaceId(workspace.id);
     const [run] = await db.update(heartbeatRuns).set({ nativeIssueId: issue.id, contextSnapshot: { issueId: issue.id }, costAccountingPending: true,
@@ -839,6 +857,26 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     expect(input.effects.onNativeSessionResumeScheduled).toHaveBeenCalledOnce();
     expect(input.effects.onProviderResourceDisposition).not.toHaveBeenCalledWith("stop_and_retain");
     expect(await finalizations()).toHaveLength(0);
+  });
+
+  it("starts Dot gateway preparation before usage startup finishes and waits for both before dispatch", async () => {
+    const { input } = await fixture(true, "openai_dot");
+    let accountingReadyWhenGatewayStarted: boolean | undefined;
+    let releaseGateway = () => {};
+    vi.mocked(buildPaperclipRuntimeMcpServers).mockImplementationOnce(() => {
+      accountingReadyWhenGatewayStarted = vi.mocked(input.effects.onUsageCaptureReady).mock.calls.length > 0;
+      return new Promise(resolve => { releaseGateway = () => resolve([]); });
+    });
+    const execution = executeHeartbeatRuntime(db, input);
+    try {
+      await vi.waitFor(() => expect(input.effects.onUsageCaptureReady).toHaveBeenCalledOnce());
+      expect(accountingReadyWhenGatewayStarted).toBe(false);
+      expect(executePaperclipNativeSession).not.toHaveBeenCalled();
+    } finally {
+      releaseGateway();
+      await execution;
+    }
+    expect(executePaperclipNativeSession).toHaveBeenCalledOnce();
   });
 
   it("records native restoration inside the workspace finalization operation", async () => {
@@ -992,5 +1030,58 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     vi.mocked(revokeHeartbeatRunGatewayTokens).mockRejectedValueOnce(new Error("gateway unavailable"));
     expect(await executeHeartbeatRuntime(db, input)).toMatchObject({ dispatched: true });
     expectCleanup(input);
+  });
+
+  it.each([false, true] as const)(
+    "forwards context.paperclipCodeModeEnabled (%s) to executePaperclipNativeSession",
+    async (expected) => {
+      const { input } = await fixture(true);
+      input.task.context = expected ? { paperclipCodeModeEnabled: true } : {};
+      vi.mocked(executePaperclipNativeSession).mockResolvedValueOnce({
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+      });
+      await executeHeartbeatRuntime(db, input);
+      expect(vi.mocked(executePaperclipNativeSession)).toHaveBeenLastCalledWith(
+        expect.objectContaining({ codeModeEnabled: expected }),
+      );
+    },
+  );
+
+  it("fails closed with codex_auth_required before entering executePaperclipNativeSession when plugin-task Codex auth.json is missing", async () => {
+    const { input } = await fixture(true);
+    const emptyHome = await mkdtemp(join(tmpdir(), "paperclip-codex-missing-auth-"));
+    try {
+      await mkdir(join(emptyHome, "provider"), { mode: 0o700 });
+      input.runtime.nativeExecution!.provider = { kind: "codex" } as never;
+      input.workspace.executionTarget = {
+        kind: "remote",
+        transport: "sandbox",
+        runnerTask: true,
+        remoteCwd: "/workspace",
+      } as never;
+      input.config.managedAiRuntime = {
+        identity: "grant-rev-1",
+        sessionIdentity: "account-1",
+        home: emptyHome,
+        config: { env: { OPENROUTER_API_KEY: "fixture-openrouter" } },
+        attribution: { provider: "openrouter", method: "api_key" },
+      } as never;
+      vi.mocked(executePaperclipNativeSession).mockClear();
+      const rejection = executeHeartbeatRuntime(db, input);
+      await expect(rejection).rejects.toMatchObject({
+        status: 422,
+        details: { code: "codex_auth_required" },
+      });
+      await rejection.catch((error: Error) => {
+        expect(error.message).not.toContain("/proc/self/fd");
+        expect(error.message).not.toContain(emptyHome);
+        expect(error.message).not.toContain("ENOENT");
+      });
+      expect(executePaperclipNativeSession).not.toHaveBeenCalled();
+    } finally {
+      await rm(emptyHome, { recursive: true, force: true });
+    }
   });
 });

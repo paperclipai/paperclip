@@ -2066,7 +2066,14 @@ mod tests {
         ));
         fs::create_dir_all(&directory).unwrap();
         let shell = fs::canonicalize(directory.join(".")).unwrap().join("sh");
-        fs::copy(fs::canonicalize("/bin/sh").unwrap(), &shell).unwrap();
+        // Copy in a child process so this multi-threaded test binary never
+        // holds a writable FD that sibling `fork()`s could inherit (`ETXTBSY`).
+        let copy_status = Command::new("cp")
+            .arg(fs::canonicalize("/bin/sh").unwrap())
+            .arg(&shell)
+            .status()
+            .unwrap();
+        assert!(copy_status.success(), "cp failed: {copy_status}");
         let program = VerifiedProcessArtifact::in_place_on_trusted_root(
             shell.clone(),
             File::open(&shell).unwrap(),

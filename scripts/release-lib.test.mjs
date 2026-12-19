@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -803,4 +803,61 @@ test("an install that hangs is stopped at the deadline", { skip: !hasTimeoutComm
   const hung = installRetryFixture({ hangSeconds: 120 }).run(3, 1);
   assert.notEqual(hung.status, 0);
   assert.ok(hung.seconds < 20, `a hung install outlived the deadline: ${hung.seconds}s`);
+});
+
+test("wait_for_npm_package_versions recovers even if the caller removed its cwd", () => {
+  const dir = mkdtempSync(join(tmpdir(), "paperclip-deleted-cwd-"));
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  // Real npm (Node.js) throws ENOENT uv_cwd whenever process.cwd() has been deleted.
+  writeExecutable(join(bin, "npm"), `#!/usr/bin/env bash
+node -e 'process.cwd()' || exit 7
+if [ "$1" = "view" ] && [ "$3" = "version" ]; then
+  echo "1.2.3"
+  exit 0
+fi
+exit 1
+`);
+
+  try {
+    const result = spawnSync(
+      "bash",
+      [
+        "-euo",
+        "pipefail",
+        "-c",
+        `source "${repoRoot}/scripts/release-lib.sh"
+gone="$(mktemp -d "${tmpdir()}/paperclip-gone-cwd.XXXXXX")"
+cd "$gone"
+rm -rf "$gone"
+wait_for_npm_package_versions 2 0 $'cli\\tpaperclipai\\t1.2.3'`,
+      ],
+      {
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      },
+    );
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    assert.match(result.stdout, /paperclipai@1\.2\.3 is registry-visible/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("scripts/release.sh leaves publish_dir before removing it and resets cwd before visibility polling", () => {
+  const source = readFileSync(join(repoRoot, "scripts/release.sh"), "utf8");
+  const lines = source.split("\n");
+  const rmIndexes = lines
+    .map((line, index) => ({ line, index }))
+    .filter(({ line }) => line.includes('rm -rf "$publish_dir"'));
+
+  assert.ok(rmIndexes.length >= 2, "expected bundled publish_dir cleanup sites in scripts/release.sh");
+  for (const { index } of rmIndexes) {
+    const previousLine = lines[index - 1]?.trim();
+    assert.equal(
+      previousLine,
+      'cd "$REPO_ROOT"',
+      `expected cd "$REPO_ROOT" immediately before rm -rf "$publish_dir" at line ${index + 1}, found: ${previousLine}`,
+    );
+  }
 });

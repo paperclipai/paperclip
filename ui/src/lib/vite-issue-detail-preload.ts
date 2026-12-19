@@ -1,10 +1,16 @@
 import type { Plugin } from "vite";
 import {
+  EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL,
   EARLY_CHAT_BOOTSTRAP_GLOBAL,
+  EARLY_HEALTH_BOOTSTRAP_GLOBAL,
   EARLY_MINE_BOOTSTRAP_GLOBAL,
+  EARLY_SESSION_BOOTSTRAP_GLOBAL,
   TASK_COLLECTION_PAINTED_EVENT,
 } from "./issue-detail-preload-events";
-import { ORGANIZATION_SCOPED_PARAMS, TASK_VIEW_PARAM } from "./task-views";
+import {
+  MINE_ROUTE_EVALUATION_CONSTANTS,
+  evaluateMineRouteDecision,
+} from "./task-views";
 
 export function preloadIssueDetail(): Plugin {
   return {
@@ -61,28 +67,9 @@ export function preloadIssueDetail(): Plugin {
             if (parts.length === 3 && second === "issues" && ["all", "active", "backlog", "done", "recent"].includes(parts[2])) return "issues_collection";
             return null;
           };
-          const orgScopedParams = ${JSON.stringify(ORGANIZATION_SCOPED_PARAMS)};
-          const minePrefix = (pathname, search) => {
-            const parts = pathname.split("/").filter(Boolean);
-            if (parts.length < 2) return null;
-            const prefix = parts[0];
-            const second = parts[1];
-            if (second === "inbox") {
-              return parts.length === 2 || (parts.length === 3 && parts[2] === "mine") ? prefix : null;
-            }
-            if (parts.length === 2 && (second === "issues" || second === "tasks")) {
-              try {
-                const params = new URLSearchParams(search || "");
-                const view = params.get(${JSON.stringify(TASK_VIEW_PARAM)});
-                if (view === "mine" || view === "inbox") return prefix;
-                if (view !== null) return null;
-                return orgScopedParams.some(param => (params.get(param) ?? "").length > 0) ? null : prefix;
-              } catch {
-                return null;
-              }
-            }
-            return null;
-          };
+          const evaluateMineRoute = ${evaluateMineRouteDecision.toString()};
+          const mineRouteConstants = ${JSON.stringify(MINE_ROUTE_EVALUATION_CONSTANTS)};
+          const minePrefix = (pathname, search) => evaluateMineRoute(pathname, search, undefined, mineRouteConstants).minePrefix;
           const append = href => {
             const link = document.createElement("link");
             link.rel = "modulepreload";
@@ -103,9 +90,26 @@ export function preloadIssueDetail(): Plugin {
             }
             for (const href of kind === "chats" ? ${JSON.stringify(chatDependencies)} : ${JSON.stringify(issueDependencies)}) append(href);
           };
+          const startEarlyShellBootstrap = () => {
+            const startedAt = Date.now();
+            const opts = { credentials: "include", headers: { Accept: "application/json" }, cache: "no-store" };
+            window[${JSON.stringify(EARLY_HEALTH_BOOTSTRAP_GLOBAL)}] = {
+              startedAt,
+              promise: fetch("/api/health", opts)
+                .then(response => response.ok ? response.json() : null)
+                .catch(() => null),
+            };
+            window[${JSON.stringify(EARLY_SESSION_BOOTSTRAP_GLOBAL)}] = {
+              startedAt,
+              promise: fetch("/api/auth/get-session", opts)
+                .then(response => response.ok ? response.json() : null)
+                .catch(() => null),
+            };
+          };
           const currentRoute = detailRoute(location.pathname);
           if (currentRoute) {
             preload(false, currentRoute);
+            startEarlyShellBootstrap();
             // A hard load of a task starts the chat's first-frame data now, in
             // parallel with the app's JavaScript; the page adopts this answer.
             const parts = location.pathname.split("/").filter(Boolean);
@@ -118,9 +122,30 @@ export function preloadIssueDetail(): Plugin {
                   .then(response => response.ok ? response.json() : null)
                   .catch(() => null),
               };
+            } else if (parts.length === 3 && parts[1] === "chats" && parts[0] && parts[2]) {
+              try {
+                const decodedPrefix = decodeURIComponent(parts[0]);
+                const decodedAgentRef = decodeURIComponent(parts[2]);
+                if (decodedPrefix && !decodedPrefix.includes("/") && decodedAgentRef && !decodedAgentRef.includes("/")) {
+                  window[${JSON.stringify(EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL)}] = {
+                    prefix: decodedPrefix.toUpperCase(),
+                    agentRef: decodedAgentRef,
+                    startedAt: Date.now(),
+                    promise: fetch(
+                      "/api/companies/by-prefix/" + encodeURIComponent(decodedPrefix) + "/chats/" + encodeURIComponent(decodedAgentRef) + "/bootstrap",
+                      { credentials: "include", headers: { Accept: "application/json" } },
+                    )
+                      .then(response => response.ok ? response.json() : null)
+                      .catch(() => null),
+                  };
+                }
+              } catch {}
             }
           } else {
             const currentCollection = collectionRoute(location.pathname);
+            if (currentCollection) {
+              startEarlyShellBootstrap();
+            }
             if (currentCollection === "inbox") {
               for (const href of ${JSON.stringify(inboxCollectionDependencies)}) append(href);
             } else if (currentCollection === "issues_collection") {

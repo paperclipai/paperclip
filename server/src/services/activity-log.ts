@@ -2,6 +2,7 @@ import { isDashboardActivity } from "./responsibility-privacy.js";
 import { notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { beginRunPhase } from "./execution-preparation-timing.js";
+import { retryTransientLockContention } from "./transient-lock-contention.js";
 import type { ActivityPublication } from "../types/activity-publication.js";
 export type { ActivityPublication } from "../types/activity-publication.js";
 import { randomUUID } from "node:crypto";
@@ -199,25 +200,56 @@ function resolveActivityApiKeyId(input: LogActivityInput, requestApiKeyId: strin
   return candidate && isUuidLike(candidate) ? candidate : null;
 }
 
-async function prepareActivityRow(
-  db: ActivityDb,
-  input: LogActivityInput,
-  redactor?: ActivityDetailsRedactor,
-  requestApiKeyId: string | null = currentRequestApiKeyId(),
-) {
-  const apiKeyId = resolveActivityApiKeyId(input, requestApiKeyId);
-  const rawDetails = input.authorization
+function buildRawActivityDetails(input: LogActivityInput): Record<string, unknown> | null {
+  return input.authorization
     ? {
         ...input.details,
         permissionDecision: input.authorization,
         ...(input.agentApiKeyId ? { agentApiKeyId: input.agentApiKeyId } : {}),
       }
     : (input.details ?? null);
-  const redactedDetails = redactor
-    ? redactor(rawDetails)
-    : await redactActivityDetails(db, rawDetails);
-  const responsibleUserId = await resolveResponsibleUserIdForActivity(db, input);
-  return { input, apiKeyId, redactedDetails, responsibleUserId };
+}
+
+async function prepareActivityRows(
+  db: ActivityDb,
+  inputs: readonly LogActivityInput[],
+  options?: PersistActivityOptions,
+) {
+  if (inputs.length === 0) return [];
+  const requestApiKeyId = options?.requestApiKeyId === undefined
+    ? currentRequestApiKeyId()
+    : options.requestApiKeyId;
+  const rawDetailsList = inputs.map(buildRawActivityDetails);
+  const needsRedactor = rawDetailsList.some((raw) => raw !== null);
+  const [redactor, responsibleUserIds] = await Promise.all([
+    needsRedactor
+      ? (options?.redactor
+          ? Promise.resolve(options.redactor)
+          : createActivityDetailsRedactor(db))
+      : Promise.resolve<ActivityDetailsRedactor | null>(null),
+    Promise.all(inputs.map((input) => resolveResponsibleUserIdForActivity(db, input))),
+  ]);
+  return inputs.map((input, index) => {
+    const rawDetails = rawDetailsList[index]!;
+    if (rawDetails !== null && !redactor) {
+      throw new Error("Activity details redactor is required for non-null activity details");
+    }
+    return {
+      input,
+      apiKeyId: resolveActivityApiKeyId(input, requestApiKeyId),
+      redactedDetails: rawDetails === null ? null : redactor!(rawDetails),
+      responsibleUserId: responsibleUserIds[index]!,
+    };
+  });
+}
+
+async function prepareActivityRow(
+  db: ActivityDb,
+  input: LogActivityInput,
+  options?: PersistActivityOptions,
+) {
+  const [prepared] = await prepareActivityRows(db, [input], options);
+  return prepared!;
 }
 
 async function notifyIssueActivitySideEffects(runner: Db, input: LogActivityInput) {
@@ -302,18 +334,32 @@ function buildActivityLogRow(
   };
 }
 
+// An activity insert takes foreign-key share locks on the referenced company,
+// agent and run rows. A concurrent writer that holds one of those rows and then
+// asks for another that this insert already share-locked makes Postgres abort
+// one side with a deadlock (40P01). When this module owns the write, the
+// rollback leaves nothing behind, so the write can safely run again. A
+// caller-owned transaction is aborted as a whole, so only its owner can retry.
+async function writeOwnedActivity<T>(
+  db: ActivityDb,
+  needsTransaction: boolean,
+  write: (runner: Db) => Promise<T>,
+): Promise<T> {
+  if (is(db, PgTransaction)) return write(db as unknown as Db);
+  return retryTransientLockContention(() =>
+    needsTransaction
+      ? db.transaction(async (tx) => write(tx as unknown as Db))
+      : write(db as unknown as Db),
+  );
+}
+
 export async function persistActivity(
   db: ActivityDb,
   input: LogActivityInput,
   receipt?: { id: string },
   options?: PersistActivityOptions,
 ) {
-  const prepared = await prepareActivityRow(
-    db,
-    input,
-    options?.redactor,
-    options && "requestApiKeyId" in options ? options.requestApiKeyId ?? null : currentRequestApiKeyId(),
-  );
+  const prepared = await prepareActivityRow(db, input, options);
   const insert = (runner: Pick<Db, "insert">) =>
     runner
       .insert(activityLog)
@@ -325,10 +371,8 @@ export async function persistActivity(
   };
   const [activity] =
     input.entityType === "issue"
-      ? is(db, PgTransaction)
-        ? await insertIssueActivity(db as unknown as Db)
-        : await db.transaction(async (tx) => insertIssueActivity(tx as unknown as Db))
-      : await insert(db);
+      ? await writeOwnedActivity(db, true, insertIssueActivity)
+      : await writeOwnedActivity(db, false, insert);
 
   return {
     activity,
@@ -368,10 +412,7 @@ export async function logActivitiesBatch(
     return single ? [single] : [];
   }
 
-  const redactor = options?.redactor ?? (await createActivityDetailsRedactor(db));
-  const preparedRows = await Promise.all(
-    inputs.map((input) => prepareActivityRow(db, input, redactor, null)),
-  );
+  const preparedRows = await prepareActivityRows(db, inputs, { ...options, requestApiKeyId: null });
 
   const insertBatch = async (runner: Db) => {
     for (const { input } of preparedRows) {
@@ -384,10 +425,7 @@ export async function logActivitiesBatch(
   };
 
   const hasIssueEntity = preparedRows.some(({ input }) => input.entityType === "issue");
-  const insertedActivities =
-    hasIssueEntity && !is(db, PgTransaction)
-      ? await db.transaction(async (tx) => insertBatch(tx as unknown as Db))
-      : await insertBatch(db);
+  const insertedActivities = await writeOwnedActivity(db, hasIssueEntity, insertBatch);
 
   for (const { input, apiKeyId, redactedDetails, responsibleUserId } of preparedRows) {
     const publication = buildActivityPublication(

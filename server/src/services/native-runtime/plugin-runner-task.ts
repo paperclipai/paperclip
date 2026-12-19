@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { environmentTaskOperationSchema, environmentTaskResultSchema, parseEnvironmentTaskResult, type PluginEnvironmentTaskOperation, type PluginEnvironmentTaskResult, type PluginEnvironmentTaskCredential } from "@paperclipai/plugin-sdk";
 import type { RunnerIngressEndpoint } from "@paperclipai/adapter-utils/runner-connectivity";
-import { RUNNER_PRP_PROTOCOL_MIN, RUNNER_PRP_PROTOCOL_MAX, runnerLaunchPreparationDigest, runnerLaunchRunDigest, type RunnerProcessHandle, type RunnerProcessLaunchSpec,
+import { RUNNER_PRP_PROTOCOL_MIN, RUNNER_PRP_PROTOCOL_MAX, acpxProfileSupportsHostParking, runnerHarnessSupportsHostParking, runnerLaunchPreparationDigest, runnerLaunchRunDigest, type AcpxHostParkingProfileInput, type RunnerProcessHandle, type RunnerProcessLaunchSpec,
   type DurablePrpControlPlane, type RunnerExecutionDriver, type RunnerReleaseResumeOutcome, type RunnerLaunchPreparer, type DurableRecoveryIdentity, type PrpEvent,
 } from "../../vendor/paperclip-runner/index.js";
 import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
@@ -101,15 +101,28 @@ export async function verifyPluginRunnerTaskReattachment(
   }
 }
 
+export function pluginRunnerHarnessSupportsReleaseResume(
+  harness: string,
+  acpxProfile?: AcpxHostParkingProfileInput | null,
+): boolean {
+  if (acpxProfile !== undefined) {
+    return acpxProfileSupportsHostParking(harness, acpxProfile);
+  }
+  return runnerHarnessSupportsHostParking(harness);
+}
+
 /** Adapts a lease-bound task provider to the existing native process owner.
  * No provider pid is treated as a local pid. Only executionStopped settles it.
  */
+const DEFAULT_STATUS_POLL_BACKOFF_MS = [50, 100, 200, 350, 500] as const;
+
 export function createPluginRunnerTaskOwner(input: {
   executionContext?: NativeExecutionContext;
   taskId: string;
   task: (operation: unknown, options?: { expectedTaskId?: string }) => Promise<unknown>;
   projectIds: readonly string[];
   harness: string;
+  acpxProfile?: AcpxHostParkingProfileInput | null;
   projectAuthCheckVersion?: 1;
   resumeFrom?: string;
   priorIdentity?: DurableRecoveryIdentity;
@@ -142,7 +155,9 @@ export function createPluginRunnerTaskOwner(input: {
 }) {
   const taskId = input.taskId;
   if (!taskId) throw new Error("Plugin Runner physical task unavailable");
-  const pollMs = input.pollMs ?? 500;
+  const explicitPollMs = input.pollMs;
+  const pollDelayMs = (attempt: number) =>
+    explicitPollMs ?? DEFAULT_STATUS_POLL_BACKOFF_MS[Math.min(attempt, DEFAULT_STATUS_POLL_BACKOFF_MS.length - 1)]!;
   let registrationGeneration = 0;
   let registeredAuthority: DurablePrpControlPlane | null = null;
   let relaunchProgress: "none" | "sent" | "refused" = "none";
@@ -242,16 +257,22 @@ export function createPluginRunnerTaskOwner(input: {
       throw new Error("Update the environment plugin to support the GitHub credential broker v1");
     }
     const preparationDigest = input.launchDigestVersion === 1 ? runnerLaunchPreparationDigest(requirements) : undefined;
-    const result = await call(environmentTaskOperationSchema.parse({ kind: "prepare", requirements,
-      ...(preparationDigest ? { preparationDigest, runDigest: runnerLaunchRunDigest(preparationDigest, requirements) } : {}),
-      ...(input.githubBroker ? { githubBroker: input.githubBroker } : {}),
-      projectIds: [...input.projectIds], ...(recovery ? { recovery } : {}),
-      ...(input.resumeFrom && (!authorityRunId || !launchIdentity || launchIdentity.runId === authorityRunId)
-        ? { resumeFrom: input.resumeFrom } : {}),
-      ...(input.accountIdentity ? { accountIdentity: input.accountIdentity } : {}),
-      ...(launched && preparedIdentity && requirements.identity.runId !== preparedIdentity.runId
-        ? { priorIdentity: preparedIdentity } : {}),
-    }));
+    let result: PluginEnvironmentTaskResult;
+    try {
+      result = await call(environmentTaskOperationSchema.parse({ kind: "prepare", requirements,
+        ...(preparationDigest ? { preparationDigest, runDigest: runnerLaunchRunDigest(preparationDigest, requirements) } : {}),
+        ...(input.githubBroker ? { githubBroker: input.githubBroker } : {}),
+        projectIds: [...input.projectIds], ...(recovery ? { recovery } : {}),
+        ...(input.resumeFrom && (!authorityRunId || !launchIdentity || launchIdentity.runId === authorityRunId)
+          ? { resumeFrom: input.resumeFrom } : {}),
+        ...(input.accountIdentity ? { accountIdentity: input.accountIdentity } : {}),
+        ...(launched && preparedIdentity && requirements.identity.runId !== preparedIdentity.runId
+          ? { priorIdentity: preparedIdentity } : {}),
+      }));
+    } catch (error) {
+      if (released || stopRequested) throw new Error("Plugin Runner preparation cancelled");
+      throw error;
+    }
     if (released || stopRequested) throw new Error("Plugin Runner preparation cancelled");
     if (result.kind !== "prepared") throw new Error("Plugin Runner preparation unavailable");
     if (input.projectAuthCheckVersion !== 1) throw new Error("Plugin Runner managed project authentication validation unavailable");
@@ -285,21 +306,23 @@ export function createPluginRunnerTaskOwner(input: {
     return stoppedState;
   };
   const readStatus = async (deadline = Date.now() + 15_000) => {
+    let attempt = 0;
     for (;;) {
       const state = await probeStatusOnce();
       if (state) return state;
       if (Date.now() >= deadline) throw new Error("Plugin Runner status unavailable; reconcile the saved task");
-      await delay(pollMs);
+      await delay(pollDelayMs(attempt++));
     }
   };
   const pollUntilStopped = async (deadline: number, shouldContinue = () => true) => {
     let observedStatus = Boolean(stoppedState);
+    let attempt = 0;
     while (!stoppedState && shouldContinue()) {
       const state = await probeStatusOnce(shouldContinue);
       if (state) observedStatus = true;
       if (state?.executionStopped === true) return { stopped: true, observedStatus };
       if (!shouldContinue() || Date.now() >= deadline) break;
-      await delay(pollMs);
+      await delay(pollDelayMs(attempt++));
     }
     return { stopped: Boolean(stoppedState), observedStatus };
   };
@@ -449,6 +472,7 @@ export function createPluginRunnerTaskOwner(input: {
         confirmStopped(1, error);
         return;
       }
+      let pollAttempt = 0;
       while (child.exitCode === null) {
         if (detached) return;
         if (stopRequested) { await stopAndConfirm(); return; }
@@ -459,7 +483,8 @@ export function createPluginRunnerTaskOwner(input: {
           return;
         }
         if (state.executionStopped === true) return;
-        await delay(pollMs);
+        const waitMs = pollDelayMs(pollAttempt++);
+        await delay(waitMs);
       }
     })().catch(error => {
       if (stoppedState) return;
@@ -476,6 +501,7 @@ export function createPluginRunnerTaskOwner(input: {
     let registrationReleased = false;
     let outbound: ReturnType<typeof connectRunnerPrpIngress> | null = null;
     let activation: Promise<void> | null = null;
+    let prefetchedEndpoint: Promise<RunnerIngressEndpoint> | null = null;
     let quiesceExitProbe: Promise<void> | null = null;
     const endpoint = async (): Promise<RunnerIngressEndpoint> => {
       const result = await call({ kind: "connection" });
@@ -485,6 +511,11 @@ export function createPluginRunnerTaskOwner(input: {
     return {
       connection: { mode: "external" as const },
       startupFailureCode: "runner_ingress_unavailable" as const,
+      prefetchEndpoint: () => {
+        if (registrationReleased || signal?.aborted || prefetchedEndpoint) return;
+        prefetchedEndpoint = endpoint();
+        void prefetchedEndpoint.catch(() => undefined);
+      },
       activate: () => {
         activation = (async () => {
           if (input.adoptIdentity) {
@@ -503,10 +534,11 @@ export function createPluginRunnerTaskOwner(input: {
             }
           } else await running;
           if (registrationReleased || signal?.aborted) throw new Error("Plugin Runner startup cancelled");
-          const ingress = await endpoint();
+          const pendingEndpoint = prefetchedEndpoint;
+          prefetchedEndpoint = null;
+          const ingress = await (pendingEndpoint ? pendingEndpoint.catch(() => endpoint()) : endpoint());
           if (registrationReleased || signal?.aborted) throw new Error("Plugin Runner startup cancelled");
-          await activeOutbound?.close();
-          if (registrationReleased || signal?.aborted) throw new Error("Plugin Runner startup cancelled");
+          const previousClose = activeOutbound ? activeOutbound.close() : null;
           let authenticatedOnce = false;
           let reconnectStatusCheckInFlight = false;
           const canRecord = () => !released && !registrationReleased && !detached && generation === registrationGeneration;
@@ -526,7 +558,12 @@ export function createPluginRunnerTaskOwner(input: {
           });
           activeOutbound = outbound;
           void outbound.failure?.catch(rejectFailure);
-          await outbound.ready;
+          const [readyResult, closeResult] = await Promise.allSettled([
+            outbound.ready,
+            previousClose ?? Promise.resolve(),
+          ]);
+          if (readyResult.status === "rejected") throw readyResult.reason;
+          if (closeResult.status === "rejected") throw closeResult.reason;
         })();
         void activation.catch(() => undefined);
       },
@@ -563,6 +600,7 @@ export function createPluginRunnerTaskOwner(input: {
       },
       release: async (reason?: "detach") => {
         registrationReleased = true;
+        prefetchedEndpoint = null;
         if (generation === registrationGeneration) released = true;
         if (reason === "detach") { released = true; detached = true; }
         // Closing WSS does not retire the provider process or release its lease.
@@ -580,9 +618,14 @@ export function createPluginRunnerTaskOwner(input: {
     },
     signal: async () => { stopRequested = true; await stopAndConfirm(); return true; },
   };
+  const supportsReleaseResume = () =>
+    input.releaseResumeVersion === 1 &&
+    input.warmTaskVersion === 1 &&
+    Boolean(input.accountIdentity) &&
+    pluginRunnerHarnessSupportsReleaseResume(input.harness, input.acpxProfile);
   const driver: RunnerExecutionDriver = {
     get releaseResume() {
-      if (input.releaseResumeVersion !== 1 || input.warmTaskVersion !== 1 || !input.accountIdentity) return undefined;
+      if (!supportsReleaseResume()) return undefined;
       return {
         releasedSource: input.releasedSource,
         releasedSourceRunner: input.releasedSourceRunner,
@@ -653,7 +696,7 @@ export function createPluginRunnerTaskOwner(input: {
   };
   const requireReleaseResume = () => {
     if (released || stopRequested || detached) throw new Error("Plugin Runner lifecycle operation cancelled");
-    if (input.releaseResumeVersion !== 1 || input.warmTaskVersion !== 1 || !input.accountIdentity) {
+    if (!supportsReleaseResume()) {
       throw new Error("Plugin Runner release/resume unavailable");
     }
   };

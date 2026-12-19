@@ -1,6 +1,7 @@
 import { logger } from "../middleware/logger.js";
 import {
   cloudTenantPrimaryCompanyId,
+  cloudTenantServerCallHeaders,
   getCloudStackContext,
   type CloudInstanceEnv,
 } from "./cloud-instance.js";
@@ -55,8 +56,8 @@ export async function notifyCloudOfPrimaryCompanyLifecycleChange(
   const env = options.env ?? process.env;
   if (!isCloudPinnedPrimaryCompany(companyId, env)) return;
   const context = getCloudStackContext(env);
-  const token = env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN?.trim();
-  if (!context?.stackId || !context.cloudOrigin || !token) return;
+  const callHeaders = cloudTenantServerCallHeaders(env);
+  if (!context?.stackId || !context.cloudOrigin || !callHeaders) return;
 
   const fetchImpl = options.fetchImpl ?? fetch;
   // Unreferenced timers: this detached retry loop must never hold the
@@ -75,8 +76,10 @@ export async function notifyCloudOfPrimaryCompanyLifecycleChange(
     try {
       const response = await fetchImpl(url, {
         method: "POST",
+        // Never carry the server credentials to a redirect target.
+        redirect: "error",
         headers: {
-          authorization: `Bearer ${token}`,
+          ...callHeaders,
           "x-paperclip-cloud-stack-id": context.stackId,
         },
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),

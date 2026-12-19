@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import {
   activityLog,
   agentApiKeys,
@@ -515,6 +515,73 @@ describeEmbeddedPostgres("logActivity attribution stamping", () => {
       });
     }
   });
+
+  // PAPERCLIP-BACKEND-AT lost the deadlock in the issue activity transaction
+  // that this module opens. PAPERCLIP-BACKEND-B7 lost it in the single
+  // autocommit insert used for other activity (agent.updated on another agent).
+  it.each([
+    { label: "issue activity in its own transaction", entity: "issue" as const },
+    { label: "agent activity as one autocommit insert", entity: "agent" as const },
+  ])("retries self-owned $label that loses a deadlock instead of failing it", async ({ entity }) => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
+    const targetAgentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Deadlock", issuePrefix: `D${companyId.slice(0, 6)}` });
+    await db.insert(agents).values([
+      { id: agentId, companyId, name: "Writer", adapterType: "process", status: "running", permissions: {} },
+      { id: targetAgentId, companyId, name: "Target", adapterType: "process", status: "idle", permissions: {} },
+    ]);
+    await db.insert(issues).values({ id: issueId, companyId, title: "Target", status: "in_progress" });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running",
+      invocationSource: "assignment", triggerDetail: "system", contextSnapshot: {} });
+
+    // The activity insert takes foreign-key share locks on the company, agent
+    // and run rows in turn. The competitor holds the run row and then asks for
+    // the agent row, which the insert already share-locked, so Postgres aborts
+    // one side with 40P01. The competitor's longer deadlock_timeout makes the
+    // activity write the deterministic loser, as in the production events.
+    let runLocked!: () => void, activityBlocked!: () => void;
+    const runLock = new Promise<void>(resolve => { runLocked = resolve; });
+    const blocked = new Promise<void>(resolve => { activityBlocked = resolve; });
+    const competitor = db.transaction(async tx => {
+      await tx.execute(sql`set local deadlock_timeout = '30s'`);
+      await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("update");
+      runLocked();
+      await blocked;
+      await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)).for("update");
+    });
+    await runLock;
+
+    const entityId = entity === "issue" ? issueId : targetAgentId;
+    const publications: ActivityPublication[] = [];
+    const write = logActivity(db, activityInput(entity === "issue"
+      ? { companyId, actorId: agentId, agentId, runId, action: "issue.comment_added", entityId,
+        details: { commentId: "comment-1" } }
+      : { companyId, actorId: agentId, agentId, runId, action: "agent.updated", entityType: "agent", entityId,
+        details: { changedTopLevelKeys: ["adapterConfig"] } }), publications);
+    const settled = write.then(() => null, (error: unknown) => error);
+    try {
+      await vi.waitFor(async () => {
+        const [waiting] = await db.execute<{ count: number }>(sql`
+          select count(*)::int as count from pg_stat_activity
+          where datname = current_database() and wait_event_type = 'Lock'
+            and query ilike 'insert into "activity_log"%'`);
+        expect(waiting?.count).toBe(1);
+      }, { timeout: 10_000, interval: 25 });
+    } finally {
+      // Release the competitor even when the wait check fails, so no
+      // transaction keeps its row locks into later tests.
+      activityBlocked();
+      await Promise.allSettled([competitor, settled]);
+    }
+    await competitor;
+
+    expect(await settled).toBeNull();
+    const saved = await write;
+    const rows = await db.select({ id: activityLog.id, runId: activityLog.runId })
+      .from(activityLog).where(eq(activityLog.entityId, entityId));
+    expect(rows).toEqual([{ id: saved!.id, runId }]);
+    expect(publications).toHaveLength(1);
+  }, 30_000);
 
   it("persists multi-row batches via logActivitiesBatch with redaction, attribution, and mcpEvents notifications", async () => {
     const companyId = randomUUID();

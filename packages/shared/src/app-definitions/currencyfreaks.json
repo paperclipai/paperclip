@@ -1,0 +1,86 @@
+{
+  "schemaVersion": 1,
+  "slug": "currencyfreaks",
+  "name": "CurrencyFreaks",
+  "description": "Retrieve live fiat and crypto FX exchange rates, convert amounts across currency pairs, and list supported currencies via CurrencyFreaks API.",
+  "categories": [
+    "data",
+    "analytics"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/currencyfreaks.png"
+  },
+  "urlPatterns": [
+    "https://currencyfreaks.com/*",
+    "https://billing.currencyfreaks.com/*",
+    "https://api.currencyfreaks.com/*"
+  ],
+  "docsUrl": "https://currencyfreaks.com/documentation.html",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://currencyfreaks.com/documentation.html",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "currencyfreaks_get_latest_rates",
+      "currencyfreaks_convert_currency",
+      "currencyfreaks_list_supported_currencies",
+      "currencyfreaks_list_currency_symbols"
+    ],
+    "write": [],
+    "destructive": []
+  },
+  "agentInstructions": {
+    "id": "currencyfreaks-default-v1",
+    "version": 1,
+    "title": "Tell agents to use CurrencyFreaks",
+    "text": "Use CurrencyFreaks to fetch live fiat and crypto exchange rates, convert amounts between currency pairs, and look up supported currency codes and names. Use currencyfreaks_get_latest_rates for spot FX tables, currencyfreaks_convert_currency for exact conversions (including cross-currency pairs on all plans), and currencyfreaks_list_supported_currencies or currencyfreaks_list_currency_symbols to verify currency codes. This connector is strictly read-only; share only the non-secret currency codes, amounts, and exchange rates needed for the user's request, and report any 401/404/429 errors cleanly without retrying blindly."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect CurrencyFreaks with your API key from the CurrencyFreaks dashboard.",
+      "defaults": {
+        "serverUrl": "https://api.currencyfreaks.com"
+      },
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "CurrencyFreaks API key",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "placeholder": "Paste your CurrencyFreaks API key",
+          "helperMd": "Copy your API key from https://billing.currencyfreaks.com/."
+        }
+      ],
+      "guidanceMd": "Copy your API key from the **CurrencyFreaks dashboard** (`billing.currencyfreaks.com`) and paste it here. Paperclip stores the key in the vault, sends it as the `apikey` query parameter on `/v2.0/rates/*` without forwarding `Authorization`, and exposes 4 read-only FX tools defaulted to Allowed.",
+      "consoleLinks": {
+        "console": "https://billing.currencyfreaks.com/",
+        "docs": "https://currencyfreaks.com/documentation.html"
+      },
+      "riskTier": "S2",
+      "recommendedDefaults": {
+        "access": "all_agents",
+        "askFirstRiskLevels": []
+      },
+      "capabilityProfile": {
+        "key": "read",
+        "label": "Read only",
+        "description": "Retrieve latest FX rates, convert currency pairs, and list supported currencies from CurrencyFreaks."
+      }
+    }
+  ]
+}
