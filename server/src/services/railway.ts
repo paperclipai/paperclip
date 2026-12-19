@@ -98,12 +98,11 @@ export const RAILWAY_TOOLS = Object.entries(schema).map(([operation, validator])
 }));
 
 export function railwayRisk(name: string): "read" | "write" | "destructive" {
-  if (name === RAILWAY_HOSTED_LOG_TOOL) return "read";
   name = normalizeRailwayToolName(name);
   if (isRailwayToolBlocked(name)) return "destructive";
   const operation = name.slice(RAILWAY_TOOL_PREFIX.length) as Operation;
   if (name.startsWith(RAILWAY_TOOL_PREFIX) && operation in schema) return reads.has(operation) ? "read" : "destructive";
-  if (["whoami", "list-projects", "list-services", "list-feature-flags", "get-feature-flag"].includes(name)) return "read";
+  if (["whoami", "list-projects", "list-services", "list-feature-flags", "get-feature-flag", RAILWAY_HOSTED_LOG_TOOL].includes(name)) return "read";
   if (["redeploy", "accept-deploy", "railway-agent", "delete-feature-flag"].includes(name)) return "destructive";
   return "write";
 }
