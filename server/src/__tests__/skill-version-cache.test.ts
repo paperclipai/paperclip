@@ -298,16 +298,20 @@ describePostgres("immutable skill version cache", () => {
     return action!;
   }
 
-  it("evicts and deletes a skill whose only pin is a blocked failed run that nothing will resume", async () => {
+  it.each([
+    { status: "failed", recoveryState: "blocked", failureCode: "native_continuation_requires_reconciliation" },
+    { status: "cancelled", recoveryState: null, failureCode: "native_retry_cancelled" },
+    { status: "succeeded", recoveryState: null, failureCode: "native_finalization_retry_exhausted", closedTask: true },
+  ])("evicts and deletes a skill whose only pin is a $status run that nothing will resume (closed task: $closedTask)", async ({ status, recoveryState, failureCode, closedTask }) => {
     const f = await fixture();
     await f.resolve(f.versions[0]!.id);
     await touchSkillVersionCache(f.companyId, f.skillId, f.versions[0]!.id, Date.now() - 7_200_000);
     const run = await activeRun(f.companyId, { skillVersions: { [f.key]: f.versions[0]!.id } });
-    const [issue] = await db.insert(issues).values({ companyId: f.companyId, title: "Failed journey" }).returning();
+    const [issue] = await db.insert(issues).values({ companyId: f.companyId, title: "Failed journey", status: closedTask ? "done" : "todo" }).returning();
     await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issue!.id, nativePhase: "terminal_failure",
-      status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
+      status, finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
     await db.insert(nativeRunFinalizations).values({ companyId: f.companyId, issueId: issue!.id, runId: run.id,
-      phase: "terminal_failure", recoveryState: "blocked", failureCode: "native_continuation_requires_reconciliation" });
+      phase: "terminal_failure", recoveryState, failureCode });
     const action = await resumeAction(f.companyId, issue!.id, run.id);
     await expect(companySkillService(db).deleteSkill(f.companyId, f.skillId)).rejects.toThrow("active or recovering run");
     await db.update(issueRecoveryActions).set({ status: "resolved", wakePolicy: null }).where(eq(issueRecoveryActions.id, action.id));
@@ -319,10 +323,19 @@ describePostgres("immutable skill version cache", () => {
     await expect(companySkillService(db).deleteSkill(f.companyId, f.skillId)).rejects.toThrow("active or recovering run");
     expect((await sweepSkillVersionCache(db, { companyId: f.companyId })).skipped.protected_version).toBe(1);
     await db.update(nativeRunFinalizations).set({ leaseOwner: null }).where(eq(nativeRunFinalizations.runId, run.id));
+    if (closedTask) {
+      // An open task keeps the pins. So does a retryable failure, which is claimed again after a reopen.
+      await db.update(issues).set({ status: "todo" }).where(eq(issues.id, issue!.id));
+      await expect(companySkillService(db).deleteSkill(f.companyId, f.skillId)).rejects.toThrow("active or recovering run");
+      await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, issue!.id));
+      await db.update(nativeRunFinalizations).set({ phase: "retryable_failure" }).where(eq(nativeRunFinalizations.runId, run.id));
+      await expect(companySkillService(db).deleteSkill(f.companyId, f.skillId)).rejects.toThrow("active or recovering run");
+      await db.update(nativeRunFinalizations).set({ phase: "terminal_failure" }).where(eq(nativeRunFinalizations.runId, run.id));
+    }
     expect((await sweepSkillVersionCache(db, { companyId: f.companyId })).evicted).toBe(1);
     await expect(companySkillService(db).deleteSkill(f.companyId, f.skillId)).resolves.toMatchObject({ id: f.skillId });
     expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0])
-      .toMatchObject({ phase: "terminal_failure", recoveryState: "blocked" });
+      .toMatchObject({ phase: "terminal_failure", recoveryState });
   });
 
   it.each([false, true])("protects unknown legacy versions without changing unresolved recovery (bundled skill: %s)", async bundled => {
