@@ -268,6 +268,19 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "marketstack",
   "lovable",
   "greptile",
+  "gamma",
+  "tinyfish",
+  "vidiq",
+  "replit",
+  "descript",
+  "creative-claw",
+  "magicpath",
+  "suno",
+  "adspirer",
+  "adobe-creative-cloud",
+  "hightouch",
+  "activecampaign",
+  "supermetrics",
 ]);
 
 export const CONNECTABLE_APP_DEFINITIONS = APP_DEFINITIONS.filter((app) =>
