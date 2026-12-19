@@ -763,7 +763,10 @@ async function emitTaskInterruptionFailures(params: {
     const run = facts.run;
     const runStatus = HEARTBEAT_RUN_STATUSES.find(status => status === run?.status);
     const changedAt = taskInterruptionChangedAt(facts);
+    // Runs cancelled because issue dependencies are blocked are expected cancellations,
+    // not failed attempts. The task will be woken when blockers resolve.
     if (presentation?.responsibility === "system" && presentation.state === "failed" && run && run.agentId && runStatus
+        && run.errorCode !== "issue_dependencies_blocked"
         && (changedAt === null || changedAt > now - TASK_INTERRUPTION_REPORT_WINDOW_MS)) {
       return [{ issueId: issue.id, run, runStatus, intentId: presentation.intentId }];
     }
