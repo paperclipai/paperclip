@@ -2387,6 +2387,56 @@ describe("environment routes", () => {
     expect(persisted.runnerIdleTimeoutMs).toBe(180_000);
   });
 
+  it("preserves host-owned sandbox timeouts when a config patch is plugin-normalized", async () => {
+    const environment = {
+      ...createEnvironment(),
+      id: "env-sandbox-fake-plugin",
+      name: "Managed Sandbox",
+      driver: "sandbox" as const,
+      config: {
+        provider: "fake-plugin",
+        image: "fake:test",
+        timeoutMs: 600_000,
+        bridgeRequestTimeoutMs: "630000",
+        reuseLease: false,
+      },
+    };
+    mockEnvironmentService.getById.mockResolvedValue(environment);
+    mockEnvironmentService.update.mockResolvedValue(environment);
+    mockValidatePluginSandboxProviderConfig.mockImplementation(
+      async ({ provider, config }) => {
+        const { timeoutMs, bridgeRequestTimeoutMs, ...driverConfig } = config as Record<string, unknown>;
+        void timeoutMs;
+        void bridgeRequestTimeoutMs;
+        return {
+          normalizedConfig: driverConfig,
+          pluginId: `plugin-${provider}`,
+          pluginKey: `plugin.${provider}`,
+          driver: {
+            driverKey: provider,
+            kind: "sandbox_provider",
+            displayName: provider,
+            configSchema: { type: "object" },
+          },
+        };
+      },
+    );
+    const app = createApp(localBoardActor(), { pluginWorkerManager: {} });
+
+    const res = await request(app)
+      .patch("/api/environments/env-sandbox-fake-plugin")
+      .send({ config: { reuseLease: true } });
+
+    expect(res.status).toBe(200);
+    expect(mockEnvironmentService.update.mock.calls[0][1].config).toMatchObject({
+      provider: "fake-plugin",
+      image: "fake:test",
+      timeoutMs: 600_000,
+      bridgeRequestTimeoutMs: 630_000,
+      reuseLease: true,
+    });
+  });
+
   it("creates a schema-driven sandbox environment with secret-ref fields persisted as secrets", async () => {
     const environment = {
       ...createEnvironment(),
