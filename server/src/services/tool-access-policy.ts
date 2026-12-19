@@ -2,7 +2,7 @@ import type { ConnectionManagementContext } from "./connection-management.js";
 import { createHash } from "node:crypto";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import type { ToolApprovalClaim } from "./tool-approval-execution.js";
-import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -2208,8 +2208,16 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       binding: typeof toolProfileBindings.$inferSelect;
       profile: typeof toolProfiles.$inferSelect;
     };
-    const bindingsKey = `profile-bindings-with-profiles:${ctx.companyId}`;
+    const bindingsKey = `profile-bindings-with-profiles:${ctx.companyId}\0${ctx.agentId ?? "\x01"}\0${ctx.projectId ?? "\x01"}\0${ctx.routineId ?? "\x01"}\0${ctx.issueId ?? "\x01"}\0${ctx.gatewayId ?? "\x01"}`;
     const cachedBindings = cacheState?.resolved.get(bindingsKey) as BindingWithProfile[] | undefined;
+    const targetConditions = [
+      and(eq(toolProfileBindings.targetType, "company"), eq(toolProfileBindings.targetId, ctx.companyId)),
+      ...(ctx.agentId ? [and(eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, ctx.agentId))] : []),
+      ...(ctx.projectId ? [and(eq(toolProfileBindings.targetType, "project"), eq(toolProfileBindings.targetId, ctx.projectId))] : []),
+      ...(ctx.routineId ? [and(eq(toolProfileBindings.targetType, "routine"), eq(toolProfileBindings.targetId, ctx.routineId))] : []),
+      ...(ctx.issueId ? [and(eq(toolProfileBindings.targetType, "issue"), eq(toolProfileBindings.targetId, ctx.issueId))] : []),
+      ...(ctx.gatewayId ? [and(eq(toolProfileBindings.targetType, "gateway"), eq(toolProfileBindings.targetId, ctx.gatewayId))] : []),
+    ];
     const gatewayId = ctx.gatewayId;
     const gatewayKey = gatewayId ? `gateway-profile-mode:${ctx.companyId}:${gatewayId}` : null;
     const cachedGateway = gatewayKey
@@ -2229,7 +2237,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
                   eq(toolProfiles.companyId, toolProfileBindings.companyId),
                 ),
               )
-              .where(eq(toolProfileBindings.companyId, ctx.companyId))),
+              .where(and(
+                eq(toolProfileBindings.companyId, ctx.companyId),
+                or(...targetConditions),
+              ))),
       !gatewayId
         ? Promise.resolve<Array<{ defaultProfileMode: string | null }>>([])
         : cachedGateway !== undefined

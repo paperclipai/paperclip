@@ -23,15 +23,17 @@ export async function slackAuthorizationRevision(
   userId: string,
   scope?: { issueId?: string | null; projectId?: string | null; gatewayId?: string | null },
 ) {
+  const encodeScopeField = (key: "issueId" | "projectId" | "gatewayId") =>
+    scope && key in scope ? [true, scope[key] ?? null] : [false, null];
   const scopeKey = JSON.stringify([
     companyId,
     endpointId,
     connectionId,
     agentId,
     userId,
-    scope && "issueId" in scope ? (scope.issueId ?? null) : undefined,
-    scope && "projectId" in scope ? (scope.projectId ?? null) : undefined,
-    scope && "gatewayId" in scope ? (scope.gatewayId ?? null) : undefined,
+    encodeScopeField("issueId"),
+    encodeScopeField("projectId"),
+    encodeScopeField("gatewayId"),
   ]);
   return memoizeSlackPreparationRevision(db, { companyId, agentId }, scopeKey, async () => {
     const bindingConditions = [

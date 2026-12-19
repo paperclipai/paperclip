@@ -534,6 +534,17 @@ describe.skipIf(!support.supported)("connectors.slack.resolve query budget and p
         );
         expect(rev2).toBe(rev1);
         expect(recorded.statements.filter((s) => s.includes("hash_record_extended"))).toHaveLength(1);
+        const revNullGw = await slackAuthorizationRevision(
+          recorded.db,
+          f.company.id,
+          f.endpoints[0]!.endpoint.id,
+          f.endpoints[0]!.connection.id,
+          f.agent.id,
+          f.userId,
+          { ...issueScope, gatewayId: null },
+        );
+        expect(revNullGw).not.toBe(rev1);
+        expect(recorded.statements.filter((s) => s.includes("hash_record_extended"))).toHaveLength(2);
         invalidateSlackPreparationAuthority(recorded.db, binding);
         const rev3 = await slackAuthorizationRevision(
           recorded.db,
@@ -545,7 +556,7 @@ describe.skipIf(!support.supported)("connectors.slack.resolve query budget and p
           issueScope,
         );
         expect(rev3).toBe(rev1);
-        expect(recorded.statements.filter((s) => s.includes("hash_record_extended"))).toHaveLength(2);
+        expect(recorded.statements.filter((s) => s.includes("hash_record_extended"))).toHaveLength(3);
       });
 
       const [otherAgent] = await db
