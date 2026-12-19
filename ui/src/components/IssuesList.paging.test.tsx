@@ -104,3 +104,18 @@ it.each([
   expect(titles()).toContain("Later supplied task");
   expect(api.listCompact).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("waits for the final page before declaring a filtered list empty with streamlined=%s", async streamlined => {
+  settings.streamlined = streamlined;
+  localStorage.setItem("provided-pages:company-1", JSON.stringify({ viewMode: "list", groupBy: "none", nestingEnabled: false, statuses: ["blocked"] }));
+  listProps = { hasMoreIssues: true, isLoadingMoreIssues: true };
+  const initial = { ...tasks[0]!, status: "done" as const };
+  await render([initial]);
+  expect(container.textContent).toContain("Loading more tasks");
+  expect(container.textContent).not.toContain("No tasks match");
+  listProps = {};
+  await render([initial, { ...tasks[1]!, status: "blocked" }]);
+  expect(titles()).toEqual([tasks[1]!.title]);
+  await render([initial]);
+  expect(container.textContent).toContain("No tasks match");
+});

@@ -11,6 +11,7 @@ import { queryKeys } from "../lib/queryKeys";
 import { cn, relativeTime } from "../lib/utils";
 import { Clock3 } from "lucide-react";
 import { StatusGlyph } from "./StatusGlyph";
+import { QueryView } from "./QueryView";
 import { RunChatSurface } from "./RunChatSurface";
 import { useLiveRunTranscripts } from "./transcript/useLiveRunTranscripts";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
@@ -101,7 +102,7 @@ export function ActiveAgentsPanel({
     enabled: active,
     leaderOnly: true,
   });
-  const { data: liveRuns, dataUpdatedAt: liveRunsUpdatedAt } = useQuery({
+  const liveRunsQuery = useQuery({
     queryKey: liveRunsQueryKey,
     queryFn: () =>
       heartbeatsApi.liveRunsForCompany(companyId, {
@@ -112,6 +113,7 @@ export function ActiveAgentsPanel({
     enabled: active && sharedLiveRuns.enabled,
     staleTime: 5_000,
   });
+  const { data: liveRuns, dataUpdatedAt: liveRunsUpdatedAt } = liveRunsQuery;
   usePublishSharedQueryData(sharedLiveRuns, liveRuns, liveRunsUpdatedAt);
 
   const runs = liveRuns ?? EMPTY_RUNS;
@@ -194,9 +196,13 @@ export function ActiveAgentsPanel({
         {title}
       </h3>
       {runs.length === 0 ? (
-        <div className="rounded-xl border border-border p-4">
-          <p className="text-sm text-muted-foreground">{emptyMessage}</p>
-        </div>
+        <QueryView query={liveRunsQuery} action="load recent agent runs">
+          {() => (
+            <div className="rounded-xl border border-border p-4">
+              <p className="text-sm text-muted-foreground">{emptyMessage}</p>
+            </div>
+          )}
+        </QueryView>
       ) : (
         <div className={cn("grid grid-cols-1 items-start gap-2 sm:grid-cols-2 sm:gap-4 xl:grid-cols-4", gridClassName)}>
           {visibleRuns.map((run) => {
