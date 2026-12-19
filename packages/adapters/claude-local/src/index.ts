@@ -94,7 +94,8 @@ ACP fields (only when engine="acp"):
 - stalledToolTimeoutSec (number, optional, default 1800): end the turn as failed ("acpx_tool_stalled") when a pending tool call gets no ACP update for this many seconds; 0 disables it. The default stays at least 15 minutes above MCP_TOOL_TIMEOUT and BASH_MAX_TIMEOUT_MS
 
 Operational fields:
-- timeoutSec (number, optional): run timeout in seconds
+- timeoutSec (number, optional): absolute run timeout in seconds. 0/unset does NOT mean unlimited for CLI runs: a 5400s (90 min) safety ceiling applies
+- outputInactivityTimeoutMs (number | null, optional): idle timeout for CLI runs, in addition to (never instead of) the absolute ceiling. Resets on child stdout/stderr or, on Linux, CPU/IO/child-process activity. Defaults to 1800000 (30 min) when unset or non-positive; null disables it. On fire: SIGTERM, 5s grace, SIGKILL, errorCode "claude_output_inactivity_monitor"
 - graceSec (number, optional): SIGTERM grace period in seconds
 
 Notes:
