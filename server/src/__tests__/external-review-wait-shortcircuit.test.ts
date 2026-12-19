@@ -1,7 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  agents,
   chatConversations,
   chatDeliveries,
   chatEndpointResources,
@@ -9,9 +10,11 @@ import {
   chatExternalPrincipals,
   chatGitHubReviews,
   chatMessageLinks,
+  companies,
   createDb,
   heartbeatRuns,
   issueComments,
+  issueRecoveryActions,
   issues,
   runIdentityContexts,
   statusDecisions,
@@ -23,6 +26,7 @@ import { defaultGitHubReviewPolicy } from "@paperclipai/shared";
 import { seedBoundChatAuthorization } from "./helpers/bound-chat-authorization.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { seedGitHubReviewWait } from "./helpers/github-review-wait.js";
+import { loadSharedAttentionLivenessFacts } from "../services/issue-review-attention-queries.js";
 import { listExternalReviewWaits } from "../services/native-runtime/external-review-wait.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -362,5 +366,87 @@ describePostgres("external review wait GitHub inheritance short-circuit", () => 
     expect(serializedParams).toContain(ghPublished.run.id);
     expect(serializedParams).toContain(ghRevoked.run.id);
     expect(serializedParams).toContain(fallbackRunId);
+  });
+
+  it("avoids detoasting heartbeat_runs.context_snapshot in loadSharedAttentionLivenessFacts when no active agent-owned recovery actions exist", async () => {
+    const companyId = randomUUID();
+    const workerId = randomUUID();
+    const issueId = randomUUID();
+    const recoveryActionId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Toast Guard Co", issuePrefix: `TG${companyId.slice(0, 4).toUpperCase()}` });
+    await db.insert(agents).values({ id: workerId, companyId, name: "Worker", role: "engineer", status: "idle", adapterType: "process" });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      identifier: `TG-${companyId.slice(0, 4)}-1`,
+      title: "Live run issue",
+      status: "in_review",
+      assigneeAgentId: workerId,
+    });
+
+    const runCount = 50;
+    const runIds = Array.from({ length: runCount }, () => randomUUID());
+    await db.insert(heartbeatRuns).values(
+      runIds.map((id) => ({
+        id,
+        companyId,
+        agentId: workerId,
+        scopeKind: "issue" as const,
+        nativeIssueId: issueId,
+        status: "running" as const,
+        contextSnapshot: { issueId, recoveryActionId, padding: randomBytes(24_576).toString("hex") },
+      })),
+    );
+
+    const [toastMeta] = await db.$client<{ toastBytes: string }[]>`
+      SELECT pg_relation_size(reltoastrelid)::text AS "toastBytes"
+      FROM pg_class
+      WHERE relname = 'heartbeat_runs'
+    `;
+    expect(Number(toastMeta?.toastBytes ?? 0)).toBeGreaterThan(0);
+
+    const measureRootBuffers = async (queryText: string, params: unknown[]) => {
+      const explainRows = (await db.$client.unsafe(
+        `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${queryText}`,
+        params as never[],
+      )) as Array<{ "QUERY PLAN": Array<{ Plan: { "Shared Hit Blocks"?: number; "Shared Read Blocks"?: number } }> }>;
+      const plan = explainRows[0]!["QUERY PLAN"][0]!.Plan;
+      return (plan["Shared Hit Blocks"] ?? 0) + (plan["Shared Read Blocks"] ?? 0);
+    };
+
+    const withoutCapture = await withCapturedSql(() =>
+      loadSharedAttentionLivenessFacts(db, companyId, { loadActiveChatEndpoints: false, loadReviewFacts: false }),
+    );
+    expect(withoutCapture.result.activeRuns).toHaveLength(runCount);
+    expect(withoutCapture.result.activeRuns.every((row) => row.issueId === issueId && row.recoveryActionId === null)).toBe(true);
+    const sharedQuery = withoutCapture.queries.find((q) => q.sql.includes("_shared_live_runs as materialized"))!;
+    expect(sharedQuery).toBeTruthy();
+
+    const buffersWithoutActiveRecovery = await measureRootBuffers(sharedQuery.sql, sharedQuery.params);
+    expect(buffersWithoutActiveRecovery).toBeLessThan(120);
+
+    await db.insert(issueRecoveryActions).values({
+      id: recoveryActionId,
+      companyId,
+      sourceIssueId: issueId,
+      kind: "agent_action",
+      status: "active",
+      ownerType: "agent",
+      ownerAgentId: workerId,
+      cause: "workspace_restore",
+      fingerprint: `tg:${recoveryActionId}`,
+      evidence: {},
+      nextAction: "Resume run",
+    });
+
+    const withRecovery = await loadSharedAttentionLivenessFacts(db, companyId, {
+      loadActiveChatEndpoints: false,
+      loadReviewFacts: false,
+    });
+    expect(withRecovery.activeRuns).toHaveLength(runCount);
+    expect(withRecovery.activeRuns.every((row) => row.issueId === issueId && row.recoveryActionId === recoveryActionId)).toBe(true);
+
+    const buffersWithActiveRecovery = await measureRootBuffers(sharedQuery.sql, sharedQuery.params);
+    expect(buffersWithActiveRecovery - buffersWithoutActiveRecovery).toBeGreaterThanOrEqual(150);
   });
 });
