@@ -56,6 +56,12 @@ orphan recovery.
 pnpm exec vitest run server/src/services/heartbeat/agent-status.test.ts server/src/__tests__/heartbeat-agent-status-recovery.test.ts
 ```
 
+The server can settle a recovery hold for a run that it cancelled before
+dispatch during reassignment. It checks the cancellation receipt, retained
+execution evidence, and the retry predecessor. Earlier rows need the matching
+server cancellation event. The server keeps the recovery audit and lets the
+current assignee continue through normal task admission.
+
 ## Queued run dispatch order
 
 When an agent is at its concurrency limit, each freed slot starts the next

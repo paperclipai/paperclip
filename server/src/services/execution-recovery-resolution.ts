@@ -1,3 +1,8 @@
+import { queuedReassignmentHoldPredicate } from "./pre-dispatch-execution-evidence.js";
+import { LEGACY_RECOVERY_CAUSE } from "./legacy-execution-recovery.js";
+import { parseObject } from "../adapters/utils.js";
+import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
+import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { settleOperatorContainedNativeOwner } from "./native-runtime/native-failed-run-owner-release.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
@@ -851,6 +856,26 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
     .limit(limit);
 }
 
+export function resolvedQueuedReassignmentDispositions(db: Db, limit: number) {
+  return db.select({ action: issueRecoveryActions }).from(issueRecoveryActions)
+    .innerJoin(heartbeatRuns, and(
+      eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
+      eq(heartbeatRuns.id, canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}->>'runId'`)),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueRecoveryActions.sourceIssueId}::text`,
+    )).where(and(
+      not(conversationRecoveryActionPredicate()!),
+      sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
+      sql`${issueRecoveryActions.status} = 'resolved'`,
+      sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
+      sql`${heartbeatRuns.status} = 'cancelled'`,
+      sql`${heartbeatRuns.runtimeMode} = 'legacy'`,
+      sql`${heartbeatRuns.errorCode} = 'issue_reassigned'`,
+      isNull(heartbeatRuns.processStartedAt),
+      freshContinuationCheckDue(new Date()),
+      queuedReassignmentHoldPredicate(),
+    )).orderBy(asc(issueRecoveryActions.id)).limit(limit);
+}
+
 export function obsoleteExecutionConversationHold() {
   return and(
     conversationRecoveryActionPredicate(),
@@ -909,7 +934,12 @@ export async function settleUnrecoverableExecutions(
   });
   // Filter eligibility before applying the batch limit. A queue of sessions
   // awaiting replacement must not starve settled incidents behind it.
-  const candidates = await unresolvedExecutionDispositions(db, 25);
+  const limit = 25;
+  const [active, reassigned] = await Promise.all([
+    unresolvedExecutionDispositions(db, limit),
+    resolvedQueuedReassignmentDispositions(db, Math.floor(limit / 2)),
+  ]);
+  const candidates = [...active.slice(0, limit - reassigned.length), ...reassigned];
   for (const { action: candidate } of candidates) {
     const runId = candidate.evidence.runId;
     if (typeof runId !== "string") continue;
@@ -960,13 +990,42 @@ export async function settleUnrecoverableExecutions(
           !run ||
           !action ||
           action.evidence.runId !== runId ||
-          !["active", "escalated"].includes(action.status) ||
+          (!["active", "escalated"].includes(action.status) &&
+            !(action.status === "resolved" && action.cause === LEGACY_RECOVERY_CAUSE &&
+              parseObject(action.evidence.automaticRecovery).replay === "blocked")) ||
           (run.nativeIssueId ?? run.contextSnapshot?.issueId) !== task.id ||
           !["failed", "timed_out", "interrupted", "cancelled"].includes(
             run.status,
           )
         )
           return;
+        if (run.errorCode === "issue_reassigned") {
+          const [verified] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+            .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.id, run.id)))
+            .where(and(eq(issueRecoveryActions.id, action.id), queuedReassignmentHoldPredicate()));
+          if (verified && (["active", "escalated"].includes(action.status)
+            || (action.status === "resolved" && parseObject(action.evidence.automaticRecovery).replay === "blocked"))) {
+            await notifyDeferredWakesForIssue(tx, { companyId: task.companyId, issueId: task.id });
+            await notifyIssueRecovery(tx, { companyId: task.companyId, issueId: task.id });
+            await notifyNativeStatusReassessment(tx, { companyId: task.companyId, issueId: task.id });
+            await tx.update(issueRecoveryActions).set({
+              status: "resolved", outcome: "false_positive", resolvedAt: now, updatedAt: now,
+              resolutionNote: "The queued run was cancelled before it started. No action was performed.",
+              nextAction: "The current assignee can continue through the normal task queue.",
+              wakePolicy: null, monitorPolicy: null,
+              evidence: { ...action.evidence, executionAssessment: { kind: "never_started", reason: "queued_reassignment_without_execution" },
+                automaticRecovery: { ...parseObject(action.evidence.automaticRecovery), runId: run.id,
+                  policy: "preserve_without_replay_v1", replay: "not_applicable_never_started",
+                  actionOutcome: "not_performed" } },
+            }).where(eq(issueRecoveryActions.id, action.id));
+            await persistActivity(tx as unknown as Db, { companyId: task.companyId, actorType: "system",
+              actorId: "execution-recovery", entityType: "issue", entityId: task.id, runId: run.id,
+              action: "issue.execution_recovery_settled",
+              details: { recoveryActionId: action.id, outcome: "not_performed", replayAuthorized: false } });
+            return;
+          }
+        }
+        if (action.status === "resolved") return;
         if (!EXECUTION_RECONCILIATION_CAUSES.includes(action.cause as (typeof EXECUTION_RECONCILIATION_CAUSES)[number])) {
           const resumeHold = run.runtimeMode === "native" && run.nativePhase === "terminal_failure"
             && coordinator?.phase === "terminal_failure" && !coordinator.leaseOwner && !coordinator.resultId

@@ -24,7 +24,8 @@ import { canonicalExecutionUuid } from "./execution-identity.js";
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, getTableColumns, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
-import { executionStartedEventPredicate, isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
+import { executionStartedEventPredicate, isPreDispatchResourceWait, queuedReassignmentNeverStartedPredicate,
+  QUEUED_REASSIGNMENT_OUTCOME } from "./pre-dispatch-execution-evidence.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
@@ -115,9 +116,15 @@ export function legacyExecutionNeedsReconciliation(
  * The synchronous classifier stays conservative for callers without a DB proof. */
 export async function legacyExecutionNeedsReconciliationWithEvidence(db: Db, run: Run): Promise<boolean> {
   if (await isInterruptedNativePreparation(db, run)) return false;
-  return await hasUnrestoredRemoteWorkspace(db, run) ||
-    (legacyExecutionNeedsReconciliation(run) && !(await isPreDispatchReviewWaitVerified(db, run))
-      && !(await isPreDispatchExecutionWaitVerified(db, run)));
+  if (await hasUnrestoredRemoteWorkspace(db, run)) return true;
+  if (run.errorCode === "issue_reassigned") {
+    const [verified] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), queuedReassignmentNeverStartedPredicate(),
+    )).limit(1);
+    if (verified) return false;
+  }
+  return legacyExecutionNeedsReconciliation(run) && !(await isPreDispatchReviewWaitVerified(db, run))
+    && !(await isPreDispatchExecutionWaitVerified(db, run));
 }
 
 async function findRecordedLegacyDecision(db: Db, run: Run, taskId: string, resultJson: Run["resultJson"]) {
@@ -249,6 +256,14 @@ export async function terminalizeLegacyExecution(input: {
       )
       .returning();
     if (!updated) return null;
+    if (!input.recordRestoreFailureOnly && updated.errorCode === "issue_reassigned"
+        && ["queued", "scheduled_retry"].includes(current.status)) {
+      const [verified] = await tx.update(heartbeatRuns).set({
+        resultJson: { ...updated.resultJson, preDispatchReassignment: QUEUED_REASSIGNMENT_OUTCOME },
+      }).where(and(eq(heartbeatRuns.companyId, updated.companyId), eq(heartbeatRuns.id, updated.id),
+        queuedReassignmentNeverStartedPredicate(false))).returning();
+      if (verified) updated = verified;
+    }
     // A graceful shutdown that stopped setup before adapter admission did no
     // provider work: certify it here, under the run lock, so the process-loss
     // retry resumes it instead of parking it for reconciliation.
