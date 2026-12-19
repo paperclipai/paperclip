@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { LOCKFILES } from "../lockfile-trust.mjs";
 
-const workflow = readFileSync(new URL("../../workflows/refresh-lockfile.yml", import.meta.url), "utf8");
+const workflow = readFileSync(new URL("../../retired-workflows/refresh-lockfile.yml", import.meta.url), "utf8");
 const stepNames = [...workflow.matchAll(/^      - name: (.+)$/gm)].map((match) => match[1]);
 const step = (name) => {
   const body = workflow.split(`      - name: ${name}\n`)[1]?.split("      - name:")[0];

@@ -6,7 +6,7 @@ import { computeBuildInputsDigest } from "../packages/paperclip-runner/scripts/b
 
 export function macRuntimeInputsDigest(root) {
   const hash = createHash("sha256").update(computeBuildInputsDigest(root).digest);
-  for (const file of [".github/workflows/macos-runner-runtime.yml", "scripts/macos-runner-runtime.mjs", "scripts/macos-runner-runtime-cache.mjs"]) {
+  for (const file of [".github/retired-workflows/macos-runner-runtime.yml", "scripts/macos-runner-runtime.mjs", "scripts/macos-runner-runtime-cache.mjs"]) {
     hash.update(`\0${file}\0`).update(readFileSync(resolve(root, file)));
   }
   return `sha256:${hash.digest("hex")}`;

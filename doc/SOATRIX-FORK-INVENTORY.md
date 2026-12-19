@@ -120,8 +120,12 @@ remove its entries here in the same commit and say why in the PR.
 ### Known divergences kept on purpose
 - `headless-e2e-sdk-cli.test.ts`: the fork's split of the CLI scenario is kept;
   upstream made an equivalent split.
-- `scripts/application-node-policy.mjs` omits the retired `docker.yml` and
-  `docker-merge-group.yml`.
+- `scripts/application-node-policy.mjs` omits the retired `docker.yml`,
+  `docker-merge-group.yml` and `macos-runner-runtime.yml`.
+- CI runs on Linux only: macOS, Windows and arm64 checks plus upstream-only
+  merge-queue, benchmark, lockfile-bot and agent-image workflows are retired
+  (see `.github/retired-workflows/README.md`). `runner-image.yml` builds only
+  linux/amd64 on pull requests.
 
 ## Guarded test files
 

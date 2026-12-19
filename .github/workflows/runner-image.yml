@@ -224,14 +224,13 @@ jobs:
     if: needs.identity.outputs.lock == 'current' && (github.event_name != 'push' || (github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && needs.identity.outputs.exists != 'true'))
     strategy:
       fail-fast: false
+      # Soatrix: production runs linux/amd64 only (EasyPanel/Docker), so the
+      # PR check builds that leg alone. Upstream also built linux/arm64 here.
       matrix:
         include:
           - platform: linux/amd64
             runner: ubuntu-latest
             arch: amd64
-          - platform: linux/arm64
-            runner: ubuntu-24.04-arm
-            arch: arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     permissions:

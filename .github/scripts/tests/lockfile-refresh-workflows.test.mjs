@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 const workflows = [
-  '.github/workflows/refresh-lockfile.yml',
+  '.github/retired-workflows/refresh-lockfile.yml',
   '.github/workflows/pr-trusted.yml',
   '.github/retired-workflows/docker.yml',
 ];
