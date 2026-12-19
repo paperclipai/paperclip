@@ -337,4 +337,50 @@ describe("Daytona session fallback poll pacing and client reuse", () => {
       restoreCtx();
     }
   });
+
+  it("detects a quiet command exiting just before commandDeadline while snapshot reads are backed off", async () => {
+    vi.useFakeTimers();
+    let exitCode: number | undefined = undefined;
+    const process = {
+      createSession: vi.fn().mockResolvedValue(undefined),
+      executeSessionCommand: vi.fn().mockResolvedValue({ cmdId: "cmd-near-deadline" }),
+      getSessionCommand: vi.fn(async () => ({ exitCode })),
+      getSessionCommandLogs: vi.fn(
+        async (
+          _session: string,
+          _command: string,
+          stdout?: (chunk: string) => void,
+        ) => {
+          if (stdout) {
+            throw new Error("stream unavailable");
+          }
+          return { stdout: exitCode === 0 ? "quiet\nfinal\n" : "quiet\n", stderr: "" };
+        },
+      ),
+    };
+    getSandbox.mockResolvedValue({ id: "sb-near-deadline", state: "started", process });
+
+    const pending = plugin.definition.onEnvironmentExecute!({
+      driverKey: "daytona",
+      companyId: "comp-1",
+      environmentId: "env-1",
+      config: { apiKey: "key-1", timeoutMs: 30_000 },
+      lease: { providerLeaseId: "sb-near-deadline" },
+      command: "quiet-then-exit",
+      args: [],
+      commandTimeoutMs: 12_000,
+    });
+
+    // Advance 10.5s so log snapshot polling has already backed off past 1s.
+    await vi.advanceTimersByTimeAsync(10_500);
+    // Process exits at 10.5s with only 1.5s remaining before commandDeadline.
+    exitCode = 0;
+    await vi.advanceTimersByTimeAsync(1_100);
+    const result = await pending;
+    expect(result).toMatchObject({
+      exitCode: 0,
+      timedOut: false,
+      stdout: "quiet\nfinal\n",
+    });
+  });
 });

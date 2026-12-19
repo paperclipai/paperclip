@@ -738,22 +738,14 @@ function endForcedStopEpisode(key: string): void {
 function claimForcedStop(key: string, now: number): boolean {
   const previous = forcedSandboxStops.get(key);
   if (previous && (previous.pending || now - previous.issuedAt < FORCED_STOP_COOLDOWN_MS)) return false;
+  forcedSandboxStops.delete(key);
   if (forcedSandboxStops.size >= MAX_FORCED_SANDBOX_STOPS) {
     for (const [candidateKey, candidate] of forcedSandboxStops) {
       if (candidate.pending === null && now - candidate.issuedAt >= FORCED_STOP_COOLDOWN_MS) {
         forcedSandboxStops.delete(candidateKey);
       }
     }
-    if (forcedSandboxStops.size >= MAX_FORCED_SANDBOX_STOPS) {
-      for (const [candidateKey, candidate] of forcedSandboxStops) {
-        if (candidate.pending === null) {
-          forcedSandboxStops.delete(candidateKey);
-          break;
-        }
-      }
-    }
   }
-  forcedSandboxStops.delete(key);
   forcedSandboxStops.set(key, { issuedAt: now, pending: null });
   return true;
 }
@@ -1728,39 +1720,29 @@ type SandboxLeaseAdmissionOptions = {
   traceLeaseWait?: boolean;
 };
 
-const MAX_SANDBOX_LEASE_ADMISSION_STATES = 2048;
-
 const sandboxHandleLeaseAdmissionStates = (() => {
-  const states = new Map<string, boolean>();
+  // Store only explicitly closed lease keys so open leases consume zero memory
+  // and closed leases can never be silently evicted back to open.
+  const closedKeys = new Set<string>();
 
   function key(scope: SandboxScope): string {
     return sandboxHandleCacheKey(scope);
   }
 
-  function setState(cacheKey: string, closed: boolean): void {
-    if (states.has(cacheKey)) {
-      states.delete(cacheKey);
-    } else if (states.size >= MAX_SANDBOX_LEASE_ADMISSION_STATES) {
-      const oldestKey = states.keys().next().value;
-      if (oldestKey !== undefined) states.delete(oldestKey);
-    }
-    states.set(cacheKey, closed);
-  }
-
   function open(scope: SandboxScope): void {
-    setState(key(scope), false);
+    closedKeys.delete(key(scope));
   }
 
   function close(scope: SandboxScope): void {
-    setState(key(scope), true);
+    closedKeys.add(key(scope));
   }
 
   function isClosed(scope: SandboxScope): boolean {
-    return states.get(key(scope)) === true;
+    return closedKeys.has(key(scope));
   }
 
   function reset(): void {
-    states.clear();
+    closedKeys.clear();
   }
 
   return { open, close, isClosed, reset };
@@ -2050,8 +2032,6 @@ const sandboxHandleWritableDirs = (() => {
 // because a restarted sandbox loses its session shell, so the next exec must
 // open a fresh session. The store is process-memory only; it holds an id string,
 // never a handle, a credential, or a command.
-const MAX_SANDBOX_SESSION_STORE_ENTRIES = 512;
-
 const sandboxHandleSessionStore = (() => {
   const idByKey = new Map<string, string>();
   // In-flight session creates, keyed the same way as `idByKey`. A create records
@@ -2060,24 +2040,11 @@ const sandboxHandleSessionStore = (() => {
   const pendingByKey = new Map<string, Promise<string>>();
 
   function get(scope: SandboxScope): string | undefined {
-    const key = sandboxHandleCacheKey(scope);
-    const id = idByKey.get(key);
-    if (id !== undefined) {
-      idByKey.delete(key);
-      idByKey.set(key, id);
-    }
-    return id;
+    return idByKey.get(sandboxHandleCacheKey(scope));
   }
 
   function set(scope: SandboxScope, sessionId: string): void {
-    const key = sandboxHandleCacheKey(scope);
-    if (idByKey.has(key)) {
-      idByKey.delete(key);
-    } else if (idByKey.size >= MAX_SANDBOX_SESSION_STORE_ENTRIES) {
-      const oldestKey = idByKey.keys().next().value;
-      if (oldestKey !== undefined) idByKey.delete(oldestKey);
-    }
-    idByKey.set(key, sessionId);
+    idByKey.set(sandboxHandleCacheKey(scope), sessionId);
   }
 
   function clear(scope: SandboxScope): void {
@@ -2344,13 +2311,12 @@ async function executeOneShot(
   }
 }
 
-// Fallback reads full log snapshots as well as status. Start at 1s while
-// output is actively arriving and adaptively back off up to 5s during quiet
-// periods so long-running commands do not download full multi-MB logs every
-// second when idle.
+// Fallback polls status every 1s so exit detection stays prompt, while full
+// log snapshot reads adaptively back off up to every 5th poll (5s) during quiet
+// periods and reset to every poll (1s) as soon as new output arrives.
 const SESSION_LOG_POLL_INTERVAL_MS = 1000;
-const SESSION_LOG_POLL_MAX_INTERVAL_MS = 5000;
-const SESSION_LOG_POLL_BACKOFF_AFTER_UNCHANGED_POLLS = 6;
+const SESSION_LOG_SNAPSHOT_MAX_STRIDE = 5;
+const SESSION_LOG_SNAPSHOT_BACKOFF_AFTER_UNCHANGED = 6;
 const SESSION_INITIAL_STATUS_TIMEOUT_MS = 500;
 // A socket can stay open after it stops delivering output. Switch to saved
 // logs after this much silence; silence never proves that the command exited.
@@ -2639,6 +2605,31 @@ async function observeSessionCommand<T>(timeoutMs: number, action: () => Promise
   }
 }
 
+// Isolate SDK follow-socket callbacks in their own tiny lexical scope so that
+// calling `detach()` makes the outer `runSessionLogStream` scope (`buffer`,
+// `sandbox`, `commandDeadline`) completely unreachable from an abandoned
+// Daytona SDK WebSocket in V8.
+function createDetachableLogReceiver(
+  receiver: (stream: "stdout" | "stderr", chunk: string) => void,
+): {
+  onStdout: (chunk: string) => void;
+  onStderr: (chunk: string) => void;
+  detach: () => void;
+} {
+  let current: ((stream: "stdout" | "stderr", chunk: string) => void) | null = receiver;
+  return {
+    onStdout: (chunk: string) => {
+      current?.("stdout", chunk);
+    },
+    onStderr: (chunk: string) => {
+      current?.("stderr", chunk);
+    },
+    detach: () => {
+      current = null;
+    },
+  };
+}
+
 // Stream stdout and stderr of one session command from the callback log form.
 // The stream buffer drops a replayed prefix by byte offset on a reconnect.
 // Rejected streams and clean closes use bounded reconnects, then polling.
@@ -2664,17 +2655,12 @@ async function runSessionLogStream(
       clearTimeout(idleTimer);
       idleTimer = setTimeout(signalIdle, SESSION_LOG_STREAM_IDLE_MS);
     };
-    const receive = (stream: "stdout" | "stderr", chunk: string) => {
+    const logReceiver = createDetachableLogReceiver((stream, chunk) => {
       if (!acceptingOutput || commandDeadline?.expired() || !chunk) return;
       armIdleTimer();
       if (stream === "stdout") buffer.onStdout(chunk);
       else buffer.onStderr(chunk);
-    };
-    // Indirect through a nullable reference so that when this stream is
-    // abandoned (idle, early exit, or deadline), the SDK's uncancelable
-    // WebSocket listeners retain zero references to `buffer`, `sandbox`, or
-    // `commandDeadline`.
-    let activeReceive: ((stream: "stdout" | "stderr", chunk: string) => void) | null = receive;
+    });
     try {
       armIdleTimer();
       const observed = await withinCommandDeadline(commandDeadline, () => {
@@ -2682,8 +2668,8 @@ async function runSessionLogStream(
           idleActivity.track(() => sandbox.process.getSessionCommandLogs(
             sessionId,
             commandId,
-            (chunk) => activeReceive?.("stdout", chunk),
-            (chunk) => activeReceive?.("stderr", chunk),
+            logReceiver.onStdout,
+            logReceiver.onStderr,
           )).then(() => "closed" as const),
           idle,
         ]), async () => {
@@ -2708,10 +2694,10 @@ async function runSessionLogStream(
       // The command can still be running after a log transport failure.
     } finally {
       // The SDK exposes no cancellation handle for this socket. Session
-      // teardown owns closing it; late data cannot change a settled execution,
-      // and nulling `activeReceive` allows GC of `buffer` once execute settles.
+      // teardown owns closing it; detaching the isolated receiver drops the
+      // only reference to `buffer`, `sandbox`, and `commandDeadline`.
       acceptingOutput = false;
-      activeReceive = null;
+      logReceiver.detach();
       exitObservation?.stop();
       clearTimeout(idleTimer);
     }
@@ -2882,48 +2868,54 @@ async function executeInSession(
         throw error;
       }
     };
-    let unchangedPolls = 0;
-    let pollIntervalMs = SESSION_LOG_POLL_INTERVAL_MS;
+    let unchangedSnapshots = 0;
+    let snapshotStride = 1;
+    let pollsUntilNextSnapshot = 0;
     while (true) {
       const status = await observe(() => sandbox.process.getSessionCommand(sessionId, commandId));
       if (typeof status.exitCode === "number") confirmedExitCode = status.exitCode;
-      const bytesBefore = streamResult.buffer.totalBytes;
-      const logs = await observe(() => sandbox.process.getSessionCommandLogs(sessionId, commandId));
-      streamResult.buffer.resetConnectionCursors();
-      streamResult.buffer.onStdout(logs.stdout ?? "");
-      streamResult.buffer.onStderr(logs.stderr ?? "");
-      if (confirmedExitCode !== null) {
-        streamResult.buffer.finish();
-        const durationMs = timingNow() - execStart;
-        return {
-          exitCode: confirmedExitCode,
-          timedOut: false,
-          stdout: streamResult.buffer.stdout,
-          stderr: streamResult.buffer.stderr,
-          metadata: { durationMs },
-        };
-      }
-      if (streamResult.buffer.totalBytes > bytesBefore) {
-        unchangedPolls = 0;
-        pollIntervalMs = SESSION_LOG_POLL_INTERVAL_MS;
-      } else {
-        unchangedPolls += 1;
-        if (unchangedPolls >= SESSION_LOG_POLL_BACKOFF_AFTER_UNCHANGED_POLLS) {
-          pollIntervalMs = Math.min(SESSION_LOG_POLL_MAX_INTERVAL_MS, pollIntervalMs * 2);
+      if (confirmedExitCode !== null || pollsUntilNextSnapshot <= 0) {
+        const bytesBefore = streamResult.buffer.totalBytes;
+        const logs = await observe(() => sandbox.process.getSessionCommandLogs(sessionId, commandId));
+        streamResult.buffer.resetConnectionCursors();
+        streamResult.buffer.onStdout(logs.stdout ?? "");
+        streamResult.buffer.onStderr(logs.stderr ?? "");
+        if (confirmedExitCode !== null) {
+          streamResult.buffer.finish();
+          const durationMs = timingNow() - execStart;
+          return {
+            exitCode: confirmedExitCode,
+            timedOut: false,
+            stdout: streamResult.buffer.stdout,
+            stderr: streamResult.buffer.stderr,
+            metadata: { durationMs },
+          };
         }
+        if (streamResult.buffer.totalBytes > bytesBefore) {
+          unchangedSnapshots = 0;
+          snapshotStride = 1;
+        } else {
+          unchangedSnapshots += 1;
+          if (unchangedSnapshots >= SESSION_LOG_SNAPSHOT_BACKOFF_AFTER_UNCHANGED) {
+            snapshotStride = Math.min(SESSION_LOG_SNAPSHOT_MAX_STRIDE, snapshotStride * 2);
+          }
+        }
+        pollsUntilNextSnapshot = snapshotStride - 1;
+      } else {
+        pollsUntilNextSnapshot -= 1;
       }
-      // Full log snapshots are heavier than a status read. Start at 1s while
-      // output is actively arriving and adaptively back off up to 5s when
-      // consecutive snapshots are unchanged. Failed-stream fallback retains
-      // its original deadline when no explicit commandDeadline overrides it;
-      // when commandDeadline is active, never clamp to deadlineMs - Date.now()
+      // Keep status/exit polling at 1s so quiet commands exiting near
+      // commandDeadline are detected promptly, while full log snapshots back
+      // off up to every 5s when unchanged. Failed-stream fallback retains its
+      // original deadline when no explicit commandDeadline overrides it; when
+      // commandDeadline is active, never clamp to deadlineMs - Date.now()
       // because observe() uses commandDeadline rather than deadlineMs and a
       // negative delta would spin at 0ms until commandDeadline expires.
       await sleepWithinCommandDeadline(
         commandDeadline,
         streamResult.pollUntilExit || commandDeadline
-          ? pollIntervalMs
-          : Math.max(0, Math.min(pollIntervalMs, deadlineMs - Date.now())),
+          ? SESSION_LOG_POLL_INTERVAL_MS
+          : Math.max(0, Math.min(SESSION_LOG_POLL_INTERVAL_MS, deadlineMs - Date.now())),
       );
     }
   } catch (error) {
