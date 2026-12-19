@@ -40,6 +40,9 @@ is being prepared. A legacy link without a version must reconcile before it
 can run. Changes to supporting files and executable bits count as changes
 even when `SKILL.md` is unchanged. A confirmed deletion under an accessible
 parent removes an unused link or marks it unavailable while it is referenced.
+Cleanup confirms absence before taking cache locks. If a reader or publisher
+is busy, or the installation changed during the check, cleanup defers to
+the next scan.
 
 A successful scan that confirms removal retires unpinned delivery. Existing
 pins keep their exact contents subject to Paperclip access checks. A failed
