@@ -88,6 +88,7 @@ async function callRuntimeConnectionTool(
 
 const companyIdOptional = z.string().guid().optional().nullable();
 const agentIdOptional = z.string().guid().optional().nullable();
+const runIdOptional = z.string().guid().optional().nullable();
 const issueIdSchema = z.string().min(1);
 const projectIdSchema = z.string().min(1);
 const goalIdSchema = z.string().guid();
@@ -128,24 +129,29 @@ const upsertDocumentToolSchema = z.object({
   body: z.string().max(524288),
   changeSummary: z.string().trim().max(500).nullable().optional(),
   baseRevisionId: z.string().guid().nullable().optional(),
+  runId: runIdOptional,
 });
 
 const createIssueToolSchema = z.object({
   companyId: companyIdOptional,
+  runId: runIdOptional,
 }).merge(createIssueInputSchema);
 
 const updateIssueToolSchema = z.object({
   issueId: issueIdSchema,
+  runId: runIdOptional,
 }).merge(updateIssueSchema);
 
 const checkoutIssueToolSchema = z.object({
   issueId: issueIdSchema,
   agentId: agentIdOptional,
+  runId: runIdOptional,
   expectedStatuses: checkoutIssueSchema.shape.expectedStatuses.optional(),
 });
 
 const addCommentToolSchema = z.object({
   issueId: issueIdSchema,
+  runId: runIdOptional,
 }).merge(addIssueCommentSchema);
 
 const createSuggestTasksToolSchema = z.object({
@@ -153,6 +159,7 @@ const createSuggestTasksToolSchema = z.object({
   idempotencyKey: z.string().trim().max(255).nullable().optional(),
   sourceCommentId: z.string().guid().nullable().optional(),
   sourceRunId: z.string().guid().nullable().optional(),
+  runId: runIdOptional,
   title: z.string().trim().max(240).nullable().optional(),
   summary: z.string().trim().max(1000).nullable().optional(),
   continuationPolicy: issueThreadInteractionContinuationPolicySchema.optional().default("wake_assignee"),
@@ -164,6 +171,7 @@ const createAskUserQuestionsToolSchema = z.object({
   idempotencyKey: z.string().trim().max(255).nullable().optional(),
   sourceCommentId: z.string().guid().nullable().optional(),
   sourceRunId: z.string().guid().nullable().optional(),
+  runId: runIdOptional,
   title: z.string().trim().max(240).nullable().optional(),
   summary: z.string().trim().max(1000).nullable().optional(),
   continuationPolicy: issueThreadInteractionContinuationPolicySchema.optional().default("wake_assignee"),
@@ -175,6 +183,7 @@ const createRequestConfirmationToolSchema = z.object({
   idempotencyKey: z.string().trim().max(255).nullable().optional(),
   sourceCommentId: z.string().guid().nullable().optional(),
   sourceRunId: z.string().guid().nullable().optional(),
+  runId: runIdOptional,
   title: z.string().trim().max(240).nullable().optional(),
   summary: z.string().trim().max(1000).nullable().optional(),
   continuationPolicy: issueThreadInteractionContinuationPolicySchema.optional().default("none"),
@@ -186,6 +195,7 @@ const createRequestCheckboxConfirmationToolSchema = z.object({
   idempotencyKey: z.string().trim().max(255).nullable().optional(),
   sourceCommentId: z.string().guid().nullable().optional(),
   sourceRunId: z.string().guid().nullable().optional(),
+  runId: runIdOptional,
   title: z.string().trim().max(240).nullable().optional(),
   summary: z.string().trim().max(1000).nullable().optional(),
   continuationPolicy: issueThreadInteractionContinuationPolicySchema.optional().default("wake_assignee"),
@@ -197,6 +207,7 @@ const createRequestDecisionViewToolSchema = z.object({
   idempotencyKey: z.string().trim().max(255).nullable().optional(),
   sourceCommentId: z.string().guid().nullable().optional(),
   sourceRunId: z.string().guid().nullable().optional(),
+  runId: runIdOptional,
   title: z.string().trim().max(240).nullable().optional(),
   summary: z.string().trim().max(1000).nullable().optional(),
   resolverPolicy: z.enum(ISSUE_THREAD_INTERACTION_RESOLVER_POLICIES).optional(),
@@ -209,16 +220,19 @@ const approvalDecisionSchema = z.object({
   action: z.enum(["approve", "reject", "requestRevision", "resubmit"]),
   decisionNote: z.string().optional(),
   payloadJson: z.string().optional(),
+  runId: runIdOptional,
 });
 
 const createApprovalToolSchema = z.object({
   companyId: companyIdOptional,
+  runId: runIdOptional,
 }).merge(createApprovalSchema);
 
 const apiRequestSchema = z.object({
   method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]),
   path: z.string().min(1),
   jsonBody: z.string().optional(),
+  runId: runIdOptional,
 });
 
 const workspaceRuntimeControlTargetSchema = z.object({
@@ -230,6 +244,7 @@ const workspaceRuntimeControlTargetSchema = z.object({
 const issueWorkspaceRuntimeControlSchema = z.object({
   issueId: issueIdSchema,
   action: z.enum(["start", "stop", "restart"]),
+  runId: runIdOptional,
 }).merge(workspaceRuntimeControlTargetSchema);
 
 const waitForIssueWorkspaceServiceSchema = z.object({
@@ -450,7 +465,7 @@ export function createToolDefinitions(
       "paperclipControlIssueWorkspaceServices",
       "Start, stop, or restart the current issue execution workspace runtime services",
       issueWorkspaceRuntimeControlSchema,
-      async ({ issueId, action, ...target }) => {
+      async ({ issueId, action, runId, ...target }) => {
         const runtime = await getIssueWorkspaceRuntime(client, issueId);
         const workspaceId = typeof runtime.workspace?.id === "string" ? runtime.workspace.id : null;
         if (!workspaceId) {
@@ -459,7 +474,7 @@ export function createToolDefinitions(
         return client.requestJson(
           "POST",
           `/execution-workspaces/${encodeURIComponent(workspaceId)}/runtime-services/${action}`,
-          { body: target },
+          { body: target, runId },
         );
       },
     ),
@@ -514,9 +529,10 @@ export function createToolDefinitions(
       "paperclipCreateApproval",
       "Request approval, optionally linked to one or more issues",
       createApprovalToolSchema,
-      async ({ companyId, ...body }) =>
+      async ({ companyId, runId, ...body }) =>
         client.requestJson("POST", `/companies/${client.resolveCompanyId(companyId)}/approvals`, {
           body,
+          runId,
         }),
     ),
     makeTool(
@@ -541,110 +557,116 @@ export function createToolDefinitions(
       "paperclipCreateIssue",
       "Create a new issue",
       createIssueToolSchema,
-      async ({ companyId, ...body }) =>
-        client.requestJson("POST", `/companies/${client.resolveCompanyId(companyId)}/issues`, { body }),
+      async ({ companyId, runId, ...body }) =>
+        client.requestJson("POST", `/companies/${client.resolveCompanyId(companyId)}/issues`, { body, runId }),
     ),
     makeTool(
       "paperclipUpdateIssue",
       "Patch an issue, optionally including a comment; include resume=true when intentionally requesting follow-up on resumable closed work",
       updateIssueToolSchema,
-      async ({ issueId, ...body }) =>
-        client.requestJson("PATCH", `/issues/${encodeURIComponent(issueId)}`, { body }),
+      async ({ issueId, runId, ...body }) =>
+        client.requestJson("PATCH", `/issues/${encodeURIComponent(issueId)}`, { body, runId }),
     ),
     makeTool(
       "paperclipCheckoutIssue",
       "Checkout an issue for an agent",
       checkoutIssueToolSchema,
-      async ({ issueId, agentId, expectedStatuses }) =>
+      async ({ issueId, agentId, runId, expectedStatuses }) =>
         client.requestJson("POST", `/issues/${encodeURIComponent(issueId)}/checkout`, {
           body: {
             agentId: client.resolveAgentId(agentId),
             expectedStatuses: expectedStatuses ?? ["todo", "backlog", "blocked"],
           },
+          runId,
         }),
     ),
     makeTool(
       "paperclipReleaseIssue",
       "Release an issue checkout",
-      z.object({ issueId: issueIdSchema }),
-      async ({ issueId }) => client.requestJson("POST", `/issues/${encodeURIComponent(issueId)}/release`, { body: {} }),
+      z.object({ issueId: issueIdSchema, runId: runIdOptional }),
+      async ({ issueId, runId }) => client.requestJson("POST", `/issues/${encodeURIComponent(issueId)}/release`, { body: {}, runId }),
     ),
     makeTool(
       "paperclipAddComment",
       "Add a comment to an issue; include resume=true when intentionally requesting follow-up on resumable closed work",
       addCommentToolSchema,
-      async ({ issueId, ...body }) =>
-        client.requestJson("POST", `/issues/${encodeURIComponent(issueId)}/comments`, { body }),
+      async ({ issueId, runId, ...body }) =>
+        client.requestJson("POST", `/issues/${encodeURIComponent(issueId)}/comments`, { body, runId }),
     ),
     makeTool(
       "paperclipSuggestTasks",
       "Create a suggest_tasks interaction on an issue",
       createSuggestTasksToolSchema,
-      async ({ issueId, ...body }) =>
+      async ({ issueId, runId, ...body }) =>
         client.requestJson("POST", `/issues/${encodeURIComponent(issueId)}/interactions`, {
           body: {
             kind: "suggest_tasks",
             ...body,
           },
+          runId,
         }),
     ),
     makeTool(
       "paperclipAskUserQuestions",
       "Create an ask_user_questions interaction on an issue. Ask independent questions together in one interaction instead of one per card. Always include Markdown links in description, prompt, helpText, or option descriptions to any Paperclip Records (using their returned href), documents, issues, PRs, or URLs the human needs to inspect before deciding — never reference artifacts by name alone. Embed ![alt](url) image previews when asking the human to compare or approve visual assets.",
       createAskUserQuestionsToolSchema,
-      async ({ issueId, ...body }) =>
+      async ({ issueId, runId, ...body }) =>
         client.requestJson("POST", `/issues/${encodeURIComponent(issueId)}/interactions`, {
           body: {
             kind: "ask_user_questions",
             ...body,
           },
+          runId,
         }),
     ),
     makeTool(
       "paperclipRequestConfirmation",
       "Create a request_confirmation interaction on an issue. Include Markdown links in prompt or detailsMarkdown to any Paperclip Records (using their returned href), documents, issues, PRs, or URLs needed to review before deciding, and embed ![alt](url) image previews in detailsMarkdown for visual assets.",
       createRequestConfirmationToolSchema,
-      async ({ issueId, ...body }) =>
+      async ({ issueId, runId, ...body }) =>
         client.requestJson("POST", `/issues/${encodeURIComponent(issueId)}/interactions`, {
           body: {
             kind: "request_confirmation",
             ...body,
           },
+          runId,
         }),
     ),
     makeTool(
       "paperclipRequestCheckboxConfirmation",
       "Create a request_checkbox_confirmation interaction on an issue. Include Markdown links to any Paperclip Records, documents, issues, PRs, or URLs the human needs to inspect before choosing.",
       createRequestCheckboxConfirmationToolSchema,
-      async ({ issueId, ...body }) =>
+      async ({ issueId, runId, ...body }) =>
         client.requestJson("POST", `/issues/${encodeURIComponent(issueId)}/interactions`, {
           body: {
             kind: "request_checkbox_confirmation",
             ...body,
           },
+          runId,
         }),
     ),
     makeTool(
       "paperclipRequestDecisionView",
       "Create an interactive sandboxed request_decision_view interaction on an issue. Follow the 5 Hard Rules for HTML: 1) Never duplicate Paperclip's chrome (no outer h1/h2 title, subtitle, summary banner, or Submit/Cancel buttons — Paperclip renders the header and trusted footer). 2) Hierarchy through typography & spacing, not nested boxes (max 1 border depth; use hairline .pv-list/.pv-row, never card-in-card or ALL-CAPS labels). 3) Match the real medium (connected .pv-thread for X threads, Superhuman-style email headers, unified .pv-diff with line numbers, .pv-grid-3 gallery cards, .pv-timeline for schedules, .pv-check checkboxes for batch cleanup, .pv-stacked-bar for budgets, editorial outlines with .pv-icon-btn + .pv-callout for specs). 4) Make tweaks effortless and quiet (keep the initial inline view under ~560px tall by splitting secondary sections into .pv-tabs or progressive disclosure since inline frames cap at 640px; use .pv-ghost-btn instead of lonely empty note inputs, .pv-row--dimmed/.pv-strike for skipped/ignored/archived rows, borderless .pv-prose, filled-track .pv-slider with --pv-pct, .pv-switch, .pv-mono for numbers/IDs; always call window.paperclip.setDraft({ value, summary, valid }) and honor window.paperclip.readOnly). 5) Always use the pre-injected .pv-* micro-kit and var(--pv-*)/var(--color-*) tokens — never hardcode light/dark hex backgrounds or text colors.",
       createRequestDecisionViewToolSchema,
-      async ({ issueId, ...body }) =>
+      async ({ issueId, runId, ...body }) =>
         client.requestJson("POST", `/issues/${encodeURIComponent(issueId)}/interactions`, {
           body: {
             kind: "request_decision_view",
             ...body,
           },
+          runId,
         }),
     ),
     makeTool(
       "paperclipUpsertIssueDocument",
       "Create or update an issue document",
       upsertDocumentToolSchema,
-      async ({ issueId, key, ...body }) =>
+      async ({ issueId, key, runId, ...body }) =>
         client.requestJson(
           "PUT",
           `/issues/${encodeURIComponent(issueId)}/documents/${encodeURIComponent(key)}`,
-          { body },
+          { body, runId },
         ),
     ),
     makeTool(
@@ -654,38 +676,41 @@ export function createToolDefinitions(
         issueId: issueIdSchema,
         key: documentKeySchema,
         revisionId: z.string().guid(),
+        runId: runIdOptional,
       }),
-      async ({ issueId, key, revisionId }) =>
+      async ({ issueId, key, revisionId, runId }) =>
         client.requestJson(
           "POST",
           `/issues/${encodeURIComponent(issueId)}/documents/${encodeURIComponent(key)}/revisions/${encodeURIComponent(revisionId)}/restore`,
-          { body: {} },
+          { body: {}, runId },
         ),
     ),
     makeTool(
       "paperclipLinkIssueApproval",
       "Link an approval to an issue",
-      z.object({ issueId: issueIdSchema }).merge(linkIssueApprovalSchema),
-      async ({ issueId, approvalId }) =>
+      z.object({ issueId: issueIdSchema, runId: runIdOptional }).merge(linkIssueApprovalSchema),
+      async ({ issueId, approvalId, runId }) =>
         client.requestJson("POST", `/issues/${encodeURIComponent(issueId)}/approvals`, {
           body: { approvalId },
+          runId,
         }),
     ),
     makeTool(
       "paperclipUnlinkIssueApproval",
       "Unlink an approval from an issue",
-      z.object({ issueId: issueIdSchema, approvalId: approvalIdSchema }),
-      async ({ issueId, approvalId }) =>
+      z.object({ issueId: issueIdSchema, approvalId: approvalIdSchema, runId: runIdOptional }),
+      async ({ issueId, approvalId, runId }) =>
         client.requestJson(
           "DELETE",
           `/issues/${encodeURIComponent(issueId)}/approvals/${encodeURIComponent(approvalId)}`,
+          { runId },
         ),
     ),
     makeTool(
       "paperclipApprovalDecision",
       "Approve, reject, request revision, or resubmit an approval",
       approvalDecisionSchema,
-      async ({ approvalId, action, decisionNote, payloadJson }) => {
+      async ({ approvalId, action, decisionNote, payloadJson, runId }) => {
         const path =
           action === "approve"
             ? `/approvals/${encodeURIComponent(approvalId)}/approve`
@@ -700,28 +725,30 @@ export function createToolDefinitions(
             ? { payload: parseOptionalJson(payloadJson) ?? {} }
             : { decisionNote };
 
-        return client.requestJson("POST", path, { body });
+        return client.requestJson("POST", path, { body, runId });
       },
     ),
     makeTool(
       "paperclipAddApprovalComment",
       "Add a comment to an approval",
-      z.object({ approvalId: approvalIdSchema, body: z.string().min(1) }),
-      async ({ approvalId, body }) =>
+      z.object({ approvalId: approvalIdSchema, body: z.string().min(1), runId: runIdOptional }),
+      async ({ approvalId, body, runId }) =>
         client.requestJson("POST", `/approvals/${encodeURIComponent(approvalId)}/comments`, {
           body: { body },
+          runId,
         }),
     ),
     makeTool(
       "paperclipApiRequest",
       "Make a JSON request to an existing Paperclip /api endpoint for unsupported operations",
       apiRequestSchema,
-      async ({ method, path, jsonBody }) => {
+      async ({ method, path, jsonBody, runId }) => {
         if (!path.startsWith("/") || path.includes("..")) {
           throw new Error("path must start with / and be relative to /api, and must not contain '..'");
         }
         return client.requestJson(method, path, {
           body: parseOptionalJson(jsonBody),
+          runId,
         });
       },
     ),
