@@ -27,6 +27,7 @@ import {
 export const ISSUE_WRITE_DENIAL_CODES = [
   "issue_write_not_visible",
   "issue_write_actor_class_excluded",
+  "issue_write_policy_restricted",
   "issue_write_responsible_user_ceiling",
   "issue_write_responsible_user_unavailable",
   "issue_write_assignee_run_lock",
@@ -80,6 +81,7 @@ export interface IssueWriteDenialContext {
   count?: number | null;
   /** ISO timestamp at which log-only rollout becomes enforcement. */
   enforceAt?: string | null;
+  policyDetail?: string | null;
 }
 
 export function isIssueWriteDenialCode(
@@ -119,6 +121,11 @@ function actorLabel(name: string | null | undefined): string {
   return trimmed && trimmed.length > 0 ? trimmed : "this agent";
 }
 
+function policyDetailLabel(detail: string | null | undefined): string {
+  const trimmed = detail?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : "The policy did not give a reason.";
+}
+
 export function describeIssueWriteDenial(
   code: IssueWriteDenialCode,
   context: IssueWriteDenialContext = {},
@@ -127,6 +134,7 @@ export function describeIssueWriteDenial(
   const actor = actorLabel(context.actorLabel);
   const assignee = assigneeLabel(context.assigneeLabel);
   const responsible = responsibleUserLabel(context.responsibleUserName);
+  const policyDetail = policyDetailLabel(context.policyDetail);
 
   switch (code) {
     case "issue_write_not_visible":
@@ -162,6 +170,26 @@ export function describeIssueWriteDenial(
         sanctionedPath:
           `Report the request upward and let a standard-trust agent make the write — ` +
           `actor-class scope cannot be widened per task.`,
+      };
+
+    case "issue_write_policy_restricted":
+      return {
+        code,
+        status: 403,
+        tone: "boundary",
+        boundary: "Company access policy",
+        title: "An access policy blocks this write",
+        description:
+          `An authorization policy that applies to ${issue} refused this write by ${actor}. ` +
+          `Repeating the same write will get the same answer; what changes it is the policy ` +
+          `or the agent it is applied to. The policy said: ${policyDetail}`,
+        whoCanAct:
+          `A user who administers this company, or an agent the policy does not restrict.`,
+        sanctionedPath:
+          `Stop retrying and report the policy's reason to a user. If the reason names a policy ` +
+          `source in a different company, a user moves ${issue} to a project this company owns. ` +
+          `If it names the low-trust scope of ${actor}, a user fixes that scope or an agent ` +
+          `outside it makes the write. Otherwise a user changes the policy that fired.`,
       };
 
     case "issue_write_responsible_user_ceiling": {
