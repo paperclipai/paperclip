@@ -35,6 +35,7 @@ import {
   attachmentArtifactSearchCondition,
   dedupeWorkProductTextMatchCondition,
   documentArtifactSearchCondition,
+  probeBroadDocumentArtifactSearch,
   workProductArtifactSearchCondition,
 } from "./company-artifact-search.js";
 
@@ -651,9 +652,12 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
       // Always defer `documents.latest_body` TOAST reads to `hydrateArtifactPreviews`
       // so Postgres only detoasts the winning top-N page rows on both flat and grouped views.
       const deferDocumentBodies = true;
+      const broadDocumentMatchPromise = includeDocuments && q
+        ? probeBroadDocumentArtifactSearch(db, companyId, q)
+        : Promise.resolve(false);
 
-      const fetchDocumentRows = (limit: number, onlyIssueIds?: string[]) => {
-        if (!includeDocuments) return Promise.resolve([]);
+      const fetchDocumentRows = async (limit: number, onlyIssueIds?: string[]) => {
+        if (!includeDocuments) return [];
         const createdAgent = alias(agents, "document_created_agent");
         const updatedAgent = alias(agents, "document_updated_agent");
         const documentArtifactId = sql<string>`concat('document:', ${documents.id})`;
@@ -685,7 +689,8 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
         if (query.projectId) documentConditions.push(eq(issues.projectId, query.projectId));
         if (query.agentId) documentConditions.push(sql`coalesce(${createdAgent.id}, ${updatedAgent.id}) = ${query.agentId}`);
         if (q) {
-          documentConditions.push(documentArtifactSearchCondition(companyId, q));
+          const broadDocumentMatch = await broadDocumentMatchPromise;
+          documentConditions.push(documentArtifactSearchCondition(companyId, q, { broadDocumentMatch }));
         }
 
         const baseSelect = {

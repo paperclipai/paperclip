@@ -1,5 +1,9 @@
 import { sql, type SQL } from "drizzle-orm";
+import type { Db } from "@paperclipai/db";
 import { assets, documents, issueAttachments, issueDocuments, issues, issueWorkProducts } from "@paperclipai/db";
+
+const BROAD_DOCUMENT_ARTIFACT_SAMPLE_HALF_LIMIT = 20;
+const BROAD_DOCUMENT_ARTIFACT_SAMPLE_MIN_HITS = 30;
 
 /**
  * Shared text-search predicates for company artifacts (documents, work products,
@@ -16,9 +20,11 @@ function issueLinkedMatchArms(
   pattern: string,
   linkTable: typeof issueDocuments | typeof issueWorkProducts | typeof issueAttachments,
   linkColumn: "document_id" | "id",
+  unionOperator: "UNION" | "UNION ALL" = "UNION ALL",
 ): SQL {
   const identCol = sql.raw(`"link_ident_match"."${linkColumn}"`);
   const titleCol = sql.raw(`"link_title_match"."${linkColumn}"`);
+  const unionSql = sql.raw(unionOperator);
   return sql`SELECT ${identCol}
     FROM ${issues} AS "issue_ident_match"
     INNER JOIN ${linkTable} AS "link_ident_match"
@@ -26,7 +32,7 @@ function issueLinkedMatchArms(
       AND "link_ident_match"."company_id" = "issue_ident_match"."company_id"
     WHERE "issue_ident_match"."company_id" = ${companyId}
       AND "issue_ident_match"."identifier" ILIKE ${pattern}
-    UNION ALL
+    ${unionSql}
     SELECT ${titleCol}
     FROM ${issues} AS "issue_title_match"
     INNER JOIN ${linkTable} AS "link_title_match"
@@ -36,7 +42,73 @@ function issueLinkedMatchArms(
       AND "issue_title_match"."title" ILIKE ${pattern}`;
 }
 
-export function documentArtifactSearchCondition(companyId: string, pattern: string): SQL<boolean> {
+/** Sample oldest/newest documents to detect broad search terms before scanning TOASTed bodies. */
+export async function probeBroadDocumentArtifactSearch(
+  db: Pick<Db, "execute">,
+  companyId: string,
+  pattern: string,
+): Promise<boolean> {
+  if (typeof db?.execute !== "function") return false;
+  const rows = (await db.execute(sql`
+    SELECT count(*) FILTER (
+      WHERE s.title ILIKE ${pattern} OR s.latest_body ILIKE ${pattern}
+    )::int AS matched
+    FROM (
+      (
+        SELECT body.title, body.latest_body
+        FROM ${documents} body
+        WHERE body.company_id = ${companyId}
+        ORDER BY body.created_at ASC
+        LIMIT ${sql.raw(String(BROAD_DOCUMENT_ARTIFACT_SAMPLE_HALF_LIMIT))}
+      )
+      UNION ALL
+      (
+        SELECT body.title, body.latest_body
+        FROM ${documents} body
+        WHERE body.company_id = ${companyId}
+        ORDER BY body.created_at DESC
+        LIMIT ${sql.raw(String(BROAD_DOCUMENT_ARTIFACT_SAMPLE_HALF_LIMIT))}
+      )
+    ) s
+  `)) as unknown as Array<{ matched?: number | string }> | undefined;
+  return Number(rows?.[0]?.matched ?? 0) >= BROAD_DOCUMENT_ARTIFACT_SAMPLE_MIN_HITS;
+}
+
+export function documentArtifactSearchCondition(
+  companyId: string,
+  pattern: string,
+  options?: { broadDocumentMatch?: boolean },
+): SQL<boolean> {
+  if (options?.broadDocumentMatch) {
+    return sql<boolean>`${issueDocuments.documentId} IN (
+      WITH "non_toast_doc_hits" AS MATERIALIZED (
+        SELECT "doc_title_match"."id"
+        FROM ${documents} AS "doc_title_match"
+        WHERE "doc_title_match"."company_id" = ${companyId}
+          AND "doc_title_match"."title" ILIKE ${pattern}
+        UNION
+        ${issueLinkedMatchArms(companyId, pattern, issueDocuments, "document_id", "UNION")}
+      ),
+      "remaining_doc_candidates" AS MATERIALIZED (
+        SELECT "doc_rem"."id"
+        FROM ${documents} AS "doc_rem"
+        LEFT JOIN "non_toast_doc_hits" AS "h" ON "h"."id" = "doc_rem"."id"
+        WHERE "doc_rem"."company_id" = ${companyId}
+          AND "h"."id" IS NULL
+      )
+      SELECT "id" FROM "non_toast_doc_hits"
+      UNION ALL
+      SELECT "doc_body_match"."id"
+      FROM "remaining_doc_candidates" AS "rem"
+      INNER JOIN ${documents} AS "doc_body_match"
+        ON "doc_body_match"."id" = "rem"."id"
+        AND "doc_body_match"."company_id" = ${companyId}
+      WHERE CASE
+        WHEN "rem"."id" IS NOT NULL THEN "doc_body_match"."latest_body" ILIKE ${pattern}
+        ELSE false
+      END
+    )`;
+  }
   return sql<boolean>`${issueDocuments.documentId} IN (
     SELECT "doc_title_match"."id"
     FROM ${documents} AS "doc_title_match"

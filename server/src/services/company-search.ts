@@ -40,6 +40,7 @@ import { companyArtifactsService } from "./company-artifacts.js";
 import {
   attachmentArtifactSearchCondition,
   documentArtifactSearchCondition,
+  probeBroadDocumentArtifactSearch,
   workProductArtifactSearchCondition,
 } from "./company-artifact-search.js";
 import { companySearchExtractService } from "./company-search-extract.js";
@@ -731,6 +732,8 @@ export function companySearchService(db: Db) {
       const artifactContainsPattern = artifactQuery.length > 0
         ? `%${artifactQuery.replace(/[\\%_]/g, (match) => `\\${match}`)}%`
         : "__paperclip_no_match__";
+      let broadDocumentArtifactMatchPromise: Promise<boolean> | null = null;
+      const getBroadDocumentArtifactMatch = () => (broadDocumentArtifactMatchPromise ??= probeBroadDocumentArtifactSearch(db, companyId, artifactContainsPattern));
 
       async function countArtifacts(filters: CompanySearchQuery = query) {
         if (options?.issueResultsOnly || !hasSearchText) return 0;
@@ -740,14 +743,6 @@ export function companySearchService(db: Db) {
           visibleIssueCondition(),
           ...artifactIssueFilters,
           ...(options?.issueReadCondition ? [options.issueReadCondition] : []),
-        ];
-        const documentArtifactConditions = [
-          eq(issueDocuments.companyId, companyId),
-          eq(documents.companyId, companyId),
-          or(isNotNull(documents.createdByAgentId), isNotNull(documents.updatedByAgentId))!,
-          notInArray(issueDocuments.key, [...SYSTEM_ISSUE_DOCUMENT_KEYS]),
-          documentArtifactSearchCondition(companyId, artifactContainsPattern),
-          ...artifactIssueConditions,
         ];
         const workProductConditions = [
           eq(issueWorkProducts.companyId, companyId),
@@ -787,15 +782,12 @@ export function companySearchService(db: Db) {
           ...artifactIssueConditions,
         ];
         const [documentRows, workProductRows, attachmentRows] = await Promise.all([
-          db
-            .select({ count: sql<number>`count(*)::int` })
-            .from(issueDocuments)
-            .innerJoin(documents, and(eq(issueDocuments.documentId, documents.id), eq(documents.companyId, issueDocuments.companyId)))
-            .innerJoin(issues, and(eq(issueDocuments.issueId, issues.id), eq(issues.companyId, issueDocuments.companyId)))
-            .where(and(...documentArtifactConditions)),
-          db
-            .select({ count: sql<number>`count(*)::int` })
-            .from(issueWorkProducts)
+          getBroadDocumentArtifactMatch().then((broadDocumentMatch) =>
+            db.select({ count: sql<number>`count(*)::int` }).from(issueDocuments)
+              .innerJoin(documents, and(eq(issueDocuments.documentId, documents.id), eq(documents.companyId, issueDocuments.companyId)))
+              .innerJoin(issues, and(eq(issueDocuments.issueId, issues.id), eq(issues.companyId, issueDocuments.companyId)))
+              .where(and(eq(issueDocuments.companyId, companyId), eq(documents.companyId, companyId), or(isNotNull(documents.createdByAgentId), isNotNull(documents.updatedByAgentId))!, notInArray(issueDocuments.key, [...SYSTEM_ISSUE_DOCUMENT_KEYS]), documentArtifactSearchCondition(companyId, artifactContainsPattern, { broadDocumentMatch }), ...artifactIssueConditions))),
+          db.select({ count: sql<number>`count(*)::int` }).from(issueWorkProducts)
             .innerJoin(issues, and(eq(issueWorkProducts.issueId, issues.id), eq(issues.companyId, issueWorkProducts.companyId)))
             .where(and(...workProductConditions)),
           db

@@ -258,6 +258,8 @@ describeEmbeddedPostgres("companySearchService TOAST anti-detoast performance an
       (q) => q.query.includes("count(*) OVER()::int") && /\bfrom\s+"issue_documents"/i.test(q.query),
     );
     expect(artifactDocQuery).toBeDefined();
+    expect(artifactDocQuery!.query).toContain("non_toast_doc_hits");
+    expect(artifactDocQuery!.query).toContain("remaining_doc_candidates");
     const optimizedArtifact = await explainBlocks(artifactDocQuery!.query, artifactDocQuery!.params);
     const legacyArtifactUnion = await explainBlocks(
       `SELECT count(*)::int FROM issue_documents
@@ -285,6 +287,21 @@ describeEmbeddedPostgres("companySearchService TOAST anti-detoast performance an
     expect(aclResult.countsByType.document).toBe(299);
     expect(aclResult.countsByType.artifact).toBe(598);
     expect(aclResult.results.some((item) => item.id === restrictedIssueId)).toBe(false);
+
+    const zeroArtifactCapture = await captureClientQueries(db, () =>
+      companySearchService(db).search(
+        companyId,
+        companySearchQuerySchema.parse({ q: "agent", scope: "artifacts", status: ["cancelled"], limit: 20 }),
+      ),
+    );
+    expect(zeroArtifactCapture.result.countsByType.artifact).toBe(0);
+    expect(zeroArtifactCapture.result.zeroResults?.unfilteredTotal).toBe(600);
+    const countDocQuery = zeroArtifactCapture.queries.find(
+      (q) => /select\s+count\(\*\)::int/i.test(q.query) && /\bfrom\s+"issue_documents"/i.test(q.query),
+    );
+    expect(countDocQuery).toBeDefined();
+    expect(countDocQuery!.query).toContain("non_toast_doc_hits");
+    expect(countDocQuery!.query).toContain("remaining_doc_candidates");
   }, 60_000);
 
   it("reuses precomputed context issue IDs on selective single-token search and preserves multi-token parity", async () => {
