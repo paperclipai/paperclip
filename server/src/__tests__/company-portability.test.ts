@@ -47,6 +47,7 @@ const projectSvc = {
   create: vi.fn(),
   update: vi.fn(),
   createWorkspace: vi.fn(),
+  updateWorkspace: vi.fn(),
   listWorkspaces: vi.fn(),
 };
 
@@ -633,6 +634,28 @@ describe("company portability", () => {
     expect(extension).not.toContain("budgetMonthlyCents: 0");
     expect(exported.warnings).toContain("Agent claudecoder command /Users/dotta/.local/bin/claude was omitted from export because it is system-dependent.");
     expect(exported.warnings).toContain("Agent claudecoder PATH override was omitted from export because it is system-dependent.");
+  });
+
+  it("exports saved instructions for an agent whose managed files still need migration", async () => {
+    // The instructions service owns the fallback; export must opt into it so
+    // one unmigrated agent cannot fail the whole package with a 503.
+    agentInstructionsSvc.exportFiles.mockImplementation(async (agent: { name: string }, options?: { savedRevisionsWhenFilesUnavailable?: boolean }) => {
+      if (agent.name === "CMO" && !options?.savedRevisionsWhenFilesUnavailable) {
+        throw Object.assign(new Error("Migrate managed agent files on their current server before replacing its filesystem"),
+          { status: 503, details: { code: "AGENT_FILES_MIGRATION_REQUIRED" } });
+      }
+      return agent.name === "CMO"
+        ? { files: { "AGENTS.md": "Saved CMO policy." }, entryFile: "AGENTS.md",
+          warnings: ['Agent "CMO" exported only its saved instruction revisions (AGENTS.md): its managed instruction files must first be migrated on the server that holds them.'] }
+        : { files: { "AGENTS.md": "You are ClaudeCoder." }, entryFile: "AGENTS.md", warnings: [] };
+    });
+
+    const exported = await exportCompanyAndAgents(companyPortabilityService({} as any));
+
+    expect(agentInstructionsSvc.exportFiles).toHaveBeenCalledWith(expect.objectContaining({ name: "CMO" }), { savedRevisionsWhenFilesUnavailable: true });
+    expect(asTextFile(exported.files["agents/cmo/AGENTS.md"])).toContain("Saved CMO policy.");
+    expect(asTextFile(exported.files["agents/claudecoder/AGENTS.md"])).toContain("You are ClaudeCoder.");
+    expect(exported.warnings).toContainEqual(expect.stringContaining('Agent "CMO" exported only its saved instruction revisions'));
   });
 
   it("does not load or emit skills when agents are included but skills are disabled", async () => {
@@ -1364,7 +1387,6 @@ describe("company portability", () => {
         executionWorkspacePolicy: {
           enabled: true,
           defaultMode: "shared_workspace",
-          defaultProjectWorkspaceId: "workspace-1",
           workspaceStrategy: {
             type: "project_primary",
           },
@@ -1452,7 +1474,7 @@ describe("company portability", () => {
     expect(extension).toContain("workspaces:");
     expect(extension).toContain("main-repo:");
     expect(extension).toContain('repoUrl: "https://github.com/paperclipai/paperclip.git"');
-    expect(extension).toContain('defaultProjectWorkspaceKey: "main-repo"');
+    expect(extension).not.toContain("defaultProjectWorkspaceKey");
     expect(extension).toContain('projectWorkspaceKey: "main-repo"');
     expect(extension).not.toContain("/Users/dotta/paperclip");
     expect(extension).not.toContain("workspace-1");
@@ -1528,13 +1550,29 @@ describe("company portability", () => {
       repoRef: "main",
       defaultRef: "main",
       visibility: "default",
+      isPrimary: true,
     }));
-    expect(projectSvc.update).toHaveBeenCalledWith("project-imported", expect.objectContaining({
-      executionWorkspacePolicy: expect.objectContaining({
-        enabled: true,
-        defaultMode: "shared_workspace",
-        defaultProjectWorkspaceId: "workspace-imported",
-      }),
+    expect(projectSvc.create).toHaveBeenCalledWith("company-imported", expect.objectContaining({
+      executionWorkspacePolicy: expect.objectContaining({ enabled: true, defaultMode: "shared_workspace" }),
+    }));
+    expect(projectSvc.updateWorkspace).not.toHaveBeenCalled();
+
+    // Packages exported before the default was folded into isPrimary still carry defaultProjectWorkspaceKey.
+    projectSvc.createWorkspace.mockClear();
+    const legacyFiles = {
+      ...exported.files,
+      ".paperclip.yaml": extension.replace('defaultMode: "shared_workspace"', 'defaultMode: "shared_workspace"\n      defaultProjectWorkspaceKey: "main-repo"'),
+    };
+    expect(legacyFiles[".paperclip.yaml"]).toContain("defaultProjectWorkspaceKey");
+    await portability.importBundle({
+      source: { type: "inline", rootPath: exported.rootPath, files: legacyFiles },
+      include: { company: true, agents: false, projects: true, issues: false },
+      target: { mode: "new_company", newCompanyName: "Imported Legacy" },
+      collisionStrategy: "rename",
+    }, "user-1");
+    expect(projectSvc.updateWorkspace).toHaveBeenCalledWith("project-imported", "workspace-imported", { isPrimary: true });
+    expect(projectSvc.create).not.toHaveBeenLastCalledWith("company-imported", expect.objectContaining({
+      executionWorkspacePolicy: expect.objectContaining({ defaultProjectWorkspaceKey: expect.anything() }),
     }));
     expect(projectSvc.create).toHaveBeenCalledWith("company-imported", expect.objectContaining({
       icon: "rocket",
@@ -1622,7 +1660,6 @@ describe("company portability", () => {
         executionWorkspacePolicy: {
           enabled: true,
           defaultMode: "shared_workspace",
-          defaultProjectWorkspaceId: "workspace-1",
         },
         workspaces: [
           {
@@ -3941,7 +3978,6 @@ describe("company portability", () => {
         status: "active",
         leadAgentId: null,
         metadata: null,
-        defaultProjectWorkspaceId: null,
       },
     ]);
     projectSvc.listWorkspaces.mockResolvedValue([]);

@@ -66,6 +66,7 @@ function makeFakeDb(
         select: () => ({
           from: () => ({
             where: () => ({
+              for: () => Promise.resolve([{ id: "endpoint-1" }]),
               limit: () => Promise.resolve([{ principalId: "principal-1" }]),
             }),
           }),

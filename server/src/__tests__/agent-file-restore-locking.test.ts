@@ -5,17 +5,17 @@ import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
-import { agentFileRoots, agents, authUsers, closeFileStorageDb, companies, companyMemberships, createDb, principalPermissionGrants } from "@paperclipai/db";
+import { agentFileRoots, agents, authUsers, closeFileStorageDb, companies, companyMemberships, createDb, fileStorageDb, principalPermissionGrants } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentFileStore, fileHash } from "../services/agent-file-store.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
-import { resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
+import { agentInstructionsService, resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
 
 const objects = vi.hoisted(() => ({
   bytes: new Map<string, Buffer>(),
   downloads: [] as Array<{ objectKey: string; agentRowLocked: boolean | null }>,
   probe: null as null | (() => Promise<boolean>),
-  gate: null as null | { opened: Promise<void>; reached: () => void },
+  gate: null as null | { opened: Promise<void>; reached: () => void; holdAll?: boolean },
   delayMs: 0,
 }));
 vi.mock("../storage/index.js", () => ({ getStorageService: () => ({
@@ -30,9 +30,13 @@ vi.mock("../storage/index.js", () => ({ getStorageService: () => ({
   async getObject(_companyId: string, objectKey: string) {
     const body = objects.bytes.get(objectKey);
     if (!body) throw new Error("fixture object missing");
-    objects.downloads.push({ objectKey, agentRowLocked: objects.probe ? await objects.probe() : null });
     const gate = objects.gate;
-    if (gate) { objects.gate = null; gate.reached(); await gate.opened; }
+    if (gate) {
+      if (!gate.holdAll) objects.gate = null;
+      gate.reached();
+      await gate.opened;
+    }
+    objects.downloads.push({ objectKey, agentRowLocked: objects.probe ? await objects.probe() : null });
     if (objects.delayMs) await new Promise(resolve => setTimeout(resolve, objects.delayMs));
     return { stream: Readable.from([body]) };
   },
@@ -234,6 +238,206 @@ describe("agent file restore locking", () => {
     expect((await store.read(companyId, agentId, entryFile, board()))?.toString("utf8")).toBe("# Policy\n");
     expect(objects.downloads).toHaveLength(3);
     expect(await fs.readFile(path.join(path.dirname(root), "file-sync", "durable-generation"), "utf8")).toBe((await head()).generation);
+    expect(await stagingLeftovers()).toEqual([]);
+  });
+
+  it("serializes shared projection reads behind an active write so readers never observe partial or removed files", async () => {
+    const store = agentFileStore(db);
+    const instructions = agentInstructionsService(db);
+    const revisions = agentInstructionRevisionService(db);
+    const [agentRow] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    expect(agentRow).toBeDefined();
+
+    let releaseWriter!: () => void;
+    const writerGate = new Promise<void>((resolve) => { releaseWriter = resolve; });
+    let writerInsideLock!: () => void;
+    const writerEntered = new Promise<void>((resolve) => { writerInsideLock = resolve; });
+
+    const writePromise = store.locked(companyId, agentId, board(), true, async (_tx, _agent, managedRoot) => {
+      // Simulate mid-save state where the file has been removed before replacement.
+      await fs.rm(path.join(managedRoot, entryFile), { force: true });
+      writerInsideLock();
+      await writerGate;
+      await fs.writeFile(path.join(managedRoot, entryFile), "# Updated\n", "utf8");
+    });
+
+    await writerEntered;
+
+    let readFinishedEarly = false;
+    const bundlePromise = instructions.getBundle(agentRow!).then((result) => {
+      readFinishedEarly = true;
+      return result;
+    });
+    const currentPromise = revisions.readCurrent(target(), board());
+    const downloadPromise = store.download(companyId, agentId, entryFile, board());
+
+    // Give the shared readers a brief window to prove they wait for the active writer.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(readFinishedEarly).toBe(false);
+
+    releaseWriter();
+    await writePromise;
+
+    const [bundle, current, download] = await Promise.all([bundlePromise, currentPromise, downloadPromise]);
+    expect(bundle.files.some((file) => file.path === entryFile)).toBe(true);
+    expect(current?.content).toBe("# Updated\n");
+    expect(download).not.toBeNull();
+    const chunks: Buffer[] = [];
+    for await (const chunk of download!.stream) chunks.push(Buffer.from(chunk));
+    expect(Buffer.concat(chunks).toString("utf8")).toBe("# Updated\n");
+  });
+
+  it("serves cold durable getBundle, readFile, and readCurrent directly without downloading unrelated files", async () => {
+    const store = agentFileStore(db);
+    const instructions = agentInstructionsService(db);
+    const revisions = agentInstructionRevisionService(db);
+
+    await store.write({ companyId, agentId, path: "docs/TOOLS.md", bytes: Buffer.from("## Tools\n"), baseHash: null }, board());
+    await store.write({ companyId, agentId, path: "notes/extra.md", bytes: Buffer.from("unrelated note\n"), baseHash: null }, board());
+    await store.write({ companyId, agentId, path: "assets/logo.png", bytes: Buffer.from([137, 80, 78, 71, 0, 1]), baseHash: null }, board());
+    const largeBytes = Buffer.alloc(1024 * 1024 + 32, 0x41);
+    await store.write({ companyId, agentId, path: "artifacts/big.bin", bytes: largeBytes, baseHash: null }, board());
+
+    const [agentRow] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    expect(agentRow).toBeDefined();
+
+    // Capture warm-disk baselines before clearing the local projection.
+    const warmBundle = await instructions.getBundle(agentRow!);
+    const warmTools = await instructions.readFile(agentRow!, "docs/TOOLS.md");
+    const warmCurrent = await revisions.readCurrent(target(), board());
+    const warmBig = await instructions.readFile(agentRow!, "artifacts/big.bin");
+
+    const durableHead = await head();
+    const objectKeyOf = (filePath: string) => {
+      const entry = durableHead.entries.find((e) => e.kind === "file" && e.path === filePath);
+      if (!entry || entry.kind !== "file") throw new Error(`missing durable entry ${filePath}`);
+      return entry.objectKey!;
+    };
+
+    await loseLocalProjection();
+    objects.downloads.length = 0;
+    objects.probe = agentRowLocked;
+
+    // 1. Cold getBundle() must use durable metadata directly with 0 S3 object downloads.
+    const coldBundle = await instructions.getBundle(agentRow!);
+    expect(objects.downloads).toEqual([]);
+    expect(coldBundle).toEqual(warmBundle);
+
+    // 2. Cold readCurrent() must download ONLY AGENTS.md without holding the row lock.
+    const coldCurrent = await revisions.readCurrent(target(), board());
+    expect(coldCurrent).toEqual(warmCurrent);
+    expect(objects.downloads).toEqual([{ objectKey: objectKeyOf(entryFile), agentRowLocked: false }]);
+
+    // 3. Cold readFile() for a supporting text file downloads ONLY that single file.
+    objects.downloads.length = 0;
+    const coldTools = await instructions.readFile(agentRow!, "docs/TOOLS.md");
+    expect(coldTools).toEqual(warmTools);
+    expect(objects.downloads).toEqual([{ objectKey: objectKeyOf("docs/TOOLS.md"), agentRowLocked: false }]);
+
+    // 4. Cold readFile() for >1 MiB file downloads 0 objects and matches warm metadata.
+    objects.downloads.length = 0;
+    const coldBig = await instructions.readFile(agentRow!, "artifacts/big.bin");
+    expect(coldBig).toEqual(warmBig);
+    expect(objects.downloads).toEqual([]);
+
+    // 5. Security & error parity on cold durable reads (0 S3 downloads).
+    await expect(instructions.readFile(agentRow!, "../escape.md")).rejects.toMatchObject({ status: 422 });
+    await expect(instructions.readFile(agentRow!, "missing.md")).rejects.toMatchObject({ status: 404 });
+    await expect(instructions.readFile(agentRow!, "docs")).rejects.toMatchObject({ status: 422 });
+    expect(objects.downloads).toEqual([]);
+
+    // 6. Stale local tree with a conflicting file type (e.g. old file at "docs" while committed head has "docs/TOOLS.md")
+    // must not block direct durable reads.
+    await fs.mkdir(root, { recursive: true });
+    await fs.writeFile(path.join(root, "docs"), "stale file", "utf8");
+    const staleConflictTools = await instructions.readFile(agentRow!, "docs/TOOLS.md");
+    expect(staleConflictTools).toEqual(warmTools);
+    // Unchanged durable object bytes are served from the content-addressed byte cache.
+    expect(objects.downloads).toEqual([]);
+
+    // 7. getBundleLocation still restores the local projection so callers receiving rootPath get current files on disk.
+    objects.downloads.length = 0;
+    const location = await instructions.getBundleLocation(agentRow!);
+    expect(location.rootPath).toBe(root);
+    expect(await fs.readFile(path.join(root, "docs/TOOLS.md"), "utf8")).toBe("## Tools\n");
+    expect(await stagingLeftovers()).toEqual([]);
+  });
+
+  it("coalesces concurrent cold full-projection restores via singleflight", async () => {
+    const store = agentFileStore(db);
+    await store.write({ companyId, agentId, path: "docs/TOOLS.md", bytes: Buffer.from("## Tools\n"), baseHash: null }, board());
+    await loseLocalProjection();
+    objects.downloads.length = 0;
+
+    let open!: () => void;
+    let reached!: () => void;
+    const opened = new Promise<void>((resolve) => { open = resolve; });
+    const reachedPromise = new Promise<void>((resolve) => { reached = resolve; });
+    objects.gate = { opened, reached, holdAll: true };
+    objects.probe = agentRowLocked;
+
+    const first = agentInstructionRevisionService(db).readCommittedForRuntime(target());
+    await reachedPromise;
+    let secondAttemptSettled!: () => void;
+    const secondJoined = new Promise<void>((resolve) => { secondAttemptSettled = resolve; });
+    let captureSecondTx = true;
+    const storageDb = fileStorageDb(db);
+    const origTransaction = storageDb.transaction.bind(storageDb);
+    const txSpy = vi.spyOn(storageDb, "transaction").mockImplementation(((...args: Parameters<typeof storageDb.transaction>) => {
+      const pending = origTransaction(...args);
+      if (captureSecondTx) {
+        captureSecondTx = false;
+        void pending.catch(() => {}).finally(() => setImmediate(secondAttemptSettled));
+      }
+      return pending;
+    }) as typeof storageDb.transaction);
+    const second = agentInstructionRevisionService(db).history({ ...target(), entryFile }, board());
+    try {
+      await secondJoined;
+    } finally {
+      txSpy.mockRestore();
+      objects.gate = null;
+      open();
+    }
+
+    const [runtimeCurrent, historyResult] = await Promise.all([first, second]);
+    expect(runtimeCurrent?.content).toBe("# Policy\n");
+    expect(historyResult.revisions).toEqual(expect.any(Array));
+    // Only 2 objects exist in the root (AGENTS.md + docs/TOOLS.md); both callers share 1 restore, not 2.
+    expect(objects.downloads).toHaveLength(2);
+    expect(objects.downloads.every((d) => d.agentRowLocked === false)).toBe(true);
+    expect(await fs.readFile(path.join(path.dirname(root), "file-sync", "durable-generation"), "utf8")).toBe((await head()).generation);
+    expect(await stagingLeftovers()).toEqual([]);
+  });
+
+  it("propagates a singleflight restore failure cleanly to all waiting callers without leftovers", async () => {
+    await loseLocalProjection();
+    objects.downloads.length = 0;
+
+    let open!: () => void;
+    let reached!: () => void;
+    const opened = new Promise<void>((resolve) => { open = resolve; });
+    const reachedPromise = new Promise<void>((resolve) => { reached = resolve; });
+    let failOnRelease = false;
+    objects.probe = async () => {
+      if (!failOnRelease) {
+        failOnRelease = true;
+        reached();
+        await opened;
+        throw new Error("s3 read failed");
+      }
+      throw new Error("unexpected second download attempt");
+    };
+
+    const first = agentInstructionRevisionService(db).readCommittedForRuntime(target());
+    await reachedPromise;
+    const second = agentInstructionRevisionService(db).history({ ...target(), entryFile }, board());
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    open();
+
+    await expect(first).rejects.toThrow("s3 read failed");
+    await expect(second).rejects.toThrow("s3 read failed");
+    expect(objects.downloads).toHaveLength(0);
     expect(await stagingLeftovers()).toEqual([]);
   });
 });

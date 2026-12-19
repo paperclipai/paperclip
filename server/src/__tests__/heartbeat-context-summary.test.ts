@@ -349,6 +349,7 @@ describe("buildPaperclipTaskMarkdown", () => {
         expect(markdown).not.toContain("POST /api/issues/$PAPERCLIP_TASK_ID/interactions");
       } else {
         expect(markdown).toContain("POST /api/issues/$PAPERCLIP_TASK_ID/interactions");
+        expect(markdown).not.toContain('resolverPolicy: "human_only"');
         expect(markdown).toContain("PATCH this task to in_review");
       }
     }

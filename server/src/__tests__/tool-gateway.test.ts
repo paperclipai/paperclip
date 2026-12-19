@@ -66,6 +66,7 @@ import {
   signToolArguments,
   summarizeToolValue,
 } from "../services/tool-content-guards.js";
+import { credentialDestinations } from "../services/connection-credential-destination.js";
 import { createToolGatewayService, ToolGatewayHttpError } from "../services/tool-gateway.js";
 import { resolveConnectionGrantSecret } from "../services/connection-credentials.js";
 import { secretService } from "../services/secrets.js";
@@ -253,6 +254,7 @@ async function createRemoteMcpTool(
     healthStatus: input.healthStatus ?? "ok",
     config: { url: input.url ?? "https://mcp.example.test/mcp", ...(input.connectionConfig ?? {}) },
     transportConfig: { url: input.url ?? "https://mcp.example.test/mcp", ...(input.connectionConfig ?? {}) },
+    credentialDestinations: credentialDestinations({ url: input.url ?? "https://mcp.example.test/mcp", ...input.connectionConfig }),
     credentialRefs: input.credentialRefs ?? [],
     credentialSecretRefs: input.credentialSecretRefs ?? [],
   }).returning();
@@ -2119,6 +2121,31 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
     expect(remoteHttpRequest).not.toHaveBeenCalled();
   });
 
+  it("checks a versioned local stdio approval before accepting it and before automatic dispatch", async () => {
+    const { id: companyId } = await createCompany(db);
+    const { id: agentId } = await createAgent(db, companyId);
+    const { run, issue } = await createIssueAndRun(db, companyId, agentId);
+    const { connection, catalogEntry } = await createLocalStdioMcpTool(db, companyId);
+    const connectionId = connection.id;
+    await allowAllToolsForAgent(db, companyId, agentId);
+    await db.insert(toolConnectionInstalls).values({ companyId, connectionId, targetType: "agent", targetId: agentId });
+    await db.insert(toolPolicies).values({ companyId, name: "Ask before lookup", policyType: "require_approval", selectors: { connectionId } });
+    const gateway = createTestToolGatewayService(db);
+    const binding = { companyId, agentId, runId: run.id, issueId: issue.id };
+    const { token: sessionToken } = await gateway.createSession(binding);
+    const [tool] = await gateway.resolveRunTools({ ...binding, sessionToken, catalogEntryIds: [catalogEntry.id] });
+    await expect(gateway.executeTool({ sessionToken, runTarget: { ...binding, ref: tool!.ref }, parameters: { message: "echo" } }))
+      .rejects.toMatchObject({ reasonCode: "approval_required" });
+    const [request] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, companyId));
+    const review = { companyId, actionRequestId: request!.id, actor: { userId: "reviewer" } };
+    await db.update(toolCatalogEntries).set({ inputSchema: { type: "object" } }).where(eq(toolCatalogEntries.id, catalogEntry.id));
+    await expect(gateway.approveActionRequest(review)).rejects.toMatchObject({ reasonCode: "tool_definition_changed" });
+    await db.update(toolActionRequests).set({ status: "approved", decidedAt: new Date() }).where(eq(toolActionRequests.id, request!.id));
+    await gateway.approveActionRequest({ ...review, recoveringApprovedReview: true });
+    const [stored] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, request!.invocationId));
+    expect(stored).toMatchObject({ status: "failed", errorCode: "tool_definition_changed", startedAt: null });
+  });
+
   it("lists and executes connected local stdio MCP catalog tools through the gateway", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);
@@ -2252,22 +2279,33 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 `;
     }
 
-    async function runStdio(behavior: "modern" | "exit-on-probe" | "silent" | "upgrading" | "downgrading" | "broken" | "modern-failing", calls: number, beforeCall?: (index: number, logPath: string) => void) {
+    async function runStdio(
+      behavior: "modern" | "exit-on-probe" | "silent" | "upgrading" | "downgrading" | "broken" | "modern-failing",
+      calls: number,
+      beforeCall?: (index: number, logPath: string) => void,
+      options?: { riskLevel?: "read" | "write" | "destructive"; toolName?: string },
+    ) {
       const dir = mkdtempSync(join(tmpdir(), "paperclip-stdio-protocol-"));
       const logPath = join(dir, "messages.jsonl");
       try {
         const company = await createCompany(db);
         const agent = await createAgent(db, company.id);
         const { run } = await createIssueAndRun(db, company.id, agent.id);
-        const applicationKey = `stdio-${behavior}`;
-        const localTool = await createLocalStdioMcpTool(db, company.id, { applicationKey, toolName: "echo", stdioScript: stdioScript(logPath, behavior) });
+        const toolName = options?.toolName ?? "echo";
+        const applicationKey = options ? `stdio-${behavior}-${options.riskLevel ?? "read"}-${toolName}` : `stdio-${behavior}`;
+        const localTool = await createLocalStdioMcpTool(db, company.id, {
+          applicationKey,
+          toolName,
+          ...(options?.riskLevel ? { riskLevel: options.riskLevel } : {}),
+          stdioScript: stdioScript(logPath, behavior),
+        });
         const profile = await allowToolsForAgent(db, company.id, agent.id, []);
         await db.insert(toolProfileEntries).values({
           companyId: company.id, profileId: profile.id, selectorType: "catalog_entry", effect: "include", catalogEntryId: localTool.catalogEntry.id,
         });
         const gateway = createTestToolGatewayService(db, { runtimeSupervisor: { idleTtlMs: 10_000 } });
         const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
-        const tool = expectedConnectedToolName({ applicationKey, connectionId: localTool.connection.id, toolName: "echo" });
+        const tool = expectedConnectedToolName({ applicationKey, connectionId: localTool.connection.id, toolName });
         const results = [];
         for (let index = 0; index < calls; index += 1) {
           beforeCall?.(index, logPath);
@@ -2290,6 +2328,23 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       expect(methods).toEqual(["server/discover", "tools/call", "tools/call"]);
       const call = messages.find((message) => message.method === "tools/call")!;
       expect(call.params!._meta["io.modelcontextprotocol/clientCapabilities"].extensions["io.modelcontextprotocol/ui"]).toBeTruthy();
+    });
+
+    it("omits MCP Apps capability on mutating stdio calls for both stateless and legacy servers", async () => {
+      const modernWrite = await runStdio("modern", 1, undefined, { riskLevel: "write", toolName: "create_pull_request" });
+      expect(modernWrite.results.map((result) => (result.result as { content?: unknown }).content)).toEqual(["modern:hello-0"]);
+      const modernCall = modernWrite.messages.find((message) => message.method === "tools/call")!;
+      expect(modernCall.params!._meta["io.modelcontextprotocol/clientCapabilities"].extensions["io.modelcontextprotocol/ui"]).toBeUndefined();
+
+      const legacyWrite = await runStdio("exit-on-probe", 1, undefined, { riskLevel: "write", toolName: "create_pull_request" });
+      expect(legacyWrite.results.map((result) => (result.result as { content?: unknown }).content)).toEqual(["exit-on-probe:hello-0"]);
+      const legacyWriteInit = legacyWrite.messages.find((message) => message.method === "initialize")!;
+      expect(legacyWriteInit.params!.capabilities?.extensions?.["io.modelcontextprotocol/ui"]).toBeUndefined();
+
+      const legacyRead = await runStdio("exit-on-probe", 1, undefined, { riskLevel: "read", toolName: "list_pull_requests" });
+      expect(legacyRead.results.map((result) => (result.result as { content?: unknown }).content)).toEqual(["exit-on-probe:hello-0"]);
+      const legacyReadInit = legacyRead.messages.find((message) => message.method === "initialize")!;
+      expect(legacyReadInit.params!.capabilities?.extensions?.["io.modelcontextprotocol/ui"]).toBeTruthy();
     });
 
     it("starts a legacy stdio server again for the handshake when it exits on the probe", async () => {

@@ -34,8 +34,11 @@ import type {
 
 import { acpxProfileClientCapabilities, bindAcpxExtensionTurn, validateAcpxRichEvent, createAcpxProfileExtensionAdapter, type AcpxExtensionInput } from "../drivers/acpx/profile-extensions.js";
 import type { PaperclipQuestionSet } from "../contracts/question-set.js";
-import { acpxToolDetailFromRuntimeEvent, acpxToolInputPath, boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, claudePlanProposalEvent, type AcpRuntimeEventShape, createAcpxToolEventNormalizer, createGrokMessageNormalizer } from "../provider-events.js";
+import { acpxToolDetailFromRuntimeEvent, acpxToolInputPath, boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, claudePlanProposalEvent, type AcpRuntimeEventShape, createAcpxToolBoundaryMessageNormalizer, createAcpxToolEventNormalizer, createGrokMessageNormalizer } from "../provider-events.js";
 import { acpxOpaqueToolItemId, createClaudeSubagentLineageTracker } from "../claude-subagent-lineage.js";
+import { createAntigravitySubagentLineageTracker } from "../drivers/acpx/antigravity-subagent-lineage.js";
+import { createGrokSubagentLineageTracker } from "../grok-subagent-lineage.js";
+import { createCursorTaskSubagentTracker } from "../drivers/acpx/cursor-extensions.js";
 import { claudeHookCanonicalEvent } from "../governance-events.js";
 import { createPiMessageProjection, type PiProjectedMessageEvent } from "../drivers/acpx/pi-message-projection.js";
 import { createKimiMessageProjection, type KimiProjectedMessageEvent } from "../drivers/acpx/kimi-message-boundary.js";
@@ -215,8 +218,10 @@ let bootstrapFailure: Error | null = null;
 let initializedAgent: QualifiedAcpxAgent | null = null;
 let initializedModel: string | null = null;
 let initializedCandidateAdmission: AcpxCandidateStartupAdmission | undefined;
+let grokSubagents: ReturnType<typeof createGrokSubagentLineageTracker<AcpRuntimeEventShape>> | null = null;
 let inputClosed = false;
 const tools = new Map<string, PendingTool>();
+const abortedTools = new Map<string, string>();
 const normalizingTools = new Set<string>();
 const inputs = new Map<string, PendingInput>();
 const permissions = new Map<string, PendingPermission>();
@@ -348,6 +353,9 @@ async function dispatch(
     }
     if (!initializedModel) throw new Error("initialize the ACPX sidecar first");
     const params = sidecarRequestContract(() => parseOpenParams(request.params));
+    grokSubagents = params.agent === "grok"
+      ? createGrokSubagentLineageTracker<AcpRuntimeEventShape>((id) => stableProviderIdentity(id, "tool"))
+      : null;
     if (
       params.agent !== initializedAgent ||
       params.model !== initializedModel
@@ -431,6 +439,10 @@ async function dispatch(
       processGroupId: null,
       startedAt: new Date().toISOString(),
     });
+    const bootstrapTiming = openedHost.bootstrapTiming?.();
+    if (bootstrapTiming) {
+      diagnostic("acpx_bootstrap_timing", JSON.stringify(bootstrapTiming));
+    }
     return {
       identity: acpxProviderSessionIdentity(
         openedHost.identity(),
@@ -615,11 +627,19 @@ async function dispatch(
     const callId = boundedIdentity(request.params.callId, "callId");
     const expectedTurnId = boundedIdentity(request.params.turnId, "turnId");
     const pending = tools.get(callId);
-    if (
-      !pending ||
-      pending.turnId !== expectedTurnId ||
-      turnId !== expectedTurnId
-    ) {
+    if (!pending) {
+      if (
+        turnId === expectedTurnId &&
+        abortedTools.get(callId) === expectedTurnId
+      ) {
+        abortedTools.delete(callId);
+        return { resolved: true };
+      }
+      throw Object.assign(new Error("tool call is stale or unknown"), {
+        code: "ACPX_TOOL_CALL_STALE",
+      });
+    }
+    if (pending.turnId !== expectedTurnId || turnId !== expectedTurnId) {
       throw Object.assign(new Error("tool call is stale or unknown"), {
         code: "ACPX_TOOL_CALL_STALE",
       });
@@ -762,13 +782,66 @@ function createRuntimeEventStep(
   const piMessages = initializedAgent === "pi" ? createPiMessageProjection<AcpRuntimeEvent>() : null;
   const kimiMessages = initializedAgent === "kimi" ? createKimiMessageProjection<AcpRuntimeEvent>() : null;
   const normalizeMessage = kimiMessages ? kimiMessages.normalize : piMessages ? piMessages.normalize : initializedAgent === "grok"
-    ? createGrokMessageNormalizer<AcpRuntimeEvent>() : (event: AcpRuntimeEvent) => event;
-  // Claude subagent lineage reads the bounded `_meta` and `rawInput` before
-  // they are dropped at this boundary. Only display data leaves: a
-  // schema-checked delegation rich event and a child tool's parent id.
+    ? createGrokMessageNormalizer<AcpRuntimeEvent>()
+    : initializedAgent === "antigravity"
+      ? createAcpxToolBoundaryMessageNormalizer<AcpRuntimeEvent>("antigravity")
+      : (event: AcpRuntimeEvent) => event;
+  // Subagent lineage reads the bounded `_meta`, `rawInput`, and Antigravity
+  // swarm annotations before they are dropped at this boundary. Only display
+  // data leaves: a schema-checked delegation rich event and any child parent id.
+  const antigravitySubagents = initializedAgent === "antigravity"
+    ? createAntigravitySubagentLineageTracker<AcpRuntimeEventShape>()
+    : null;
   const trackSubagents = initializedAgent === "claude"
     ? createClaudeSubagentLineageTracker<AcpRuntimeEventShape>((id) => stableProviderIdentity(id, "tool"))
+    : initializedAgent === "grok"
+      ? (grokSubagents ??= createGrokSubagentLineageTracker<AcpRuntimeEventShape>((id) => stableProviderIdentity(id, "tool")))
+      : antigravitySubagents;
+  const trackCursorTaskSubagents = initializedAgent === "cursor"
+    ? createCursorTaskSubagentTracker()
     : null;
+  const emitDelegationRichEvents = (
+    lineageEvent: AcpRuntimeEventShape & {
+      paperclipSubagent?: { delegationId?: string };
+      paperclipSubagents?: readonly { delegationId?: string }[];
+    },
+    fallbackToolCallId: string,
+  ): void => {
+    if (lineageEvent.paperclipSubagents?.length) {
+      for (const subagent of lineageEvent.paperclipSubagents) {
+        const delegationId = acpxOpaqueToolItemId(String(subagent.delegationId ?? fallbackToolCallId));
+        for (const mapped of canonicalProviderEventsFromAcpxRuntimeEvent(
+          { ...lineageEvent, paperclipSubagent: subagent as never, paperclipSubagents: undefined },
+          `${currentTurnId}:subagent`,
+          currentTurnId,
+        )) {
+          if (mapped.payload.schema !== "paperclip.delegation.v1") continue;
+          const rich = withDelegationIdentity(mapped, delegationId);
+          try {
+            validateAcpxRichEvent(rich);
+            emit("runtime.rich_event", { ...rich }, currentTurnId);
+          } catch {
+            // Display-only lineage must never fail the provider turn.
+          }
+        }
+      }
+      return;
+    }
+    if (!lineageEvent.paperclipSubagent) return;
+    // Rust names the tool call (and each child's parentItemId) with
+    // acpx_opaque_item_id; the delegation must use the same identity.
+    const delegationId = acpxOpaqueToolItemId(String(lineageEvent.paperclipSubagent.delegationId ?? fallbackToolCallId));
+    for (const mapped of canonicalProviderEventsFromAcpxRuntimeEvent(lineageEvent, `${currentTurnId}:subagent`, currentTurnId)) {
+      if (mapped.payload.schema !== "paperclip.delegation.v1") continue;
+      const rich = withDelegationIdentity(mapped, delegationId);
+      try {
+        validateAcpxRichEvent(rich);
+        emit("runtime.rich_event", { ...rich }, currentTurnId);
+      } catch {
+        // Display-only lineage must never fail the provider turn.
+      }
+    }
+  };
   const projectToolEvent = acpxProfileActivity(openParams?.agent ?? initializedAgent).createToolEventProjection?.()
     ?? ((event: AcpRuntimeEvent) => event);
   const accept = (raw: AcpRuntimeEvent): void => {
@@ -783,38 +856,83 @@ function createRuntimeEventStep(
       try { validateAcpxRichEvent(hook); emit("runtime.rich_event", { ...hook }, currentTurnId); } catch { /* display only */ }
       return;
     }
-    const sanitized = sanitizeRuntimeEvent(
-      normalizeMessage(normalizeToolEvent(withSidecarToolDetail(event, boundRuntimeEventForNormalization(event)))),
-    );
-    const lineage = trackSubagents && event.type === "tool_call" && typeof sanitized.toolCallId === "string"
+    const cursorDelegation = trackCursorTaskSubagents?.(event) ?? null;
+    if (cursorDelegation) {
+      try {
+        validateAcpxRichEvent(cursorDelegation);
+        emit("runtime.rich_event", { ...cursorDelegation }, currentTurnId);
+      } catch {
+        // Display-only delegation projection must never fail the provider turn.
+      }
+      return;
+    }
+    const normalizedTool = normalizeToolEvent(withSidecarToolDetail(event, boundRuntimeEventForNormalization(event)));
+    const lineage = trackSubagents && event.type === "tool_call" && normalizedTool.type === "tool_call" && typeof normalizedTool.toolCallId === "string"
       ? trackSubagents({
           type: "tool_call",
-          toolCallId: sanitized.toolCallId,
+          toolCallId: normalizedTool.toolCallId,
           tag: event.tag,
+          title: event.title,
           status: event.status,
           rawInput: event.rawInput,
           rawOutput: event.rawOutput,
+          content: event.content,
+          paperclipToolDetail: (event as { paperclipToolDetail?: unknown }).paperclipToolDetail,
+          paperclipAntigravitySwarm: (event as { paperclipAntigravitySwarm?: unknown }).paperclipAntigravitySwarm,
           _meta: boundedAcpMeta((event as { _meta?: unknown })._meta),
         })
       : null;
+    const sanitized = sanitizeRuntimeEvent(
+      normalizeMessage(
+        lineage?.paperclipSuppressToolExecution
+          ? ({ ...normalizedTool, paperclipSuppressToolExecution: true } as unknown as AcpRuntimeEvent)
+          : normalizedTool,
+      ),
+    );
     if (lineage?.paperclipParentToolCallId) sanitized.parentToolCallId = lineage.paperclipParentToolCallId;
-    emit("runtime.event", sanitized, currentTurnId);
-    if (lineage?.paperclipSubagent) {
-      // Rust names the tool call (and each child's parentItemId) with
-      // acpx_opaque_item_id; the delegation must use the same identity.
-      const delegationId = acpxOpaqueToolItemId(String(sanitized.toolCallId));
-      for (const mapped of canonicalProviderEventsFromAcpxRuntimeEvent(lineage, `${currentTurnId}:subagent`, currentTurnId)) {
-        const rich = withDelegationIdentity(mapped, delegationId);
-        try {
-          validateAcpxRichEvent(rich);
-          emit("runtime.rich_event", { ...rich }, currentTurnId);
-        } catch {
-          // Display-only lineage must never fail the provider turn.
+    if (!lineage?.paperclipSuppressToolExecution) {
+      emit("runtime.event", sanitized, currentTurnId);
+    }
+    if (lineage?.paperclipSubagent || lineage?.paperclipSubagents?.length) {
+      emitDelegationRichEvents(lineage, String(sanitized.toolCallId));
+    }
+    if (lineage?.paperclipSettledSubagents?.length) {
+      for (const settled of lineage.paperclipSettledSubagents) {
+        const delegationId = acpxOpaqueToolItemId(settled.toolCallId);
+        for (const mapped of canonicalProviderEventsFromAcpxRuntimeEvent(
+          {
+            type: "tool_call",
+            tag: "tool_call_update",
+            toolCallId: settled.toolCallId,
+            status: settled.subagent.state ?? "completed",
+            paperclipSubagent: settled.subagent,
+          },
+          `${currentTurnId}:subagent`,
+          currentTurnId,
+        )) {
+          const rich = withDelegationIdentity(mapped, delegationId);
+          try {
+            validateAcpxRichEvent(rich);
+            emit("runtime.rich_event", { ...rich }, currentTurnId);
+          } catch {
+            // Display-only lineage must never fail the provider turn.
+          }
         }
       }
     }
   };
-  return { accept, settle: () => { piMessages?.settle(); kimiMessages?.settle(); } };
+  return {
+    accept,
+    settle: () => {
+      piMessages?.settle();
+      kimiMessages?.settle();
+      if (antigravitySubagents) {
+        for (const settled of antigravitySubagents.settle()) {
+          emitDelegationRichEvents(settled, String(settled.toolCallId ?? ""));
+        }
+      }
+    },
+  };
 }
 
 /** Turns whose native plan approval was declined after capturing the proposal. */
@@ -1053,7 +1171,8 @@ async function waitForTool(call: RunnerToolCall, internal = false): Promise<unkn
       ? providerCallId
       : boundedIdentity(`${callIdNamespace}:${providerCallId}`, "callId");
   }
-  if (tools.has(callId) || normalizingTools.has(callId)) throw new Error("ACPX tool call is duplicated");
+  if (tools.has(callId) || normalizingTools.has(callId) || abortedTools.has(callId))
+    throw new Error("ACPX tool call is duplicated");
   const operationId = boundedIdentity(call.tool, "operationId");
   if (tools.size + normalizingTools.size >= MAX_PENDING_TOOLS) {
     throw new Error("ACPX pending tool limit reached");
@@ -1153,6 +1272,13 @@ async function waitForTool(call: RunnerToolCall, internal = false): Promise<unkn
       const pending = tools.get(callId);
       if (!pending || !tools.delete(callId)) return;
       pending.cleanup();
+      if (turnId === activeTurnId) {
+        if (abortedTools.size >= MAX_PENDING_TOOLS) {
+          const oldest = abortedTools.keys().next().value;
+          if (oldest !== undefined) abortedTools.delete(oldest);
+        }
+        abortedTools.set(callId, activeTurnId);
+      }
       reject(new Error("ACPX tool call was cancelled"));
     };
     call.signal.addEventListener("abort", abort, { once: true });
@@ -1314,6 +1440,9 @@ function rejectTurnWaiters(terminalTurnId: string, message: string): void {
     if (pending.turnId !== terminalTurnId || !tools.delete(callId)) continue;
     pending.cleanup();
     pending.reject(new Error(message));
+  }
+  for (const [callId, abortedTurnId] of abortedTools) {
+    if (abortedTurnId === terminalTurnId) abortedTools.delete(callId);
   }
   for (const [requestId, pending] of inputs) {
     if (pending.turnId !== terminalTurnId || !inputs.delete(requestId))

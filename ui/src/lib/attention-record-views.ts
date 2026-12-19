@@ -59,11 +59,21 @@ export function invalidateAttentionRecordViews(queryClient: QueryClient, company
  * the task's interaction list under both its UUID and its identifier key.
  * Other people's tabs get the same change from LiveUpdatesProvider.
  */
-export function invalidateInteractionRecordViews(queryClient: QueryClient, companyId: string, interaction?: IssueThreadInteraction) {
-  const keys = [["issues", "interactions"], queryKeys.attention(companyId), ["issues", "pending-questions"], ["issues", "decision-receipts"]];
+export function invalidateInteractionRecordViews(
+  queryClient: QueryClient,
+  companyId: string,
+  interaction?: IssueThreadInteraction,
+  options?: { cancelAttention?: boolean },
+) {
+  const attentionKey = queryKeys.attention(companyId);
+  const cancelAttention = options?.cancelAttention ?? true;
+  const keys = [["issues", "interactions"], attentionKey, ["issues", "pending-questions"], ["issues", "decision-receipts"]];
   // Initial reads can also predate this write. Cancel before invalidation so
-  // they cannot restore a question that has already been answered.
+  // they cannot restore a question that has already been answered. Off-surface
+  // background socket events opt out of cancelling `attention` so they never
+  // abort an in-flight sidebar summary read.
   for (const queryKey of keys) {
+    if (!cancelAttention && queryKey === attentionKey) continue;
     void queryClient.cancelQueries({ queryKey });
   }
   if (interaction) {

@@ -52,6 +52,8 @@ recent choices take precedence over the primary; Chat similarly reopens a valid
 recent conversation before falling back to the primary. Opening Chat does not
 start execution. This preference does not change the org chart or permissions.
 
+In the first agent’s welcome chat, choosing **Interview me about my goals** starts a public professional lookup using the signup name and email. The agent asks the person to confirm or correct a plausible match. It asks about daily apps, a concrete goal, and what would make the result useful. The person can continue from their own description when a match is unavailable. They review the proposed task before Paperclip creates it.
+
 ### Agent Execution
 
 New agents, including the first agent hired during onboarding, default to no
@@ -85,6 +87,11 @@ Paperclip supports several ways to run an agent's heartbeat:
 
 Agent runs can use project and execution workspaces, managed runtime services such as preview/dev servers, adapter-specific session state, and HTTP/webhook-style execution. We provide sensible defaults, but the adapter is still the boundary: if a runtime can be invoked, observed, and authorized, Paperclip can coordinate it.
 
+When an assignee changes environments within a Runner plugin, an ordinary follow-up
+on a projectless task can start in the new environment's default task directory.
+Files stay in the previous environment. Explicit workspace selections and saved
+recovery attempts keep their workspace binding.
+
 ### Task Management
 
 Task management is hierarchical. At any moment, every piece of work must trace back to the company's top-level goal through a chain of parent tasks:
@@ -110,6 +117,15 @@ linked approval, or an open decision. Ordinary questions inherit the company
 resolver policy and can resume work when an eligible person or agent answers. Muse's first-party task catalog also supports these durable
 human-input requests. Answered, dismissed, expired, and unrelated requests do
 not justify another wait.
+
+Mixed task views show approvals that still need a decision. Resolved approvals
+are available through **Approval status → Resolved (history)** in Everything.
+Working views honor dismissed approvals and join requests until their source
+changes. History retains dismissed decisions. The Updated filter applies to
+every dated row. Task-specific filters, such as status, assignee, project, and
+labels, exclude approval, failed-run, and join-request rows because those records
+do not have the task fields. Company alerts are hidden while task or date filters
+are active. Old unanswered decisions remain visible without a date filter.
 
 Task lists load additional pages as you scroll, with a **Load more tasks** button
 available as well. This applies to personal views, including Mine, Recent, Unread,
@@ -175,34 +191,6 @@ to request one check of a retained monitor through normal execution admission.
 Dependencies, recovery, pause, budgets and ownership still apply. Provider-usage
 recovery stays paused until the task resumes. A check that
 cannot start reports that result instead of claiming it was queued.
-
-The experimental Cases feature also supports persistent work records and
-prompt-driven agent handoffs. Native case creation requires kickoff and creates
-one primary task; later handoffs move that same task
-between agents with a phase and instructions. The case retains facts, document references,
-and history while normal task assignments form each agent's queue. Task sessions,
-workspaces, private access, review rules, and human intervention remain part of
-the ordinary execution model. Ordinary task completion leaves case status unchanged.
-An explicit handoff to `done` closes the case when primary-task completion is
-accepted through the existing gates; review and human waits keep it open.
-
-Native agents can create, read and update case facts through dedicated tools.
-Creation always includes a kickoff and either `workflowId` or explicit `workflow_document_text`.
-The latter becomes the primary task's Markdown `workflow` document, describing
-phase owners, routing, evidence and completion rules. Agents read it before
-choosing their next step. Recommended authoring includes both a Mermaid
-`stateDiagram-v2` map and prose explaining each transition's conditions, evidence,
-destination agent, human waits and correction limits. Transitions remain advisory. Initial documents belong to
-the first task and are saved before its agent wakes; the case displays documents
-from its primary and accessible linked tasks without copying them. Agents use
-ordinary task document tools; historical case-owned documents remain readable.
-Each phase receives its current handoff instructions;
-compatible resumed sessions receive changed facts without repeating unchanged
-case contents. Agents can read current persisted data whenever they need it.
-
-Case pages are a lightweight read-only view: search or filter the list, open a
-record, read its findings and documents, and follow its current task and handoff
-history. Agents and APIs author the records; the pages have no editing controls.
 
 When a task is assigned to the current human, the message composer defaults to
 the latest agent that assigned it to them. If no assignment is available, it uses
@@ -310,9 +298,12 @@ Source feeds and project task lists retain their existing access rules.
 Company skills are shared operating capabilities, not privileged objects by default. Every authenticated agent in a company can create, import, install, edit, update, test, reset, and remove that company's skills unless the company has configured an explicit restriction.
 
 Paperclip-managed skills are immutable saved versions. Studio and API authoring
-publish complete content before acknowledging a save; stale edits return a version
-conflict and Studio retains the draft. Installed repository skills use the same
-version-based reads and execution selection. Web-server files are disposable caches
+publish complete content before acknowledging a save. Stale edits return a version
+conflict and Studio retains the draft. Explicit versions of imported skills also
+honor the caller’s expected version. Core commits the revision, current version
+and associated activity together. Independent snapshots without a base version
+can still append in sequence. Installed repository skills use the same version-based
+reads and execution selection. Web-server files are disposable caches
 and staging, so compatible replacement servers can read, edit and deliver protected
 versions from the same database and remote object storage. Explicit linked-local
 sources retain local behavior. Active or recovering run pins prevent deletion even
@@ -577,7 +568,7 @@ Coordinator navigation uses **Chat**, **Tasks**, and **Inbox**. Inbox uses the
 inbox icon and keeps the existing decision feed, its count, and decision history
 at `/decisions`. The previous Inbox destination under More is removed.
 
-Inbox opens to **Needs you** with **Assigned to you** selected. The assignee,
+Inbox opens to **Needs attention** with **Assigned to you** selected. The assignee,
 agent, project, and grouping choices are saved per person and company, so the
 next visit opens the same way (a board member who picks **All assignees** keeps
 it); a link that names a view still opens that view. Its badge counts
@@ -588,26 +579,38 @@ reported reset is unknown, each task’s linked retry attempts share one card.
 Automatic retries update its attempt count and preserve a personal archive.
 A collapsible group brings these task cards together. Each card shows its own
 retry state and distinguishes a scheduled recheck from a reported reset. Exhausted retries
-return to Needs you when someone must act. Resumed or closed tasks leave the
+return to Needs attention when someone must act. Resumed or closed tasks leave the
 group. **History** includes decision receipts and failed or
 provider-held runs on accessible tasks. Open a card’s ellipsis menu to choose
 **Archive for me**. The confirmation offers **Undo**. Archiving a provider episode covers later failures in the same
 window until the required action changes. Personal archive leaves approvals pending.
 The assignee filter can show all accessible
-assignees, a particular person, ownerless requests, or company alerts. Cards for
-someone else prepend that person's name to the action label; your own cards omit
-your name. Routing validates who may reassign a request and whether its recipient
-may answer it.
+assignees, a particular person, ownerless requests, or company alerts. Cards
+show what to do and who asked on the left, and **For you**, **For [name]**, or
+**No owner yet** alongside the timestamp when applicable. Company-wide notices
+are distinct from ownerless requests. On mobile, ownership, time, and the menu
+come before the action and requester. Routing validates who may reassign a request
+and whether its recipient may answer it.
 
 Decision, problem, and update cards use the compact Paper design. Each type keeps
 its own context and supported actions, with the primary action at the right of
 the footer. Plans, documents, attachments, and approval details open in sidebar
 tabs and highlight their source card. Confirmation and approval revision drafts
-and pending submissions synchronize across review views. Other requests keep one
+and pending submissions synchronize across review views. In the same browser,
+each reviewer can move between a pending question in the inbox and its task
+with the active question, choices, and unfinished text intact. Submission or
+a recorded resolution retires that reviewer’s draft. Other requests keep one
 editable form on the inbox card while their supporting artifact is open, so a
 second form cannot submit an older answer. Claim, transfer,
 personal archive/snooze, withdrawal, receipts, and personal history retain their
 multiplayer behavior and update open views through live events.
+
+On upgrade, previously submitted answers remain in the decision history. Older
+browser drafts used inbox- or task-specific keys that did not identify the
+reviewer. Paperclip leaves those entries in browser storage and starts a fresh
+reviewer-scoped draft on the next edit. Reviewers with unsent answers from the
+older version need to enter them again. Older inbox cards that kept answers
+only while open have no saved copy to restore.
 
 Tasks defaults to **All tasks**, with a saved view per person and company. Mine uses
 the previous Inbox's personal participation rules, mixed attention items,

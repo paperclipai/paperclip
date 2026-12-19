@@ -4,6 +4,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createWorkspaceManifest, workspacePaths, WorkspaceNulParser, type WorkspacePaths } from "./workspace-manifest.js";
+import { throwIfRepositoryUnavailable, withServerGit } from "./server-git.js";
 import { runWorkspaceGitProcess } from "./workspace-git-stream.js";
 import { preserveWorkspaceRestoreErrorDiagnostic, withWorkspaceRestoreGitCommand, type WorkspaceRestoreGitCommand } from "./workspace-restore-diagnostics.js";
 
@@ -92,6 +93,8 @@ export const GIT_SYNC_COMMIT_IDENTITY_ARGS = [
   "user.email=noreply@paperclip.ing",
 ] as const;
 
+const NO_REPOSITORY_MESSAGE = /not a git repository|cannot use bare repository/i;
+
 function shellQuote(value: string) {
   return `'${value.replace(/'/g, `'\"'\"'`)}'`;
 }
@@ -111,14 +114,14 @@ export async function runLocalGit(
     env?: NodeJS.ProcessEnv;
   } = {},
 ): Promise<GitCommandResult> {
-  return await new Promise<GitCommandResult>((resolve, reject) => {
+  return await withServerGit({ args: ["-C", localDir, ...args], env: options.env }, (prepared, env) => new Promise<GitCommandResult>((resolve, reject) => {
     execFile(
       "git",
-      ["-C", localDir, ...args],
+      prepared,
       {
         timeout: options.timeout ?? 15_000,
         maxBuffer: options.maxBuffer ?? 1024 * 128,
-        env: options.env ?? process.env,
+        env: env ?? process.env,
       },
       (error, stdout, stderr) => {
         if (error) {
@@ -131,7 +134,7 @@ export async function runLocalGit(
         });
       },
     );
-  });
+  }));
 }
 
 async function runExpensiveWorkspaceGit(
@@ -219,7 +222,7 @@ export async function readGitWorkspaceSnapshot(localDir: string, includeReposito
   // snapshot of a confirmed repository must never fall back to directory sync.
   let insideWorkTree: GitCommandResult;
   try {
-    insideWorkTree = await runLocalGit(localDir, ["rev-parse", "--is-inside-work-tree"], {
+    insideWorkTree = await runLocalGit(localDir, ["-c", "safe.bareRepository=explicit", "rev-parse", "--is-inside-work-tree"], {
       timeout: 10_000,
       maxBuffer: 16 * 1024,
     });
@@ -373,7 +376,7 @@ async function runHardenedReadOnlyGit(
 ): Promise<GitCommandResult> {
   return await runExpensiveWorkspaceGit(
     localDir,
-    ["-c", "core.fsmonitor=false", "--no-optional-locks", ...args],
+    ["-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit", "--no-optional-locks", ...args],
     operation,
     { timeout: options.timeout, maxBuffer: options.maxBuffer, env: buildHardenedGitEnv() },
   );
@@ -394,11 +397,11 @@ function isNotAGitRepositoryError(error: unknown): boolean {
     const details = "details" in error && error.details && typeof error.details === "object"
       ? error.details as Record<string, unknown> : {};
     return error.code === "workspace_git_scan_failed" && details.exitCode === 128 && details.signal === null &&
-      typeof details.stderr === "string" && /not a git repository/i.test(details.stderr);
+      typeof details.stderr === "string" && NO_REPOSITORY_MESSAGE.test(details.stderr);
   }
   const stderr = error && typeof error === "object" && "stderr" in error ? String((error as { stderr: unknown }).stderr) : "";
   const message = error instanceof Error ? error.message : String(error);
-  return /not a git repository/i.test(stderr) || /not a git repository/i.test(message);
+  return NO_REPOSITORY_MESSAGE.test(stderr) || NO_REPOSITORY_MESSAGE.test(message);
 }
 
 /** Bound on the number of parsed ignored entries `readReferencedSourceGitIgnoredPaths` accepts before it fails closed. */
@@ -598,7 +601,8 @@ export async function readSanitizedOriginRemoteUrl(localDir: string): Promise<st
       maxBuffer: 16 * 1024,
     });
     return sanitizeGitRemoteUrl(result.stdout.trim());
-  } catch {
+  } catch (error) {
+    throwIfRepositoryUnavailable(error);
     return null;
   }
 }
@@ -676,6 +680,7 @@ export async function withShallowGitWorkspaceClone<T>(
       });
     }
     if (input.snapshot.repositories?.length) {
+      await fs.mkdir(path.join(cloneDir, ".git/info"), { recursive: true });
       await fs.appendFile(path.join(cloneDir, ".git/info/exclude"), `\n/${PROJECT_REPOSITORIES_DIR}/\n`);
     }
     return await fn(cloneDir);
@@ -1011,11 +1016,12 @@ async function updateLocalGitHead(input: {
   // Git holds HEAD.lock (and the branch lock when attached) until commit/abort,
   // so a checkout cannot redirect the write after this check. --no-deref also
   // prevents a detached write from following a newly attached branch.
-  await withWorkspaceRestoreGitCommand("update_ref", () => new Promise<void>((resolve, reject) => {
+  await withWorkspaceRestoreGitCommand("update_ref", () => withServerGit({ args: ["-C", input.localDir, "update-ref", "--stdin"] }, (args, env) => new Promise<void>((resolve, reject) => {
     let identityError: unknown;
     let prepared = false;
     let output = "";
-    const child = execFile("git", ["-C", input.localDir, "update-ref", "--stdin"], {
+    const child = execFile("git", args, {
+      env: env ?? process.env,
       timeout: 15_000,
       maxBuffer: 64 * 1024,
     }, (error, stdout, stderr) => {
@@ -1055,7 +1061,7 @@ async function updateLocalGitHead(input: {
       "prepare",
       "",
     ].join("\n"));
-  }));
+  })));
 }
 
 export async function integrateImportedGitHead(input: {
@@ -1093,6 +1099,7 @@ export async function integrateImportedGitHead(input: {
       timeout: 10_000,
       maxBuffer: 16 * 1024,
     }).catch((error: unknown) => {
+      throwIfRepositoryUnavailable(error);
       noCommonAncestor = (error as { code?: unknown } | null)?.code === 1;
       return null;
     });
@@ -1150,6 +1157,7 @@ export async function integrateImportedGitHead(input: {
         maxBuffer: 256 * 1024,
       });
     } catch (error) {
+      throwIfRepositoryUnavailable(error);
       const reason = error instanceof Error ? error.message : String(error);
       throw preserveWorkspaceRestoreErrorDiagnostic(new Error(
         `Failed to merge concurrent remote git histories for ${currentHead.slice(0, 12)} and ${input.importedHead.slice(0, 12)}: ${reason}`,
@@ -1202,6 +1210,7 @@ export async function resetLocalGitIndexToHead(input: {
       maxBuffer: 1024 * 1024,
     });
   } catch (error) {
+    throwIfRepositoryUnavailable(error);
     const detail = error && typeof error === "object"
       ? [
         (error as { message?: unknown }).message,

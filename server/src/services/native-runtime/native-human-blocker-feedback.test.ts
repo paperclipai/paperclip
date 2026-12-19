@@ -93,6 +93,7 @@ describe("human blocker request admission", () => {
     { dismissedAt: new Date("2020-01-01") }, { effectiveResolverPolicy: "anyone" as const },
     { continuationPolicy: "none" }, { continuationPolicy: "wake_assignee_on_accept" },
     { addresseeUserId: "another-user" }, { kind: "suggest_tasks" },
+    { kind: "request_confirmation", effectiveResolverPolicy: "anyone" as const },
   ])("rejects a request that cannot answer and resume this human blocker: %j", async patch => {
     const binding = await fixture(), saved = await question(binding);
     await db.update(issueThreadInteractions).set(patch).where(eq(issueThreadInteractions.id, saved.id));

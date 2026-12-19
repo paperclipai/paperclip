@@ -25,7 +25,9 @@ import {
   toolCatalogEntries,
   toolConnectionInstalls,
   toolConnections,
+  toolActionRequests,
   toolGatewaySessions,
+  toolInvocations,
   toolMcpGateways,
   toolMcpGatewayTokens,
   toolOauthStates,
@@ -329,13 +331,13 @@ describeEmbeddedPostgres("tool connection removal", () => {
     // `tool_app.*` secrets, referenced by the connection and by a user grant.
     const accessSecret = await secrets.create(company.id, {
       name: `Removal access ${randomUUID().slice(0, 8)}`,
-      key: `tool_app.${randomUUID()}.oauth_access_token`,
+      key: `removal_access_${randomUUID()}`,
       provider: "local_encrypted",
       value: "oauth-access-token",
     });
     const refreshSecret = await secrets.create(company.id, {
       name: `Removal refresh ${randomUUID().slice(0, 8)}`,
-      key: `tool_app.${randomUUID()}.oauth_refresh_token`,
+      key: `removal_refresh_${randomUUID()}`,
       provider: "local_encrypted",
       value: "oauth-refresh-token",
     });
@@ -354,6 +356,11 @@ describeEmbeddedPostgres("tool connection removal", () => {
         { secretId: refreshSecret.id, versionSelector: "latest", configPath: "oauth.refresh_token", required: false, label: "OAuth refresh token" },
       ],
     });
+    // Setup names the credentials it saves; the API attaches only other ones by hand.
+    for (const secret of [accessSecret, refreshSecret]) {
+      await db.update(companySecrets).set({ key: `tool_app.${randomUUID()}.oauth_token` }).where(eq(companySecrets.id, secret.id));
+    }
+
     const [grant] = await db.insert(connectionGrants).values({
       companyId: company.id,
       connectionId,
@@ -443,7 +450,7 @@ describeEmbeddedPostgres("tool connection removal", () => {
     });
     const alsoUsedSecret = await secrets.create(company.id, {
       name: `Shared app secret ${randomUUID().slice(0, 8)}`,
-      key: `tool_app.${randomUUID()}.headers_x_shared`,
+      key: `shared_app_key_${randomUUID()}`,
       provider: "local_encrypted",
       value: "shared-app-value",
     });
@@ -478,6 +485,7 @@ describeEmbeddedPostgres("tool connection removal", () => {
         { secretId: alsoUsedSecret.id, versionSelector: "latest", configPath: "credentials.shared", required: false, label: "Shared key" },
       ],
     });
+    await db.update(companySecrets).set({ key: `tool_app.${randomUUID()}.headers_x_shared` }).where(eq(companySecrets.id, alsoUsedSecret.id));
 
     const removed = await service.archiveConnection(connectionId, company.id);
 
@@ -711,6 +719,49 @@ describeEmbeddedPostgres("tool connection removal", () => {
     // A second removal has nothing left to stop.
     const again = await service.archiveConnection(connectionId, company.id);
     expect(again.removal.runtimeSlotsStopped).toBe(0);
+  });
+
+  it("closes tool calls its ended runs left open, and keeps calls of running work, calls a later run retries, fresh calls with no run, and calls waiting on a review", async () => {
+    installMcpFixture(HEADER);
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { service, connectionId } = await connectHeaderApp(company.id, agent.id);
+    const [endedRun, runningRun] = await db.insert(heartbeatRuns).values([
+      { companyId: company.id, agentId: agent.id, status: "succeeded", finishedAt: new Date(Date.now() - 60_000) },
+      { companyId: company.id, agentId: agent.id, status: "running", startedAt: new Date(Date.now() - 10_000) },
+    ]).returning();
+    const staleAt = new Date(Date.now() - 20 * 60_000);
+    const [askedQuestion, neverStarted, stillRunning, inReview, finished, retriedByLaterRun, notRetried, freshRunless, staleRunless] = await db.insert(toolInvocations).values([
+      { companyId: company.id, connectionId, runId: endedRun!.id, toolName: "list_things", status: "awaiting_approval", errorCode: "elicitation_required" },
+      { companyId: company.id, connectionId, runId: endedRun!.id, toolName: "list_things", status: "pending" },
+      { companyId: company.id, connectionId, runId: runningRun!.id, toolName: "list_things", status: "executing" },
+      { companyId: company.id, connectionId, runId: endedRun!.id, toolName: "delete_thing", status: "awaiting_approval" },
+      { companyId: company.id, connectionId, runId: endedRun!.id, toolName: "list_things", status: "succeeded" },
+      { companyId: company.id, connectionId, runId: endedRun!.id, executionRunId: runningRun!.id, agentId: agent.id, toolName: "list_things", status: "executing", startedAt: new Date() },
+      { companyId: company.id, connectionId, runId: endedRun!.id, executionRunId: endedRun!.id, agentId: agent.id, toolName: "list_things", status: "executing", startedAt: new Date() },
+      { companyId: company.id, connectionId, toolName: "list_things", status: "executing", startedAt: new Date() },
+      { companyId: company.id, connectionId, toolName: "list_things", status: "executing", startedAt: staleAt, updatedAt: staleAt },
+    ]).returning();
+    await db.insert(toolActionRequests).values({
+      companyId: company.id, invocationId: inReview!.id, status: "pending", canonicalArgumentsHash: "args",
+      canonicalArgumentsSummary: { summary: "", sizeBytes: 0, sha256: "args", redactedFields: [] },
+    });
+
+    const removed = await service.archiveConnection(connectionId, company.id);
+
+    expect(removed.removal.openToolCallsClosed).toBe(4);
+    const statuses = new Map((await db.select().from(toolInvocations).where(eq(toolInvocations.connectionId, connectionId)))
+      .map((row) => [row.id, row]));
+    expect(statuses.get(askedQuestion!.id)).toMatchObject({ status: "cancelled", errorCode: "connection_removed" });
+    expect(statuses.get(askedQuestion!.id)!.completedAt).not.toBeNull();
+    expect(statuses.get(neverStarted!.id)).toMatchObject({ status: "cancelled", errorCode: "connection_removed" });
+    expect(statuses.get(stillRunning!.id)!.status).toBe("executing");
+    expect(statuses.get(inReview!.id)!.status).toBe("awaiting_approval");
+    expect(statuses.get(finished!.id)!.status).toBe("succeeded");
+    expect(statuses.get(retriedByLaterRun!.id)!.status).toBe("executing");
+    expect(statuses.get(notRetried!.id)).toMatchObject({ status: "cancelled", errorCode: "connection_removed" });
+    expect(statuses.get(freshRunless!.id)!.status).toBe("executing");
+    expect(statuses.get(staleRunless!.id)).toMatchObject({ status: "cancelled", errorCode: "connection_removed" });
   });
 
   it("removes over the route with a secret-free receipt, then requires fresh credentials to reconnect", async () => {

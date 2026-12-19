@@ -34,6 +34,7 @@ import {
 } from "../services/fast-responses.js";
 import {
   fastResponseReceipt,
+  runFastResponseProvider,
   type FastResponseOutcome,
 } from "../services/fast-response-provider.js";
 import { FAST_RESPONSE_DEFAULT_MODEL } from "@paperclipai/shared";
@@ -183,6 +184,30 @@ async function fixture() {
   };
 }
 describe("fast response accepted turns", () => {
+  it("leaves replies in the personal Dot chat to Dot", async () => {
+    const f = await fixture();
+    await db.update(agents).set({
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "openai_dot" },
+    }).where(eq(agents.id, f.agentId));
+    await db.update(issues).set({
+      conversationAgentId: f.agentId,
+      conversationUserId: "alice",
+      conversationState: "active",
+      conversationSessionGeneration: 0,
+    }).where(eq(issues.id, f.issueId));
+    const source = { ...f.source, sessionGeneration: 0, acceptedAt: new Date() };
+
+    await db.transaction((tx) => enqueueFastResponse(tx as unknown as typeof db, source));
+    const requests = () => db.select().from(fastResponseRequests).where(eq(fastResponseRequests.companyId, f.companyId));
+    expect(await requests()).toHaveLength(0);
+
+    await db.insert(fastResponseRequests).values({ ...source, expiresAt: new Date(Date.now() + 30_000) });
+    await f.service.sweepPending();
+    expect(await requests()).toMatchObject([{ publicationStatus: "suppressed" }]);
+    expect(f.provider).not.toHaveBeenCalled();
+  });
+
   it("returns acknowledgement text and a committed charge before slow budget stop delivery", async () => {
     const f = await fixture();
     await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,
@@ -356,6 +381,31 @@ describe("fast response accepted turns", () => {
     const [row] = await db.select().from(fastResponseRequests).where(eq(fastResponseRequests.id, request.id));
     expect(row).toMatchObject({ status: "succeeded", publicationStatus: "suppressed", commentId: null });
     expect(row.costEventId).toBeTruthy();
+  });
+
+  it.each([
+    ['"The studio is ready. Reference example."', "The studio is ready. Reference example.", "suppressed"],
+    ["“The studio is ready. Reference example.”", "The studio is ready. Reference example.", "suppressed"],
+    ["`The studio is ready. Reference example.`", "The studio is ready. Reference example.", "suppressed"],
+    ['"The studio is ready. Reference example."', "I’ll follow the new direction and leave the project as it is.", "published"],
+  ])("handles a requested verbatim reply %s and receipt %s with publication status %s", async (literal, text, publicationStatus) => {
+    const f = await fixture();
+    await db.update(issueComments)
+      .set({ body: `Change direction. Leave the project as it is. Reply with just this short note: ${literal}` })
+      .where(eq(issueComments.id, f.comment.id));
+    f.provider.mockResolvedValueOnce({ ...outcome, text });
+    const request = await f.enqueue();
+
+    await f.service.process(request);
+
+    const [row] = await db.select().from(fastResponseRequests).where(eq(fastResponseRequests.id, request.id));
+    expect(row.publicationStatus).toBe(publicationStatus);
+    expect(row.costEventId).toBeTruthy();
+    if (publicationStatus === "suppressed") {
+      expect(row).toMatchObject({ commentId: null, errorCode: "invalid_output" });
+    } else {
+      expect(row.commentId).toBeTruthy();
+    }
   });
 
   it.each(["recent", "source"] as const)("keeps quarantined %s text out of the acknowledgement prompt", async location => {
@@ -747,6 +797,25 @@ describe("fast response accepted turns", () => {
         .where(eq(costEvents.companyId, f.companyId)),
     ).toHaveLength(0);
   });
+  it("publishes a local acknowledgement and releases the reservation without inference", async () => {
+    const f = await fixture();
+    await db.update(issueComments).set({ body: "Do you have access to our GitHub org?" })
+      .where(eq(issueComments.id, f.comment.id));
+    const fetch = vi.fn(async () => { throw new Error("unexpected inference"); });
+    const service = fastResponseService(db, {
+      provider: (input) => runFastResponseProvider(input, { fetch }),
+    });
+    const row = await f.enqueue();
+    await service.process(row);
+    expect(fetch).not.toHaveBeenCalled();
+    const [comment] = await db.select().from(issueComments).where(eq(issueComments.fastResponseRequestId, row.id));
+    expect(comment).toMatchObject({ origin: "fast_response", body: "I'll look into this and reply here." });
+    const [reservation] = await db.select().from(budgetReservations).where(eq(budgetReservations.fastResponseRequestId, row.id));
+    expect(reservation.state).toBe("released");
+    const [event] = await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId));
+    expect(event).toMatchObject({ costCents: 0, inputTokens: 0, outputTokens: 0 });
+  });
+
   it("releases the reservation after a known provider rejection", async () => {
     const f = await fixture(),
       row = await f.enqueue();
@@ -1727,5 +1796,236 @@ describe("fast response accepted turns", () => {
       else process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = prevToken;
       setDefaultCloudFastResponseKeyStore(createCloudFastResponseKeyStore());
     }
+  });
+
+  it("hydrates fastResponseSourceCommentId on issueService listComments and getComment", async () => {
+    const f = await fixture();
+    await db.transaction((tx) => enqueueFastResponse(tx as unknown as typeof db, f.source));
+    await f.service.sweepPending();
+
+    const [receipt] = await db
+      .select()
+      .from(issueComments)
+      .where(and(eq(issueComments.issueId, f.issueId), eq(issueComments.origin, "fast_response")));
+    expect(receipt).toBeDefined();
+
+    const { issueService } = await import("../services/issues.js");
+    const issuesSvc = issueService(db);
+    const listed = await issuesSvc.listComments(f.issueId, { companyId: f.companyId, order: "asc" });
+    const listedReceipt = listed.find((comment) => comment.id === receipt!.id);
+    const listedUser = listed.find((comment) => comment.id === f.comment.id);
+    expect(listedReceipt?.fastResponseSourceCommentId).toBe(f.comment.id);
+    expect(listedUser?.fastResponseSourceCommentId).toBeUndefined();
+
+    const fetched = await issuesSvc.getComment(receipt!.id);
+    expect(fetched?.fastResponseSourceCommentId).toBe(f.comment.id);
+  });
+
+  it("suppresses web-UI fast responses when queued behind an active or earlier queued run on the same issue, while keeping interrupts, other-issue runs, initial task creation, and external channels enabled", async () => {
+    const f = await fixture();
+    const otherCommentId = randomUUID();
+
+    // 1. Active running run owned by an earlier turn on the same issue -> web-UI follow-up must NOT enqueue.
+    const [activeRun] = await db
+      .insert(heartbeatRuns)
+      .values({
+        companyId: f.companyId,
+        agentId: f.agentId,
+        status: "running",
+        invocationSource: "on_demand",
+        contextSnapshot: { issueId: f.issueId, wakeCommentId: otherCommentId },
+        createdAt: new Date(f.source.acceptedAt.getTime() - 10_000),
+      })
+      .returning();
+
+    await db.transaction((tx) => enqueueFastResponse(tx as unknown as typeof db, f.source));
+    expect(
+      await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.companyId, f.companyId)),
+    ).toHaveLength(0);
+
+    // Also verify fastResponseSourceCurrent suppresses a pre-existing pending row if a competing run became active.
+    const [racedReq] = await db
+      .insert(fastResponseRequests)
+      .values({
+        companyId: f.companyId,
+        issueId: f.issueId,
+        agentId: f.agentId,
+        responsibleUserId: "alice",
+        sourceCommentId: f.comment.id,
+        sourceKey: `raced:${f.comment.id}`,
+        acceptedAt: f.source.acceptedAt,
+        expiresAt: new Date(f.source.acceptedAt.getTime() + 3000),
+      })
+      .returning();
+    await f.service.sweepPending();
+    expect(
+      (await db.select().from(fastResponseRequests).where(eq(fastResponseRequests.id, racedReq!.id)))[0]!.status,
+    ).toBe("skipped");
+
+    // 2. External chat channel (endpointId set) still gets a fast response while the same issue has a running run.
+    const endpointId = randomUUID();
+    const [extComment] = await db
+      .insert(issueComments)
+      .values({
+        companyId: f.companyId,
+        issueId: f.issueId,
+        authorType: "user",
+        authorUserId: "alice",
+        body: "make me a cheer from slack",
+      })
+      .returning();
+    await db.transaction((tx) =>
+      enqueueFastResponse(tx as unknown as typeof db, {
+        companyId: f.companyId,
+        issueId: f.issueId,
+        agentId: f.agentId,
+        responsibleUserId: "alice",
+        sourceCommentId: extComment!.id,
+        endpointId,
+        sourceKey: `ext:${extComment!.id}`,
+        acceptedAt: new Date(extComment!.createdAt),
+      }),
+    );
+    expect(
+      await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.sourceKey, `ext:${extComment!.id}`)),
+    ).toHaveLength(1);
+
+    // 3. Earlier queued run on the SAME issue (createdAt < acceptedAt) also suppresses web-UI follow-ups.
+    await db
+      .update(heartbeatRuns)
+      .set({ status: "queued" })
+      .where(eq(heartbeatRuns.id, activeRun!.id));
+    await db.transaction((tx) =>
+      enqueueFastResponse(tx as unknown as typeof db, {
+        ...f.source,
+        sourceKey: `queued-same-issue:${f.comment.id}`,
+      }),
+    );
+    expect(
+      await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.sourceKey, `queued-same-issue:${f.comment.id}`)),
+    ).toHaveLength(0);
+
+    // 4. Active run on a DIFFERENT issue does NOT suppress web-UI fast responses on this idle issue.
+    await db
+      .update(heartbeatRuns)
+      .set({
+        status: "running",
+        contextSnapshot: { issueId: randomUUID(), wakeCommentId: otherCommentId },
+      })
+      .where(eq(heartbeatRuns.id, activeRun!.id));
+    await db.transaction((tx) =>
+      enqueueFastResponse(tx as unknown as typeof db, {
+        ...f.source,
+        sourceKey: `other-issue-busy:${f.comment.id}`,
+      }),
+    );
+    expect(
+      await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.sourceKey, `other-issue-busy:${f.comment.id}`)),
+    ).toHaveLength(1);
+
+    // 5. Interrupted (cancelled) run on the same issue does NOT suppress fast responses.
+    await db
+      .update(heartbeatRuns)
+      .set({
+        status: "cancelled",
+        contextSnapshot: { issueId: f.issueId, wakeCommentId: otherCommentId },
+      })
+      .where(eq(heartbeatRuns.id, activeRun!.id));
+    await db.transaction((tx) =>
+      enqueueFastResponse(tx as unknown as typeof db, {
+        ...f.source,
+        sourceKey: `after-interrupt:${f.comment.id}`,
+      }),
+    );
+    expect(
+      await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.sourceKey, `after-interrupt:${f.comment.id}`)),
+    ).toHaveLength(1);
+
+    // 6. Initial task creation (sourceCommentId omitted) is never suppressed.
+    await db
+      .update(heartbeatRuns)
+      .set({ status: "running" })
+      .where(eq(heartbeatRuns.id, activeRun!.id));
+    await db.transaction((tx) =>
+      enqueueFastResponse(tx as unknown as typeof db, {
+        companyId: f.companyId,
+        issueId: f.issueId,
+        agentId: f.agentId,
+        responsibleUserId: "alice",
+        sourceKey: `issue:${f.issueId}`,
+        acceptedAt: new Date(),
+      }),
+    );
+    expect(
+      await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.sourceKey, `issue:${f.issueId}`)),
+    ).toHaveLength(1);
+
+    // 7. Board chat (agentId: null, sourceCommentId set, endpointId unset) stays exempt even if the issue has a running run.
+    await db.transaction((tx) =>
+      enqueueFastResponse(tx as unknown as typeof db, {
+        companyId: f.companyId,
+        issueId: f.issueId,
+        agentId: null,
+        responsibleUserId: "alice",
+        sourceCommentId: f.comment.id,
+        sourceKey: `board:${f.comment.id}`,
+        acceptedAt: f.source.acceptedAt,
+      }),
+    );
+    expect(
+      await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.sourceKey, `board:${f.comment.id}`)),
+    ).toHaveLength(1);
+
+    // 8. A comment already claimed by the active run's firstTurnQueuedInput receipt is NOT suppressed.
+    await db
+      .update(heartbeatRuns)
+      .set({
+        status: "running",
+        contextSnapshot: {
+          issueId: f.issueId,
+          wakeCommentId: otherCommentId,
+          firstTurnQueuedInput: {
+            schema: "paperclip.first-turn-queued-input.v1",
+            runId: activeRun!.id,
+            wakeupRequestIds: [randomUUID()],
+            commentIds: [f.comment.id],
+            claimedAt: new Date().toISOString(),
+          },
+        },
+      })
+      .where(eq(heartbeatRuns.id, activeRun!.id));
+    await db.transaction((tx) =>
+      enqueueFastResponse(tx as unknown as typeof db, {
+        ...f.source,
+        sourceKey: `first-turn-claimed:${f.comment.id}`,
+      }),
+    );
+    expect(
+      await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.sourceKey, `first-turn-claimed:${f.comment.id}`)),
+    ).toHaveLength(1);
   });
 });

@@ -230,7 +230,13 @@ export function registerNativeIngressBootstrapRetrySuite(provider: "codex" | "op
         expect(handles).toHaveLength(0);
         await assertSealedSkills();
         const saved = await loadNativeRunnerCheckpoint(db, execution.binding);
-        expect(saved?.records.size).toBe(4);
+        expect([...saved!.records.keys()].sort()).toEqual([
+          "command:1",
+          "command:2",
+          "cursor",
+          "header",
+          "run-attach-template",
+        ]);
         const savedBootstrapIds = [...saved!.records].filter(([part]) => part.startsWith("command:"))
           .map(([, value]) => JSON.parse(value).commandId);
         expect(savedBootstrapIds).toHaveLength(2);

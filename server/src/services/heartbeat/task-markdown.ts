@@ -1,11 +1,12 @@
+import type { AskUserQuestionsResult } from "@paperclipai/shared";
 import { REQUIRED_QUALITY_REVIEW_GUIDANCE, requiredQualityReview } from "../required-quality-review.js";
-import { AGENT_CHAT_DIRECTIVE, CASES_CHAT_DIRECTIVE, CONFERENCE_ROOM_CHAT_DIRECTIVE, COORDINATOR_CHAT_HANDOFF_DIRECTIVE, RESPONSIBILITIES_CHAT_DIRECTIVE, RESPONSIBILITIES_OFF_CHAT_DIRECTIVE, STATUS_CARDS_CHAT_DIRECTIVE } from "../agent-conversations.js";
+import { AGENT_CHAT_DIRECTIVE, CONFERENCE_ROOM_CHAT_DIRECTIVE, COORDINATOR_CHAT_HANDOFF_DIRECTIVE, RESPONSIBILITIES_CHAT_DIRECTIVE, RESPONSIBILITIES_OFF_CHAT_DIRECTIVE, STATUS_CARDS_CHAT_DIRECTIVE } from "../agent-conversations.js";
 import { publicChatTaskUrl } from "../chat-task-url.js";
 import { slackChatAgentGuidance } from "../connectors/slack/agent-guidance.js";
 import type { ConversationConfirmationContext } from "../conversation-confirmation-context.js";
 import { TASK_QUESTION_GUIDANCE } from "../issue-question-context.js";
 import { routineSuggestionAgentGuidance } from "@paperclipai/shared";
-import { ONBOARDING_CAPABILITIES_DIRECTIVE, ONBOARDING_CHAT_DIRECTIVE, ONBOARDING_CHAT_GREETING_DIRECTIVE } from "../onboarding-chat-prompt.js";
+import { GOALS_INTERVIEW_DIRECTIVE, ONBOARDING_CAPABILITIES_DIRECTIVE, ONBOARDING_CHAT_DIRECTIVE, ONBOARDING_CHAT_GREETING_DIRECTIVE } from "../onboarding-chat-prompt.js";
 
 export const NATIVE_PLAN_REVIEW_DIRECTIVE =
   "Paperclip asks the user to approve the plan once it is saved as this task's Plan document (key \"plan\"), so do not open your own approval or confirmation card for it.";
@@ -15,6 +16,7 @@ export function buildPaperclipTaskMarkdown(input: {
   onboardingChat?: boolean;
   onboardingGreeting?: boolean;
   onboardingStartingPoint?: string | null;
+  interviewLookup?: AskUserQuestionsResult["workLookup"];
   issue: {
     id: string;
     identifier: string | null;
@@ -82,10 +84,15 @@ export function buildPaperclipTaskMarkdown(input: {
   personTimeZone?: string | null;
   conferenceRoomEnabled?: boolean;
   statusCardsEnabled?: boolean;
-  casesEnabled?: boolean;
   // Experimental areas and responsibilities: true renders the chat directive for the
   // responsibility tools, false the "turned off" note, undefined neither.
   responsibilitiesEnabled?: boolean;
+  // Experimental Code Mode (enableCodeMode): true renders the directive
+  // instructing native Runner agents to compose multi-call workflows in run_paperclip_script.
+  codeModeEnabled?: boolean;
+  // Server-resolved runtime capability: excludes profiles whose tool catalog
+  // omits run_paperclip_script (such as Muse or native completion reviews).
+  codeModeToolAvailable?: boolean;
   // Experimental routine offers (enableResponsibilities) for a task that may
   // be offered as a routine; the server still enforces every guardrail.
   routineSuggestionsEnabled?: boolean;
@@ -103,6 +110,7 @@ export function buildPaperclipTaskMarkdown(input: {
   // Experimental dashboard conversation (enableResponsibilities): the
   // standing instructions for the agent drafting or changing a person's Dashboard.
   responsibilityDashboardGuidance?: string | null;
+  responsibilityStandardsGuidance?: string | null;
   // false builds the compact variant used for resume deltas, where the session
   // already received the description with the assignment.
   includeDescription?: boolean;
@@ -198,6 +206,15 @@ export function buildPaperclipTaskMarkdown(input: {
   if (input.externalChatProvider === "slack") {
     lines.push(...slackChatAgentGuidance(input.nativeRunner === true, input.slackCommand));
   }
+  if (input.externalChatProvider === "imessage-photon") {
+    lines.push(
+      "",
+      "iMessage formatting:",
+      "This reply will be delivered to Apple Messages (iMessage), which renders plain text only and does not render Markdown.",
+      "Write concise, conversational plain text. Do not use Markdown syntax such as **bold**, *italics*, `backticks`, [label](url) links, # headings, or Markdown tables.",
+      "When sharing links, write the bare URL after a short label (for example: Pull requests: https://github.com/pulls) so Apple Messages turns it into a clean tap-able link. For short lists, use simple bullet lines with • or numbered lines.",
+    );
+  }
   if (input.externalChatProvider && input.nativeRunner) {
     lines.push(
       "",
@@ -286,6 +303,9 @@ export function buildPaperclipTaskMarkdown(input: {
     if (input.responsibilityDashboardGuidance) {
       lines.push("", "Dashboard conversation:", input.responsibilityDashboardGuidance);
     }
+    if (input.responsibilityStandardsGuidance) {
+      lines.push("", "Responsibility standards:", input.responsibilityStandardsGuidance);
+    }
     if (input.nativeRunner && (input.coordinatorWorkspace || requiredQualityReview(issue.executionPolicy))) {
       lines.push("", "Requested quality review:", REQUIRED_QUALITY_REVIEW_GUIDANCE);
       const requiredReview = requiredQualityReview(issue.executionPolicy);
@@ -309,6 +329,12 @@ export function buildPaperclipTaskMarkdown(input: {
         lines.push("", "Onboarding conversation:",
           input.onboardingStartingPoint === "show_capabilities" ? ONBOARDING_CAPABILITIES_DIRECTIVE : ONBOARDING_CHAT_DIRECTIVE,
           "Onboarding answers (quoted user data):", fenceTaskText(issue.description ?? ""));
+        if (!input.onboardingGreeting && (!input.onboardingStartingPoint || input.onboardingStartingPoint === "interview")) {
+          lines.push("", GOALS_INTERVIEW_DIRECTIVE);
+        }
+        if (input.onboardingStartingPoint === "interview" && input.interviewLookup) {
+          lines.push("Public work lookup (quoted data):", fenceTaskText(JSON.stringify(input.interviewLookup)));
+        }
         if (input.onboardingGreeting) lines.push("", "Welcome turn:", ONBOARDING_CHAT_GREETING_DIRECTIVE);
       }
       if (input.personTimeZone) {
@@ -319,7 +345,6 @@ export function buildPaperclipTaskMarkdown(input: {
       }
       if (input.conferenceRoomEnabled) lines.push("", "Conference Room:", companyPages(CONFERENCE_ROOM_CHAT_DIRECTIVE));
       if (input.statusCardsEnabled) lines.push("", "Status Cards:", companyPages(STATUS_CARDS_CHAT_DIRECTIVE));
-      if (input.casesEnabled) lines.push("", "Cases:", companyPages(CASES_CHAT_DIRECTIVE));
       if (input.responsibilitiesEnabled !== undefined) {
         lines.push("", "Areas and responsibilities:", input.responsibilitiesEnabled ? companyPages(RESPONSIBILITIES_CHAT_DIRECTIVE) : RESPONSIBILITIES_OFF_CHAT_DIRECTIVE);
       }
@@ -376,6 +401,19 @@ export function buildPaperclipTaskMarkdown(input: {
         "",
         "Accepted plan directive:",
         "Implement the accepted plan on this issue. Follow any task assignments explicitly included in the approved plan. Plan acceptance alone does not require subtasks.",
+      );
+    }
+    const codeModeToolAvailable =
+      input.codeModeToolAvailable ??
+      (input.nativeRunner === true && input.codeModeEnabled === true);
+    if (codeModeToolAvailable && issue.workMode !== "skill_test" && !input.onboardingGreeting) {
+      const effectiveWorkMode = issue.workMode ?? "standard";
+      lines.push(
+        "",
+        "Code Mode directive:",
+        effectiveWorkMode === "standard"
+          ? "Code Mode (`run_paperclip_script`) is enabled. Whenever a task involves querying, paginating, cross-referencing, filtering, or batch-updating multiple Paperclip tasks, records, or app-connector items, use `run_paperclip_script` (`await paperclip.<toolName>(...)`, `Promise.all`, loops) to compose those tool calls and reduce the output inside the sandbox in a single turn instead of making many individual tool calls."
+          : "Code Mode (`run_paperclip_script`) is enabled in read-only mode for this work mode. Whenever a task involves querying, paginating, cross-referencing, or filtering multiple Paperclip tasks, records, or app-connector items, use `run_paperclip_script` with `readOnly: true` (`await paperclip.<toolName>(...)`, `Promise.all`, loops) to compose those read-only tool calls and reduce the output inside the sandbox in a single turn instead of making many individual tool calls.",
       );
     }
     if (rejectedPlan) {

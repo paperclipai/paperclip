@@ -1,4 +1,5 @@
 import { notifyChatConnectionHealth } from "./connection-health-notifications.js";
+import { emitChatChannelConnectedAfterCommit } from "./telemetry.js";
 import type { ConnectionManagementContext } from "../connection-management.js";
 import type { EndpointRow, DbOrTransaction } from "./runtime-types.js";
 
@@ -88,7 +89,7 @@ export function createSetupProbes(db: Db, options: SetupProbesOptions) {
       db.select({ at: chatDeliveries.createdAt }).from(chatDeliveries).where(and(
         eq(chatDeliveries.companyId, record.endpoint.companyId), eq(chatDeliveries.endpointId, endpointId),
         inArray(chatDeliveries.principalId, principalIds), gte(chatDeliveries.createdAt, new Date(startedAt)),
-        inArray(chatDeliveries.eventKind, ["message", "mention"]),
+        inArray(chatDeliveries.eventKind, ["message", "mention", "direct_message"]),
       )).orderBy(asc(chatDeliveries.createdAt)).limit(1).then((rows) => rows[0]),
       db.select({ at: chatActions.createdAt }).from(chatActions).where(and(
         eq(chatActions.companyId, record.endpoint.companyId), eq(chatActions.endpointId, endpointId),
@@ -133,7 +134,7 @@ export function createSetupProbes(db: Db, options: SetupProbesOptions) {
               throw conflict("Verify the Speko connection before finishing setup");
             }
           } else {
-            if (!["slack", "github"].includes(endpoint.provider) || !endpoint.setup.webhookVerifiedAt || !endpoint.providerAccountId) {
+            if (!["slack", "github", "telegram"].includes(endpoint.provider) || !endpoint.setup.webhookVerifiedAt || !endpoint.providerAccountId) {
               throw conflict("Verify the connection before finishing setup");
             }
             const linked = await findAuthorizedIdentityLink(endpoint, finishOptions!.optionalSlackTestForUser);
@@ -310,6 +311,15 @@ export function createSetupProbes(db: Db, options: SetupProbesOptions) {
           const publications: ActivityPublication[] = [];
           await db.transaction(async (tx) => {
             await credentialLease.assertOwned(tx);
+            // Lock chat_endpoints BEFORE taking the chat-identity advisory lock
+            // inside lockCurrentPrincipalAuthorization so setup completion follows
+            // the same endpoint -> advisory -> membership -> trigger(agents) order
+            // as Slack connect, task-start, and external action authorization.
+            await tx
+              .select({ id: chatEndpoints.id })
+              .from(chatEndpoints)
+              .where(eq(chatEndpoints.id, endpointId))
+              .for("no key update");
             if (optionalSlackTest && endpoint.provider !== "speko") {
               const linked = await tx.select({ principalId: chatIdentityLinks.principalId }).from(chatIdentityLinks).where(and(
                 eq(chatIdentityLinks.endpointId, endpoint.id), eq(chatIdentityLinks.paperclipUserId, finishOptions!.optionalSlackTestForUser), eq(chatIdentityLinks.status, "linked"),
@@ -364,6 +374,12 @@ export function createSetupProbes(db: Db, options: SetupProbesOptions) {
               action: "chat.setup_completed", entityType: "chat_endpoint", entityId: endpointId,
               details: { conversationTestOptional: true },
             }, publications);
+            emitChatChannelConnectedAfterCommit({
+              endpoint,
+              transition: "activated",
+              actorUserId: finishOptions?.optionalSlackTestForUser ?? endpoint.sponsorUserId,
+              testSkipped: optionalSlackTest,
+            });
             await credentialLease.assertOwned(tx);
           });
           return publications;

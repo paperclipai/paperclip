@@ -80,11 +80,11 @@ const AUTHORED_CHAT_SCRIPTS: Record<string, ChatScriptFactory> = {
    */
   "ix-checkbox-01": (entry) => [
     {
-      prompt: "What scope options does the board already have on this task?",
+      prompt: "What scope options are already available on this task?",
       steps: [
-        read("get_task_context", {}, "Read the options the board already has."),
+        read("get_task_context", {}, "Read the options available to the requester."),
         message(
-          "The task is scoped to a subset selection and no interaction is open yet, so nothing is waiting on the board.",
+          "The task is scoped to a subset selection and no interaction is open yet, so nothing is awaiting a response.",
         ),
       ],
     },
@@ -127,7 +127,7 @@ const AUTHORED_CHAT_SCRIPTS: Record<string, ChatScriptFactory> = {
             result: { selectedOptionIds: ["scope-a", "scope-c"] },
           },
           summary:
-            "Control plane recorded the board's answer and scheduled the continuation wake — no agent tool exists for this.",
+            "Control plane recorded the user’s answer and scheduled the continuation wake — no agent tool exists for this.",
         },
         read(
           "get_task_context",
@@ -135,7 +135,7 @@ const AUTHORED_CHAT_SCRIPTS: Record<string, ChatScriptFactory> = {
           "Re-read the task on the continuation wake before acting on the selection.",
         ),
         message(
-          "The board kept Scope A and Scope C. The continuation wake is scheduled, so the next heartbeat picks the task up with the answer already attached.",
+          "The user kept Scope A and Scope C. The continuation wake is scheduled, so the next heartbeat picks the task up with the answer already attached.",
         ),
       ],
     },

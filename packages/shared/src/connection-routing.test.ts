@@ -19,6 +19,8 @@ describe("aggregator routing contract", () => {
       "zapier",
     ]);
     expect(findAggregatorService("  Hub Spot ")?.slug).toBe("hubspot");
+    expect(findAggregatorService("slack")?.providers.composio).toBeUndefined();
+    expect(findAggregatorService("slackbot")).toBeUndefined();
     expect(findAggregatorService("my unknown crm")).toBeUndefined();
   });
   it("rejects forged or unbounded route identifiers", () => {

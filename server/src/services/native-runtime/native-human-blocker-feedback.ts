@@ -34,7 +34,7 @@ export async function assertNativeHumanBlockerRequest(db: Db, binding: {
       ),
       eq(issueThreadInteractions.continuationPolicy, "wake_assignee"), isNull(issueThreadInteractions.addresseeAgentId),
       ownerUserId ? or(isNull(issueThreadInteractions.addresseeUserId), eq(issueThreadInteractions.addresseeUserId, ownerUserId)) : undefined,
-      inArray(issueThreadInteractions.kind, ["ask_user_questions", "request_confirmation", "request_checkbox_confirmation", "request_item_verdicts"]),
+      inArray(issueThreadInteractions.kind, ["ask_user_questions", "request_confirmation", "request_checkbox_confirmation", "request_item_verdicts", "request_decision_view"]),
       activeIssueInteractionCondition({ runId: binding.runId, conversationMode: binding.conversationMode }),
     )).limit(1);
     if (request) return;

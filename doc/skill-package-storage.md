@@ -7,6 +7,28 @@ The original repository tree, wrappers, binary bytes and executable flags retain
 their existing behavior. New Git packages also retain an immutable restore recipe;
 locally authored/edited packages and unproven legacy packages keep a durable copy.
 
+## Source synchronization
+
+Company creation publishes the bundled distribution and release pins before
+assignments can reference them. The creating transaction saves inline versions
+because a separate uploader cannot see the company until commit. The existing
+package worker can convert them without changing their IDs. Startup reconciliation
+publishes changed bundles for existing companies. A process shares one successful
+read of its immutable distribution. Restart the server to pick up a new distribution.
+
+Repository sync checks the tracked ref or pinned commit before fetching a
+snapshot. GitHub installation, scheduled refresh and manual updates share the
+same publication path. Standalone URL and catalog imports retain their own
+source policy and update checks. Project access still controls selection.
+
+A successful scan that confirms removal retires unpinned delivery. Existing
+pins keep their exact contents subject to Paperclip access checks. A failed
+refresh or loss of upstream access leaves the last publication available
+without an age limit. Plugin manifest changes and uninstall follow the same
+rule. Connector assignments are checked separately on each run. Static tool
+definitions belong to the asset, while assigned resources travel in connection
+instructions and count toward the instructions budget.
+
 ## Installed content authority
 
 Paperclip-owned skills use `sourceType: managed`, `sourceLocator: null`, and an
@@ -16,12 +38,39 @@ metadata and audit. A competing head returns `409`; it never overwrites another
 writer's files. Acknowledged saves survive cache loss. Studio submits the version it
 read and preserves unsaved text on a conflict.
 
-Repository and catalog installations also read committed versions. Runtime selection
-persists version pins before delivery materializes files. Recovery uses the pinned
-version and checks its reconstructed v1 asset digest; a previous server's `rootPath`
-is not proof of availability. Active or recovering run pins block whole-skill deletion,
-even after the agent assignment is detached. Explicit linked-local sources retain
-their local filesystem behavior and are outside this replacement guarantee.
+The server selects authorized versions in a batch. For a Runner using its
+environment's installed company-wide skills, one statement reads the driver,
+company setting, bindings, current versions and package receipts. Project
+restrictions, missing installs and explicit assignments can require further
+queries. A pin follows its skill ID across renames.
+
+Repository entrypoints share one archive. Each version records its entrypoint
+path and the exact discovery wrapper generated from that file at publication.
+The original tree goes under `.paperclip-repository/` so relative links still
+work. An adjacent `agents/openai.yaml` is also copied to the skill root.
+The v1 asset digest covers all paths, sizes, hashes and executable modes,
+including the wrapper and policy. Two skills from one archive therefore have
+distinct runtime identities. A repository checkpoint reuses the source
+version's file mappings. Editable forks own a standalone portable copy.
+
+The catalog Markdown can supply an entire one-file package when its path,
+mode and bytes reproduce the saved content hash. On a cold read of a small
+whole package or shared repository, Core can fetch the archive and manifest
+concurrently, check both receipts and extract straight into private runtime
+staging. Larger archives and remapped subsets still use the package reader.
+The publisher verifies the final tree in both cases. Linked local folders
+still require a change check before selecting the latest version.
+
+A warm native read checks the published bundle and manifest identities. It
+does not create a version directory or update a version access record. A change
+to the files triggers full verification. A missing or damaged bundle can be
+rebuilt from the exact version. Connector and MCP skills use the same publisher
+with their current generated content. A retained remote session can skip a
+transfer when its files match the full digest for that launch.
+
+Recovery checks access, saved version IDs and the reconstructed v1 asset digest.
+Active or recovering run pins block whole-skill deletion, even after the agent
+assignment is detached.
 
 See [ephemeral web-server operation](skill-ephemeral-web-servers.md) for the one-time
 installation conversion, rollback boundary and qualification procedure.
@@ -35,12 +84,20 @@ shared delivery coordinator converts four snapshots and four versions per batch,
 reading one legacy body at a time. It verifies the hash, uploads, reads the objects
 back, validates extraction, then clears the legacy JSONB. Version IDs, revision numbers
 and run pins stay unchanged. Failures retain the original bytes and retry after an hour.
-Bundled release inventories keep their existing small inline validation contract.
+Bundled releases also receive packages. They retain their inline inventory
+for release validation and compatibility with older servers.
 
-Readers can use legacy contents while conversion is pending, including when conversion
-commits between the metadata read and the content read. Conversion runs separately
-from turn preparation. Completed migration history has no recurring scan. Normal
-vacuum and backup retention determine when PostgreSQL reclaims physical space.
+The nullable `repository_wrapper` column supports rolling upgrades. At worker
+startup, Core schedules versions with missing representations on the existing
+migration queue. Each pass queues at most four versions in primary key order
+and resumes after the last ID. It leaves deferred retries on their existing
+deadlines. It fills wrappers from the verified pinned archive and
+leaves labels, authorship, IDs and run pins intact. A missing version body
+or repository entrypoint causes a reported failure and retry. Conversion
+never substitutes the current head. Older publishers can still write versions
+without wrappers. Readers use the pinned original until the next startup or
+an operator runs the versions phase. Inline versions remain readable if
+conversion commits between the metadata and content reads.
 
 `PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED=false` is an explicit compatibility override
 for a coordinated rolling upgrade: it disables new external writes and automatic
@@ -163,8 +220,8 @@ pending delete/existence requests; incomplete cleanup retains the receipt for re
   Packages share the Git scanner's limits of 10,000 files and 100 MiB decoded bytes.
   Recovery splits reads within the Git reader's 9,990-file and 61 MiB batch limits.
   Individual manifests are limited to 48 MiB; the manifest cache holds 16 MiB of serialized data.
-  Repository projection metadata is shared; generated
-  wrappers/policies have a 16 MiB budget and 256-entry limit. The stat/digest cache holds
+  Runtime readers use the saved wrapper and the shared manifest directly.
+  The stat/digest cache holds
   at most 128,000 file records, with 24 concurrent file checks.
   Native skill asset manifests hold at most 32,000 file records and 128 entries.
 - Shared extracted packages target 512 MiB and 64 directories per company, trimming
