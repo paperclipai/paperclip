@@ -45,6 +45,8 @@ pub use journal::{enable_journal, reap_journals, ReapReport, REAP_REPORT_SCHEMA}
 /// Code's Bash wrapper sources a shell snapshot first and lives far longer.
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(50);
 
+const FULL_READ_EVERY: u32 = 20;
+
 pub(crate) use paperclip_process_table::ProcessEntry;
 
 /// One read of the process table. Session IDs are read only on demand.
@@ -60,23 +62,23 @@ pub(crate) trait ProcessTable {
 }
 
 struct LiveProcessTable {
-    snapshot: paperclip_process_table::Snapshot,
+    scan: paperclip_process_table::Scan,
 }
 
 impl ProcessTable for LiveProcessTable {
     fn entries(&self) -> &[ProcessEntry] {
-        &self.snapshot.entries
+        &self.scan.snapshot.entries
     }
 
     fn unreadable(&self) -> &[i32] {
-        &self.snapshot.unreadable
+        &self.scan.snapshot.unreadable
     }
 
     fn session_of(&self, pid: i32) -> Option<i32> {
         // Not rustix's getsid: it asserts a nonzero session, and a kernel
         // thread or a process whose session leader is outside this PID
         // namespace reports 0. That assertion killed the sampler thread.
-        paperclip_process_table::session(pid)
+        self.scan.session(pid)
     }
 }
 
@@ -249,17 +251,40 @@ impl LineageState {
 }
 
 fn read_process_table() -> Option<LiveProcessTable> {
-    paperclip_process_table::list().map(|snapshot| LiveProcessTable { snapshot })
+    paperclip_process_table::list().map(|snapshot| LiveProcessTable {
+        scan: snapshot.into(),
+    })
+}
+
+impl LineageState {
+    fn must_reread(&self, pid: i32) -> bool {
+        self.root.is_some_and(|(root, _)| root == pid) || self.members.contains_key(&pid)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Depth {
+    Full,
+    Changes,
 }
 
 /// Reads the table while holding the state, so reads are applied in the
 /// order they were taken. `None` when the table could not be read. A changed
 /// record is journalled under the same lock, so journal writes keep that order.
-fn observe_now(state: &Mutex<LineageState>, journal: Option<&Journal>) -> Option<Observation> {
+fn observe_now(
+    state: &Mutex<LineageState>,
+    scanner: &Mutex<paperclip_process_table::Scanner>,
+    journal: Option<&Journal>,
+    depth: Depth,
+) -> Option<Observation> {
     let mut state = state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let table = read_process_table()?;
+    let scan = scanner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .scan(depth == Depth::Full, |pid| state.must_reread(pid))?;
+    let table = LiveProcessTable { scan };
     let observation = state.observe(&table);
     if let Some(journal) = journal {
         // Every process this read listed started no later than its newest
@@ -280,6 +305,7 @@ fn observe_now(state: &Mutex<LineageState>, journal: Option<&Journal>) -> Option
 /// Records a supervised process's lineage from spawn until it is reaped.
 pub(crate) struct LineageTracker {
     state: Arc<Mutex<LineageState>>,
+    scanner: Arc<Mutex<paperclip_process_table::Scanner>>,
     journal: Option<Arc<Journal>>,
     stop: Arc<AtomicBool>,
     sampler: Option<JoinHandle<()>>,
@@ -302,15 +328,29 @@ impl LineageTracker {
             .map_err(|error| format!("the process lineage journal could not be written: {error}"))?
             .map(Arc::new);
         let state = Arc::new(Mutex::new(initial));
+        let scanner = Arc::new(Mutex::new(paperclip_process_table::Scanner::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let sampler_state = Arc::clone(&state);
+        let sampler_scanner = Arc::clone(&scanner);
         let sampler_journal = journal.clone();
         let sampler_stop = Arc::clone(&stop);
         let sampler = thread::Builder::new()
             .name("process-lineage".to_owned())
             .spawn(move || {
+                let mut samples: u32 = 0;
                 while !sampler_stop.load(Ordering::Acquire) {
-                    let _ = observe_now(&sampler_state, sampler_journal.as_deref());
+                    let depth = if samples % FULL_READ_EVERY == 0 {
+                        Depth::Full
+                    } else {
+                        Depth::Changes
+                    };
+                    let _ = observe_now(
+                        &sampler_state,
+                        &sampler_scanner,
+                        sampler_journal.as_deref(),
+                        depth,
+                    );
+                    samples = samples.wrapping_add(1);
                     thread::park_timeout(SAMPLE_INTERVAL);
                 }
             })
@@ -322,6 +362,7 @@ impl LineageTracker {
             })?;
         Ok(Self {
             state,
+            scanner,
             journal,
             stop,
             sampler: Some(sampler),
@@ -330,7 +371,12 @@ impl LineageTracker {
 
     /// Reads the table once now, so lineage visible at this moment is kept.
     pub(crate) fn sample(&self) {
-        let _ = observe_now(&self.state, self.journal.as_deref());
+        let _ = observe_now(
+            &self.state,
+            &self.scanner,
+            self.journal.as_deref(),
+            Depth::Full,
+        );
     }
 
     /// Stops every live process in the lineage and proves it is gone.
@@ -345,7 +391,12 @@ impl LineageTracker {
         let mut terminated: HashSet<(i32, u64)> = HashSet::new();
         loop {
             let elapsed = started.elapsed();
-            let Some(observation) = observe_now(&self.state, self.journal.as_deref()) else {
+            let Some(observation) = observe_now(
+                &self.state,
+                &self.scanner,
+                self.journal.as_deref(),
+                Depth::Full,
+            ) else {
                 if elapsed >= deadline {
                     return Err("the process table could not be read".to_owned());
                 }
@@ -713,6 +764,22 @@ mod tests {
             (entry(201, 1, 200, 21), 200),
         ]);
         assert_eq!(pids(&state.observe_live(&after)), vec![100, 201]);
+    }
+
+    #[test]
+    fn a_partial_read_rereads_the_root_and_every_member_only() {
+        let mut state = LineageState::new(100);
+        assert!(state.must_reread(100));
+        state.observe(&table(vec![
+            (entry(1, 0, 1, 1), 1),
+            (entry(100, 10, 100, 10), 1),
+            (entry(200, 100, 200, 20), 200),
+            (entry(300, 1, 300, 30), 300),
+        ]));
+        assert!(state.must_reread(100));
+        assert!(state.must_reread(200));
+        assert!(!state.must_reread(1));
+        assert!(!state.must_reread(300));
     }
 
     #[test]
