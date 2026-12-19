@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { PluginUiContribution } from "@/api/plugins";
 import { queryKeys } from "@/lib/queryKeys";
-import { _resetPluginModuleLoader, ensurePluginContributionLoaded, usePluginSlots } from "./slots";
+import { _resetPluginModuleLoader, ensurePluginContributionLoaded, PluginSlotOutlet, usePluginSlots } from "./slots";
 
 const contribution: PluginUiContribution = {
   pluginId: "navigation", pluginKey: "fixture.navigation", displayName: "Navigation", version: "1",
@@ -84,4 +84,17 @@ it("records each plugin module's blob URL with its plugin key for error attribut
   } finally {
     __resetPluginModuleOrigins();
   }
+});
+
+it("shows a load error in the outlet when the plugin module fails to load", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => new Response("missing", { status: 404, statusText: "Not Found" })));
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  client.setQueryData(queryKeys.plugins.uiContributions, [contribution]);
+  await act(async () => root.render(
+    <QueryClientProvider client={client}><PluginSlotOutlet slotTypes={["organizationSwitcher"]} context={{}} /></QueryClientProvider>,
+  ));
+  await vi.waitFor(() => expect(container.textContent).toContain("Navigation: failed to load"));
+  const alert = container.querySelector('[role="alert"]');
+  expect(alert?.textContent).toContain("404");
+  expect(alert?.className).toContain("text-destructive");
 });
