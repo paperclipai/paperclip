@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
+import { closeSync, constants, existsSync, openSync, realpathSync } from "node:fs";
 import { runInNewContext } from "node:vm";
-import { fork, type ChildProcess } from "node:child_process";
+import { fork, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import {
   chmod,
@@ -16,13 +16,15 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { createServer, type Server } from "node:net";
+import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
+import { createServer, type AddressInfo, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { resolveQualifiedAcpxProfile } from "./qualified-profiles.js";
+import { openLocalSandbox, withLocalSandbox } from "./local-sandbox.js";
 import {
   verifyProvisionedGrokExecutable,
   builtinGrokLauncherPath,
@@ -941,6 +943,54 @@ describe("ACPX installation integrity", () => {
 
     await expectPinnedOutput(lease.spawn(), "verified");
   });
+
+  it.runIf(process.platform === "linux" && existsSync("/usr/bin/bwrap"))(
+    "launches the verified bytes inside a local sandbox that hides host files and reaches only the tool bridge",
+    async () => {
+      const fixture = await installationFixture();
+      const installation = await verifyQualifiedAcpxInstallation(fixture.profile, fixture.resolve);
+      const hostDirectory = await mkdtemp(join(tmpdir(), "paperclip-sandbox-host-"));
+      const secret = join(hostDirectory, "secret.txt");
+      await writeFile(secret, "secret");
+      const servers = await Promise.all([0, 1].map(() => new Promise<HttpServer>((resolve) => {
+        const server = createHttpServer((_request, response) => response.end()).listen(0, "127.0.0.1", () => resolve(server));
+      })));
+      const [bridgePort, databasePort] = servers.map((server) => (server.address() as AddressInfo).port);
+      const sandbox = await openLocalSandbox({ agent: "claude", writablePaths: [], toolBridgeUrl: `http://127.0.0.1:${bridgePort}/mcp` });
+      const inside = async (script: string, directory?: string) => {
+        const directoryFd = directory === undefined ? undefined : openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY);
+        const stdio = ["ignore", "pipe", "ignore", ...(directoryFd === undefined ? [] : [directoryFd])] as const;
+        const child = spawn(sandbox.command, [...sandbox.args(stdio.length, directory ? [directory] : [], process.execPath),
+          realpathSync(process.execPath), "-e", script], { env: { PATH: "/usr/bin:/bin", ...sandbox.env }, stdio: [...stdio] });
+        if (directoryFd !== undefined) closeSync(directoryFd);
+        let stdout = "";
+        child.stdout?.on("data", (chunk) => (stdout += chunk));
+        await once(child, "exit");
+        return stdout.trim();
+      };
+      const throughProxy = (port: number | undefined) => `const proxy = new URL(process.env.HTTP_PROXY);
+        require("node:http").get({ host: proxy.hostname, port: proxy.port, path: "http://127.0.0.1:${port}/" },
+          (response) => { console.log(response.statusCode); process.exit(0); }).on("error", (error) => console.log(error.code));`;
+      try {
+        await expectPinnedOutput(withLocalSandbox(await installation.openCommand(), sandbox).spawn(), "verified");
+        expect(await inside(`try { require("node:fs").readFileSync(${JSON.stringify(secret)}); } catch (error) { console.log(error.code); }`)).toBe("ENOENT");
+        expect(await inside(throughProxy(bridgePort))).toBe("200");
+        expect(await inside(throughProxy(databasePort))).toBe("403");
+        expect(await inside(`require("node:net").connect(${databasePort}, "127.0.0.1").on("error", (error) => console.log(error.code));`)).toBe("ECONNREFUSED");
+        const visible = join(hostDirectory, "visible");
+        await mkdir(visible);
+        expect(await inside(`const fs = require("node:fs");
+          const escapes = fs.readdirSync("/proc").filter((pid) => /^[0-9]+$/.test(pid)).flatMap((pid) => {
+            try { return fs.readdirSync("/proc/" + pid + "/fd").map((fd) => "/proc/" + pid + "/fd/" + fd + "/../secret.txt"); } catch { return []; }
+          }).filter((path) => { try { fs.readFileSync(path); return true; } catch { return false; } });
+          console.log(fs.readdirSync("/proc/self/fd/3").length + " " + escapes.length);`, visible)).toBe("0 0");
+      } finally {
+        await sandbox.close();
+        await Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))));
+        await rm(hostDirectory, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("launches the lexical verified snapshot after symlink replacement", async () => {
     const fixture = await installationFixture();
@@ -1933,6 +1983,36 @@ describe("ACPX installation integrity", () => {
           process.kill(providerPid, "SIGCONT");
           await waitUntil(() => !processAlive(providerPid));
         }
+      }
+    },
+  );
+
+  it.runIf(process.platform === "linux" && existsSync("/usr/bin/bwrap"))(
+    "keeps guarded ownership and exit proof inside a local sandbox",
+    async () => {
+      const fixture = await persistentInstallationFixture();
+      const pidFile = join(fixture.root, "provider-exit-proof.pid");
+      const fences = await Promise.all([listenOnLoopback(), listenOnLoopback()]);
+      const fenceFds = fences.map(
+        (fence) => (fence as Server & { _handle?: { fd?: number } })._handle?.fd,
+      );
+      const installation = await verifyQualifiedAcpxInstallation(fixture.profile, fixture.resolve);
+      const sandbox = await openLocalSandbox({ agent: "claude", writablePaths: [fixture.root] });
+      const guardian = withLocalSandbox(await installation.openCommand(), sandbox).spawn(
+        [],
+        { env: { ...process.env, PAPERCLIP_PROVIDER_PID_FILE: pidFile } },
+        { credentialFenceFds: [fenceFds[0]!, fenceFds[1]!], activateCredentialFenceOwner: async () => undefined },
+      );
+      try {
+        await awaitVerifiedAcpxProviderOwnership(guardian);
+        await waitForFile(pidFile);
+        const providerExit = awaitVerifiedAcpxProviderExit(guardian);
+        guardian.kill("SIGKILL");
+        await providerExit;
+      } finally {
+        if (guardian.exitCode === null && guardian.signalCode === null) guardian.kill("SIGKILL");
+        await sandbox.close();
+        await Promise.all(fences.map(closeServer));
       }
     },
   );

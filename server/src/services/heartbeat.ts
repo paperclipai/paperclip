@@ -410,6 +410,7 @@ import {
   projectWorkspaces,
 } from "@paperclipai/db";
 import { conflict, HttpError, notFound } from "../errors.js";
+import { assertLowTrustLocalSandboxSupported } from "./low-trust-runtime-containment.js";
 
 import { logger } from "../middleware/logger.js";
 import { publishLiveEvent } from "./live-events.js";
@@ -3622,6 +3623,12 @@ export function heartbeatService(
         githubLauncherLocation = githubLaunchers.cleanupLocation;
         runtimeConfig = { ...runtimeConfig, env: githubLaunchers.env };
         secretKeys.add("PAPERCLIP_GITHUB_BROKER_TOKEN");
+      }
+      if (trustPreset.kind === "low_trust_review" && agent.adapterType === "paperclip_runner" &&
+        (executionTarget ?? { kind: "local" }).kind === "local") {
+        const sandboxEnv = parseObject(runtimeConfig.env);
+        assertLowTrustLocalSandboxSupported({ ...config, ...runtimeConfig }, sandboxEnv);
+        runtimeConfig = { ...runtimeConfig, env: { ...sandboxEnv, PAPERCLIP_RUNNER_LOCAL_SANDBOX: "1" } };
       }
       context.paperclipEnvironment = selectedEnvironment && activeEnvironmentLease ? {
         id: selectedEnvironment.id,

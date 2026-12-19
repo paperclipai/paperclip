@@ -5,6 +5,7 @@ import { createCopilotToolEvidence } from "./copilot-tool-evidence.js";
 import { readNativeSemanticReceipt, type SemanticToolResult } from "../semantic-tool-receipt.js";
 import { validateAcpxRichEvent } from "./profile-extensions.js";
 import type { CanonicalProviderEvent } from "../../provider-events.js";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -268,6 +269,29 @@ describe("ACPX runtime host", () => {
       expect(openRuntime).toHaveBeenCalledOnce();
       expect(openRuntime.mock.calls[0]![0].systemInstructions).toBe(systemInstructions);
     } finally { await host.close({ reason: "instructions admitted" }); }
+  });
+  it.runIf(process.platform === "linux" && existsSync("/usr/bin/bwrap"))("runs Claude in the local sandbox Core requires and fails closed for other providers and host homes", async () => {
+    const fixture = await hostFixture();
+    const environment = { PAPERCLIP_RUNNER_LOCAL_SANDBOX: "1" };
+    const openRuntime = vi.fn(async (_options: { command: VerifiedAcpxCommandLease }) => runtimePort({ getStatus: async () => ({ models: { currentModelId: "claude-sonnet-5" } }) }));
+    const host = await AcpxRuntimeHost.open({ ...fixture.options, agent: "claude", model: "claude-sonnet-5", permissionMode: "approve-all",
+      providerPolicy: { readOnly: false }, environment }, fixture.dependencies({ openRuntime }));
+    try {
+      expect(() => openRuntime.mock.calls[0]![0].command.spawn()).toThrow("test command is not spawnable");
+    } finally { await host.close({ reason: "sandboxed" }); }
+    expect(fixture.commandClose).toHaveBeenCalledOnce();
+
+    const other = await hostFixture();
+    const rejected = vi.fn(async () => runtimePort());
+    await expect(AcpxRuntimeHost.open({ ...other.options, agent: "codex", model: "gpt-5.6-sol", permissionMode: "approve-all",
+      environment: { ...environment, OPENAI_API_KEY: "synthetic-test-key" } }, other.dependencies({ openRuntime: rejected }))).rejects.toThrow("local_sandbox_unsupported");
+    expect(rejected).not.toHaveBeenCalled();
+
+    const hostHome = await hostFixture();
+    const refused = vi.fn(async () => runtimePort());
+    await expect(AcpxRuntimeHost.open({ ...hostHome.options, agent: "claude", model: "claude-sonnet-5", permissionMode: "approve-all",
+      environment: { ...environment, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" } }, hostHome.dependencies({ openRuntime: refused }))).rejects.toThrow("local_sandbox_host_home");
+    expect(refused).not.toHaveBeenCalled();
   });
   it.each([
     { agent: "pi" as const, model: "anthropic/claude-sonnet-5", bytes: 32 * 1024 + 1, extra: { piThinkingLevel: "low" as const } },

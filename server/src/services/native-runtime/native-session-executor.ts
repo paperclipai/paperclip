@@ -10506,6 +10506,7 @@ function nativeProcessReuseKey(input: Parameters<typeof executePaperclipNativeSe
     observabilityCompatibilityKey: input.observability?.compatibilityKey ?? null,
     githubAuthenticationMode: environment?.PAPERCLIP_GITHUB_AUTH_MODE ?? null,
     networkAccess: environment?.PAPERCLIP_RUNNER_NETWORK_ACCESS === "enabled",
+    localSandbox: environment?.PAPERCLIP_RUNNER_LOCAL_SANDBOX === "1",
     coreGitHubAccess: needsCoreGitHubAccess(input),
     instructionRoot: input.instructionWorkingCopy?.root ?? null,
   });

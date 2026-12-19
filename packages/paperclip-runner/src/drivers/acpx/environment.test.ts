@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 afterEach(() => vi.unstubAllEnvs());
 
 import { ACPX_CREDENTIAL_BINDING_ENV, CLAUDE_CRON_DISABLE_ENV, CLAUDE_TODO_TOOLS_ENV, createAcpxCredentialBinding, createAcpxSidecarHostEnvironment, createSanitizedAcpxSpawnInput } from "./environment.js";
+import { localSandboxRequested } from "./local-sandbox.js";
 
 const claudeLauncherEnv = { [CLAUDE_TODO_TOOLS_ENV]: "1", [CLAUDE_CRON_DISABLE_ENV]: "1" };
 
@@ -13,6 +14,15 @@ describe("ACPX launch environment", () => {
     expect(createSanitizedAcpxSpawnInput(host, "claude").env[CLAUDE_TODO_TOOLS_ENV]).toBe("1");
     expect(createSanitizedAcpxSpawnInput({ PATH: "/bin" }, "claude").env[CLAUDE_TODO_TOOLS_ENV]).toBe("1");
     expect(createSanitizedAcpxSpawnInput(host, "codex").env[CLAUDE_TODO_TOOLS_ENV]).toBeUndefined();
+  });
+
+  it("keeps the local sandbox request for Claude and refuses it for other agents", () => {
+    const host = { PATH: "/bin", PAPERCLIP_RUNNER_LOCAL_SANDBOX: "1" };
+    expect(createSanitizedAcpxSpawnInput(host, "claude").env.PAPERCLIP_RUNNER_LOCAL_SANDBOX).toBe("1");
+    expect(() => createSanitizedAcpxSpawnInput(host, "codex")).toThrow("local_sandbox_unsupported");
+    expect(localSandboxRequested(host)).toBe(true);
+    expect(localSandboxRequested({})).toBe(false);
+    for (const value of ["{}", ""]) expect(() => localSandboxRequested({ PAPERCLIP_RUNNER_LOCAL_SANDBOX: value })).toThrow("local_sandbox_policy_invalid");
   });
 
   it("disables Claude's own cron scheduler for every Claude launch and only for Claude", () => {

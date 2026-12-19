@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFile as execFileCallback } from "node:child_process";
+import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -8,7 +9,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { agents } from "@paperclipai/db";
 import { sessionCodec as codexSessionCodec } from "@paperclipai/adapter-codex-local/server";
 import { resolveDefaultAgentWorkspaceDir } from "../home-paths.js";
-import { assertLowTrustExecutionTarget } from "../services/low-trust-runtime-containment.js";
+import { assertLowTrustExecutionTarget, assertLowTrustLocalSandboxSupported } from "../services/low-trust-runtime-containment.js";
 import {
   applyPersistedExecutionWorkspaceConfig,
   assertGitSensitiveAdapterWorkspaceValid,
@@ -1186,6 +1187,8 @@ describe("stripHostWorkspaceProvision", () => {
   });
 });
 
+const bubblewrapAvailable = process.platform === "linux" && existsSync("/usr/bin/bwrap");
+
 describe("preflightLowTrustWorkspaceIsolation", () => {
   it("fails non-sandbox low-trust runs before the caller reaches host workspace side effects", async () => {
     let hostWorkspaceSideEffectReached = false;
@@ -1211,6 +1214,25 @@ describe("preflightLowTrustWorkspaceIsolation", () => {
     });
 
     expect(hostWorkspaceSideEffectReached).toBe(false);
+
+    const localRunner = preflightLowTrustWorkspaceIsolation({
+      trustPreset: lowTrustResolution(),
+      isolatedWorkspacesEnabled: true,
+      effectiveExecutionWorkspaceMode: "isolated_workspace",
+      adapterType: "paperclip_runner",
+      issue: { companyId: "company-1", id: "issue-1", projectId: "project-1" },
+      resolveSelectedEnvironmentDriver: async () => "local",
+    });
+    if (bubblewrapAvailable) await expect(localRunner).resolves.toBe("local");
+    else await expect(localRunner).rejects.toMatchObject({ details: expect.objectContaining({ code: "low_trust_requires_sandbox_environment" }) });
+    await expect(preflightLowTrustWorkspaceIsolation({
+      trustPreset: lowTrustResolution(),
+      isolatedWorkspacesEnabled: true,
+      effectiveExecutionWorkspaceMode: "isolated_workspace",
+      adapterType: "claude_local",
+      issue: { companyId: "company-1", id: "issue-1", projectId: "project-1" },
+      resolveSelectedEnvironmentDriver: async () => "local",
+    })).rejects.toMatchObject({ details: expect.objectContaining({ code: "low_trust_requires_sandbox_environment" }) });
   });
 
   it("returns the sandbox driver for sandbox-backed low-trust runs", async () => {
@@ -1289,6 +1311,27 @@ describe("preflightLowTrustWorkspaceIsolation", () => {
       resolution: lowTrustResolution(),
       executionTarget: { kind: "local" },
     })).toThrow("isolated remote sandbox execution target");
+    const localRunnerTarget = () => assertLowTrustExecutionTarget({
+      resolution: lowTrustResolution(),
+      executionTarget: { kind: "local" },
+      adapterType: "paperclip_runner",
+    });
+    if (bubblewrapAvailable) expect(localRunnerTarget).not.toThrow();
+    else expect(localRunnerTarget).toThrow("isolated remote sandbox execution target");
+    const claude = { provider: "acpx", acpxAgent: "claude" };
+    expect(() => assertLowTrustLocalSandboxSupported(claude, { ANTHROPIC_BASE_URL: "https://api.anthropic.com/" })).not.toThrow();
+    expect(() => assertLowTrustLocalSandboxSupported({ provider: "acpx" }, {})).not.toThrow();
+    for (const [config, env] of [
+      [{ provider: "acpx", acpxAgent: "codex" }, {}],
+      [{ provider: "codex" }, {}],
+      [{ ...claude, homeMode: "preconfigured" }, {}],
+      [claude, { ANTHROPIC_BASE_URL: "https://openrouter.ai/api" }],
+      [claude, { CLAUDE_CODE_USE_BEDROCK: "1" }],
+      [claude, { ANTHROPIC_BASE_URL: { type: "secret_ref", secretId: "base-url" } }],
+    ] as const) {
+      expect(() => assertLowTrustLocalSandboxSupported(config, env))
+        .toThrowError(expect.objectContaining({ details: expect.objectContaining({ code: "low_trust_local_sandbox_unsupported" }) }));
+    }
   });
 
   it("allows child issues inside a rootIssueId low-trust boundary during workspace preflight", async () => {

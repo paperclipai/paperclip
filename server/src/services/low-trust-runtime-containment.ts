@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { issues } from "@paperclipai/db";
@@ -42,10 +43,31 @@ async function workspaceIssueWithinLowTrustBoundary(input: {
   return issueIdIsDescendantOf(input.db, input.issue.id, input.boundary.rootIssueId, input.boundary.companyId);
 }
 
+export function lowTrustLocalSandboxAvailable(adapterType: string | null | undefined): boolean {
+  return adapterType === "paperclip_runner" && process.platform === "linux" && existsSync("/usr/bin/bwrap");
+}
+
+export function assertLowTrustLocalSandboxSupported(config: Record<string, unknown>, env: Record<string, unknown>) {
+  const baseUrl = typeof env.ANTHROPIC_BASE_URL === "string" ? env.ANTHROPIC_BASE_URL.trim().replace(/\/+$/, "")
+    : env.ANTHROPIC_BASE_URL === undefined ? "" : "bound";
+  const unsupported = [
+    ...(config.provider === "acpx" && (config.acpxAgent ?? "claude") === "claude" ? [] : ["a provider other than Claude"]),
+    ...(config.homeMode === "preconfigured" ? ["homeMode preconfigured"] : []),
+    ...(baseUrl && baseUrl !== "https://api.anthropic.com" ? ["a custom ANTHROPIC_BASE_URL"] : []),
+    ...(["", "0", "false"].includes(String(env.CLAUDE_CODE_USE_BEDROCK ?? "").trim().toLowerCase()) ? [] : ["Bedrock"]),
+  ];
+  if (unsupported.length) {
+    throw unprocessable(`A low-trust Paperclip Runner run on this host cannot use ${unsupported.join(", ")}.`, {
+      code: "low_trust_local_sandbox_unsupported",
+    });
+  }
+}
+
 export function isLowTrustIsolatedEnvironmentDriver(
   driver: string | null | undefined,
   adapterType?: string | null,
 ): boolean {
+  if (driver === "local") return lowTrustLocalSandboxAvailable(adapterType);
   if (driver === "sandbox") {
     return adapterType ? adapterSupportsRemoteManagedEnvironments(adapterType) : true;
   }
@@ -58,6 +80,7 @@ export function isLowTrustIsolatedEnvironmentDriver(
 export function assertLowTrustExecutionTarget(input: {
   resolution: TrustPresetResolution;
   executionTarget: { kind: string; transport?: string } | null | undefined;
+  adapterType?: string | null;
 }) {
   if (input.resolution.kind === "denied") {
     throw unprocessable(input.resolution.detail, {
@@ -69,7 +92,10 @@ export function assertLowTrustExecutionTarget(input: {
   if (input.executionTarget?.kind === "remote" && input.executionTarget.transport === "sandbox") {
     return;
   }
-  throw unprocessable("Low-trust execution requires an isolated remote sandbox execution target.", {
+  if ((input.executionTarget ?? { kind: "local" }).kind === "local" && lowTrustLocalSandboxAvailable(input.adapterType)) {
+    return;
+  }
+  throw unprocessable("Low-trust execution requires an isolated remote sandbox execution target, or a Paperclip Runner on a Linux host with bubblewrap.", {
     code: "low_trust_requires_sandbox_environment",
   });
 }
@@ -116,7 +142,7 @@ export async function assertLowTrustWorkspaceIsolation(input: {
     });
   }
   if (!isLowTrustIsolatedEnvironmentDriver(input.selectedEnvironmentDriver, input.adapterType)) {
-    throw unprocessable("Low-trust execution requires a sandbox environment or Paperclip Runner plugin environment driver.", {
+    throw unprocessable("Low-trust execution requires a sandbox environment, a Paperclip Runner plugin environment driver, or a Paperclip Runner on a Linux host with bubblewrap.", {
       code: "low_trust_requires_sandbox_environment",
     });
   }

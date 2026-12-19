@@ -25,6 +25,7 @@ import { stageManagedAntigravityCredential } from "./antigravity-credentials.js"
 import { verifyAntigravityInstallation } from "./antigravity-installation.js";
 import { claudeNativeSkillPrompt } from "./native-skill-prompt.js";
 import { prepareStdioMcpBindings } from "../stdio-mcp.js";
+import { localSandboxRequested, openLocalSandbox, withLocalSandbox } from "./local-sandbox.js";
 import { antigravityLocalLinkEvents } from "./antigravity-local-links.js";
 import { antigravityRouteChangeRefusal, antigravitySwarmArguments, antigravitySwarmBinding, antigravitySwarmLaunchEnvironment, type AntigravitySwarmChannel, antigravitySwarmTools, antigravitySwarmRouteRefusal, antigravitySwarmStateDirectory, isAntigravitySwarmRoute, verifyAntigravitySwarmInstallation } from "./antigravity-swarm-route.js";
 
@@ -865,6 +866,21 @@ export class AcpxRuntimeHost {
         signal => installation.openCommand({ signal }),
       );
       command = commandOwner.command;
+      if (localSandboxRequested(options.environment)) {
+        admissionStage = "sandbox";
+        if (usesPreconfiguredHome(options.environment) || preparedHarnessHome(options.environment, options.agent)) {
+          throw new Error("local_sandbox_host_home: a sandboxed run needs a home built for the run");
+        }
+        command = withLocalSandbox(command, await openLocalSandbox({
+          agent: options.agent,
+          writablePaths: [
+            binding.workspacePath, sandbox.root, sandbox.stateDirectory, sandbox.homeDirectory,
+            sandbox.configDirectory, sandbox.dataDirectory, sandbox.cacheDirectory, sandbox.agentHomeDirectory,
+            ...(sandbox.harnessStateRoot ? [sandbox.harnessStateRoot] : []),
+          ],
+          toolBridgeUrl: (toolBridge as RunnerToolBridge | null)?.url ?? null,
+        }));
+      }
       const admittedLifetime = credential;
       if (admittedLifetime === null) {
         throw new Error("ACPX provider lifetime lease is unavailable");

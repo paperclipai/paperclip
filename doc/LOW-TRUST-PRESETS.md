@@ -139,7 +139,9 @@ Never instruct a contained delegate to comment on its parent issue.
 Managed `low_trust_review` runs fail closed unless Paperclip can enforce the
 runtime boundary:
 
-- the selected execution environment must use the `sandbox` driver
+- the selected execution environment must use the `sandbox` driver, or the
+  run must be a Paperclip Runner run on a Linux host with `/usr/bin/bwrap`
+  (see Local Runner Sandbox below)
 - the effective execution workspace mode must be `isolated_workspace`
 - the issue being run must be inside the resolved low-trust boundary or be the
   exact human-directed task described above
@@ -166,4 +168,24 @@ a missing or broken checkout does not fall back to an empty directory.
 
 The Docker workflow in `doc/UNTRUSTED-PR-REVIEW.md` remains useful for manual
 local review, but Paperclip-managed low-trust execution requires a sandboxed
-environment instead of a host-local adapter process.
+environment or the local Runner sandbox instead of a host-local adapter process.
+
+### Local Runner Sandbox
+
+A low-trust Paperclip Runner run on the Paperclip host starts its provider in a
+bubblewrap sandbox. The sandbox shows only system paths, the verified provider
+package and the run's own directories. It has no network except a proxy that
+allows the provider API and the Runner tool bridge.
+
+- Only ACPX Claude is supported. A run with another provider,
+  `homeMode: "preconfigured"`, a custom `ANTHROPIC_BASE_URL` or Bedrock is
+  refused with `low_trust_local_sandbox_unsupported`.
+- The host needs `/usr/bin/bwrap` 0.8.0 or newer and unprivileged user
+  namespaces. If the sandbox cannot start, the run fails; it never runs without
+  the sandbox. An older bubblewrap fails at launch with
+  `bwrap: Unknown option --disable-userns`.
+- Git worktree metadata and the managed GitHub broker are not mounted, so Git
+  and GitHub tools do not work inside the sandbox.
+- The sandbox limits where the provider connects, not what it sends. The
+  provider API and the tool bridge stay reachable, and the tool bridge acts
+  with the run's Paperclip authority.
