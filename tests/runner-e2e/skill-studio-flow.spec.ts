@@ -1,7 +1,8 @@
 import { expect, test } from "@playwright/test";
 import { editCreatedSkillThroughStudio } from "./skill-studio-flow.js";
 
-for (const hydrationMs of [0, 1500]) test(`Studio preserves the loaded file before editing (${hydrationMs}ms hydration)`, async ({ page }) => {
+for (const [hydrationMs, returnMs] of [[0, 0], [1500, 0], [0, 5500]]) test(`Studio preserves the loaded file (${hydrationMs}ms editor, ${returnMs}ms return)`, async ({ page }) => {
+  test.setTimeout(10_000 + returnMs);
   const skillId = "owned-skill", skillName = "owned-qa-skill", marker = "Studio edit marker: owned-campaign";
   let saved = "Verify checks.", saves = 0;
   await page.exposeFunction("saveSkill", (body: string) => { saved = body; saves++; });
@@ -14,14 +15,16 @@ for (const hydrationMs of [0, 1500]) test(`Studio preserves the loaded file befo
         const editor=document.querySelector('[contenteditable]');
         setTimeout(()=>{editor.innerText=${JSON.stringify(saved)}},${hydrationMs});
         document.querySelector('#save').onclick=()=>window.saveSkill(editor.innerText);
-      </script>` : `<article aria-label="Skill created: ${skillName}"><button id="card">View skill</button></article>
+      </script>` : `<article ${saves && returnMs ? "hidden" : ""} aria-label="Skill created: ${skillName}"><button id="card">View skill</button></article>
       <section id="detail" hidden><h2>${skillName}</h2>${saved.split(/\n+/).map(line => `<p>${line}</p>`).join("")}
       <a role="button" href="/QA/skills/studio/${skillId}">Open in Skill Studio</a></section>
-      <script>document.querySelector('#card').onclick=()=>document.querySelector('#detail').hidden=false</script>`;
+      <script>
+        setTimeout(() => document.querySelector('article').hidden = false, ${returnMs});
+        document.querySelector('#card').onclick=()=>document.querySelector('#detail').hidden=false</script>`;
     await route.fulfill({ contentType: "text/html", body });
   });
   await page.goto("https://fixture.test/QA/issues/QA-1");
-  await editCreatedSkillThroughStudio({ page, skillId, skillName, marker, deadlineAt: Date.now() + 8000,
+  await editCreatedSkillThroughStudio({ page, skillId, skillName, marker, deadlineAt: Date.now() + 8000 + returnMs,
     read: async () => ({ content: saved }) });
   expect(saves).toBe(1);
   expect(saved).toContain("Verify checks.");
