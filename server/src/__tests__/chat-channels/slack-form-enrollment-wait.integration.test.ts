@@ -759,7 +759,49 @@ describeEmbeddedPostgres("chat channels: slack form enrollment wait backoff", ()
       expect(publishedFollowUp?.state).toBe("published");
       expect(publishedFollowUp?.providerMessageId).toBe("1788.912");
 
-      // Normal non-form retries still preserve strict FIFO ordering in the conversation.
+      // Normal non-form retries still preserve strict FIFO ordering in the conversation,
+      // including operator retries with an interactionId and redactedError = null.
+      const operatorRetryAt = new Date(Date.now() + 180_000);
+      const [operatorRetryHead] = await db.insert(chatPublications).values({
+        companyId: seeded.fixture.companyId,
+        endpointId: seeded.endpoint.id,
+        conversationId: seeded.conversation.id,
+        issueId: seeded.conversation.issueId,
+        idempotencyKey: `operator-retry-head:${seeded.endpoint.id}`,
+        payload: {
+          text: "Earlier operator retry for interaction",
+          interactionId: seeded.interaction.id,
+        },
+        state: "retry",
+        attempts: 1,
+        redactedError: null,
+        nextAttemptAt: operatorRetryAt,
+        createdAt: new Date(seeded.publication.createdAt.getTime() + 3_000),
+      }).returning();
+      const [blockedAfterOperatorRetry] = await db.insert(chatPublications).values({
+        companyId: seeded.fixture.companyId,
+        endpointId: seeded.endpoint.id,
+        conversationId: seeded.conversation.id,
+        issueId: seeded.conversation.issueId,
+        idempotencyKey: `after-operator-retry:${seeded.endpoint.id}`,
+        payload: { text: "Later unrelated reply blocked by operator retry" },
+        state: "pending",
+        createdAt: new Date(seeded.publication.createdAt.getTime() + 4_000),
+      }).returning();
+
+      expect(await seeded.service.processPendingPublications()).toBe(0);
+      const [stillBlockedAfterOperatorRetry] = await db
+        .select()
+        .from(chatPublications)
+        .where(eq(chatPublications.id, blockedAfterOperatorRetry!.id));
+      expect(stillBlockedAfterOperatorRetry?.state).toBe("pending");
+
+      // Mark the operator retry published so we can also verify rate-limited retries block.
+      await db.update(chatPublications).set({ state: "published" })
+        .where(eq(chatPublications.id, operatorRetryHead!.id));
+      await db.update(chatPublications).set({ state: "published" })
+        .where(eq(chatPublications.id, blockedAfterOperatorRetry!.id));
+
       const rateLimitRetryAt = new Date(Date.now() + 180_000);
       await db.insert(chatPublications).values({
         companyId: seeded.fixture.companyId,
@@ -772,7 +814,7 @@ describeEmbeddedPostgres("chat channels: slack form enrollment wait backoff", ()
         attempts: 1,
         redactedError: "rate_limited",
         nextAttemptAt: rateLimitRetryAt,
-        createdAt: new Date(seeded.publication.createdAt.getTime() + 3_000),
+        createdAt: new Date(seeded.publication.createdAt.getTime() + 5_000),
       });
       const [blockedAfterRateLimit] = await db.insert(chatPublications).values({
         companyId: seeded.fixture.companyId,
@@ -782,7 +824,7 @@ describeEmbeddedPostgres("chat channels: slack form enrollment wait backoff", ()
         idempotencyKey: `after-rate-limit:${seeded.endpoint.id}`,
         payload: { text: "Later reply blocked by rate-limited head" },
         state: "pending",
-        createdAt: new Date(seeded.publication.createdAt.getTime() + 4_000),
+        createdAt: new Date(seeded.publication.createdAt.getTime() + 6_000),
       }).returning();
 
       expect(await seeded.service.processPendingPublications()).toBe(0);

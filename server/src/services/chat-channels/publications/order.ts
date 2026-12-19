@@ -3,7 +3,6 @@ import {
   eq,
   inArray,
   lt,
-  not,
   or,
   sql,
 } from "drizzle-orm";
@@ -60,12 +59,7 @@ function earlierPublicationBlocksLater(
     // in the same conversation while its retry deadline is pending; once
     // enrollment wakes it (nextAttemptAt = null) or for the same interaction,
     // normal FIFO ordering still applies.
-    not(
-      and(
-        isDeferredSlackFormEnrollmentPublication(earlier),
-        sql`(${later.payload}->>'interactionId') is distinct from (${earlier.payload}->>'interactionId')`,
-      ),
-    ),
+    sql<boolean>`not (coalesce(${isDeferredSlackFormEnrollmentPublication(earlier)}, false) and (${later.payload}->>'interactionId') is distinct from (${earlier.payload}->>'interactionId'))`,
   );
 }
 
@@ -91,12 +85,7 @@ function earlierPublicationBlocksRow(
       ),
     ),
     inArray(earlier.state, [...OPEN_PUBLICATION_STATES]),
-    not(
-      and(
-        isDeferredSlackFormEnrollmentPublication(earlier),
-        sql`(${laterInteractionId}::text) is distinct from (${earlier.payload}->>'interactionId')`,
-      ),
-    ),
+    sql<boolean>`not (coalesce(${isDeferredSlackFormEnrollmentPublication(earlier)}, false) and (${laterInteractionId}::text) is distinct from (${earlier.payload}->>'interactionId'))`,
   );
 }
 

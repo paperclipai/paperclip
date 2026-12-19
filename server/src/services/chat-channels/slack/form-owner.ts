@@ -25,12 +25,12 @@ export function isDeferredSlackFormEnrollmentPublication(table: {
   nextAttemptAt: AnyPgColumn;
   payload: AnyPgColumn;
 }) {
-  return and(
+  return sql<boolean>`coalesce(${and(
     eq(table.state, "retry"),
     eq(table.redactedError, SLACK_FORM_ENROLLMENT_PENDING_REASON),
     isNotNull(table.nextAttemptAt),
     sql`${table.payload}->>'interactionId' is not null`,
-  );
+  )}, false)`;
 }
 export async function clearWaitingSlackFormPublicationDeadlines(
   tx: Pick<Db, "update">,
