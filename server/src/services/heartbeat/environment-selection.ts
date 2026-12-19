@@ -187,7 +187,10 @@ export async function executeParallelTaskAndEnvironmentPreparation<
 export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnvironmentSelectionInput) {
   let concurrentWorkspaceNote: string | null = null;
   const { run, agent } = input;
-  const { issueRef, issueContext, issueId, context, executionProjectId, workspaceProjectContext, boundSourceWorkspace, hasSelectedWorkspaceSource, responsibleUserId } = input.task;
+  const { issueRef, issueContext, issueId, context, executionProjectId, workspaceProjectContext, hasSelectedWorkspaceSource, responsibleUserId } = input.task;
+  // The caller loads this from the task binding before selection. A reopen
+  // below can detach that same workspace, so keep this copy in step with it.
+  let boundSourceWorkspace = input.task.boundSourceWorkspace;
   let taskWorkspaceIntent = input.task.taskWorkspaceIntent;
   const {
     trustPreset, requestedExecutionWorkspaceMode, isolatedWorkspacesEnabled: runtimeWorkspaceSelectionEnabled,
@@ -484,6 +487,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       if (taskWorkspaceIntent?.selection.kind === "existing" && taskWorkspaceIntent.selection.workspaceId === detachedWorkspaceId) {
         taskWorkspaceIntent = null;
       }
+      if (boundSourceWorkspace?.id === detachedWorkspaceId) boundSourceWorkspace = null;
     } else {
       existingExecutionWorkspace = await executionWorkspacesSvc.getStoredById(agent.companyId, existingExecutionWorkspace.id);
     }

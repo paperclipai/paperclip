@@ -5,6 +5,7 @@ import { ManagedSandboxUnavailableError } from "../execution-workspace-policy.js
 import { buildNativeExecutionInput } from "../native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../native-runtime/runtime-context.test-fixture.js";
 import { ConfigurationIncompleteFailure } from "./run-preparation.js";
+import { assertTaskWorkspaceExecutionAccess } from "../task-workspace-access.js";
 import {
   selectHeartbeatEnvironment,
   type HeartbeatEnvironmentSelectionInput,
@@ -494,5 +495,91 @@ describe("selectHeartbeatEnvironment", () => {
     ).rejects.toBeInstanceOf(ConfigurationIncompleteFailure);
     expect(barrier.arrived()).toBe(4);
     expect(findManagedSandboxEnvironment).toHaveBeenCalledTimes(0);
+  });
+  it.each([
+    ["detaches", true],
+    ["restores", false],
+  ] as const)("authorizes only a bound workspace that remains bound after reopen %s it", async (_label, detach) => {
+    // Terminal cleanup archived the task's plugin workspace and removed its
+    // files. The next wake reopens it; the provider cannot restore it, so the
+    // reopen clears the task binding. The prefetched bound workspace is the same
+    // row and must not be checked against the cleared binding afterwards.
+    const issueRow = { id: "issue-1", companyId: "company-1", projectId: "project-1" };
+    const db = {
+      select: () => ({
+        from: () => ({
+          where: () => ({
+            limit: async () => [issueRow],
+            then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve([issueRow]).then(resolve),
+          }),
+        }),
+      }),
+    } as unknown as Db;
+    const archived = {
+      ...makeExecutionWorkspace("ws-1", "company-1"),
+      projectId: "project-1",
+      projectWorkspaceId: "source-1",
+      sourceIssueId: "issue-1",
+      providerType: "plugin",
+      status: "archived",
+      cleanupReason: "issue_terminal",
+    } as ExecutionWorkspace;
+    const detachedIds = new Set<string>();
+    const reopen = vi.fn(async (input: { workspaceId: string }) => {
+      if (!detach) return { ok: true, reopened: true, workspace: { ...archived, status: "active" }, generation: 2 } as never;
+      detachedIds.add(input.workspaceId);
+      return { ok: true, reopened: false, detached: true, workspace: archived, generation: 1 } as never;
+    });
+    const access = vi.mocked(assertTaskWorkspaceExecutionAccess);
+    access.mockClear();
+    access.mockImplementation(async (_db, _actor, _companyId, request) => {
+      if (request.workspaceId && detachedIds.has(request.workspaceId)) {
+        throw new Error("Task workspace binding is unavailable");
+      }
+      return undefined as never;
+    });
+    const validateStoredSelectionForRun = vi.fn(async () => ({}) as never);
+    try {
+      const result = await selectHeartbeatEnvironment(db, makeBaseInput({
+        run: { runtimeMode: "legacy" },
+        task: {
+          executionProjectId: "project-1",
+          boundSourceWorkspace: archived,
+          taskWorkspaceIntent: {
+            source: "project",
+            version: 1,
+            selection: { kind: "configured_source", mode: "managed_isolated", projectWorkspaceId: "source-1" },
+          } as never,
+        },
+        services: {
+          executionWorkspacesSvc: {
+            getStoredById: vi.fn(async () => detach || reopen.mock.calls.length === 0
+              ? archived : { ...archived, status: "active", cleanupReason: null } as ExecutionWorkspace),
+            validateStoredSelectionForRun,
+            reopenClosedIsolatedExecutionWorkspaceForIssue: reopen,
+            clearReopenPendingConsumptionForUnconsumedReopen: vi.fn(async () => undefined as never),
+          },
+        },
+      }));
+
+      expect(reopen).toHaveBeenCalledWith(expect.objectContaining({ workspaceId: "ws-1" }));
+      if (detach) {
+        expect(access).not.toHaveBeenCalledWith(expect.anything(), expect.anything(), "company-1",
+          expect.objectContaining({ workspaceId: "ws-1" }));
+        expect(result.existingExecutionWorkspace).toBeNull();
+        expect(result.reusableExistingExecutionWorkspace).toBeNull();
+        // The task's saved source selection is validated for the replacement workspace.
+        expect(validateStoredSelectionForRun).toHaveBeenCalledTimes(1);
+      } else {
+        // A workspace that is still bound keeps its execution access check.
+        expect(access).toHaveBeenCalledWith(expect.anything(), expect.anything(), "company-1",
+          { issueId: "issue-1", workspaceId: "ws-1" });
+        expect(result.reusableExistingExecutionWorkspace?.id).toBe("ws-1");
+        expect(validateStoredSelectionForRun).not.toHaveBeenCalled();
+      }
+    } finally {
+      access.mockReset();
+      access.mockImplementation(async () => undefined as never);
+    }
   });
 });
