@@ -34,7 +34,7 @@ import { withBuiltInAgentMarker } from "../lib/built-in-agent-metadata.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import type { IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
 import { issueService } from "../services/issues.js";
-import { statusCardService } from "../services/status-cards.js";
+import { statusCardService, updateDescription } from "../services/status-cards.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -1525,5 +1525,163 @@ describeEmbeddedPostgres("status card routes", () => {
       expect.objectContaining({ kind: "compile", queryVersion: 1, changeSummary: "Compiled one recent blocker query." }),
       expect.objectContaining({ kind: "compile", queryVersion: 2 }),
     ]));
+  });
+
+  it("bounds the generation task description when the watched set is large", async () => {
+    const company = await seedCompany();
+    await enableStatusCards();
+    await seedSummarizer(company.id);
+    const boardApp = createApp(db, localBoardActor());
+    const service = statusCardService(db);
+
+    const created = await request(boardApp)
+      .post(`/api/companies/${company.id}/status-cards`)
+      .send({ interestPrompt: "Every open task" });
+    expect(created.status).toBe(201);
+
+    const watched = await db.insert(issues).values(
+      Array.from({ length: 120 }, (_, index) => ({
+        companyId: company.id,
+        title: `Watched task ${index}`,
+        status: "todo" as const,
+        priority: "medium" as const,
+      })),
+    ).returning();
+    expect(watched).toHaveLength(120);
+
+    const pagedQuery = (offset: number) => ({
+      scope: "issues",
+      status: ["todo"],
+      sort: "updated",
+      limit: 50,
+      offset,
+    });
+    await db.update(statusCards).set({
+      queries: [pagedQuery(0), pagedQuery(50), pagedQuery(100)] as typeof created.body.queries,
+      state: "active",
+      queryVersion: 1,
+      generatingIssueId: null,
+    }).where(eq(statusCards.id, created.body.id));
+
+    const refresh = await service.requestRefresh(created.body.id, {
+      full: true,
+      actor: { agentId: null, userId: "board-user" },
+    });
+    expect(refresh).toMatchObject({ kind: "full", enqueued: true });
+    const generation = await db.select().from(issues)
+      .where(eq(issues.id, refresh.generatingIssue!.id)).then((rows) => rows[0]!);
+    const description = generation.description!;
+
+    const payloadMatch = description.match(/```json\n([\s\S]*?)\n```/);
+    expect(payloadMatch).not.toBeNull();
+    const payload = JSON.parse(payloadMatch![1]!) as Record<string, unknown>;
+    expect(payload.operation).toBe("update");
+    expect(payload.generationIssueId).toBe(generation.id);
+    expect(payload.changes).toBeUndefined();
+    expect(payload.fingerprint).toBeUndefined();
+    expect(typeof payload.fingerprintHash).toBe("string");
+    const cardRow = await db.select().from(statusCards)
+      .where(eq(statusCards.id, created.body.id)).then((rows) => rows[0]!);
+    const baseline = cardRow.generatingFingerprint as Record<string, { title?: string }>;
+    expect(Object.keys(baseline)).toHaveLength(120);
+    expect(Object.values(baseline).every((entry) => typeof entry.title === "string")).toBe(true);
+
+    expect(description.match(/more entries omitted/g)).toHaveLength(2);
+    expect(description).toContain("20 more entries omitted");
+    const untrustedBlock = (name: string) => description
+      .split(`<untrusted-data name="${name}">`)[1]?.split("</untrusted-data>")[0] ?? "";
+    expect(untrustedBlock("bounded-snapshot").match(/"identifier"/g)!.length).toBeLessThanOrEqual(100);
+    expect(untrustedBlock("changed-issues").match(/"issueId"/g)!.length).toBeLessThanOrEqual(100);
+    expect(Buffer.byteLength(description)).toBeLessThan(100 * 1024);
+  });
+
+  it("keeps the baseline fingerprint out of the task description entirely", () => {
+    const fingerprint = Object.fromEntries(Array.from({ length: 2500 }, (_, index) => [randomUUID(), {
+      status: "in_progress", updatedAt: "2026-12-06T00:00:00.000Z", latestHumanCommentAt: null,
+      identifier: `PAP-${index}`, title: `Watched task ${index}`, assigneeAgentId: null, assigneeUserId: null,
+    }]));
+    const description = updateDescription({
+      card: { id: randomUUID(), companyId: randomUUID(), interestPrompt: "Watch everything", queryVersion: 1 } as Parameters<typeof updateDescription>[0]["card"],
+      generationIssueId: randomUUID(), fingerprint, changes: [], kind: "full", trigger: "manual", previousSummary: null, snapshot: [],
+    });
+    const payload = JSON.parse(description.match(/```json\n([\s\S]*?)\n```/)![1]!) as Record<string, unknown>;
+    expect(payload.fingerprint).toBeUndefined();
+    expect(typeof payload.fingerprintHash).toBe("string");
+    expect(Buffer.byteLength(description, "utf8")).toBeLessThan(64 * 1024);
+  });
+
+  it("keeps the saved baseline fingerprint out of public card responses", async () => {
+    const company = await seedCompany();
+    await enableStatusCards();
+    await seedSummarizer(company.id);
+    const boardApp = createApp(db, localBoardActor());
+    const service = statusCardService(db);
+    const created = await request(boardApp)
+      .post(`/api/companies/${company.id}/status-cards`)
+      .send({ interestPrompt: "Watched todo tasks" });
+    const watched = await db.insert(issues).values({
+      companyId: company.id, title: "Private watched task", status: "todo", priority: "medium",
+    }).returning().then((rows) => rows[0]!);
+    await db.update(statusCards).set({
+      queries: [{ scope: "issues", status: ["todo"], sort: "updated", limit: 20, offset: 0 }] as typeof created.body.queries,
+      state: "active", generatingIssueId: null,
+    }).where(eq(statusCards.id, created.body.id));
+    const refresh = await service.requestRefresh(created.body.id, { full: true, actor: { agentId: null, userId: "board-user" } });
+    expect(refresh.enqueued).toBe(true);
+    const stored = await db.select().from(statusCards).where(eq(statusCards.id, created.body.id)).then((rows) => rows[0]!);
+    expect(stored.generatingFingerprint).toMatchObject({ [watched.id]: expect.anything() });
+
+    const detail = await request(boardApp).get(`/api/status-cards/${created.body.id}`);
+    expect(detail.status).toBe(200);
+    expect(detail.body).not.toHaveProperty("generatingFingerprint");
+    const list = await request(boardApp).get(`/api/companies/${company.id}/status-cards`);
+    expect(list.status).toBe(200);
+    expect(list.body[0]).not.toHaveProperty("generatingFingerprint");
+    const recompiled = await request(boardApp).post(`/api/status-cards/${created.body.id}/recompile`);
+    expect(recompiled.status).toBe(200);
+    expect(recompiled.body.card).not.toHaveProperty("generatingFingerprint");
+  });
+
+  it("drops the refresh baseline when a compile takes over generation", async () => {
+    const company = await seedCompany();
+    await enableStatusCards();
+    const summarizer = await seedSummarizer(company.id);
+    const boardApp = createApp(db, localBoardActor());
+    const service = statusCardService(db);
+    const created = await request(boardApp)
+      .post(`/api/companies/${company.id}/status-cards`)
+      .send({ interestPrompt: "Watched todo tasks" });
+    const watched = await db.insert(issues).values({
+      companyId: company.id, title: "Watched task", status: "todo", priority: "medium",
+    }).returning().then((rows) => rows[0]!);
+    await db.update(statusCards).set({
+      queries: [{ scope: "issues", status: ["todo"], sort: "updated", limit: 20, offset: 0 }] as typeof created.body.queries,
+      state: "active", generatingIssueId: null,
+    }).where(eq(statusCards.id, created.body.id));
+    const refresh = await service.requestRefresh(created.body.id, { full: true, actor: { agentId: null, userId: "board-user" } });
+    expect(refresh.enqueued).toBe(true);
+    const recompiled = await request(boardApp).post(`/api/status-cards/${created.body.id}/recompile`);
+    expect(recompiled.status).toBe(200);
+    const compileIssueId = recompiled.body.generatingIssue.id as string;
+    const compiling = await db.select().from(statusCards).where(eq(statusCards.id, created.body.id)).then((rows) => rows[0]!);
+    expect(compiling.generatingIssueId).toBe(compileIssueId);
+    expect(compiling.generatingFingerprint).toBeNull();
+
+    const ghost = {
+      [randomUUID()]: {
+        status: "todo", updatedAt: new Date().toISOString(), latestHumanCommentAt: null,
+        identifier: "GHOST-1", title: "Ghost task", assigneeAgentId: null, assigneeUserId: null,
+      },
+    };
+    await db.update(statusCards).set({ generatingFingerprint: ghost }).where(eq(statusCards.id, created.body.id));
+    const run = await seedRun(company.id, summarizer.id);
+    await db.update(issues).set({ checkoutRunId: run.id }).where(eq(issues.id, compileIssueId));
+    await service.writeSummary(created.body.id, {
+      generationIssueId: compileIssueId, markdown: "Compiled summary",
+      changeSummary: "Compiled", model: "test",
+    }, { agentId: summarizer.id, runId: run.id });
+    const finished = await db.select().from(statusCards).where(eq(statusCards.id, created.body.id)).then((rows) => rows[0]!);
+    expect(finished.generatingFingerprint).toBeNull();
+    expect(Object.keys(finished.fingerprint ?? {})).toEqual([watched.id]);
   });
 });

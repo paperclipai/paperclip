@@ -1,0 +1,1 @@
+ALTER TABLE "status_cards" ADD COLUMN "generating_fingerprint" jsonb;

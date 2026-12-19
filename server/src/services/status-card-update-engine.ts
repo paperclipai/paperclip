@@ -25,6 +25,8 @@ export type StatusCardDeltaChange = {
 /** Upper bound on summary-mentioned issues joined to a card's watched set. */
 export const STATUS_CARD_MAX_MENTIONED_ISSUES = 200;
 
+export const STATUS_CARD_UPDATE_LIST_LIMIT = 100;
+
 const ISSUE_IDENTIFIER_MENTION_PATTERN = /\b[A-Z][A-Z0-9]{0,9}-\d{1,7}\b/g;
 const ISSUE_LINK_MENTION_PATTERN = /\/issues\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b/g;
 
