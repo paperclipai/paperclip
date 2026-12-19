@@ -458,17 +458,18 @@ export async function resolveManagedGitHubIdentitySelection(
     : [];
   const tierCandidates = dedicated.length > 0 ? dedicated : personal.length > 0 ? personal : delegated;
   const identitySource = dedicated.length > 0 ? "dedicated" as const : "personal" as const;
-  // A revoked grant, or a grant on a disabled or archived connection, is
-  // retired. It must not make the one current grant look ambiguous, even
-  // when its provider account differs or its metadata is missing. Expired
-  // and reauthorization grants stay in the comparison so same-binding
-  // recovery keeps its current behavior. When every candidate is retired,
-  // keep them all so the existing unavailable errors still apply.
-  const currentCandidates = tierCandidates.filter((candidate) => {
-    const connection = githubConnections.find((row) => row.id === candidate.connectionId);
-    return candidate.status !== "revoked" && connection !== undefined && connection.enabled
-      && connection.status !== "disabled" && connection.status !== "archived";
-  });
+  // Only a revoked grant on an archived connection is retired enough to
+  // drop before the identity comparison: it must not make the one current
+  // grant look ambiguous, even when its provider account differs or its
+  // metadata is missing. A revoked grant on a connection that is not
+  // archived can still identify a reconnectable account, so it stays in
+  // the comparison, as do expired and reauthorization grants. When every
+  // candidate is retired, keep them all so the existing unavailable
+  // errors still apply and a retired dedicated grant still does not fall
+  // back to a personal one.
+  const currentCandidates = tierCandidates.filter((grant) =>
+    grant.status !== "revoked" || !githubConnections.some((connection) =>
+      connection.id === grant.connectionId && connection.status === "archived"));
   const candidates = currentCandidates.length > 0 ? currentCandidates : tierCandidates;
   // Reconnecting can create another connection/grant for the same GitHub
   // account. Ambiguity is about provider identities, not the number of rows.

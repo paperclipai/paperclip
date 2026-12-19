@@ -532,16 +532,12 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       });
     });
     it.each([
-      ["the same account", "A", true, "disabled-archived"],
-      ["a different account", "B", true, "disabled-archived"],
-      ["missing account metadata", null, true, "disabled-archived"],
-      ["a revoked grant on an active connection", "B", true, "active"],
-      ["an active grant on an archived connection", "B", false, "archived"],
-      ["an active grant on a disabled connection", "B", false, "disabled"],
-      ["an active grant on a connection that is not enabled", "B", false, "not-enabled"],
+      ["the same account", "A"],
+      ["a different account", "B"],
+      ["missing account metadata", null],
     ] as const)(
-      "ignores a retired dedicated grant with %s when one live grant remains",
-      async (_label, retiredUserId, revokeGrant, connectionState) => {
+      "ignores a revoked dedicated grant on an archived connection with %s when one live grant remains",
+      async (_label, retiredUserId) => {
         const input = await seed();
         const live = await grant(input, "A", true);
         const retired = await grant(input, retiredUserId ?? "B", true);
@@ -550,24 +546,14 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
             .update(connectionGrants)
             .set({ providerTenant: null })
             .where(eq(connectionGrants.id, retired.id));
-        if (revokeGrant)
-          await db
-            .update(connectionGrants)
-            .set({ status: "revoked" })
-            .where(eq(connectionGrants.id, retired.id));
-        if (connectionState !== "active")
-          await db
-            .update(toolConnections)
-            .set(
-              connectionState === "disabled-archived"
-                ? { enabled: false, status: "archived" as const }
-                : connectionState === "archived"
-                  ? { enabled: true, status: "archived" as const }
-                  : connectionState === "disabled"
-                    ? { enabled: true, status: "disabled" as const }
-                    : { enabled: false, status: "active" as const },
-            )
-            .where(eq(toolConnections.id, retired.connectionId));
+        await db
+          .update(connectionGrants)
+          .set({ status: "revoked" })
+          .where(eq(connectionGrants.id, retired.id));
+        await db
+          .update(toolConnections)
+          .set({ enabled: false, status: "archived" as const })
+          .where(eq(toolConnections.id, retired.connectionId));
         expect(
           await resolveManagedGitHubIdentitySelection(db, input.companyId, {
             agentId: input.agentId,
@@ -580,32 +566,30 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         });
       },
     );
-    it("still rejects two live dedicated grants for different accounts", async () => {
-      const input = await seed();
-      await grant(input, "A", true);
-      await grant(input, "B", true);
-      const selection = await resolveManagedGitHubIdentitySelection(
-        db,
-        input.companyId,
-        { agentId: input.agentId, responsibleUserId: "A" },
-      );
-      expect(selection).toMatchObject({
-        configured: true,
-        identitySource: "dedicated",
-        error: "More than one managed GitHub identity matches this run",
-      });
-      expect(selection.grant).toBeUndefined();
-    });
-    it.each(["expired", "needs_reauthorization"] as const)(
-      "still rejects a live dedicated grant beside a %s grant for another account",
-      async (status) => {
+    it.each([
+      ["a live grant", "active", "active", true],
+      ["a revoked grant on a non-archived connection", "revoked", "active", true],
+      ["an active grant on an archived connection", "active", "archived", true],
+      ["an active grant on a disabled connection", "active", "disabled", true],
+      ["an active grant on a connection that is not enabled", "active", "active", false],
+      ["an expired grant", "expired", "active", true],
+      ["a grant that needs reauthorization", "needs_reauthorization", "active", true],
+    ] as const)(
+      "still rejects a live dedicated grant beside %s for another account",
+      async (_label, grantStatus, connectionStatus, enabled) => {
         const input = await seed();
         await grant(input, "A", true);
-        const recoverable = await grant(input, "B", true);
-        await db
-          .update(connectionGrants)
-          .set({ status })
-          .where(eq(connectionGrants.id, recoverable.id));
+        const other = await grant(input, "B", true);
+        if (grantStatus !== "active")
+          await db
+            .update(connectionGrants)
+            .set({ status: grantStatus })
+            .where(eq(connectionGrants.id, other.id));
+        if (connectionStatus !== "active" || !enabled)
+          await db
+            .update(toolConnections)
+            .set({ enabled, status: connectionStatus })
+            .where(eq(toolConnections.id, other.connectionId));
         const selection = await resolveManagedGitHubIdentitySelection(
           db,
           input.companyId,
@@ -619,6 +603,55 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         expect(selection.grant).toBeUndefined();
       },
     );
+    it("never falls back to personal credentials for a retired dedicated grant, and keeps a lone revoked grant reconnectable", async () => {
+      const input = await seed();
+      await grant(input, "A");
+      const dedicated = await grant(input, "robot", true);
+      await db
+        .update(connectionGrants)
+        .set({ status: "revoked" })
+        .where(eq(connectionGrants.id, dedicated.id));
+      await db
+        .update(toolConnections)
+        .set({ enabled: false, status: "archived" as const })
+        .where(eq(toolConnections.id, dedicated.connectionId));
+      const retired = await resolveManagedGitHubIdentitySelection(
+        db,
+        input.companyId,
+        { agentId: input.agentId, responsibleUserId: "A" },
+      );
+      expect(retired).toMatchObject({
+        configured: true,
+        identitySource: "dedicated",
+        error: "The managed GitHub connection is unavailable",
+      });
+      expect(retired.grant).toBeUndefined();
+      expect(await resolveGitHubOperationCredentials(db, input)).toMatchObject({
+        status: "unavailable",
+        source: "dedicated",
+        env: {},
+      });
+      await db
+        .update(toolConnections)
+        .set({ enabled: true, status: "active" as const })
+        .where(eq(toolConnections.id, dedicated.connectionId));
+      const reconnectable = await resolveManagedGitHubIdentitySelection(
+        db,
+        input.companyId,
+        { agentId: input.agentId, responsibleUserId: "A" },
+      );
+      expect(reconnectable).toMatchObject({
+        configured: true,
+        identitySource: "dedicated",
+        error: "The managed GitHub identity must be reconnected",
+      });
+      expect(reconnectable.grant).toBeUndefined();
+      expect(await resolveGitHubOperationCredentials(db, input)).toMatchObject({
+        status: "unavailable",
+        source: "dedicated",
+        env: {},
+      });
+    });
     it("honors dedicated overrides and never substitutes personal credentials when revoked or disabled", async () => {
       const input = await seed();
       await grant(input, "A");
