@@ -2841,7 +2841,13 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // the run by itself, but with the controller gone the child is gone too —
       // fall through to process_lost with controllerReplaced (restart lane)
       // instead of holding process_detached forever.
+      //
+      // A remote/sandbox child (`processHostHash: "remote`) lives outside this
+      // server's PID space, so a gone local controller never proves *it* stopped.
+      // Keep the detached hold for remote children; only local container/host
+      // children can be treated as gone with the controller.
       const childGoneWithController = legacyControllerGone && legacyProcessProof?.verdict === "unprovable"
+        && run.processHostHash !== "remote"
         && (legacyProcessProof.reason === "different_process_space"
           || legacyProcessProof.reason === "different_host"
           || legacyProcessProof.reason === "unknown_process_space");

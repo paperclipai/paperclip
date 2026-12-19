@@ -1319,6 +1319,33 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
     expect(run).toEqual({ status: "failed", errorCode: "process_lost" });
   });
 
+  // SOAA-107 (reaper guard): a remote/sandbox child (`processHostHash: "remote`)
+  // yields an unprovable cross-space proof, but a gone local controller does not
+  // prove the remote process stopped. Keep the detached hold instead of releasing
+  // the run as process_lost and retrying while the remote execution continues.
+  it("keeps a legacy run with a remote child process_detached when its controller is gone", async () => {
+    const { runningRunId } = await seed();
+    const otherBoot = randomUUID();
+    await db.update(heartbeatRuns).set({
+      runtimeMode: "legacy",
+      controllerBootId: otherBoot,
+      controllerProcess: {
+        bootId: otherBoot,
+        pid: 2_000_000_000,
+        hostHash: currentProcessSpaceHash(),
+        processStartedAt: null,
+      },
+      processPid: 2_000_000_001,
+      processHostHash: "remote",
+      controllerLeaseExpiresAt: new Date(Date.now() - 60_000),
+      updatedAt: new Date(Date.now() - 10 * 60_000),
+    }).where(eq(heartbeatRuns.id, runningRunId));
+    await heartbeatService(db).reapOrphanedRuns({ staleThresholdMs: 5 * 60_000 });
+    const [run] = await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode })
+      .from(heartbeatRuns).where(eq(heartbeatRuns.id, runningRunId));
+    expect(run).toEqual({ status: "running", errorCode: "process_detached" });
+  });
+
   it("still clears the lock when the audit write fails after terminalization", async () => {
     const { companyId, agentId, runningRunId } = await seed();
     // The run recorded a pid that never maps to a live process, so the sweep
