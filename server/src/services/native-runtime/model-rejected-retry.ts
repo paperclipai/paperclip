@@ -1,6 +1,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
-import { parseIssueAssigneeAdapterOverrides } from "../execution-workspace-policy.js";
+import { agentHarnessType } from "@paperclipai/shared";
+import { parseIssueAssigneeAdapterOverridesForHarness } from "../execution-workspace-policy.js";
 import { projectPaperclipRunnerTaskConfig, resolvePaperclipRunnerProviderProfile } from "./provider-profile.js";
 
 export const NATIVE_PROVIDER_MODEL_STILL_UNAVAILABLE = "native_provider_model_still_unavailable";
@@ -35,7 +36,7 @@ function effectiveModel(agentConfig: Record<string, unknown>, overrideConfig: Re
 
 export async function rejectedModelRetryRefusal(db: Pick<Db, "select">, input: {
   failedRun: { id: string; status: string; errorCode: string | null; runtimeMode?: string | null };
-  agent: { id: string; companyId: string; name: string; adapterConfig: unknown };
+  agent: { id: string; companyId: string; name: string; adapterType: string; adapterConfig: unknown };
   issue: { id: string; assigneeAgentId: string | null; assigneeAdapterOverrides: unknown } | null;
 }): Promise<RejectedModelRetryRefusal | null> {
   const { agent, issue, failedRun } = input;
@@ -47,7 +48,10 @@ export async function rejectedModelRetryRefusal(db: Pick<Db, "select">, input: {
     eq(heartbeatRuns.errorCode, "native_provider_model_rejected")));
   const rejectedModel = modelOf({ model: failed?.rejectedModel });
   if (!rejectedModel) return null;
-  const overrideConfig = issue?.assigneeAgentId === agent.id ? parseIssueAssigneeAdapterOverrides(issue.assigneeAdapterOverrides)?.adapterConfig ?? null : null;
+  const overrideConfig = issue?.assigneeAgentId === agent.id
+    ? parseIssueAssigneeAdapterOverridesForHarness(issue.assigneeAdapterOverrides, agentHarnessType(agent.adapterType, record(agent.adapterConfig)))
+      .overrides?.adapterConfig ?? null
+    : null;
   const override = modelOf(overrideConfig);
   const configured = effectiveModel(record(agent.adapterConfig), record(overrideConfig), agent.companyId);
   if (configured !== rejectedModel) return null;

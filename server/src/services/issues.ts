@@ -54,7 +54,7 @@ import {
 } from "./task-assignee-storage-compatibility.js";
 import { type AuthorizationActor, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
-import { type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
+import { reconcileTaskOverrideHarness, type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
 import {
   executionWorkspaceService,
   selectEffectiveRuntimeServicesForExecutionWorkspace,
@@ -12215,6 +12215,9 @@ export function issueService(db: Db) {
         await notifyStatusCardIssueChange(tx, companyId);
         await notifyIssueAttentionRetentionWork(tx, { companyId, issueId: values.id, parentId: values.parentId, originKind: values.originKind, originId: values.originId });
         if (values.originKind === "routine_execution") await notifyRoutineExecutionStatus(tx, values.id, companyId);
+        if (values.assigneeAdapterOverrides) {
+          values.assigneeAdapterOverrides = reconcileTaskOverrideHarness(null, values.assigneeAdapterOverrides);
+        }
         const [issue] = await tx.insert(issues).values(values).returning();
         emitTaskCreatedAfterCommit(issue);
         await attachOwnedDraftImages(tx, issue, issue.description, { userId: issueData.createdByUserId, agentId: issueData.createdByAgentId });
@@ -13468,6 +13471,9 @@ export function issueService(db: Db) {
         }
         if (patch.originKind !== undefined || patch.originRunId !== undefined || patch.originId !== undefined) {
           await notifyRoutineExecutionStatus(tx, id);
+        }
+        if (patch.assigneeAdapterOverrides !== undefined) {
+          patch.assigneeAdapterOverrides = reconcileTaskOverrideHarness(receiptExisting.assigneeAdapterOverrides, patch.assigneeAdapterOverrides);
         }
         const updated = await tx
           .update(issues)

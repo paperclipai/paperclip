@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Agent } from "@paperclipai/shared";
 import {
-  composerCatalogProvider, composerDefaultModel, composerEfforts, composerFastAvailable, mergeComposerRunSettings,
+  composerCatalogProvider, composerDefaultModel, composerEfforts, composerFastAvailable, composerStaleOverridesHarness, mergeComposerRunSettings,
   readComposerRunSettings, supportsComposerModel,
 } from "./composer-run-settings";
 
@@ -10,6 +10,28 @@ const agent = (adapterType: Agent["adapterType"], provider?: string) => ({
 }) as Agent;
 
 describe("composer run settings", () => {
+  it("drops provider identity and the recorded harness when the composer chooses new model settings", () => {
+    const stored = { harnessType: "claude_local", useProjectWorkspace: true,
+      adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-opus-4-5", effort: "high", chrome: true } };
+    expect(mergeComposerRunSettings(stored, "codex_local", { model: "gpt-6-astra", effort: null, fast: false }))
+      .toEqual({ useProjectWorkspace: true, adapterConfig: { chrome: true, model: "gpt-6-astra" } });
+    expect(mergeComposerRunSettings(stored, "codex_local", { model: null, effort: null, fast: false }))
+      .toEqual({ useProjectWorkspace: true, adapterConfig: { chrome: true } });
+  });
+
+  it("treats model settings saved for another harness as stale and replaces them on the next choice", () => {
+    const saved = { harnessType: "claude_local", adapterConfig: { model: "claude-opus-4-5", effort: "high", workspaceStrategy: { type: "git_worktree" } } };
+    expect(composerStaleOverridesHarness(saved, agent("codex_local"))).toBe("claude_local");
+    expect(composerStaleOverridesHarness(saved, agent("paperclip_runner", "codex"))).toBe("claude_local");
+    expect(composerStaleOverridesHarness(saved, agent("claude_local"))).toBeNull();
+    expect(composerStaleOverridesHarness(saved, { ...agent("paperclip_runner", "acpx"), adapterConfig: { provider: "acpx", acpxAgent: "claude" } })).toBeNull();
+    expect(composerStaleOverridesHarness({ adapterConfig: saved.adapterConfig }, agent("codex_local"))).toBeNull();
+    expect(composerStaleOverridesHarness({ harnessType: "claude_local", adapterConfig: { workspaceStrategy: { type: "git_worktree" } } }, agent("codex_local"))).toBeNull();
+    expect(composerStaleOverridesHarness(saved, undefined)).toBeNull();
+    expect(mergeComposerRunSettings(saved, "codex_local", { model: "gpt-6-astra", effort: "high", fast: false })).toEqual({
+      adapterConfig: { workspaceStrategy: { type: "git_worktree" }, model: "gpt-6-astra", modelReasoningEffort: "high" },
+    });
+  });
   it("resolves known adapter defaults without guessing local CLI settings", () => {
     expect(composerDefaultModel(agent("claude_local"))).toBe("");
     expect(composerDefaultModel({ ...agent("claude_local"), adapterConfig: { model: "claude-opus-5" } })).toBe("claude-opus-5");

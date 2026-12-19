@@ -11,9 +11,9 @@ import { notifyAttentionRetentionWork } from "./retention-work-notifications.js"
 import { notifySkillVersionPinChange } from "./skill-version-retention-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { agents, assets, agentConfigRevisions, agentTaskSessions, agentRuntimeState, issues, type Db } from "@paperclipai/db";
-import { normalizeAgentUrlKey, extractAgentMentionIds } from "@paperclipai/shared";
+import { agentHarnessType, normalizeAgentUrlKey, extractAgentMentionIds } from "@paperclipai/shared";
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { agentRecordQueries, type UpdateAgentOptions, type AgentConfigurationPatch, type AgentConfigurationRecord, isPlainRecord, buildConfigSnapshot,
@@ -181,6 +181,16 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
     await txDb.delete(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, existing.companyId), eq(agentTaskSessions.agentId, id)));
     await txDb.update(agentRuntimeState).set({ adapterType: updated.adapterType, sessionId: null, stateJson: {}, updatedAt: new Date() })
       .where(and(eq(agentRuntimeState.companyId, existing.companyId), eq(agentRuntimeState.agentId, id)));
+  }
+  const priorHarness = agentHarnessType(existing.adapterType, priorAdapterConfig);
+  if (priorHarness !== agentHarnessType(updated.adapterType, afterConfig)) {
+    await txDb.update(issues).set({
+      assigneeAdapterOverrides: sql`${issues.assigneeAdapterOverrides} || jsonb_build_object('harnessType', ${priorHarness}::text)`,
+    }).where(and(
+      eq(issues.companyId, existing.companyId), eq(issues.assigneeAgentId, id), isNotNull(issues.assigneeAdapterOverrides),
+      sql`jsonb_typeof(${issues.assigneeAdapterOverrides}) = 'object'`,
+      sql`${issues.assigneeAdapterOverrides} -> 'harnessType' is null`,
+    ));
   }
 
   if (Object.prototype.hasOwnProperty.call(normalizedPatch, "adapterConfig")) {

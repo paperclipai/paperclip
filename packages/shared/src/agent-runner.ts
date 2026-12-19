@@ -62,6 +62,37 @@ export function agentHarnessType(adapterType: string, config: Record<string, unk
   return String(config.provider);
 }
 
+export const HARNESS_SCOPED_TASK_OVERRIDE_KEYS: readonly string[] = [
+  "provider", "acpxAgent", "model", "modelReasoningEffort", "reasoningEffort", "effort", "thinking", "variant", "fastMode",
+];
+
+export function staleTaskOverrideHarness(overrides: unknown, currentHarness: string): string | null {
+  if (!overrides || typeof overrides !== "object" || Array.isArray(overrides)) return null;
+  const { harnessType, adapterConfig } = overrides as { harnessType?: unknown; adapterConfig?: unknown };
+  if (typeof harnessType !== "string" || !harnessType || harnessType === currentHarness) return null;
+  if (!adapterConfig || typeof adapterConfig !== "object" || Array.isArray(adapterConfig)) return null;
+  return Object.keys(adapterConfig).some((key) => HARNESS_SCOPED_TASK_OVERRIDE_KEYS.includes(key)) ? harnessType : null;
+}
+
+const TASK_OVERRIDE_MODEL_IDENTITY_KEYS = ["model", "provider", "acpxAgent"] as const;
+
+function taskOverrideModelIdentity(overrides: unknown): string {
+  const record = overrides && typeof overrides === "object" && !Array.isArray(overrides) ? overrides as { adapterConfig?: unknown } : {};
+  const config = record.adapterConfig && typeof record.adapterConfig === "object" && !Array.isArray(record.adapterConfig)
+    ? record.adapterConfig as Record<string, unknown> : {};
+  return JSON.stringify(TASK_OVERRIDE_MODEL_IDENTITY_KEYS.map((key) => config[key] ?? null));
+}
+
+export function reconcileTaskOverrideHarness<T>(previous: unknown, next: T): T {
+  if (!next || typeof next !== "object" || Array.isArray(next)) return next;
+  const { harnessType: _incoming, ...rest } = next as Record<string, unknown>;
+  const recorded = previous && typeof previous === "object" && !Array.isArray(previous)
+    ? (previous as { harnessType?: unknown }).harnessType : undefined;
+  return (typeof recorded === "string" && recorded
+    && taskOverrideModelIdentity(previous) === taskOverrideModelIdentity(rest)
+    ? { ...rest, harnessType: recorded } : rest) as T;
+}
+
 export function agentRunner(adapterType: string): AgentRunner {
   return adapterType === "paperclip_runner" ? "paperclip" : "legacy";
 }

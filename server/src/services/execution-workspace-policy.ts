@@ -6,6 +6,7 @@ import type {
   ProjectExecutionWorkspacePolicy,
   SharedWorkspaceConcurrency,
 } from "@paperclipai/shared";
+import { HARNESS_SCOPED_TASK_OVERRIDE_KEYS, staleTaskOverrideHarness } from "@paperclipai/shared";
 import { asString, parseObject } from "../adapters/utils.js";
 
 export type ParsedExecutionWorkspaceMode = Exclude<ExecutionWorkspaceMode, "inherit" | "reuse_existing">;
@@ -432,6 +433,33 @@ export function parseIssueAssigneeAdapterOverrides(
   return {
     adapterConfig,
     useProjectWorkspace,
+  };
+}
+
+export interface IgnoredIssueAssigneeAdapterOverrides {
+  writtenForHarness: string;
+  currentHarness: string;
+  keys: string[];
+}
+
+export function parseIssueAssigneeAdapterOverridesForHarness(
+  raw: unknown,
+  currentHarness: string,
+): { overrides: ParsedIssueAssigneeAdapterOverrides | null; ignored: IgnoredIssueAssigneeAdapterOverrides | null } {
+  const overrides = parseIssueAssigneeAdapterOverrides(raw);
+  const writtenForHarness = staleTaskOverrideHarness(raw, currentHarness);
+  if (!overrides?.adapterConfig || !writtenForHarness) return { overrides, ignored: null };
+  const keys = Object.keys(overrides.adapterConfig).filter((key) => HARNESS_SCOPED_TASK_OVERRIDE_KEYS.includes(key));
+  if (keys.length === 0) return { overrides, ignored: null };
+  const kept = Object.fromEntries(
+    Object.entries(overrides.adapterConfig).filter(([key]) => !HARNESS_SCOPED_TASK_OVERRIDE_KEYS.includes(key)),
+  );
+  const adapterConfig = Object.keys(kept).length > 0 ? kept : null;
+  return {
+    overrides: adapterConfig || overrides.useProjectWorkspace !== null
+      ? { adapterConfig, useProjectWorkspace: overrides.useProjectWorkspace }
+      : null,
+    ignored: { writtenForHarness, currentHarness, keys },
   };
 }
 

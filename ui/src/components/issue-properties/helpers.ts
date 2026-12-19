@@ -1,5 +1,5 @@
 import type { AdapterModel } from "../../api/agents";
-import type { Issue, Project } from "@paperclipai/shared";
+import { reconcileTaskOverrideHarness, type Issue, type Project } from "@paperclipai/shared";
 import { extractProviderIdWithFallback } from "../../lib/model-utils";
 import type { IssueModelLane } from "../../lib/issue-assignee-overrides";
 import { codexReasoningEffortOptions } from "../../lib/codex-reasoning-effort";
@@ -70,6 +70,18 @@ export function compactRecord(record: Record<string, unknown>) {
   return Object.fromEntries(
     Object.entries(record).filter(([, value]) => value !== undefined),
   );
+}
+
+export function buildAssigneeOverrideWithConfig(
+  previous: Issue["assigneeAdapterOverrides"] | null | undefined,
+  adapterConfig: Record<string, unknown>,
+): Issue["assigneeAdapterOverrides"] {
+  const nextConfig = compactRecord(adapterConfig);
+  const next = compactRecord({
+    useProjectWorkspace: previous?.useProjectWorkspace,
+    ...(Object.keys(nextConfig).length > 0 ? { adapterConfig: nextConfig } : {}),
+  });
+  return Object.keys(next).length > 0 ? reconcileTaskOverrideHarness(previous, next) : null;
 }
 
 export function thinkingEffortOptionsFor(

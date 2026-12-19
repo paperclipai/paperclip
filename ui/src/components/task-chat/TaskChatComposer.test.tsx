@@ -2929,6 +2929,52 @@ describe("TaskChatComposer", () => {
     }
   });
 
+  it("marks task model settings saved for another harness as outdated instead of showing them as current", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+    const catalog = vi.spyOn(agentsApi, "adapterModels").mockResolvedValue([{ id: "gpt-6-astra", label: "GPT-6 Astra" }]);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const agent = { id: "switched-agent", name: "Mira", adapterType: "codex_local", adapterConfig: { model: "gpt-6-sol" } } as unknown as Agent;
+    const onAdd = vi.fn().mockResolvedValue(undefined);
+    const paint = (overrides: IssueAssigneeAdapterOverrides) => render(<QueryClientProvider client={client}><CoordinatorPresentation.Provider value>
+      <TaskChatComposer onAdd={onAdd} conversationMode companyId="chat-company" workMode="standard"
+        currentAssigneeValue="agent:switched-agent" modelAgents={new Map([[agent.id, agent]])} assigneeAdapterOverrides={overrides}
+        reassignOptions={[{ id: "agent:switched-agent", label: "Mira" }]} />
+    </CoordinatorPresentation.Provider></QueryClientProvider>);
+    const label = () => container.querySelector('[data-testid="task-chat-composer-model-label"]')?.textContent;
+    const marker = () => container.querySelector('[data-testid="task-chat-composer-stale-overrides"]');
+    try {
+      paint({ harnessType: "claude_local", adapterConfig: { model: "claude-opus-4-5", effort: "high" } });
+      await flushAsync();
+      expect(label()).toBe("gpt-6-sol");
+      expect(marker()?.textContent).toBe("Outdated");
+      expect(marker()?.getAttribute("title")).toContain("Claude Code");
+      await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Select model and effort"]')!.click());
+      expect(document.querySelector('[data-testid="composer-stale-overrides"]')?.textContent)
+        .toBe("Saved model settings were chosen for Claude Code and are not used with Codex. Choose a model to replace them.");
+      await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Choose exact model"]')!.click());
+      const option = [...document.querySelectorAll<HTMLButtonElement>('button[role="option"]')].find(item => item.textContent?.startsWith("GPT-6 Astra"))!;
+      await act(async () => option.click());
+      expect(document.querySelector('[data-testid="composer-stale-overrides"]')).toBeNull();
+      expect(marker()).toBeNull();
+      typeText("Continue on Codex");
+      await act(async () => sendButton().click());
+      expect(onAdd).toHaveBeenLastCalledWith("Continue on Codex", undefined, undefined, undefined, expect.any(String), { model: "gpt-6-astra", effort: null, fast: false });
+
+      render(<></>);
+      paint({ harnessType: "codex_local", adapterConfig: { model: "gpt-6-astra" } });
+      await flushAsync();
+      expect(label()).toBe("GPT-6 Astra");
+      expect(marker()).toBeNull();
+      render(<></>);
+      paint({ adapterConfig: { model: "gpt-6-astra" } });
+      await flushAsync();
+      expect(label()).toBe("GPT-6 Astra");
+      expect(marker()).toBeNull();
+    } finally {
+      render(<></>); client.clear(); catalog.mockRestore(); vi.unstubAllGlobals();
+    }
+  });
+
   it("restores the last model and effort in a fresh task composer for the same agent", async () => {
     vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
     const availableModels = [
