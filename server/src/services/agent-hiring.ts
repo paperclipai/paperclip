@@ -89,8 +89,11 @@ export async function initializeAgentHire(txDb: Db, created: AgentHireRecord, op
   // Low-trust and bundled agents keep their explicit, narrower grants.
   if (!options?.setupOnly && created.status !== "pending_approval" && !permissionsImplyLowTrust(created.permissions) &&
       !readBuiltInAgentMarker(created.metadata)) {
+    const defaultGrantKeys = created.permissions?.canCreateSkills === false
+      ? NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS.filter((key) => key !== "skills:create")
+      : NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS;
     await tx.insert(principalPermissionGrants).values(
-      NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS.map((permissionKey) => ({
+      defaultGrantKeys.map((permissionKey) => ({
         companyId,
         principalType: "agent" as const,
         principalId: created.id,
@@ -160,8 +163,11 @@ export async function completeAgentHireApproval(txDb: Db, updated: AgentHireReco
   const tx = txDb;
   await agentCredentialService(txDb).syncAgentSecretBindings(updated, txDb, existing.adapterConfig);
   if (!permissionsImplyLowTrust(updated.permissions) && !readBuiltInAgentMarker(updated.metadata)) {
+    const defaultGrantKeys = updated.permissions?.canCreateSkills === false
+      ? NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS.filter((key) => key !== "skills:create")
+      : NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS;
     await tx.insert(principalPermissionGrants).values(
-      NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS.map((permissionKey) => ({
+      defaultGrantKeys.map((permissionKey) => ({
         companyId: updated.companyId,
         principalType: "agent" as const,
         principalId: updated.id,

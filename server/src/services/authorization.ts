@@ -3462,25 +3462,13 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         });
       }
       if (
-        input.action === "tasks:assign" &&
         actorAgent.role !== "ceo" &&
         !canCreateAgentsLegacy(actorAgent) &&
         hasExplicitTaskAssignDenial(actorAgent.permissions)
       ) {
-        const explicitTaskAssign = await decidePrincipalGrant({
-          companyId,
-          principalType: "agent",
-          principalId: actorAgentId,
-          action: input.action,
-          permissionKey: "tasks:assign",
-          scope: input.scope,
-        });
-        if (!explicitTaskAssign.allowed) {
-          return deny({
-            action: input.action,
-            reason: "deny_missing_grant",
-            explanation: "Task assignment is disabled for this agent.",
-          });
+        const grantDecision = await decideWithTaskAssignmentGrants("agent", actorAgentId);
+        if (!grantDecision.allowed) {
+          return grantDecision;
         }
       }
       const policyEffect = await requestedAssignmentPolicy();

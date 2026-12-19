@@ -703,25 +703,62 @@ describeEmbeddedPostgres("authorization service", () => {
     expect(decision.explanation).toContain("shared default-open");
   });
 
-  it("denies task assignment when an agent explicitly saves canAssignTasks=false without an explicit tasks:assign grant", async () => {
+  it("denies task assignment and project workspace writes when an agent explicitly saves canAssignTasks=false unless covered by a grant", async () => {
     const company = await createCompany(db, "AssignmentExplicitDeny");
     const actorAgent = await createAgent(db, company.id, {
       role: "engineer",
       permissions: { canCreateAgents: false, canCreateSkills: false, canAssignTasks: false },
     });
-    const targetAgent = await createAgent(db, company.id, { role: "engineer" });
+    const peerAgent = await createAgent(db, company.id, { role: "engineer" });
+    const subordinateAgent = await createAgent(db, company.id, { role: "engineer", reportsTo: actorAgent.id });
+    const project = await createProject(db, company.id, "WorkspaceProject");
     await grantAgentPermission(db, company.id, actorAgent.id, "tasks:assign_scope", {
       subtreeRootAgentId: actorAgent.id,
     });
 
-    const denied = await authorizationService(db).decide({
+    const deniedOutsideScope = await authorizationService(db).decide({
       actor: { type: "agent", agentId: actorAgent.id, companyId: company.id, source: "agent_key" },
       action: "tasks:assign",
-      resource: { type: "issue", companyId: company.id, assigneeAgentId: targetAgent.id },
-      scope: { assigneeAgentId: targetAgent.id },
+      resource: { type: "issue", companyId: company.id, assigneeAgentId: peerAgent.id },
+      scope: { assigneeAgentId: peerAgent.id },
     });
 
-    expect(denied).toMatchObject({
+    expect(deniedOutsideScope).toMatchObject({
+      allowed: false,
+      reason: "deny_scope",
+    });
+
+    const allowedWithinScope = await authorizationService(db).decide({
+      actor: { type: "agent", agentId: actorAgent.id, companyId: company.id, source: "agent_key" },
+      action: "tasks:assign",
+      resource: { type: "issue", companyId: company.id, assigneeAgentId: subordinateAgent.id },
+      scope: { assigneeAgentId: subordinateAgent.id },
+    });
+
+    expect(allowedWithinScope).toMatchObject({
+      allowed: true,
+    });
+
+    const actorWithoutGrants = await createAgent(db, company.id, {
+      role: "engineer",
+      permissions: { canCreateAgents: false, canCreateSkills: false, canAssignTasks: false },
+    });
+    await db.insert(companyMemberships).values({
+      companyId: company.id,
+      principalType: "agent",
+      principalId: actorWithoutGrants.id,
+      status: "active",
+      membershipRole: "member",
+    });
+
+    const deniedWorkspaceWrite = await authorizationService(db).decide({
+      actor: { type: "agent", agentId: actorWithoutGrants.id, companyId: company.id, source: "agent_key" },
+      action: "project:write_workspace",
+      resource: { type: "issue", companyId: company.id, projectId: project.id, assigneeAgentId: actorWithoutGrants.id },
+      scope: { projectId: project.id, assigneeAgentId: actorWithoutGrants.id },
+    });
+
+    expect(deniedWorkspaceWrite).toMatchObject({
       allowed: false,
       reason: "deny_missing_grant",
     });
@@ -737,11 +774,22 @@ describeEmbeddedPostgres("authorization service", () => {
     const allowedWithExplicitGrant = await authorizationService(db).decide({
       actor: { type: "agent", agentId: actorAgent.id, companyId: company.id, source: "agent_key" },
       action: "tasks:assign",
-      resource: { type: "issue", companyId: company.id, assigneeAgentId: targetAgent.id },
-      scope: { assigneeAgentId: targetAgent.id },
+      resource: { type: "issue", companyId: company.id, assigneeAgentId: peerAgent.id },
+      scope: { assigneeAgentId: peerAgent.id },
     });
 
     expect(allowedWithExplicitGrant).toMatchObject({
+      allowed: true,
+    });
+
+    const allowedWorkspaceWriteWithExplicitGrant = await authorizationService(db).decide({
+      actor: { type: "agent", agentId: actorAgent.id, companyId: company.id, source: "agent_key" },
+      action: "project:write_workspace",
+      resource: { type: "issue", companyId: company.id, projectId: project.id, assigneeAgentId: actorAgent.id },
+      scope: { projectId: project.id, assigneeAgentId: actorAgent.id },
+    });
+
+    expect(allowedWorkspaceWriteWithExplicitGrant).toMatchObject({
       allowed: true,
     });
   });

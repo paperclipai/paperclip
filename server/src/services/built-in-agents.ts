@@ -863,7 +863,11 @@ export function builtInAgentService(db: Db) {
       agent.status !== "pending_approval"
     );
     if (rootCeoRows.length !== 1) return 0;
-    return ensureAgentDefaultGrants(companyId, rootCeoRows[0]!.id, ROOT_AGENT_DEFAULT_CHANGE_GRANTS);
+    const rootCeo = rootCeoRows[0]!;
+    const grantKeys = (rootCeo.permissions as Record<string, unknown> | null | undefined)?.canCreateSkills === false
+      ? ROOT_AGENT_DEFAULT_CHANGE_GRANTS.filter((key) => key !== "skills:create")
+      : ROOT_AGENT_DEFAULT_CHANGE_GRANTS;
+    return ensureAgentDefaultGrants(companyId, rootCeo.id, grantKeys);
   }
 
   async function ensureCompanyDefaultAgentGrants(companyId: string) {

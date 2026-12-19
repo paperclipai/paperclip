@@ -5538,6 +5538,18 @@ function inlineAgentFileMimeType(filename: string): string | null {
       if (typeof req.body.canCreateAgents === "boolean" && req.body.canCreateAgents !== savedCanCreateAgents) {
         await assertCanCreateAgentsForCompany(req, existing.companyId, { hiring: true });
       }
+      // Skill-creation authority is granted only by an actor that holds it. A
+      // CEO whose skills:create grant was revoked must not restore it for
+      // itself or grant it to another agent.
+      if (req.body.canCreateSkills === true) {
+        const actorCanCreateSkills =
+          normalizeAgentPermissions(actorAgent.permissions, { role: actorAgent.role }).canCreateSkills &&
+          (await access.hasPermission(existing.companyId, "agent", actorAgent.id, "skills:create"));
+        if (!actorCanCreateSkills) {
+          res.status(403).json({ error: "Only an actor with skill creation authority can enable skill creation" });
+          return;
+        }
+      }
     } else {
       await assertBoardCanManageAgentsForCompany(req, existing.companyId);
     }
