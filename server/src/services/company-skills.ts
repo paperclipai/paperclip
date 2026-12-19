@@ -593,15 +593,26 @@ async function mapWithConcurrency<T, R>(
   if (items.length === 0) return [];
   const results = new Array<R>(items.length);
   let nextIndex = 0;
+  let hasError = false;
+  let firstError: unknown;
   const workerCount = Math.min(Math.max(1, limit), items.length);
   await Promise.all(
     Array.from({ length: workerCount }, async () => {
-      while (nextIndex < items.length) {
+      while (!hasError && nextIndex < items.length) {
         const index = nextIndex++;
-        results[index] = await worker(items[index]!, index);
+        try {
+          results[index] = await worker(items[index]!, index);
+        } catch (error) {
+          if (!hasError) {
+            hasError = true;
+            firstError = error;
+          }
+          return;
+        }
       }
     }),
   );
+  if (hasError) throw firstError;
   return results;
 }
 
@@ -6888,8 +6899,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     }
     const admitted = await options.selectVersions?.(selected.map(item => item.selection));
     const admittedItems = selected.filter(({ selection }) => !admitted || admitted.has(selection.key));
-    const resolvedEntries = await Promise.all(
-      admittedItems.map(async ({ skill, selection, installedResolution }): Promise<PaperclipSkillEntry | null> => {
+    const resolvedEntries = await mapWithConcurrency(
+      admittedItems,
+      8,
+      async ({ skill, selection, installedResolution }): Promise<PaperclipSkillEntry | null> => {
         const sourceResolution = installedResolution ?? await resolveRuntimeSkillSource(companyId, skill, {
           ...options, ...(options.snapshotLatest ? { materializeMissing: false } : {}),
           versionSelections: new Map([[selection.key, selection.versionId]]),
@@ -6905,7 +6918,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
           sourceStatus: status,
           missingDetail: detail ?? null,
         };
-      }),
+      },
     );
     const out = resolvedEntries.filter((entry): entry is PaperclipSkillEntry => entry !== null);
     out.sort((left, right) => left.key.localeCompare(right.key));

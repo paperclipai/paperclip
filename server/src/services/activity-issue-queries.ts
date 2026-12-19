@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, getTableColumns, inArray, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gte, inArray, sql, type SQL } from "drizzle-orm";
 import {
   activityLog,
   agents,
@@ -36,38 +36,82 @@ export async function queryActivityInputFactsForIssues(
   }
   if (nonEmptyIssueIds.length === 0 || allCommentIds.size === 0) return result;
 
-  const perIssueMinIso = nonEmptyIssueIds.map((issueId) => {
-    const floor = options.minCreatedAtByIssue?.get(issueId) ?? options.minCreatedAt ?? null;
-    return floor ? floor.toISOString() : "-infinity";
-  });
   const commentId = sql<string>`${activityLog.details}->>'commentId'`;
+  const commentIdArray = [...allCommentIds];
 
-  const rows = await db
-    .selectDistinctOn([activityLog.entityId, commentId, activityLog.action], getTableColumns(activityLog))
-    .from(activityLog)
-    .innerJoin(
-      sql`unnest(${sql.param(nonEmptyIssueIds)}::text[], ${sql.param(perIssueMinIso)}::text[]) as ti(issue_id, min_created_at_iso)`,
-      and(
-        sql`${activityLog.entityId} = ti.issue_id`,
-        sql`${activityLog.createdAt} >= ti.min_created_at_iso::timestamptz`,
-      ),
-    )
-    .where(
-      and(
-        eq(activityLog.companyId, companyId),
-        eq(activityLog.entityType, "issue"),
-        sql`(${activityLog.details}->>'commentId') = any(${sql.param([...allCommentIds])}::text[])`,
-        inArray(activityLog.action, ["issue.queued_comment_steered", "issue.comment_added"]),
-        sql`${activityLog.details}->>'duplicate' is distinct from 'true'`,
-      ),
-    )
-    .orderBy(
-      asc(activityLog.entityId),
-      asc(commentId),
-      asc(activityLog.action),
-      asc(activityLog.createdAt),
-      asc(activityLog.id),
-    );
+  let rows: Array<typeof activityLog.$inferSelect>;
+  if (nonEmptyIssueIds.length === 1) {
+    const singleIssueId = nonEmptyIssueIds[0]!;
+    const floor = options.minCreatedAtByIssue?.get(singleIssueId) ?? options.minCreatedAt ?? null;
+    rows = await db
+      .selectDistinctOn([activityLog.entityId, commentId, activityLog.action], getTableColumns(activityLog))
+      .from(activityLog)
+      .where(
+        and(
+          eq(activityLog.companyId, companyId),
+          eq(activityLog.entityType, "issue"),
+          eq(activityLog.entityId, singleIssueId),
+          ...(floor ? [gte(activityLog.createdAt, floor)] : []),
+          inArray(activityLog.action, ["issue.queued_comment_steered", "issue.comment_added"]),
+          sql`(${activityLog.details}->>'commentId') = any(${sql.param(commentIdArray)}::text[])`,
+          sql`${activityLog.details}->>'duplicate' is distinct from 'true'`,
+        ),
+      )
+      .orderBy(
+        asc(activityLog.entityId),
+        asc(commentId),
+        asc(activityLog.action),
+        asc(activityLog.createdAt),
+        asc(activityLog.id),
+      );
+  } else {
+    const perIssueMinIso = nonEmptyIssueIds.map((issueId) => {
+      const floor = options.minCreatedAtByIssue?.get(issueId) ?? options.minCreatedAt ?? null;
+      return floor ? floor.toISOString() : "-infinity";
+    });
+    const matchedSubquery = sql`(
+      select
+        ti.issue_id as target_issue_id,
+        r.id as activity_id,
+        r.comment_id,
+        r.action as matched_action,
+        r.created_at as matched_created_at
+      from unnest(${sql.param(nonEmptyIssueIds)}::text[], ${sql.param(perIssueMinIso)}::text[]) as ti(issue_id, min_created_at_iso)
+      cross join lateral (
+        select distinct on (al.details->>'commentId', al.action)
+          al.id,
+          al.details->>'commentId' as comment_id,
+          al.action,
+          al.created_at
+        from ${activityLog} al
+        where al.company_id = ${companyId}::uuid
+          and al.entity_type = 'issue'
+          and al.entity_id = ti.issue_id
+          and al.created_at >= ti.min_created_at_iso::timestamptz
+          and al.action in ('issue.queued_comment_steered', 'issue.comment_added')
+          and (al.details->>'commentId') = any(${sql.param(commentIdArray)}::text[])
+          and (al.details->>'duplicate') is distinct from 'true'
+        order by al.details->>'commentId' asc, al.action asc, al.created_at asc, al.id asc
+      ) r
+    ) as matched`;
+    rows = await db
+      .select(getTableColumns(activityLog))
+      .from(activityLog)
+      .innerJoin(
+        matchedSubquery,
+        and(
+          eq(activityLog.companyId, companyId),
+          sql`${activityLog.id} = matched.activity_id`,
+        ),
+      )
+      .orderBy(
+        sql`matched.target_issue_id asc`,
+        sql`matched.comment_id asc`,
+        sql`matched.matched_action asc`,
+        sql`matched.matched_created_at asc`,
+        asc(activityLog.id),
+      );
+  }
 
   for (const row of rows) {
     const rowCommentId = typeof row.details?.commentId === "string" ? row.details.commentId : null;

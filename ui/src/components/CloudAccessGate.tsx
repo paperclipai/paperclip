@@ -19,9 +19,26 @@ import { Button } from "@/components/ui/button";
 import { CloudSignIn } from "@/components/CloudSignIn";
 import { useSuppressConnectionBanner } from "@/components/ConnectionStatusBanner";
 import { clearCloudSignInAttempt } from "@/lib/cloud-sign-in";
+import {
+  getAdoptedEarlyAgentChatBootstrap,
+  type EarlyAgentChatBootstrapPayload,
+} from "@/lib/issue-chat-bootstrap";
 
 /** Poll while the server reports `starting`; outages are polled by `lib/connectivity`. */
 const SERVER_STARTING_POLL_MS = 5_000;
+
+function parseAgentChatRouteParams(pathname: string): { companyPrefix: string; agentRef: string } | null {
+  const parts = pathname.split("/").filter(Boolean);
+  if (parts.length !== 3 || parts[1] !== "chats" || !parts[0] || !parts[2]) return null;
+  try {
+    const companyPrefix = decodeURIComponent(parts[0]);
+    const agentRef = decodeURIComponent(parts[2]);
+    if (!companyPrefix || companyPrefix.includes("/") || !agentRef || agentRef.includes("/")) return null;
+    return { companyPrefix, agentRef };
+  } catch {
+    return null;
+  }
+}
 
 export function CloudAccessError({
   temporary,
@@ -94,6 +111,46 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
   const queryClient = useQueryClient();
   const connectivity = useConnectivityStore();
   const [hasOpenedBoard, setHasOpenedBoard] = useState(false);
+  const agentChatRoute = parseAgentChatRouteParams(location.pathname);
+  const earlyAgentChatRouteKey = agentChatRoute
+    ? `${agentChatRoute.companyPrefix.toUpperCase()}:${agentChatRoute.agentRef.toLowerCase()}`
+    : null;
+  const earlyAgentChatHandle = agentChatRoute
+    ? getAdoptedEarlyAgentChatBootstrap(queryClient, agentChatRoute.companyPrefix, agentChatRoute.agentRef)
+    : null;
+  const [earlyAgentChatState, setEarlyAgentChatState] = useState<{
+    routeKey: string;
+    payload: EarlyAgentChatBootstrapPayload | null;
+  } | null>(() =>
+    earlyAgentChatHandle && earlyAgentChatRouteKey
+      ? { routeKey: earlyAgentChatRouteKey, payload: earlyAgentChatHandle.payload }
+      : null,
+  );
+  useEffect(() => {
+    if (!earlyAgentChatHandle || !earlyAgentChatRouteKey) {
+      setEarlyAgentChatState(null);
+      return;
+    }
+    if (earlyAgentChatHandle.settled) {
+      setEarlyAgentChatState({ routeKey: earlyAgentChatRouteKey, payload: earlyAgentChatHandle.payload });
+      return;
+    }
+    let cancelled = false;
+    setEarlyAgentChatState({ routeKey: earlyAgentChatRouteKey, payload: earlyAgentChatHandle.payload });
+    void earlyAgentChatHandle.promise.then((payload) => {
+      if (!cancelled) {
+        setEarlyAgentChatState({ routeKey: earlyAgentChatRouteKey, payload });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [earlyAgentChatHandle?.promise, earlyAgentChatHandle?.settled, earlyAgentChatRouteKey]);
+  const resolvedEarlyAgentChat =
+    earlyAgentChatHandle?.payload ??
+    (earlyAgentChatRouteKey && earlyAgentChatState?.routeKey === earlyAgentChatRouteKey
+      ? earlyAgentChatState.payload
+      : null);
   // The board cannot open without these checks, so transient failures retry
   // until they succeed (never a 401/403). During an outage the retries pause
   // and the connectivity store's single probe loop decides when to resume.
@@ -168,6 +225,26 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
     healthQuery.isLoading ||
     (isAuthenticatedMode && sessionQuery.isLoading) ||
     (isAuthenticatedMode && !isBootstrapPending && !!sessionQuery.data && boardAccessQuery.isLoading);
+  // An authenticated 200 OK early agent-chat bootstrap proves the browser
+  // session is signed in and holds active access to the target company. While
+  // `/api/health`, `/api/auth/get-session`, or same-user board access is still
+  // in flight on a hard load, open `<Outlet />` immediately so `AgentChat`
+  // paints without waiting serially on those queries. Any settled error,
+  // outage, sign-out (`null` session), bootstrap-pending, local-operator gate,
+  // or revoked board access still fails closed immediately once settled.
+  const canOpenFromEarlyAgentChat =
+    Boolean(resolvedEarlyAgentChat) &&
+    !blockingError &&
+    !isWaitingForConnection &&
+    !isServerStarting &&
+    !healthQuery.data?.localOperatorSignInRequired &&
+    !isBootstrapPending &&
+    (healthQuery.isLoading ||
+      (isAuthenticatedMode && sessionQuery.isLoading) ||
+      (isAuthenticatedMode &&
+        !isBootstrapPending &&
+        sessionQuery.data?.user.id === resolvedEarlyAgentChat?.userId &&
+        boardAccessQuery.isLoading));
   const hasBoardAccess = allowMembershipRequest || !isAuthenticatedMode
     || !!boardAccessQuery.data?.isInstanceAdmin || (boardAccessQuery.data?.companyIds.length ?? 0) > 0;
   const canAccessBoard = !isLoading && !blockingError && !isBootstrapPending
@@ -201,6 +278,10 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
         }}
       />
     );
+  }
+
+  if (canOpenFromEarlyAgentChat) {
+    return <Outlet />;
   }
 
   if (isLoading) {

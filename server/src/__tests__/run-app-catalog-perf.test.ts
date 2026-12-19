@@ -13,6 +13,8 @@ import {
   toolConnectionInstalls,
   toolConnections,
   toolPolicies,
+  toolProfileBindings,
+  toolProfileEntries,
   toolProfiles,
 } from "@paperclipai/db";
 import { sql } from "drizzle-orm";
@@ -182,6 +184,36 @@ describe.skipIf(!support.supported)("runAppCatalog direct-tool batching and quer
       })),
     );
     await db.update(toolProfiles).set({ defaultAction: "allow" }).where(eq(toolProfiles.companyId, companyId));
+    const additiveProfiles = await db
+      .insert(toolProfiles)
+      .values(
+        allConnections.map((conn) => ({
+          companyId,
+          profileKey: `app:${conn.id}`,
+          name: `App ${conn.id}`,
+          defaultAction: "deny" as const,
+          status: "active" as const,
+          metadata: { source: "app_gallery_finish", connectionId: conn.id },
+        })),
+      )
+      .returning();
+    await db.insert(toolProfileBindings).values(
+      additiveProfiles.map((profile) => ({
+        companyId,
+        profileId: profile.id,
+        targetType: "agent" as const,
+        targetId: agentId,
+      })),
+    );
+    await db.insert(toolProfileEntries).values(
+      additiveProfiles.map((profile, idx) => ({
+        companyId,
+        profileId: profile.id,
+        selectorType: "connection" as const,
+        connectionId: allConnections[idx]!.id,
+        effect: "include" as const,
+      })),
+    );
     await db.delete(toolPolicies).where(eq(toolPolicies.companyId, companyId));
     await db.insert(toolPolicies).values(
       Array.from({ length: 50 }, (_, idx) => ({
@@ -229,11 +261,22 @@ describe.skipIf(!support.supported)("runAppCatalog direct-tool batching and quer
     const splitPartQueries = queries.filter((q) =>
       q.query.includes('from "tool_catalog_entries"') && q.query.includes("split_part("),
     );
+    const profileEntryReads = queries.filter((q) =>
+      q.query.includes('from "tool_profile_entries"'),
+    );
+    const fullCatalogDecisionReads = queries.filter(
+      (q) =>
+        q.query.includes('from "tool_catalog_entries"') &&
+        q.query.includes('"risk_level"') &&
+        !q.query.includes('"input_schema"'),
+    );
     expect(connectionGrantReads).toHaveLength(1);
     expect(grantMemberReads).toHaveLength(1);
     expect(membershipReads).toHaveLength(1);
     expect(runGrantReads).toHaveLength(0);
     expect(splitPartQueries).toHaveLength(0);
+    expect(profileEntryReads).toHaveLength(1);
+    expect(fullCatalogDecisionReads).toHaveLength(0);
 
     await db.execute(sql`analyze tool_catalog_entries`);
     const catalogIndex = recorded.statements.findIndex(

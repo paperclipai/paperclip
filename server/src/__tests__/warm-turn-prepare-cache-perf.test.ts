@@ -15,7 +15,9 @@ import {
   toolCatalogEntries,
   toolConnectionInstalls,
   toolConnections,
+  toolMcpGateways,
   toolMcpSkills,
+  toolPolicies,
   toolProfileBindings,
   toolProfileEntries,
   toolProfiles,
@@ -272,6 +274,54 @@ describeEmbedded("WarmTurnPrepareCache watermark fast-path and query plan", () =
       })),
     );
 
+    const nativeProfileRows = await db.insert(toolProfiles).values(
+      Array.from({ length: 200 }, (_, i) => ({
+        companyId: f.companyId,
+        name: `Native Snapshot ${i}`,
+        profileKey: `native:${f.agentId}:digest-${i}`,
+        metadata: { source: "paperclip_runner", snapshotIndex: i },
+        status: "active" as const,
+      })),
+    ).returning();
+
+    const nativeGatewayRows = await db.insert(toolMcpGateways).values(
+      nativeProfileRows.map((profile, i) => ({
+        companyId: f.companyId,
+        name: `Native Gateway ${i}`,
+        slug: `native-gw-${i}-${randomUUID().slice(0, 6)}`,
+        profileId: profile.id,
+        agentId: i % 2 === 0 ? f.agentId : otherAgents[i % otherAgents.length]!.id,
+        status: "active" as const,
+      })),
+    ).returning();
+
+    await db.insert(toolProfileBindings).values(
+      nativeGatewayRows.map((gw, i) => ({
+        companyId: f.companyId,
+        profileId: nativeProfileRows[i]!.id,
+        targetType: "gateway" as const,
+        targetId: gw.id,
+      })),
+    );
+
+    await db.insert(toolPolicies).values(
+      Array.from({ length: 100 }, (_, i) => ({
+        companyId: f.companyId,
+        name: `perf-trust-policy-${i}-${randomUUID().slice(0, 6)}`,
+        policyType: "trust_rule" as const,
+        priority: i,
+        enabled: true,
+        selectors: { connectionId: connRows[i % connRows.length]!.id },
+        config: {
+          trustRule: {
+            action: "allow",
+            hitCount: i + 1,
+            lastHitAt: "2026-12-19T12:00:00Z",
+          },
+        },
+      })),
+    );
+
     await db.execute(sql`ANALYZE`);
 
     const cold = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
@@ -350,7 +400,15 @@ describeEmbedded("WarmTurnPrepareCache watermark fast-path and query plan", () =
     expect(profileBindingScans.length).toBe(1);
     const profileEntryScans = allNodes.filter((node) => node["Relation Name"] === "tool_profile_entries");
     expect(profileEntryScans.length).toBe(1);
-    const wmRoot = allNodes.find((node) => node["Subplan Name"] === "CTE tool_connections_wm");
+    const chatEndpointScans = allNodes.filter((node) => node["Relation Name"] === "chat_endpoints");
+    expect(chatEndpointScans.length).toBe(1);
+    const installScans = allNodes.filter((node) => node["Relation Name"] === "tool_connection_installs");
+    expect(installScans.length).toBe(1);
+    const executedPolicyScans = allNodes.filter((node) => node["Relation Name"] === "tool_policies" && (node["Actual Loops"] ?? 0) > 0);
+    expect(executedPolicyScans.length).toBe(1);
+    const executedConnectionScans = allNodes.filter((node) => node["Relation Name"] === "tool_connections" && (node["Actual Loops"] ?? 0) > 0);
+    expect(executedConnectionScans.length).toBe(1);
+    const wmRoot = allNodes.find((node) => node["Subplan Name"] === "CTE relevant_tool_connections");
     expect(wmRoot).toBeDefined();
     const wmNodes = collectPlanNodes(wmRoot!);
     expect(wmNodes.length).toBeGreaterThan(1);

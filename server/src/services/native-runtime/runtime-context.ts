@@ -18,7 +18,7 @@ import {
   type TreeSnapshot,
   type TreeSnapshotEntry,
 } from "./skill-asset-cache.js";
-import type { FileManifestEntry } from "../file-manifest-cache.js";
+import { recordFileManifestVerification, relocateFileManifestVerification, type FileManifestEntry } from "../file-manifest-cache.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { spekoToolsForSession } from "../voice/speko-agent-tools.js";
 import { githubBotConnectionIdsForRun } from "../chat-github-tools.js";
@@ -322,6 +322,7 @@ async function materializeAssetInternal(files: AssetFile[] | SkillProjection, ad
         ]);
         for (const step of setup) if (step.status === "rejected") throw step.reason;
         if (Array.isArray(files)) {
+          const digestByPath = new Map(manifestFiles.map((file) => [file.path, file.sha256]));
           const parentDirs = new Set<string>();
           for (const file of files) {
             const dir = path.dirname(path.join(stagingRoot, file.path));
@@ -333,8 +334,14 @@ async function materializeAssetInternal(files: AssetFile[] | SkillProjection, ad
           await awaitAllSettledOrThrow(files.map((file) =>
             withAssetIoSlot(async () => {
               const target = path.join(stagingRoot, file.path);
-              await fs.writeFile(target, file.content, { mode: file.mode & 0o555 });
-              await fs.chmod(target, file.mode & 0o555);
+              const mode = file.mode & 0o555;
+              await fs.writeFile(target, file.content, { mode });
+              await fs.chmod(target, mode);
+              const digest = digestByPath.get(file.path);
+              if (digest) {
+                const stat = await fs.lstat(target, { bigint: true });
+                recordFileManifestVerification(target, stat, digest);
+              }
             }),
           ));
         } else {
@@ -348,6 +355,7 @@ async function materializeAssetInternal(files: AssetFile[] | SkillProjection, ad
         let publishedRoot = false;
         await fs.rename(stagingRoot, rootPath).then(() => {
           publishedRoot = true;
+          relocateFileManifestVerification(stagingRoot, rootPath, expectedManifest);
         }).catch(async (error: NodeJS.ErrnoException) => {
           // Concurrent publishers can surface EACCES on macOS when the winning
           // destination has already been made read-only. Treat that as a race only

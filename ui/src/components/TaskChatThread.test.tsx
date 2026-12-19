@@ -2283,7 +2283,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(container.querySelector('[data-testid="mock-editor"]')).toBe(editor);
   });
 
-  it("projects the saved Plan inline at its native write_document boundary", () => {
+  it("projects the saved Plan inline at its native write_document boundary", async () => {
     planState.data = planDocument({
       updatedAt: new Date("2026-08-25T18:00:02.000Z"),
     });
@@ -2313,10 +2313,11 @@ describe("TaskChatThread runtime transcript selection", () => {
       activeRun: nativePlanRun("native-plan"),
     });
 
-    const preview = container.querySelector(
-      '[data-testid="task-chat-plan-preview"]',
-    );
-    expect(preview).not.toBeNull();
+    const preview = await vi.waitFor(() => {
+      const el = container.querySelector('[data-testid="task-chat-plan-preview"]');
+      expect(el).not.toBeNull();
+      return el;
+    });
     expect(preview?.textContent).toContain("Preview the Plan");
     expect(
       preview?.closest('[data-testid="task-chat-runner-turn"]'),
@@ -3444,8 +3445,11 @@ describe("TaskChatThread runtime transcript selection", () => {
         agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner",
       },
     });
-    const deny = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).filter(button => button.textContent === "Deny");
-    expect(deny).toHaveLength(1);
+    const deny = await vi.waitFor(() => {
+      const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).filter(button => button.textContent === "Deny");
+      expect(buttons).toHaveLength(1);
+      return buttons;
+    });
     expect(deny[0].disabled).toBe(false);
     expect(container.textContent).not.toContain("Cancelled");
     await act(async () => deny[0].click());

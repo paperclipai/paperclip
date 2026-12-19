@@ -3,6 +3,7 @@ import {
   canContinueRecoveryRunAutomatically,
   continuationCauseIsSystemOwned,
   continuesAutomatically,
+  isSetupFailureBeforeProviderWork,
   isSystemOwnedFailureCode,
 } from "./continuation-cause.js";
 import { STRANDED_KIND, strandedHoldContinuesAutomatically, strandedRunCauseIsTemporary } from "./recovery/stranded-hold-continuation.js";
@@ -121,5 +122,100 @@ describe("continuation-cause dedicated wait-retry classification", () => {
       expect(strandedRunCauseIsTemporary(strandedRun)).toBe(false);
       expect(strandedHoldContinuesAutomatically({ kind: STRANDED_KIND, ownerType: "board" }, strandedRun, "agent-1", now)).toBe(false);
     }
+  });
+
+  it("never auto-continues setup_failed runs with non-retryable workspaceProviderFailure, git auth failure, or provider access failure", () => {
+    const nonRetryableRuns = [
+      {
+        label: "storage_grant_unavailable",
+        resultJson: {
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+          workspaceProviderFailure: { kind: "provider", reason: "storage_grant_unavailable", retryable: false },
+        },
+        expectSystemOwned: false,
+      },
+      {
+        label: "credential_unavailable",
+        resultJson: {
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+          workspaceProviderFailure: { kind: "provider", reason: "credential_unavailable", retryable: false },
+        },
+        expectSystemOwned: false,
+      },
+      {
+        label: "binding_mismatch",
+        resultJson: {
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+          workspaceProviderFailure: { kind: "provider", reason: "binding_mismatch", retryable: false },
+        },
+        expectSystemOwned: true,
+      },
+      {
+        label: "git authentication_failed",
+        resultJson: {
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+          connectionFailure: { schemaVersion: 1, provider: "git", operation: "clone", reason: "authentication_failed" },
+        },
+        expectSystemOwned: false,
+      },
+      {
+        label: "provider authentication failure",
+        resultJson: {
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+          providerFailure: {
+            schema: "paperclip.provider-failure.v1",
+            provider: "anthropic",
+            phase: "startup",
+            category: "authentication",
+            message: "Not logged in",
+            retryability: "requires_action",
+          },
+        },
+        expectSystemOwned: false,
+      },
+    ];
+
+    for (const entry of nonRetryableRuns) {
+      const firstRun = {
+        status: "failed",
+        errorCode: "setup_failed",
+        error: "setup failed",
+        retryOfRunId: null,
+        scheduledRetryReason: null,
+        contextSnapshot: { wakeReason: "issue_assigned" },
+        runnerProfileJson: null,
+        resultJson: entry.resultJson,
+      };
+      expect(isSetupFailureBeforeProviderWork(firstRun), `${entry.label}: isSetupFailureBeforeProviderWork`).toBe(false);
+      expect(continuationCauseIsSystemOwned(firstRun), `${entry.label}: continuationCauseIsSystemOwned`).toBe(entry.expectSystemOwned);
+      expect(continuesAutomatically(firstRun), `${entry.label}: continuesAutomatically (first)`).toBe(false);
+
+      const restoredWakeRun = {
+        ...firstRun,
+        retryOfRunId: "11111111-1111-4111-8111-111111111111",
+        contextSnapshot: { wakeReason: "issue_recovery_action_restored" },
+      };
+      if (!entry.expectSystemOwned) {
+        expect(canContinueRecoveryRunAutomatically(restoredWakeRun), `${entry.label}: canContinueRecoveryRunAutomatically`).toBe(false);
+        expect(continuesAutomatically(restoredWakeRun), `${entry.label}: continuesAutomatically (restored)`).toBe(false);
+      }
+    }
+
+    const retryableSetupRun = {
+      status: "failed",
+      errorCode: "setup_failed",
+      error: "Workspace storage operation is incomplete; retry the same workspace",
+      retryOfRunId: null,
+      scheduledRetryReason: null,
+      contextSnapshot: { wakeReason: "issue_assigned" },
+      runnerProfileJson: null,
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        workspaceProviderFailure: { kind: "provider", reason: "remote_incomplete", retryable: true },
+      },
+    };
+    expect(isSetupFailureBeforeProviderWork(retryableSetupRun)).toBe(true);
+    expect(continuationCauseIsSystemOwned(retryableSetupRun)).toBe(true);
+    expect(continuesAutomatically(retryableSetupRun)).toBe(true);
   });
 });
