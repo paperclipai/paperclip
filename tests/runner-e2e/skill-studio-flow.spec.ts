@@ -1,13 +1,25 @@
 import { expect, test } from "@playwright/test";
 import { editCreatedSkillThroughStudio } from "./skill-studio-flow.js";
 
-for (const [hydrationMs, returnMs] of [[0, 0], [1500, 0], [0, 5500]]) test(`Studio preserves the loaded file (${hydrationMs}ms editor, ${returnMs}ms return)`, async ({ page }) => {
+const scenarios = [
+  [0, 0, null], [1500, 0, null], [0, 7000, null],
+  [0, 0, "click_returned_card"], [0, 0, "reopen_preview"], [0, 0, "read_saved_marker"],
+] as const;
+
+for (const [hydrationMs, returnMs, failure] of scenarios) test(failure
+  ? `Studio reports ${failure} when the returned element is ambiguous`
+  : `Studio preserves the loaded file (${hydrationMs}ms editor, ${returnMs}ms return)`, async ({ page }) => {
   test.setTimeout(10_000 + returnMs);
   const skillId = "owned-skill", skillName = "owned-qa-skill", marker = "Studio edit marker: owned-campaign";
   let saved = "Verify checks.", saves = 0;
   await page.exposeFunction("saveSkill", (body: string) => { saved = body; saves++; });
   await page.route("https://fixture.test/**", async route => {
     const studio = new URL(route.request().url()).pathname.includes("/skills/studio/");
+    const duplicate = saves && failure ? {
+      click_returned_card: "#card",
+      reopen_preview: "h2",
+      read_saved_marker: "p:last-of-type",
+    }[failure] : null;
     const body = studio ? `<button role="combobox">${skillName}</button>
       <div role="textbox" aria-label="editable markdown" contenteditable="true"></div>
       <button id="save">Save</button>
@@ -19,13 +31,23 @@ for (const [hydrationMs, returnMs] of [[0, 0], [1500, 0], [0, 5500]]) test(`Stud
       <section id="detail" hidden><h2>${skillName}</h2>${saved.split(/\n+/).map(line => `<p>${line}</p>`).join("")}
       <a role="button" href="/QA/skills/studio/${skillId}">Open in Skill Studio</a></section>
       <script>
+        const selector = ${JSON.stringify(duplicate)};
+        if (selector) {
+          const target = document.querySelector(selector);
+          target.after(target.cloneNode(true));
+        }
         setTimeout(() => document.querySelector('article').hidden = false, ${returnMs});
         document.querySelector('#card').onclick=()=>document.querySelector('#detail').hidden=false</script>`;
     await route.fulfill({ contentType: "text/html", body });
   });
   await page.goto("https://fixture.test/QA/issues/QA-1");
-  await editCreatedSkillThroughStudio({ page, skillId, skillName, marker, deadlineAt: Date.now() + 8000 + returnMs,
+  const result = editCreatedSkillThroughStudio({ page, skillId, skillName, marker, deadlineAt: Date.now() + 8000 + returnMs,
     read: async () => ({ content: saved }) });
+  if (failure) {
+    await expect(result).rejects.toMatchObject({ outcome: "failed", code: `skill_studio_${failure}_failed` });
+  } else {
+    await result;
+  }
   expect(saves).toBe(1);
   expect(saved).toContain("Verify checks.");
   expect(saved).toContain(marker);
