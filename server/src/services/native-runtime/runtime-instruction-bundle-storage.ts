@@ -141,40 +141,35 @@ export async function persistDurableInstructionBundle(
 
   const objectKey = durableInstructionBundleObjectKey(owner.companyId, bundle.digest);
   const signal = AbortSignal.timeout(options.timeoutMs ?? DURABLE_INSTRUCTION_BUNDLE_IO_TIMEOUT_MS);
-  await storage.putFile({
-    companyId: owner.companyId,
-    namespace: "runtime-instruction-bundles",
-    objectKey,
-    originalFilename: `${bundle.digest}.json`,
-    contentType: "application/json",
-    body: payload,
-    signal,
-  });
 
-  // Track the stored object in `assets` so company deletion queues all versions
-  // via `requestCompanyStoredObjectDeletion`. Remove the upload if tracking fails.
-  try {
-    await db
-      .insert(assets)
-      .values({
-        companyId: owner.companyId,
-        provider: storage.provider,
-        objectKey,
-        contentType: "application/json",
-        byteSize: payload.byteLength,
-        sha256: sha256(payload),
-        originalFilename: `${bundle.digest}.json`,
-        createdByAgentId: owner.agentId,
-      })
-      .onConflictDoNothing({ target: [assets.companyId, assets.objectKey] });
-  } catch (error) {
-    await storage
-      .deleteObject(owner.companyId, objectKey, {
-        allVersions: true,
-        signal: AbortSignal.timeout(options.timeoutMs ?? DURABLE_INSTRUCTION_BUNDLE_IO_TIMEOUT_MS),
-      })
-      .catch(() => undefined);
-    throw error;
+  // Register the shared content-addressed key in `assets` BEFORE uploading so
+  // company deletion always tracks it and a DB failure never touches or deletes
+  // an existing S3 snapshot needed by earlier retained runs.
+  await db
+    .insert(assets)
+    .values({
+      companyId: owner.companyId,
+      provider: storage.provider,
+      objectKey,
+      contentType: "application/json",
+      byteSize: payload.byteLength,
+      sha256: sha256(payload),
+      originalFilename: `${bundle.digest}.json`,
+      createdByAgentId: owner.agentId,
+    })
+    .onConflictDoNothing({ target: [assets.companyId, assets.objectKey] });
+
+  const existing = await storage.headObject(owner.companyId, objectKey, { signal }).catch(() => null);
+  if (!existing?.exists) {
+    await storage.putFile({
+      companyId: owner.companyId,
+      namespace: "runtime-instruction-bundles",
+      objectKey,
+      originalFilename: `${bundle.digest}.json`,
+      contentType: "application/json",
+      body: payload,
+      signal,
+    });
   }
 
   if (persistedInstructionBundles.size >= 1024) {

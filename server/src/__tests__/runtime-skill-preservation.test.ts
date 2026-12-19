@@ -518,17 +518,21 @@ describe("admitted unversioned runtime skill preservation", () => {
 
   it("aborts stalled durable instruction bundle uploads and downloads within the deadline and keeps write/read limits aligned", async () => {
     const companyId = randomUUID(), agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Stalled storage", issuePrefix: `T${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "StalledAgent" });
     const files = [{ path: "AGENTS.md", content: Buffer.from("# Stalled test\n"), mode: 0o444 }];
     const bundle = await materializeAsset(files);
 
     const stalledStorage = {
       ...storage,
+      headObject: vi.fn(async () => ({ exists: false })),
       putFile: vi.fn(async (input: Parameters<typeof storage.putFile>[0]) => new Promise<Awaited<ReturnType<typeof storage.putFile>>>((_resolve, reject) => {
         input.signal?.addEventListener("abort", () => reject(input.signal!.reason), { once: true });
       })),
       getObject: vi.fn(async () => ({
         stream: new Readable({ read() {} }),
       })),
+      deleteObject: vi.fn(async () => undefined),
     } as unknown as storageModule.StorageService;
 
     const maxEncodedBytes = maxDurableInstructionBundleEncodedBytes(10_000, 64 * 1024 * 1024);
@@ -543,6 +547,25 @@ describe("admitted unversioned runtime skill preservation", () => {
       }),
     ).rejects.toThrow();
     expect(stalledStorage.putFile).toHaveBeenCalledTimes(1);
+
+    // A DB registration failure must never delete an existing shared S3 snapshot.
+    const failingDb = {
+      insert: () => ({
+        values: () => ({
+          onConflictDoNothing: async () => {
+            throw new Error("simulated transient DB error");
+          },
+        }),
+      }),
+    } as unknown as typeof db;
+    await expect(
+      persistDurableInstructionBundle(failingDb, { companyId, agentId }, bundle, files, {
+        maxEncodedBytes,
+        timeoutMs: 50,
+        storage: stalledStorage,
+      }),
+    ).rejects.toThrow("simulated transient DB error");
+    expect(stalledStorage.deleteObject).not.toHaveBeenCalled();
 
     const startedAt = Date.now();
     const readResult = await readDurableInstructionBundleFiles(companyId, bundle, (p) => p, {
