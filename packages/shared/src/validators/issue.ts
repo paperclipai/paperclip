@@ -1139,6 +1139,7 @@ export const updateIssueSchema = objectWithoutDefaults(
     expectedExecutionStageAttemptId: z.string().guid().nullable().optional(),
     requestDepth: issueRequestDepthInputSchema.optional(),
     assigneeAgentId: z.string().trim().min(1).optional().nullable(),
+    body: multilineTextSchema.pipe(z.string().min(1)).optional(),
     kvLabels: issueKvLabelsPatchSchema.optional(),
     comment: multilineTextSchema.pipe(z.string().min(1)).optional(),
     summary: multilineTextSchema.pipe(z.string().min(1)).optional(),

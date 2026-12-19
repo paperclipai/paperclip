@@ -951,7 +951,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       const livenessRun = finalizedRun;
       await measureRunPhase("completion.summary", () => refreshContinuationSummaryForRun(livenessRun, agent));
       const skipRunIssueComment =
-        parseObject(livenessRun.contextSnapshot).skipIssueComment === true;
+        parseObject(livenessRun.contextSnapshot).skipIssueComment === true ||
+        livenessRun.errorCode === "issue_reassigned";
       let resolvedPresentationDecision: RunPresentationDecision | null =
         null;
       try {
@@ -1018,7 +1019,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
 
         if (
           issueId &&
-          !skipRunIssueComment &&
+          parseObject(livenessRun.contextSnapshot).skipIssueComment !== true &&
+          !(
+            livenessRun.errorCode === "issue_reassigned" &&
+            presentationDecision.chosenSource !== "final_agent_message"
+          ) &&
           presentationDecision.commentAction === "create" &&
           resolved.text
         ) {
