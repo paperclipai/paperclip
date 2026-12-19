@@ -4849,7 +4849,7 @@ async function readBlockerGraphSingleQuery(
               bi.status <> 'done'
               or ${isDoneBlockerPendingFinalizeSql(companyId, sql`bi.id`, sql`bi.execution_workspace_id`)}
             )
-          union all
+          union
           select child.id as blocker_id
           from ${issues} child
           where child.company_id = ${companyId}::uuid

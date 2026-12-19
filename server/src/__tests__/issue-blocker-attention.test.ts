@@ -1767,9 +1767,12 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     });
     const rootPendingDoneId = await insertIssue({ companyId, identifier: "PAR-ROOT-2", title: "Root blocked by done workspace blockers", status: "blocked", assigneeAgentId: agentId });
 
-    // Cycle: midA -> midB -> midA, both -> sharedLeaf
+    // Cycle + overlapping explicit & child edge: rootDiamond -> midB is BOTH a child
+    // (`parentId = rootDiamondId`) AND an explicit `blocks` relation, verifying
+    // `step_edges` deduplicates before applying `LIMIT` so downstream blockers are never skipped.
     await db.insert(issueRelations).values([
       { companyId, issueId: midAId, relatedIssueId: rootDiamondId, type: "blocks" },
+      { companyId, issueId: midBId, relatedIssueId: rootDiamondId, type: "blocks" },
       { companyId, issueId: midBId, relatedIssueId: midAId, type: "blocks" },
       { companyId, issueId: midAId, relatedIssueId: midBId, type: "blocks" },
       { companyId, issueId: sharedLeafId, relatedIssueId: midAId, type: "blocks" },
