@@ -8,6 +8,61 @@ import { DELIVERY_QUEUES, type DeliveryQueue } from "../delivery-work-notificati
 import type { LiveResourceRecoveryScope, LiveRunRecoveryScope } from "../live-run-recovery-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { leaseReleaseRetryDueAt, readLeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
+import { preparedStatements } from "../prepared-statements.js";
+
+type SettledApiStopShape = `${0 | 1}:${0 | 1}:${0 | 1}`;
+
+function supportsPreparedStatements(db: Pick<Db, "select">): db is Db {
+  return typeof (db as { transaction?: unknown }).transaction === "function" && "_" in db;
+}
+
+const settledApiStopStatements = preparedStatements((db: Db, shape: SettledApiStopShape) => {
+  const [hasCompany, hasRun, hasAfter] = shape.split(":").map(flag => flag === "1");
+  return db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId })
+    .from(heartbeatRuns)
+    .where(and(
+      hasCompany ? eq(heartbeatRuns.companyId, sql.placeholder("companyId")) : undefined,
+      hasRun ? eq(heartbeatRuns.id, sql.placeholder("runId")) : undefined,
+      hasAfter ? gt(heartbeatRuns.id, sql.placeholder("after")) : undefined,
+      sql`${heartbeatRuns.status} = 'cancelled'`,
+      sql`${heartbeatRuns.driverKind} = 'cursor_cloud_api'`,
+      sql`(${heartbeatRuns.resultJson}->'executionCancellation'->>'state') = 'requested'`,
+      sql`${heartbeatRuns.runtimeMode} = 'native'`,
+      isNotNull(heartbeatRuns.finishedAt),
+      sql`${heartbeatRuns.runnerProfileJson}->>'backend' = 'cursor_cloud_api'`,
+    ))
+    .orderBy(asc(heartbeatRuns.id))
+    .limit(100)
+    .prepare(`live_recovery_settled_api_stops_${shape.replaceAll(":", "_")}`);
+});
+
+function readSettledApiStopCandidates(db: Pick<Db, "select">, scope: Scope | undefined, cursor: string | undefined) {
+  if (supportsPreparedStatements(db)) {
+    const shape: SettledApiStopShape = `${scope ? 1 : 0}:${scope?.runId ? 1 : 0}:${cursor ? 1 : 0}`;
+    const params: Record<string, string> = {};
+    if (scope) {
+      params.companyId = scope.companyId;
+      if (scope.runId) params.runId = scope.runId;
+    }
+    if (cursor) params.after = cursor;
+    return settledApiStopStatements(db, shape).execute(params);
+  }
+  return db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId })
+    .from(heartbeatRuns)
+    .where(and(
+      scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
+      scope?.runId ? eq(heartbeatRuns.id, scope.runId) : undefined,
+      cursor ? gt(heartbeatRuns.id, cursor) : undefined,
+      sql`${heartbeatRuns.status} = 'cancelled'`,
+      sql`${heartbeatRuns.driverKind} = 'cursor_cloud_api'`,
+      sql`(${heartbeatRuns.resultJson}->'executionCancellation'->>'state') = 'requested'`,
+      sql`${heartbeatRuns.runtimeMode} = 'native'`,
+      isNotNull(heartbeatRuns.finishedAt),
+      sql`${heartbeatRuns.runnerProfileJson}->>'backend' = 'cursor_cloud_api'`,
+    ))
+    .orderBy(asc(heartbeatRuns.id))
+    .limit(100);
+}
 
 function leaseDueAt(metadata: Record<string, unknown> | null) {
   const deferral = readLeaseReleaseDeferral(metadata);
@@ -124,16 +179,9 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
         return { complete, rows };
     }
     async function loadSettled(scope: Scope | undefined, cursor: string | undefined) {
-      const bounds = and(scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
-        scope?.runId ? eq(heartbeatRuns.id, scope.runId) : undefined, cursor ? gt(heartbeatRuns.id, cursor) : undefined);
-      const select = (condition: ReturnType<typeof and>) => db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId })
-        .from(heartbeatRuns).where(and(bounds, condition)).orderBy(asc(heartbeatRuns.id)).limit(100);
       const processes = await settledNativeProcessCandidates(db, { companyId: scope?.companyId, runId: scope?.runId,
         after: cursor, limit: 100 });
-      const stops = await select(and(eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.driverKind, "cursor_cloud_api"),
-        sql`(${heartbeatRuns.resultJson}->'executionCancellation'->>'state') = 'requested'`,
-        eq(heartbeatRuns.runtimeMode, "native"), isNotNull(heartbeatRuns.finishedAt),
-        sql`${heartbeatRuns.runnerProfileJson}->>'backend' = 'cursor_cloud_api'`));
+      const stops = await readSettledApiStopCandidates(db, scope, cursor);
       const merged = [...new Map([...processes, ...stops].map(row => [row.id, row])).values()]
         .sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
       const complete = processes.length < 100 && stops.length < 100 && merged.length <= 100;
