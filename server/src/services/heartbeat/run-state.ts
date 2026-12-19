@@ -15,6 +15,7 @@ import { deriveTaskKey } from "./run-preparation.js";
 import { sqlPositiveIntLiteral } from "../../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
 import { isConversation } from "../agent-conversations.js";
+import { withRunEndAdapterGuard } from "./run-end-adapter-guard.js";
 import fs from "node:fs/promises";
 import {
   and,
@@ -1946,8 +1947,11 @@ export function createHeartbeatRunState(db: Db) {
     sessionDisplayId: string | null;
     lastRunId: string | null;
     lastError: string | null;
+    onSkippedForAdapterChange?: (currentAdapterType: string) => Promise<void>;
   }) {
-    return db.transaction(async (tx) => {
+    const outcome = await withRunEndAdapterGuard(db, {
+      agentId: input.agentId, runAdapterType: input.adapterType, target: "task_session", runId: input.lastRunId,
+    }, async (tx) => {
       const [issue] = await tx.select().from(issues).where(and(sql`${issues.id}::text = ${input.taskKey}`, eq(issues.companyId, input.companyId))).for("update");
       if (isConversation(issue)) {
         const [run] = input.lastRunId ? await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.lastRunId)) : [];
@@ -1988,6 +1992,9 @@ export function createHeartbeatRunState(db: Db) {
       .returning()
       .then((rows) => rows[0] ?? null);
     });
+    if (!outcome.skipped) return outcome.value;
+    await input.onSkippedForAdapterChange?.(outcome.currentAdapterType);
+    return null;
   }
 
   async function clearTaskSessions(

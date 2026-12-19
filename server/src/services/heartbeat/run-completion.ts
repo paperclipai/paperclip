@@ -26,6 +26,7 @@ import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js"
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { PROJECT_ACCESS_DENIED, ProjectAccessDeniedError } from "../project-access-denial.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
+import { runEndWriteSkippedEvent } from "./run-end-adapter-guard.js";
 import { PaperclipRunnerProviderProfileError } from "../native-runtime/provider-profile.js";
 import { NativeRuntimeEligibilityError } from "../native-runtime/runtime-mode.js";
 import { isDotBindingUnavailableReason } from "../dot-runner-broker.js";
@@ -663,6 +664,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           sessionDisplayId: nextSessionState.displayId,
           lastRunId: finalizedRun.id,
           lastError: runErrorMessage,
+          onSkippedForAdapterChange: (current) =>
+            appendRunEvent(finalizedRun, runEndWriteSkippedEvent("task_session", agent.adapterType, current)),
         });
       }
     }
@@ -1816,6 +1819,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               previousSessionDisplayId,
             lastRunId: failedRun.id,
             lastError: message,
+            onSkippedForAdapterChange: (current) =>
+              appendRunEvent(failedRun, runEndWriteSkippedEvent("task_session", agent.adapterType, current)),
           });
         }
       }

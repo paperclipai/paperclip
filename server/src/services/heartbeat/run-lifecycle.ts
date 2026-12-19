@@ -2,6 +2,7 @@ import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
 import { settleReattachRun } from "./run-admission.js";
+import { runEndWriteSkippedEvent, withRunEndAdapterGuard } from "./run-end-adapter-guard.js";
 import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
@@ -757,7 +758,6 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     getAgentInvokability,
     resolveSessionBeforeForWakeup,
     resolveResponsibleUserIdForRunContext,
-    ensureRuntimeState,
     budgetHooks,
   } = dependencies;
 
@@ -3356,19 +3356,28 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     session: { legacySessionId: string | null },
     normalizedUsage?: UsageTotals | null,
   ) {
-    await ensureRuntimeState(agent);
-    await db
-      .update(agentRuntimeState)
-      .set({
-        adapterType: agent.adapterType,
-        sessionId: session.legacySessionId,
-        lastRunId: run.id,
-        lastRunStatus: run.status,
-        lastError: run.error ?? null,
-        updatedAt: new Date(),
-      })
-      .where(eq(agentRuntimeState.agentId, agent.id));
-
+    const outcome = await withRunEndAdapterGuard(db, {
+      agentId: agent.id, runAdapterType: agent.adapterType, target: "runtime_state", runId: run.id,
+    }, async (tx) => {
+      await tx
+        .insert(agentRuntimeState)
+        .values({ agentId: agent.id, companyId: agent.companyId, adapterType: agent.adapterType, stateJson: {} })
+        .onConflictDoNothing({ target: agentRuntimeState.agentId });
+      await tx
+        .update(agentRuntimeState)
+        .set({
+          adapterType: agent.adapterType,
+          sessionId: session.legacySessionId,
+          lastRunId: run.id,
+          lastRunStatus: run.status,
+          lastError: run.error ?? null,
+          updatedAt: new Date(),
+        })
+        .where(eq(agentRuntimeState.agentId, agent.id));
+    });
+    if (outcome.skipped) {
+      await appendRunEvent(run, runEndWriteSkippedEvent("runtime_state", agent.adapterType, outcome.currentAdapterType));
+    }
   }
 
   return {
