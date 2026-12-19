@@ -3429,13 +3429,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // latest viewport substantially. Compact opens hydrate only their bounded
   // recent window, but its saved cards and latest turn must arrive together so
   // the first readable frame already has its final structure.
-  const chatMetadataPending = Boolean(issueId && conversationMode && (
-    (pendingQuestions.enabled && pendingQuestions.isPending) ||
-    (decisionReceipts.enabled && decisionReceipts.isPending) ||
-    (taskHandoffs.enabled && taskHandoffs.isPending)
-  ));
+  // Coordinator projections (pending questions, decision receipts, task handoffs)
+  // are fetched outside the early chat bootstrap and render incrementally when
+  // they arrive, so they must not hold the initial conversation + composer
+  // reveal behind the loading shell.
   const coreHistoryPending = initialHistoryPending || planLoading || transcriptHistoryPending;
-  const savedHistoryPending = initialHistoryPending || planLoading || chatMetadataPending;
+  const savedHistoryPending = initialHistoryPending || planLoading;
   const historyPending = savedHistoryPending || transcriptHistoryPending;
   useEffect(() => {
     recordIssueDetailReadiness({ plan: !planLoading, transcripts: !transcriptHistoryPending, history: !historyPending });
