@@ -186,12 +186,18 @@ describeEmbeddedPostgres("listCompanyProviderToolIcons performance and contract"
 
   it("does not populate stale results when cache is cleared mid-flight", async () => {
     const originalSelect = db.select.bind(db);
+    let selectCount = 0;
     let releaseQuery!: () => void;
     const gate = new Promise<void>((resolve) => {
       releaseQuery = resolve;
     });
+    let markRowsCaptured!: () => void;
+    const rowsCaptured = new Promise<void>((resolve) => {
+      markRowsCaptured = resolve;
+    });
     let intercepted = false;
     vi.spyOn(db, "select").mockImplementation(((...args: Parameters<typeof db.select>) => {
+      selectCount += 1;
       const builder = originalSelect(...args);
       if (!intercepted) {
         intercepted = true;
@@ -200,7 +206,11 @@ describeEmbeddedPostgres("listCompanyProviderToolIcons performance and contract"
           const query = originalFrom(...fromArgs);
           const originalThen = query.then.bind(query);
           query.then = ((onFulfilled, onRejected) =>
-            gate.then(() => originalThen(onFulfilled, onRejected))) as typeof query.then;
+            Promise.resolve(originalThen((rows) => rows)).then(async (staleRows) => {
+              markRowsCaptured();
+              await gate;
+              return onFulfilled ? onFulfilled(staleRows) : staleRows;
+            }, onRejected)) as typeof query.then;
           return query;
         }) as typeof builder.from;
       }
@@ -208,15 +218,20 @@ describeEmbeddedPostgres("listCompanyProviderToolIcons performance and contract"
     }) as typeof db.select);
 
     const staleRequest = listCompanyProviderToolIcons(db, companyId, [connectionId]);
-    clearCompanyProviderToolIconsCache(db, companyId);
+    await rowsCaptured;
     await db
       .update(toolCatalogEntries)
       .set({ icons: [{ src: "https://cdn.example.com/updated.png", mimeType: "image/png" }] })
       .where(eq(toolCatalogEntries.connectionId, connectionId));
+    clearCompanyProviderToolIconsCache(db, companyId);
     releaseQuery();
-    await staleRequest;
+    const staleResult = await staleRequest;
+    expect(staleResult.length).toBeGreaterThan(0);
+    expect(staleResult.every((entry) => entry.icons[0]?.src === "https://cdn.example.com/shared.png")).toBe(true);
 
     const fresh = await listCompanyProviderToolIcons(db, companyId, [connectionId]);
+    expect(selectCount).toBe(2);
+    expect(fresh.length).toBeGreaterThan(0);
     expect(fresh.every((entry) => entry.icons[0]?.src === "https://cdn.example.com/updated.png")).toBe(true);
   });
 });
