@@ -25,8 +25,6 @@ export async function openTaskPanelTab(page: Page, tabName: "Properties" | "Arti
     else {
       if (await toggle.isVisible()) await toggle.click();
       else await opener.click();
-      // Workspace initialization can reset the panel after the click. Only a
-      // visibly closed toggle permits another open in the bounded loop.
       await expect.poll(() => anyVisible(ready, tab, option, newTab, toggle)).toBe(true);
     }
   }
