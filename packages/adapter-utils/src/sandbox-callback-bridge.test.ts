@@ -17,6 +17,7 @@ import {
   getSandboxBridgeProcessBodyLedgerSource,
   getSandboxCallbackBridgeServerSource,
   HTTP2_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST,
+  SANDBOX_CALLBACK_BRIDGE_ENTRYPOINT,
   sandboxCallbackBridgeDirectories,
   syncRemoteTextFileWithHashSkip,
   syncSandboxCallbackBridgeEntrypoint,
@@ -1927,6 +1928,155 @@ describe("sandbox callback bridge", () => {
       vi.useRealTimers();
     }
   });
+
+  it("falls back to the readiness-reported pid when the pid file is gone", async () => {
+    const scripts: string[] = [];
+    const runner = {
+      execute: vi.fn(async (input: { args?: string[] }) => {
+        scripts.push(input.args?.[1] ?? "");
+        return {
+          exitCode: 0, signal: null, timedOut: false, stderr: "", pid: null,
+          startedAt: new Date().toISOString(),
+          stdout: JSON.stringify({ port: 3101, pid: 4242, startedAt: "2026-12-12T03:00:00.000Z" }),
+        };
+      }),
+    };
+    const bridge = await startSandboxCallbackBridgeServer({
+      runner, remoteCwd: "/workspace", assetRemoteDir: "/workspace/assets",
+      queueDir: "/workspace/queue", bridgeToken: "private-bridge-token", timeoutMs: 30_000,
+    });
+    await bridge.stop();
+    const stopScript = scripts.at(-1)!;
+    expect(stopScript).toContain("ps -p '4242' -o args=");
+    expect(stopScript).toContain("grep -F -e 'paperclip-bridge-server.mjs'");
+    expect(stopScript).toContain("-o etimes=");
+    expect(stopScript).toContain('"$drift" -le 30');
+    expect(stopScript).toContain("pid='4242'");
+    expect(stopScript).toContain('kill "$pid"');
+  });
+
+  it("skips the readiness-pid fallback when readiness reports no start time", async () => {
+    const scripts: string[] = [];
+    const runner = {
+      execute: vi.fn(async (input: { args?: string[] }) => {
+        scripts.push(input.args?.[1] ?? "");
+        return {
+          exitCode: 0, signal: null, timedOut: false, stderr: "", pid: null,
+          startedAt: new Date().toISOString(),
+          stdout: JSON.stringify({ port: 3101, pid: 4242 }),
+        };
+      }),
+    };
+    const bridge = await startSandboxCallbackBridgeServer({
+      runner, remoteCwd: "/workspace", assetRemoteDir: "/workspace/assets",
+      queueDir: "/workspace/queue", bridgeToken: "private-bridge-token", timeoutMs: 30_000,
+    });
+    await bridge.stop();
+    const stopScript = scripts.at(-1)!;
+    expect(stopScript).not.toContain("-o etimes=");
+    expect(stopScript).not.toContain("pid='4242'");
+    expect(stopScript).toContain('kill "$pid"');
+  });
+
+  it("keeps the stop script pid-file only when readiness reports no pid", async () => {
+    const scripts: string[] = [];
+    const runner = {
+      execute: vi.fn(async (input: { args?: string[] }) => {
+        scripts.push(input.args?.[1] ?? "");
+        return {
+          exitCode: 0, signal: null, timedOut: false, stderr: "", pid: null,
+          startedAt: new Date().toISOString(),
+          stdout: JSON.stringify({ port: 3101 }),
+        };
+      }),
+    };
+    const bridge = await startSandboxCallbackBridgeServer({
+      runner, remoteCwd: "/workspace", assetRemoteDir: "/workspace/assets",
+      queueDir: "/workspace/queue", bridgeToken: "private-bridge-token", timeoutMs: 30_000,
+    });
+    await bridge.stop();
+    const stopScript = scripts.at(-1)!;
+    expect(stopScript).not.toContain("ps -p");
+    expect(stopScript).toContain('kill "$pid"');
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "leaves a real process with a mismatched start time running when the pid file is gone",
+    async () => {
+      const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-stop-mismatch-"));
+      cleanupDirs.push(rootDir);
+      const entrypoint = path.join(rootDir, SANDBOX_CALLBACK_BRIDGE_ENTRYPOINT);
+      await writeFile(entrypoint, "setTimeout(() => {}, 600_000);\n");
+      const child = spawn(process.execPath, [entrypoint], { stdio: "ignore" });
+      try {
+        const scripts: string[] = [];
+        const runner = {
+          execute: vi.fn(async (input: { args?: string[] }) => {
+            scripts.push(input.args?.[1] ?? "");
+            return {
+              exitCode: 0, signal: null, timedOut: false, stderr: "", pid: null,
+              startedAt: new Date().toISOString(),
+              stdout: JSON.stringify({
+                port: 3101, pid: child.pid,
+                startedAt: new Date(Date.now() - 3_600_000).toISOString(),
+              }),
+            };
+          }),
+        };
+        const bridge = await startSandboxCallbackBridgeServer({
+          runner, remoteCwd: "/workspace", assetRemoteDir: "/workspace/assets",
+          queueDir: path.posix.join(rootDir, "queue"),
+          bridgeToken: "private-bridge-token", timeoutMs: 30_000,
+        });
+        await bridge.stop();
+        const result = await execFile("sh", ["-c", scripts.at(-1)!]);
+        expect(result.stderr).toBe("");
+        expect(() => process.kill(child.pid!, 0)).not.toThrow();
+      } finally {
+        child.kill("SIGKILL");
+      }
+    },
+  );
+
+  it.skipIf(process.platform !== "linux")(
+    "kills the real bridge process through the readiness pid fallback when the pid file is gone",
+    async () => {
+      const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-stop-match-"));
+      cleanupDirs.push(rootDir);
+      const entrypoint = path.join(rootDir, SANDBOX_CALLBACK_BRIDGE_ENTRYPOINT);
+      await writeFile(entrypoint, "setTimeout(() => {}, 600_000);\n");
+      const child = spawn(process.execPath, [entrypoint], { stdio: "ignore" });
+      try {
+        const scripts: string[] = [];
+        const runner = {
+          execute: vi.fn(async (input: { args?: string[] }) => {
+            scripts.push(input.args?.[1] ?? "");
+            return {
+              exitCode: 0, signal: null, timedOut: false, stderr: "", pid: null,
+              startedAt: new Date().toISOString(),
+              stdout: JSON.stringify({
+                port: 3101, pid: child.pid,
+                startedAt: new Date().toISOString(),
+              }),
+            };
+          }),
+        };
+        const bridge = await startSandboxCallbackBridgeServer({
+          runner, remoteCwd: "/workspace", assetRemoteDir: "/workspace/assets",
+          queueDir: path.posix.join(rootDir, "queue"),
+          bridgeToken: "private-bridge-token", timeoutMs: 30_000,
+        });
+        await bridge.stop();
+        const result = await execFile("sh", ["-c", scripts.at(-1)!]);
+        expect(result.stderr).toBe("");
+        await vi.waitFor(() => {
+          expect(() => process.kill(child.pid!, 0)).toThrow();
+        });
+      } finally {
+        child.kill("SIGKILL");
+      }
+    },
+  );
 
   it("marks command-managed bridge operations with the bridge execution channel", async () => {
     const runner = {
