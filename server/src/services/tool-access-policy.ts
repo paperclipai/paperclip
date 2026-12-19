@@ -2290,14 +2290,14 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       const cachedEntryState = cacheState?.resolved.get(entriesKey) as typeof entryState | undefined;
       if (cachedEntryState !== undefined) {
         entryState = cachedEntryState;
-      } else {
+      } else if (cache && cacheState) {
         const allActiveCandidateProfileIds: string[] = [];
         for (let i = 0; i < candidateProfiles.length; i += 1) {
           const profile = candidateProfiles[i]!;
           if (profile.status === "active") allActiveCandidateProfileIds.push(profile.id);
         }
         const allEntriesKey = `all-profile-entries:${ctx.companyId}:${sortedIdKey(allActiveCandidateProfileIds)}`;
-        const cachedAllByProfile = cacheState?.resolved.get(allEntriesKey) as ReadonlyMap<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>> | undefined;
+        const cachedAllByProfile = cacheState.resolved.get(allEntriesKey) as ReadonlyMap<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>> | undefined;
         const allByProfile = cachedAllByProfile !== undefined
           ? cachedAllByProfile
           : await cachedRead(cache, cacheState, allEntriesKey, async () => {
@@ -2311,14 +2311,14 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
               return indexProfileEntriesByProfile(rows);
             });
         const entries: Array<typeof toolProfileEntries.$inferSelect> = [];
-        const entriesByProfile = new Map<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>>();
+        const slicedEntriesByProfile = new Map<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>>();
         let entryConnectionIds: Set<string> | null = null;
         let hasTimeWindowConditions = false;
         for (let i = 0; i < activeProfileIds.length; i += 1) {
           const profileId = activeProfileIds[i]!;
           const profileEntries = allByProfile.get(profileId);
           if (!profileEntries || profileEntries.length === 0) continue;
-          entriesByProfile.set(profileId, profileEntries);
+          slicedEntriesByProfile.set(profileId, profileEntries);
           for (let j = 0; j < profileEntries.length; j += 1) {
             const entry = profileEntries[j]!;
             entries.push(entry);
@@ -2331,16 +2331,48 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
             }
           }
         }
+        const entriesByProfile: ReadonlyMap<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>> =
+          slicedEntriesByProfile.size === 0 ? EMPTY_PROFILE_ENTRIES_BY_PROFILE : slicedEntriesByProfile;
+        if (slicedEntriesByProfile.size > 0) {
+          compiledProfileEntryIndices.set(
+            slicedEntriesByProfile,
+            compiledProfileEntryIndices.get(allByProfile) ?? new Map(),
+          );
+        }
         entryState = {
           entries,
           entriesByProfile,
           entryConnectionIds: entryConnectionIds ?? EMPTY_STRING_SET,
           hasTimeWindowConditions,
         };
-        if (cache && cacheState) {
-          cache.set(entriesKey, Promise.resolve(entryState));
-          cacheState.resolved.set(entriesKey, entryState);
+        cache.set(entriesKey, Promise.resolve(entryState));
+        cacheState.resolved.set(entriesKey, entryState);
+      } else {
+        const entries = await db
+          .select()
+          .from(toolProfileEntries)
+          .where(and(
+            eq(toolProfileEntries.companyId, ctx.companyId),
+            inArray(toolProfileEntries.profileId, activeProfileIds),
+          ));
+        let entryConnectionIds: Set<string> | null = null;
+        let hasTimeWindowConditions = false;
+        for (let i = 0; i < entries.length; i += 1) {
+          const entry = entries[i]!;
+          if (entry.connectionId) {
+            if (!entryConnectionIds) entryConnectionIds = new Set();
+            entryConnectionIds.add(entry.connectionId);
+          }
+          if (!hasTimeWindowConditions && entryHasTimeWindowCondition(entry)) {
+            hasTimeWindowConditions = true;
+          }
         }
+        entryState = {
+          entries,
+          entriesByProfile: indexProfileEntriesByProfile(entries),
+          entryConnectionIds: entryConnectionIds ?? EMPTY_STRING_SET,
+          hasTimeWindowConditions,
+        };
       }
     } else {
       entryState = {
