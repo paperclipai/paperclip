@@ -25,7 +25,6 @@ import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { useIssueUpdatedFilterNow } from "@/hooks/useIssueUpdatedFilterNow";
-import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 
 type AgentPanelTask = CompactIssue | Issue;
 const EMPTY_AGENT_TASKS: CompactIssue[] = [];
@@ -207,7 +206,6 @@ export function AgentTasksPanel({
   const [sortField, setSortField] = useState<AgentTaskSortField>("updated");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
 
-  const chatChromeReady = useChatInitialLoadSettled();
   const tasksQuery = useQuery({
     queryKey: [...queryKeys.issues.listParticipatedByAgent(companyId, agentId), "index"] as const,
     queryFn: ({ signal }) =>
@@ -222,12 +220,10 @@ export function AgentTasksPanel({
         },
         { signal },
       ),
-    enabled: chatChromeReady,
   });
   const tasksView = useQueryView(tasksQuery);
   const projectsQuery = useQuery({
     ...companyProjectsQuery(companyId),
-    enabled: chatChromeReady,
   });
 
   const agentTasks = tasksQuery.data ?? EMPTY_AGENT_TASKS;

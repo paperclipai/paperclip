@@ -5,8 +5,11 @@ import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Wrench } from "lucide-react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AttentionSummary } from "@paperclipai/shared";
+import type { Agent, AttentionSummary } from "@paperclipai/shared";
+import { accessApi } from "@/api/access";
+import { agentsApi } from "@/api/agents";
 import { EMPTY_ATTENTION_VIEW_COUNTS } from "@/lib/attention-views";
+import { queryKeys } from "@/lib/queryKeys";
 import { attentionApi } from "@/api/attention";
 import { browserUseApi } from "@/api/browser-use";
 import { issuesApi } from "@/api/issues";
@@ -16,6 +19,7 @@ import { ProviderToolIcon, ProviderToolIconsProvider, useProviderToolIcons } fro
 import { useCoordinatorAttentionCount } from "./useCoordinatorAttentionCount";
 import { useRecentTasks } from "./useRecentTasks";
 import { useTaskBrowsers } from "./useTaskBrowsers";
+import { useTaskPanelPeople } from "./useTaskPanelPeople";
 import {
   CHAT_CHROME_SETTLE_MAX_WAIT_MS,
   isAgentChatRoute,
@@ -310,5 +314,47 @@ describe("deferred sidebar/chrome/browsers queries on /chats/:agentRef", () => {
     expect(summarySpy).toHaveBeenCalledTimes(1);
     expect(toolIconsSpy).toHaveBeenCalledTimes(1);
     expect(browsersSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves cached assignee names in useTaskPanelPeople while deferring cold requests", async () => {
+    const agentsSpy = vi.spyOn(agentsApi, "list").mockResolvedValue([]);
+    const directorySpy = vi.spyOn(accessApi, "listUserDirectory").mockResolvedValue({ users: [] });
+
+    client.setQueryData(queryKeys.agents.list(companyId), [
+      { id: "agent-1", name: "Codie" } as Agent,
+    ]);
+
+    function PeopleProbe() {
+      const chatChromeReady = useChatInitialLoadSettled();
+      const { assigneeName } = useTaskPanelPeople(companyId, chatChromeReady);
+      return <span data-testid="assignee">{assigneeName({ assigneeAgentId: "agent-1" })}</span>;
+    }
+
+    let finishBootstrap!: (value: string) => void;
+    void client
+      .fetchQuery({
+        queryKey: ["agent-chat-bootstrap"],
+        queryFn: () =>
+          new Promise<string>((resolve) => {
+            finishBootstrap = resolve;
+          }),
+      })
+      .catch(() => {});
+
+    await renderInRoute("/ACME/chats/codie", <PeopleProbe />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+
+    // Cached name is visible immediately while cold fetches stay deferred.
+    expect(container.querySelector('[data-testid="assignee"]')?.textContent).toBe("Codie");
+    expect(agentsSpy).not.toHaveBeenCalled();
+    expect(directorySpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      finishBootstrap("ok");
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(directorySpy).toHaveBeenCalledTimes(1);
   });
 });

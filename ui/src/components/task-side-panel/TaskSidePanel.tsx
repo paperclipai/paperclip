@@ -696,7 +696,7 @@ function TaskSidePanelForScope({
 
   const chatChromeReady = useChatInitialLoadSettled();
   const launcherTasksQuery = useTaskPanelAllTasks(issue.companyId, chatChromeReady && tasksBrowsable && (launcherOpen || !activeTab));
-  const { assigneeName } = useTaskPanelPeople(chatChromeReady && tasksBrowsable ? issue.companyId : "");
+  const { assigneeName } = useTaskPanelPeople(tasksBrowsable ? issue.companyId : "", chatChromeReady);
 
   const recentFilesQuery = useQuery({
     queryKey: queryKeys.issues.fileResources(issue.id, {
