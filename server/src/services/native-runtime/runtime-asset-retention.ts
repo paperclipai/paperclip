@@ -15,16 +15,17 @@ const touched = new Map<string, number>();
 const refreshing = new Map<string, Promise<unknown>>();
 const observers = new Set<() => void>();
 const root = () => path.join(resolvePaperclipInstanceRoot(), "runtime-context-assets");
-function paths(digest: string) {
+export function runtimeAssetPaths(digest: string) {
   if (!/^[a-f0-9]{64}$/.test(digest)) throw new Error("Invalid runtime asset digest");
-  return { bundle: path.join(root(), "bundles", digest), manifest: path.join(root(), "manifests", `${digest}.json`) };
+  return { bundle: path.join(root(), "bundles", digest), manifest: path.join(root(), "manifests", `${digest}.json`),
+    staging: path.join(root(), ".staging", digest) };
 }
 
 /** Persist an hourly access lease, under the same filesystem lock as deletion.
  * Warm turns inside that lease add no I/O or database calls. The long grace also
  * protects the short interval between preparation and durable run pinning. */
 export async function withRuntimeAssetUse<T>(digest: string, consume: (locked: boolean) => Promise<T>, mutation = false): Promise<T> {
-  const target = paths(digest);
+  const target = runtimeAssetPaths(digest);
   if (!mutation) {
     if (leaseFresh(target.manifest)) return consume(false);
     const inflight = refreshing.get(target.manifest);
@@ -45,7 +46,7 @@ function leaseFresh(manifest: string) {
   return last !== undefined && Date.now() - last < TOUCH_MS;
 }
 
-async function useLocked<T>(target: ReturnType<typeof paths>, consume: (locked: boolean) => Promise<T>, fresh: boolean): Promise<T> {
+async function useLocked<T>(target: ReturnType<typeof runtimeAssetPaths>, consume: (locked: boolean) => Promise<T>, fresh: boolean): Promise<T> {
   await ensureSkillCacheDirectory(path.dirname(target.bundle), true);
   return withDirectoryPublicationLock(target.bundle, async () => {
     const result = await consume(true);
@@ -137,7 +138,7 @@ export function runtimeAssetRetention(db: Db) {
     const eligible = candidates.filter(entry => !pins.has(entry.digest));
     for (const { digest } of eligible.slice(0, 32)) {
       signal.throwIfAborted();
-      const target = paths(digest);
+      const target = runtimeAssetPaths(digest);
       await ensureSkillCacheDirectory(path.dirname(target.bundle), true);
       await withDirectoryPublicationLock(target.bundle, async () => {
         const stat = await fs.lstat(target.manifest).catch(() => null) ?? await fs.lstat(target.bundle).catch(() => null);

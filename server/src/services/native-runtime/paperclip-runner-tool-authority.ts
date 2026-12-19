@@ -93,7 +93,7 @@ import {
 } from "../routine-tools.js";
 import { callRecordTool, RECORD_TOOL_NAMES } from "../record-tools.js";
 import { isConnectorTool, isReadOnlyConnectorTool, executeConnectorTool, type ConnectorAssignment } from "../connector-runtime.js";
-import { resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
+import { rehydratePinnedSkillAssets, resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { RUNTIME_CONNECTION_TOOL_DEFINITIONS } from "../connection-tool-definitions.js";
 import { connectionsSearchInputSchema, connectionRequestInputSchema, CONNECTION_INTENT_AGENT_GUIDANCE } from "@paperclipai/shared";
@@ -960,7 +960,10 @@ export class PaperclipRunnerToolAuthority {
           });
           return runtimeContext.skills.map(skill => ({ key: skill.key, name: skill.runtimeName, versionId: skill.versionId, digest: skill.bundle.digest }));
         }
-        const readResult = await settleRunnerBridgeRead(() => readAssignedSkill(runtimeContext, input));
+        const readResult = await settleRunnerBridgeRead(() => readAssignedSkill(runtimeContext, input, async (skill, relative) => {
+          const restored = await rehydratePinnedSkillAssets(this.db, this.binding, { ...runtimeContext, skills: [skill] }, relative);
+          return restored.skills[0]!;
+        }));
         const requestedOffset = typeof (input as Record<string, unknown>)?.offset === "number" ? (input as Record<string, unknown>).offset : 0;
         if (requestedOffset === 0 && readResult && typeof readResult === "object" && !("outcome" in readResult && (readResult as { outcome?: unknown }).outcome === "failed")) {
           const readKey = typeof (readResult as { skill?: unknown }).skill === "string" ? (readResult as { skill: string }).skill : null;
