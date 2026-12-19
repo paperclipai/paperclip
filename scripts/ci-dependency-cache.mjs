@@ -66,6 +66,13 @@ export function cachePlan({ files, read, scope, packageDirs }) {
   };
 }
 
+// Workflows request `node-version: 24` (scripts/check-node-version-policy.mjs), and each runner
+// image resolves that to its own cached patch release. Key on the major line and the native
+// module ABI so PR runners can reuse the post-merge cache across patch releases.
+export function runtimeScope({ versions, root, platform, arch, libc, pnpm, store }) {
+  return { root, node: `v${versions.node.split(".")[0]}`, abi: versions.modules, platform, arch, libc, pnpm, store };
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const command = (bin, args) =>
     execFileAsync(bin, args, { cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }).then(({ stdout }) => stdout);
@@ -86,12 +93,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     files,
     read: (file) => existsSync(path.join(root, file)) ? readFileSync(path.join(root, file)) : null,
     packageDirs,
-    scope: {
-      root: realpathSync(root), node: process.version, abi: process.versions.modules,
-      platform: process.platform, arch: process.arch,
+    scope: runtimeScope({
+      versions: process.versions, root: realpathSync(root), platform: process.platform, arch: process.arch,
       libc: process.report.getReport().header.glibcVersionRuntime ?? null,
       pnpm: pnpmVersionRaw.trim(), store: pnpmStoreRaw.trim(),
-    },
+    }),
   });
   const output = [
     `cacheable=${plan.cacheable}`,
