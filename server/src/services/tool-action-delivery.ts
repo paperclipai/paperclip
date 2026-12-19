@@ -31,6 +31,7 @@ import {
   projectGitHubActionResult,
 } from "./tool-access/github-access-errors.js";
 import { toolSourceTemplateKeySql } from "./tool-access/source-template-key.js";
+import { cutWholeCharacters } from "./tool-content-guards.js";
 
 const terminalStatuses: Array<typeof toolActionRequests.$inferSelect.status> = [
   "executed",
@@ -264,7 +265,7 @@ export function toolActionDeliveryService(
                     ? "accepted"
                     : "none",
               executionStatus: request.status,
-              resultSummary: (result?.toolAction?.resultSummary ?? invocation.resultSummary?.summary ?? "").slice(0, 1024),
+              resultSummary: cutWholeCharacters(result?.toolAction?.resultSummary ?? invocation.resultSummary?.summary ?? "", 1024),
               error: (result?.toolAction?.errorMessage ?? invocation.errorMessage)?.slice(0, 256),
               declineReason: result?.reason?.slice(0, 256),
               instructions,

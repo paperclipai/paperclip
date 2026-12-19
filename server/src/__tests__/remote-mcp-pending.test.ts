@@ -25,6 +25,11 @@ describe("remote MCP provider handoffs", () => {
   it("keeps an Executor execution identity for manual resume, without inventing a retry", () => {
     expect(extractRemoteMcpPending({ status: "waiting_for_interaction", executionId: "run-42", interaction: { kind: "form", message: "Approve read?", requestedSchema: { type: "object", properties: {} } } }, "executor")).toMatchObject({ kind: "approval", executionId: "run-42", resumeTool: "resume" });
   });
+  it("cuts the pending interaction message without splitting an emoji", () => {
+    const message = `${"x".repeat(3999)}\u{1F600}tail`;
+    const pending = extractRemoteMcpPending({ status: "waiting_for_interaction", executionId: "run-42", interaction: { kind: "form", message, requestedSchema: { type: "object", properties: {} } } }, "executor");
+    expect(pending?.message).toBe("x".repeat(3999));
+  });
   it("does not turn ordinary successful app data into an approval or authorization handoff", () => {
     for (const provider of ["arcade", "composio", "executor"]) {
       for (const status of ["suspended", "pending_approval", "awaiting_approval", "waiting_for_interaction"]) {

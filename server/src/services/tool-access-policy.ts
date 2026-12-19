@@ -52,7 +52,7 @@ import {
   profileIdsInBindingOrder,
 } from "./tool-profile-binding-precedence.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
-import { canonicalToolArguments, readSignedToolArgumentsPayload, toolRequestIdentityHash } from "./tool-content-guards.js";
+import { canonicalToolArguments, cutWholeCharacters, readSignedToolArgumentsPayload, toolRequestIdentityHash } from "./tool-content-guards.js";
 import {
   compilePolicySelector,
   indexPoliciesBySelector,
@@ -604,7 +604,7 @@ function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true): Reda
         redactedFields.push(path || "$");
         return "[REDACTED]";
       }
-      return current.length > 500 ? `${current.slice(0, 500)}...[truncated]` : current;
+      return current.length > 500 ? `${cutWholeCharacters(current, 500)}...[truncated]` : current;
     }
     if (Array.isArray(current)) return current.slice(0, 50).map((entry, index) => visit(entry, `${path}[${index}]`));
     if (!isRecord(current)) return current;
@@ -624,7 +624,7 @@ function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true): Reda
   const text = stableStringify(redacted);
   return {
     summary: {
-      summary: text.length > 4000 ? `${text.slice(0, 4000)}...[truncated]` : text,
+      summary: text.length > 4000 ? `${cutWholeCharacters(text, 4000)}...[truncated]` : text,
       sizeBytes: Buffer.byteLength(text),
       sha256: sha256(redacted),
       redactedFields,
