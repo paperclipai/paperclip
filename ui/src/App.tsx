@@ -4,7 +4,7 @@ import { useCoordinatorWorkspaceEnabled } from "./hooks/useCoordinatorWorkspaceE
 import { AgentChats } from "./pages/AgentChats";
 import { lazy, Suspense, useContext, useEffect, type ReactNode } from "react";
 import type { ToolConnectionCredentialSource } from "@paperclipai/shared";
-import { Navigate, Outlet, Route, Routes, useActiveCompanyPrefix, useLocation, useNavigationType, useParams } from "@/lib/router";
+import { Navigate, Outlet, Route, Routes, useActiveCompanyPrefix, useLocation, useParams } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { useTranslation } from "@/i18n";
 import { Layout } from "./components/Layout";
@@ -814,9 +814,7 @@ function AppSessionOverlays() {
 }
 
 export function App() {
-  const { pathname, search, state } = useLocation();
-  const navigationType = useNavigationType();
-  const transcriptKeyboardOpen = navigationType !== "POP" && state?.transcriptKeyboardOpen === true;
+  const { pathname, search } = useLocation();
   const queryClient = useContext(QueryClientContext);
   const { selectedCompanyId } = useCompany();
   const { enabled: classicStreamlinedUiEnabled, loaded: classicStreamlinedUiLoaded } = useStreamlinedUiEnabled();
@@ -988,7 +986,7 @@ export function App() {
   return (
     <AnnouncementVisitProvider userId={userId}>
       <ConnectionStatusBanner />
-      <TranscriptEntryFocusProvider pathname={pathname} openedWithShortcut={transcriptKeyboardOpen}>
+      <TranscriptEntryFocusProvider pathname={pathname}>
         <Suspense fallback={<PaperclipLoading />}><Routes>{routeTree}</Routes></Suspense>
       </TranscriptEntryFocusProvider>
       <OnboardingWizardVariant />

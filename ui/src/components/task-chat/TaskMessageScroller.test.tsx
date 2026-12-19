@@ -31,10 +31,10 @@ describe("task transcript focus", () => {
   function render(
     kind: boolean | "agent",
     scrollingHistory?: ScrollingHistory,
-    entry?: { pathname: string; ready: boolean; visiblePath?: string; blocked?: boolean; openedWithShortcut?: boolean },
+    entry?: { pathname: string; ready: boolean; visiblePath?: string; blocked?: boolean },
   ) {
     act(() => root.render(
-      <TranscriptEntryFocusProvider pathname={entry?.pathname ?? "/PAP/issues"} openedWithShortcut={entry?.openedWithShortcut}>
+      <TranscriptEntryFocusProvider pathname={entry?.pathname ?? "/PAP/issues"}>
         <TaskChatScrollNavigation.Provider value={entry ? { key: "entry", hash: "", restore: false, pathname: entry.visiblePath ?? entry.pathname } : null}>
           <TaskChatScrollReady.Provider value={entry?.ready ?? true}>
             <TaskMessageScroller contentKey="fixture" transcriptKind={kind === true ? "task" : kind === "agent" ? "agent" : undefined} entryFocusBlocked={entry?.blocked} scrollingHistory={scrollingHistory}>
@@ -167,7 +167,7 @@ describe("task transcript focus", () => {
     if (target === link) link.focus();
     target.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     window.history.replaceState(null, "", pathname);
-    const scroller = render(kind === "agent link" ? "agent" : true, undefined, { pathname, ready: true, openedWithShortcut: shortcut });
+    const scroller = render(kind === "agent link" ? "agent" : true, undefined, { pathname, ready: true });
     expect(document.activeElement).toBe(scroller);
     expect(scroller.dataset.keyboardEntryFocus).toBeUndefined();
     expect(scroller.className).toContain("outline-none");

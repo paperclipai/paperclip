@@ -67,7 +67,6 @@ const TranscriptEntryFocus = createContext<ReturnType<typeof createTranscriptEnt
 
 export function TranscriptEntryFocusProvider({ pathname, children }: {
   pathname: string;
-  openedWithShortcut?: boolean;
   children: ReactNode;
 }) {
   const path = transcriptPath(pathname);
