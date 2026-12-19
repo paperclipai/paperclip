@@ -151,7 +151,10 @@ describe("gemini_local environment diagnostics", () => {
         remoteCwd: "/workspace/paperclip",
         runner: {
           execute: async (input) => {
-            if (input.command === "gemini") {
+            const childCommand = input.args?.[2] === "paperclip-agent-env"
+              ? input.args[3]
+              : input.command;
+            if (childCommand === "gemini") {
               probeEnv = input.env;
               return {
                 exitCode: 0,

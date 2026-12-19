@@ -20,6 +20,10 @@ import {
 } from "./git-workspace-sync.js";
 import type { RunProcessResult } from "./server-utils.js";
 import type { DirectorySnapshot } from "./workspace-restore-merge.js";
+import {
+  buildPosixAgentAmbientEnvSanitizer,
+  isolateAgentShellStartupEnv,
+} from "./agent-env-isolation.js";
 
 import { throwIfRepositoryUnavailable, withRepositoryNotices, withServerGit, withServerRepositoriesHeld } from "./server-git.js";
 import { captureDirectorySnapshot, disposeDirectorySnapshot, mergeDirectoryWithBaseline } from "./workspace-restore-merge.js";
@@ -1701,8 +1705,15 @@ export async function runSshCommand(
     const auth = await createSshAuthArgs(config);
     cleanup = auth.cleanup;
     const sshArgs = [...auth.args];
-    const envEntries = Object.entries(ownRemoteCommandEnvironment(options.env, "ssh command") ?? {})
-      .filter((entry): entry is [string, string] => typeof entry[1] === "string");
+    const envEntries = Object.entries(
+      isolateAgentShellStartupEnv(
+        ownRemoteCommandEnvironment(options.env, "ssh command") ?? {},
+      ),
+    ).filter(
+      (entry): entry is [string, string] =>
+        typeof entry[1] === "string" &&
+        !(["BASH_ENV", "ENV"].includes(entry[0]) && entry[1] === ""),
+    );
     for (const [key] of envEntries) {
       if (!isValidShellEnvKey(key)) {
         throw new Error(`Invalid SSH environment variable key: ${key}`);
@@ -1723,6 +1734,7 @@ export async function runSshCommand(
     const envArgs = envEntries.map(([key, value]) => `${key}=${shellQuote(value)}`);
     const remoteScript = [
       ...LOGIN_PROFILE_SOURCE_LINES,
+      buildPosixAgentAmbientEnvSanitizer(),
       envArgs.length > 0
         ? `exec env ${envArgs.join(" ")} sh -c ${shellQuote(remoteCommand)}`
         : `exec sh -c ${shellQuote(remoteCommand)}`,
@@ -1756,7 +1768,7 @@ export async function buildSshSpawnTarget(input: {
   stdinPrefix: string;
   cleanup: () => Promise<void>;
 }> {
-  const env = ownRemoteCommandEnvironment(input.env, "ssh command");
+  const env = isolateAgentShellStartupEnv(ownRemoteCommandEnvironment(input.env, "ssh command"));
   for (const key of Object.keys(env)) {
     if (!isValidShellEnvKey(key)) {
       throw new Error(`Invalid SSH environment variable key: ${key}`);
@@ -1765,7 +1777,11 @@ export async function buildSshSpawnTarget(input: {
   const auth = await createSshAuthArgs(input.spec);
   const sshArgs = [...auth.args];
   const envArgs = Object.entries(env)
-    .filter((entry): entry is [string, string] => typeof entry[1] === "string")
+    .filter(
+      (entry): entry is [string, string] =>
+        typeof entry[1] === "string" &&
+        !(["BASH_ENV", "ENV"].includes(entry[0]) && entry[1] === ""),
+    )
     .map(([key, value]) => `${key}=${shellQuote(value)}`);
   const remoteCommandParts = [shellQuote(input.command), ...input.args.map((arg) => shellQuote(arg))].join(" ");
   // Source the login profiles first, then run `env KEY=VAL cmd` so
@@ -1781,6 +1797,7 @@ export async function buildSshSpawnTarget(input: {
   // .bashrc still resolves node without a double-run of the setup.
   const remoteScript = [
     ...LOGIN_PROFILE_SOURCE_LINES,
+    buildPosixAgentAmbientEnvSanitizer(),
     `cd ${shellQuote(input.spec.remoteCwd)}`,
     envArgs.length > 0
       ? `exec env ${envArgs.join(" ")} ${remoteCommandParts}`

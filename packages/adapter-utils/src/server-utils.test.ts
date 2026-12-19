@@ -916,6 +916,40 @@ describe("runChildProcess", () => {
     }
   });
 
+  /** covers: AC-1, AC-2 (spec: SOL-20046 §Acceptance) */
+  it("AC_1_AC_2 strips inherited LANGFUSE credentials but preserves an explicit scoped grant", async () => {
+    const inheritedKeys = ["LANGFUSE_HOST", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"] as const;
+    const originalValues = Object.fromEntries(inheritedKeys.map((key) => [key, process.env[key]]));
+    for (const key of inheritedKeys) process.env[key] = `ambient-${key}`;
+
+    try {
+      const result = await runChildProcess(
+        randomUUID(),
+        process.execPath,
+        ["-e", "process.stdout.write(JSON.stringify(process.env))"],
+        {
+          cwd: process.cwd(),
+          env: { LANGFUSE_PUBLIC_KEY: "explicit-scoped-public" },
+          timeoutSec: 5,
+          graceSec: 1,
+          onLog: async () => {},
+        },
+      );
+
+      expect(result.exitCode).toBe(0);
+      const childEnv = JSON.parse(result.stdout) as Record<string, string | undefined>;
+      expect(childEnv.LANGFUSE_HOST).toBeUndefined();
+      expect(childEnv.LANGFUSE_SECRET_KEY).toBeUndefined();
+      expect(childEnv.LANGFUSE_PUBLIC_KEY).toBe("explicit-scoped-public");
+    } finally {
+      for (const key of inheritedKeys) {
+        const original = originalValues[key];
+        if (original === undefined) delete process.env[key];
+        else process.env[key] = original;
+      }
+    }
+  });
+
   it.skipIf(process.platform === "win32")(
     "kills descendant processes on timeout via the process group",
     async () => {
