@@ -1783,9 +1783,11 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
     const [issue] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
     const [latestRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const { scheduledRetryAttempt: _scheduledRetryAttempt, ...projectedRow } = latestRun!;
+    const projectedLatestRun = { ...projectedRow, contextSnapshot: { issueId: sourceIssueId } };
     const recovery = recoveryService(db, { enqueueWakeup: vi.fn(async () => null) });
 
-    await recovery.escalateStrandedAssignedIssue({ issue: issue!, previousStatus: "in_progress", latestRun: latestRun! });
+    await recovery.escalateStrandedAssignedIssue({ issue: issue!, previousStatus: "in_progress", latestRun: projectedLatestRun });
 
     const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId));
     expect(successor).toMatchObject({

@@ -3034,6 +3034,12 @@ export function recoveryService(
     const now = new Date();
     const retryAt = readProviderQuotaRetryAt(input.latestRun, now);
     return database.transaction(async (tx) => {
+      const sourceRun = input.latestRun?.id
+        ? await tx.select().from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.id, input.latestRun.id),
+          eq(heartbeatRuns.companyId, input.issue.companyId),
+        )).limit(1).then((rows) => rows[0] ?? null)
+        : null;
       await notifyScheduledRetryDispatch(tx, { companyId: input.issue.companyId, issueId: input.issue.id });
       const wakeup = await tx
         .insert(agentWakeupRequests)
@@ -3081,7 +3087,7 @@ export function recoveryService(
               taskId: input.issue.id,
               wakeReason: "provider_quota_recovery",
               retryReason: "provider_quota_recovery",
-              executionRetryAccounting: executionRetryAccounting(input.latestRun ?? {}),
+              executionRetryAccounting: executionRetryAccounting(sourceRun ?? {}),
               providerQuotaRetryNotBefore: retryAt.toISOString(),
             },
             "normal_model",
