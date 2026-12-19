@@ -1,0 +1,118 @@
+{
+  "schemaVersion": 1,
+  "slug": "prisma",
+  "name": "Prisma",
+  "description": "Manage Prisma Postgres databases, backups, connection strings, and Prisma Console workspaces via Prisma's hosted MCP server.",
+  "categories": [
+    "developer",
+    "data"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/prisma.svg",
+    "darkLogoUrl": "/brands/apps/prisma-dark.svg"
+  },
+  "urlPatterns": [
+    "https://mcp.prisma.io/*"
+  ],
+  "docsUrl": "https://www.prisma.io/docs/postgres/integrations/mcp-server",
+  "redirectConstraints": "https-or-loopback-http",
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "oauthClientRegistration": "dcr",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Sign in to Prisma Console in your browser for hosted MCP access to Prisma Postgres databases and workspaces.",
+      "defaults": {
+        "serverUrl": "https://mcp.prisma.io/mcp",
+        "scopesHint": [
+          "workspace:admin",
+          "offline_access"
+        ]
+      },
+      "guidanceMd": "Sign in to Prisma in your browser to authorize Paperclip against `https://mcp.prisma.io/mcp`.",
+      "riskTier": "S3",
+      "label": "Sign in with Prisma",
+      "consoleLinks": {
+        "docs": "https://www.prisma.io/docs/postgres/integrations/mcp-server"
+      },
+      "warnings": [
+        "All read and write actions start Allowed; adjust any tool to Ask first or Blocked on the Permissions screen."
+      ]
+    }
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "fetch_workspace_details",
+      "get_agent_approval",
+      "get_agent_connection",
+      "get_database_schema",
+      "get_prisma_composer_topology",
+      "get_prisma_compute_build_logs",
+      "get_prisma_compute_deployment_logs",
+      "get_prisma_github_setup",
+      "get_prisma_postgres_pitr_window",
+      "get_prisma_postgres_query_insights",
+      "get_prisma_resolved_variables",
+      "introspect_database_schema",
+      "list_object_store_buckets",
+      "list_prisma_branches",
+      "list_prisma_compute_apps",
+      "list_prisma_compute_builds",
+      "list_prisma_compute_deployments",
+      "list_prisma_github_installations",
+      "list_prisma_github_repositories",
+      "list_prisma_postgres_backups",
+      "list_prisma_postgres_connection_strings",
+      "list_prisma_postgres_databases",
+      "list_prisma_projects",
+      "list_prisma_variable_groups",
+      "search_prisma_documentation"
+    ],
+    "write": [
+      "create_object_store_bucket",
+      "create_object_store_bucket_key",
+      "create_prisma_branch",
+      "create_prisma_postgres_connection_string",
+      "create_prisma_postgres_database",
+      "create_prisma_postgres_recovery",
+      "create_prisma_postgres_task_database",
+      "create_prisma_project",
+      "create_prisma_variable_group",
+      "link_prisma_github_repository",
+      "start_prisma_compute_deployment",
+      "update_prisma_variable_group"
+    ],
+    "destructive": [
+      "delete_object_store_bucket",
+      "delete_object_store_bucket_key",
+      "delete_prisma_compute_app",
+      "delete_prisma_compute_deployment",
+      "delete_prisma_compute_env_var",
+      "delete_prisma_group_variable",
+      "delete_prisma_postgres_connection_string",
+      "delete_prisma_postgres_database",
+      "delete_prisma_variable_group",
+      "execute_prisma_postgres_schema_update",
+      "execute_sql_query",
+      "promote_prisma_compute_deployment",
+      "reset_prisma_postgres_query_insights",
+      "rollback_prisma_compute_app",
+      "set_prisma_compute_env_var",
+      "stop_prisma_compute_deployment"
+    ]
+  },
+  "agentInstructions": {
+    "id": "prisma-default-v1",
+    "version": 1,
+    "title": "Prisma operational guidance",
+    "text": "## Prisma connector guidance\n\n- **Inspect workspaces and databases first**: List workspaces, projects, and databases before running queries, creating backups, or modifying database settings.\n- **Keep SQL and recovery operations safe**: Prefer read-only inspection first; never drop databases, delete projects, or trigger destructive restores unless explicitly requested by the user.\n- **Protect connection strings**: Avoid echoing raw database connection strings or credentials into issue comments or logs."
+  }
+}

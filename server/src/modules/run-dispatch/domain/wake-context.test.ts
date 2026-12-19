@@ -9,7 +9,7 @@ import {
 } from "./wake-context.js";
 
 describe("wake context", () => {
-  it.each(["workspace_busy", "ai_connection_busy", "ai_connection_pool_wait"])(
+  it.each(["workspace_busy", "ai_connection_busy", "ai_connection_pool_wait", "provider_limit_wait"])(
     "keeps a bounded response classified through a %s resource wait", retryReason => {
       const context = { interactionId: "response", interactionStatus: "answered", mutation: "interaction",
         dependencyBlockedInteraction: true, wakeReason: `${retryReason}_retry`, retryReason };

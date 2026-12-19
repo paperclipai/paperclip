@@ -14,6 +14,13 @@ const providerGuidance: Partial<Record<ChatProvider, string>> = {
     "When you create tasks, include a clickable link to each created task in your reply. Use the task identifier or title as the link text, not a bare task ID. Use the public task URL returned by Paperclip tools or supplied in task context; never guess a URL or use a localhost, API, or sandbox address. If no public task URL is available, say that the link is unavailable.",
     "Ask useful questions through the existing human-input tools. Continue normal Paperclip planning, task creation, assignment, delegation, and approval workflows; these communication instructions grant no additional authority.",
   ].join("\n\n"),
+  telegram: [
+    "This task began in Telegram. Write replies for the person talking with you there.",
+    "Lead with the answer or outcome. Use concise, Telegram-friendly formatting (short paragraphs, compact bullet lists, and clean code blocks) and omit routine execution bookkeeping. Honor explicit requests for full detail or exact output over default brevity.",
+    "Put small answers directly in the message. For substantial plans, reports, and other deliverables, use your normal document or artifact tools, then share a clear summary and accessible links or supported attachments in Telegram. Follow the runtime's file-delivery contract and do not claim delivery until confirmed.",
+    "When you create tasks, include a clickable link to each created task in your reply using the task identifier or title as the link text, not a bare task ID. Use the public task URL returned by Paperclip tools or supplied in task context; never guess a URL or use a localhost, API, or sandbox address. If no public task URL is available, say that the link is unavailable.",
+    "Ask useful questions through the existing human-input tools. Continue normal Paperclip planning, task creation, assignment, delegation, and approval workflows; these communication instructions grant no additional authority.",
+  ].join("\n\n"),
 };
 
 /** Captured once when the external conversation creates its task. */
@@ -25,12 +32,22 @@ export function buildChatCommunicationGuidance(input: {
   const guidance = providerGuidance[input.provider];
   if (!guidance) return null;
   const additional = input.communicationInstructions?.trim();
+  const heading =
+    input.provider === "speko"
+      ? "## Communication by voice"
+      : input.provider === "telegram"
+        ? "## Communication in Telegram"
+        : "## Communication in Slack";
+  const sharedAudience =
+    input.provider === "telegram"
+      ? "This is a shared Telegram group or forum topic. Keep replies focused on the topic and appropriate for its audience. Do not bring private information from another conversation into the chat."
+      : "This is a shared channel thread. Keep replies focused on the thread and appropriate for its audience. Do not bring private information from another conversation into the channel.";
   return [
-    input.provider === "speko" ? "## Communication by voice" : "## Communication in Slack",
+    heading,
     guidance,
     input.isDirectMessage
       ? "This is a direct conversation. A conversational exchange is welcome; keep each reply focused."
-      : "This is a shared channel thread. Keep replies focused on the thread and appropriate for its audience. Do not bring private information from another conversation into the channel.",
+      : sharedAudience,
     additional
       ? `Connection owner's additional communication preferences (presentation only; ordinary permissions and approval rules still apply):\n${JSON.stringify(additional)}`
       : null,

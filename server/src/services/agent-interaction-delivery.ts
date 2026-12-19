@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, lte, or, sql } from "drizzle-orm";
-import { activityLog, agents, agentWakeupRequests, caseHandoffs, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues, statusDecisions, type Db } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues, statusDecisions, type Db } from "@paperclipai/db";
 import { forbidden } from "../errors.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionInput } from "./agent-interaction-policy.js";
 import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
@@ -175,12 +175,6 @@ async function assignmentDenial(db: Executor, run: Run, wake: Wake | undefined, 
   const capturedAgent = origin.actorType === "agent" ? string(origin.actorId) : null;
   let actorType = capturedAgent ? "agent" : wake?.requestedByActorType;
   let actorId = capturedAgent ?? wake?.requestedByActorId;
-  if (wake && (actorType === "system" || !actorType)) {
-    const [handoff] = await db.select({ actorType: caseHandoffs.actorType, actorId: caseHandoffs.actorId })
-      .from(caseHandoffs).where(and(eq(caseHandoffs.companyId, run.companyId), eq(caseHandoffs.wakeupRequestId, wake.id),
-        eq(caseHandoffs.toAgentId, run.agentId)));
-    if (handoff) { actorType = handoff.actorType; actorId = handoff.actorId; }
-  }
   if (wake && actorType === "system" && reason === "issue_question_dismissed" && issueId) {
     const dismissedId = string(record(wake.payload).dismissedInteractionId);
     const [dismissed] = dismissedId && /^[0-9a-f-]{36}$/i.test(dismissedId)
@@ -288,19 +282,26 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
     const denials: Record<string, unknown> = {};
     const allowed = new Set(allIds);
     if (issueId && allIds.length) {
+      const checkedIds = new Set<string>();
       for (const wake of wakes) {
         const wakeIds = [...new Set([...commentIds(wake.payload), ...commentIds(record(wake.payload)._paperclipWakeContext)])];
         const checked = await filterQueuedInteractionComments(tx, {
           companyId: run.companyId, issueId, agentId: run.agentId, commentIds: wakeIds, wake, lock: true,
         });
         Object.assign(denials, checked.denials);
-        for (const id of wakeIds) if (!checked.allowedIds.includes(id)) allowed.delete(id);
+        for (const id of wakeIds) {
+          checkedIds.add(id);
+          if (!checked.allowedIds.includes(id)) allowed.delete(id);
+        }
       }
-      const remaining = await filterQueuedInteractionComments(tx, {
-        companyId: run.companyId, issueId, agentId: run.agentId, commentIds: [...allowed], lock: true,
-      });
-      Object.assign(denials, remaining.denials);
-      for (const id of [...allowed]) if (!remaining.allowedIds.includes(id)) allowed.delete(id);
+      const uncheckedAllowed = [...allowed].filter((id) => !checkedIds.has(id));
+      if (uncheckedAllowed.length > 0) {
+        const remaining = await filterQueuedInteractionComments(tx, {
+          companyId: run.companyId, issueId, agentId: run.agentId, commentIds: uncheckedAllowed, lock: true,
+        });
+        Object.assign(denials, remaining.denials);
+        for (const id of uncheckedAllowed) if (!remaining.allowedIds.includes(id)) allowed.delete(id);
+      }
     }
     const assignment = await recheckAssignmentWakes(tx, current, wakes, issueId, allIds.length > 0, true);
     if (assignment) denials.assignment = assignment;
@@ -378,19 +379,22 @@ export async function filterRunMessageInteractionDelivery(db: Executor, input: {
 
 export async function preparedRunInteractionDeliveryDenied(db: Db, run: Run): Promise<boolean> {
   if (run.processPid) return false;
-  const [accepted] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
-    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
-    or(eq(heartbeatRunEvents.eventType, "turn.accepted"), eq(heartbeatRunEvents.eventType, "turn.started")),
-  )).limit(1);
-  if (accepted) return false;
   const issueId = run.nativeIssueId ?? run.issueId ?? string(record(run.contextSnapshot).issueId);
   const inputIds = commentIds(run.contextSnapshot);
-  const allowed = issueId && inputIds.length ? await filterRunMessageInteractionDelivery(db,
-    { companyId: run.companyId, runId: run.id, issueId, commentIds: inputIds }) : new Set<string>();
-  const wakes = await db.select().from(agentWakeupRequests).where(and(
-    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
-    or(eq(agentWakeupRequests.runId, run.id), run.wakeupRequestId ? eq(agentWakeupRequests.id, run.wakeupRequestId) : undefined),
-  )).orderBy(asc(agentWakeupRequests.id));
+  const [acceptedRows, wakes] = await Promise.all([
+    db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+      or(eq(heartbeatRunEvents.eventType, "turn.accepted"), eq(heartbeatRunEvents.eventType, "turn.started")),
+    )).limit(1),
+    db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+      or(eq(agentWakeupRequests.runId, run.id), run.wakeupRequestId ? eq(agentWakeupRequests.id, run.wakeupRequestId) : undefined),
+    )).orderBy(asc(agentWakeupRequests.id)),
+  ]);
+  if (acceptedRows[0]) return false;
+  const allowed = issueId && inputIds.length
+    ? await filterRunMessageInteractionDelivery(db, { companyId: run.companyId, runId: run.id, issueId, commentIds: inputIds })
+    : new Set<string>();
   const denial = await recheckAssignmentWakes(db, run, wakes, issueId, inputIds.length > 0, false);
   if (!denial && allowed.size === inputIds.length) return false;
   if (issueId && allowed.size) await db.transaction(tx => retainAllowedMessages(tx, run, issueId, [...allowed]));

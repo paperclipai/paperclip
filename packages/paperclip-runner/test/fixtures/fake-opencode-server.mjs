@@ -635,6 +635,21 @@ const server = createServer(async (request, response) => {
           emit({ type: "session.idle", properties: { sessionID: session.id } });
           return;
         }
+        if (String(parsedPrompt.message ?? "").includes("late-review-timing")) {
+          for (let index = 0; index < 64; index++) {
+            await mcpRequest("tools/call", {
+              name: "paperclip_paperclip_call_assigned_tool",
+              arguments: { name: "fixture_read", index },
+            });
+          }
+          await mcpRequest("tools/call", {
+            name: "paperclip_paperclip_call_assigned_tool",
+            arguments: { name: "fixture_review" },
+          });
+          await callTerminalTool(promptPayload);
+          emit({ type: "session.idle", properties: { sessionID: session.id } });
+          return;
+        }
         if (String(parsedPrompt.message ?? parsedPrompt.task?.prompt ?? "").includes("argument-diagnostics")) {
           const receipts = [await mcpRequest("tools/call", {
             name: "paperclip_paperclip_call_assigned_tool", arguments: [],

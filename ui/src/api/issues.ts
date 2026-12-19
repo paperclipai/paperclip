@@ -181,6 +181,10 @@ async function resolveInteractionOnce(
   }
 }
 
+export type IssueCreateResponse = Issue & {
+  pluginAvailabilitySubscription?: "subscribed" | "unavailable";
+};
+
 export type IssueUpdateResponse = Issue & {
   comment?: IssueComment | null;
   changes: IssueChanges;
@@ -387,8 +391,17 @@ export const issuesApi = {
   },
   listLabels: (companyId: string) =>
     api.get<IssueLabel[]>(`/companies/${companyId}/labels`),
-  createLabel: (companyId: string, data: { name: string; color: string }) =>
-    api.post<IssueLabel>(`/companies/${companyId}/labels`, data),
+  createLabel: (
+    companyId: string,
+    data: {
+      name?: string;
+      labelKey?: string;
+      labelValue?: string | null;
+      color: string;
+    },
+  ) => api.post<IssueLabel>(`/companies/${companyId}/labels`, data),
+  updateLabel: (id: string, data: { name?: string; color?: string }) =>
+    api.patch<IssueLabel>(`/labels/${encodeURIComponent(id)}`, data),
   deleteLabel: (id: string) => api.delete<IssueLabel>(`/labels/${id}`),
   getCore: (id: string, options?: RequestOptions) => api.get<Issue>(`/issues/${id}?view=core`, options),
   recentComments: (id: string, options?: RequestOptions) => api.get<IssueRecentComments>(`/issues/${id}/recent-comments`, options),
@@ -430,7 +443,7 @@ export const issuesApi = {
   setTitle: (id: string, data: SetIssueTitle) =>
     api.put<{ id: string; title: string; titleNeedsGeneration: boolean; changed: boolean }>(`/issues/${id}/title`, data),
   create: (companyId: string, data: Record<string, unknown>) =>
-    api.post<Issue>(`/companies/${companyId}/issues`, data),
+    api.post<IssueCreateResponse>(`/companies/${companyId}/issues`, data),
   update: (id: string, data: Record<string, unknown>) => {
     const response = api.patch<IssueUpdateResponse>(`/issues/${id}`, data);
     return typeof data.comment === "string"
@@ -697,6 +710,15 @@ export const issuesApi = {
     api.post<IssueThreadInteraction>(
       `/issues/${id}/interactions/${interactionId}/verdicts`,
       { verdicts },
+    ),
+  submitInteractionDecision: (
+    id: string,
+    interactionId: string,
+    decision: { value: unknown; summary: string },
+  ) =>
+    api.post<IssueThreadInteraction>(
+      `/issues/${id}/interactions/${interactionId}/decision`,
+      decision,
     ),
   getComment: (id: string, commentId: string, options?: RequestOptions) =>
     api.get<IssueComment>(`/issues/${id}/comments/${encodeURIComponent(commentId)}`, options),

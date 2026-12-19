@@ -19,9 +19,6 @@ vi.mock("../services/heartbeat-run-privacy.js", () => ({
   getHeartbeatRunReadDecisions: async (_db: unknown, _access: unknown, _actor: unknown, runs: { issueId?: string }[]) =>
     runs.map(run => run.issueId !== "hidden"),
 }));
-vi.mock("../services/case-access.js", () => ({
-  canActorReadCase: async (_db: unknown, _actor: unknown, record: { id: string }) => record.id !== "hidden-case",
-}));
 function database(onPredicate: (kind: "where" | "join", condition: SQL) => void = () => {}, conversationAgentId: string | null = null) {
   return { select: (fields: Record<string, unknown> = {}) => {
     let table = "";
@@ -184,9 +181,9 @@ describe("authenticated activity notifications", () => {
     }
   });
 
-  it("preserves only an authorized handoff task identity for empty case-panel refresh", async () => {
+  it.each(["authenticated", "local_trusted"] as const)("withholds retired case activity events on %s sockets", async deploymentMode => {
     const server = createServer();
-    setupLiveEventsWebSocketServer(server, database() as never, { deploymentMode: "authenticated",
+    setupLiveEventsWebSocketServer(server, database() as never, { deploymentMode,
       resolveCloudActor: async () => ({ userId: "viewer", companyIds: ["company"] }) });
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
@@ -195,23 +192,31 @@ describe("authenticated activity notifications", () => {
       await once(socket, "open");
       const messages: Array<{ payload: Record<string, unknown> }> = [];
       socket.on("message", data => messages.push(JSON.parse(data.toString())));
-      const activity = (entityId: string, issueId: string, action = "case.handoff_applied") => publishLiveEvent({
-        companyId: "company", type: "activity.logged", payload: {
-          action, entityType: "case", entityId, issueId,
-          details: { instructions: "private handoff instructions", phase: "verification" },
+      publishLiveEvent({
+        companyId: "company",
+        type: "activity.logged",
+        payload: {
+          action: "case.updated",
+          entityType: "case",
+          entityId: "visible-case",
+          issueId: "visible",
+          details: { phase: "verification" },
         },
       });
-      activity("hidden-case", "visible");
-      activity("visible-case", "hidden");
-      const first = once(socket, "message");
-      activity("visible-case", "visible");
-      await first;
+      const next = once(socket, "message");
+      publishLiveEvent({
+        companyId: "company",
+        type: "activity.logged",
+        payload: {
+          action: "issue.updated",
+          entityType: "issue",
+          entityId: "visible",
+          actorType: "system",
+        },
+      });
+      await next;
       expect(messages).toHaveLength(1);
-      expect(messages[0].payload).toEqual({ action: "case.handoff_applied", entityType: "case", entityId: "visible-case", issueId: "visible", actorType: null, actorId: null });
-      const second = once(socket, "message");
-      activity("visible-case", "visible", "case.updated");
-      await second;
-      expect(messages[1].payload).toEqual({ action: "case.updated", entityType: "case", entityId: "visible-case", actorType: null, actorId: null });
+      expect(messages[0].payload).toMatchObject({ action: "issue.updated", entityType: "issue", entityId: "visible" });
     } finally {
       socket.terminate();
       await new Promise<void>(resolve => server.close(() => resolve()));
@@ -265,11 +270,11 @@ describe("authenticated activity notifications", () => {
       const bobMessage = once(bob, "message");
       publishLiveEvent({ companyId: "company", type: "activity.logged", payload: {
         action: "recent_tasks.removed", entityType: "company", entityId: "company",
-        actorType: "user", actorId: "bob", details: { userId: "bob" },
+        actorType: "user", actorId: "bob", details: { userId: "bob", clientMutationId: "mut-bob-01" },
       } });
       await bobMessage;
       expect(bobMessages).toHaveLength(1);
-      expect(bobMessages[0]).toMatchObject({ payload: { action: "recent_tasks.removed" } });
+      expect(bobMessages[0]).toMatchObject({ payload: { action: "recent_tasks.removed", clientMutationId: "mut-bob-01" } });
     } finally {
       alice.terminate(); bob.terminate();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -433,10 +438,9 @@ describe("activity profile query boundaries", () => {
       action: "issue.updated", entityType: "issue", entityId: "task-A", actorType: "system",
     })).toMatchObject({ issueIdentifier: "PAP-1234" });
     expect(predicates[0]).toEqual({ sql: '("issues"."company_id" = $1 and "issues"."id" = $2)', params: ["company-A", "task-A"] });
-    expect(predicates).toHaveLength(4);
-    expect(predicates[1].params).toEqual(["company-A", "task-A"]);
-    expect(predicates[2].params).toEqual(["company-A", "task-A"]);
-    expect(predicates[3]).toEqual({ sql: '"instance_settings"."singleton_key" = $1', params: ["default"] });
+    // Titles are secret-checked on write, so a title-only toast reads no run history.
+    expect(predicates).toHaveLength(2);
+    expect(predicates[1]).toEqual({ sql: '"instance_settings"."singleton_key" = $1', params: ["default"] });
   });
 
   it("requires the exact company, human actor, and active membership before reading a person profile", async () => {
@@ -468,5 +472,187 @@ describe("activity profile query boundaries", () => {
       { kind: "where", sql: '("agents"."company_id" = $1 and "agents"."id" = $2)',
         params: ["company-A", "agent-A"] },
     ]);
+  });
+
+  it("attributes fast-response comment toasts to the comment's agent with origin metadata", async () => {
+    const base = database();
+    const select = base.select;
+    base.select = (fields = {}) => {
+      const query = select(fields);
+      if (fields.body && fields.origin) {
+        query.limit = async () => [{
+          body: "On it, checking the logs now.",
+          authorAgentId: "agent-A",
+          origin: "fast_response",
+        }];
+      }
+      return query;
+    };
+    const result = await activityToastIdentity(base as never, "company-A", {
+      action: "issue.comment_added",
+      entityType: "issue",
+      entityId: "task-A",
+      actorType: "system",
+      actorId: "paperclip-fast-response",
+      details: { commentId: "comment-fr", origin: "fast_response" },
+    });
+    expect(result).toMatchObject({
+      actorType: "agent",
+      actorId: "agent-A",
+      actorName: "Coder",
+      actorAppearance: { schemaVersion: 1, characterVersion: "cap-v1", paletteId: "bubblegum-sky" },
+      notificationDetails: {
+        commentId: "comment-fr",
+        bodySnippet: "On it, checking the logs now.",
+        origin: "fast_response",
+      },
+    });
+  });
+
+  it("ignores spoofed details.origin when the stored comment is a regular comment", async () => {
+    const base = database();
+    const select = base.select;
+    base.select = (fields = {}) => {
+      const query = select(fields);
+      if (fields.body && fields.origin) {
+        query.limit = async () => [{
+          body: "Normal comment.",
+          authorAgentId: null,
+          origin: "comment",
+        }];
+      }
+      return query;
+    };
+    const result = await activityToastIdentity(base as never, "company-A", {
+      action: "issue.comment_added",
+      entityType: "issue",
+      entityId: "task-A",
+      actorType: "system",
+      actorId: "paperclip-fast-response",
+      details: { commentId: "comment-1", origin: "fast_response" },
+    });
+    expect(result).toMatchObject({
+      actorType: "system",
+      actorId: "paperclip-fast-response",
+    });
+    expect(result).not.toHaveProperty("actorName");
+    expect((result as { notificationDetails?: Record<string, unknown> }).notificationDetails).not.toHaveProperty("origin");
+  });
+
+  it("keeps system attribution while projecting fast_response origin for a stored fast-response comment with no agent", async () => {
+    const base = database();
+    const select = base.select;
+    base.select = (fields = {}) => {
+      const query = select(fields);
+      if (fields.body && fields.origin) {
+        query.limit = async () => [{
+          body: "Concierge acknowledgement.",
+          authorAgentId: null,
+          origin: "fast_response",
+        }];
+      }
+      return query;
+    };
+    const result = await activityToastIdentity(base as never, "company-A", {
+      action: "issue.comment_added",
+      entityType: "issue",
+      entityId: "task-A",
+      actorType: "system",
+      actorId: "paperclip-fast-response",
+      details: { commentId: "comment-concierge", origin: "fast_response" },
+    });
+    expect(result).toMatchObject({
+      actorType: "system",
+      actorId: "paperclip-fast-response",
+      notificationDetails: {
+        commentId: "comment-concierge",
+        bodySnippet: "Concierge acknowledgement.",
+        origin: "fast_response",
+      },
+    });
+    expect(result).not.toHaveProperty("actorName");
+  });
+
+  it("preserves fast-response delivery and fallback identity when the optional agent profile lookup rejects", async () => {
+    const base = database();
+    const select = base.select;
+    base.select = (fields = {}) => {
+      const query = select(fields);
+      if (fields.body && fields.origin) {
+        query.limit = async () => [{
+          body: "On it, checking now.",
+          authorAgentId: "agent-A",
+          origin: "fast_response",
+        }];
+      }
+      if (fields.appearance) {
+        query.limit = async () => {
+          throw new Error("agents lookup timeout");
+        };
+      }
+      return query;
+    };
+    const result = await activityToastIdentity(base as never, "company-A", {
+      action: "issue.comment_added",
+      entityType: "issue",
+      entityId: "task-A",
+      actorType: "system",
+      actorId: "paperclip-fast-response",
+      details: { commentId: "comment-fr", origin: "fast_response" },
+    });
+    expect(result).toMatchObject({
+      actorType: "agent",
+      actorId: "agent-A",
+      issueIdentifier: "PAP-1234",
+      notificationDetails: {
+        commentId: "comment-fr",
+        bodySnippet: "On it, checking now.",
+        origin: "fast_response",
+      },
+    });
+    expect(result).not.toHaveProperty("actorName");
+    expect(result).not.toHaveProperty("actorAppearance");
+  });
+
+  it("falls back to system attribution without partial agent identity when comment redaction fails", async () => {
+    const base = database();
+    const select = base.select;
+    base.select = (fields = {}) => {
+      const query = select(fields);
+      if (fields.body && fields.origin) {
+        query.limit = async () => [{
+          body: "On it, checking now.",
+          authorAgentId: "agent-A",
+          origin: "fast_response",
+        }];
+      }
+      const origFrom = query.from;
+      query.from = (value: Parameters<typeof getTableName>[0]) => {
+        const table = getTableName(value);
+        const chained = origFrom(value);
+        if (table === "instance_settings") {
+          chained.then = (_resolve: (rows: unknown[]) => unknown, reject?: (err: unknown) => unknown) =>
+            Promise.reject(new Error("settings lookup failed")).then(_resolve, reject);
+        }
+        return chained;
+      };
+      return query;
+    };
+    const result = await activityToastIdentity(base as never, "company-A", {
+      action: "issue.comment_added",
+      entityType: "issue",
+      entityId: "task-A",
+      actorType: "system",
+      actorId: "paperclip-fast-response",
+      details: { commentId: "comment-fr", origin: "fast_response" },
+    });
+    expect(result).toMatchObject({
+      actorType: "system",
+      actorId: "paperclip-fast-response",
+      issueIdentifier: "PAP-1234",
+      issueTitle: null,
+    });
+    expect(result).not.toHaveProperty("actorName");
+    expect((result as { notificationDetails?: Record<string, unknown> }).notificationDetails).not.toHaveProperty("origin");
   });
 });

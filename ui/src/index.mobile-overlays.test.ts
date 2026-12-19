@@ -79,4 +79,15 @@ describe("index.css mobile toolbar wrapping and bottom-nav clearance", () => {
     expect(mobileSaveBlock!.body).toMatch(/\.agent-config-save-bar:not\(\[data-visible="true"\]\)\s*\{[^}]*transform:\s*translateY\(calc\(100% \+ var\(--tc-composer-bottom\)\)\);/s);
     expect(mobileSaveBlock!.body).toMatch(/\.agent-settings-with-save-bar\s*\{[^}]*padding-bottom:\s*calc\(var\(--agent-save-bar-clearance\) \+ var\(--tc-composer-visible-nav-offset\)\);/s);
   });
+
+  it("applies the 44px coarse-pointer touch floor to anchor buttons while keeping compact icon-sm controls exempt", () => {
+    const coarseBlocks = readMediaBlocks(css, "pointer:\\s*coarse");
+    const combined = coarseBlocks.map((block) => block.body).join("\n");
+    expect(combined).toMatch(
+      /button,[^}]*:where\(a\[data-slot="button"\]:not\(\[data-variant="link"\]\)\)[^}]*\{\s*min-height:\s*44px;\s*\}/,
+    );
+    expect(combined).toMatch(
+      /\[data-size="icon-sm"\][^}]*\{\s*min-height:\s*0;\s*\}/,
+    );
+  });
 });
