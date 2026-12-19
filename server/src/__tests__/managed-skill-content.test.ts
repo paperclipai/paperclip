@@ -386,7 +386,7 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
     const skill = await service.createLocalSkill(companyId, { name: "Offline", markdown: "# Offline" });
     const { versionId } = await service.updateFile(companyId, skill.id, "references/guide.md", "Guide");
     const version = await skillPackageStore(db).version(companyId, skill.id, versionId!);
-    const publish = () => publishSkillVersion(db, version!, skill.markdown);
+    const publish = () => publishSkillVersion(db, version!);
     const cold = path.join(root, randomUUID()), restarted = path.join(root, randomUUID());
     const reads = vi.spyOn(storageModule.getStorageService(), "getObject");
     const previous = process.env.PAPERCLIP_HOME;

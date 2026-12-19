@@ -1,6 +1,7 @@
 import { LIVE_APP_CONTRACT, NO_APP_CONTRACT } from "./app-tool-contract.js";
 import { skillPackageRuntime } from "../skill-package-runtime.js";
 import { skillPackageStore, withSkillPackageReadScope, type StoredSkillVersion } from "../skill-package-store.js";
+import { readInstalledSkills } from "../../modules/skills/index.js";
 import { skillAccessService } from "../skill-access.js";
 import { withRuntimeAssetUse, removeRuntimeAssetTree } from "./runtime-asset-retention.js";
 import {
@@ -29,8 +30,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { and, desc, eq, inArray } from "drizzle-orm";
-import { agentFileRoots, agentInstructionRevisions, agents, companySkills, heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, desc, eq } from "drizzle-orm";
+import { agentFileRoots, agentInstructionRevisions, agents, heartbeatRuns, type Db } from "@paperclipai/db";
 import type { PaperclipSkillEntry } from "@paperclipai/adapter-utils/server-utils";
 import { isToolConnectionAttentionHealth } from "@paperclipai/shared";
 import {
@@ -405,13 +406,13 @@ export async function materializeAsset(files: AssetFile[]): Promise<NativeRuntim
   return (await materializeAssetInternal(files)).bundle;
 }
 
-async function materializeSkillVersion(db: Db, version: StoredSkillVersion, markdown?: string, admitted?: NativeRuntimeAssetReference) {
-  const projection = await skillPackageRuntime(db).prepare(version, markdown);
+async function materializeSkillVersion(db: Db, version: StoredSkillVersion, admitted?: NativeRuntimeAssetReference) {
+  const projection = await skillPackageRuntime(db).prepare(version);
   return (await materializeAssetInternal(projection, admitted)).bundle;
 }
 
-export async function publishSkillVersion(db: Db, version: StoredSkillVersion, markdown?: string): Promise<{ source: string }> {
-  return preparedSkillSource(await materializeSkillVersion(db, version, markdown));
+export async function publishSkillVersion(db: Db, version: StoredSkillVersion): Promise<{ source: string }> {
+  return preparedSkillSource(await materializeSkillVersion(db, version));
 }
 
 async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFiles = false) {
@@ -737,18 +738,16 @@ export async function rehydratePinnedSkillAssets(
   const pins = run.contextSnapshot?.skillVersions;
   return withSkillPackageReadScope(db, async () => {
     const ids = context.skills.flatMap(skill => skill.versionId ? [skill.versionId] : []);
-    const rows = await skillPackageStore(db).prefetch(binding.companyId, ids);
-    const versions = new Map(rows.map(row => [row.id, row]));
-    if (ids.some(id => !versions.has(id))) throw new Error("Pinned skill version is unavailable for recovery");
-    const markdown = new Map<string, string>();
-    if (rows.length) {
-      const owners = [...new Set(rows.map(row => row.companySkillId))];
-      const visible = await db.select({ id: companySkills.id, markdown: companySkills.markdown }).from(companySkills).where(and(
-        eq(companySkills.companyId, binding.companyId), inArray(companySkills.id, owners),
-        await skillAccessService(db, actor).condition(binding.companyId)));
-      if (visible.length !== owners.length) throw new Error("Pinned skill is unavailable for recovery");
-      for (const skill of visible) markdown.set(skill.id, skill.markdown);
+    const rows = await readInstalledSkills(db, skillAccessService(db, actor), binding.companyId,
+      { keys: new Set(), versionIds: ids });
+    const store = skillPackageStore(db);
+    const versions = new Map<string, StoredSkillVersion>();
+    for (const { version, receipt } of rows) {
+      if (!version) continue;
+      versions.set(version.id, version);
+      store.remember(version, receipt);
     }
+    if (ids.some(id => !versions.has(id))) throw new Error("Pinned skill version is unavailable for recovery");
     const skills = await Promise.all(context.skills.map(async skill => {
       if (!skill.versionId) {
         // Earlier runs can have local-only assets. Migrated ones use their durable receipts.
@@ -760,7 +759,7 @@ export async function rehydratePinnedSkillAssets(
         throw new Error("Skill recovery differs from the admitted version selection");
       }
       const version = versions.get(skill.versionId)!;
-      const bundle = await materializeSkillVersion(db, version, markdown.get(version.companySkillId), skill.bundle);
+      const bundle = await materializeSkillVersion(db, version, skill.bundle);
       return { ...skill, bundle };
     }));
     return { ...context, skills };

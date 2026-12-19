@@ -6,6 +6,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, companyMemberships, companySkillSources, companySkills, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, projectAccessMembers, projects, projectSkillSources } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { PAPERCLIP_FEEDBACK_SKILL_KEYS, PAPERCLIP_OPERATIONAL_SKILL_KEY } from "@paperclipai/adapter-utils/server-utils";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
+import { getStorageService } from "../storage/index.js";
 import { companySkillService } from "../services/company-skills.js";
 import { authorizationService, type AuthorizationActor } from "../services/authorization.js";
 import { skillAccessService, withSkillActor } from "../services/skill-access.js";
@@ -111,27 +113,55 @@ describeDatabase("selected runtime skill reconciliation", () => {
     const installed = await withSkillActor(actor, () => companySkillService(db).listRuntimeSkillEntries(companyId, {
       selectionConfig: { paperclipSkillSync: { desiredSkills: [] } }, includeLegacy: true, snapshotLatest: true,
     }));
-    const read = () => withSkillActor(actor, () => companySkillService(db).listRuntimeSkillEntries(companyId, {
-      onlyKeys: new Set(installed.map(entry => entry.key)), snapshotLatest: true,
-    }));
-    const sourceReads: unknown[] = [];
-    const select = db.select.bind(db);
-    const spy = vi.spyOn(db, "select").mockImplementation(((...args: Parameters<typeof db.select>) => {
-      const builder = select(...args);
-      const from = builder.from.bind(builder);
-      builder.from = ((table: unknown) => {
-        if (table === companySkillSources) sourceReads.push(table);
-        return from(table as never);
-      }) as typeof builder.from;
-      return builder;
-    }) as typeof db.select);
+    const keys = installed.map(entry => entry.key).reverse();
+    const pins = new Map(installed.map(entry => [entry.key, entry.versionId!]));
+    const meter = meterDatabaseStatements(db, database.connectionString);
+    const probes = [
+      vi.spyOn(getStorageService(), "getObject"), vi.spyOn(fs, "lstat"), vi.spyOn(fs, "stat"),
+      vi.spyOn(fs, "readFile"), vi.spyOn(fs, "readdir"), vi.spyOn(fs, "mkdir"), vi.spyOn(fs, "writeFile"),
+    ];
     try {
-      const entries = await read();
-      expect(entries.length).toBeGreaterThan(2);
-      expect(entries.every(entry => entry.sourceStatus === "available" && entry.versionId)).toBe(true);
-      expect(sourceReads).toHaveLength(0);
-    } finally { spy.mockRestore(); }
+      expect(keys.length).toBeGreaterThan(2);
+      for (const versionSelections of [undefined, pins, new Map([...pins].slice(0, 1))]) {
+        meter.startLog();
+        const entries = await withSkillActor(actor, () => companySkillService(db).listRuntimeSkillEntries(companyId, {
+          onlyKeys: new Set(keys), versionSelections, admittedVersionsOnly: true,
+          selectVersions: async selected => {
+            expect(selected.map(entry => entry.key)).toEqual(keys);
+            return new Set(keys);
+          },
+        }));
+        const log = meter.stopLog();
+        expect(log).toHaveLength(1);
+        expect(log[0]!.sql).toMatch(/^select /i);
+        expect(log[0]!.sql).not.toMatch(/company_skill_sources|markdown|file_inventory|pg_advisory|for update/i);
+        expect(entries.map(entry => entry.versionId)).toEqual(keys.map(key => pins.get(key)));
+        expect(entries.every(entry => entry.sourceStatus === "available")).toBe(true);
+      }
+      expect(meter.read()).toMatchObject({ transactions: 0, waits: 3, statements: 3 });
+      for (const probe of probes) expect(probe).not.toHaveBeenCalled();
+    } finally {
+      meter.uninstall();
+      for (const probe of probes) probe.mockRestore();
+    }
   }, 30_000);
+
+  it("keeps the pin with its original owner across key reuse and never substitutes the latest version", async () => {
+    const tenant = randomUUID();
+    await db.insert(companies).values({ id: tenant, name: "Rename", issuePrefix: `RN${tenant.slice(0, 6)}` });
+    const service = companySkillService(db);
+    const first = await service.createLocalSkill(tenant, { name: "First" });
+    await db.update(companySkills).set({ key: first.key + "-renamed" }).where(eq(companySkills.id, first.id));
+    const replacement = await service.createLocalSkill(tenant, { name: "Replacement" });
+    await db.update(companySkills).set({ key: first.key }).where(eq(companySkills.id, replacement.id));
+    const select = (company: string, versionId: string) => service.listRuntimeSkillEntries(company, {
+      onlyKeys: new Set([first.key]), versionSelections: new Map([[first.key, versionId]]), admittedVersionsOnly: true,
+    });
+    expect(await select(tenant, first.currentVersionId!)).toMatchObject([{ key: first.key, versionId: first.currentVersionId }]);
+    expect(await select(tenant, randomUUID())).toEqual([]);
+    expect(await select(tenant, "not-a-version")).toEqual([]);
+    expect(await select(companyId, first.currentVersionId!)).toEqual([]);
+  });
 
   it("bounds project-source authorization work without caching changed permissions", async () => {
     const [agent] = await db.insert(agents).values({ companyId, name: "Selected runtime reader", adapterType: "codex_local" }).returning();
