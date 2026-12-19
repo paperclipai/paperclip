@@ -8,8 +8,7 @@ import type { AuthorizationActor } from "../authorization.js";
 import { eq, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db, type agents, type projects } from "@paperclipai/db";
 import type { AiConnectionBinding } from "@paperclipai/shared";
-import { readPaperclipSkillSyncPreference, resolvePaperclipDesiredSkillNames, resolveLegacyPaperclipDesiredSkillNames,
-  writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
+import { readPaperclipSkillSyncPreference, writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { parseObject } from "../../adapters/utils.js";
 import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_BUSY_RETRY_REASON, isNonAssigneeWorkspaceBusyRetry } from "../../modules/run-dispatch/index.js";
@@ -579,7 +578,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
   const prepareSkills = async () => {
     const { config: effectiveResolvedConfig, skillKeys: environmentSkills, shadowedSkills, environmentRows } = hasStoredVersions
       ? { config: baseSkillConfig, skillKeys: [] as string[], shadowedSkills: savedShadowedSkills }
-      : await environmentSkillConfig(db, agent.companyId, selectedEnvironmentForConfig, baseSkillConfig, true, agent.adapterType === "paperclip_runner");
+      : await environmentSkillConfig(db, agent.companyId, selectedEnvironmentForConfig, baseSkillConfig, false, true);
     resolvedShadowedSkills = shadowedSkills ?? [];
     skillDeliveryConfig = effectiveResolvedConfig;
     const runtimeSkillPreference = readPaperclipSkillSyncPreference(effectiveResolvedConfig);
@@ -598,9 +597,8 @@ async function prepareHeartbeatExecutionConfigurationInner(
         ...(hasStoredVersions
           ? { onlyKeys: new Set(Object.keys(storedVersions)) }
           : { selectionConfig: effectiveResolvedConfig, includeLegacy: agent.adapterType !== "paperclip_runner" }),
-        selectVersions: async entries => {
-          const available = hasStoredVersions ? entries.filter(entry => Object.prototype.hasOwnProperty.call(storedVersions, entry.key)) : entries;
-          const availableKeys = new Set(available.map(entry => entry.key));
+        selectVersions: async resolved => {
+          const availableKeys = new Set(resolved.map(entry => entry.key));
           if (!hasStoredVersions && pinnedSkillTest && (!availableKeys.has(pinnedSkillTest.key)
             || shadowedSkills?.some(skill => skill.key === pinnedSkillTest.key))) {
             throw new ConfigurationIncompleteFailure("The skill test's pinned skill is unavailable or no longer permitted.", {
@@ -612,20 +610,13 @@ async function prepareHeartbeatExecutionConfigurationInner(
               configurationIncomplete: { reason: "skill_unavailable", actionUrl: "/skills" },
             });
           }
-          const desiredKeys = hasStoredVersions
-            ? Object.keys(storedVersions)
-            : agent.adapterType === "paperclip_runner"
-              ? resolvePaperclipDesiredSkillNames(effectiveResolvedConfig, available)
-              : resolveLegacyPaperclipDesiredSkillNames(effectiveResolvedConfig, available);
-          const selectedKeys = new Set(desiredKeys.filter(key => availableKeys.has(key)));
-          const resolved = available.filter(entry => selectedKeys.has(entry.key));
           skillDeliveryConfig = writePaperclipSkillSyncPreference(effectiveResolvedConfig,
             resolved.map(entry => ({ key: entry.key, versionId: entry.versionId ?? null })));
           if (!hasStoredVersions) {
             const skillVersions = Object.fromEntries(resolved.map(entry => [entry.key, entry.versionId ?? entry.currentVersionId ?? null]));
             pendingSkillSnapshotPatch = { skillVersions, skillSelectionSnapshot: true, ...(shadowedSkills?.length ? { shadowedSkills } : {}) };
           }
-          return selectedKeys;
+          return availableKeys;
         },
       }, async entries => {
         for (const key of [...runScopedMentionedSkillKeys.filter(key => !shadowedSkills?.some(skill => skill.key === key)), ...(hasStoredVersions ? [] : environmentSkills)]) {

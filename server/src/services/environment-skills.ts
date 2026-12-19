@@ -2,7 +2,8 @@ import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
 import { companySkillRepositorySnapshots, companySkillVersions, companySkills, pluginCompanySettings, pluginManagedResources, plugins, type Db } from "@paperclipai/db";
 import { readPaperclipSkillSyncPreference, resolvePaperclipDesiredSkillNames, writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { unprocessable } from "../errors.js";
-import { buildSkillRuntimeName, currentSkillPackage, currentSkillVersion, runtimeSkillColumns, type InstalledRuntimeSkill } from "./company-skills.js";
+import { buildSkillRuntimeName } from "./company-skills.js";
+import { currentSkillPackage, currentSkillVersion, runtimeSkillColumns, type InstalledRuntimeSkill } from "../modules/skills/index.js";
 import { environmentService } from "./environments.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { pluginManagedSkillService } from "./plugin-managed-skills.js";
@@ -52,6 +53,7 @@ export async function environmentSkillConfig(db: Db, companyId: string,
     throw unprocessable("Environment skills require an enabled plugin with skills.managed capability");
   }
   const selected = new Map(rows.flatMap(row => row.resourceKey && row.skill ? [[row.resourceKey, row.skill.key] as const] : []));
+  if (forRuntime && !installMissing && keys.some(key => !selected.has(key))) throw unprocessable("Environment skill is unavailable");
   const missing = installMissing ? keys.filter(key => !selected.has(key)) : [];
   const [source] = missing.length ? await db.select({ manifestJson: plugins.manifestJson }).from(plugins)
     .where(and(eq(plugins.id, plugin.id), eq(plugins.status, "ready"))) : [];
