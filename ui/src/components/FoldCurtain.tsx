@@ -1,16 +1,21 @@
 import {
   useEffect,
   useLayoutEffect,
+  useImperativeHandle,
   useRef,
   useState,
   type ReactNode,
+  type Ref,
 } from "react";
 import { ChevronDown, ChevronUp } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
+export type FoldCurtainHandle = { reveal: (target: HTMLElement) => void };
+
 interface FoldCurtainProps {
   children: ReactNode;
+  revealRef?: Ref<FoldCurtainHandle>;
   /** Max height (px) when collapsed. Defaults to 420 (desktop) / 320 (< 640px viewport). */
   collapsedHeight?: number;
   /** Only curtain when natural height ≥ collapsedHeight + this buffer. */
@@ -60,6 +65,7 @@ function useResponsiveCollapsedHeight(explicit?: number) {
 
 export function FoldCurtain({
   children,
+  revealRef,
   collapsedHeight: explicitCollapsedHeight,
   activationBuffer = 120,
   moreLabel = "Show more",
@@ -91,6 +97,16 @@ export function FoldCurtain({
 
   const shouldCurtain = hasMeasured && naturalHeight >= collapsedHeight + activationBuffer;
   const isClipped = shouldCurtain && !expanded;
+
+  useImperativeHandle(revealRef, () => ({
+    reveal: (target) => {
+      const content = contentRef.current;
+      if (!isClipped || !content?.contains(target)) return;
+      if (target.getBoundingClientRect().bottom < content.getBoundingClientRect().bottom - FADE_HEIGHT_PX) return;
+      setAllowTransition(false);
+      setExpanded(true);
+    },
+  }), [isClipped]);
 
   const maskStyle = isClipped
     ? {
