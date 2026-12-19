@@ -171,7 +171,7 @@ describe("ApprovalDetail and RoutineDetail cache behavior", () => {
     await flushMicrotasks();
     expectCounts(1);
 
-    now += 120_000;
+    now += 180_000;
     await act(async () => { focusManager.setFocused(false); focusManager.setFocused(true); });
     await flushMicrotasks();
     expectCounts(1);
@@ -221,7 +221,7 @@ describe("ApprovalDetail and RoutineDetail cache behavior", () => {
     await flushMicrotasks();
     expectCounts(1);
 
-    now += 120_000;
+    now += 180_000;
     await act(async () => { focusManager.setFocused(false); focusManager.setFocused(true); });
     await flushMicrotasks();
     expectCounts(1);

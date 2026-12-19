@@ -5,7 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { approvalsApi } from "../api/approvals";
-import { accessApi } from "../api/access";
+import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
 import { buildCompanyUserProfileMap } from "../lib/company-members";
 import { agentsApi } from "../api/agents";
 import { companyAgentsQuery } from "../lib/company-agents-query";
@@ -56,13 +56,11 @@ export function ApprovalDetail() {
     refetchOnWindowFocus: false,
   });
 
-  const { data: directory } = useQuery({
-    queryKey: queryKeys.access.companyUserDirectory(approval?.companyId ?? ""),
-    queryFn: ({ signal }) => accessApi.listUserDirectory(approval!.companyId, { signal }),
-    enabled: !!approval?.companyId && !!comments?.some((comment) => comment.authorUserId),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  });
+  const { data: directory } = useQuery(
+    companyUserDirectoryQueryOptions(approval?.companyId, {
+      enabled: !!comments?.some((comment) => comment.authorUserId),
+    }),
+  );
   const users = useMemo(() => buildCompanyUserProfileMap(directory?.users), [directory]);
 
   const { data: linkedIssues } = useQuery({
