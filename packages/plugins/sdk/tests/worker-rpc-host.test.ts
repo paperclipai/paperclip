@@ -2319,6 +2319,7 @@ describe("worker http.fetch binary response", () => {
     const worker = startWorkerRpcHost({ plugin, stdin: input, stdout: output });
     let sequence = 0;
     const pending = new Map<string, (value: JsonRpcResponse) => void>();
+    const fetchRequests: Array<{ url: string; acceptsBodyBase64?: boolean }> = [];
     reader.on("line", line => {
       const message = parseMessage(line);
       if (isJsonRpcResponse(message)) {
@@ -2327,7 +2328,8 @@ describe("worker http.fetch binary response", () => {
         return;
       }
       if (!isJsonRpcRequest(message) || message.method !== "http.fetch") return;
-      const params = message.params as { url: string };
+      const params = message.params as { url: string; acceptsBodyBase64?: boolean };
+      fetchRequests.push(params);
       const result = params.url.endsWith("/binary")
         ? { status: 200, statusText: "OK", headers: { "content-type": "image/png" }, body: png.toString("utf8"), bodyBase64: png.toString("base64") }
         : params.url.endsWith("/empty")
@@ -2362,6 +2364,7 @@ describe("worker http.fetch binary response", () => {
       expect(text.result).toEqual({ base64: Buffer.from("hello text").toString("base64"), contentType: "text/plain", status: 200 });
       const empty = await call("getData", { key: "fetch", companyId: "company", params: { url: "https://example.test/empty" } }) as { result?: unknown };
       expect(empty.result).toEqual({ base64: "", contentType: null, status: 204 });
+      expect(fetchRequests.map((request) => request.acceptsBodyBase64)).toEqual([true, true, true]);
     } finally {
       worker.stop();
       reader.close();

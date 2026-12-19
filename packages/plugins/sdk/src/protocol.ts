@@ -1687,13 +1687,6 @@ export interface PluginChannelBrokerOperationParams {
 }
 
 /**
- * `supportedMethods` entry a worker advertises when it rebuilds `http.fetch`
- * Responses from `bodyBase64`. Hosts keep sending the lossy text `body` only
- * to workers that do not report this marker.
- */
-export const HTTP_FETCH_BODY_BASE64_CAPABILITY = "httpFetchBodyBase64";
-
-/**
  * Map of host→worker RPC method names to their `[params, result]` types.
  *
  * This type is the single source of truth for all methods the host can call
@@ -2202,7 +2195,7 @@ export interface WorkerToHostMethods {
 
   // HTTP
   "http.fetch": [
-    params: { url: string; init?: Record<string, unknown> },
+    params: { url: string; init?: Record<string, unknown>; acceptsBodyBase64?: boolean },
     result: { status: number; statusText: string; headers: Record<string, string>; body: string } & HttpBodyWireFields,
   ];
 

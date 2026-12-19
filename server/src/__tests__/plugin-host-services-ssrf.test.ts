@@ -270,23 +270,20 @@ describe("plugin host services http.fetch SSRF protection", () => {
       createEventBusStub(),
       undefined,
       {
-        pluginWorkerManager: {
-          getWorker: vi.fn(() => ({ supportedMethods: ["httpFetchBodyBase64"] })),
-        } as never,
         httpFetchGuard: {
           unpinnedFetch: unpinnedFetch as unknown as typeof fetch,
         },
       } as never,
     );
 
-    const res = await services.http.fetch({ url: "https://93.184.216.34/image.png" });
+    const res = await services.http.fetch({ url: "https://93.184.216.34/image.png", acceptsBodyBase64: true });
     expect(res.status).toBe(200);
     expect(res.bodyBase64).toBe(png.toString("base64"));
     expect(Buffer.from(res.bodyBase64!, "base64").equals(png)).toBe(true);
     expect(res.body).toBe("");
   });
 
-  it("keeps the lossy text body for workers that do not advertise bodyBase64", async () => {
+  it("keeps the lossy text body for workers that do not send acceptsBodyBase64", async () => {
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe]);
     const unpinnedFetch = vi.fn(async () => new Response(png, {
       status: 200,
@@ -299,9 +296,6 @@ describe("plugin host services http.fetch SSRF protection", () => {
       createEventBusStub(),
       undefined,
       {
-        pluginWorkerManager: {
-          getWorker: vi.fn(() => ({ supportedMethods: [] })),
-        } as never,
         httpFetchGuard: {
           unpinnedFetch: unpinnedFetch as unknown as typeof fetch,
         },

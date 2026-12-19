@@ -95,7 +95,6 @@ export {
 
 export { encodeHttpBody, decodeHttpBody } from "./http-body.js";
 export type { HttpBodyEncodeOptions, HttpBodyResult, HttpBodyWireFields } from "./http-body.js";
-export { HTTP_FETCH_BODY_BASE64_CAPABILITY } from "./protocol.js";
 
 // ---------------------------------------------------------------------------
 // Type exports

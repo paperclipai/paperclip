@@ -98,7 +98,7 @@ import {
 } from "./authorization.js";
 import { redactEventPayload, sanitizeRecord } from "../redaction.js";
 import type { WorkerHostCallContext } from "@paperclipai/plugin-sdk";
-import { encodeHttpBody, HTTP_FETCH_BODY_BASE64_CAPABILITY, WORKSPACE_OPERATION_FAILURE_REASONS } from "@paperclipai/plugin-sdk";
+import { encodeHttpBody, WORKSPACE_OPERATION_FAILURE_REASONS } from "@paperclipai/plugin-sdk";
 import {
   normalizeProviderFamily,
   SANDBOX_STARTUP_SPAN_ATTRS,
@@ -1726,10 +1726,7 @@ export function buildHostServices(
       async fetch(params) {
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), PLUGIN_FETCH_TIMEOUT_MS);
-        const base64Supported =
-          options.pluginWorkerManager
-            ?.getWorker(pluginId)
-            ?.supportedMethods.includes(HTTP_FETCH_BODY_BASE64_CAPABILITY) ?? false;
+        const base64Supported = params.acceptsBodyBase64 === true;
 
         try {
           const init = params.init as RequestInit | undefined;
