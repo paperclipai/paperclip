@@ -100,6 +100,36 @@ describe("native accepted confirmation replay", () => {
     expect(child).toMatchObject({ task: { parentId: f.issueId } });
   });
 
+  it("saves the advertised pull request confirmation as a pending card with the exact target", async () => {
+    const { authority, issueId } = await fixture();
+    const tool = authority.definitions().find(definition => definition.name === "request_human_input");
+    const example = /Pull request confirmation: (\{.*\})$/.exec(String(tool?.description))?.[1];
+    expect(example).toBeDefined();
+    const input = JSON.parse(example!) as { prompt: string; payload: { target: { type: string; revisionId: string } } };
+    const { type: _type, ...untypedTarget } = input.payload.target;
+
+    await expect(authority.execute({
+      tool: "request_human_input",
+      callId: randomUUID(),
+      arguments: { ...input, payload: { target: untypedTarget } },
+    })).rejects.toThrow("Invalid discriminator value");
+
+    const result = await authority.execute({
+      tool: "request_human_input", callId: randomUUID(), arguments: input,
+    }) as { disposition: string; interaction: { id: string } };
+    expect(result.disposition).toBe("applied");
+    const [saved] = await db.select().from(issueThreadInteractions).where(and(
+      eq(issueThreadInteractions.issueId, issueId),
+      eq(issueThreadInteractions.id, result.interaction.id),
+    ));
+    expect(saved).toMatchObject({
+      kind: "request_confirmation",
+      status: "pending",
+      payload: { prompt: input.prompt, target: input.payload.target },
+    });
+    expect(input.prompt).toContain(input.payload.target.revisionId);
+  });
+
   it.each(["toolAction", "secretProposal"] as const)("does not admit governed %s payloads through plain confirmation replay", async field => {
     const f = await fixture();
     const expiresAt = new Date(Date.now() + 60000).toISOString();

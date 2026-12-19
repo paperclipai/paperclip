@@ -38,6 +38,25 @@ describe("core Paperclip protocol action contracts", () => {
     expect(valid(schema, { ...questions, payload: { version: 1 } })).toBe(false);
   });
 
+  it("advertises a confirmation target that preserves the pull request and its commit", () => {
+    const action = PAPERCLIP_CORE_PROTOCOL_ACTIONS.find(action => action.id === "request_human_input")!;
+    const examples = Object.values(requestHumanInputExamples);
+    const input = examples.find(example => "payload" in example && "target" in example.payload);
+    expect(input).toMatchObject({
+      interactionKind: "confirmation",
+      payload: {
+        target: {
+          type: "custom",
+          key: expect.any(String),
+          label: expect.stringMatching(/example\/project #42/),
+          href: "https://github.com/example/project/pull/42",
+          revisionId: expect.stringMatching(/^[a-f0-9]{40}$/),
+        },
+      },
+    });
+    expect(action.live!.descriptor.description).toContain(JSON.stringify(input));
+  });
+
   it("accepts the payload version forms models naturally send, because Paperclip stores version 1 itself", () => {
     // Recorded opencode/deepseek runs sent payload.version as the string "1" (or
     // omitted it after the rejection) and every call failed with

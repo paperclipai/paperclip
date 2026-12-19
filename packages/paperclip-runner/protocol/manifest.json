@@ -190,7 +190,7 @@
     },
     {
       "path": "fixtures/evals/native-execution-seeded.json",
-      "sha256": "250411dffd985cf9aea84e570ca1d568fa307a28478418257cd5f684ea04336f",
+      "sha256": "f20168b2fe8fb875941b7d8a5a0e01b9581ef875dcd1e97c030afd5004b7c93b",
       "expectation": "accept",
       "compatibilityCase": "canonical"
     },

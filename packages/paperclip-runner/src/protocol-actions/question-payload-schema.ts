@@ -27,7 +27,7 @@ export const questionPayloadSchema = {
     },
     target: {
       type: ["object", "null"],
-      description: "Exact registered output identity. Use an output document revision or immutable attachment for quality review; a plan does not qualify.",
+      description: "A confirmation target object requires type: issue_document, issue_attachment, or custom. For a pull request use custom with key (repository and PR number), label (visible PR name), href (PR URL), and revisionId (head commit SHA). Use an output document revision or immutable attachment for quality review; a plan does not qualify.",
       additionalProperties: true,
     },
     supersedeOnUserComment: { type: "boolean" },
