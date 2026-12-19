@@ -55,7 +55,7 @@ function normalizeAnthropicModelId(model: string): string {
   // Preserve variant suffixes such as `[1m]` so long-context variants do not
   // silently fall down to a cheaper standard card; they fall back to the
   // conservative family maximum instead.
-  return model.trim().toLowerCase();
+  return model.trim().toLowerCase().replace(/^anthropic\//, "");
 }
 
 export function anthropicModelFamily(normalizedModel: string): AnthropicModelFamily | null {
