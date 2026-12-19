@@ -256,6 +256,7 @@ describe.skipIf(!support.supported)("connectors.slack.resolve query budget and p
       expect(revisionReads).toHaveLength(3);
       expect(revisionReads[0]).toContain('"bound_bindings"');
 
+      const issueScope = { issueId: f.issue.id, projectId: f.issue.projectId };
       const directRevision = await slackAuthorizationRevision(
         db,
         f.company.id,
@@ -263,8 +264,252 @@ describe.skipIf(!support.supported)("connectors.slack.resolve query budget and p
         f.endpoints[0]!.connection.id,
         f.agent.id,
         f.userId,
+        issueScope,
       );
       expect(directRevision).toMatch(/^[0-9a-f]{64}$/);
+      expect(revisionReads[0]).toContain('"relevant_profiles"');
+
+      const otherConnId = randomUUID();
+      const [unrelatedIntentProfile] = await db
+        .insert(toolProfiles)
+        .values({
+          companyId: f.company.id,
+          profileKey: `connection-intent:${otherConnId}:${f.agent.id}`,
+          name: "Other connection intent profile",
+          defaultAction: "allow",
+          status: "active",
+          metadata: { source: "connection_intent", connectionId: otherConnId, agentId: f.agent.id },
+        })
+        .returning();
+      await db.insert(toolProfileBindings).values({
+        companyId: f.company.id,
+        profileId: unrelatedIntentProfile!.id,
+        targetType: "agent",
+        targetId: f.agent.id,
+      });
+      await db.insert(toolProfileEntries).values({
+        companyId: f.company.id,
+        profileId: unrelatedIntentProfile!.id,
+        selectorType: "tool_name",
+        toolName: "other_intent_tool",
+        effect: "include",
+      });
+      const afterUnrelatedIntent = await slackAuthorizationRevision(
+        db,
+        f.company.id,
+        f.endpoints[0]!.endpoint.id,
+        f.endpoints[0]!.connection.id,
+        f.agent.id,
+        f.userId,
+        issueScope,
+      );
+      expect(afterUnrelatedIntent).toBe(directRevision);
+
+      const gatewayId = randomUUID();
+      const [gatewayProfile] = await db
+        .insert(toolProfiles)
+        .values({
+          companyId: f.company.id,
+          profileKey: `gw-${randomUUID()}`,
+          name: "Gateway profile",
+          defaultAction: "allow",
+          status: "active",
+        })
+        .returning();
+      await db.insert(toolProfileBindings).values({
+        companyId: f.company.id,
+        profileId: gatewayProfile!.id,
+        targetType: "gateway",
+        targetId: gatewayId,
+      });
+      await db.insert(toolProfileEntries).values({
+        companyId: f.company.id,
+        profileId: gatewayProfile!.id,
+        selectorType: "tool_name",
+        toolName: "gw_tool",
+        effect: "include",
+      });
+      const revWithGatewayUnscoped = await slackAuthorizationRevision(
+        db,
+        f.company.id,
+        f.endpoints[0]!.endpoint.id,
+        f.endpoints[0]!.connection.id,
+        f.agent.id,
+        f.userId,
+        issueScope,
+      );
+      expect(revWithGatewayUnscoped).not.toBe(directRevision);
+      const revWithMatchingGateway = await slackAuthorizationRevision(
+        db,
+        f.company.id,
+        f.endpoints[0]!.endpoint.id,
+        f.endpoints[0]!.connection.id,
+        f.agent.id,
+        f.userId,
+        { ...issueScope, gatewayId },
+      );
+      expect(revWithMatchingGateway).toBe(revWithGatewayUnscoped);
+      const revWithNullGateway = await slackAuthorizationRevision(
+        db,
+        f.company.id,
+        f.endpoints[0]!.endpoint.id,
+        f.endpoints[0]!.connection.id,
+        f.agent.id,
+        f.userId,
+        { ...issueScope, gatewayId: null },
+      );
+      expect(revWithNullGateway).toBe(directRevision);
+      const revWithOtherGateway = await slackAuthorizationRevision(
+        db,
+        f.company.id,
+        f.endpoints[0]!.endpoint.id,
+        f.endpoints[0]!.connection.id,
+        f.agent.id,
+        f.userId,
+        { ...issueScope, gatewayId: randomUUID() },
+      );
+      expect(revWithOtherGateway).toBe(directRevision);
+      const baselineWithGateway = revWithGatewayUnscoped;
+
+      const revBeforeNullIssueBinding = await slackAuthorizationRevision(
+        db,
+        f.company.id,
+        f.endpoints[0]!.endpoint.id,
+        f.endpoints[0]!.connection.id,
+        f.agent.id,
+        f.userId,
+        { issueId: null, projectId: null },
+      );
+      const [otherIssueProfile] = await db
+        .insert(toolProfiles)
+        .values({
+          companyId: f.company.id,
+          profileKey: `issue-${randomUUID()}`,
+          name: "Other issue profile",
+          defaultAction: "allow",
+          status: "active",
+        })
+        .returning();
+      await db.insert(toolProfileBindings).values({
+        companyId: f.company.id,
+        profileId: otherIssueProfile!.id,
+        targetType: "issue",
+        targetId: randomUUID(),
+      });
+      const [otherProjectProfile] = await db
+        .insert(toolProfiles)
+        .values({
+          companyId: f.company.id,
+          profileKey: `project-${randomUUID()}`,
+          name: "Other project profile",
+          defaultAction: "allow",
+          status: "active",
+        })
+        .returning();
+      await db.insert(toolProfileBindings).values({
+        companyId: f.company.id,
+        profileId: otherProjectProfile!.id,
+        targetType: "project",
+        targetId: randomUUID(),
+      });
+      const revAfterNullIssueBinding = await slackAuthorizationRevision(
+        db,
+        f.company.id,
+        f.endpoints[0]!.endpoint.id,
+        f.endpoints[0]!.connection.id,
+        f.agent.id,
+        f.userId,
+        { issueId: null, projectId: null },
+      );
+      expect(revAfterNullIssueBinding).toBe(revBeforeNullIssueBinding);
+      const revAfterOtherIssueAndProject = await slackAuthorizationRevision(
+        db,
+        f.company.id,
+        f.endpoints[0]!.endpoint.id,
+        f.endpoints[0]!.connection.id,
+        f.agent.id,
+        f.userId,
+        issueScope,
+      );
+      expect(revAfterOtherIssueAndProject).toBe(baselineWithGateway);
+
+      let revBeforeOwnIssueBinding = baselineWithGateway;
+      if (f.issue.projectId) {
+        await db.insert(toolProfileBindings).values({
+          companyId: f.company.id,
+          profileId: otherProjectProfile!.id,
+          targetType: "project",
+          targetId: f.issue.projectId,
+        });
+        const revAfterOwnProjectBinding = await slackAuthorizationRevision(
+          db,
+          f.company.id,
+          f.endpoints[0]!.endpoint.id,
+          f.endpoints[0]!.connection.id,
+          f.agent.id,
+          f.userId,
+          issueScope,
+        );
+        expect(revAfterOwnProjectBinding).not.toBe(baselineWithGateway);
+        revBeforeOwnIssueBinding = revAfterOwnProjectBinding;
+      }
+      await db.insert(toolProfileBindings).values({
+        companyId: f.company.id,
+        profileId: otherIssueProfile!.id,
+        targetType: "issue",
+        targetId: f.issue.id,
+      });
+      const revAfterOwnIssueBinding = await slackAuthorizationRevision(
+        db,
+        f.company.id,
+        f.endpoints[0]!.endpoint.id,
+        f.endpoints[0]!.connection.id,
+        f.agent.id,
+        f.userId,
+        issueScope,
+      );
+      expect(revAfterOwnIssueBinding).not.toBe(revBeforeOwnIssueBinding);
+
+      const [otherAppProfile] = await db
+        .insert(toolProfiles)
+        .values({
+          companyId: f.company.id,
+          profileKey: `app:${otherConnId}`,
+          name: "Other app profile",
+          defaultAction: "deny",
+          status: "active",
+          metadata: { source: "app_gallery_finish", connectionId: otherConnId },
+        })
+        .returning();
+      await db.insert(toolProfileBindings).values({
+        companyId: f.company.id,
+        profileId: otherAppProfile!.id,
+        targetType: "agent",
+        targetId: f.agent.id,
+      });
+      const revOtherAppDeny = await slackAuthorizationRevision(
+        db,
+        f.company.id,
+        f.endpoints[0]!.endpoint.id,
+        f.endpoints[0]!.connection.id,
+        f.agent.id,
+        f.userId,
+        { issueId: f.issue.id, projectId: null },
+      );
+      await db
+        .update(toolProfiles)
+        .set({ defaultAction: "allow" })
+        .where(eq(toolProfiles.id, otherAppProfile!.id));
+      const revOtherAppAllow = await slackAuthorizationRevision(
+        db,
+        f.company.id,
+        f.endpoints[0]!.endpoint.id,
+        f.endpoints[0]!.connection.id,
+        f.agent.id,
+        f.userId,
+        { issueId: f.issue.id, projectId: null },
+      );
+      expect(revOtherAppAllow).not.toBe(revOtherAppDeny);
 
       await db
         .update(toolProfiles)
