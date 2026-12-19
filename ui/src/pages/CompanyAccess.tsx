@@ -202,7 +202,6 @@ export function CompanyAccess() {
         status: reassignmentIssueStatuses,
       }),
     enabled: !!selectedCompanyId && !!removingMember,
-    staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
 

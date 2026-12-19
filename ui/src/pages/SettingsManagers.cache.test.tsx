@@ -128,7 +128,7 @@ describe("Settings manager pages focus and revisit caching", () => {
       members: [{
         id: "member-1", companyId: "company-1", principalType: "user", principalId: "user-1",
         status: "active", membershipRole: "owner", createdAt: "2026-04-01T00:00:00.000Z",
-        updatedAt: "2026-04-01T00:00:00.000Z", grants: [], removal: { canArchive: false, reason: "owner" },
+        updatedAt: "2026-04-01T00:00:00.000Z", grants: [], removal: { canArchive: true, reason: null },
         user: { id: "user-1", email: "owner@example.com", name: "Owner", image: null },
       }],
       access: { currentUserRole: "owner", canManageMembers: true, canInviteUsers: true, canApproveJoinRequests: true },
@@ -229,6 +229,37 @@ describe("Settings manager pages focus and revisit caching", () => {
     expect(mocks.approveJoinRequest).toHaveBeenCalledWith("company-1", "jr-1");
     expect(mocks.listMembers).toHaveBeenCalledTimes(3);
     expect(mocks.listJoinRequests).toHaveBeenCalledTimes(3);
+    await act(async () => { root.unmount(); });
+  });
+
+  it("refetches CompanyAccess assignedIssues on dialog reopen within 30s but not on window focus", async () => {
+    mocks.listIssues
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id: "issue-1", identifier: "TASK-101", title: "Newly assigned task" }]);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = await mount(container, queryClient, <CompanyAccess />);
+
+    const findButton = (text: string) =>
+      Array.from(document.body.querySelectorAll("button")).find((btn) => btn.textContent?.trim() === text);
+
+    await act(async () => { findButton("Remove")!.click(); });
+    await flush();
+    expect(mocks.listIssues).toHaveBeenCalledTimes(1);
+    expect(document.body.textContent).toContain("0 open assigned tasks");
+
+    now += 120_000;
+    await triggerWindowFocus();
+    expect(mocks.listIssues).toHaveBeenCalledTimes(1);
+
+    await act(async () => { findButton("Cancel")!.click(); });
+    await flush();
+
+    now += 5_000;
+    await act(async () => { findButton("Remove")!.click(); });
+    await flush();
+    expect(mocks.listIssues).toHaveBeenCalledTimes(2);
+    expect(document.body.textContent).toContain("1 open assigned task");
+    expect(document.body.textContent).toContain("Newly assigned task");
     await act(async () => { root.unmount(); });
   });
 });
