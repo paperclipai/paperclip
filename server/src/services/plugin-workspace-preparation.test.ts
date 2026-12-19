@@ -2,7 +2,11 @@ import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { invokeWorkspaceProvider } from "./plugin-workspace-preparation.js";
-import { workspaceProviderCallFailure } from "./workspace-provider-failure.js";
+import {
+  findRetryableWorkspaceStorageSetupCode,
+  findWorkspaceProviderFailure,
+  workspaceProviderCallFailure,
+} from "./workspace-provider-failure.js";
 
 const pluginId = randomUUID();
 const projectId = randomUUID();
@@ -84,6 +88,28 @@ describe("invokeWorkspaceProvider polled prepare submit", () => {
 
     expect(fake.submits).toHaveLength(1);
     expect(workspaceProviderCallFailure(failure).kind).toBe("transport");
+  });
+});
+
+describe("invokeWorkspaceProvider polled prepare deadline", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("sends a prepare still pending at its deadline to the bounded setup retry", async () => {
+    vi.useFakeTimers();
+    const deadline = new Date(Date.now() + 3_000).toISOString();
+    const fake = workers(Array.from({ length: 10 }, () => () => ({ kind: "pending", deadline })));
+
+    const outcome = invokeWorkspaceProvider(fake.workers, request).catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    const failure = await outcome;
+
+    expect(findWorkspaceProviderFailure(failure)?.summary()).toEqual({ kind: "timeout", reason: "deadline_exceeded", retryable: true });
+    expect((failure as Error).message).toBe("Workspace storage operation expired; retry the same workspace");
+    expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: failure }))).toBe("workspace_storage_incomplete");
+    expect(fake.submits[0]?.phase).toBe("submit");
+    expect(fake.submits.slice(1).every(call => call.phase === "poll" && call.deadline === deadline)).toBe(true);
   });
 });
 

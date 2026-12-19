@@ -356,7 +356,9 @@ an active prepare.
 Core sends `phase: "poll"` with the same operation identity and the deadline
 from the receipt. The provider returns the same receipt while work is pending
 and the usual scoped `prepared` result after success. Core rejects late results
-and stops polling when the deadline expires. Each submission and poll has a
+and stops polling when the deadline expires. Core treats that expiry like a
+timed-out call: the outcome is unknown, so a run that has not started provider
+work retries the same workspace and operation identity. Each submission and poll has a
 short transport bound independent of the operation deadline. A provider can
 keep reporting pending while it restores recovery snapshots, under the same
 deadline.
