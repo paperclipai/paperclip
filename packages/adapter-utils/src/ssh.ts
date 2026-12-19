@@ -18,6 +18,7 @@ import {
   readSanitizedOriginRemoteUrl,
   resetLocalGitIndexToHead,
 } from "./git-workspace-sync.js";
+import { resolveSshWorkspaceSyncExcludes, tarExcludePattern } from "./exclude-patterns.js";
 import type { RunProcessResult } from "./server-utils.js";
 import type { DirectorySnapshot } from "./workspace-restore-merge.js";
 
@@ -479,7 +480,7 @@ export async function createSshAuthArgs(
 }
 
 function tarExcludeArgs(exclude: string[] | undefined): string[] {
-  const combined = ["._*", ...(exclude ?? [])];
+  const combined = ["._*", ...(exclude ?? []).map(tarExcludePattern)];
   return combined.flatMap((entry) => ["--exclude", entry]);
 }
 
@@ -510,7 +511,7 @@ async function estimateLocalDirSize(input: {
   exclude?: string[];
   followSymlinks?: boolean;
 }): Promise<number> {
-  const regexes = ["._*", ...(input.exclude ?? [])].map(tarPatternToRegExp);
+  const regexes = ["._*", ...(input.exclude ?? []).map(tarExcludePattern)].map(tarPatternToRegExp);
   const isExcluded = (relPath: string, base: string) =>
     regexes.some((regex) => regex.test(relPath) || regex.test(base));
 
@@ -2050,6 +2051,7 @@ export async function prepareWorkspaceForSshExecution(input: {
   workspaceExclude?: string[];
 }): Promise<{ gitBacked: boolean; repositories?: string[]; excludedPaths?: string[] }> {
   const remoteDir = input.remoteDir ?? input.spec.remoteCwd;
+  const syncExcludes = resolveSshWorkspaceSyncExcludes(input);
   const gitSnapshot = input.workspaceFileMode === "all" ? null : await readLocalGitWorkspaceSnapshot(input.localDir);
   const excludedPaths = await listProjectRepositoryStagingPaths(input.localDir);
   const excludedResult = excludedPaths.length > 0 ? { excludedPaths } : {};
@@ -2061,7 +2063,7 @@ export async function prepareWorkspaceForSshExecution(input: {
       localDir: input.localDir,
       remoteDir,
       snapshot: gitSnapshot,
-      exclude: repositories.length > 0 ? [PROJECT_REPOSITORIES_DIR] : excludedPaths,
+      exclude: [...(repositories.length > 0 ? [PROJECT_REPOSITORIES_DIR] : excludedPaths), ...syncExcludes.workspace],
       onProgress: input.onProgress,
       progressLabel: "workspace",
     });
@@ -2077,6 +2079,7 @@ export async function prepareWorkspaceForSshExecution(input: {
         localDir,
         remoteDir: path.posix.join(remoteDir, relative),
         snapshot,
+        exclude: syncExcludes.repository(relative),
         onProgress: input.onProgress,
         progressLabel: relative,
       });
@@ -2093,7 +2096,7 @@ export async function prepareWorkspaceForSshExecution(input: {
     spec: input.spec,
     localDir: input.localDir,
     remoteDir,
-    exclude: [".paperclip-runtime", ...excludedPaths, ...(input.workspaceFileMode === "all" ? input.workspaceExclude ?? [] : [])],
+    exclude: [".paperclip-runtime", ...excludedPaths, ...syncExcludes.workspace],
     onProgress: input.onProgress,
     progressLabel: "workspace",
   });
