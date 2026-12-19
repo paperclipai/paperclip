@@ -16,6 +16,7 @@ import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER } from "@paperclipai/adapter-cla
 import { isAiAuthenticationFailure } from "./ai-auth-failure.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { authorizationService } from "./authorization.js";
+import { hasSavedRunInput } from "./task-saved-input.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-wait.js";
 import { isRestoreHoldCandidateRecoveryAction, restoreHoldCandidateSql } from "./execution-blocker.js";
 import { NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
@@ -218,6 +219,7 @@ export async function loadLatestInterruptionRuns(
       issueId: requestedIssueId,
       id: selectedRunId,
       status: selectedRunStatus,
+      hasSavedInput: hasSavedRunInput(requestedIssueId),
       createdAt: heartbeatRuns.createdAt,
       finishedAt: heartbeatRuns.finishedAt,
       agentId: heartbeatRuns.agentId,

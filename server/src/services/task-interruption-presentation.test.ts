@@ -268,7 +268,7 @@ it("shows a pending native same-run resume instead of a competing Retry", () => 
 it("explains a persisted Retry wait without exposing the saved payload", () => {
   const failed = { ...run, errorCode: "native_provider_terminal_failed", resultJson: null };
   const wait = { id: "retry", requestedAt: new Date(), sourceRunId: failed.id,
-    executionWaitReason: "workspace_repair_required" };
+    executionWaitReason: "workspace_repair_required", hasSavedInput: true };
   const presentation = projectTaskInterruption(issue, { run: failed, agent, wait, paused: false, approval: false });
   expect(presentation).toMatchObject({ state: "failed", canRetry: true,
     retryWait: { reason: "workspace_repair_required", message: "Retry is waiting for Paperclip to recover the saved files. Your message is saved." } });
