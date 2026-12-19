@@ -33,7 +33,7 @@ import {
 
 import { logger } from "../../../middleware/logger.js";
 
-import { publicationTransportOrderKey, publicationPrecedes } from "./order.js";
+import { publicationTransportOrderKey, earlierPublicationBlocksLater } from "./order.js";
 import type { createChatPublicationWorker } from "./worker.js";
 type PublicationQueueOptions = {
   PUBLICATION_ENDPOINT_CONCURRENCY: number;
@@ -188,13 +188,7 @@ export function createChatPublicationQueue(db: Db, options: PublicationQueueOpti
                 earlierPublication.conversationId,
                 chatPublications.conversationId,
               ),
-              publicationPrecedes(earlierPublication, chatPublications),
-              inArray(earlierPublication.state, [
-                "pending",
-                "retry",
-                "streaming",
-                "delivery_unknown",
-              ]),
+              earlierPublicationBlocksLater(earlierPublication, chatPublications),
             ),
           ),
       ),
