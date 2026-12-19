@@ -7,7 +7,9 @@ import { CLIENT_ASSERTION_TYPE } from "./client-credentials.js";
 import {
   classifyOAuthProviderContentType,
   classifyOAuthProviderResponseBody,
+  oauthDcrResponseInvalidDiagnostics,
   recordOAuthProviderFailure,
+  type OAuthProviderResponseContentType,
 } from "./provider-failure-diagnostics.js";
 import { markMcpHttpResponseFailure } from "../../mcp-connection-failure.js";
 
@@ -25,6 +27,37 @@ function invalidOAuthDcrResponse(field: string, reason: string): HttpError {
       reason,
     },
   );
+}
+
+/**
+ * Attach allowlisted Sentry diagnostics to a successful registration response
+ * that Paperclip cannot use. The thrown error and its HTTP answer are unchanged;
+ * only the failing field, reason and auth-method labels are recorded.
+ */
+function recordOAuthDcrResponseInvalid(
+  error: unknown,
+  input: {
+    httpStatus: number;
+    requestedAuthMethod: unknown;
+    registeredAuthMethod: unknown;
+    responseContentType: OAuthProviderResponseContentType;
+  },
+): unknown {
+  if (!(error instanceof HttpError)) return error;
+  const details = asRecord(error.details);
+  if (details.code !== "oauth_dcr_response_invalid") return error;
+  return recordOAuthProviderFailure(error, {
+    operation: "dynamic_client_registration",
+    httpStatus: input.httpStatus,
+    providerError: null,
+    responseContentType: input.responseContentType,
+    dcrResponseInvalid: oauthDcrResponseInvalidDiagnostics({
+      field: details.field,
+      reason: details.reason,
+      requestedAuthMethod: input.requestedAuthMethod,
+      registeredAuthMethod: input.registeredAuthMethod,
+    }),
+  });
 }
 
 function parseOAuthDcrJson(text: string): unknown {
@@ -243,80 +276,89 @@ export function createOAuthClientProtocol({ fetchRemoteHttpUrl, assertOAuthEndpo
       });
       throw markMcpHttpResponseFailure(response, error);
     }
-    const clientId = parseOAuthDcrString(record, "client_id", {
-      required: true,
-      maxLength: MAX_OAUTH_DCR_CLIENT_ID_LENGTH,
-    })!;
-    const clientSecret = parseOAuthDcrString(record, "client_secret", {
-      required: tokenEndpointAuthMethod !== "none",
-      maxLength: MAX_OAUTH_DCR_CLIENT_SECRET_LENGTH,
-    });
-    // Some authorization servers add provider-owned metadata to the registered
-    // client. Paperclip still uses only the exact redirect, grant and response
-    // types it requested, so accept bounded supersets while requiring every
-    // requested value to remain present. Hugging Face, for example, adds the
-    // device-code grant to an otherwise valid authorization-code registration.
-    assertOAuthDcrArray(
-      record,
-      "redirect_uris",
-      requestedMetadata.redirect_uris,
-      { allowAdditional: true },
-    );
-    // RFC 7591 registration responses do not consistently echo every accepted
-    // request field. Supabase, for example, returns only the client material and
-    // redirect URIs. Redirect binding remains mandatory; omitted grant/response
-    // metadata inherits the values Paperclip requested. Additional provider-owned
-    // values do not widen Paperclip's behavior because they are never persisted as
-    // a flow choice or sent in authorization/token requests.
-    assertOAuthDcrArray(record, "grant_types", requestedMetadata.grant_types, {
-      allowAdditional: true,
-      allowOmitted: true,
-    });
-    assertOAuthDcrArray(
-      record,
-      "response_types",
-      requestedMetadata.response_types,
-      {
+    try {
+      const clientId = parseOAuthDcrString(record, "client_id", {
+        required: true,
+        maxLength: MAX_OAUTH_DCR_CLIENT_ID_LENGTH,
+      })!;
+      const clientSecret = parseOAuthDcrString(record, "client_secret", {
+        required: tokenEndpointAuthMethod !== "none",
+        maxLength: MAX_OAUTH_DCR_CLIENT_SECRET_LENGTH,
+      });
+      // Some authorization servers add provider-owned metadata to the registered
+      // client. Paperclip still uses only the exact redirect, grant and response
+      // types it requested, so accept bounded supersets while requiring every
+      // requested value to remain present. Hugging Face, for example, adds the
+      // device-code grant to an otherwise valid authorization-code registration.
+      assertOAuthDcrArray(
+        record,
+        "redirect_uris",
+        requestedMetadata.redirect_uris,
+        { allowAdditional: true },
+      );
+      // RFC 7591 registration responses do not consistently echo every accepted
+      // request field. Supabase, for example, returns only the client material and
+      // redirect URIs. Redirect binding remains mandatory; omitted grant/response
+      // metadata inherits the values Paperclip requested. Additional provider-owned
+      // values do not widen Paperclip's behavior because they are never persisted as
+      // a flow choice or sent in authorization/token requests.
+      assertOAuthDcrArray(record, "grant_types", requestedMetadata.grant_types, {
         allowAdditional: true,
         allowOmitted: true,
-      },
-    );
-    if (
-      record.token_endpoint_auth_method !== undefined &&
-      record.token_endpoint_auth_method !==
-        requestedMetadata.token_endpoint_auth_method
-    ) {
-      throw invalidOAuthDcrResponse(
-        "token_endpoint_auth_method",
-        "registered_value_mismatch",
+      });
+      assertOAuthDcrArray(
+        record,
+        "response_types",
+        requestedMetadata.response_types,
+        {
+          allowAdditional: true,
+          allowOmitted: true,
+        },
       );
-    }
-    const clientIdIssuedAt = parseOAuthDcrTimestamp(
-      record,
-      "client_id_issued_at",
-    );
-    const returnedClientSecretExpiresAt = parseOAuthDcrTimestamp(
-      record,
-      "client_secret_expires_at",
-    );
-    // A few public-client registrars (including Mixpanel) return the RFC 7591
-    // `0` sentinel even though they issued no secret. It carries no credential
-    // lifetime in that case, so normalize it away. A positive expiry without a
-    // secret is still contradictory and remains a hard failure.
-    if (
-      returnedClientSecretExpiresAt !== null &&
-      returnedClientSecretExpiresAt > 0 &&
-      clientSecret === null
-    ) {
-      throw invalidOAuthDcrResponse(
+      if (
+        record.token_endpoint_auth_method !== undefined &&
+        record.token_endpoint_auth_method !==
+          requestedMetadata.token_endpoint_auth_method
+      ) {
+        throw invalidOAuthDcrResponse(
+          "token_endpoint_auth_method",
+          "registered_value_mismatch",
+        );
+      }
+      const clientIdIssuedAt = parseOAuthDcrTimestamp(
+        record,
+        "client_id_issued_at",
+      );
+      const returnedClientSecretExpiresAt = parseOAuthDcrTimestamp(
+        record,
         "client_secret_expires_at",
-        "client_secret_missing",
       );
+      // A few public-client registrars (including Mixpanel) return the RFC 7591
+      // `0` sentinel even though they issued no secret. It carries no credential
+      // lifetime in that case, so normalize it away. A positive expiry without a
+      // secret is still contradictory and remains a hard failure.
+      if (
+        returnedClientSecretExpiresAt !== null &&
+        returnedClientSecretExpiresAt > 0 &&
+        clientSecret === null
+      ) {
+        throw invalidOAuthDcrResponse(
+          "client_secret_expires_at",
+          "client_secret_missing",
+        );
+      }
+      const clientSecretExpiresAt = clientSecret
+        ? returnedClientSecretExpiresAt
+        : null;
+      return { clientId, clientSecret, tokenEndpointAuthMethod, clientIdIssuedAt, clientSecretExpiresAt };
+    } catch (error) {
+      throw recordOAuthDcrResponseInvalid(error, {
+        httpStatus: response.status,
+        requestedAuthMethod: requestedMetadata.token_endpoint_auth_method,
+        registeredAuthMethod: record.token_endpoint_auth_method,
+        responseContentType: classifyOAuthProviderContentType(response.headers.get("content-type")),
+      });
     }
-    const clientSecretExpiresAt = clientSecret
-      ? returnedClientSecretExpiresAt
-      : null;
-    return { clientId, clientSecret, tokenEndpointAuthMethod, clientIdIssuedAt, clientSecretExpiresAt };
   }
 
   async function exchangeOAuthToken(input: {

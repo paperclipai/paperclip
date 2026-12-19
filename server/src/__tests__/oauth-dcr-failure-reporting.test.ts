@@ -195,13 +195,108 @@ describe("OAuth dynamic client registration failure reporting", () => {
     expect(JSON.stringify(diagnostics)).not.toContain(PROVIDER_CANARY);
   });
 
-  it("still reports a successful response with unusable client metadata", async () => {
+  it("still reports a successful response with unusable client metadata and records which field failed", async () => {
     const res = await request(createApp(201, { redirect_uris: [] })).post("/register");
 
     expect(res.status).toBe(502);
     expect(res.body).toMatchObject({ code: "oauth_dcr_response_invalid" });
     expect(captureExceptionMock).toHaveBeenCalledTimes(1);
-    expect(oauthProviderFailureDiagnosticsFor(captureExceptionMock.mock.calls[0]![0])).toBeNull();
+    expect(oauthProviderFailureDiagnosticsFor(captureExceptionMock.mock.calls[0]![0])).toEqual({
+      operation: "dynamic_client_registration",
+      httpStatus: 201,
+      providerError: null,
+      responseContentType: "json",
+      dcrResponseInvalid: {
+        field: "client_id",
+        reason: "missing",
+        requestedAuthMethod: "none",
+        registeredAuthMethod: "omitted",
+      },
+    });
+  });
+
+  it.each([
+    [
+      "a confidential method registered in place of the requested public client",
+      ["client_secret_post", "none"],
+      {
+        client_id: "confidential-client",
+        client_secret: PROVIDER_CANARY,
+        token_endpoint_auth_method: "client_secret_post",
+        redirect_uris: ["https://paperclip.example.test/api/tools/oauth/callback"],
+      },
+      { field: "token_endpoint_auth_method", reason: "registered_value_mismatch", requestedAuthMethod: "none", registeredAuthMethod: "client_secret_post" },
+    ],
+    [
+      "a public client registered in place of the requested confidential method",
+      ["client_secret_basic", "client_secret_post"],
+      {
+        client_id: "public-client",
+        token_endpoint_auth_method: "none",
+        redirect_uris: ["https://paperclip.example.test/api/tools/oauth/callback"],
+      },
+      { field: "client_secret", reason: "missing", requestedAuthMethod: "client_secret_basic", registeredAuthMethod: "none" },
+    ],
+    [
+      "a provider-specific registered method",
+      ["none"],
+      {
+        client_id: "public-client",
+        token_endpoint_auth_method: PROVIDER_CANARY,
+        redirect_uris: ["https://paperclip.example.test/api/tools/oauth/callback"],
+      },
+      { field: "token_endpoint_auth_method", reason: "registered_value_mismatch", requestedAuthMethod: "none", registeredAuthMethod: "other" },
+    ],
+    [
+      "a different redirect URI",
+      ["none"],
+      {
+        client_id: "public-client",
+        token_endpoint_auth_method: "none",
+        redirect_uris: [`https://${PROVIDER_CANARY}.example.test/callback`],
+      },
+      { field: "redirect_uris", reason: "registered_value_mismatch", requestedAuthMethod: "none", registeredAuthMethod: "none" },
+    ],
+  ])("records only allowlisted labels for %s", async (_label, supported, body, dcrResponseInvalid) => {
+    const res = await request(createApp(201, body, supported)).post("/register");
+
+    expect(res.status).toBe(502);
+    expect(res.body).toMatchObject({
+      code: "oauth_dcr_response_invalid",
+      details: { field: dcrResponseInvalid.field, reason: dcrResponseInvalid.reason },
+    });
+    expect(captureExceptionMock).toHaveBeenCalledTimes(1);
+    const diagnostics = oauthProviderFailureDiagnosticsFor(captureExceptionMock.mock.calls[0]![0]);
+    expect(diagnostics).toEqual({
+      operation: "dynamic_client_registration",
+      httpStatus: 201,
+      providerError: null,
+      responseContentType: "json",
+      dcrResponseInvalid,
+    });
+    expect(JSON.stringify(diagnostics)).not.toContain(PROVIDER_CANARY);
+  });
+
+  it("keeps the connector label on an unusable registration response", async () => {
+    const error = recordOAuthProviderFailure(new Error("unusable registration"), {
+      operation: "dynamic_client_registration",
+      httpStatus: 201,
+      providerError: null,
+      responseContentType: "json",
+      dcrResponseInvalid: {
+        field: "token_endpoint_auth_method",
+        reason: "registered_value_mismatch",
+        requestedAuthMethod: "none",
+        registeredAuthMethod: "client_secret_post",
+      },
+    });
+
+    addOAuthProviderFailureConnector(error, "custom");
+
+    expect(oauthProviderFailureDiagnosticsFor(error)).toMatchObject({
+      connector: "custom",
+      dcrResponseInvalid: { field: "token_endpoint_auth_method", registeredAuthMethod: "client_secret_post" },
+    });
   });
 });
 
