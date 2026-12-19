@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { QUALIFIED_ACPX_PROFILES } from "../drivers/acpx/qualified-profiles.js";
 import { codexSemanticToolSpecs } from "../drivers/codex/codex-app-server-driver.js";
 import * as durableControlPlane from "../control-plane/durable-prp-control-plane.js";
@@ -36,6 +36,7 @@ async function withUnprovableLiveness<T>(run: (unprove: () => void) => Promise<T
       }) as typeof core.queueCommand;
       return core;
     } as unknown as typeof OriginalCore);
+  onTestFinished(() => coreSpy.mockRestore());
   try {
     return await run(() => { unproven = true; });
   } finally {
