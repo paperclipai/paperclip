@@ -1424,13 +1424,15 @@ async function waitForTool(call: RunnerToolCall, internal = false): Promise<unkn
       const pending = tools.get(callId);
       if (!pending || !tools.delete(callId)) return;
       pending.cleanup();
-      if (turnId === activeTurnId) {
-        if (abortedTools.size >= MAX_PENDING_TOOLS) {
-          const oldest = abortedTools.keys().next().value;
-          if (oldest !== undefined) abortedTools.delete(oldest);
-        }
-        abortedTools.set(callId, activeTurnId);
+      // Always record an aborted call so a late tool.resolve can be absorbed
+      // even when the abort fires once the turn has already ended. The record
+      // is keyed by the call's own turn, so the currently active turn does not
+      // matter.
+      if (abortedTools.size >= MAX_PENDING_TOOLS) {
+        const oldest = abortedTools.keys().next().value;
+        if (oldest !== undefined) abortedTools.delete(oldest);
       }
+      abortedTools.set(callId, activeTurnId);
       reject(new Error("ACPX tool call was cancelled"));
     };
     call.signal.addEventListener("abort", abort, { once: true });
@@ -1592,6 +1594,16 @@ function rejectTurnWaiters(terminalTurnId: string, message: string): void {
     if (pending.turnId !== terminalTurnId || !tools.delete(callId)) continue;
     pending.cleanup();
     pending.reject(new Error(message));
+    // A tool still pending when its turn ends can never deliver its result to
+    // the provider again. Record it like an aborted call so the late
+    // tool.resolve that arrives while the terminal event is still in flight is
+    // absorbed instead of being rejected as a retired provider tool call
+    // (which fails the run closed with native_provider_terminal_failed).
+    if (abortedTools.size >= MAX_PENDING_TOOLS) {
+      const oldest = abortedTools.keys().next().value;
+      if (oldest !== undefined) abortedTools.delete(oldest);
+    }
+    abortedTools.set(callId, terminalTurnId);
   }
   // Aborted tool records are intentionally kept across turns: a late tool.resolve
   // for an aborted call is absorbed by the tool.resolve handler instead of being
