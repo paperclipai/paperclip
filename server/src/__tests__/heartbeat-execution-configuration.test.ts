@@ -615,7 +615,10 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     const restoring = await configuration(f, config, { skillVersions: {}, skillSelectionSnapshot: true }, "paperclip_runner", false, "shared_workspace", environment as Environment);
     expect(await restoring.prepare()).toMatchObject({ prepared: true, runtimeSkillEntries: [] });
     const fresh = await configuration(f, config, {}, "paperclip_runner", false, "shared_workspace", environment as Environment);
-    await expect(fresh.prepare()).rejects.toThrow("Environment skill is unavailable");
+    await expect(fresh.prepare()).rejects.toMatchObject({
+      name: "ConfigurationIncompleteFailure", code: "configuration_incomplete",
+      resultJson: { configurationIncomplete: { reason: "skill_unavailable", actionUrl: "/skills" } },
+    });
     await expect(environmentSkillConfig(db, f.companyId, environment, config)).rejects.toThrow(/pinned Git commit/);
   });
 
