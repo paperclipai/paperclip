@@ -140,6 +140,18 @@ DATABASE_URL=postgres://postgres.[PROJECT-REF]:[PASSWORD]@...5432/postgres \
 
 See [Supabase pricing](https://supabase.com/pricing) for current details.
 
+## Timestamps and time zones
+
+Every timestamp Paperclip stores is an absolute UTC instant:
+
+- Schema columns use `timestamp(..., { withTimezone: true })` (`timestamptz`), never a naive `timestamp`. A naive column silently drops the offset and makes the stored value depend on the writer's zone.
+- Values are written from JavaScript `Date` objects or ISO-8601 strings with a `Z`/offset suffix. Never write a zone-less wall-clock string such as `2026-12-02 01:00:00`.
+- Every Paperclip database session runs with `timezone=UTC`, whatever the server, database, or role default is. `packages/db/src/client.ts` sends it as a connection startup parameter, and embedded clusters start PostgreSQL with `-c timezone=UTC`. This keeps session-scoped SQL deterministic: `current_date`, `date_trunc(...)`, `now()::date`, and an unqualified `to_char(timestamptz, ...)` all speak UTC.
+- The API returns timestamps as ISO-8601 UTC strings. Render them in the viewer's zone in the client; do not convert at write time or in the database session.
+- When a query has to emit timestamp text, add `AT TIME ZONE 'UTC'` explicitly. An unqualified `to_char(...)` uses the session zone, which is why the pin above exists.
+
+A host or container configured for a local zone (for example `TZ=Asia/Shanghai`) does not change stored values: `new Date()` is absolute and Paperclip serializes it as UTC. It can still make hand-written SQL and ad-hoc `psql` sessions misleading if they rely on session-local functions, so check `SHOW timezone` before diagnosing a timestamp and expect `UTC`.
+
 ## Client tuning (optional)
 
 All of these are optional; when unset, the driver defaults apply and behavior is unchanged — typical self-hosted setups need none of them:
