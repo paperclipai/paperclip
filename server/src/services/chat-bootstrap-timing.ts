@@ -1,11 +1,5 @@
 import { SpanStatusCode, trace, type Span } from "@opentelemetry/api";
 
-// Closed, content-free observability dimensions for chat bootstrap endpoints.
-// OTel remains a strict no-op when OTEL_EXPORTER_OTLP_ENDPOINT is unset (even
-// if another library registers a global tracer provider). Server-Timing stays
-// compact (short metric names, top-level phases only) so browser captures do
-// not truncate the header while OTel child spans capture fine-grained detail.
-
 export type ChatBootstrapPhase =
   | "company"
   | "resolve"
@@ -56,7 +50,7 @@ function setClosedAttributes(
     try {
       span.setAttribute(key, value);
     } catch {
-      // Observability must never disrupt request handling.
+      void 0;
     }
   }
 }
@@ -77,7 +71,7 @@ function runWithOptionalSpan<T>(
         try {
           span?.setStatus({ code: SpanStatusCode.ERROR });
         } catch {
-          // Preserve the original error if status recording fails.
+          void 0;
         }
         throw error;
       })
@@ -85,7 +79,7 @@ function runWithOptionalSpan<T>(
         try {
           span?.end();
         } catch {
-          // Never mask the request outcome on span teardown failure.
+          void 0;
         }
       });
     return operation;
@@ -110,7 +104,7 @@ function runWithOptionalSpan<T>(
       );
     void Promise.resolve(traced).catch(() => undefined);
   } catch {
-    // Fail open if tracer lookup or span creation throws.
+    void 0;
   }
   return operation ?? invoke(undefined);
 }

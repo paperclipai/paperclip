@@ -294,9 +294,6 @@ export async function getConversationByAgentRefWithReadState(
   let projectedIssue: ProjectedConversationIssue | undefined;
   if (includeIssueProjections) {
     const { claimTokenHash: _claimTokenHash, ...publicIssue } = row.issue;
-    // External chat threads (Slack/Teams/Telegram/Speko) do not acquire Agent Chat
-    // identities (`conversation_agent_id IS NOT NULL`), so externalConversationState
-    // is always null here without planning the 10-subquery external-thread projection.
     projectedIssue = {
       ...publicIssue,
       claimTokenHash: null,

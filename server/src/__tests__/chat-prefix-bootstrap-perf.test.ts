@@ -157,7 +157,6 @@ describeEmbeddedPostgres("chat prefix bootstrap performance & Server-Timing", ()
     await ctx.db.execute("ANALYZE" as never);
 
     const server = app(f.actor);
-    // Warmup
     await request(server)
       .get(`/api/companies/by-prefix/${companyRow!.issue_prefix}/chats/codie/bootstrap`)
       .expect(200);
@@ -177,19 +176,16 @@ describeEmbeddedPostgres("chat prefix bootstrap performance & Server-Timing", ()
     const totalMs = +(performance.now() - t0).toFixed(2);
     client.options.debug = prevDebug;
 
-    // 1. Exact parity with GET /api/issues/:id/chat-bootstrap
     const singleBootstrap = await request(server)
       .get(`/api/issues/${conversationId}/chat-bootstrap`)
       .expect(200);
     expect(res.body.bootstrap).toEqual(singleBootstrap.body);
 
-    // 2. Redaction and restricted agent shape
     expect(res.body.agent.adapterConfig).toEqual({});
     expect(res.body.agent.runtimeConfig).toEqual({});
     expect(JSON.stringify(res.body)).not.toContain("must-not-leak");
     expect(JSON.stringify(res.body)).not.toContain("must-not-leak-runtime");
 
-    // 3. Compact Server-Timing header on both prefix bootstrap and single-issue bootstrap
     const prefixTiming = res.headers["server-timing"] ?? "";
     expect(prefixTiming).toMatch(/^paperclip_chat_boot;dur=\d+\.\d+, /);
     expect(prefixTiming).toContain("cb_company;dur=");
@@ -199,7 +195,6 @@ describeEmbeddedPostgres("chat prefix bootstrap performance & Server-Timing", ()
     expect(prefixTiming).toContain("cb_activity;dur=");
     expect(prefixTiming).toContain("cb_runs;dur=");
     expect(prefixTiming.length).toBeLessThan(320);
-    // No raw identifiers or prefixes leaked in Server-Timing
     expect(prefixTiming).not.toContain(companyRow!.issue_prefix);
     expect(prefixTiming).not.toContain("codie");
     expect(prefixTiming).not.toContain(conversationId);
@@ -209,34 +204,27 @@ describeEmbeddedPostgres("chat prefix bootstrap performance & Server-Timing", ()
     expect(singleTiming).toContain("cb_comments;dur=");
     expect(singleTiming.length).toBeLessThan(320);
 
-    // 4. SQL hygiene & query-count regression guards:
-    // - No redundant re-SELECT of `issues` by id (resolved once in conversation lookup)
     const redundantIssueSelects = queries.filter((q) => /\bfrom "issues"\s+where "issues"\."id"\s*=/i.test(q.sql));
     expect(redundantIssueSelects).toHaveLength(0);
 
-    // - Restricted agent lookup never selects adapter_config or runtime_config columns
     const agentSelects = queries.filter((q) => /\bfrom "agents"\s+where "agents"\."id"\s*=/i.test(q.sql));
     expect(agentSelects).toHaveLength(1);
     expect(agentSelects[0]!.sql).not.toMatch(/"adapter_config"/i);
     expect(agentSelects[0]!.sql).not.toMatch(/"runtime_config"/i);
 
-    // - Genuine human user comments skip separate auth_users lookup and derived-attribution run scan
     const standaloneUserLookups = queries.filter((q) => /^select "id" from "user" where/i.test(q.sql.trim()));
     expect(standaloneUserLookups).toHaveLength(0);
     const derivedAttrScans = queries.filter((q) => /matched_attr\.target_issue_id/i.test(q.sql));
     expect(derivedAttrScans).toHaveLength(0);
 
-    // - Activity actor names are joined in one query (no follow-up agents/users actor-name queries)
     const actorNameAgentLookups = queries.filter((q) => /^select "id", "company_id", "name" from "agents"/i.test(q.sql.trim()));
     expect(actorNameAgentLookups).toHaveLength(0);
     const actorNameUserLookups = queries.filter((q) => /^select "id", "name" from "user"/i.test(q.sql.trim()));
     expect(actorNameUserLookups).toHaveLength(0);
 
-    // - Input facts query uses min_created_at_iso floor
     const inputFactsQueries = queries.filter((q) => /min_created_at_iso/i.test(q.sql));
     expect(inputFactsQueries).toHaveLength(1);
 
-    // - Total SQL count stays bounded (was 26+ before optimization, now <= 21)
     expect(queries.length).toBeLessThanOrEqual(21);
 
     process.stdout.write(
