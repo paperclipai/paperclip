@@ -4,6 +4,7 @@ import { directAppDisplayName, pickMcpIcon, sanitizeMcpIconSrc, type McpIcon, ty
 import { toolsApi } from "@/api/tools";
 import { queryKeys } from "@/lib/queryKeys";
 import { useResolvedTheme } from "@/context/ThemeContext";
+import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 import { cn } from "@/lib/utils";
 
 type IconComponent = ComponentType<SVGProps<SVGSVGElement>>;
@@ -92,10 +93,11 @@ const ProviderToolIconsContext = createContext<ProviderToolIconLookup>(NO_ICONS)
  * every tool row in the chat finds its icon without a request of its own.
  */
 export function ProviderToolIconsProvider({ companyId, children }: { companyId: string | null | undefined; children: ReactNode }) {
+  const chatChromeReady = useChatInitialLoadSettled();
   const query = useQuery({
     queryKey: queryKeys.tools.providerIcons(companyId ?? ""),
     queryFn: () => toolsApi.listProviderToolIcons(companyId!),
-    enabled: Boolean(companyId),
+    enabled: Boolean(companyId) && chatChromeReady,
     staleTime: 10 * 60_000,
     refetchOnWindowFocus: false,
   });

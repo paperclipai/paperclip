@@ -44,6 +44,7 @@ import {
 } from "../lib/project-order";
 import type { Project } from "@paperclipai/shared";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 
 type ProjectSidebarSlot = ReturnType<typeof usePluginSlots>["slots"][number];
 
@@ -241,10 +242,11 @@ export function SidebarProjects() {
   const { isMobile, setSidebarOpen } = useSidebar();
   const fineReorderPointer = useFineReorderPointer();
   const location = useLocation();
+  const chatChromeReady = useChatInitialLoadSettled();
 
   const { data: projects } = useQuery({
     ...companyProjectsQuery(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
+    enabled: !!selectedCompanyId && chatChromeReady,
   });
   const membershipsQuery = useResourceMemberships(selectedCompanyId);
   const membershipMutation = useResourceMembershipMutation(selectedCompanyId);

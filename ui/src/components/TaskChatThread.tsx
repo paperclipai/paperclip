@@ -16,6 +16,7 @@ import {
   recordIssueDetailReadiness,
   useScheduleIssueDetailContentPaint,
 } from "@/lib/issue-detail-performance";
+import { markAgentChatPainted } from "@/hooks/useChatInitialLoadSettled";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { workspaceRestoreMarkerDetail } from "@/lib/workspace-restore-marker";
 import { credentialAccessNotice } from "@/lib/credential-access-notice";
@@ -426,6 +427,7 @@ function resolvedWithoutUserFacingResponse(value: unknown): boolean {
 
 export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   conversationMode?: boolean;
+  secondaryQueriesReady?: boolean;
   creationActivity?: ActivityEvent[];
   createdTasks?: Issue[];
   compactHistory?: boolean;
@@ -686,7 +688,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       ? effectiveComposerAssignee.slice("agent:".length) || null
       : null;
   const effectiveGoalAgent = effectiveGoalAgentId ? agentMap?.get(effectiveGoalAgentId) ?? null : null;
-  const runnerGoal = useRunnerGoalControl(issueId, effectiveGoalAgentId, effectiveGoalAgent);
+  const runnerGoal = useRunnerGoalControl(
+    issueId,
+    effectiveGoalAgentId,
+    effectiveGoalAgent,
+    props.secondaryQueriesReady ?? true,
+  );
 
   useEffect(() => {
     setPendingComposerAssignee(null);
@@ -3429,13 +3436,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // latest viewport substantially. Compact opens hydrate only their bounded
   // recent window, but its saved cards and latest turn must arrive together so
   // the first readable frame already has its final structure.
-  const chatMetadataPending = Boolean(issueId && conversationMode && (
-    (pendingQuestions.enabled && pendingQuestions.isPending) ||
-    (decisionReceipts.enabled && decisionReceipts.isPending) ||
-    (taskHandoffs.enabled && taskHandoffs.isPending)
-  ));
+  // Coordinator projections (pending questions, decision receipts, task handoffs)
+  // are fetched outside the early chat bootstrap and render incrementally when
+  // they arrive, so they must not hold the initial conversation + composer
+  // reveal behind the loading shell.
   const coreHistoryPending = initialHistoryPending || planLoading || transcriptHistoryPending;
-  const savedHistoryPending = initialHistoryPending || planLoading || chatMetadataPending;
+  const savedHistoryPending = initialHistoryPending || planLoading;
   const historyPending = savedHistoryPending || transcriptHistoryPending;
   useEffect(() => {
     recordIssueDetailReadiness({ plan: !planLoading, transcripts: !transcriptHistoryPending, history: !historyPending });
@@ -3457,10 +3463,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     !comments.some(comment => comment.id === scrollCommentId) && expiredScrollWaitKey !== scrollWaitKey);
   const readyForImmediateReveal = Boolean(
     preferImmediateReveal &&
-    !coreHistoryPending &&
+    (conversationMode ? !savedHistoryPending : !coreHistoryPending) &&
     !scrollTargetPending &&
     !scrollNavigation.hash &&
-    document.fonts?.status !== "loading",
+    (conversationMode || document.fonts?.status !== "loading"),
   );
   const [revealedHistoryKey, setRevealedHistoryKey] = useState<string | null | undefined>(() =>
     readyForImmediateReveal ? historyKey : undefined,
@@ -3543,6 +3549,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return () => cancelAnimationFrame(frame);
   }, [historyPending, historyRevealed, historyKey]);
   useScheduleIssueDetailContentPaint(Boolean(historyRevealed && issueId));
+  useEffect(() => {
+    if (conversationMode && historyRevealed) {
+      markAgentChatPainted();
+    }
+  }, [conversationMode, historyRevealed]);
   const retryHistory = () => {
     onRetryInitialHistory?.();
     retryLogs?.();

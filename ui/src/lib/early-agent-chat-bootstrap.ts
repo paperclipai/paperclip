@@ -46,6 +46,7 @@ export type SeedEarlyIssueBootstrapFn = (
   companyId: string,
   item: IssueChatBootstrapEntry,
   startedAt: number,
+  userId?: string,
 ) => boolean;
 
 let adoptedAgentChatBootstrap: AdoptedAgentChatBootstrap | null = null;
@@ -160,7 +161,7 @@ export function consumeGlobalEarlyAgentChatBootstrap(
     adopted.payload = raw;
     const chat = raw.chat ?? null;
     if (chat && raw.bootstrap?.issue?.id === chat.id && raw.bootstrap.issue.companyId === raw.companyId) {
-      seedIssueBootstrap(queryClient, raw.companyId, raw.bootstrap, startedAt);
+      seedIssueBootstrap(queryClient, raw.companyId, raw.bootstrap, startedAt, raw.userId);
     }
     const detailKey = queryKeys.agentChats.detail(raw.companyId, raw.userId, raw.agent.id);
     const existingDetail = queryClient.getQueryState(detailKey);
@@ -266,6 +267,41 @@ export function awaitEarlyAgentChatBootstrap(
       },
     );
   });
+}
+
+export function getInFlightEarlyAgentChatBootstrap(): {
+  prefix: string;
+  agentRef: string;
+  startedAt: number;
+  promise: Promise<EarlyAgentChatBootstrapPayload | null>;
+} | null {
+  const adopted = adoptedAgentChatBootstrap;
+  if (!adopted || adopted.settledAt !== undefined || adopted.owner.revoked) return null;
+  if (Date.now() - adopted.startedAt >= ISSUE_CHAT_BOOTSTRAP_FRESH_MS) return null;
+  return {
+    prefix: adopted.prefix,
+    agentRef: adopted.agentRef,
+    startedAt: adopted.startedAt,
+    promise: adopted.promise,
+  };
+}
+
+export function getInFlightEarlyAgentChatBootstrapPromise(): Promise<EarlyAgentChatBootstrapPayload | null> | null {
+  return getInFlightEarlyAgentChatBootstrap()?.promise ?? null;
+}
+
+export function hasActiveEarlyAgentChatBootstrap(): boolean {
+  const adopted = adoptedAgentChatBootstrap;
+  if (!adopted || adopted.owner.revoked) return false;
+  return Date.now() - adopted.startedAt < ISSUE_CHAT_BOOTSTRAP_FRESH_MS;
+}
+
+export function getAdoptedEarlyAgentChatIssueAliases(): string[] {
+  const adopted = adoptedAgentChatBootstrap;
+  if (!adopted || adopted.owner.revoked || !adopted.payload?.chat) return [];
+  if (Date.now() - adopted.startedAt >= ISSUE_CHAT_BOOTSTRAP_FRESH_MS) return [];
+  const { chat, bootstrap } = adopted.payload;
+  return [bootstrap?.ref, chat.id, chat.identifier].filter((ref): ref is string => Boolean(ref));
 }
 
 export function resetEarlyAgentChatBootstrapForTest() {

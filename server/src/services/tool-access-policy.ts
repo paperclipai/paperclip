@@ -13,9 +13,7 @@ import {
   routines,
   toolAccessAuditEvents,
   toolActionRequests,
-  toolApplications,
   toolCatalogEntries,
-  toolConnections,
   toolCallEvents,
   toolInvocations,
   toolMcpGateways,
@@ -63,10 +61,16 @@ import {
   type PolicySelectorIndex,
 } from "./tool-access/policy-selector-index.js";
 import {
-  agentAccessConfiguredSql,
   readConnectionAccessBoundaries,
   type ConnectionAccessBoundary,
 } from "./tool-access/connection-access-boundary.js";
+import {
+  ensureToolAccessReadCacheHooks,
+  readCachedToolApplicationById,
+  readCachedToolApplicationsByIds,
+  readCachedToolConnectionPoliciesByIds,
+  readCachedToolConnectionPolicyById,
+} from "./tool-access-read-cache.js";
 
 class RejectedInvocationAdmission extends Error {
   constructor(readonly decision: ToolAccessDecision) {
@@ -378,9 +382,29 @@ export function seedToolAccessDecisionCache(cache: ToolAccessDecisionCache, rows
   run?: { id: string; companyId: string; agentId: string; issueId: string | null; projectId: string | null; routineId: string | null };
   issue?: { id: string; companyId: string; projectId: string | null };
   project?: { id: string; companyId: string };
+  connections?: ReadonlyArray<{
+    id: string;
+    companyId: string;
+    applicationId: string | null;
+    enabled: boolean;
+    status: string;
+    transport: string;
+    agentAccessConfigured: boolean;
+  }>;
+  applications?: ReadonlyArray<{
+    id: string;
+    companyId: string;
+    applicationKey: string | null;
+    status: string;
+    type: string;
+  }>;
 }) {
+  const cacheState = getDecisionCacheState(cache);
   const seed = (key: string, value: unknown) => {
-    if (!cache.has(key)) cache.set(key, Promise.resolve(value));
+    if (!cache.has(key)) {
+      cache.set(key, Promise.resolve(value));
+      cacheState?.resolved.set(key, value);
+    }
   };
   if (rows.agent) seed(`agent:${rows.agent.companyId}:${rows.agent.agentId}`, [{ id: rows.agent.agentId }]);
   if (rows.run) {
@@ -389,6 +413,28 @@ export function seedToolAccessDecisionCache(cache: ToolAccessDecisionCache, rows
   }
   if (rows.issue) seed(`issue:${rows.issue.id}`, [{ companyId: rows.issue.companyId, projectId: rows.issue.projectId }]);
   if (rows.project) seed(`project:${rows.project.id}`, [{ companyId: rows.project.companyId }]);
+  if (rows.connections) {
+    for (const connection of rows.connections) {
+      seed(`connection:${connection.id}`, [{
+        companyId: connection.companyId,
+        applicationId: connection.applicationId,
+        enabled: connection.enabled,
+        status: connection.status,
+        transport: connection.transport,
+        agentAccessConfigured: connection.agentAccessConfigured,
+      }]);
+    }
+  }
+  if (rows.applications) {
+    for (const application of rows.applications) {
+      seed(`application:${application.id}`, [{
+        companyId: application.companyId,
+        applicationKey: application.applicationKey,
+        status: application.status,
+        type: application.type,
+      }]);
+    }
+  }
 }
 
 function cachedRead<T>(
@@ -1520,6 +1566,7 @@ export type DecidedToolAccessContext = {
 };
 
 export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "update" | "delete" | "transaction">, options: { toolActionSigningSecret?: string } = {}) {
+  ensureToolAccessReadCacheHooks(db);
   async function decidedOrLoadedContext(input: ToolAccessDecisionInput, decided?: DecidedToolAccessContext) {
     if (decided?.input === input) return decided.loaded as Awaited<ReturnType<typeof loadContext>>;
     return loadContext(input);
@@ -2011,18 +2058,19 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         const cachedConnection = cacheState?.resolved.get(connectionKey) as typeof connectionRows | undefined;
         connectionRows = cachedConnection !== undefined
           ? cachedConnection
-          : await cachedRead(cache, cacheState, connectionKey, async () =>
-              db
-                .select({
-                  companyId: toolConnections.companyId,
-                  applicationId: toolConnections.applicationId,
-                  enabled: toolConnections.enabled,
-                  status: toolConnections.status,
-                  transport: toolConnections.transport,
-                  agentAccessConfigured: agentAccessConfiguredSql(),
-                })
-                .from(toolConnections)
-                .where(eq(toolConnections.id, contextConnectionId)));
+          : await cachedRead(cache, cacheState, connectionKey, async () => {
+              const row = await readCachedToolConnectionPolicyById(db, contextConnectionId);
+              return row
+                ? [{
+                    companyId: row.companyId,
+                    applicationId: row.applicationId,
+                    enabled: row.enabled,
+                    status: row.status,
+                    transport: row.transport,
+                    agentAccessConfigured: row.agentAccessConfigured,
+                  }]
+                : [];
+            });
         if (cacheState) {
           cacheState.lastConnectionId = contextConnectionId;
           cacheState.lastConnectionRows = connectionRows;
@@ -2054,16 +2102,17 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         const cachedApplication = cacheState?.resolved.get(applicationKeyCache) as typeof applicationRows | undefined;
         applicationRows = cachedApplication !== undefined
           ? cachedApplication
-          : await cachedRead(cache, cacheState, applicationKeyCache, async () =>
-              db
-                .select({
-                  companyId: toolApplications.companyId,
-                  applicationKey: toolApplications.applicationKey,
-                  status: toolApplications.status,
-                  type: toolApplications.type,
-                })
-                .from(toolApplications)
-                .where(eq(toolApplications.id, contextApplicationId)));
+          : await cachedRead(cache, cacheState, applicationKeyCache, async () => {
+              const row = await readCachedToolApplicationById(db, contextApplicationId);
+              return row
+                ? [{
+                    companyId: row.companyId,
+                    applicationKey: row.applicationKey,
+                    status: row.status,
+                    type: row.type,
+                  }]
+                : [];
+            });
         if (cacheState) {
           cacheState.lastApplicationId = contextApplicationId;
           cacheState.lastApplicationRows = applicationRows;
@@ -3516,24 +3565,34 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
   ): Promise<void> {
     const cacheState = getDecisionCacheState(cache);
     const uniqueConnectionIds = [...new Set(input.connectionIds.filter(Boolean))];
-    const missingConnectionIds = uniqueConnectionIds.filter((id) => !cache.has(`connection:${id}`));
+    const missingConnectionIds: string[] = [];
     const knownConnections = new Map<string, { transport: string | null; agentAccessConfigured: boolean }>();
     const discoveredApplicationIds = new Set((input.applicationIds ?? []).filter(Boolean));
 
+    for (const id of uniqueConnectionIds) {
+      const key = `connection:${id}`;
+      if (!cache.has(key)) {
+        missingConnectionIds.push(id);
+        continue;
+      }
+      const cachedRows = cacheState?.resolved.get(key) as Array<{
+        companyId: string;
+        applicationId: string | null;
+        transport: string;
+        agentAccessConfigured: boolean;
+      }> | undefined;
+      const row = cachedRows?.[0];
+      if (row && row.companyId === input.companyId) {
+        knownConnections.set(id, {
+          transport: row.transport,
+          agentAccessConfigured: Boolean(row.agentAccessConfigured),
+        });
+        if (row.applicationId) discoveredApplicationIds.add(row.applicationId);
+      }
+    }
+
     if (missingConnectionIds.length > 0) {
-      const connectionsPromise = db
-        .select({
-          id: toolConnections.id,
-          companyId: toolConnections.companyId,
-          applicationId: toolConnections.applicationId,
-          enabled: toolConnections.enabled,
-          status: toolConnections.status,
-          transport: toolConnections.transport,
-          agentAccessConfigured: agentAccessConfiguredSql(),
-        })
-        .from(toolConnections)
-        .where(inArray(toolConnections.id, missingConnectionIds))
-        .then((rows) => new Map(rows.map((row) => [row.id, row])));
+      const connectionsPromise = readCachedToolConnectionPoliciesByIds(db, missingConnectionIds);
 
       for (const id of missingConnectionIds) {
         const key = `connection:${id}`;
@@ -3580,17 +3639,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
 
     const tasks: Array<Promise<unknown>> = [];
     if (missingApplicationIds.length > 0) {
-      const appsPromise = db
-        .select({
-          id: toolApplications.id,
-          companyId: toolApplications.companyId,
-          applicationKey: toolApplications.applicationKey,
-          status: toolApplications.status,
-          type: toolApplications.type,
-        })
-        .from(toolApplications)
-        .where(inArray(toolApplications.id, missingApplicationIds))
-        .then((rows) => new Map(rows.map((row) => [row.id, row])));
+      const appsPromise = readCachedToolApplicationsByIds(db, missingApplicationIds);
 
       for (const id of missingApplicationIds) {
         const key = `application:${id}`;

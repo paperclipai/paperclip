@@ -12,7 +12,7 @@ import {
   lateralSummaryResultColumns,
 } from "./run-list-lateral.js";
 import { deriveTaskKey } from "./run-preparation.js";
-import { sqlPositiveIntLiteral } from "../../database-id-filter.js";
+import { isCanonicalUuid, sqlPositiveIntLiteral } from "../../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
 import { isConversation } from "../agent-conversations.js";
 import fs from "node:fs/promises";
@@ -1948,7 +1948,9 @@ export function createHeartbeatRunState(db: Db) {
     lastError: string | null;
   }) {
     return db.transaction(async (tx) => {
-      const [issue] = await tx.select().from(issues).where(and(sql`${issues.id}::text = ${input.taskKey}`, eq(issues.companyId, input.companyId))).for("update");
+      const [issue] = isCanonicalUuid(input.taskKey)
+        ? await tx.select().from(issues).where(and(eq(issues.id, input.taskKey), eq(issues.companyId, input.companyId))).for("update")
+        : [];
       if (isConversation(issue)) {
         const [run] = input.lastRunId ? await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.lastRunId)) : [];
         if (run?.status === "cancelled" || run?.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return null;
@@ -2035,8 +2037,8 @@ export function createHeartbeatRunState(db: Db) {
     }
 
     return db.transaction(async (tx) => {
-      if (opts?.taskKey && opts.expectedRunId) {
-        const [issue] = await tx.select().from(issues).where(sql`${issues.id}::text = ${opts.taskKey}`).for("update");
+      if (opts?.taskKey && opts.expectedRunId && isCanonicalUuid(opts.taskKey)) {
+        const [issue] = await tx.select().from(issues).where(eq(issues.id, opts.taskKey)).for("update");
         if (isConversation(issue)) {
           const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, opts.expectedRunId));
           if (run?.status === "cancelled" || run?.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return 0;

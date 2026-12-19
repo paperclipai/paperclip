@@ -1,12 +1,16 @@
-import { and, asc, eq, getTableColumns, inArray, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, inArray, sql, type SQL } from "drizzle-orm";
 import {
   activityLog,
   agents,
+  environmentLeases,
+  environments,
+  heartbeatRunEvents,
   heartbeatRuns,
   issues,
   type Db,
 } from "@paperclipai/db";
-import { sqlPositiveIntLiteral } from "../database-id-filter.js";
+import { inUuidArray, sqlPositiveIntLiteral } from "../database-id-filter.js";
+import { preparedStatement } from "./prepared-statements.js";
 
 export async function queryActivityInputFactsForIssues(
   db: Db,
@@ -225,8 +229,7 @@ function buildMatchedRunsUnionSql(input: {
       recent_activity_rows as (
         select al.run_id
         from ${activityLog} al
-        cross join direct_bounds db
-        where db.direct_count < ${limitLiteral}
+        where (select direct_count from direct_bounds) < ${limitLiteral}
           and al.company_id = ${companyId}::uuid
           and al.entity_type = 'issue'
           and al.entity_id = ${issueIdTextExpr}
@@ -237,13 +240,12 @@ function buildMatchedRunsUnionSql(input: {
       activity_candidate_runs as (
         select distinct al.run_id
         from ${activityLog} al
-        cross join direct_bounds db
-        where db.direct_count >= ${limitLiteral}
+        where (select direct_count from direct_bounds) >= ${limitLiteral}
           and al.company_id = ${companyId}::uuid
           and al.entity_type = 'issue'
           and al.entity_id = ${issueIdTextExpr}
           and al.run_id is not null
-          and al.created_at >= db.min_created_at
+          and al.created_at >= (select min_created_at from direct_bounds)
         union
         select distinct rar.run_id
         from recent_activity_rows rar
@@ -400,4 +402,135 @@ export function buildMatchedRunsForIssuesSubquery(input: {
       hasSelectedRunIds,
     })}) top_runs
   ) as matched_runs`;
+}
+
+function supportsPreparedStatements(db: Db): boolean {
+  return typeof db === "object" && db !== null && typeof (db as { transaction?: unknown }).transaction === "function" && "_" in db;
+}
+
+const activityLeaseColumns = {
+  id: environmentLeases.id,
+  heartbeatRunId: environmentLeases.heartbeatRunId,
+  status: environmentLeases.status,
+  leasePolicy: environmentLeases.leasePolicy,
+  provider: environmentLeases.provider,
+  providerLeaseId: environmentLeases.providerLeaseId,
+  executionWorkspaceId: environmentLeases.executionWorkspaceId,
+  failureReason: environmentLeases.failureReason,
+  cleanupStatus: environmentLeases.cleanupStatus,
+  acquiredAt: environmentLeases.acquiredAt,
+  releasedAt: environmentLeases.releasedAt,
+  workspacePath: sql<string | null>`coalesce(
+    nullif(btrim(${environmentLeases.metadata}->>'remoteCwd'), ''),
+    nullif(btrim(${environmentLeases.metadata}->>'remoteWorkspacePath'), '')
+  )`,
+};
+
+const environmentLeasesForRunsStatement = preparedStatement((db: Db) =>
+  db
+    .select({
+      lease: activityLeaseColumns,
+      environment: { id: environments.id, name: environments.name, driver: environments.driver },
+    })
+    .from(environmentLeases)
+    .innerJoin(environments, eq(environmentLeases.environmentId, environments.id))
+    .where(
+      and(
+        eq(environmentLeases.companyId, sql.placeholder("companyId")),
+        sql`${environmentLeases.heartbeatRunId} = any(${sql.placeholder("runIds")}::uuid[])`,
+      ),
+    )
+    .orderBy(desc(environmentLeases.lastUsedAt), desc(environmentLeases.createdAt), desc(environmentLeases.id))
+    .prepare("activity_environment_leases_for_runs"),
+);
+
+const retryExhaustionForRunsStatement = preparedStatement((db: Db) =>
+  db
+    .select({ runId: heartbeatRunEvents.runId, message: heartbeatRunEvents.message })
+    .from(heartbeatRunEvents)
+    .where(
+      and(
+        eq(heartbeatRunEvents.companyId, sql.placeholder("companyId")),
+        sql`${heartbeatRunEvents.runId} = any(${sql.placeholder("runIds")}::uuid[])`,
+        sql`${heartbeatRunEvents.eventType} = 'lifecycle'`,
+        sql`${heartbeatRunEvents.message} like 'Bounded retry exhausted%'`,
+      ),
+    )
+    .orderBy(asc(heartbeatRunEvents.runId), desc(heartbeatRunEvents.id))
+    .prepare("activity_retry_exhaustion_for_runs"),
+);
+
+const livenessEventStatsForRunsStatement = preparedStatement((db: Db) =>
+  db
+    .select({
+      runId: heartbeatRunEvents.runId,
+      count: sql<number>`count(*) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))::int`,
+      latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt}) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))`,
+    })
+    .from(heartbeatRunEvents)
+    .where(
+      and(
+        eq(heartbeatRunEvents.companyId, sql.placeholder("companyId")),
+        sql`${heartbeatRunEvents.runId} = any(${sql.placeholder("runIds")}::uuid[])`,
+      ),
+    )
+    .groupBy(heartbeatRunEvents.runId)
+    .prepare("activity_liveness_event_stats_for_runs"),
+);
+
+export async function queryActivityEnvironmentLeasesForRuns(db: Db, companyId: string, runIds: string[]) {
+  if (supportsPreparedStatements(db)) {
+    return await environmentLeasesForRunsStatement(db).execute({ companyId, runIds });
+  }
+  return await db
+    .select({
+      lease: activityLeaseColumns,
+      environment: { id: environments.id, name: environments.name, driver: environments.driver },
+    })
+    .from(environmentLeases)
+    .innerJoin(environments, eq(environmentLeases.environmentId, environments.id))
+    .where(and(eq(environmentLeases.companyId, companyId), inUuidArray(environmentLeases.heartbeatRunId, runIds)))
+    .orderBy(desc(environmentLeases.lastUsedAt), desc(environmentLeases.createdAt), desc(environmentLeases.id));
+}
+
+export async function queryActivityRetryExhaustionForRuns(db: Db, companyId: string, runIds: string[]) {
+  if (supportsPreparedStatements(db)) {
+    return await retryExhaustionForRunsStatement(db).execute({ companyId, runIds });
+  }
+  return await db
+    .select({ runId: heartbeatRunEvents.runId, message: heartbeatRunEvents.message })
+    .from(heartbeatRunEvents)
+    .where(
+      and(
+        eq(heartbeatRunEvents.companyId, companyId),
+        inUuidArray(heartbeatRunEvents.runId, runIds),
+        sql`${heartbeatRunEvents.eventType} = 'lifecycle'`,
+        sql`${heartbeatRunEvents.message} like 'Bounded retry exhausted%'`,
+      ),
+    )
+    .orderBy(asc(heartbeatRunEvents.runId), desc(heartbeatRunEvents.id));
+}
+
+export async function queryActivityLivenessEventStatsForRuns(
+  db: Db,
+  companyId: string,
+  runIds: string[],
+): Promise<Map<string, { count: number; latestAt: Date | null }>> {
+  if (runIds.length === 0) return new Map();
+  if (supportsPreparedStatements(db)) {
+    const rows = await livenessEventStatsForRunsStatement(db).execute({ companyId, runIds });
+    return new Map(rows.map((row) => [row.runId, { count: row.count, latestAt: row.latestAt }]));
+  }
+  const byRunId = new Map<string, { count: number; latestAt: Date | null }>();
+  for (const runId of runIds) {
+    const [stats] = await db
+      .select({
+        count: sql<number>`count(*) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))::int`,
+        latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt}) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))`,
+      })
+      .from(heartbeatRunEvents)
+      .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId)));
+    if (stats) byRunId.set(runId, stats);
+  }
+  return byRunId;
 }

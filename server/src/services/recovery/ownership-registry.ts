@@ -58,6 +58,7 @@ import {
   type NativeTokenLeaseKind,
 } from "../native-runtime/native-token-lease-settlement.js";
 import { ephemeralServerEnabled } from "../ephemeral-server-mode.js";
+import { preparedStatement } from "../prepared-statements.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "../environment-lease-controller.js";
 import {
   ENVIRONMENT_CLEANUP_RETRY_MS,
@@ -377,10 +378,15 @@ const runColumns = {
 
 function runKind(id: string, title: string, obligation: Obligation, where: SQL | undefined,
   owner: (row: RunRow) => RecordOwner, invariantChecks: readonly number[] = [1, 2]): OwnableKind {
+  const listStatement = preparedStatement((db) =>
+    db.select(runColumns).from(heartbeatRuns).where(where).orderBy(asc(heartbeatRuns.id))
+      .limit(sql.placeholder("limit")).offset(sql.placeholder("offset"))
+      .prepare(`ownership_registry_run_${id}`),
+  );
   return {
     id, title, obligation, storage: "database", settle: null, invariantChecks,
     listInProgress: async (db, limit, offset) => {
-      const rows = await db.select(runColumns).from(heartbeatRuns).where(where).orderBy(asc(heartbeatRuns.id)).limit(limit + 1).offset(offset);
+      const rows = await listStatement(db).execute({ limit: limit + 1, offset });
       const result = page(rows as RunRow[], limit);
       return { truncated: result.truncated, records: result.rows.map(row => ({
         recordId: row.id, companyId: row.companyId, runId: row.id, issueId: row.issueId,
@@ -394,8 +400,22 @@ function runKind(id: string, title: string, obligation: Obligation, where: SQL |
  * `process_host_hash` stay unprovable here. */
 const runProcessStamp = (row: RunRow, scope: string): LocalOwnerStamp => runProcessOwnerStamp(row, scope);
 
-const legacyControllerLeaseWhere = and(eq(heartbeatRuns.runtimeMode, "legacy"), eq(heartbeatRuns.status, "running"),
+const legacyControllerLeaseWhere = and(sql`${heartbeatRuns.runtimeMode} = 'legacy'`, sql`${heartbeatRuns.status} = 'running'`,
   isNotNull(heartbeatRuns.controllerBootId), sql`${heartbeatRuns.controllerLeaseExpiresAt} > now()`);
+
+const issueExecutionLockStatement = preparedStatement((db) =>
+  db.select({ id: issues.id, companyId: issues.companyId, runId: issues.executionRunId,
+    updatedAt: issues.updatedAt }).from(issues).where(isNotNull(issues.executionRunId))
+    .orderBy(asc(issues.id)).limit(sql.placeholder("limit")).offset(sql.placeholder("offset"))
+    .prepare("ownership_registry_issue_execution_lock"),
+);
+
+const issueCheckoutLockStatement = preparedStatement((db) =>
+  db.select({ id: issues.id, companyId: issues.companyId, runId: issues.checkoutRunId,
+    updatedAt: issues.updatedAt }).from(issues).where(isNotNull(issues.checkoutRunId))
+    .orderBy(asc(issues.id)).limit(sql.placeholder("limit")).offset(sql.placeholder("offset"))
+    .prepare("ownership_registry_issue_checkout_lock"),
+);
 
 function legacyControllerLeaseOwner(row: RunRow): RecordOwner {
   const stamp = legacyControllerOwnerStamp(row);
@@ -882,7 +902,7 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
       const rows = await db.select({ id: sandboxCreationOperations.id, companyId: sandboxCreationOperations.companyId,
         runId: sandboxCreationOperations.runId, issueId: sandboxCreationOperations.issueId,
         metadata: sandboxCreationOperations.metadata, updatedAt: sandboxCreationOperations.updatedAt })
-        .from(sandboxCreationOperations).where(and(eq(sandboxCreationOperations.state, "pending"),
+        .from(sandboxCreationOperations).where(and(sql`${sandboxCreationOperations.state} = 'pending'`,
           sql`coalesce(${sandboxCreationOperations.metadata}->>'creationControllerLost', '') <> 'true'`))
         .orderBy(asc(sandboxCreationOperations.id)).limit(limit + 1).offset(offset);
       const result = page(rows, limit);
@@ -933,7 +953,7 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
     // PID is proof. Another host or a stamp without a PID space stays
     // unprovable; the pre-control sweep's heartbeat lease is its fenced takeover.
     ...operationKind("workspace_runtime_control_operation", "Managed runtime-control operation", "ownership",
-      and(eq(workspaceOperations.status, "running"), sql`${workspaceOperations.metadata} ? 'runtimeControlOwner'`),
+      and(sql`${workspaceOperations.status} = 'running'`, sql`${workspaceOperations.metadata} ? 'runtimeControlOwner'`),
       row => {
         const stamp = runtimeControlOperationOwnerStamp(row.metadata);
         return stamp ? { kind: "process", stamp } : { kind: "none" };
@@ -947,7 +967,7 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
     // settled so it cannot stay `running` forever (crash points
     // workspace.finalize.after_start_before_copyback / after_copyback_before_done).
     ...operationKind("native_workspace_finalize_attempt", "Native workspace finalize attempt (copyback export)", "workspace_preservation",
-      and(eq(workspaceOperations.phase, "workspace_finalize"), inArray(workspaceOperations.status, ["running", "pending"])),
+      and(eq(workspaceOperations.phase, "workspace_finalize"), sql`${workspaceOperations.status} in ('running', 'pending')`),
       // Rows written before `finalizeOwner` existed are owned by their run.
       row => json(row.metadata).finalizeOwner ? controllerStamp(json(row.metadata).finalizeOwner, "native_workspace_finalize_attempt")
         : runOwner(row.heartbeatRunId)),
@@ -956,21 +976,21 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
   }, versionLock(workspaceOperations)),
   ownerGoneAttestable({
     ...operationKind("workspace_command_operation", "Local workspace command (provision, prepare, teardown)", "ownership",
-      and(inArray(workspaceOperations.phase, [...LOCAL_WORKSPACE_COMMAND_PHASES]), eq(workspaceOperations.status, "running"),
+      and(inArray(workspaceOperations.phase, [...LOCAL_WORKSPACE_COMMAND_PHASES]), sql`${workspaceOperations.status} = 'running'`,
         sql`not (${workspaceOperations.metadata} ? 'runtimeControlOwner')`),
       row => json(row.metadata).commandOwner ? controllerStamp(json(row.metadata).commandOwner, "workspace_command_operation")
         : runOwner(row.heartbeatRunId)),
     settle: settleAbandonedWorkspaceCommandOperation,
   }, versionLock(workspaceOperations)),
   operationKind("remote_provision_command", "Remote provision command intent", "workspace_preservation",
-    and(eq(workspaceOperations.phase, "remote_workspace_provision"), or(eq(workspaceOperations.status, "running"),
-      sql`(${workspaceOperations.metadata}->>'uncertain')::boolean is true`)),
+    and(eq(workspaceOperations.phase, "remote_workspace_provision"),
+      sql`(${workspaceOperations.status} = 'running' or (${workspaceOperations.metadata}->>'uncertain') = 'true')`),
     row => runOwner(row.heartbeatRunId)),
   { ...operationKind("remote_snapshot_save", "Remote snapshot save", "workspace_preservation",
-    and(eq(workspaceOperations.phase, "remote_workspace_snapshot"), inArray(workspaceOperations.status, ["running", "pending"])),
+    and(eq(workspaceOperations.phase, "remote_workspace_snapshot"), sql`${workspaceOperations.status} in ('running', 'pending')`),
     remoteSnapshotSaveOwner), settle: settleAbandonedRemoteSnapshotSave },
   operationKind("remote_workspace_migration", "Remote workspace migration op", "workspace_preservation",
-    and(eq(workspaceOperations.phase, "remote_workspace_migration"), eq(workspaceOperations.status, "running")),
+    and(eq(workspaceOperations.phase, "remote_workspace_migration"), sql`${workspaceOperations.status} = 'running'`),
     () => ({ kind: "none" })),
   {
     // Shared path since Phase 2: a lease whose issue or run owner is proven
@@ -1010,7 +1030,7 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
     listInProgress: async (db, limit, offset) => {
       const rows = await db.select({ id: executionWorkspaces.id, companyId: executionWorkspaces.companyId,
         metadata: executionWorkspaces.metadata, updatedAt: executionWorkspaces.updatedAt }).from(executionWorkspaces)
-        .where(and(sql`(${executionWorkspaces.metadata}->'remoteWorkspace'->>'dirty')::boolean is true`,
+        .where(and(sql`(${executionWorkspaces.metadata}->'remoteWorkspace'->>'dirty') = 'true'`,
           preparationOnlyWriterCondition())).orderBy(asc(executionWorkspaces.id)).limit(limit + 1).offset(offset);
       const result = page(rows, limit);
       return { truncated: result.truncated, records: result.rows.map(row => {
@@ -1055,8 +1075,8 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
     listInProgress: async (db, limit, offset) => {
       const rows = await db.select({ id: executionWorkspaces.id, companyId: executionWorkspaces.companyId,
         updatedAt: executionWorkspaces.updatedAt }).from(executionWorkspaces)
-        .where(sql`${executionWorkspaces.metadata}->'gitCacheExpiration' is not null
-          and coalesce((${executionWorkspaces.metadata}->'gitCacheExpiration'->>'completed')::boolean, false) is false`)
+        .where(sql`${executionWorkspaces.metadata} ? 'gitCacheExpiration'
+          and coalesce(${executionWorkspaces.metadata}->'gitCacheExpiration'->>'completed', 'false') <> 'true'`)
         .orderBy(asc(executionWorkspaces.id)).limit(limit + 1).offset(offset);
       const result = page(rows, limit);
       return { truncated: result.truncated, records: result.rows.map(row => ({
@@ -1165,19 +1185,18 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
     settle: settleCompletedTurnCleanupHolds,
   },
   runKind("detached_process_marker", "Detached-process marker", "ownership",
-    and(eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.errorCode, "process_detached")),
+    and(sql`${heartbeatRuns.status} = 'running'`, sql`${heartbeatRuns.errorCode} = 'process_detached'`),
     row => row.processPid ? { kind: "process", stamp: runProcessStamp(row, "detached_process_marker") } : { kind: "none" },
     [2, 7]),
   runKind("hot_restart_adoption_marker", "Hot-restart adoption marker", "ownership",
-    and(eq(heartbeatRuns.status, "running"), sql`${heartbeatRuns.resultJson} ? 'hotRestartAdoption'`),
+    and(sql`${heartbeatRuns.status} = 'running'`, sql`${heartbeatRuns.resultJson} ? 'hotRestartAdoption'`),
     row => row.processPid ? { kind: "process", stamp: runProcessStamp(row, "hot_restart_adoption_marker") } : { kind: "none" },
     [2]),
   {
     id: "issue_execution_lock", title: "Issue execution lock", obligation: "ownership", storage: "database",
     settle: settleIssueLock, invariantChecks: [2, 3, 7],
     listInProgress: async (db, limit, offset) => {
-      const rows = await db.select({ id: issues.id, companyId: issues.companyId, runId: issues.executionRunId,
-        updatedAt: issues.updatedAt }).from(issues).where(isNotNull(issues.executionRunId)).orderBy(asc(issues.id)).limit(limit + 1).offset(offset);
+      const rows = await issueExecutionLockStatement(db).execute({ limit: limit + 1, offset });
       const result = page(rows, limit);
       return { truncated: result.truncated, records: result.rows.map(row => ({
         recordId: row.id, companyId: row.companyId, runId: row.runId, issueId: row.id,
@@ -1189,8 +1208,7 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
     id: "issue_checkout_lock", title: "Issue checkout lock", obligation: "ownership", storage: "database",
     settle: settleIssueLock, invariantChecks: [2, 7],
     listInProgress: async (db, limit, offset) => {
-      const rows = await db.select({ id: issues.id, companyId: issues.companyId, runId: issues.checkoutRunId,
-        updatedAt: issues.updatedAt }).from(issues).where(isNotNull(issues.checkoutRunId)).orderBy(asc(issues.id)).limit(limit + 1).offset(offset);
+      const rows = await issueCheckoutLockStatement(db).execute({ limit: limit + 1, offset });
       const result = page(rows, limit);
       return { truncated: result.truncated, records: result.rows.map(row => ({
         recordId: row.id, companyId: row.companyId, runId: row.runId, issueId: row.id,
@@ -1199,7 +1217,7 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
     },
   },
   recoveryActionKind("execution_reconciliation_hold", "Execution reconciliation hold", "ownership",
-    and(inArray(issueRecoveryActions.status, ["active", "escalated"]),
+    and(sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
       inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES])),
     row => ({ kind: "operator", ownerType: row.ownerType }), [3, 7]),
   // Work-intent outbox (section E). Each pending intent is owned by the event

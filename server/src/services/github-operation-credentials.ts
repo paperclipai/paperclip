@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { isUuidLike } from "@paperclipai/shared";
+import { isLowTrustPullRequestProposalToolAllowed, isUuidLike } from "@paperclipai/shared";
 import {
   agents,
   companyMemberships,
@@ -22,6 +22,8 @@ import { isGitHubDotCom } from "./github-fetch.js";
 import { captureRunCompletionIdentity, captureRunIdentityWithRetry, type RunIdentityContext } from "./run-identity.js";
 import {
   buildGitAuthInvocation,
+  GIT_CREDENTIAL_TOKEN_ENV_KEY,
+  resolveGitHubApiCredential,
   resolveManagedGitHubCredential,
 } from "./git-credentials.js";
 import { normalizeProjectRepositoryUrl } from "./project-repositories.js";
@@ -56,6 +58,7 @@ type LoadedRunTrustContext = {
 async function loadRunTrustContext(
   db: Db,
   run: GitHubCredentialRun,
+  options?: { allowQuarantinedIssue?: boolean },
 ): Promise<LoadedRunTrustContext | null> {
   const issueId =
     run.contextSnapshot?.issueId ??
@@ -90,7 +93,7 @@ async function loadRunTrustContext(
           )
       : [];
   if (issueId !== undefined && issueId !== null && !issue) return null;
-  if (isLowTrustQuarantined(issue?.sourceTrust)) return null;
+  if (!options?.allowQuarantinedIssue && isLowTrustQuarantined(issue?.sourceTrust)) return null;
   const projectId = issue?.projectId ?? run.contextSnapshot?.projectId;
   if (
     projectId !== undefined &&
@@ -293,6 +296,163 @@ async function allowsLowTrustWorkspacePrepareCheckout(
     if (!ws.repoUrl) return false;
     return normalizeGitHubRepositoryIdentity(ws.repoUrl) === normalizedRemote;
   });
+}
+
+export type GitHubPullRequestProposalCredentialResult =
+  | {
+      status: "available";
+      token: string;
+      trustKind: "standard" | "low_trust_review";
+      source: "dedicated" | "personal" | "company_secret" | "server_env";
+      connectionId?: string;
+      grantId?: string;
+      githubIdentity?: { userId: string; login: string };
+    }
+  | {
+      status: "unavailable";
+      reason: string;
+    };
+
+export async function resolveGitHubPullRequestProposalCredentials(
+  db: Db,
+  input: {
+    companyId: string;
+    agentId: string;
+    runId: string;
+    projectId: string;
+    remoteUrl: string;
+    projectAuthorized?: boolean;
+  },
+): Promise<GitHubPullRequestProposalCredentialResult> {
+  if (!isUuidLike(input.projectId)) {
+    return { status: "unavailable", reason: "Target project ID is invalid." };
+  }
+  const normalizedRemote = normalizeGitHubRepositoryIdentity(input.remoteUrl);
+  if (!normalizedRemote) {
+    return { status: "unavailable", reason: "Target repository must be a valid GitHub repository URL." };
+  }
+  const { run, context } = await captureRunIdentityWithRetry(db, {
+    companyId: input.companyId,
+    agentId: input.agentId,
+    runId: input.runId,
+  }, { readScope: "github_credentials" });
+  if (!context) {
+    return { status: "unavailable", reason: "This run predates managed GitHub credentials." };
+  }
+  const trustContext = await loadRunTrustContext(db, run, { allowQuarantinedIssue: true });
+  if (!trustContext || trustContext.trust.kind === "denied") {
+    return {
+      status: "unavailable",
+      reason: trustContext?.trust.kind === "denied"
+        ? trustContext.trust.detail
+        : "Run trust policy could not be verified.",
+    };
+  }
+  if (trustContext.trust.kind === "low_trust_review") {
+    if (!isLowTrustPullRequestProposalToolAllowed(trustContext.trust.boundary)) {
+      return {
+        status: "unavailable",
+        reason: "Low-trust boundary does not permit git.pr.propose.",
+      };
+    }
+    const boundaryProjectIds = (trustContext.trust.boundary.projectIds ?? []).filter(
+      (id): id is string => typeof id === "string" && isUuidLike(id),
+    );
+    if (!boundaryProjectIds.includes(input.projectId)) {
+      return {
+        status: "unavailable",
+        reason: "Target project is outside the low-trust boundary.",
+      };
+    }
+  } else if (
+    trustContext.projectId &&
+    trustContext.projectId !== input.projectId &&
+    !input.projectAuthorized
+  ) {
+    return {
+      status: "unavailable",
+      reason: "Target project is not bound to this run.",
+    };
+  }
+
+  const projectRepos = await db
+    .select({ repoUrl: projectWorkspaces.repoUrl })
+    .from(projectWorkspaces)
+    .where(
+      and(
+        eq(projectWorkspaces.companyId, run.companyId),
+        eq(projectWorkspaces.projectId, input.projectId),
+      ),
+    );
+  const matchesConfiguredRepo = projectRepos.some((ws) =>
+    Boolean(ws.repoUrl) && normalizeGitHubRepositoryIdentity(ws.repoUrl!) === normalizedRemote,
+  );
+  if (!matchesConfiguredRepo) {
+    return {
+      status: "unavailable",
+      reason: "Target repository is not configured on the authorized project.",
+    };
+  }
+
+  const trustKind = trustContext.trust.kind;
+  const pat = await resolveAuthorizedGitHubPat(db, run, context);
+  if (pat) {
+    if (pat.status === "unavailable") {
+      return { status: "unavailable", reason: pat.reason };
+    }
+    return {
+      status: "available",
+      token: pat.token,
+      trustKind,
+      source: pat.source,
+      connectionId: pat.connectionId,
+      grantId: pat.grantId,
+    };
+  }
+
+  const managed = await resolveCapturedGitHubCredentials(db, run, context, {
+    authorized: true,
+    saveSummary: false,
+    allowAbsentFallback: trustKind === "standard",
+  });
+  if (managed.status === "available") {
+    const token = managed.env[GIT_CREDENTIAL_TOKEN_ENV_KEY]?.trim();
+    if (!token) {
+      return { status: "unavailable", reason: "Managed GitHub credential is incomplete." };
+    }
+    return {
+      status: "available",
+      token,
+      trustKind,
+      source: managed.source ?? "personal",
+      connectionId: managed.connectionId,
+      grantId: managed.grantId,
+    };
+  }
+  if (managed.status === "unavailable") {
+    return { status: "unavailable", reason: managed.reason ?? "GitHub credentials are unavailable." };
+  }
+
+  if (trustKind === "low_trust_review") {
+    return {
+      status: "unavailable",
+      reason: "Low-trust pull request proposals require a run-authorized managed GitHub connection or PAT grant.",
+    };
+  }
+
+  const companyFallback = await resolveGitHubApiCredential(db, run.companyId);
+  if (companyFallback?.token) {
+    return {
+      status: "available",
+      token: companyFallback.token,
+      trustKind,
+      source: companyFallback.source === "server_env" ? "server_env" : "company_secret",
+    };
+  }
+  return {
+    status: "unavailable",
+    reason: "No GitHub credentials are configured for this company or run.",
+  };
 }
 
 type AuthorizedGitHubPatResult =

@@ -59,7 +59,7 @@ export async function rehomeStrandedLegacyWorkspaceTasks(db: Db, wake: RehomeWak
         scope.companyId ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
         scope.issueId ? eq(issueRecoveryActions.sourceIssueId, scope.issueId) : undefined,
         cursor ? gt(issueRecoveryActions.id, cursor) : undefined,
-        eq(issueRecoveryActions.kind, STRANDED_KIND), inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        eq(issueRecoveryActions.kind, STRANDED_KIND), sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
         sql`${issueRecoveryActions.evidence}->>'routingPolicy' = ${BOARD_ESCALATION_POLICY}`,
         sql`${issueRecoveryActions.evidence}->>'latestRunErrorCode' = 'setup_failed'`,
         eq(issues.status, "blocked"), isNull(issues.hiddenAt), isNull(issues.assigneeUserId),
@@ -95,6 +95,16 @@ const REHOME_WAKE = REHOME_RECOVERY_WAKE;
 
 const wakeField = (key: string, field: string) => sql`(${issueRecoveryActions.evidence} #>> array[${key}::text, ${field}::text])`;
 const wakeRetryAt = (key: string) => sql`coalesce(${wakeField(key, "wakeRetryAt")}::bigint, 0)`;
+
+function pendingWakePredicate(key: string) {
+  if (key === "legacyWorkspaceRehome") {
+    return sql`(${issueRecoveryActions.evidence}#>>'{legacyWorkspaceRehome,wake}') = 'pending'`;
+  }
+  if (key === "releasedWorkspaceWriter") {
+    return sql`(${issueRecoveryActions.evidence}#>>'{releasedWorkspaceWriter,wake}') = 'pending'`;
+  }
+  return sql`${wakeField(key, "wake")} = 'pending'`;
+}
 
 const PENDING_RECOVERY_WAKE_NEGATIVE_TTL_MS = 10_000;
 const MAX_PENDING_RECOVERY_WAKE_CACHE_ENTRIES = 512;
@@ -142,11 +152,11 @@ export async function deliverPendingRecoveryWakesForKinds(
   if (coversAllKnownKeys && hasRecentEmptyPendingRecoveryWakes(scope.companyId!)) {
     return null;
   }
-  const keyMatches = kinds.map((kind) => sql`${wakeField(kind.key, "wake")} = 'pending'`);
+  const keyMatches = kinds.map((kind) => pendingWakePredicate(kind.key));
   const presenceColumns = Object.fromEntries(
     kinds.map((kind, idx) => [
       `k${idx}`,
-      sql<boolean>`coalesce(bool_or(${wakeField(kind.key, "wake")} = 'pending'), false)`,
+      sql<boolean>`coalesce(bool_or(${pendingWakePredicate(kind.key)}), false)`,
     ]),
   );
   const [presence] = await db
@@ -156,7 +166,7 @@ export async function deliverPendingRecoveryWakesForKinds(
       scope.companyId ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
       scope.issueId ? eq(issueRecoveryActions.sourceIssueId, scope.issueId) : undefined,
       eq(issueRecoveryActions.kind, STRANDED_KIND),
-      eq(issueRecoveryActions.status, "resolved"),
+      sql`${issueRecoveryActions.status} = 'resolved'`,
       or(...keyMatches),
     ));
   if (!presence) {
@@ -191,8 +201,8 @@ export async function deliverPendingRecoveryWakes(db: Db, wake: RehomeWakeup, sc
   const pendingIn = and(
     scope.companyId ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
     scope.issueId ? eq(issueRecoveryActions.sourceIssueId, scope.issueId) : undefined,
-    eq(issueRecoveryActions.kind, STRANDED_KIND), eq(issueRecoveryActions.status, "resolved"),
-    sql`${wakeField(kind.key, "wake")} = 'pending'`);
+    eq(issueRecoveryActions.kind, STRANDED_KIND), sql`${issueRecoveryActions.status} = 'resolved'`,
+    pendingWakePredicate(kind.key));
   const nowMs = Date.now();
   // Read pending rows ordered by retry time without filtering `wakeRetryAt <= now`
   // so empty or future-scheduled queues return in a single scan without a second

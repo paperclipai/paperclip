@@ -16,9 +16,12 @@ export function runAppCatalog(db: Db, gateway: ToolGatewayService, binding: RunT
   const { companyId, agentId, issueId, runId } = binding;
   const scope = { companyId, agentId, issueId, runId };
   type Session = ReturnType<typeof gateway.createSession>;
+  type DirectCandidate = Awaited<ReturnType<typeof readDirectToolCandidates>>[number];
   let session: Session | undefined;
   let renewAt = 0;
   let closed = false;
+  let cachedCandidates: { limit: number; rows: DirectCandidate[]; exhausted: boolean } | undefined;
+  const resolvedEntries = new Map<string, Action | null>();
 
   function retire(previous: Session) {
     void previous.then(({ id }) => gateway.revokeSession({
@@ -52,6 +55,8 @@ export function runAppCatalog(db: Db, gateway: ToolGatewayService, binding: RunT
     close() {
       if (closed) return;
       closed = true;
+      cachedCandidates = undefined;
+      resolvedEntries.clear();
       if (session) retire(session);
     },
     async select(budget: RunCatalogBudget, reserved: Selection["reserved"]) {
@@ -59,16 +64,32 @@ export function runAppCatalog(db: Db, gateway: ToolGatewayService, binding: RunT
       const definitions = await selectRunnerDirectTools({
         ...budget, reserved,
         async *authorizedCandidates(limit) {
-          const candidates = await readDirectToolCandidates(db, { companyId, agentId, limit });
+          const candidates = cachedCandidates && (cachedCandidates.exhausted || cachedCandidates.limit >= limit)
+            ? cachedCandidates.rows.slice(0, limit)
+            : await readDirectToolCandidates(db, { companyId, agentId, limit }).then(rows => {
+                if (!closed) {
+                  cachedCandidates = { limit, rows, exhausted: rows.length < limit };
+                }
+                return rows;
+              });
           if (!candidates.length) return;
-          for (let i = 0; i < candidates.length; i += 20) {
-            const batch = candidates.slice(i, i + 20);
-            const resolved = await gateway.resolveRunTools({
-              ...await authenticate(), catalogEntryIds: batch.map(c => c.catalogEntryId),
-            });
-            const entries = new Map(resolved.map(action => [action.catalogEntryId, action]));
+          const batchSize = 256;
+          for (let i = 0; i < candidates.length; i += batchSize) {
+            const batch = candidates.slice(i, i + batchSize);
+            const missingIds = batch
+              .map(c => c.catalogEntryId)
+              .filter(id => !resolvedEntries.has(id));
+            if (missingIds.length > 0) {
+              const resolved = await gateway.resolveRunTools({
+                ...await authenticate(), catalogEntryIds: missingIds,
+              });
+              const entries = new Map(resolved.map(action => [action.catalogEntryId, action]));
+              for (const id of missingIds) {
+                if (!closed) resolvedEntries.set(id, entries.get(id) ?? null);
+              }
+            }
             for (const candidate of batch) {
-              const action = entries.get(candidate.catalogEntryId);
+              const action = resolvedEntries.get(candidate.catalogEntryId) ?? null;
               if (!action || action.connectionId !== candidate.connectionId) {
                 yield null;
                 continue;

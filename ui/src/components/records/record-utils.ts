@@ -1,6 +1,9 @@
 import type { CSSProperties } from "react";
 import {
+  BUILTIN_RECORD_ID_FILTER_FIELD,
+  isRecordIdFilterField,
   RECORD_FILTER_OPERATORS,
+  resolveBuiltinRecordIdFilterField,
   type CompanyRecord,
   type RecordColumn,
   type RecordColumnConfig,
@@ -486,6 +489,9 @@ export function resolveRecordDatabaseView(options: {
 
 export const RECORD_URL_FILTER_PARAM = "filter";
 export const RECORD_URL_FILTER_OVERRIDE_PARAM = "filterOverride";
+export const RECORD_URL_ID_PARAM = "id";
+export const RECORD_URL_IDS_PARAM = "ids";
+export const MAX_URL_FILTER_RECORD_IDS = 100;
 
 const VALID_RECORD_FILTER_OPERATORS = new Set<string>(RECORD_FILTER_OPERATORS);
 const UNARY_RECORD_FILTER_OPERATORS = new Set<RecordFilterOperator>([
@@ -497,6 +503,10 @@ const ARRAY_RECORD_FILTER_OPERATORS = new Set<RecordFilterOperator>([
   "not_in",
 ]);
 const BUILTIN_RECORD_FILTER_FIELDS = new Set([
+  "id",
+  "recordid",
+  "record_id",
+  "$recordid",
   "title",
   "recordkey",
   "record_key",
@@ -506,6 +516,12 @@ const BUILTIN_RECORD_FILTER_FIELDS = new Set([
   "updated_at",
   "haslinkedtasks",
   "has_linked_tasks",
+]);
+const ID_FILTER_OPERATORS = new Set<RecordFilterOperator>([
+  "eq",
+  "neq",
+  "in",
+  "not_in",
 ]);
 const HAS_LINKED_TASKS_OPERATORS = new Set<RecordFilterOperator>([
   "is_empty",
@@ -569,9 +585,14 @@ function isTimestampBuiltinField(lowerField: string): boolean {
 
 function isOperatorSupportedForField(
   operator: RecordFilterOperator,
-  lowerField: string,
+  field: string,
   matchedColumn: RecordColumn | undefined,
+  columns?: readonly RecordColumn[],
 ): boolean {
+  const lowerField = field.trim().toLowerCase();
+  if (isRecordIdFilterField(field, columns)) {
+    return ID_FILTER_OPERATORS.has(operator);
+  }
   if (lowerField === "haslinkedtasks" || lowerField === "has_linked_tasks") {
     return HAS_LINKED_TASKS_OPERATORS.has(operator);
   }
@@ -623,9 +644,16 @@ export function serializeRecordFilterClause(clause: RecordFilterClause): string 
 function coerceFilterScalarValue(
   rawValue: string,
   operator: RecordFilterOperator,
-  lowerField: string,
+  field: string,
   matchedColumn: RecordColumn | undefined,
+  columns?: readonly RecordColumn[],
 ): { ok: true; value: unknown } | { ok: false } {
+  const lowerField = field.trim().toLowerCase();
+  if (isRecordIdFilterField(field, columns)) {
+    const trimmed = rawValue.trim();
+    if (!isRecordUuidLike(trimmed)) return { ok: false };
+    return { ok: true, value: trimmed };
+  }
   if (
     lowerField === "haslinkedtasks" ||
     lowerField === "has_linked_tasks" ||
@@ -670,6 +698,9 @@ export function parseRecordFilterParam(
   const matchedColumn = columns?.find(
     (col) => col.id === field || col.key.toLowerCase() === lowerField,
   );
+  const resolvedField = isRecordIdFilterField(field, columns)
+    ? resolveBuiltinRecordIdFilterField(columns)
+    : field;
   if (columns && !matchedColumn && !BUILTIN_RECORD_FILTER_FIELDS.has(lowerField)) {
     return null;
   }
@@ -680,15 +711,15 @@ export function parseRecordFilterParam(
   if (secondColon === -1) {
     const operator = rest.trim() as RecordFilterOperator;
     if (!UNARY_RECORD_FILTER_OPERATORS.has(operator)) return null;
-    if (!isOperatorSupportedForField(operator, lowerField, matchedColumn)) return null;
-    return { field, operator };
+    if (!isOperatorSupportedForField(operator, field, matchedColumn, columns)) return null;
+    return { field: resolvedField, operator };
   }
 
   const operator = rest.slice(0, secondColon).trim() as RecordFilterOperator;
   if (!VALID_RECORD_FILTER_OPERATORS.has(operator)) return null;
-  if (!isOperatorSupportedForField(operator, lowerField, matchedColumn)) return null;
+  if (!isOperatorSupportedForField(operator, field, matchedColumn, columns)) return null;
   if (UNARY_RECORD_FILTER_OPERATORS.has(operator)) {
-    return { field, operator };
+    return { field: resolvedField, operator };
   }
 
   const rawValue = rest.slice(secondColon + 1);
@@ -719,19 +750,20 @@ export function parseRecordFilterParam(
       const coerced = coerceFilterScalarValue(
         String(item),
         operator,
-        lowerField,
+        field,
         matchedColumn,
+        columns,
       );
       if (!coerced.ok) return null;
       coercedItems.push(coerced.value);
     }
     if (coercedItems.length === 0) return null;
-    return { field, operator, value: coercedItems };
+    return { field: resolvedField, operator, value: coercedItems };
   }
 
-  const coerced = coerceFilterScalarValue(rawValue, operator, lowerField, matchedColumn);
+  const coerced = coerceFilterScalarValue(rawValue, operator, field, matchedColumn, columns);
   if (!coerced.ok) return null;
-  return { field, operator, value: coerced.value };
+  return { field: resolvedField, operator, value: coerced.value };
 }
 
 export function recordFilterClauseKey(
@@ -740,6 +772,9 @@ export function recordFilterClauseKey(
 ): string {
   const trimmedField = clause.field.trim();
   const lowerField = trimmedField.toLowerCase();
+  if (isRecordIdFilterField(trimmedField, columns)) {
+    return `${BUILTIN_RECORD_ID_FILTER_FIELD}|${clause.operator}|${JSON.stringify(clause.value ?? null)}`;
+  }
   const matchedColumn = columns?.find(
     (col) => col.id === trimmedField || col.key.toLowerCase() === lowerField,
   );
@@ -747,14 +782,56 @@ export function recordFilterClauseKey(
   return `${canonicalField}|${clause.operator}|${JSON.stringify(clause.value ?? null)}`;
 }
 
+export function collectUrlRecordIds(rawIds: readonly string[]): {
+  ids: string[];
+  truncated: boolean;
+} {
+  const validIds: string[] = [];
+  const seenIds = new Set<string>();
+  for (const rawId of rawIds) {
+    for (const part of rawId.split(",")) {
+      const trimmed = part.trim();
+      if (!trimmed || !isRecordUuidLike(trimmed) || seenIds.has(trimmed)) continue;
+      if (validIds.length >= MAX_URL_FILTER_RECORD_IDS) {
+        return { ids: validIds, truncated: true };
+      }
+      seenIds.add(trimmed);
+      validIds.push(trimmed);
+    }
+  }
+  return { ids: validIds, truncated: false };
+}
+
+export function normalizeUrlRecordIds(rawIds: readonly string[]): string[] {
+  return collectUrlRecordIds(rawIds).ids;
+}
+
 export function parseRecordFiltersFromSearchParams(
   searchParams: URLSearchParams,
   columns?: readonly RecordColumn[],
 ): RecordFilterClause[] {
   const rawValues = searchParams.getAll(RECORD_URL_FILTER_PARAM);
-  if (rawValues.length === 0) return [];
+  const rawIdValues = [
+    ...searchParams.getAll(RECORD_URL_IDS_PARAM),
+    ...searchParams.getAll(RECORD_URL_ID_PARAM),
+  ];
+  if (rawValues.length === 0 && rawIdValues.length === 0) return [];
   const seen = new Set<string>();
   const out: RecordFilterClause[] = [];
+
+  if (rawIdValues.length > 0) {
+    const ids = normalizeUrlRecordIds(rawIdValues);
+    if (ids.length > 0) {
+      const idField = resolveBuiltinRecordIdFilterField(columns);
+      const clause: RecordFilterClause =
+        ids.length === 1
+          ? { field: idField, operator: "eq", value: ids[0]! }
+          : { field: idField, operator: "in", value: ids };
+      seen.add(recordFilterClauseKey(clause, columns));
+      out.push(clause);
+    }
+  }
+
   for (const raw of rawValues) {
     const parsed = parseRecordFilterParam(raw, columns);
     if (!parsed) continue;
@@ -789,6 +866,8 @@ export function buildRecordDatabaseHref(
   options?: {
     view?: string | null;
     filters?: readonly RecordFilterClause[];
+    ids?: readonly string[];
+    overrideFilters?: boolean;
   },
 ): string {
   const normalizedPath = databasePath.replace(/^\/+|\/+$/g, "");
@@ -796,8 +875,19 @@ export function buildRecordDatabaseHref(
   if (options?.view) {
     params.set("view", options.view);
   }
+  const { ids: validIds, truncated: idsTruncated } = collectUrlRecordIds(options?.ids ?? []);
+  const appliedIds = !idsTruncated && validIds.length > 0;
+  if (appliedIds) {
+    params.set(RECORD_URL_IDS_PARAM, validIds.join(","));
+  }
   for (const clause of options?.filters ?? []) {
     params.append(RECORD_URL_FILTER_PARAM, serializeRecordFilterClause(clause));
+  }
+  if (
+    options?.overrideFilters &&
+    (!idsTruncated || (options?.filters?.length ?? 0) > 0)
+  ) {
+    params.set(RECORD_URL_FILTER_OVERRIDE_PARAM, "1");
   }
   const qs = params.toString();
   return `/records/${normalizedPath}${qs ? `?${qs}` : ""}`;

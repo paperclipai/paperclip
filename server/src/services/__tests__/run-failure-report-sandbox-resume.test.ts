@@ -21,6 +21,7 @@ import { REUSABLE_SANDBOX_RESUME_FAILED_CODE, ReusableSandboxResumeError } from 
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, RepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE, ManagedProjectAuthCheckUnavailableError } from "../managed-project-auth-check-unavailable-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
+import { PLUGIN_RUNNER_TASK_CLEANUP_PENDING_CODE, PluginRunnerTaskCleanupPendingError } from "../plugin-runner-task-cleanup-pending-error.js";
 import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE, workspaceProviderCallFailure } from "../workspace-provider-failure.js";
 
 const testDatabaseUrl = process.env.PAPERCLIP_TEST_DATABASE_URL;
@@ -318,6 +319,56 @@ describeEmbeddedPostgres("reportRunFailure setup retry decisions", () => {
     const run = projectAuthCheckUnavailableRun(overrides);
     await reportRunFailure(db, run, { phase: "setup", error: new ManagedProjectAuthCheckUnavailableError("exit 255"),
       ...(projectAuthCheckRetry ? { projectAuthCheckRetry } : {}) });
+    expect(mockCaptureRunFailure).toHaveBeenCalledOnce();
+    expect(mockCaptureRunFailure.mock.calls[0]![0]).toMatchObject({ errorCode: run.errorCode, runStatus: "failed" });
+  });
+
+  function pluginTaskCleanupPendingRun(
+    overrides: Partial<typeof heartbeatRuns.$inferSelect> = {},
+  ): typeof heartbeatRuns.$inferSelect {
+    return {
+      id: randomUUID(),
+      companyId,
+      agentId,
+      status: "failed",
+      error: 'Failed to acquire lease for environment "Sandbox" (plugin): Plugin Runner termination is unconfirmed; the saved lease requires cleanup',
+      errorCode: PLUGIN_RUNNER_TASK_CLEANUP_PENDING_CODE,
+      runtimeMode: "legacy",
+      executionStage: "preparing",
+      nativeIssueId: null,
+      contextSnapshot: null,
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      ...overrides,
+    } as unknown as typeof heartbeatRuns.$inferSelect;
+  }
+
+  function pluginTaskCleanupPendingError() {
+    return new PluginRunnerTaskCleanupPendingError({
+      message: "Plugin Runner termination is unconfirmed; the saved lease requires cleanup",
+      cleanupDiagnostic: { reason: "release_cleanup_failed" },
+    });
+  }
+
+  it("keeps a prior plugin task lease cleanup local until its retry decision, and after a scheduled retry", async () => {
+    const run = pluginTaskCleanupPendingRun();
+    const error = pluginTaskCleanupPendingError();
+    await reportRunFailure(db, run, { phase: "setup", error, pluginTaskCleanupRetry: "pending" });
+    await reportRunFailure(db, run, { phase: "setup", error, pluginTaskCleanupRetry: "scheduled" });
+    vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", "all");
+    await reportRunFailure(db, run, { phase: "setup", error, pluginTaskCleanupRetry: "pending" });
+    expect(mockCaptureRunFailure).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["no retry was scheduled", {}, "not_scheduled", "unexpected"],
+    ["the decision is unknown", {}, undefined, "unexpected"],
+    ["every run failure is reported", {}, "scheduled", "all"],
+    ["the run failed for another reason", { errorCode: "setup_failed" }, "scheduled", "unexpected"],
+  ] as const)("reports a prior plugin task lease cleanup when %s", async (_label, overrides, pluginTaskCleanupRetry, mode) => {
+    vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", mode);
+    const run = pluginTaskCleanupPendingRun(overrides);
+    await reportRunFailure(db, run, { phase: "setup", error: pluginTaskCleanupPendingError(),
+      ...(pluginTaskCleanupRetry ? { pluginTaskCleanupRetry } : {}) });
     expect(mockCaptureRunFailure).toHaveBeenCalledOnce();
     expect(mockCaptureRunFailure.mock.calls[0]![0]).toMatchObject({ errorCode: run.errorCode, runStatus: "failed" });
   });

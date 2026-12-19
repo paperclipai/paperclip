@@ -506,6 +506,17 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
+          title="Personalized Decisions Prioritization"
+          description="Prioritize /decisions for each user using a daily learned preference profile and the company Decision Model. Requires a configured Decision Model in Settings → Connections."
+          checked={experimentalQuery.data?.enableDecisionPrioritization ?? false}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableDecisionPrioritization: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableDecisionPrioritization"
+          managed={managedKeys.enableDecisionPrioritization}
+          ariaLabel="Toggle personalized decisions prioritization experimental setting"
+        />
+
+        <ExperimentalToggleCard
           title="Experimental File Viewer"
           description="Show task detail controls for browsing and previewing workspace files relative to a task."
           checked={enableExperimentalFileViewer}

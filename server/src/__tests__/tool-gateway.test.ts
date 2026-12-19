@@ -3066,7 +3066,10 @@ rl.on("line", (line) => {
       expect(catalogRead).toBeGreaterThanOrEqual(0);
       expect(recorded.statements[catalogRead]).toContain("regexp_replace");
       expect(recorded.statementParams[catalogRead]).toEqual(expect.arrayContaining([
-        connectionPrefix, "read-item", collidingName.split(":")[1],
+        `${connectionPrefix.toLowerCase()}-0000-0000-0000-000000000000`,
+        `${connectionPrefix.toLowerCase()}-ffff-ffff-ffff-ffffffffffff`,
+        "read-item",
+        collidingName.split(":")[1],
       ]));
       for (const entry of [unicode, natural]) {
         await expect(call(list.find((tool) => tool.catalogEntryId === entry.id)!.name))

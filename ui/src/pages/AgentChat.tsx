@@ -11,6 +11,7 @@ import {
   awaitEarlyAgentChatBootstrap,
   CHAT_BOOTSTRAP_SHARE_DEADLINE_MS,
   getAdoptedEarlyAgentChatBootstrap,
+  registerEarlyAgentChatBootstrapAliases,
   startIssueChatBootstrap,
   type EarlyAgentChatBootstrapPayload,
 } from "@/lib/issue-chat-bootstrap";
@@ -265,8 +266,19 @@ export function AgentChat() {
   // chat-bootstrap request once per conversation so TaskDetailSurface's
   // first-frame reads share it without re-triggering on subsequent renders.
   const bootstrappedChatKeyRef = useRef<string | null>(null);
+  if (enabled && earlyInFlight && effectiveChat?.id) {
+    registerEarlyAgentChatBootstrapAliases(
+      client,
+      [effectiveChat.id, effectiveChat.identifier],
+      {
+        companyPrefix,
+        agentRefs: [agentRef, effectiveAgent?.id, effectiveAgent ? agentRouteRef(effectiveAgent) : null],
+      },
+    );
+  }
   const bootstrapKey =
     enabled &&
+    !earlyInFlight &&
     effectiveCompanyId &&
     effectiveChat?.id &&
     effectiveChat.companyId === effectiveCompanyId
