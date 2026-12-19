@@ -808,4 +808,17 @@ describe("GET /api/assets/:assetId/content conditional ETag and LRU cache", () =
     await request(app).get("/api/assets/stale-size-logo/content").expect(500);
     expect(storage.getObject).toHaveBeenCalledTimes(2);
   });
+
+  it("swallows a late abort error from a signal-bound stream after the reader rejects", async () => {
+    const { readBoundedStreamBuffer } = await import("../services/asset-content-cache.js");
+    const controller = new AbortController();
+    const stream = new PassThrough();
+
+    const read = readBoundedStreamBuffer(stream, 1024, controller.signal);
+    controller.abort(new Error("client disconnected"));
+    await expect(read).rejects.toThrow(/client disconnected/);
+
+    expect(() => stream.emit("error", new Error("late abort error"))).not.toThrow();
+    stream.destroy();
+  });
 });

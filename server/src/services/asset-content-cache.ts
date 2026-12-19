@@ -353,6 +353,7 @@ function readBoundedStreamOrOverflow(
     let totalBytes = 0;
     let settled = false;
     let ended = false;
+    const ignoreLateError = () => {};
 
     const cleanup = () => {
       stream.removeListener("data", onData);
@@ -366,6 +367,13 @@ function readBoundedStreamOrOverflow(
       if (settled) return;
       settled = true;
       cleanup();
+      // Signal-bound streams can emit their AbortError after this reader has
+      // settled and removed its handlers. Keep a no-op listener until close
+      // so a late abort error cannot become an uncaught exception.
+      stream.on("error", ignoreLateError);
+      stream.once("close", () => {
+        stream.removeListener("error", ignoreLateError);
+      });
       if (!stream.destroyed) {
         stream.destroy();
       }
