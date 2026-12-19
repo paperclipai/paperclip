@@ -272,6 +272,7 @@ export {
   stripPaperclipSessionMetadataFromSessionParams,
   resolveTaskSessionConfigFreshness,
 } from "./heartbeat/workspaces.js";
+import { IsolatedRepositorySourceBusy } from "./workspace-source-lock.js";
 import { boundHeartbeatRunEventPayloadForStorage } from "./heartbeat/run-log.js";
 export {
   boundHeartbeatRunEventPayloadForStorage,
@@ -1098,6 +1099,7 @@ export function heartbeatService(
     findExecutionWorkspaceHolder,
     finalizeAiConnectionBusyDeferral,
     finalizeWorkspaceBusyDeferral,
+    finalizeWorkspaceSourceLockWait,
     finalizeAgentDirectoryBusyDeferral,
     promoteDueScheduledRetries,
     nextScheduledRetryAt,
@@ -1112,6 +1114,7 @@ export function heartbeatService(
     resolveResponsibleUserIdForRunContext,
     recordPlanApprovalResumeFailureRetry,
     setRunStatusIfRunning,
+    setRunStatusFromLive,
     setWakeupStatus,
     getRun,
     getAgent,
@@ -2279,6 +2282,7 @@ export function heartbeatService(
     let providerTraceFinalized = false;
     let readFailureReportSecrets: () => string[] = () => [];
     let identityRedactor = createAgentIdentityRedactor();
+    let workspaceWaitWasIssueAssignee = false;
 
     try {
       const dispatchIssueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
@@ -3119,6 +3123,9 @@ export function heartbeatService(
         environment: workspaceSelection,
         getLatestAgentConfigRevision,
       }));
+      // A source-lock wait can end the run inside workspace preparation, so
+      // the assignee decision must be captured before that point.
+      workspaceWaitWasIssueAssignee = issueContext?.assigneeAgentId === agent.id;
       let preparedSession = await prepareSession();
       const prepareWorkspace = () => timePreparation("workspace", () => prepareHeartbeatWorkspace(db, {
         run, agent, controllerLease, nativeRunnerPreparationSpans, signal: executionControl.controller.signal,
@@ -4293,6 +4300,24 @@ export function heartbeatService(
             );
           },
         );
+      } else if (outerErr instanceof IsolatedRepositorySourceBusy) {
+        // A bounded workspace source lock wait ran out while this run was
+        // preparing: resource contention, not a failure. The finally block
+        // below still releases leases, runtime services, and scratch.
+        await finalizeWorkspaceSourceLockWait(run, outerErr, {
+          wasIssueAssignee: workspaceWaitWasIssueAssignee,
+        }).catch(
+          (deferralErr) => {
+            logger.error(
+              { err: deferralErr, runId },
+              "failed to finalize source-lock wait deferral",
+            );
+          },
+        );
+        if (runOptions.nativeRestartRecovery && !legacyAdapterEntered && !nativeDispatchStarted)
+          await settleFailedNativeRecoveryPreparation(db, { companyId: run.companyId, runId: run.id,
+            claim: runOptions.nativeRestartRecovery }).catch(error =>
+            logger.warn({ err: error, runId: run.id }, "Failed native recovery preparation could not be settled"));
       } else if (!(await leaveToNextController(outerErr))) {
         const cancelledBeforeDispatch =
           !legacyAdapterEntered &&
