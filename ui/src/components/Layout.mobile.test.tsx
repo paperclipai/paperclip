@@ -7,6 +7,7 @@ import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { focusManager, QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Layout } from "./Layout";
+import { PanelProvider, usePanel } from "../context/PanelContext";
 import { Layout as ProductionLayout } from "./Layout.production";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import {
@@ -56,15 +57,19 @@ vi.mock("../context/DialogContext", () => ({
   useDialogActions: () => ({ openNewIssue: vi.fn(), openOnboarding: vi.fn() }),
 }));
 
-vi.mock("../context/PanelContext", () => ({
-  usePanel: () => ({
+const panelMode = vi.hoisted(() => ({ real: false }));
+vi.mock("../context/PanelContext", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../context/PanelContext")>();
+  const stub = {
     panelContent: null,
     panelVisible: false,
     panelShowsArtifact: false,
     togglePanelVisible: vi.fn(),
     setPanelVisible: vi.fn(),
-  }),
-}));
+    restoreCoordinatorPanel: vi.fn(),
+  };
+  return { ...actual, usePanel: () => (panelMode.real ? actual.usePanel() : stub) };
+});
 
 vi.mock("../context/ToastContext", () => ({
   useOptionalToastActions: () => null,
@@ -74,8 +79,9 @@ vi.mock("@/context/DesignSandboxContext", () => ({
   useDesignSandbox: () => false,
 }));
 
+const coordinatorPreference = vi.hoisted(() => ({ enabled: false, userId: "user-1" }));
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
-  useCoordinatorWorkspaceEnabled: () => ({ enabled: false, userId: "user-1" }),
+  useCoordinatorWorkspaceEnabled: () => coordinatorPreference,
 }));
 
 vi.mock("@/hooks/useBrowserTimeZoneSync", () => ({
@@ -258,6 +264,10 @@ describe("Layout mobile drawer & contextual navigation", () => {
     flushSync(() => root?.unmount());
     root = null;
     container.remove();
+    panelMode.real = false;
+    coordinatorPreference.enabled = false;
+    coordinatorPreference.userId = "user-1";
+    localStorage.clear();
     vi.clearAllMocks();
   });
 
@@ -745,4 +755,86 @@ describe("Layout mobile drawer & contextual navigation", () => {
       vi.useRealTimers();
     }
   });
+
+  it("Coordinator reopens the task panel on the next task when it was left open, through a non-task page", async () => {
+    panelMode.real = true;
+    coordinatorPreference.enabled = true;
+    let navigateFn: ReturnType<typeof useNavigate> | null = null;
+    let panel: ReturnType<typeof usePanel> | null = null;
+    function RouteHarness({ label }: { label: string }) {
+      navigateFn = useNavigate();
+      panel = usePanel();
+      return <div>{label}</div>;
+    }
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(queryKeys.health, { status: "ok", deploymentMode: "local_trusted" });
+    root = createRoot(container);
+    flushSync(() => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <PanelProvider>
+            <MemoryRouter initialEntries={["/PAP/issues/PAP-1"]}>
+              <Routes>
+                <Route path="/:companyPrefix" element={<Layout />}>
+                  <Route path="tasks" element={<RouteHarness label="Tasks" />} />
+                  <Route path="issues/:issueId" element={<RouteHarness label="Task" />} />
+                </Route>
+              </Routes>
+            </MemoryRouter>
+          </PanelProvider>
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(panel!.panelVisible).toBe(false);
+    flushSync(() => panel!.togglePanelVisible());
+    expect(panel!.panelVisible).toBe(true);
+
+    await act(async () => navigateFn!("/PAP/tasks"));
+    expect(panel!.panelVisible).toBe(false);
+
+    await act(async () => navigateFn!("/PAP/issues/PAP-2"));
+    expect(panel!.panelVisible).toBe(true);
+
+    flushSync(() => panel!.togglePanelVisible());
+    await act(async () => navigateFn!("/PAP/issues/PAP-3"));
+    expect(panel!.panelVisible).toBe(false);
+  });
+
+  it("Coordinator opens the task panel on first arrival when the saved choice is open, incl. after an identity change", async () => {
+    panelMode.real = true;
+    coordinatorPreference.enabled = true;
+    localStorage.setItem("paperclip.coordinator.task-panel-visible", "true");
+    let panel: ReturnType<typeof usePanel> | null = null;
+    function RouteHarness() {
+      panel = usePanel();
+      return <div>Task</div>;
+    }
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(queryKeys.health, { status: "ok", deploymentMode: "local_trusted" });
+    root = createRoot(container);
+    const renderTree = () => flushSync(() => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <PanelProvider>
+            <MemoryRouter initialEntries={["/PAP/issues/PAP-1"]}>
+              <Routes>
+                <Route path="/:companyPrefix" element={<Layout />}>
+                  <Route path="issues/:issueId" element={<RouteHarness />} />
+                </Route>
+              </Routes>
+            </MemoryRouter>
+          </PanelProvider>
+        </QueryClientProvider>,
+      );
+    });
+
+    renderTree();
+    expect(panel!.panelVisible).toBe(true);
+
+    coordinatorPreference.userId = "user-2";
+    renderTree();
+    expect(panel!.panelVisible).toBe(true);
+  });
+
 });
