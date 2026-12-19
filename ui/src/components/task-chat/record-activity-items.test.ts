@@ -256,6 +256,47 @@ describe("record-activity-items", () => {
     }
   });
 
+  it("builds filtered tableHref with record IDs and filterOverride for table and bulk cards", () => {
+    const id1 = "11111111-1111-4111-8111-111111111111";
+    const id2 = "22222222-2222-4222-8222-222222222222";
+    const id3 = "33333333-3333-4333-8333-333333333333";
+    const rec1 = makeRecord({ id: id1, title: "X Launch Thread", databaseId: DB_DELIVERABLES_ID });
+    const rec2 = makeRecord({ id: id2, title: "Docs Quickstart", databaseId: DB_DELIVERABLES_ID });
+    const rec3 = makeRecord({ id: id3, title: "Slack Campaign", databaseId: DB_CAMPAIGNS_ID });
+
+    const tableItems = buildRecordActivityItems(
+      [
+        makeEvent({ id: "evt-1", entityId: id1, details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" } }),
+        makeEvent({ id: "evt-2", entityId: id2, details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" } }),
+      ],
+      new Map([[id1, rec1], [id2, rec2]]),
+      dbs,
+    );
+    expect(tableItems[0]?.presentation.variant).toBe("table");
+    if (tableItems[0]?.presentation.variant === "table") {
+      const parsed = new URL(tableItems[0].presentation.tableHref!, "https://example.test");
+      expect(parsed.pathname).toBe("/records/marketing/deliverables");
+      expect(parsed.searchParams.get("ids")).toBe(`${id1},${id2}`);
+      expect(parsed.searchParams.get("filterOverride")).toBe("1");
+    }
+
+    const bulkItems = buildRecordActivityItems(
+      [
+        makeEvent({ id: "evt-1", entityId: id1, details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" } }),
+        makeEvent({ id: "evt-3", entityId: id3, details: { databaseId: DB_CAMPAIGNS_ID, databasePath: "marketing/campaigns" } }),
+      ],
+      new Map([[id1, rec1], [id3, rec3]]),
+      dbs,
+    );
+    expect(bulkItems[0]?.presentation.variant).toBe("bulk");
+    if (bulkItems[0]?.presentation.variant === "bulk") {
+      const delivGroup = bulkItems[0].presentation.groups.find((g) => g.id === DB_DELIVERABLES_ID);
+      const parsed = new URL(delivGroup!.tableHref!, "https://example.test");
+      expect(parsed.searchParams.get("ids")).toBe(id1);
+      expect(parsed.searchParams.get("filterOverride")).toBe("1");
+    }
+  });
+
   it("groups records across multiple databases in the same run into a BulkMutationSummaryCard", () => {
     const rec1 = makeRecord({ id: "rec-1", title: "Slack Campaign", databaseId: DB_CAMPAIGNS_ID });
     const rec2 = makeRecord({ id: "rec-2", title: "X Thread", databaseId: DB_DELIVERABLES_ID });

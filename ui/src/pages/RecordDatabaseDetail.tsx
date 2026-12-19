@@ -48,6 +48,8 @@ import { RecordViewSettingsPopover } from "@/components/records/RecordViewSettin
 import {
   RECORD_URL_FILTER_OVERRIDE_PARAM,
   RECORD_URL_FILTER_PARAM,
+  RECORD_URL_ID_PARAM,
+  RECORD_URL_IDS_PARAM,
   buildRecordBreadcrumbs,
   getRecordRelationItems,
   isRecordUuidLike,
@@ -310,7 +312,23 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         (prev) => {
           const next = new URLSearchParams(prev);
           next.delete(RECORD_URL_FILTER_PARAM);
+          next.delete(RECORD_URL_IDS_PARAM);
+          next.delete(RECORD_URL_ID_PARAM);
           for (const clause of nextUrlFilters) {
+            if (
+              clause.field.trim().toLowerCase() === "id" &&
+              (clause.operator === "eq" || clause.operator === "in")
+            ) {
+              const ids = Array.isArray(clause.value)
+                ? clause.value.map((v) => String(v).trim()).filter(Boolean)
+                : clause.value !== undefined && clause.value !== null
+                  ? [String(clause.value).trim()].filter(Boolean)
+                  : [];
+              if (ids.length > 0) {
+                next.set(RECORD_URL_IDS_PARAM, ids.join(","));
+                continue;
+              }
+            }
             next.append(
               RECORD_URL_FILTER_PARAM,
               serializeRecordFilterClause(clause),
@@ -449,6 +467,14 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     }
     return out;
   }, [recordsQuery.data?.pages]);
+
+  const recordLabels = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const rec of combinedRecords) {
+      if (rec.id && rec.title) map.set(rec.id, rec.title);
+    }
+    return map;
+  }, [combinedRecords]);
 
   const routeFilterValueLabels = (
     location.state as { filterValueLabels?: Record<string, string> } | null
@@ -1150,6 +1176,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         userLabels={userLabels}
         agentLabels={agentLabels}
         relationLabels={relationFilterLabels}
+        recordLabels={recordLabels}
       />
 
       {!isViewReady || !isQueryViewSettled(recordsQueryView.kind) ? (

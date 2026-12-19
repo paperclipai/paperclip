@@ -6,7 +6,9 @@ import type {
 } from "@paperclipai/shared";
 import {
   buildColumnOptionsIndex,
+  buildRecordDatabaseHref,
   getRecordScalarValue,
+  isRecordUuidLike,
   resolveIndexedOption,
   type IndexedRecordOption,
 } from "@/components/records/record-utils";
@@ -71,6 +73,7 @@ export type TaskChatRecordActivityPresentation =
   | {
       variant: "table";
       database: ChatRecordDatabaseRef;
+      tableHref?: string;
       columns: ChatRecordTableColumn[];
       rows: ChatRecordTableRow[];
       totalCount: number;
@@ -593,9 +596,16 @@ function buildReadablePresentation(
       ? "--status-task-done"
       : "--status-task-in_progress";
 
+    const recordIds = allEntries.map((entry) => entry.recordId).filter(isRecordUuidLike);
+    const tableHref = buildRecordDatabaseHref(dbRef.path, {
+      ids: recordIds,
+      overrideFilters: recordIds.length > 0,
+    });
+
     return {
       variant: "table",
       database: dbRef,
+      tableHref,
       columns,
       rows,
       totalCount,
@@ -620,9 +630,14 @@ function buildReadablePresentation(
       const rows = pairs.map(({ entry, record }) =>
         buildTableRow(record, entry.mutation, sourceColumns, statusCol, optionsIndex),
       );
+      const recordIds = allEntries.map((entry) => entry.recordId).filter(isRecordUuidLike);
       return {
         id: dbId,
         database: dbRef,
+        tableHref: buildRecordDatabaseHref(dbRef.path, {
+          ids: recordIds,
+          overrideFilters: recordIds.length > 0,
+        }),
         createdCount: allEntries.filter((e) => e.mutation === "created").length,
         updatedCount: allEntries.filter((e) => e.mutation === "updated").length,
         archivedCount: allEntries.filter((e) => e.mutation === "archived").length,

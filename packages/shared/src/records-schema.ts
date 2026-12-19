@@ -678,6 +678,7 @@ export function deriveRecordDatabaseJsonSchema(
 }
 
 const BUILTIN_FILTER_FIELD_MAP: Readonly<Record<string, string>> = {
+  id: "id",
   title: "title",
   recordkey: "recordKey",
   record_key: "recordKey",

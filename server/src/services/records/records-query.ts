@@ -83,6 +83,55 @@ function parseTimestampIsoValue(raw: unknown, fieldName: string): string {
   return new Date(raw.trim()).toISOString();
 }
 
+function buildUuidExpressionCondition(
+  expr: SQL,
+  clause: RecordFilterClause,
+): SQL {
+  const op = clause.operator;
+  switch (op) {
+    case "is_empty":
+      return sql`${expr} IS NULL`;
+    case "is_not_empty":
+      return sql`${expr} IS NOT NULL`;
+    case "eq": {
+      if (clause.value === null) return sql`${expr} IS NULL`;
+      const val = String(clause.value ?? "").trim();
+      return isUuid(val) ? sql`${expr} = ${val}::uuid` : sql`false`;
+    }
+    case "neq": {
+      if (clause.value === null) return sql`${expr} IS NOT NULL`;
+      const val = String(clause.value ?? "").trim();
+      return isUuid(val) ? sql`${expr} IS DISTINCT FROM ${val}::uuid` : sql`true`;
+    }
+    case "in": {
+      const validIds = Array.isArray(clause.value)
+        ? clause.value
+            .map((v) => String(v ?? "").trim())
+            .filter((v) => isUuid(v))
+        : [];
+      if (validIds.length === 0) return sql`false`;
+      return sql`${expr} IN (${sql.join(
+        validIds.map((v) => sql`${v}::uuid`),
+        sql`, `,
+      )})`;
+    }
+    case "not_in": {
+      const validIds = Array.isArray(clause.value)
+        ? clause.value
+            .map((v) => String(v ?? "").trim())
+            .filter((v) => isUuid(v))
+        : [];
+      if (validIds.length === 0) return sql`true`;
+      return sql`(${expr} IS NULL OR ${expr} NOT IN (${sql.join(
+        validIds.map((v) => sql`${v}::uuid`),
+        sql`, `,
+      )}))`;
+    }
+    default:
+      throw badRequest(`Operator "${clause.operator}" is not supported for "${clause.field}"`);
+  }
+}
+
 function buildTextExpressionCondition(
   expr: SQL,
   clause: RecordFilterClause,
@@ -420,6 +469,9 @@ async function buildFilterConditionInTx(
   const lowerField = field.toLowerCase();
 
   // Built-in fields
+  if (lowerField === "id") {
+    return buildUuidExpressionCondition(sql`${records.id}`, clause);
+  }
   if (lowerField === "title") {
     return buildTextExpressionCondition(sql`${records.title}`, clause);
   }

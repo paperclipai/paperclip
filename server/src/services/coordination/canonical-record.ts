@@ -231,7 +231,8 @@ function matchesFilterClause(view: CanonicalRecordView, clause: RecordFilterClau
   const fieldKey = clause.field;
   if (!fieldKey) return true;
   const actual =
-    fieldKey === "title" ? view.title
+    fieldKey === "id" ? view.id
+      : fieldKey === "title" ? view.title
       : fieldKey === "recordKey" ? view.recordKey
       : fieldKey === "createdAt" ? view.createdAt
       : fieldKey === "updatedAt" ? view.updatedAt

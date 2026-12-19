@@ -486,6 +486,9 @@ export function resolveRecordDatabaseView(options: {
 
 export const RECORD_URL_FILTER_PARAM = "filter";
 export const RECORD_URL_FILTER_OVERRIDE_PARAM = "filterOverride";
+export const RECORD_URL_ID_PARAM = "id";
+export const RECORD_URL_IDS_PARAM = "ids";
+export const MAX_URL_FILTER_RECORD_IDS = 100;
 
 const VALID_RECORD_FILTER_OPERATORS = new Set<string>(RECORD_FILTER_OPERATORS);
 const UNARY_RECORD_FILTER_OPERATORS = new Set<RecordFilterOperator>([
@@ -497,6 +500,7 @@ const ARRAY_RECORD_FILTER_OPERATORS = new Set<RecordFilterOperator>([
   "not_in",
 ]);
 const BUILTIN_RECORD_FILTER_FIELDS = new Set([
+  "id",
   "title",
   "recordkey",
   "record_key",
@@ -506,6 +510,12 @@ const BUILTIN_RECORD_FILTER_FIELDS = new Set([
   "updated_at",
   "haslinkedtasks",
   "has_linked_tasks",
+]);
+const ID_FILTER_OPERATORS = new Set<RecordFilterOperator>([
+  "eq",
+  "neq",
+  "in",
+  "not_in",
 ]);
 const HAS_LINKED_TASKS_OPERATORS = new Set<RecordFilterOperator>([
   "is_empty",
@@ -572,6 +582,9 @@ function isOperatorSupportedForField(
   lowerField: string,
   matchedColumn: RecordColumn | undefined,
 ): boolean {
+  if (lowerField === "id") {
+    return ID_FILTER_OPERATORS.has(operator);
+  }
   if (lowerField === "haslinkedtasks" || lowerField === "has_linked_tasks") {
     return HAS_LINKED_TASKS_OPERATORS.has(operator);
   }
@@ -626,6 +639,11 @@ function coerceFilterScalarValue(
   lowerField: string,
   matchedColumn: RecordColumn | undefined,
 ): { ok: true; value: unknown } | { ok: false } {
+  if (lowerField === "id") {
+    const trimmed = rawValue.trim();
+    if (!isRecordUuidLike(trimmed)) return { ok: false };
+    return { ok: true, value: trimmed };
+  }
   if (
     lowerField === "haslinkedtasks" ||
     lowerField === "has_linked_tasks" ||
@@ -752,9 +770,37 @@ export function parseRecordFiltersFromSearchParams(
   columns?: readonly RecordColumn[],
 ): RecordFilterClause[] {
   const rawValues = searchParams.getAll(RECORD_URL_FILTER_PARAM);
-  if (rawValues.length === 0) return [];
+  const rawIdValues = [
+    ...searchParams.getAll(RECORD_URL_IDS_PARAM),
+    ...searchParams.getAll(RECORD_URL_ID_PARAM),
+  ];
+  if (rawValues.length === 0 && rawIdValues.length === 0) return [];
   const seen = new Set<string>();
   const out: RecordFilterClause[] = [];
+
+  if (rawIdValues.length > 0) {
+    const ids: string[] = [];
+    const seenIds = new Set<string>();
+    for (const raw of rawIdValues) {
+      for (const part of raw.split(",")) {
+        const trimmed = part.trim();
+        if (!trimmed || !isRecordUuidLike(trimmed) || seenIds.has(trimmed)) continue;
+        seenIds.add(trimmed);
+        ids.push(trimmed);
+        if (ids.length >= MAX_URL_FILTER_RECORD_IDS) break;
+      }
+      if (ids.length >= MAX_URL_FILTER_RECORD_IDS) break;
+    }
+    if (ids.length > 0) {
+      const clause: RecordFilterClause =
+        ids.length === 1
+          ? { field: "id", operator: "eq", value: ids[0]! }
+          : { field: "id", operator: "in", value: ids };
+      seen.add(recordFilterClauseKey(clause, columns));
+      out.push(clause);
+    }
+  }
+
   for (const raw of rawValues) {
     const parsed = parseRecordFilterParam(raw, columns);
     if (!parsed) continue;
@@ -789,6 +835,8 @@ export function buildRecordDatabaseHref(
   options?: {
     view?: string | null;
     filters?: readonly RecordFilterClause[];
+    ids?: readonly string[];
+    overrideFilters?: boolean;
   },
 ): string {
   const normalizedPath = databasePath.replace(/^\/+|\/+$/g, "");
@@ -796,8 +844,23 @@ export function buildRecordDatabaseHref(
   if (options?.view) {
     params.set("view", options.view);
   }
+  const validIds: string[] = [];
+  const seenIds = new Set<string>();
+  for (const rawId of options?.ids ?? []) {
+    const trimmed = rawId.trim();
+    if (!trimmed || !isRecordUuidLike(trimmed) || seenIds.has(trimmed)) continue;
+    seenIds.add(trimmed);
+    validIds.push(trimmed);
+    if (validIds.length >= MAX_URL_FILTER_RECORD_IDS) break;
+  }
+  if (validIds.length > 0) {
+    params.set(RECORD_URL_IDS_PARAM, validIds.join(","));
+  }
   for (const clause of options?.filters ?? []) {
     params.append(RECORD_URL_FILTER_PARAM, serializeRecordFilterClause(clause));
+  }
+  if (options?.overrideFilters) {
+    params.set(RECORD_URL_FILTER_OVERRIDE_PARAM, "1");
   }
   const qs = params.toString();
   return `/records/${normalizedPath}${qs ? `?${qs}` : ""}`;

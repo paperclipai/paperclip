@@ -5,6 +5,7 @@ import {
   paperclip,
 } from "./sdk/index.js";
 import {
+  canonicalizeRecordViewFilters,
   computeRecordNaturalKeyHash,
   deriveRecordDatabaseFolders,
   deriveRecordDatabaseJsonSchema,
@@ -13,6 +14,7 @@ import {
   mergeNormalizedRecordValues,
   normalizeRecordPropertiesInput,
   projectRecordPropertiesOutput,
+  projectRecordViewFilters,
   sha256Hex,
   type RecordSchemaColumnLike,
 } from "./records-schema.js";
@@ -1243,5 +1245,21 @@ describe("@paperclipai/shared/sdk board.records", () => {
     });
     expect(archivedFound.id).toBe(createdId);
     expect(archivedFound.archivedAt).not.toBeNull();
+  });
+
+  it("canonicalizes, projects, and evaluates builtin id filters", () => {
+    const id1 = "11111111-1111-4111-8111-111111111111";
+    const id2 = "22222222-2222-4222-8222-222222222222";
+    const canonical = canonicalizeRecordViewFilters(
+      [{ field: "ID", operator: "in", value: [id1, id2] }],
+      [],
+    );
+    expect(canonical).toEqual({
+      ok: true,
+      filters: [{ field: "id", operator: "in", value: [id1, id2] }],
+    });
+    expect(projectRecordViewFilters([{ field: "ID", operator: "eq", value: id1 }], [])).toEqual([
+      { field: "id", operator: "eq", value: id1 },
+    ]);
   });
 });

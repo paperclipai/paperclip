@@ -336,6 +336,36 @@ describe("URL record filter serialization and parsing", () => {
       "status:is_empty",
     );
   });
+
+  it("parses and builds record ID URL parameters (?ids=..., ?id=..., and filter=id:in:...)", () => {
+    const id1 = "11111111-1111-4111-8111-111111111111";
+    const id2 = "22222222-2222-4222-8222-222222222222";
+
+    const href = buildRecordDatabaseHref("support/plain-requests", {
+      ids: [id1, id2, "not-a-uuid", id1],
+      overrideFilters: true,
+    });
+    const parsedUrl = new URL(href, "https://example.test");
+    expect(parsedUrl.pathname).toBe("/records/support/plain-requests");
+    expect(parsedUrl.searchParams.get("ids")).toBe(`${id1},${id2}`);
+    expect(parsedUrl.searchParams.get("filterOverride")).toBe("1");
+    expect(parseRecordFiltersFromSearchParams(parsedUrl.searchParams, columns)).toEqual([
+      { field: "id", operator: "in", value: [id1, id2] },
+    ]);
+
+    const singleParams = new URLSearchParams(`id=${id1}`);
+    expect(parseRecordFiltersFromSearchParams(singleParams, columns)).toEqual([
+      { field: "id", operator: "eq", value: id1 },
+    ]);
+
+    const filterParams = new URLSearchParams(`filter=id:in:${id1},${id2}`);
+    expect(parseRecordFiltersFromSearchParams(filterParams, columns)).toEqual([
+      { field: "id", operator: "in", value: [id1, id2] },
+    ]);
+
+    expect(parseRecordFilterParam("id:eq:not-a-uuid", columns)).toBeNull();
+    expect(parseRecordFilterParam(`id:contains:${id1}`, columns)).toBeNull();
+  });
 });
 
 describe("RecordDatabaseDetail URL sync and last-view persistence", () => {

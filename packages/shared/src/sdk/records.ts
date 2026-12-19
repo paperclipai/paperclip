@@ -466,7 +466,8 @@ export function matchesMemoryRecordClause(
   const col = dbCols.find((c) => c.key === field || c.id === field);
 
   let actual: unknown;
-  if (field === "title") actual = rec.title;
+  if (field === "id") actual = rec.id;
+  else if (field === "title") actual = rec.title;
   else if (field === "recordKey") actual = rec.recordKey;
   else if (field === "createdAt") actual = rec.createdAt;
   else if (field === "updatedAt") actual = rec.updatedAt;

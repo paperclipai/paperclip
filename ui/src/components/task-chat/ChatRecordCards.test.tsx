@@ -2,6 +2,7 @@
 import { act, type ComponentProps, type ReactElement, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { TaskRecordPanelContext } from "@/context/TaskRecordPanelContext";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { queryKeys } from "@/lib/queryKeys";
 import {
@@ -542,5 +543,72 @@ describe("ChatRecordCards", () => {
 
     expect(el.querySelector('[data-testid="chat-record-edge-error"]')).toBeNull();
     expect(el.textContent).toContain("Showing 5 of 5");
+  });
+
+  it("links Open table to the filtered record IDs while keeping the database breadcrumb unfiltered", () => {
+    const id1 = "11111111-1111-4111-8111-111111111111";
+    const id2 = "22222222-2222-4222-8222-222222222222";
+    const el = mount(
+      <CreatedRecordsTableCard
+        database={DB}
+        columns={COLUMNS}
+        rows={[
+          { ...ROWS[0]!, id: id1, href: `/records/item/${id1}` },
+          { ...ROWS[1]!, id: id2, href: `/records/item/${id2}` },
+        ]}
+        totalCreated={2}
+      />,
+    );
+    const links = Array.from(el.querySelectorAll("a"));
+    const openTableLink = links.find((a) => a.textContent?.includes("Open table"));
+    const breadcrumbLink = links.find((a) => a.textContent?.includes(DB.path));
+    expect(openTableLink?.getAttribute("href")).toBe(
+      `/records/${DB.path}?ids=${encodeURIComponent(`${id1},${id2}`)}&filterOverride=1`,
+    );
+    expect(breadcrumbLink?.getAttribute("href")).toBe(DB.href);
+  });
+
+  it("opens inline records in the task side panel on unmodified click and preserves modifier clicks", () => {
+    const onOpenRecord = vi.fn();
+    const id1 = "11111111-1111-4111-8111-111111111111";
+    const el = mount(
+      <TaskRecordPanelContext.Provider value={onOpenRecord}>
+        <CreatedRecordsTableCard
+          database={DB}
+          columns={COLUMNS}
+          rows={[{ ...ROWS[0]!, id: id1, title: "Plain Ticket 170", href: `/records/item/${id1}` }]}
+          totalCreated={1}
+        />
+        <SingleRecordCard record={{ ...RECORD, id: id1, title: "Spotlight Record", href: `/records/item/${id1}` }} />
+      </TaskRecordPanelContext.Provider>,
+    );
+
+    const recordLinks = Array.from(el.querySelectorAll(`a[href="/records/item/${id1}"]`));
+    expect(recordLinks.length).toBeGreaterThanOrEqual(2);
+
+    // Unmodified primary click opens in side panel
+    act(() => {
+      recordLinks[0]!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    });
+    expect(onOpenRecord).toHaveBeenCalledWith(id1, "Plain Ticket 170");
+
+    // Cmd/Ctrl-click does not intercept navigation
+    onOpenRecord.mockClear();
+    act(() => {
+      recordLinks[0]!.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, metaKey: true }),
+      );
+    });
+    expect(onOpenRecord).not.toHaveBeenCalled();
+
+    // Spotlight Open record button also opens in side panel
+    const openRecordBtn = Array.from(el.querySelectorAll("a")).find((a) =>
+      a.textContent?.includes("Open record"),
+    );
+    expect(openRecordBtn).toBeDefined();
+    act(() => {
+      openRecordBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    });
+    expect(onOpenRecord).toHaveBeenCalledWith(id1, "Spotlight Record");
   });
 });

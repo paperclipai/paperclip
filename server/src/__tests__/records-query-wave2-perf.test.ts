@@ -362,4 +362,77 @@ describeEmbeddedPostgres("records-query Wave 2 overlap and auth-before-data", ()
       ).rejects.toMatchObject({ status: 400 });
     }
   });
+
+  it("filters records by builtin id field with eq, in, neq, not_in, and rejects unsupported operators", async () => {
+    const all = await queryRecords(
+      db,
+      companyId,
+      "items",
+      { filters: [], sorts: [], includeBody: false, includeArchived: false, limit: 10 },
+      openActor,
+    );
+    expect(all.records.length).toBeGreaterThanOrEqual(3);
+    const [first, second] = all.records;
+
+    const byIn = await queryRecords(
+      db,
+      companyId,
+      "items",
+      {
+        filters: [{ field: "id", operator: "in", value: [first!.id, second!.id, "not-a-uuid"] }],
+        sorts: [],
+        includeBody: false,
+        includeArchived: false,
+        limit: 10,
+      },
+      openActor,
+    );
+    expect(byIn.records.map((r) => r.id).sort()).toEqual([first!.id, second!.id].sort());
+
+    const byEq = await queryRecords(
+      db,
+      companyId,
+      "items",
+      {
+        filters: [{ field: "id", operator: "eq", value: first!.id }],
+        sorts: [],
+        includeBody: false,
+        includeArchived: false,
+        limit: 10,
+      },
+      openActor,
+    );
+    expect(byEq.records.map((r) => r.id)).toEqual([first!.id]);
+
+    const byInvalidEq = await queryRecords(
+      db,
+      companyId,
+      "items",
+      {
+        filters: [{ field: "id", operator: "eq", value: "not-a-uuid" }],
+        sorts: [],
+        includeBody: false,
+        includeArchived: false,
+        limit: 10,
+      },
+      openActor,
+    );
+    expect(byInvalidEq.records).toEqual([]);
+
+    await expect(
+      queryRecords(
+        db,
+        companyId,
+        "items",
+        {
+          filters: [{ field: "id", operator: "contains", value: first!.id }],
+          sorts: [],
+          includeBody: false,
+          includeArchived: false,
+          limit: 10,
+        },
+        openActor,
+      ),
+    ).rejects.toMatchObject({ status: 400 });
+  });
 });
