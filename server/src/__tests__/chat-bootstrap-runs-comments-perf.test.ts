@@ -86,6 +86,35 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
   async function explainJson(query: string, parameters: unknown[], mode: "auto" | "force_generic_plan") {
     return await db.$client.begin(async (tx) => {
       await tx.unsafe(`SET LOCAL plan_cache_mode = ${mode}`);
+      if (mode === "force_generic_plan") {
+        const stmtName = `plan_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+        try {
+          await tx.unsafe(`PREPARE ${stmtName} AS ${query}`);
+          const [meta] = await tx`
+            select parameter_types::text[] as parameter_types
+            from pg_prepared_statements
+            where name = ${stmtName}
+          `;
+          const paramTypes = (meta?.parameter_types as string[] | undefined) ?? [];
+          const argsSql = parameters
+            .map((val, idx) => {
+              const typ = paramTypes[idx] ?? "text";
+              if (val === null || val === undefined) return `NULL::${typ}`;
+              if (val instanceof Date) return `'${val.toISOString()}'::${typ}`;
+              if (Array.isArray(val)) {
+                return `ARRAY[${val.map((v) => `'${String(v).replace(/'/g, "''")}'`).join(",")}]::${typ}`;
+              }
+              return `'${String(val).replace(/'/g, "''")}'::${typ}`;
+            })
+            .join(", ");
+          const execSql = parameters.length > 0 ? `EXECUTE ${stmtName}(${argsSql})` : `EXECUTE ${stmtName}`;
+          const rows = await tx.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${execSql}`);
+          const planArray = Object.values(rows[0] as Record<string, unknown>)[0] as Array<{ Plan: ExplainPlanNode }>;
+          return planArray[0]!.Plan;
+        } finally {
+          await tx.unsafe(`DEALLOCATE ${stmtName}`).catch(() => {});
+        }
+      }
       const rows = await tx.unsafe(
         `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query}`,
         parameters as never[],
@@ -427,6 +456,35 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
 
     await db.execute(sql`analyze heartbeat_runs`);
 
+    async function expectPartialRedactionIndexes(query: string, parameters: unknown[]) {
+      for (const mode of ["auto", "force_generic_plan"] as const) {
+        const plan = await explainJson(query, parameters, mode);
+        const nodes = collectPlanNodes(plan);
+        const usedIndexes = new Set(
+          nodes
+            .filter((node) => node["Node Type"] === "Index Scan" || node["Node Type"] === "Bitmap Index Scan")
+            .map((node) => node["Index Name"]),
+        );
+        expect(
+          usedIndexes.has("heartbeat_runs_company_ctx_issue_secret_redactions_idx"),
+          `expected ctx partial index under ${mode}, saw: ${[...usedIndexes].join(", ")}`,
+        ).toBe(true);
+        expect(
+          usedIndexes.has("heartbeat_runs_company_legacy_issue_secret_redactions_idx"),
+          `expected legacy partial index under ${mode}, saw: ${[...usedIndexes].join(", ")}`,
+        ).toBe(true);
+        expect(
+          nodes.some((node) => node["Node Type"] === "Seq Scan" && node["Relation Name"] === "heartbeat_runs"),
+          `unexpected Seq Scan on heartbeat_runs under ${mode}`,
+        ).toBe(false);
+        const totalBuffers = (plan["Shared Hit Blocks"] ?? 0) + (plan["Shared Read Blocks"] ?? 0);
+        expect(
+          totalBuffers,
+          `expected tiny buffer count (0 TOAST detoasts) under ${mode}, got ${totalBuffers}`,
+        ).toBeLessThan(50);
+      }
+    }
+
     const registry = createRunSecretRedactionRegistry(db);
     queries.length = 0;
     capture = true;
@@ -434,32 +492,7 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
     capture = false;
 
     expect(queries).toHaveLength(1);
-    for (const mode of ["auto", "force_generic_plan"] as const) {
-      const plan = await explainJson(queries[0]!.query, queries[0]!.parameters, mode);
-      const nodes = collectPlanNodes(plan);
-      const usedIndexes = new Set(
-        nodes
-          .filter((node) => node["Node Type"] === "Index Scan" || node["Node Type"] === "Bitmap Index Scan")
-          .map((node) => node["Index Name"]),
-      );
-      expect(
-        usedIndexes.has("heartbeat_runs_company_ctx_issue_secret_redactions_idx"),
-        `expected ctx partial index under ${mode}, saw: ${[...usedIndexes].join(", ")}`,
-      ).toBe(true);
-      expect(
-        usedIndexes.has("heartbeat_runs_company_legacy_issue_secret_redactions_idx"),
-        `expected legacy partial index under ${mode}, saw: ${[...usedIndexes].join(", ")}`,
-      ).toBe(true);
-      expect(
-        nodes.some((node) => node["Node Type"] === "Seq Scan" && node["Relation Name"] === "heartbeat_runs"),
-        `unexpected Seq Scan on heartbeat_runs under ${mode}`,
-      ).toBe(false);
-      const totalBuffers = (plan["Shared Hit Blocks"] ?? 0) + (plan["Shared Read Blocks"] ?? 0);
-      expect(
-        totalBuffers,
-        `expected tiny buffer count (0 TOAST detoasts) under ${mode}, got ${totalBuffers}`,
-      ).toBeLessThan(50);
-    }
+    await expectPartialRedactionIndexes(queries[0]!.query, queries[0]!.parameters);
 
     // Verify valuesForIssue (single-issue path) also uses both partial indexes under force_generic_plan.
     queries.length = 0;
@@ -467,19 +500,7 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
     await registry.redactionValuesForIssue(companyId, convIssue!.id);
     capture = false;
     expect(queries).toHaveLength(1);
-    for (const mode of ["auto", "force_generic_plan"] as const) {
-      const plan = await explainJson(queries[0]!.query, queries[0]!.parameters, mode);
-      const nodes = collectPlanNodes(plan);
-      const usedIndexes = new Set(
-        nodes
-          .filter((node) => node["Node Type"] === "Index Scan" || node["Node Type"] === "Bitmap Index Scan")
-          .map((node) => node["Index Name"]),
-      );
-      expect(usedIndexes.has("heartbeat_runs_company_ctx_issue_secret_redactions_idx")).toBe(true);
-      expect(usedIndexes.has("heartbeat_runs_company_legacy_issue_secret_redactions_idx")).toBe(true);
-      const totalBuffers = (plan["Shared Hit Blocks"] ?? 0) + (plan["Shared Read Blocks"] ?? 0);
-      expect(totalBuffers).toBeLessThan(50);
-    }
+    await expectPartialRedactionIndexes(queries[0]!.query, queries[0]!.parameters);
 
     // Verify redaction parity when a matching secret run is added on each branch.
     const provider = getSecretProvider("local_encrypted");
