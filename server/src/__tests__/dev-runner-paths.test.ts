@@ -18,6 +18,11 @@ describe("shouldTrackDevServerPath", () => {
     expect(shouldTrackDevServerPath("packages/shared/tests/helpers.ts")).toBe(false);
     expect(shouldTrackDevServerPath("packages/shared/test/helpers.ts")).toBe(false);
     expect(shouldTrackDevServerPath("vitest.config.ts")).toBe(false);
+    expect(shouldTrackDevServerPath("packages/shared/.DS_Store")).toBe(false);
+    expect(shouldTrackDevServerPath("packages/shared/._index.ts")).toBe(false);
+    expect(shouldTrackDevServerPath("packages/shared/.AppleDouble")).toBe(false);
+    expect(shouldTrackDevServerPath("server/Thumbs.db")).toBe(false);
+    expect(shouldTrackDevServerPath("packages/db/Desktop.ini")).toBe(false);
   });
 
   it("keeps runtime paths restart-relevant", () => {
