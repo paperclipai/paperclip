@@ -191,7 +191,6 @@ describeEmbeddedPostgres("work timeline truncation discovery and straddling pari
     const issueId = randomUUID();
     const leftStraddleRunId = randomUUID();
     const rightStraddleRunId = randomUUID();
-    const backfilledStartedStraddleRunId = randomUUID();
     const nullStartedStraddleRunId = randomUUID();
     const liveRunId = randomUUID();
     const unfinishedNonLiveRunId = randomUUID();
@@ -233,7 +232,6 @@ describeEmbeddedPostgres("work timeline truncation discovery and straddling pari
         updatedAt: new Date("2026-03-05T00:30:00Z"),
         contextSnapshot: {},
       },
-      { id: backfilledStartedStraddleRunId, companyId, agentId, status: "succeeded", invocationSource: "on_demand", startedAt: new Date("2026-03-03T23:20:00Z"), finishedAt: new Date("2026-03-04T01:20:00Z"), createdAt: new Date("2026-03-04T00:05:00Z"), updatedAt: new Date("2026-03-04T01:20:00Z"), contextSnapshot: {} },
       { id: nullStartedStraddleRunId, companyId, agentId, status: "succeeded", invocationSource: "on_demand", startedAt: null, finishedAt: new Date("2026-03-04T01:30:00Z"), createdAt: new Date("2026-03-03T23:40:00Z"), updatedAt: new Date("2026-03-04T01:30:00Z"), contextSnapshot: {} },
       {
         id: liveRunId,
@@ -284,7 +282,6 @@ describeEmbeddedPostgres("work timeline truncation discovery and straddling pari
         runId: rightStraddleRunId,
         createdAt: new Date("2026-03-05T00:10:00Z"),
       },
-      { companyId, actorType: "agent", actorId: agentId, action: "issue.updated", entityType: "issue", entityId: issueId, agentId, runId: backfilledStartedStraddleRunId, createdAt: new Date("2026-03-03T23:25:00Z") },
       { companyId, actorType: "agent", actorId: agentId, action: "issue.updated", entityType: "issue", entityId: issueId, agentId, runId: nullStartedStraddleRunId, createdAt: new Date("2026-03-03T23:45:00Z") },
       {
         companyId,
@@ -323,7 +320,6 @@ describeEmbeddedPostgres("work timeline truncation discovery and straddling pari
     const expectedIds = new Set([
       leftStraddleRunId,
       rightStraddleRunId,
-      backfilledStartedStraddleRunId,
       nullStartedStraddleRunId,
       liveRunId,
       unfinishedNonLiveRunId,

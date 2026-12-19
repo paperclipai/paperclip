@@ -227,7 +227,7 @@ export type OverlappingRunRow = {
 function finishedOutsideWindowCondition(from: Date, to: Date) {
   const fromIso = from.toISOString();
   const toIso = to.toISOString();
-  return sql<boolean>`(${heartbeatRuns.createdAt} < ${fromIso}::timestamptz or ${heartbeatRuns.startedAt} < ${fromIso}::timestamptz or ${heartbeatRuns.finishedAt} > ${toIso}::timestamptz)`;
+  return sql<boolean>`(${heartbeatRuns.createdAt} < ${fromIso}::timestamptz or ${heartbeatRuns.finishedAt} > ${toIso}::timestamptz)`;
 }
 
 export function extractRunCandidateIssueIds(
@@ -412,7 +412,6 @@ export async function loadScopedStraddlingActivityPairs(
   const straddlingRunsSelect = unionAll(
     db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), isNotNull(heartbeatRuns.finishedAt), gt(heartbeatRuns.finishedAt, to), startsByTo)),
     db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), isNotNull(heartbeatRuns.finishedAt), gte(heartbeatRuns.finishedAt, from), lte(heartbeatRuns.finishedAt, to), lt(heartbeatRuns.createdAt, from), startsByTo)),
-    db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), isNotNull(heartbeatRuns.finishedAt), gte(heartbeatRuns.finishedAt, from), lte(heartbeatRuns.finishedAt, to), gte(heartbeatRuns.createdAt, from), lt(heartbeatRuns.startedAt, from), sql`${heartbeatRuns.agentId} = any(array(select ${agents.id} from ${agents} where ${agents.companyId} = ${companyId}))`)),
     db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(liveRunArm),
     db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(otherUnfinishedRunArm),
   );
