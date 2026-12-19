@@ -135,6 +135,11 @@
     "publishFromCi": true
   },
   {
+    "dir": "packages/plugins/sandbox-providers/codewire",
+    "name": "@paperclipai/plugin-codewire",
+    "publishFromCi": false
+  },
+  {
     "dir": "packages/plugins/sandbox-providers/createos",
     "name": "@paperclipai/plugin-createos",
     "publishFromCi": false
