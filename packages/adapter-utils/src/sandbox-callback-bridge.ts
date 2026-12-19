@@ -136,6 +136,11 @@ export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCa
   { method: "GET", path: /^\/api\/agents\/[^/]+\/skills$/ },
   { method: "POST", path: /^\/api\/agents\/[^/]+\/skills\/sync$/ },
   { method: "PATCH", path: /^\/api\/agents\/[^/]+\/instructions-path$/ },
+  // Instruction files. The server still checks that the run can read the
+  // agent, and every save goes through the instruction-write authorization.
+  { method: "GET", path: /^\/api\/agents\/[^/]+\/instructions-bundle$/ },
+  { method: "GET", path: /^\/api\/agents\/[^/]+\/instructions-bundle\/file$/ },
+  { method: "PUT", path: /^\/api\/agents\/[^/]+\/instructions-bundle\/file$/ },
 
   // Read-only schema discovery for validated control-plane requests.
   { method: "GET", path: /^\/api\/openapi\.json$/ },
