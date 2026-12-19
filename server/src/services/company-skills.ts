@@ -6888,25 +6888,49 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     }
     const admitted = await options.selectVersions?.(selected.map(item => item.selection));
     const admittedItems = selected.filter(({ selection }) => !admitted || admitted.has(selection.key));
-    const resolvedEntries = await Promise.all(
-      admittedItems.map(async ({ skill, selection, installedResolution }): Promise<PaperclipSkillEntry | null> => {
-        const sourceResolution = installedResolution ?? await resolveRuntimeSkillSource(companyId, skill, {
-          ...options, ...(options.snapshotLatest ? { materializeMissing: false } : {}),
-          versionSelections: new Map([[selection.key, selection.versionId]]),
-        }, roots);
-        if (!sourceResolution) return null;
-        const { status, detail, ...source } = sourceResolution;
-        return {
-          key: selection.key,
-          runtimeName: selection.runtimeName,
-          versionId: selection.versionId,
-          currentVersionId: selection.currentVersionId,
-          ...source,
-          sourceStatus: status,
-          missingDetail: detail ?? null,
-        };
-      }),
-    );
+    const RUNTIME_SKILL_RESOLVE_CONCURRENCY = 12;
+    const resolvedEntries: Array<PaperclipSkillEntry | null> = new Array(admittedItems.length).fill(null);
+    if (admittedItems.length > 0) {
+      let nextIndex = 0;
+      let hasError = false;
+      let firstError: unknown;
+      await Promise.all(
+        Array.from({ length: Math.min(RUNTIME_SKILL_RESOLVE_CONCURRENCY, admittedItems.length) }, async () => {
+          while (!hasError) {
+            const index = nextIndex++;
+            if (index >= admittedItems.length) return;
+            const { skill, selection, installedResolution } = admittedItems[index]!;
+            try {
+              const sourceResolution = installedResolution ?? await resolveRuntimeSkillSource(companyId, skill, {
+                ...options, ...(options.snapshotLatest ? { materializeMissing: false } : {}),
+                versionSelections: new Map([[selection.key, selection.versionId]]),
+              }, roots);
+              if (!sourceResolution) {
+                resolvedEntries[index] = null;
+                continue;
+              }
+              const { status, detail, ...source } = sourceResolution;
+              resolvedEntries[index] = {
+                key: selection.key,
+                runtimeName: selection.runtimeName,
+                versionId: selection.versionId,
+                currentVersionId: selection.currentVersionId,
+                ...source,
+                sourceStatus: status,
+                missingDetail: detail ?? null,
+              };
+            } catch (error) {
+              if (!hasError) {
+                hasError = true;
+                firstError = error;
+              }
+              return;
+            }
+          }
+        }),
+      );
+      if (hasError) throw firstError;
+    }
     const out = resolvedEntries.filter((entry): entry is PaperclipSkillEntry => entry !== null);
     out.sort((left, right) => left.key.localeCompare(right.key));
     return out;
