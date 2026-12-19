@@ -267,6 +267,7 @@ export async function withPackageIo<T>(action: (signal: AbortSignal) => Promise<
   }
 }
 export const SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES = 256 * 1024;
+export const SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
 export const SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_ARCHIVE_BYTES = 4 * 1024 * 1024;
 export const SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
 const LEGACY_RESTORE_WRITE_CONCURRENCY = 24;
@@ -698,7 +699,7 @@ export function skillPackageStore(
     const map = version.repositorySnapshotId ? null : version.packageFileMap;
     if (!receipt || receipt.totalBytes > SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_TOTAL_BYTES
       || receipt.archiveBytes > SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_ARCHIVE_BYTES
-      || receipt.manifestBytes > SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_ARCHIVE_BYTES
+      || receipt.manifestBytes > SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_MANIFEST_BYTES
       || (map && (map.length !== receipt.fileCount || map.some(file => file.path !== file.sourcePath)))
       || manifests.has(key)) return null;
     // Keep installed packages usable offline. The normal reader checks the

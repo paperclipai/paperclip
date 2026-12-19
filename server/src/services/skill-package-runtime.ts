@@ -157,7 +157,9 @@ export function skillPackageRuntime(db: Db) {
             } finally {
               await handle.close();
             }
-            recordFileManifestVerification(target, stat, file.sha256);
+            if (file.generated.byteLength === file.size && packageSha256(file.generated) === file.sha256) {
+              recordFileManifestVerification(target, stat, file.sha256);
+            }
           } else {
             await fs.copyFile(path.join(root!, file.sourcePath!), target);
             await fs.chmod(target, mode);

@@ -15,6 +15,7 @@ import { skillPackageManifest, skillPackageManifestBytes } from "../skill-packag
 import {
   skillPackageStore,
   SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_ARCHIVE_BYTES,
+  SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_MANIFEST_BYTES,
   SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_TOTAL_BYTES,
   SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES,
   type StoredSkillVersion,
@@ -250,7 +251,7 @@ describe("cold-pod skill materialization & asset verification optimizations", ()
     const overManifestId = randomUUID();
     expect(await store.publication(
       makeVersion(overManifestId),
-      makeRow(overManifestId, { manifestBytes: SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_ARCHIVE_BYTES + 1 }),
+      makeRow(overManifestId, { manifestBytes: SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_MANIFEST_BYTES + 1 }),
     )).toBeNull();
     expect(getObject).not.toHaveBeenCalled();
   });
