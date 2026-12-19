@@ -14,6 +14,7 @@ interface StatusRun {
   startedAt?: Date | string | null;
   execution?: ExecutionProjection | null;
   resultJson?: Record<string, unknown> | null;
+  systemCancellationWithoutExecution?: boolean;
 }
 
 function timestamp(value: Date | string | null | undefined): number {
@@ -22,7 +23,8 @@ function timestamp(value: Date | string | null | undefined): number {
 
 function isAdmissionWait(run: StatusRun): boolean {
   return run.status === "cancelled" && !run.startedAt
-    && ["execution_reconciliation_required", "workspace_busy", "issue_not_in_progress", "issue_terminal_status"].includes(run.errorCode ?? "");
+    && (run.systemCancellationWithoutExecution === true
+      || ["execution_reconciliation_required", "workspace_busy", "issue_not_in_progress", "issue_terminal_status"].includes(run.errorCode ?? ""));
 }
 
 /** Presentation only: retain every run and comment in the underlying history. */

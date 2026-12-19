@@ -4,6 +4,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { skillAccessService } from "./skill-access.js";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
 import { acceptedFirstTurnCommentIdsSql } from "./queued-comment-delivery.js";
+import { staleSystemDispatchCancellationCondition } from "./task-retry-eligibility.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
 import {
   buildMatchedRunsForIssuesSubquery,
@@ -476,6 +477,7 @@ export function activityService(db: Db) {
     contextCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'commentId'`,
     contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
     taskRetryRequestId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'taskRetryRequestId'`,
+    systemCancellationWithoutExecution: sql<boolean>`coalesce(${staleSystemDispatchCancellationCondition()}, false)`,
   });
 
   const sampleProjectedRunSelect = (viewerUserId: string | null) =>

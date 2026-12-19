@@ -153,7 +153,7 @@ export const SHOWN_RUN_FIELDS: ReadonlySet<string> = new Set([
   "contextCommentId", "contextWakeCommentId", "contextIssueId", "taskRetryRequestId", "retryOfRunId",
   // Status
   "status", "lastRunStatus", "invocationSource", "errorCode", "livenessState", "startupStage", "startupSessionResumed",
-  "continuationAttempt", "scheduledRetryAttempt", "outputSilence",
+  "continuationAttempt", "scheduledRetryAttempt", "outputSilence", "systemCancellationWithoutExecution",
   // Timing
   "createdAt", "updatedAt", "startedAt", "finishedAt", "processStartedAt", "lastUsefulActionAt", "lastOutputAt", "lastEventAt",
   "currentStatusUpdatedAt", "scheduledRetryAt",

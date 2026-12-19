@@ -1804,7 +1804,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         entries.length === 0 &&
         (meta?.errorCode === "issue_not_in_progress" ||
           meta?.errorCode === "chat_completion_superseded" ||
-          (meta?.errorCode === "issue_terminal_status" && !meta.startedAt))
+          (meta?.errorCode === "issue_terminal_status" && !meta.startedAt) ||
+          meta?.systemCancellationWithoutExecution === true)
       ) {
         settledRunIds.add(source.id);
         continue;
