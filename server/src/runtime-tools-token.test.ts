@@ -39,4 +39,14 @@ describe("runtime connection tools token", () => {
     vi.setSystemTime(new Date("2026-08-26T13:00:01.000Z"));
     expect(verifyRuntimeToolsToken(minted.token)).toBeNull();
   });
+
+  it.each([
+    "bnVsbA.bnVsbA.sig",
+    "eyJhbGciOiJIUzI1NiJ9.bnVsbA.sig",
+    "W10.W10.sig",
+    "MTIz.ImhlbGxvIg.sig",
+  ])("returns null for non-object JSON JWT header or claims (%s)", (malformed) => {
+    vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "test-runtime-tools-secret");
+    expect(verifyRuntimeToolsToken(malformed)).toBeNull();
+  });
 });

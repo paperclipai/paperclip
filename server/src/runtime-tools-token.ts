@@ -67,17 +67,24 @@ export function createRuntimeToolsToken(input: {
     : null;
 }
 
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export function verifyRuntimeToolsToken(token: string, scope: RuntimeToolsTokenClaims["scope"] = "connection_intents"): RuntimeToolsTokenClaims | null {
   const parts = token.split(".");
   if (parts.length !== 3) return null;
-  let header: Record<string, unknown>;
-  let claims: Record<string, unknown>;
+  let parsedHeader: unknown;
+  let parsedClaims: unknown;
   try {
-    header = JSON.parse(Buffer.from(parts[0]!, "base64url").toString("utf8"));
-    claims = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8"));
+    parsedHeader = JSON.parse(Buffer.from(parts[0]!, "base64url").toString("utf8"));
+    parsedClaims = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8"));
   } catch {
     return null;
   }
+  if (!isJsonObject(parsedHeader) || !isJsonObject(parsedClaims)) return null;
+  const header = parsedHeader;
+  const claims = parsedClaims;
   if (header.alg !== "HS256") return null;
   const companyId = typeof claims.company_id === "string" ? claims.company_id : null;
   const instanceId = typeof claims.instance_id === "string" ? claims.instance_id : null;
