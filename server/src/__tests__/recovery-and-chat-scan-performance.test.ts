@@ -13,6 +13,7 @@ import {
   chatPublications,
   companies,
   createDb,
+  executionWorkspaces,
   heartbeatRuns,
   issueComments,
   issueRecoveryActions,
@@ -27,15 +28,21 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import {
-  invalidatePendingPreparationContinuationCache,
   notifyDeferredExecutionEligibility,
 } from "../services/deferred-execution-notifications.js";
 import {
+  LEGACY_RECOVERY_CAUSE,
+  settleInterruptedNativeBootstrap,
+} from "../services/legacy-execution-recovery.js";
+import {
   REHOME_RECOVERY_WAKE,
   deliverPendingRecoveryWakesForKinds,
-  invalidatePendingRecoveryWakeCache,
 } from "../services/recovery/legacy-workspace-rehome.js";
-import { RELEASED_WRITER_RECOVERY_WAKE } from "../services/recovery/released-writer-escalation.js";
+import {
+  RELEASED_WRITER_RECOVERY_WAKE,
+  continueTasksAfterWorkspaceWriterReleased,
+} from "../services/recovery/released-writer-escalation.js";
+import { REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE } from "../services/remote-workspace-writer-hold.js";
 import {
   conversationTurnAnswered,
   pendingNativeGovernance,
@@ -78,17 +85,32 @@ describeEmbeddedPostgres("recovery-actions and chat scan optimizations", () => {
     return { companyId, agentId };
   }
 
-  it("caches empty preparation-continuation checks in notifyDeferredExecutionEligibility and invalidates on write", async () => {
-    const { companyId } = await seedCompanyAndAgent();
+  it("caches empty preparation-continuation checks in notifyDeferredExecutionEligibility and invalidates via settleInterruptedNativeBootstrap", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
     const issueId = randomUUID();
     await db.insert(issues).values({
       id: issueId,
       companyId,
       title: "Historical recovery issue",
-      status: "done",
+      status: "in_progress",
+      assigneeAgentId: agentId,
     });
-    await db.insert(issueRecoveryActions).values(
-      Array.from({ length: 120 }, (_, idx) => ({
+    const [prepRun] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId,
+      issueId,
+      invocationSource: "on_demand",
+      runtimeMode: "legacy",
+      executionStage: "preparing",
+      status: "failed",
+      errorCode: "process_lost",
+      finishedAt: new Date(),
+      runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" } },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      contextSnapshot: { issueId },
+    }).returning();
+    await db.insert(issueRecoveryActions).values([
+      ...Array.from({ length: 120 }, (_, idx) => ({
         companyId,
         sourceIssueId: issueId,
         kind: "active_run_watchdog",
@@ -98,9 +120,21 @@ describeEmbeddedPostgres("recovery-actions and chat scan optimizations", () => {
         nextAction: "Done",
         evidence: { systemRecovery: { state: "complete" } },
       })),
-    );
+      {
+        companyId,
+        sourceIssueId: issueId,
+        kind: "active_run_watchdog",
+        status: "active",
+        cause: LEGACY_RECOVERY_CAUSE,
+        fingerprint: `legacy-execution:${prepRun.id}`,
+        nextAction: "Wait for preparation settlement",
+        evidence: {
+          runId: prepRun.id,
+          systemRecovery: { state: "complete" },
+        },
+      },
+    ]);
 
-    invalidatePendingPreparationContinuationCache(companyId);
     let recoveryCheckCount = 0;
     for (let i = 0; i < 15; i += 1) {
       await db.transaction(async (tx) => {
@@ -116,22 +150,14 @@ describeEmbeddedPostgres("recovery-actions and chat scan optimizations", () => {
     }
     expect(recoveryCheckCount).toBe(1);
 
-    // Now insert a genuine pending preparation continuation and invalidate.
-    await db.insert(issueRecoveryActions).values({
-      companyId,
-      sourceIssueId: issueId,
-      kind: "active_run_watchdog",
-      status: "resolved",
-      cause: "legacy_execution_requires_reconciliation",
-      fingerprint: "prep-settled-1",
-      nextAction: "Continue",
-      evidence: {
-        systemRecovery: { state: "complete" },
-        bootstrapPreparationSettledAt: new Date().toISOString(),
-        bootstrapPreparationContinuation: "pending",
-      },
+    // Invoke the real production writer without manual cache invalidation;
+    // it must invalidate the negative cache so the next check immediately sees the pending row.
+    const settled = await settleInterruptedNativeBootstrap(db, {
+      run: prepRun,
+      providerDispatchStarted: false,
     });
-    invalidatePendingPreparationContinuationCache(companyId);
+    expect(settled).not.toBeNull();
+
     await db.transaction(async (tx) => {
       const origExecute = tx.execute.bind(tx);
       tx.execute = ((query: Parameters<typeof tx.execute>[0]) => {
@@ -145,18 +171,53 @@ describeEmbeddedPostgres("recovery-actions and chat scan optimizations", () => {
     expect(recoveryCheckCount).toBe(2);
   });
 
-  it("caches empty pending recovery wakes in deliverPendingRecoveryWakesForKinds and invalidates on write", async () => {
+  it("caches empty pending recovery wakes in deliverPendingRecoveryWakesForKinds and invalidates via continueTasksAfterWorkspaceWriterReleased", async () => {
     const { companyId, agentId } = await seedCompanyAndAgent();
     const issueId = randomUUID();
+    const now = new Date();
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId,
+      name: "Task workspace",
+      mode: "isolated_workspace",
+      strategyType: "project_primary",
+      status: "active",
+      providerType: "cloud_sandbox",
+      metadata: {
+        remoteWorkspace: {
+          schema: "paperclip.remote-workspace.v1",
+          epoch: 2,
+          snapshotId: randomUUID(),
+          source: { kind: "empty" },
+          writerRunId: null,
+          dirty: false,
+          location: null,
+        },
+      },
+    }).returning();
     await db.insert(issues).values({
       id: issueId,
       companyId,
-      title: "Resolved stranded issue",
-      status: "todo",
+      title: "Stranded writer-release issue",
+      status: "blocked",
       assigneeAgentId: agentId,
+      executionWorkspaceId: workspace.id,
+      blockedTransitionAt: now,
     });
-    await db.insert(issueRecoveryActions).values(
-      Array.from({ length: 80 }, (_, idx) => ({
+    const [failedRun] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId,
+      issueId,
+      invocationSource: "on_demand",
+      runtimeMode: "legacy",
+      status: "failed",
+      errorCode: "setup_failed",
+      error: REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
+      finishedAt: now,
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      contextSnapshot: { issueId },
+    }).returning();
+    await db.insert(issueRecoveryActions).values([
+      ...Array.from({ length: 80 }, (_, idx) => ({
         companyId,
         sourceIssueId: issueId,
         kind: "stranded_assigned_issue",
@@ -166,9 +227,25 @@ describeEmbeddedPostgres("recovery-actions and chat scan optimizations", () => {
         nextAction: "Resolved",
         evidence: {},
       })),
-    );
+      {
+        companyId,
+        sourceIssueId: issueId,
+        kind: "stranded_assigned_issue",
+        status: "active",
+        ownerType: "board",
+        cause: "stranded_assigned_issue",
+        fingerprint: `stranded-active-${issueId}`,
+        nextAction: "Waiting on released workspace writer",
+        evidence: {
+          routingPolicy: "board_escalation_no_takeover_v1",
+          latestRunErrorCode: "setup_failed",
+          latestRunId: failedRun.id,
+        },
+        createdAt: now,
+        updatedAt: now,
+      },
+    ]);
 
-    invalidatePendingRecoveryWakeCache(companyId);
     const wake = vi.fn(async () => ({ id: randomUUID() }));
     const selectSpy = vi.spyOn(db, "select");
     try {
@@ -183,23 +260,14 @@ describeEmbeddedPostgres("recovery-actions and chat scan optimizations", () => {
       expect(selectSpy).toHaveBeenCalledTimes(1);
       expect(wake).not.toHaveBeenCalled();
 
-      // After invalidation + a pending wake row, it scans and delivers immediately.
-      await db.insert(issueRecoveryActions).values({
+      // Invoke the real production writer without manual cache invalidation;
+      // it must clear the cached empty result so deliverPendingRecoveryWakesForKinds delivers immediately.
+      const continued = await continueTasksAfterWorkspaceWriterReleased(db, null, {
         companyId,
-        sourceIssueId: issueId,
-        kind: "stranded_assigned_issue",
-        status: "resolved",
-        cause: "stranded_assigned_issue",
-        fingerprint: "stranded-pending-wake",
-        nextAction: "Wake",
-        evidence: {
-          legacyWorkspaceRehome: {
-            wake: "pending",
-            wakeRetryAt: 0,
-          },
-        },
+        skipPendingWakes: true,
       });
-      invalidatePendingRecoveryWakeCache(companyId);
+      expect(continued.continued).toEqual([issueId]);
+
       await deliverPendingRecoveryWakesForKinds(
         db,
         wake,
