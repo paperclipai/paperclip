@@ -13,6 +13,7 @@ import { ThemeProvider } from "@/context/ThemeContext";
 import { ToastProvider } from "@/context/ToastContext";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { PluginLauncherProvider } from "@/plugins/launchers";
+import { CloudAccessGate } from "@/components/CloudAccessGate";
 import { RouteErrorBoundary } from "@/components/RouteErrorBoundary";
 import { ShellConfigurationGate } from "@/components/ShellConfigurationGate";
 import { EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
@@ -21,10 +22,10 @@ import {
   resetIssueChatBootstrapsForTest,
   type EarlyAgentChatBootstrapPayload,
 } from "@/lib/issue-chat-bootstrap";
+import { preloadRouteChunkForPathname } from "@/lib/route-chunk-preload";
 import { queryKeys } from "@/lib/queryKeys";
 import { __liveUpdatesTestUtils } from "@/context/LiveUpdatesProvider";
 import { AgentChat } from "./AgentChat";
-import appSource from "../App.tsx?raw";
 
 const { CompanyLiveConnectionContext } = __liveUpdatesTestUtils;
 
@@ -438,23 +439,84 @@ describe("AgentChat hard-load reveal gates", () => {
     expect(main.querySelector('[data-testid="chat-composer-input"]')).not.toBeNull();
   });
 
-  it("pre-mounts the outlet in ShellConfigurationGate on /:companyPrefix/chats/:agentRef while workspace preferences finish loading", async () => {
+  it("reveals the chat visibly through CloudAccessGate and ShellConfigurationGate when streamlined UI is enabled, even while session and workspace preferences are pending", async () => {
+    const payload = buildEarlyPayload();
+    mocks.getHealth.mockResolvedValue({
+      status: "ok",
+      deploymentMode: "local_trusted",
+      deploymentExposure: "private",
+      bootstrapStatus: "ready",
+    });
+    (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL] = {
+      prefix: "ACME",
+      agentRef: "builder",
+      startedAt: Date.now(),
+      promise: Promise.resolve(payload),
+    };
+    adoptHardLoadChatBootstrap(client);
+
     await renderWithProviders(
       root,
       client,
       <Routes>
-        <Route element={<ShellConfigurationGate loaded={false} allowPendingTaskDetail />}>
+        <Route element={<CloudAccessGate />}>
+          <Route element={<ShellConfigurationGate loaded={false} allowPendingTaskDetail allowPendingAgentChatReveal />}>
+            <Route
+              path="/:companyPrefix/chats/:agentRef"
+              element={
+                <main id="main-content">
+                  <RouteErrorBoundary>
+                    <AgentChat />
+                  </RouteErrorBoundary>
+                </main>
+              }
+            />
+          </Route>
+        </Route>
+      </Routes>,
+    );
+    await flushAnimationFrames(6);
+
+    expect(container.querySelector('[data-testid="shell-configuration-loading"]')).toBeNull();
+    const outlet = container.querySelector<HTMLElement>('[data-testid="shell-prepared-outlet"]');
+    expect(outlet).not.toBeNull();
+    expect(outlet?.hidden).toBe(false);
+    expect(outlet?.hasAttribute("inert")).toBe(false);
+    expect(container.querySelector('[data-testid="task-chat-history-loading"]')).toBeNull();
+    expect(container.textContent).toContain("Ready to review your release checklist.");
+    expect(container.querySelector('[data-testid="chat-composer-input"]')).not.toBeNull();
+  });
+
+  it("keeps the outlet prepared-but-hidden in ShellConfigurationGate on /:companyPrefix/chats/:agentRef when classic streamlined UI is disabled", async () => {
+    await renderWithProviders(
+      root,
+      client,
+      <Routes>
+        <Route element={<ShellConfigurationGate loaded={false} allowPendingTaskDetail allowPendingAgentChatReveal={false} />}>
           <Route path="/:companyPrefix/chats/:agentRef" element={<div data-testid="prepared-chat-route">Chat ready</div>} />
         </Route>
       </Routes>,
     );
 
-    expect(container.querySelector('[data-testid="shell-prepared-outlet"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="shell-configuration-loading"]')).not.toBeNull();
+    const outlet = container.querySelector<HTMLElement>('[data-testid="shell-prepared-outlet"]');
+    expect(outlet).not.toBeNull();
+    expect(outlet?.hidden).toBe(true);
     expect(container.querySelector('[data-testid="prepared-chat-route"]')?.textContent).toBe("Chat ready");
   });
 
-  it("preloads the lazy AgentChat module in App.tsx on /:companyPrefix/chats/:agentRef routes", () => {
-    expect(appSource).toContain("loadAgentChat");
-    expect(appSource).toMatch(/chats.*loadAgentChat/s);
+  it("preloads only the AgentChat chunk for /:companyPrefix/chats/:agentRef routes", () => {
+    const loadInbox = vi.fn().mockResolvedValue(undefined);
+    const loadIssues = vi.fn().mockResolvedValue(undefined);
+    const loadAgentChat = vi.fn().mockResolvedValue(undefined);
+
+    preloadRouteChunkForPathname("/ACME/chats/builder", { loadInbox, loadIssues, loadAgentChat });
+    expect(loadAgentChat).toHaveBeenCalledTimes(1);
+    expect(loadInbox).not.toHaveBeenCalled();
+    expect(loadIssues).not.toHaveBeenCalled();
+
+    loadAgentChat.mockClear();
+    preloadRouteChunkForPathname("/ACME/chats", { loadInbox, loadIssues, loadAgentChat });
+    expect(loadAgentChat).not.toHaveBeenCalled();
   });
 });

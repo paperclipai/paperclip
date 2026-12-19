@@ -53,6 +53,7 @@ import { useCloudInstance } from "./hooks/useCloudInstance";
 import { useStreamlinedUiEnabled } from "./hooks/useStreamlinedUiEnabled";
 import { cloudStackCreateUrl } from "./lib/cloudLinks";
 import { navigateTopLevel } from "@/lib/browserNavigation";
+import { preloadRouteChunkForPathname } from "./lib/route-chunk-preload";
 
 const AuthPage = lazy(() => import("./pages/Auth").then((module) => ({ default: module.AuthPage })));
 const BoardClaimPage = lazy(() => import("./pages/BoardClaim").then((module) => ({ default: module.BoardClaimPage })));
@@ -844,12 +845,7 @@ export function App() {
     userId,
   ]);
   useEffect(() => {
-    // Download the requested collection or agent chat while access/company
-    // checks run so <RouteErrorBoundary> does not suspend on a spinner inside
-    // <main> after the shell opens.
-    if (/^\/[^/]+\/inbox(?:\/|$)/.test(pathname)) void loadInbox().catch(() => undefined);
-    else if (/^\/[^/]+\/(issues|tasks)\/?$/.test(pathname)) void loadIssues().catch(() => undefined);
-    else if (/^\/[^/]+\/chats\/[^/]+(?:\/|$)/.test(pathname)) void loadAgentChat().catch(() => undefined);
+    preloadRouteChunkForPathname(pathname, { loadInbox, loadIssues, loadAgentChat });
   }, [pathname]);
   useEffect(() => {
     // Start the Mine snapshot request as soon as company + identity resolve,
@@ -908,7 +904,7 @@ export function App() {
         <Route path="ux-lab/cross-issue-collaboration" element={<CrossIssueCollaborationUxLab />} />
 
         <Route element={<CloudAccessGate />}>
-          <Route element={<ShellConfigurationGate loaded={streamlinedUiLoaded} allowPendingTaskDetail={classicStreamlinedUiLoaded && !coordinatorWorkspaceLoaded} />}>
+          <Route element={<ShellConfigurationGate loaded={streamlinedUiLoaded} allowPendingTaskDetail={classicStreamlinedUiLoaded && !coordinatorWorkspaceLoaded} allowPendingAgentChatReveal={classicStreamlinedUiLoaded && classicStreamlinedUiEnabled} />}>
           <Route index element={<CompanyRootRedirect />} />
           <Route path="onboarding" element={<OnboardingRoutePage />} />
           <Route path="instance" element={<LegacySettingsRedirect />} />
