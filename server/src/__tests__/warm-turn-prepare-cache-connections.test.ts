@@ -5,6 +5,7 @@ import {
   agents,
   chatEndpoints,
   toolApplications,
+  toolCatalogEntries,
   toolConnectionInstalls,
   toolConnections,
   toolProfileBindings,
@@ -368,5 +369,88 @@ describeEmbedded("WarmTurnPrepareCache toolConnectionsRev scoping and volatile c
     expect(diffFingerprints(beforeProfileChannelChange, await readFp())).toEqual(["toolConnectionsRev"]);
     expect((await harness.runPrepare(f, profileCache)).prepared.prepared).toBe(true);
     expect(connectorSpy).toHaveBeenCalledTimes(1);
+
+    const [profileApp] = await db.insert(toolApplications).values({
+      companyId: f.companyId,
+      name: "Profile Bound Channel App",
+      type: "mcp_http",
+    }).returning();
+    const [appBoundChannelConn] = await db.insert(toolConnections).values({
+      companyId: f.companyId,
+      applicationId: profileApp!.id,
+      name: "Other Bot Channel Bound By Application",
+      uid: `other-app-ch-${randomUUID().slice(0, 8)}`,
+      connectionPurpose: "channel",
+      transport: "chat_sdk",
+      status: "active",
+      enabled: true,
+      healthStatus: "healthy",
+      config: { provider: "discord" },
+      transportConfig: { provider: "discord" },
+    }).returning();
+    await db.insert(chatEndpoints).values({
+      companyId: f.companyId,
+      connectionId: appBoundChannelConn!.id,
+      provider: "discord",
+      publicId: `ep-${randomUUID().slice(0, 8)}`,
+      status: "active",
+      assignedAgentId: otherAgentId,
+    });
+    await db.insert(toolProfileEntries).values({
+      companyId: f.companyId,
+      profileId: agentProfile!.id,
+      selectorType: "application",
+      applicationId: profileApp!.id,
+    });
+    const beforeAppBoundChannelChange = await readFp();
+    await db.update(toolConnections).set({
+      status: "disabled",
+      enabled: false,
+      updatedAt: new Date(Date.now() + 15_000),
+    }).where(eq(toolConnections.id, appBoundChannelConn!.id));
+    expect(diffFingerprints(beforeAppBoundChannelChange, await readFp())).toEqual(["toolConnectionsRev"]);
+
+    const [catalogBoundChannelConn] = await db.insert(toolConnections).values({
+      companyId: f.companyId,
+      applicationId: channelApp!.id,
+      name: "Other Bot Channel Bound By Catalog Entry",
+      uid: `other-cat-ch-${randomUUID().slice(0, 8)}`,
+      connectionPurpose: "channel",
+      transport: "chat_sdk",
+      status: "active",
+      enabled: true,
+      healthStatus: "healthy",
+      config: { provider: "discord" },
+      transportConfig: { provider: "discord" },
+    }).returning();
+    await db.insert(chatEndpoints).values({
+      companyId: f.companyId,
+      connectionId: catalogBoundChannelConn!.id,
+      provider: "discord",
+      publicId: `ep-${randomUUID().slice(0, 8)}`,
+      status: "active",
+      assignedAgentId: otherAgentId,
+    });
+    const [channelCatalogEntry] = await db.insert(toolCatalogEntries).values({
+      companyId: f.companyId,
+      connectionId: catalogBoundChannelConn!.id,
+      name: `channel_post_message_${randomUUID().slice(0, 8)}`,
+      toolName: "channel_post_message",
+      versionHash: `vh-${randomUUID().slice(0, 8)}`,
+      status: "active",
+    }).returning();
+    await db.insert(toolProfileEntries).values({
+      companyId: f.companyId,
+      profileId: agentProfile!.id,
+      selectorType: "catalog_entry",
+      catalogEntryId: channelCatalogEntry!.id,
+    });
+    const beforeCatalogBoundChannelChange = await readFp();
+    await db.update(toolConnections).set({
+      status: "disabled",
+      enabled: false,
+      updatedAt: new Date(Date.now() + 16_000),
+    }).where(eq(toolConnections.id, catalogBoundChannelConn!.id));
+    expect(diffFingerprints(beforeCatalogBoundChannelChange, await readFp())).toEqual(["toolConnectionsRev"]);
   });
 });
