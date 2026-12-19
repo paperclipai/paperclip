@@ -53,12 +53,34 @@ function nonToastDocumentMatchArms(companyId: string, pattern: string): SQL {
     ${issueLinkedMatchArms(companyId, pattern, issueDocuments, "document_id")}`;
 }
 
+function hasUsableTrigramLiteral(pattern: string): boolean {
+  let run = 0;
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      if (i + 1 < pattern.length) {
+        run += 1;
+        if (run >= 3) return true;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "%" || ch === "_") {
+      run = 0;
+      continue;
+    }
+    run += 1;
+    if (run >= 3) return true;
+  }
+  return false;
+}
+
 export async function probeBroadDocumentArtifactSearch(
   db: Pick<Db, "execute">,
   companyId: string,
   pattern: string,
 ): Promise<boolean> {
-  if (typeof db?.execute !== "function") return false;
+  if (typeof db?.execute !== "function" || !hasUsableTrigramLiteral(pattern)) return false;
   const rows = (await db.execute(sql`
     WITH "body_match_floor" AS (
       SELECT 1 AS "ok"

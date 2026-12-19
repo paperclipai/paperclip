@@ -415,10 +415,9 @@ describeEmbeddedPostgres("companySearchService TOAST anti-detoast performance an
     for (let i = 0; i < totalProbeDocs; i += 1) {
       const createdAt = new Date(baseTime + i * 60_000);
       const isMiddle = i >= 20 && i < 260;
-      const docId = randomUUID();
-      const issueId = randomUUID();
+      const docId = `11111111-1111-4111-8111-${i.toString(16).padStart(12, "0")}`;
+      const issueId = `22222222-2222-4222-8222-${i.toString(16).padStart(12, "0")}`;
       const bodyParts = [isMiddle ? "middlebroadterm payload" : "background note"];
-      if (i < 42) bodyParts.push("lowdensityterm");
       if (i < 3) bodyParts.push("titlebroad");
       if (i < 2) bodyParts.push("selectiveterm");
       docRows.push({
@@ -458,12 +457,31 @@ describeEmbeddedPostgres("companySearchService TOAST anti-detoast performance an
     await db.insert(documents).values(docRows);
     await db.insert(issues).values(issueRows);
     await db.insert(issueDocuments).values(linkRows);
+    const sampledRows = (await db.execute(sql`
+      SELECT id
+      FROM documents
+      WHERE company_id = ${probeCompanyId}
+      ORDER BY hashtext(id::text)
+      LIMIT 24
+    `)) as unknown as Array<{ id: string }>;
+    const sampledIdSet = new Set(sampledRows.map((row) => row.id));
+    const lowDensityIds = docRows
+      .map((row) => row.id!)
+      .filter((id) => !sampledIdSet.has(id))
+      .slice(0, 42);
+    await db.execute(sql`
+      UPDATE documents
+      SET latest_body = latest_body || ' lowdensityterm'
+      WHERE company_id = ${probeCompanyId}
+        AND id IN (${sql.join(lowDensityIds.map((id) => sql`${id}`), sql`, `)})
+    `);
     await db.execute(sql`ANALYZE documents, issues, issue_documents`);
 
     expect(await probeBroadDocumentArtifactSearch(db, probeCompanyId, "%middlebroadterm%")).toBe(true);
     expect(await probeBroadDocumentArtifactSearch(db, probeCompanyId, "%titlebroad%")).toBe(false);
     expect(await probeBroadDocumentArtifactSearch(db, probeCompanyId, "%lowdensityterm%")).toBe(false);
     expect(await probeBroadDocumentArtifactSearch(db, probeCompanyId, "%selectiveterm%")).toBe(false);
+    expect(await probeBroadDocumentArtifactSearch(db, probeCompanyId, "%ab%")).toBe(false);
 
     const smallCompanyId = randomUUID();
     await db.insert(companies).values({
