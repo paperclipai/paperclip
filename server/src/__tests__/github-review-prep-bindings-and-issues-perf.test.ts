@@ -370,7 +370,7 @@ describe("githubReviewCheckState, heldInterruptedPreparationWhere, bindingForAge
     // 1. Production upsertTaskSession (run-state.ts): UUID taskKey uses PK/unique index (no Seq Scan on issues),
     // and non-UUID taskKey skips querying issues altogether.
     const { queries: uuidUpsertQueries } = await captureTransactionQueries(db, (wrappedDb) => {
-      const runState = createHeartbeatRunState(wrappedDb, {} as never);
+      const runState = createHeartbeatRunState(wrappedDb);
       return runState.upsertTaskSession({
         companyId,
         agentId,
@@ -392,7 +392,7 @@ describe("githubReviewCheckState, heldInterruptedPreparationWhere, bindingForAge
     expect(planHasIndexScanOn(upsertIssuePlan, "issues")).toBe(true);
 
     const { queries: nonUuidUpsertQueries } = await captureTransactionQueries(db, (wrappedDb) => {
-      const runState = createHeartbeatRunState(wrappedDb, {} as never);
+      const runState = createHeartbeatRunState(wrappedDb);
       return runState.upsertTaskSession({
         companyId,
         agentId,
