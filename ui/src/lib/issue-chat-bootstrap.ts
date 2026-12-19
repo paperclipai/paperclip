@@ -3,6 +3,14 @@ import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS } from "@paperclipai/shared";
 import { api } from "@/api/client";
 import { issuesApi } from "@/api/issues";
 import {
+  awaitEarlyAgentChatBootstrap,
+  consumeGlobalEarlyAgentChatBootstrap,
+  readAdoptedEarlyAgentChatBootstrap,
+  resetEarlyAgentChatBootstrapForTest,
+  type AdoptedAgentChatBootstrapHandle,
+  type EarlyAgentChatBootstrapPayload,
+} from "@/lib/early-agent-chat-bootstrap";
+import {
   collectKnownBootstrapAliases,
   refKey,
   resolveCanonicalIssueId,
@@ -500,6 +508,40 @@ export async function loadIssueChatBootstraps(
 /** Set by the inline script; `startedAt` is the request's `Date.now()`. */
 type EarlyChatBootstrap = { ref: string; startedAt?: number; promise: Promise<ChatBootstrapItem | null> };
 
+export {
+  awaitEarlyAgentChatBootstrap,
+  type AdoptedAgentChatBootstrapHandle,
+  type EarlyAgentChatBootstrapPayload,
+};
+
+function seedAndTrackEarlyIssueBootstrap(
+  queryClient: QueryClient,
+  companyId: string,
+  item: ChatBootstrapItem,
+  startedAt: number,
+): boolean {
+  const owner = newOwner(queryClient);
+  if (!ownerMatches(owner, sessionAccount(queryClient))) return false;
+  if (!seedIssueChatBootstrap(queryClient, item, { companyId, requestedAt: startedAt })) return false;
+  const aliases = [item.issue.id, item.issue.identifier].filter((r): r is string => !!r);
+  rememberBackgroundPreload(queryClient, aliases, Date.now());
+  track(queryClient, aliases, owner, startedAt, Promise.resolve(item));
+  return true;
+}
+
+export function getAdoptedEarlyAgentChatBootstrap(
+  queryClient: QueryClient,
+  companyPrefix: string | null | undefined,
+  agentRef: string | null | undefined,
+): AdoptedAgentChatBootstrapHandle | null {
+  return readAdoptedEarlyAgentChatBootstrap(
+    queryClient,
+    companyPrefix,
+    agentRef,
+    seedAndTrackEarlyIssueBootstrap,
+  );
+}
+
 /**
  * Adopt the fetch the page's inline script started on a hard load of this task
  * (see `vite-issue-detail-preload`), so the first answer needs no new request.
@@ -535,6 +577,7 @@ function adoptEarlyChatBootstrap(queryClient: QueryClient, companyId: string | n
  */
 export function adoptHardLoadChatBootstrap(queryClient: QueryClient) {
   if (typeof window === "undefined") return;
+  consumeGlobalEarlyAgentChatBootstrap(queryClient, seedAndTrackEarlyIssueBootstrap);
   const early = (window as unknown as Record<string, EarlyChatBootstrap | undefined>)[EARLY_CHAT_BOOTSTRAP_GLOBAL];
   if (!early?.ref || currentEntry(queryClient, early.ref)) return;
   const restored = queryClient.getQueryData<{ id?: unknown; identifier?: unknown; companyId?: unknown }>([...queryKeys.issues.detail(early.ref), "core"]);
@@ -887,6 +930,7 @@ export function sameIds(a: readonly string[], b: readonly string[]) {
 /** Test seam. */
 export function resetIssueChatBootstrapsForTest() {
   entries.clear();
+  resetEarlyAgentChatBootstrapForTest();
   inFlightFallbacks = new WeakMap();
   backgroundPreloadedAt = new WeakMap();
   backgroundChains = new WeakMap();

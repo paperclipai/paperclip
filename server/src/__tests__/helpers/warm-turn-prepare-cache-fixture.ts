@@ -39,6 +39,8 @@ export type WarmTurnPrepareOverrides = {
   sourceWorkspaceConfig?: Record<string, unknown>;
   appendRunEvent?: ReturnType<typeof vi.fn>;
   onIdentityRedactorPrepared?: (redactor: { values: string[] }) => void;
+  routineEnvContext?: Parameters<typeof prepareHeartbeatExecutionConfiguration>[1]["task"]["routineEnvContext"];
+  persistedNativeExecutionInput?: Parameters<typeof prepareHeartbeatExecutionConfiguration>[1]["environment"]["persistedNativeExecutionInput"];
 };
 
 export async function createWarmTurnPrepareTestHarness(prefix: string) {
@@ -124,7 +126,7 @@ export async function createWarmTurnPrepareTestHarness(prefix: string) {
         acceptedPlanContinuationWake: false,
         acceptedPlanWakeRoutingDecision: null,
         taskProjectContext: null,
-        routineEnvContext: { routineId: null, env: null, responsibleUserId: null },
+        routineEnvContext: overrides?.routineEnvContext ?? { routineId: null, env: null, responsibleUserId: null },
         pinnedSkillTest: null,
       },
       config: {
@@ -142,7 +144,7 @@ export async function createWarmTurnPrepareTestHarness(prefix: string) {
         selectedEnvironmentForConfig: null,
         existingExecutionWorkspace: overrides?.existingExecutionWorkspace ?? null,
         resolvedInstanceSettings: await instanceSettingsService(db).get(),
-        persistedNativeExecutionInput: null,
+        persistedNativeExecutionInput: overrides?.persistedNativeExecutionInput ?? null,
       },
       services: {
         secretsSvc: secretService(db),

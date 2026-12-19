@@ -37,6 +37,13 @@ import { PINECONE_TOOLS, isPineconeConnection, isCurrentPineconeCatalogEntry, pi
 import { REPLICATE_TOOLS, isReplicateConnection, isCurrentReplicateCatalogEntry, replicateClient, replicateRisk } from "./replicate/index.js";
 import { DEEPGRAM_TOOLS, isDeepgramConnection, isCurrentDeepgramCatalogEntry, deepgramClient, deepgramRisk } from "./deepgram/index.js";
 import { LOOPS_TOOLS, isLoopsConnection, isCurrentLoopsCatalogEntry, loopsClient, loopsRisk } from "./loops/index.js";
+import {
+  GREPTILE_TOOLS,
+  greptileClient,
+  greptileRisk,
+  isCurrentGreptileCatalogEntry,
+  isGreptileConnection,
+} from "./greptile/index.js";
 import { ONESIGNAL_TOOLS, isOneSignalConnection, isCurrentOneSignalCatalogEntry, onesignalClient, onesignalRisk } from "./onesignal/index.js";
 import { BROWSERBASE_TOOLS, isBrowserbaseConnection, isCurrentBrowserbaseCatalogEntry, browserbaseClient, browserbaseRisk } from "./browserbase/index.js";
 import { DOCUSEAL_TOOLS, isDocusealConnection, isCurrentDocusealCatalogEntry, docusealClient, docusealRisk } from "./docuseal/index.js";
@@ -368,6 +375,13 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
     risk: loopsRisk, isCurrent: isCurrentLoopsCatalogEntry,
     client: (_connection, headers, request, signal, deadlineAt) =>
       loopsClient(headers, request, signal, deadlineAt),
+  },
+  {
+    sourceTemplateKey: "greptile", name: "Greptile",
+    matches: isGreptileConnection, tools: GREPTILE_TOOLS,
+    risk: greptileRisk, isCurrent: isCurrentGreptileCatalogEntry,
+    client: (_connection, headers, request, signal, deadlineAt) =>
+      greptileClient(headers, request, signal, deadlineAt),
   },
   {
     sourceTemplateKey: "onesignal", name: "OneSignal",

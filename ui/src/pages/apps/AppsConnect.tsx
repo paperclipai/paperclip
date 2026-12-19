@@ -1,6 +1,7 @@
 import { describeError } from "@/api/errors";
 import { useQuery } from "@tanstack/react-query";
 import { aiConnectionsApi } from "@/api/ai-connections";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { AiConnectionCredentialStep } from "@/components/ai-connections/AiConnectionCredentialStep";
 import { AiProviderSetup } from "@/components/ai-connections/AiProviderSetup";
 import { AiConnectionPoolConnector } from "@/components/ai-connections/AiConnectionPoolConnector";
@@ -38,7 +39,11 @@ export function AppsConnect({ byoOnly = false, credentialSource = "paperclip_vau
   const preset = routedPreset?.provider === "google" ? undefined : routedPreset;
   const pluginProviderRequested = Boolean(source?.startsWith("ai-provider-"));
   const aiReconnectRequested = Boolean(reconnectId && (preset || pluginProviderRequested || ["openai", "anthropic", "xai", "antigravity"].includes(source ?? "")));
-  const aiAccounts = useQuery({ queryKey: ["ai-connections", selectedCompanyId], queryFn: () => aiConnectionsApi.list(selectedCompanyId!), enabled: Boolean(selectedCompanyId && (aiReconnectRequested || pluginProviderRequested)) });
+  const aiAccounts = useQuery(
+    aiConnectionsQueryOptions(selectedCompanyId, {
+      enabled: aiReconnectRequested || pluginProviderRequested,
+    }),
+  );
   const aiAccountsView = useQueryView(aiAccounts);
   const aiReconnect = aiAccounts.data?.connections.find(c => c.id === reconnectId);
   const pluginProvider = pluginProviderRequested ? aiAccounts.data?.pluginProviders?.find((p) => p.slug === source) : undefined;

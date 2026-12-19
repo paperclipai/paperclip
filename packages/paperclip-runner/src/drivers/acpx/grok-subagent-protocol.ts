@@ -18,8 +18,47 @@
 
 const MAX_PENDING_SESSION_OPENS = 16;
 const MAX_TRACKED_SUBAGENTS = 256;
+const MAX_PROGRESS_TOOLS = 32;
 const SUBAGENT_ID_PATTERN = /^subagent_id:\s*(\S+)/m;
 const IGNORED_CHILD_NOTIFICATION_METHOD = "_paperclip/grok_child_ignored";
+
+function nonNegativeNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function nonNegativeInteger(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function boundedStringList(value: unknown, limit: number): string[] {
+  if (!Array.isArray(value)) return [];
+  const all: string[] = [];
+  for (const entry of value) {
+    const item = nonEmptyString(entry);
+    if (item) all.push(item.slice(0, 160));
+  }
+  return all.length > limit ? all.slice(-limit) : all;
+}
+
+/**
+ * Decodes Grok Build's `run_terminal_command` `rawOutput: { type: "Bash", output: number[] }`
+ * UTF-8 byte array into a human-readable string. Returns null for any other payload shape.
+ */
+export function decodeGrokBashRawOutput(value: unknown): string | null {
+  const outputRecord = record(value);
+  if (outputRecord.type !== "Bash" || !Array.isArray(outputRecord.output)) return null;
+  const rawBytes = outputRecord.output;
+  if (rawBytes.length === 0) return "";
+  const bytes = new Uint8Array(rawBytes.length);
+  for (let index = 0; index < rawBytes.length; index += 1) {
+    const entry = rawBytes[index];
+    if (typeof entry !== "number" || !Number.isInteger(entry) || entry < 0 || entry > 255) {
+      return null;
+    }
+    bytes[index] = entry;
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
 
 interface PendingSpawn {
   toolCallId: string;
@@ -173,25 +212,115 @@ export function createGrokSubagentProtocolGuard(): (
     const update = record(params.update);
     const sessionUpdate = nonEmptyString(update.sessionUpdate);
 
-    // Parent `_x.ai/session_notification` carries `subagent_spawned` with child_session_id
+    // Parent `_x.ai/session_notification` carries `subagent_spawned`,
+    // `subagent_progress`, and `subagent_finished` for spawned child sessions.
     if (
       message.method === "_x.ai/session_notification" &&
-      sessionUpdate === "subagent_spawned" &&
       (parentSessionId === null || sessionId === parentSessionId)
     ) {
       const childSessionId =
         nonEmptyString(update.child_session_id) ?? nonEmptyString(update.subagent_id);
-      if (childSessionId && !childToParentToolCall.has(childSessionId)) {
-        const matched = matchPendingSpawn(
-          nonEmptyString(update.description),
-          nonEmptyString(update.subagent_type),
-        );
-        if (matched) bindChildToParent(childSessionId, matched.toolCallId);
+      if (sessionUpdate === "subagent_spawned") {
+        let parentToolCallId = childSessionId ? childToParentToolCall.get(childSessionId) ?? null : null;
+        if (childSessionId && !parentToolCallId) {
+          const matched = matchPendingSpawn(
+            nonEmptyString(update.description),
+            nonEmptyString(update.subagent_type),
+          );
+          if (matched) {
+            bindChildToParent(childSessionId, matched.toolCallId);
+            parentToolCallId = matched.toolCallId;
+          }
+        }
+        if (childSessionId && parentToolCallId) {
+          const model = nonEmptyString(update.model);
+          const subagentType = nonEmptyString(update.subagent_type);
+          const description = nonEmptyString(update.description);
+          message.method = "session/update";
+          params.update = {
+            sessionUpdate: "tool_call_update",
+            toolCallId: parentToolCallId,
+            _meta: {
+              paperclipGrokSubagent: {
+                parentToolCallId,
+                childSessionId,
+                event: "spawned",
+                ...(model ? { model } : {}),
+                ...(subagentType ? { subagentType } : {}),
+                ...(description ? { description } : {}),
+              },
+            },
+          };
+        }
+        return;
+      }
+      if (sessionUpdate === "subagent_progress") {
+        const parentToolCallId = childSessionId ? childToParentToolCall.get(childSessionId) ?? null : null;
+        if (childSessionId && parentToolCallId) {
+          const durationMs = nonNegativeNumber(update.duration_ms);
+          const turnCount = nonNegativeInteger(update.turn_count);
+          const toolCallCount = nonNegativeInteger(update.tool_call_count);
+          const tokensUsed = nonNegativeInteger(update.tokens_used);
+          const contextUsagePct = nonNegativeNumber(update.context_usage_pct);
+          const toolsUsed = boundedStringList(update.tools_used, MAX_PROGRESS_TOOLS);
+          message.method = "session/update";
+          params.update = {
+            sessionUpdate: "tool_call_update",
+            toolCallId: parentToolCallId,
+            _meta: {
+              paperclipGrokSubagent: {
+                parentToolCallId,
+                childSessionId,
+                event: "progress",
+                progress: {
+                  ...(durationMs !== null ? { durationMs } : {}),
+                  ...(turnCount !== null ? { turnCount } : {}),
+                  ...(toolCallCount !== null ? { toolCallCount } : {}),
+                  ...(tokensUsed !== null ? { tokensUsed } : {}),
+                  ...(contextUsagePct !== null ? { contextUsagePct } : {}),
+                  ...(toolsUsed.length > 0 ? { toolsUsed } : {}),
+                },
+              },
+            },
+          };
+        }
+        return;
+      }
+      if (sessionUpdate === "subagent_finished") {
+        const parentToolCallId = childSessionId ? childToParentToolCall.get(childSessionId) ?? null : null;
+        if (childSessionId && parentToolCallId) {
+          const status = nonEmptyString(update.status) ?? "completed";
+          const output = typeof update.output === "string" ? update.output : null;
+          message.method = "session/update";
+          params.update = {
+            sessionUpdate: "tool_call_update",
+            toolCallId: parentToolCallId,
+            ...(output !== null ? { rawOutput: { type: "SubagentFinished", output } } : {}),
+            _meta: {
+              paperclipGrokSubagent: {
+                parentToolCallId,
+                childSessionId,
+                event: "finished",
+                status,
+              },
+            },
+          };
+        }
+        return;
       }
       return;
     }
 
     if (message.method !== "session/update" || !sessionUpdate) return;
+
+    // Decode Grok Bash UTF-8 byte-array rawOutput at the Grok protocol boundary
+    // so downstream shared event mappers and sidecar output framing stay provider-neutral.
+    if (sessionUpdate === "tool_call" || sessionUpdate === "tool_call_update") {
+      const decodedBashOutput = decodeGrokBashRawOutput(update.rawOutput);
+      if (decodedBashOutput !== null) {
+        update.rawOutput = decodedBashOutput;
+      }
+    }
 
     // Parent session `spawn_subagent` tool calls
     if (parentSessionId === null || sessionId === null || sessionId === parentSessionId) {

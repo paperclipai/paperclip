@@ -280,12 +280,35 @@ describe("AppDefinition catalog", () => {
   it("validates all Wave 1 definitions", () =>
     expect(() => appDefinitionsSchema.parse(APP_DEFINITIONS)).not.toThrow());
   it("lists model providers as regular tagged catalog entries", () => {
-    const slugs = ["openai", "anthropic", "openrouter", "xai", "antigravity", "github-copilot", "bedrock", "responses-api", "messages-api", "chat-completions-api", "local"];
+    const slugs = ["openai", "anthropic", "openrouter", "boundless", "xai", "antigravity", "github-copilot", "bedrock", "responses-api", "messages-api", "chat-completions-api", "local"];
     expect(APP_STORE_DEFINITIONS.filter(app => app.tags?.includes("model-provider")).map(app => app.slug).sort()).toEqual(slugs.sort());
     for (const slug of slugs) {
       const app = APP_STORE_DEFINITIONS.find(app => app.slug === slug)!;
       expect(app.methods.some(method => method.purpose === "ai" && method.transport === "runtime_auth")).toBe(true);
     }
+  });
+
+  it("offers Boundless as a first-class AI connector with light/dark artwork and routing preset", () => {
+    const boundless = getAppStoreDefinition("boundless")!;
+    expect(boundless).toBeTruthy();
+    expect(boundless.name).toBe("Boundless");
+    expect(boundless.categories).toEqual(["ai"]);
+    expect(boundless.branding).toEqual({
+      logoUrl: "/brands/apps/boundless.svg",
+      darkLogoUrl: "/brands/apps/boundless-dark.svg",
+    });
+    expect(boundless.urlPatterns).toEqual(["https://api.inference.boundless.network/*"]);
+    expect(boundless.methods).toHaveLength(1);
+    expect(boundless.methods[0]).toMatchObject({
+      key: "ai-api_key",
+      purpose: "ai",
+      transport: "runtime_auth",
+      auth: "api_key",
+      ai: { provider: "openai", method: "api_key" },
+      keyPlacement: { location: "env", name: "BOUNDLESS_API_KEY" },
+    });
+    expect(aiConnectionCatalogSlug("openai", { kind: "boundless", protocol: "chat" })).toBe("boundless");
+    expect(aiProviderSetupPreset("boundless")).toEqual({ provider: "boundless" });
   });
 
   it("contains every established provider plus the reviewed self-serve catalog", () => {
@@ -867,6 +890,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "okara" ||
           app.slug === "kitful" ||
           app.slug === "lovable" ||
+          app.slug === "greptile" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
         ) {
           expect(recommendedDefaultsForApp(app, method.key)).toEqual({
@@ -970,7 +994,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(317);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(319);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -6206,6 +6230,67 @@ it("exposes Lovable in the app store with hosted MCP OAuth (CIMD/DCR + customer 
     expect.arrayContaining(["delete_workspace_skill", "query_database"]),
   );
   expect(app!.agentInstructions?.id).toBe("lovable-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: ["write", "destructive"],
+  });
+});
+
+it("exposes Greptile in the app store with a default REST API v1 review method, hosted MCP OAuth (DCR) and API key methods, reviewed tools, and Ask-first write/destructive defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "greptile");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/greptile.svg");
+  expect(app!.docsUrl).toBe("https://www.greptile.com/docs/api-reference/run-a-review");
+  expect(app!.methods.map((method) => method.key)).toEqual(["rest-api-key", "mcp-oauth", "mcp-api-key"]);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    ownershipModes: ["customer"],
+    defaults: { serverUrl: "https://api.greptile.com/v1" },
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+  });
+  expect(app!.methods[1]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr"],
+    grantKinds: ["user"],
+    defaults: {
+      serverUrl: "https://api.greptile.com/mcp",
+      discoveryUrl: "https://api.greptile.com/.well-known/oauth-protected-resource",
+      scopesHint: ["read", "write", "offline_access"],
+    },
+  });
+  expect(app!.methods[2]).toMatchObject({
+    key: "mcp-api-key",
+    transport: "mcp_remote",
+    auth: "api_key",
+    ownershipModes: ["customer"],
+    defaults: { serverUrl: "https://api.greptile.com/mcp" },
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.reviewedTools?.read).toHaveLength(30);
+  expect(app!.reviewedTools?.read).toEqual(
+    expect.arrayContaining([
+      "get_me",
+      "list_repositories",
+      "list_findings",
+      "search_knowledge_base",
+      "greptile_whoami",
+      "greptile_get_code_review",
+      "greptile_list_findings",
+    ]),
+  );
+  expect(app!.reviewedTools?.write).toEqual(["create_custom_rule", "create_invitation", "greptile_create_code_review"]);
+  expect(app!.reviewedTools?.destructive).toEqual(
+    expect.arrayContaining(["create_code_review", "update_review_settings", "delete_custom_rule"]),
+  );
+  expect(app!.agentInstructions?.id).toBe("greptile-default-v1");
   expect(recommendedDefaultsForApp(app!)).toEqual({
     access: "all_agents",
     askFirstRiskLevels: ["write", "destructive"],

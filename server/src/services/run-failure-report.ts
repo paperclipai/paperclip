@@ -237,7 +237,7 @@ function isGitConnectionFailure(run: HeartbeatRun, options: RunFailureReportOpti
   const recovery = asRecord(run.resultJson?.executionRecovery);
   if (recovery?.kind !== "bootstrap" || recovery.providerWorkStarted !== false) return false;
   const validation = asRecord(run.resultJson?.workspaceValidation);
-  if (run.errorCode === "setup_failed") return !validation;
+  if (run.errorCode === "setup_failed" || run.errorCode === "github_auth_required") return !validation;
   if (run.errorCode !== "workspace_validation_failed" || validation?.reason !== "git_worktree_base_materialization_failed") return false;
   const failures = validation.materializationFailures;
   return Array.isArray(failures) && failures.length > 0 && failures.every((failure) => {

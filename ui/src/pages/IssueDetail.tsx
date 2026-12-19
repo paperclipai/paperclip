@@ -29,6 +29,7 @@ import { WorkspaceRetryControl } from "../components/WorkspaceRetryButton";
 import { isLockedIssueStub, LockedIssueChip } from "@/components/LockedIssueChip";
 import { canManageIssuePrivacy } from "../lib/issuePrivacy";
 import { TextAttachmentContext } from "../context/TextAttachmentContext";
+import { TaskPanelPeekContext, type TaskPanelPeek, type TaskPanelPeekTarget } from "../context/TaskPanelPeekContext";
 import { useTaskPluginPanels, taskPluginPanelActivationKey, taskPluginPanelId } from "@/hooks/useTaskPluginPanels";
 import { useTaskBrowsers, useBrowserArrivals } from "@/hooks/useTaskBrowsers";
 import { isPreviousServerStopCause, WorkspaceExportRecovery } from "../components/WorkspaceExportRecovery";
@@ -42,10 +43,11 @@ import { agentChatDraft } from "@/lib/agent-chat-draft";
 import { AgentChatDraftTasksPanel } from "@/components/chat/AgentWorkPanels";
 import { useOnboardingReplyDisplay } from "@/hooks/useOnboardingReplyDisplay";
 import { captureAgentChatMessageSent } from "@/lib/analytics/onboarding-analytics";
+import { hasProductAnalyticsClient, subscribeFeatureFlags } from "@/lib/analytics/product-analytics";
 import { trackRecentProject } from "@/lib/recent-projects";
 import { ExecutionBlockerNotice } from "../components/ExecutionBlockerNotice";
 import type { TaskComposerPause } from "../components/task-chat/TaskChatPausedTakeover";
-import { TaskDetailTasksPanel } from "@/components/task-detail/TaskDetailTasksPanel";
+import { TaskPanelIndex } from "@/components/task-side-panel/browse/TaskPanelIndex";
 import { IssueCreatedFromNote } from "@/components/task-detail/IssueCreatedFromNote";
 import { EmailThreadProvider } from "../components/EmailMessageCard";
 import { TaskTranscriptAgents } from "../components/task-chat/TaskChatBubble";
@@ -67,6 +69,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ChangeEvent,
   type DragEvent,
   type ReactNode,
@@ -997,7 +1000,7 @@ function IssueChatSkeleton() {
   );
 }
 
-function useTaskDetailInterfaceMode(conversationMode = false) {
+export function useTaskDetailInterfaceMode(conversationMode = false) {
   const {
     enabled: classicTaskInterfacePreferenceEnabled,
     loaded: classicTaskInterfaceLoaded,
@@ -1015,7 +1018,10 @@ function useTaskDetailInterfaceMode(conversationMode = false) {
     taskChatShellEnabled,
     streamlinedTaskDetailEnabled: streamlinedUiEnabled && taskChatShellEnabled,
     streamlinedUiEnabled,
-    loaded: classicTaskInterfaceLoaded && streamlinedUiLoaded && coordinatorLoaded,
+    // Agent conversations always render in the chat shell regardless of the
+    // classic task interface or workspace preference, so they never need to
+    // block first paint waiting on session or experimental-settings reads.
+    loaded: conversationMode || (classicTaskInterfaceLoaded && streamlinedUiLoaded && coordinatorLoaded),
   };
 }
 
@@ -1741,6 +1747,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     () => observedRunIds.filter((id) => !loadedRecentRunIds.has(id)),
     [observedRunIds, loadedRecentRunIds],
   );
+  const includeCommentRuns = useMemo(() => !historyExpanded && (
+    conversationMode || comments.some(comment => comment.origin === "fast_response")
+  ), [historyExpanded, conversationMode, comments]);
   // Wait until both the recent run window and comment input facts have settled
   // so commentRuns never races ahead to fetch runs already in chat-bootstrap /
   // recent-window or splits into multiple `/runs?runIds=...` batches.
@@ -1748,12 +1757,12 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     [...queryKeys.issues.runs(issueQueryRef), "comment-window"],
     missingObservedRunIds,
     ids => activityApi.runsByIdsForIssue(issueQueryRef, ids),
-    !!issueId && !!conversationMode && !historyExpanded && linkedRunHistory !== undefined && !inputFacts.isPending,
+    !!issueId && includeCommentRuns && linkedRunHistory !== undefined && !inputFacts.isPending,
     { staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS },
   );
   const linkedRuns = useMemo(() => {
     const baseRuns = Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs ?? [];
-    if (!conversationMode || historyExpanded) return baseRuns;
+    if (!includeCommentRuns) return baseRuns;
     const observedSet = new Set(observedRunIds);
     const matchedKnownRecent = knownRecentRuns.filter((run) => observedSet.has(run.runId));
     return [...new Map([
@@ -1761,7 +1770,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       ...matchedKnownRecent,
       ...(commentRuns.data ?? []),
     ].map(run => [run.runId, run])).values()];
-  }, [linkedRunHistory, conversationMode, historyExpanded, observedRunIds, knownRecentRuns, commentRuns.data]);
+  }, [linkedRunHistory, includeCommentRuns, observedRunIds, knownRecentRuns, commentRuns.data]);
   const earlierRun = Array.isArray(linkedRunHistory) ? undefined : linkedRunHistory?.earlierRun;
   const hasEarlierRuns = !Array.isArray(linkedRunHistory) && linkedRunHistory?.hasEarlierRuns === true && !(
     earlierRun?.status === "succeeded" && hasVisibleRunAnswer(comments, earlierRun.runId, earlierRun.resultJson)
@@ -2801,7 +2810,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               initialMetadataPending ||
               activityPending ||
               linkedRunsPending ||
-              (conversationMode && !preferImmediateReveal && missingObservedRunIds.length > 0 && commentRuns.isPending) ||
+              (includeCommentRuns && !preferImmediateReveal && missingObservedRunIds.length > 0 && commentRuns.isPending) ||
               inputFacts.isLoading ||
               !runtimeSelectionKnown)
             }
@@ -2810,7 +2819,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               activityError ||
               (!historyExpanded && inputFacts.isError) ||
               linkedRunsError ||
-              (conversationMode && commentRuns.isError) ||
+              (includeCommentRuns && commentRuns.isError) ||
               liveRunsError ||
               (activeRunQueryEnabled && activeRunError)
             }
@@ -2819,7 +2828,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               void refetchActivity();
               if (!historyExpanded && inputCommentIds.length) void inputFacts.refetch();
               void refetchLinkedRuns();
-              if (conversationMode && observedRunIds.length) void commentRuns.refetch();
+              if (includeCommentRuns && missingObservedRunIds.length) void commentRuns.refetch();
               void refetchLiveRuns();
               if (activeRunQueryEnabled) void refetchActiveRun();
             }}
@@ -3370,7 +3379,7 @@ export function IssueDetail({ tasksTab }: { tasksTab?: TaskSidePanelProps["tasks
 
 /** One controller and surface for both task URLs and agent conversations. */
 export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskSidePanelProps["tasksTab"]; conversation?: {
-  agent: Agent; issue: Issue | null; ensureIssue: () => Promise<Issue>;
+  agent: Agent; issue: Issue | null; userId?: string | null; ensureIssue: () => Promise<Issue>;
   onReady?: () => void;
 } }) {
   const { issueId: routeIssueId, companyPrefix } = useParams<{ issueId: string; companyPrefix: string }>();
@@ -3433,6 +3442,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     handled?: boolean;
   } | null>(null);
   const [openAttachment, setOpenAttachment] = useState<{ issueId: string; id: string; title: string; requestId: number } | null>(null);
+  const [openPanelTask, setOpenPanelTask] = useState<{ issueId: string; taskRef: string; title?: string | null; requestId: number } | null>(null);
   const [openSkill, setOpenSkill] = useState<{ id: string; name: string } | null>(null);
   const handleSkillOpened = useCallback((skillId: string) => {
     setOpenSkill((current) => current?.id === skillId ? null : current);
@@ -3983,12 +3993,17 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
   });
+  const productAnalyticsActive = useSyncExternalStore(
+    subscribeFeatureFlags,
+    hasProductAnalyticsClient,
+    () => false,
+  );
 
   const { data: projects = EMPTY_PROJECTS } = useQuery({
     ...companyProjectsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
-  const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
+  const currentUserId = session?.user?.id ?? session?.session?.userId ?? conversation?.userId ?? null;
   const canTrackRecents =
     (streamlinedUiEnabled || coordinatorWorkspaceEnabled)
     && sessionResolved
@@ -4210,7 +4225,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   ], [childIssues, createdTasksQuery.data, issue?.id]);
   const resolvedTasksTab = useMemo(() => {
     if (tasksTab) return tasksTab;
-    if (!streamlinedTaskDetailEnabled) return undefined;
+    if (!streamlinedTaskDetailEnabled || !issue) return undefined;
     const createdTasks = createdTasksQuery.data ?? EMPTY_ISSUES;
     const hasError = createdTasksQuery.isError || childIssuesError;
     return {
@@ -4221,8 +4236,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         ...createdTasks,
       ].map((task) => task.id)).size,
       hasError,
+      browsable: true,
       content: (
-        <TaskDetailTasksPanel
+        <TaskPanelIndex
+          task={issue}
           ancestors={issue?.ancestors}
           createdFrom={issue?.createdFrom}
           issueLinkState={resolvedIssueDetailState ?? location.state}
@@ -4240,6 +4257,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     };
   }, [
     tasksTab,
+    issue?.id,
+    issue?.identifier,
+    issue?.companyId,
     issue?.ancestors,
     issue?.createdFrom,
     resolvedIssueDetailState,
@@ -4310,6 +4330,22 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     setPanelVisible(true);
   }, [issue?.id, setPanelVisible, suppressPanelUntilPlan]);
   const handleAttachmentOpened = useCallback(() => setOpenAttachment(null), []);
+  const handlePanelTaskOpened = useCallback(() => setOpenPanelTask(null), []);
+  const handleOpenTaskInPanel = useCallback((target: TaskPanelPeekTarget) => {
+    if (!issue?.id) return;
+    setOpenPanelTask({ issueId: issue.id, taskRef: target.taskRef, title: target.title, requestId: Date.now() });
+    openTaskSidePanel();
+    if (isMobile) setMobilePropsOpen(true);
+  }, [issue?.id, openTaskSidePanel, isMobile]);
+  const pageTaskPeek = useMemo<TaskPanelPeek | null>(() => (
+    streamlinedTaskDetailEnabled && issue?.id
+      ? {
+          open: handleOpenTaskInPanel,
+          isOpen: () => false,
+          currentTaskRefs: [issue.id, ...(issue.identifier ? [issue.identifier] : [])],
+        }
+      : null
+  ), [streamlinedTaskDetailEnabled, issue?.id, issue?.identifier, handleOpenTaskInPanel]);
   const handleOpenTextAttachment = useCallback((id: string, title: string) => {
     if (!issue?.id) return;
     setOpenAttachment({ issueId: issue.id, id, title, requestId: Date.now() });
@@ -6751,6 +6787,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       openSkillId: openSkill?.id ?? null,
       openSkillName: openSkill?.name ?? null,
       onSkillOpened: handleSkillOpened,
+      openTask: !isMobile && openPanelTask?.issueId === panelIssue.id ? openPanelTask : null,
+      onTaskOpened: handlePanelTaskOpened,
+      taskPeekEnabled: streamlinedTaskDetailEnabled,
     };
     if (taskChatShellEnabled) {
       openPanel(
@@ -6814,6 +6853,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     openPanel,
     openAttachment,
     handleAttachmentOpened,
+    openPanelTask,
+    handlePanelTaskOpened,
     openSkill,
     handleSkillOpened,
     panelChildIssues,
@@ -8755,7 +8796,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         isUnreadForMe={chatIsUnreadForMe}
         initialLastReadAt={chatInitialLastReadAt}
       >
-      <TextAttachmentContext.Provider value={taskChatShellEnabled ? handleOpenTextAttachment : null}><IssueGalleryContext.Provider value={openIssueGallery}>
+      <TaskPanelPeekContext.Provider value={pageTaskPeek}><TextAttachmentContext.Provider value={taskChatShellEnabled ? handleOpenTextAttachment : null}><IssueGalleryContext.Provider value={openIssueGallery}>
         <div
           data-task-chat-shell={taskChatShellEnabled ? "" : undefined}
           data-classic-task-shell={!isMobile && !taskChatShellEnabled && resolvedDetailTab === "chat" ? "" : undefined}
@@ -9315,7 +9356,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   suggestedAssigneeValue={suggestedAssigneeValue}
                   mentions={mentionOptions}
                   conversationMode={!!issue.conversationAgentId}
-                  onboardingAnalyticsUserId={conversation && session?.browserAnalytics && issue.originKind === "onboarding_chat"
+                  onboardingAnalyticsUserId={conversation && session && (session.browserAnalytics || productAnalyticsActive) && issue.originKind === "onboarding_chat"
                     && issue.conversationUserId === session.session.userId ? session.session.userId : undefined}
                   composerPause={activePauseHold ? {
                     scope: activePauseHold.isRoot && childIssues.length === 0 ? "leaf" : "subtree",
@@ -9656,6 +9697,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     openSkillId={openSkill?.id ?? null}
                     openSkillName={openSkill?.name ?? null}
                     onSkillOpened={handleSkillOpened}
+                    openTask={openPanelTask?.issueId === issue.id ? openPanelTask : null}
+                    onTaskOpened={handlePanelTaskOpened}
+                    taskPeekEnabled={streamlinedTaskDetailEnabled}
                     documentDeepLink={
                       documentDeepLink?.issueId === issue.id
                         ? documentDeepLink
@@ -9733,7 +9777,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           ) : null}
           <ScrollToBottom />
         </div>
-      </IssueGalleryContext.Provider></TextAttachmentContext.Provider>
+      </IssueGalleryContext.Provider></TextAttachmentContext.Provider></TaskPanelPeekContext.Provider>
       </AgentChatReadProvider>
     </FileViewerProvider>
   );

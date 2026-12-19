@@ -104,7 +104,7 @@ export function NeedsYouPanel({ children, className }: { children: ReactNode; cl
  * One line in the panel: an icon, a title and a meta line, with ↗ when it opens
  * something (a document in the side panel, a run, a person).
  */
-export function NeedsYouPanelRow({ icon, title, meta, onOpen, href, label, ...rest }: {
+export function NeedsYouPanelRow({ icon, title, meta, onOpen, href, label, artifactRow = false, ...rest }: {
   icon?: ReactNode;
   title: ReactNode;
   meta?: ReactNode;
@@ -113,6 +113,7 @@ export function NeedsYouPanelRow({ icon, title, meta, onOpen, href, label, ...re
   /** Accessible name for the open control; defaults to the title text. */
   label?: string;
   "data-artifact-row"?: string;
+  artifactRow?: boolean;
 }) {
   const body = <>
     {icon ? <span className="flex size-5 shrink-0 items-center justify-center text-muted-foreground [&_svg]:size-4">{icon}</span> : null}
@@ -123,6 +124,7 @@ export function NeedsYouPanelRow({ icon, title, meta, onOpen, href, label, ...re
     {onOpen || href ? <ArrowUpRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" /> : null}
   </>;
   const className = "flex w-full min-w-0 items-center gap-2.5 text-left";
+  const dataAttr = artifactRow ? { "data-attention-artifact-row": "" } : undefined;
   if (href) {
     return (
       <NeedsYouAnchor
@@ -130,13 +132,14 @@ export function NeedsYouPanelRow({ icon, title, meta, onOpen, href, label, ...re
         aria-label={label}
         onPlainClick={onOpen ? (event) => { event.preventDefault(); onOpen(); } : undefined}
         className={cn(className, "rounded-sm hover:[&_span]:text-foreground")}
+        {...dataAttr}
         {...rest}
       >
         {body}
       </NeedsYouAnchor>
     );
   }
-  if (onOpen) return <button type="button" aria-label={label} onClick={onOpen} className={cn(className, "rounded-sm hover:[&_span]:text-foreground")} {...rest}>{body}</button>;
+  if (onOpen) return <button type="button" aria-label={label} onClick={onOpen} className={cn(className, "rounded-sm hover:[&_span]:text-foreground")} {...dataAttr} {...rest}>{body}</button>;
   return <div className={className} {...rest}>{body}</div>;
 }
 

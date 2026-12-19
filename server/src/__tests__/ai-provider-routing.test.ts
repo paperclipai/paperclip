@@ -1,11 +1,14 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
+  aiConnectionCatalogSlug,
   aiProviderRoutingSchema,
   aiRoutingHarness,
   aiRoutingModel,
+  boundlessApiOrigin,
   createAiConnectionSchema,
   isAiConnectionCompatible,
 } from "@paperclipai/shared";
+import { validateAiApiKey } from "../services/ai-api-key-test.js";
 import { managedProviderRouting } from "../services/ai-provider-routing.js";
 
 describe("provider routing", () => {
@@ -241,5 +244,88 @@ describe("provider routing", () => {
     });
     expect(aiProviderRoutingSchema.safeParse({ ...routing, auth: "aws_credentials" }).success).toBe(false);
     for (const key of ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"]) expect(projected.env).not.toHaveProperty(key);
+  });
+  it("routes Boundless across Codex, Claude, OpenCode, and Hermes on US and EU origins with strict validation", async () => {
+    const usRouting = aiProviderRoutingSchema.parse({
+      kind: "boundless",
+      protocol: "chat",
+      region: "us",
+    });
+    const euRouting = aiProviderRoutingSchema.parse({
+      kind: "boundless",
+      protocol: "chat",
+      region: "eu",
+    });
+    expect(boundlessApiOrigin(usRouting.region)).toBe("https://api.inference.boundless.network");
+    expect(boundlessApiOrigin(euRouting.region)).toBe("https://api.eu.inference.boundless.network");
+    expect(aiConnectionCatalogSlug("openai", usRouting)).toBe("boundless");
+
+    for (const harness of ["claude_local", "codex_local", "opencode_local", "hermes_local"]) {
+      expect(isAiConnectionCompatible({ provider: "openai", method: "api_key", routing: usRouting }, harness)).toBe(true);
+    }
+    for (const [provider, acpxAgent] of [["codex", undefined], ["opencode", undefined], ["acpx", "claude"]] as const) {
+      expect(isAiConnectionCompatible({ provider: "openai", method: "api_key", routing: usRouting }, "paperclip_runner", "deepseek/deepseek-v4.1-flash-1017", provider, acpxAgent)).toBe(true);
+    }
+    for (const unsupported of ["pi_local", "gemini_local", "grok_local", "antigravity_runtime", "http", "process"]) {
+      expect(isAiConnectionCompatible({ provider: "openai", method: "api_key", routing: usRouting }, unsupported)).toBe(false);
+    }
+
+    // Rejects custom baseUrl, invalid region, non-bearer auth, and mismatched provider.
+    expect(aiProviderRoutingSchema.safeParse({ kind: "boundless", protocol: "chat", baseUrl: "https://evil.example/v1" }).success).toBe(false);
+    expect(aiProviderRoutingSchema.safeParse({ kind: "boundless", protocol: "chat", region: "ap-south-1" }).success).toBe(false);
+    expect(aiProviderRoutingSchema.safeParse({ kind: "boundless", protocol: "chat", auth: "none" }).success).toBe(false);
+    expect(createAiConnectionSchema.safeParse({
+      provider: "anthropic",
+      method: "api_key",
+      name: "Boundless",
+      ownership: "personal",
+      apiKey: "sk-boundless-fixture",
+      routing: usRouting,
+    }).success).toBe(false);
+    expect(createAiConnectionSchema.safeParse({
+      provider: "openai",
+      method: "api_key",
+      name: "Boundless",
+      ownership: "personal",
+      apiKey: "sk-boundless-fixture",
+      routing: usRouting,
+    }).success).toBe(true);
+
+    const codex = managedProviderRouting(usRouting, "codex_local", "fixture-boundless-key", "deepseek/deepseek-v4.1-flash-1017");
+    expect(codex.codexConfig).toContain('base_url = "https://api.inference.boundless.network/v1"');
+    expect(codex.codexConfig).toContain('wire_api = "responses"');
+    expect(codex.codexConfig).not.toContain("fixture-boundless-key");
+    expect(codex.env.PAPERCLIP_AI_PROVIDER_KEY).toBe("fixture-boundless-key");
+
+    const claude = managedProviderRouting(euRouting, "claude_local", "fixture-boundless-key", "deepseek/deepseek-v4.1-flash-1017");
+    expect(claude.env.ANTHROPIC_BASE_URL).toBe("https://api.eu.inference.boundless.network");
+    expect(claude.env.ANTHROPIC_AUTH_TOKEN).toBe("fixture-boundless-key");
+    expect(claude.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe("1");
+    expect(claude.env.CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT).toBe("1");
+    expect(claude.env.ANTHROPIC_MODEL).toBe("deepseek/deepseek-v4.1-flash-1017");
+
+    const opencode = managedProviderRouting(usRouting, "opencode_local", "fixture-boundless-key", "deepseek/deepseek-v4.1-flash-1017");
+    expect(opencode.config.model).toBe("paperclip/deepseek/deepseek-v4.1-flash-1017");
+    expect(opencode.env.PAPERCLIP_AI_PROVIDER_URL).toBe("https://api.inference.boundless.network/v1");
+    expect(opencode.env.PAPERCLIP_AI_PROVIDER_KEY).toBe("fixture-boundless-key");
+
+    const hermes = managedProviderRouting(euRouting, "hermes_local", "fixture-boundless-key", "deepseek/deepseek-v4.1-flash-1017");
+    expect(hermes.env.OPENAI_BASE_URL).toBe("https://api.eu.inference.boundless.network/v1");
+    expect(hermes.env.OPENAI_API_KEY).toBe("fixture-boundless-key");
+    expect(hermes.hermesConfig).toContain('base_url: "https://api.eu.inference.boundless.network/v1"');
+    expect(hermes.hermesConfig).not.toContain("fixture-boundless-key");
+
+    // Fixed-origin key verification on US and EU endpoints with redirects disabled.
+    const request = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ data: [] }), { status: 200 }));
+    await validateAiApiKey("boundless", "sk-boundless-us", request, { region: "us" });
+    await validateAiApiKey("boundless", "sk-boundless-eu", request, { region: "eu" });
+    expect(request).toHaveBeenNthCalledWith(1, "https://api.inference.boundless.network/v1/models", expect.objectContaining({
+      redirect: "error",
+      headers: { Authorization: "Bearer sk-boundless-us" },
+    }));
+    expect(request).toHaveBeenNthCalledWith(2, "https://api.eu.inference.boundless.network/v1/models", expect.objectContaining({
+      redirect: "error",
+      headers: { Authorization: "Bearer sk-boundless-eu" },
+    }));
   });
 });

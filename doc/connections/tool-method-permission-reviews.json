@@ -3077,6 +3077,64 @@
       "liveProof": "verified-live: Connected live via OAuth DCR against https://mcp.granola.ai/mcp (HTTP 201 registration on https://mcp-auth.granola.ai/oauth2/register), discovered 19 MCP tools (9 read, 9 write, 1 destructive) all defaulted to Allowed, and executed real Paperclip agent task CON-1 returning live Granola account metadata (dotta@paperclip.ing, free MCP plan). (write mutations and paid-tier transcript reads not exercised on free test account)"
     },
     {
+      "app": "greptile",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Run Greptile code reviews through Paperclip's reviewed Greptile REST API v1 adapter (https://api.greptile.com/v1): read API key details, list and get repositories, list and get code reviews, and list findings (read); create a code review of a unified diff, two pushed commits, or an open merge request, optionally posting it on the merge request (write). 7 reviewed actions: 6 read, 1 write.",
+      "evidence": [
+        "https://www.greptile.com/docs/api-reference/run-a-review",
+        "https://www.greptile.com/docs/api-reference/authentication",
+        "https://www.greptile.com/docs/api-reference/v1/code-reviews/create-a-code-review",
+        "https://www.greptile.com/docs/api-reference/v1/findings/list-findings"
+      ],
+      "reviewedAt": "2026-12-17",
+      "liveProof": "not-run (protocol-verified 2026-12-17: GET https://api.greptile.com/v1/whoami without credentials returned 401; request shapes follow Greptile's public OpenAPI v1 spec and are covered by adapter unit tests; no Greptile API key is in the vault for a live read or review)",
+      "keyPermissions": "Organization admins create API keys in Greptile under Settings -> API Keys (/settings/api-keys). Keys receive the ADMIN role for that organization. Creating a review requires Member or Admin; reading reviews and findings requires Viewer or higher."
+    },
+    {
+      "app": "greptile",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "read",
+        "write",
+        "offline_access"
+      ],
+      "capability": "write",
+      "supportedActions": "Read Greptile organizations, repositories, pull/merge requests, code reviews, findings, review comments, custom rules, review settings, members, invitations, repository knowledge bases, and review analytics; create code reviews, create/update/delete custom rules, update review settings, and create/delete organization invitations via Greptile's official hosted MCP server (31 reviewed tools: 24 read, 2 write, 5 destructive), acting as the signed-in user's Greptile role.",
+      "evidence": [
+        "https://www.greptile.com/docs/mcp/overview",
+        "https://www.greptile.com/docs/mcp/setup",
+        "https://www.greptile.com/docs/mcp/tools",
+        "https://api.greptile.com/.well-known/oauth-protected-resource",
+        "https://auth.greptile.com/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-17",
+      "liveProof": "not-run (protocol-verified 2026-12-17: unauthenticated initialize and tools/list on https://api.greptile.com/mcp returned 200 with 31 tools and MCP annotations; tools/call returned 401 with WWW-Authenticate resource_metadata and scope=\"read write offline_access\"; RFC 9728 metadata lists authorization server https://auth.greptile.com with scopes read/write/offline_access; RFC 8414 metadata advertises a DCR registration_endpoint, PKCE S256, and token_endpoint_auth_method none, and no CIMD support. DCR registration and interactive sign-in not run because no Greptile test account is in the vault)"
+    },
+    {
+      "app": "greptile",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Same 31 Greptile MCP tools as OAuth, scoped to the API key's single organization. Greptile organization API keys created in the dashboard carry the ADMIN role and are attributed to the admin who created them.",
+      "evidence": [
+        "https://www.greptile.com/docs/mcp/overview",
+        "https://www.greptile.com/docs/mcp/setup",
+        "https://www.greptile.com/docs/mcp/tools",
+        "https://www.greptile.com/docs/api-reference/authentication"
+      ],
+      "reviewedAt": "2026-12-17",
+      "liveProof": "not-run (protocol-verified 2026-12-17: Greptile documents organization API keys sent as Authorization: Bearer on https://api.greptile.com/mcp; no Greptile API key is in the vault for a live read)",
+      "keyPermissions": "Organization admins create API keys in Greptile under Settings -> API Keys (/settings/api-keys). Keys receive the ADMIN role for that organization; choose an expiry and revoke unused keys."
+    },
+    {
       "app": "growthbook",
       "method": "mcp-api-key",
       "auth": "api_key",

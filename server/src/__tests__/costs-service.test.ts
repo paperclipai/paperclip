@@ -2314,7 +2314,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     }
   });
 
-  it("computes byUser in a single MVCC CTE statement and pre-aggregates cost_events before probing heartbeat_runs_pkey", async () => {
+  it("computes byUser in a single MVCC CTE statement and pre-aggregates cost_events before probing the covering heartbeat_runs index", async () => {
     const companyId = randomUUID();
     const foreignCompanyId = randomUUID();
     const agentId = randomUUID();
@@ -2631,7 +2631,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       });
 
       const planNodes = await explainGenericPlan(planDb, capture.queries[0]!);
-      expect(planNodes.some((n) => n.index === "heartbeat_runs_pkey")).toBe(true);
+      expect(planNodes.some((n) => n.index === "heartbeat_runs_company_id_agent_responsible_user_idx")).toBe(true);
       expect(planNodes.some((n) => n.type === "Seq Scan" && n.relation === "heartbeat_runs")).toBe(false);
     } finally {
       await planDb.$client.end();

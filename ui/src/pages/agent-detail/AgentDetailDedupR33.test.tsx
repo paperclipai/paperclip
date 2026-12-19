@@ -857,4 +857,81 @@ describe("Agent detail R33 deduplication and lifecycle polling", () => {
     expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
     expect(mockAgentsApi.get).not.toHaveBeenCalledWith(AGENT_ID, COMPANY_B_ID);
   });
+
+  it("does not poison renamed-slug, UUID, or lifecycle fetches when an in-flight old-slug fetch rejects with 404", async () => {
+    const oldAgent = makeAgent({ id: AGENT_ID, name: "YAML engineer", urlKey: "yaml-engineer" });
+    const renamedAgent = makeAgent({
+      id: AGENT_ID,
+      name: "Renamed YAML engineer",
+      urlKey: "renamed-yaml-engineer",
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    mockAgentsApi.get.mockResolvedValueOnce(oldAgent);
+    await fetchAgentDetailWithAliases(queryClient, "yaml-engineer", COMPANY_ID);
+    queryClient.setQueryData(queryKeys.agents.list(COMPANY_ID), [oldAgent]);
+    queryClient.setQueryData(agentDetailQueryKey("renamed-yaml-engineer", COMPANY_ID), renamedAgent);
+
+    let rejectOldSlug!: (error: Error) => void;
+    mockAgentsApi.get.mockImplementation((ref: string) => {
+      if (ref === "yaml-engineer") {
+        return new Promise<Agent>((_resolve, reject) => { rejectOldSlug = reject; });
+      }
+      if (ref === "renamed-yaml-engineer" || ref === AGENT_ID) {
+        return Promise.resolve(renamedAgent);
+      }
+      return Promise.reject(new Error(`Unexpected ref: ${ref}`));
+    });
+
+    const oldSlugFetch = fetchAgentDetailWithAliases(queryClient, "yaml-engineer", COMPANY_ID);
+    const renamedSlugFetch = fetchAgentDetailWithAliases(queryClient, "renamed-yaml-engineer", COMPANY_ID);
+    const uuidDetailFetch = fetchAgentDetailWithAliases(queryClient, AGENT_ID, COMPANY_ID);
+    const lifecycleFetch = fetchAgentDetailWithAliases(queryClient, AGENT_ID, COMPANY_ID, {
+      seedDetailCache: false,
+      urlKey: "yaml-engineer",
+    });
+
+    rejectOldSlug(Object.assign(new Error("Agent not found"), { status: 404 }));
+
+    await expect(oldSlugFetch).rejects.toThrow("Agent not found");
+    const [renamedResult, uuidResult, lifecycleResult] = await Promise.all([
+      renamedSlugFetch,
+      uuidDetailFetch,
+      lifecycleFetch,
+    ]);
+    expect(renamedResult.urlKey).toBe("renamed-yaml-engineer");
+    expect(uuidResult.urlKey).toBe("renamed-yaml-engineer");
+    expect(lifecycleResult.urlKey).toBe("renamed-yaml-engineer");
+    expect(mockAgentsApi.get).toHaveBeenCalledWith("renamed-yaml-engineer", COMPANY_ID);
+    expect(mockAgentsApi.get).toHaveBeenCalledWith(AGENT_ID, COMPANY_ID);
+  });
+
+  it("propagates genuine 404 errors for same-key fetches without double-fetching", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    mockAgentsApi.get.mockRejectedValueOnce(Object.assign(new Error("Agent not found"), { status: 404 }));
+    await expect(fetchAgentDetailWithAliases(queryClient, "missing-slug", COMPANY_ID)).rejects.toThrow(
+      "Agent not found",
+    );
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+
+    let rejectMissingId!: (error: Error) => void;
+    mockAgentsApi.get.mockImplementationOnce(
+      () => new Promise<Agent>((_resolve, reject) => { rejectMissingId = reject; }),
+    );
+    const detailFetch = fetchAgentDetailWithAliases(queryClient, AGENT_ID, COMPANY_ID);
+    const lifecycleFetch = fetchAgentDetailWithAliases(queryClient, AGENT_ID, COMPANY_ID, {
+      seedDetailCache: false,
+    });
+    rejectMissingId(Object.assign(new Error("Agent not found"), { status: 404 }));
+
+    await expect(detailFetch).rejects.toThrow("Agent not found");
+    await expect(lifecycleFetch).rejects.toThrow("Agent not found");
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
+  });
 });

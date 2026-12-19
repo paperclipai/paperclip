@@ -1,3 +1,4 @@
+import { usesLiveApps } from "../native-runtime/app-tool-contract.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
 import { resolveAntigravitySwarmRun } from "../antigravity-swarm.js";
 import { antigravityForcesSameSessionRecovery } from "../native-runtime/antigravity-release.js";
@@ -758,6 +759,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                 : [],
           })),
       measureRunPhase("runtime_selection.runtime_context", () => buildNativeRuntimeContext({
+        appTools: nativeReview || issueRef.workMode === "skill_test" ||
+          ["grok_bot_mcp", "muse_external"].includes(nativeRuntimeResolution.profile.backend) ? "disabled" : "live",
         db,
         agent,
         runId: run.id,
@@ -1266,7 +1269,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                     : nativeToolContractFingerprintForTarget(
                         executionTarget?.kind ?? "local",
                         nativeExecution!.provider.kind,
-                        { codeModeEnabled: input.config.codeModeEnabled === true },
+                        { codeModeEnabled: input.config.codeModeEnabled === true, liveApps: usesLiveApps(nativeExecution!) },
                       ),
                 ...(lockedProfile.sessionCheckpoint != null
                   ? { sessionCheckpoint: lockedProfile.sessionCheckpoint }
@@ -1350,6 +1353,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       sameRunRecovery: Boolean(runOptions.nativeLeaseOwner),
       resourceDisposition: providerResourceDispositionForRun,
       workspaceGitIndexRefresh: nativeExecution?.provider.kind === "opencode",
+      dotControllerOnly: nativeExecution?.provider.kind === "openai_dot" && context.conversationMode === true
+        && !persistedExecutionWorkspace && resolvedConfig.dotWorkspaceAccess !== true && resolvedConfig.dotAttachmentAccess !== true,
       onCheckpoint: input.workspace.onCheckpoint,
       onPhase: input.workspace.onPhase,
       onEvent: onAdapterEvent,

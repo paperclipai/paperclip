@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
@@ -24,6 +25,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { workTimelineService } from "../services/work-timeline.js";
+import { loadScopedActivityFacts } from "../services/work-timeline-sql.js";
 import { uniqueIssuePrefix } from "./helpers/issue-prefix.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -309,16 +311,22 @@ describeEmbeddedPostgres("work timeline loadContext OR-split, single-pass activi
         && !/"activity_log"\."run_id"\s*=\s*any\(/i.test(entry.query),
     );
     expect(scopedActivityQueries).toHaveLength(1);
+    expect(scopedActivityQueries[0]!.query).toMatch(/with\s+"scoped_activity"\s+as\s+materialized\s*\(/i);
 
     const collectNodes = (plan: any): any[] => [plan, ...(plan.Plans ?? []).flatMap(collectNodes)];
     const explainActivity = await db.$client.unsafe(
       `explain (analyze, format json) ${scopedActivityQueries[0]!.query}`,
       scopedActivityQueries[0]!.parameters as any[],
     );
-    const activityScanNodes = collectNodes(explainActivity[0]!["QUERY PLAN"][0].Plan).filter(
+    const activityPlanNodes = collectNodes(explainActivity[0]!["QUERY PLAN"][0].Plan);
+    const activityScanNodes = activityPlanNodes.filter(
       (node) => node["Relation Name"] === "activity_log",
     );
     expect(activityScanNodes).toHaveLength(1);
+    const scopedActivityCteScans = activityPlanNodes.filter(
+      (node) => node["Node Type"] === "CTE Scan" && node["CTE Name"] === "scoped_activity",
+    );
+    expect(scopedActivityCteScans).toHaveLength(2);
 
     for (const unionQuery of [scopedApprovalsQuery!, scopedInteractionsQuery!]) {
       const explained = await db.$client.unsafe(
@@ -633,5 +641,164 @@ describeEmbeddedPostgres("work timeline loadContext OR-split, single-pass activi
       totalTokens: 170,
     });
     expect(usageByRun.get(runEmptyOnlyId)).toBeNull();
+  });
+
+  it("avoids TOAST reads on non-ownership activity_log rows when materializing scoped_activity", async () => {
+    const companyId = randomUUID();
+    const userId = "user-toast-owner";
+    const agentId = randomUUID();
+    const busyIssueId = randomUUID();
+    const runId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Toast Guard Co",
+      issuePrefix: uniqueIssuePrefix("TGC"),
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(authUsers).values({
+      id: userId,
+      name: "Toast Owner",
+      email: "toast-owner@example.com",
+      emailVerified: true,
+      createdAt: new Date("2026-01-01T00:00:00Z"),
+      updatedAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: userId,
+      status: "active",
+      membershipRole: "operator",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Toast Coder",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(issues).values({
+      id: busyIssueId,
+      companyId,
+      title: "Toast guard issue",
+      status: "in_progress",
+      priority: "medium",
+      createdByUserId: userId,
+      assigneeAgentId: agentId,
+      createdAt: new Date("2026-02-01T00:00:00Z"),
+      updatedAt: new Date("2026-02-01T00:00:00Z"),
+    });
+
+    const previousDebug = db.$client.options.debug;
+    const collectNodes = (plan: any): any[] => [plan, ...(plan.Plans ?? []).flatMap(collectNodes)];
+
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      scopeKind: "issue",
+      issueId: busyIssueId,
+      status: "succeeded",
+      invocationSource: "issue_assigned",
+      startedAt: new Date("2026-03-04T10:00:00Z"),
+      finishedAt: new Date("2026-03-04T10:05:00Z"),
+      createdAt: new Date("2026-03-04T10:00:00Z"),
+      updatedAt: new Date("2026-03-04T10:05:00Z"),
+      usageJson: {},
+      contextSnapshot: {},
+    });
+    const largeDetails = { blob: randomBytes(16384).toString("hex") };
+    await db.transaction(async (tx) => {
+      await tx.insert(activityLog).values([
+        {
+          companyId,
+          actorType: "agent",
+          actorId: agentId,
+          action: "issue.read_marked",
+          entityType: "issue",
+          entityId: busyIssueId,
+          agentId,
+          runId,
+          details: largeDetails,
+          createdAt: new Date("2026-03-04T10:02:00Z"),
+        },
+        {
+          companyId,
+          actorType: "agent",
+          actorId: agentId,
+          action: "issue.read_marked",
+          entityType: "issue",
+          entityId: busyIssueId,
+          agentId,
+          runId,
+          details: largeDetails,
+          createdAt: new Date("2026-03-04T10:03:00Z"),
+        },
+      ]);
+      await tx.execute(sql`select pg_stat_force_next_flush()`);
+    });
+
+    const toastSizeRows = await db.$client.unsafe(
+      `select pg_relation_size(reltoastrelid)::bigint as toast_bytes from pg_class where oid = 'activity_log'::regclass`,
+    );
+    expect(Number(toastSizeRows[0]?.toast_bytes ?? 0)).toBeGreaterThan(0);
+
+    const readActivityToastBlocks = async () => {
+      await db.execute(sql`select pg_stat_clear_snapshot()`);
+      const statRows = await db.$client.unsafe(
+        `select coalesce(toast_blks_read, 0)::bigint + coalesce(toast_blks_hit, 0)::bigint as toast_blks from pg_statio_user_tables where relname = 'activity_log'`,
+      );
+      return Number(statRows[0]?.toast_blks ?? 0);
+    };
+
+    const beforeToastBlks = await readActivityToastBlocks();
+    const activityQueries: Array<{ query: string; parameters: unknown[] }> = [];
+    let facts!: Awaited<ReturnType<typeof loadScopedActivityFacts>>;
+    await db.transaction(async (tx) => {
+      db.$client.options.debug = (_connection, query, parameters) => activityQueries.push({ query, parameters });
+      try {
+        facts = await loadScopedActivityFacts(
+          tx as unknown as typeof db,
+          companyId,
+          [busyIssueId],
+          new Date("2026-03-04T00:00:00Z"),
+          new Date("2026-03-05T00:00:00Z"),
+        );
+      } finally {
+        db.$client.options.debug = previousDebug;
+      }
+      await tx.execute(sql`select pg_stat_force_next_flush()`);
+    });
+    const afterGuardedToastBlks = await readActivityToastBlocks();
+
+    expect(afterGuardedToastBlks - beforeToastBlks).toBe(0);
+    expect(facts.inWindowPairs).toEqual([{ runId, issueId: busyIssueId }]);
+    expect(facts.ownershipLogs).toEqual([]);
+    const scopedActivityFactQueries = activityQueries.filter((entry) => entry.query.includes('"scoped_activity"'));
+    expect(scopedActivityFactQueries).toHaveLength(1);
+    const explainFacts = await db.$client.unsafe(
+      `explain (analyze, format json) ${scopedActivityFactQueries[0]!.query}`,
+      scopedActivityFactQueries[0]!.parameters as any[],
+    );
+    const factNodes = collectNodes(explainFacts[0]!["QUERY PLAN"][0].Plan);
+    expect(factNodes.filter((node) => node["Relation Name"] === "activity_log")).toHaveLength(1);
+    expect(
+      factNodes.filter((node) => node["Node Type"] === "CTE Scan" && node["CTE Name"] === "scoped_activity"),
+    ).toHaveLength(2);
+
+    const beforeUnguardedToastBlks = await readActivityToastBlocks();
+    await db.transaction(async (tx) => {
+      await tx.execute(
+        sql`select count(*) from activity_log where company_id = ${companyId}::uuid and run_id is not null and details ->> 'blob' is not null`,
+      );
+      await tx.execute(sql`select pg_stat_force_next_flush()`);
+    });
+    const afterUnguardedToastBlks = await readActivityToastBlocks();
+    expect(afterUnguardedToastBlks - beforeUnguardedToastBlks).toBeGreaterThan(0);
   });
 });

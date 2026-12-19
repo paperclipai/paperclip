@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, inArray, isNotNull, isNull, lte, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { union, unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
@@ -126,27 +126,10 @@ export function runIssueIdExpr() {
 }
 
 export function runHasIssueIdCondition() {
-  return or(
-    isNotNull(heartbeatRuns.nativeIssueId),
-    isNotNull(heartbeatRuns.issueId),
-    and(
-      isNull(heartbeatRuns.nativeIssueId),
-      isNull(heartbeatRuns.issueId),
-      sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' is not null`,
-    ),
-  )!;
-}
-
-export function runMatchesIssueIdsCondition(issueIds: string[]) {
-  return or(
-    inArray(heartbeatRuns.nativeIssueId, issueIds),
-    and(isNull(heartbeatRuns.nativeIssueId), inArray(heartbeatRuns.issueId, issueIds)),
-    and(
-      isNull(heartbeatRuns.nativeIssueId),
-      isNull(heartbeatRuns.issueId),
-      inArray(sql<string>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`, issueIds),
-    ),
-  )!;
+  return sql<boolean>`case when ${heartbeatRuns.nativeIssueId} is null and ${heartbeatRuns.issueId} is null
+    then (${heartbeatRuns.contextSnapshot} ->> 'issueId') is not null
+    else true
+  end`;
 }
 
 export function runOverlapsWindow(from: Date, to: Date) {
@@ -156,6 +139,20 @@ export function runOverlapsWindow(from: Date, to: Date) {
     sql`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) <= ${toIso}::timestamptz`,
     sql`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) >= ${fromIso}::timestamptz`,
   );
+}
+
+const LIVE_RUN_STATUSES_SQL = sql.raw("'queued', 'running', 'scheduled_retry'");
+
+function overlappingUnfinishedRunCondition(companyId: string, from: Date, to: Date) {
+  return and(
+    eq(heartbeatRuns.companyId, companyId),
+    isNull(heartbeatRuns.finishedAt),
+    runOverlapsWindow(from, to),
+    or(
+      sql`${heartbeatRuns.status} in (${LIVE_RUN_STATUSES_SQL})`,
+      and(gte(heartbeatRuns.createdAt, from), lte(heartbeatRuns.createdAt, to)),
+    ),
+  )!;
 }
 
 /**
@@ -176,13 +173,13 @@ export function overlappingRunArmConditions(companyId: string, from: Date, to: D
     )!,
     and(
       eq(heartbeatRuns.companyId, companyId),
-      sql`${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')`,
+      sql`${heartbeatRuns.status} in (${LIVE_RUN_STATUSES_SQL})`,
       isNull(heartbeatRuns.finishedAt),
       runOverlapsWindow(from, to),
     )!,
     and(
       eq(heartbeatRuns.companyId, companyId),
-      sql`${heartbeatRuns.status} not in ('queued', 'running', 'scheduled_retry')`,
+      sql`${heartbeatRuns.status} not in (${LIVE_RUN_STATUSES_SQL})`,
       isNull(heartbeatRuns.finishedAt),
       gte(heartbeatRuns.createdAt, from),
       lte(heartbeatRuns.createdAt, to),
@@ -230,7 +227,7 @@ export type OverlappingRunRow = {
 function finishedOutsideWindowCondition(from: Date, to: Date) {
   const fromIso = from.toISOString();
   const toIso = to.toISOString();
-  return sql<boolean>`(${heartbeatRuns.createdAt} < ${fromIso}::timestamptz or ${heartbeatRuns.startedAt} < ${fromIso}::timestamptz or ${heartbeatRuns.finishedAt} > ${toIso}::timestamptz)`;
+  return sql<boolean>`(${heartbeatRuns.createdAt} < ${fromIso}::timestamptz or ${heartbeatRuns.finishedAt} > ${toIso}::timestamptz)`;
 }
 
 export function extractRunCandidateIssueIds(
@@ -376,28 +373,79 @@ export async function loadDistinctRunCandidateIssueIds(
   return ids;
 }
 
-export function loadStraddlingRunIds(db: Db, companyId: string, from: Date, to: Date) {
-  const [finishedRunArm, liveRunArm, otherUnfinishedRunArm] = overlappingRunArmConditions(companyId, from, to);
-  const finishedOutsideWindow = finishedOutsideWindowCondition(from, to);
+const STRADDLING_RUNS_CTE = "straddling_runs";
 
-  return unionAll(
-    db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(finishedRunArm, finishedOutsideWindow)),
+export async function loadScopedStraddlingActivityPairs(
+  db: Db,
+  companyId: string,
+  readableIssueIds: string[],
+  from: Date,
+  to: Date,
+  prefetchedStraddlingRunIds?: string[],
+): Promise<Array<{ runId: string | null; issueId: string }>> {
+  if (readableIssueIds.length === 0) {
+    return [];
+  }
+  if (prefetchedStraddlingRunIds !== undefined) {
+    if (prefetchedStraddlingRunIds.length === 0) {
+      return [];
+    }
+    return db
+      .select({
+        runId: activityLog.runId,
+        issueId: activityLog.entityId,
+      })
+      .from(activityLog)
+      .where(
+        and(
+          eq(activityLog.companyId, companyId),
+          eq(activityLog.entityType, "issue"),
+          sql`${activityLog.runId} = any(${sql.param(prefetchedStraddlingRunIds)}::uuid[])`,
+          sql`${activityLog.entityId} = any(${sql.param(readableIssueIds)}::text[])`,
+        ),
+      )
+      .groupBy(activityLog.runId, activityLog.entityId);
+  }
+  const [finishedRunArm, liveRunArm, otherUnfinishedRunArm] = overlappingRunArmConditions(companyId, from, to);
+  const straddlingRunsSelect = unionAll(
+    db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(finishedRunArm, gt(heartbeatRuns.finishedAt, to))),
+    db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(finishedRunArm, lte(heartbeatRuns.finishedAt, to), lt(heartbeatRuns.createdAt, from))),
     db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(liveRunArm),
     db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(otherUnfinishedRunArm),
   );
+  const pairsQuery = db
+    .select({
+      runId: activityLog.runId,
+      issueId: activityLog.entityId,
+    })
+    .from(activityLog)
+    .where(
+      and(
+        eq(activityLog.companyId, companyId),
+        eq(activityLog.entityType, "issue"),
+        sql`${activityLog.runId} = any(array(select "id" from ${sql.identifier(STRADDLING_RUNS_CTE)}))`,
+        sql`${activityLog.entityId} = any(${sql.param(readableIssueIds)}::text[])`,
+      ),
+    )
+    .groupBy(activityLog.runId, activityLog.entityId);
+
+  const rows = await db.execute<{ run_id: string | null; entity_id: string }>(
+    sql`with ${sql.identifier(STRADDLING_RUNS_CTE)} as materialized (${straddlingRunsSelect}) ${pairsQuery}`,
+  );
+  return rows.map((row) => ({ runId: row.run_id, issueId: row.entity_id }));
 }
 
 export function loadOverlappingRuns(db: Db, companyId: string, from: Date, to: Date, issueIds: string[]) {
-  const [finishedRunArm, liveRunArm, otherUnfinishedRunArm] = overlappingRunArmConditions(companyId, from, to);
-  const runIssueId = runIssueIdExpr();
-  const issueFilter = runMatchesIssueIdsCondition(issueIds);
+  if (issueIds.length === 0) return Promise.resolve([] as OverlappingRunRow[]);
+  const [finishedRunArm] = overlappingRunArmConditions(companyId, from, to);
+  const unfinishedRunArm = overlappingUnfinishedRunCondition(companyId, from, to);
   const usage = runUsageProjection();
-  const selectRunArm = (armCondition: SQL) =>
+  const selectRunArm = (issueIdExpr: SQL<string | null>, condition: SQL) =>
     db
       .select({
         runId: heartbeatRuns.id,
         agentId: heartbeatRuns.agentId,
-        issueId: runIssueId,
+        issueId: issueIdExpr.as("issue_id"),
         status: heartbeatRuns.status,
         startedAt: heartbeatRuns.startedAt,
         finishedAt: heartbeatRuns.finishedAt,
@@ -410,13 +458,40 @@ export function loadOverlappingRuns(db: Db, companyId: string, from: Date, to: D
         usageOutputTokens: usage.outputTokens,
       })
       .from(heartbeatRuns)
-      .where(and(armCondition, issueFilter));
+      .where(condition);
 
-  return unionAll(
-    selectRunArm(finishedRunArm),
-    selectRunArm(liveRunArm),
-    selectRunArm(otherUnfinishedRunArm),
+  const issueArms: Array<[SQL<string | null>, SQL]> = [
+    [
+      sql<string | null>`${heartbeatRuns.nativeIssueId}::text`,
+      and(
+        isNotNull(heartbeatRuns.nativeIssueId),
+        sql`${heartbeatRuns.nativeIssueId} = any(${sql.param(issueIds)}::uuid[])`,
+      )!,
+    ],
+    [
+      sql<string | null>`${heartbeatRuns.issueId}::text`,
+      and(
+        isNull(heartbeatRuns.nativeIssueId),
+        isNotNull(heartbeatRuns.issueId),
+        sql`${heartbeatRuns.issueId} = any(${sql.param(issueIds)}::uuid[])`,
+      )!,
+    ],
+    [
+      sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
+      and(
+        isNull(heartbeatRuns.nativeIssueId),
+        isNull(heartbeatRuns.issueId),
+        sql`(${heartbeatRuns.contextSnapshot} ->> 'issueId') = any(${sql.param(issueIds)}::text[])`,
+      )!,
+    ],
+  ];
+
+  const [arm0, arm1, arm2, arm3, arm4, arm5] = [finishedRunArm, unfinishedRunArm].flatMap((windowArm) =>
+    issueArms.map(([issueIdExpr, issueCondition]) =>
+      selectRunArm(issueIdExpr, and(windowArm, issueCondition)!),
+    ),
   );
+  return unionAll(arm0!, arm1!, arm2!, arm3!, arm4!, arm5!);
 }
 
 export function loadRunUsageByIds(db: Db, companyId: string, runIds: string[]) {
@@ -549,6 +624,48 @@ export type ScopedOwnershipLogRow = {
   createdAt: Date;
 };
 
+const SCOPED_ACTIVITY_CTE = "scoped_activity";
+
+const SCOPED_ACTIVITY_FACT_COLS = {
+  rowKind: "row_kind",
+  issueId: "issue_id",
+  runId: "run_id",
+  actorType: "actor_type",
+  actorId: "actor_id",
+  action: "action",
+  creationRecorded: "creation_recorded",
+  creationParentId: "creation_parent_id",
+  creationAgentId: "creation_agent_id",
+  creationUserId: "creation_user_id",
+  assignmentCleared: "assignment_cleared",
+  assignmentRecorded: "assignment_recorded",
+  assignmentAgentId: "assignment_agent_id",
+  assignmentUserId: "assignment_user_id",
+  createdAt: "created_at",
+} as const;
+
+type ScopedActivityFactColumnTypes = {
+  rowKind: string;
+  issueId: string;
+  runId: string | null;
+  actorType: string | null;
+  actorId: string | null;
+  action: string | null;
+  creationRecorded: boolean | null;
+  creationParentId: string | null;
+  creationAgentId: string | null;
+  creationUserId: string | null;
+  assignmentCleared: boolean | null;
+  assignmentRecorded: boolean | null;
+  assignmentAgentId: string | null;
+  assignmentUserId: string | null;
+  createdAt: Date | string | null;
+};
+
+type ScopedActivityFactRow = {
+  [K in keyof typeof SCOPED_ACTIVITY_FACT_COLS as (typeof SCOPED_ACTIVITY_FACT_COLS)[K]]: ScopedActivityFactColumnTypes[K];
+};
+
 export async function loadScopedActivityFacts(
   db: Db,
   companyId: string,
@@ -559,97 +676,103 @@ export async function loadScopedActivityFacts(
   inWindowPairs: Array<{ runId: string | null; issueId: string }>;
   ownershipLogs: ScopedOwnershipLogRow[];
 }> {
-  const scopedActivity = db.$with("scoped_activity").as(
-    db
-      .select({
-        companyId: activityLog.companyId,
-        entityId: activityLog.entityId,
-        runId: activityLog.runId,
-        actorType: activityLog.actorType,
-        actorId: activityLog.actorId,
-        action: activityLog.action,
-        details: activityLog.details,
-        createdAt: activityLog.createdAt,
-      })
-      .from(activityLog)
-      .where(
-        and(
-          eq(activityLog.companyId, companyId),
-          eq(activityLog.entityType, "issue"),
-          inArray(activityLog.entityId, readableIssueIds),
-          gte(activityLog.createdAt, from),
-          lte(activityLog.createdAt, to),
-          or(isNotNull(activityLog.runId), ownershipActivityActionCondition()),
-        ),
+  const scopedActivitySelect = db
+    .select({
+      companyId: activityLog.companyId,
+      entityId: activityLog.entityId,
+      runId: activityLog.runId,
+      actorType: activityLog.actorType,
+      actorId: activityLog.actorId,
+      action: activityLog.action,
+      details: sql<unknown>`case when ${ownershipActivityActionCondition()} then ${activityLog.details} else null::jsonb end`.as("details"),
+      createdAt: activityLog.createdAt,
+    })
+    .from(activityLog)
+    .where(
+      and(
+        eq(activityLog.companyId, companyId),
+        eq(activityLog.entityType, "issue"),
+        inArray(activityLog.entityId, readableIssueIds),
+        gte(activityLog.createdAt, from),
+        lte(activityLog.createdAt, to),
+        or(isNotNull(activityLog.runId), ownershipActivityActionCondition()),
       ),
-  );
-
+    );
+  const scopedActivity = db.$with(SCOPED_ACTIVITY_CTE).as(scopedActivitySelect);
   const ownership = timelineOwnershipProjection(scopedActivity);
+  const cols = SCOPED_ACTIVITY_FACT_COLS;
   const facts = unionAll(
     db
       .select({
-        rowKind: sql<string>`'pair'::text`.as("row_kind"),
-        issueId: scopedActivity.entityId,
-        runId: scopedActivity.runId,
-        actorType: sql<string | null>`null::text`.as("actor_type"),
-        actorId: sql<string | null>`null::text`.as("actor_id"),
-        action: sql<string | null>`null::text`.as("action"),
-        creationRecorded: sql<boolean | null>`null::boolean`.as("creation_recorded"),
-        creationParentId: sql<string | null>`null::text`.as("creation_parent_id"),
-        creationAgentId: sql<string | null>`null::text`.as("creation_agent_id"),
-        creationUserId: sql<string | null>`null::text`.as("creation_user_id"),
-        assignmentCleared: sql<boolean | null>`null::boolean`.as("assignment_cleared"),
-        assignmentRecorded: sql<boolean | null>`null::boolean`.as("assignment_recorded"),
-        assignmentAgentId: sql<string | null>`null::text`.as("assignment_agent_id"),
-        assignmentUserId: sql<string | null>`null::text`.as("assignment_user_id"),
-        createdAt: sql<Date | null>`null::timestamptz`.as("created_at"),
+        rowKind: sql<string>`'pair'::text`.as(cols.rowKind),
+        issueId: sql<string>`${scopedActivity.entityId}`.as(cols.issueId),
+        runId: sql<string | null>`${scopedActivity.runId}`.as(cols.runId),
+        actorType: sql<string | null>`null::text`.as(cols.actorType),
+        actorId: sql<string | null>`null::text`.as(cols.actorId),
+        action: sql<string | null>`null::text`.as(cols.action),
+        creationRecorded: sql<boolean | null>`null::boolean`.as(cols.creationRecorded),
+        creationParentId: sql<string | null>`null::text`.as(cols.creationParentId),
+        creationAgentId: sql<string | null>`null::text`.as(cols.creationAgentId),
+        creationUserId: sql<string | null>`null::text`.as(cols.creationUserId),
+        assignmentCleared: sql<boolean | null>`null::boolean`.as(cols.assignmentCleared),
+        assignmentRecorded: sql<boolean | null>`null::boolean`.as(cols.assignmentRecorded),
+        assignmentAgentId: sql<string | null>`null::text`.as(cols.assignmentAgentId),
+        assignmentUserId: sql<string | null>`null::text`.as(cols.assignmentUserId),
+        createdAt: sql<Date | null>`null::timestamptz`.as(cols.createdAt),
       })
       .from(scopedActivity)
       .where(isNotNull(scopedActivity.runId))
       .groupBy(scopedActivity.runId, scopedActivity.entityId),
     db
       .select({
-        rowKind: sql<string>`'ownership'::text`.as("row_kind"),
-        issueId: scopedActivity.entityId,
-        runId: sql<string | null>`null::uuid`.as("run_id"),
-        actorType: scopedActivity.actorType,
-        actorId: scopedActivity.actorId,
-        action: scopedActivity.action,
-        creationRecorded: ownership.creationRecorded.as("creation_recorded"),
-        creationParentId: ownership.creationParentId.as("creation_parent_id"),
-        creationAgentId: ownership.creationAgentId.as("creation_agent_id"),
-        creationUserId: ownership.creationUserId.as("creation_user_id"),
-        assignmentCleared: ownership.cleared.as("assignment_cleared"),
-        assignmentRecorded: ownership.recorded.as("assignment_recorded"),
-        assignmentAgentId: ownership.agentId.as("assignment_agent_id"),
-        assignmentUserId: ownership.userId.as("assignment_user_id"),
-        createdAt: scopedActivity.createdAt,
+        rowKind: sql<string>`'ownership'::text`.as(cols.rowKind),
+        issueId: sql<string>`${scopedActivity.entityId}`.as(cols.issueId),
+        runId: sql<string | null>`null::uuid`.as(cols.runId),
+        actorType: sql<string | null>`${scopedActivity.actorType}`.as(cols.actorType),
+        actorId: sql<string | null>`${scopedActivity.actorId}`.as(cols.actorId),
+        action: sql<string | null>`${scopedActivity.action}`.as(cols.action),
+        creationRecorded: ownership.creationRecorded.as(cols.creationRecorded),
+        creationParentId: ownership.creationParentId.as(cols.creationParentId),
+        creationAgentId: ownership.creationAgentId.as(cols.creationAgentId),
+        creationUserId: ownership.creationUserId.as(cols.creationUserId),
+        assignmentCleared: ownership.cleared.as(cols.assignmentCleared),
+        assignmentRecorded: ownership.recorded.as(cols.assignmentRecorded),
+        assignmentAgentId: ownership.agentId.as(cols.assignmentAgentId),
+        assignmentUserId: ownership.userId.as(cols.assignmentUserId),
+        createdAt: sql<Date | null>`${scopedActivity.createdAt}`.as(cols.createdAt),
       })
       .from(scopedActivity)
       .where(ownershipActivityActionCondition(scopedActivity.action)),
-  ).as("scoped_activity_facts");
-
-  const rows = await db.with(scopedActivity).select().from(facts);
+  );
+  const rows = await db.execute<ScopedActivityFactRow>(
+    sql`with ${sql.identifier(SCOPED_ACTIVITY_CTE)} as materialized (${scopedActivitySelect}) ${facts}`,
+  );
   const inWindowPairs: Array<{ runId: string | null; issueId: string }> = [];
   const ownershipLogs: ScopedOwnershipLogRow[] = [];
   for (const row of rows) {
-    if (row.rowKind === "pair") {
-      inWindowPairs.push({ runId: row.runId, issueId: row.issueId });
-    } else if (row.actorType !== null && row.actorId !== null && row.action !== null && row.createdAt !== null) {
+    if (row[cols.rowKind] === "pair") {
+      inWindowPairs.push({ runId: row[cols.runId], issueId: row[cols.issueId] });
+      continue;
+    }
+    const actorType = row[cols.actorType];
+    const actorId = row[cols.actorId];
+    const action = row[cols.action];
+    const createdAt = row[cols.createdAt];
+    if (actorType !== null && actorId !== null && action !== null && createdAt !== null) {
       ownershipLogs.push({
-        issueId: row.issueId,
-        actorType: row.actorType,
-        actorId: row.actorId,
-        action: row.action,
-        creationRecorded: Boolean(row.creationRecorded),
-        creationParentId: row.creationParentId,
-        creationAgentId: row.creationAgentId,
-        creationUserId: row.creationUserId,
-        assignmentCleared: Boolean(row.assignmentCleared),
-        assignmentRecorded: Boolean(row.assignmentRecorded),
-        assignmentAgentId: row.assignmentAgentId,
-        assignmentUserId: row.assignmentUserId,
-        createdAt: row.createdAt instanceof Date ? row.createdAt : new Date(row.createdAt),
+        issueId: row[cols.issueId],
+        actorType,
+        actorId,
+        action,
+        creationRecorded: Boolean(row[cols.creationRecorded]),
+        creationParentId: row[cols.creationParentId],
+        creationAgentId: row[cols.creationAgentId],
+        creationUserId: row[cols.creationUserId],
+        assignmentCleared: Boolean(row[cols.assignmentCleared]),
+        assignmentRecorded: Boolean(row[cols.assignmentRecorded]),
+        assignmentAgentId: row[cols.assignmentAgentId],
+        assignmentUserId: row[cols.assignmentUserId],
+        createdAt: createdAt instanceof Date ? createdAt : new Date(createdAt),
       });
     }
   }

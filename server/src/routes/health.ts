@@ -46,6 +46,19 @@ import {
   removeHotRestartIntent,
   writeHotRestartIntent,
 } from "../services/hot-restart.js";
+import { currentControllerBootId } from "../services/controller-process-identity.js";
+import {
+  resolvePaperclipProcessRole,
+  type PaperclipProcessRole,
+} from "../services/plugin-worker-topology.js";
+
+function resolveHealthProcessRole(env: CloudInstanceEnv): PaperclipProcessRole {
+  try {
+    return resolvePaperclipProcessRole(env);
+  } catch {
+    return "all";
+  }
+}
 
 function shouldExposeFullHealthDetails(
   actorType: "none" | "board" | "agent" | null | undefined,
@@ -285,6 +298,14 @@ export function healthRoutes(
       ? { userId: requestedHandoffUserId, email: requestedHandoffUserEmail }
       : null;
 
+    const processIdentity = exposeFullDetails
+      ? {
+          processRole: resolveHealthProcessRole(runtimeEnv),
+          bootId: currentControllerBootId(),
+          pid: process.pid,
+        }
+      : {};
+
     if (!db) {
       res.json(
         exposeFullDetails
@@ -297,6 +318,7 @@ export function healthRoutes(
               ...(Object.keys(preferredOnboardingModels).length ? { onboardingModels: preferredOnboardingModels } : {}),
               ...(cloud ? { cloud } : {}),
               ...(hiddenSettings.length ? { hiddenSettings } : {}),
+              ...processIdentity,
               ...operatorSignIn,
             }
           : {
@@ -427,6 +449,7 @@ export function healthRoutes(
         ...(exposeFullDetails ? { serverInfo } : {}),
         ...(workspace ? { workspace } : {}),
         ...(cloud ? { cloud } : {}),
+        ...processIdentity,
       });
       return;
     }
@@ -503,6 +526,7 @@ export function healthRoutes(
       ...(workspaceReadiness ? { workspace: workspaceReadiness } : {}),
       ...(cloud ? { cloud } : {}),
       ...(hiddenSettings.length ? { hiddenSettings } : {}),
+      ...processIdentity,
       ...operatorSignIn,
     });
   }));

@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 
 use crate::durable::{
     create_private_temporary_file, open_private_regular_file, validate_external_assignment_payload,
-    verify_private_directory, Command, CommandExecution, CommandExecutor, DurableRunnerConfig,
-    DurableRunnerError, EventPriority, PolledEvent,
+    validate_semantic_tool_input, verify_private_directory, Command, CommandExecution,
+    CommandExecutor, DurableRunnerConfig, DurableRunnerError, EventPriority, PolledEvent,
 };
 use crate::provider_bridge::{
     semantic_value_digest, AuthorizedToolSet, ProviderToolBridge, ToolResult,
@@ -600,15 +600,17 @@ impl ExternalCommandExecutor {
                         "external completion requires ingested runtime input",
                     ));
                 }
+                let safe_args = validate_semantic_tool_input(tool, &args)
+                    .map_err(|error| invalid(error.to_string()))?;
                 state
                     .tools
-                    .begin_call(id.clone(), tool.to_owned(), args.clone())
+                    .begin_call(id.clone(), tool.to_owned(), safe_args.clone())
                     .map_err(|e| invalid(e.to_string()))?;
                 state.push("semantic_tool.input", json!({"semantic_tool":{
                     "schema":"paperclip.prp.semantic_tool.v1","schemaVersion":1,"phase":"input",
                     "operationId":tool,"callId":id,"idempotencyKey":id,
                     "correlation":{"runId":state.run_id,"normalizedSessionId":state.session_id,"turnId":state.turn_id,"itemId":self.config.item_id},
-                    "content":{"digest":semantic_value_digest(&args),"redactionDisposition":"digest_only","references":[]},"input":args}}))?;
+                    "content":{"digest":semantic_value_digest(&safe_args),"redactionDisposition":"digest_only","references":[]},"input":safe_args}}))?;
                 // ACK releases the command lane. semantic_tool.result settles this operation later.
                 return Ok(json!({"status":"pending","requestId":id}));
             }
@@ -1999,5 +2001,37 @@ mod tests {
         assert!(muse
             .execute(&command("session.snapshot", json!({})))
             .is_err());
+    }
+    #[test]
+    fn external_tool_call_rejects_over_bounds_input_before_recording_pending_call() {
+        let dir = TestDirectory::new();
+        let mut executor = prepared(dir.path());
+        accept(&mut executor);
+        let mut depth_65 = json!({ "leaf": 1 });
+        for _ in 0..64 {
+            depth_65 = json!({ "nested": depth_65 });
+        }
+        assert!(executor
+            .execute(&command(
+                "external_provider.operation",
+                operation(
+                    "write-1",
+                    "tool",
+                    json!({ "name": "save_report", "arguments": depth_65 }),
+                ),
+            ))
+            .is_err());
+        assert_eq!(
+            call(
+                &mut executor,
+                "external_provider.operation",
+                operation(
+                    "write-1",
+                    "tool",
+                    json!({ "name": "save_report", "arguments": { "text": "ok" } }),
+                ),
+            )["status"],
+            "pending"
+        );
     }
 }

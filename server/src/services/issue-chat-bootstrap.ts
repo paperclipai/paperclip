@@ -1,6 +1,7 @@
 import { and, eq, sql } from "drizzle-orm";
-import { issueComments, type Db } from "@paperclipai/db";
+import { authUsers, issueComments, type Db } from "@paperclipai/db";
 import { enrichIssueCommentsWithDb } from "./issue-comment-enrichment.js";
+import { conversationCommentLimit, recentReplyWindow, taskCommentLimit } from "./recent-comment-window.js";
 
 /**
  * Tasks read at the same time by one chat bootstrap request. Shared per-issue
@@ -34,7 +35,7 @@ function buildIssueChatBootstrapCommentWindow(
       comments,
       latestCommentId: comments[0]?.id ?? null,
       oldestCommentId: comments.at(-1)?.id ?? null,
-      hasMore: convRecent.length > 20,
+      hasMore: convRecent.length > comments.length,
     };
   }
   const included = new Set(comments.map((comment) => comment.id));
@@ -42,7 +43,7 @@ function buildIssueChatBootstrapCommentWindow(
     conversation: false as const,
     comments,
     latestCommentId: ordRecent[0]?.id ?? null,
-    hasMore: ordRecent.slice(4).some((comment) => !included.has(comment.id)),
+    hasMore: ordRecent.some((comment) => !included.has(comment.id)),
   };
 }
 
@@ -68,6 +69,7 @@ type RawIssueChatBootstrapCommentWindows = {
   slicesByIssue: Map<string, IssueCommentSlices>;
   rawCommentsByIssue: Map<string, RawIssueCommentRow[]>;
   uniqueComments: RawIssueCommentRow[];
+  knownGenuineUserIds: ReadonlySet<string>;
 };
 
 export type ChatBootstrapCommentSidecarInputs = {
@@ -98,8 +100,15 @@ async function readRawRecentCommentWindowsForIssues(
     ]),
   );
   const rawCommentsByIssue = new Map<string, RawIssueCommentRow[]>();
+  const knownGenuineUserIds = new Set<string>();
   if (uniqueIssues.length === 0) {
-    return { uniqueIssues, slicesByIssue, rawCommentsByIssue, uniqueComments: [] };
+    return {
+      uniqueIssues,
+      slicesByIssue,
+      rawCommentsByIssue,
+      uniqueComments: [],
+      knownGenuineUserIds,
+    };
   }
 
   const conversationIds: string[] = [];
@@ -127,7 +136,7 @@ async function readRawRecentCommentWindowsForIssues(
         where ic.company_id = ${companyId}::uuid
           and ic.issue_id = ti.issue_id
         order by ic.created_at desc, ic.id desc
-        limit 21
+        limit ${sql.raw(String(conversationCommentLimit))}
       ) r
     `);
   }
@@ -141,7 +150,7 @@ async function readRawRecentCommentWindowsForIssues(
         where ic.company_id = ${companyId}::uuid
           and ic.issue_id = ti.issue_id
         order by ic.created_at desc, ic.id desc
-        limit 7
+        limit ${sql.raw(String(taskCommentLimit))}
       ) r
     `);
     branches.push(sql`
@@ -181,6 +190,7 @@ async function readRawRecentCommentWindowsForIssues(
           sliceKind: sql<string>`matched.slice_kind`,
           ord: sql<number>`matched.ord`,
           comment: issueComments,
+          authorUserExists: sql<boolean>`${authUsers.id} is not null`,
         })
         .from(issueComments)
         .innerJoin(
@@ -190,10 +200,14 @@ async function readRawRecentCommentWindowsForIssues(
             sql`${issueComments.id} = matched.comment_id`,
           ),
         )
+        .leftJoin(authUsers, eq(authUsers.id, issueComments.authorUserId))
         .orderBy(sql`matched.target_issue_id asc`, sql`matched.slice_kind asc`, sql`matched.ord asc`)
     : [];
 
   for (const row of matchedRows) {
+    if (row.authorUserExists && row.comment.authorUserId) {
+      knownGenuineUserIds.add(row.comment.authorUserId);
+    }
     const slices = slicesByIssue.get(row.targetIssueId);
     if (!slices) continue;
     if (row.sliceKind === "conv_recent") slices.convRecent.push(row.comment);
@@ -206,10 +220,10 @@ async function readRawRecentCommentWindowsForIssues(
   for (const issue of uniqueIssues) {
     const slices = slicesByIssue.get(issue.id)!;
     const rawWindow = issue.conversationAgentId
-      ? slices.convRecent.slice(0, 20)
+      ? recentReplyWindow(slices.convRecent, true)
       : [
           ...new Map(
-            [...slices.ordFirst, ...slices.ordHuman, ...slices.ordRecent.slice(0, 4)].map((comment) => [
+            [...slices.ordFirst, ...slices.ordHuman, ...recentReplyWindow(slices.ordRecent, false)].map((comment) => [
               comment.id,
               comment,
             ]),
@@ -228,6 +242,7 @@ async function readRawRecentCommentWindowsForIssues(
     slicesByIssue,
     rawCommentsByIssue,
     uniqueComments: [...combinedUniqueById.values()],
+    knownGenuineUserIds,
   };
 }
 
@@ -238,7 +253,9 @@ async function enrichRawRecentCommentWindows(
   const result = new Map<string, IssueChatBootstrapCommentWindow>();
   if (rawWindows.uniqueIssues.length === 0) return result;
 
-  const enrichedList = await enrichIssueCommentsWithDb(db, rawWindows.uniqueComments);
+  const enrichedList = await enrichIssueCommentsWithDb(db, rawWindows.uniqueComments, {
+    knownGenuineUserIds: rawWindows.knownGenuineUserIds,
+  });
   const enrichedById = new Map(enrichedList.map((comment) => [comment.id, comment] as const));
 
   for (const issue of rawWindows.uniqueIssues) {
@@ -331,7 +348,10 @@ export async function readRecentCommentWindowsWithSidecarsForIssues<TSwarm, TRed
   inputFacts: TFacts;
 }> {
   const rawWindows = await readRawRecentCommentWindowsForIssues(db, companyId, issues);
-  const inputs = collectChatBootstrapCommentSidecarInputs(issues, rawWindows.rawCommentsByIssue);
+  const inputs = collectChatBootstrapCommentSidecarInputs(
+    rawWindows.uniqueIssues,
+    rawWindows.rawCommentsByIssue,
+  );
   const [enrichResult, swarmResult, redactorResult, factsResult] = await Promise.allSettled([
     Promise.resolve().then(() => enrichRawRecentCommentWindows(db, rawWindows)),
     Promise.resolve().then(() => loaders.loadSwarmMarkers(inputs)),
