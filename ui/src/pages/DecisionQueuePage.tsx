@@ -5,7 +5,7 @@ import { Check, Loader2, Settings2, X } from "lucide-react";
 import type { Agent, AttentionItem } from "@paperclipai/shared";
 import { useParams } from "@/lib/router";
 import { attentionApi } from "../api/attention";
-import { authApi } from "../api/auth";
+import { accountSessionQueryOptions } from "../api/companies-query";
 import { decisionQueuesApi } from "../api/decisionQueues";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -98,6 +98,8 @@ export function DecisionQueuePage() {
     queryKey: queryKeys.decisionQueues.list(selectedCompanyId!),
     queryFn: () => decisionQueuesApi.list(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const queue = useMemo(() => queues?.find((q) => q.key === queueKey) ?? null, [queues, queueKey]);
 
@@ -111,7 +113,8 @@ export function DecisionQueuePage() {
     ],
     queryFn: () => attentionApi.list(selectedCompanyId!, { queue: queueKey, all: true, ...activityBounds }),
     enabled: !!selectedCompanyId && !!queueKey,
-    refetchOnWindowFocus: true,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const { data: feed, isLoading } = feedQuery;
   const feedView = useQueryView(feedQuery);
@@ -123,10 +126,7 @@ export function DecisionQueuePage() {
     ...companyAgentsQuery(selectedCompanyId ?? ""),
     enabled: !!selectedCompanyId,
   });
-  const { data: session } = useQuery({
-    queryKey: queryKeys.auth.session,
-    queryFn: () => authApi.getSession(),
-  });
+  const { data: session } = useQuery(accountSessionQueryOptions);
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
 
   const agentMap = useMemo(() => {
