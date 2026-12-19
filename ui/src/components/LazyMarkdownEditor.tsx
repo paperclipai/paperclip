@@ -16,6 +16,11 @@ import type {
 import { applyTextareaListKeyDown } from "../lib/textarea-list-editing";
 import { FILE_DROP_TARGET_ATTRIBUTE } from "../lib/file-drop-target";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import {
+  hasAgentChatPainted,
+  isAgentChatRoute,
+  whenAgentChatPainted,
+} from "@/hooks/useChatInitialLoadSettled";
 import { cn } from "../lib/utils";
 
 export type { MarkdownEditorProps, MarkdownEditorRef, MentionOption };
@@ -87,34 +92,56 @@ function isSubmitKeyEvent(
 
 function schedulePostPaintIdle(callback: () => void): () => void {
   let cancelled = false;
+  let rafId: number | null = null;
   let idleId: number | null = null;
   let timerId: ReturnType<typeof setTimeout> | null = null;
+  let cancelPaintWait: (() => void) | null = null;
   const run = () => {
     if (!cancelled) callback();
   };
 
-  const rafId =
-    typeof window !== "undefined" && typeof window.requestAnimationFrame === "function"
-      ? window.requestAnimationFrame(() => {
-          if (cancelled) return;
-          const win = window as Window & {
-            requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
-            cancelIdleCallback?: (id: number) => void;
-          };
-          if (typeof win.requestIdleCallback === "function") {
-            idleId = win.requestIdleCallback(run, { timeout: 400 });
-          } else {
-            timerId = setTimeout(run, 120);
-          }
-        })
-      : null;
+  const scheduleIdleAfterFrame = () => {
+    if (cancelled) return;
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        if (cancelled) return;
+        const win = window as Window & {
+          requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+          cancelIdleCallback?: (id: number) => void;
+        };
+        if (typeof win.requestIdleCallback === "function") {
+          idleId = win.requestIdleCallback(run, { timeout: 400 });
+        } else {
+          timerId = setTimeout(run, 120);
+        }
+      });
+    } else {
+      timerId = setTimeout(run, 0);
+    }
+  };
 
-  if (rafId === null) {
-    timerId = setTimeout(run, 0);
+  // On initial agent-chat loads, defer idle editor chunk loading until
+  // Conversation messages has passed its paint boundary so downloading/parsing
+  // MarkdownEditor never competes with first paint. Explicit user interaction
+  // (focus, pointerdown, typing, drop, ref.focus) still loads immediately.
+  if (
+    typeof window !== "undefined" &&
+    isAgentChatRoute(window.location.pathname) &&
+    !hasAgentChatPainted()
+  ) {
+    cancelPaintWait = whenAgentChatPainted(() => {
+      cancelPaintWait = null;
+      scheduleIdleAfterFrame();
+    });
+  } else {
+    scheduleIdleAfterFrame();
   }
 
   return () => {
     cancelled = true;
+    cancelPaintWait?.();
+    cancelPaintWait = null;
     if (rafId !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
       window.cancelAnimationFrame(rafId);
     }
