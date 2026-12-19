@@ -231,15 +231,56 @@ describe("dashboard read connection recovery", () => {
     await expect(pending).resolves.toMatchObject({ companyId });
   });
 
-  it("prioritizes missing-company 404 over sibling read rejections", async () => {
+  it("retries multiple concurrently disconnected sibling reads in a shared wave round", async () => {
     const test = fixture([], {
-      missingCompany: true,
-      readFailures: { agents: [disconnected("42501")] },
+      readFailures: {
+        agents: [disconnected()],
+        issues: [disconnected()],
+        approvals: [disconnected()],
+      },
     });
-    await expect(test.service.summary(companyId)).rejects.toMatchObject({ status: 404 });
+    await expect(test.service.summary(companyId)).resolves.toMatchObject({
+      companyId,
+      agents: { active: 2 },
+      tasks: { inProgress: 1 },
+      pendingApprovals: 3,
+    });
+    expect(test.reads.filter((entry) => entry === "agents")).toHaveLength(2);
+    expect(test.reads.filter((entry) => entry === "issues")).toHaveLength(2);
+    expect(test.reads.filter((entry) => entry === "approvals")).toHaveLength(2);
+    expect(test.reads.filter((entry) => entry === "companies")).toHaveLength(1);
+    expect(test.reads.filter((entry) => entry === "cost_events")).toHaveLength(1);
+    expect(test.execute).toHaveBeenCalledTimes(1);
+    expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
   });
 
-  it("caps request-scoped retries across the parallel wave during a pool outage", async () => {
+  it("prioritizes missing-company 404 and skips sibling retries when the company is absent", async () => {
+    const test = fixture([], {
+      missingCompany: true,
+      readFailures: {
+        agents: [disconnected("42501")],
+        issues: [disconnected()],
+      },
+    });
+    await expect(test.service.summary(companyId)).rejects.toMatchObject({ status: 404 });
+    expect(test.reads.filter((entry) => entry === "issues")).toHaveLength(1);
+  });
+
+  it("short-circuits sibling retries when a non-retryable error fails the wave", async () => {
+    const fatal = disconnected("42501");
+    const test = fixture([], {
+      readFailures: {
+        agents: [fatal],
+        issues: [disconnected()],
+        approvals: [disconnected()],
+      },
+    });
+    await expect(test.service.summary(companyId)).rejects.toBe(fatal);
+    expect(test.reads.filter((entry) => entry === "issues")).toHaveLength(1);
+    expect(test.reads.filter((entry) => entry === "approvals")).toHaveLength(1);
+  });
+
+  it("bounds wave retry rounds to two retries per failed read during a pool outage", async () => {
     const outage = () => [disconnected(), disconnected(), disconnected()];
     const test = fixture(outage(), {
       readFailures: {
@@ -251,7 +292,11 @@ describe("dashboard read connection recovery", () => {
       activityFailures: outage(),
     });
     await expect(test.service.summary(companyId)).rejects.toThrow("Failed query");
-    expect(test.reads.length + test.execute.mock.calls.length).toBeLessThanOrEqual(8);
+    for (const name of tables) {
+      expect(test.reads.filter((entry) => entry === name)).toHaveLength(3);
+    }
+    expect(test.execute).toHaveBeenCalledTimes(3);
+    expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
   });
 
 });

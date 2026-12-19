@@ -4,7 +4,12 @@ import { agents, approvals, companies, costEvents, heartbeatRuns, issues } from 
 import { notFound } from "../errors.js";
 import { budgetService } from "./budgets.js";
 import { executionIssueCondition } from "./issue-visibility.js";
-import { retryIdempotentDatabaseOperation } from "../database-retry.js";
+import {
+  isPoolerLoginFailure,
+  isTransientDbConnectionError,
+  POOLER_LOGIN_RETRY_WAIT_MS,
+  POOLER_LOGIN_SETTLE_WAIT_MS,
+} from "../database-retry.js";
 
 const DASHBOARD_RUN_ACTIVITY_DAYS = 14;
 
@@ -33,61 +38,33 @@ export function dashboardService(db: Db) {
       const runActivityDays = getRecentUtcDateKeys(now, DASHBOARD_RUN_ACTIVITY_DAYS);
       const runActivityStart = new Date(`${runActivityDays[0]}T00:00:00.000Z`);
 
-      let remainingWaveRetries = 2;
-      const runWithWaveRetry = async <T>(run: () => Promise<T>): Promise<T> => {
-        let attempts = 0;
-        let lastError: unknown;
-        const budgetExhausted = Symbol("budgetExhausted");
-        try {
-          return await retryIdempotentDatabaseOperation(async () => {
-            if (attempts > 0) {
-              if (remainingWaveRetries <= 0) throw budgetExhausted;
-              remainingWaveRetries -= 1;
-            }
-            attempts += 1;
-            try {
-              return await run();
-            } catch (error) {
-              lastError = error;
-              throw error;
-            }
-          });
-        } catch (error) {
-          if (error === budgetExhausted) throw lastError;
-          throw error;
-        }
-      };
+      const budgetCountsPromise = budgets.dashboardCounts(companyId).then(
+        (value) => ({ status: "fulfilled" as const, value }),
+        (reason: unknown) => ({ status: "rejected" as const, reason }),
+      );
 
-      const [
-        companySettled,
-        agentSettled,
-        taskSettled,
-        pendingApprovalsSettled,
-        monthSpendSettled,
-        runActivitySettled,
-        budgetCountsSettled,
-      ] = await Promise.allSettled([
-        runWithWaveRetry(() => db
+      const readFactories = [
+        () => db
           .select({ budgetMonthlyCents: companies.budgetMonthlyCents })
           .from(companies)
           .where(eq(companies.id, companyId))
-          .then((rows) => rows[0] ?? null)),
-        runWithWaveRetry(() => db
+          .then((rows) => rows[0] ?? null),
+        () => db
           .select({ status: agents.status, count: sql<number>`count(*)` })
           .from(agents)
           .where(eq(agents.companyId, companyId))
-          .groupBy(agents.status)),
-        runWithWaveRetry(() => db
+          .groupBy(agents.status),
+        () => db
           .select({ status: issues.status, count: sql<number>`count(*)` })
           .from(issues)
           .where(and(eq(issues.companyId, companyId), executionIssueCondition()))
-          .groupBy(issues.status)),
-        runWithWaveRetry(() => db
+          .groupBy(issues.status),
+        () => db
           .select({ count: sql<number>`count(*)` })
           .from(approvals)
           .where(and(eq(approvals.companyId, companyId), eq(approvals.status, "pending")))
-          .then((rows) => Number(rows[0]?.count ?? 0))),
-        runWithWaveRetry(() => db
+          .then((rows) => Number(rows[0]?.count ?? 0)),
+        () => db
           .select({
             monthSpend: sql<number>`coalesce(sum(${costEvents.costCents}), 0)::double precision`,
           })
@@ -98,8 +75,8 @@ export function dashboardService(db: Db) {
               gte(costEvents.occurredAt, monthStart),
               lte(costEvents.occurredAt, now),
             ),
-          )),
-        runWithWaveRetry(() => db.execute(sql`
+          ),
+        () => db.execute(sql`
           WITH RECURSIVE
             window_runs AS MATERIALIZED (
               SELECT id, created_at, status, error_code, retry_of_run_id
@@ -136,26 +113,84 @@ export function dashboardService(db: Db) {
           error_code: string | null;
           recovered: boolean | string;
           count: number | string;
-        }>>),
-        budgets.dashboardCounts(companyId),
-      ]);
+        }>>,
+      ] as const;
 
+      const settled: PromiseSettledResult<unknown>[] = await Promise.allSettled(
+        readFactories.map((run) => run()),
+      );
+
+      let waitedForPoolerLoginRetry = false;
+      for (let round = 0; round < 2; round += 1) {
+        const companyResult = settled[0]!;
+        if (companyResult.status === "fulfilled" && companyResult.value === null) break;
+        if (
+          companyResult.status === "rejected" &&
+          !isTransientDbConnectionError(companyResult.reason)
+        ) {
+          break;
+        }
+        if (
+          companyResult.status === "fulfilled" &&
+          settled.some(
+            (entry) => entry.status === "rejected" && !isTransientDbConnectionError(entry.reason),
+          )
+        ) {
+          break;
+        }
+
+        const retryIndices: number[] = [];
+        let hasPoolerLoginFailure = false;
+        for (let index = 0; index < settled.length; index += 1) {
+          const entry = settled[index]!;
+          if (entry.status === "rejected" && isTransientDbConnectionError(entry.reason)) {
+            retryIndices.push(index);
+            if (isPoolerLoginFailure(entry.reason)) hasPoolerLoginFailure = true;
+          }
+        }
+        if (retryIndices.length === 0) break;
+
+        let pause = 50 * (round + 1);
+        if (hasPoolerLoginFailure) {
+          pause = waitedForPoolerLoginRetry
+            ? POOLER_LOGIN_SETTLE_WAIT_MS
+            : POOLER_LOGIN_RETRY_WAIT_MS;
+          waitedForPoolerLoginRetry = true;
+        }
+        await new Promise((resolve) => setTimeout(resolve, pause));
+
+        const retried = await Promise.allSettled(
+          retryIndices.map((index) => readFactories[index]!()),
+        );
+        for (let i = 0; i < retryIndices.length; i += 1) {
+          settled[retryIndices[i]!] = retried[i]!;
+        }
+      }
+
+      const budgetCountsSettled = await budgetCountsPromise;
+
+      const companySettled = settled[0] as PromiseSettledResult<{ budgetMonthlyCents: number } | null>;
       if (companySettled.status === "rejected") throw companySettled.reason;
       const company = companySettled.value;
       if (!company) throw notFound("Company not found");
 
-      if (agentSettled.status === "rejected") throw agentSettled.reason;
-      if (taskSettled.status === "rejected") throw taskSettled.reason;
-      if (pendingApprovalsSettled.status === "rejected") throw pendingApprovalsSettled.reason;
-      if (monthSpendSettled.status === "rejected") throw monthSpendSettled.reason;
-      if (runActivitySettled.status === "rejected") throw runActivitySettled.reason;
+      for (let index = 1; index < settled.length; index += 1) {
+        const entry = settled[index]!;
+        if (entry.status === "rejected") throw entry.reason;
+      }
       if (budgetCountsSettled.status === "rejected") throw budgetCountsSettled.reason;
 
-      const agentRows = agentSettled.value;
-      const taskRows = taskSettled.value;
-      const pendingApprovals = pendingApprovalsSettled.value;
-      const [{ monthSpend }] = monthSpendSettled.value;
-      const runActivityRows = runActivitySettled.value;
+      const agentRows = (settled[1] as PromiseFulfilledResult<Array<{ status: string; count: number }>>).value;
+      const taskRows = (settled[2] as PromiseFulfilledResult<Array<{ status: string; count: number }>>).value;
+      const pendingApprovals = (settled[3] as PromiseFulfilledResult<number>).value;
+      const [{ monthSpend }] = (settled[4] as PromiseFulfilledResult<Array<{ monthSpend: number }>>).value;
+      const runActivityRows = (settled[5] as PromiseFulfilledResult<Iterable<{
+        date: string;
+        status: string;
+        error_code: string | null;
+        recovered: boolean | string;
+        count: number | string;
+      }>>).value;
       const budgetCounts = budgetCountsSettled.value;
 
       const agentCounts: Record<string, number> = {
