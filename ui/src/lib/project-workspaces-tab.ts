@@ -1,4 +1,4 @@
-import type { ExecutionWorkspace, Issue, Project } from "@paperclipai/shared";
+import type { ExecutionWorkspace, ExecutionWorkspaceSummary, Issue, Project } from "@paperclipai/shared";
 
 type ProjectWorkspaceLike = Pick<Project, "workspaces" | "primaryWorkspace">;
 
@@ -83,6 +83,39 @@ function runtimeServiceSummary(
     primaryServiceUrl: primaryService?.url ?? null,
     primaryServiceUrlRunning: primaryService?.status === "running",
   };
+}
+
+/**
+ * Ids of the execution workspaces the project workspaces tab can surface,
+ * decided from lightweight summaries with the same rules as
+ * `buildProjectWorkspaceSummaries`: workspaces linked from an issue, excluding
+ * archived ones and shared ones on the project's primary (or absent) workspace,
+ * plus unlinked workspaces that are neither archived nor `shared_workspace`.
+ * The tab then needs full records for these ids only.
+ */
+export function selectProjectTabExecutionWorkspaceIds(input: {
+  project: ProjectWorkspaceLike;
+  issues: readonly Pick<Issue, "executionWorkspaceId" | "projectWorkspaceId">[];
+  summaries: readonly Pick<ExecutionWorkspaceSummary, "id" | "mode" | "status" | "projectWorkspaceId">[];
+}): string[] {
+  const primaryId = primaryWorkspaceId(input.project);
+  const summariesById = new Map(input.summaries.map((summary) => [summary.id, summary] as const));
+  const ids = new Set<string>();
+  for (const issue of input.issues) {
+    if (!issue.executionWorkspaceId || ids.has(issue.executionWorkspaceId)) continue;
+    const summary = summariesById.get(issue.executionWorkspaceId);
+    if (!summary || summary.status === "archived") continue;
+    const linkedProjectWorkspaceId = summary.projectWorkspaceId ?? issue.projectWorkspaceId ?? null;
+    if (summary.mode === "shared_workspace" && linkedProjectWorkspaceId === primaryId) continue;
+    ids.add(summary.id);
+  }
+  // Mirrors the unlinked pass in buildProjectWorkspaceSummaries: non-shared,
+  // non-archived execution workspaces show even with no linked task.
+  for (const summary of input.summaries) {
+    if (summary.status === "archived" || summary.mode === "shared_workspace") continue;
+    ids.add(summary.id);
+  }
+  return [...ids].sort();
 }
 
 export function buildProjectWorkspaceSummaries(input: {
@@ -244,4 +277,20 @@ export function buildProjectWorkspaceSummaries(input: {
     const diff = b.lastUpdatedAt.getTime() - a.lastUpdatedAt.getTime();
     return diff !== 0 ? diff : a.workspaceName.localeCompare(b.workspaceName);
   });
+}
+
+export type ProjectWorkspacesTabRoute = "pending" | "error" | "show" | "redirect";
+
+/**
+ * Decides what the Workspaces tab does. Only a successful empty result may
+ * redirect away; a failed request keeps the route so its Retry stays reachable.
+ */
+export function resolveProjectWorkspacesTabRoute(input: {
+  decisionLoaded: boolean;
+  failed: boolean;
+  hasSummaries: boolean;
+}): ProjectWorkspacesTabRoute {
+  if (!input.decisionLoaded) return "pending";
+  if (input.failed) return "error";
+  return input.hasSummaries ? "show" : "redirect";
 }

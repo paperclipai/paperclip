@@ -5,9 +5,8 @@ import { configurationWarningMessages } from "../lib/configuration-warnings";
 import { useCallback, useEffect, useMemo, useState, useRef, type MouseEvent } from "react";
 import { Link, useParams, useNavigate, useLocation, Navigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
-import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary, type ExecutionWorkspace, type ExecutionWorkspaceSummary, type Issue, type Project } from "@paperclipai/shared";
+import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary, type Issue, type Project } from "@paperclipai/shared";
 import { budgetsApi } from "../api/budgets";
-import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { projectsApi } from "../api/projects";
 import { issuesApi } from "../api/issues";
@@ -33,10 +32,10 @@ import { SummarySlotCard } from "../components/SummarySlotCard";
 import { MembershipAction } from "../components/MembershipAction";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
 import { StarToggle } from "../components/StarToggle";
-import { buildProjectWorkspaceSummaries } from "../lib/project-workspaces-tab";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import { projectRouteRef } from "../lib/utils";
 import { createProjectResponseOrder, syncProjectRouteAfterRename } from "./project-detail/project-route";
+import { useProjectWorkspacesTab } from "./project-detail/useProjectWorkspacesTab";
 import { PROJECT_ICONS } from "../lib/project-icons";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { Button } from "@/components/ui/button";
@@ -83,8 +82,6 @@ function resolveProjectTab(pathname: string, projectId: string): ProjectTab | nu
 /* ── Combined icon + color picker popover (PAP-72 / PAP-68 part 4) ── */
 
 const DEFAULT_PROJECT_ICON = "folder";
-const EMPTY_PROJECT_ISSUES: Issue[] = [];
-const EMPTY_PROJECT_EXECUTION_WORKSPACES: Array<ExecutionWorkspace | ExecutionWorkspaceSummary> = [];
 
 function ProjectTilePicker({
   color,
@@ -206,14 +203,6 @@ function findCachedProjectPlaceholder(
     }
   }
   return slugMatches.size === 1 ? normalize([...slugMatches.values()][0]!) : undefined;
-}
-
-function hasIntrinsicWorkspaceTab(project: Project | null | undefined): boolean {
-  return Boolean(
-    project?.workspaces?.some(
-      (w) => w.isPrimary || Boolean(w.runtimeConfig?.workspaceRuntime) || (w.runtimeServices?.length ?? 0) > 0,
-    ),
-  );
 }
 
 /* ── List (issues) tab content ── */
@@ -393,72 +382,25 @@ export function ProjectDetail() {
     enabled: Boolean(activeTab === "plugin-operations" && resolvedCompanyId && resolvedProjectId && project?.managedByPlugin),
   });
   const pluginOperationsView = useQueryView(pluginOperationsIssuesQuery);
-  const intrinsicWorkspaceTab = hasIntrinsicWorkspaceTab(project);
-  const hasNonPrimaryProjectWorkspaces = !intrinsicWorkspaceTab && (project?.workspaces?.length ?? 0) > 0;
-  const needsFullWorkspaceSummaries = activeTab === "workspaces";
-  const needsFallbackWorkspaceProbe =
-    Boolean(project) && isolatedWorkspacesEnabled && !intrinsicWorkspaceTab && activeTab !== "workspaces";
-  const canReuseTasksTabForWorkspaceProbe = activeTab === "list" && showAgentCreatedTasks;
-  const workspaceTabExecutionWorkspacesQuery = useQuery<Array<ExecutionWorkspace | ExecutionWorkspaceSummary>>({
-    queryKey: resolvedProjectId && resolvedCompanyId
-      ? (needsFullWorkspaceSummaries ? queryKeys.executionWorkspaces.list(resolvedCompanyId, { projectId: resolvedProjectId }) : ([...queryKeys.executionWorkspaces.list(resolvedCompanyId, { projectId: resolvedProjectId }), "summary"] as const))
-      : ["execution-workspaces", "__workspace-tab__", "disabled"],
-    queryFn: ({ signal }) => (needsFullWorkspaceSummaries ? executionWorkspacesApi.list : executionWorkspacesApi.listSummaries)(resolvedCompanyId!, { projectId: resolvedProjectId! }, { signal }),
-    staleTime: PROJECT_ISSUES_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
-    enabled: Boolean(resolvedCompanyId && resolvedProjectId && isolatedWorkspacesEnabled && (needsFullWorkspaceSummaries || needsFallbackWorkspaceProbe)),
-  });
   const {
-    data: workspaceTabExecutionWorkspaces = EMPTY_PROJECT_EXECUTION_WORKSPACES,
-    isLoading: isWorkspaceTabExecutionWorkspacesLoading,
-  } = workspaceTabExecutionWorkspacesQuery;
-  const workspaceTabExecutionWorkspacesView = useQueryView(workspaceTabExecutionWorkspacesQuery);
-  // Only fetch the unfiltered project issues list on the Workspaces tab itself, or when a
-  // project has non-primary project workspaces whose visibility depends on issue links.
-  const shouldFetchUnfilteredWorkspaceIssues =
-    needsFullWorkspaceSummaries ||
-    (needsFallbackWorkspaceProbe && hasNonPrimaryProjectWorkspaces && !canReuseTasksTabForWorkspaceProbe);
-  const workspaceTabIssuesQuery = useQuery({
-    ...projectIssuesQueryOptions(resolvedCompanyId, resolvedProjectId, true),
-    enabled: Boolean(
-      resolvedCompanyId && resolvedProjectId && isolatedWorkspacesEnabled && shouldFetchUnfilteredWorkspaceIssues,
-    ),
+    workspaceSummaries,
+    workspaceTabDecisionLoaded,
+    workspaceTabFailure,
+    workspaceTabRoute,
+    showWorkspacesTab,
+    showWorkspacesTabInBar,
+  } = useProjectWorkspacesTab({
+    project,
+    activeTab,
+    companyId: resolvedCompanyId,
+    projectId: resolvedProjectId,
+    isolatedWorkspacesEnabled,
+    settingsFetched: experimentalSettingsQuery.isFetched,
+    showAgentCreatedTasks,
+    tasksTabIssuesQuery: projectIssuesQuery,
+    allIssuesQueryOptions: projectIssuesQueryOptions(resolvedCompanyId, resolvedProjectId, true),
+    staleTimeMs: PROJECT_ISSUES_STALE_TIME_MS,
   });
-  const { data: workspaceTabIssues = EMPTY_PROJECT_ISSUES, isLoading: isWorkspaceTabIssuesLoading } = workspaceTabIssuesQuery;
-  const workspaceTabIssuesView = useQueryView(workspaceTabIssuesQuery);
-  const candidateWorkspaceIssues = shouldFetchUnfilteredWorkspaceIssues
-    ? workspaceTabIssues
-    : (projectIssuesQuery.data ?? EMPTY_PROJECT_ISSUES);
-  const workspaceSummaries = useMemo(() => {
-    if (!project || !isolatedWorkspacesEnabled) return [];
-    return buildProjectWorkspaceSummaries({
-      project,
-      issues: candidateWorkspaceIssues,
-      executionWorkspaces: workspaceTabExecutionWorkspaces as ExecutionWorkspace[],
-    });
-  }, [project, isolatedWorkspacesEnabled, candidateWorkspaceIssues, workspaceTabExecutionWorkspaces]);
-  const showWorkspacesTab = isolatedWorkspacesEnabled && (intrinsicWorkspaceTab || workspaceSummaries.length > 0);
-  const workspaceTabReconnecting =
-    workspaceTabIssuesView.kind === "reconnecting" || workspaceTabExecutionWorkspacesView.kind === "reconnecting";
-  const fallbackIssuesLoading = shouldFetchUnfilteredWorkspaceIssues
-    ? isWorkspaceTabIssuesLoading
-    : activeTab === "list" && hasNonPrimaryProjectWorkspaces
-      ? projectIssuesQuery.isLoading
-      : false;
-  const workspaceTabDecisionLoaded = needsFullWorkspaceSummaries
-    ? experimentalSettingsQuery.isFetched &&
-      (!isolatedWorkspacesEnabled ||
-        (!isWorkspaceTabIssuesLoading && !isWorkspaceTabExecutionWorkspacesLoading && !workspaceTabReconnecting))
-    : experimentalSettingsQuery.isFetched &&
-      (!isolatedWorkspacesEnabled ||
-        intrinsicWorkspaceTab ||
-        (!isWorkspaceTabExecutionWorkspacesLoading && !fallbackIssuesLoading && !workspaceTabReconnecting));
-  // Only a real failure shows an error; loaded summaries stay through an outage.
-  const workspaceTabFailure = workspaceTabIssuesView.kind === "error"
-    ? workspaceTabIssuesView
-    : workspaceTabExecutionWorkspacesView.kind === "error"
-      ? workspaceTabExecutionWorkspacesView
-      : null;
 
   useEffect(() => {
     if (!project?.companyId || project.companyId === selectedCompanyId) return;
@@ -716,7 +658,7 @@ export function ProjectDetail() {
     return <Navigate to={`/projects/${canonicalProjectRef}/issues`} replace />;
   }
 
-  if (activeTab === "workspaces" && workspaceTabDecisionLoaded && !showWorkspacesTab) {
+  if (activeTab === "workspaces" && workspaceTabRoute === "redirect") {
     return <Navigate to={`/projects/${canonicalProjectRef}/issues`} replace />;
   }
 
@@ -738,10 +680,10 @@ export function ProjectDetail() {
     if (cachedTab === "plugin-operations" && project?.managedByPlugin) {
       return <Navigate to={`/projects/${canonicalProjectRef}/plugin-operations`} replace />;
     }
-    if (cachedTab === "workspaces" && workspaceTabDecisionLoaded && showWorkspacesTab) {
+    if (cachedTab === "workspaces" && showWorkspacesTab) {
       return <Navigate to={`/projects/${canonicalProjectRef}/workspaces`} replace />;
     }
-    if (cachedTab === "workspaces" && !workspaceTabDecisionLoaded) {
+    if (cachedTab === "workspaces" && workspaceTabRoute === "pending") {
       return <PageSkeleton variant="detail" />;
     }
     if (isProjectPluginTab(cachedTab)) {
@@ -898,7 +840,7 @@ export function ProjectDetail() {
           items={[
             { value: "list", label: "Tasks" },
             ...(project.managedByPlugin ? [{ value: "plugin-operations", label: "Plugin operations" }] : []),
-            ...(showWorkspacesTab ? [{ value: "workspaces", label: "Workspaces" }] : []),
+            ...(showWorkspacesTabInBar ? [{ value: "workspaces", label: "Workspaces" }] : []),
             { value: "configuration", label: "Configuration" },
             { value: "budget", label: "Budget" },
             ...pluginTabItems.map((item) => ({ value: item.value, label: item.label })),
@@ -923,7 +865,7 @@ export function ProjectDetail() {
       )}
 
       {activeTab === "workspaces" ? (
-        workspaceTabDecisionLoaded ? (
+        workspaceTabRoute !== "pending" ? (
           workspaceTabFailure ? (
             <QueryErrorState
               error={workspaceTabFailure.error}
