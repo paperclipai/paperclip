@@ -306,28 +306,59 @@ describeEmbedded("WarmTurnPrepareCache watermark fast-path and query plan", () =
     expect(warmQueryCount).toBe(1);
     expect(capturedWarmQuery).toBeTruthy();
 
-    const explainRows = await db.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) ${capturedWarmQuery as never}`);
-    const planLines = (Array.isArray(explainRows) ? explainRows : (explainRows as { rows?: Array<Record<string, string>> }).rows ?? [])
-      .map((row) => Object.values(row)[0])
-      .filter((line): line is string => typeof line === "string");
-    const jsonbLines = planLines.filter((line) => line.includes("jsonb_array_elements"));
-    for (const line of jsonbLines) {
-      expect(line).toContain("(never executed)");
+    const explainRows = await db.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${capturedWarmQuery as never}`);
+    const firstExplainRow = (Array.isArray(explainRows) ? explainRows : (explainRows as { rows?: Array<Record<string, unknown>> }).rows ?? [])[0];
+    const rawPlan = firstExplainRow ? Object.values(firstExplainRow)[0] : null;
+    type ExplainPlanNode = {
+      "Node Type"?: string;
+      "Relation Name"?: string;
+      "Subplan Name"?: string;
+      "Function Name"?: string;
+      "Actual Loops"?: number;
+      "Total Cost"?: number;
+      Plans?: ExplainPlanNode[];
+    };
+    const parsedPlan = (typeof rawPlan === "string" ? JSON.parse(rawPlan) : rawPlan) as Array<{
+      Plan?: ExplainPlanNode;
+      "Planning Time"?: number;
+      "Execution Time"?: number;
+    }>;
+    const collectPlanNodes = (root: ExplainPlanNode): ExplainPlanNode[] => {
+      const nodes: ExplainPlanNode[] = [];
+      const stack: ExplainPlanNode[] = [root];
+      while (stack.length > 0) {
+        const current = stack.pop()!;
+        nodes.push(current);
+        if (Array.isArray(current.Plans)) {
+          for (const child of current.Plans) {
+            stack.push(child);
+          }
+        }
+      }
+      return nodes;
+    };
+    const rootEntry = parsedPlan?.[0];
+    expect(rootEntry?.Plan).toBeDefined();
+    const allNodes = collectPlanNodes(rootEntry!.Plan!);
+    const jsonbNodes = allNodes.filter((node) => node["Function Name"] === "jsonb_array_elements");
+    expect(jsonbNodes.length).toBeGreaterThan(0);
+    expect(jsonbNodes.length).toBeLessThanOrEqual(12);
+    for (const node of jsonbNodes) {
+      expect(node["Actual Loops"] ?? 0).toBe(0);
     }
-    const profileBindingScans = planLines.filter((line) => line.includes("on tool_profile_bindings"));
+    const profileBindingScans = allNodes.filter((node) => node["Relation Name"] === "tool_profile_bindings");
     expect(profileBindingScans.length).toBe(1);
-    const profileEntryScans = planLines.filter((line) => line.includes("on tool_profile_entries"));
+    const profileEntryScans = allNodes.filter((node) => node["Relation Name"] === "tool_profile_entries");
     expect(profileEntryScans.length).toBe(1);
-    const wmStartIdx = planLines.findIndex((line) => line.includes("CTE tool_connections_wm"));
-    const wmNextCteIdx = planLines.findIndex((line, idx) => idx > wmStartIdx && line.includes("CTE "));
-    const wmPlanBlock = wmStartIdx >= 0 ? planLines.slice(wmStartIdx, wmNextCteIdx > wmStartIdx ? wmNextCteIdx : undefined) : [];
-    expect(wmPlanBlock.some((line) => line.includes("Nested Loop"))).toBe(false);
-    const planningLine = planLines.find((line) => line.startsWith("Planning Time:")) ?? "";
-    const executionLine = planLines.find((line) => line.startsWith("Execution Time:")) ?? "";
-    const execMatch = /Execution Time:\s*([0-9.]+)\s*ms/.exec(executionLine);
-    const execMs = execMatch ? Number(execMatch[1]) : Number.POSITIVE_INFINITY;
-    console.log(`[warm-cache-validate-bench] warmWallMs=${warmMs.toFixed(2)} ${planningLine} | ${executionLine}`);
-    expect(execMs).toBeLessThan(50);
+    const wmRoot = allNodes.find((node) => node["Subplan Name"] === "CTE tool_connections_wm");
+    expect(wmRoot).toBeDefined();
+    const wmNodes = collectPlanNodes(wmRoot!);
+    expect(wmNodes.length).toBeGreaterThan(1);
+    expect(wmNodes.some((node) => node["Node Type"] === "Nested Loop")).toBe(false);
+    expect(wmRoot!["Total Cost"] ?? Number.POSITIVE_INFINITY).toBeLessThan(200);
+    console.log(
+      `[warm-cache-validate-bench] warmWallMs=${warmMs.toFixed(2)} planningMs=${rootEntry?.["Planning Time"] ?? -1} executionMs=${rootEntry?.["Execution Time"] ?? -1} wmCost=${wmRoot?.["Total Cost"] ?? -1} jsonbNodes=${jsonbNodes.length}`,
+    );
   }, 60_000);
 
   it("detects raw updates without updated_at changes via xmin/ctid watermarks and self-heals watermarks after harmless OAuth refresh", async () => {
