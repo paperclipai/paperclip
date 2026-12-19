@@ -481,10 +481,15 @@ async function runSshCommand(
 // daemonize (setsid, double fork) or run under sudo, so a cancelled run can stop them all and confirm the
 // cgroup is empty. systemd-run --scope execs the command in place: stdin, stdout and the exit code are the
 // command's. Without a reachable user manager the command runs as is, and cancellation fails closed.
+// systemd-run must pass "$VAR" and "${VAR}" in the command through untouched. With --scope it does not expand them
+// up to systemd 255 (Ubuntu 24.04), but systemd's NEWS says that default will flip to expanding, so the wrapper
+// asks for --expand-environment=no wherever systemd-run knows the switch (systemd 254 and later; older versions
+// never expand for scopes and would refuse the unknown switch).
 export function inLeaseScope(command: string): string {
   return (
-    "run() { if command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; " +
-    `then exec systemd-run --user --scope --quiet --collect --slice=${LEASE_SLICE} -- "$@"; fi; exec "$@"; }; ` +
+    "run() { if command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then " +
+    "x=; systemd-run --help 2>/dev/null | grep -q -e --expand-environment && x=--expand-environment=no; " +
+    `exec systemd-run --user --scope --quiet --collect $x --slice=${LEASE_SLICE} -- "$@"; fi; exec "$@"; }; ` +
     `run ${command}`
   );
 }

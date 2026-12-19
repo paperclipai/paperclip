@@ -1,5 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const fetchMock = vi.fn();
@@ -337,10 +340,45 @@ describe("PC Place sandbox provider plugin", () => {
   it("runs each command in a systemd scope under the lease's slice, or as is without a user manager", () => {
     const wrapped = inLeaseScope("timeout -k 5 3 sh -c 'true'");
     expect(wrapped).toContain("systemctl --user show-environment");
-    expect(wrapped).toContain('exec systemd-run --user --scope --quiet --collect --slice=paperclip.slice -- "$@"');
+    expect(wrapped).toContain('exec systemd-run --user --scope --quiet --collect $x --slice=paperclip.slice -- "$@"');
+    // "$VAR" in the command reaches the command's own shell: no systemd-side expansion where the switch exists
+    // (systemd >= 254), and no unknown switch for older systemd-run, which never expands for scopes.
+    expect(wrapped).toContain("x=; systemd-run --help 2>/dev/null | grep -q -e --expand-environment && x=--expand-environment=no; exec systemd-run");
     expect(wrapped.endsWith("run timeout -k 5 3 sh -c 'true'")).toBe(true);
     // The fallback still runs the command; only cancellation then fails closed.
     expect(wrapped).toContain('fi; exec "$@"; }');
+  });
+
+  it("scope wrapper: passes --expand-environment=no only to a systemd-run that knows it, and keeps $VAR literal", () => {
+    // Fake systemctl and systemd-run: systemd-run logs its arguments and runs what follows "--".
+    const run = (knowsSwitch: boolean) => {
+      const dir = mkdtempSync(join(tmpdir(), "pcplace-scope-"));
+      try {
+        const help = knowsSwitch ? "     --expand-environment=BOOL    Control expansion" : "     --no-block";
+        writeFileSync(join(dir, "systemctl"), "#!/bin/sh\nexit 0\n");
+        writeFileSync(
+          join(dir, "systemd-run"),
+          `#!/bin/sh\n[ "$1" = --help ] && { echo '${help}'; exit 0; }\n` +
+            `echo "$*" > "${dir}/args"\nwhile [ "$1" != -- ]; do shift; done; shift; exec "$@"\n`,
+        );
+        chmodSync(join(dir, "systemctl"), 0o755);
+        chmodSync(join(dir, "systemd-run"), 0o755);
+        const out = spawnSync("sh", ["-c", inLeaseScope(`env FOO=inner sh -c 'echo "$FOO" "\${FOO}"; echo "$1"' sh '$HOME'`)], {
+          env: { PATH: `${dir}:/usr/bin:/bin`, HOME: "/home/x" },
+          encoding: "utf8",
+        });
+        return { stdout: out.stdout, args: readFileSync(join(dir, "args"), "utf8") };
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+    const modern = run(true);
+    expect(modern.args).toContain("--scope --quiet --collect --expand-environment=no --slice=paperclip.slice --");
+    expect(modern.stdout).toBe("inner inner\n$HOME\n");
+    const old = run(false);
+    expect(old.args).toContain("--scope --quiet --collect --slice=paperclip.slice --");
+    expect(old.args).not.toContain("expand-environment");
+    expect(old.stdout).toBe("inner inner\n$HOME\n");
   });
 
   it("stop script: empties the lease's cgroup (TERM, wait, cgroup.kill, verify) and fails closed", () => {

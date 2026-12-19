@@ -57,6 +57,14 @@ describe.skipIf(!process.env.PCPLACE_LIVE_CREATE)("PC Place live create", () => 
         args: ["-c", "pwd; node -v; claude --version; nproc; free -m | head -2"] } as never);
       console.log("run:", run.exitCode, JSON.stringify(run.stdout));
       expect(run.exitCode).toBe(0);
+      // Commands run in a systemd scope (inLeaseScope): systemd-run must pass "$VAR" and "${VAR}" through untouched,
+      // in the script, in arguments and in environment values, so the command's own shell expands them.
+      const dollars = await d.onEnvironmentExecute!({ driverKey: "pcplace", config: cfg, lease, command: "sh",
+        args: ["-c", 'echo "FOO=$FOO"; echo "BRACED=${FOO}"; echo "ARG=$1"; echo "VAL=$BAR"', "sh", "$HOME ${PATH} $$"],
+        env: { FOO: "it's a b", BAR: "cost $5 ${USER}" } } as never);
+      console.log("dollars:", dollars.exitCode, JSON.stringify(dollars.stdout));
+      expect(dollars.exitCode).toBe(0);
+      expect(dollars.stdout).toBe("FOO=it's a b\nBRACED=it's a b\nARG=$HOME ${PATH} $$\nVAL=cost $5 ${USER}\n");
     } finally {
       const t1 = Date.now();
       await d.onEnvironmentDestroyLease!({ driverKey: "pcplace", providerLeaseId: lease.providerLeaseId, config: cfg } as never);
