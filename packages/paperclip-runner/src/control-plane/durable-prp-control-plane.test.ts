@@ -4329,7 +4329,7 @@ function rawSemanticInputDigest(input: unknown): string {
     .update(durableRecoveryInternals.canonicalJson(input)).digest("hex")}`;
 }
 
-function semanticInputEvent(sourceSeq = 1, input: Record<string, unknown> = {}): Record<string, unknown> {
+function semanticInputEvent(sourceSeq = 1, input: Record<string, unknown> = {}, digest?: string): Record<string, unknown> {
   return {
     protocol: "paperclip.runner",
     version: 1,
@@ -4369,7 +4369,7 @@ function semanticInputEvent(sourceSeq = 1, input: Record<string, unknown> = {}):
           },
           idempotencyKey: null,
           content: {
-            digest: rawSemanticInputDigest(input),
+            digest: digest ?? rawSemanticInputDigest(input),
             redactionDisposition: "digest_only",
             references: [],
           },
@@ -4916,6 +4916,71 @@ describe("DurablePrpControlPlane", () => {
     },
   );
 
+  it.each(["semantic_tool.input", "mcp_app.tool_input"] as const)(
+    "accepts and replays valid semantic inputs over 10,000 JSON nodes within the wire size bound: %s",
+    async (eventType) => {
+      const root = mkdtempSync(resolve(tmpdir(), "paperclip-prp-large-input-"));
+      const onProtocolIntegrityError = vi.fn();
+      const onSemanticToolInput = vi.fn(async () => ({ result: { ok: true } }));
+      const core = new DurablePrpControlPlane({
+        stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest,
+        onProtocolIntegrityError, onSemanticToolInput,
+      });
+      // Model a run_paperclip_script batch with 1,500 rows (13,504 JSON nodes, ~110 KB < 480 KiB).
+      const input = {
+        args: {
+          rows: Array.from({ length: 1_500 }, (_, index) => [
+            `issue-${index}`,
+            `TASK-${10_000 + index}`,
+            "user-1",
+            "chat_channel",
+            "origin-1",
+            null,
+            "done",
+            "2026-12-19T08:00:00.000Z",
+          ]),
+        },
+        code: "return args.rows.length;",
+        readOnly: true,
+        timeoutMs: 60_000,
+      };
+      const digest = `sha256:${createHash("sha256")
+        .update(durableRecoveryInternals.controllerJson(input)).digest("hex")}`;
+      try {
+        await core.start();
+        const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+        const event = semanticInputEvent(1, input, digest);
+        (event.payload as any).eventType = eventType;
+        const semantic = (event.payload as any).payload.semantic_tool;
+        semantic.operationId = "run_paperclip_script";
+        sendSecure(client, event);
+        const firstFrame = await receiveSecure(client);
+        expect(onProtocolIntegrityError).not.toHaveBeenCalled();
+        expect(firstFrame).not.toBeNull();
+        const frames = [firstFrame, await receiveSecure(client)];
+        expect(frames).toContainEqual(expect.objectContaining({
+          kind: "ack", payload: expect.objectContaining({ ackedSourceSeq: 1 }),
+        }));
+        const command = frames.find((frame) => frame?.kind === "command")!.payload as any;
+        expect(command.payload.inputDigest).toBe(digest.slice("sha256:".length));
+        expect(onSemanticToolInput).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ input }));
+        expect(core.store.state.committedEvents).toHaveLength(1);
+        expect(onProtocolIntegrityError).not.toHaveBeenCalled();
+
+        // Replaying the same large input on reconnect must also succeed cleanly.
+        client.socket.destroy();
+        const replay = (await authenticate(core, client.leaseToken!))!;
+        sendSecure(replay, event);
+        await expect(receiveSecure(replay)).resolves.toMatchObject({
+          kind: "ack", payload: expect.objectContaining({ ackedSourceSeq: 1 }),
+        });
+        expect(onSemanticToolInput).toHaveBeenCalledTimes(1);
+        expect(onProtocolIntegrityError).not.toHaveBeenCalled();
+        replay.socket.destroy();
+      } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+    },
+  );
+
   it.each([
     "redacted_digest", "protected_field_tampering", "forged_digest",
     "over_node_limit", "over_depth_limit",
@@ -4945,7 +5010,7 @@ describe("DurablePrpControlPlane", () => {
           // Redacted receipt hashes intentionally cannot prove byte integrity.
           expect(digestPaperclipSemanticContent(semantic.input)).toBe(redactedDigest);
         }
-        if (fault === "over_node_limit") semantic.input = { values: Array(10_001).fill(0) };
+        if (fault === "over_node_limit") semantic.input = { values: Array(250_001).fill(0) };
         if (fault === "over_depth_limit") {
           let nested: unknown = {};
           for (let depth = 0; depth < 65; depth += 1) nested = { child: nested };

@@ -2213,6 +2213,43 @@ fn preserve_final_agent_message_text(
 
 /// Plaintext reserved for event envelope fields and the secure-frame wrapper.
 const SECURE_EVENT_FRAME_HEADROOM_BYTES: usize = 4_096;
+/// Must stay aligned with `MAX_CANONICAL_JSON_DEPTH` and `MAX_RUNNER_INPUT_JSON_NODES`
+/// in `packages/paperclip-runner/src/control-plane/durable-prp-control-plane.ts`.
+const MAX_SEMANTIC_INPUT_JSON_BYTES: usize = 480 * 1024;
+const MAX_SEMANTIC_INPUT_JSON_DEPTH: usize = 64;
+const MAX_SEMANTIC_INPUT_JSON_NODES: usize = 250_000;
+
+fn validate_semantic_input_json_bounds(value: &Value) -> Result<(), DurableRunnerError> {
+    let mut stack = vec![(0_usize, value)];
+    let mut nodes: usize = 0;
+    while let Some((depth, current)) = stack.pop() {
+        nodes += 1;
+        if depth > MAX_SEMANTIC_INPUT_JSON_DEPTH {
+            return Err(DurableRunnerError::invalid(
+                "semantic tool input exceeds the 64-level canonical JSON depth limit",
+            ));
+        }
+        if nodes > MAX_SEMANTIC_INPUT_JSON_NODES {
+            return Err(DurableRunnerError::invalid(
+                "semantic tool input exceeds the 250,000 canonical JSON node limit",
+            ));
+        }
+        match current {
+            Value::Array(items) => {
+                for item in items {
+                    stack.push((depth + 1, item));
+                }
+            }
+            Value::Object(map) => {
+                for child in map.values() {
+                    stack.push((depth + 1, child));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn validate_semantic_tool_input(
     operation_id: &str,
@@ -2222,17 +2259,18 @@ pub(crate) fn validate_semantic_tool_input(
     // redaction must never turn it into a different, apparently valid write.
     // Hex-encoded authenticated frames double JSON bytes. Reserve envelope
     // space below the 1 MiB wire cap before any effect can start.
-    // Credential policy belongs to the harness. Only transport bounds are
-    // enforced here; executed arguments must retain their original bytes.
+    // Credential policy belongs to the harness. Only transport and canonical-JSON
+    // bounds are enforced here; executed arguments must retain their original bytes.
     if serde_json::to_vec(input)
         .map_err(|_| DurableRunnerError::invalid("semantic tool input is not serializable"))?
         .len()
-        > 480 * 1024
+        > MAX_SEMANTIC_INPUT_JSON_BYTES
     {
         return Err(DurableRunnerError::invalid(
             "semantic tool input exceeds the 480 KiB encrypted transport limit",
         ));
     }
+    validate_semantic_input_json_bounds(input)?;
     if matches!(operation_id, "paperclip_finish" | "paperclip_block")
         && input
             .get("summary")
@@ -5088,6 +5126,45 @@ mod tests {
 
         let _ = fs::remove_dir_all(&listen_dir);
         let _ = fs::remove_dir_all(&dial_dir);
+    }
+
+    #[test]
+    fn semantic_tool_input_enforces_canonical_json_depth_and_node_bounds() {
+        let mut depth_64 = json!({});
+        for _ in 0..64 {
+            depth_64 = json!({ "child": depth_64 });
+        }
+        assert!(validate_semantic_tool_input("run_paperclip_script", &depth_64).is_ok());
+
+        let depth_65 = json!({ "child": depth_64 });
+        assert!(validate_semantic_tool_input("run_paperclip_script", &depth_65).is_err());
+
+        let rows: Vec<Value> = (0..1_500)
+            .map(|index| {
+                json!([
+                    format!("issue-{index}"),
+                    format!("TASK-{}", 10_000 + index),
+                    "user-1",
+                    "chat_channel",
+                    "origin-1",
+                    null,
+                    "done",
+                    "2026-12-19T08:00:00.000Z"
+                ])
+            })
+            .collect();
+        let batch_input = json!({
+            "args": { "rows": rows },
+            "code": "return args.rows.length;",
+            "readOnly": true,
+            "timeoutMs": 60_000
+        });
+        assert!(validate_semantic_tool_input("run_paperclip_script", &batch_input).is_ok());
+
+        let nodes_250k = Value::Array(vec![Value::Null; MAX_SEMANTIC_INPUT_JSON_NODES - 1]);
+        assert!(validate_semantic_input_json_bounds(&nodes_250k).is_ok());
+        let nodes_250k_plus_1 = Value::Array(vec![Value::Null; MAX_SEMANTIC_INPUT_JSON_NODES]);
+        assert!(validate_semantic_input_json_bounds(&nodes_250k_plus_1).is_err());
     }
 
     include!("tests/redaction_display_bounds.rs");

@@ -1177,7 +1177,9 @@ function credentialMaterial(token: string): {
 }
 
 const MAX_CANONICAL_JSON_DEPTH = 64;
-const MAX_RUNNER_INPUT_JSON_NODES = 10_000;
+// Rust admits semantic tool inputs up to 480 KiB (at most 245,760 JSON nodes);
+// 250,000 covers every valid wire-bounded input while keeping over-limit proofs under maxFrameBytes.
+const MAX_RUNNER_INPUT_JSON_NODES = 250_000;
 const MAX_CONTROLLER_JSON_NODES = maxCommandBytes;
 
 function canonicalJson(
@@ -6022,7 +6024,7 @@ export class DurablePrpControlPlane {
       return;
     }
     if (existing !== undefined) {
-      if (canonicalJson(existing.envelope) !== canonicalJson(envelope)) {
+      if (controllerJson(existing.envelope) !== controllerJson(envelope)) {
         this.#failProtocolIntegrity(
           connection,
           new NativeSessionProtocolIntegrityError(
