@@ -1,6 +1,7 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, userEvent, within } from "storybook/test";
 import { CoordinatorSidebar } from "@/components/CoordinatorSidebar";
+import { PluginLauncherProvider } from "@/plugins/launchers";
 import { SidebarRecentTasks } from "@/components/SidebarRecentTasks";
 import { recordRecentTask, getRecentTasksStorageKey } from "@/lib/recent-tasks";
 import { prepareFixtureApi } from "../../support/capability-gaps/api";
@@ -36,7 +37,7 @@ function task(index: number, title: string, parentId: string | null = null): Iss
 function SidebarExample({ classic, narrow }: Args) {
   return (
     <div className={`coordinator-workspace h-screen ${narrow ? "w-60" : "w-72"}`}>
-      {classic ? <SidebarRecentTasks companyId={companyId} liveIssueIds={liveIssueIds} /> : <CoordinatorSidebar />}
+      {classic ? <SidebarRecentTasks companyId={companyId} liveIssueIds={liveIssueIds} /> : <PluginLauncherProvider><CoordinatorSidebar /></PluginLauncherProvider>}
     </div>
   );
 }
