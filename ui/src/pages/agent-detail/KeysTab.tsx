@@ -15,6 +15,41 @@ import { Input } from "@/components/ui/input";
 
 export type KeyCreationBlockReason = "setup" | "pending_approval" | "terminated";
 
+export interface AgentKeyLifecycleInput {
+  status: string;
+  pauseReason?: string | null;
+  lifecycleState?: string | null;
+  lifecycleHolds?: readonly string[] | null;
+}
+
+const TERMINAL_LIFECYCLE_STATES = new Set([
+  "terminating",
+  "cleaning_up",
+  "terminated",
+  "rejected",
+]);
+
+export function keyCreationBlockReasonFor(
+  agent: AgentKeyLifecycleInput,
+): KeyCreationBlockReason | null {
+  const isTerminalLifecycle =
+    agent.status === "terminated" ||
+    (agent.lifecycleState != null && TERMINAL_LIFECYCLE_STATES.has(agent.lifecycleState));
+  const hasSetupHold =
+    agent.lifecycleHolds?.includes("setup") || agent.pauseReason === "setup";
+
+  if (hasSetupHold && !isTerminalLifecycle) {
+    return "setup";
+  }
+  if (agent.status === "pending_approval") {
+    return "pending_approval";
+  }
+  if (agent.status === "terminated") {
+    return "terminated";
+  }
+  return null;
+}
+
 export interface KeysTabProps {
   agentId: string;
   companyId?: string;
@@ -55,7 +90,11 @@ function KeyActionErrorAlert({
   );
 }
 
-export function KeysTab({
+export function KeysTab(props: KeysTabProps) {
+  return <KeysTabBody key={props.agentId} {...props} />;
+}
+
+function KeysTabBody({
   agentId,
   companyId,
   keyCreationBlockReason = null,
@@ -67,7 +106,14 @@ export function KeysTab({
   const [newToken, setNewToken] = useState<string | null>(null);
   const [tokenVisible, setTokenVisible] = useState(false);
   const [copied, setCopied] = useState(false);
-  const prevAgentIdRef = useRef(agentId);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const keyCreationBlockedMessage = keyCreationBlockReason
     ? KEY_CREATION_BLOCK_COPY[keyCreationBlockReason]
@@ -82,12 +128,14 @@ export function KeysTab({
   const createKey = useMutation({
     mutationFn: () => agentsApi.createKey(agentId, newKeyName.trim() || "Default", companyId),
     onSuccess: (data) => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.agents.keys(agentId) });
+      if (!mountedRef.current) return;
       setNewToken(data.token);
       setTokenVisible(true);
       setNewKeyName("");
-      queryClient.invalidateQueries({ queryKey: queryKeys.agents.keys(agentId) });
     },
     onError: (err) => {
+      if (!mountedRef.current) return;
       const { title, body } = describeError(err, { action: "create an API key" });
       pushToast({ title, body, tone: "error" });
     },
@@ -99,24 +147,11 @@ export function KeysTab({
       queryClient.invalidateQueries({ queryKey: queryKeys.agents.keys(agentId) });
     },
     onError: (err) => {
+      if (!mountedRef.current) return;
       const { title, body } = describeError(err, { action: "revoke the API key" });
       pushToast({ title, body, tone: "error" });
     },
   });
-
-  const { reset: resetCreateKey } = createKey;
-  const { reset: resetRevokeKey } = revokeKey;
-
-  useEffect(() => {
-    if (prevAgentIdRef.current === agentId) return;
-    prevAgentIdRef.current = agentId;
-    setNewKeyName("");
-    setNewToken(null);
-    setTokenVisible(false);
-    setCopied(false);
-    resetCreateKey();
-    resetRevokeKey();
-  }, [agentId, resetCreateKey, resetRevokeKey]);
 
   function copyToken() {
     if (!newToken) return;

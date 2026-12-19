@@ -32,7 +32,7 @@ import {
   type ClaudeLoginResult,
   type AgentPermissionUpdate,
 } from "../api/agents";
-import { KeysTab, type KeyCreationBlockReason } from "./agent-detail/KeysTab";
+import { KeysTab, keyCreationBlockReasonFor } from "./agent-detail/KeysTab";
 export { KeysTab };
 import { builtInAgentsApi, type BuiltInManagedResourceKind } from "../api/builtInAgents";
 import { heartbeatsApi } from "../api/heartbeats";
@@ -961,11 +961,9 @@ export function AgentDetail() {
   }
   const currentAgent = lifecycle.data && (lifecycle.data.lifecycleVersion ?? 0) >= (agent.lifecycleVersion ?? 0)
     ? { ...agent, ...lifecycle.data } : agent;
-  const isPendingApproval = currentAgent.status === "pending_approval";
-  const isNeedsSetup =
-    currentAgent.pauseReason === "setup" &&
-    currentAgent.status !== "terminated" &&
-    !["terminating", "cleaning_up", "terminated", "rejected"].includes(currentAgent.lifecycleState ?? "");
+  const keyCreationBlockReason = keyCreationBlockReasonFor(currentAgent);
+  const isNeedsSetup = keyCreationBlockReason === "setup";
+  const isPendingApproval = keyCreationBlockReason === "pending_approval";
   const hasInvalidOrgChain = agent.orgChainHealth?.status === "invalid_org_chain";
   const pausedEscalationWarning = !hasInvalidOrgChain ? agent.orgChainHealth?.escalationWarning ?? null : null;
   const showConfigActionBar = (
@@ -1396,18 +1394,9 @@ export function AgentDetail() {
       {activeView === "api-keys" && (
         <div className="max-w-3xl">
           <KeysTab
-            key={agent.id}
             agentId={agent.id}
             companyId={resolvedCompanyId ?? undefined}
-            keyCreationBlockReason={
-              isNeedsSetup
-                ? "setup"
-                : isPendingApproval
-                  ? "pending_approval"
-                  : currentAgent.status === "terminated"
-                    ? "terminated"
-                    : null satisfies KeyCreationBlockReason | null
-            }
+            keyCreationBlockReason={keyCreationBlockReason}
             setupHref={`/agents/${canonicalAgentRef}/runtime`}
           />
         </div>

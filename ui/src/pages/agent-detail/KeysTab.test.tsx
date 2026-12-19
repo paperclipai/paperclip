@@ -31,7 +31,7 @@ vi.mock("../../context/CompanyContext", () => ({
   }),
 }));
 
-import { KeysTab, type KeysTabProps } from "./KeysTab";
+import { KeysTab, keyCreationBlockReasonFor, type KeysTabProps } from "./KeysTab";
 
 async function waitForCondition(assertion: () => void, timeoutMs = 2000) {
   const deadline = Date.now() + timeoutMs;
@@ -280,6 +280,93 @@ describe("KeysTab", () => {
     } finally {
       cleanup();
     }
+  });
+
+  it("does not leak an in-flight createKey token or error onto another agent after switching", async () => {
+    let resolveInFlight!: (value: { id: string; name: string; token: string; createdAt: Date }) => void;
+    let rejectInFlight!: (reason?: unknown) => void;
+
+    createKeySpy
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveInFlight = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectInFlight = reject;
+          }),
+      );
+
+    const { container, render, cleanup } = mountKeysTab({
+      agentId: "agent-1",
+      companyId: "company-1",
+    });
+
+    try {
+      await render();
+
+      const getCreateButton = () =>
+        Array.from(container.querySelectorAll("button")).find(
+          (button) => button.textContent?.trim() === "Create",
+        );
+
+      // Start createKey on agent-1 and switch to agent-2 before it resolves
+      await act(async () => {
+        getCreateButton()!.click();
+      });
+      await render({ agentId: "agent-2", companyId: "company-1" });
+
+      await act(async () => {
+        resolveInFlight({
+          id: "key-in-flight",
+          name: "Default",
+          token: "pcp_secret_inflight_agent_1",
+          createdAt: new Date("2026-12-18T12:00:00.000Z"),
+        });
+        await Promise.resolve();
+      });
+
+      expect(container.textContent).not.toContain("pcp_secret_inflight_agent_1");
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+
+      // Start createKey on agent-2 and switch to agent-3 before it rejects
+      await act(async () => {
+        getCreateButton()!.click();
+      });
+      await render({ agentId: "agent-3", companyId: "company-1" });
+
+      await act(async () => {
+        rejectInFlight(
+          new ApiError("Finish agent setup before creating keys", 409, {
+            error: "Finish agent setup before creating keys",
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(pushToastMock).not.toHaveBeenCalled();
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("derives keyCreationBlockReason consistently from agent lifecycle state", () => {
+    expect(keyCreationBlockReasonFor({ status: "paused", pauseReason: "setup" })).toBe("setup");
+    expect(keyCreationBlockReasonFor({ status: "paused", lifecycleHolds: ["setup"] })).toBe("setup");
+    expect(keyCreationBlockReasonFor({ status: "pending_approval" })).toBe("pending_approval");
+    expect(keyCreationBlockReasonFor({ status: "terminated", pauseReason: "setup" })).toBe("terminated");
+    expect(
+      keyCreationBlockReasonFor({
+        status: "paused",
+        pauseReason: "setup",
+        lifecycleState: "terminating",
+      }),
+    ).toBeNull();
+    expect(keyCreationBlockReasonFor({ status: "idle", pauseReason: null })).toBeNull();
   });
 
   it("shows setup-hold guidance and disables key creation when agent setup is unfinished", async () => {
