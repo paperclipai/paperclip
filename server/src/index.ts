@@ -1748,6 +1748,7 @@ async function startServerWithDatabaseTeardown(
         orphanGraceMs: config.taskDirectoryOrphanGraceDays * 24 * 60 * 60 * 1000,
       } : undefined,
       workspaceReaperCooldownDays: config.workspaceReaperCooldownDays,
+      workspaceReaperGitScanTimeoutMs: config.workspaceReaperGitScanTimeoutMs,
       workspaceCompactionDelayMs: config.workspaceCompactionDelayHours === null
         ? null
         : config.workspaceCompactionDelayHours * 60 * 60 * 1000,
