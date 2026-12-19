@@ -41,8 +41,9 @@ it.each([
       .rejects.toMatchObject({ code: WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE });
   };
   try {
-    await mergeDirectoryWithBaseline({ checkRepositories: false, baseline: f.baseline, sourceDir: f.source, targetDir: f.target,
+    const result = await mergeDirectoryWithBaseline({ checkRepositories: false, baseline: f.baseline, sourceDir: f.source, targetDir: f.target,
       snapshots: { source: f.incoming }, conflictPolicy, beforeApply: () => hook("before"), afterApply: () => hook("after") });
+    expect(result).toEqual({ matchedBaseline: true });
     expect(read).not.toHaveBeenCalled();
     expect(callbacks).toEqual(["before", "after"]);
     expect(await fs.readFile(path.join(f.target, "file"), "utf8")).toBe("concurrent host edit");
@@ -53,7 +54,8 @@ it.each([
 it("skips the target scan when a captured full export is unchanged", async () => {
   const f = await fixture(false);
   const read = vi.spyOn(fs, "opendir");
-  await mergeDirectoryWithBaseline({ checkRepositories: false, baseline: f.baseline, sourceDir: f.source, targetDir: f.target, conflictPolicy: "reject" });
+  const result = await mergeDirectoryWithBaseline({ checkRepositories: false, baseline: f.baseline, sourceDir: f.source, targetDir: f.target, conflictPolicy: "reject" });
+  expect(result).toEqual({ matchedBaseline: true });
   expect(read.mock.calls.map(call => path.resolve(String(call[0])))).toEqual([path.resolve(f.source)]);
 });
 
@@ -84,8 +86,9 @@ async function assertIncomingChange(change: string) {
   const incoming = await captureDirectorySnapshot(f.source, { diskBacked: true, exclude: ["cache"] });
   const read = vi.spyOn(fs, "opendir");
   try {
-    await mergeDirectoryWithBaseline({ checkRepositories: false, baseline: f.baseline, sourceDir: f.source, targetDir: f.target,
+    const result = await mergeDirectoryWithBaseline({ checkRepositories: false, baseline: f.baseline, sourceDir: f.source, targetDir: f.target,
       snapshots: { source: incoming }, conflictPolicy: "reject" });
+    expect(result).toEqual({ matchedBaseline: false });
     expect(read).toHaveBeenCalled();
     if (change === "hash") expect(await fs.readFile(path.join(f.target, "file"), "utf8")).toBe("changed");
     if (change === "mode") expect((await fs.stat(path.join(f.target, "file"))).mode & 0o777).toBe(0o755);
