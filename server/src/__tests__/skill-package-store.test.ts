@@ -132,7 +132,7 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     expect((await read()).every(row => row.repositoryWrapper != null && row.migrationAt == null)).toBe(true);
   });
 
-  it("keeps unchanged linked-local execution on the verified manifest path with complete metadata indexes", async () => {
+  it("runs linked versions and pins without inspecting changed local files or creating execution snapshots", async () => {
     const companyId = await company();
     vi.spyOn(storageModule, "getStorageService").mockReturnValue(storage);
     const directory = path.join(home, `linked-${companyId}`);
@@ -143,19 +143,41 @@ describe.skipIf(!support.supported)("external skill packages", () => {
       markdown: "# Linked", sourceType: "local_path", sourceLocator: directory,
       fileInventory: [{ path: "SKILL.md", kind: "skill" }, { path: "support.txt", kind: "other" }] }).returning();
     const service = companySkillService(db);
-    const version = await service.createVersion(companyId, skill!.id);
-    const resolve = () => service.listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill!.key]), snapshotLatest: true });
-    await resolve();
-    const read = vi.spyOn(fs, "readFile");
-    const [runtime] = await resolve();
-    expect(runtime?.versionId).toBe(version.id);
-    expect(read.mock.calls.filter(([file]) => String(file).endsWith("support.txt"))).toHaveLength(0);
+    const inventory: CompanySkillVersionFileInventoryEntry[] = [
+      { path: "SKILL.md", kind: "skill", content: "# Linked" },
+      { path: "support.txt", kind: "other", content: "unchanged support" },
+      { path: "scripts/run.sh", kind: "script", content: "#!/bin/sh\nexit 0\n", executable: true },
+    ];
+    const version = await service.createVersion(companyId, skill!.id, {}, null, { fileInventory: inventory });
+    await fs.writeFile(path.join(directory, "support.txt"), "changed outside Paperclip");
+    const probes = [vi.spyOn(fs, "readFile"), vi.spyOn(fs, "readdir"), vi.spyOn(fs, "stat"), vi.spyOn(fs, "lstat"), vi.spyOn(fs, "realpath")];
+    const selection = { onlyKeys: new Set([skill!.key]) };
+    for (const snapshotLatest of [true, false]) {
+      const [runtime] = await service.listRuntimeSkillEntries(companyId, { ...selection, snapshotLatest });
+      expect(runtime).toMatchObject({ versionId: version.id, sourceStatus: "available" });
+      expect(await fs.readFile(path.join(runtime!.source, "support.txt"), "utf8")).toBe("unchanged support");
+      expect((await fs.stat(path.join(runtime!.source, "scripts/run.sh"))).mode & 0o111).toBeTruthy();
+    }
+    expect(await service.listReadOnlyRuntimeSkillEntries(companyId)).toMatchObject([{ versionId: version.id }]);
+    await db.update(companySkills).set({ metadata: { missingSource: { reason: "local_source_missing", sourcePath: directory } } })
+      .where(eq(companySkills.id, skill!.id));
+    expect(await service.listReadOnlyRuntimeSkillEntries(companyId)).toMatchObject([{ sourceStatus: "missing" }]);
+    expect(await service.listRuntimeSkillEntries(companyId, selection)).toMatchObject([{ sourceStatus: "missing" }]);
+    const selectVersions = vi.fn(async () => new Set([skill!.key]));
+    expect(await service.listRuntimeSkillEntries(companyId, { ...selection, selectVersions })).toEqual([]);
+    expect(selectVersions).toHaveBeenCalledWith([]);
+    const versionSelections = new Map([[skill!.key, version.id]]);
+    const [pinned] = await service.listRuntimeSkillEntries(companyId, { ...selection, selectVersions, versionSelections });
+    expect(pinned).toMatchObject({ sourceStatus: "available", versionId: version.id });
+    expect(await fs.readFile(path.join(pinned!.source, "support.txt"), "utf8")).toBe("unchanged support");
+    for (const probe of probes) expect(probe.mock.calls.filter(([file]) => String(file).startsWith(directory))).toEqual([]);
+    expect(await service.listVersions(companyId, skill!.id)).toHaveLength(1);
   });
 
   it("orders skill and package locks consistently with an edit's dedicated upload connection", async () => {
     const f = await fixture();
     const skill = f.skills[0]!.skill;
-    const options = { skill, skipInventoryRefresh: true, fileInventory: files, packageSnapshotId: f.id };
+    const options = { skill, fileInventory: files, packageSnapshotId: f.id };
     let waitingOnSkill!: () => void;
     const waiting = new Promise<void>(resolve => { waitingOnSkill = resolve; });
     const debug = db.$client.options.debug;
@@ -302,7 +324,7 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     await db.update(companySkills).set({ currentVersionId: null }).where(eq(companySkills.companyId, f.companyId));
     await db.update(snapshots).set({ storage: null }).where(eq(snapshots.id, f.id));
     await expect(f.service.createVersion(f.companyId, f.skills[0]!.skill.id, {}, null, {
-      skill: f.skills[0]!.skill, skipInventoryRefresh: true, fileInventory: files,
+      skill: f.skills[0]!.skill, fileInventory: files,
       packageSnapshotId: f.id, repositorySnapshotId: f.id, repositorySkillPath: files[0]!.path,
     })).rejects.toThrow(/changed during publication/);
     const [skill] = await db.select().from(companySkills).where(eq(companySkills.id, f.skills[0]!.skill.id));
@@ -610,7 +632,7 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     vi.spyOn(storageModule, "getStorageService").mockReturnValue(storage);
     const [skill] = await db.insert(companySkills).values({ companyId, key: "metadata", slug: "metadata", name: "Metadata", markdown: original[0]!.content }).returning();
     const service = companySkillService(db);
-    const saved = await service.createVersion(companyId, skill!.id, {}, null, { skill: toSkill(skill!), skipInventoryRefresh: true, fileInventory: changed });
+    const saved = await service.createVersion(companyId, skill!.id, {}, null, { skill: toSkill(skill!), fileInventory: changed });
     expect((await service.getVersion(companyId, skill!.id, saved.id))!.fileInventory).toEqual(changed);
     const [legacy] = await db.insert(companySkillVersions).values({ companyId, companySkillId: skill!.id, revisionNumber: 2, fileInventory: changed }).returning();
     await skillPackageMaintenance(db, storage).migrateVersions({ id: legacy!.id, apply: true, clearLegacy: true });
