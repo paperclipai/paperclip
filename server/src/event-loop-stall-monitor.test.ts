@@ -13,11 +13,18 @@ const waitFor = async (predicate: () => boolean, timeoutMs = 5_000) => {
   }
 };
 
+// Spins until the process has used `ms` of CPU, not `ms` of wall time: a
+// loaded runner can give the process less than a CPU, and the block must still
+// use the CPU the test asserts on. Returns the window and CPU it measured.
 const blockWithCpu = (ms: number) => {
-  const until = Date.now() + ms;
-  let spin = 0;
-  while (Date.now() < until) spin += 1;
-  return spin;
+  const startedAt = Date.now();
+  const before = process.cpuUsage();
+  let usedUsec = 0;
+  while (usedUsec < ms * 1000) {
+    const used = process.cpuUsage(before);
+    usedUsec = used.user + used.system;
+  }
+  return { startedAt, endedAt: Date.now(), cpuMs: usedUsec / 1000 };
 };
 
 // Blocks the main thread without using CPU, like a sync read on a stalled disk
@@ -41,18 +48,22 @@ describe("event-loop stall monitor", () => {
 
   it("records a main-thread CPU block with its duration and CPU time", async () => {
     const stalls: EventLoopStall[] = [];
-    const caused = () => stalls.filter((stall) => stall.stallMs >= 700);
     start({ log: (stall) => stalls.push(stall), intervalMs: 20, thresholdMs: 250, probes: { readCgroupThrottledUsec: async () => null } });
     await new Promise((resolve) => setTimeout(resolve, 60));
 
-    blockWithCpu(800);
-    await waitFor(() => caused().length > 0);
+    const block = blockWithCpu(800);
+    // A loaded runner can add unrelated pauses; check the one whose window holds the block.
+    const caused = () => stalls.find((stall) =>
+      Date.parse(stall.stallStartedAt) <= block.startedAt && Date.parse(stall.stallEndedAt) >= block.endedAt);
+    await waitFor(() => caused() !== undefined);
 
-    // A loaded runner can add unrelated pauses; check the one this test caused.
-    const [stall] = caused();
-    expect(stall!.cpuUserMs + stall!.cpuSystemMs).toBeGreaterThanOrEqual(400);
-    expect(stall!.likelyCause).toBe("main_thread_cpu");
-    expect(Date.parse(stall!.stallEndedAt) - Date.parse(stall!.stallStartedAt)).toBeGreaterThanOrEqual(700);
+    // The stall's CPU window holds the block's, so it holds at least the CPU the
+    // test measured; each of the two fields is rounded to the millisecond. The
+    // cause depends on the CPU share the runner gives the process, so the
+    // main_thread_cpu verdict is checked with fake probes below.
+    const stall = caused()!;
+    expect(stall.cpuUserMs + stall.cpuSystemMs).toBeGreaterThanOrEqual(block.cpuMs - 1);
+    expect(stall.wallElapsedMs).toBeGreaterThanOrEqual(block.endedAt - block.startedAt);
   });
 
   it("records an off-CPU block, such as sync I/O, as blocked_off_cpu", async () => {
@@ -68,10 +79,10 @@ describe("event-loop stall monitor", () => {
     expect(stall!.likelyCause).toBe("blocked_off_cpu");
   });
 
-  const fakeProbes = (state: { monotonic: number; throttledUsec: number | null; fsRead: number }) => ({
+  const fakeProbes = (state: { monotonic: number; throttledUsec: number | null; fsRead: number; cpuUserUsec?: number }) => ({
     monotonicNow: () => state.monotonic,
     wallNow: () => 1_794_298_792_000 + state.monotonic,
-    cpuUsage: () => ({ user: 0, system: 0 }),
+    cpuUsage: () => ({ user: state.cpuUserUsec ?? 0, system: 0 }),
     resourceUsage: () => ({
       majorPageFault: 0, minorPageFault: 0, fsRead: state.fsRead, fsWrite: 0,
       voluntaryContextSwitches: 0, involuntaryContextSwitches: 0,
@@ -109,6 +120,21 @@ describe("event-loop stall monitor", () => {
 
     expect(stalls).toHaveLength(1);
     expect(stalls[0]).toMatchObject({ fsReads: 4_000, cgroupThrottledMs: 0, likelyCause: "blocked_off_cpu" });
+  });
+
+  it("reports a stall that used the CPU as main_thread_cpu", async () => {
+    vi.useFakeTimers();
+    const state = { monotonic: 0, throttledUsec: null, fsRead: 0, cpuUserUsec: 1_000_000 };
+    const stalls: EventLoopStall[] = [];
+    start({ log: (stall) => stalls.push(stall), intervalMs: 500, thresholdMs: 2_000, gcEntries: () => [], probes: fakeProbes(state) });
+    await vi.advanceTimersByTimeAsync(0);
+
+    state.monotonic = 100_500;
+    state.cpuUserUsec += 99_000_000;
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(stalls).toHaveLength(1);
+    expect(stalls[0]).toMatchObject({ stallMs: 100_000, cpuUserMs: 99_000, cpuSystemMs: 0, likelyCause: "main_thread_cpu" });
   });
 
   it("reports cgroup throttling measured across the stall", async () => {
