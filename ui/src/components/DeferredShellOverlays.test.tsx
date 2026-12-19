@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act } from "react";
+import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DeferredCommandPalette } from "./DeferredCommandPalette";
@@ -12,6 +12,7 @@ import type { CloudTrialInferenceStatusCompat } from "@/lib/cloud-trial-gate";
 
 const mocks = vi.hoisted(() => ({
   commandPaletteMount: vi.fn(),
+  callPaletteOnMounted: true,
   newIssueDialogMount: vi.fn(),
   cloudTrialModalMount: vi.fn(),
   setSidebarOpen: vi.fn(),
@@ -56,8 +57,11 @@ vi.mock("@/hooks/useCloudTrialStatus", () => ({
 }));
 
 vi.mock("./CommandPalette", () => ({
-  CommandPalette: ({ initialOpen }: { initialOpen?: boolean }) => {
+  CommandPalette: ({ initialOpen, onMounted }: { initialOpen?: boolean; onMounted?: () => void }) => {
     mocks.commandPaletteMount(initialOpen);
+    useEffect(() => {
+      if (mocks.callPaletteOnMounted) onMounted?.();
+    }, [onMounted]);
     return <div data-testid="lazy-command-palette" data-initial-open={String(Boolean(initialOpen))} />;
   },
 }));
@@ -92,6 +96,7 @@ describe("Deferred shell overlays", () => {
     mocks.newIssueDialogMount.mockClear();
     mocks.cloudTrialModalMount.mockClear();
     mocks.setSidebarOpen.mockClear();
+    mocks.callPaletteOnMounted = true;
     mocks.isMobile = false;
     mocks.dialogState = {
       newIssueOpen: false,
@@ -130,6 +135,25 @@ describe("Deferred shell overlays", () => {
       expect(palette?.getAttribute("data-initial-open")).toBe("true");
     });
     expect(mocks.commandPaletteMount).toHaveBeenCalledWith(true);
+  });
+
+  it("keeps preventing Ctrl+K until CommandPalette finishes mounting", async () => {
+    mocks.callPaletteOnMounted = false;
+    await act(async () => {
+      root.render(<DeferredCommandPalette />);
+    });
+
+    const firstEvent = new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true, cancelable: true });
+    await act(async () => {
+      document.dispatchEvent(firstEvent);
+    });
+    expect(firstEvent.defaultPrevented).toBe(true);
+
+    const secondEvent = new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true, cancelable: true });
+    await act(async () => {
+      document.dispatchEvent(secondEvent);
+    });
+    expect(secondEvent.defaultPrevented).toBe(true);
   });
 
   it("closes the mobile sidebar when Cmd+K activates DeferredCommandPalette on mobile", async () => {

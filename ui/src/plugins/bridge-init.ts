@@ -22,7 +22,7 @@ import {
   usePluginToast,
 } from "./bridge.js";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
-import { Component, createElement, useEffect, useMemo, useState, type ComponentProps, type ComponentType, type ReactNode } from "react";
+import { Component, createElement, useCallback, useEffect, useMemo, useState, type ComponentProps, type ComponentType, type ReactNode } from "react";
 import * as ReactJsxRuntimeModule from "react/jsx-runtime";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { User } from "lucide-react";
@@ -60,6 +60,7 @@ import {
 } from "@/lib/recent-assignees";
 import { getRecentProjectIds, trackRecentProject } from "@/lib/recent-projects";
 import { copyTextToClipboard } from "@/lib/clipboard";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 // ---------------------------------------------------------------------------
 // Global bridge registry
@@ -214,6 +215,77 @@ type PluginProjectPickerProps = {
   onConfirm?: () => void;
 };
 
+function useLazyPluginHostComponent<P>(
+  loader: () => Promise<ComponentType<P>>,
+): {
+  LoadedComponent: ComponentType<P> | null;
+  failed: boolean;
+  retry: () => void;
+} {
+  const [LoadedComponent, setLoadedComponent] = useState<ComponentType<P> | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+
+  const retry = useCallback(() => {
+    setFailed(false);
+    setAttempt((current) => current + 1);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    loader()
+      .then((component) => {
+        if (!cancelled) {
+          setFailed(false);
+          setLoadedComponent(() => component);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setFailed(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [loader, attempt]);
+
+  return { LoadedComponent, failed, retry };
+}
+
+function PluginSdkChunkLoadError({
+  label,
+  onRetry,
+  className,
+}: {
+  label: string;
+  onRetry: () => void;
+  className?: string;
+}) {
+  return createElement(
+    "div",
+    {
+      role: "alert",
+      className: `${ANALYTICS_MASK_CLASS} flex items-center gap-2 rounded-md border border-destructive/30 px-3 py-2 text-sm text-destructive${className ? ` ${className}` : ""}`,
+    },
+    createElement("span", null, `Couldn't load ${label}.`),
+    createElement(
+      "button",
+      {
+        type: "button",
+        onClick: onRetry,
+        className: "underline underline-offset-2 font-medium",
+      },
+      "Retry",
+    ),
+  );
+}
+
+const loadMarkdownBody = () => import("@/components/MarkdownBody").then((module) => module.MarkdownBody);
+const loadManagedRoutinesList = () =>
+  import("@/components/ManagedRoutinesList").then((module) => module.ManagedRoutinesList);
+const loadIssuesList = () => import("@/components/IssuesList").then((module) => module.IssuesList);
+
 function PluginSdkMarkdownBlock({
   content,
   className,
@@ -221,24 +293,7 @@ function PluginSdkMarkdownBlock({
   wikiLinkRoot,
   resolveWikiLinkHref,
 }: PluginMarkdownBlockProps) {
-  const [Renderer, setRenderer] = useState<ComponentType<{
-    className?: string;
-    softBreaks?: boolean;
-    enableWikiLinks?: boolean;
-    wikiLinkRoot?: string;
-    resolveWikiLinkHref?: (target: string, label: string) => string | null | undefined;
-    children: string;
-  }> | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    import("@/components/MarkdownBody").then((module) => {
-      if (!cancelled) setRenderer(() => module.MarkdownBody);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  const { LoadedComponent: Renderer, failed, retry } = useLazyPluginHostComponent(loadMarkdownBody);
 
   if (Renderer) {
     return createElement(Renderer, {
@@ -251,21 +306,27 @@ function PluginSdkMarkdownBlock({
     });
   }
 
-  return createElement("div", { className }, content);
+  if (failed) {
+    return createElement(PluginSdkChunkLoadError, {
+      label: "markdown content",
+      onRetry: retry,
+      className,
+    });
+  }
+
+  // Never render unmasked customer markdown while MarkdownBody is loading.
+  return null;
 }
 
 function PluginSdkManagedRoutinesList(props: HostManagedRoutinesListProps) {
-  const [List, setList] = useState<ComponentType<HostManagedRoutinesListProps> | null>(null);
+  const { LoadedComponent: List, failed, retry } = useLazyPluginHostComponent(loadManagedRoutinesList);
 
-  useEffect(() => {
-    let cancelled = false;
-    import("@/components/ManagedRoutinesList").then((module) => {
-      if (!cancelled) setList(() => module.ManagedRoutinesList);
+  if (failed) {
+    return createElement(PluginSdkChunkLoadError, {
+      label: "routines",
+      onRetry: retry,
     });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  }
 
   if (!List) return null;
   return createElement(List, props);
@@ -379,20 +440,21 @@ function PluginSdkIssuesList({
     },
   });
 
-  const [HostIssuesList, setHostIssuesList] = useState<ComponentType<HostIssuesListProps> | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    import("@/components/IssuesList").then((module) => {
-      if (!cancelled) setHostIssuesList(() => module.IssuesList);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  const {
+    LoadedComponent: HostIssuesList,
+    failed: issuesListFailed,
+    retry: retryIssuesList,
+  } = useLazyPluginHostComponent(loadIssuesList);
 
   if (!companyId) {
     return createElement("div", { className: "text-sm text-muted-foreground" }, "Select an organization to view tasks.");
+  }
+
+  if (issuesListFailed) {
+    return createElement(PluginSdkChunkLoadError, {
+      label: "tasks",
+      onRetry: retryIssuesList,
+    });
   }
 
   if (!HostIssuesList) {
