@@ -125,10 +125,6 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
       };
     }
 
-    // Outbound adapters (hermes_gateway, openclaw_gateway, http, headless)
-    // contact an external service directly from the server and never execute
-    // inside a sandbox or computer. Probe them directly without acquiring a
-    // sandbox lease or rejecting them for the instance's default environment.
     if (adapterNeedsNoManagedSandbox(input.adapterType)) {
       return {
         executionTarget: null,

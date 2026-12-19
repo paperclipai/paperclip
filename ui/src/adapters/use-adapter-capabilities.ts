@@ -21,11 +21,9 @@ const OUTBOUND_NO_SANDBOX_DEFAULT: AdapterCapabilities = {
  * Synchronous fallback for known built-in adapter types so capability checks
  * return correct values on first render before the /api/adapters call resolves.
  *
- * The `login` value for `claude_local`, `codex_local`, and `grok_local` and
- * `needsNoManagedSandbox` for shipped outbound adapters mirror the server's
- * declarations in `server/src/adapters/registry.ts`. Once `/api/adapters`
- * resolves, live server capabilities override these defaults (including
- * external overrides of built-in adapter types).
+ * The `login` value for `claude_local`, `codex_local`, and `grok_local` mirrors
+ * the server's login capability declaration in `server/src/adapters/registry.ts`.
+ * Reconcile the two together if any adapter's login flow changes.
  */
 const KNOWN_DEFAULTS: Record<string, AdapterCapabilities> = {
   claude_local: { supportsInstructionsBundle: true, supportsSkills: true, supportsLocalAgentJwt: true, requiresMaterializedRuntimeSkills: false, supportsAcp: true, needsNoManagedSandbox: false, login: { panelMode: "submitted_browser_code", timeoutPolicy: "fixed" } },

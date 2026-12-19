@@ -822,4 +822,41 @@ describe("adapter routes", () => {
     expect(findServerAdapter("codex_local")).toBe(builtin);
     setOverridePaused("codex_local", false);
   });
+
+  it("projects needsNoManagedSandbox from the active adapter when an outbound external override is paused", async () => {
+    const builtin = findServerAdapter("http");
+    expect(builtin).toBeTruthy();
+
+    const externalOverride = {
+      type: "http",
+      needsNoManagedSandbox: true,
+      execute: async () => ({ exitCode: 0, signal: null, timedOut: false }),
+      testEnvironment: async () => ({
+        adapterType: "http",
+        status: "pass" as const,
+        checks: [],
+        testedAt: new Date(0).toISOString(),
+      }),
+    };
+
+    registerServerAdapter(externalOverride);
+    try {
+      const app = createApp({ isInstanceAdmin: true });
+      const activeRes = await request(app).get("/api/adapters");
+      expect(activeRes.status, JSON.stringify(activeRes.body)).toBe(200);
+      const activeHttp = activeRes.body.find((entry: { type: string }) => entry.type === "http");
+      expect(activeHttp?.overridePaused).toBe(false);
+      expect(activeHttp?.capabilities?.needsNoManagedSandbox).toBe(false);
+
+      setOverridePaused("http", true);
+      const pausedRes = await request(app).get("/api/adapters");
+      expect(pausedRes.status, JSON.stringify(pausedRes.body)).toBe(200);
+      const pausedHttp = pausedRes.body.find((entry: { type: string }) => entry.type === "http");
+      expect(pausedHttp?.overridePaused).toBe(true);
+      expect(pausedHttp?.capabilities?.needsNoManagedSandbox).toBe(true);
+    } finally {
+      setOverridePaused("http", false);
+      unregisterServerAdapter("http");
+    }
+  });
 });
