@@ -648,4 +648,55 @@ describe("ChatRecordCards", () => {
     });
     expect(onOpenRecord).toHaveBeenCalledWith(id1, "Spotlight Record");
   });
+
+  it("uses truthful footer link labels in BulkMutationSummaryCard for archive-only and mixed groups", async () => {
+    const el = mount(
+      <BulkMutationSummaryCard
+        headline="Updated 4 records across 2 databases"
+        groups={[
+          {
+            id: "db-archive-only",
+            database: DB,
+            tableHref: DB.href,
+            createdCount: 0,
+            updatedCount: 0,
+            archivedCount: 1,
+            visibleCount: 0,
+            columns: COLUMNS,
+            rows: [{ ...ROWS[0]!, mutation: "archived" }],
+            totalCount: 1,
+          },
+          {
+            id: "db-mixed",
+            database: {
+              name: "Campaigns",
+              singularName: "Campaign",
+              path: "marketing/campaigns",
+              href: "/records/marketing/campaigns",
+            },
+            tableHref: "/records/marketing/campaigns?ids=11111111-1111-4111-8111-111111111111&filterOverride=1",
+            createdCount: 2,
+            updatedCount: 0,
+            archivedCount: 1,
+            visibleCount: 2,
+            columns: COLUMNS,
+            rows: ROWS.slice(0, 3),
+            totalCount: 3,
+          },
+        ]}
+      />,
+    );
+    const activePanel = () => el.querySelector('[role="tabpanel"][data-state="active"]');
+    expect(activePanel()?.textContent).toContain("Open table");
+    expect(activePanel()?.textContent).not.toContain("View all 1");
+
+    const tabs = Array.from(el.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    await act(async () => {
+      tabs[0]!.focus();
+      tabs[0]!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(activePanel()?.textContent).toContain("View 2 active");
+    expect(activePanel()?.textContent).not.toContain("View all 3");
+  });
 });

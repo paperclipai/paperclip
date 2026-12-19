@@ -1313,6 +1313,31 @@ describe("@paperclipai/shared/sdk board.records", () => {
     expect(isRecordIdFilterField("recordId", [customRecordidCol])).toBe(false);
     expect(isRecordIdFilterField("record_id", [customRecordidCol])).toBe(true);
     expect(resolveBuiltinRecordIdFilterField([customRecordidCol])).toBe("record_id");
+
+    // Three-way collision: custom `id`, `recordid`, and `record_id` all exist simultaneously
+    const customRecordSnakeIdCol: RecordSchemaColumnLike = {
+      id: "00000000-0000-0000-0000-000000000997",
+      key: "record_id",
+      name: "Snake Record ID",
+      kind: "text",
+      config: null,
+      required: false,
+    };
+    const allThreeCustomIdCols = [customIdCol, customRecordidCol, customRecordSnakeIdCol];
+    expect(isRecordIdFilterField("id", allThreeCustomIdCols)).toBe(false);
+    expect(isRecordIdFilterField("recordId", allThreeCustomIdCols)).toBe(false);
+    expect(isRecordIdFilterField("record_id", allThreeCustomIdCols)).toBe(false);
+    expect(isRecordIdFilterField("$recordId", allThreeCustomIdCols)).toBe(true);
+    expect(resolveBuiltinRecordIdFilterField(allThreeCustomIdCols)).toBe("$recordId");
+    expect(
+      canonicalizeRecordViewFilters(
+        [{ field: "$recordId", operator: "eq", value: id1 }],
+        allThreeCustomIdCols,
+      ),
+    ).toEqual({
+      ok: true,
+      filters: [{ field: "$recordId", operator: "eq", value: id1 }],
+    });
     expect(
       canonicalizeRecordViewFilters(
         [

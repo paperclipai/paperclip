@@ -202,4 +202,56 @@ describe("TaskRecordPanel", () => {
     expect(container.textContent).not.toContain("Agents directory unavailable");
     expect(container.textContent).not.toContain("Members directory unavailable");
   });
+
+  it("renders record details cleanly while database schema is still loading and does not show a schema error", async () => {
+    let resolveDatabase!: (value: unknown) => void;
+    const pendingDatabase = new Promise((resolve) => {
+      resolveDatabase = resolve;
+    });
+
+    mockRecordsApi.getRecord.mockResolvedValue({
+      id: "11111111-1111-4111-8111-111111111111",
+      companyId: "company-1",
+      databaseId: "db-1",
+      databasePath: "support/plain-requests",
+      title: "Billing bug",
+      properties: {},
+      generation: 1,
+    });
+    mockRecordsApi.getDatabase.mockReturnValue(pendingDatabase);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TaskRecordPanel
+            companyId="company-1"
+            recordId="11111111-1111-4111-8111-111111111111"
+          />
+        </QueryClientProvider>,
+      );
+    });
+    await flushTicks();
+
+    expect(container.textContent).toContain("Billing bug");
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+
+    await act(async () => {
+      resolveDatabase({
+        id: "db-1",
+        companyId: "company-1",
+        path: "support/plain-requests",
+        name: "Plain Requests",
+        columns: [],
+        views: [],
+      });
+    });
+    await flushTicks();
+
+    expect(container.textContent).toContain("Billing bug");
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
 });

@@ -574,7 +574,11 @@ export function BulkMutationSummaryCard({
                 to={group.tableHref ?? group.database.href}
                 className="inline-flex shrink-0 items-center gap-1 font-medium text-foreground hover:underline underline-offset-4"
               >
-                View all {group.totalCount}
+                {(group.visibleCount ?? group.totalCount) === 0
+                  ? "Open table"
+                  : (group.visibleCount ?? group.totalCount) < group.totalCount
+                    ? `View ${group.visibleCount} active`
+                    : `View all ${group.totalCount}`}
                 <ArrowUpRight className="size-3.5" aria-hidden="true" />
               </Link>
             </footer>

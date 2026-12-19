@@ -638,8 +638,8 @@ function buildReadablePresentation(
       const rows = pairs.map(({ entry, record }) =>
         buildTableRow(record, entry.mutation, sourceColumns, statusCol, optionsIndex),
       );
-      const recordIds = allEntries
-        .filter(isEntryVisibleInTable)
+      const visibleEntries = allEntries.filter(isEntryVisibleInTable);
+      const recordIds = visibleEntries
         .map((entry) => entry.recordId)
         .filter(isRecordUuidLike);
       return {
@@ -652,6 +652,7 @@ function buildReadablePresentation(
         createdCount: allEntries.filter((e) => e.mutation === "created").length,
         updatedCount: allEntries.filter((e) => e.mutation === "updated").length,
         archivedCount: allEntries.filter((e) => e.mutation === "archived").length,
+        visibleCount: visibleEntries.length,
         columns,
         rows,
         totalCount: allEntries.length,

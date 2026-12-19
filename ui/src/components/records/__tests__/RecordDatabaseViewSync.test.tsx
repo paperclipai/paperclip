@@ -386,6 +386,73 @@ describe("URL record filter serialization and parsing", () => {
     expect(parseRecordFiltersFromSearchParams(parsedUrl.searchParams, columnsWithCustomId)).toEqual([
       { field: "recordId", operator: "in", value: [id1, id2] },
     ]);
+
+    // Custom `recordid` column: `filter=id:eq:<uuid>` must resolve to `record_id`, not `recordId`
+    const columnsWithCustomRecordid = [
+      ...columns,
+      {
+        ...columns[0]!,
+        id: "col-custom-recordid",
+        key: "recordid",
+        name: "Legacy Record ID",
+        kind: "text" as const,
+        config: {},
+        position: 6,
+      },
+    ];
+    expect(parseRecordFilterParam(`id:eq:${id1}`, columnsWithCustomRecordid)).toEqual({
+      field: "record_id",
+      operator: "eq",
+      value: id1,
+    });
+    expect(parseRecordFilterParam("recordId:eq:LEG-01", columnsWithCustomRecordid)).toEqual({
+      field: "recordId",
+      operator: "eq",
+      value: "LEG-01",
+    });
+
+    // Three-way collision (`id`, `recordid`, `record_id`): falls back to reserved `$recordId`
+    const columnsWithAllThree = [
+      ...columnsWithCustomId,
+      {
+        ...columns[0]!,
+        id: "col-custom-recordid",
+        key: "recordid",
+        name: "Legacy Record ID",
+        kind: "text" as const,
+        config: {},
+        position: 7,
+      },
+      {
+        ...columns[0]!,
+        id: "col-custom-record-snake-id",
+        key: "record_id",
+        name: "Snake Record ID",
+        kind: "text" as const,
+        config: {},
+        position: 8,
+      },
+    ];
+    expect(parseRecordFiltersFromSearchParams(parsedUrl.searchParams, columnsWithAllThree)).toEqual([
+      { field: "$recordId", operator: "in", value: [id1, id2] },
+    ]);
+    expect(parseRecordFilterParam(`$recordId:eq:${id1}`, columnsWithAllThree)).toEqual({
+      field: "$recordId",
+      operator: "eq",
+      value: id1,
+    });
+
+    // Overflow (>100 unique valid IDs): falls back to unfiltered database href instead of silently truncating
+    const overflowIds = Array.from({ length: 101 }, (_, idx) => {
+      const hex = (idx + 1).toString(16).padStart(12, "0");
+      return `11111111-1111-4111-8111-${hex}`;
+    });
+    expect(
+      buildRecordDatabaseHref("support/plain-requests", {
+        ids: overflowIds,
+        overrideFilters: true,
+      }),
+    ).toBe("/records/support/plain-requests");
   });
 });
 

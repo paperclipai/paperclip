@@ -1,6 +1,7 @@
 import { sql, type SQL } from "drizzle-orm";
 import {
   matchesRecordIdFilterClause,
+  RESERVED_BUILTIN_RECORD_ID_FILTER_FIELD,
   type RecordFilterClause,
   type RecordSelectOption,
   type RecordStatusOption,
@@ -227,9 +228,10 @@ export function matchesBuiltInRecordIdFilter(
   if (!fieldKey) return null;
   const lowerField = fieldKey.toLowerCase();
   const isBuiltInRecordId =
-    (lowerField === "id" || lowerField === "recordid" || lowerField === "record_id") &&
-    !Object.prototype.hasOwnProperty.call(props, fieldKey) &&
-    !Object.prototype.hasOwnProperty.call(props, lowerField);
+    lowerField === RESERVED_BUILTIN_RECORD_ID_FILTER_FIELD.toLowerCase() ||
+    ((lowerField === "id" || lowerField === "recordid" || lowerField === "record_id") &&
+      !Object.prototype.hasOwnProperty.call(props, fieldKey) &&
+      !Object.prototype.hasOwnProperty.call(props, lowerField));
 
   if (!isBuiltInRecordId) return null;
   return matchesRecordIdFilterClause(recordId, clause);

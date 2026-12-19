@@ -15,8 +15,13 @@ import {
   isPlainRecordObject,
   type RecordSchemaColumnLike,
 } from "./records-properties.js";
+import {
+  isRecordIdFilterField,
+  resolveBuiltinRecordIdFilterField,
+} from "./records-id-filter.js";
 
 export * from "./records-properties.js";
+export * from "./records-id-filter.js";
 
 export function classifyRecordAttachmentMediaKind(
   contentType: string | null | undefined,
@@ -675,80 +680,6 @@ export function deriveRecordDatabaseJsonSchema(
     required,
     additionalProperties: false,
   };
-}
-
-export const BUILTIN_RECORD_ID_FILTER_FIELD = "recordId" as const;
-
-const RECORD_ID_UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-export function isRecordIdFilterField(
-  field: string,
-  activeColumns?: readonly Pick<RecordSchemaColumnLike, "id" | "key">[],
-): boolean {
-  const trimmed = field.trim();
-  if (!trimmed) return false;
-  const lower = trimmed.toLowerCase();
-  if (lower !== "id" && lower !== "recordid" && lower !== "record_id") return false;
-  if (
-    activeColumns?.some(
-      (col) => col.id === trimmed || col.key.toLowerCase() === lower,
-    )
-  ) {
-    return false;
-  }
-  return true;
-}
-
-export function resolveBuiltinRecordIdFilterField(
-  activeColumns?: readonly Pick<RecordSchemaColumnLike, "id" | "key">[],
-): "recordId" | "record_id" | "id" {
-  if (!activeColumns?.length) return BUILTIN_RECORD_ID_FILTER_FIELD;
-  const keys = new Set(activeColumns.map((col) => col.key.toLowerCase()));
-  if (!keys.has("recordid")) return BUILTIN_RECORD_ID_FILTER_FIELD;
-  if (!keys.has("record_id")) return "record_id";
-  return "id";
-}
-
-export function matchesRecordIdFilterClause(
-  recordId: string,
-  clause: Pick<RecordFilterClause, "operator" | "value">,
-): boolean {
-  const actualId = recordId.trim().toLowerCase();
-  switch (clause.operator) {
-    case "is_empty":
-      return false;
-    case "is_not_empty":
-      return true;
-    case "eq": {
-      if (clause.value === null) return false;
-      const target = String(clause.value ?? "").trim().toLowerCase();
-      return RECORD_ID_UUID_RE.test(target) && actualId === target;
-    }
-    case "neq": {
-      if (clause.value === null) return true;
-      const target = String(clause.value ?? "").trim().toLowerCase();
-      return !RECORD_ID_UUID_RE.test(target) || actualId !== target;
-    }
-    case "in":
-      return (
-        Array.isArray(clause.value) &&
-        clause.value.some((v) => {
-          const target = String(v ?? "").trim().toLowerCase();
-          return RECORD_ID_UUID_RE.test(target) && actualId === target;
-        })
-      );
-    case "not_in":
-      return (
-        !Array.isArray(clause.value) ||
-        !clause.value.some((v) => {
-          const target = String(v ?? "").trim().toLowerCase();
-          return RECORD_ID_UUID_RE.test(target) && actualId === target;
-        })
-      );
-    default:
-      return false;
-  }
 }
 
 const BUILTIN_FILTER_FIELD_MAP: Readonly<Record<string, string>> = {

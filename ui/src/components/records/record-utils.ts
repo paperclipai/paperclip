@@ -506,6 +506,7 @@ const BUILTIN_RECORD_FILTER_FIELDS = new Set([
   "id",
   "recordid",
   "record_id",
+  "$recordid",
   "title",
   "recordkey",
   "record_key",
@@ -698,7 +699,7 @@ export function parseRecordFilterParam(
     (col) => col.id === field || col.key.toLowerCase() === lowerField,
   );
   const resolvedField = isRecordIdFilterField(field, columns)
-    ? BUILTIN_RECORD_ID_FILTER_FIELD
+    ? resolveBuiltinRecordIdFilterField(columns)
     : field;
   if (columns && !matchedColumn && !BUILTIN_RECORD_FILTER_FIELDS.has(lowerField)) {
     return null;
@@ -781,19 +782,28 @@ export function recordFilterClauseKey(
   return `${canonicalField}|${clause.operator}|${JSON.stringify(clause.value ?? null)}`;
 }
 
-export function normalizeUrlRecordIds(rawIds: readonly string[]): string[] {
+export function collectUrlRecordIds(rawIds: readonly string[]): {
+  ids: string[];
+  truncated: boolean;
+} {
   const validIds: string[] = [];
   const seenIds = new Set<string>();
   for (const rawId of rawIds) {
     for (const part of rawId.split(",")) {
       const trimmed = part.trim();
       if (!trimmed || !isRecordUuidLike(trimmed) || seenIds.has(trimmed)) continue;
+      if (validIds.length >= MAX_URL_FILTER_RECORD_IDS) {
+        return { ids: validIds, truncated: true };
+      }
       seenIds.add(trimmed);
       validIds.push(trimmed);
-      if (validIds.length >= MAX_URL_FILTER_RECORD_IDS) return validIds;
     }
   }
-  return validIds;
+  return { ids: validIds, truncated: false };
+}
+
+export function normalizeUrlRecordIds(rawIds: readonly string[]): string[] {
+  return collectUrlRecordIds(rawIds).ids;
 }
 
 export function parseRecordFiltersFromSearchParams(
@@ -865,14 +875,18 @@ export function buildRecordDatabaseHref(
   if (options?.view) {
     params.set("view", options.view);
   }
-  const validIds = normalizeUrlRecordIds(options?.ids ?? []);
-  if (validIds.length > 0) {
+  const { ids: validIds, truncated: idsTruncated } = collectUrlRecordIds(options?.ids ?? []);
+  const appliedIds = !idsTruncated && validIds.length > 0;
+  if (appliedIds) {
     params.set(RECORD_URL_IDS_PARAM, validIds.join(","));
   }
   for (const clause of options?.filters ?? []) {
     params.append(RECORD_URL_FILTER_PARAM, serializeRecordFilterClause(clause));
   }
-  if (options?.overrideFilters) {
+  if (
+    options?.overrideFilters &&
+    (!idsTruncated || (options?.filters?.length ?? 0) > 0)
+  ) {
     params.set(RECORD_URL_FILTER_OVERRIDE_PARAM, "1");
   }
   const qs = params.toString();

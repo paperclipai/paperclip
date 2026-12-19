@@ -97,6 +97,7 @@ export interface ChatRecordBulkGroup {
   createdCount: number;
   updatedCount: number;
   archivedCount: number;
+  visibleCount?: number;
   columns: ChatRecordTableColumn[];
   rows: ChatRecordTableRow[];
   totalCount: number;
