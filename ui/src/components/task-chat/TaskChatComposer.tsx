@@ -7,6 +7,7 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ChangeEvent,
@@ -640,37 +641,81 @@ export function TaskChatComposer({
   const showSwarmHint = !creation && !queuedEdit && !conversationMode && assigneeValue.startsWith("agent:") &&
     antigravitySwarmAvailable(modelAgents?.get(assigneeValue.slice(6)), swarmSetting, pendingMode) &&
     Boolean(parseSwarmCommand(body)?.request);
+  const assigneeAgentId = assigneeValue.startsWith("agent:")
+    ? assigneeValue.slice("agent:".length)
+    : null;
+  const assigneeAgentName = assigneeAgentId
+    ? (agentMap?.get(assigneeAgentId)?.name ?? modelAgents?.get(assigneeAgentId)?.name)
+    : undefined;
   const assigneeLabel =
-    reassignOptions?.find((o) => o.id === assigneeValue)?.label ?? "Unassigned";
+    reassignOptions?.find((o) => o.id === assigneeValue)?.label
+    ?? assigneeAgentName
+    ?? "Unassigned";
   const assigneeName =
     assigneeLabel === "Unassigned" ? "the agent" : assigneeLabel;
   const effectivePlaceholder = queuedEdit
     ? "Edit queued message…"
     : (placeholder ?? modePlaceholder(pendingMode, assigneeName, mobile));
-  const planCommandOption: ActionCommandOption = {
-    id: "action:plan",
-    kind: "action",
-    command: "plan",
-    name: "Plan",
-    description: "Plan before acting. Nothing changes until you accept the plan.",
-    aliases: ["plan", "planning"],
-  };
   const goalUnavailable = runnerGoalCapability?.availability !== "available";
-  const goalCommandOption: ActionCommandOption = {
-    id: "action:goal",
-    kind: "action",
-    command: "goal",
-    name: "Goal",
-    description:
-      !runnerGoalCapability || runnerGoalCapability.verified === false
-        ? "Support will be verified when the session starts."
-        : "Pursue work across turns.",
-    aliases: ["goal", "pursue", "continue"],
-    disabled: goalUnavailable && runnerGoalCapability !== null,
-    disabledReason:
-      runnerGoalCapability?.reason ??
-      "Session goals are unsupported by this agent.",
-  };
+  const hasRunnerGoalCapability = runnerGoalCapability !== null;
+  const runnerGoalVerified = runnerGoalCapability?.verified;
+  const runnerGoalReason = runnerGoalCapability?.reason;
+  const hasCreation = Boolean(creation);
+  const hasWorkModeChange = Boolean(onWorkModeChange);
+  const hasQueuedEdit = Boolean(queuedEdit);
+  const editorActionCommands = useMemo<ActionCommandOption[]>(() => {
+    if (conversationMode) {
+      return [{
+        id: "action:new",
+        kind: "action",
+        command: "new",
+        name: "New session",
+        description: "Start fresh context here, preserving conversation history.",
+        aliases: ["new"],
+        disabled,
+      }];
+    }
+    const planCommandOption: ActionCommandOption = {
+      id: "action:plan",
+      kind: "action",
+      command: "plan",
+      name: "Plan",
+      description: "Plan before acting. Nothing changes until you accept the plan.",
+      aliases: ["plan", "planning"],
+    };
+    if (hasCreation) {
+      return hasWorkModeChange ? [planCommandOption] : [];
+    }
+    const goalCommandOption: ActionCommandOption = {
+      id: "action:goal",
+      kind: "action",
+      command: "goal",
+      name: "Goal",
+      description:
+        !hasRunnerGoalCapability || runnerGoalVerified === false
+          ? "Support will be verified when the session starts."
+          : "Pursue work across turns.",
+      aliases: ["goal", "pursue", "continue"],
+      disabled: goalUnavailable && hasRunnerGoalCapability,
+      disabledReason:
+        runnerGoalReason ??
+        "Session goals are unsupported by this agent.",
+    };
+    // A queued edit keeps its exact text, so /plan cannot select Plan mode there.
+    return hasWorkModeChange && !hasQueuedEdit
+      ? [planCommandOption, goalCommandOption]
+      : [goalCommandOption];
+  }, [
+    conversationMode,
+    disabled,
+    goalUnavailable,
+    hasCreation,
+    hasQueuedEdit,
+    hasRunnerGoalCapability,
+    hasWorkModeChange,
+    runnerGoalReason,
+    runnerGoalVerified,
+  ]);
 
   function updatePendingAssignee(value: string | null) {
     setPendingAssignee(value);
@@ -1552,13 +1597,7 @@ export function TaskChatComposer({
               }
               readOnly={disabled || !!uncertainSubmission || Boolean(creation && (submitting || creation.readOnly))}
               mentions={mentions}
-              actionCommands={conversationMode ? [{
-                id: "action:new", kind: "action", command: "new", name: "New session",
-                description: "Start fresh context here, preserving conversation history.", aliases: ["new"],
-                disabled,
-              }] : creation ? (onWorkModeChange ? [planCommandOption] : [])
-                // A queued edit keeps its exact text, so /plan cannot select Plan mode there.
-                : onWorkModeChange && !queuedEdit ? [planCommandOption, goalCommandOption] : [goalCommandOption]}
+              actionCommands={editorActionCommands}
               onSubmit={() => void submit()}
               submitKey={submitKey}
               fileDropTarget="parent"

@@ -39,6 +39,7 @@ import { captureQueryException } from "./lib/sentry";
 import { startPersistedQueryCache } from "./lib/persisted-query-cache";
 import { startBrowserDataOwnerGuard } from "./lib/account-browser-data";
 import { adoptHardLoadChatBootstrap } from "./lib/issue-chat-bootstrap";
+import { preloadRouteChunkForPathname } from "./lib/route-chunk-preload";
 import { hasPendingWrites, subscribePendingWrites } from "./lib/reload-safety";
 import {
   captureLocalOperatorToken,
@@ -115,6 +116,8 @@ startPersistedQueryCache(queryClient, {
 startBrowserDataOwnerGuard(queryClient);
 // Readers that start before the task page mounts share a hard load's bootstrap.
 adoptHardLoadChatBootstrap(queryClient);
+// Begin resolving the hard-loaded route chunk immediately while access checks run.
+preloadRouteChunkForPathname(window.location.pathname);
 window.addEventListener("load", () => {
   startServiceWorkerUpdates({
     canReload: () => connectivity.getSnapshot().status === "online"

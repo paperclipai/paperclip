@@ -2,7 +2,9 @@ import type { Plugin } from "vite";
 import {
   EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL,
   EARLY_CHAT_BOOTSTRAP_GLOBAL,
+  EARLY_HEALTH_BOOTSTRAP_GLOBAL,
   EARLY_MINE_BOOTSTRAP_GLOBAL,
+  EARLY_SESSION_BOOTSTRAP_GLOBAL,
   TASK_COLLECTION_PAINTED_EVENT,
 } from "./issue-detail-preload-events";
 import {
@@ -88,9 +90,26 @@ export function preloadIssueDetail(): Plugin {
             }
             for (const href of kind === "chats" ? ${JSON.stringify(chatDependencies)} : ${JSON.stringify(issueDependencies)}) append(href);
           };
+          const startEarlyShellBootstrap = () => {
+            const startedAt = Date.now();
+            const opts = { credentials: "include", headers: { Accept: "application/json" }, cache: "no-store" };
+            window[${JSON.stringify(EARLY_HEALTH_BOOTSTRAP_GLOBAL)}] = {
+              startedAt,
+              promise: fetch("/api/health", opts)
+                .then(response => response.ok ? response.json() : null)
+                .catch(() => null),
+            };
+            window[${JSON.stringify(EARLY_SESSION_BOOTSTRAP_GLOBAL)}] = {
+              startedAt,
+              promise: fetch("/api/auth/get-session", opts)
+                .then(response => response.ok ? response.json() : null)
+                .catch(() => null),
+            };
+          };
           const currentRoute = detailRoute(location.pathname);
           if (currentRoute) {
             preload(false, currentRoute);
+            startEarlyShellBootstrap();
             // A hard load of a task starts the chat's first-frame data now, in
             // parallel with the app's JavaScript; the page adopts this answer.
             const parts = location.pathname.split("/").filter(Boolean);
@@ -124,6 +143,9 @@ export function preloadIssueDetail(): Plugin {
             }
           } else {
             const currentCollection = collectionRoute(location.pathname);
+            if (currentCollection) {
+              startEarlyShellBootstrap();
+            }
             if (currentCollection === "inbox") {
               for (const href of ${JSON.stringify(inboxCollectionDependencies)}) append(href);
             } else if (currentCollection === "issues_collection") {

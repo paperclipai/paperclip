@@ -4,7 +4,9 @@ import { preloadIssueDetail } from "./vite-issue-detail-preload";
 import {
   EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL,
   EARLY_CHAT_BOOTSTRAP_GLOBAL,
+  EARLY_HEALTH_BOOTSTRAP_GLOBAL,
   EARLY_MINE_BOOTSTRAP_GLOBAL,
+  EARLY_SESSION_BOOTSTRAP_GLOBAL,
   TASK_COLLECTION_PAINTED_EVENT,
 } from "./issue-detail-preload-events";
 import {
@@ -279,6 +281,30 @@ it("preloads the AgentChat chunk alongside IssueDetail on a hard load of /chats/
   };
   expect(run("/PAP/chats/codie")).toEqual(["/assets/agent-chat-fixture.js", "/assets/issue-detail-fixture.js", "/assets/shared.js"]);
   expect(run("/PAP/issues/PAP-1")).toEqual(["/assets/issue-detail-fixture.js", "/assets/shared.js"]);
+});
+
+it.each(["/ACME/chats/helper", "/ACME/issues/ACME-1", "/ACME/issues", "/ACME/inbox/mine"])(
+  "starts early /api/health and /api/auth/get-session fetches on a hard load of %s",
+  (pathname) => {
+    const page = bootstrap(pathname);
+    expect(page.fetches).toContainEqual([
+      "/api/health",
+      { credentials: "include", headers: { Accept: "application/json" }, cache: "no-store" },
+    ]);
+    expect(page.fetches).toContainEqual([
+      "/api/auth/get-session",
+      { credentials: "include", headers: { Accept: "application/json" }, cache: "no-store" },
+    ]);
+    expect(page.win[EARLY_HEALTH_BOOTSTRAP_GLOBAL]).toMatchObject({ startedAt: expect.any(Number) });
+    expect(page.win[EARLY_SESSION_BOOTSTRAP_GLOBAL]).toMatchObject({ startedAt: expect.any(Number) });
+  },
+);
+
+it("does not start early shell health/session fetches on /auth", () => {
+  const page = bootstrap("/auth");
+  expect(page.fetches.filter(([url]) => url === "/api/health" || url === "/api/auth/get-session")).toEqual([]);
+  expect(page.win[EARLY_HEALTH_BOOTSTRAP_GLOBAL]).toBeUndefined();
+  expect(page.win[EARLY_SESSION_BOOTSTRAP_GLOBAL]).toBeUndefined();
 });
 
 it("preloads the Issues and Inbox collection chunks on hard loads without preloading task detail", () => {
