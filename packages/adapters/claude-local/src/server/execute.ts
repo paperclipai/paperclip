@@ -49,6 +49,7 @@ import {
   joinPromptSections,
   buildInvocationEnvForLogs,
   ensurePathInEnv,
+  ensurePaperclipSkillSymlink,
   isForbiddenConfigEnvKey,
   isPaperclipRuntimeEnvKey,
   refreshPaperclipWorkspaceEnvForExecution,
@@ -590,6 +591,29 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   });
   const localMcpConfigDir = path.dirname(localMcpConfigPath);
   const sharedClaudeConfigDir = config.managedAiConnection ? asString(configEnv.CLAUDE_CONFIG_DIR, "") : resolveSharedClaudeConfigDir(process.env);
+  // Managed connections run with `--setting-sources user` so project settings
+  // in the checkout can never override the managed credentials. That also
+  // disables the `.claude/skills` lookup in the prompt bundle's `--add-dir`
+  // (an added directory only contributes skills under the project setting
+  // source), so company skills would never load. Materialize the same skills
+  // into the managed config dir instead: the server provisions a fresh config
+  // dir per run, so its user-scope skills are exactly this agent's enabled
+  // skills. Writing before the remote asset sync also carries them to remote
+  // managed runs, whose config dir is seeded from this one.
+  if (config.managedAiConnection && sharedClaudeConfigDir) {
+    const managedSkillsDir = path.join(sharedClaudeConfigDir, "skills");
+    await fs.mkdir(managedSkillsDir, { recursive: true });
+    for (const entry of mountableSkillEntries) {
+      try {
+        await ensurePaperclipSkillSymlink(entry.source, path.join(managedSkillsDir, entry.runtimeName));
+      } catch (err) {
+        await onLog(
+          "stderr",
+          `[paperclip] Failed to materialize Claude skill "${entry.key}" into ${managedSkillsDir}: ${err instanceof Error ? err.message : String(err)}\n`,
+        );
+      }
+    }
+  }
   const networkScope = parseLocalProcessNetworkScope(config.networkScope);
   const filesystemScope = parseLocalProcessFilesystemScope(config.filesystemScope);
   const localProcessSandbox: LocalProcessSandboxOptions | null =

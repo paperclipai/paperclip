@@ -101,6 +101,12 @@ remove its entries here in the same commit and say why in the PR.
   Tests: `company-import-replace-instructions.test.ts`, `company-portability.test.ts`.
 - Stale Paperclip skill symlinks are repaired; foreign symlinks are preserved
   (`7268a39e9`, `ae3d9e5e9`, `bffeb1455`). Tests: `adapter-utils/src/server-utils.test.ts`.
+- Managed AI connections keep upstream's user-only `--setting-sources` (project
+  settings in the checkout must not override the managed credentials) and
+  instead materialize the agent's enabled company skills into the managed
+  `CLAUDE_CONFIG_DIR/skills` so they load at user scope; the prompt bundle's
+  `--add-dir` alone cannot contribute skills there. Tests:
+  `packages/adapters/claude-local/src/server/execute.managed-skills.test.ts`.
 
 ### Database
 - Backups use `pg_dump` (client 18 from the PostgreSQL repository) instead of
@@ -150,6 +156,7 @@ remove its entries here in the same commit and say why in the PR.
 .github/scripts/tests/post-merge-runner-routing.test.mjs
 .github/scripts/tests/runner-loss-rerun.test.mjs
 packages/adapter-utils/src/server-utils.test.ts
+packages/adapters/claude-local/src/server/execute.managed-skills.test.ts
 packages/db/src/backup-client-connection.test.ts
 packages/db/src/fast-query-text.test.ts
 packages/paperclip-runner/runner/crates/runner-core/tests/acpx_event_projection.rs
@@ -259,6 +266,8 @@ packages/adapter-utils/src/server-utils.test.ts :: preserves an existing custom 
 packages/adapter-utils/src/server-utils.test.ts :: preserves a live link to a different skill in a Paperclip checkout
 packages/adapter-utils/src/server-utils.test.ts :: repairs a dangling symlink
 packages/adapter-utils/src/server-utils.test.ts :: skips a non-symlink target without clobbering it
+packages/adapters/claude-local/src/server/execute.managed-skills.test.ts :: materializes enabled company skills into the managed config dir for user-scope loading
+packages/adapters/claude-local/src/server/execute.managed-skills.test.ts :: does not mount config-dir skills for non-managed runs
 packages/db/src/backup-client-connection.test.ts :: moves the decoded password from the arguments to the environment
 packages/db/src/backup-client-connection.test.ts :: leaves a connection without a password unchanged
 packages/db/src/fast-query-text.test.ts :: writes ${name} exactly as Drizzle does
