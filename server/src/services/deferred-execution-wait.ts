@@ -57,6 +57,33 @@ export async function writeDeferredExecutionWait(db: Db, scope: { companyId: str
   return saved;
 }
 
+/**
+ * Settle a deferred execution wake once its target issue reaches a terminal
+ * state so periodic recovery sweeps do not repeatedly replay it into
+ * `issue_state_guard_mismatch`.
+ */
+export async function settleTerminalDeferredExecutionWait(
+  dbOrTx: Pick<Db, "update">,
+  scope: { companyId: string; requestId: string; now?: Date },
+) {
+  const settledAt = scope.now ?? new Date();
+  await dbOrTx
+    .update(agentWakeupRequests)
+    .set({
+      status: "cancelled",
+      finishedAt: settledAt,
+      updatedAt: settledAt,
+      error: "issue_terminal_status",
+    })
+    .where(
+      and(
+        eq(agentWakeupRequests.companyId, scope.companyId),
+        eq(agentWakeupRequests.id, scope.requestId),
+        eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      ),
+    );
+}
+
 export async function releaseDecisionHeldExecution(tx: object, scope: { companyId: string; issueId?: string | null }) {
   if (!scope.issueId) return;
   const db = tx as Pick<Db, "select" | "update">;

@@ -1,4 +1,4 @@
-import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
+import { settleTerminalDeferredExecutionWait, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { observeStoppedWorkspaceRecovery } from "../workspace-recovery.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
@@ -1281,6 +1281,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     if (!actorId) return;
     const agent = await getAgent(wake.agentId);
     if (!agent || agent.companyId !== companyId || (agent.adapterType === "paperclip_runner" && !interrupted && !response?.source.requiresFreshSession)) return;
+    if (!interrupted) {
+      const [task] = await db.select({ status: issues.status }).from(issues).where(and(
+        eq(issues.companyId, companyId), eq(issues.id, issueId),
+      )).limit(1);
+      if (!task || ["done", "cancelled"].includes(task.status)) {
+        await settleTerminalDeferredExecutionWait(db, { companyId, requestId: queueId });
+        return;
+      }
+    }
     const [active] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId),
       eq(heartbeatRuns.agentId, wake.agentId),

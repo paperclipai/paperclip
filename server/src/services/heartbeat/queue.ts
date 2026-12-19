@@ -19,7 +19,8 @@ import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
 import { queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
-import { PersistedExecutionWaitRefusal, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
+import { PersistedExecutionWaitRefusal, settleTerminalDeferredExecutionWait, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
+import { issueRecoveryActionService, SOURCE_TERMINAL_RESOLUTION } from "../issue-recovery-actions.js";
 import { assignmentWakePayloadSql, isAssignmentWakePayload, notifyDeferredExecutionWork } from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
@@ -2382,7 +2383,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         logger.warn({ err, requestId: wake.id }, "saved chat source could not record its resume outcome");
       });
     }
-    const strandedQueues = await db.select({ wake: agentWakeupRequests })
+    const strandedQueues = await db.select({ wake: agentWakeupRequests, issueStatus: issues.status })
       .from(agentWakeupRequests)
       .innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
         sql`${issues.id} = ${wakeupPayloadIssueUuidSql}`,
@@ -2409,7 +2410,45 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
       .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
     const releasedNativeSources = new Set<string>();
-    for (const { wake } of strandedQueues) {
+    for (const { wake, issueStatus } of strandedQueues) {
+      if (issueStatus === "done" || issueStatus === "cancelled") {
+        await settleTerminalDeferredExecutionWait(db, {
+          companyId: wake.companyId,
+          requestId: wake.id,
+        });
+        const terminalIssueId = typeof wake.payload?.issueId === "string" ? wake.payload.issueId : null;
+        if (terminalIssueId) {
+          const activeRecovery = await issueRecoveryActionService(db).getActiveForIssue(
+            wake.companyId,
+            terminalIssueId,
+          );
+          const executionWait = parseObject(wake.payload?.executionWait);
+          const waitRecoveryActionId = typeof executionWait.recoveryActionId === "string"
+            ? executionWait.recoveryActionId
+            : null;
+          const sysRecovery = parseObject(activeRecovery?.evidence).systemRecovery;
+          const sysState = sysRecovery && typeof sysRecovery === "object"
+            ? (sysRecovery as Record<string, unknown>).state
+            : undefined;
+          if (
+            activeRecovery &&
+            ((waitRecoveryActionId !== null && activeRecovery.id === waitRecoveryActionId) ||
+              activeRecovery.kind === "active_run_watchdog") &&
+            (typeof sysState !== "string" || !["scheduled", "running", "awaiting_evidence"].includes(sysState))
+          ) {
+            await issueRecoveryActionService(db).resolveActiveForIssue({
+              companyId: wake.companyId,
+              sourceIssueId: terminalIssueId,
+              actionId: activeRecovery.id,
+              status: "resolved",
+              outcome: "restored",
+              resolutionNote: SOURCE_TERMINAL_RESOLUTION,
+              sourceTerminal: true,
+            });
+          }
+        }
+        continue;
+      }
       const ownerWake = isDependencyResolvedWakePayload(wake.payload) || isAssignmentWakePayload(wake.payload)
         || wake.payload?.mutation === "annotation_reaction";
       if (!ownerWake && !queuedCommentIdsFromWakePayload(wake.payload).length &&
@@ -4214,6 +4253,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // A deferred monitor retains its schedule; do not create a receipt
             // that could suppress its next admission attempt.
             if (issueStateGuard.monitorNextCheckAt !== undefined) return { kind: "skipped" as const };
+            if (executionWaitRequestId && ["done", "cancelled"].includes(issue.status)) {
+              await settleTerminalDeferredExecutionWait(tx, {
+                companyId: agent.companyId,
+                requestId: executionWaitRequestId,
+              });
+            }
             await tx.insert(agentWakeupRequests).values({
               ...durableReceiptFields,
               companyId: agent.companyId,
