@@ -1,6 +1,11 @@
+import agentCoreToolCatalog from "../drivers/aws-agentcore/tool-catalog.json" with { type: "json" };
+import claudeManagedToolCatalog from "../drivers/claude-managed/tool-catalog.json" with { type: "json" };
+import { OPENCODE_TOOL_CATALOG } from "../drivers/opencode/tool-catalog.js";
+import type { NativeToolCatalog } from "../contracts/types.js";
 import { describeRunnerdMuseDriver } from "../drivers/muse/runnerd-muse-driver.js";
 import { createCodexTaskEnvelope } from "../contracts/codex.js";
 import { ACPX_CAPABILITY_PROFILES } from "../drivers/acpx/capability-profiles.js";
+import { QUALIFIED_ACPX_VERSION } from "../drivers/acpx/generated-profiles.js";
 import { NATIVE_EXECUTION_INPUT_SCHEMA, NATIVE_EXECUTION_INPUT_SCHEMA_V7, NATIVE_EXECUTION_INPUT_SCHEMA_V9, NATIVE_EXECUTION_INPUT_SCHEMA_V10 } from "../contracts/native-execution.js";
 import type { NativeExecutionInput } from "../contracts/native-execution.js";
 import type { PersistedHarnessSession } from "../contracts/harness-driver.js";
@@ -69,6 +74,7 @@ function transportDriverIdentity(input: NativeExecutionInput): {
     | "acpx_runtime";
   displayName: string;
   version: string;
+  toolCatalog?: NativeToolCatalog;
 } {
   switch (input.provider.kind) {
     case "cursor_cloud":
@@ -82,26 +88,30 @@ function transportDriverIdentity(input: NativeExecutionInput): {
     case "opencode":
       return {
         kind: "opencode_server",
+        toolCatalog: OPENCODE_TOOL_CATALOG,
         displayName: "OpenCode server",
         version: "1.18.34",
       };
     case "claude_managed":
       return {
         kind: "claude_managed_agents_api",
+        toolCatalog: claudeManagedToolCatalog,
         displayName: "Claude Managed Agent",
         version: input.provider.managedProfile.betaVersion,
       };
     case "aws_agentcore":
       return {
         kind: "aws_agentcore_harness_api",
+        toolCatalog: agentCoreToolCatalog,
         displayName: "AWS AgentCore Harness",
         version: input.provider.agentCoreProfile.qualificationRevision,
       };
     case "acpx":
       return {
         kind: "acpx_runtime",
+        toolCatalog: ACPX_CAPABILITY_PROFILES[input.provider.agent].toolCatalog,
         displayName: `${ACPX_CAPABILITY_PROFILES[input.provider.agent].displayName} via ACPX`,
-        version: "0.13.1",
+        version: QUALIFIED_ACPX_VERSION,
       };
     default:
       throw new Error(
@@ -223,7 +233,10 @@ function createTransportBackedNativeSessionBackend(
       requireProviderSessionIdentity: options.transportFactory !== undefined,
     }),
     preparedContext ? constraints : undefined,
-    input.provider.kind === "cursor_cloud" ? CURSOR_CLOUD_TERMINAL_DRAIN_TIMEOUT_MS : undefined,
+    // Codex interruption uses a bounded 30-second transport command. Keep
+    // listening for its terminal through that window before quarantining a wait.
+    input.provider.kind === "cursor_cloud" ? CURSOR_CLOUD_TERMINAL_DRAIN_TIMEOUT_MS
+      : isCodex ? 30_000 : undefined,
   );
   if (input.provider.kind === "cursor_cloud") {
     backend.descriptor = async () => {

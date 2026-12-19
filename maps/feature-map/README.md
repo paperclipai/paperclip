@@ -3,7 +3,7 @@
 Start here when reproducing a user-facing bug, verifying a change, or deciding
 which surfaces a fix must cover. Each recipe describes what a person can do,
 where they can do it, the expected result, and the evidence needed to verify it.
-Product behavior is still governed by [the implementation spec](../../doc/SPEC-implementation.md).
+Product behavior is still governed by the code and its tests.
 
 The sibling [agent access map](../agent-access-map/README.md) records APIs,
 agent entry points and permission boundaries for the same capability IDs.
@@ -97,7 +97,6 @@ Use this index to open a recipe or copy its feature and full capability IDs.
 | Feature ID | Recipe | Capability IDs |
 | --- | --- | --- |
 | `routines` | [Routines, schedules, and triggers](routines.md) | `routines/definition`, `routines/triggers`, `routines/run-now`, `routines/history`, `routines/management` |
-| `cases` | [Cases](cases.md) | `cases/browse`, `cases/structure`, `cases/history`, `cases/task-links`, `cases/handoffs` |
 | `status-cards` | [Status cards](status-cards.md) | `status-cards/authoring`, `status-cards/generation`, `status-cards/inspection`, `status-cards/archive` |
 
 ### Oversight and operation

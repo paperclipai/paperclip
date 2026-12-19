@@ -1,3 +1,5 @@
+import { sql } from "drizzle-orm";
+import type { Db } from "@paperclipai/db";
 import { signalDatabaseWork, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 
 /** Topics for existing durable queues; register intent before their writes. */
@@ -12,22 +14,27 @@ export const DELIVERY_QUEUES = {
   nativeProcessSessions: "native-process-sessions",
   nativeQuestionCancellations: "native-question-cancellations",
   activeExecutionRecovery: "active-execution-recovery",
+  ownershipInvariantReport: "ownership-invariant-report",
   settledNativeProcesses: "settled-native-processes",
   orphanActiveLeases: "orphan-active-leases",
   legacyShutdownSettlement: "legacy-shutdown-settlement",
   strandedAgentStatus: "stranded-agent-status",
   activeRunSilence: "active-run-silence",
   deferredExecutionReceipts: "deferred-execution-receipts",
+  nativeProviderTurnWaits: "native-provider-turn-waits",
   taskRetryReceiptSettlement: "task-retry-receipt-settlement",
   nativeStatusWakeIntents: "native-status-wake-intents",
   orphanBlockers: "orphan-blockers",
   activeRecoveryActions: "active-recovery-actions",
   strandedAssignments: "stranded-assignments",
+  assignedWorkInvariant: "assigned-work-invariant",
   resolvedDependencies: "resolved-dependencies",
   taskWatchdogs: "task-watchdogs",
   staleIssueLocks: "stale-issue-locks",
   scheduledRetryDispatch: "scheduled-retry-dispatch",
   queuedRunDispatch: "queued-run-dispatch",
+  runStartHandover: "run-start-handover",
+  reattachPhase: "reattach-phase",
   statusCardEvaluation: "status-card-evaluation",
   runEvidenceMigration: "run-evidence-migration",
   providerTraceRetention: "provider-trace-retention",
@@ -36,6 +43,7 @@ export const DELIVERY_QUEUES = {
   externalObjectRefresh: "external-object-refresh",
   databaseBackups: "database-backups",
   importSpoolCleanup: "import-spool-cleanup",
+  computerUploadCleanup: "computer-upload-cleanup",
   externalConversationSettlement: "external-conversation-settlement",
   nativeRecoveryNotices: "native-recovery-notices",
   nativeEnvironmentSettlement: "native-environment-settlement",
@@ -57,6 +65,7 @@ export const DELIVERY_QUEUES = {
   scheduledRetryCancellation: "scheduled-retry-cancellation",
   executionFinalization: "execution-finalization",
   workspaceRecovery: "workspace-recovery",
+  providerLimitResume: "provider-limit-resume",
   executionReplacement: "execution-replacement",
   executionContinuation: "execution-continuation",
   executionStatus: "execution-status",
@@ -72,13 +81,19 @@ export const DELIVERY_QUEUES = {
   decisionContinuation: "decision-continuation",
 
   decisionArchiveDelivery: "decision-archive-delivery",
+  decisionPrioritization: "decision-prioritization",
+  decisionProfileDistillation: "decision-profile-distillation",
   toolConnectionHealth: "tool-connection-health",
+  toolConnectionContentDeletion: "tool-connection-content-deletion",
+  googlePendingRevocation: "google-pending-revocation",
+  googleTechnicalInformation: "google-technical-information",
   toolReviewProjection: "tool-review-projection",
   toolReviewInterruption: "tool-review-interruption",
   toolReviewRecovery: "tool-review-recovery",
   toolReviewExpiry: "tool-review-expiry",
   gatewayCredentialExpiry: "gateway-credential-expiry",
   secretProposalExpiry: "secret-proposal-expiry",
+  pluginAvailability: "plugin-availability",
   customImageExpiry: "custom-image-expiry",
   historicalCleanup: "historical-cleanup",
   adapterLoginCleanup: "adapter-login-cleanup",
@@ -87,6 +102,7 @@ export const DELIVERY_QUEUES = {
   budgetEnforcement: "budget-enforcement",
   accounting: "cost-accounting",
   taskDrainExpiry: "task-drain-expiry",
+  controllerInstanceLease: "controller-instance-lease",
   agentLifecycle: "agent-lifecycle",
   chatBoardMessages: "chat-board-messages",
   chatTaskStarts: "chat-task-starts",
@@ -128,6 +144,7 @@ export const DELIVERY_QUEUES = {
   museMaintenance: "muse-maintenance",
   mergedPullRequestConfirmations: "merged-pull-request-confirmations",
   mcpEvents: "mcp-events",
+  mcpTasks: "mcp-tasks",
   dotEvents: "dot-events",
   grokDispatch: "grok-dispatch",
   skillSourceSync: "skill-source-sync",
@@ -149,11 +166,14 @@ export const DELIVERY_QUEUES = {
   terminalWorkspaces: "terminal-workspaces",
   routineExecutionStatus: "routine-execution-status",
   routineSchedules: "routine-schedules",
+  coordinationDeadlines: "coordination-deadlines",
   issueMonitors: "issue-monitors",
   agentTimers: "agent-timers",
-  caseHandoffs: "case-handoffs",
   nativeHarnessBackupExpiration: "native-harness-backup-expiration",
   nativeCheckpointExpiration: "native-checkpoint-expiration",
+  claimLeaseExpiry: "claim-lease-expiry",
+  scheduledBoardPosts: "scheduled-board-posts",
+  managedChannelPools: "managed-channel-pools",
 } as const;
 export type DeliveryQueue = typeof DELIVERY_QUEUES[keyof typeof DELIVERY_QUEUES];
 
@@ -166,4 +186,12 @@ export function subscribeDeliveryWork(owner: object, queue: DeliveryQueue, wake:
   return subscribeDatabaseWork(owner, queue, event => {
     if (event === "settled") wake();
   });
+}
+
+export const PLUGIN_NOTICE_CHANNEL = "paperclip_plugin_availability";
+
+export async function notifyPluginAvailability(tx: Pick<Db, "execute">) {
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.pluginAvailability);
+  // Standalone senders have their own process and DB connection.
+  await tx.execute(sql`select pg_notify(${PLUGIN_NOTICE_CHANNEL}, '')`);
 }

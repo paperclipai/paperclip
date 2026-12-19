@@ -10,8 +10,11 @@ import {
   nativeRunPreparationStarts,
   recordFailedSkillPreparation,
   recordNativeProviderPerformanceSpans,
+  recordNativeRunnerStartupStep,
+  resolveNativeTimeToFirstTokenStart,
   NATIVE_RUN_SPAN_EVENT_TYPE,
   NATIVE_RUN_TRACE_SCHEMA_VERSION,
+  type NativeRunHistoricalSpan,
 } from "./native-run-trace.js";
 
 type RecordedSpan = {
@@ -67,6 +70,18 @@ function createRecordingTraceContext(): {
 }
 
 describe("native runner performance trace", () => {
+  it("records the named check of a failed measurement on its run event", async () => {
+    const {traceContext}=createRecordingTraceContext();
+    const events: Array<Record<string, unknown>> = [];
+    const trace=createNativeRunTrace({runId:"provider-pack-check",startedAtMs:1000,traceContext,
+      onEvent:async event=>{events.push(event.payload as Record<string, unknown>);}});
+    const rejected=Object.assign(new Error("runner_remote_provider_artifact_incompatible: incompatible"),{failureCheck:"contract_digest"});
+    await expect(trace.measure("provider_pack.compatibility",async()=>{throw rejected;},{attributes:{target:"image"}})).rejects.toBe(rejected);
+    await expect(trace.measure("provider_pack.verify",async()=>{throw Object.assign(new Error("x"),{failureCheck:"has space"});})).rejects.toThrow("x");
+    await trace.finish("ok");
+    expect(events.find(event=>event.span==="provider_pack.compatibility")).toMatchObject({outcome:"failed",target:"image",check:"contract_digest"});
+    expect(events.find(event=>event.span==="provider_pack.verify")).not.toHaveProperty("check");
+  });
   it("projects a full durable diagnostic batch without waiting on duplicate run-log writes", async () => {
     const {traceContext, spans}=createRecordingTraceContext();
     let release!: () => void;
@@ -503,4 +518,382 @@ it.each(["start", "context", "attribute", "status", "end"])("keeps execution and
   expect(work).toHaveBeenCalledOnce();
   expect(failedWork).toHaveBeenCalledOnce();
   for (const span of spans) expect(span.end).toHaveBeenCalledOnce();
+});
+
+describe("time to first token anchor", () => {
+  const prep = (name: string, startedAtMs: number) => ({
+    name, parentName: "task.provider_session", startedAtMs, endedAtMs: startedAtMs + 5,
+  });
+
+  it("falls back to run creation when no earlier accepted input is known", () => {
+    expect(resolveNativeTimeToFirstTokenStart({
+      traceStartedAtMs: 1_000, preparationSpans: [prep("heartbeat.queue", 1_000)], wakeRequestedAtMs: null,
+    })).toEqual({ startedAtMs: 1_000, anchor: "run_created" });
+  });
+
+  it("names the comment or answered question that already anchors the trace", () => {
+    expect(resolveNativeTimeToFirstTokenStart({
+      traceStartedAtMs: 900, preparationSpans: [prep("comment.to_run_created", 900)], wakeRequestedAtMs: 950,
+    })).toEqual({ startedAtMs: 900, anchor: "comment" });
+    expect(resolveNativeTimeToFirstTokenStart({
+      traceStartedAtMs: 800, preparationSpans: [prep("question_response.to_run_created", 800)], wakeRequestedAtMs: null,
+    })).toEqual({ startedAtMs: 800, anchor: "question_response" });
+  });
+
+  it("names run creation when a comment was coalesced into an already-queued run", () => {
+    expect(resolveNativeTimeToFirstTokenStart({
+      traceStartedAtMs: 1_000,
+      preparationSpans: [prep("heartbeat.queue", 1_000), prep("comment.to_run_created", 1_400)],
+      wakeRequestedAtMs: null,
+    })).toEqual({ startedAtMs: 1_000, anchor: "run_created" });
+  });
+
+  it("moves back to an earlier accepted wake request (deferred or coalesced wakes)", () => {
+    expect(resolveNativeTimeToFirstTokenStart({
+      traceStartedAtMs: 5_000, preparationSpans: [prep("heartbeat.queue", 5_000)], wakeRequestedAtMs: 2_000,
+    })).toEqual({ startedAtMs: 2_000, anchor: "wake_request" });
+  });
+
+  it("ignores invalid wake request times", () => {
+    for (const wakeRequestedAtMs of [Number.NaN, -1, 6_000]) {
+      expect(resolveNativeTimeToFirstTokenStart({
+        traceStartedAtMs: 5_000, preparationSpans: [], wakeRequestedAtMs,
+      })).toEqual({ startedAtMs: 5_000, anchor: "run_created" });
+    }
+  });
+
+  it("persists the anchor on the run-log span", async () => {
+    const events: AdapterRuntimeEvent[] = [];
+    const trace = createNativeRunTrace({
+      runId: "ttft-run", startedAtMs: 5_000,
+      traceContext: createRecordingTraceContext().traceContext,
+      onEvent: async (event) => { events.push(event); },
+    });
+    const start = resolveNativeTimeToFirstTokenStart({
+      traceStartedAtMs: trace.traceStartedAtMs, preparationSpans: [], wakeRequestedAtMs: 4_000,
+    });
+    await trace.record({
+      name: "task.time_to_first_token", parentName: "task.provider_session",
+      startedAtMs: start.startedAtMs, endedAtMs: 7_000, attributes: { eventKind: "agentMessage", anchor: start.anchor },
+    });
+    const span = events.find((event) => (event.payload as Record<string, unknown>)?.span === "task.time_to_first_token");
+    expect(span?.payload).toMatchObject({ durationMs: 3_000, startOffsetMs: -1_000, anchor: "wake_request", eventKind: "agentMessage" });
+  });
+});
+
+describe("deferred diagnostics", () => {
+  it("never blocks the caller and settles before the trace finishes", async () => {
+    const events: AdapterRuntimeEvent[] = [];
+    const trace = createNativeRunTrace({
+      runId: "deferred-run", startedAtMs: 1_000,
+      traceContext: createRecordingTraceContext().traceContext,
+      onEvent: async (event) => { events.push(event); },
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    trace.defer(async () => {
+      await gate;
+      await trace.record({ name: "task.time_to_first_token", parentName: "task.provider_session", startedAtMs: 1_000, endedAtMs: 2_000 });
+    });
+    // Later work keeps flowing while the deferred read is pending.
+    await trace.record({ name: "response.first_nonempty_text", startedAtMs: 2_000, endedAtMs: 2_000 });
+    const span = (name: string) => events.some((event) => (event.payload as Record<string, unknown>)?.span === name);
+    expect(span("response.first_nonempty_text")).toBe(true);
+    expect(span("task.time_to_first_token")).toBe(false);
+    const finished = trace.finish("ok");
+    release();
+    await finished;
+    const names = events.map((event) => (event.payload as Record<string, unknown>)?.span);
+    expect(names.indexOf("task.time_to_first_token")).toBeGreaterThan(-1);
+    expect(names.indexOf("task.time_to_first_token")).toBeLessThan(names.indexOf("task.provider_session.measured"));
+  });
+
+  it("records spans without waiting on deferred run-log rows, then writes them in order before finish", async () => {
+    const { traceContext, spans } = createRecordingTraceContext();
+    const written: unknown[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const write = vi.fn(async (event: AdapterRuntimeEvent) => {
+      await gate;
+      written.push((event.payload as Record<string, unknown>)?.span);
+    });
+    const trace = createNativeRunTrace({ runId: "deferred-rows", startedAtMs: 1_000, traceContext, onEvent: write });
+    trace.start("task.prepare", { parentName: "task.provider_session", startedAtMs: 1_000 });
+    const names = ["heartbeat.queue", "heartbeat.prepare_before_environment", "heartbeat.prepare_after_environment"];
+    for (const [index, name] of names.entries()) {
+      await trace.record({ name, parentName: "task.prepare", startedAtMs: 1_000 + index, endedAtMs: 1_100 + index }, { deferRunLog: true });
+    }
+    // The spans exist under their parent while every row write is still blocked.
+    expect(spans.filter((span) => span.parentName === "task.prepare").map((span) => span.name)).toEqual(names);
+    expect(spans.filter((span) => names.includes(span.name)).every((span) => span.endedAtMs !== null)).toBe(true);
+    expect(written).toEqual([]);
+    expect(write.mock.calls.length).toBeLessThanOrEqual(1);
+    const finished = trace.finish("ok");
+    release();
+    await finished;
+    // Rows keep the order their spans ended in and land before the root span closes.
+    expect(written.slice(0, 3)).toEqual(names);
+    expect(written.indexOf("task.provider_session.measured")).toBeGreaterThan(2);
+  });
+
+  it("drops deferred run-log rows requested after the trace finished", async () => {
+    const write = vi.fn(async () => {});
+    const trace = createNativeRunTrace({ runId: "deferred-rows-late", traceContext: createRecordingTraceContext().traceContext, onEvent: write });
+    await trace.finish("ok");
+    write.mockClear();
+    await trace.record({ name: "heartbeat.queue", startedAtMs: 1_000, endedAtMs: 1_100 }, { deferRunLog: true });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("coalesces deferred run-log spans into a single onEventBatch call with identical payloads and order", async () => {
+    const singleEvents: AdapterRuntimeEvent[] = [];
+    const batchCalls: AdapterRuntimeEvent[][] = [];
+    const batchSingleCalls: AdapterRuntimeEvent[] = [];
+    const spansInput: NativeRunHistoricalSpan[] = [
+      { name: "heartbeat.queue", parentName: "task.provider_session", startedAtMs: 1_000, endedAtMs: 1_050 },
+      { name: "heartbeat.prepare_before_environment", parentName: "task.prepare", startedAtMs: 1_050, endedAtMs: 1_120, attributes: { mode: "prepare" } },
+      { name: "environment.acquire", parentName: "environment.startup", startedAtMs: 1_120, endedAtMs: 1_250, outcome: "failed", attributes: { operation: "acquire" } },
+    ];
+    const singleTrace = createNativeRunTrace({
+      runId: "batch-parity",
+      startedAtMs: 1_000,
+      traceContext: createRecordingTraceContext().traceContext,
+      onEvent: async (event) => { singleEvents.push(event); },
+    });
+    const batchTrace = createNativeRunTrace({
+      runId: "batch-parity",
+      startedAtMs: 1_000,
+      traceContext: createRecordingTraceContext().traceContext,
+      onEvent: async (event) => { batchSingleCalls.push(event); },
+      onEventBatch: async (events) => { batchCalls.push([...events]); },
+    });
+    for (const trace of [singleTrace, batchTrace]) {
+      const env = trace.start("environment.startup", { parentName: "task.prepare", startedAtMs: 1_120 });
+      for (const span of spansInput) {
+        await trace.record(span, { deferRunLog: true });
+      }
+      await trace.end(env, { endedAtMs: 1_250, deferRunLog: true });
+    }
+    await singleTrace.finish("ok");
+    await batchTrace.finish("ok");
+
+    expect(batchCalls).toHaveLength(1);
+    expect(batchCalls[0]).toHaveLength(4);
+    expect(batchCalls[0]).toEqual(singleEvents.slice(0, 4));
+    expect(batchSingleCalls.map((event) => (event.payload as Record<string, unknown>)?.span)).toEqual([
+      "task.provider_session.measured",
+    ]);
+  });
+
+  it("treats onEventBatch persistence errors as non-fatal and continues emitting later spans", async () => {
+    const singleEvents: AdapterRuntimeEvent[] = [];
+    const onEventBatch = vi.fn(async () => {
+      throw new Error("db_temporarily_unavailable");
+    });
+    const trace = createNativeRunTrace({
+      runId: "batch-error-nonfatal",
+      startedAtMs: 1_000,
+      traceContext: createRecordingTraceContext().traceContext,
+      onEvent: async (event) => { singleEvents.push(event); },
+      onEventBatch,
+    });
+    await trace.record({ name: "heartbeat.queue", startedAtMs: 1_000, endedAtMs: 1_010 }, { deferRunLog: true });
+    await trace.record({ name: "heartbeat.prepare_before_environment", startedAtMs: 1_010, endedAtMs: 1_020 }, { deferRunLog: true });
+    await expect(trace.finish("ok")).resolves.toBeUndefined();
+    expect(onEventBatch).toHaveBeenCalledTimes(1);
+    expect(singleEvents.map((event) => (event.payload as Record<string, unknown>)?.span)).toEqual([
+      "task.provider_session.measured",
+    ]);
+  });
+
+  it("batches 150 non-milestone spans into <10 onEventBatch calls, flushes synchronously on milestones, and preserves identical payloads and order", async () => {
+    const singleEvents: AdapterRuntimeEvent[] = [];
+    const batchEvents: AdapterRuntimeEvent[] = [];
+    let batchWriteCalls = 0;
+    let singleWriteCallsOnBatchTrace = 0;
+
+    const singleTrace = createNativeRunTrace({
+      runId: "batch-150-parity",
+      startedAtMs: 1_000,
+      traceContext: createRecordingTraceContext().traceContext,
+      onEvent: async (event) => {
+        singleEvents.push(event);
+      },
+    });
+    const batchTrace = createNativeRunTrace({
+      runId: "batch-150-parity",
+      startedAtMs: 1_000,
+      traceContext: createRecordingTraceContext().traceContext,
+      onEvent: async (event) => {
+        singleWriteCallsOnBatchTrace += 1;
+        batchEvents.push(event);
+      },
+      onEventBatch: async (events) => {
+        batchWriteCalls += 1;
+        batchEvents.push(...events);
+      },
+    });
+
+    for (const trace of [singleTrace, batchTrace]) {
+      for (let i = 0; i < 150; i += 1) {
+        await trace.record({
+          name: "runner.event.persist",
+          parentName: "native.session.execute",
+          startedAtMs: 1_000 + i * 2,
+          endedAtMs: 1_000 + i * 2 + 1,
+          attributes: { eventKind: i % 2 === 0 ? "turn.event" : "tool.call" },
+        });
+        if (i === 49) {
+          await trace.record({
+            name: "task.time_to_first_token",
+            parentName: "task.provider_session",
+            startedAtMs: 1_000,
+            endedAtMs: 1_100,
+            attributes: { anchor: "comment" },
+          });
+          if (trace === batchTrace) {
+            // Milestone must flush all preceding buffered spans + itself before record() resolves.
+            expect(batchEvents.some((e) => (e.payload as Record<string, unknown>)?.span === "task.time_to_first_token")).toBe(true);
+            expect(batchEvents).toHaveLength(51);
+          }
+        }
+      }
+    }
+    await singleTrace.finish("ok");
+    await batchTrace.finish("ok");
+
+    // 150 non-milestone spans + 1 milestone + 1 measured root = 152 events total.
+    expect(singleEvents).toHaveLength(152);
+    expect(batchEvents).toHaveLength(152);
+    // All 151 non-root spans must have identical payloads and order.
+    expect(batchEvents.slice(0, 151)).toEqual(singleEvents.slice(0, 151));
+    // Batched sink writes dramatically fewer than 150 calls (< 10 total writes).
+    const totalBatchTraceWrites = batchWriteCalls + singleWriteCallsOnBatchTrace;
+    expect(totalBatchTraceWrites).toBeLessThan(10);
+    expect(batchWriteCalls).toBeGreaterThanOrEqual(4);
+  });
+
+  it("flushes buffered spans at the 250ms timer deadline without waiting for batch size, milestone, or finish", async () => {
+    vi.useFakeTimers();
+    try {
+      const batchCalls: AdapterRuntimeEvent[][] = [];
+      const trace = createNativeRunTrace({
+        runId: "batch-timer-deadline",
+        startedAtMs: 1_000,
+        traceContext: createRecordingTraceContext().traceContext,
+        onEventBatch: async (events) => {
+          batchCalls.push([...events]);
+        },
+      });
+      await trace.record({ name: "runner.event.persist", startedAtMs: 1_000, endedAtMs: 1_002 });
+      await trace.record({ name: "runner.event.persist", startedAtMs: 1_002, endedAtMs: 1_004 });
+      await trace.record({ name: "runner.event.persist", startedAtMs: 1_004, endedAtMs: 1_006 });
+
+      await vi.advanceTimersByTimeAsync(249);
+      expect(batchCalls).toHaveLength(0);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(batchCalls).toHaveLength(1);
+      expect(batchCalls[0]).toHaveLength(3);
+      expect(batchCalls[0]?.map((e) => (e.payload as Record<string, unknown>)?.wallStartedAtMs)).toEqual([
+        1_000,
+        1_002,
+        1_004,
+      ]);
+
+      await trace.finish("ok");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("flushes buffered spans immediately on flushRestartRecovery without waiting for finish", async () => {
+    const batchCalls: AdapterRuntimeEvent[][] = [];
+    const trace = createNativeRunTrace({
+      runId: "batch-restart-flush",
+      startedAtMs: 1_000,
+      traceContext: createRecordingTraceContext().traceContext,
+      onEventBatch: async (events) => {
+        batchCalls.push([...events]);
+      },
+    });
+    await trace.record({ name: "runner.event.persist", startedAtMs: 1_000, endedAtMs: 1_005 });
+    await trace.record({ name: "runner.event.persist", startedAtMs: 1_005, endedAtMs: 1_010 });
+    expect(batchCalls).toHaveLength(0);
+    trace.flushRestartRecovery();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(batchCalls).toHaveLength(1);
+    expect(batchCalls[0]).toHaveLength(2);
+  });
+
+  it("ignores a failed deferred diagnostic and work deferred after finish", async () => {
+    const trace = createNativeRunTrace({ runId: "deferred-fail", traceContext: createRecordingTraceContext().traceContext });
+    trace.defer(async () => { throw new Error("diagnostic failed"); });
+    await expect(trace.finish("ok")).resolves.toBeUndefined();
+    const late = vi.fn(async () => {});
+    trace.defer(late);
+    await Promise.resolve();
+    expect(late).not.toHaveBeenCalled();
+  });
+});
+
+describe("local runner startup sub-steps", () => {
+  it("records each step beneath runner.session.startup without blocking the caller", async () => {
+    const events: AdapterRuntimeEvent[] = [];
+    let releaseSink!: () => void;
+    const sinkGate = new Promise<void>((resolve) => { releaseSink = resolve; });
+    const { traceContext, spans } = createRecordingTraceContext();
+    const trace = createNativeRunTrace({
+      runId: "startup-steps", startedAtMs: 1_000, traceContext,
+      onEvent: async (event) => { await sinkGate; events.push(event); },
+    });
+    const startup = trace.start("runner.session.startup", { parentName: "task.provider_session", startedAtMs: 1_000 });
+    // Synchronous and detached: a stalled run-log sink cannot delay turn.start.
+    recordNativeRunnerStartupStep(trace, { name: "runner.runtime.stage", mode: "bootstrap", startedAtMs: 1_000, endedAtMs: 1_200, outcome: "ok" });
+    recordNativeRunnerStartupStep(trace, { name: "runner.process.launch", mode: "bootstrap", startedAtMs: 1_200, endedAtMs: 1_900, outcome: "ok" });
+    recordNativeRunnerStartupStep(trace, { name: "provider.session.load", mode: "resume", startedAtMs: 1_900, endedAtMs: 4_000, outcome: "failed" });
+    expect(events).toHaveLength(0);
+    const ended = trace.end(startup, { endedAtMs: 4_000 });
+    const finished = trace.finish("ok");
+    releaseSink();
+    await ended;
+    await finished;
+    const payloads = events.map((event) => event.payload as Record<string, unknown>);
+    const step = (name: string) => payloads.find((payload) => payload.span === name);
+    expect(step("runner.runtime.stage")).toMatchObject({ parentSpan: "runner.session.startup", startOffsetMs: 0, durationMs: 200, outcome: "ok", mode: "bootstrap", target: "local" });
+    expect(step("runner.process.launch")).toMatchObject({ parentSpan: "runner.session.startup", startOffsetMs: 200, durationMs: 700, outcome: "ok" });
+    expect(step("provider.session.load")).toMatchObject({ parentSpan: "runner.session.startup", durationMs: 2_100, outcome: "failed", mode: "resume" });
+    expect(events.find((event) => (event.payload as Record<string, unknown>).span === "provider.session.load")?.level).toBe("warn");
+    expect(spans.find((span) => span.name === "runner.process.launch")?.parentName).toBe("runner.session.startup");
+    // Settled before the root measurement closes.
+    const names = payloads.map((payload) => payload.span);
+    expect(names.indexOf("provider.session.load")).toBeLessThan(names.indexOf("task.provider_session.measured"));
+  });
+
+  it("attributes a remote runner's controller-side startup without duplicating the launcher's spans", async () => {
+    const events: AdapterRuntimeEvent[] = [];
+    const { traceContext } = createRecordingTraceContext();
+    const trace = createNativeRunTrace({ runId: "remote-startup-steps", startedAtMs: 1_000, traceContext,
+      onEvent: async (event) => { events.push(event); } });
+    const startup = trace.start("runner.session.startup", { parentName: "task.provider_session", startedAtMs: 1_000 });
+    recordNativeRunnerStartupStep(trace, { name: "runner.control_plane.open", mode: "bootstrap", startedAtMs: 1_000, endedAtMs: 1_050, outcome: "ok" }, "remote");
+    recordNativeRunnerStartupStep(trace, { name: "runner.runtime.stage", mode: "bootstrap", startedAtMs: 1_050, endedAtMs: 601_050, outcome: "ok" }, "remote");
+    recordNativeRunnerStartupStep(trace, { name: "runner.process.launch", mode: "bootstrap", startedAtMs: 601_050, endedAtMs: 601_100, outcome: "ok" }, "remote");
+    recordNativeRunnerStartupStep(trace, { name: "provider.session.load", mode: "bootstrap", startedAtMs: 601_100, endedAtMs: 601_200, outcome: "ok" }, "remote");
+    await trace.end(startup, { endedAtMs: 601_200 });
+    await trace.finish("ok");
+    const payloads = events.map((event) => event.payload as Record<string, unknown>);
+    expect(payloads.find((payload) => payload.span === "runner.control_plane.open"))
+      .toMatchObject({ parentSpan: "runner.session.startup", durationMs: 50, target: "remote" });
+    expect(payloads.find((payload) => payload.span === "runner.launch.prepare"))
+      .toMatchObject({ parentSpan: "runner.session.startup", startOffsetMs: 50, durationMs: 600_000, target: "remote" });
+    for (const owned of ["runner.runtime.stage", "runner.process.launch", "provider.session.load"]) {
+      expect(payloads.some((payload) => payload.span === owned)).toBe(false);
+    }
+  });
+
+  it("is a no-op without a trace", () => {
+    expect(() => recordNativeRunnerStartupStep(undefined, { name: "runner.process.launch", mode: "bootstrap", startedAtMs: 1, endedAtMs: 2, outcome: "ok" })).not.toThrow();
+  });
 });

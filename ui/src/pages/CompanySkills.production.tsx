@@ -1,8 +1,16 @@
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
+import {
+  DiscoveryLoadMoreFooter,
+  useFolderLookupMap,
+  useProgressiveDiscoveryBatch,
+  useStableCallback,
+  useStableOptionalCallback,
+} from "./company-skills-discovery-batching";
 import { SkillBinaryFile } from "../components/SkillBinaryFile";
 import { SkillSourceProvenance } from "../components/SkillSourceProvenance";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { AgentAvatar } from "@/components/AgentAvatar";
-import { useEffect, useMemo, useRef, useState, type SVGProps } from "react";
+import { memo, startTransition, useEffect, useMemo, useRef, useState, type SVGProps } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
@@ -25,10 +33,12 @@ import type {
   CompanySkillUpdateStatus,
   CompanySkillVersionSummary,
 } from "@paperclipai/shared";
-import { companySkillsApi } from "../api/companySkills";
+import { companySkillsApi, isSkillFileLinkError } from "../api/companySkills";
+import { ConnectedAppSkills } from "../components/skills/ConnectedAppSkills";
 import { foldersApi } from "../api/folders";
 import { agentsApi } from "../api/agents";
 import { useCompany } from "../context/CompanyContext";
+import { trackSkillsStoreFiltered, trackSkillsSurfaceViewed } from "../lib/analytics/skills-analytics";
 import { useBreadcrumbs, type Breadcrumb } from "../context/BreadcrumbContext";
 import { useToastActions } from "../context/ToastContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -94,6 +104,7 @@ import {
 import { SkillCardIcon } from "../components/SkillCardIcon";
 import { ImportSkillsFromProjectDialog } from "./skills/ImportSkillsFromProjectDialog";
 import { Button } from "@/components/ui/button";
+import { ColorSwatch } from "@/components/ui/color-swatch";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
@@ -171,6 +182,7 @@ import {
 import { GithubIcon } from "../components/icons/github-icon";
 import type { FolderListItem, FolderListResult } from "@paperclipai/shared";
 import { describeError } from "@/api/errors";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 type SkillTreeNode = {
   name: string;
@@ -387,12 +399,12 @@ function SourceFilterMenu({
         <Button
           variant="ghost"
           size="icon-sm"
-          className={cn("relative shrink-0", activeFilterCount > 0 && "text-blue-600 dark:text-blue-400")}
+          className={cn("relative shrink-0", activeFilterCount > 0 && uiStyle("text-blue-600 dark:text-blue-400", "text-info"))}
           title={activeFilterCount > 0 ? `Filters: ${activeFilterCount}` : "Filter"}
         >
           <Filter className="h-3.5 w-3.5" />
           {activeFilterCount > 0 ? (
-            <span className="absolute -right-0.5 -top-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white">
+            <span className={`absolute -right-0.5 -top-0.5 ${uiStyle("flex h-3.5 w-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white", "count-badge count-compact count-filter")}`}>
               {activeFilterCount}
             </span>
           ) : null}
@@ -433,12 +445,12 @@ function CatalogFilterMenu({
         <Button
           variant="ghost"
           size="icon-sm"
-          className={cn("relative shrink-0", activeFilterCount > 0 && "text-blue-600 dark:text-blue-400")}
+          className={cn("relative shrink-0", activeFilterCount > 0 && uiStyle("text-blue-600 dark:text-blue-400", "text-info"))}
           title={activeFilterCount > 0 ? `Filters: ${activeFilterCount}` : "Filter"}
         >
           <Filter className="h-3.5 w-3.5" />
           {activeFilterCount > 0 ? (
-            <span className="absolute -right-0.5 -top-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white">
+            <span className={`absolute -right-0.5 -top-0.5 ${uiStyle("flex h-3.5 w-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white", "count-badge count-compact count-filter")}`}>
               {activeFilterCount}
             </span>
           ) : null}
@@ -484,7 +496,7 @@ function TrustChip({ level }: { level: CompanySkillTrustLevel }) {
       icon: AlertTriangle,
       label: "Includes scripts",
       tooltip: "Ships executable scripts. Review before installing.",
-      className: "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200",
+      className: uiStyle("border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200", "border-warning/30 bg-warning-surface text-warning"),
     },
   } as const;
   const config = map[level] ?? map.markdown_only;
@@ -509,7 +521,7 @@ function CompatChip({ compatibility }: { compatibility: CompanySkillCompatibilit
       icon: HelpCircle,
       label: "Unknown format",
       tooltip: "Paperclip could not validate this skill as Agent Skills markdown. Install at your own risk.",
-      className: "border-yellow-500/40 bg-yellow-500/10 text-yellow-800 dark:text-yellow-200",
+      className: uiStyle("border-yellow-500/40 bg-yellow-500/10 text-yellow-800 dark:text-yellow-200", "border-warning/30 bg-warning-surface text-warning"),
     },
     invalid: {
       icon: XOctagon,
@@ -804,9 +816,10 @@ function SkillCategoryChip({ label }: { label: string }) {
   );
 }
 
-function SkillCard({
+const SkillCard = memo(function SkillCard({
   card,
   folders,
+  foldersById,
   selected = false,
   selectMode = false,
   showFolderBadge = false,
@@ -818,6 +831,7 @@ function SkillCard({
 }: {
   card: DiscoveryCard;
   folders?: FolderListItem[];
+  foldersById?: ReadonlyMap<string, FolderListItem>;
   selected?: boolean;
   selectMode?: boolean;
   /** Show the card's folder so search results reveal where an item lives (user story 5). */
@@ -828,13 +842,24 @@ function SkillCard({
   onCreateFolderAndMove?: (card: DiscoveryCard) => void;
   onOpenMove?: (card: DiscoveryCard) => void;
 }) {
-  const badgeFolder = showFolderBadge && card.installed
-    ? (card.folderId ? folders?.find((folder) => folder.id === card.folderId) ?? null : null)
-    : undefined;
-  const cardFolder = card.folderId ? folders?.find((folder) => folder.id === card.folderId) ?? null : null;
+  const [menuOpen, setMenuOpen] = useState(false);
+  const cardFolder = card.folderId
+    ? (foldersById ? foldersById.get(card.folderId) ?? null : folders?.find((folder) => folder.id === card.folderId) ?? null)
+    : null;
+  const badgeFolder = showFolderBadge && card.installed ? cardFolder : undefined;
   const canMove = card.installed
     && !card.required
     && !(cardFolder && isBundledFolder(cardFolder));
+  const summary = useMemo(
+    () =>
+      resolveSkillSummaryText({
+        tagline: card.tagline,
+        description: card.description,
+        key: card.key,
+        name: card.name,
+      }) ?? "",
+    [card.tagline, card.description, card.key, card.name],
+  );
   return (
     <div
       onClick={() => onOpen(card)}
@@ -850,7 +875,7 @@ function SkillCard({
       className={cn(
         // Quiet interactive-card affordance (DECISION-SHEET: one recipe for
         // clickable cards): pointer cursor, border darkens, slight lift.
-        "group flex h-full min-h-(--sz-11_5rem) flex-col rounded-lg border border-border bg-card p-4 text-left cursor-pointer transition-colors hover:border-foreground/20 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        "group flex h-full min-h-(--sz-11_5rem) flex-col rounded-lg border border-border bg-card p-4 text-left cursor-pointer transition-colors hover:border-foreground/20 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [content-visibility:auto] [contain-intrinsic-size:auto_var(--sz-11_5rem)]",
         card.required && "bg-muted/30",
       )}
     >
@@ -889,7 +914,7 @@ function SkillCard({
           );
         })()}
         {canMove && folders && onMove && onCreateFolderAndMove ? (
-          <DropdownMenu>
+          <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
             <DropdownMenuTrigger asChild>
               <Button
                 variant="ghost"
@@ -901,23 +926,25 @@ function SkillCard({
                 <MoreHorizontal className="h-4 w-4" />
               </Button>
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" onClick={(event) => event.stopPropagation()}>
-              {onOpenMove ? (
-                <>
-                  <DropdownMenuItem onSelect={() => onOpenMove(card)}>
-                    <FolderInput className="h-3.5 w-3.5" />
-                    Move to folder…
-                  </DropdownMenuItem>
-                  <DropdownMenuSeparator />
-                </>
-              ) : null}
-              <MoveToMenu
-                folders={folders}
-                currentFolderId={card.folderId}
-                onMove={(folderId) => onMove(card, folderId)}
-                onCreateAndMove={() => onCreateFolderAndMove(card)}
-              />
-            </DropdownMenuContent>
+            {menuOpen ? (
+              <DropdownMenuContent align="end" onClick={(event) => event.stopPropagation()}>
+                {onOpenMove ? (
+                  <>
+                    <DropdownMenuItem onSelect={() => onOpenMove(card)}>
+                      <FolderInput className="h-3.5 w-3.5" />
+                      Move to folder…
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                  </>
+                ) : null}
+                <MoveToMenu
+                  folders={folders}
+                  currentFolderId={card.folderId}
+                  onMove={(folderId) => onMove(card, folderId)}
+                  onCreateAndMove={() => onCreateFolderAndMove(card)}
+                />
+              </DropdownMenuContent>
+            ) : null}
           </DropdownMenu>
         ) : null}
       </div>
@@ -931,12 +958,7 @@ function SkillCard({
 
       {/* Always reserve two lines so cards line up even without a description. */}
       <p className="mt-2 line-clamp-2 min-h-8 text-xs text-muted-foreground">
-        {resolveSkillSummaryText({
-          tagline: card.tagline,
-          description: card.description,
-          key: card.key,
-          name: card.name,
-        }) ?? ""}
+        {summary}
       </p>
 
       <div className="mt-auto pt-3">
@@ -958,7 +980,7 @@ function SkillCard({
         </div>
         <div className="mt-2 flex flex-wrap items-center gap-1">
           {card.installed ? (
-            <Badge variant="outline" className="border-emerald-500/30 bg-emerald-500/10 text-(length:--text-nano) text-emerald-700 dark:text-emerald-300">
+            <Badge variant="outline" className={uiStyle("border-emerald-500/30 bg-emerald-500/10 text-(length:--text-nano) text-emerald-700 dark:text-emerald-300", "border-success/30 bg-success-surface text-(length:--text-nano) text-success")}>
               Installed
             </Badge>
           ) : null}
@@ -975,7 +997,7 @@ function SkillCard({
       </div>
     </div>
   );
-}
+});
 
 export type DiscoveryCategory = { slug: string; count: number };
 
@@ -1151,11 +1173,26 @@ export function DiscoveryGrid({
   const showFolderRail = Boolean(
     folderResult && folderResult.folders.length > 0 && onFolderSelect && folderActionsReady,
   );
+  const foldersById = useFolderLookupMap(folderResult?.folders);
+  const selectedSkillIdSet = useMemo(() => new Set(selectedSkillIds), [selectedSkillIds]);
+  const stableOnOpenCard = useStableCallback(onOpenCard);
+  const stableOnSelectCard = useStableOptionalCallback(onSelectCard);
+  const stableOnMoveCard = useStableOptionalCallback(onMoveCard);
+  const stableOnCreateFolderAndMoveCard = useStableOptionalCallback(onCreateFolderAndMoveCard);
+  const stableOnOpenMoveCard = useStableOptionalCallback(onOpenMoveCard);
+  const batchResetKey = `${tab}\0${sourceBadgeFilter}\0${activeCategory ?? ""}\0${search}\0${sort}\0${folderSelection}`;
+  const {
+    visibleItems: visibleCards,
+    remainingCount,
+    gridRef,
+    setLoadMoreEl,
+    handleManualShowMore,
+  } = useProgressiveDiscoveryBatch(sourceFilteredCards, batchResetKey);
   const activeProjectFolder = useMemo(() => {
     if (!folderResult || folderSelection === "all" || folderSelection === "unfiled") return null;
-    const folder = folderResult.folders.find((candidate) => candidate.id === folderSelection);
+    const folder = foldersById.get(folderSelection);
     return folder?.systemKey?.startsWith("project:") ? folder : null;
-  }, [folderResult, folderSelection]);
+  }, [folderResult, folderSelection, foldersById]);
   const activeProjectId = activeProjectFolder?.systemKey?.slice("project:".length) || null;
 
   return (
@@ -1465,23 +1502,29 @@ export function DiscoveryGrid({
                 {sourceFilteredCards.length} {sourceFilteredCards.length === 1 ? "skill" : "skills"}
                 {activeCategory ? <span className="capitalize"> · {activeCategory}</span> : null}
               </p>
-              <div className="grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(19rem,1fr))]">
-                {sourceFilteredCards.map((card) => (
+              <div ref={gridRef} className="grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(19rem,1fr))]">
+                {visibleCards.map((card) => (
                   <SkillCard
                     key={card.key}
                     card={card}
                     folders={folderResult?.folders}
-                    selected={selectedSkillIds.includes(card.skillId ?? "")}
+                    foldersById={foldersById}
+                    selected={Boolean(card.skillId && selectedSkillIdSet.has(card.skillId))}
                     selectMode={selectMode}
                     showFolderBadge={Boolean(folderResult && search.trim())}
-                    onOpen={onOpenCard}
-                    onSelectChange={onSelectCard}
-                    onMove={onMoveCard}
-                    onCreateFolderAndMove={onCreateFolderAndMoveCard}
-                    onOpenMove={onOpenMoveCard}
+                    onOpen={stableOnOpenCard}
+                    onSelectChange={stableOnSelectCard}
+                    onMove={stableOnMoveCard}
+                    onCreateFolderAndMove={stableOnCreateFolderAndMoveCard}
+                    onOpenMove={stableOnOpenMoveCard}
                   />
                 ))}
               </div>
+              <DiscoveryLoadMoreFooter
+                remainingCount={remainingCount}
+                sentinelRef={setLoadMoreEl}
+                onShowMore={handleManualShowMore}
+              />
             </>
           )}
         </div>
@@ -1615,19 +1658,17 @@ function NewSkillWizard({
             <label className="mb-2 block text-xs font-medium uppercase tracking-wide text-muted-foreground">Color</label>
             <div className="flex flex-wrap gap-2">
               {SKILL_CREATE_ACCENTS.map((color) => (
-                <button
+                <ColorSwatch
+                  variant="skill"
                   key={color}
-                  type="button"
-                  onClick={() => patchDraft({ color })}
-                  className={cn(
-                    "h-7 w-7 rounded-md border",
-                    draft.color === color ? "border-foreground" : "border-border",
-                  )}
-                  style={{ backgroundColor: color }}
-                  aria-label={`Use ${color}`}
+                  color={color}
+                  selected={draft.color === color}
+                  label={`Use ${color}`}
+                  onSelect={() => patchDraft({ color })}
                 />
               ))}
               <Input
+                aria-label={uiRefresh ? "Hex color" : undefined}
                 value={draft.color}
                 onChange={(event) => patchDraft({ color: event.target.value })}
                 className="h-7 w-28 font-mono text-xs"
@@ -1926,7 +1967,7 @@ function CatalogDetailPane({
     );
   } else if (hashOutOfSync) {
     cta = (
-      <Button onClick={onUpdate} disabled={loadingPrimaryAction} className="border-amber-500/40 bg-amber-500/20 text-amber-900 dark:text-amber-100 hover:bg-amber-500/30">
+      <Button onClick={onUpdate} disabled={loadingPrimaryAction} className={uiStyle("border-amber-500/40 bg-amber-500/20 text-amber-900 dark:text-amber-100 hover:bg-amber-500/30", "border-warning/30 bg-warning-surface text-warning hover:bg-warning/15")}>
         <ArrowUpCircle className="mr-1.5 h-3.5 w-3.5" />
         Update from catalog
       </Button>
@@ -1969,7 +2010,7 @@ function CatalogDetailPane({
           {hashOutOfSync ? (
             <Tooltip>
               <TooltipTrigger asChild>
-                <Badge variant="outline" className="border-amber-500/40 bg-amber-500/10 text-(length:--text-micro) text-amber-800 dark:text-amber-200">
+                <Badge variant="outline" className={uiStyle("border-amber-500/40 bg-amber-500/10 text-(length:--text-micro) text-amber-800 dark:text-amber-200", "border-warning/30 bg-warning-surface text-(length:--text-micro) text-warning")}>
                   <ArrowUpCircle className="h-3 w-3" aria-hidden="true" />
                   Update available
                 </Badge>
@@ -2026,7 +2067,7 @@ function CatalogDetailPane({
         ) : fileQuery.data.markdown ? (
           <MarkdownBody softBreaks={false} linkIssueReferences={false}>{body}</MarkdownBody>
         ) : (
-          <pre className="overflow-x-auto whitespace-pre-wrap wrap-break-word border-0 bg-transparent p-0 font-mono text-sm text-foreground">
+          <pre className={cn("overflow-x-auto whitespace-pre-wrap wrap-break-word border-0 bg-transparent p-0 font-mono text-sm text-foreground", ANALYTICS_MASK_CLASS)}>
             <code>{fileQuery.data.content}</code>
           </pre>
         )}
@@ -2138,7 +2179,7 @@ export function InstallPreviewDialog({
                 {skill.trustLevel === "markdown_only" ? (
                   <span className="text-muted-foreground">Safe</span>
                 ) : skill.trustLevel === "scripts_executables" ? (
-                  <span className="text-amber-800 dark:text-amber-200">Review required</span>
+                  <span className={uiStyle("text-amber-800 dark:text-amber-200", "text-warning")}>Review required</span>
                 ) : (
                   <span className="text-muted-foreground">Non-script assets</span>
                 )}
@@ -2182,7 +2223,7 @@ export function InstallPreviewDialog({
           </div>
 
           {conflict ? (
-            <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
+            <div className={uiStyle("rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200", "rounded-md border border-warning/30 bg-warning-surface p-3 text-xs text-warning")}>
               An existing skill with key <span className="font-mono">{conflict.key}</span> is installed (
               {conflict.sourceLabel ?? conflict.sourceType}). Installing will {defaultAction === "update" ? "overwrite the catalog content" : "replace the existing skill"}.
             </div>
@@ -2321,7 +2362,7 @@ function AttachAgentsPopover({
           <select
             value={draftVersionId ?? "__latest__"}
             onChange={(event) => setDraftVersionId(event.target.value === "__latest__" ? null : event.target.value)}
-            className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground"
+            className={`h-8 min-w-0 flex-1 rounded-md border ${uiStyle("border-border", "field-outline")} bg-background px-2 text-xs text-foreground`}
           >
             <option value="__latest__">Latest</option>
             {sortedVersions.map((version) => (
@@ -2342,7 +2383,7 @@ function AttachAgentsPopover({
         return `${option.adapterType}${option.required ? " · required" : ""}${!option.supportsSkills ? " · skills not supported" : ""}`;
       }}
       renderNameSuffix={(agent) => (agent as AttachAgentOption).paused ? (
-        <Badge variant="outline" className="[&>svg]:size-2.5 border-amber-500/30 bg-amber-500/10 px-1.5 text-(length:--text-nano) uppercase tracking-wide text-amber-500">
+        <Badge variant="outline" className={uiStyle("[&>svg]:size-2.5 border-amber-500/30 bg-amber-500/10 px-1.5 text-(length:--text-nano) uppercase tracking-wide text-amber-500", "[&>svg]:size-2.5 border-warning/30 bg-warning-surface px-1.5 text-(length:--text-nano) uppercase tracking-wide text-warning")}>
           <Pause className="h-2.5 w-2.5" aria-hidden="true" />
           Paused
         </Badge>
@@ -2652,8 +2693,8 @@ function SkillVersionDiffDialog({
   );
   const lineClassesByKind: Record<DiffRow["kind"], string> = {
     context: "bg-transparent",
-    removed: "bg-red-500/10 text-red-900 dark:text-red-100",
-    added: "bg-green-500/10 text-green-900 dark:text-green-100",
+    removed: uiStyle("bg-red-500/10 text-red-900 dark:text-red-100", "bg-danger-surface text-destructive"),
+    added: uiStyle("bg-green-500/10 text-green-900 dark:text-green-100", "bg-success-surface text-success"),
   };
   const markerByKind: Record<DiffRow["kind"], string> = {
     context: " ",
@@ -2678,11 +2719,11 @@ function SkillVersionDiffDialog({
           </DialogHeader>
           <div className="flex flex-wrap items-center gap-3 text-xs">
             <label className="flex items-center gap-2">
-              <Badge variant="outline" className="border-red-500/30 bg-red-500/10 uppercase tracking-wider text-red-400">Old</Badge>
+              <Badge variant="outline" className={uiStyle("border-red-500/30 bg-red-500/10 uppercase tracking-wider text-red-400", "border-destructive/30 bg-danger-surface uppercase tracking-wider text-destructive")}>Old</Badge>
               <select
                 value={leftVersionId ?? ""}
                 onChange={(event) => onLeftVersionChange(event.target.value || null)}
-                className="h-8 w-44 rounded-md border border-border bg-background px-2 text-xs"
+                className={`h-8 w-44 rounded-md border ${uiStyle("border-border", "field-outline")} bg-background px-2 text-xs`}
               >
                 <option value="">Initial</option>
                 {sorted.map((version) => (
@@ -2691,11 +2732,11 @@ function SkillVersionDiffDialog({
               </select>
             </label>
             <label className="flex items-center gap-2">
-              <Badge variant="outline" className="border-green-500/30 bg-green-500/10 uppercase tracking-wider text-green-400">New</Badge>
+              <Badge variant="outline" className={uiStyle("border-green-500/30 bg-green-500/10 uppercase tracking-wider text-green-400", "border-success/30 bg-success-surface uppercase tracking-wider text-success")}>New</Badge>
               <select
                 value={right?.id ?? ""}
                 onChange={(event) => onRightVersionChange(event.target.value || null)}
-                className="h-8 w-44 rounded-md border border-border bg-background px-2 text-xs"
+                className={`h-8 w-44 rounded-md border ${uiStyle("border-border", "field-outline")} bg-background px-2 text-xs`}
               >
                 {sorted.map((version) => (
                   <option key={version.id} value={version.id}>{versionLabel(version)}</option>
@@ -2742,7 +2783,7 @@ function SkillVersionDiffDialog({
                     <span className="select-none border-r border-border/30 pr-3 text-right text-muted-foreground">{row.oldLineNumber ?? ""}</span>
                     <span className="select-none border-r border-border/30 px-3 text-right text-muted-foreground">{row.newLineNumber ?? ""}</span>
                     <span className="select-none px-3 text-center text-muted-foreground">{markerByKind[row.kind]}</span>
-                    <pre className="overflow-x-auto whitespace-pre-wrap break-words px-3 py-0 text-inherit">{row.text.length > 0 ? row.text : " "}</pre>
+                    <pre className={cn("overflow-x-auto whitespace-pre-wrap break-words px-3 py-0 text-inherit", ANALYTICS_MASK_CLASS)}>{row.text.length > 0 ? row.text : " "}</pre>
                   </div>
                 ))}
               </div>
@@ -2877,6 +2918,7 @@ export function SkillDetailPage({
   selectedPath,
   file,
   fileLoading,
+  fileError,
   viewMode,
   editMode,
   draft,
@@ -2919,6 +2961,7 @@ export function SkillDetailPage({
   selectedPath: string;
   file: CompanySkillFileDetail | null | undefined;
   fileLoading: boolean;
+  fileError?: string | null;
   viewMode: "preview" | "code";
   editMode: boolean;
   draft: string;
@@ -3113,7 +3156,7 @@ export function SkillDetailPage({
           {fileLoading ? (
             <PageSkeleton variant="detail" />
           ) : !file ? (
-            <div className="text-sm text-muted-foreground">Select a file to inspect.</div>
+            <div className="text-sm text-muted-foreground">{fileError ?? "Select a file to inspect."}</div>
           ) : file.encoding === "base64" ? <SkillBinaryFile file={file} /> : editMode && file.editable ? (
             file.markdown ? (
               <MarkdownEditor value={draft} onChange={setDraft} bordered={false} className="min-h-(--sz-520px)" />
@@ -3127,7 +3170,7 @@ export function SkillDetailPage({
           ) : file.markdown && viewMode === "preview" ? (
             <MarkdownBody softBreaks={false} linkIssueReferences={false}>{body}</MarkdownBody>
           ) : (
-            <pre className="overflow-x-auto whitespace-pre-wrap wrap-break-word border-0 bg-transparent p-0 font-mono text-sm text-foreground">
+            <pre className={cn("overflow-x-auto whitespace-pre-wrap wrap-break-word border-0 bg-transparent p-0 font-mono text-sm text-foreground", ANALYTICS_MASK_CLASS)}>
               <code>{file.content}</code>
             </pre>
           )}
@@ -3274,7 +3317,7 @@ export function SkillDetailPage({
                     <div className="flex items-center gap-1.5">
                       <span className="truncate font-medium">{agent.name}</span>
                       {meta?.paused ? (
-                        <Badge variant="outline" className="[&>svg]:size-2.5 border-amber-500/30 bg-amber-500/10 px-1.5 text-(length:--text-nano) uppercase tracking-wide text-amber-500">
+                        <Badge variant="outline" className={uiStyle("[&>svg]:size-2.5 border-amber-500/30 bg-amber-500/10 px-1.5 text-(length:--text-nano) uppercase tracking-wide text-amber-500", "[&>svg]:size-2.5 border-warning/30 bg-warning-surface px-1.5 text-(length:--text-nano) uppercase tracking-wide text-warning")}>
                           <Pause className="h-2.5 w-2.5" aria-hidden="true" />
                           Paused
                         </Badge>
@@ -3402,7 +3445,7 @@ export function SkillDetailPage({
                 className="inline-flex items-center gap-1.5 border-l border-border px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-accent/40 hover:text-foreground disabled:opacity-50"
                 title={detail.starredByCurrentActor ? "Unstar this skill" : "Star this skill"}
               >
-                <Star className={cn("h-3.5 w-3.5", detail.starredByCurrentActor && "fill-current text-yellow-400")} />
+                <Star className={cn("h-3.5 w-3.5", detail.starredByCurrentActor && uiStyle("fill-current text-yellow-400", "fill-current text-warning"))} />
                 <span className="hidden sm:inline">{detail.starredByCurrentActor ? "Starred" : "Star"}</span>
                 <span className="font-medium text-foreground">{detail.starCount}</span>
               </button>
@@ -3481,7 +3524,7 @@ export function SkillDetailPage({
                         <AgentAvatar agent={meta} size={16} className="h-4 w-4 shrink-0 text-muted-foreground"/>
                         <span className="min-w-0 flex-1 truncate text-foreground">{agent.name}</span>
                         {meta?.paused ? (
-                          <Pause className="h-3 w-3 shrink-0 text-amber-500" aria-label="Paused" />
+                          <Pause className={uiStyle("h-3 w-3 shrink-0 text-amber-500", "h-3 w-3 shrink-0 text-warning")} aria-label="Paused" />
                         ) : null}
                       </Link>
                     );
@@ -4013,7 +4056,7 @@ function SkillPane({
         ) : file.markdown && viewMode === "preview" ? (
           <MarkdownBody softBreaks={false} linkIssueReferences={false}>{body}</MarkdownBody>
         ) : (
-          <pre className="overflow-x-auto whitespace-pre-wrap wrap-break-word border-0 bg-transparent p-0 font-mono text-sm text-foreground">
+          <pre className={cn("overflow-x-auto whitespace-pre-wrap wrap-break-word border-0 bg-transparent p-0 font-mono text-sm text-foreground", ANALYTICS_MASK_CLASS)}>
             <code>{file.content}</code>
           </pre>
         )}
@@ -4035,7 +4078,7 @@ export function CompanySkills() {
   // Route a failed skill mutation to the persistent policy banner when it is an
   // explicit-policy (State B) or platform-safety (State C) denial; otherwise keep
   // the existing transient error toast. This is the core "actionable denial only
-  // for real restrictions" behavior from §9.10 (PAP-13865).
+  // for real restrictions" behavior from `doc/company-skill-policy.md` (PAP-13865).
   const reportSkillError = (error: unknown, title: string, fallbackBody: string, actionLabel?: string) => {
     if (policyDenial.capture(error, actionLabel)) return;
     pushToast({
@@ -4116,8 +4159,47 @@ export function CompanySkills() {
   const isDiscovery = !isStudioNew && !routeSkillToken && !selectedCatalogRef;
   const folderSelection = normalizeFolderSelection(searchParams.get("folder"));
 
+  useEffect(() => {
+    trackSkillsSurfaceViewed({
+      surface: isDiscovery ? discoveryTab : selectedCatalogRef ? "discover" : "installed",
+      tab: !isDiscovery && !selectedCatalogRef ? detailTab : undefined,
+    });
+  }, [isDiscovery, discoveryTab, Boolean(selectedCatalogRef), detailTab]);
+
+  const lastSkillsFilterSignatureRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const trimmedQuery = discoverySearch.trim();
+    const hasQuery = trimmedQuery.length > 0;
+    const hasCategoryFilter = Boolean(discoveryCategory);
+    const filterSignature = JSON.stringify([
+      trimmedQuery,
+      discoveryCategory ?? "",
+      sourceFilter,
+      discoverySort,
+    ]);
+    if (lastSkillsFilterSignatureRef.current === null) {
+      lastSkillsFilterSignatureRef.current = filterSignature;
+      return;
+    }
+    if (lastSkillsFilterSignatureRef.current === filterSignature) return;
+    lastSkillsFilterSignatureRef.current = filterSignature;
+    const timer = window.setTimeout(() => {
+      trackSkillsStoreFiltered({
+        surface: discoveryTab,
+        hasQuery,
+        hasCategoryFilter,
+        sourceFilter,
+        sort: discoverySort,
+      });
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [discoveryTab, discoverySearch, discoveryCategory, sourceFilter, discoverySort]);
+
   function setDiscoveryTab(tab: DiscoveryTab) {
-    setSearchParams((current) => withDiscoveryTab(current, tab));
+    startTransition(() => {
+      setSearchParams((current) => withDiscoveryTab(current, tab));
+    });
   }
 
   function setFolderSelection(selection: FolderSelection) {
@@ -4345,7 +4427,8 @@ export function CompanySkills() {
             : []),
     ]);
   }, [activeDetail, isStudioNew, routeSkillToken, setBreadcrumbs, skillFoldersQuery.data, studioForkFromId]);
-  const activeFile = fileQuery.data ?? displayedFile;
+  const isFileRefused = isSkillFileLinkError(fileQuery.error);
+  const activeFile = isFileRefused ? null : fileQuery.data ?? (fileQuery.error ? null : displayedFile);
 
   function routeForSkill(skill: CompanySkillRouteSubject, path?: string | null) {
     return skillRoute(skill, withRouteSkill(installedSkills, skill), path);
@@ -4695,7 +4778,8 @@ export function CompanySkills() {
       let enableFailures = 0;
       for (const agentId of enableTargets) {
         try {
-          await agentsApi.syncSkills(agentId, [{ key: result.skill.key, versionId: null }], "add", selectedCompanyId ?? undefined);
+          const snapshot = await agentsApi.syncSkills(agentId, [{ key: result.skill.key, versionId: null }], "add", selectedCompanyId ?? undefined);
+          queryClient.setQueryData(queryKeys.agents.skills(agentId), snapshot);
           enabledCount += 1;
         } catch {
           enableFailures += 1;
@@ -4704,6 +4788,9 @@ export function CompanySkills() {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.list(selectedCompanyId!) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.detail(selectedCompanyId!, result.skill.id) }),
+        ...enableTargets.map((agentId) =>
+          queryClient.invalidateQueries({ queryKey: queryKeys.agents.skills(agentId) }),
+        ),
       ]);
       setInstallDialogState((current) => ({ ...current, open: false, error: null }));
       pushToast({
@@ -5004,8 +5091,10 @@ export function CompanySkills() {
     mutationFn: async (input: { agentId: string; desiredSkills: Array<string | AgentDesiredSkillEntry> }) => {
       return agentsApi.syncSkills(input.agentId, input.desiredSkills, "replace", selectedCompanyId ?? undefined);
     },
-    onSuccess: async () => {
+    onSuccess: async (snapshot, input) => {
+      queryClient.setQueryData(queryKeys.agents.skills(input.agentId), snapshot);
       await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.skills(input.agentId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.list(selectedCompanyId!) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.detail(selectedCompanyId!, selectedSkillId ?? "") }),
         queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.versions(selectedCompanyId!, selectedSkillId ?? "") }),
@@ -5441,6 +5530,8 @@ export function CompanySkills() {
           </div>
         </div>
       ) : isDiscovery ? (
+        <>
+        <ConnectedAppSkills companyId={selectedCompanyId} />
         <DiscoveryGrid
           tab={discoveryTab}
           tabCounts={discoveryTabCounts}
@@ -5530,6 +5621,7 @@ export function CompanySkills() {
           onClearSelected={showInstalledFolders ? () => setSelectedSkillIds([]) : undefined}
           folderNudgeStorageKey={showInstalledFolders ? `paperclip:skills-folder-nudge:${selectedCompanyId ?? "none"}` : undefined}
         />
+        </>
       ) : activeView === "installed" && selectedSkillId ? (
         <SkillDetailPage
           detail={activeDetail}
@@ -5542,6 +5634,7 @@ export function CompanySkills() {
           selectedPath={selectedPath}
           file={activeFile}
           fileLoading={fileQuery.isLoading && !activeFile}
+          fileError={fileQuery.error ? describeError(fileQuery.error).body : null}
           viewMode={viewMode}
           editMode={editMode}
           draft={draft}

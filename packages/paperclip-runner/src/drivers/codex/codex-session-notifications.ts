@@ -2,7 +2,12 @@ import { observeCodexUsage, codexRunUsage } from "./codex-usage-baseline.js";
 import { codexRateLimitSnapshot, rateLimitNoticeEvent, rateLimitSnapshotChanged } from "../provider-rate-limits.js";
 import { classifyCodexNotification } from "./codex-notification-identity.js";
 import { paperclipWorkspaceFileReferencesFromText } from "../../live/workspace-file-reference.js";
-import { canonicalProviderEventsFromCodex, isCanonicalProviderEventType } from "../../provider-events.js";
+import {
+  type CodexSubagentMetadata,
+  canonicalProviderEventsFromCodex,
+  canonicalProviderEventsFromCodexDescendant,
+  isCanonicalProviderEventType,
+} from "../../provider-events.js";
 import { harnessRuntimeRequestOutcome } from "../../contracts/harness-driver.js";
 import { isNativeRestartInterruption, NativeSessionProtocolIntegrityError } from "../../contracts/native-session-backend.js";
 import { isPrpAuthCredentialsUpdated, validatePrpStructuredRunResult } from "../../protocol/replay-contract.js";
@@ -22,6 +27,7 @@ import {
   admitResult,
   captureResultFromItem,
   mapTerminalTurn,
+  settledTerminalReplayConflict,
 } from "./codex-session-terminal.js";
 import {
   recordCanonicalWorkspaceChange,
@@ -29,7 +35,9 @@ import {
   recordWorkspaceChanges,
 } from "./codex-session-workspace.js";
 import {
+  RUNNERD_RUN_TERMINAL,
   RUNNERD_RUNTIME_ACTIVITY,
+  RUNNERD_SYNTHESIZED_FALLBACK,
   boundedText,
   differingJsonPaths,
   itemFromParams,
@@ -53,6 +61,11 @@ const DELTA_KINDS: Record<string, string> = {
 
 // Turn-scoped activity a resumed runner can replay from committed history.
 // turn/completed is excluded: its replay still passes the fingerprint check.
+/** Methods that keep their own handling for a turn the history rule covers. */
+const HISTORY_RULE_EXEMPT_METHODS: ReadonlySet<string> = new Set([
+  "turn/completed", "turn/started", "thread/tokenUsage/updated", "paperclip/canonicalProviderEvent",
+]);
+
 const REPLAYABLE_TURN_METHODS = new Set([
   "turn/started",
   "item/started",
@@ -87,6 +100,111 @@ export async function pumpNotifications(state: CodexSessionState): Promise<void>
   }
 
 const NOTIFICATION_TRANSPORT_CAUSE_LIMIT = 1_000;
+const MAX_DESCENDANT_THREAD_IDS = 4_096;
+const MAX_DESCENDANT_CHILD_TURNS = 8_192;
+
+function rememberCodexDescendantThreads(
+  state: CodexSessionState,
+  method: string,
+  threadId: string,
+  turnId: string,
+  item: Record<string, unknown>,
+): void {
+  if (threadId !== state.opened.threadId) return;
+  if (method !== "item/started" && method !== "item/completed") return;
+  const ownerTurnId = turnId || state.activeTurnId || "";
+  const setThreadOwner = (id: string, overwrite: boolean) => {
+    if (!ownerTurnId) return;
+    if (
+      overwrite
+        ? (state.descendantOwnerTurnByThread.has(id) ||
+            state.descendantOwnerTurnByThread.size < MAX_DESCENDANT_THREAD_IDS)
+        : (!state.descendantOwnerTurnByThread.has(id) &&
+            state.descendantOwnerTurnByThread.size < MAX_DESCENDANT_THREAD_IDS)
+    ) {
+      state.descendantOwnerTurnByThread.set(id, ownerTurnId);
+      state.restoredUnownedDescendants.delete(id);
+    }
+  };
+  const addDescendant = (id: unknown, overwriteOwner: boolean) => {
+    if (
+      typeof id !== "string" ||
+      id.length === 0 ||
+      id.length > 240 ||
+      id === state.opened.threadId
+    ) {
+      return;
+    }
+    if (!state.descendantThreadIds.has(id)) {
+      if (state.descendantThreadIds.size >= MAX_DESCENDANT_THREAD_IDS) return;
+      state.descendantThreadIds.add(id);
+    }
+    setThreadOwner(id, overwriteOwner);
+  };
+  if (item.type === "subAgentActivity") {
+    const kind = text(item.kind);
+    addDescendant(item.agentThreadId, kind === "started" || kind === "running");
+    return;
+  }
+  if (
+    item.type === "collabAgentToolCall" &&
+    Array.isArray(item.receiverThreadIds) &&
+    (item.senderThreadId === undefined || item.senderThreadId === state.opened.threadId)
+  ) {
+    const tool = text(item.tool);
+    if (
+      method === "item/completed" &&
+      tool === "spawnAgent" &&
+      item.status === "completed" &&
+      item.senderThreadId === state.opened.threadId
+    ) {
+      for (const id of item.receiverThreadIds) {
+        addDescendant(id, true);
+      }
+      return;
+    }
+    if (tool === "sendInput" || tool === "resumeAgent") {
+      for (const id of item.receiverThreadIds) {
+        if (typeof id === "string" && state.descendantThreadIds.has(id)) {
+          setThreadOwner(id, true);
+        }
+      }
+    }
+  }
+}
+
+function resolveDescendantOwnerTurn(
+  state: CodexSessionState,
+  childThreadId: string | null,
+  childTurnId: string | null,
+): { emit: boolean; turnId: string | undefined } {
+  if (!childThreadId) return { emit: false, turnId: undefined };
+  const childTurnKey = childTurnId ? `${childThreadId}:${childTurnId}` : null;
+  if (childTurnKey) {
+    const bound = state.descendantOwnerTurnByChildTurn.get(childTurnKey);
+    if (bound !== undefined) return { emit: true, turnId: bound };
+    if (state.descendantOwnerTurnByChildTurn.size >= MAX_DESCENDANT_CHILD_TURNS) {
+      // Fail closed when the bounded child-turn ownership table is full so an
+      // unrecorded delayed child turn can never be misattributed to a later turn.
+      return { emit: false, turnId: undefined };
+    }
+  }
+  const rememberedOwner = state.descendantOwnerTurnByThread.get(childThreadId);
+  if (
+    rememberedOwner === undefined &&
+    state.restoredUnownedDescendants.has(childThreadId) &&
+    state.activeTurnId !== null
+  ) {
+    // A descendant restored from a prior session generation has no proven
+    // ownership in a newly started turn until that turn explicitly continues it.
+    return { emit: false, turnId: undefined };
+  }
+  const owner = rememberedOwner ?? state.activeTurnId ?? undefined;
+  if (childTurnKey && owner) {
+    state.descendantOwnerTurnByChildTurn.set(childTurnKey, owner);
+  }
+  return { emit: true, turnId: owner };
+}
 
 function notificationTransportFailureMessage(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
@@ -146,6 +264,19 @@ async function mapNotification(state: CodexSessionState, notification: CodexRpcN
   }
 
 async function mapNotificationBody(state: CodexSessionState, notification: CodexRpcNotification): Promise<void> {
+    if (notification.method === "paperclip/runTerminal") {
+      if ((notification.params as Record<PropertyKey, unknown>)[RUNNERD_RUN_TERMINAL] !== true) return;
+      if (state.awaitingProviderTurn && state.activeTurnId === null && !state.turnStartPending) {
+        state.awaitingProviderTurn = false;
+        state.emit("item.completed", {
+          kind: "interrupt_acknowledgement",
+          text: "The Runner ended the wait for the provider's own next turn.",
+          status: "provider_turn_wait_ended",
+          cause: "run_terminal",
+        }, { itemId: `interrupt:provider-turn-wait:run-terminal:${state.sourceSequence + 1}` });
+      }
+      return;
+    }
     if (notification.method === "paperclip/runtimeActivityRecorded") {
       const params = notification.params;
       if ((params as Record<PropertyKey, unknown>)[RUNNERD_RUNTIME_ACTIVITY] !== true) return;
@@ -174,14 +305,15 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
     const identity = classifyCodexNotification({
       method: notification.method, params: notification.params, runId: state.runId,
       rootThreadId: state.opened.threadId, activeTurnId: state.activeTurnId,
-      knownThreads: new Set(state.lineageByThread.keys()), settledTurns: new Set(state.terminalTurns.keys()),
+      knownThreads: new Set([...state.lineageByThread.keys(), ...state.descendantThreadIds]),
+      settledTurns: state.historyTurnIds(),
     });
     if ((identity.classification === "root" || identity.classification === "stale_turn")
       && identity.threadId === state.opened.threadId
       && notification.method === "thread/tokenUsage/updated"
       && identity.turnId !== null
       && identity.turnId !== state.activeTurnId
-      && (state.activeTurnId === null || (identity.turnId !== null && state.terminalTurns.has(identity.turnId)))) {
+      && (state.activeTurnId === null || state.isHistoryTurn(identity.turnId))) {
       state.codexUsageBaseline = observeCodexUsage(state.codexUsageBaseline, record(notification.params.tokenUsage).total, true);
       state.usageSnapshot = codexRunUsage(state.codexUsageBaseline);
       if (state.notificationIdentityDiagnostics++ < 32) state.emit("harness.diagnostic", {
@@ -190,22 +322,93 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
       });
       return;
     }
+    if (identity.classification === "stale_turn") {
+      // History by the one stale-event rule (CodexSessionState.isHistoryTurn).
+      state.recordHistoryEvent(notification.method, identity.turnId ?? "");
+      return;
+    }
+    // Apply the rule before any canonical mapping, so a settled turn's late
+    // items and plans never re-enter the stream as fresh work. Its terminal
+    // keeps its own conflict check below, a provider that starts it again
+    // still fails, and canonical provider diagnostics keep flowing.
+    // A lost turn that reports a result was not lost: never drop that outcome as history.
+    if (identity.classification === "root" && identity.turnId !== null
+      && notification.method === "paperclip/runResult"
+      && state.unconfirmedLostTurns.has(identity.turnId) && identity.turnId !== state.activeTurnId) {
+      state.failProtocol("turn_binding_mismatch",
+        "Provider reported a result for a turn the restore did not find live.");
+      return;
+    }
+    if (identity.classification === "root" && identity.turnId !== null
+      && identity.threadId === state.opened.threadId
+      && state.isHistoryTurn(identity.turnId)
+      && !HISTORY_RULE_EXEMPT_METHODS.has(notification.method)) {
+      state.recordHistoryEvent(notification.method, identity.turnId);
+      return;
+    }
     if (identity.classification !== "root") {
-      if (state.notificationIdentityDiagnostics < 32) {
-        state.notificationIdentityDiagnostics += 1;
-        state.emit("harness.diagnostic", {
-          code: "provider_notification_identity", method: notification.method.slice(0, 128),
-          classification: identity.classification,
-          expectedThreadId: state.opened.threadId, receivedThreadId: identity.threadId?.slice(0, 256) ?? null,
-          expectedTurnId: state.activeTurnId, receivedTurnId: identity.turnId?.slice(0, 256) ?? null,
-        });
-      }
-      if (identity.classification === "invalid_authority") {
-        state.failProtocol("thread_binding_mismatch", `Provider authoritative notification ${notification.method.slice(0, 128)} did not name its execution owner.`);
+      if (identity.classification === "descendant") {
+        // Expected descendant progress does not consume the identity diagnostic
+        // budget; forward bounded child tools, progress, and results instead.
+        // Bind each child turn to the root turn that spawned or continued it so
+        // delayed events from earlier work stay on their original turn while
+        // follow-up sendInput/resumeAgent turns reach the active turn.
+        const resolvedOwner = resolveDescendantOwnerTurn(
+          state,
+          identity.threadId,
+          identity.turnId,
+        );
+        if (resolvedOwner.emit) {
+          const isDelayedEarlierTurn =
+            state.activeTurnId !== null &&
+            resolvedOwner.turnId !== undefined &&
+            resolvedOwner.turnId !== state.activeTurnId;
+          let subagentsForFrame = state.codexSubagents;
+          if (isDelayedEarlierTurn) {
+            // Do not let a delayed event from an earlier root turn overwrite the
+            // active turn's subagent progress/result cache.
+            const isolated = new Map<string, CodexSubagentMetadata>();
+            const rawKey = identity.threadId ?? "";
+            const safeKey = rawKey.replace(/[^A-Za-z0-9._:-]/g, "-").slice(0, 160);
+            for (const candidate of [rawKey, safeKey]) {
+              const existing = candidate ? state.codexSubagents.get(candidate) : undefined;
+              if (candidate && existing) {
+                isolated.set(candidate, { ...existing });
+              }
+            }
+            subagentsForFrame = isolated;
+          }
+          for (const canonical of canonicalProviderEventsFromCodexDescendant(
+            notification.method,
+            notification.params,
+            {
+              workingDirectory: state.workspaceRoots,
+              codexSubagents: subagentsForFrame,
+            },
+          )) {
+            state.emit(canonical.eventType, canonical.payload, {
+              turnId: resolvedOwner.turnId,
+              itemId: canonical.itemId,
+            });
+          }
+        }
+        if (!["thread/started", "thread/status/changed", "thread/closed"].includes(notification.method)) return;
+      } else {
+        if (state.notificationIdentityDiagnostics < 32) {
+          state.notificationIdentityDiagnostics += 1;
+          state.emit("harness.diagnostic", {
+            code: "provider_notification_identity", method: notification.method.slice(0, 128),
+            classification: identity.classification,
+            expectedThreadId: state.opened.threadId, receivedThreadId: identity.threadId?.slice(0, 256) ?? null,
+            expectedTurnId: state.activeTurnId, receivedTurnId: identity.turnId?.slice(0, 256) ?? null,
+          });
+        }
+        if (identity.classification === "invalid_authority") {
+          state.failProtocol("thread_binding_mismatch", `Provider authoritative notification ${notification.method.slice(0, 128)} did not name its execution owner.`);
+          return;
+        }
         return;
       }
-      if (identity.classification !== "descendant") return;
-      if (!["thread/started", "thread/status/changed", "thread/closed"].includes(notification.method)) return;
     }
     const params = notification.params;
     const turn = record(params.turn);
@@ -280,10 +483,14 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
       if (notification.method === "item/started" && record(params.item).type === "contextCompaction") {
         state.compactionContext = { preTokens: state.lastContextUsedTokens, postTokens: null };
       }
+      rememberCodexDescendantThreads(state, notification.method, threadId, turnId, item);
       for (const canonical of canonicalProviderEventsFromCodex(
         notification.method,
         params,
-        { workingDirectory: state.workspaceRoots },
+        {
+          workingDirectory: state.workspaceRoots,
+          codexSubagents: state.codexSubagents,
+        },
       )) {
         const payload = canonical.eventType === "context.compacted"
           ? withCompactionSizes(state, canonical.payload)
@@ -318,11 +525,23 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
         lineage.threadId.length === 0 ||
         lineage.threadId === state.opened.threadId ||
         lineage.parentThreadId === null ||
-        !state.lineageByThread.has(lineage.parentThreadId)
+        (!state.lineageByThread.has(lineage.parentThreadId) &&
+          !state.descendantThreadIds.has(lineage.parentThreadId))
       ) {
         return;
       }
       state.lineageByThread.set(lineage.threadId, lineage);
+      const inheritedOwnerTurn =
+        lineage.parentThreadId === state.opened.threadId
+          ? state.activeTurnId
+          : (state.descendantOwnerTurnByThread.get(lineage.parentThreadId) ?? state.activeTurnId);
+      if (
+        inheritedOwnerTurn &&
+        !state.descendantOwnerTurnByThread.has(lineage.threadId) &&
+        state.descendantOwnerTurnByThread.size < MAX_DESCENDANT_THREAD_IDS
+      ) {
+        state.descendantOwnerTurnByThread.set(lineage.threadId, inheritedOwnerTurn);
+      }
       state.emit(
         "item.started",
         {
@@ -484,6 +703,29 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
         ? []
         : differingJsonPaths(state.result, validation.result);
       if (admitResult(state, validation.result, itemId, turnId) === "conflict") {
+        if (
+          (params as Record<PropertyKey, unknown>)[RUNNERD_SYNTHESIZED_FALLBACK] === true
+          && state.result !== null
+          && state.resultTurnId === turnId
+        ) {
+          // Runnerd synthesizes a terminal fallback run.result.proposed when a
+          // provider turn completes before semantic_tool.result reaches runnerd
+          // (for example, after command_journal_full or a disconnect race).
+          // Keep the already-committed authoritative result instead of failing
+          // closed with conflicting_semantic_result.
+          state.emit(
+            "harness.diagnostic",
+            {
+              code: "runner_fallback_result_ignored",
+              turnId,
+              itemId: itemId || null,
+              committedCallId: state.resultCallId,
+              differingFields,
+            },
+            { turnId, itemId: itemId || undefined },
+          );
+          return;
+        }
         state.failProtocol(
           "conflicting_semantic_result",
           `Provider supplied a different schema-valid semantic result after one was committed. Differing fields: ${differingFields.join(", ") || "unknown"}.`,
@@ -499,7 +741,18 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
       return;
     }
     if (notification.method === "turn/started") {
-      const autonomousGoalTurn = state.currentGoal?.status === "active"
+      if (params.origin === "provider" && !state.awaitingProviderTurn) await state.recoveryReconciled;
+      // A start replayed for an earlier generation's turn (for example, one
+      // the runner recorded after the previous controller detached and then
+      // lost on restore) is history, never a start of this session's turn. A
+      // restart of a turn this generation settled still fails closed.
+      if ((state.priorGenerationTurns.has(turnId) || state.unconfirmedLostTurns.has(turnId))
+        && state.isHistoryTurn(turnId)) {
+        state.recordHistoryEvent(notification.method, turnId);
+        return;
+      }
+      const providerStartedTurn = params.origin === "provider" && state.awaitingProviderTurn;
+      const autonomousGoalTurn = (state.currentGoal?.status === "active" || providerStartedTurn)
         && state.activeTurnId === null
         && !state.turnStartPending
         && !state.protocolFailed
@@ -530,11 +783,13 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
       state.activeTurnId = turnId;
       state.turnStartPending = false;
       state.turnStarted = true;
+      state.awaitingProviderTurn = false;
       state.emit(
         "turn.started",
-        { status: text(turn.status, "inProgress") },
+        { status: text(turn.status, "inProgress"), ...(providerStartedTurn ? { origin: "provider" } : {}) },
         { turnId },
       );
+      if (providerStartedTurn) state.captureBoundary(state.sourceSequence);
       return;
     }
     if (notification.method === "turn/completed") {
@@ -543,13 +798,33 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
       // channel. Wait for the pending turn/start to settle first, so
       // turn.accepted always precedes the terminal event for the same turn.
       await state.turnStartSettled;
+      // The restore did not find this accepted turn live. Only the runner's restart-loss
+      // terminal confirms that; any other outcome is real and must not become history.
+      if (state.unconfirmedLostTurns.has(turnId) && turnId !== state.activeTurnId) {
+        state.unconfirmedLostTurns.delete(turnId);
+        if (!ignoreUnboundRestoredTurnLoss(state, turn, turnId)) {
+          state.failProtocol("turn_binding_mismatch",
+            "Provider reported a non-restart outcome for a turn the restore did not find live.");
+        }
+        return;
+      }
+      // A terminal for a turn an earlier generation accepted is history, even
+      // when it disagrees with the checkpointed terminal (for example, a
+      // restored provider that reports the turn lost on restore). A terminal
+      // that contradicts a turn this generation settled is still a conflict.
+      if (state.priorGenerationTurns.has(turnId) && state.isHistoryTurn(turnId)) {
+        const settled = state.terminalTurns.get(turnId);
+        if (settled === undefined || settledTerminalReplayConflict(state, turn, turn, settled) !== null)
+          state.recordHistoryEvent(notification.method, turnId);
+        return;
+      }
       if (state.terminalTurns.has(turnId)) {
         mapTerminalTurn(state, turn, turnId);
         return;
       }
       if (ignoreUnboundRestoredTurnLoss(state, turn, turnId)) return;
       if (!state.notificationNamesActiveTurn(turnId, "turn terminal")) return;
-      mapTerminalTurn(state, turn, turnId);
+      mapTerminalTurn(state, turn, turnId, false, params.awaitingProviderTurn === true);
       return;
     }
     if (notification.method === "item/started") {

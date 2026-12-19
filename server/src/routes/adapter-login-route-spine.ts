@@ -1,6 +1,8 @@
 import type { Request, Response } from "express";
 import type { z } from "zod";
 
+type LoginTarget = { agentId: string | undefined; environment: { id: string; driver: string } };
+
 /**
  * The result of the shared adapter login start-route spine. The spine returns it
  * when every guard passes. `ownerUserId` is the immutable session owner from the
@@ -9,6 +11,7 @@ import type { z } from "zod";
 export interface AdapterLoginStartResolution<TData> {
   ownerUserId: string;
   data: TData;
+  target: LoginTarget;
 }
 
 /**
@@ -54,10 +57,9 @@ export interface AdapterLoginStartSpineInput<TData extends { environmentId: stri
    */
   guardAfterValidate?: (data: TData) => boolean | Promise<boolean>;
   /**
-   * Checks the sandbox environment. It throws a mapped HTTP error for a missing,
-   * archived, non-sandbox, or foreign environment.
+   * Checks the sign-in environment and resolves its computer target, when required.
    */
-  assertSandbox: (data: TData) => Promise<void>;
+  resolveTarget: (data: TData) => Promise<LoginTarget>;
 }
 
 /**
@@ -71,9 +73,9 @@ export interface AdapterLoginStartSpineInput<TData extends { environmentId: stri
  *    400 and returns null on a failure.
  * 4. It runs the optional post-validation guard. It returns null when the guard
  *    sends a response.
- * 5. It checks the sandbox environment.
+ * 5. It checks the login environment and resolves the transport target.
  *
- * It returns the owner and the validated body when every step passes. It returns
+ * It returns the owner, validated body and transport target when every step passes. It returns
  * null when a step sends a response; the caller must then stop.
  */
 export async function runAdapterLoginStartSpine<TData extends { environmentId: string }>(
@@ -102,6 +104,6 @@ export async function runAdapterLoginStartSpine<TData extends { environmentId: s
     if (stop) return null;
   }
 
-  await input.assertSandbox(data);
-  return { ownerUserId, data };
+  const target = await input.resolveTarget(data);
+  return { ownerUserId, data, target };
 }

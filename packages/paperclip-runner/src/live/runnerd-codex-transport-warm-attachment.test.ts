@@ -709,6 +709,49 @@ it("rotates PRP authority in place for a warm cross-run attachment", async () =>
   }
 }, 30_000);
 
+it("carries each warm run's own completion contract and keeps the provider process", async () => {
+  const stateDirectory = await mkdtemp(join(tmpdir(), "runnerd-warm-contract-"));
+  const bundle = createCapabilityRunnerdCodexTransport({
+    runnerBinary: defaultCapabilityRunnerdBinary(),
+    codexCommand: fakeCodex,
+    codexArgs: fakeCodexArgs(stateDirectory),
+    stateDirectory,
+    lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
+    // The transport is created for the first run; its options name that run's contract.
+    resumeCompletionContract: { revision: "first-run-contract", criterionIds: ["objective"] },
+  });
+  bundle.transport.setServerRequestHandler(async () => ({ success: true, contentItems: [] }));
+  const savedContract = async () => JSON.parse(await readFile(
+    join(stateDirectory, "control-plane", "control-plane-state.json"), "utf8")).runAttachTemplate?.completionContract;
+  const notifications = bundle.transport.notifications()[Symbol.asyncIterator]();
+  const completed = async () => {
+    for (;;) if ((await notifications.next()).value?.method === "turn/completed") return;
+  };
+  try {
+    await bundle.transport.request("initialize", {});
+    await bundle.transport.request("thread/start", {
+      cwd: tmpdir(), dynamicTools: [],
+      completionContract: { revision: "first-run-contract", criterionIds: ["objective"] },
+    });
+    const providerPid = bundle.evidence().codexPid;
+    await bundle.transport.request("turn/start", { input: [{ type: "text", text: "first run" }] });
+    await completed();
+
+    await bundle.transport.attachRun!({
+      runId: "run-warm-contract-second", turnId: "turn-warm-contract-second", itemId: "item-warm-contract-second",
+      completionContract: { revision: "second-run-contract", criterionIds: ["objective", "follow-up"] },
+    });
+    expect(await savedContract()).toEqual({ revision: "second-run-contract", criterionIds: ["objective", "follow-up"] });
+    await bundle.transport.request("turn/start", { input: [{ type: "text", text: "second run" }] });
+    await completed();
+    // A changed contract no longer forces a cold provider resume.
+    expect(bundle.evidence()).toMatchObject({ codexPid: providerPid, runnerExited: false });
+  } finally {
+    await bundle.transport.close();
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+}, 30_000);
+
 it("keeps prior-run events on ordinary accounting when the owner moves ahead for a warm attachment", async () => {
   const stateDirectory = await mkdtemp(join(tmpdir(), "runnerd-warm-owner-"));
   const first = {
@@ -1470,9 +1513,9 @@ it.each([false, true, "restart-before-bootstrap", "unknown-semantic", "accountin
       expect(retainedCore.commands.some((command: { type: string }) => command.type === "run.attach")).toBe(false);
       if (credentialsCleaned) {
         const config = await readFile(join(stateDirectory, "codex-home", "config.toml"), "utf8");
-        expect(config).toContain("https://paperclip.example/mcp/current");
-        expect(config).toContain("current-assigned-gateway-credential");
-        expect(config).not.toContain("first-assigned-gateway-credential");
+        expect(config).not.toContain("mcp_servers");
+        expect(config).not.toContain("paperclip.example/mcp");
+        expect(config).not.toContain("assigned-gateway-credential");
         expect(currentHandler).not.toHaveBeenCalled();
       }
     }
@@ -1746,6 +1789,69 @@ it.each([false, true, "restart-before-bootstrap", "unknown-semantic", "accountin
     await releaseMaterializedNativeRuntimeSkills(
       join(stateDirectory, "codex-home", "skills"),
     );
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+}, 30_000);
+
+it("calls the newly attached run's controlPlaneRegistration checkpoint on close instead of the initial run's checkpoint", async () => {
+  const stateDirectory = await mkdtemp(join(tmpdir(), "runnerd-warm-checkpoint-rebind-"));
+  const server = createServer();
+  let authority: DurablePrpControlPlane | null = null;
+  server.on("upgrade", (request, socket, head) => {
+    if (!authority) {
+      socket.destroy();
+      return;
+    }
+    authority.handleUpgrade(request, socket, "/runner", head);
+  });
+  await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Missing checkpoint rebind test listener");
+
+  const checkpointCalls: string[] = [];
+  const bundle = createCapabilityRunnerdCodexTransport({
+    runnerBinary: defaultCapabilityRunnerdBinary(),
+    codexCommand: fakeCodex,
+    codexArgs: fakeCodexArgs(stateDirectory),
+    stateDirectory,
+    lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
+    runnerReconnectGraceMs: 5_000,
+    prpIdentity: {
+      runnerInstanceId: "runner-checkpoint-rebind",
+      environmentLeaseId: "lease-1",
+      runId: "run-1",
+      normalizedSessionId: "session-checkpoint-rebind",
+      turnId: "turn-1",
+      itemId: "item-1",
+    },
+    controlPlaneRegistration: async (next, identity) => {
+      const registeredRunId = identity?.runId ?? "run-1";
+      authority = next;
+      return {
+        connectUrl: `ws://127.0.0.1:${address.port}/runner`,
+        checkpoint: async (settlement) => {
+          checkpointCalls.push(`${registeredRunId}:${settlement}`);
+        },
+        release: () => {
+          if (authority === next) authority = null;
+        },
+      };
+    },
+  });
+  bundle.transport.setServerRequestHandler(async () => ({ success: true, contentItems: [] }));
+
+  try {
+    await bundle.transport.request("thread/start", { cwd: stateDirectory, dynamicTools: [] });
+    await bundle.transport.attachRun!({
+      runId: "run-2",
+      turnId: "turn-2",
+      itemId: "item-2",
+    });
+    await bundle.transport.close("warm native session idle timeout");
+    expect(checkpointCalls).toEqual(["run-2:settled"]);
+  } finally {
+    await bundle.transport.close().catch(() => undefined);
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     await rm(stateDirectory, { recursive: true, force: true });
   }
 }, 30_000);

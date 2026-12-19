@@ -1,7 +1,14 @@
 import type { Issue } from "@paperclipai/shared";
 import { api } from "./client";
 export const agentChatsApi = {
-  list: (companyId: string) => api.get<Issue[]>(`/companies/${companyId}/chats`),
+  startOnboarding: (companyId: string, agentRef: string) => api.post<Issue>(
+    `/companies/${companyId}/chats/${encodeURIComponent(agentRef)}/onboarding`, {},
+  ),
+  greet: (companyId: string, agentRef: string) => api.post<{ started: boolean; runId: string | null }>(
+    `/companies/${companyId}/chats/${encodeURIComponent(agentRef)}/onboarding/greeting`, {},
+  ),
+  list: (companyId: string, options?: { signal?: AbortSignal }) =>
+    api.get<Issue[]>(`/companies/${companyId}/chats`, options),
   get: (companyId: string, agentRef: string) =>
     api.get<Issue | null>(
       `/companies/${companyId}/chats/${encodeURIComponent(agentRef)}`,

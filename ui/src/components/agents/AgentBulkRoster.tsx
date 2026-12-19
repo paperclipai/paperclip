@@ -1,22 +1,93 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode, type SetStateAction } from "react";
 import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Filter, Pencil, X } from "lucide-react";
+import { Check, Ellipsis, Pencil, X } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { describeError } from "@/api/errors";
 import { bindAccount } from "@/lib/account-scope";
-import { aiConnectionsApi } from "@/api/ai-connections";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { getAdapterLabel } from "@/adapters/adapter-display-registry";
-import { agentConnection, agentDefaultModel, bulkAgentDisabledReason, bulkAgentHarness, bulkConnectionName } from "@/lib/bulk-agent-settings";
-import { pendingAgentSetupDisplayAdapter } from "@/lib/agent-setup-choice";
+import { bulkAgentDisabledReason, bulkAgentHarness } from "@/lib/bulk-agent-settings";
+import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
+import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { useAgentRosterColumnPreferences } from "@/hooks/useAgentRosterColumnPreferences";
+import { resolveAgentCreatorProfile } from "@/lib/agent-creator";
+import { agentRosterColumns, type AgentRosterColumnId } from "@/lib/agent-roster-columns";
+import { buildAgentRosterIndex } from "@/lib/agent-roster-filters";
+import { buildCompanyUserProfileMap } from "@/lib/company-members";
+import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
+import { Identity } from "@/components/Identity";
+import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { AgentStatusBadge } from "@/components/StatusBadge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { cn } from "@/lib/utils";
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { FlyoutAppearanceProvider, FlyoutHeader, FlyoutOptions } from "@/components/ui/flyout";
 
 const AgentBulkSettingsSheet = lazy(() => import("./AgentBulkSettingsSheet").then(m => ({ default: m.AgentBulkSettingsSheet })));
+
+function AgentRosterColumnSettings({
+  visibleColumnSet,
+  onToggleColumn,
+  onResetDefaults,
+}: {
+  visibleColumnSet: ReadonlySet<AgentRosterColumnId>;
+  onToggleColumn: (column: AgentRosterColumnId, enabled: boolean) => void;
+  onResetDefaults: () => void;
+}) {
+  return (
+    <FlyoutAppearanceProvider>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            className="task-list-settings-trigger"
+            aria-label="Columns"
+          >
+            <Ellipsis aria-hidden />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="task-list-options" aria-label="Columns">
+          <DropdownMenuLabel asChild>
+            <FlyoutHeader className="task-list-options-heading">Columns</FlyoutHeader>
+          </DropdownMenuLabel>
+          <FlyoutOptions className="task-list-options-items">
+            {agentRosterColumns.map((column) => (
+              <DropdownMenuCheckboxItem
+                key={column.id}
+                className="task-list-options-item"
+                checked={visibleColumnSet.has(column.id)}
+                onSelect={(event) => event.preventDefault()}
+                onCheckedChange={(checked) => onToggleColumn(column.id, checked === true)}
+              >
+                {column.label}
+              </DropdownMenuCheckboxItem>
+            ))}
+            <DropdownMenuItem
+              className="task-list-options-reset"
+              onSelect={(event) => {
+                event.preventDefault();
+                onResetDefaults();
+              }}
+            >
+              Reset defaults
+            </DropdownMenuItem>
+          </FlyoutOptions>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </FlyoutAppearanceProvider>
+  );
+}
 
 /** Shared by both roster layouts. Mount with a company key to isolate selection. */
 export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent, renderChat, renderStatus }: {
@@ -25,6 +96,8 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
   renderStatus?: (agent: Agent) => ReactNode;
 }) {
   const client = useQueryClient();
+  const cloud = Boolean(useCloudInstance());
+  const harnessPolicy = useCloudHarnessPolicy();
   const openingRef = useRef(false);
   const [opening, setOpening] = useState(false);
   const [openError, setOpenError] = useState("");
@@ -34,18 +107,28 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
     selectionRevision.current += 1;
     setSelected(next);
   };
-  const [filter, setFilter] = useState("all");
   const [editing, setEditing] = useState<Agent[] | null>(null);
   const [notice, setNotice] = useState("");
-  const accounts = useQuery({ queryKey: ["ai-connections", companyId], queryFn: () => aiConnectionsApi.list(companyId) });
-  const visible = visibleAgents.filter(a => filter === "all" || bulkAgentHarness(a) === filter);
-  const selectable = visible.filter(a => !bulkAgentDisabledReason(a));
-  const selectedAgents = useMemo(() => agents.filter(a => selected.includes(a.id) && !bulkAgentDisabledReason(a)), [agents, selected]);
+  const { columns: visibleColumns, toggleColumn, resetColumns } = useAgentRosterColumnPreferences(companyId);
+  const visibleColumnSet = useMemo(() => new Set<AgentRosterColumnId>(visibleColumns), [visibleColumns]);
+  const showCreatedBy = visibleColumnSet.has("createdBy");
+  const accounts = useQuery(aiConnectionsQueryOptions(companyId));
+  const userDirectory = useQuery(companyUserDirectoryQueryOptions(companyId, { enabled: showCreatedBy }));
+  const userDirectoryView = useQueryView(userDirectory);
+  const userDirectoryFailed = showCreatedBy && userDirectoryView.kind === "error" && userDirectory.data === undefined;
+  const userProfiles = useMemo(
+    () => buildCompanyUserProfileMap(userDirectory.data?.users),
+    [userDirectory.data?.users],
+  );
+  const directoryLoaded = userDirectory.data !== undefined;
+  const visible = visibleAgents;
+  const rosterIndex = useMemo(() => buildAgentRosterIndex(agents, accounts.data), [agents, accounts.data]);
+  const selectable = visible.filter(a => !bulkAgentDisabledReason(a, cloud, harnessPolicy));
+  const selectedAgents = useMemo(() => agents.filter(a => selected.includes(a.id) && !bulkAgentDisabledReason(a, cloud, harnessPolicy)), [agents, selected, cloud, harnessPolicy]);
   const [lastSelection, setLastSelection] = useState<Agent[]>([]);
   useEffect(() => { if (selectedAgents.length) setLastSelection(selectedAgents); }, [selectedAgents]);
   // Retain the card contents while it drops out, so its width does not collapse mid-animation.
   const actionAgents = selectedAgents.length ? selectedAgents : lastSelection;
-  const harnesses = [...new Set(agents.map(bulkAgentHarness))].sort((a, b) => getAdapterLabel(a).localeCompare(getAdapterLabel(b)));
   const groups = [...new Set(actionAgents.map(bulkAgentHarness))];
   const all = selectable.length > 0 && selectable.every(a => selected.includes(a.id));
   const some = selectable.some(a => selected.includes(a.id));
@@ -65,7 +148,7 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
       if (!account.isCurrentAccount() || revision !== selectionRevision.current) return;
       // The display cache excludes private runtime fields. Only complete,
       // freshly authorized agents can become the editor's optimistic base.
-      if (complete.some(a => a.companyId !== companyId || bulkAgentHarness(a) !== harness || bulkAgentDisabledReason(a))) {
+      if (complete.some(a => a.companyId !== companyId || bulkAgentHarness(a) !== harness || bulkAgentDisabledReason(a, cloud, harnessPolicy))) {
         setOpenError("The selected agents changed. Refresh the roster and select them again.");
         return;
       }
@@ -76,31 +159,6 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
   }
 
   return <div className="space-y-4">
-    <div data-canonical-toolbar="agent-filters" role="toolbar" aria-label="Agent filters" className="flex flex-wrap items-center justify-between gap-3">
-      <Popover>
-        <PopoverTrigger asChild>
-          <Button variant="ghost" size="icon" aria-label="Filter agents" title={filter === "all" ? "Filter" : `Filter: ${getAdapterLabel(filter)}`}
-            className={cn("relative h-8 w-8 shrink-0", filter !== "all" && "text-blue-600 dark:text-blue-400")}>
-            <Filter className="h-3.5 w-3.5" aria-hidden />
-            {filter !== "all" && <span aria-hidden className="absolute -right-1 -top-1 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white">1</span>}
-          </Button>
-        </PopoverTrigger>
-        <PopoverContent aria-label="Agent filters" align="start" className="w-64 space-y-3 p-3">
-          <div className="flex items-center justify-between">
-            <span className="text-sm font-medium">Filters</span>
-            {filter !== "all" && <button type="button" className="text-xs text-muted-foreground hover:text-foreground" onClick={() => setFilter("all")}>Clear</button>}
-          </div>
-          <div role="group" aria-label="Harness" className="space-y-1">
-            <div className="px-2 text-xs font-medium text-muted-foreground">Harness</div>
-            {["all", ...harnesses].map(h => <button key={h} type="button" aria-pressed={filter === h} onClick={() => setFilter(h)}
-              className={cn("flex w-full items-center justify-between rounded-sm px-2 py-1 text-left text-sm", filter === h ? "bg-accent/50 text-foreground" : "text-muted-foreground hover:bg-accent/50 hover:text-foreground")}>
-              {h === "all" ? "All harnesses" : getAdapterLabel(h)}{filter === h && <Check className="size-3.5" aria-hidden />}
-            </button>)}
-          </div>
-        </PopoverContent>
-      </Popover>
-      <span className="text-xs text-muted-foreground">{visible.length} {visible.length === 1 ? "agent" : "agents"}</span>
-    </div>
     {createPortal(<div role="region" aria-label="Bulk actions" aria-hidden={selectedAgents.length === 0} inert={selectedAgents.length === 0}
       data-state={selectedAgents.length > 0 ? "open" : "closed"} className="agent-selection-bar flex flex-wrap items-center gap-3 rounded-lg border bg-background p-3">
       <span className="text-sm font-medium">{actionAgents.length} selected</span>
@@ -112,23 +170,64 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
     </div>, document.body)}
     {opening && <p role="status" className="text-sm text-muted-foreground">Loading current agent settings…</p>}
     {openError && <p role="alert" className="text-sm text-destructive">{openError}</p>}
+    {userDirectoryFailed && (
+      <QueryErrorState
+        size="inline"
+        error={userDirectoryView.error}
+        action="load creator details"
+        onRetry={userDirectoryView.retry}
+        retrying={userDirectoryView.isFetching}
+      />
+    )}
     {notice && <p role="status" className="flex items-center gap-2 text-sm"><Check className="size-4" aria-hidden />{notice}</p>}
-    {accounts.error && <p className="text-xs text-destructive">Connection names couldn’t be loaded. <Button variant="link" size="sm" onClick={() => void accounts.refetch()}>Retry</Button></p>}
     <div className="overflow-x-auto"><table aria-label="Agent roster" className="agent-roster w-full text-left text-sm">
       <thead className="text-xs text-muted-foreground [&_th]:px-3 [&_th]:py-3 [&_th]:font-normal"><tr>
         <th className="w-10"><Checkbox aria-label="Select all visible editable agents" checked={all ? true : some ? "indeterminate" : false} disabled={!selectable.length} onCheckedChange={toggleAll} /></th>
-        <th scope="col">Agent</th>{renderChat && <th scope="col"><span className="sr-only">Chat</span></th>}<th scope="col">Status</th><th scope="col">Harness</th><th scope="col">Connection</th><th scope="col">Default model</th>
+        <th scope="col">{visible.length} {visible.length === 1 ? "agent" : "agents"}</th>
+        {renderChat && <th scope="col"><span className="sr-only">Chat</span></th>}
+        {visibleColumnSet.has("status") && <th scope="col">Status</th>}
+        {visibleColumnSet.has("harness") && <th scope="col">Harness</th>}
+        {visibleColumnSet.has("model") && <th scope="col">Default model</th>}
+        {visibleColumnSet.has("connection") && <th scope="col">Connection</th>}
+        {showCreatedBy && <th scope="col">Created by</th>}
+        <th scope="col" className="w-10 text-right">
+          <AgentRosterColumnSettings
+            visibleColumnSet={visibleColumnSet}
+            onToggleColumn={toggleColumn}
+            onResetDefaults={resetColumns}
+          />
+        </th>
       </tr></thead>
       <tbody>{visible.map(agent => {
-        const pendingSetup = pendingAgentSetupDisplayAdapter(agent);
+        const metadata = rosterIndex.byAgentId.get(agent.id)!;
+        const creator = showCreatedBy
+          ? resolveAgentCreatorProfile(agent.createdByUserId, userProfiles, directoryLoaded)
+          : null;
         return <tr key={agent.id} data-state={selected.includes(agent.id) ? "selected" : undefined} className="group/agent-row border-t border-border data-[state=selected]:bg-accent/30 hover:bg-accent/50 focus-within:bg-accent/50 [&_td]:px-3 [&_td]:align-middle">
-        <td title={bulkAgentDisabledReason(agent)}><Checkbox aria-label={`Select ${agent.name}`} checked={selectedAgents.some(a => a.id === agent.id)} disabled={!!bulkAgentDisabledReason(agent)} onCheckedChange={value => changeSelection(value ? [...new Set([...selected, agent.id])] : selected.filter(id => id !== agent.id))} /></td>
+        <td title={bulkAgentDisabledReason(agent, cloud, harnessPolicy)}><Checkbox aria-label={`Select ${agent.name}`} checked={selectedAgents.some(a => a.id === agent.id)} disabled={!!bulkAgentDisabledReason(agent, cloud, harnessPolicy)} onCheckedChange={value => changeSelection(value ? [...new Set([...selected, agent.id])] : selected.filter(id => id !== agent.id))} /></td>
         <td className="min-w-64 p-0">{renderAgent(agent)}</td>
         {renderChat && <td>{renderChat(agent)}</td>}
-        <td>{renderStatus ? renderStatus(agent) : <AgentStatusBadge status={agent.status} />}</td>
-        <td className="whitespace-nowrap text-xs">{getAdapterLabel(pendingSetup ?? bulkAgentHarness(agent))}</td>
-        <td className="text-xs">{pendingSetup ? "Not configured" : ["http", "process"].includes(agent.adapterType) ? "Managed externally" : bulkConnectionName(agentConnection(agent), accounts.data)}</td>
-        <td className="font-mono text-xs">{pendingSetup ? "Not available yet" : agentDefaultModel(agent) ?? "Harness default"}</td>
+        {visibleColumnSet.has("status") && <td>{renderStatus ? renderStatus(agent) : <AgentStatusBadge status={agent.status} />}</td>}
+        {visibleColumnSet.has("harness") && <td className="whitespace-nowrap text-xs">{metadata.harness.label}</td>}
+        {visibleColumnSet.has("model") && <td className="text-xs">{metadata.model.label}</td>}
+        {visibleColumnSet.has("connection") && <td className="text-xs">{metadata.connection.label}</td>}
+        {showCreatedBy && (
+          <td className="text-xs">
+            {creator ? (
+              <Identity
+                name={creator.label}
+                avatarUrl={creator.avatarUrl}
+                size="sm"
+                className={creator.isFormerMember ? "max-w-44 text-muted-foreground" : "max-w-44"}
+              />
+            ) : userDirectoryFailed && agent.createdByUserId ? (
+              <span className="text-muted-foreground">Could not load</span>
+            ) : (
+              <span className="text-muted-foreground">—</span>
+            )}
+          </td>
+        )}
+        <td aria-hidden="true" />
       </tr>;
       })}</tbody>
     </table></div>

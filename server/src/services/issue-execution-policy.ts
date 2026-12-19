@@ -11,7 +11,7 @@ import type {
   IssueMonitorScheduledBy,
 } from "@paperclipai/shared";
 import { issueExecutionPolicySchema, issueExecutionStateSchema } from "@paperclipai/shared";
-import { unprocessable } from "../errors.js";
+import { conflict, unprocessable } from "../errors.js";
 
 type AssigneeLike = {
   assigneeAgentId?: string | null;
@@ -118,6 +118,7 @@ function blankExecutionState(): IssueExecutionState {
   return {
     status: "idle",
     currentStageId: null,
+    currentStageAttemptId: null,
     currentStageIndex: null,
     currentStageType: null,
     currentParticipant: null,
@@ -515,6 +516,7 @@ function buildCompletedState(previous: IssueExecutionState | null, currentStage:
   return {
     status: COMPLETED_STATUS,
     currentStageId: null,
+    currentStageAttemptId: null,
     currentStageIndex: null,
     currentStageType: null,
     currentParticipant: null,
@@ -536,6 +538,7 @@ function buildStateWithCompletedStages(input: {
   return {
     status: input.previous?.status ?? PENDING_STATUS,
     currentStageId: input.previous?.currentStageId ?? null,
+    currentStageAttemptId: input.previous?.currentStageAttemptId ?? null,
     currentStageIndex: input.previous?.currentStageIndex ?? null,
     currentStageType: input.previous?.currentStageType ?? null,
     currentParticipant: input.previous?.currentParticipant ?? null,
@@ -556,6 +559,7 @@ function buildSkippedStageCompletedState(input: {
   return {
     status: COMPLETED_STATUS,
     currentStageId: null,
+    currentStageAttemptId: null,
     currentStageIndex: null,
     currentStageType: null,
     currentParticipant: null,
@@ -576,10 +580,19 @@ function buildPendingState(input: {
   returnAssignee: IssueExecutionStagePrincipal | null;
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   changesRequestedCount?: number;
+  preserveAttemptId?: boolean;
 }): IssueExecutionState {
+  const preserveAttemptId =
+    input.preserveAttemptId === true &&
+    input.previous?.status === PENDING_STATUS &&
+    input.previous.currentStageId === input.stage.id &&
+    principalsEqual(input.previous.currentParticipant, input.participant);
   return {
     status: PENDING_STATUS,
     currentStageId: input.stage.id,
+    currentStageAttemptId: preserveAttemptId
+      ? (input.previous?.currentStageAttemptId ?? null)
+      : randomUUID(),
     currentStageIndex: input.stageIndex,
     currentStageType: input.stage.type,
     currentParticipant: input.participant,
@@ -602,6 +615,7 @@ function buildChangesRequestedState(
     ...previous,
     status: CHANGES_REQUESTED_STATUS,
     currentStageId: currentStage.id,
+    currentStageAttemptId: null,
     currentStageType: currentStage.type,
     reviewRequest: null,
     lastDecisionOutcome: "changes_requested",
@@ -618,6 +632,7 @@ function buildPendingStagePatch(input: {
   returnAssignee: IssueExecutionStagePrincipal | null;
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   changesRequestedCount?: number;
+  preserveAttemptId?: boolean;
 }) {
   input.patch.status = "in_review";
   Object.assign(input.patch, patchForPrincipal(input.participant));
@@ -629,6 +644,7 @@ function buildPendingStagePatch(input: {
     returnAssignee: input.returnAssignee,
     reviewRequest: input.reviewRequest,
     changesRequestedCount: input.changesRequestedCount,
+    preserveAttemptId: input.preserveAttemptId,
   });
 }
 
@@ -655,6 +671,43 @@ function canAutoSkipPendingStage(input: {
   }
   return input.stage.participants.length > 0 &&
     input.stage.participants.every((participant) => principalsEqual(participant, input.returnAssignee));
+}
+
+export function assertExpectedExecutionStageMatch(input: {
+  executionState: unknown;
+  expectedStageId: string;
+  expectedStageAttemptId?: string | null;
+  actor: ActorLike;
+}): void {
+  const state = parseIssueExecutionState(input.executionState);
+  const currentStageAttemptId = state?.currentStageAttemptId ?? null;
+  if (
+    !state ||
+    state.status !== PENDING_STATUS ||
+    state.currentStageId !== input.expectedStageId ||
+    (input.expectedStageAttemptId !== undefined && currentStageAttemptId !== input.expectedStageAttemptId)
+  ) {
+    throw conflict("This review or approval stage has changed. Refresh the task to see its current state.", {
+      code: "execution_stage_changed",
+      expectedExecutionStageId: input.expectedStageId,
+      ...(input.expectedStageAttemptId !== undefined
+        ? { expectedExecutionStageAttemptId: input.expectedStageAttemptId }
+        : {}),
+      currentStageId: state?.currentStageId ?? null,
+      currentStageAttemptId,
+      currentStageStatus: state?.status ?? null,
+    });
+  }
+  const actor = actorPrincipal(input.actor);
+  if (!state.currentParticipant || !principalsEqual(state.currentParticipant, actor)) {
+    throw conflict("You are no longer the active reviewer or approver for this stage.", {
+      code: "execution_stage_participant_mismatch",
+      expectedExecutionStageId: input.expectedStageId,
+      ...(input.expectedStageAttemptId !== undefined
+        ? { expectedExecutionStageAttemptId: input.expectedStageAttemptId }
+        : {}),
+    });
+  }
 }
 
 function applyIssueExecutionStageTransition(input: TransitionInput): TransitionResult {
@@ -765,6 +818,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           participant: currentParticipant,
           returnAssignee: existingState?.returnAssignee ?? null,
           reviewRequest: effectiveReviewRequest,
+          preserveAttemptId: true,
         });
       }
       return { patch };
@@ -969,6 +1023,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         participant: currentParticipant,
         returnAssignee: existingState?.returnAssignee ?? currentAssignee ?? actor,
         reviewRequest: effectiveReviewRequest,
+        preserveAttemptId: true,
       });
       return {
         patch,
@@ -1141,7 +1196,22 @@ function applyMonitorTransition(input: TransitionInput, stagePatch: Record<strin
   }
 
   if (stagePatch.executionState !== undefined || !monitorStatesEqual(currentMonitorState, targetMonitorState)) {
-    patch.executionState = executionStateWithMonitor(stageState, targetMonitorState);
+    const nextExecutionState = executionStateWithMonitor(stageState, targetMonitorState);
+    const previousDeferral =
+      !input.monitorExplicitlyUpdated &&
+      targetMonitorState?.status === "scheduled" &&
+      currentMonitorState?.status === "scheduled" &&
+      currentMonitorState.nextCheckAt === targetMonitorState.nextCheckAt &&
+      input.issue.executionState &&
+      typeof input.issue.executionState === "object" &&
+      !Array.isArray(input.issue.executionState) &&
+      "monitorDeferral" in input.issue.executionState
+        ? (input.issue.executionState as Record<string, unknown>).monitorDeferral
+        : undefined;
+    patch.executionState =
+      nextExecutionState && previousDeferral !== undefined
+        ? { ...nextExecutionState, monitorDeferral: previousDeferral }
+        : nextExecutionState;
   }
 
   return patch;
@@ -1235,6 +1305,39 @@ export function applyIssueExecutionPolicyTransition(input: TransitionInput): Tra
   const monitorPatch = applyMonitorTransition(input, stageResult.patch);
   Object.assign(stageResult.patch, monitorPatch);
   return stageResult;
+}
+
+/** Status decision reason when verified native work enters a configured review stage. */
+export const COMPLETION_REVIEW_STAGE_REASON = "execution_stage_review_required";
+/** Status decision reason when the configured review policy refuses the completion, as the route would. */
+export const COMPLETION_REVIEW_STAGE_REJECTED_REASON = "execution_stage_transition_rejected";
+
+export type CompletionReviewStageEntry =
+  | { kind: "none" }
+  | { kind: "starts"; patch: Record<string, unknown>; state: IssueExecutionState }
+  | { kind: "rejected"; message: string };
+
+/**
+ * What a worker's completion does to the task's configured execution policy,
+ * exactly as the issue route would apply `status: "done"`: start the next
+ * pending stage (with the monitor transition for the new assignee), leave the
+ * task free to close, or refuse the transition. Refusals fail closed.
+ */
+export function completionReviewStageEntry(issue: IssueLike, actorAgentId: string): CompletionReviewStageEntry {
+  let patch: Record<string, unknown>;
+  try {
+    const policy = normalizeIssueExecutionPolicy(issue.executionPolicy ?? null);
+    if (!policy) return { kind: "none" };
+    ({ patch } = applyIssueExecutionPolicyTransition({
+      issue, policy, previousPolicy: policy, requestedStatus: "done",
+      requestedAssigneePatch: {}, actor: { agentId: actorAgentId, userId: null },
+    }));
+  } catch (error) {
+    return { kind: "rejected", message: error instanceof Error ? error.message : String(error) };
+  }
+  const state = patch.executionState as IssueExecutionState | null | undefined;
+  if (patch.status !== "in_review" || state?.status !== "pending" || !state.currentParticipant) return { kind: "none" };
+  return { kind: "starts", patch, state };
 }
 
 export function applyIssueMonitorPolicyTransition(input: TransitionInput): TransitionResult {

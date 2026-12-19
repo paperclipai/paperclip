@@ -413,6 +413,29 @@ describePg("decisionService", () => {
     expect((await db.select().from(issues).where(eq(issues.id, unreviewedChildId)))[0]?.status).toBe("todo");
   });
 
+  it.each(["canCommentOnOtherTasks", "canReceiveCommentsFromAgents"] as const)("rejects a cancellation reason when %s is revoked before the human decision", async permission => {
+    const peerId = randomUUID();
+    const childId = randomUUID();
+    await db.insert(agents).values({ id: peerId, companyId, name: "Recipient", adapterType: "codex_local" });
+    await db.update(issues).set({ assigneeAgentId: peerId }).where(eq(issues.id, targetIssueId));
+    await db.insert(issues).values({ id: childId, companyId, title: "Child", status: "todo", parentId: targetIssueId });
+    const created = await service().create({
+      companyId, actor: agentActor(), agentId, runId, title: "Cancel?", body: "Body",
+      options: [{ id: "yes", label: "Yes", effects: [{ type: "cancel_issue_tree", targetIssueId,
+        staleness: "strict", reasonComment: "Agent-authored cancellation reason" }] }],
+    });
+    await db.update(agents).set({ permissions: { interactions: { [permission]: false } } })
+      .where(eq(agents.id, permission === "canCommentOnOtherTasks" ? agentId : peerId));
+
+    const result = await service().decide({ id: created.id, optionId: "yes", decidedByUserId, userActor: boardActor() });
+
+    expect(result.executions[0]).toMatchObject({ status: "failed",
+      result: { message: expect.stringContaining(permission) } });
+    expect(await db.select({ status: issues.status }).from(issues).where(inArray(issues.id, [targetIssueId, childId])))
+      .toEqual([{ status: "todo" }, { status: "todo" }]);
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, targetIssueId))).toHaveLength(0);
+  });
+
   it("bounds cyclic issue traversal for snapshots and cancel-tree execution", async () => {
     const childId = randomUUID();
     await db.insert(issues).values({ id: childId, companyId, title: "Cycle child", status: "todo", priority: "medium",
@@ -592,15 +615,17 @@ describePg("decisionService", () => {
     expect(feed.items.filter((item) => item.sourceKind === "decision").map((item) => item.subject.id)).toEqual([newer.id]);
   });
 
-  it("loads target staleness in a bounded query for the open-decision list", async () => {
+  it("loads target staleness in a single bounded query for the open-decision list", async () => {
     const first = await createCommentDecision("lenient", { idempotencyKey: "list-query-1" });
     const second = await createCommentDecision("lenient", { idempotencyKey: "list-query-2" });
     await db.update(issues).set({ updatedAt: new Date(Date.now() + 1_000) }).where(eq(issues.id, targetIssueId));
 
     const selectSpy = vi.spyOn(db, "select");
+    const executeSpy = vi.spyOn(db, "execute");
     try {
       const listed = await service().list(companyId, { status: "open" });
-      expect(selectSpy).toHaveBeenCalledTimes(2);
+      expect(selectSpy).toHaveBeenCalledTimes(0);
+      expect(executeSpy).toHaveBeenCalledTimes(1);
       expect(listed.filter((decision) => decision.id === first.id || decision.id === second.id))
         .toEqual(expect.arrayContaining([
           expect.objectContaining({ id: first.id, targetChanged: { [targetIssueId]: true } }),
@@ -608,6 +633,7 @@ describePg("decisionService", () => {
         ]));
     } finally {
       selectSpy.mockRestore();
+      executeSpy.mockRestore();
     }
   });
 

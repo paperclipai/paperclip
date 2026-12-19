@@ -13,18 +13,19 @@ import { Link } from "@/lib/router";
 import { authApi } from "@/api/auth";
 import { queryKeys } from "@/lib/queryKeys";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
-import { useCloudInviteUrl } from "@/hooks/useCloudInviteUrl";
 import { useCanInviteCompanyMembers } from "@/hooks/useCompanyInviteAccess";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useSignOut } from "@/hooks/useSignOut";
 import { useStagingCommit } from "@/hooks/useStagingCommit";
 import { userProfilePath } from "@/lib/userProfileLinks";
 import { useSidebar } from "../context/SidebarContext";
+import { useCompany } from "../context/CompanyContext";
+import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
 import { Popover, PopoverTrigger } from "@/components/ui/popover";
 import { FlyoutContent, FlyoutHeader, FlyoutOptions } from "@/components/ui/flyout";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
-import { cn, SIDEBAR_RAIL_HIDDEN_LABEL } from "../lib/utils";
+import { cn } from "../lib/utils";
 import { ThemeToggle } from "./ThemeToggle";
 import { SidebarServerInfo } from "./SidebarServerInfo";
 import { TruncatedText } from "./TruncatedText";
@@ -37,9 +38,6 @@ interface SidebarAccountMenuProps {
   deploymentMode?: DeploymentMode;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
-  /** Contextual navigation occupies a full sidebar even if the saved global nav mode is collapsed. */
-  forceExpanded?: boolean;
-  /** Optional local shadow preview; the shared token remains the default. */
   shadow?: CSSProperties["boxShadow"];
 }
 
@@ -121,32 +119,42 @@ export function SidebarAccountMenu({
   deploymentMode,
   open: controlledOpen,
   onOpenChange,
-  forceExpanded = false,
   shadow,
 }: SidebarAccountMenuProps) {
   const cloud = useCloudInstance();
   const isCloud = Boolean(cloud);
+  const { selectedCompany, selectedCompanyId } = useCompany();
   // Invites live on the Members page (or in Cloud's People settings). Hide the
   // shortcut when the hosting operator hides either surface, and until the
   // health response resolves so a hidden surface never flashes.
   const { hidden: hiddenSettings, loaded: hiddenSettingsLoaded } = useHiddenSettings();
-  // On Cloud the shortcut exists only for the current stack's owner/admin and
-  // only once the stack metadata is known; the in-app Invites tab is never a
-  // fallback there because it drives a different invitation flow.
-  const cloudInviteUrl = useCloudInviteUrl();
+  const footerActionSlotsResult = usePluginSlots({
+    slotTypes: ["sidebarFooterAction"],
+    companyId: selectedCompanyId,
+  });
+  const accountMenuActionSlotsResult = usePluginSlots({
+    slotTypes: ["sidebarAccountMenuAction"],
+    companyId: selectedCompanyId,
+  });
+  const footerActionSlots = footerActionSlotsResult?.slots ?? [];
+  const footerActionError = footerActionSlotsResult?.errorMessage ?? null;
+  const accountMenuActionSlots = accountMenuActionSlotsResult?.slots ?? [];
+  const accountMenuActionError = accountMenuActionSlotsResult?.errorMessage ?? null;
+  const hasPluginFooterAction = !footerActionError && footerActionSlots.length > 0;
+  const hasPluginAccountMenuAction = !accountMenuActionError && accountMenuActionSlots.length > 0;
   // Self-hosted invites need the `users:invite` grant. Offer the shortcut only
   // to boards with role-default access (company owner/admin/operator,
   // instance admins, local boards). The server checks the actual grants.
   const canInviteMembers = useCanInviteCompanyMembers(!isCloud);
-  const inviteHref = isCloud ? cloudInviteUrl : canInviteMembers ? INVITES_PATH : null;
+  const inviteHref = !isCloud && canInviteMembers ? INVITES_PATH : null;
   const showInvite =
     hiddenSettingsLoaded &&
     inviteHref !== null &&
     !hidesCompanyPage(hiddenSettings, "company.members") &&
     !hidesCompanyPage(hiddenSettings, "company.invites");
+  const showStandaloneInvite = !hasPluginAccountMenuAction && showInvite;
   const [internalOpen, setInternalOpen] = useState(false);
-  const { isMobile, setSidebarOpen, collapsed, peeking } = useSidebar();
-  const rail = collapsed && !peeking && !forceExpanded;
+  const { isMobile, setSidebarOpen } = useSidebar();
   const open = controlledOpen ?? internalOpen;
   const stagingCommit = useStagingCommit(open);
   const setOpen = onOpenChange ?? setInternalOpen;
@@ -157,9 +165,9 @@ export function SidebarAccountMenu({
 
   const signOutMutation = useSignOut({ onSignedOut: closeNavigationChrome });
 
-  const displayName = session?.user.name?.trim() || "Board";
+  const displayName = session?.user.name?.trim() || "User";
   const secondaryLabel =
-    session?.user.email?.trim() || (deploymentMode === "authenticated" ? "Signed in" : "Local workspace board");
+    session?.user.email?.trim() || (deploymentMode === "authenticated" ? "Signed in" : "Local workspace");
   const initials = deriveInitials(displayName);
   const profileHref = userProfilePath(session?.user);
 
@@ -174,14 +182,14 @@ export function SidebarAccountMenu({
 
   return (
     <div data-sidebar-account="" className="bg-border/50 px-3 py-2 dark:bg-muted">
-      <div className={cn("flex items-center gap-0.5", !rail && "px-2")}>
+      <div className="flex items-center gap-0.5 px-2">
         <Popover open={open} onOpenChange={setOpen}>
           <PopoverTrigger asChild>
             <button
               type="button"
               className={cn(
                 "flex min-w-0 items-center gap-2.5 rounded-lg text-left text-(length:--text-compact) font-medium text-foreground/80 transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
-                rail ? "w-full px-3 py-2" : "flex-1 px-2 py-1.5",
+                "flex-1 px-2 py-1.5",
               )}
               aria-label="Open account menu"
             >
@@ -189,7 +197,7 @@ export function SidebarAccountMenu({
                 {session?.user.image ? <AvatarImage src={session.user.image} alt={displayName} /> : null}
                 <AvatarFallback>{initials}</AvatarFallback>
               </Avatar>
-              <TruncatedText className={cn("min-w-0 flex-1 truncate", rail && SIDEBAR_RAIL_HIDDEN_LABEL)}>{displayName}</TruncatedText>
+              <TruncatedText className="min-w-0 flex-1 truncate">{displayName}</TruncatedText>
             </button>
           </PopoverTrigger>
           <FlyoutContent
@@ -241,12 +249,38 @@ export function SidebarAccountMenu({
                 href="/company/settings"
                 onClick={closeNavigationChrome}
               />
-              {showInvite && inviteHref ? (
+              {hasPluginAccountMenuAction &&
+                accountMenuActionSlots.map((slot, index) => (
+                  <PluginSlotMount
+                    key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
+                    slot={slot}
+                    context={{
+                      companyId: selectedCompanyId,
+                      companyPrefix: selectedCompany?.issuePrefix ?? null,
+                    }}
+                    componentProps={{
+                      sidebarAccountMenuAction: {
+                        variant: "compact",
+                        onNavigate: closeNavigationChrome,
+                      },
+                    }}
+                    fallback={
+                      index === 0 && showInvite && inviteHref ? (
+                        <MenuAction
+                          label="Invite"
+                          icon={UserPlus}
+                          href={inviteHref}
+                          onClick={closeNavigationChrome}
+                        />
+                      ) : null
+                    }
+                  />
+                ))}
+              {showStandaloneInvite && inviteHref ? (
                 <MenuAction
                   label="Invite"
                   icon={UserPlus}
                   href={inviteHref}
-                  topLevel={isCloud}
                   onClick={closeNavigationChrome}
                 />
               ) : null}
@@ -280,7 +314,22 @@ export function SidebarAccountMenu({
             </FlyoutOptions>
           </FlyoutContent>
         </Popover>
-        {!rail && !isCloud ? (
+        {hasPluginFooterAction
+          ? footerActionSlots.map((slot) => (
+            <PluginSlotMount
+              key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
+              slot={slot}
+              context={{
+                companyId: selectedCompanyId,
+                companyPrefix: selectedCompany?.issuePrefix ?? null,
+              }}
+              componentProps={{
+                sidebarFooterAction: { variant: "sidebar" },
+              }}
+            />
+          ))
+          : null}
+        {!isCloud ? (
           <Tooltip>
             <TooltipTrigger asChild>
               <a

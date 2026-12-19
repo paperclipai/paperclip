@@ -41,6 +41,7 @@ import { projectTaskInterruption } from "../../../services/task-interruption-pre
 import { reserveRunBudget } from "../../../services/budget-reservations.js";
 import { budgetService, flushBudgetEvaluationWork, recheckAdmittedRunBudgetReadOnly } from "../../../services/budgets.js";
 import { costService } from "../../../services/costs.js";
+import { refreshIssueContinuationSummary } from "../../../services/issue-continuation-summary.js";
 
 // Proves the DB-to-facts mapping this adapter owns for each state the two
 // run-dispatch gates decide on. `application/use-cases.test.ts` and
@@ -358,7 +359,8 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, competingId)))[0]?.status).toBe("running");
   });
 
-  it.each(["native_safe_replacement", "native_provider_overloaded", "interrupted_preparation"])("does not dispatch %s when the task becomes blocked after scheduling", async retryReason => {
+  it.each(["native_safe_replacement", "native_provider_overloaded", "native_environment_blocker", "native_agent_blocker_continuation",
+    "interrupted_preparation"])("does not dispatch %s when the task becomes blocked after scheduling", async retryReason => {
     const { companyId, agentId } = await seedCompanyAndAgent();
     const issueId = randomUUID();
     await seedIssue({ companyId, issueId, assigneeAgentId: agentId, status: "in_progress" });
@@ -979,6 +981,43 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
     expect(dispatch).not.toHaveBeenCalled();
   });
 
+  // Staging run e892cf75: a governed wait was saved, shutdown confirmation of the
+  // retained execution was still pending, and the coordinator scheduled the
+  // same run to settle it. Its own recovery action then cancelled that resume.
+  it.each(["own-resume", "other-run", "no-resume-policy"] as const)(
+    "lets a saved governed wait settle on its own same-run resume (%s)", async mode => {
+      const f = await seedRecoveryAdmission();
+      const context = { issueId: f.issueId, mutation: "interaction", wakeReason: "issue_commented",
+        interactionId: randomUUID(), interactionKind: "ask_user_questions", interactionStatus: "answered" };
+      await db.update(heartbeatRuns).set({ contextSnapshot: context }).where(eq(heartbeatRuns.id, f.runId));
+      await db.update(nativeRunFinalizations).set({ phase: "retryable_failure", attempt: 1,
+        failureCode: "native_governed_wait_settlement_pending" }).where(eq(nativeRunFinalizations.runId, f.runId));
+      const resumedRunId = mode === "other-run" ? randomUUID() : f.runId;
+      await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId,
+        kind: "active_run_watchdog", ownerType: "agent", ownerAgentId: f.agentId, returnOwnerAgentId: f.agentId,
+        cause: "native_governed_wait_settlement_pending", fingerprint: `governed-wait:${f.runId}`,
+        evidence: { runId: resumedRunId, sourceFailureCode: "native_governed_wait_settlement_pending",
+          recoveryMode: "exact_checkpoint_resume", coordinatorAttempt: 1, providerSessionEstablished: true },
+        nextAction: "Resume the exact persisted native session on the same heartbeat run.",
+        wakePolicy: mode === "no-resume-policy" ? null
+          : { kind: "resume_native_run", runId: resumedRunId, notBefore: new Date().toISOString() },
+        maxAttempts: 3, attemptCount: 1 });
+      const dispatch = vi.fn(async () => "settled the saved governed wait");
+      const gate = await createPostgresRunDispatchAdapter(db).dispatchResolvedInteractionIfCurrent({ companyId: f.companyId,
+        runId: f.runId, reservationId: f.reservation.id, recoveryLeaseOwner: f.owner, expectedStatus: "running",
+        enforceContinuationOwnership: true, now: new Date(), dispatch });
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      if (mode === "own-resume") {
+        expect({ dispatched: gate.dispatched, status: run!.status, errorCode: run!.errorCode })
+          .toEqual({ dispatched: true, status: "running", errorCode: null });
+        if (gate.dispatched) expect(await gate.resultPromise).toBe("settled the saved governed wait");
+      } else {
+        // Any other reconciliation hold on the task still stops this run.
+        expect(gate).toMatchObject({ dispatched: false, cancellation: { outcome: "cancelled", errorCode: "execution_reconciliation_required" } });
+        expect(dispatch).not.toHaveBeenCalled();
+      }
+    });
+
   it("rechecks recovery lease expiry after waiting for the issue lock", async () => {
     const f = await seedRecoveryAdmission();
     const expiresAt = new Date(Date.now() + 1_000);
@@ -1180,6 +1219,66 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
         allowed: false,
         errorCode: "issue_review_participant_changed",
       });
+
+      const reviewerRunId = await seedRun({ companyId, agentId: reviewerAgentId, contextSnapshot: { issueId } });
+      expect(
+        await adapter.evaluateScheduledRetryGate({
+          runId: reviewerRunId,
+          companyId,
+          retryReasonOverride: "other",
+          now,
+        }),
+      ).toEqual({ allowed: true });
+    });
+
+    it("ignores a retained review participant on scheduled retry when execution state is not pending", async () => {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const reviewerAgentId = randomUUID();
+      await seedAgent({ id: reviewerAgentId, companyId, name: "ReviewerAgent", role: "qa" });
+      const issueId = randomUUID();
+      await seedIssue({
+        companyId,
+        issueId,
+        status: "in_review",
+        assigneeAgentId: agentId,
+        executionState: {
+          status: "changes_requested",
+          currentStageId: randomUUID(),
+          currentStageIndex: 0,
+          currentStageType: "review",
+          currentParticipant: { type: "agent", agentId: reviewerAgentId, userId: null },
+          returnAssignee: { type: "agent", agentId, userId: null },
+          reviewRequest: null,
+          completedStageIds: [],
+          lastDecisionId: null,
+          lastDecisionOutcome: "changes_requested",
+        },
+      });
+
+      const adapter = createPostgresRunDispatchAdapter(db);
+      const now = new Date();
+      const assigneeRunId = await seedRun({ companyId, agentId, contextSnapshot: { issueId } });
+      expect(
+        await adapter.evaluateScheduledRetryGate({
+          runId: assigneeRunId,
+          companyId,
+          retryReasonOverride: "other",
+          now,
+        }),
+      ).toEqual({ allowed: true });
+
+      const reviewerRunId = await seedRun({ companyId, agentId: reviewerAgentId, contextSnapshot: { issueId } });
+      expect(
+        await adapter.evaluateScheduledRetryGate({
+          runId: reviewerRunId,
+          companyId,
+          retryReasonOverride: "other",
+          now,
+        }),
+      ).toMatchObject({
+        allowed: false,
+        errorCode: "issue_reassigned",
+      });
     });
 
     it("maps a terminal issue status into a blocked scheduled-retry gate decision", async () => {
@@ -1205,6 +1304,133 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
   });
 
   describe("cancelStaleQueuedRun", () => {
+    it("withholds a never-started assignment run once its task moves to backlog", async () => {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const issueId = randomUUID();
+      await seedIssue({ companyId, issueId, assigneeAgentId: agentId, status: "todo" });
+      const runId = await seedRun({ companyId, agentId, contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_assigned", source: "assignment" } });
+      await db.update(issues).set({ status: "backlog" }).where(eq(issues.id, issueId));
+      const adapter = createPostgresRunDispatchAdapter(db);
+
+      expect(await adapter.cancelStaleQueuedRun({ companyId, runId, expectedStatus: "queued", now: new Date() }))
+        .toMatchObject({ outcome: "cancelled", errorCode: "issue_in_backlog" });
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(run).toMatchObject({ status: "cancelled", errorCode: "issue_in_backlog", startedAt: null });
+      expect(run!.error).toContain("backlog");
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status).toBe("backlog");
+    });
+
+    it("still starts a comment wake on a backlog task", async () => {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const issueId = randomUUID();
+      await seedIssue({ companyId, issueId, assigneeAgentId: agentId, status: "backlog" });
+      const runId = await seedRun({ companyId, agentId, contextSnapshot: { issueId, wakeReason: "issue_commented", wakeCommentId: randomUUID() } });
+      const adapter = createPostgresRunDispatchAdapter(db);
+
+      expect(await adapter.cancelStaleQueuedRun({ companyId, runId, expectedStatus: "queued", now: new Date() }))
+        .toMatchObject({ outcome: "not_stale" });
+    });
+
+    it("gates queued runs on review participant only while execution state is pending", async () => {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const reviewerAgentId = randomUUID();
+      await seedAgent({ id: reviewerAgentId, companyId, name: "ReviewerAgent", role: "qa" });
+      const stageId = randomUUID();
+      const baseState = {
+        currentStageId: stageId,
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: reviewerAgentId, userId: null },
+        returnAssignee: { type: "agent", agentId, userId: null },
+        reviewRequest: null,
+        completedStageIds: [],
+        lastDecisionId: null,
+      };
+      const changesRequestedIssueId = randomUUID();
+      await seedIssue({
+        companyId,
+        issueId: changesRequestedIssueId,
+        status: "in_review",
+        assigneeAgentId: agentId,
+        executionState: {
+          ...baseState,
+          status: "changes_requested",
+          lastDecisionOutcome: "changes_requested",
+        },
+      });
+      const pendingIssueId = randomUUID();
+      await seedIssue({
+        companyId,
+        issueId: pendingIssueId,
+        status: "in_review",
+        assigneeAgentId: agentId,
+        executionState: {
+          ...baseState,
+          status: "pending",
+          lastDecisionOutcome: null,
+        },
+      });
+
+      const adapter = createPostgresRunDispatchAdapter(db);
+      const now = new Date();
+
+      const assigneeChangesRequestedRunId = await seedRun({
+        companyId,
+        agentId,
+        contextSnapshot: { issueId: changesRequestedIssueId },
+      });
+      expect(
+        await adapter.cancelStaleQueuedRun({
+          companyId,
+          runId: assigneeChangesRequestedRunId,
+          expectedStatus: "queued",
+          now,
+        }),
+      ).toMatchObject({ outcome: "not_stale" });
+
+      const reviewerChangesRequestedRunId = await seedRun({
+        companyId,
+        agentId: reviewerAgentId,
+        contextSnapshot: { issueId: changesRequestedIssueId },
+      });
+      expect(
+        await adapter.cancelStaleQueuedRun({
+          companyId,
+          runId: reviewerChangesRequestedRunId,
+          expectedStatus: "queued",
+          now,
+        }),
+      ).toMatchObject({ outcome: "cancelled", errorCode: "issue_assignee_changed" });
+
+      const assigneePendingRunId = await seedRun({
+        companyId,
+        agentId,
+        contextSnapshot: { issueId: pendingIssueId },
+      });
+      expect(
+        await adapter.cancelStaleQueuedRun({
+          companyId,
+          runId: assigneePendingRunId,
+          expectedStatus: "queued",
+          now,
+        }),
+      ).toMatchObject({ outcome: "cancelled", errorCode: "issue_review_participant_changed" });
+
+      const reviewerPendingRunId = await seedRun({
+        companyId,
+        agentId: reviewerAgentId,
+        contextSnapshot: { issueId: pendingIssueId },
+      });
+      expect(
+        await adapter.cancelStaleQueuedRun({
+          companyId,
+          runId: reviewerPendingRunId,
+          expectedStatus: "queued",
+          now,
+        }),
+      ).toMatchObject({ outcome: "not_stale" });
+    });
+
     it.each([
       { label: "chat source", source: "chat:slack", expected: "chat:slack" },
       {
@@ -1374,6 +1600,40 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
         outcome: "cancelled",
         errorCode: "issue_continuation_waiting_on_review",
       });
+    });
+
+    it("keeps a continuation queued after the summary was refreshed for an issue back in progress", async () => {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const issueId = randomUUID();
+      await seedIssue({ companyId, issueId, status: "in_review", assigneeAgentId: agentId });
+      const agent = { id: agentId, name: "Agent", adapterType: "claude_local" };
+
+      const finishRun = async () => {
+        const id = await seedRun({ companyId, agentId, contextSnapshot: { issueId } });
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, id));
+        return { id, status: "succeeded", error: null };
+      };
+      await refreshIssueContinuationSummary({ db, issueId, agent, run: await finishRun() });
+      await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
+      await refreshIssueContinuationSummary({ db, issueId, agent, run: await finishRun() });
+
+      const runId = await seedRun({
+        companyId,
+        agentId,
+        contextSnapshot: {
+          issueId,
+          wakeReason: "issue_continuation_needed",
+          retryReason: "issue_continuation_needed",
+        },
+      });
+      const result = await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({
+        runId,
+        companyId,
+        expectedStatus: "queued",
+        now: new Date(),
+      });
+
+      expect(result).toMatchObject({ outcome: "not_stale" });
     });
   });
 

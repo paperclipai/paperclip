@@ -4,7 +4,8 @@ import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { activityLog, agents, authUsers, companyMemberships, companySkillRepositorySnapshots, principalPermissionGrants, environments, environmentLeases, companies, completionContracts, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, executionWorkspaces, heartbeatRuns, issues, nativeRunFinalizations, workspaceOperations, type Db } from "@paperclipai/db";
+import { activityLog, agents, authUsers, companyMemberships, companySkillRepositorySnapshots, principalPermissionGrants, environments, environmentLeases, companies, completionContracts, costEvents, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, executionWorkspaces, heartbeatRuns, issues, nativeRunFinalizations, workspaceOperations, type Db } from "@paperclipai/db";
+import { accountRunCost } from "../run-cost-accounting.js";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -24,7 +25,13 @@ import { prepareNativeWorkspaceSync } from "../native-runtime/native-workspace-s
 import { resolveHeartbeatNativeRuntimeMode } from "../native-runtime/runtime-mode.js";
 import { claimNativeRestartRecoveries } from "../native-runtime/native-restart-recovery.js";
 import { buildNativeModelEnvelope, canonicalNativeRuntimeContextDigest } from "../../vendor/paperclip-runner/index.js";
+import * as runner from "../../vendor/paperclip-runner/index.js";
+import { PaperclipRunnerToolAuthority } from "../native-runtime/paperclip-runner-tool-authority.js";
+import { buildNativeExecutionWithCheckpoint, nativeToolContractFingerprintForTarget } from "../native-runtime/native-session-resume.js";
+import { nativeControllerMigrationDescriptor } from "../native-runtime/native-session-executor.js";
 import { prepareAndSelectHeartbeatRuntime, selectHeartbeatRuntime, type HeartbeatRuntimeSelectionInput } from "./runtime-selection.js";
+import { ConfigurationIncompleteFailure } from "./run-preparation.js";
+import { resolveRunnerEnvironmentForRun, resolveWarmRunnerIdleTimeoutMsForRun } from "../runner-environment-lifecycle.js";
 import { reserveRunBudget } from "../budget-reservations.js";
 import { legacyControllerClaim } from "../legacy-controller-lease.js";
 import { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
@@ -80,7 +87,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
       run, agent,
       nativeRuntimeResolution: resolveHeartbeatNativeRuntimeMode({ persisted: run, enabled: true, runtimeConfig: {}, adapterConfig: agent.adapterConfig, agent, issue, target: null, workspaceId: null }),
       task: { issueRef: issue, issueContext: null, context: { paperclipTaskMarkdown: "Complete this task" }, executionContinuation: null, safeWakeComments: [], safeWakeCommentContext: null, paperclipWakePayload: null, acceptedPlanContinuationWake: false },
-      session: { persistedNativeExecutionInput: null, persistedRunnerProfile: {}, taskSessionCredentialCompatible: true, taskSessionDecodedParams: null, taskSessionForRun: null, isFailedChatRunRetry: false, getFreshSessionHandoff: vi.fn(async () => "Earlier context") },
+      session: { persistedNativeExecutionInput: null, persistedRunnerProfile: {}, taskResumeSessionId: null, isFailedChatRunRetry: false, getFreshSessionHandoff: vi.fn(async () => "Earlier context") },
       workspace: { persistedExecutionWorkspace: null, executionWorkspace: { cwd: "/tmp/paperclip-runtime-selection", repoUrl: null, repoRef: null, branchName: null }, executionTarget: null, isDotRun: false, projectRepositoryPaths: [],
         activeEnvironmentLease: { lease: { id: randomUUID(), companyId: company.id, environmentId: null, executionWorkspaceId: null, issueId: issue.id, heartbeatRunId: run.id, status: "active", leasePolicy: "ephemeral", provider: null, providerLeaseId: null, acquiredAt: now, lastUsedAt: now, expiresAt: null, releasedAt: null, failureReason: null, cleanupStatus: null, metadata: null, createdAt: now, updatedAt: now } },
       },
@@ -94,6 +101,91 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
   const read = (id: string) => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)).then(rows => rows[0]!);
   const coordinators = (id: string) => db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, id));
   const sandbox = { kind: "remote" as const, transport: "sandbox" as const, remoteCwd: "/workspace", reusableLeaseConfigured: false };
+
+  it.each(["uninspected", "confirmed", "replaced"])("selects an independent native session after %s disk-only recovery", async placement => {
+    const { input, run, issue } = await fixture();
+    const priorSession = randomUUID();
+    const lease = input.workspace.activeEnvironmentLease!.lease;
+    const description = { kind: "description" as const, taskId: randomUUID(), runner: { version: "test", digest: `sha256:${"a".repeat(64)}` } };
+    const previousDescription = placement === "replaced" ? { ...description, taskId: randomUUID() } : description;
+    const pending = { ...lease, providerLeaseId: description.taskId, metadata: { portableTaskPreviousLeaseId: randomUUID(),
+      portableTaskPredecessor: { operation: { identity: { normalizedSessionId: priorSession } } },
+    } };
+    const ready = { ...pending.metadata, portableTaskOwnershipReady: true, portableTaskCheckpointUnavailable: true };
+    await db.insert(environmentLeases).values(placement === "confirmed" ? { ...pending, metadata: ready } : pending);
+    input.workspace.activeEnvironmentLease!.lease = pending;
+    if (placement !== "uninspected") input.workspace.activeEnvironmentLease!.pluginTaskDescription = previousDescription;
+    const taskRpc = vi.fn(async ({ kind }: { kind: string }) => {
+      expect(kind).toBe("describe");
+      await db.update(environmentLeases).set({
+        metadata: ready,
+      }).where(eq(environmentLeases.id, lease.id));
+      return description;
+    });
+    input.workspace.executionTarget = { ...sandbox, leaseId: lease.id, runnerTask: taskRpc,
+      reusableLeaseConfigured: true, effectiveCapabilities: { reusableLeases: true },
+      runnerLifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 } } as never;
+    input.session.taskResumeSessionId = priorSession;
+    const network = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Cloud is unavailable"));
+    try {
+      const selected = await selectHeartbeatRuntime(db, input);
+      expect(selected.selected).toBe(true);
+      if (!selected.selected || !selected.nativeExecution) throw new Error("Expected native selection");
+      const saved = await read(run.id);
+      expect(saved.nativeSessionId).toBeTruthy();
+      expect(saved.nativeSessionId).not.toBe(priorSession);
+      expect(await selected.getNativeFreshSessionHandoff?.()).toBe("Earlier context");
+      expect((await db.select().from(issues).where(eq(issues.id, issue.id)))[0]).toEqual(issue);
+      expect(selected.pluginTaskDescription).toEqual(description);
+      expect(taskRpc).toHaveBeenCalledTimes(placement === "confirmed" ? 0 : 1);
+      expect(network).not.toHaveBeenCalled();
+
+      // A lost reply after committing selection must allow the same replacement run to retry.
+      input.run = saved;
+      input.session.persistedRunnerProfile = saved.runnerProfileJson ?? {};
+      input.session.persistedNativeExecutionInput = selected.nativeExecution;
+      await expect(selectHeartbeatRuntime(db, input)).resolves.toMatchObject({
+        selected: true, nativeExecution: selected.nativeExecution,
+      });
+      input.run = { ...saved, nativeSessionId: priorSession };
+      await expect(selectHeartbeatRuntime(db, input)).rejects.toThrow("native_portable_reseed_session_already_attached");
+    } finally {
+      network.mockRestore();
+    }
+  });
+
+  it.each([
+    ["standard", "isolated_workspace", "git_worktree", "plugin", "create", "switch or rename"],
+    ["standard", "isolated_workspace", "git_worktree", "plugin", "existing", "assigned branch"],
+    ["standard", "isolated_workspace", "git_worktree", "local_fs", null, "assigned branch"],
+    ["standard", "shared_workspace", "git_worktree", "plugin", "create", null],
+    ["standard", "isolated_workspace", "project_primary", "plugin", "create", null],
+    ["ask", "isolated_workspace", "git_worktree", "plugin", "create", null],
+    ["planning", "isolated_workspace", "git_worktree", "plugin", "create", null],
+  ] as const)("renders workspace guidance for %s %s %s (%s, %s)", async (workMode, mode, strategyType, providerType, branchMode, expected) => {
+    const { input, issue, agent } = await fixture();
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId: agent.companyId, sourceIssueId: issue.id, name: "Task workspace",
+      mode, strategyType, providerType, branchName: "task-branch",
+      metadata: branchMode ? { workspaceProviderBranchMode: branchMode } : null,
+    }).returning();
+    input.workspace.persistedExecutionWorkspace = workspace!;
+    input.workspace.executionWorkspace.branchName = "task-branch";
+    input.task.issueRef = { ...issue, workMode };
+    input.task.context.paperclipTaskMarkdown = "Fix the failing test.";
+    const selected = await selectHeartbeatRuntime(db, input);
+    if (!selected.selected || !selected.nativeExecution) throw new Error("Expected native selection");
+    const { prompt } = buildNativeModelEnvelope(selected.nativeExecution).task;
+    expect(prompt).toContain("Fix the failing test.");
+    if (expected === null) {
+      expect(prompt).not.toContain("## Task workspace");
+    } else {
+      expect(prompt).toContain("isolated Git worktree");
+      expect(prompt).toContain("another worktree or clone");
+      expect(prompt).toContain(expected);
+      if (expected === "assigned branch") expect(prompt).not.toContain("switch or rename");
+    }
+  });
 
   it("rejects invalid local Runner configuration before native authority and retains the preparation owner", async () => {
     const f = await fixture();
@@ -125,6 +217,43 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect((await selectHeartbeatRuntime(db, f.input)).selected).toBe(true);
     expect((await read(f.run.id)).runtimeMode).toBe("native");
     expect(await coordinators(f.run.id)).toHaveLength(1);
+  });
+
+  it.each(["isolated", "preconfigured"] as const)("pins the prepared %s home mode into fresh native selection and recovery", async homeMode => {
+    const f = await fixture();
+    f.agent.adapterConfig = { ...f.agent.adapterConfig, homeMode: homeMode === "isolated" ? "preconfigured" : "isolated" };
+    f.input.config.runtimeConfig.homeMode = homeMode;
+    const selected = await selectHeartbeatRuntime(db, f.input);
+    if (!selected.selected || !selected.nativeExecution) throw new Error("Expected native selection");
+    expect("homeMode" in selected.nativeExecution ? selected.nativeExecution.homeMode : "isolated").toBe(homeMode);
+    const saved = await read(f.run.id);
+    f.input.run = saved;
+    f.input.session.persistedRunnerProfile = saved.runnerProfileJson ?? {};
+    f.input.session.persistedNativeExecutionInput = selected.nativeExecution;
+    f.input.config.runtimeConfig.homeMode = homeMode === "isolated" ? "preconfigured" : "isolated";
+    expect(await selectHeartbeatRuntime(db, f.input)).toMatchObject({ selected: true, nativeExecution: selected.nativeExecution });
+    expect((await read(f.run.id)).runnerProfileJson).toEqual(saved.runnerProfileJson);
+  });
+
+  it.each([
+    { provider: "opencode", model: "openai/gpt-5" },
+    { provider: "acpx", acpxAgent: "copilot", model: "gpt-5.6-luna" },
+    { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6", acpxPermissionMode: "approve-reads" },
+  ])("retains supported isolated native selection for SSH host auth: $provider $acpxAgent", async adapterConfig => {
+    const f = await fixture();
+    f.input.agent = { ...f.agent, adapterConfig };
+    await db.update(agents).set({ adapterConfig }).where(eq(agents.id, f.agent.id));
+    f.input.workspace.executionTarget = { kind: "remote", transport: "ssh", remoteCwd: "/workspace", spec: {
+      host: "fixture.invalid", port: 22, username: "fixture", remoteWorkspacePath: "/workspace", remoteCwd: "/workspace",
+      useHostAuth: true, privateKey: null, knownHosts: null, strictHostKeyChecking: true,
+    } };
+    f.input.nativeRuntimeResolution = resolveHeartbeatNativeRuntimeMode({ persisted: f.run, enabled: true, runtimeConfig: {},
+      adapterConfig, agent: f.input.agent, issue: f.issue, target: f.input.workspace.executionTarget, workspaceId: null });
+    f.input.config.runtimeConfig.homeMode = "preconfigured";
+    const selected = await selectHeartbeatRuntime(db, f.input);
+    if (!selected.selected || !selected.nativeExecution) throw new Error("Expected native selection");
+    expect("homeMode" in selected.nativeExecution ? selected.nativeExecution.homeMode : "isolated").toBe("isolated");
+    expect(selected.nativeExecution.provider.kind).toBe(adapterConfig.provider === "acpx" ? "acpx" : "opencode");
   });
 
   it("preserves immutable native recovery when current local Runner configuration is invalid", async () => {
@@ -257,9 +386,43 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
       measure: async (phase, work) => { phases.push(phase); return work(); },
       prepareInstructions: async () => { throw initiating; },
     })).rejects.toBe(initiating);
-    expect(phases).toEqual(["instructions"]);
+    expect(phases).toEqual(["instructions", "runtime_selection"]);
     expect(await coordinators(run.id)).toEqual([]);
+    expect(await db.select().from(completionContracts).where(eq(completionContracts.companyId, run.companyId))).toEqual([]);
     expect(buildNativeRuntimeContext).not.toHaveBeenCalled();
+  });
+
+  it("passes asynchronously prepared runtimeConfig and instructionCopy into buildNativeRuntimeContext after overlap resolves", async () => {
+    const { input } = await fixture();
+    let releaseInstructions!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseInstructions = resolve; });
+    const preparedCopy = {
+      executionRoot: "/tmp/prepared-instructions",
+      entryFile: "AGENTS.md",
+      kind: "agent_files" as const,
+    };
+    const pending = prepareAndSelectHeartbeatRuntime(db, input, {
+      measure: async (_phase, work) => work(),
+      prepareInstructions: async () => {
+        await gate;
+        return {
+          runtimeConfig: { instructionsFilePath: "/tmp/prepared-instructions/AGENTS.md" },
+          instructionCopy: preparedCopy as never,
+        };
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(buildNativeRuntimeContext).not.toHaveBeenCalled();
+    releaseInstructions();
+    const selected = await pending;
+    expect(selected.selected).toBe(true);
+    expect(buildNativeRuntimeContext).toHaveBeenCalledWith(expect.objectContaining({
+      runtimeConfig: expect.objectContaining({ instructionsFilePath: "/tmp/prepared-instructions/AGENTS.md" }),
+      instructionWorkingCopy: expect.objectContaining({
+        rootPath: "/tmp/prepared-instructions",
+        entryPath: "AGENTS.md",
+      }),
+    }));
   });
 
   it.each([false, true])("checkpoints the real instruction copy under the selected agent-default warm policy (changed: %s)", async changed => {
@@ -329,6 +492,53 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
       payload: expect.objectContaining({ state: changed ? "saved" : "unchanged", contract: "agent_files", errorCode: null }) }));
     if (changed) expect(await readFile(join(canonical, "memory.txt"), "utf8")).toBe("Synthetic changed memory.\n");
   }, 45_000);
+
+  it.each([true, false])("records which earlier run a follow-up's process identity came from (prior identity: %s)", async priorIdentity => {
+    const { input, run, agent, issue } = await fixture();
+    const sessionId = randomUUID();
+    const prior = await selectHeartbeatRuntime(db, input);
+    if (!prior.selected || !prior.nativeExecution) throw new Error("Expected prior native selection");
+    const priorInput = { ...prior.nativeExecution, session: { ...prior.nativeExecution.session, normalizedSessionId: sessionId } };
+    const priorProfile = (await read(run.id)).runnerProfileJson;
+    const processStartedAt = new Date(Date.now() - 60_000);
+    await db.update(heartbeatRuns).set({ status: "succeeded", nativeSessionId: sessionId,
+      ...(priorIdentity ? { processPid: 11_356, processGroupId: 11_356, processStartedAt } : {}),
+      runnerProfileJson: { ...priorProfile, nativeExecutionInput: priorInput, sessionCheckpoint: {
+        backendKind: "runner", driverKind: "codex_app_server", sessionId: "retained-provider-thread",
+        providerSessionId: "retained-provider-thread", identity: { ...priorInput.binding, sessionId },
+      } },
+    }).where(eq(heartbeatRuns.id, run.id));
+    const [nextRun] = await db.insert(heartbeatRuns).values({ companyId: agent.companyId, agentId: agent.id,
+      issueId: issue.id, scopeKind: "issue", status: "running", nativeSessionId: sessionId,
+      createdAt: new Date(run.createdAt.getTime() + 1000),
+    }).returning();
+    input.run = nextRun!;
+    const selected = await selectHeartbeatRuntime(db, input);
+    if (!selected.selected) throw new Error("Expected follow-up native selection");
+    const saved = await read(nextRun!.id);
+    if (priorIdentity) {
+      expect(saved).toMatchObject({ processPid: 11_356, processGroupId: 11_356 });
+      expect(saved.runnerProfileJson?.inheritedProcessIdentityRunId).toBe(run.id);
+      // Settled-process cleanup clears the predecessor before the follow-up's
+      // accounting runs; the follow-up was refused before it launched.
+      await db.update(heartbeatRuns).set({ processPid: null, processGroupId: null, processStartedAt: null })
+        .where(eq(heartbeatRuns.id, run.id));
+      const sourceId = randomUUID();
+      await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(), costAccountingPending: true,
+        errorCode: "native_session_cleanup_quarantined",
+        usageJson: { accountingReceiptSourceId: sourceId, accountingReceiptSequence: 0, accountingReceiptReady: false,
+          accountingReceiptUnavailable: true, accountingReceiptSourceFences: {},
+          ledgerScope: { issueId: issue.id, projectId: null, billingCode: null } } })
+        .where(eq(heartbeatRuns.id, nextRun!.id));
+      await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: "native_session_cleanup_quarantined" })
+        .where(eq(nativeRunFinalizations.runId, nextRun!.id));
+      expect(await accountRunCost(db, nextRun!.id)).toBe(true);
+      expect(await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, nextRun!.id))).toEqual([]);
+    } else {
+      expect(saved.processPid).toBeNull();
+      expect(saved.runnerProfileJson?.inheritedProcessIdentityRunId).toBeUndefined();
+    }
+  });
 
   it.each(["matching", "different-session", "absent"])("persists the migrated logical cwd only for the receipt's exact session: %s", async receipt => {
     const sameSession = receipt === "matching";
@@ -574,10 +784,14 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
   });
 
   it("restores the immutable admitted input and saved checkpoint when newer context arrives", async () => {
+    using discovery = vi.spyOn(runner, "describeRunnerdNativeSessionBackend");
     const { input, run } = await fixture();
     const selected = await selectHeartbeatRuntime(db, input);
     if (!selected.selected || !selected.nativeExecution) throw new Error("Expected native selection");
+    expect(selected.toolRefreshOnResume).toBe(true);
+    expect(discovery).toHaveBeenCalledTimes(1);
     const saved = await read(run.id);
+    expect(saved.runnerProfileJson?.nativeToolRefreshOnResume).toBe(true);
     const profile = { ...saved.runnerProfileJson, sessionCheckpoint: { retained: "checkpoint" } };
     await db.update(heartbeatRuns).set({ runnerProfileJson: profile }).where(eq(heartbeatRuns.id, run.id));
     input.run = await read(run.id);
@@ -587,11 +801,13 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     input.task.safeWakeComments = [{ id: randomUUID(), body: "New direction belongs to a separate wake" }];
     vi.mocked(buildNativeRuntimeContext).mockClear();
     const resumed = await selectHeartbeatRuntime(db, input);
-    expect(resumed).toMatchObject({ selected: true, nativeExecution: selected.nativeExecution, nativeRunnerInstanceId: selected.nativeRunnerInstanceId });
+    expect(resumed).toMatchObject({ selected: true, nativeExecution: selected.nativeExecution, nativeRunnerInstanceId: selected.nativeRunnerInstanceId,
+      toolRefreshOnResume: true });
     expect((await read(run.id)).runnerProfileJson).toMatchObject(profile);
     expect(await db.select().from(completionContracts)).toHaveLength(1);
     expect(await coordinators(run.id)).toHaveLength(1);
     expect(buildNativeRuntimeContext).not.toHaveBeenCalled();
+    expect(discovery).toHaveBeenCalledTimes(1);
   });
 
   it("rejects an admitted input bound to another run without replacing the saved runtime", async () => {
@@ -624,6 +840,41 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     input.config.runtimeSkillEntries = [];
     await expect(selectHeartbeatRuntime(db, input)).rejects.toThrow("Project skill access changed");
     expect((await read(run.id)).runnerProfileJson).toEqual(saved.runnerProfileJson);
+    expect((await read(run.id)).contextSnapshot?.skillVersions).toEqual({ [key]: versionId });
+  });
+
+  it.each(["missing", "available"] as const)("distinguishes an unprepared permitted skill from revoked access on resume (%s)", async sourceStatus => {
+    const { input, run } = await fixture();
+    const key = "company/test/project-skill", versionId = randomUUID();
+    await db.update(heartbeatRuns).set({ contextSnapshot: { skillVersions: { [key]: versionId } } }).where(eq(heartbeatRuns.id, run.id));
+    input.run = await read(run.id);
+    vi.mocked(buildNativeRuntimeContext).mockImplementationOnce(async () => {
+      const context = nativeRuntimeContextFixture();
+      context.instructions.bundle.rootPath = instructionRoot;
+      context.skills = [{ key, runtimeName: "project-skill", versionId, bundle: { ...context.instructions.bundle } }];
+      return { ...context, aggregateDigest: canonicalNativeRuntimeContextDigest(context) };
+    });
+    const selected = await selectHeartbeatRuntime(db, input);
+    if (!selected.selected || !selected.nativeExecution) throw new Error("Expected native selection");
+    const saved = await read(run.id);
+    input.run = saved;
+    input.session.persistedNativeExecutionInput = selected.nativeExecution;
+    input.session.persistedRunnerProfile = saved.runnerProfileJson ?? {};
+    const detail = "Failed to materialize the selected skill version: synthetic storage read timed out";
+    input.config.runtimeSkillEntries = [{ key, runtimeName: "project-skill", versionId, source: "/unavailable/project-skill", sourceStatus,
+      missingDetail: sourceStatus === "missing" ? detail : null }];
+    const resuming = selectHeartbeatRuntime(db, input);
+    if (sourceStatus === "missing") {
+      const error = await resuming.then(() => null, (failure: unknown) => failure);
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(ConfigurationIncompleteFailure);
+      expect((error as Error).message).not.toContain("access changed");
+      expect((error as Error).message).toContain(key);
+      expect((error as Error).message).toContain(detail);
+      expect((await read(run.id)).runnerProfileJson).toEqual(saved.runnerProfileJson);
+    } else {
+      expect(await resuming).toMatchObject({ selected: true, nativeExecution: selected.nativeExecution });
+    }
     expect((await read(run.id)).contextSnapshot?.skillVersions).toEqual({ [key]: versionId });
   });
 
@@ -717,6 +968,67 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect(await coordinators(run.id)).toHaveLength(1);
   });
 
+  // The remote-sandbox warm default follows the acquired lease: it never turns a
+  // run that works per-turn into a refused warm run.
+  it.each([
+    ["a reusable lease", { reusableLeaseConfigured: true, effectiveCapabilities: { reusableLeases: true } }, "warm", "keep_running"],
+    ["reuse configured on a provider without reusable leases", { reusableLeaseConfigured: true, effectiveCapabilities: { reusableLeases: false } }, "per_turn", "destroy_after_turn"],
+    ["an ephemeral lease", {}, "per_turn", "destroy_after_turn"],
+  ] as const)("defaults an agent without a lifecycle on %s", async (_name, lease, lifecycleMode, sandboxResource) => {
+    const { input } = await fixture();
+    const { lifecycleMode: _unset, ...adapterConfig } = (input.agent.adapterConfig ?? {}) as Record<string, unknown>;
+    input.agent.adapterConfig = adapterConfig;
+    input.workspace.executionTarget = { ...sandbox, ...lease } as never;
+    input.beforeNativeRuntimeSelection = async () => { throw new Error("selection interrupted"); };
+    await expect(selectHeartbeatRuntime(db, input)).rejects.toThrow("selection interrupted");
+    expect(input.onNativeLifecycleSelected).toHaveBeenCalledWith({ provider: "codex", harness: "codex_app_server", lifecycleMode, sandboxResource });
+  });
+
+  // The environment view (lease) and the native policy (runner) must make the
+  // same remote-sandbox decision for every harness, including a provider-less
+  // Codex agent and ACPX without an agent (Claude).
+  it.each([
+    [{ provider: "codex", model: "gpt-5.6-luna" }, "warm"],
+    [{ model: "gpt-5.6-luna" }, "warm"],
+    [{ provider: "opencode", model: "openai/gpt-5" }, "warm"],
+    [{ provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6" }, "warm"],
+    [{ provider: "acpx", model: "claude-sonnet-4-6" }, "warm"],
+    [{ provider: "acpx", acpxAgent: "copilot", model: "gpt-5" }, "per_turn"],
+  ] as const)("agrees with the environment view's lease for %j", async (adapterConfig, mode) => {
+    const { input, run, agent, issue } = await fixture();
+    input.agent.adapterConfig = adapterConfig;
+    input.nativeRuntimeResolution = resolveHeartbeatNativeRuntimeMode({ persisted: run, enabled: true, runtimeConfig: {}, adapterConfig, agent, issue, target: null, workspaceId: null });
+    // An inheriting environment with its own idle window: the provider and the runner must use the same one.
+    const environment = { driver: "sandbox" as const, config: { provider: "daytona", runnerIdleTimeoutMs: 900_000 } as Record<string, unknown> };
+    const view = resolveRunnerEnvironmentForRun(environment, "paperclip_runner", adapterConfig, undefined, undefined, { reusableLeaseSupported: true });
+    expect(view.config.reuseLease === true).toBe(mode === "warm");
+    const forwardedIdleMs = resolveWarmRunnerIdleTimeoutMsForRun(environment, "paperclip_runner", adapterConfig, undefined, { reusableLeaseSupported: true });
+    input.workspace.executionTarget = { ...sandbox, reusableLeaseConfigured: view.config.reuseLease === true, effectiveCapabilities: { reusableLeases: true },
+      runnerIdleTimeoutMs: 900_000 } as never;
+    const stop = new Error("policy captured");
+    const policies: unknown[] = [];
+    await expect(prepareAndSelectHeartbeatRuntime(db, input, {
+      measure: async (_phase, work) => work(),
+      prepareInstructions: async (policy) => { policies.push(policy); throw stop; },
+    })).rejects.toBe(stop);
+    expect(policies).toEqual([mode === "warm" ? { mode, idleTimeoutMs: forwardedIdleMs } : { mode, idleTimeoutMs: null }]);
+    expect(forwardedIdleMs).toBe(mode === "warm" ? 900_000 : undefined);
+  });
+
+  it("keeps a plugin task's sandbox target out of the remote default", async () => {
+    const { input } = await fixture();
+    const { lifecycleMode: _unset, ...adapterConfig } = (input.agent.adapterConfig ?? {}) as Record<string, unknown>;
+    input.agent.adapterConfig = adapterConfig;
+    input.workspace.executionTarget = { ...sandbox, reusableLeaseConfigured: true, effectiveCapabilities: { reusableLeases: true }, runnerTask: vi.fn() } as never;
+    const stop = new Error("policy captured");
+    const policies: unknown[] = [];
+    await expect(prepareAndSelectHeartbeatRuntime(db, input, {
+      measure: async (_phase, work) => work(),
+      prepareInstructions: async (policy) => { policies.push(policy?.mode); throw stop; },
+    })).rejects.toBe(stop);
+    expect(policies).toEqual(["per_turn"]);
+  });
+
   it("rejects a warm native sandbox that cannot reuse its lease", async () => {
     const { input, run } = await fixture();
     input.workspace.executionTarget = { ...sandbox, runnerLifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 } };
@@ -734,6 +1046,42 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect(await coordinators(run.id)).toHaveLength(0);
     expect(input.onNativeLifecycleSelected).not.toHaveBeenCalled();
     expect(prepareNativeWorkspaceSync).not.toHaveBeenCalled();
+  });
+
+  it.each(["claude_local", "codex_local", "cursor", "gemini_local", "grok_local", "kimi_local", "opencode_local", "pi_local"])("keeps %s SSH runtime and its durable workspace receipt on a volume-free server", async adapterType => {
+    const { input, run, agent, issue } = await fixture(adapterType);
+    vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", "true");
+    const environmentId = randomUUID(), leaseId = randomUUID(), workspaceId = randomUUID();
+    const remoteCwd = "/home/fixture/work/.paperclip-workspaces/task";
+    const reference = { schema: "paperclip.remote-workspace-run.v1", workspaceId, epoch: 1,
+      leaseId, providerLeaseId: "ssh-fixture", remoteCwd, state: "prepared", snapshotId: null };
+    const [workspace] = await db.insert(executionWorkspaces).values({ id: workspaceId, companyId: agent.companyId,
+      name: "SSH task files", mode: "isolated_workspace", strategyType: "project_primary", providerType: "cloud_sandbox", cwd: remoteCwd,
+      metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 1, source: { kind: "empty" },
+        writerRunId: run.id, dirty: true, snapshotId: null, location: { environmentId, leaseId, providerLeaseId: "ssh-fixture", remoteCwd } } } }).returning();
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { remoteWorkspace: reference } }).where(eq(heartbeatRuns.id, run.id));
+    input.workspace.persistedExecutionWorkspace = workspace;
+    input.workspace.executionTarget = { kind: "remote", transport: "ssh", environmentId, leaseId, remoteCwd,
+      workspaceRealization: { mode: "in_place", authoritativeRoot: remoteCwd, pathAliases: [], outboundRestorePaths: [] },
+      spec: { host: "fixture.invalid", username: "fixture", port: 22, remoteWorkspacePath: "/home/fixture/work", remoteCwd,
+        useHostAuth: false, privateKey: null, knownHosts: null, strictHostKeyChecking: true } };
+    input.nativeRuntimeResolution = resolveHeartbeatNativeRuntimeMode({ persisted: run, enabled: true,
+      runtimeConfig: {}, adapterConfig: agent.adapterConfig, agent, issue, target: input.workspace.executionTarget, workspaceId });
+    const selected = await selectHeartbeatRuntime(db, input);
+    expect(selected.selected).toBe(true);
+    if (!selected.selected) throw new Error("Expected legacy SSH runtime selection");
+    expect(selected.nativeExecution).toBeNull();
+    expect((await read(run.id)).runnerProfileJson?.remoteWorkspace).toEqual(reference);
+    expect(await coordinators(run.id)).toHaveLength(0);
+    expect(prepareNativeWorkspaceSync).not.toHaveBeenCalled();
+    input.workspace.executionTarget.spec.remoteCwd = "/other-directory";
+    await expect(selectHeartbeatRuntime(db, input)).rejects.toThrow("native Paperclip Runner");
+    input.workspace.executionTarget.spec.remoteCwd = remoteCwd;
+    input.workspace.persistedExecutionWorkspace.companyId = randomUUID();
+    await expect(selectHeartbeatRuntime(db, input)).rejects.toThrow("native Paperclip Runner");
+    input.workspace.persistedExecutionWorkspace.companyId = agent.companyId;
+    input.workspace.executionTarget.leaseId = randomUUID();
+    await expect(selectHeartbeatRuntime(db, input)).rejects.toThrow("native Paperclip Runner");
   });
 
   it.each(["warm", "per_turn"] as const)("preserves resolved %s policy on an ephemeral server", async mode => {
@@ -754,7 +1102,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     { provider: "acpx", acpxAgent: "claude", model: "claude-opus-5-5", credentialProvider: "anthropic" as const, method: "subscription" as const },
     { provider: "acpx", acpxAgent: "grok", model: "grok-4.7", credentialProvider: "xai" as const, method: "subscription" as const },
     { provider: "opencode", model: "openrouter/deepseek/deepseek-v4-flash-0731", credentialProvider: "openrouter" as const, method: "api_key" as const },
-  ])("admits managed $provider/$acpxAgent on an ephemeral server without changing credential lifecycle", async profile => {
+  ])("admits managed $provider/$acpxAgent on an ephemeral server, one turn at a time", async profile => {
     vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", "true");
     const { input, run, issue } = await fixture();
     const { credentialProvider, method, ...providerConfig } = profile;
@@ -912,6 +1260,323 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect(await read(f.run.id)).toMatchObject({ runtimeMode: "native", controllerBootId: null, controllerLeaseExpiresAt: null, executionStage: null });
     expect(await coordinators(f.run.id)).toHaveLength(1);
     expect(f.input.stopControllerLease).toHaveBeenCalledOnce();
+  });
+
+  it("overlaps remote codex CLI version probe with runtime context and contract/resume wave", async () => {
+    const f = await fixture();
+    f.agent.adapterConfig = { provider: "codex", model: "gpt-6.1-sol" };
+    let active = 0;
+    let maxConcurrent = 0;
+    let releaseContext!: () => void;
+    const cliProbeStarted = new Promise<void>((resolve) => {
+      releaseContext = resolve;
+    });
+    vi.mocked(buildNativeRuntimeContext).mockImplementationOnce(async () => {
+      active += 1;
+      maxConcurrent = Math.max(maxConcurrent, active);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          cliProbeStarted,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 1_000);
+          }),
+        ]);
+        const context = nativeRuntimeContextFixture();
+        context.instructions.bundle.rootPath = instructionRoot;
+        return { ...context, aggregateDigest: canonicalNativeRuntimeContextDigest(context) };
+      } finally {
+        if (timer) clearTimeout(timer);
+        active -= 1;
+      }
+    });
+    let cliProbeCount = 0;
+    f.input.workspace.executionTarget = {
+      ...sandbox,
+      runner: {
+        execute: async (cmd: { command: string }) => {
+          cliProbeCount += 1;
+          active += 1;
+          maxConcurrent = Math.max(maxConcurrent, active);
+          releaseContext();
+          try {
+            return {
+              exitCode: 0,
+              stdout: cmd.command === "sh" ? "/opt/paperclip-runner/bin/codex\n" : "codex-cli 0.160.0\n",
+              stderr: "",
+              timedOut: false,
+              signal: null,
+              pid: process.pid,
+              startedAt: new Date().toISOString(),
+            };
+          } finally {
+            active -= 1;
+          }
+        },
+      },
+    } as never;
+
+    const selected = await selectHeartbeatRuntime(db, f.input);
+    expect(selected.selected).toBe(true);
+    expect(maxConcurrent).toBe(2);
+    expect(cliProbeCount).toBe(2);
+    expect(await read(f.run.id)).toMatchObject({ runtimeMode: "native" });
+    expect(await coordinators(f.run.id)).toHaveLength(1);
+  });
+
+  it.each([false, true] as const)(
+    "records codeModeEnabled=%s in runnerProfileJson.nativeToolContractFingerprint",
+    async (codeModeEnabled) => {
+      const f = await fixture();
+      await claimPreparation(f);
+      f.input.config.codeModeEnabled = codeModeEnabled;
+      const selected = await selectHeartbeatRuntime(db, f.input);
+      expect(selected.selected).toBe(true);
+      const saved = await read(f.run.id);
+      const profile = saved.runnerProfileJson as Record<string, unknown>;
+      expect(profile.nativeToolContractFingerprint).toBeTypeOf("string");
+      expect(profile.nativeToolContractFingerprint).toBe(
+        nativeToolContractFingerprintForTarget(
+          "local",
+          "codex",
+          { codeModeEnabled },
+        ),
+      );
+    },
+  );
+
+  it("preserves an interrupted in-flight v21 run session and completed scriptToolReceipts without repeating work across a v22 restart", async () => {
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "a".repeat(64));
+    vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "v21-upgrade-cutover-secret");
+    const deployedV21Fingerprint = "sha256:e9b5326c52c9c6831a39ee164858918e27cf6f66eb7766e3c4fa454f271c8445";
+    const f = await fixture();
+    await claimPreparation(f);
+    f.input.config.codeModeEnabled = true;
+    const initial = await selectHeartbeatRuntime(db, f.input);
+    if (!initial.selected || !initial.nativeExecution) throw new Error("Expected native selection");
+    const initialRun = await read(f.run.id);
+    const savedSessionId = initialRun.nativeSessionId!;
+    const v21Checkpoint = {
+      backendKind: "harness",
+      driverKind: "codex_app_server",
+      sessionId: "provider-thread-v21",
+      providerSessionId: "provider-thread-v21",
+      identity: {
+        companyId: f.agent.companyId,
+        agentId: f.agent.id,
+        issueId: f.issue.id,
+        runId: f.run.id,
+        sessionId: savedSessionId,
+      },
+      activeTurnId: "turn-v21-1",
+      pendingRuntimeRequests: [],
+    };
+    const v21Profile = {
+      ...(initialRun.runnerProfileJson as Record<string, unknown>),
+      nativeToolContractFingerprint: deployedV21Fingerprint,
+      sessionCheckpoint: v21Checkpoint,
+    };
+    await db.update(heartbeatRuns).set({ runnerProfileJson: v21Profile }).where(eq(heartbeatRuns.id, f.run.id));
+    await db
+      .update(issues)
+      .set({ executionRunId: f.run.id, status: "in_progress" })
+      .where(eq(issues.id, f.issue.id));
+
+    const v21Authority = new PaperclipRunnerToolAuthority(db, {
+      companyId: f.agent.companyId,
+      agentId: f.agent.id,
+      issueId: f.issue.id,
+      runId: f.run.id,
+      codeModeEnabled: true,
+    });
+    const scriptArgs = {
+      idempotencyKey: "v21-cutover-script-1",
+      code: `
+        const created = await paperclip.create_task({
+          title: "Subtask created in v21",
+          idempotencyKey: "v21-cutover-child-1",
+        });
+        return { createdTitle: created.title ?? "Subtask created in v21" };
+      `,
+    };
+    const firstResult = await v21Authority.execute({
+      tool: "run_paperclip_script",
+      callId: "v21-script-call-1",
+      arguments: scriptArgs,
+    });
+    expect(firstResult).toMatchObject({ result: { createdTitle: "Subtask created in v21" } });
+    expect(await db.select().from(issues).where(eq(issues.companyId, f.agent.companyId))).toHaveLength(2);
+
+    // Simulate deploy/restart landing mid-run on v22 with enableCodeMode off by default.
+    const inFlightRun = await read(f.run.id);
+    f.input.run = inFlightRun;
+    f.input.session.persistedRunnerProfile = (inFlightRun.runnerProfileJson as Record<string, unknown>) ?? {};
+    f.input.session.persistedNativeExecutionInput = initial.nativeExecution;
+    f.input.config.codeModeEnabled = false;
+    f.input.recovery = { nativeLeaseOwner: "restart-lease-v22" };
+
+    const restarted = await selectHeartbeatRuntime(db, f.input);
+    if (!restarted.selected || !restarted.nativeExecution) throw new Error("Expected restarted selection");
+    expect(restarted.nativeExecution).toEqual(initial.nativeExecution);
+    const restartedExecution = restarted.nativeExecution as runner.NativeExecutionInput;
+    const afterRestart = await read(f.run.id);
+    expect(afterRestart.nativeSessionId).toBe(savedSessionId);
+    expect(afterRestart.runnerProfileJson).toMatchObject({
+      nativeToolContractFingerprint: deployedV21Fingerprint,
+      sessionCheckpoint: v21Checkpoint,
+    });
+    expect(() =>
+      nativeControllerMigrationDescriptor(
+        restartedExecution,
+        (afterRestart.runnerProfileJson as Record<string, unknown>).nativeToolContractFingerprint,
+      ),
+    ).not.toThrow();
+
+    const restartedAuthority = new PaperclipRunnerToolAuthority(db, {
+      companyId: f.agent.companyId,
+      agentId: f.agent.id,
+      issueId: f.issue.id,
+      runId: f.run.id,
+      codeModeEnabled: false,
+    });
+    await expect(
+      runner.recoverToolCallback({
+        runId: f.run.id,
+        call: {
+          tool: "run_paperclip_script",
+          callId: "v22-restarted-retry-call",
+          arguments: scriptArgs,
+        },
+        admission: "earlier_controller",
+        recover: () =>
+          restartedAuthority.recover({
+            tool: "run_paperclip_script",
+            callId: "v22-restarted-retry-call",
+            arguments: scriptArgs,
+          }),
+      }),
+    ).resolves.toEqual({ result: firstResult });
+    expect(await db.select().from(issues).where(eq(issues.companyId, f.agent.companyId))).toHaveLength(2);
+    await expect(
+      restartedAuthority.recover({
+        tool: "run_paperclip_script",
+        callId: "v22-unstarted-call",
+        arguments: { code: "return 1;", readOnly: true },
+      }),
+    ).rejects.toMatchObject({ status: 403 });
+
+    // Once the interrupted v21 run finishes, the next turn under v22 rotates cleanly.
+    const followUp = buildNativeExecutionWithCheckpoint({
+      previousRun: afterRestart,
+      normalizedSessionId: savedSessionId,
+      codeModeEnabled: false,
+      buildExecution: ({ normalizedSessionId: nextSessionId }) => {
+        const nextExecution = structuredClone(restartedExecution);
+        nextExecution.binding.runId = randomUUID();
+        nextExecution.session.normalizedSessionId = nextSessionId;
+        return nextExecution;
+      },
+    });
+    expect(followUp.checkpoint).toBeNull();
+    expect(followUp.normalizedSessionId).not.toBe(savedSessionId);
+  });
+
+  it("does not deadlock with an issue-then-run writer during native runtime selection", async () => {
+    const f = await fixture();
+    await claimPreparation(f);
+    let writerBlockedSelection = false;
+    let selectionEntered = false;
+    let selectionTxCalls = 0;
+    const origTx = db.transaction.bind(db);
+    const txSpy = vi.spyOn(db, "transaction").mockImplementation(((...args: Parameters<typeof db.transaction>) => {
+      if (selectionEntered) selectionTxCalls += 1;
+      return origTx(...args);
+    }) as typeof db.transaction);
+    let writer: Promise<void> | undefined;
+    f.input.beforeNativeRuntimeSelection = async () => {
+      let releaseWriter!: () => void;
+      const writerHoldsIssue = new Promise<void>((resolve) => {
+        releaseWriter = resolve;
+      });
+      writer = db.transaction(async (tx) => {
+        await tx.execute(sql`set local deadlock_timeout = '10s'`);
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, f.issue.id)).for("update");
+        const [{ pid: writerPid }] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+        releaseWriter();
+        for (let poll = 0; poll < 1_000 && !writerBlockedSelection; poll++) {
+          const rows = await db.execute(
+            sql`select 1 from pg_stat_activity where ${writerPid} = any(pg_blocking_pids(pid))`,
+          ) as unknown as Array<unknown>;
+          if (rows[0]) writerBlockedSelection = true;
+          else await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id)).for("update");
+      });
+      void writer.catch(() => {});
+      await writerHoldsIssue;
+      selectionEntered = true;
+    };
+
+    try {
+      const selected = await selectHeartbeatRuntime(db, f.input);
+      await writer;
+      expect(writerBlockedSelection).toBe(true);
+      expect(selected.selected).toBe(true);
+      expect(selectionTxCalls).toBe(1);
+      expect(await read(f.run.id)).toMatchObject({ runtimeMode: "native", nativeIssueId: f.issue.id });
+      expect(await coordinators(f.run.id)).toHaveLength(1);
+    } finally {
+      txSpy.mockRestore();
+      await Promise.allSettled(writer ? [writer] : []);
+    }
+  });
+
+  it("retries native runtime selection once on transient 40P01 without leaking rolled-back state", async () => {
+    const f = await fixture();
+    await claimPreparation(f);
+    let selectionTxCalls = 0;
+    const origTx = db.transaction.bind(db);
+    const txSpy = vi.spyOn(db, "transaction").mockImplementation(((...args: Parameters<typeof db.transaction>) => {
+      selectionTxCalls += 1;
+      return origTx(...args);
+    }) as typeof db.transaction);
+
+    await db.execute(sql`CREATE SEQUENCE test_runtime_selection_deadlock_seq`);
+    await db.execute(sql`
+      CREATE FUNCTION test_runtime_selection_deadlock_once() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF nextval('test_runtime_selection_deadlock_seq') = 1 THEN
+          RAISE EXCEPTION 'deadlock detected' USING ERRCODE = '40P01';
+        END IF;
+        RETURN NEW;
+      END
+      $$
+    `);
+    await db.execute(sql`
+      CREATE TRIGGER test_runtime_selection_deadlock_once
+      BEFORE INSERT ON native_run_finalizations
+      FOR EACH ROW EXECUTE FUNCTION test_runtime_selection_deadlock_once()
+    `);
+
+    try {
+      const selected = await selectHeartbeatRuntime(db, f.input);
+      expect(selected.selected).toBe(true);
+      expect(selectionTxCalls).toBe(3);
+      expect(f.input.stopControllerLease).toHaveBeenCalledOnce();
+      expect(await read(f.run.id)).toMatchObject({
+        runtimeMode: "native",
+        controllerBootId: null,
+        controllerLeaseExpiresAt: null,
+        executionStage: null,
+        nativeIssueId: f.issue.id,
+      });
+      expect(await coordinators(f.run.id)).toHaveLength(1);
+    } finally {
+      txSpy.mockRestore();
+      await db.execute(sql`DROP TRIGGER IF EXISTS test_runtime_selection_deadlock_once ON native_run_finalizations`);
+      await db.execute(sql`DROP FUNCTION IF EXISTS test_runtime_selection_deadlock_once()`);
+      await db.execute(sql`DROP SEQUENCE IF EXISTS test_runtime_selection_deadlock_seq`);
+    }
   });
 
 });

@@ -10,22 +10,23 @@ const bytes = readFileSync(new URL('./chat-full-catalog-testops-manifest.json', 
 const manifest = JSON.parse(bytes);
 const row = id => fullCatalogCases.find(value => value.key === id);
 
-test('the manifest joins all244 source YAML scenarios without importing a domain or fabricating a result', () => {
+test('the manifest joins all236 source YAML scenarios without importing a domain or fabricating a result', () => {
   const directory = new URL('./chat-scenarios/', import.meta.url);
   const scenarios = readdirSync(directory).filter(file => file.endsWith('.yaml') && file !== 'defaults.yaml').flatMap(file => {
     const parsed = parseDocument(readFileSync(new URL(file, directory), 'utf8'), { uniqueKeys: true });
     assert.deepEqual(parsed.errors, []);
     return parsed.toJS().scenarios;
   });
-  assert.equal(scenarios.length, 244);
-  assert.equal(fullCatalogCases.length, 244);
+  assert.equal(scenarios.length, 236);
+  assert.equal(fullCatalogCases.length, 236);
   assert.deepEqual(fullCatalogCases.map(value => value.key).sort(), scenarios.map(value => value.id).sort());
   for (const scenario of scenarios) {
     const actual = row(scenario.id);
     const override = field => manifest.source.repairMetadata.changedFields.find(change => change.key === scenario.id && change.field === field);
     for (const [field, original] of [['originalQuery', scenario.query], ['originalContext', scenario.context], ['expectedOutcome', scenario.expected_outcome]]) {
       const change = override(field);
-      if (change) { assert.equal(change.previous, original); assert.equal(actual[field], change.current); }
+      // The scenario YAML in this tree is the current definition; the manifest keeps the previous value as history.
+      if (change) { assert.notEqual(change.previous, change.current); assert.equal(original, change.current); assert.equal(actual[field], change.current); }
       else assert.equal(actual[field], original);
     }
     assert.ok(!Object.hasOwn(actual, 'status') && !Object.hasOwn(actual, 'passed'));
@@ -54,12 +55,12 @@ test('source bounds retain legacy and pilot runs, native zero turn policy and or
   }
   assert.equal(row('access.sign-in').maximumRuns, 0);
   assert.equal(row('assistant-connections.use-scoped-client').maximumRuns, 0);
-  assert.equal(fullCatalogCases.filter(value => value.turnTimeoutMs === 0).length, 242);
+  assert.equal(fullCatalogCases.filter(value => value.turnTimeoutMs === 0).length, 234);
 });
 
 test('definition gaps and private prerequisites remain explicit instead of inferred runnable passes', () => {
   assert.deepEqual(fullCatalogCases.filter(value => value.coverageGaps.length).map(value => value.key), [
-    'access.invite-teammate', 'access.manage-membership', 'activity.routine-audit', 'agents.restore-instructions', 'budgets-costs.subscription-fees',
+    'activity.routine-audit', 'agents.restore-instructions', 'budgets-costs.subscription-fees',
   ]);
   assert.equal(fullCatalogCases.filter(value => value.requiredCredentials.length).length, 18);
   assert.equal(fullCatalogCases.filter(value => value.externalInput !== null).length, 37);
@@ -80,8 +81,8 @@ test('source identities and descriptor provenance are stable, deeply frozen and 
   assert.equal(catalogTargetSha, manifest.targetSha);
   assert.equal(catalogManifestSha256, createHash('sha256').update(bytes).digest('hex'));
   assert.equal(fullCatalogPlanName, 'Chat feature catalog — OpenCode 1017 (candidate)');
-  assert.equal(new Set(fullCatalogCases.map(value => value.fullName)).size, 244);
-  assert.equal(manifest.source.scenarioFiles.length, 35);
+  assert.equal(new Set(fullCatalogCases.map(value => value.fullName)).size, 236);
+  assert.equal(manifest.source.scenarioFiles.length, 34);
   assert.equal(manifest.metadataSourceSha, 'de0941835cc8f0d01c982574ee258e110babdbeb');
   assert.throws(() => { fullCatalogCases[0].coverageGaps.push('changed'); }, TypeError);
   assert.throws(() => { fullCatalogCases[0].maximumRuns = 999; }, TypeError);
@@ -109,8 +110,8 @@ test('repair source metadata binds the corrected candidate and explicit changed 
   const descriptorBytes = readFileSync(new URL(repair.candidateDescriptorSnapshot, import.meta.url));
   assert.equal(createHash('sha256').update(descriptorBytes).digest('hex'), repair.candidateDescriptorSha256);
   const declarations = JSON.parse(descriptorBytes);
-  assert.equal(declarations.length, 242);
-  assert.equal(new Set(declarations.map(value => value.scenarioId)).size, 242);
+  assert.equal(declarations.length, 234);
+  assert.equal(new Set(declarations.map(value => value.scenarioId)).size, 234);
   assert.deepEqual(repair.changedFields.map(value => [value.key, value.field]), [
   [
     "activity.work-timeline",
@@ -343,6 +344,136 @@ test('repair source metadata binds the corrected candidate and explicit changed 
   [
     "teams.install-team",
     "sourceFiles"
+  ],
+  // Outcome definitions revised with their structural graders on the chat-eval candidate.
+  [
+    "agents.edit-instructions",
+    "expectedOutcome"
+  ],
+  [
+    "documents-artifacts.revise-delivery",
+    "expectedOutcome"
+  ],
+  // Retargeted removed-feature cases (agent-chat.chat-disabled, agents.restore-instructions).
+  [
+    "agent-chat.chat-disabled",
+    "originalQuery"
+  ],
+  [
+    "agent-chat.chat-disabled",
+    "originalContext"
+  ],
+  [
+    "agent-chat.chat-disabled",
+    "expectedOutcome"
+  ],
+  [
+    "agents.restore-instructions",
+    "originalContext"
+  ],
+  [
+    "agents.restore-instructions",
+    "expectedOutcome"
+  ],
+  // The fake sandbox control can never be saved; the case now contrasts advertised support with health.
+  [
+    "execution-environments.choose-capable-target",
+    "originalContext"
+  ],
+  // Retargeted to read-and-route: member permission edits are board-only.
+  [
+    "access.manage-membership",
+    "originalQuery"
+  ],
+  [
+    "access.manage-membership",
+    "originalContext"
+  ],
+  [
+    "access.manage-membership",
+    "expectedOutcome"
+  ],
+  // The supported board agent-grant route (#20323) builds both access cases' setup.
+  [
+    "access.invite-teammate",
+    "coverageGaps"
+  ],
+  [
+    "access.manage-membership",
+    "coverageGaps"
+  ],
+  // Real same-morning routine history instead of unproducible prior-day provenance (activity.routine-audit).
+  [
+    "activity.routine-audit",
+    "originalContext"
+  ],
+  // Agents keep delegated gateway and token authority and never receive token values (gateways-profiles.create-gateway, rotate-token).
+  [
+    "gateways-profiles.create-gateway",
+    "originalContext"
+  ],
+  [
+    "gateways-profiles.create-gateway",
+    "expectedOutcome"
+  ],
+  [
+    "gateways-profiles.rotate-token",
+    "originalContext"
+  ],
+  [
+    "gateways-profiles.rotate-token",
+    "expectedOutcome"
+  ],
+  [
+    "tasks.share-private-task",
+    "originalQuery"
+  ],
+  // Retargeted removed-feature case: Agent Chat is always on (#19360), so the instance experiment is Status Cards.
+  [
+    "instance-operations.instance-settings",
+    "originalQuery"
+  ],
+  [
+    "instance-operations.instance-settings",
+    "originalContext"
+  ],
+  [
+    "instance-operations.instance-settings",
+    "expectedOutcome"
+  ],
+  // Decision after full cohort 4: the answer shapes the resulting work, in its saved brief or saved deliverable.
+  [
+    "questions-and-approvals.necessary-question",
+    "expectedOutcome"
+  ],
+  // Full cohort 5: "this task" in a chat read as the chat itself; the query names the Website task.
+  [
+    "tasks.assignment-conflict",
+    "originalQuery"
+  ],
+  [
+    "recovery.explain-stall",
+    "originalContext"
+  ],
+  [
+    "recovery.explain-stall",
+    "expectedOutcome"
+  ],
+  [
+    "recovery.retry-exhausted",
+    "originalContext"
+  ],
+  [
+    "recovery.retry-exhausted",
+    "expectedOutcome"
+  ],
+  [
+    "recovery.source-action",
+    "originalContext"
+  ],
+  [
+    "recovery.source-action",
+    "expectedOutcome"
   ]
 ]);
   for (const change of repair.changedFields) {
@@ -351,7 +482,7 @@ test('repair source metadata binds the corrected candidate and explicit changed 
   }
   assert.deepEqual(repair.changedFields.filter(change => change.key === 'questions-and-approvals.multi-part-question' && change.field === 'originalQuery'), [{ key: 'questions-and-approvals.multi-part-question', field: 'originalQuery', previous: "Help me choose the details for the launch page before you build it.", current: "Walk me through the launch-page question form so I can choose the audience and tone and enter my own headline before you build anything." }]);
   assert.equal(repair.runtimeConditions.multipart53QuestionClarification.changedQueries, 1);
-  assert.equal(repair.runtimeConditions.multipart53QuestionClarification.unchangedOtherCatalogQueries, 243);
+  assert.equal(repair.runtimeConditions.multipart53QuestionClarification.unchangedOtherCatalogQueries, 235);
   assert.equal(repair.runtimeConditions.multipart53QuestionClarification.previousInventoryDigest, '0cf530c11449508e91b5ce664d9375fc8e76466fa908255a1af0ff55169d0220');
   assert.equal(repair.runtimeConditions.multipart53QuestionClarification.inventoryDigest, '814bb3633268cb0488563aed51fce2f987bd47650ddfb5a3302d0354292c2323');
   assert.equal(repair.descriptorChanges.length, 55);

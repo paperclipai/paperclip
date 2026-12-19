@@ -134,6 +134,150 @@ fn restart_relaunches_a_provider_whose_runner_died_before_admitting_it() {
     fs::remove_dir_all(directory).unwrap();
 }
 
+/// A provider relaunch whose reply never came within the runner's 30 s request
+/// deadline (a stalled or frozen host: restart-chaos TM2 freezes the runner
+/// and the provider while the monotonic clock keeps running). The runner
+/// retires that provider and records the failed startup. A later runner must
+/// relaunch it instead of refusing every restore until the user clicks Retry.
+#[cfg(unix)]
+#[test]
+fn restart_relaunches_a_provider_whose_relaunch_timed_out_without_a_reply() {
+    let directory = temporary_directory("timed-out-provider-startup");
+    let runner_config = durable_config(&directory);
+    let mut first = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
+    first
+        .execute(&command(
+            "prepare",
+            1,
+            "run.prepare",
+            json!({"provider": provider_config(
+                &directory,
+                &["--hold-turn", "--stall-first-thread-resume-ms", "33000"],
+            )}),
+        ))
+        .unwrap();
+    first
+        .execute(&command("open", 2, "session.open", json!({})))
+        .unwrap();
+    first
+        .execute(&command(
+            "start",
+            3,
+            "turn.start",
+            json!({"text": "Survive a stalled provider relaunch."}),
+        ))
+        .unwrap();
+    first.shutdown().unwrap();
+    drop(first);
+
+    // The next runner relaunches the provider; thread/resume gets no reply.
+    let mut stalled = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
+    let error = stalled
+        .execute(&command(
+            "command_resume_probe_1",
+            9,
+            "runner.drain",
+            json!({}),
+        ))
+        .unwrap_err();
+    assert!(error.to_string().contains("timed out"), "{error}");
+    drop(stalled);
+    let state_path = directory.join("codex-provider-state.json");
+    let saved: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    let fact = &saved["startupAttempt"];
+    assert_eq!(fact["phase"], "initialization_failed");
+    assert_eq!(fact["failedStage"], "thread_open");
+    assert_eq!(fact["noReply"], true);
+    assert_eq!(fact["directChildExitObserved"], true);
+
+    let resumes_before = call_count(&directory, "thread/resume");
+    let mut recovered = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
+    recovered
+        .execute(&command(
+            "command_resume_probe_2",
+            10,
+            "runner.drain",
+            json!({}),
+        ))
+        .expect("a provider launch that timed out without a reply no longer blocks recovery");
+    assert_eq!(call_count(&directory, "thread/resume"), resumes_before + 1);
+    let events = recovered.retained_events().unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "harness.diagnostic"
+            && event.payload["code"] == "provider_startup_retired"
+            && event.payload["startup"]["phase"] == "initialization_failed"));
+    let saved: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert!(saved["startupAttempt"].is_null());
+    recovered.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+/// A provider that closed its stdout without replying failed; it was not a
+/// silent stall. Its fence stays closed even after its process is gone.
+#[cfg(unix)]
+#[test]
+fn restart_keeps_the_fence_for_a_provider_that_closed_stdout_without_a_reply() {
+    let directory = temporary_directory("closed-stdout-provider-startup");
+    let runner_config = durable_config(&directory);
+    let mut first = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
+    first
+        .execute(&command(
+            "prepare",
+            1,
+            "run.prepare",
+            json!({"provider": provider_config(
+                &directory,
+                &["--hold-turn", "--close-stdout-on-first-thread-resume"],
+            )}),
+        ))
+        .unwrap();
+    first
+        .execute(&command("open", 2, "session.open", json!({})))
+        .unwrap();
+    first
+        .execute(&command(
+            "start",
+            3,
+            "turn.start",
+            json!({"text": "Fail a provider relaunch by closing stdout."}),
+        ))
+        .unwrap();
+    first.shutdown().unwrap();
+    drop(first);
+
+    let mut failed = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
+    failed
+        .execute(&command(
+            "command_resume_probe_1",
+            9,
+            "runner.drain",
+            json!({}),
+        ))
+        .unwrap_err();
+    drop(failed);
+    let state_path = directory.join("codex-provider-state.json");
+    let saved: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    let fact = &saved["startupAttempt"];
+    assert_eq!(fact["phase"], "initialization_failed");
+    assert_eq!(fact["failedStage"], "thread_open");
+    assert!(fact.get("noReply").is_none(), "{fact}");
+
+    let mut restarted = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
+    let error = restarted
+        .execute(&command(
+            "command_resume_probe_2",
+            10,
+            "runner.drain",
+            json!({}),
+        ))
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("provider startup ownership remains unadmitted"));
+    fs::remove_dir_all(directory).unwrap();
+}
+
 fn temporary_directory(label: &str) -> PathBuf {
     let directory = std::env::temp_dir().join(format!(
         "paperclip-runner-codex-{label}-{}-{}",
@@ -245,6 +389,124 @@ fn ordinary_recovery_restores_a_completed_idle_session() {
     // Warm attachment readiness does not prove this new provider generation
     // completed its own authoritative turn.
     assert!(!executor.host_park_ready().unwrap());
+    executor.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn a_fresh_runner_waits_for_run_attach_before_restoring_a_saved_session() {
+    let directory = temporary_directory("fresh-runner-attach");
+    let (config, _) = dormant_source_fixture(&directory);
+    let mut executor = NativeProviderCommandExecutor::with_runner_config(&directory, &config);
+    executor.observe_fresh_durable_state().unwrap();
+    assert_waits_for_run_attach(&mut executor, &directory);
+
+    let attached = executor
+        .execute(&command(
+            "attach",
+            2,
+            "run.attach",
+            json!({"authorizedTools": task_context_tool_set()}),
+        ))
+        .expect("attach the new run to the saved session");
+    assert!(attached
+        .events
+        .iter()
+        .any(|(event_type, _, _)| event_type == "run.attached"));
+    assert_eq!(call_count(&directory, "process-start"), 2);
+
+    executor
+        .execute(&command(
+            "turn",
+            3,
+            "turn.start",
+            json!({"text": "Continue the saved conversation."}),
+        ))
+        .expect("start the new run's turn");
+    wait_for_executor_event(&mut executor, "turn.completed");
+    assert_eq!(call_count(&directory, "process-start"), 2);
+    assert_eq!(call_count(&directory, "turn/start"), 2);
+    executor.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+fn assert_waits_for_run_attach(executor: &mut NativeProviderCommandExecutor, directory: &Path) {
+    assert!(poll_and_ack(executor).unwrap().is_empty());
+    executor
+        .execute(&command("snapshot", 1, "session.snapshot", json!({})))
+        .expect("a snapshot reads the saved session without restoring it");
+    let refused = executor
+        .execute(&command(
+            "early-turn",
+            1,
+            "turn.start",
+            json!({"text": "Start before attachment."}),
+        ))
+        .expect_err("a fresh runner must not start work before run.attach");
+    assert!(
+        refused
+            .to_string()
+            .contains("requires run.attach before commands from a new run"),
+        "unexpected refusal: {refused}"
+    );
+    assert_eq!(call_count(directory, "process-start"), 1);
+}
+
+#[test]
+fn a_fresh_runner_restarted_before_run_attach_still_waits_for_it() {
+    let directory = temporary_directory("fresh-runner-restart");
+    let (config, _) = dormant_source_fixture(&directory);
+    let mut first = NativeProviderCommandExecutor::with_runner_config(&directory, &config);
+    first.observe_fresh_durable_state().unwrap();
+    assert_waits_for_run_attach(&mut first, &directory);
+    drop(first);
+
+    let mut restarted = NativeProviderCommandExecutor::with_runner_config(&directory, &config);
+    assert_waits_for_run_attach(&mut restarted, &directory);
+    let attached = restarted
+        .execute(&command(
+            "attach",
+            2,
+            "run.attach",
+            json!({"authorizedTools": task_context_tool_set()}),
+        ))
+        .expect("attach the new run after the restart");
+    assert!(attached
+        .events
+        .iter()
+        .any(|(event_type, _, _)| event_type == "run.attached"));
+    assert_eq!(call_count(&directory, "process-start"), 2);
+    restarted.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn a_runner_lost_right_after_a_fresh_start_keeps_the_attach_wait() {
+    let directory = temporary_directory("fresh-runner-lost");
+    let (config, _) = dormant_source_fixture(&directory);
+    NativeProviderCommandExecutor::with_runner_config(&directory, &config)
+        .observe_fresh_durable_state()
+        .unwrap();
+    let mut restarted = NativeProviderCommandExecutor::with_runner_config(&directory, &config);
+    assert_waits_for_run_attach(&mut restarted, &directory);
+    restarted.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn a_recovered_runner_restores_a_saved_session_before_run_attach() {
+    let directory = temporary_directory("recovered-runner-attach");
+    let (config, _) = dormant_source_fixture(&directory);
+    let mut executor = NativeProviderCommandExecutor::with_runner_config(&directory, &config);
+    let snapshot = executor
+        .execute(&command("snapshot", 1, "session.snapshot", json!({})))
+        .expect("a recovered runner serves its own saved session");
+    assert_eq!(
+        snapshot.result["status"], "session_open",
+        "{}",
+        snapshot.result
+    );
+    assert_eq!(call_count(&directory, "process-start"), 2);
     executor.shutdown().unwrap();
     fs::remove_dir_all(directory).unwrap();
 }
@@ -488,8 +750,12 @@ fn ordinary_recovery_preserves_command_replay_and_collision_checks() {
 #[test]
 fn delegates_command_isolation_to_an_explicit_external_sandbox() {
     let directory = temporary_directory("external-sandbox");
-    let mut config = provider_config(&directory, &["--require-external-sandbox"]);
+    let mut config = provider_config(
+        &directory,
+        &["--require-external-sandbox", "--forbid-plan-collaboration"],
+    );
     config.externally_sandboxed = true;
+    config.read_only = false;
 
     let mut provider = CodexProvider::start(&config, None)
         .expect("start Codex with an externally owned sandbox boundary");
@@ -498,6 +764,44 @@ fn delegates_command_isolation_to_an_explicit_external_sandbox() {
         .expect("start the turn with the external sandbox policy");
     provider.shutdown().expect("stop fake Codex provider");
     fs::remove_dir_all(directory).expect("remove external sandbox test directory");
+}
+
+#[test]
+fn planning_in_an_external_sandbox_keeps_the_read_only_profile_on_thread_and_turn() {
+    let directory = temporary_directory("external-sandbox-planning");
+    let log = directory.join("requests.ndjson");
+    let mut config = provider_config(&directory, &["--request-log", log.to_str().unwrap()]);
+    config.externally_sandboxed = true;
+    config.read_only = true;
+
+    let mut provider = CodexProvider::start(&config, None)
+        .expect("start a read-only Codex thread inside an external sandbox");
+    provider
+        .start_turn("Plan the change without editing files.", &config.cwd)
+        .expect("start the planning turn");
+    provider.shutdown().expect("stop fake Codex provider");
+
+    let frames = skill_wire_requests(&directory);
+    let thread = frames
+        .iter()
+        .find(|frame| frame["method"] == "thread/start")
+        .expect("thread/start request");
+    assert_eq!(
+        thread["params"]["permissions"],
+        "paperclip-runner-workspace-read-only"
+    );
+    assert!(thread["params"].get("sandbox").is_none());
+    let turn = frames
+        .iter()
+        .find(|frame| frame["method"] == "turn/start")
+        .expect("turn/start request");
+    assert_eq!(
+        turn["params"]["permissions"],
+        "paperclip-runner-workspace-read-only"
+    );
+    assert!(turn["params"].get("sandboxPolicy").is_none());
+    assert_eq!(turn["params"]["collaborationMode"]["mode"], "plan");
+    fs::remove_dir_all(directory).expect("remove external sandbox planning test directory");
 }
 
 #[test]
@@ -594,6 +898,8 @@ fn durable_config(directory: &Path) -> DurableRunnerConfig {
         reconnect_delay: std::time::Duration::from_millis(1),
         reconnect_grace: None,
         max_runtime: std::time::Duration::from_secs(5),
+        turn_scoped: false,
+        controller_silence: paperclip_runner_core::durable::DEFAULT_CONTROLLER_SILENCE,
     }
 }
 
@@ -3295,6 +3601,103 @@ fn completed_ambiguous_replacement_fails_closed_after_process_loss() {
     fs::remove_dir_all(directory).expect("remove Codex integration-test directory");
 }
 
+/// The durable state a process loss leaves when it lands after the runner
+/// journaled a second `turn.start` and marked it ambiguous, but before Codex
+/// answered. `created` says whether Codex had already recorded that turn.
+fn cut_off_second_turn_start(label: &str, created: bool) -> PathBuf {
+    let directory = temporary_directory(label);
+    let config = provider_config(&directory, &["--durable-turn-ids"]);
+    let mut executor = CodexCommandExecutor::new(&directory);
+    executor
+        .execute(&command(
+            "prepare",
+            1,
+            "run.prepare",
+            json!({"provider": config}),
+        ))
+        .expect("prepare Codex provider");
+    executor
+        .execute(&command("open", 2, "session.open", json!({})))
+        .expect("open Codex session");
+    executor
+        .execute(&command(
+            "first-turn",
+            3,
+            "turn.start",
+            json!({"text": "Complete the first turn."}),
+        ))
+        .expect("start first provider turn");
+    wait_for_executor_event(&mut executor, "turn.completed");
+    executor.shutdown().expect("stop first provider process");
+    drop(executor);
+    let provider_path = directory.join("codex-provider-state.json");
+    let mut provider: Value =
+        serde_json::from_slice(&fs::read(&provider_path).expect("read provider state"))
+            .expect("parse provider state");
+    provider["ambiguousTurnStartPending"] = json!(true);
+    fs::write(&provider_path, serde_json::to_vec(&provider).unwrap())
+        .expect("write the cut-off provider state");
+    if created {
+        // Codex recorded the second turn in its thread before it died.
+        use std::io::Write as _;
+        let mut history = fs::OpenOptions::new()
+            .append(true)
+            .open(directory.join("fake-state.json.turns"))
+            .expect("open fake turn history");
+        writeln!(history, "provider-turn-2").expect("record the cut-off turn");
+    }
+    directory
+}
+
+#[test]
+fn ambiguous_turn_start_that_never_created_a_turn_recovers_and_starts_once() {
+    let directory = cut_off_second_turn_start("durable-ambiguous-not-created", false);
+    let mut recovered = CodexCommandExecutor::new(&directory);
+    let snapshot = recovered
+        .execute(&command("snapshot", 5, "session.snapshot", json!({})))
+        .expect("history proves the cut-off start never created a turn");
+    assert_eq!(snapshot.result["status"], "session_open");
+    assert!(snapshot.result["activeProviderTurnId"].is_null());
+    let persisted: Value = serde_json::from_slice(
+        &fs::read(directory.join("codex-provider-state.json")).expect("read recovered state"),
+    )
+    .expect("parse recovered state");
+    assert_eq!(persisted["ambiguousTurnStartPending"], false);
+    assert_eq!(call_count(&directory, "thread/turns/list"), 1);
+    let started = recovered
+        .execute(&command(
+            "second-turn",
+            6,
+            "turn.start",
+            json!({"text": "Start once."}),
+        ))
+        .expect("start the turn the cut-off start never created");
+    assert_eq!(started.result["providerTurnId"], "provider-turn-2");
+    wait_for_executor_event(&mut recovered, "turn.completed");
+    assert_eq!(call_count(&directory, "turn/start"), 2);
+    recovered
+        .shutdown()
+        .expect("stop recovered provider process");
+    fs::remove_dir_all(directory).expect("remove Codex integration-test directory");
+}
+
+#[test]
+fn ambiguous_turn_start_that_created_an_unsettled_turn_still_fails_closed() {
+    let directory = cut_off_second_turn_start("durable-ambiguous-created", true);
+    let mut recovered = CodexCommandExecutor::new(&directory);
+    let error = recovered
+        .execute(&command("snapshot", 5, "session.snapshot", json!({})))
+        .expect_err("a recorded turn Paperclip never settled may have done work");
+    assert!(
+        error
+            .to_string()
+            .contains("cannot safely recover an ambiguous Codex turn start"),
+        "unexpected ambiguous recovery error: {error}"
+    );
+    assert_eq!(call_count(&directory, "turn/start"), 1);
+    fs::remove_dir_all(directory).expect("remove Codex integration-test directory");
+}
+
 #[test]
 fn ambiguous_replacement_completion_replaces_durable_turn_authority() {
     let directory = temporary_directory("durable-ambiguous-turn-completion");
@@ -3428,10 +3831,45 @@ fn codex_rejects_a_tool_call_that_was_not_advertised() {
     provider
         .start_turn("Attempt an unavailable tool.", &config.cwd)
         .expect("start provider turn");
-    let error = (0..32)
-        .find_map(|_| provider.poll().err())
-        .expect("unauthorized provider tool call is rejected");
-    assert!(error.to_string().contains("unauthorized tool"));
+
+    let deadline = event_deadline();
+    let mut saw_warning = false;
+    let mut saw_turn_failed = false;
+    while std::time::Instant::now() < deadline {
+        match provider
+            .poll()
+            .expect("unauthorized provider tool call must not crash CodexProvider")
+        {
+            Some(CodexProviderEvent::ToolCall { .. }) => {
+                panic!("unauthorized provider tool call must not be dispatched");
+            }
+            Some(CodexProviderEvent::Notification { method, params }) if method == "warning" => {
+                if params["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("unauthorized tool"))
+                    && params["operationId"] == "get_task_context"
+                {
+                    saw_warning = true;
+                }
+            }
+            Some(CodexProviderEvent::Notification { method, params })
+                if method == "turn/completed"
+                    && params.pointer("/turn/status") == Some(&json!("failed")) =>
+            {
+                saw_turn_failed = true;
+                break;
+            }
+            _ => std::thread::sleep(std::time::Duration::from_millis(1)),
+        }
+    }
+    assert!(
+        saw_warning,
+        "expected warning notification for rejected unauthorized tool"
+    );
+    assert!(
+        saw_turn_failed,
+        "expected Codex turn to settle after receiving the courtesy tool error"
+    );
     let _ = provider.shutdown();
     fs::remove_dir_all(directory).expect("remove Codex integration-test directory");
 }
@@ -4055,6 +4493,185 @@ fn interrupted_tool_accepts_one_authoritative_result_across_restart_and_lost_ack
 }
 
 #[test]
+fn codex_tool_burst_admits_waiting_calls_as_results_settle() {
+    let directory = temporary_directory("codex-tool-burst");
+    let finish_input = directory.join("finish-input.json");
+    fs::write(
+        &finish_input,
+        br#"{"reportedWorkDisposition":"done","summary":"Work completed."}"#,
+    )
+    .unwrap();
+    let config = provider_config(
+        &directory,
+        &[
+            "--tool-burst-count",
+            "18",
+            "--terminal-result-file",
+            finish_input.to_str().unwrap(),
+        ],
+    );
+    let mut authorized = task_context_tool_set();
+    authorized.operations.push(AuthorizedTool {
+        operation_id: "paperclip_finish".to_owned(),
+        version: 1,
+        description: "Report completed work.".to_owned(),
+        input_schema: json!({"type": "object"}),
+        response_schema: json!({"type": "object"}),
+    });
+    authorized.catalog_digest = authorized_tool_catalog_digest(&authorized.operations).unwrap();
+    let mut executor =
+        CodexCommandExecutor::with_runner_config(&directory, &durable_config(&directory));
+    executor
+        .execute(&command(
+            "prepare",
+            1,
+            "run.prepare",
+            json!({"provider": config, "authorizedTools": authorized}),
+        ))
+        .unwrap();
+    executor
+        .execute(&command("open", 2, "session.open", json!({})))
+        .unwrap();
+    executor
+        .execute(&command(
+            "turn",
+            3,
+            "turn.start",
+            json!({"text":"Read task context."}),
+        ))
+        .unwrap();
+
+    // Ten worst-case results fit in the reserve. Do not settle any call
+    // until the last request has crossed the app-server boundary.
+    let mut inputs = Vec::new();
+    let mut rejected = Vec::new();
+    let deadline = event_deadline();
+    while std::time::Instant::now() < deadline {
+        for event in poll_and_ack(&mut executor).unwrap() {
+            if event.event_type == "semantic_tool.input" {
+                inputs.push(event.payload["semantic_tool"]["callId"].clone());
+            } else if event.payload["code"] == "semantic_tool_denied" {
+                rejected.push((
+                    event.payload["callId"].clone(),
+                    event.payload["operationId"].clone(),
+                ));
+            }
+        }
+        if rejected
+            .iter()
+            .any(|(call_id, _)| call_id == "tool-burst-18")
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(
+        inputs,
+        (0..10)
+            .map(|i| json!(format!("tool-burst-{i}")))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        rejected,
+        vec![(json!("tool-burst-18"), json!("paperclip_finish"))]
+    );
+    let saved: Value =
+        serde_json::from_slice(&fs::read(directory.join("codex-provider-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        saved["activeTerminalToolRejected"], true,
+        "an explicit finish rejection must still prevent a success fallback"
+    );
+    assert_eq!(
+        saved["activeTerminalToolRejectionRetryable"], true,
+        "a retryable reservation rejection must not suppress turn recovery"
+    );
+
+    let result_command = |sequence, settled| {
+        command(
+            &format!("result-{settled}"),
+            sequence,
+            "semantic_tool.result",
+            json!({
+                "callId": format!("tool-burst-{settled}"),
+                "operationId": "get_task_context",
+                "result": {"ok": true, "task": {"id": "task-1"}},
+                "isError": false,
+            }),
+        )
+    };
+    for (sequence, settled, waiting) in [(4, 0, 10), (5, 1, 11), (6, 10, 12)] {
+        let result = executor
+            .execute(&result_command(sequence, settled))
+            .unwrap();
+        assert_eq!(result.result["status"], "delivered");
+        let next = wait_for_executor_event(&mut executor, "semantic_tool.input");
+        assert_eq!(
+            next.payload["semantic_tool"]["callId"],
+            format!("tool-burst-{waiting}")
+        );
+    }
+    // Interrupt with a wake armed but before it can dispatch another request.
+    executor.execute(&result_command(7, 2)).unwrap();
+    let stopped = executor
+        .execute(&command("interrupt", 8, "turn.interrupt", json!({})))
+        .unwrap();
+    assert_eq!(stopped.result["status"], "interrupt_requested");
+
+    let delivered = "tool-burst-10:success=true:retryable=false";
+    let overflow = "tool-burst-18:success=false:retryable=true";
+    let cancelled = "tool-burst-13:success=false:retryable=false";
+    let deadline = event_deadline();
+    while std::time::Instant::now() < deadline
+        && [delivered, overflow, cancelled]
+            .iter()
+            .any(|receipt| call_count(&directory, receipt) == 0)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    for receipt in [delivered, overflow, cancelled] {
+        assert_eq!(call_count(&directory, receipt), 1, "{receipt}");
+    }
+    wait_for_executor_event(&mut executor, "turn.interrupted");
+    // The admitted calls still require their authoritative receipts. The
+    // deferred calls were never admitted and have nothing to settle.
+    for (sequence, settled) in (9..18).zip((3..10).chain([11, 12])) {
+        let result = executor
+            .execute(&result_command(sequence, settled))
+            .unwrap();
+        assert_eq!(result.result["status"], "settled_after_turn");
+    }
+    executor
+        .execute(&command(
+            "next-turn",
+            18,
+            "turn.start",
+            json!({"text": "Start a new turn."}),
+        ))
+        .unwrap();
+    let deadline = event_deadline();
+    loop {
+        let events = poll_and_ack(&mut executor).unwrap();
+        assert!(events
+            .iter()
+            .all(|event| event.event_type != "semantic_tool.input"));
+        if events
+            .iter()
+            .any(|event| event.event_type == "turn.completed")
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "next turn did not complete"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    executor.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn durable_backend_routes_a_semantic_tool_result_back_to_codex() {
     let directory = temporary_directory("durable-dynamic-tool");
     let config = provider_config(&directory, &["--require-dynamic-tool", "--emit-tool-call"]);
@@ -4381,7 +4998,7 @@ fn durable_backend_replays_pending_tool_calls_without_mutating_the_event_queue()
 
 #[test]
 fn restart_lost_turn_preserves_rejected_completion_without_changing_ordinary_recovery() {
-    for rejected in [false, true] {
+    for (rejected, retryable) in [(false, false), (true, false), (true, true)] {
         let directory = temporary_directory("restart-lost-turn");
         let config = provider_config(
             &directory,
@@ -4420,6 +5037,9 @@ fn restart_lost_turn_preserves_rejected_completion_without_changing_ordinary_rec
             let state_path = directory.join("codex-provider-state.json");
             let mut saved: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
             saved["activeTerminalToolRejected"] = json!(true);
+            if retryable {
+                saved["activeTerminalToolRejectionRetryable"] = json!(true);
+            }
             fs::write(state_path, serde_json::to_vec(&saved).unwrap()).unwrap();
         }
         fs::write(
@@ -4446,7 +5066,7 @@ fn restart_lost_turn_preserves_rejected_completion_without_changing_ordinary_rec
         assert!(!events
             .iter()
             .any(|event| event.event_type == "run.result.proposed"));
-        if rejected {
+        if rejected && !retryable {
             let failure = events
                 .iter()
                 .position(|event| event.event_type == "session.failed")
@@ -4478,19 +5098,242 @@ fn restart_lost_turn_preserves_rejected_completion_without_changing_ordinary_rec
     }
 }
 
+/// Starts a turn, loses the runner and its Codex process while the turn is in
+/// flight, and restores the conversation in a new Codex process that still
+/// reports that turn as active.
+fn restore_with_carried_active_turn(
+    label: &str,
+    switches: &[&str],
+) -> (PathBuf, CodexCommandExecutor, Vec<PolledEvent>) {
+    restore_with_carried_active_turn_after(label, switches, false)
+}
+
+/// Like [`restore_with_carried_active_turn`]; with `interrupt_before_loss`
+/// the runner requests the interrupt (accepted without a terminal) before the
+/// runner and its Codex process are lost.
+fn restore_with_carried_active_turn_after(
+    label: &str,
+    switches: &[&str],
+    interrupt_before_loss: bool,
+) -> (PathBuf, CodexCommandExecutor, Vec<PolledEvent>) {
+    let directory = temporary_directory(label);
+    let mut args = vec!["--durable-turn-ids", "--linger-after-turn-start"];
+    args.extend_from_slice(switches);
+    let config = provider_config(&directory, &args);
+    let mut first = CodexCommandExecutor::new(&directory);
+    first
+        .execute(&command(
+            "prepare",
+            1,
+            "run.prepare",
+            json!({"provider": config,
+                "completionContract": {"revision": "restore-contract", "criterionIds": ["output"]}}),
+        ))
+        .unwrap();
+    first
+        .execute(&command("open", 2, "session.open", json!({})))
+        .unwrap();
+    first
+        .execute(&command(
+            "start",
+            3,
+            "turn.start",
+            json!({"text": "Review the latest pushed commit."}),
+        ))
+        .unwrap();
+    if interrupt_before_loss {
+        first
+            .execute(&command("interrupt", 4, "turn.interrupt", json!({})))
+            .unwrap();
+    }
+    drop(first);
+    let mut restored = CodexCommandExecutor::new(&directory);
+    restored
+        .execute(&command("snapshot", 4, "session.snapshot", json!({})))
+        .unwrap();
+    let mut events = Vec::new();
+    for _ in 0..50 {
+        events.extend(poll_and_ack(&mut restored).unwrap());
+        if events.iter().any(|event| {
+            matches!(
+                event.event_type.as_str(),
+                "turn.failed" | "turn.interrupted" | "turn.completed"
+            )
+        }) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    (directory, restored, events)
+}
+
+#[test]
+fn restored_codex_interrupting_the_carried_turn_is_a_continuable_restart_loss() {
+    // PAPERCLIP-BACKEND-90: after a runner restart the resumed Codex thread
+    // still listed the in-flight turn as active, then the new app-server
+    // reported it interrupted. The runner never asked for that interrupt, so
+    // the turn was lost to the restart. It must reach the controller as the
+    // same continuable restart loss as a turn missing from the resumed
+    // history, not as a cancelled run that needs human review.
+    let (directory, mut restored, events) = restore_with_carried_active_turn(
+        "restored-turn-interrupted",
+        &["--interrupt-restored-turn-after-history"],
+    );
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "session.resumed"));
+    let lost = events
+        .iter()
+        .find(|event| event.event_type == "turn.failed")
+        .unwrap_or_else(|| {
+            panic!(
+                "the carried turn settles as a restart loss, got {:?}",
+                events
+                    .iter()
+                    .map(|event| (event.event_type.as_str(), &event.payload))
+                    .filter(|(event_type, _)| event_type.starts_with("turn.")
+                        || event_type.starts_with("run."))
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(
+        lost.payload["error"]["code"],
+        "provider_turn_lost_on_restore"
+    );
+    assert_eq!(lost.payload["error"]["recoverable"], true);
+    assert_eq!(lost.payload["providerTurnId"], "provider-turn-1");
+    assert_eq!(lost.payload["providerReportedStatus"], "interrupted");
+    assert!(!events.iter().any(|event| matches!(
+        event.event_type.as_str(),
+        "turn.interrupted" | "run.result.proposed" | "run.terminal" | "session.failed"
+    )));
+    // The controller may continue the same conversation once.
+    let accepted = restored
+        .execute(&command(
+            "continue",
+            5,
+            "turn.start",
+            json!({"text": "Continue after the restart."}),
+        ))
+        .unwrap();
+    assert_eq!(accepted.result["status"], "accepted");
+    assert_eq!(call_count(&directory, "turn/interrupt"), 0);
+    restored.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn runner_requested_interrupt_of_a_restored_turn_still_cancels_the_run() {
+    let (directory, mut restored, events) =
+        restore_with_carried_active_turn("restored-turn-runner-interrupt", &[]);
+    assert!(!events.iter().any(|event| matches!(
+        event.event_type.as_str(),
+        "turn.failed" | "turn.interrupted" | "turn.completed"
+    )));
+    restored
+        .execute(&command("interrupt", 5, "turn.interrupt", json!({})))
+        .unwrap();
+    let mut events = Vec::new();
+    for _ in 0..50 {
+        events.extend(poll_and_ack(&mut restored).unwrap());
+        if events
+            .iter()
+            .any(|event| event.event_type == "run.terminal")
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "turn.interrupted"));
+    assert!(!events.iter().any(|event| event.event_type == "turn.failed"
+        && event.payload["error"]["code"] == "provider_turn_lost_on_restore"));
+    assert_eq!(
+        events
+            .iter()
+            .find(|event| event.event_type == "run.terminal")
+            .unwrap()
+            .payload["runTerminalState"],
+        "cancelled"
+    );
+    assert_eq!(call_count(&directory, "turn/interrupt"), 1);
+    restored.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn runner_requested_interrupt_before_restore_still_cancels_the_restored_turn() {
+    // The runner saved a turn.interrupt, then crashed before the provider
+    // reported the terminal. The resumed history still lists the turn active
+    // and the restored process reports it interrupted: that is the requested
+    // stop, not a turn lost to the restart, so the run must not continue.
+    let (directory, _restored, events) = restore_with_carried_active_turn_after(
+        "restored-turn-interrupt-before-loss",
+        &[
+            "--accept-interrupt-without-terminal",
+            "--interrupt-restored-turn-after-history",
+        ],
+        true,
+    );
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "session.resumed"));
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "turn.interrupted"),
+        "the requested stop settles as an interruption, got {:?}",
+        events
+            .iter()
+            .map(|event| (event.event_type.as_str(), &event.payload))
+            .filter(
+                |(event_type, _)| event_type.starts_with("turn.") || event_type.starts_with("run.")
+            )
+            .collect::<Vec<_>>()
+    );
+    assert!(!events.iter().any(|event| event.event_type == "turn.failed"
+        && event.payload["error"]["code"] == "provider_turn_lost_on_restore"));
+    drop(_restored);
+    fs::remove_dir_all(directory).unwrap();
+}
+
 #[test]
 fn restart_continuation_ignores_late_usage_for_the_turn_lost_on_restore() {
     // RC-20c: a resumed Codex thread reported the cumulative usage of the turn
     // lost to the restart after it accepted the continuation turn. The runner
     // must treat that usage as history of a settled turn, not as a foreign
     // event that fails the continuation with turn_binding_mismatch.
-    let directory = temporary_directory("restart-continuation-stale-usage");
+    restart_continuation_ignores_late_events_for_the_lost_turn(
+        "restart-continuation-stale-usage",
+        "--stale-usage-after-turn-start",
+        0,
+    );
+}
+
+#[test]
+fn restart_continuation_ignores_late_items_and_terminal_for_the_turn_lost_on_restore() {
+    // Section G: items and a terminal of the turn an earlier generation lost
+    // are history too. They must not fail the continuation.
+    restart_continuation_ignores_late_events_for_the_lost_turn(
+        "restart-continuation-stale-items",
+        "--stale-items-after-turn-start",
+        4,
+    );
+}
+
+fn restart_continuation_ignores_late_events_for_the_lost_turn(
+    label: &str,
+    stale_flag: &str,
+    expected_history_notices: usize,
+) {
+    let directory = temporary_directory(label);
     let config = provider_config(
         &directory,
         &[
             "--durable-turn-ids",
             "--linger-after-turn-start",
-            "--stale-usage-after-turn-start",
+            stale_flag,
         ],
     );
     let mut first = CodexCommandExecutor::new(&directory);
@@ -4565,6 +5408,19 @@ fn restart_continuation_ignores_late_usage_for_the_turn_lost_on_restore() {
         .any(|event| event.event_type == "run.terminal" || event.event_type == "turn.failed"));
     assert!(events.iter().any(|event| event.event_type == "turn.started"
         && event.payload["providerTurnId"] == "provider-turn-2"));
+    // Positive control: the lost turn's late events reached the runner and
+    // were recorded as history notices.
+    let history_notices = events
+        .iter()
+        .filter(|event| {
+            event.event_type == "provider.notice.recorded"
+                && event.payload["summary"] == "ignored a notification for a settled Codex turn"
+        })
+        .count();
+    assert!(
+        history_notices >= expected_history_notices,
+        "expected {expected_history_notices} history notices, got {history_notices}"
+    );
     assert_eq!(call_count(&directory, "turn/start"), 2);
     restored.shutdown().unwrap();
     fs::remove_dir_all(directory).unwrap();
@@ -4965,30 +5821,48 @@ fn durable_backend_rotates_tool_authority_for_fresh_run_attach() {
         ))
         .expect("start the second provider turn");
     let deadline = event_deadline();
-    let rejection = loop {
+    let mut saw_unauthorized_notice = false;
+    let mut saw_turn_failed = false;
+    while std::time::Instant::now() < deadline {
+        let events = executor
+            .poll_events()
+            .expect("rejected replay of a prior run's tool must not crash runnerd");
         assert!(
-            std::time::Instant::now() < deadline,
-            "the prior run's operation must be rejected before the deadline"
+            events
+                .iter()
+                .all(|event| event.event_type != "semantic_tool.input"),
+            "the prior run's operation must not be dispatched under new authority"
         );
-        match executor.poll_events() {
-            Ok(events) => {
-                assert!(
-                    events
-                        .iter()
-                        .all(|event| event.event_type != "semantic_tool.input"),
-                    "the prior run's operation must not be dispatched under new authority"
-                );
-                executor
-                    .acknowledge_events(events.len())
-                    .expect("acknowledge events before the rejected replay");
-                std::thread::sleep(std::time::Duration::from_millis(1));
+        for event in &events {
+            if event.event_type == "provider.notice.recorded"
+                && event.payload["severity"] == "warning"
+                && event.payload["summary"]
+                    .as_str()
+                    .is_some_and(|summary| summary.contains("unauthorized tool"))
+            {
+                saw_unauthorized_notice = true;
             }
-            Err(error) => break error,
+            if event.event_type == "turn.failed" {
+                saw_turn_failed = true;
+            }
         }
-    };
+        if !events.is_empty() {
+            executor
+                .acknowledge_events(events.len())
+                .expect("acknowledge events after the rejected replay");
+        }
+        if saw_unauthorized_notice && saw_turn_failed {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     assert!(
-        rejection.to_string().contains("unauthorized tool"),
-        "unexpected replay rejection: {rejection}"
+        saw_unauthorized_notice,
+        "expected warning notice for rejected prior-run tool replay"
+    );
+    assert!(
+        saw_turn_failed,
+        "expected second turn to settle cleanly after the courtesy tool error"
     );
 
     executor
@@ -5533,6 +6407,176 @@ fn durable_backend_settles_tools_before_a_natural_terminal_event() {
     fs::remove_dir_all(directory).unwrap();
 }
 
+fn start_turn_with_pending_tool(executor: &mut CodexCommandExecutor, config: CodexProviderConfig) {
+    executor
+        .execute(&command(
+            "prepare",
+            1,
+            "run.prepare",
+            json!({"provider": config, "authorizedTools": task_context_tool_set()}),
+        ))
+        .unwrap();
+    executor
+        .execute(&command("open", 2, "session.open", json!({})))
+        .unwrap();
+    executor
+        .execute(&command(
+            "turn",
+            3,
+            "turn.start",
+            json!({"text": "Call the tool."}),
+        ))
+        .unwrap();
+}
+
+#[test]
+fn a_rejected_recorded_result_still_answers_the_provider_and_frees_the_session() {
+    // Chat-eval cohort 13: the controller recorded a REST-shaped result whose
+    // `{ ok, operationId }` the bridge reads as a mismatched semantic envelope.
+    // The rejected delivery left OpenCode waiting ~290 s and the call pending,
+    // so the next run's run.attach failed with durable_pending_tool_calls.
+    let directory = temporary_directory("rejected-recorded-result");
+    let config = provider_config(&directory, &["--require-dynamic-tool", "--emit-tool-call"]);
+    let mut executor =
+        CodexCommandExecutor::with_runner_config(&directory, &durable_config(&directory));
+    start_turn_with_pending_tool(&mut executor, config);
+    let deadline = event_deadline();
+    let mut input_seen = false;
+    while !input_seen && std::time::Instant::now() < deadline {
+        input_seen = poll_and_ack(&mut executor)
+            .unwrap()
+            .iter()
+            .any(|event| event.event_type == "semantic_tool.input");
+    }
+    assert!(input_seen, "the provider requests its tool");
+
+    let rejected = json!({
+        "callId": "semantic-call-1", "operationId": "get_task_context", "isError": false,
+        "result": {"ok": true, "status": 200, "operationId": "GET /api/companies/{companyId}/workflows",
+            "contentType": "application/json; charset=utf-8", "data": []},
+    });
+    let delivered = executor
+        .execute(&command(
+            "result",
+            4,
+            "semantic_tool.result",
+            rejected.clone(),
+        ))
+        .expect("a recorded result must settle its call even when the bridge rejects it");
+    assert_eq!(delivered.result["status"], "delivered");
+    let mut observed = Vec::new();
+    let deadline = event_deadline();
+    while !observed.iter().any(|event: &PolledEvent| {
+        event.event_type == "turn.failed" || event.event_type == "turn.completed"
+    }) && std::time::Instant::now() < deadline
+    {
+        observed.extend(poll_and_ack(&mut executor).unwrap());
+    }
+    let diagnostic = delivered
+        .events
+        .iter()
+        .find(|(_, _, payload)| payload["code"] == "semantic_tool_result_undeliverable")
+        .map(|(_, _, payload)| payload)
+        .expect("the rejected delivery is named");
+    assert_eq!(diagnostic["callId"], "semantic-call-1");
+    assert!(diagnostic["reason"]
+        .as_str()
+        .unwrap()
+        .contains("envelope does not match"));
+    let settled = observed
+        .iter()
+        .find(|event| event.event_type == "semantic_tool.result")
+        .expect("the call has a recorded settlement");
+    assert_eq!(settled.payload["semantic_tool"]["outcome"], "failed");
+    let calls = fs::read_to_string(directory.join("calls.log")).unwrap();
+    assert!(
+        calls.contains("tool-response:failure"),
+        "the provider must receive an answer, not wait for its client timeout: {calls}"
+    );
+
+    // A crash before the command finished replays the same delivery.
+    let replay = executor
+        .execute(&command(
+            "result-replay",
+            5,
+            "semantic_tool.result",
+            rejected,
+        ))
+        .expect("an exact replay of the rejected delivery is a duplicate");
+    assert_eq!(replay.result["status"], "duplicate");
+
+    executor
+        .execute(&command(
+            "attach",
+            6,
+            "run.attach",
+            json!({"authorizedTools": task_context_tool_set()}),
+        ))
+        .expect("the next run attaches to the same session");
+    executor.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn run_attach_expires_a_call_left_pending_by_a_closed_turn() {
+    // The provider stopped waiting when its turn ended, and the next run's
+    // controller never delivers the old run's result. Attachment records the
+    // call as expired instead of refusing every later run.
+    let directory = temporary_directory("closed-turn-pending-attach");
+    let config = provider_config(
+        &directory,
+        &[
+            "--require-dynamic-tool",
+            "--emit-tool-call",
+            "--finish-turn-with-pending-tool",
+        ],
+    );
+    let runner_config = durable_config(&directory);
+    let mut first = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
+    start_turn_with_pending_tool(&mut first, config);
+    let mut observed = Vec::new();
+    let deadline = event_deadline();
+    while !observed.iter().any(|event| event == "turn.completed")
+        && std::time::Instant::now() < deadline
+    {
+        observed.extend(
+            poll_and_ack(&mut first)
+                .unwrap()
+                .into_iter()
+                .map(|event| event.event_type),
+        );
+    }
+    assert!(observed.iter().any(|event| event == "semantic_tool.input"));
+    assert!(!observed.iter().any(|event| event == "semantic_tool.result"));
+    // A deploy lands here: the next Runner restores this saved state.
+    first.shutdown().unwrap();
+    drop(first);
+
+    let mut resumed = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
+    let attached = resumed
+        .execute(&command(
+            "attach",
+            4,
+            "run.attach",
+            json!({"authorizedTools": task_context_tool_set()}),
+        ))
+        .expect("a call left by a closed turn must not block the next run");
+    let expired = attached
+        .events
+        .iter()
+        .find(|(event_type, _, payload)| {
+            event_type == "harness.diagnostic" && payload["code"] == "semantic_tool_result_expired"
+        })
+        .map(|(_, _, payload)| payload.clone())
+        .expect("the expired call is named");
+    assert_eq!(
+        expired["calls"],
+        json!([{"callId": "semantic-call-1", "operationId": "get_task_context"}])
+    );
+    resumed.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
 #[test]
 fn durable_terminal_delivery_reconciliation_does_not_launch_a_cold_provider() {
     let directory = temporary_directory("cold-terminal-delivery");
@@ -5783,7 +6827,7 @@ fn durable_stop_does_not_wait_for_a_repeated_interrupt_acknowledgement() {
     assert_eq!(stopped.result["providerExitConfirmed"], true);
     for id in [provider_pid.to_string(), format!("-{provider_pid}")] {
         assert!(
-            !std::process::Command::new("/bin/kill")
+            !std::process::Command::new("kill")
                 .args(["-0", "--", &id])
                 .output()
                 .unwrap()
@@ -5915,7 +6959,7 @@ fn assert_durable_stop_prepares_resumed_provider(ended_before_resume: bool) {
         .expect("durably record renewed provider ownership");
     let resumed_pid = resumed_event["payload"]["processId"].as_u64().unwrap();
     let process_exists = |group: bool| {
-        std::process::Command::new("/bin/kill")
+        std::process::Command::new("kill")
             .arg("-0")
             .arg("--")
             .arg(if group {
@@ -7340,7 +8384,7 @@ fn structured_question_round_trips_through_the_normalized_backend() {
     #[cfg(unix)]
     impl Drop for PausedTestProvider {
         fn drop(&mut self) {
-            let _ = std::process::Command::new("/bin/kill")
+            let _ = std::process::Command::new("kill")
                 .args(["-CONT", "--", &self.0.to_string()])
                 .output();
         }
@@ -7350,7 +8394,7 @@ fn structured_question_round_trips_through_the_normalized_backend() {
     #[cfg(unix)]
     let paused_provider = {
         let pid = _opened.result["processId"].as_u64().unwrap();
-        assert!(std::process::Command::new("/bin/kill")
+        assert!(std::process::Command::new("kill")
             .args(["-STOP", "--", &pid.to_string()])
             .output()
             .unwrap()
@@ -7805,30 +8849,28 @@ fn durable_descendant_lineage_survives_capacity_and_provider_restoration() {
         .unwrap();
     let deadline = event_deadline();
     let mut completed = false;
-    let mut children = std::collections::BTreeSet::new();
     while std::time::Instant::now() < deadline && !completed {
         for event in poll_and_ack(&mut first).unwrap() {
             assert_ne!(event.event_type, "turn.failed");
-            if event.payload["classification"] == "descendant" {
-                children.insert(
-                    event.payload["receivedThreadId"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned(),
-                );
-            }
+            assert_ne!(
+                event.payload["classification"], "descendant",
+                "expected descendant notifications must not flood harness.diagnostic"
+            );
             completed |= event.event_type == "run.terminal";
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert!(
-        completed,
-        "descendant run did not complete; observed {} of 300 children",
-        children.len()
-    );
-    assert_eq!(children.len(), 300);
+    assert!(completed, "descendant run did not complete");
     first.shutdown().unwrap();
     drop(first);
+
+    let state_path = directory.join("codex-provider-state.json");
+    let persisted_before_restore: Value =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    let persisted_children = persisted_before_restore["descendantThreadIds"]
+        .as_array()
+        .expect("persisted descendantThreadIds");
+    assert_eq!(persisted_children.len(), 300);
 
     let mut restored = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
     let deadline = event_deadline();
@@ -7840,21 +8882,25 @@ fn durable_descendant_lineage_survives_capacity_and_provider_restoration() {
                 event.event_type, "run.terminal",
                 "child completion cannot complete the root"
             );
-            child_seen |= event.payload["classification"] == "descendant"
-                && event.payload["receivedThreadId"] == "descendant-299";
+            assert_ne!(
+                event.payload["classification"], "descendant",
+                "expected descendant notifications must not flood harness.diagnostic"
+            );
+            child_seen |= event.event_type == "delegation.completed"
+                && event.payload["delegationId"] == "descendant-299"
+                && event.payload["children"][0]["result"] == "restored descendant-299 result";
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert!(
         child_seen,
-        "restoration must recognize an existing child's terminal without rediscovery"
+        "restoration must recognize an existing child's frames without rediscovery"
     );
     restored.shutdown().unwrap();
     drop(restored);
 
     // Seed the bounded persisted inventory instead of performing thousands of
     // redundant disk writes, then exercise the real overflow event and fencing.
-    let state_path = directory.join("codex-provider-state.json");
     let mut persisted: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     persisted["descendantThreadIds"] = json!((0..4096)
         .map(|index| format!("descendant-{index}"))

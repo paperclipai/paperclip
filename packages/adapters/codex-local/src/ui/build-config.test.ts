@@ -54,18 +54,36 @@ describe("buildCodexLocalConfig", () => {
     expect(() => buildPaperclipRunnerConfig(makeValues({ model: "", adapterSchemaValues: { provider: "acpx", acpxAgent: "kimi" } })))
       .toThrow("kimi requires an explicit provider model");
   });
-  it("refuses pending Antigravity selection before saving Runner config", () => {
-    expect(() => buildPaperclipRunnerConfig(makeValues({ model: "exact-antigravity-model",
+  it("round-trips qualified Google Antigravity with its exact selected model", () => {
+    const first = buildPaperclipRunnerConfig(makeValues({ model: "exact-antigravity-model",
+      adapterSchemaValues: { provider: "acpx", acpxAgent: "antigravity" } }));
+    const reopened = buildPaperclipRunnerConfig(makeValues({ model: "", adapterSchemaValues: JSON.parse(JSON.stringify(first)) }));
+    expect(reopened).toMatchObject({ provider: "acpx", acpxAgent: "antigravity", model: "exact-antigravity-model" });
+    expect(first).not.toHaveProperty("candidateHarnesses");
+    expect(() => buildPaperclipRunnerConfig(makeValues({ model: "",
       adapterSchemaValues: { provider: "acpx", acpxAgent: "antigravity" } })))
-      .toThrow("Google Antigravity is not enabled for production");
+      .toThrow("antigravity requires an explicit provider model");
   });
-  it("builds only the exact candidate model from non-persisted UI context", () => {
-    const values = makeValues({ model: "exact-antigravity-model", adapterSchemaValues: { provider: "acpx", acpxAgent: "antigravity" } });
-    const context = { candidateHarnesses: [{ agent: "antigravity" as const, model: "exact-antigravity-model" }] };
-    expect(buildPaperclipRunnerConfig(values, context)).toMatchObject({ provider: "acpx", acpxAgent: "antigravity", model: values.model });
-    expect(buildPaperclipRunnerConfig(values, context)).not.toHaveProperty("candidateHarnesses");
-    expect(() => buildPaperclipRunnerConfig({ ...values, model: "another-model" }, context)).toThrow();
-    expect(() => buildPaperclipRunnerConfig(values)).toThrow();
+
+  it.each(["antigravity", "copilot", "cursor", "pi", "kimi"] as const)(
+    "allows incomplete setup drafts for %s without inventing a Claude model",
+    (acpxAgent) => {
+      const draft = buildPaperclipRunnerConfig(
+        makeValues({ model: "", adapterSchemaValues: { provider: "acpx", acpxAgent } }),
+        { allowIncompleteModel: true },
+      );
+      expect(draft).toMatchObject({ provider: "acpx", acpxAgent });
+      expect(draft).not.toHaveProperty("model");
+    },
+  );
+
+  it("allows incomplete setup drafts for cursor_cloud without throwing", () => {
+    const draft = buildPaperclipRunnerConfig(
+      makeValues({ model: "", adapterSchemaValues: { provider: "cursor_cloud" } }),
+      { allowIncompleteModel: true },
+    );
+    expect(draft).toMatchObject({ provider: "cursor_cloud", lifecycleMode: "per_turn" });
+    expect(draft).not.toHaveProperty("model");
   });
 
   it("preserves explicitly disabled hosted search in native Codex configuration", () => {
@@ -195,10 +213,11 @@ describe("buildPaperclipRunnerConfig", () => {
       extraArgs: "--unsafe",
     }));
 
+    // No lifecycle choice stores none; the server applies the product default.
+    expect(config).not.toHaveProperty("lifecycleMode");
     expect(config).toMatchObject({
       provider: "codex",
       codexPermissionMode: "never",
-      lifecycleMode: "per_turn",
       model: "gpt-5.4",
       modelReasoningEffort: "high",
       timeoutSec: 0,
@@ -388,7 +407,7 @@ describe("buildPaperclipRunnerConfig", () => {
       paperclipRunnerIdleTimeoutMs: 86_400_001,
     }))).toMatchObject({
       lifecycleMode: "warm",
-      idleTimeoutMs: 300_000,
+      idleTimeoutMs: 1_800_000,
     });
   });
 

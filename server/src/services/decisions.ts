@@ -1,10 +1,13 @@
+import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { decisionTargetService, notifyDecisionTargetWork } from "./decision-targets.js";
 import { randomUUID } from "node:crypto";
-import { and, asc, count, desc, eq, gte, inArray, sql } from "drizzle-orm";
+import { and, asc, count, eq, gte, inArray, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { databaseWorkScopeKey, companyMemberships, decisionBundles, decisionEffectExecutions, decisionRetention, decisions, decisionTargetIssues, heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
+import { databaseWorkScopeKey, companyMemberships, decisionBundles, decisionEffectExecutions, decisions, decisionTargetIssues, heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
 import { ATTENTION_SOURCE_KINDS, decisionEffectTargetIssueIds } from "@paperclipai/shared";
 import type { AttentionArchiveManifestEntry, DecisionEffect, DecisionInput, DecisionOption, DecisionStatsCounts, DecisionStatsResponse } from "@paperclipai/shared";
+import { sqlPositiveIntLiteral } from "../database-id-filter.js";
+import { buildDecisionListHydrationSql, resolveDecisionListStatusScope } from "./decisions-list-sql.js";
 import { conflict, forbidden, notFound, tooManyRequests, unprocessable } from "../errors.js";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
@@ -18,7 +21,9 @@ import { decisionRetentionService, hashAttentionArchiveManifest } from "./decisi
 import { decisionContinuationService, type DecisionContinuationWake } from "./decision-continuations.js";
 import { decisionEffectRecoveryService } from "./decision-effect-recovery.js";
 import { decisionExpiryService } from "./decision-expiry.js";
+import { decisionPrioritizationService } from "./decision-prioritization.js";
 import { notifyDecisionCreated, writeDecisionChange } from "./decision-work-notifications.js";
+import { ensureDecisionPresenceCacheHooks } from "./decision-presence-cache.js";
 
 type Snapshot = { status: string; assigneeAgentId: string | null; assigneeUserId: string | null; updatedAt: string;
   descendantCount?: number; descendantIds?: string[]; childCount?: number; attentionArchive?: unknown };
@@ -126,7 +131,46 @@ function boardCanActDirectly(actor: AuthorizationActor, companyId: string) {
     actor.memberships?.some((membership) => membership.companyId === companyId && membership.status === "active") === true;
 }
 
+type DecisionRow = typeof decisions.$inferSelect;
+type DecisionExecutionRow = typeof decisionEffectExecutions.$inferSelect;
+type RawIssueTarget = { id: string; updatedAt: string };
+type RawAttentionState = {
+  sourceKind: string;
+  sourceId: string;
+  version: number;
+  sourceActivityAt: string;
+  archivedAt: string | null;
+};
+type RawExecutionRow = Omit<DecisionExecutionRow, "executedAt"> & { executedAt: string | null };
+type RawDecisionListRow = Omit<DecisionRow, "decidedAt" | "expiresAt" | "createdAt" | "updatedAt"> & {
+  decidedAt: Date | string | null;
+  expiresAt: Date | string;
+  createdAt: Date | string;
+  updatedAt: Date | string;
+  currentIssueTargets: RawIssueTarget[] | null;
+  currentAttentionStates: RawAttentionState[] | null;
+  terminalExecutions: RawExecutionRow[] | null;
+};
+
+function toDate(value: Date | string): Date {
+  return value instanceof Date ? value : new Date(value);
+}
+
+function toNullableDate(value: Date | string | null | undefined): Date | null {
+  if (value == null) return null;
+  return value instanceof Date ? value : new Date(value);
+}
+
+function statusFilterSql(status: string): SQL {
+  if (status === "open") return sql`d.status = 'open'`;
+  if (status === "decided") return sql`d.status = 'decided'`;
+  if (status === "expired") return sql`d.status = 'expired'`;
+  if (status === "cancelled") return sql`d.status = 'cancelled'`;
+  return sql`d.status = ${status}`;
+}
+
 export function decisionService(db: Db, options: DecisionServiceOptions) {
+  ensureDecisionPresenceCacheHooks(db);
   const continuations = decisionContinuationService(db, options.wakeOriginAgent);
   const expiry = decisionExpiryService(db, continuations.deliver);
   const targets = decisionTargetService(db, expiry.expire);
@@ -274,74 +318,146 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
   }
 
   const get = (id: string) => db.select().from(decisions).where(eq(decisions.id, id)).then((rows) => rows[0] ?? null);
-  async function outcome(id: string) {
-    const decision = await get(id);
-    const executions = await db.select().from(decisionEffectExecutions).where(eq(decisionEffectExecutions.decisionId, id)).orderBy(asc(decisionEffectExecutions.effectIndex));
-    return { ...decision, executions };
+  const listExecutions = (id: string) => db.select().from(decisionEffectExecutions)
+    .where(eq(decisionEffectExecutions.decisionId, id))
+    .orderBy(asc(decisionEffectExecutions.effectIndex));
+  async function outcome(id: string, prefetchedDecision?: DecisionRow) {
+    if (prefetchedDecision) {
+      const executions = await listExecutions(id);
+      return { ...prefetchedDecision, executions };
+    }
+    const [decisionResult, executionsResult] = await Promise.allSettled([
+      get(id),
+      listExecutions(id),
+    ]);
+    if (decisionResult.status === "rejected") throw decisionResult.reason;
+    if (executionsResult.status === "rejected") throw executionsResult.reason;
+    return { ...decisionResult.value, executions: executionsResult.value };
   }
 
   async function list(companyId: string, filter: { status?: string; bundleId?: string; targetIssueId?: string; originAgentId?: string; limit?: number } = {}) {
-    const conditions = [eq(decisions.companyId, companyId)];
-    if (filter.status) conditions.push(eq(decisions.status, filter.status));
-    if (filter.bundleId) conditions.push(eq(decisions.bundleId, filter.bundleId));
-    if (filter.originAgentId) conditions.push(eq(decisions.originAgentId, filter.originAgentId));
+    if (filter.limit !== undefined && filter.limit <= 0) return [];
+    const conditions: SQL[] = [sql`d.company_id = ${companyId}`];
+    if (filter.status) conditions.push(statusFilterSql(filter.status));
+    if (filter.bundleId) conditions.push(sql`d.bundle_id = ${filter.bundleId}`);
+    if (filter.originAgentId) conditions.push(sql`d.origin_agent_id = ${filter.originAgentId}`);
     if (filter.targetIssueId) {
-      const links = await db.select({ id: decisionTargetIssues.decisionId }).from(decisionTargetIssues).where(and(eq(decisionTargetIssues.companyId, companyId), eq(decisionTargetIssues.issueId, filter.targetIssueId)));
-      if (!links.length) return [];
-      conditions.push(inArray(decisions.id, links.map((row) => row.id)));
+      conditions.push(sql`EXISTS (
+        SELECT 1
+        FROM decision_target_issues dti
+        WHERE dti.company_id = ${companyId}
+          AND dti.issue_id = ${filter.targetIssueId}
+          AND dti.decision_id = d.id
+      )`);
     }
-    const rows = await db.select().from(decisions).where(and(...conditions)).orderBy(desc(decisions.createdAt)).limit(Math.min(filter.limit ?? 50, 100));
-    const openDecisionIds = rows.filter((decision) => decision.status === "open").map((decision) => decision.id);
-    const currentIssueTargetIds = rows.flatMap((decision) => Object.keys(decision.targetSnapshots as Record<string, Snapshot>))
-      .filter((id) => /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id));
-    const currentTargets = openDecisionIds.length && currentIssueTargetIds.length
-      ? await db.select({ id: issues.id, updatedAt: issues.updatedAt })
-        .from(decisionTargetIssues)
-        .innerJoin(issues, and(eq(issues.companyId, companyId), eq(issues.id, decisionTargetIssues.issueId)))
-        .where(and(eq(decisionTargetIssues.companyId, companyId), inArray(decisionTargetIssues.decisionId, openDecisionIds), inArray(issues.id, currentIssueTargetIds)))
-      : [];
-    const currentTargetsById = new Map(currentTargets.map((target) => [target.id, target.updatedAt]));
-    const attentionSnapshotIds = rows.flatMap((decision) => Object.values(decision.targetSnapshots as Record<string, Snapshot>))
-      .map((snapshot) => snapshot.attentionArchive as AttentionArchiveManifestEntry | undefined)
-      .filter((entry): entry is AttentionArchiveManifestEntry => Boolean(entry))
-      .map((entry) => entry.sourceId);
-    const currentAttentionStates = attentionSnapshotIds.length
-      ? await db.select().from(decisionRetention).where(and(
-        eq(decisionRetention.companyId, companyId),
-        inArray(decisionRetention.sourceId, attentionSnapshotIds),
-      ))
-      : [];
-    const currentAttentionByKey = new Map(currentAttentionStates.map((state) => [
-      `attention:${state.sourceKind}:${state.sourceId}`,
-      state,
-    ]));
-    const terminalDecisionIds = rows.filter((decision) => decision.status !== "open").map((decision) => decision.id);
-    const terminalExecutions = terminalDecisionIds.length
-      ? await db.select().from(decisionEffectExecutions)
-        .where(inArray(decisionEffectExecutions.decisionId, terminalDecisionIds))
-        .orderBy(asc(decisionEffectExecutions.decisionId), asc(decisionEffectExecutions.effectIndex))
-      : [];
-    const executionsByDecision = new Map<string, typeof terminalExecutions>();
-    for (const execution of terminalExecutions) {
-      const grouped = executionsByDecision.get(execution.decisionId) ?? [];
-      grouped.push(execution);
-      executionsByDecision.set(execution.decisionId, grouped);
-    }
-    return rows.map((decision) => {
+    const whereClause = sql.join(conditions, sql` AND `);
+    const limitSql = sqlPositiveIntLiteral(Math.min(filter.limit ?? 50, 100));
+    const statusScope = resolveDecisionListStatusScope(filter.status);
+    const hydration = buildDecisionListHydrationSql(companyId, statusScope);
+    const rows = await db.execute<RawDecisionListRow>(sql`
+      WITH matched_decisions AS (
+        SELECT d.*
+        FROM decisions d
+        WHERE ${whereClause}
+        ORDER BY d.created_at DESC
+        LIMIT ${limitSql}
+      )
+      SELECT
+        d.id AS "id",
+        d.company_id AS "companyId",
+        d.bundle_id AS "bundleId",
+        d.origin_agent_id AS "originAgentId",
+        d.origin_issue_id AS "originIssueId",
+        d.origin_run_id AS "originRunId",
+        d.rule_key AS "ruleKey",
+        d.title AS "title",
+        d.body AS "body",
+        d.options AS "options",
+        d.inputs AS "inputs",
+        d.status AS "status",
+        d.execution_status AS "executionStatus",
+        d.chosen_option_id AS "chosenOptionId",
+        d.input_values AS "inputValues",
+        d.decided_by_user_id AS "decidedByUserId",
+        d.decided_at AS "decidedAt",
+        d.expires_at AS "expiresAt",
+        d.idempotency_key AS "idempotencyKey",
+        d.signed_spec AS "signedSpec",
+        d.target_snapshots AS "targetSnapshots",
+        d.continuation_policy AS "continuationPolicy",
+        d.metadata AS "metadata",
+        d.created_at AS "createdAt",
+        d.updated_at AS "updatedAt",
+        ${hydration.columns}
+      FROM matched_decisions d${hydration.joins}
+      ORDER BY d.created_at DESC
+    `);
+    if (rows.length === 0) return [];
+    return rows.map((raw) => {
+      const decision: DecisionRow = {
+        id: raw.id,
+        companyId: raw.companyId,
+        bundleId: raw.bundleId,
+        originAgentId: raw.originAgentId,
+        originIssueId: raw.originIssueId,
+        originRunId: raw.originRunId,
+        ruleKey: raw.ruleKey,
+        title: raw.title,
+        body: raw.body,
+        options: raw.options,
+        inputs: raw.inputs,
+        status: raw.status,
+        executionStatus: raw.executionStatus,
+        chosenOptionId: raw.chosenOptionId,
+        inputValues: raw.inputValues,
+        decidedByUserId: raw.decidedByUserId,
+        decidedAt: toNullableDate(raw.decidedAt),
+        expiresAt: toDate(raw.expiresAt),
+        idempotencyKey: raw.idempotencyKey,
+        signedSpec: raw.signedSpec,
+        targetSnapshots: raw.targetSnapshots,
+        continuationPolicy: raw.continuationPolicy,
+        metadata: raw.metadata,
+        createdAt: toDate(raw.createdAt),
+        updatedAt: toDate(raw.updatedAt),
+      };
       const changed: Record<string, boolean> = {};
-      if (decision.status === "open") for (const [id, snapshot] of Object.entries(decision.targetSnapshots as Record<string, Snapshot>)) {
-        if (id.startsWith("attention:")) {
-          const entry = snapshot.attentionArchive as AttentionArchiveManifestEntry | undefined;
-          const current = currentAttentionByKey.get(id);
-          changed[id] = !entry || !current || current.version !== entry.expectedVersion
-            || current.sourceActivityAt.toISOString() !== entry.activityAt || Boolean(current.archivedAt);
-          continue;
+      if (decision.status === "open") {
+        const currentTargetsById = new Map(
+          (raw.currentIssueTargets ?? []).map((target) => [target.id, toDate(target.updatedAt)]),
+        );
+        const currentAttentionByKey = new Map(
+          (raw.currentAttentionStates ?? []).map((state) => [
+            `attention:${state.sourceKind}:${state.sourceId}`,
+            state,
+          ]),
+        );
+        for (const [id, snapshot] of Object.entries(decision.targetSnapshots as Record<string, Snapshot>)) {
+          if (id.startsWith("attention:")) {
+            const entry = snapshot.attentionArchive as AttentionArchiveManifestEntry | undefined;
+            const current = currentAttentionByKey.get(id);
+            changed[id] = !entry || !current || current.version !== entry.expectedVersion
+              || toDate(current.sourceActivityAt).toISOString() !== entry.activityAt || Boolean(current.archivedAt);
+            continue;
+          }
+          const currentUpdatedAt = currentTargetsById.get(id);
+          changed[id] = !currentUpdatedAt || currentUpdatedAt.toISOString() !== snapshot.updatedAt;
         }
-        const currentUpdatedAt = currentTargetsById.get(id);
-        changed[id] = !currentUpdatedAt || currentUpdatedAt.toISOString() !== snapshot.updatedAt;
+        return { ...decision, targetChanged: changed };
       }
-      return { ...decision, targetChanged: changed,
-        ...(decision.status === "open" ? {} : { executions: executionsByDecision.get(decision.id) ?? [] }) };
+      const executions: DecisionExecutionRow[] = (raw.terminalExecutions ?? []).map((execution) => ({
+        id: execution.id,
+        decisionId: execution.decisionId,
+        effectIndex: execution.effectIndex,
+        effectType: execution.effectType,
+        targetIssueId: execution.targetIssueId,
+        status: execution.status,
+        result: execution.result,
+        error: execution.error,
+        activityLogId: execution.activityLogId,
+        executedAt: toNullableDate(execution.executedAt),
+      }));
+      return { ...decision, targetChanged: changed, executions };
     });
   }
 
@@ -475,6 +591,27 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
         const deniedOrigin = originAccess.find((access) => !access.allowed);
         if (!userAccess.allowed || deniedOrigin) return finish("failed", "deny_decision_intersection",
           { reason: "deny_decision_intersection", userReason: userAccess.reason, originReason: deniedOrigin?.reason ?? null });
+        const assignment = effect.type === "assign_issue" ? effect : effect.type === "create_issue" ? effect.draft : null;
+        await assertAgentInteraction(tx, {
+          companyId: decision.companyId, actorAgentId: decision.originAgentId,
+          operation: assignment ? "assign" : effect.type === "comment_on_issue" ? "comment" : "edit",
+          issueId: effect.type === "create_issue" ? undefined : target.id,
+          targetAgentId: assignment?.assigneeAgentId, assigneeUserId: assignment?.assigneeUserId,
+          parentIssueId: effect.type === "create_issue" ? effect.draft.parentId ?? target.id : undefined,
+          texts: [interpolate(JSON.stringify(effect), decision.inputValues ?? {})], lock: true,
+        });
+        const effectComment = effect.type === "cancel_issue_tree" ? effect.reasonComment
+          : "comment" in effect ? effect.comment : undefined;
+        if (effectComment) await assertAgentInteraction(tx, {
+          companyId: decision.companyId, actorAgentId: decision.originAgentId,
+          operation: "comment", issueId: target.id, texts: [interpolate(effectComment, decision.inputValues ?? {})], lock: true,
+        });
+        if (effect.type === "cancel_issue_tree") {
+          for (const child of referencedIssues.filter(item => item.id !== target.id)) {
+            await assertAgentInteraction(tx, { companyId: decision.companyId, actorAgentId: decision.originAgentId,
+              operation: "edit", issueId: child.id, lock: true });
+          }
+        }
         if (effect.staleness === "strict") {
           const staleReference = referencedIssues.some((item) => directReferencedIds.has(item.id) &&
             snapshots[item.id]?.updatedAt !== item.updatedAt.toISOString());
@@ -486,7 +623,7 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
         const values = decision.inputValues ?? {};
         let result: Record<string, unknown>;
         if (effect.type === "comment_on_issue") {
-          const comment = await svc.addComment(target.id, interpolate(effect.bodyMarkdown, values), { userId: decidedByUserId }, undefined, tx);
+          const comment = await svc.addComment(target.id, interpolate(effect.bodyMarkdown, values), { userId: decidedByUserId, runId: decision.originRunId }, { clientRequestId: lockKey }, tx);
           result = { commentId: comment.id };
         } else if (effect.type === "update_issue_status") {
           const updated = await svc.update(
@@ -496,7 +633,7 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
             postCommitActivityPublications,
             postCommitIssueActions,
           );
-          if (effect.comment) await svc.addComment(target.id, interpolate(effect.comment, values), { userId: decidedByUserId }, undefined, tx);
+          if (effect.comment) await svc.addComment(target.id, interpolate(effect.comment, values), { userId: decidedByUserId, runId: decision.originRunId }, { clientRequestId: lockKey }, tx);
           result = { issueId: updated?.id, status: updated?.status };
         } else if (effect.type === "assign_issue") {
           const updated = await svc.update(
@@ -510,7 +647,7 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
             postCommitActivityPublications,
             postCommitIssueActions,
           );
-          if (effect.comment) await svc.addComment(target.id, interpolate(effect.comment, values), { userId: decidedByUserId }, undefined, tx);
+          if (effect.comment) await svc.addComment(target.id, interpolate(effect.comment, values), { userId: decidedByUserId, runId: decision.originRunId }, { clientRequestId: lockKey }, tx);
           result = { issueId: updated?.id };
         } else if (effect.type === "resolve_blocker") {
           const current = await tx.select({ id: issueRelations.issueId }).from(issueRelations).where(and(eq(issueRelations.companyId, decision.companyId), eq(issueRelations.relatedIssueId, target.id), eq(issueRelations.type, "blocks")));
@@ -543,7 +680,7 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
               postCommitIssueActions,
             );
           }
-          await svc.addComment(target.id, interpolate(effect.reasonComment, values), { userId: decidedByUserId }, undefined, tx);
+          await svc.addComment(target.id, interpolate(effect.reasonComment, values), { userId: decidedByUserId, runId: decision.originRunId }, { clientRequestId: lockKey }, tx);
           result = { cancelledIssueIds: cancelled };
         }
         const activity = await effectAudit(tx as unknown as Db, decision, execution.id, effect, "executed", decidedByUserId, originResponsibleUserId, result);
@@ -569,7 +706,7 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
       const current = await get(id);
       if (!current) return null;
       if (current.status !== "decided" || current.executionStatus !== "running") {
-        return { outcome: await outcome(id), resumed: false };
+        return { outcome: await outcome(id, current), resumed: false };
       }
       // Recovery derives authority from the current claim inside the shared flight.
       const actor = userActor ?? (current.decidedByUserId
@@ -681,7 +818,9 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
   }
 
   async function decide(input: { id: string; optionId: string; inputValues?: Record<string, string>; idempotencyKey?: string | null; decidedByUserId: string;
-    userActor: AuthorizationActor; dismissed?: boolean; dismissReason?: string | null }) {
+    userActor: AuthorizationActor; dismissed?: boolean; dismissReason?: string | null;
+    /** Extra activity details, e.g. the receipt for the person the card was for (PAP-749 plan §6). */
+    activityDetails?: Record<string, unknown> }) {
     const current = await get(input.id); if (!current) throw notFound("Decision not found");
     const metadata = current.metadata as Record<string, unknown>;
     if (!verifyDecisionSpec(spec({ id: current.id, options: current.options, targetSnapshots: current.targetSnapshots as Record<string, Snapshot> }), current.signedSpec)) throw forbidden("Decision signature verification failed");
@@ -713,21 +852,41 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
     await logActivity(db, { companyId: claimed.companyId, actorType: "system", actorId: "decision-executor", agentId: claimed.originAgentId, runId: claimed.originRunId,
       responsibleUserIdOverride: input.decidedByUserId, action: input.dismissed ? "decision.dismissed" : "decision.decided", entityType: "decision", entityId: claimed.id,
       details: { chosenOptionId: input.optionId, decidedByUserId: input.decidedByUserId, originResponsibleUserId: run?.responsibleUserId ?? null,
-        ...(input.dismissed ? { dismissed: true, dismissReason: input.dismissReason ?? null } : {}) } });
+        ...(input.dismissed ? { dismissed: true, dismissReason: input.dismissReason ?? null } : {}), ...input.activityDetails } });
+    if (!input.dismissed && input.decidedByUserId) {
+      void decisionPrioritizationService(db)
+        .recordBehaviorForCard({
+          companyId: claimed.companyId,
+          userId: input.decidedByUserId,
+          sourceKind: "decision",
+          sourceId: claimed.id,
+          action: "resolved",
+          fallbackTitle: claimed.title,
+        })
+        .catch(() => {});
+    }
     return resumeDecision(claimed, input.userActor);
   }
 
-  async function cancel(id: string, actor: { actorType: "agent" | "user"; actorId: string; runId?: string | null }) {
+  async function cancel(id: string, actor: { actorType: "agent" | "user"; actorId: string; runId?: string | null },
+    options: { reason?: string | null; activityDetails?: Record<string, unknown> } = {}) {
     const current = await get(id); if (!current) throw notFound("Decision not found");
     if (actor.actorType === "agent" && actor.actorId !== current.originAgentId) throw forbidden("Only the origin agent may cancel");
     if (current.status === "cancelled") {
       await continuations.deliver(current.id);
       return (await get(id))!;
     }
-    const [updated] = await writeDecisionChange(db, async tx => tx.update(decisions).set({ status: "cancelled", updatedAt: new Date(), metadata: { ...current.metadata,
+    // A person who withdraws an out-of-date decision (PAP-749) is recorded as
+    // its closer, with the reason, so history can say who withdrew it.
+    const reason = options.reason?.trim() || null;
+    const byUser = actor.actorType === "user" ? { decidedByUserId: actor.actorId, decidedAt: new Date() } : {};
+    const [updated] = await writeDecisionChange(db, async tx => tx.update(decisions).set({ status: "cancelled", ...byUser, updatedAt: new Date(), metadata: { ...current.metadata,
+      ...(reason ? { cancelReason: reason } : {}),
       ...(current.continuationPolicy === "wake_origin_agent" ? { continuationPending: true } : {}) } }).where(and(eq(decisions.id, id), eq(decisions.status, "open"))).returning(), { companyId: current.companyId, sourceId: id });
     if (!updated) throw conflict("decision_already_resolved", { code: "decision_already_resolved" });
-    await logActivity(db, { companyId: updated.companyId, actorType: actor.actorType, actorId: actor.actorId, runId: actor.runId, action: "decision.cancelled", entityType: "decision", entityId: id });
+    const details = { ...(reason ? { reason } : {}), ...options.activityDetails };
+    await logActivity(db, { companyId: updated.companyId, actorType: actor.actorType, actorId: actor.actorId, runId: actor.runId, action: "decision.cancelled", entityType: "decision", entityId: id,
+      ...(Object.keys(details).length > 0 ? { details } : {}) });
     await continuations.deliver(updated.id);
     return (await get(id))!;
   }

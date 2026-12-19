@@ -81,6 +81,8 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
       throw deny("task_assignment");
     // The scheduler already owns the issue lock. Do not wait in the opposite
     // order behind an ingress transaction which owns the endpoint first.
+    // FOR SHARE still serializes against endpoint mutations (pause/resume/revoke)
+    // without blocking concurrent inbound admissions or wakeups on the same endpoint.
     const endpoint = await tx
       .select()
       .from(chatEndpoints)
@@ -90,7 +92,7 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
           eq(chatEndpoints.id, action.endpointId),
         ),
       )
-      .for("no key update", { noWait: true })
+      .for("share", { noWait: true })
       .limit(1)
       .then((rows) => rows[0] ?? null)
       .catch(error => {
@@ -103,6 +105,8 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
         }
         throw error;
       });
+    if (!endpoint || endpoint.assignedAgentId !== payload.agentId)
+      throw deny("delivery_binding");
     const delivery = await tx
       .select()
       .from(chatDeliveries)
@@ -115,11 +119,9 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
       .limit(1)
       .then((rows) => rows[0] ?? null);
     const fence = delivery ? lifecycleRuntimeFence(delivery) : null;
-    const currentFence = endpoint && delivery && notice?.taskRetry
+    const currentFence = delivery && notice?.taskRetry
       ? await githubTaskRetryRuntimeFence(tx, endpoint, action, delivery, notice.taskRetry) : fence;
     if (
-      !endpoint ||
-      endpoint.assignedAgentId !== payload.agentId ||
       !delivery ||
       telegramDeliveryHasZeroMessageId(delivery, endpoint.provider) ||
       delivery.endpointId !== endpoint.id ||
@@ -128,7 +130,15 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
       !currentFence
     )
       throw deny("delivery_binding");
-    if (!(await runtimeCallbackEndpoint(tx as unknown as DbTransaction, endpoint.id, currentFence, ["verifying", "active"])))
+    if (
+      !(await runtimeCallbackEndpoint(
+        tx as unknown as DbTransaction,
+        endpoint.id,
+        currentFence,
+        ["verifying", "active"],
+        { lockMode: "share", lockedEndpoint: endpoint },
+      ))
+    )
       throw deny("runtime_fence");
     const conversation = await tx
       .select()

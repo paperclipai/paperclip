@@ -1,9 +1,13 @@
-import { environmentLeases, executionWorkspaces, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
-import { and, eq, exists, sql } from "drizzle-orm";
+import { environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
+import { executionStartedEventPredicate } from "../pre-dispatch-execution-evidence.js";
+import { and, eq, exists, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
+import { nativeEffectiveRunTerminalStateSql } from "./native-accepted-outcome.js";
 import { hasRequiredWorkspaceRecovery, nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
 import { recordRequiredWorkspaceRestoreFailure } from "../legacy-execution-recovery.js";
 import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
+import { abandonedWorkspaceFilesHeldOnLease } from "../remote-workspace-abandoned-files-hold.js";
 import { matchPreparedRemoteWorkspaceSource, preparedRemoteWorkspaceSource, type WorkspaceSourceLease } from "../remote-workspace-lifecycle.js";
+import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspace-unchanged-release.js";
 
 /** File-only recovery for setup that never reached native admission. The live
  * preparer must still own its controller; orphan repair accepts terminal runs
@@ -38,6 +42,13 @@ export async function preserveRemoteWorkspacePreparationFailure(db: Db, lease: W
     if (options.assertOwned && run.controllerBootId !== null
       && (!run.controllerLeaseExpiresAt || run.controllerLeaseExpiresAt.getTime() <= Date.now())) return null;
     if (hasRequiredWorkspaceRecovery(run.resultJson)) return run;
+    // A terminal preparation that never changed its files has nothing to keep:
+    // hand the workspace on at its saved version instead of creating a restore hold.
+    if (!options.assertOwned && await releaseUnchangedRemoteWorkspaceWriterById(tx, {
+      companyId: lease.companyId,
+      workspaceId: current.reference.workspaceId,
+      runId: run.id,
+    })) return null;
     return await recordRequiredWorkspaceRestoreFailure(tx as unknown as Db, run,
       { workspaceRestoreFailure: "restore_failed" }, current.lease);
   });
@@ -62,6 +73,10 @@ function nativeWorkspaceRunProjection() {
       'schema', ${input}->'schema', 'binding', ${input}->'binding', 'workspace', ${input}->'workspace',
       'provider', jsonb_build_object('kind', ${input}#>'{provider,kind}', 'bridgeRevision', ${input}#>'{provider,bridgeRevision}'))`,
     controllerBootId: heartbeatRuns.controllerBootId,
+    cancelledBeforeRunnerLaunch: sql<boolean>`${heartbeatRuns.status} = 'cancelled'
+      and ${heartbeatRuns.processPid} is null and ${heartbeatRuns.processGroupId} is null
+      and not exists (select 1 from ${heartbeatRunEvents} where ${and(eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId),
+        eq(heartbeatRunEvents.runId, heartbeatRuns.id), executionStartedEventPredicate())})`,
     contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'issueId'`,
     remoteReference: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'`,
   };
@@ -70,24 +85,30 @@ function nativeWorkspaceRunProjection() {
 function nativeWorkspaceSourcePending(run: Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "agentId" | "issueId" | "nativeIssueId" | "runtimeMode" | "driverKind"> & {
     reference: unknown; executionScope: Record<string, unknown>; observedRemoteWorkspace: boolean;
+    cancelledBeforeRunnerLaunch: boolean;
   }, lease: WorkspaceSourceLease) {
   if (run.runtimeMode !== "native") return false;
   if (run.observedRemoteWorkspace) return true;
+  if (run.cancelledBeforeRunnerLaunch) return false;
   if (nativeRunHasNoWorkspaceAccess({ ...run, runnerProfileJson: { nativeExecutionInput: run.executionScope } })) return false;
   const reference = readNativeWorkspaceSyncReference(run.reference);
   return reference?.state === "prepared" && reference.leaseId === lease.id
     && reference.providerLeaseId === lease.providerLeaseId;
 }
 
-export async function nativeWorkspaceExportPendingForLease(db: Db, lease: WorkspaceSourceLease): Promise<boolean> {
-  if (!lease.heartbeatRunId || !lease.provider || lease.provider === "local" || !lease.providerLeaseId) return false;
+export async function nativeWorkspaceExportPendingForLease(db: Db, lease: WorkspaceSourceLease,
+  options: { destructive?: boolean } = {}): Promise<boolean> {
+  if (!lease.provider || lease.provider === "local" || !lease.providerLeaseId) return false;
+  const held = () => options.destructive === false ? Promise.resolve(false) : abandonedWorkspaceFilesHeldOnLease(db, lease);
+  if (!lease.heartbeatRunId) return await held();
   const [run] = await db.select(nativeWorkspaceRunProjection()).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId),
     eq(heartbeatRuns.runtimeMode, "native"),
   )).limit(1);
   if (run?.observedRemoteWorkspace) return true;
   if (await preparedRemoteWorkspaceSource(db, lease)) return true;
-  return Boolean(run && nativeWorkspaceSourcePending(run, lease));
+  if (run && nativeWorkspaceSourcePending(run, lease)) return true;
+  return await held();
 }
 
 export async function nativeWorkspaceExportPendingForResource(db: Db, lease: WorkspaceSourceLease, resumingRunId: string | null) {
@@ -139,4 +160,75 @@ export function pendingNativeWorkspaceFinalizationCondition(db: Db) {
         eq(nativeRunFinalizations.phase, "workspace_finalizing"),
       ))),
   )!;
+}
+
+export const NATIVE_WORKSPACE_FINALIZATION_DEFERRAL_FAILURE_CODES = [
+  "workspace_finalization_failed",
+  "native_workspace_sync_out_failed",
+  "native_plugin_workspace_branch_mismatch",
+  "native_plugin_workspace_owner_mismatch",
+] as const;
+
+const WORKSPACE_FINALIZATION_DEFERRAL_FAILURE_CODE_SET = new Set<string>(
+  NATIVE_WORKSPACE_FINALIZATION_DEFERRAL_FAILURE_CODES,
+);
+const WORKSPACE_FINALIZATION_CLAIM_PRESERVED_REASON = "finalization_failed_claim_preserved";
+
+export function isNativeWorkspaceFinalizationDeferral(input: {
+  coordinatorPhase: string;
+  failureCode?: string | null;
+  decisionReasonCode?: string | null;
+}): boolean {
+  return (
+    input.coordinatorPhase !== "committed" &&
+    (Boolean(input.failureCode && WORKSPACE_FINALIZATION_DEFERRAL_FAILURE_CODE_SET.has(input.failureCode)) ||
+      input.decisionReasonCode === WORKSPACE_FINALIZATION_CLAIM_PRESERVED_REASON)
+  );
+}
+
+export function nativeWorkspaceFinalizationNotDeferredCondition() {
+  return or(
+    eq(nativeRunFinalizations.phase, "committed"),
+    and(
+      or(
+        isNull(nativeRunFinalizations.failureCode),
+        notInArray(nativeRunFinalizations.failureCode, [...NATIVE_WORKSPACE_FINALIZATION_DEFERRAL_FAILURE_CODES]),
+      ),
+      or(
+        isNull(statusDecisions.reasonCode),
+        ne(statusDecisions.reasonCode, WORKSPACE_FINALIZATION_CLAIM_PRESERVED_REASON),
+      ),
+    ),
+  );
+}
+
+export async function hasActiveAcceptedNativeSuccessResult(
+  db: Db,
+  scope: { companyId: string; issueId: string; runId: string },
+): Promise<boolean> {
+  const [row] = await db
+    .select({ id: nativeRunResults.id })
+    .from(nativeRunFinalizations)
+    .innerJoin(
+      nativeRunResults,
+      and(
+        eq(nativeRunResults.id, nativeRunFinalizations.resultId),
+        eq(nativeRunResults.companyId, nativeRunFinalizations.companyId),
+        eq(nativeRunResults.issueId, nativeRunFinalizations.issueId),
+        eq(nativeRunResults.runId, nativeRunFinalizations.runId),
+        eq(nativeRunResults.schemaStatus, "accepted"),
+      ),
+    )
+    .where(
+      and(
+        eq(nativeRunFinalizations.companyId, scope.companyId),
+        eq(nativeRunFinalizations.issueId, scope.issueId),
+        eq(nativeRunFinalizations.runId, scope.runId),
+        ne(nativeRunFinalizations.phase, "terminal_failure"),
+        isNotNull(nativeRunFinalizations.resultId),
+        eq(nativeEffectiveRunTerminalStateSql(nativeRunResults.resultJson), "succeeded"),
+      ),
+    )
+    .limit(1);
+  return Boolean(row);
 }

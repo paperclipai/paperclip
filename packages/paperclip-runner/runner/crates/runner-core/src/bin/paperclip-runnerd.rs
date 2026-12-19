@@ -123,6 +123,7 @@ fn build_metadata() -> serde_json::Value {
         "binaryContractVersion": 2,
         "recoveryIntegrityVersion": 1,
         "acpxRecoveryIntegrityVersion": 1,
+        "opencodeRecoveryIntegrityVersion": 1,
         "durableSessionCapabilities": ["unlimited_runtime", "connection_lease_renewal"],
         "externalProviderCapabilities": ["openai_dot_mcp", "grok_bot_mcp", "muse_external_v1"],
         "nativeExecutionVersion": 1,
@@ -132,7 +133,7 @@ fn build_metadata() -> serde_json::Value {
             "minimumVersion": 1,
             "maximumVersion": 2
         },
-        "prpTransportModes": ["dial_ws_loopback", "dial_wss", "listen_ws"]
+        "prpTransportModes": ["dial_ws_loopback", "dial_wss", "listen_ws", "listen_ws_loopback"]
     });
     if cfg!(unix) {
         metadata["privateHostControlVersion"] = json!(1);
@@ -241,6 +242,13 @@ fn optional_value(args: &[String], name: &str) -> Result<Option<String>, LocalRu
         .cloned()
         .map(Some)
         .ok_or_else(|| LocalRunnerError::invalid(format!("missing value for {name}")))
+}
+
+/// Launches without `--lifecycle-mode` (older controllers) and warm launches
+/// keep the turn-end provider restart; only an explicit per-turn lifecycle,
+/// whose Runner exits with its run, skips it.
+fn turn_scoped(args: &[String]) -> Result<bool, LocalRunnerError> {
+    Ok(optional_value(args, "--lifecycle-mode")?.as_deref() == Some("per_turn"))
 }
 
 fn optional_u64(args: &[String], name: &str) -> Result<Option<u64>, LocalRunnerError> {
@@ -400,9 +408,9 @@ fn durable_connect_url(args: &[String], run_id: &str) -> Result<String, LocalRun
                 ));
             }
             let path = value(args, "--listen-path")?;
-            if address != "0.0.0.0" {
+            if address != "0.0.0.0" && address != "127.0.0.1" {
                 return Err(LocalRunnerError::invalid(
-                    "runner listener requires --listen-address 0.0.0.0",
+                    "runner listener requires --listen-address 0.0.0.0 or 127.0.0.1",
                 ));
             }
             if path != format!("/api/runner/v1/connect/{run_id}") {
@@ -453,6 +461,28 @@ fn run_durable(args: &[String]) -> Result<(), LocalRunnerError> {
     } else {
         None
     };
+    let host_control = if args.iter().any(|arg| arg == "--acpx-park-relaunch") {
+        #[cfg(unix)]
+        {
+            Some(
+                host_control
+                    .ok_or_else(|| {
+                        LocalRunnerError::invalid(
+                            "ACPX park relaunch requires private host control",
+                        )
+                    })?
+                    .with_acpx_park_relaunch(),
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(LocalRunnerError::invalid(
+                "ACPX park relaunch requires private host control",
+            ));
+        }
+    } else {
+        host_control
+    };
     let ticket = capture_bootstrap_ticket()
         .map_err(|error| LocalRunnerError::invalid(error.to_string()))?
         .ok_or_else(|| {
@@ -497,6 +527,8 @@ fn run_durable(args: &[String]) -> Result<(), LocalRunnerError> {
         reconnect_delay: duration("--reconnect-delay-ms", 250)?,
         reconnect_grace: optional_u64(args, "--reconnect-grace-ms")?.map(Duration::from_millis),
         max_runtime: duration("--max-runtime-ms", 0)?,
+        turn_scoped: turn_scoped(args)?,
+        controller_silence: paperclip_runner_core::durable::DEFAULT_CONTROLLER_SILENCE,
     };
     if host_control.is_some() && !config.connect_url.starts_with("listen://") {
         return Err(LocalRunnerError::invalid(
@@ -518,6 +550,14 @@ fn run_durable(args: &[String]) -> Result<(), LocalRunnerError> {
         if let Ok(executable) = std::env::current_exe() {
             std::env::set_var(key, executable);
         }
+    }
+    // Journal every provider's process lineage before any provider starts, so
+    // a controller can stop and prove gone the provider and its tools if this
+    // process dies. Without the journal the controller keeps its fail-closed
+    // cleanup quarantine; the run itself is unaffected.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Err(error) = paperclip_runner_core::process_lineage::enable_journal(&state_dir) {
+        eprintln!("paperclip-runnerd: process lineage journal unavailable: {error}");
     }
     let executor = NativeProviderCommandExecutor::with_runner_config(state_dir, &config);
     paperclip_runner_core::durable::run_durable_runner_with_host_control(
@@ -543,11 +583,73 @@ fn apply_oom_score_adj(args: &[String]) -> Result<(), LocalRunnerError> {
     Ok(())
 }
 
+/// `--trusted-launch-root <dir>`: the host asserts that `<dir>` is an
+/// immutable, digest-pinned image (the agent computer's Runner ROM). Launch
+/// artifacts the root admits run in place instead of from a sealed copy. A root
+/// that fails its startup checks only loses that speedup, never protection.
+fn apply_trusted_launch_root(args: &[String]) -> Result<(), LocalRunnerError> {
+    let Some(path) = optional_value(args, "--trusted-launch-root")? else {
+        return Ok(());
+    };
+    match paperclip_runner_core::qualified_launch::TrustedLaunchRoot::open(Path::new(&path)) {
+        Ok(root) => paperclip_runner_core::qualified_launch::set_trusted_launch_root(root),
+        Err(reason) => eprintln!(
+            "paperclip-runnerd: ignoring --trusted-launch-root {path}: {reason}; launch artifacts keep sealed snapshots"
+        ),
+    }
+    Ok(())
+}
+
 fn apply_task_memory_cgroup(args: &[String]) -> Result<(), LocalRunnerError> {
     if let Some(path) = optional_value(args, "--task-memory-cgroup")? {
         paperclip_runner_core::task_memory::set_task_cgroup(PathBuf::from(path));
     }
     Ok(())
+}
+
+/// `reap-lineage --state-dir <dir> --runner-pid <pid> [--grace-ms N] [--deadline-ms N]`
+///
+/// Run by the controller after it confirmed that runnerd exited. Prints one
+/// JSON report and exits 0 only when every journalled process is proven gone.
+fn reap_lineage(args: &[String]) -> Result<(), LocalRunnerError> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let state_dir = PathBuf::from(value(args, "--state-dir")?);
+        let runner_pid = value(args, "--runner-pid")?
+            .parse::<i32>()
+            .ok()
+            .filter(|pid| *pid > 1)
+            .ok_or_else(|| LocalRunnerError::invalid("--runner-pid must be a process ID"))?;
+        let grace = Duration::from_millis(optional_u64(args, "--grace-ms")?.unwrap_or(1_000));
+        let deadline =
+            Duration::from_millis(optional_u64(args, "--deadline-ms")?.unwrap_or(10_000));
+        let report = paperclip_runner_core::process_lineage::reap_journals(
+            &state_dir,
+            runner_pid,
+            grace,
+            deadline.max(grace),
+        );
+        println!(
+            "{}",
+            serde_json::to_string(&report)
+                .map_err(|error| LocalRunnerError::invalid(error.to_string()))?
+        );
+        if report.verified {
+            Ok(())
+        } else {
+            Err(LocalRunnerError::invalid(format!(
+                "process lineage not proven stopped: {}",
+                report.reason.unwrap_or("unknown")
+            )))
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = args;
+        Err(LocalRunnerError::invalid(
+            "process lineage reaping is unavailable on this platform",
+        ))
+    }
 }
 
 fn run(args: &[String]) -> Result<(), LocalRunnerError> {
@@ -565,6 +667,9 @@ fn run(args: &[String]) -> Result<(), LocalRunnerError> {
         return paperclip_runner_core::stdio_mcp::run_proxy(Path::new(&args[1]), args.len() == 3)
             .map_err(|e| LocalRunnerError::invalid(e.to_string()));
     }
+    if args.first().map(String::as_str) == Some("reap-lineage") {
+        return reap_lineage(args);
+    }
     if args.first().map(String::as_str) == Some("--build-metadata") {
         println!("{}", metadata_with_provider_packs(args)?);
         return Ok(());
@@ -576,6 +681,7 @@ fn run(args: &[String]) -> Result<(), LocalRunnerError> {
     }
     apply_oom_score_adj(args)?;
     apply_task_memory_cgroup(args)?;
+    apply_trusted_launch_root(args)?;
     if args.iter().any(|argument| argument == "--connect-url")
         || args.iter().any(|argument| argument == "--listen-address")
         || args.iter().any(|argument| argument == "--listen-port")
@@ -639,6 +745,26 @@ fn run_main(args: Vec<String>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_per_turn_lifecycle_is_turn_scoped() {
+        let args = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert!(turn_scoped(&args(&["--lifecycle-mode", "per_turn"])).unwrap());
+        assert!(!turn_scoped(&args(&[
+            "--lifecycle-mode",
+            "warm",
+            "--idle-timeout-ms",
+            "1"
+        ]))
+        .unwrap());
+        assert!(!turn_scoped(&args(&[])).unwrap());
+        assert!(turn_scoped(&args(&["--lifecycle-mode"])).is_err());
+    }
 
     #[test]
     fn cursor_cloud_launch_flags_are_optional_as_a_whole_and_required_as_an_exact_pin_set() {
@@ -708,6 +834,36 @@ mod tests {
             "wss://example.test/connect".to_owned(),
         ]);
         assert!(durable_connect_url(&mixed, "run_1").is_err());
+
+        let loopback: Vec<String> = [
+            "--listen-address",
+            "127.0.0.1",
+            "--listen-port",
+            "43128",
+            "--listen-path",
+            "/api/runner/v1/connect/run_1",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(
+            durable_connect_url(&loopback, "run_1").unwrap(),
+            "listen://127.0.0.1:43128/api/runner/v1/connect/run_1"
+        );
+        for address in ["192.168.1.50", "127.0.0.2", "::1", "localhost"] {
+            let invalid: Vec<String> = [
+                "--listen-address",
+                address,
+                "--listen-port",
+                "43128",
+                "--listen-path",
+                "/api/runner/v1/connect/run_1",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            assert!(durable_connect_url(&invalid, "run_1").is_err());
+        }
     }
 
     #[test]
@@ -729,6 +885,8 @@ mod tests {
         assert!(metadata.get("codexSourceRecoveryVersion").is_none());
         assert_eq!(metadata["acpxRecoveryIntegrityVersion"], 1);
         assert!(metadata.get("acpxSourceRecoveryVersion").is_none());
+        assert_eq!(metadata["opencodeRecoveryIntegrityVersion"], 1);
+        assert!(metadata.get("opencodeSourceRecoveryVersion").is_none());
         assert!(metadata.get("hostedParkingVersion").is_none());
         assert!(metadata.get("releaseResumeVersion").is_none());
         if cfg!(unix) {
@@ -748,7 +906,12 @@ mod tests {
         );
         assert_eq!(
             metadata["prpTransportModes"],
-            json!(["dial_ws_loopback", "dial_wss", "listen_ws"])
+            json!([
+                "dial_ws_loopback",
+                "dial_wss",
+                "listen_ws",
+                "listen_ws_loopback"
+            ])
         );
     }
 
@@ -767,7 +930,13 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
     fn candidate_startup_requires_a_complete_trusted_launch_profile() {
         let profiles: serde_json::Value =
             serde_json::from_str(include_str!("../../../../../acpx-profiles.json")).unwrap();
@@ -775,11 +944,18 @@ mod tests {
             "../../../../../antigravity-distributions.json"
         ))
         .unwrap();
+        let (platform, architecture) = if cfg!(target_os = "macos") {
+            ("darwin", "arm64")
+        } else if cfg!(target_arch = "x86_64") {
+            ("linux", "x64")
+        } else {
+            ("linux", "arm64")
+        };
         let encoded = json!({
             "schema":"paperclip.acpx-candidate-admission.v1", "companyId":"company-1", "agent":"antigravity", "model":"exact-model",
             "profileDigest":profiles["profiles"]["antigravity"]["commandDigest"],
-            "nativeClosureDigest":format!("sha256:{}",distributions["platforms"]["darwin-arm64"]["closureSha256"].as_str().unwrap()),
-            "platform":"darwin", "architecture":"arm64", "expiresAt":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + 60_000,
+            "nativeClosureDigest":format!("sha256:{}",distributions["platforms"][format!("{platform}-{architecture}")]["closureSha256"].as_str().unwrap()),
+            "platform":platform, "architecture":architecture, "expiresAt":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + 60_000,
             "runId":"run-1", "normalizedSessionId":"session-1"
         }).to_string();
         let mut args = vec!["--acpx-candidate-admission-json".to_owned(), encoded];
@@ -797,8 +973,9 @@ mod tests {
             "--acpx-sidecar-script-sha256".to_owned(),
             format!("sha256:{}", "c".repeat(64)),
         ]);
-        let parsed = acpx_launch_profile(&args).unwrap().unwrap();
-        assert_eq!(parsed.candidate_admission.unwrap().run_id, "run-1");
+        // Released Antigravity refuses any candidate startup grant even with a
+        // complete launch profile.
+        assert!(acpx_launch_profile(&args).is_err());
         assert!(acpx_launch_profile(&[]).unwrap().is_none());
     }
 

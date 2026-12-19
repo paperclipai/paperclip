@@ -18,7 +18,7 @@ vi.mock("./environment-config.js", async () => ({
 }));
 vi.mock("./plugin-registry.js", () => ({ pluginRegistryService: () => ({ getByKey: state.pluginByKey }) }));
 vi.mock("@paperclipai/adapter-utils/ssh", () => ({ runSshCommand: state.ssh }));
-import { AGENT_RUNNER_SSH_PLATFORM_COMMAND, agentRunnerAvailability, resolveAgentRunnerTaskDriverForCompany, resolveAgentRunnerTargetForCompany, resolveNewAgentRunner, resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
+import { AGENT_RUNNER_SSH_PLATFORM_COMMAND, agentRunnerAvailability, assertRunnerTaskEnvironmentSupportsHarness, resolveAgentRunnerTaskDriverForCompany, resolveAgentRunnerTargetForCompany, resolveNewAgentRunner, resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { buildCodexAcpConfig, resolveCodexExecutionEngine } from "@paperclipai/adapter-codex-local/server";
 import { secretService } from "./secrets.js";
 import * as localPlatform from "../lib/agent-runner-platform.js";
@@ -254,7 +254,7 @@ describe("server-owned Codex runner selection", () => {
     const adapterConfig = { model: "openrouter/anthropic/claude-sonnet-4.6", dangerouslySkipPermissions: true, command: "opencode", env: { OPENROUTER_API_KEY: { type: "secret_ref", secretId: "connection" } }, cwd: "/workspace", instructionsFilePath: "/workspace/AGENTS.md" };
     const selected = resolveNewAgentRunner({ adapterType: "opencode_local", adapterConfig, target });
     expect(agentRunnerAvailability("opencode_local", target).defaultRunner).toBe("paperclip");
-    expect(selected).toEqual({ adapterType: "paperclip_runner", adapterConfig: { provider: "opencode", model: adapterConfig.model, env: adapterConfig.env, cwd: adapterConfig.cwd, instructionsFilePath: adapterConfig.instructionsFilePath, opencodePermissionMode: "allow", lifecycleMode: "per_turn" } });
+    expect(selected).toEqual({ adapterType: "paperclip_runner", adapterConfig: { provider: "opencode", model: adapterConfig.model, env: adapterConfig.env, cwd: adapterConfig.cwd, instructionsFilePath: adapterConfig.instructionsFilePath, opencodePermissionMode: "allow" } });
     expect(resolveNewAgentRunner(selected)).toEqual(selected);
     expect(resolveNewAgentRunner({ ...selected, runner: "legacy" })).toMatchObject({ adapterType: "opencode_local", adapterConfig: { model: adapterConfig.model, dangerouslySkipPermissions: true } });
   });
@@ -274,7 +274,7 @@ describe("server-owned Codex runner selection", () => {
   });
   it("stores an inactive native OpenCode setup draft before model selection, but cannot hire it", () => {
     const input = { adapterType: "opencode_local", target };
-    expect(resolveNewAgentRunner({ ...input, setupOnly: true })).toEqual({ adapterType: "paperclip_runner", adapterConfig: { provider: "opencode", model: "", opencodePermissionMode: "allow", lifecycleMode: "per_turn" } });
+    expect(resolveNewAgentRunner({ ...input, setupOnly: true })).toEqual({ adapterType: "paperclip_runner", adapterConfig: { provider: "opencode", model: "", opencodePermissionMode: "allow" } });
     expect(() => resolveNewAgentRunner(input)).toThrow("provider/model");
   });
   it("honors native OpenCode permissions and refuses to discard them on return to legacy", () => {
@@ -771,6 +771,63 @@ describe("Runner-only plugin environments", () => {
       .rejects.toThrow("The fake sandbox provider cannot execute runs.");
   });
 
+  it("offers and saves only the adapters a listing driver supports", async () => {
+    state.pluginByKey.mockResolvedValue(plugin({ supportsTasks: true, supportsLoginPty: true, creationOperationVersion: 1,
+      supportedAdapters: ["claude_local", "copilot_runtime"] }));
+    const target = await resolveAgentRunnerTargetForCompany({} as never, "company", "computer");
+    expect(target).toEqual({ driver: "plugin", runnerTasks: true, supportedAdapters: ["claude_local", "copilot_runtime"] });
+    expect(agentRunnerAvailability("claude_local", target)).toEqual({ supportedRunners: ["paperclip"], defaultRunner: "paperclip" });
+    expect(agentRunnerAvailability("grok_local", target)).toEqual({ supportedRunners: [], defaultRunner: "legacy" });
+    expect(agentRunnerAvailability("paperclip_runner", { ...target, supportedAdapters: ["copilot_runtime"] }).supportedRunners).not.toEqual([]);
+    expect(agentRunnerAvailability("paperclip_runner", { ...target, supportedAdapters: [] })).toEqual({ supportedRunners: [], defaultRunner: "legacy" });
+    const copilot = { provider: "acpx", acpxAgent: "copilot", model: "gpt-5" };
+    await expect(resolveNewAgentRunnerForCompany({} as never, "company", { adapterType: "paperclip_runner", adapterConfig: copilot, defaultEnvironmentId: "computer" }))
+      .resolves.toMatchObject({ adapterType: "paperclip_runner" });
+    await expect(resolveNewAgentRunnerForCompany({} as never, "company", { adapterType: "paperclip_runner",
+      adapterConfig: { provider: "acpx", acpxAgent: "grok", model: "grok-4.7" }, defaultEnvironmentId: "computer" }))
+      .rejects.toMatchObject({ status: 422, details: { code: "agent_runner_unavailable", harness: "grok_local" } });
+    await expect(resolveNewAgentRunnerForCompany({} as never, "company", { adapterType: "paperclip_runner", runner: "auto",
+      adapterConfig: { provider: "acpx", acpxAgent: "grok", model: "grok-4.7" }, defaultEnvironmentId: "computer" }))
+      .rejects.toMatchObject({ status: 422, details: { code: "agent_runner_unavailable", harness: "grok_local" } });
+    await expect(resolveNewAgentRunnerForCompany({} as never, "company", { adapterType: "paperclip_runner", runner: "auto",
+      adapterConfig: copilot, defaultEnvironmentId: "computer" })).resolves.toMatchObject({ adapterType: "paperclip_runner" });
+    state.settings = { defaultEnvironmentId: "computer" };
+    await expect(resolveNewAgentRunnerForCompany({} as never, "company", { adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } }))
+      .rejects.toMatchObject({ details: { harness: "codex_local" } });
+  });
+  it("offers and saves only the listed adapters that the running worker supports end to end", async () => {
+    state.pluginByKey.mockResolvedValue(plugin({ supportsTasks: true, supportsLoginPty: true, creationOperationVersion: 1,
+      supportedAdapters: ["claude_local", "codex_local"] }));
+    const login = ["environmentTask", "environmentAcquireLease", "environmentInspectLease", "environmentReleaseLease",
+      "loginPtyOpen", "loginPtyInput", "loginPtyStop", "loginPtyClose"];
+    const workers = { getWorker: vi.fn((pluginId: string) => pluginId === "plugin-id" ? { supportedMethods: login } : undefined) };
+    const target = await resolveAgentRunnerTargetForCompany({} as never, "company", "computer", undefined, workers);
+    expect(target).toEqual({ driver: "plugin", runnerTasks: true, supportedAdapters: ["claude_local"] });
+    expect(agentRunnerAvailability("codex_local", target)).toEqual({ supportedRunners: [], defaultRunner: "legacy" });
+    await expect(resolveNewAgentRunnerForCompany({} as never, "company", { adapterType: "paperclip_runner", adapterConfig: { provider: "codex" },
+      defaultEnvironmentId: "computer", pluginWorkers: workers })).rejects.toMatchObject({ status: 422, details: { harness: "codex_local" } });
+    workers.getWorker.mockReturnValue({ supportedMethods: [...login, "loginPtyReadCredential"] });
+    await expect(resolveNewAgentRunnerForCompany({} as never, "company", { adapterType: "paperclip_runner", adapterConfig: { provider: "codex" },
+      defaultEnvironmentId: "computer", pluginWorkers: workers })).resolves.toMatchObject({ adapterType: "paperclip_runner" });
+    workers.getWorker.mockReturnValue(undefined);
+    expect(await resolveAgentRunnerTargetForCompany({} as never, "company", "computer", undefined, workers))
+      .toMatchObject({ supportedAdapters: ["claude_local", "codex_local"] });
+  });
+  it("saves a Cursor Cloud agent whose inherited default environment lists other adapters", async () => {
+    state.pluginByKey.mockResolvedValue(plugin({ supportsTasks: true, supportsLoginPty: true, creationOperationVersion: 1,
+      supportedAdapters: ["claude_local"] }));
+    state.settings = { defaultEnvironmentId: "computer" };
+    await expect(assertRunnerTaskEnvironmentSupportsHarness({} as never, "company", { adapterType: "paperclip_runner",
+      adapterConfig: { provider: "cursor_cloud" }, defaultEnvironmentId: null })).resolves.toBeUndefined();
+    await expect(assertRunnerTaskEnvironmentSupportsHarness({} as never, "company", { adapterType: "paperclip_runner",
+      adapterConfig: { provider: "codex" }, defaultEnvironmentId: null })).rejects.toMatchObject({ details: { harness: "codex_local" } });
+  });
+  it("checks no harness against a driver that predates the list", async () => {
+    await expect(resolveNewAgentRunnerForCompany({} as never, "company", { adapterType: "paperclip_runner",
+      adapterConfig: { provider: "acpx", acpxAgent: "grok", model: "grok-4.7" }, defaultEnvironmentId: "computer" }))
+      .resolves.toMatchObject({ adapterType: "paperclip_runner" });
+  });
+
   it("saves a Claude agent on the plugin environment as Paperclip Runner", async () => {
     const saved = await resolveNewAgentRunnerForCompany({} as never, "company", { adapterType: "claude_local", defaultEnvironmentId: "computer" });
     expect(saved).toMatchObject({ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "claude" } });
@@ -801,7 +858,7 @@ describe("Claude runner defaults", () => {
   it.each(qualifiedTargets)("defaults Claude to the qualified $platform $architecture profile", target => {
     expect(agentRunnerAvailability("claude_local", target)).toEqual({ supportedRunners: ["paperclip", "legacy"], defaultRunner: "paperclip" });
     expect(resolveNewAgentRunner({ adapterType: "claude_local", target })).toEqual({
-      adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-opus-5-5", acpxPermissionMode: "approve-all", lifecycleMode: "per_turn" },
+      adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-opus-5-5", acpxPermissionMode: "approve-all" },
     });
     expect(resolveNewAgentRunner({ adapterType: "claude_local", target, runner: "legacy", adapterConfig: { model: "custom", dangerouslySkipPermissions: true } }))
       .toEqual({ adapterType: "claude_local", adapterConfig: { model: "custom", dangerouslySkipPermissions: true } });
@@ -826,7 +883,7 @@ describe("Claude runner defaults", () => {
   it("saves native Claude with Opus 5.5, preserving credentials and shared settings", () => {
     const config = { env: { ANTHROPIC_API_KEY: { type: "secret_ref", secretId: "key" } }, instructionsFilePath: "/workspace/AGENTS.md", timeoutSec: 180, dangerouslySkipPermissions: true };
     const result = resolveNewAgentRunner({ adapterType: "claude_local", target: mac, adapterConfig: config });
-    expect(result).toEqual({ adapterType: "paperclip_runner", adapterConfig: { env: config.env, instructionsFilePath: config.instructionsFilePath, timeoutSec: 180, provider: "acpx", acpxAgent: "claude", model: "claude-opus-5-5", acpxPermissionMode: "approve-all", lifecycleMode: "per_turn" } });
+    expect(result).toEqual({ adapterType: "paperclip_runner", adapterConfig: { env: config.env, instructionsFilePath: config.instructionsFilePath, timeoutSec: 180, provider: "acpx", acpxAgent: "claude", model: "claude-opus-5-5", acpxPermissionMode: "approve-all" } });
     expect(resolveNewAgentRunner(result)).toEqual(result);
     expect(config.dangerouslySkipPermissions).toBe(true);
   });
@@ -894,5 +951,27 @@ describe("Claude runner defaults", () => {
     expect(agentRunnerAvailability("claude_local", mac).defaultRunner).toBe("legacy");
     state.overridden.clear(); state.disabled = ["claude_local"];
     expect(() => resolveNewAgentRunner({ adapterType: "claude_local", target: mac })).toThrow("Claude is disabled");
+  });
+
+  it("retains native paperclip_runner Antigravity and Copilot selections on plugin Runner-task targets", async () => {
+    state.getEnvironment.mockResolvedValue({ id: "plugin-env", driver: "plugin", status: "active", config: { pluginKey: "agent-computer", driverKey: "tasks", driverConfig: {} } });
+    state.pluginByKey.mockResolvedValue({
+      pluginKey: "agent-computer",
+      manifestJson: { capabilities: ["environment.drivers.register"], environmentDrivers: [{ driverKey: "tasks", supportsTasks: true }] },
+    });
+    const pluginTarget = await resolveAgentRunnerTargetForCompany({} as never, "company-1", "plugin-env");
+    expect(pluginTarget).toEqual({ driver: "plugin", runnerTasks: true });
+    expect(agentRunnerAvailability("paperclip_runner", pluginTarget).supportedRunners.length).toBeGreaterThan(0);
+    for (const acpxAgent of ["copilot", "antigravity"] as const) {
+      const selected = await resolveNewAgentRunnerForCompany({} as never, "company-1", {
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx", acpxAgent, model: "explicit-model" },
+        defaultEnvironmentId: "plugin-env",
+      });
+      expect(selected).toEqual({
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx", acpxAgent, model: "explicit-model" },
+      });
+    }
   });
 });

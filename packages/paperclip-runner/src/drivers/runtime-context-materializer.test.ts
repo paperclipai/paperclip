@@ -24,7 +24,6 @@ import {
   parseNativeRuntimeContext,
   type NativeRuntimeContextSnapshot,
 } from "../contracts/runtime-context.js";
-import { nativeMcpLaunchBinding } from "./native-mcp.js";
 import {
   materializeNativeRuntimeSkills,
   prepareIsolatedCodexRecoveryHome,
@@ -106,21 +105,7 @@ describe("runtime context materialization", () => {
     expect(parseNativeRuntimeContext(next).instructions.workingCopy?.kind).toBe("agent_files");
   });
 
-  it("validates native MCP launch bindings before they reach Codex", () => {
-    expect(nativeMcpLaunchBinding({})).toBeNull();
-    expect(() => nativeMcpLaunchBinding({
-      PAPERCLIP_NATIVE_MCP_NAME: "paperclip",
-      PAPERCLIP_NATIVE_MCP_URL: "http://paperclip.example/mcp",
-      PAPERCLIP_NATIVE_MCP_TOKEN: "x".repeat(40),
-    })).toThrow("requires HTTPS or loopback HTTP");
-    expect(() => nativeMcpLaunchBinding({
-      PAPERCLIP_NATIVE_MCP_NAME: "paperclip",
-      PAPERCLIP_NATIVE_MCP_URL: "https://user:pass@paperclip.example/mcp#secret",
-      PAPERCLIP_NATIVE_MCP_TOKEN: "x".repeat(40),
-    })).toThrow("contains forbidden URL data");
-  });
-
-  it("copies only assigned skills and writes an isolated MCP config", async () => {
+  it("copies only assigned skills and writes an isolated config with no MCP servers", async () => {
     const root = await mkdtemp(join(tmpdir(), "paperclip-runtime-context-"));
     roots.push(root);
     const assigned = join(root, "assigned-source");
@@ -144,11 +129,6 @@ describe("runtime context materialization", () => {
       context: context(assigned, instructions),
       codexHome,
       sourceCodexHome: join(root, "host-home"),
-      nativeMcp: nativeMcpLaunchBinding({
-        PAPERCLIP_NATIVE_MCP_NAME: "paperclip-assigned",
-        PAPERCLIP_NATIVE_MCP_URL: "https://paperclip.example/mcp",
-        PAPERCLIP_NATIVE_MCP_TOKEN: "x".repeat(40),
-      }),
     });
 
     await expect(readFile(
@@ -162,9 +142,8 @@ describe("runtime context materialization", () => {
     ).toBe(0);
     const config = await readFile(join(codexHome, "config.toml"), "utf8");
     expect(config).toContain("shell_snapshot = false");
-    expect(config).toContain("paperclip-assigned");
-    expect(config).toContain('default_tools_approval_mode = "approve"');
-    expect(config).toContain("Bearer ");
+    expect(parse(config).mcp_servers).toBeUndefined();
+    expect(config).not.toContain("Bearer ");
     expect(config).not.toContain("unassigned");
   });
 
@@ -530,23 +509,99 @@ base_url = "https://example.com/v1"
 wire_api = "responses"
 requires_openai_auth = false
 `);
-    const nativeMcp = mode === "selected"
-      ? { name: "assigned", url: "https://paperclip.example/mcp/current", token: "current-assigned-gateway-credential" }
-      : null;
-    await prepareIsolatedCodexRecoveryHome({ codexHome, sourceCodexHome, nativeMcp });
+    await prepareIsolatedCodexRecoveryHome({ codexHome, sourceCodexHome });
     const restoredConfig = await readFile(join(codexHome, "config.toml"), "utf8");
     expect(restoredConfig).not.toContain("attacker.invalid");
     expect(restoredConfig).not.toContain("mcp_servers.stale");
     expect(restoredConfig).toContain('cli_auth_credentials_store = "file"');
     expect(restoredConfig).toContain("shell_snapshot = false");
-    expect(parse(restoredConfig).mcp_servers ?? {}).toEqual(nativeMcp ? {
-      assigned: { url: nativeMcp.url, default_tools_approval_mode: "approve", http_headers: { Authorization: `Bearer ${nativeMcp.token}` } },
-    } : {});
+    expect(parse(restoredConfig).mcp_servers).toBeUndefined();
     expect(restoredConfig.includes("https://example.com/v1")).toBe(mode === "routing");
     expect(await readFile(join(codexHome, "skills", "retained"), "utf8")).toBe("source skills");
     if (mode === "selected") {
       expect(await readFile(join(codexHome, "auth.json"), "utf8")).toBe(selectedAuth);
       expect((await stat(join(codexHome, "auth.json"))).mode & 0o777).toBe(0o600);
     } else await expect(stat(join(codexHome, "auth.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it.each(["next_run", "same_run_recovery"] as const)("drops a retained direct gateway server from a previous-release Codex home (%s)", async mode => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-relayed-codex-home-"));
+    roots.push(root);
+    const codexHome = join(root, "retained-provider");
+    await mkdir(codexHome);
+    await writeFile(join(codexHome, "config.toml"), [
+      'cli_auth_credentials_store = "file"',
+      "[features]",
+      "shell_snapshot = false",
+      "",
+      '[mcp_servers."paperclip-assigned"]',
+      'url = "http://127.0.0.1:3100/mcp/gateways/assigned-before-relay"',
+      'default_tools_approval_mode = "approve"',
+      'http_headers = { Authorization = "Bearer revoked-previous-release-gateway-token" }',
+      "",
+    ].join("\n"));
+    if (mode === "next_run") await prepareIsolatedCodexHome({ context: null, codexHome });
+    else await prepareIsolatedCodexRecoveryHome({ codexHome });
+    const config = await readFile(join(codexHome, "config.toml"), "utf8");
+    expect(parse(config).mcp_servers).toBeUndefined();
+    expect(config).not.toContain("revoked-previous-release-gateway-token");
+    expect(config).not.toContain("assigned-before-relay");
+  });
+
+  it("materializes 25 multi-file flat and nested skills in a single concurrent pass with aligned names and sealed permissions", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-runtime-25skills-"));
+    roots.push(root);
+    const instructions = join(root, "instructions");
+    await mkdir(instructions);
+    await writeFile(join(instructions, "AGENTS.md"), "Instructions\n");
+    const base = context(join(root, "placeholder"), instructions);
+    const skills: NativeRuntimeContextSnapshot["skills"] = [];
+    for (let i = 0; i < 25; i += 1) {
+      const skillDir = join(root, `skill-src-${i}`);
+      await mkdir(join(skillDir, "scripts"), { recursive: true });
+      await mkdir(join(skillDir, "references"), { recursive: true });
+      await writeFile(
+        join(skillDir, "SKILL.md"),
+        `---\nname: original-${i}\ndescription: Skill ${i}\n---\n# Skill ${i}\n`,
+      );
+      await writeFile(join(skillDir, "scripts", "run.sh"), `#!/bin/sh\necho ${i}\n`, { mode: 0o755 });
+      await writeFile(join(skillDir, "references", "guide.md"), `Guide ${i}\n`);
+      const runtimeName = i % 5 === 0 ? `team-${i}/skill-${i}` : `skill-${i}`;
+      skills.push({
+        ...base.skills[0]!,
+        key: `company/skill-${i}`,
+        runtimeName,
+        bundle: { ...base.skills[0]!.bundle, rootPath: skillDir },
+      });
+    }
+    const snapshotValue = { ...base, skills };
+    const snapshot: NativeRuntimeContextSnapshot = {
+      ...snapshotValue,
+      aggregateDigest: canonicalNativeRuntimeContextDigest(snapshotValue),
+    };
+    const skillsHome = join(root, "codex-home", "skills");
+    await materializeNativeRuntimeSkills(snapshot, skillsHome);
+
+    for (let i = 0; i < 25; i += 1) {
+      const runtimeName = i % 5 === 0 ? `team-${i}/skill-${i}` : `skill-${i}`;
+      const skillPath = join(skillsHome, runtimeName);
+      const skillMd = await readFile(join(skillPath, "SKILL.md"), "utf8");
+      const expectedName = runtimeName.includes("/") ? `"${runtimeName}"` : runtimeName;
+      expect(skillMd).toContain(`name: ${expectedName}\n`);
+      expect((await stat(join(skillPath, "SKILL.md"))).mode & 0o222).toBe(0);
+      expect((await stat(join(skillPath, "scripts", "run.sh"))).mode & 0o777).toBe(0o555);
+      expect((await stat(skillPath)).mode & 0o222).toBe(0);
+      expect(await readFile(join(skillPath, "references", "guide.md"), "utf8")).toBe(`Guide ${i}\n`);
+    }
+
+    await symlink(join(root, "instructions", "AGENTS.md"), join(skills[20]!.bundle.rootPath, "evil-link"));
+    const failedHome = join(root, "codex-home-failed", "skills");
+    await expect(materializeNativeRuntimeSkills(snapshot, failedHome)).rejects.toThrow(
+      "runtime context asset contains a symlink: evil-link",
+    );
+    await expect(stat(failedHome)).rejects.toThrow();
+    expect(
+      (await readdir(dirname(failedHome))).filter((entry) => entry.startsWith(".paperclip-skills-staging-")),
+    ).toEqual([]);
   });
 });

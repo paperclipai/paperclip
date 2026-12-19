@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import type { HTMLAttributes, ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 import { Link } from "@/lib/router";
@@ -84,18 +85,19 @@ export function AgentMetricTile({
         <Icon className="size-5 shrink-0 text-muted-foreground" aria-hidden />
       </span>
       <span className="mt-1 text-sm text-muted-foreground">{label}</span>
-      <span className="mt-1.5 text-xs text-muted-foreground/70">{description}</span>
+      <span className={uiStyle("mt-1.5 text-xs text-muted-foreground/70", "mt-1.5 text-xs text-muted-foreground")}>{description}</span>
     </Link>
   );
 }
 
-export function AgentChip({ tone = "neutral", mono, children }: { tone?: "neutral" | "danger"; mono?: boolean; children: ReactNode }) {
+export function AgentChip({ tone = "neutral", mono, children, className }: { tone?: "neutral" | "danger"; mono?: boolean; children: ReactNode; className?: string }) {
   return (
     <span
       className={cn(
         "inline-flex h-5 items-center gap-1 rounded-md px-1.5 text-xs leading-4",
         mono && "font-mono",
-        tone === "danger" ? "bg-destructive/10 text-destructive" : "bg-(--agent-detail-tile-chip) text-muted-foreground",
+        tone === "danger" ? "bg-destructive/10 text-destructive" : uiStyle("bg-(--agent-detail-tile-chip) text-muted-foreground", "bg-(--agent-detail-tile-chip) text-foreground"),
+        className,
       )}
     >
       {children}

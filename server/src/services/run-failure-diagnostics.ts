@@ -5,7 +5,11 @@ import { readControllerLeaseLoss, readControllerLeaseLossCause, readRunCancellat
 import { readProcessLossDiagnostic } from "./process-loss-diagnostics.js";
 import { readReviewedChatBindingDenialReason } from "./reviewed-chat-binding-diagnostics.js";
 import { WORKSPACE_RESTORE_FAILURE_CODES } from "@paperclipai/shared";
-import { collectDiagnosticEnvironmentSecrets, redactDiagnosticText } from "@paperclipai/adapter-utils/command-redaction";
+import {
+  collectDiagnosticEnvironmentSecrets,
+  collectHostEnvironmentTokenSecrets,
+  redactDiagnosticText,
+} from "@paperclipai/adapter-utils/command-redaction";
 import { directoryMergeLockTimeoutDiagnosticsFor } from "@paperclipai/adapter-utils/directory-merge-lock-diagnostics";
 import { sanitizeWorkspaceRestoreDiagnostic } from "@paperclipai/adapter-utils/workspace-restore-diagnostics";
 import {
@@ -18,6 +22,8 @@ import { storageFailureDiagnosticsFor } from "../storage/failure-diagnostics.js"
 import { redactSensitiveText, REDACTED_EVENT_VALUE } from "../redaction.js";
 import { readNativeModelRejectionDiagnostic, readNativeTurnFailureDiagnostic } from "./native-runtime/native-provider-failure.js";
 import { readRemoteRunnerRecoveryDiagnostic, readRemoteRunnerRecoveryError } from "./native-runtime/remote-runner-recovery-diagnostics.js";
+import { readNativeSupervisorBusyError } from "./native-runtime/native-supervisor-busy-diagnostics.js";
+import { readNativeStagedAttachmentError } from "./native-runtime/native-staged-attachment-diagnostics.js";
 import { MANAGED_GIT_WORKTREE_REASON_CODES, PERSISTED_WORKSPACE_SOURCE_REASON_CODES, readManagedGitInspectionDiagnostic } from "./workspace-validation-diagnostics.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -36,6 +42,35 @@ export interface RunFailureReportOptions {
    * read, as closed labels and counts; its message and stack are never copied.
    */
   nativeCloseFailure?: unknown;
+  /**
+   * The bounded retry decision for a reviewed chat setup wait. The setup path
+   * writes the failed status while `pending`, then reports again with the
+   * decision; a scheduled retry owns recovery and reports its own outcome.
+   */
+  reviewedChatRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
+   * The bounded retry decision for a saved-sandbox resume that the provider
+   * answered with an HTTP 5xx, with the same `pending` handshake.
+   */
+  sandboxResumeRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
+   * The bounded retry decision for a retryable pre-dispatch workspace storage
+   * failure (`workspace_storage_pending`, `workspace_storage_incomplete` or
+   * `workspace_runtime_updating`), with the same `pending` handshake.
+   */
+  workspaceStorageRetry?: "pending" | "scheduled" | "not_scheduled";
+  repositoryCatalogRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
+   * The bounded retry decision for a remote project authentication check that
+   * could not finish before dispatch, with the same `pending` handshake.
+   */
+  projectAuthCheckRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
+   * The `runner_revision_wait` decision for a typed `runner_revision_mismatch`
+   * (the remote Runner host is still updating), from setup or a pre-turn native
+   * failure, with the same `pending` handshake.
+   */
+  runnerRevisionRetry?: "pending" | "scheduled" | "not_scheduled";
 }
 
 export interface RunFailureException {
@@ -168,15 +203,31 @@ function scalars(value: unknown, fields: readonly string[]): Context {
 /** Select credential fields, credential-shaped values, and declared bindings. */
 export const collectRunFailureSecretValues = collectDiagnosticEnvironmentSecrets;
 
+/** Short host values that stay private as whole tokens only. */
+export const collectRunFailureHostTokenSecrets = collectHostEnvironmentTokenSecrets;
+
 /** Redact literal, JSON-escaped and URI-encoded forms without rewriting markers. */
-export function redactRunFailureSecretValues<T>(input: T, values: readonly string[]): T {
-  const forms = [...new Set(values.filter(Boolean).flatMap((value) => {
+export function redactRunFailureSecretValues<T>(input: T, values: readonly string[],
+  tokenValues: readonly string[] = []): T {
+  const variants = (list: readonly string[]) => [...new Set(list.filter(Boolean).flatMap((value) => {
     const forms = [value, JSON.stringify(value).slice(1, -1)];
     try { forms.push(encodeURIComponent(value)); } catch { /* malformed Unicode */ }
     return forms;
   }))].sort((a, b) => b.length - a.length);
-  if (forms.length === 0) return input;
-  const pattern = new RegExp(forms.map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "gu");
+  const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const forms = variants(values);
+  // Short host values are private only as whole tokens: "vi" is redacted in
+  // "editor vi", never inside "service". One alternation ordered by length
+  // across both lists, so a longer complete match always wins over a shorter
+  // prefix that starts at the same position.
+  const tokenForms = variants(tokenValues).filter((value) => !forms.includes(value));
+  const alternatives = [
+    ...forms.map((value) => ({ value, pattern: escape(value) })),
+    ...tokenForms.map((value) => ({ value,
+      pattern: `(?<![\\p{L}\\p{N}_])${escape(value)}(?![\\p{L}\\p{N}_])` })),
+  ].sort((a, b) => b.value.length - a.value.length);
+  if (alternatives.length === 0) return input;
+  const pattern = new RegExp(alternatives.map((entry) => entry.pattern).join("|"), "gu");
   const redact = (value: unknown): unknown => {
     if (typeof value === "string") return value.replace(pattern, () => REDACTED_EVENT_VALUE);
     if (Array.isArray(value)) return value.map(redact);
@@ -222,6 +273,20 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     execution.remoteRunnerRecoveryReason = remoteRunnerRecovery.reason;
     if (remoteRunnerRecovery.runnerLifecycle) execution.remoteRunnerLifecycle = remoteRunnerRecovery.runnerLifecycle;
     if (remoteRunnerRecovery.runnerSettled !== undefined) execution.remoteRunnerSettled = remoteRunnerRecovery.runnerSettled;
+    const relaunchRefusals = readRemoteRunnerRecoveryDiagnostic(remoteRunnerRecovery)?.freshRelaunchRefusedBy;
+    if (relaunchRefusals) execution.remoteRunnerFreshRelaunchRefusedBy = relaunchRefusals.join(",");
+  }
+  const supervisorBusy = readNativeSupervisorBusyError(options.error);
+  if (supervisorBusy) {
+    execution.nativeSupervisorBusyStage = supervisorBusy.stage;
+    execution.nativeSupervisorBusyOwner = supervisorBusy.owner;
+    if (supervisorBusy.reasons.length) execution.nativeSupervisorBusyReasons = supervisorBusy.reasons.join(",");
+  }
+  const stagedAttachment = readNativeStagedAttachmentError(options.error) ??
+    readNativeStagedAttachmentError(options.nativeCloseFailure);
+  if (stagedAttachment) {
+    execution.nativeStagedAttachmentCheck = stagedAttachment.check;
+    if (stagedAttachment.refusedBy.length) execution.nativeStagedAttachmentRefusedBy = stagedAttachment.refusedBy.join(",");
   }
   const configuration = read(result, "configurationIncomplete");
   if (run.errorCode === "configuration_incomplete" && read(configuration, "reason") === "workspace_base_ref_unresolved") {
@@ -354,7 +419,10 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
       break;
     }
     if (typeof error !== "object") break;
-    const acquisition = options.phase === "setup" && run.errorCode === "setup_failed"
+    // A lease acquisition timeout is retried as a transient provider failure;
+    // it needs the same phase and provider state as a plain setup failure.
+    const acquisition = options.phase === "setup" && (run.errorCode === "setup_failed"
+      || run.errorCode === "environment_provider_unavailable")
       ? getEnvironmentAcquisitionDiagnostic(error, run) : null;
     if (acquisition && execution.environmentAcquisitionPhase === undefined) {
       execution.environmentAcquisitionPhase = acquisition.phase;
@@ -386,6 +454,10 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     if (entry.code === undefined) {
       const reasonCode = read(error, "reasonCode");
       if (typeof reasonCode === "string") entry.code = reasonCode;
+    }
+    if (entry.code === undefined) {
+      const detailCode = read(read(error, "details"), "code");
+      if (typeof detailCode === "string" && /^[a-z][a-z0-9_]{1,99}$/.test(detailCode)) entry.code = detailCode;
     }
     const status = read(error, "status") ?? read(error, "statusCode");
     if (typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599) entry.status = status;
@@ -426,7 +498,7 @@ export function sanitizeRunFailureDiagnostics(raw: RunFailureDiagnostics): RunFa
       typeof value === "string" ? text(value, `${prefix}.${key}`, limits[key] ?? 200) : value,
     ]));
   return {
-    execution: context(raw.execution, "execution"),
+    execution: context(raw.execution, "execution", { remoteRunnerFreshRelaunchRefusedBy: 1024, nativeStagedAttachmentRefusedBy: 1024 }),
     adapter: context(raw.adapter, "adapter", { causeMessage: 2048, stackPreview: 8192 }),
     provider: context(raw.provider, "provider", { title: 4096, details: 12288 }),
     exceptions: raw.exceptions.map((entry, i) => context(entry as Context, `exceptions.${i}`, { message: 2048, stack: 8192 })),

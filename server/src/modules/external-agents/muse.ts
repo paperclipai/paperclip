@@ -15,8 +15,7 @@ import { conflict, forbidden, notFound, unprocessable } from "../../errors.js";
 import { museIdentity, museCredentialHash, assertMuseCurrentAuthority, assertMuseSubjectCredential, inspectMuseConnectionCredential, assertMuseCleanupCredential, museCleanupBoundaryIds, assertMuseDisabledStopControlCredential, museStopControlBoundaryIds } from "../../services/muse-identity.js";
 import { instanceSettingsService } from "../../services/instance-settings.js";
 import { updateAgentConfigurationInTransaction } from "../../services/agent-configuration-transaction.js";
-import { AgentLifecycleConflict, canConfigureAgentConnection } from "../agent-lifecycle/index.js";
-import { createAgentLifecycle } from "../../services/agent-lifecycle.js";
+import { canConfigureAgentConnection, requestAgentLifecycleRecheckInTransaction } from "../agent-lifecycle/index.js";
 import { authorizationService, issueReadSqlCondition, type AuthorizationActor } from "../../services/authorization.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../../services/activity-log.js";
 import { issueService } from "../../services/issues.js";
@@ -29,19 +28,20 @@ import { createNativeExternalBroker } from "./native-broker.js";
 import { consumeMuseHistoryReceipt } from "../../services/muse-assignment-follow-up.js";
 import type { heartbeatService } from "../../services/heartbeat.js";
 import { buildMuseSetupInstruction, musePublicOrigin } from "../../services/muse-setup.js";
+import type { LiveOrigin } from "../../services/live-origin.js";
 
 type Heartbeat = Pick<ReturnType<typeof heartbeatService>,"wakeup"|"cancelRun">;
 type Execution = {binding:{companyId:string;agentId:string;runId:string};provider:{binding:MuseBindingSnapshot}};
 const iso=(value:Date|null)=>value?.toISOString()??null;
 const instances=new WeakMap<Db,ReturnType<typeof createMuseBroker>>();
 const heartbeatContexts=new WeakMap<Db,Heartbeat>();
-export function museExternalAgents(db:Db, options?:{heartbeat?:Heartbeat;publicOrigin?:string}) {
+export function museExternalAgents(db:Db, options?:{heartbeat?:Heartbeat;publicOrigin?: LiveOrigin<string | undefined>}) {
   if(options?.heartbeat) heartbeatContexts.set(db,options.heartbeat);
   let broker=instances.get(db);
   if(!broker) { broker=createMuseBroker(db,options?.publicOrigin); instances.set(db,broker); }
   return broker;
 }
-function createMuseBroker(db:Db, publicOrigin?:string) {
+function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) {
   const identity=museIdentity(db);
   const connectionResource=()=>{try{return musePublicOrigin(publicOrigin)+MUSE_RESOURCE_PATH;}catch{return "";}};
   async function heartbeat() { const configured=heartbeatContexts.get(db); if(configured)return configured; return (await import("../../services/heartbeat.js")).heartbeatService(db); }
@@ -269,7 +269,7 @@ function createMuseBroker(db:Db, publicOrigin?:string) {
       const result=await db.transaction(tx=>withExternalAdmissionGuard(tx,companyId,agentId,async()=>{
         const [b]=await tx.select().from(bindings).where(and(eq(bindings.companyId,companyId),eq(bindings.agentId,agentId))).orderBy(desc(bindings.generation)).limit(1).for("update");
         if(!b||b.id!==input.bindingId||b.generation!==input.generation||b.qualificationId!==input.qualificationId||input.hookScript!==detectorHook(b)||!detectorAttestationEligible(b))throw conflict("Detector cleanup scope changed or its deadline has not ended. Refresh before attesting.");
-        if(actor.type!=="board"||actor.userId!==operatorId)throw forbidden("A current Board operator is required.");
+        if(actor.type!=="board"||actor.userId!==operatorId)throw forbidden("A current User is required.");
         const decision=await authorizationService(tx).decide({actor,action:"agent_config:update",resource:{type:"agent",companyId,agentId},scope:{requiresChangeGrant:true}});
         if(!decision.allowed)throw forbidden(decision.explanation);
         const digest=externalOperationDigest("tool",{input,operatorId});
@@ -387,23 +387,17 @@ function createMuseBroker(db:Db, publicOrigin?:string) {
         if(!b.receiverContactAt)throw conflict("No persisted receiver contact yet.");
         const publications: ActivityPublication[] = [];
         await db.transaction(async tx => {
+          // Match reconnect's agent-before-binding lock order. Both readiness
+          // and its durable recheck commit together, before any callback runs.
+          await requestAgentLifecycleRecheckInTransaction(tx,
+            { companyId: b.companyId, agentId: b.agentId },
+            () => notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle));
+          await assertMuseCurrentAuthority(tx, b, true);
           const [ready]=await tx.update(bindings).set({status:"ready",verifiedReplyAt:new Date(),challengeHash:null,challengeExpiresAt:null,revision:b.revision+1,updatedAt:new Date()}).where(and(eq(bindings.id,b.id),eq(bindings.generation,b.generation),eq(bindings.challengeHash,museCredentialHash(c.nonce)),gt(bindings.challengeExpiresAt,new Date()),isNull(bindings.revokedAt))).returning();
           if(!ready)throw conflict("Challenge expired or does not match.");
           await logActivity(tx as unknown as Db,{companyId:b.companyId,actorType:"agent",actorId:b.agentId,agentId:b.agentId,responsibleUserIdOverride:b.operatorId,action:"muse.background_reply_verified",entityType:"agent",entityId:b.agentId,details:{bindingId:b.id,generation:b.generation,authorizingUserId:b.operatorId,requestId:c.requestId}},publications);
         });
         publications.forEach(publishActivity);
-        // The completed challenge changes this hire's verification facts. Clear
-        // its deferred retry durably; a wake alone cannot bypass that deadline.
-        const lifecycle=createAgentLifecycle(db),agent=await lifecycle.get(b.agentId);
-        if(agent&&["preparing","verifying"].includes(agent.lifecycleState)) {
-          try { await lifecycle.retry(b.agentId); }
-          catch(error) {
-            // A concurrent lifecycle completion or Stop owns the newer phase.
-            // Confirmation remains accepted; it must not restart that phase.
-            const current=error instanceof AgentLifecycleConflict?await lifecycle.get(b.agentId):null;
-            if(!current||["preparing","verifying"].includes(current.lifecycleState))throw error;
-          }
-        }
         return {status:"ready",bindingId:b.id,generation:b.generation};
       }
       if(c.command==="task.create"||c.command==="task.comment")return idleMutation(s,c);

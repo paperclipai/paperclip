@@ -145,6 +145,7 @@ function structuredProviderErrors(error: unknown): StructuredProviderError[] {
 export function classifyChatPublicationError(
   error: unknown,
   attempt: number,
+  providerInvocation: "possible" | "not_started" = "possible",
 ): ChatPublicationErrorDisposition {
   const values = structuredProviderErrors(error);
   const firstNumber = (select: (value: StructuredProviderError) => unknown) =>
@@ -346,11 +347,27 @@ export function classifyChatPublicationError(
     return { kind: "failed", reason };
   }
 
+  const normalizedReason = reason.toLowerCase();
+  const hasTelegramMigrationTarget =
+    (typeof error === "object" &&
+      error !== null &&
+      typeof (error as { migrateToChatId?: unknown }).migrateToChatId === "string") ||
+    normalizedReason.includes("group chat was upgraded to a supergroup");
+  if (hasTelegramMigrationTarget) {
+    return {
+      kind: "retry",
+      retryAfterMs: Math.min(15_000, 2 ** Math.max(0, attempt) * 1_000),
+      reason,
+    };
+  }
+
   if (
     names.includes("ResourceNotFoundError") ||
     codes.includes("NOT_FOUND") ||
     status === 404 ||
     status === 410 ||
+    normalizedReason.includes("message to edit not found") ||
+    normalizedReason.includes("message can't be edited") ||
     [
       "channel_not_found",
       "channel_is_archived",
@@ -360,7 +377,7 @@ export function classifyChatPublicationError(
       "thread_not_found",
     ].some((platformCode) => platformCodes.includes(platformCode)) ||
     (names.includes("NetworkError") &&
-      reason.toLowerCase().includes("resource not found during"))
+      normalizedReason.includes("resource not found during"))
   ) {
     return { kind: "resource_unavailable", reason };
   }
@@ -399,5 +416,8 @@ export function classifyChatPublicationError(
   // Adapter NetworkError and ordinary fetch/transport errors are ambiguous:
   // the request may have reached the provider even when no response reached
   // Paperclip. An operator must inspect the native conversation before replay.
+  if (providerInvocation === "not_started") {
+    return { kind: "retry", retryAfterMs: Math.min(60_000, 2 ** Math.max(0, attempt) * 1_000), reason };
+  }
   return { kind: "delivery_unknown", reason };
 }

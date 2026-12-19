@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createChunkLoadRecovery, isChunkLoadError, RELOAD_ABANDONED_MS, RELOAD_DELAYS_MS } from "./chunk-load-recovery";
+import {
+  createChunkLoadRecovery,
+  isChunkLoadError,
+  RELOAD_ABANDONED_MS,
+  RELOAD_DELAYS_MS,
+  RELOAD_NAVIGATION_MAX_MS,
+} from "./chunk-load-recovery";
 
 function memoryStorage(initial: Record<string, string> = {}) {
   const values = new Map(Object.entries(initial));
@@ -209,6 +215,323 @@ describe("reloadForChunkLoadError", () => {
     };
     expect(createChunkLoadRecovery({ storage: () => throwing, reload }).reloadForChunkLoadError(cssPreloadError)).toBe(false);
     expect(reload).not.toHaveBeenCalled();
+  });
+});
+
+describe("readChunkLoadRecoveryOutcome", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const moduleScriptError = () => new TypeError("Importing a module script failed.");
+
+  it("records a reload that the page abandoned, for each error waiting on it", () => {
+    vi.useFakeTimers();
+    const recovery = createChunkLoadRecovery({ storage: () => memoryStorage(), reload: vi.fn() });
+    const first = moduleScriptError();
+    const second = moduleScriptError();
+    recovery.reloadForChunkLoadError(first);
+    recovery.reloadForChunkLoadError(second);
+    expect(recovery.readChunkLoadRecoveryOutcome(first)).toBe("reload_pending");
+    expect(recovery.readChunkLoadRecoveryOutcome(second)).toBe("reload_pending");
+
+    let reportedOutcome: string | undefined;
+    recovery.onChunkLoadReloadAbandoned(() => {
+      reportedOutcome = recovery.readChunkLoadRecoveryOutcome(first);
+    });
+    vi.advanceTimersByTime(RELOAD_ABANDONED_MS);
+    expect(reportedOutcome).toBe("reload_abandoned");
+    expect(recovery.readChunkLoadRecoveryOutcome(second)).toBe("reload_abandoned");
+
+    const later = moduleScriptError();
+    recovery.reloadForChunkLoadError(later);
+    expect(recovery.readChunkLoadRecoveryOutcome(later)).toBe("disabled_after_abandon");
+  });
+
+  it("recovers again in the same document once the guard window has passed since it gave up", () => {
+    vi.useFakeTimers();
+    const storage = memoryStorage();
+    const reload = vi.fn();
+    let now = 1_000_000;
+    const recovery = createChunkLoadRecovery({ storage: () => storage, reload, now: () => now });
+    const first = moduleScriptError();
+    recovery.reloadForChunkLoadError(first);
+    now += RELOAD_ABANDONED_MS;
+    vi.advanceTimersByTime(RELOAD_ABANDONED_MS);
+    expect(recovery.readChunkLoadRecoveryOutcome(first)).toBe("reload_abandoned");
+
+    now += 5 * 60 * 1000 - 1;
+    const soon = moduleScriptError();
+    expect(recovery.reloadForChunkLoadError(soon)).toBe(false);
+    expect(recovery.readChunkLoadRecoveryOutcome(soon)).toBe("disabled_after_abandon");
+    expect(reload).toHaveBeenCalledTimes(1);
+
+    now += 1;
+    const afterLaterDeploy = moduleScriptError();
+    expect(recovery.reloadForChunkLoadError(afterLaterDeploy)).toBe(true);
+    expect(recovery.readChunkLoadRecoveryOutcome(afterLaterDeploy)).toBe("reload_pending");
+    expect(reload).toHaveBeenCalledTimes(2);
+  });
+
+  it("records which earlier reload disabled recovery", () => {
+    vi.useFakeTimers();
+    const recovery = createChunkLoadRecovery({ storage: () => memoryStorage(), reload: vi.fn() });
+    recovery.reloadForChunkLoadError(moduleScriptError());
+    vi.advanceTimersByTime(RELOAD_ABANDONED_MS);
+
+    const later = moduleScriptError();
+    recovery.reloadForChunkLoadError(later);
+    expect(recovery.readChunkLoadRecoveryOutcome(later)).toBe("disabled_after_abandon");
+    expect(recovery.readChunkLoadRecoveryPriorOutcome(later)).toBe("reload_abandoned");
+    expect(recovery.readChunkLoadRecoveryPriorOutcome(moduleScriptError())).toBeUndefined();
+  });
+
+  it("drops the earlier reload's outcome when the same error is retried after the guard window", () => {
+    vi.useFakeTimers();
+    const reload = vi.fn();
+    let now = 1_000_000;
+    const recovery = createChunkLoadRecovery({ storage: () => memoryStorage(), reload, now: () => now });
+    recovery.reloadForChunkLoadError(moduleScriptError());
+    now += RELOAD_ABANDONED_MS;
+    vi.advanceTimersByTime(RELOAD_ABANDONED_MS);
+
+    const cachedLazyError = moduleScriptError();
+    expect(recovery.reloadForChunkLoadError(cachedLazyError)).toBe(false);
+    expect(recovery.readChunkLoadRecoveryPriorOutcome(cachedLazyError)).toBe("reload_abandoned");
+
+    now += 5 * 60 * 1000;
+    expect(recovery.reloadForChunkLoadError(cachedLazyError)).toBe(true);
+    expect(recovery.readChunkLoadRecoveryOutcome(cachedLazyError)).toBe("reload_pending");
+    expect(recovery.readChunkLoadRecoveryPriorOutcome(cachedLazyError)).toBeUndefined();
+    expect(reload).toHaveBeenCalledTimes(2);
+  });
+
+  it("records why the error surfaced without a reload", () => {
+    const storage = memoryStorage();
+    let now = 1_000_000;
+    for (let attempt = 0; attempt < RELOAD_DELAYS_MS.length; attempt += 1) {
+      createChunkLoadRecovery({ storage: () => storage, reload: vi.fn(), now: () => now }).reloadForChunkLoadError(cssPreloadError);
+      now += 10_000;
+    }
+    const exhausted = createChunkLoadRecovery({ storage: () => storage, reload: vi.fn(), now: () => now });
+    const error = moduleScriptError();
+    exhausted.reloadForChunkLoadError(error);
+    expect(exhausted.readChunkLoadRecoveryOutcome(error)).toBe("retries_exhausted");
+
+    const noStorage = createChunkLoadRecovery({ storage: () => null, reload: vi.fn() });
+    const unguarded = moduleScriptError();
+    noStorage.reloadForChunkLoadError(unguarded);
+    expect(noStorage.readChunkLoadRecoveryOutcome(unguarded)).toBe("storage_unavailable");
+
+    const throwing = createChunkLoadRecovery({
+      storage: () => ({
+        getItem: () => { throw new Error("SecurityError"); },
+        setItem: () => { throw new Error("SecurityError"); },
+      }),
+      reload: vi.fn(),
+    });
+    const blocked = moduleScriptError();
+    throwing.reloadForChunkLoadError(blocked);
+    expect(throwing.readChunkLoadRecoveryOutcome(blocked)).toBe("storage_unavailable");
+  });
+
+  it("records a cancelled delayed retry and ignores errors it never handled", () => {
+    vi.useFakeTimers();
+    const storage = memoryStorage({ "paperclip:chunk-load-reload-at": "1000000" });
+    const recovery = createChunkLoadRecovery({ storage: () => storage, reload: vi.fn(), now: () => 1_010_000 });
+    const error = moduleScriptError();
+    recovery.reloadForChunkLoadError(error);
+    recovery.cancelPendingChunkLoadReload();
+    expect(recovery.readChunkLoadRecoveryOutcome(error)).toBe("reload_cancelled");
+
+    const renderError = new Error("boom");
+    recovery.reloadForChunkLoadError(renderError);
+    expect(recovery.readChunkLoadRecoveryOutcome(renderError)).toBeUndefined();
+    expect(recovery.readChunkLoadRecoveryOutcome(moduleScriptError())).toBeUndefined();
+    expect(recovery.readChunkLoadRecoveryOutcome("Importing a module script failed.")).toBeUndefined();
+  });
+});
+
+describe("a reload that is slow to leave the page", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const moduleScriptError = () => new TypeError("Failed to fetch dynamically imported module: https://paperclip.example/assets/a.js");
+
+  function navigateEvent(navigationType: string, signal: AbortSignal = new AbortController().signal) {
+    return Object.assign(new Event("navigate", { cancelable: true }), { navigationType, signal });
+  }
+
+  function slowPage(signal: "navigate" | "beforeunload", pageHandler?: (event: Event) => void) {
+    const navigationEvents = new EventTarget();
+    const unloadEvents = new EventTarget();
+    const navigationController = new AbortController();
+    if (pageHandler) (signal === "navigate" ? navigationEvents : unloadEvents).addEventListener(signal, pageHandler);
+    const reload = vi.fn(() => {
+      if (signal === "navigate") navigationEvents.dispatchEvent(navigateEvent("reload", navigationController.signal));
+      else unloadEvents.dispatchEvent(new Event("beforeunload", { cancelable: true }));
+    });
+    return { navigationEvents, unloadEvents, reload, stopNavigation: () => navigationController.abort() };
+  }
+
+  for (const signal of ["navigate", "beforeunload"] as const) {
+    it(`keeps waiting while a started reload waits for the new page, up to a limit (${signal})`, () => {
+      vi.useFakeTimers();
+      const recovery = createChunkLoadRecovery({ storage: () => memoryStorage(), ...slowPage(signal) });
+      const error = moduleScriptError();
+      expect(recovery.reloadForChunkLoadError(error)).toBe(true);
+      const abandoned = vi.fn();
+      recovery.onChunkLoadReloadAbandoned(abandoned);
+
+      vi.advanceTimersByTime(RELOAD_ABANDONED_MS);
+      expect(abandoned).not.toHaveBeenCalled();
+      expect(recovery.readChunkLoadRecoveryOutcome(error)).toBe("reload_pending");
+
+      vi.advanceTimersByTime(RELOAD_NAVIGATION_MAX_MS - RELOAD_ABANDONED_MS - 1);
+      expect(abandoned).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(abandoned).toHaveBeenCalledTimes(1);
+      expect(recovery.readChunkLoadRecoveryOutcome(error)).toBe("reload_stalled");
+    });
+  }
+
+  it("gives up on time when a navigate handler cancels the reload", () => {
+    vi.useFakeTimers();
+    const recovery = createChunkLoadRecovery({
+      storage: () => memoryStorage(),
+      ...slowPage("navigate", (event) => event.preventDefault()),
+    });
+    const error = moduleScriptError();
+    recovery.reloadForChunkLoadError(error);
+    vi.advanceTimersByTime(RELOAD_ABANDONED_MS);
+    expect(recovery.readChunkLoadRecoveryOutcome(error)).toBe("reload_blocked");
+  });
+
+  it("keeps waiting after a leave prompt, whose answer the page cannot see", () => {
+    vi.useFakeTimers();
+    const recovery = createChunkLoadRecovery({
+      storage: () => memoryStorage(),
+      ...slowPage("beforeunload", (event) => {
+        event.preventDefault();
+        Object.defineProperty(event, "returnValue", { value: "Unsaved changes" });
+      }),
+    });
+    const error = moduleScriptError();
+    const abandoned = vi.fn();
+    recovery.reloadForChunkLoadError(error);
+    recovery.onChunkLoadReloadAbandoned(abandoned);
+
+    vi.advanceTimersByTime(RELOAD_ABANDONED_MS);
+    expect(abandoned).not.toHaveBeenCalled();
+    expect(recovery.readChunkLoadRecoveryOutcome(error)).toBe("reload_pending");
+    vi.advanceTimersByTime(RELOAD_NAVIGATION_MAX_MS - RELOAD_ABANDONED_MS);
+    expect(recovery.readChunkLoadRecoveryOutcome(error)).toBe("reload_stalled");
+  });
+
+  for (const stopAfterMs of [1_000, RELOAD_ABANDONED_MS + 1_000]) {
+    it(`gives up as soon as a started reload is stopped (after ${stopAfterMs} ms)`, () => {
+      vi.useFakeTimers();
+      const page = slowPage("navigate");
+      const recovery = createChunkLoadRecovery({ storage: () => memoryStorage(), ...page });
+      const error = moduleScriptError();
+      const abandoned = vi.fn();
+      recovery.reloadForChunkLoadError(error);
+      recovery.onChunkLoadReloadAbandoned(abandoned);
+
+      vi.advanceTimersByTime(stopAfterMs);
+      expect(abandoned).not.toHaveBeenCalled();
+      page.stopNavigation();
+      expect(abandoned).toHaveBeenCalledTimes(1);
+      expect(recovery.readChunkLoadRecoveryOutcome(error)).toBe("reload_stopped");
+
+      vi.advanceTimersByTime(RELOAD_NAVIGATION_MAX_MS);
+      expect(abandoned).toHaveBeenCalledTimes(1);
+      expect(recovery.readChunkLoadRecoveryOutcome(error)).toBe("reload_stopped");
+    });
+  }
+
+  it("reports a reload the browser stops before reload() returns, such as a declined leave prompt", () => {
+    vi.useFakeTimers();
+    const navigationEvents = new EventTarget();
+    const recovery = createChunkLoadRecovery({
+      storage: () => memoryStorage(),
+      navigationEvents,
+      unloadEvents: new EventTarget(),
+      reload: () => {
+        const controller = new AbortController();
+        navigationEvents.dispatchEvent(navigateEvent("reload", controller.signal));
+        controller.abort();
+      },
+    });
+    const error = moduleScriptError();
+    expect(recovery.reloadForChunkLoadError(error)).toBe(true);
+    expect(recovery.readChunkLoadRecoveryOutcome(error)).toBe("reload_stopped");
+    const abandoned = vi.fn();
+    recovery.onChunkLoadReloadAbandoned(abandoned);
+    expect(abandoned).toHaveBeenCalledTimes(1);
+
+    vi.advanceTimersByTime(RELOAD_NAVIGATION_MAX_MS);
+    expect(abandoned).toHaveBeenCalledTimes(1);
+    expect(recovery.readChunkLoadRecoveryOutcome(error)).toBe("reload_stopped");
+    const later = moduleScriptError();
+    expect(recovery.reloadForChunkLoadError(later)).toBe(false);
+    expect(recovery.readChunkLoadRecoveryOutcome(later)).toBe("disabled_after_abandon");
+  });
+
+  it("waits for a delayed retry's navigation the same way", () => {
+    vi.useFakeTimers();
+    const storage = memoryStorage({ "paperclip:chunk-load-reload-at": "1000000" });
+    const recovery = createChunkLoadRecovery({ storage: () => storage, now: () => 1_010_000, ...slowPage("navigate") });
+    const error = moduleScriptError();
+    recovery.reloadForChunkLoadError(error);
+
+    vi.advanceTimersByTime(RELOAD_DELAYS_MS[1]! + RELOAD_ABANDONED_MS);
+    expect(recovery.readChunkLoadRecoveryOutcome(error)).toBe("reload_pending");
+    vi.advanceTimersByTime(RELOAD_NAVIGATION_MAX_MS - RELOAD_ABANDONED_MS);
+    expect(recovery.readChunkLoadRecoveryOutcome(error)).toBe("reload_stalled");
+  });
+
+  it("gives up on time when the reload never starts leaving the page", () => {
+    vi.useFakeTimers();
+    const navigationEvents = new EventTarget();
+    const recovery = createChunkLoadRecovery({
+      storage: () => memoryStorage(),
+      navigationEvents,
+      unloadEvents: new EventTarget(),
+      reload: () => { navigationEvents.dispatchEvent(navigateEvent("push")); },
+    });
+    const error = moduleScriptError();
+    recovery.reloadForChunkLoadError(error);
+    vi.advanceTimersByTime(RELOAD_ABANDONED_MS);
+    expect(recovery.readChunkLoadRecoveryOutcome(error)).toBe("reload_abandoned");
+  });
+
+  it("stops listening for the reload once it gives up", () => {
+    vi.useFakeTimers();
+    const navigationEvents = { addEventListener: vi.fn(), removeEventListener: vi.fn() };
+    const unloadEvents = { addEventListener: vi.fn(), removeEventListener: vi.fn() };
+    const recovery = createChunkLoadRecovery({ storage: () => memoryStorage(), reload: vi.fn(), navigationEvents, unloadEvents });
+    recovery.reloadForChunkLoadError(moduleScriptError());
+    expect(navigationEvents.addEventListener).toHaveBeenCalledWith("navigate", expect.any(Function));
+    expect(unloadEvents.addEventListener).toHaveBeenCalledWith("beforeunload", expect.any(Function));
+    vi.advanceTimersByTime(RELOAD_ABANDONED_MS);
+    expect(navigationEvents.removeEventListener).toHaveBeenCalledWith("navigate", navigationEvents.addEventListener.mock.calls[0]![1]);
+    expect(unloadEvents.removeEventListener).toHaveBeenCalledWith("beforeunload", unloadEvents.addEventListener.mock.calls[0]![1]);
+  });
+
+  it("stops listening for the reload's cancellation once it gives up", () => {
+    vi.useFakeTimers();
+    const page = slowPage("navigate");
+    const signals: AbortSignal[] = [];
+    page.navigationEvents.addEventListener("navigate", (event) => { signals.push((event as Event & { signal: AbortSignal }).signal); });
+    const recovery = createChunkLoadRecovery({ storage: () => memoryStorage(), ...page });
+    const error = moduleScriptError();
+    recovery.reloadForChunkLoadError(error);
+    const removeEventListener = vi.spyOn(signals[0]!, "removeEventListener");
+    vi.advanceTimersByTime(RELOAD_NAVIGATION_MAX_MS);
+    expect(recovery.readChunkLoadRecoveryOutcome(error)).toBe("reload_stalled");
+    expect(removeEventListener).toHaveBeenCalledWith("abort", expect.any(Function));
   });
 });
 

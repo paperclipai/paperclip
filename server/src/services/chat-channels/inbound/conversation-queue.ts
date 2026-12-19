@@ -60,10 +60,138 @@ import type {
   Message,
   Thread,
 } from "chat";
-import { DELIVERY_PROCESSING_STALE_MS, deliveryContentWasRedacted, setupDestinationActivationSuppressed, normalizedDeliveryThreadId, normalizedLifecycleTargetEventId, normalizedLifecycleEffect, deliveryReady, conversationDeliveryOrder, pendingInboundWakeupCondition, lifecycleRuntimeFence } from "./delivery-ledger.js";
+import { DELIVERY_PROCESSING_STALE_MS, deliveryContentWasRedacted, setupDestinationActivationSuppressed, normalizedDeliveryThreadId, normalizedLifecycleTargetEventId, normalizedLifecycleEffect, deliveryReady, conversationDeliveryOrder, pendingInboundWakeupCondition, openConversationDeliveryIds, openGlobalDeliveryIds, lifecycleRuntimeFence } from "./delivery-ledger.js";
+import { columnPlaceholder, preparedStatement } from "../../prepared-statements.js";
 import type { createChatMessageLifecycle } from "./lifecycle.js";
 import type { LiveInboundMessage } from "../runtime-types.js";
 type DeliveryRow = typeof chatDeliveries.$inferSelect;
+
+const insertConversationLeaseStatement = preparedStatement((db) =>
+  db
+    .insert(chatEndpointLeases)
+    .values({
+      companyId: sql.placeholder("companyId"),
+      endpointId: sql.placeholder("endpointId"),
+      leaseKey: sql.placeholder("leaseKey"),
+      token: sql.placeholder("token"),
+      expiresAt: sql`${columnPlaceholder("expiresAt", chatEndpointLeases.expiresAt)}`,
+    })
+    .onConflictDoNothing()
+    .returning({ id: chatEndpointLeases.id })
+    .prepare("chat_conversation_lease_insert"),
+);
+
+const reclaimConversationLeaseStatement = preparedStatement((db) =>
+  db
+    .update(chatEndpointLeases)
+    .set({
+      token: sql`${sql.placeholder("token")}`,
+      expiresAt: sql`${columnPlaceholder("expiresAt", chatEndpointLeases.expiresAt)}`,
+      updatedAt: sql`${columnPlaceholder("now", chatEndpointLeases.updatedAt)}`,
+    })
+    .where(
+      and(
+        eq(chatEndpointLeases.companyId, sql.placeholder("companyId")),
+        eq(chatEndpointLeases.endpointId, sql.placeholder("endpointId")),
+        eq(chatEndpointLeases.leaseKey, sql.placeholder("leaseKey")),
+        lte(chatEndpointLeases.expiresAt, columnPlaceholder("now", chatEndpointLeases.expiresAt)),
+      ),
+    )
+    .returning({ id: chatEndpointLeases.id })
+    .prepare("chat_conversation_lease_reclaim"),
+);
+
+const renewConversationLeaseStatement = preparedStatement((db) =>
+  db
+    .update(chatEndpointLeases)
+    .set({
+      expiresAt: sql`${columnPlaceholder("expiresAt", chatEndpointLeases.expiresAt)}`,
+      updatedAt: sql`${columnPlaceholder("updatedAt", chatEndpointLeases.updatedAt)}`,
+    })
+    .where(
+      and(
+        eq(chatEndpointLeases.endpointId, sql.placeholder("endpointId")),
+        eq(chatEndpointLeases.leaseKey, sql.placeholder("leaseKey")),
+        eq(chatEndpointLeases.token, sql.placeholder("token")),
+      ),
+    )
+    .returning({ id: chatEndpointLeases.id })
+    .prepare("chat_conversation_lease_renew"),
+);
+
+const releaseConversationLeaseStatement = preparedStatement((db) =>
+  db
+    .delete(chatEndpointLeases)
+    .where(
+      and(
+        eq(chatEndpointLeases.endpointId, sql.placeholder("endpointId")),
+        eq(chatEndpointLeases.leaseKey, sql.placeholder("leaseKey")),
+        eq(chatEndpointLeases.token, sql.placeholder("token")),
+      ),
+    )
+    .prepare("chat_conversation_lease_release"),
+);
+
+const endpointByIdStatement = preparedStatement((db) =>
+  db
+    .select()
+    .from(chatEndpoints)
+    .where(eq(chatEndpoints.id, sql.placeholder("endpointId")))
+    .prepare("chat_conversation_endpoint_by_id"),
+);
+
+const deliveryStateByIdStatement = preparedStatement((db) =>
+  db
+    .select({ state: chatDeliveries.state })
+    .from(chatDeliveries)
+    .where(eq(chatDeliveries.id, sql.placeholder("deliveryId")))
+    .prepare("chat_delivery_state_by_id"),
+);
+
+const nextInboundDeliveryAtStatement = preparedStatement((db) =>
+  db
+    .select({
+      delivery: {
+        id: chatDeliveries.id,
+        endpointId: chatDeliveries.endpointId,
+        providerEventId: chatDeliveries.providerEventId,
+        state: chatDeliveries.state,
+        eventKind: chatDeliveries.eventKind,
+        normalizedEvent: sql<DeliveryRow["normalizedEvent"]>`jsonb_build_object(
+          'conversation', ${chatDeliveries.normalizedEvent}->'conversation',
+          'lifecycle', ${chatDeliveries.normalizedEvent}->'lifecycle',
+          'message', jsonb_build_object(
+            'targetProviderEventId', ${chatDeliveries.normalizedEvent}->'message'->'targetProviderEventId',
+            'admissionDependencyEventId', ${chatDeliveries.normalizedEvent}->'message'->'admissionDependencyEventId'))`,
+      },
+      at: sql<string | null>`case
+        when ${chatDeliveries.state} = 'processing' then ${chatDeliveries.updatedAt} + ${DELIVERY_PROCESSING_STALE_MS} * interval '1 millisecond'
+        when ${chatDeliveries.state} = 'processed' then (
+          select min(case when a.status = 'processing' then a.updated_at + ${DELIVERY_PROCESSING_STALE_MS} * interval '1 millisecond'
+            else coalesce((a.result->>'retryAt')::timestamptz, now()) end)
+          from chat_actions a where a.delivery_id = chat_deliveries.id
+            and a.company_id = chat_deliveries.company_id and a.endpoint_id = chat_deliveries.endpoint_id
+            and a.kind = 'inbound_wakeup' and a.status in ('issued', 'processing'))
+        else coalesce(${chatDeliveries.nextAttemptAt}, now()) end`,
+    })
+    .from(chatDeliveries)
+    .where(
+      and(
+        inArray(chatDeliveries.id, openGlobalDeliveryIds()),
+        sql`not exists (select 1 from chat_endpoints e where e.id = ${chatDeliveries.endpointId} and e.provider = 'agentmail')`,
+        or(
+          sql`${chatDeliveries.normalizedEvent}->'lifecycle' is not null`,
+          sql`not exists (select 1 from chat_endpoints e where e.id = ${chatDeliveries.endpointId} and e.status in ('paused', 'attention'))`,
+        ),
+        or(
+          inArray(chatDeliveries.state, ["received", "retry", "processing"]),
+          and(eq(chatDeliveries.state, "processed"), pendingInboundWakeupCondition()),
+        ),
+      ),
+    )
+    .orderBy(...conversationDeliveryOrder())
+    .prepare("chat_inbound_next_delivery_at"),
+);
 type ConversationDeliveryQueueOptions = {
   DELIVERY_DRAIN_LIMIT: number;
   DELIVERY_LEASE_TTL_MS: number;
@@ -102,13 +230,7 @@ export function createChatConversationDeliveryQueue(db: Db, options: Conversatio
       .where(
         and(
           eq(chatDeliveries.endpointId, endpointId),
-          or(
-            inArray(chatDeliveries.state, ["received", "retry", "processing"]),
-            and(
-              eq(chatDeliveries.state, "processed"),
-              pendingInboundWakeupCondition(),
-            ),
-          ),
+          inArray(chatDeliveries.id, openConversationDeliveryIds(endpointId)),
           notInArray(chatDeliveries.eventKind, [
             "reaction_added",
             "reaction_removed",
@@ -150,30 +272,22 @@ export function createChatConversationDeliveryQueue(db: Db, options: Conversatio
     const token = randomUUID();
     const leaseKey = `inbound:${createHash("sha256").update(durableExternalThreadIdentity(input.threadId)).digest("hex")}`;
     const expiresAt = new Date(now.getTime() + DELIVERY_LEASE_TTL_MS);
-    const inserted = await db
-      .insert(chatEndpointLeases)
-      .values({
-        companyId: input.companyId,
-        endpointId: input.endpointId,
-        leaseKey,
-        token,
-        expiresAt,
-      })
-      .onConflictDoNothing()
-      .returning({ id: chatEndpointLeases.id });
+    const inserted = await insertConversationLeaseStatement(db).execute({
+      companyId: input.companyId,
+      endpointId: input.endpointId,
+      leaseKey,
+      token,
+      expiresAt,
+    });
     if (inserted.length > 0) return { leaseKey, token };
-    const reclaimed = await db
-      .update(chatEndpointLeases)
-      .set({ token, expiresAt, updatedAt: now })
-      .where(
-        and(
-          eq(chatEndpointLeases.companyId, input.companyId),
-          eq(chatEndpointLeases.endpointId, input.endpointId),
-          eq(chatEndpointLeases.leaseKey, leaseKey),
-          lte(chatEndpointLeases.expiresAt, now),
-        ),
-      )
-      .returning({ id: chatEndpointLeases.id });
+    const reclaimed = await reclaimConversationLeaseStatement(db).execute({
+      companyId: input.companyId,
+      endpointId: input.endpointId,
+      leaseKey,
+      token,
+      expiresAt,
+      now,
+    });
     return reclaimed.length > 0 ? { leaseKey, token } : null;
   }
 
@@ -182,15 +296,11 @@ export function createChatConversationDeliveryQueue(db: Db, options: Conversatio
     leaseKey: string;
     token: string;
   }): Promise<void> {
-    await db
-      .delete(chatEndpointLeases)
-      .where(
-        and(
-          eq(chatEndpointLeases.endpointId, input.endpointId),
-          eq(chatEndpointLeases.leaseKey, input.leaseKey),
-          eq(chatEndpointLeases.token, input.token),
-        ),
-      );
+    await releaseConversationLeaseStatement(db).execute({
+      endpointId: input.endpointId,
+      leaseKey: input.leaseKey,
+      token: input.token,
+    });
   }
 
   function messageFromDelivery(
@@ -392,10 +502,8 @@ export function createChatConversationDeliveryQueue(db: Db, options: Conversatio
     endpointId: string,
     threadId: string,
   ): Promise<boolean> {
-    const endpoint = await db
-      .select()
-      .from(chatEndpoints)
-      .where(eq(chatEndpoints.id, endpointId))
+    const endpoint = await endpointByIdStatement(db)
+      .execute({ endpointId })
       .then((rows) => rows[0] ?? null);
     if (!endpoint) return false;
     if (endpoint.status === "paused" || endpoint.status === "attention")
@@ -423,17 +531,14 @@ export function createChatConversationDeliveryQueue(db: Db, options: Conversatio
                   token: lease.token,
                   expiresAt,
                 })
-              : await db
-                  .update(chatEndpointLeases)
-                  .set({ expiresAt, updatedAt: new Date() })
-                  .where(
-                    and(
-                      eq(chatEndpointLeases.endpointId, endpointId),
-                      eq(chatEndpointLeases.leaseKey, lease.leaseKey),
-                      eq(chatEndpointLeases.token, lease.token),
-                    ),
-                  )
-                  .returning({ id: chatEndpointLeases.id })
+              : await renewConversationLeaseStatement(db)
+                  .execute({
+                    endpointId,
+                    leaseKey: lease.leaseKey,
+                    token: lease.token,
+                    expiresAt,
+                    updatedAt: new Date(),
+                  })
                   .then((rows) => rows.length > 0);
             if (!renewed) leaseOwned = false;
           })
@@ -668,10 +773,8 @@ export function createChatConversationDeliveryQueue(db: Db, options: Conversatio
           );
         }
 
-        const state = await db
-          .select({ state: chatDeliveries.state })
-          .from(chatDeliveries)
-          .where(eq(chatDeliveries.id, delivery.id))
+        const state = await deliveryStateByIdStatement(db)
+          .execute({ deliveryId: delivery.id })
           .then((rows) => rows[0]?.state ?? null);
         if (
           state === "processed" ||
@@ -711,34 +814,7 @@ export function createChatConversationDeliveryQueue(db: Db, options: Conversatio
   }
 
   async function nextInboundDeliveryAt(): Promise<number | null> {
-    const rows = await db.select({ delivery: {
-      id: chatDeliveries.id, endpointId: chatDeliveries.endpointId, providerEventId: chatDeliveries.providerEventId,
-      state: chatDeliveries.state, eventKind: chatDeliveries.eventKind,
-      // Retain scheduling metadata only, not message bodies or attachment data.
-      normalizedEvent: sql<DeliveryRow["normalizedEvent"]>`jsonb_build_object(
-        'conversation', ${chatDeliveries.normalizedEvent}->'conversation',
-        'lifecycle', ${chatDeliveries.normalizedEvent}->'lifecycle',
-        'message', jsonb_build_object(
-          'targetProviderEventId', ${chatDeliveries.normalizedEvent}->'message'->'targetProviderEventId',
-          'admissionDependencyEventId', ${chatDeliveries.normalizedEvent}->'message'->'admissionDependencyEventId'))`,
-    }, at: sql<string | null>`case
-      when ${chatDeliveries.state} = 'processing' then ${chatDeliveries.updatedAt} + ${DELIVERY_PROCESSING_STALE_MS} * interval '1 millisecond'
-      when ${chatDeliveries.state} = 'processed' then (
-        select min(case when a.status = 'processing' then a.updated_at + ${DELIVERY_PROCESSING_STALE_MS} * interval '1 millisecond'
-          else coalesce((a.result->>'retryAt')::timestamptz, now()) end)
-        from chat_actions a where a.delivery_id = chat_deliveries.id
-          and a.company_id = chat_deliveries.company_id and a.endpoint_id = chat_deliveries.endpoint_id
-          and a.kind = 'inbound_wakeup' and a.status in ('issued', 'processing'))
-      else coalesce(${chatDeliveries.nextAttemptAt}, now()) end` })
-      .from(chatDeliveries).where(and(
-        sql`not exists (select 1 from chat_endpoints e where e.id = ${chatDeliveries.endpointId} and e.provider = 'agentmail')`,
-        // Provider lifecycle receipts can restore an unavailable endpoint.
-        // The ordinary conversation drain still waits for operator resume.
-        or(sql`${chatDeliveries.normalizedEvent}->'lifecycle' is not null`,
-          sql`not exists (select 1 from chat_endpoints e where e.id = ${chatDeliveries.endpointId} and e.status in ('paused', 'attention'))`),
-        or(inArray(chatDeliveries.state, ["received", "retry", "processing"]),
-          and(eq(chatDeliveries.state, "processed"), pendingInboundWakeupCondition())),
-      )).orderBy(...conversationDeliveryOrder());
+    const rows = await nextInboundDeliveryAtStatement(db).execute();
     // Only an ordered conversation head can run. Reaction and provider
     // lifecycle receipts are independent; lifecycle edits may select their
     // exact admission dependency before the chronologically earliest row.

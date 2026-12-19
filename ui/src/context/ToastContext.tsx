@@ -28,8 +28,11 @@ export type ToastActor = {
   appearance?: AgentAppearance | null;
 };
 
+export type ToastActorPosition = "left" | "top-right";
+
 export interface ToastInput {
   id?: string;
+  dedupe?: boolean;
   dedupeKey?: string;
   title: string;
   body?: string;
@@ -37,6 +40,7 @@ export interface ToastInput {
   ttlMs?: number;
   action?: ToastAction;
   actor?: ToastActor;
+  actorPosition?: ToastActorPosition;
 }
 
 export interface ToastItem {
@@ -47,6 +51,7 @@ export interface ToastItem {
   ttlMs: number;
   action?: ToastAction;
   actor?: ToastActor;
+  actorPosition?: ToastActorPosition;
   createdAt: number;
 }
 
@@ -130,16 +135,16 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 
       // Distinct events (two runs, two status changes) can render the same
       // visible text. Showing it twice reads as a duplicate, so match on that too.
-      const contentKey = `content|${tone}|${input.title}|${input.body ?? ""}`;
+      const contentKey = `content|${tone}|${input.title}|${input.body ?? ""}|${input.action?.href ?? ""}`;
       const recentlyShown = [dedupeKey, contentKey].some((key) => {
         const lastSeen = dedupeRef.current.get(key);
         return lastSeen !== undefined && now - lastSeen < DEDUPE_WINDOW_MS;
       });
-      if (recentlyShown) {
-        return null;
+      if (input.dedupe !== false) {
+        if (recentlyShown) return null;
+        dedupeRef.current.set(dedupeKey, now);
+        dedupeRef.current.set(contentKey, now);
       }
-      dedupeRef.current.set(dedupeKey, now);
-      dedupeRef.current.set(contentKey, now);
 
       const id = input.id ?? generateToastId();
       clearTimer(id);
@@ -153,6 +158,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           ttlMs,
           action: input.action,
           actor: input.actor,
+          actorPosition: input.actorPosition,
           createdAt: now,
         };
 

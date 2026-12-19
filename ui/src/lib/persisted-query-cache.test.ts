@@ -2,12 +2,15 @@ import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import type { Agent } from "@paperclipai/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, api, detachInflightGets } from "@/api/client";
+import { sidebarBadgesJoinsQueryKey } from "@/api/sidebarBadges";
 import { bindAccount } from "./account-scope";
 import { hasUnverifiedSession, markCachedSession } from "./cached-session";
 import { queryKeys } from "./queryKeys";
+import { applyLiveEventFreeQueryDefaults, LIVE_EVENT_FREE_STALE_TIME_MS } from "./live-reconcile";
+import { mineRevealSourcesQueryKey } from "./inbox-mine-reveal-sources";
 import { readComposerRunSettings } from "../components/task-chat/composer-run-settings";
 import { agentConnection, agentDefaultModel } from "./bulk-agent-settings";
-import { clearPersistedQueryCache, persistedQueryScope, QUERY_CACHE_ACTIVE, QUERY_CACHE_CLEARED, QUERY_CACHE_MAX_AGE, QUERY_CACHE_PREFIX, startPersistedQueryCache } from "./persisted-query-cache";
+import { clearPersistedQueryCache, persistedQueryScope, QUERY_CACHE_ACTIVE, QUERY_CACHE_CLEARED, QUERY_CACHE_MAX_AGE, QUERY_CACHE_PREFIX, QUERY_CACHE_WRITE_BYTES_PER_SECOND, revokeSavedReads, startPersistedQueryCache } from "./persisted-query-cache";
 
 const auth = vi.hoisted(() => ({ getSession: vi.fn() }));
 vi.mock("@/api/auth", () => ({ authApi: auth }));
@@ -38,6 +41,129 @@ function seed(client: QueryClient, userId = "alice", companyId = "company-one") 
 afterEach(() => { for (const dispose of handles.splice(0)) dispose(); vi.useRealTimers(); vi.clearAllMocks(); });
 
 describe("persisted read cache", () => {
+  it("restores learned PR status and negative reads without invalidating their demand-driven freshness", () => {
+    const first = setup(); seed(first.client);
+    const key = queryKeys.linkPreview("company-one", "alice", "https://github.com/acme/web/pull/241");
+    const result = { preview: { title: "Saved PR status", state: "merged" }, maxAgeMs: 60_000 };
+    first.client.setQueryData(key, result);
+    const absentKey = queryKeys.linkPreview("company-one", "alice", "https://github.com/acme/web/pull/242");
+    first.client.setQueryData(absentKey, { preview: null, maxAgeMs: 60_000 });
+    const updatedAt = first.client.getQueryState(key)!.dataUpdatedAt;
+    first.handle.flush();
+    const restored = setup(first.storage);
+    expect(restored.client.getQueryData(key)).toEqual(result);
+    expect(restored.client.getQueryData(absentKey)).toEqual({ preview: null, maxAgeMs: 60_000 });
+    expect(restored.client.getQueryState(key)).toMatchObject({ dataUpdatedAt: updatedAt, isInvalidated: false });
+  });
+
+  it("keeps fresh live-event-free reads valid on warm restore while invalidating stale, explicitly invalidated, and live-domain reads", async () => {
+    vi.useFakeTimers();
+    let now = Date.now();
+    const first = setup(undefined, () => now);
+    seed(first.client);
+    const liveEventFreeEntries: Array<[readonly unknown[], unknown]> = [
+      [queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true }],
+      [queryKeys.instance.generalSettings, { censorUsernameInLogs: false }],
+      [queryKeys.plugins.uiContributions, [{ pluginId: "p1", displayName: "Ext" }]],
+      [queryKeys.workspacePreferences.mine("alice"), { userId: "alice", coordinatorWorkspaceEnabled: true }],
+      [queryKeys.sidebarPreferences.companyOrder("alice"), ["company-one"]],
+    ];
+    for (const [key, value] of liveEventFreeEntries) {
+      first.client.setQueryData(key, value, { updatedAt: now });
+    }
+    await first.client.invalidateQueries({ queryKey: queryKeys.instance.generalSettings, refetchType: "none" });
+    first.handle.flush();
+
+    now += 30_000;
+    const warmClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    applyLiveEventFreeQueryDefaults(warmClient);
+    setup(first.storage, () => now, warmClient);
+
+    for (const [key] of liveEventFreeEntries) {
+      const expectedInvalidated = key === queryKeys.instance.generalSettings;
+      expect(warmClient.getQueryState(key)?.isInvalidated, JSON.stringify(key)).toBe(expectedInvalidated);
+    }
+    expect(warmClient.getQueryState(queryKeys.auth.session)?.isInvalidated).toBe(true);
+    expect(warmClient.getQueryState(queryKeys.companies.list("alice"))?.isInvalidated).toBe(true);
+    expect(warmClient.getQueryState([...queryKeys.issues.detail("task-one"), "core"])?.isInvalidated).toBe(true);
+
+    const fetchExperimental = vi.fn().mockResolvedValue({ enableIsolatedWorkspaces: false });
+    const observer = new QueryObserver(warmClient, {
+      queryKey: queryKeys.instance.experimentalSettings,
+      queryFn: fetchExperimental,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    try {
+      await Promise.resolve();
+      expect(fetchExperimental).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+    }
+
+    now += LIVE_EVENT_FREE_STALE_TIME_MS;
+    const staleClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    applyLiveEventFreeQueryDefaults(staleClient);
+    setup(first.storage, () => now, staleClient);
+    for (const [key] of liveEventFreeEntries) {
+      expect(staleClient.getQueryState(key)?.isInvalidated, JSON.stringify(key)).toBe(true);
+    }
+  });
+
+  it("persists PR reads only for the active viewer and an accessible company", () => {
+    const first = setup(); seed(first.client);
+    const url = "https://github.com/acme/web/pull/241";
+    const result = { preview: { title: "Private PR" }, maxAgeMs: 60_000 };
+    const forbidden = [
+      queryKeys.linkPreview("company-one", "bob", url),
+      queryKeys.linkPreview("other-company", "alice", url),
+      ["link-preview", "company-one", null, url],
+      ["link-preview", "company-one", "alice"],
+      ["link-preview", "company-one", "alice", url, "extra"],
+    ];
+    for (const key of forbidden) first.client.setQueryData(key, result);
+    first.handle.flush();
+    expect([...first.storage.values.values()].join(" ")).not.toContain("Private PR");
+    const restored = setup(first.storage);
+    for (const key of forbidden) expect(restored.client.getQueryData(key)).toBeUndefined();
+  });
+
+  it("bounds saved PR reads and retains their original age through later saves", () => {
+    vi.useFakeTimers();
+    let now = Date.now();
+    const first = setup(undefined, () => now); seed(first.client);
+    for (let i = 0; i < 120; i += 1) first.client.setQueryData(
+      queryKeys.linkPreview("company-one", "alice", `https://github.com/acme/web/pull/${i + 1}`),
+      { preview: { title: `PR ${i + 1}`, state: "open" }, maxAgeMs: 60_000 }, { updatedAt: now - 120 + i });
+    first.handle.flush();
+    const restored = setup(first.storage, () => now);
+    expect(restored.client.getQueryCache().findAll({ queryKey: ["link-preview"] })).toHaveLength(100);
+    expect(restored.client.getQueryData(queryKeys.linkPreview("company-one", "alice", "https://github.com/acme/web/pull/1"))).toBeUndefined();
+    expect(restored.client.getQueryData(queryKeys.linkPreview("company-one", "alice", "https://github.com/acme/web/pull/120"))).toBeDefined();
+    first.client.removeQueries({ queryKey: ["link-preview"] });
+    now += 10 * 60_000;
+    first.handle.flush();
+    expect(setup(first.storage, () => now).client.getQueryCache().findAll({ queryKey: ["link-preview"] })).toHaveLength(100);
+    now += QUERY_CACHE_MAX_AGE;
+    first.client.setQueryData(queryKeys.auth.session, session(), { updatedAt: now });
+    first.client.setQueryData(queryKeys.companies.list("alice"), { companies: [{ id: "company-one" }] }, { updatedAt: now });
+    first.handle.flush();
+    expect(setup(first.storage, () => now).client.getQueryCache().findAll({ queryKey: ["link-preview"] })).toHaveLength(0);
+  });
+
+  it.each(["sign-out", "account-change", "membership-loss"])("removes persisted private PR reads on %s", action => {
+    const first = setup(); seed(first.client);
+    const key = queryKeys.linkPreview("company-one", "alice", "https://github.com/acme/private/pull/241");
+    first.client.setQueryData(key, { preview: { title: "Private PR status" }, maxAgeMs: 60_000 });
+    first.handle.flush();
+    expect([...first.storage.values.values()].join(" ")).toContain("Private PR status");
+    if (action === "sign-out") clearPersistedQueryCache(first.client);
+    if (action === "account-change") first.client.setQueryData(queryKeys.auth.session, session("bob"));
+    if (action === "membership-loss") first.client.setQueryData(queryKeys.companies.list("alice"), { companies: [] });
+    first.handle.flush();
+    expect([...first.storage.values.values()].join(" ")).not.toContain("Private PR status");
+    expect(setup(first.storage).client.getQueryData(key)).toBeUndefined();
+  });
+
   it.each([null, "", "   "])("skips hydration and persistence without a build stamp (%s)", (buildId) => {
     const first = setup(); seed(first.client); first.handle.flush();
     const saved = new Map(first.storage.values);
@@ -234,6 +360,18 @@ describe("persisted read cache", () => {
     }
   });
 
+  it("stops another tab re-saving the previous account after this tab already removed its records", () => {
+    const other = setup(); seed(other.client); other.handle.flush();
+    const aliceKeys = () => [...other.storage.values.keys()].filter(key => key.startsWith(`${QUERY_CACHE_PREFIX}alice:`));
+    expect(aliceKeys()).not.toEqual([]);
+    // This tab's session listener saw bob and removed alice's records first.
+    for (const key of aliceKeys()) other.storage.removeItem(key);
+    revokeSavedReads("bob", ["alice"], other.storage);
+    other.handle.flush();
+    expect(aliceKeys()).toEqual([]);
+    expect(other.client.getQueryData(queryKeys.auth.session)).toBeNull();
+  });
+
   it("preserves another account published while this tab is flushing", () => {
     const first = setup(); seed(first.client); first.handle.flush();
     const write = first.storage.setItem.bind(first.storage);
@@ -248,7 +386,9 @@ describe("persisted read cache", () => {
         write(QUERY_CACHE_ACTIVE, "bob");
       }
     });
+    first.client.setQueryData(queryKeys.health, { status: "ok", deploymentMode: "local_trusted" });
     first.handle.flush();
+    expect(published).toBe(true);
     expect(first.storage.getItem(bobKey)).toBe(bobRecord);
     expect(first.storage.getItem(QUERY_CACHE_ACTIVE)).toBe("bob");
     expect(first.client.getQueryData(queryKeys.auth.session)).toBeNull();
@@ -459,7 +599,22 @@ describe("persisted read cache", () => {
     expect(persistedQueryScope(["agent-chats", "company-one", "bob"], [], "alice", ["company-one"])).toBeUndefined();
   });
 
+  it("restores Mine's reveal sources for the same user and company only", () => {
+    const first = setup(); seed(first.client);
+    const sources = { userId: "alice", companyId: "company-one", approvals: [{ id: "approval-1", status: "pending" }], joinRequests: [], dismissals: [] };
+    first.client.setQueryData(mineRevealSourcesQueryKey("company-one", "alice"), sources);
+    first.client.setQueryData(mineRevealSourcesQueryKey("company-one", "bob"), { ...sources, userId: "bob" });
+    first.handle.flush();
+    const restored = setup(first.storage);
+    const state = restored.client.getQueryState(mineRevealSourcesQueryKey("company-one", "alice"));
+    expect(state?.data).toEqual(sources);
+    // Restored reads are marked stale, so every consumer still refreshes them.
+    expect(state?.isInvalidated).toBe(true);
+    expect(restored.client.getQueryData(mineRevealSourcesQueryKey("company-one", "bob"))).toBeUndefined();
+  });
+
   it.each(["build", "expiry"])("discards snapshots after %s changes", kind => {
+    vi.useFakeTimers();
     const startedAt = Date.now();
     const first = setup(undefined, () => startedAt); seed(first.client); first.handle.flush();
     const restored = setup(first.storage, () => kind === "expiry" ? startedAt + QUERY_CACHE_MAX_AGE + 1 : startedAt, undefined, kind === "build" ? "build-two" : "build-one");
@@ -618,5 +773,126 @@ describe("persisted read cache", () => {
     events.dispatchEvent(Object.assign(new Event("storage"), { key: QUERY_CACHE_CLEARED, newValue: token }));
     expect(first.storage.getItem(QUERY_CACHE_ACTIVE)).toBe("bob");
     expect(first.storage.getItem(`${QUERY_CACHE_PREFIX}bob:root`)).toContain('"bob"');
+  });
+});
+
+describe("persisted read cache write rate", () => {
+  const rootRecord = `${QUERY_CACHE_PREFIX}alice:root`;
+  const companyRecord = `${QUERY_CACHE_PREFIX}alice:company-one`;
+  const taskKey = [...queryKeys.issues.detail("task-one"), "core"];
+  const largeBody = "x".repeat(500_000);
+  function busyTab(page?: EventTarget & { visibilityState: DocumentVisibilityState }) {
+    const storage = new MemoryStorage();
+    const saves: string[] = [];
+    const setItem = storage.setItem.bind(storage);
+    storage.setItem = (key: string, value: string) => { if (key.startsWith(QUERY_CACHE_PREFIX)) saves.push(value); setItem(key, value); };
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const events = Object.assign(new EventTarget(), page ? { document: page } : {});
+    const handle = startPersistedQueryCache(client, { storage, buildId: "build-one", eventTarget: events as unknown as Window });
+    handles.push(() => { handle.dispose(); client.clear(); });
+    seed(client);
+    return { client, storage, saves, events };
+  }
+  const update = (client: QueryClient, title: string, body = "") => client.setQueryData(taskKey, { id: "task-one", companyId: "company-one", title, body });
+  const saved = (storage: MemoryStorage) => [...storage.values.values()].join(" ");
+  const bytes = (saves: string[]) => saves.reduce((total, value) => total + value.length, 0);
+  const visiblePage = () => Object.assign(new EventTarget(), { visibilityState: "visible" as DocumentVisibilityState });
+
+  it("limits the bytes a busy tab writes and keeps the latest reads", async () => {
+    vi.useFakeTimers();
+    const tab = busyTab();
+    for (let i = 0; i < 240; i += 1) { update(tab.client, `Run ${i}`, largeBody); await vi.advanceTimersByTimeAsync(250); }
+    expect(bytes(tab.saves)).toBeLessThanOrEqual(QUERY_CACHE_WRITE_BYTES_PER_SECOND * 60 + largeBody.length * 2);
+    expect(tab.saves.length).toBeLessThanOrEqual(14);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(saved(tab.storage)).toContain("Run 239");
+  });
+
+  it("saves small reads soon after each change", async () => {
+    vi.useFakeTimers();
+    const tab = busyTab();
+    await vi.advanceTimersByTimeAsync(250);
+    update(tab.client, "First edit");
+    await vi.advanceTimersByTimeAsync(300);
+    expect(saved(tab.storage)).toContain("First edit");
+    update(tab.client, "Second edit");
+    await vi.advanceTimersByTimeAsync(300);
+    expect(saved(tab.storage)).toContain("Second edit");
+  });
+
+  it("does not rewrite records whose reads did not change", async () => {
+    vi.useFakeTimers();
+    const tab = busyTab();
+    await vi.advanceTimersByTimeAsync(250);
+    const count = tab.saves.length;
+    expect(count).toBeGreaterThan(0);
+    for (let i = 0; i < 20; i += 1) { tab.client.setQueryData(["unsaved-scratch"], i); await vi.advanceTimersByTimeAsync(250); }
+    expect(tab.saves).toHaveLength(count);
+    expect(saved(tab.storage)).not.toContain("unsaved-scratch");
+  });
+
+  it("saves a hidden tab once as it hides, not while hidden, and again once visible", async () => {
+    vi.useFakeTimers();
+    const page = visiblePage();
+    const tab = busyTab(page);
+    await vi.advanceTimersByTimeAsync(250);
+    const initial = tab.saves.length;
+    update(tab.client, "Before hiding");
+    page.visibilityState = "hidden";
+    page.dispatchEvent(new Event("visibilitychange"));
+    expect(saved(tab.storage)).toContain("Before hiding");
+    const hidden = tab.saves.length;
+    expect(hidden).toBeGreaterThan(initial);
+    for (let i = 0; i < 240; i += 1) { update(tab.client, `Hidden ${i}`); await vi.advanceTimersByTimeAsync(250); }
+    expect(tab.saves).toHaveLength(hidden);
+    page.visibilityState = "visible";
+    page.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(250);
+    expect(tab.saves.length).toBeGreaterThan(hidden);
+    expect(saved(tab.storage)).toContain("Hidden 239");
+  });
+
+  it("saves at once on pagehide while a large save is still spacing out writes", async () => {
+    vi.useFakeTimers();
+    const tab = busyTab(visiblePage());
+    update(tab.client, "Large", largeBody);
+    await vi.advanceTimersByTimeAsync(250);
+    const count = tab.saves.length;
+    update(tab.client, "Closing", largeBody);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(tab.saves).toHaveLength(count);
+    tab.events.dispatchEvent(new Event("pagehide"));
+    expect(tab.saves.length).toBeGreaterThan(count);
+    expect(saved(tab.storage)).toContain("Closing");
+  });
+
+  it.each(["visible", "hidden"] as const)("removes a lost company's saved reads at once from a %s tab", async visibility => {
+    vi.useFakeTimers();
+    const page = visiblePage();
+    const tab = busyTab(page);
+    update(tab.client, "Private", largeBody);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(tab.storage.getItem(companyRecord)).toContain("Private");
+    page.visibilityState = visibility;
+    if (visibility === "hidden") page.dispatchEvent(new Event("visibilitychange"));
+    tab.client.setQueryData(queryKeys.companies.list("alice"), { companies: [], unauthorized: false });
+    expect(tab.storage.getItem(companyRecord)).toBeNull();
+    expect(tab.storage.getItem(rootRecord)).toContain('"companies":[]');
+  });
+
+  it("persists and restores joins-scoped sidebar badges only for accessible companies", () => {
+    const first = setup();
+    seed(first.client);
+    const joinsKey = sidebarBadgesJoinsQueryKey("company-one");
+    const joinsValue = { inbox: 2, approvals: 0, failedRuns: 0, joinRequests: 2, unreadIssueIds: [] };
+    expect(persistedQueryScope(joinsKey, joinsValue, "alice", ["company-one"])).toBe("company-one");
+    expect(persistedQueryScope(sidebarBadgesJoinsQueryKey("other-company"), joinsValue, "alice", ["company-one"])).toBeUndefined();
+    expect(persistedQueryScope(["sidebar-badges", "company-one", "unknown"], joinsValue, "alice", ["company-one"])).toBeUndefined();
+
+    first.client.setQueryData(joinsKey, joinsValue);
+    first.handle.flush();
+
+    const restored = setup(first.storage);
+    expect(restored.client.getQueryData(joinsKey)).toEqual(joinsValue);
   });
 });

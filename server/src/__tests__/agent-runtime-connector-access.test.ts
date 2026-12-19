@@ -87,7 +87,7 @@ describeDatabase("connector access runtime synchronization", () => {
     const held = new Promise<void>(resolve => { locked = resolve; });
     const resume = new Promise<void>(resolve => { release = resolve; });
     const blocker = db.transaction(async tx => {
-      await tx.select().from(agents).where(eq(agents.id, agentId)).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + agentId}, 0))`);
       locked(); await resume;
     });
     await held;
@@ -279,7 +279,7 @@ describeDatabase("connector access runtime synchronization", () => {
     const held = new Promise<void>(resolve => { locked = resolve; });
     const mayFinish = new Promise<void>(resolve => { resume = resolve; });
     const blocker = db.transaction(async tx => {
-      await tx.select().from(agents).where(eq(agents.id, peerId)).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + peerId}, 0))`);
       locked(); await mayFinish;
     });
     await held;
@@ -328,7 +328,7 @@ describeDatabase("connector access runtime synchronization", () => {
     const held = new Promise<void>(resolve => { locked = resolve; });
     const resume = new Promise<void>(resolve => { release = resolve; });
     const blocker = db.transaction(async tx => {
-      await tx.select().from(agents).where(eq(agents.id, lower)).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + lower}, 0))`);
       locked(); await resume;
     });
     await held;
@@ -368,7 +368,7 @@ describeDatabase("connector access runtime synchronization", () => {
     const cleanupStarted = new Promise<number>(resolve => { started = resolve; });
     const settings = db.transaction(async tx => {
       await tx.execute(sql`SET LOCAL lock_timeout = '8s'`);
-      await tx.select().from(agents).where(eq(agents.id, lower)).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + lower}, 0))`);
       locked(); await maySave;
       return toolAccessService(tx as unknown as Db).updateApplication(applicationId, { name: "Concurrent delegation settings" });
     });
@@ -404,7 +404,7 @@ describeDatabase("connector access runtime synchronization", () => {
     const whole = db.transaction(async tx => {
       await tx.execute(sql`SET LOCAL lock_timeout = '8s'`);
       await tx.select().from(connectionGrants).where(eq(connectionGrants.id, grant.id)).for("update");
-      await tx.select().from(agents).where(eq(agents.companyId, companyId)).orderBy(agents.id).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('paperclip_agent_runtime:' || id::text, 0)) FROM agents WHERE company_id = ${companyId} ORDER BY id`);
       locked(); await mayRevoke;
       return toolAccessService(tx as unknown as Db).revokeConnectionGrant(connectionId, grant.id);
     });
@@ -654,6 +654,22 @@ describeDatabase("connector access runtime synchronization", () => {
     await db.update(connectionGrants).set({ providerTenant: { github: { ...github, accessRevision: "changed", repositoryCount: 0, repositorySelection: "none", installationIds: [] } } }).where(eq(connectionGrants.id, grant.id));
     expect(await events()).toHaveLength(before.length + 2);
   });
+  it("ignores GitHub access refresh bookkeeping while retaining repository access changes", async () => {
+    const github = { userId: "fixture-user", login: "fixture", installationCount: 1, repositoryCount: 1, repositorySelection: "selected" as const, installationIds: ["1"], installationOwnerLogins: ["fixture"],
+      repositories: [{ id: "10", fullName: "fixture/repo", installationId: "1" }], accessRevision: "initial", lastAccessRefreshAt: "2000-01-01T00:00:00.000Z", webhookHealth: "healthy" as const };
+    const [grant] = await db.insert(connectionGrants).values({ companyId, connectionId, kind: "user", subjectUserId: "alice", providerTenant: { github } }).returning();
+    const before = await events();
+    // A scheduled health check rereads unchanged access: it stamps a fresh fence
+    // and refresh time, records binding debt, then settles that debt.
+    const refreshed = { ...github, accessRevision: "refreshed", lastAccessRefreshAt: "2000-01-02T00:00:00.000Z" };
+    await db.update(connectionGrants).set({ providerTenant: { github: { ...refreshed, bindingSync: { id: "fixture-sync", removeInstallationIds: [] } } } }).where(eq(connectionGrants.id, grant.id));
+    await db.update(connectionGrants).set({ providerTenant: { github: { ...refreshed, continuityRetry: { at: "2000-01-02T00:00:30.000Z", attempts: 1, revision: "fixture" } } } }).where(eq(connectionGrants.id, grant.id));
+    await db.update(connectionGrants).set({ providerTenant: { github: refreshed } }).where(eq(connectionGrants.id, grant.id));
+    expect(await events()).toEqual(before);
+    await db.update(connectionGrants).set({ providerTenant: { github: { ...refreshed, accessRevision: "changed", repositoryCount: 2,
+      repositories: [...github.repositories, { id: "11", fullName: "fixture/other", installationId: "1" }] } } }).where(eq(connectionGrants.id, grant.id));
+    expect(await events()).toHaveLength(before.length + 2);
+  });
   it("ignores OAuth grant lease acquisition and release while retaining access changes", async () => {
     const oauth = { scopes: ["read"], tokenEndpoint: "https://oauth.example.test/token" };
     const [grant] = await db.insert(connectionGrants).values({ companyId, connectionId, kind: "organization", providerTenant: { oauth } }).returning();
@@ -697,7 +713,7 @@ describeDatabase("connector access runtime synchronization", () => {
     const deletionStarted = new Promise<number>(resolve => { started = resolve; });
     const save = db.transaction(async tx => {
       await tx.execute(sql`SET LOCAL lock_timeout = '8s'`);
-      await tx.select().from(agents).where(eq(agents.id, agentId)).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + agentId}, 0))`);
       locked(); await maySave;
       return updateAgentConfigurationInTransaction(tx as unknown as Db, agentId, { adapterConfig: { env: {} } });
     });

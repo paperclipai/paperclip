@@ -114,3 +114,52 @@ it("does not suppress zoom panning when the keyboard was already open", () => {
   document.dispatchEvent(new Event("scroll"));
   expect(document.documentElement.scrollTop).toBe(120);
 });
+
+it("releases keyboard sizing when zoom starts and the keyboard closes while zoomed", () => {
+  viewport.height = 358;
+  act(() => root.render(<Host />));
+  const shell = container.firstElementChild as HTMLElement;
+  expect(shell.dataset.keyboardOpen).toBe("true");
+  act(() => {
+    viewport.scale = 2;
+    viewport.height = 179;
+    viewport.dispatchEvent(new Event("resize"));
+  });
+  expect(shell.dataset.keyboardOpen).toBeUndefined();
+  act(() => {
+    viewport.height = 347.5;
+    viewport.dispatchEvent(new Event("resize"));
+  });
+  expect(shell.dataset.keyboardOpen).toBeUndefined();
+  act(() => {
+    viewport.scale = 1;
+    viewport.height = 695;
+    viewport.dispatchEvent(new Event("resize"));
+  });
+  expect(shell.style.getPropertyValue("--mobile-chat-viewport-height")).toBe("695px");
+});
+
+it("reveals the mobile question field after keyboard resize and lets the user scroll afterwards", () => {
+  act(() => root.render(<Host />));
+  const shell = container.firstElementChild as HTMLElement;
+  shell.dataset.mobile = "true";
+  const page = document.createElement("div");
+  page.className = "tc-question-page";
+  const input = document.createElement("textarea");
+  input.scrollIntoView = vi.fn();
+  page.append(input);
+  shell.append(page);
+  input.focus();
+  viewport.height = 358;
+  viewport.dispatchEvent(new Event("resize"));
+  expect(input.scrollIntoView).toHaveBeenCalledWith({ block: "nearest", inline: "nearest" });
+  page.dispatchEvent(new Event("scroll"));
+  expect(input.scrollIntoView).toHaveBeenCalledTimes(1);
+  input.blur();
+  input.focus();
+  expect(input.scrollIntoView).toHaveBeenCalledTimes(2);
+  delete shell.dataset.mobile;
+  viewport.height = 340;
+  viewport.dispatchEvent(new Event("resize"));
+  expect(input.scrollIntoView).toHaveBeenCalledTimes(2);
+});

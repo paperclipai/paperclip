@@ -3,12 +3,16 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import {
+  DEFAULT_GITHUB_REVIEW_CHECK_NAME,
   GITHUB_REVIEW_EVENTS,
+  resolveGitHubReviewCheckName,
   type GitHubChatConfiguration,
   type GitHubReviewPolicy,
   type GitHubAllowedPerson,
 } from "@paperclipai/shared";
 import { accessApi } from "@/api/access";
+import { queryKeys } from "@/lib/queryKeys";
+import { GitHubSponsorSelect } from "./GitHubSponsorSelect";
 import { chatEndpointsApi } from "@/api/chatEndpoints";
 import { githubChatApi } from "@/api/githubChat";
 import { useOptionalCompany } from "@/context/CompanyContext";
@@ -49,6 +53,8 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { describeError } from "@/api/errors";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 
 export const githubSelectClass =
   "w-full rounded-md border border-input bg-background px-3 py-2 text-sm";
@@ -80,7 +86,7 @@ function GitHubHelp({
           <HelpCircle className="size-4" />
         </button>
       </TooltipTrigger>
-      <TooltipContent className="max-w-xs">{children}</TooltipContent>
+      <TooltipContent className={cn("max-w-xs", ANALYTICS_MASK_CLASS)}>{children}</TooltipContent>
     </Tooltip>
   );
 }
@@ -167,14 +173,17 @@ function GitHubPassingScore({
   onValidityChange,
   text: controlledText,
   onTextChange,
+  checkName,
 }: {
   text?: string;
   onTextChange?: (text: string) => void;
   value: GitHubReviewPolicy["ratingThreshold"];
   onChange: (value: GitHubReviewPolicy["ratingThreshold"]) => void;
   onValidityChange?: (valid: boolean) => void;
+  checkName?: string;
 }) {
   const id = useId();
+  const effectiveCheckName = resolveGitHubReviewCheckName(checkName);
   const [localText, setLocalText] = useState(String(value ?? 5));
   const text = controlledText ?? localText;
   const setText = onTextChange ?? setLocalText;
@@ -212,7 +221,7 @@ function GitHubPassingScore({
           : "Paperclip passes the check when a complete review of the latest commit meets this score. Lower scores fail. This does not approve the PR."}
       </p>
       <p className="text-xs text-muted-foreground">
-        To block merging, require the <strong>Paperclip Review</strong> check from this App in your GitHub branch rules.{" "}
+        To block merging, require the <strong>{effectiveCheckName}</strong> check from this App in your GitHub branch rules.{" "}
         <a className="underline hover:text-foreground"
           href="https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/creating-rulesets-for-a-repository"
           target="_blank" rel="noreferrer">Configure on GitHub</a>
@@ -498,7 +507,27 @@ export function GitHubPolicyEditor({
             onChange={(value) => set("publishInline", value)}
           />
         </div>
+        <div className="space-y-2 py-2">
+          <Label htmlFor={`${id}-github-check-name`}>Check name</Label>
+          <Input
+            id={`${id}-github-check-name`}
+            className="max-w-sm"
+            maxLength={100}
+            placeholder={DEFAULT_GITHUB_REVIEW_CHECK_NAME}
+            value={policy.checkName ?? ""}
+            onChange={(event) => {
+              const next = event.target.value;
+              set("checkName", next ? next : undefined);
+            }}
+          />
+          <p className="text-xs text-muted-foreground">
+            Shown in GitHub’s PR checks list. Leave blank to use{" "}
+            <strong>{DEFAULT_GITHUB_REVIEW_CHECK_NAME}</strong>. Use a distinct
+            name when multiple review bots run on the same repository.
+          </p>
+        </div>
         <GitHubPassingScore value={policy.ratingThreshold} text={scoreText} onTextChange={onScoreTextChange}
+          checkName={policy.checkName}
           onChange={(value) => set("ratingThreshold", value)} onValidityChange={onValidityChange} />
       </section>
       <div className="divide-y divide-border">
@@ -592,15 +621,21 @@ export function GitHubAccessEditor({
     queryKey: ["github-members", companyId],
     queryFn: () => accessApi.listMembers(companyId),
   });
+  const boardAccess = useQuery({
+    queryKey: queryKeys.access.currentBoardAccess,
+    queryFn: () => accessApi.getCurrentBoardAccess(),
+  });
   const links = useQuery({
     queryKey: ["github-linked-members", endpointId],
     queryFn: () => chatEndpointsApi.listPrincipals(endpointId),
   });
   const membersView = useQueryView(members);
   const linksView = useQueryView(links);
+  const boardAccessView = useQueryView(boardAccess);
   const linksLoaded = linksView.kind === "ready" || linksView.kind === "stale";
   const [login, setLogin] = useState("");
-  const [sponsor, setSponsor] = useState(configuration.responsibleUserId);
+  const [sponsor, setSponsor] = useState("");
+  const guestSponsor = sponsor || boardAccess.data?.userId || "";
   const [candidate, setCandidate] = useState<{
     githubUserId: string;
     login: string;
@@ -699,7 +734,7 @@ export function GitHubAccessEditor({
             className="flex flex-wrap items-center gap-x-4 gap-y-3 py-4"
           >
             <div className="min-w-0 flex-1 basis-32">
-              <p className="break-words text-sm font-medium">@{person.login}</p>
+              <p className={cn("break-words text-sm font-medium", ANALYTICS_MASK_CLASS)}>@{person.login}</p>
               <p className="text-xs text-muted-foreground">
                 {person.kind === "guest"
                   ? `Sponsored by ${memberName(person.sponsorUserId)}`
@@ -746,7 +781,7 @@ export function GitHubAccessEditor({
                     <MoreHorizontal className="size-4" />
                   </Button>
                 </DropdownMenuTrigger>
-                <DropdownMenuContent align="end">
+                <DropdownMenuContent className={ANALYTICS_MASK_CLASS} align="end">
                   {removable && (
                     <DropdownMenuItem onClick={() => removePerson(person)}>
                       Remove access
@@ -855,6 +890,7 @@ export function GitHubAccessEditor({
             variant="outline"
             size="sm"
             onClick={() => {
+              setSponsor(boardAccess.data?.userId ?? "");
               setDialog("guest");
               setLookupError("");
             }}
@@ -899,37 +935,28 @@ export function GitHubAccessEditor({
             </p>
           ) : (
             <>
-              <Label htmlFor="github-responsible">Responsible member</Label>
-              <select
-                id="github-responsible"
-                className={githubSelectClass}
+              <Label>Responsible member</Label>
+              <GitHubSponsorSelect
+                label="Responsible member"
+                companyId={companyId}
+                members={activeMembers}
+                access={boardAccess.data}
                 value={configuration.responsibleUserId}
-                onChange={(e) =>
+                onChange={(userId) =>
                   onChange({
                     ...configuration,
-                    responsibleUserId: e.target.value,
+                    responsibleUserId: userId,
                   })
                 }
-              >
-                {!responsible && (
-                  <option value={configuration.responsibleUserId}>
-                    {configuration.responsibleUserId || "Select a member"}
-                  </option>
-                )}
-                {activeMembers.map((member) => (
-                  <option key={member.principalId} value={member.principalId}>
-                    {member.user?.name ??
-                      member.user?.email ??
-                      member.principalId}
-                  </option>
-                ))}
-              </select>
+              />
             </>
           )}
           <p className="text-xs text-muted-foreground">
             The member accountable for automatically created Paperclip tasks.
             GitHub authors remain recorded separately. This grants no access to
             the member’s personal credentials.
+            Only company owners, company admins, and instance admins can select
+            another person as a sponsor or responsible member.
           </p>
         </div>
       </GitHubSettingsDisclosure>
@@ -938,15 +965,16 @@ export function GitHubAccessEditor({
           {error}
         </p>
       )}
-      {(membersView.kind === "error" || linksView.kind === "error") && (
+      {(membersView.kind === "error" || linksView.kind === "error" || boardAccessView.kind === "error") && (
         <QueryErrorState
-          error={membersView.kind === "error" ? members.error : links.error}
-          action="load members and linked accounts"
+          error={membersView.kind === "error" ? members.error : linksView.kind === "error" ? links.error : boardAccess.error}
+          action="load members, linked accounts, and your access"
           onRetry={() => {
             membersView.retry();
             linksView.retry();
+            boardAccessView.retry();
           }}
-          retrying={members.isFetching || links.isFetching}
+          retrying={members.isFetching || links.isFetching || boardAccess.isFetching}
         />
       )}
       <Dialog
@@ -955,7 +983,7 @@ export function GitHubAccessEditor({
           if (!open) setDialog(null);
         }}
       >
-        <DialogContent>
+        <DialogContent className={ANALYTICS_MASK_CLASS}>
           <DialogHeader>
             <DialogTitle>
               {dialog === "member"
@@ -1041,25 +1069,18 @@ export function GitHubAccessEditor({
                 </div>
               </div>
               <div className="space-y-2">
-                <Label htmlFor="github-guest-sponsor">Sponsor</Label>
-                <select
-                  id="github-guest-sponsor"
-                  className={githubSelectClass}
-                  value={sponsor}
-                  onChange={(e) => setSponsor(e.target.value)}
-                >
-                  {!activeMembers.some(
-                    (member) => member.principalId === sponsor,
-                  ) && <option value={sponsor}>Select a member</option>}
-                  {activeMembers.map((member) => (
-                    <option key={member.principalId} value={member.principalId}>
-                      {member.user?.name ?? member.principalId}
-                    </option>
-                  ))}
-                </select>
+                <Label>Sponsor</Label>
+                <GitHubSponsorSelect
+                  label="Sponsor"
+                  companyId={companyId}
+                  members={activeMembers}
+                  access={boardAccess.data}
+                  value={guestSponsor}
+                  onChange={setSponsor}
+                />
               </div>
               {candidate && (
-                <p role="status" className="text-sm">
+                <p role="status" className={cn("text-sm", ANALYTICS_MASK_CLASS)}>
                   {configuration.people.some(
                     (p) => p.githubUserId === candidate.githubUserId,
                   ) ||
@@ -1083,7 +1104,7 @@ export function GitHubAccessEditor({
                   disabled={
                     !candidate ||
                     !activeMembers.some(
-                      (member) => member.principalId === sponsor,
+                      (member) => member.principalId === guestSponsor,
                     ) ||
                     configuration.people.some(
                       (p) => p.githubUserId === candidate.githubUserId,
@@ -1097,7 +1118,7 @@ export function GitHubAccessEditor({
                       updatePerson({
                         ...candidate,
                         kind: "guest",
-                        sponsorUserId: sponsor,
+                        sponsorUserId: guestSponsor,
                         permissionProfile: "restricted",
                       });
                       setDialog(null);

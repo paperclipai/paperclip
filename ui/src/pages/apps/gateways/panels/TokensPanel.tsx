@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { type FormEvent, type ReactNode, useEffect, useMemo, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, KeyRound, Plus } from "lucide-react";
@@ -8,6 +9,7 @@ import type {
   ToolMcpGatewayWithTokens,
 } from "@paperclipai/shared";
 import { toolsApi } from "@/api/tools";
+import { useAccountIdentity } from "@/api/companies-query";
 import { Button } from "@/components/ui/button";
 import {
   Collapsible,
@@ -29,6 +31,7 @@ import {
   type TokenStatus,
 } from "../gateway-helpers";
 import { describeError } from "@/api/errors";
+import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 
 const DEFAULT_ACTIONS: ToolMcpGatewayTokenAction[] = ["tools/list", "tools/call"];
 const TOKEN_PAGE_SIZE = 10;
@@ -38,8 +41,9 @@ function defaultExpiry(): string {
 }
 
 const STATUS_CLASS: Record<TokenStatus, string> = {
-  active: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-  expiring: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  pending: uiStyle("border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300", "border-warning/30 bg-warning-surface text-warning"),
+  active: uiStyle("border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300", "border-success/30 bg-success-surface text-success"),
+  expiring: uiStyle("border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300", "border-warning/30 bg-warning-surface text-warning"),
   expired: "border-border bg-muted text-muted-foreground",
   revoked: "border-foreground bg-foreground text-background",
 };
@@ -102,6 +106,12 @@ export function TokensPanel({
     () => [...gateway.tokens].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()),
     [gateway.tokens],
   );
+  // Only the person an agent-created token acts for can reveal it.
+  const { userId } = useAccountIdentity();
+  const pendingTokens = useMemo(
+    () => tokens.filter((token) => tokenStatus(token) === "pending" && (!token.responsibleUserId || !userId || token.responsibleUserId === userId)),
+    [tokens, userId],
+  );
   const pageCount = Math.max(1, Math.ceil(tokens.length / TOKEN_PAGE_SIZE));
   const visibleTokens = tokens.slice((historyPage - 1) * TOKEN_PAGE_SIZE, historyPage * TOKEN_PAGE_SIZE);
 
@@ -136,6 +146,28 @@ export function TokensPanel({
     onError: (error) =>
       pushToast({
         title: "Token was not issued",
+        body: describeError(error).body,
+        tone: "error",
+      }),
+  });
+
+  // Agent-created tokens get their value only when the person reveals them here.
+  const revealMutation = useMutation({
+    mutationFn: (tokenId: string) => toolsApi.revealGatewayToken(companyId, tokenId),
+    onSuccess: async (token) => {
+      setCreated(token);
+      setRevealed(true);
+      pushToast({
+        title: "Token revealed",
+        body: "Copy it now — you won’t see the full value again after leaving this page.",
+        tone: "success",
+      });
+      onTokenCreated?.(token);
+      await invalidate();
+    },
+    onError: (error) =>
+      pushToast({
+        title: "Token was not revealed",
         body: describeError(error).body,
         tone: "error",
       }),
@@ -237,6 +269,35 @@ export function TokensPanel({
         </form>
       ) : null}
 
+      {pendingTokens.length > 0 ? (
+        <section className="space-y-2 border-y border-border py-4" aria-label="Tokens waiting to be revealed">
+          <div>
+            <div className="text-sm font-semibold text-foreground">Waiting for you to reveal</div>
+            <div className="text-xs text-muted-foreground">
+              An agent created these tokens for you. A value is generated when you reveal it and is shown only once.
+            </div>
+          </div>
+          {pendingTokens.map((token) => (
+            <div key={token.id} className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="truncate font-medium text-foreground">{token.name}</div>
+                <div className="text-xs text-muted-foreground">
+                  {maskedTokenLabel(token)} · <ExpiryValue token={token} />
+                </div>
+              </div>
+              <Button
+                size="sm"
+                disabled={revealMutation.isPending}
+                onClick={() => revealMutation.mutate(token.id)}
+                aria-label={`Reveal token ${token.name}`}
+              >
+                Reveal token
+              </Button>
+            </div>
+          ))}
+        </section>
+      ) : null}
+
       {created ? (
         <div className="space-y-2 border-y border-border py-4">
           <div className="flex items-center justify-between gap-2">
@@ -251,7 +312,7 @@ export function TokensPanel({
             </Button>
           </div>
           <div className="flex items-center gap-2">
-            <code className="min-w-0 flex-1 truncate rounded bg-muted px-3 py-2 font-mono text-xs text-foreground">
+            <code className={cn("min-w-0 flex-1 truncate rounded bg-muted px-3 py-2 font-mono text-xs text-foreground", ANALYTICS_NO_CAPTURE_CLASS)}>
               {revealed ? created.token : maskedTokenLabel(created)}
             </code>
             {revealed ? (
@@ -272,7 +333,7 @@ export function TokensPanel({
             <span className="flex items-center gap-2 text-sm font-semibold text-foreground">
               <KeyRound className="h-4 w-4 text-muted-foreground" />
               Token history
-              <span className="font-normal text-muted-foreground">{tokens.length}</span>
+              <span className="count-badge font-normal text-muted-foreground">{tokens.length}</span>
             </span>
             {historyOpen ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
           </Button>
@@ -396,7 +457,7 @@ export function TokensPanel({
       </Collapsible>
 
       {confirmToken ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true">
+        <div className={`fixed inset-0 z-50 flex items-center justify-center ${uiStyle("bg-black/40", "bg-scrim")} p-4`} role="dialog" aria-modal="true">
           <div className="w-full max-w-md space-y-3 rounded-lg border border-border bg-card p-5 shadow-lg">
             <div>
               <h3 className="text-sm font-semibold text-foreground">Revoke this token?</h3>

@@ -5,6 +5,14 @@ built-in catalog. The operator owns the image and trusts its plugin code.
 This is packaging and activation policy, not a sandbox or entitlement system.
 Ordinary self-hosted images need no catalog and keep their existing behavior.
 
+Built-in Core plugins also refresh stored display descriptions at startup when
+the installed version matches the image. This covers the plugin description,
+environment-driver descriptions, and direct config-property help text. All other
+manifest fields must match, including permissions, entrypoints, schema rules,
+and default values. Pending approval and uninstall states retain their existing
+behavior. This refresh updates metadata without restarting a worker. Volume-free
+qualification still requires the complete stored manifest to match the image.
+
 ## Image layout
 
 Use `distribution/catalog.json` beneath `PAPERCLIP_BUNDLED_PLUGIN_ROOT`
@@ -40,6 +48,26 @@ the catalog and bundles atomically as part of the image; keep them read-only
 in operation. This detects packaging errors but does not authenticate an
 untrusted image builder. Image provenance and signatures remain deployment
 responsibilities.
+
+### Provider credentials
+
+An image author can set `workerCredentialEnv` on a distribution catalog
+entry to pass provider API keys from the host environment. For example,
+`"workerCredentialEnv": ["EXAMPLE_API_KEY"]` lets the worker receive
+`EXAMPLE_API_KEY` when the deployment sets it. List 1 to 16 distinct
+uppercase environment variable names ending in `_API_KEY`, each at most
+128 characters. Store the names in the catalog and set the values through
+the deployment.
+
+Core grants these variables to the selected, digest-verified worker when
+it declares `environment.drivers.register`. This grant is available through
+managed image activation. The ordinary `plugins.workerEnv` credential
+restriction applies independently.
+
+Before emitting this field, image builders can check for
+`workerCredentialEnv` in the capability list at
+`server/src/services/distribution-plugin-catalog-capabilities.json` in the
+target Core source revision. Older versions reject the unknown catalog field.
 
 ## Selection, upgrades and rollback
 
@@ -83,6 +111,36 @@ not give access for background worker calls. Those still need a saved company
 configuration. Core reads the list from the document on each use and does not save
 it, so a database restore cannot bring back access that the document removed.
 
+Removing a key from `autoInstall` does not uninstall the plugin. Its record
+stays, and startup qualification reports it as `unsupported_plugin_registration`
+because the current image no longer selects it. To remove a plugin, name its
+catalog key in `plugins.uninstall`:
+
+```json
+{ "plugins": {
+  "autoInstall": ["example-extension"],
+  "uninstall": ["example-provider"]
+} }
+```
+
+A key in both lists fails startup. A key the catalog does not know is logged and
+skipped. Before plugins load, the instance uninstalls each listed plugin the way
+an operator uninstall does: the record is marked `uninstalled` and its data is
+kept. It then archives every environment the plugin served, unless another
+installed plugin serves the same sandbox provider. If the instance default was
+one of those environments and the document declares an `instanceDefault`
+environment, agents that follow the default are set to that environment and the
+default moves to it. Agents that had chosen an archived environment then follow
+the default. Each move goes through the agent's normal environment change, so it
+may pause the agent while the new environment sets it up, and it is recorded in
+the activity log as `agent.environment_moved`. Without an `instanceDefault`
+environment, the default and its agents are left as they are. Each step skips
+work an earlier boot finished. Putting the key back in `autoInstall` reinstalls
+the plugin.
+
+A build accepts `plugins.uninstall` only when
+`server/src/services/managed-config-capabilities.json` lists `pluginUninstall`.
+
 The catalog alone does not auto-enable plugins on self-hosted instances.
 Operators can explicitly install catalog entries through the normal plugin
 CLI. The package's manifest ID and version must match the catalog.
@@ -123,11 +181,15 @@ new activation guard.
 ## Persistent application UI
 
 The `appShellOverlay` slot requires `ui.action.register`. It receives the usual
-`PluginWidgetProps` context. It mounts once in both application shells and
-survives route navigation. It is disposed when the account or selected company
-changes, during onboarding, and on sign-out. It is not mounted on login pages.
-Local-trusted mode has no login requirement: its sessionless board may mount
-overlays, but transitions to or from an account still dispose the prior state.
+`PluginWidgetProps` context. By default (`mountScope: "shell"`), it mounts once
+in both application shells, survives route navigation, and is disposed when the
+account or selected company changes, during onboarding, and on sign-out. Slots
+that declare `mountScope: "session"` (for headless runtimes such as analytics or
+observability) mount once at the signed-in app root, stay mounted across
+onboarding and company switches, and are disposed only on account change or
+sign-out. Neither scope is mounted on login pages. Local-trusted mode has no
+login requirement: its sessionless board may mount overlays, but transitions to
+or from an account still dispose the prior state.
 
 The host positions contributions above the mobile navigation and stacks them
 at the bottom right. Each plugin owns its launcher, panel, keyboard handling,

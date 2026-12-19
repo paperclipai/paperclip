@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useResilientFetch } from "@/hooks/useResilientFetch";
 import { QueryErrorState } from "@/components/QueryView";
 import { isTransientError } from "@/api/errors";
@@ -9,14 +10,25 @@ import { liveRunEvent, mergeRunEvents } from "../../lib/live-run-event";
 import { mergeRunLogChunks, readChunkSeq } from "../../lib/run-log-chunks";
 import { usePageVisibility } from "../../lib/page-visibility";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { heartbeatsApi } from "../../api/heartbeats";
+import {
+  consumeRunObservedLive,
+  fetchCachedTerminalRunRead,
+  isTerminalRunStatus,
+  markRunObservedLive,
+  runEventsQueryKey,
+  runLogPageQueryKey,
+  runLogPagesQueryKeyPrefix,
+} from "../../lib/heartbeat-run-cache";
+import { accessApi, evaluateBoardAccessPermission } from "../../api/access";
 import { instanceSettingsApi } from "../../api/instanceSettings";
 import { ApiError } from "../../api/api-error";
 import { queryKeys } from "../../lib/queryKeys";
 import { toolsApi } from "../../api/tools";
 import { getUIAdapter, buildTranscript, onAdapterChange } from "../../adapters";
 import { cn } from "../../lib/utils";
+import { ProviderLimitMessage } from "../ProviderLimitMessage";
 import { Button } from "@/components/ui/button";
 import { RunTranscriptView, type TranscriptMode } from "../transcript/RunTranscriptView";
 import { LIVE_TRANSCRIPT_RENDER_LIMIT, MAX_LIVE_EVENTS, MAX_LIVE_LOG_LINES } from "../../lib/live-log-buffer";
@@ -39,8 +51,10 @@ import {
   RunInvocationCard,
   redactPathText,
 } from "./RunDetails";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType: string }) {
+  const queryClient = useQueryClient();
   const { visible } = usePageVisibility();
   const connection = useConnectivityStore();
   const [events, setEvents] = useState<HeartbeatRunEvent[]>([]);
@@ -71,11 +85,14 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
     distanceFromBottom: Number.POSITIVE_INFINITY,
   });
   const isLive = run.status === "running" || run.status === "queued";
+  const isTerminalRun = isTerminalRunStatus(run.status);
   const shouldPollShellLog = shouldPollRunShellLog(run.status);
   const { data: workspaceOperations = [] } = useQuery({
     queryKey: queryKeys.runWorkspaceOperations(run.id),
-    queryFn: () => heartbeatsApi.workspaceOperations(run.id),
-    refetchInterval: isLive ? 2000 : false,
+    queryFn: ({ signal }) => heartbeatsApi.workspaceOperations(run.id, { signal }),
+    refetchInterval: isLive ? 10_000 : false,
+    staleTime: isTerminalRun ? Infinity : 5_000,
+    refetchOnWindowFocus: false,
   });
 
   function isRunLogUnavailable(err: unknown): boolean {
@@ -133,10 +150,15 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
   const retainedEventHistoryThroughRef = useRef(0);
   const logIdentityRef = useRef<string | null>(run.logRef ?? null);
   const retiredLogRefs = useRef(new Set<string>());
+  const [discoveredLogRef, setDiscoveredLogRef] = useState<string | null>(null);
+  const [logUnavailableWithoutRef, setLogUnavailableWithoutRef] = useState(false);
   const wasLiveRef = useRef(isLive);
   const bindLog = (ref: unknown): "same" | "changed" | "stale" => {
-    if (typeof ref !== "string" || !ref || ref === logIdentityRef.current) return "same";
+    if (typeof ref !== "string" || !ref) return "same";
     if (retiredLogRefs.current.has(ref)) return "stale";
+    setDiscoveredLogRef((current) => (current === ref ? current : ref));
+    setLogUnavailableWithoutRef(false);
+    if (ref === logIdentityRef.current) return "same";
     const prior = logIdentityRef.current;
     logIdentityRef.current = ref;
     if (!prior) return "same";
@@ -152,10 +174,25 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
     eventsReadCursorRef.current = 0; eventsCatchupCursorRef.current = 0; retainedEventHistoryThroughRef.current = 0; eventSequenceRef.current = new TranscriptSequence(); logSequenceRef.current = new TranscriptSequence();
     wasLiveRef.current = isLive;
     logIdentityRef.current = run.logRef ?? null; retiredLogRefs.current.clear();
+    setDiscoveredLogRef(null);
     hasMoreEventsRef.current = false; setHasMoreEvents(false); setLoadingMoreEvents(false); setEventsError(null);
     setEvents([]); setLoading(true);
   }, [run.id, run.companyId]);
-  useEffect(() => { if (isLive) wasLiveRef.current = true; }, [isLive]);
+  useEffect(() => {
+    setLogUnavailableWithoutRef(false);
+  }, [run.id, run.logRef, run.status]);
+  useEffect(() => {
+    if (isLive) {
+      wasLiveRef.current = true;
+      markRunObservedLive(queryClient, "log-viewer", run.id);
+      return;
+    }
+    if (isTerminalRun && consumeRunObservedLive(queryClient, "log-viewer", run.id)) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.runWorkspaceOperations(run.id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.tools.runDecisions(run.companyId, run.id) });
+      queryClient.removeQueries({ queryKey: runLogPagesQueryKeyPrefix(run.id) });
+    }
+  }, [isLive, isTerminalRun, queryClient, run.companyId, run.id]);
 
   function appendEvents(rows: HeartbeatRunEvent[], retainHistory = false) {
     if (retainHistory) retainedEventHistoryThroughRef.current = Math.max(
@@ -228,7 +265,21 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
       try {
         const cursor = catchup ? Math.max(eventsCatchupCursorRef.current, eventsReadCursorRef.current) : eventsReadCursorRef.current;
         const initializesHistory = eventsReadCursorRef.current === 0;
-        const rows = await readTranscriptRequest(signal => heartbeatsApi.events(run.id, cursor, 1000, { signal }), abort.signal);
+        const rows = isTerminalRun
+          ? await fetchCachedTerminalRunRead(
+              queryClient,
+              runEventsQueryKey(run.id, cursor, 1000),
+              abort.signal,
+              (querySignal) =>
+                readTranscriptRequest(
+                  (reqSignal) => heartbeatsApi.events(run.id, cursor, 1000, { signal: reqSignal }),
+                  querySignal,
+                ),
+            )
+          : await readTranscriptRequest(
+              (signal) => heartbeatsApi.events(run.id, cursor, 1000, { signal }),
+              abort.signal,
+            );
         if (cancelled) return;
         appendEvents(rows, !catchup || initializesHistory);
         setLoading(false);
@@ -259,7 +310,15 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
     };
     refreshEventsRef.current = () => { void read(false, wasLiveRef.current); };
     loadMoreEventsRef.current = () => { void read(failedRead?.requested ?? true, failedRead?.catchup ?? false); };
-    void read(false, wasLiveRef.current && (stream.healthy || eventsReadCursorRef.current > 0));
+    const terminalHistoryComplete =
+      isTerminalRun
+      && !wasLiveRef.current
+      && eventsReadCursorRef.current > 0
+      && !hasMoreEventsRef.current
+      && !eventSequenceRef.current.needsCatchup;
+    if (!terminalHistoryComplete) {
+      void read(false, wasLiveRef.current && (stream.healthy || eventsReadCursorRef.current > 0));
+    }
     return () => {
       cancelled = true; refreshEventsRef.current = null; loadMoreEventsRef.current = null;
       abort.abort(); if (timer !== undefined) window.clearTimeout(timer);
@@ -358,18 +417,36 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
   }, [run.id, run.logRef, setLogOffset]);
 
   const pendingLogRefresh = useRef(false);
-  const logSourceEnabled = Boolean(run.logRef) || shouldPollShellLog;
+  const hasLogRef = Boolean(run.logRef || discoveredLogRef);
+  const canProbeShellLog = shouldPollShellLog && !stream.healthy && !logUnavailableWithoutRef;
+  const logSourceEnabled = hasLogRef || canProbeShellLog;
   const persistedLog = useResilientFetch({
     key: ["run-log", run.companyId, run.id, run.logRef ?? null, isLive ? null : run.logBytes, shouldPollShellLog],
     enabled: visible && logSourceEnabled,
-    refetchInterval: logSequenceRef.current.needsCatchup || (shouldPollShellLog && !stream.healthy) ? 2000 : false,
+    refetchInterval: logSequenceRef.current.needsCatchup || (shouldPollShellLog && !stream.healthy && !logUnavailableWithoutRef) ? 2000 : false,
     fetcher: async (signal) => {
       const offset = logOffsetRef.current;
       try {
-        const result = await readTranscriptRequest(signal => heartbeatsApi.log(run.id, offset, RUN_LOG_PAGE_BYTES, { signal }), signal);
+        const readLogPage = (querySignal: AbortSignal) =>
+          readTranscriptRequest(
+            (reqSignal) => heartbeatsApi.log(run.id, offset, RUN_LOG_PAGE_BYTES, { signal: reqSignal }),
+            querySignal,
+          );
+        const result =
+          isTerminalRun && !wasLiveRef.current && Boolean(run.logRef) && typeof run.logBytes === "number"
+            ? await fetchCachedTerminalRunRead(
+                queryClient,
+                runLogPageQueryKey(run.id, run.logRef, run.logBytes, offset, RUN_LOG_PAGE_BYTES),
+                signal,
+                readLogPage,
+              )
+            : await readLogPage(signal);
         return { offset, result };
       } catch (error) {
-        if (shouldPollShellLog && isRunLogUnavailable(error)) return { offset, result: null };
+        if (shouldPollShellLog && isRunLogUnavailable(error)) {
+          if (!hasLogRef) setLogUnavailableWithoutRef(true);
+          return { offset, result: null };
+        }
         throw error;
       }
     },
@@ -396,11 +473,12 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
   const loadingMoreLog = persistedLog.isFetching;
   useEffect(() => {
     refreshLogRef.current = () => {
+      if (!visible || !logSourceEnabled) return;
       if (persistedLog.isFetching) pendingLogRefresh.current = true;
       else persistedLog.refetch();
     };
     return () => { refreshLogRef.current = null; };
-  }, [persistedLog.refetch, persistedLog.isFetching]);
+  }, [visible, logSourceEnabled, persistedLog.refetch, persistedLog.isFetching]);
   const previousStream = useRef({ runId: run.id, epoch: stream.epoch });
   useEffect(() => {
     const previous = previousStream.current;
@@ -412,6 +490,8 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
   const censorUsernameInLogs = useQuery({
     queryKey: queryKeys.instance.generalSettings,
     queryFn: () => instanceSettingsApi.getGeneral(),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   }).data?.censorUsernameInLogs === true;
 
   const adapterInvokePayload = useMemo(() => {
@@ -434,12 +514,45 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
     () => buildTranscript(logLines, adapter, { censorUsernameInLogs }),
     [adapter, censorUsernameInLogs, logLines, parserTick],
   );
+  const boardAccess = useQuery({
+    queryKey: queryKeys.access.currentBoardAccess,
+    queryFn: () => accessApi.getCurrentBoardAccess(),
+    enabled: Boolean(run.companyId && run.id),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
+  const decisionPermission = evaluateBoardAccessPermission(boardAccess.data, run.companyId, "tools:view_audit");
+  const canReadToolDecisions = useMemo(() => {
+    if (!run.companyId || !run.id) return false;
+    if (boardAccess.isLoading) return false;
+    if (decisionPermission === "granted") return true;
+    if (decisionPermission === "denied") return false;
+    if (boardAccess.isError || !boardAccess.data || !Array.isArray(boardAccess.data.memberships)) return true;
+    const membership =
+      boardAccess.data.memberships.find((m) => m.companyId === run.companyId && m.status === "active") ?? null;
+    return Boolean(membership && membership.membershipRole !== "viewer");
+  }, [boardAccess.data, boardAccess.isError, boardAccess.isLoading, decisionPermission, run.companyId, run.id]);
+
   const toolDecisionLookup = useQuery({
     queryKey: queryKeys.tools.runDecisions(run.companyId, run.id),
     queryFn: () => toolsApi.getRunDecisionLookup(run.companyId, run.id),
-    enabled: Boolean(run.companyId && run.id),
-    refetchInterval: isLive ? 3000 : false,
-    staleTime: isLive ? 1000 : 30_000,
+    enabled: canReadToolDecisions,
+    retry: (failureCount, error) => {
+      if (error instanceof ApiError && (error.status === 403 || error.status === 401)) {
+        return false;
+      }
+      return failureCount < 2;
+    },
+    refetchInterval: (query) =>
+      isLive &&
+      !(
+        query.state.error instanceof ApiError &&
+        (query.state.error.status === 403 || query.state.error.status === 401)
+      )
+        ? 3000
+        : false,
+    staleTime: isTerminalRun ? Infinity : isLive ? 1000 : 30_000,
+    refetchOnWindowFocus: false,
   });
 
   useEffect(() => {
@@ -456,14 +569,14 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
 
   const levelColors: Record<string, string> = {
     info: "text-foreground",
-    warn: "text-yellow-600 dark:text-yellow-400",
-    error: "text-red-600 dark:text-red-400",
+    warn: uiStyle("text-yellow-600 dark:text-yellow-400", "text-warning"),
+    error: uiStyle("text-red-600 dark:text-red-400", "text-destructive"),
   };
 
   const streamColors: Record<string, string> = {
     stdout: "text-foreground",
-    stderr: "text-red-600 dark:text-red-300",
-    system: "text-blue-600 dark:text-blue-300",
+    stderr: uiStyle("text-red-600 dark:text-red-300", "text-destructive"),
+    system: uiStyle("text-blue-600 dark:text-blue-300", "text-info"),
   };
 
   return (
@@ -514,10 +627,10 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
             </Button>
           )}
           {isLive && (
-            <span className="flex items-center gap-1 text-xs text-blue-600 dark:text-blue-400">
+            <span className={uiStyle("flex items-center gap-1 text-xs text-blue-600 dark:text-blue-400", "flex items-center gap-1 text-xs text-info")}>
               <span className="relative flex h-2 w-2">
-                <span className="animate-pulse absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75" />
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-blue-500" />
+                <span className={`animate-pulse absolute inline-flex h-full w-full rounded-full ${uiStyle("bg-blue-400", "bg-interactive")} opacity-75`} />
+                <span className={uiStyle("relative inline-flex rounded-full h-2 w-2 bg-blue-500", "relative inline-flex rounded-full h-2 w-2 bg-interactive")} />
               </span>
               Live
             </span>
@@ -557,34 +670,34 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
       </div>
 
       {(run.status === "failed" || run.status === "timed_out") && (
-        <div className="rounded-lg border border-red-300 dark:border-red-500/30 bg-red-50 dark:bg-red-950/20 p-3 space-y-2">
-          <div className="text-xs font-medium text-red-700 dark:text-red-300">Failure details</div>
+        <div className={cn(`rounded-lg border ${uiStyle("border-red-300 dark:border-red-500/30 bg-red-50 dark:bg-red-950/20", "border-destructive/30 bg-danger-surface")} p-3 space-y-2`, ANALYTICS_MASK_CLASS)}>
+          <div className={uiStyle("text-xs font-medium text-red-700 dark:text-red-300", "text-xs font-medium text-destructive")}>Failure details</div>
           {run.error && (
-            <div className="text-xs text-red-600 dark:text-red-200">
-              <span className="text-red-700 dark:text-red-300">Error: </span>
-              {redactPathText(run.error, censorUsernameInLogs)}
+            <div className={uiStyle("text-xs text-red-600 dark:text-red-200", "text-xs text-destructive")}>
+              <span className={uiStyle("text-red-700 dark:text-red-300", "text-destructive")}>Error: </span>
+              <ProviderLimitMessage>{redactPathText(run.error, censorUsernameInLogs)}</ProviderLimitMessage>
             </div>
           )}
           {run.stderrExcerpt && run.stderrExcerpt.trim() && (
             <div>
-              <div className="text-xs text-red-700 dark:text-red-300 mb-1">stderr excerpt</div>
-              <pre className="bg-red-50 dark:bg-neutral-950 rounded-md p-2 text-xs overflow-x-auto whitespace-pre-wrap text-red-800 dark:text-red-100">
+              <div className={uiStyle("text-xs text-red-700 dark:text-red-300 mb-1", "text-xs text-destructive mb-1")}>stderr excerpt</div>
+              <pre className={cn(uiStyle("bg-red-50 dark:bg-neutral-950 rounded-md p-2 text-xs overflow-x-auto whitespace-pre-wrap text-red-800 dark:text-red-100", "bg-danger-surface rounded-md p-2 text-xs overflow-x-auto whitespace-pre-wrap text-destructive"), ANALYTICS_MASK_CLASS)}>
                 {redactPathText(run.stderrExcerpt, censorUsernameInLogs)}
               </pre>
             </div>
           )}
           {run.resultJson && (
             <div>
-              <div className="text-xs text-red-700 dark:text-red-300 mb-1">adapter result JSON</div>
-              <pre className="bg-red-50 dark:bg-neutral-950 rounded-md p-2 text-xs overflow-x-auto whitespace-pre-wrap text-red-800 dark:text-red-100">
+              <div className={uiStyle("text-xs text-red-700 dark:text-red-300 mb-1", "text-xs text-destructive mb-1")}>adapter result JSON</div>
+              <pre className={cn(uiStyle("bg-red-50 dark:bg-neutral-950 rounded-md p-2 text-xs overflow-x-auto whitespace-pre-wrap text-red-800 dark:text-red-100", "bg-danger-surface rounded-md p-2 text-xs overflow-x-auto whitespace-pre-wrap text-destructive"), ANALYTICS_MASK_CLASS)}>
                 {JSON.stringify(redactPathValue(run.resultJson, censorUsernameInLogs), null, 2)}
               </pre>
             </div>
           )}
           {run.stdoutExcerpt && run.stdoutExcerpt.trim() && !run.resultJson && (
             <div>
-              <div className="text-xs text-red-700 dark:text-red-300 mb-1">stdout excerpt</div>
-              <pre className="bg-red-50 dark:bg-neutral-950 rounded-md p-2 text-xs overflow-x-auto whitespace-pre-wrap text-red-800 dark:text-red-100">
+              <div className={uiStyle("text-xs text-red-700 dark:text-red-300 mb-1", "text-xs text-destructive mb-1")}>stdout excerpt</div>
+              <pre className={cn(uiStyle("bg-red-50 dark:bg-neutral-950 rounded-md p-2 text-xs overflow-x-auto whitespace-pre-wrap text-red-800 dark:text-red-100", "bg-danger-surface rounded-md p-2 text-xs overflow-x-auto whitespace-pre-wrap text-destructive"), ANALYTICS_MASK_CLASS)}>
                 {redactPathText(run.stdoutExcerpt, censorUsernameInLogs)}
               </pre>
             </div>
@@ -601,7 +714,7 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
               {loadingMoreEvents ? "Loading..." : eventsError ? "Retry events" : "Load more events"}
             </Button>
           )}
-          <div className="bg-neutral-100 dark:bg-neutral-950 rounded-lg p-3 font-mono text-xs space-y-0.5">
+          <div className={cn(`${uiStyle("bg-neutral-100 dark:bg-neutral-950", "bg-muted")} rounded-lg p-3 font-mono text-xs space-y-0.5`, ANALYTICS_MASK_CLASS)}>
             {events.map((evt) => {
               const color = evt.color
                 ?? (evt.level ? levelColors[evt.level] : null)
@@ -610,15 +723,15 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
 
               return (
                 <div key={`${evt.runId}:${evt.seq}`} className="flex gap-2">
-                  <span className="text-neutral-400 dark:text-neutral-600 shrink-0 select-none w-16">
+                  <span className={`${uiStyle("text-neutral-400 dark:text-neutral-600", "text-muted-foreground")} shrink-0 select-none w-16`}>
                     {new Date(evt.createdAt).toLocaleTimeString("en-US", { hour12: false })}
                   </span>
-                  <span className={cn("shrink-0 w-14", evt.stream ? (streamColors[evt.stream] ?? "text-neutral-500") : "text-neutral-500")}>
+                  <span className={cn("shrink-0 w-14", evt.stream ? (streamColors[evt.stream] ?? uiStyle("text-neutral-500", "text-muted-foreground")) : uiStyle("text-neutral-500", "text-muted-foreground"))}>
                     {evt.stream ? `[${evt.stream}]` : ""}
                   </span>
                   <span className={cn("break-all", color)}>
                     {evt.message
-                      ? redactPathText(evt.message, censorUsernameInLogs)
+                      ? <ProviderLimitMessage>{redactPathText(evt.message, censorUsernameInLogs)}</ProviderLimitMessage>
                       : evt.payload
                         ? JSON.stringify(redactPathValue(evt.payload, censorUsernameInLogs))
                         : ""}

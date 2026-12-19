@@ -1,3 +1,4 @@
+import { armCrashPointForTest } from "@paperclipai/shared/crash-points";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import * as pluginWorkspaces from "../plugin-workspaces.js";
@@ -21,8 +22,11 @@ import {
   agentWakeupRequests,
   agents,
   companies,
+  closeDedicatedDbConnections,
   completionContracts,
   createDb,
+  environmentLeases,
+  environments,
   executionWorkspaces,
   heartbeatRuns,
   issues,
@@ -30,21 +34,28 @@ import {
   nativeRunResults,
   issueRecoveryActions,
   issueThreadInteractions,
+  plugins,
   projects,
   workspaceOperations,
   workAssessments,
   statusDecisions,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { workspaceRecoverySourceEligible } from "../workspace-recovery-source.js";
+import * as environmentExecutionTarget from "../environment-execution-target.js";
+import * as nativeWorkspaceSync from "./native-workspace-sync.js";
+import { RemoteWorkspaceOperationError } from "../remote-workspace-transport.js";
 import { resumeNativeWorkspaceFinalization } from "./native-workspace-finalizer.js";
+import { prepareNativeWorkspaceSync } from "./native-workspace-sync.js";
+import { nativeWorkspaceFinalizationWork } from "./native-workspace-finalization-work.js";
 import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
+import { environmentService } from "../environments.js";
 
 describe("native workspace finalization recovery", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
   let connectionString: string;
   let db: ReturnType<typeof createDb>;
   let workspaceRoot: string;
-  let priorLogRoot: string | undefined;
 
   const companyId = randomUUID();
   const foreignCompanyId = randomUUID();
@@ -55,10 +66,11 @@ describe("native workspace finalization recovery", () => {
   async function seedRun(input: {
     executionWorkspaceId: string;
     title: string;
+    runId?: string;
   }) {
     const issueId = randomUUID();
     const contractId = randomUUID();
-    const runId = randomUUID();
+    const runId = input.runId ?? randomUUID();
     const resultId = randomUUID();
 
     await db.insert(issues).values({
@@ -123,11 +135,7 @@ describe("native workspace finalization recovery", () => {
     workspaceRoot = await fs.mkdtemp(
       path.join(os.tmpdir(), "paperclip-native-workspace-finalizer-"),
     );
-    priorLogRoot = process.env.WORKSPACE_OPERATION_LOG_BASE_PATH;
-    process.env.WORKSPACE_OPERATION_LOG_BASE_PATH = path.join(
-      workspaceRoot,
-      "operation-logs",
-    );
+    vi.stubEnv("WORKSPACE_OPERATION_LOG_BASE_PATH", path.join(workspaceRoot, "operation-logs"));
     const external = resolveExternalTestDatabaseUrl("PAPERCLIP_NATIVE_WORKSPACE_FINALIZER_TEST_DATABASE_URL");
     if (!external) temporary = await startEmbeddedPostgresTestDatabase("paperclip-native-workspace-finalizer-");
     connectionString = external ?? temporary!.connectionString;
@@ -168,11 +176,50 @@ describe("native workspace finalization recovery", () => {
     await db?.$client.end({ timeout: 1 });
     await temporary?.cleanup();
     await fs.rm(workspaceRoot, { recursive: true, force: true });
-    if (priorLogRoot === undefined) {
-      delete process.env.WORKSPACE_OPERATION_LOG_BASE_PATH;
-    } else {
-      process.env.WORKSPACE_OPERATION_LOG_BASE_PATH = priorLogRoot;
-    }
+    vi.unstubAllEnvs();
+  });
+
+  async function seedDotRunWithoutControllerFiles() {
+    const executionWorkspaceId = randomUUID();
+    const { issueId, runId } = await seedRun({ executionWorkspaceId, title: "External run on a replaced controller" });
+    const [leaseRow] = await db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId,
+      provider: "daytona", providerLeaseId: randomUUID(), status: "active", leasePolicy: "ephemeral" }).returning();
+    const lease = await environmentService(db).getLeaseById(leaseRow.id);
+    if (!lease?.providerLeaseId) throw new Error("Expected the original sandbox lease");
+    const remoteCwd = "/workspace";
+    const nativeWorkspaceSync = { schema: "paperclip.native-workspace-sync/v3", state: "prepared",
+      descriptorSha256: "a".repeat(64), baselineSha256: "b".repeat(64), finalHostSha256: null,
+      workspaceId: executionWorkspaceId, leaseId: lease.id, providerLeaseId: lease.providerLeaseId, remoteCwd };
+    await db.update(heartbeatRuns).set({ driverKind: "openai_dot_mcp", runnerProfileJson: {
+      nativeWorkspaceSync,
+      nativeExecutionInput: { schema: "paperclip.native-execution-input.v6", provider: { kind: "openai_dot" },
+        workspace: { access: "none", cwd: null }, binding: { runId, companyId, issueId, agentId, executionWorkspaceId } },
+    } }).where(eq(heartbeatRuns.id, runId));
+    return { runId, lease, remoteCwd, executionWorkspaceId, nativeWorkspaceSync };
+  }
+
+  it("prepares a workspace-free Dot for recovery on the original sandbox without controller files", async () => {
+    const seed = await seedDotRunWithoutControllerFiles();
+    const { runId, lease, remoteCwd, executionWorkspaceId } = seed;
+    const input: Parameters<typeof prepareNativeWorkspaceSync>[0] = {
+      db, runId, companyId, lease, workspaceId: executionWorkspaceId, workspaceLocalDir: workspaceRoot,
+      target: { kind: "remote", transport: "sandbox", remoteCwd, reusableLeaseConfigured: false },
+      restartRecovery: { kind: "reattach_remote_runner", runId, leaseOwner: "new-controller", controllerGeneration: 2,
+        providerAttempt: 1, restartKind: "hard", recoveryRequestId: null,
+        remote: { providerLeaseId: lease.providerLeaseId!, remoteCwd } },
+    };
+    await expect(prepareNativeWorkspaceSync(input)).resolves.toBeNull();
+    const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(saved.runnerProfileJson?.nativeWorkspaceSync).toEqual(seed.nativeWorkspaceSync);
+    await expect(prepareNativeWorkspaceSync({ ...input, lease: { ...lease, id: randomUUID() } }))
+      .rejects.toThrow("native_remote_recovery_lease_mismatch");
+    await db.update(heartbeatRuns).set({ driverKind: "codex_app_server" }).where(eq(heartbeatRuns.id, runId));
+    await expect(prepareNativeWorkspaceSync(input)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("finalizes a workspace-free Dot without requiring the old controller's copyback files", async () => {
+    const { runId } = await seedDotRunWithoutControllerFiles();
+    expect(await resumeNativeWorkspaceFinalization({ db, runId })).toMatchObject({ status: "succeeded", executionWorkspaceId: null });
   });
 
   async function seedAbandonedCopyback() {
@@ -205,7 +252,7 @@ describe("native workspace finalization recovery", () => {
     await db.update(issueRecoveryActions).set({ nextAction: "Start a replacement run" }).where(eq(issueRecoveryActions.id, seed.actionId));
     await withNativeWorkspaceFinalizationOwnership(seed, async () => "unexpected");
     const [repaired] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, seed.actionId));
-    expect(repaired.nextAction).toContain("workspace-copyback processes have stopped");
+    expect(repaired.nextAction).toContain("confirm that the previous server stopped");
     expect(repaired.attemptCount).toBe(action.attemptCount);
     expect(repaired.evidence?.recoveryBudget).toEqual(action.evidence?.recoveryBudget);
   });
@@ -703,7 +750,8 @@ describe("native workspace finalization recovery", () => {
     expect(work).not.toHaveBeenCalled();
     const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, seeded.issueId));
     expect(action).toMatchObject({ ownerType: "board", cause: "native_workspace_finalization_owner_unverified", wakePolicy: null, evidence: { runId: seeded.runId, owner } });
-    expect(action.nextAction).toContain("previous controller");
+    expect(action.nextAction).toContain("confirm that the previous server stopped");
+    expect(action.nextAction).not.toMatch(/\bverify\b/i);
     await expect(withNativeWorkspaceFinalizationOwnership({ db, companyId: foreignCompanyId, runId: seeded.runId }, work))
       .rejects.toThrow("native_workspace_finalization_binding_missing");
     const [held] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
@@ -751,14 +799,70 @@ describe("native workspace finalization recovery", () => {
       mode: "isolated_workspace", strategyType: providerType === "plugin" ? "git_worktree" : "project_primary",
       branchName: "task-branch", metadata: providerType === "plugin" ? {} : { runnerTaskWorkspaceOwner: { agentId } } }).returning();
     const seeded = await seedRun({ executionWorkspaceId: workspace.id, title: "Plugin result before controller restart" });
+    const plan = vi.spyOn(pluginWorkspaces, "resolvePluginWorkspaceFinalization").mockResolvedValue({ kind: "inspect" });
     const inspect = vi.spyOn(pluginWorkspaces, "finalizePluginWorkspace").mockResolvedValue({ kind: "inspection",
       branchName: "task-branch", headSha: "a".repeat(40), hasDirtyTrackedFiles: true, hasUntrackedFiles: false,
       hasLocalOnlyData: true, isMergedIntoBase: false, remotelyRecoverable: false });
     try {
       expect(await resumeNativeWorkspaceFinalization({ db, runId: seeded.runId })).toMatchObject({ status: "succeeded" });
-      if (providerType === "plugin") expect(inspect).toHaveBeenCalledWith(db, undefined, expect.objectContaining({ id: workspace.id }), { agentId, runId: seeded.runId });
+      if (providerType === "plugin") expect(inspect).toHaveBeenCalledWith(db, undefined,
+        expect.objectContaining({ id: workspace.id }), expect.objectContaining({ agentId, runId: seeded.runId }));
       else expect(inspect).not.toHaveBeenCalled();
-    } finally { inspect.mockRestore(); }
+    } finally { inspect.mockRestore(); plan.mockRestore(); }
+  });
+
+  it.each(["pre-placement request", "crash before dispatch"] as const)("replays the recorded route after %s", async scenario => {
+    const pluginId = randomUUID(), environmentId = randomUUID(), workspaceId = randomUUID();
+    const binding = { pluginId, projectId, executionWorkspaceId: workspaceId, projectWorkspaceId: randomUUID(),
+      sourceRevision: "fixture-revision", workspaceRef: "provider:pre-placement" };
+    await db.insert(plugins).values({
+      id: pluginId, pluginKey: pluginId, packageName: "test-storage", version: "1.0.0", status: "ready",
+      manifestJson: { capabilities: ["workspaces.manage"], resourceLifecycle: ["project"],
+        workspaceProvider: { finalizationVersion: 1 },
+        environmentDrivers: [{ driverKey: "portable", sessionHandoffVersion: 1 }] } as never,
+    });
+    await db.insert(environments).values({ id: environmentId, name: `Portable tasks ${environmentId}`, driver: "plugin" });
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      id: workspaceId, companyId, projectId, name: "Pre-placement worktree", providerType: "plugin", providerRef: binding.workspaceRef,
+      mode: "isolated_workspace", strategyType: "git_worktree", branchName: "task-branch", metadata: { workspaceProvider: binding },
+    }).returning();
+    const { runId, issueId } = await seedRun({ executionWorkspaceId: workspaceId, title: "Workspace finalization interrupted during upgrade" });
+    await db.insert(environmentLeases).values({
+      companyId, environmentId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
+      status: "active", provider: "plugin:fixture:portable", providerLeaseId: "live-task",
+      metadata: { pluginId, agentId, driverKey: "portable", runnerTaskLease: true },
+    });
+    const result = { kind: "finalized", branchName: "task-branch", headSha: "a".repeat(40) };
+    const worker = vi.fn().mockResolvedValue(result);
+    const workers = { getWorker: () => ({ supportedMethods: ["workspaceOperation"] }), call: worker } as unknown as pluginWorkspaces.WorkspaceWorkers;
+    const resume = () => resumeNativeWorkspaceFinalization({ db, runId, pluginWorkerManager: workers });
+    if (scenario === "pre-placement request") {
+      worker.mockRejectedValueOnce(new Error("fixture reply lost"));
+      await expect(pluginWorkspaces.callWorkspaceProvider(db, workers, {
+        workspace, runId, agentId, operation: { kind: "finalize", binding },
+      })).rejects.toThrow();
+      await db.insert(workspaceOperations).values({
+        companyId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
+        phase: "workspace_finalize", status: "running", metadata: {},
+      });
+      await expect(resume()).resolves.toMatchObject({ status: "succeeded" });
+      const requests = worker.mock.calls.map(([, , request]) => request);
+      expect(requests).toHaveLength(2);
+      expect(requests[1]?.operationId).toBe(requests[0]?.operationId);
+      expect(requests.every(request => request.taskLease === undefined)).toBe(true);
+    } else {
+      const disarm = armCrashPointForTest("workspace.finalize.after_start_before_copyback");
+      try { await expect(resume()).rejects.toThrow("workspace.finalize.after_start_before_copyback"); }
+      finally { disarm(); }
+      expect(worker).not.toHaveBeenCalled();
+      const taskLease = { environmentId, driverKey: "portable", providerLeaseId: "live-task" };
+      const [interrupted] = await db.select().from(workspaceOperations).where(eq(workspaceOperations.heartbeatRunId, runId));
+      expect(interrupted).toMatchObject({ status: "running", metadata: { pluginWorkspaceTaskLease: taskLease } });
+      await db.update(environmentLeases).set({ status: "released" }).where(eq(environmentLeases.heartbeatRunId, runId));
+      await expect(resume()).resolves.toMatchObject({ status: "succeeded", metadata: { pluginWorkspaceTaskLease: taskLease } });
+      expect(worker).toHaveBeenCalledExactlyOnceWith(pluginId, "workspaceOperation",
+        expect.objectContaining({ taskLease, runId, agentId, operation: { kind: "finalize", binding } }), 40_000);
+    }
   });
 
   it.each(["synthetic plugin unavailable", "plugin_workspace_branch_mismatch", "plugin_workspace_owner_mismatch"])("defers plugin failure without aborting other result recovery: %s", async message => {
@@ -770,6 +874,7 @@ describe("native workspace finalization recovery", () => {
     ]).returning();
     const blocked = await seedRun({ executionWorkspaceId: unavailable.id, title: "Plugin is unavailable after restart" });
     const ready = await seedRun({ executionWorkspaceId: healthy.id, title: "Other result can recover" });
+    const plan = vi.spyOn(pluginWorkspaces, "resolvePluginWorkspaceFinalization").mockResolvedValue({ kind: "inspect" });
     const inspect = vi.spyOn(pluginWorkspaces, "finalizePluginWorkspace").mockRejectedValue(new Error(message));
     const code = message.startsWith("plugin_workspace_") ? message : "plugin_workspace_inspection_failed";
     try {
@@ -782,7 +887,164 @@ describe("native workspace finalization recovery", () => {
         .toMatchObject([{ status: "failed", stderrExcerpt: `${code}\n` }]);
       expect(await db.select().from(workspaceOperations).where(eq(workspaceOperations.heartbeatRunId, ready.runId)))
         .toMatchObject([{ status: "succeeded" }]);
-    } finally { inspect.mockRestore(); }
+    } finally { inspect.mockRestore(); plan.mockRestore(); }
+  });
+
+  it("finalizes a non-pinned plugin git worktree whose branch was renamed without mutating prepare branch identity", async () => {
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId, projectId, name: "Renamed plugin worktree", providerType: "plugin",
+      providerRef: "provider:renamed-worktree", mode: "isolated_workspace",
+      strategyType: "git_worktree", branchName: "initial-harness-branch",
+    }).returning();
+    const seeded = await seedRun({ executionWorkspaceId: workspace.id, title: "Renamed plugin branch" });
+    const plan = vi.spyOn(pluginWorkspaces, "resolvePluginWorkspaceFinalization").mockResolvedValue({ kind: "inspect" });
+    const finalize = vi.spyOn(pluginWorkspaces, "finalizePluginWorkspace").mockResolvedValue({
+      kind: "finalized", headSha: "b".repeat(40), branchName: "fix/renamed-descriptive-branch",
+    });
+    try {
+      await expect(resumeNativeWorkspaceFinalization({ db, runId: seeded.runId })).resolves.toMatchObject({
+        status: "succeeded",
+        metadata: { pluginWorkspace: { providerType: "plugin", inspection: { branchName: "fix/renamed-descriptive-branch" } } },
+      });
+      const [stored] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id));
+      expect(stored?.branchName).toBe("initial-harness-branch");
+    } finally { finalize.mockRestore(); plan.mockRestore(); }
+  });
+
+  it("keeps plugin branch mismatch out of export recovery and replaces bare mid-run errorCode on exhaustion", async () => {
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId, projectId, name: "Pinned plugin worktree", providerType: "plugin",
+      providerRef: "provider:pinned-worktree", mode: "isolated_workspace",
+      strategyType: "git_worktree", branchName: "pinned-branch",
+      metadata: { workspaceProviderBranchMode: "existing" },
+    }).returning();
+    const seeded = await seedRun({ executionWorkspaceId: workspace.id, title: "Pinned plugin branch mismatch" });
+    // Simulate a non-fatal mid-run authorization denial that only stamped errorCode.
+    await db.update(heartbeatRuns)
+      .set({ errorCode: "RESPONSIBLE_USER_UNAUTHORIZED", error: null })
+      .where(eq(heartbeatRuns.id, seeded.runId));
+    const plan = vi.spyOn(pluginWorkspaces, "resolvePluginWorkspaceFinalization").mockResolvedValue({ kind: "inspect" });
+    const finalize = vi.spyOn(pluginWorkspaces, "finalizePluginWorkspace").mockResolvedValue({
+      kind: "finalized", headSha: "c".repeat(40), branchName: "unexpected-branch",
+    });
+    try {
+      for (const attempt of [1, 2, 3]) {
+        if (attempt > 1) {
+          await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, seeded.runId));
+        }
+        await reconcileNativeFinalizations(db, [seeded.runId]);
+      }
+      const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, seeded.runId));
+      expect(coordinator).toMatchObject({
+        phase: "terminal_failure",
+        failureCode: "native_plugin_workspace_branch_mismatch",
+        failureDetail: {
+          originalFailureCode: "native_plugin_workspace_branch_mismatch",
+          workspaceFinalizeAttempt: 3,
+        },
+      });
+      const ops = await db.select().from(workspaceOperations).where(eq(workspaceOperations.heartbeatRunId, seeded.runId));
+      expect(ops).toHaveLength(3);
+      expect(ops[0]).toMatchObject({
+        status: "failed",
+        stderrExcerpt: "plugin_workspace_branch_mismatch\n",
+        metadata: {
+          pluginWorkspaceFailure: {
+            code: "plugin_workspace_branch_mismatch",
+            expectedBranchName: "pinned-branch",
+            actualBranchName: "unexpected-branch",
+            pinnedBranch: true,
+          },
+        },
+      });
+      const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, seeded.issueId));
+      expect(actions).toEqual([expect.objectContaining({
+        cause: "native_plugin_workspace_branch_mismatch",
+        ownerType: "board",
+      })]);
+      const exportEligible = await db.select({ id: issueRecoveryActions.id })
+        .from(issueRecoveryActions)
+        .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, seeded.runId))
+        .where(and(eq(issueRecoveryActions.sourceIssueId, seeded.issueId), workspaceRecoverySourceEligible()));
+      expect(exportEligible).toHaveLength(0);
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
+      expect(run).toMatchObject({
+        status: "failed",
+        errorCode: "native_plugin_workspace_branch_mismatch",
+        error: expect.stringContaining("Verifying the plugin workspace branch failed"),
+        resultJson: expect.objectContaining({
+          failureCode: "native_plugin_workspace_branch_mismatch",
+          priorRunErrorCode: "RESPONSIBLE_USER_UNAUTHORIZED",
+        }),
+      });
+    } finally { finalize.mockRestore(); plan.mockRestore(); }
+  });
+
+  it("preserves an existing terminal error and errorCode pair when finalization exhausts", async () => {
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId, projectId, name: "Detached plugin worktree", providerType: "plugin",
+      providerRef: "provider:detached-worktree", mode: "isolated_workspace",
+      strategyType: "git_worktree", branchName: "task-branch",
+    }).returning();
+    const seeded = await seedRun({ executionWorkspaceId: workspace.id, title: "Existing root error preserved" });
+    await db.update(heartbeatRuns)
+      .set({ errorCode: "provider_quota_exceeded", error: "Provider quota exceeded before turn completion." })
+      .where(eq(heartbeatRuns.id, seeded.runId));
+    const plan = vi.spyOn(pluginWorkspaces, "resolvePluginWorkspaceFinalization").mockResolvedValue({ kind: "inspect" });
+    const finalize = vi.spyOn(pluginWorkspaces, "finalizePluginWorkspace").mockResolvedValue({
+      kind: "finalized", headSha: "d".repeat(40), branchName: null,
+    });
+    try {
+      for (const attempt of [1, 2, 3]) {
+        if (attempt > 1) {
+          await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, seeded.runId));
+        }
+        await reconcileNativeFinalizations(db, [seeded.runId]);
+      }
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
+      expect(run).toMatchObject({
+        status: "failed",
+        errorCode: "provider_quota_exceeded",
+        error: "Provider quota exceeded before turn completion.",
+      });
+      expect((run?.resultJson as Record<string, unknown> | null)?.priorRunErrorCode).toBeUndefined();
+    } finally { finalize.mockRestore(); plan.mockRestore(); }
+  });
+
+  it("accounts for a removed workspace plugin without blocking other accepted runs", async () => {
+    const workspaceId = randomUUID();
+    const binding = { pluginId: randomUUID(), projectId, executionWorkspaceId: workspaceId, projectWorkspaceId: randomUUID(),
+      sourceRevision: "fixture-revision", workspaceRef: "provider:removed-plugin" };
+    const [unavailable, healthy] = await db.insert(executionWorkspaces).values([
+      { id: workspaceId, companyId, projectId, name: "Removed plugin", providerType: "plugin", providerRef: binding.workspaceRef,
+        mode: "isolated_workspace", strategyType: "git_worktree", branchName: "task-branch", metadata: { workspaceProvider: binding } },
+      { companyId, projectId, name: "Healthy task", providerType: "adapter_managed", cwd: "/workspaces/healthy-task",
+        mode: "shared_workspace", strategyType: "project_primary", metadata: { runnerTaskWorkspaceOwner: { agentId } } },
+    ]).returning();
+    const blocked = await seedRun({ executionWorkspaceId: unavailable.id, title: "Removed plugin", runId: `0${randomUUID().slice(1)}` });
+    const ready = await seedRun({ executionWorkspaceId: healthy.id, title: "Healthy finalization", runId: `f${randomUUID().slice(1)}` });
+    await expect(reconcileNativeFinalizations(db, [blocked.runId, ready.runId])).resolves.toBeDefined();
+    expect(await db.select().from(workspaceOperations).where(eq(workspaceOperations.heartbeatRunId, ready.runId)))
+      .toMatchObject([{ status: "succeeded" }]);
+    const coordinator = () => db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, blocked.runId))
+      .then(([row]) => row);
+    expect(await coordinator()).toMatchObject({
+      phase: "retryable_failure", nextAttemptAt: expect.any(Date),
+      failureCode: "native_workspace_sync_out_failed", failureDetail: { workspaceFinalizeAttempt: 1 },
+    });
+
+    const onWorkspaceSettled = vi.fn(async () => {});
+    const work = nativeWorkspaceFinalizationWork(db, { onWorkspaceSettled });
+    for (const attempt of [2, 3]) {
+      await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, blocked.runId));
+      const [entry] = await work.load({ companyId, runId: blocked.runId });
+      expect(await work.check(entry)).toEqual(attempt === 2 ? expect.objectContaining({ id: blocked.runId }) : null);
+      expect(await coordinator()).toMatchObject({
+        phase: attempt === 2 ? "retryable_failure" : "terminal_failure", failureDetail: { workspaceFinalizeAttempt: attempt },
+      });
+    }
+    expect(onWorkspaceSettled).toHaveBeenCalledExactlyOnceWith({ runId: blocked.runId, companyId, agentId, succeeded: false });
+    expect(await db.select().from(workspaceOperations).where(eq(workspaceOperations.heartbeatRunId, blocked.runId))).toHaveLength(0);
   });
 
   it("records directory-only recovery without inventing an execution-workspace foreign key", async () => {
@@ -956,9 +1218,10 @@ describe("native workspace finalization recovery", () => {
   });
   it("preserves a live copyback owner across the configured idle transaction timeout", async () => {
     const seeded = await seedRun({ executionWorkspaceId: randomUUID(), title: "Idle copyback lock" });
-    const rows = await db.execute(sql`select current_user as name`);
-    const role = String(rows[0].name);
-    await db.execute(sql`alter role ${sql.identifier(role)} set idle_in_transaction_session_timeout = '1s'`);
+    const rows = await db.execute(sql`select current_database() as name`);
+    const database = sql.identifier(String(rows[0].name));
+    await db.execute(sql`alter database ${database} set idle_in_transaction_session_timeout = '1s'`);
+    await closeDedicatedDbConnections(db, 1);
     try {
       const result = await withNativeWorkspaceFinalizationOwnership({ db, companyId, runId: seeded.runId }, async ownership => {
         await new Promise(resolve => setTimeout(resolve, 3200));
@@ -967,7 +1230,73 @@ describe("native workspace finalization recovery", () => {
       });
       expect(result).toEqual({ acquired: true, value: "copied" });
     } finally {
-      await db.execute(sql`alter role ${sql.identifier(role)} reset idle_in_transaction_session_timeout`);
+      await db.execute(sql`alter database ${database} reset idle_in_transaction_session_timeout`);
+    }
+  });
+
+  it("preserves redacted remote workspace failureCause when nativeWorkspaceSync export fails", async () => {
+    const executionWorkspaceId = randomUUID();
+    const seeded = await seedRun({ executionWorkspaceId, title: "Sync out failure cause" });
+    const [environment] = await db.insert(environments).values({
+      name: "Sandbox sync env",
+      driver: "sandbox",
+      status: "active",
+      config: { provider: "daytona" },
+    }).returning();
+    const [lease] = await db.insert(environmentLeases).values({
+      companyId,
+      environmentId: environment.id,
+      heartbeatRunId: seeded.runId,
+      issueId: seeded.issueId,
+      provider: "daytona",
+      providerLeaseId: `sbx-${randomUUID().slice(0, 8)}`,
+      status: "active",
+      leasePolicy: "ephemeral",
+      metadata: { remoteCwd: "/workspace" },
+    }).returning();
+    await db.update(heartbeatRuns).set({
+      runnerProfileJson: {
+        nativeWorkspaceSync: {
+          schema: "paperclip.native-workspace-sync/v3",
+          workspaceId: seeded.issueId,
+          leaseId: lease.id,
+          providerLeaseId: lease.providerLeaseId,
+          remoteCwd: "/workspace",
+          state: "prepared",
+          descriptorSha256: "a".repeat(64),
+          baselineSha256: "b".repeat(64),
+          finalHostSha256: null,
+        },
+      },
+    }).where(eq(heartbeatRuns.id, seeded.runId));
+
+    const targetSpy = vi.spyOn(environmentExecutionTarget, "resolveEnvironmentExecutionTarget").mockResolvedValue({
+      kind: "remote",
+      transport: "sandbox",
+      remoteCwd: "/workspace",
+      runner: { execute: vi.fn() },
+    } as never);
+    const syncSpy = vi.spyOn(nativeWorkspaceSync, "resumeNativeWorkspaceSync").mockRejectedValue(
+      new RemoteWorkspaceOperationError("remote_workspace_operation_failed: operation=capture exit=1"),
+    );
+    try {
+      const op = await resumeNativeWorkspaceFinalization({
+        db,
+        runId: seeded.runId,
+        environmentRuntime: {} as never,
+      });
+      expect(op).toMatchObject({
+        status: "failed",
+        metadata: {
+          workspaceSync: {
+            code: "workspace_sync_out_failed",
+            cause: "remote_workspace_operation_failed: operation=capture exit=1",
+          },
+        },
+      });
+    } finally {
+      syncSpy.mockRestore();
+      targetSpy.mockRestore();
     }
   });
 

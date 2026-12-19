@@ -1,3 +1,6 @@
+import { uiStyle } from "@/lib/ui-refresh";
+import { createUuid } from "@/lib/uuid";
+import { ANALYTICS_MASK_CLASS, chatReplayContent } from "@/lib/analytics/privacy";
 import { useCurrentAccountGuard } from "../hooks/useAccountBoundMutation";
 import { resolveIssueChatHumanAuthor } from "@/lib/issue-chat-human-author";
 import { useCurrentWorkspaceRetry, useWorkspaceBaseRefRecovery, useWorkspaceRetry } from "./WorkspaceBaseRefRecovery";
@@ -8,8 +11,11 @@ import { TaskChatRunnerTurn } from "./task-chat/TaskChatRunnerTurn";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
 import type { ComposerRunSettings } from "./task-chat/composer-run-settings";
 import { ComposerRunSettingsPicker } from "./task-chat/ComposerRunSettingsPicker";
+import { ComposerStopButton } from "./task-chat/ComposerStopButton";
 import { ComposerAddMenu, ComposerModeChip } from "./task-chat/ComposerAddMenu";
 import { TaskChatPausedTakeover, type TaskComposerPause } from "./task-chat/TaskChatPausedTakeover";
+import { IssueAssigneePausedNotice } from "./IssueAssigneePausedNotice";
+export { IssueAssigneePausedNotice };
 import { useEmailComment } from "./EmailMessageCard";
 import { AssistantRuntimeProvider } from "@assistant-ui/react";
 import type {
@@ -48,6 +54,7 @@ import type {
   IssueAttachment,
   IssueDocumentSummary,
   IssueBlockerAttention,
+  IssueBlockerStalledWakeContext,
   IssueRecoveryAction,
   IssueQueuedCommentQueue,
   IssueRelationIssueSummary,
@@ -108,6 +115,7 @@ import type {
   IssueThreadInteraction,
   RequestCheckboxConfirmationInteraction,
   RequestConfirmationInteraction,
+  RequestDecisionViewInteraction,
   RequestItemVerdictsInteraction,
   RequestItemVerdictValue,
   SuggestTasksInteraction,
@@ -267,6 +275,7 @@ import {
   X,
 } from "lucide-react";
 import { IssueBlockedNotice } from "./IssueBlockedNotice";
+import { StalledDependencyNotice } from "./StalledDependencyNotice";
 import { IssueAssignedBacklogNotice } from "./IssueAssignedBacklogNotice";
 import {
   IssueRecoveryActionCard,
@@ -275,7 +284,15 @@ import {
 } from "./IssueRecoveryActionCard";
 import { SourceTrustBadge } from "./SourceTrustBadge";
 import { CommentAttributionChip } from "./CommentAttributionChip";
+import {
+  ActorProfileIdentity,
+  CommentKvLabelsBar,
+  resolveActorProfileAttribution,
+} from "./CommentStructuredMeta";
+import { StandaloneSchemaBlockList } from "./SchemaBlockCard";
+import type { SchemaBlock } from "@paperclipai/shared";
 import { resolveCommentAttribution } from "../lib/comment-attribution";
+import { safeExternalHttpUrl } from "../lib/safe-url";
 
 interface IssueChatMessageContext {
   feedbackDataSharingPreference: FeedbackDataSharingPreference;
@@ -319,7 +336,7 @@ interface IssueChatMessageContext {
     answers: AskUserQuestionsAnswer[],
   ) => Promise<void> | void;
   onCancelInteraction?: (
-    interaction: AskUserQuestionsInteraction,
+    interaction: AskUserQuestionsInteraction | RequestDecisionViewInteraction,
   ) => Promise<void> | void;
   /** New task-view composer takeover action. The classic thread does not render it. */
   onSkipInteraction?: (
@@ -333,6 +350,10 @@ interface IssueChatMessageContext {
       reason?: string;
     }[],
   ) => Promise<void> | void;
+  onSubmitInteractionDecision?: (
+    interaction: RequestDecisionViewInteraction,
+    decision: { value: unknown; summary: string },
+  ) => Promise<void> | void;
   onUploadImage?: (file: File) => Promise<string>;
   issueStatus?: string;
   /**
@@ -342,8 +363,6 @@ interface IssueChatMessageContext {
   issueAssigneeAgentId?: string | null;
   successfulRunHandoff?: SuccessfulRunHandoffState | null;
   externalReferences?: MarkdownExternalReferenceMap;
-  /** Linkify `PAP-C7` case chips in comment bodies (experimental Cases flag). */
-  linkCaseReferences?: boolean;
 }
 
 const IssueChatCtx = createContext<IssueChatMessageContext>({
@@ -562,6 +581,7 @@ interface IssueChatThreadProps {
   hasOlderComments?: boolean;
   comments: IssueChatComment[];
   interactions?: IssueThreadInteraction[];
+  onboardingWelcomeAnimation?: import("@/lib/onboarding-chat").WelcomeAnimation;
   /** App-authoritative resources interleaved by the default task thread. */
   documents?: IssueDocumentSummary[];
   workProducts?: IssueWorkProduct[];
@@ -585,6 +605,8 @@ interface IssueChatThreadProps {
   /** Company-wide set of issue ids with a live (queued/running) run. */
   liveIssueIds?: ReadonlySet<string>;
   blockerAttention?: IssueBlockerAttention | null;
+  /** Children and blockers stalled on the board (`stalledDependencies` on the issue). */
+  stalledDependencies?: IssueBlockerStalledWakeContext[];
   successfulRunHandoff?: SuccessfulRunHandoffState | null;
   scheduledRetry?: IssueScheduledRetry | null;
   recoveryAction?: IssueRecoveryAction | null;
@@ -636,6 +658,7 @@ interface IssueChatThreadProps {
     attachmentIds?: string[],
     clientRequestId?: string,
     runSettings?: ComposerRunSettings,
+    nativeCommand?: "swarm",
   ) => Promise<void>;
   onCancelRun?: () => Promise<void>;
   stopPending?: boolean;
@@ -696,6 +719,8 @@ interface IssueChatThreadProps {
     revision: string,
   ) => Promise<void>;
   onSteerQueuedComment?: (commentId: string, revision: string) => Promise<void>;
+  /** Delay before an eligible queued message is steered automatically; null keeps every message queued. */
+  queuedMessageAutoSteerDelayMs?: number | null;
   onDiscardQueuedComment?: (
     commentId: string,
     revision: string,
@@ -725,7 +750,7 @@ interface IssueChatThreadProps {
     answers: AskUserQuestionsAnswer[],
   ) => Promise<void> | void;
   onCancelInteraction?: (
-    interaction: AskUserQuestionsInteraction,
+    interaction: AskUserQuestionsInteraction | RequestDecisionViewInteraction,
   ) => Promise<void> | void;
   /** New task-view composer takeover action. The classic thread does not render it. */
   onSkipInteraction?: (
@@ -739,6 +764,10 @@ interface IssueChatThreadProps {
       reason?: string;
     }[],
   ) => Promise<void> | void;
+  onSubmitInteractionDecision?: (
+    interaction: RequestDecisionViewInteraction,
+    decision: { value: unknown; summary: string },
+  ) => Promise<void> | void;
   composerRef?: Ref<IssueChatComposerHandle>;
   /** Optional node rendered inline directly above the sticky composer dock (e.g. the monitor strip). */
   composerAccessory?: ReactNode;
@@ -750,8 +779,6 @@ interface IssueChatThreadProps {
    */
   onRefreshLatestComments?: () => Promise<unknown> | void;
   externalReferences?: MarkdownExternalReferenceMap;
-  /** Linkify `PAP-C7` case chips in comment bodies (experimental Cases flag). */
-  linkCaseReferences?: boolean;
 }
 
 type IssueChatErrorBoundaryProps = {
@@ -808,102 +835,6 @@ class IssueChatErrorBoundary extends Component<
   }
 }
 
-export function IssueAssigneePausedNotice({
-  agent,
-  issueStatus,
-  onResume,
-  resuming,
-}: {
-  agent: Agent | null;
-  issueStatus: string | undefined;
-  onResume?: () => Promise<void> | void;
-  resuming?: boolean;
-}) {
-  if (!agent || agent.status !== "paused" || issueStatusIsTerminalDisposition(issueStatus)) return null;
-
-  // A freshly created agent is stored as paused with pauseReason "setup" until
-  // its setup finishes. That is not an operator pause, so say what is actually
-  // happening and point at the real recovery path instead of "Resume agent".
-  if (agent.pauseReason === "setup") {
-    // Only computer preparation advances on its own (matches NewAgentSetup).
-    // A "verifying" or parked draft waits for the user to finish the wizard.
-    const stillPreparing = ["preparing", "pausing"].includes(agent.lifecycleState ?? "");
-    return (
-      <div data-testid="issue-assignee-paused-notice" className="mb-3">
-        <InlineBanner
-          tone="info"
-          compact
-          title={
-            <>
-              <span className="font-medium">{agent.name}</span> is still being set up.
-            </>
-          }
-          actions={
-            stillPreparing ? undefined : (
-              <Button size="sm" variant="outline" asChild>
-                <Link to={agentUrl(agent)} data-testid="issue-assignee-finish-setup">
-                  Finish setup
-                </Link>
-              </Button>
-            )
-          }
-        >
-          {stillPreparing
-            ? "Its computer is being prepared. Runs start automatically when setup finishes."
-            : "Its setup isn't finished yet. Finish setup to let it start runs."}
-        </InlineBanner>
-      </div>
-    );
-  }
-
-  const pauseDetail =
-    agent.pauseReason === "budget"
-      ? "It was paused by a budget hard stop."
-      : agent.pauseReason === "import"
-        ? "It arrived paused from an organization import — imported agents stay parked until you resume them."
-        : agent.pauseReason === "system"
-          ? "It was paused by the system."
-          : agent.pauseReason === "company_archived"
-            ? "It was paused because its company is archived."
-            : agent.pauseReason === "manual"
-              ? "It was paused manually."
-              : "";
-  // Budget pauses clear on their own when the budget resets and archive pauses
-  // clear when the company is restored; resuming by hand would fight either, so
-  // the action is only offered for the rest.
-  const canResume = Boolean(onResume) && agent.pauseReason !== "budget" && agent.pauseReason !== "company_archived";
-
-  return (
-    <div data-testid="issue-assignee-paused-notice" className="mb-3">
-      <InlineBanner
-        tone="warning"
-        icon={PauseCircle}
-        compact
-        title={
-          <>
-            <span className="font-medium">{agent.name}</span> is paused.
-          </>
-        }
-        actions={
-          canResume ? (
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={onResume}
-              disabled={resuming}
-              data-testid="issue-assignee-paused-resume"
-            >
-              {resuming ? "Resuming…" : "Resume agent"}
-            </Button>
-          ) : undefined
-        }
-      >
-        New runs will not start until the agent is resumed.{pauseDetail ? ` ${pauseDetail}` : ""}
-      </InlineBanner>
-    </div>
-  );
-}
-
 function fallbackAuthorLabel(message: ThreadMessage) {
   const custom = message.metadata?.custom as
     Record<string, unknown> | undefined;
@@ -956,7 +887,7 @@ function IssueChatFallbackThread({
 }) {
   return (
     <div className={cn(variant === "embedded" ? "space-y-3" : "space-y-4")}>
-      <div className="rounded-xl border border-amber-300/60 bg-amber-50/80 px-4 py-3 text-sm text-amber-900 dark:border-amber-500/30 dark:bg-amber-950/20 dark:text-amber-200">
+      <div className={uiStyle("rounded-xl border border-amber-300/60 bg-amber-50/80 px-4 py-3 text-sm text-amber-900 dark:border-amber-500/30 dark:bg-amber-950/20 dark:text-amber-200", "rounded-xl border border-warning/30 bg-warning-surface px-4 py-3 text-sm text-warning")}>
         <div className="flex items-start gap-2">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
           <div className="space-y-1">
@@ -1117,16 +1048,28 @@ function commentDateLabel(date: Date | string | undefined): string {
   return formatShortDate(date);
 }
 
+/** Replay content of a chat message's text (see `chatReplayContent`). */
+function messageReplayContent(message: ThreadMessage) {
+  const custom = (message.metadata?.custom ?? {}) as Record<string, unknown>;
+  const commentMetadata = isIssueCommentMetadata(custom.commentMetadata) ? custom.commentMetadata : null;
+  return chatReplayContent({
+    sourceChannel: commentMetadata?.sourceChannel,
+    partial: message.role === "assistant" && message.status?.type === "running",
+  });
+}
+
 const IssueChatTextPart = memo(function IssueChatTextPart({
   text,
   recessed,
   onAccent,
+  replayContent,
 }: {
   text: string;
   recessed?: boolean;
   onAccent?: boolean;
+  replayContent: "customer" | "work";
 }) {
-  const { onImageClick, externalReferences, linkCaseReferences } =
+  const { onImageClick, externalReferences } =
     useContext(IssueChatCtx);
   if (isSuccessfulRunHandoffComment(text)) {
     return (
@@ -1139,6 +1082,7 @@ const IssueChatTextPart = memo(function IssueChatTextPart({
   }
   return (
     <WorkspaceFileMarkdownBody
+      replayContent={replayContent}
       className={cn(
         "text-sm leading-6",
         onAccent && "paperclip-markdown-on-accent",
@@ -1147,7 +1091,6 @@ const IssueChatTextPart = memo(function IssueChatTextPart({
       softBreaks
       onImageClick={onImageClick}
       externalReferences={externalReferences}
-      linkCaseReferences={linkCaseReferences}
     >
       {text}
     </WorkspaceFileMarkdownBody>
@@ -1169,8 +1112,8 @@ export function SuccessfulRunHandoffCommentCallout({
       className={cn(
         "rounded-md border px-3 py-2.5 text-sm shadow-sm",
         escalated
-          ? "border-red-500/35 bg-red-500/10 text-red-950 dark:text-red-100"
-          : "border-amber-300/70 bg-amber-50/90 text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100",
+          ? uiStyle("border-red-500/35 bg-red-500/10 text-red-950 dark:text-red-100", "border-destructive/30 bg-danger-surface text-destructive")
+          : uiStyle("border-amber-300/70 bg-amber-50/90 text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100", "border-warning/50 bg-warning-surface text-warning"),
       )}
       style={recessed ? { opacity: 0.55 } : undefined}
     >
@@ -1179,8 +1122,8 @@ export function SuccessfulRunHandoffCommentCallout({
           className={cn(
             "mt-1 h-4 w-4 shrink-0",
             escalated
-              ? "text-red-600 dark:text-red-300"
-              : "text-amber-600 dark:text-amber-300",
+              ? uiStyle("text-red-600 dark:text-red-300", "text-destructive")
+              : uiStyle("text-amber-600 dark:text-amber-300", "text-warning"),
           )}
         />
         <MarkdownBody
@@ -1221,7 +1164,7 @@ function formatInteractionActorLabel(args: {
     return (
       userLabelMap?.get(userId) ??
       formatAssigneeUserLabel(userId, currentUserId, userLabelMap) ??
-      "Board"
+      "User"
     );
   }
   return "System";
@@ -1350,7 +1293,7 @@ function IssueChatChainOfThought({
                 <Loader2 className="h-4 w-4 shrink-0 animate-spin text-muted-foreground" />
               ) : (
                 <span className="flex h-4 w-4 shrink-0 items-center justify-center">
-                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500/70" />
+                  <span className={uiStyle("h-1.5 w-1.5 rounded-full bg-emerald-500/70", "h-1.5 w-1.5 rounded-full bg-success-surface")} />
                 </span>
               )}
               {isActive ? (
@@ -1894,11 +1837,7 @@ function IssueChatProviderActivity({
                 typeof entry === "object" && entry !== null
                   ? (entry as Record<string, unknown>)
                   : {};
-              const href =
-                typeof source.url === "string" &&
-                /^https?:\/\//.test(source.url)
-                  ? source.url
-                  : null;
+              const href = safeExternalHttpUrl(source.url);
               return (
                 <div key={String(source.sourceId ?? index)}>
                   {href ? (
@@ -1956,6 +1895,7 @@ const IssueChatTextParts = memo(function IssueChatTextParts({
   recessed?: boolean;
   onAccent?: boolean;
 }) {
+  const replayContent = messageReplayContent(message);
   return (
     <>
       {message.content
@@ -1966,6 +1906,7 @@ const IssueChatTextParts = memo(function IssueChatTextParts({
             text={part.text}
             recessed={recessed}
             onAccent={onAccent}
+            replayContent={replayContent}
           />
         ))}
     </>
@@ -2023,6 +1964,7 @@ const IssueChatAssistantParts = memo(function IssueChatAssistantParts({
     () => groupAssistantParts(message.content),
     [message.content],
   );
+  const replayContent = messageReplayContent(message);
   return (
     <>
       {groupedParts.map((group) => {
@@ -2032,6 +1974,7 @@ const IssueChatAssistantParts = memo(function IssueChatAssistantParts({
               key={`${message.id}:text:${group.index}`}
               text={group.part.text}
               recessed={hasCoT}
+              replayContent={replayContent}
             />
           );
         }
@@ -2059,6 +2002,7 @@ function IssueChatUserMessage({
     onCancelQueued,
     onDeleteComment,
     currentUserId,
+    userLabelMap,
     userProfileMap,
   } = useContext(IssueChatCtx);
   const custom = message.metadata.custom as Record<string, unknown>;
@@ -2070,6 +2014,15 @@ function IssueChatUserMessage({
     typeof custom.authorName === "string" ? custom.authorName : null;
   const authorUserId =
     typeof custom.authorUserId === "string" ? custom.authorUserId : null;
+  const actorProfile =
+    typeof custom.actorProfile === "string" ? custom.actorProfile : null;
+  const commentKvLabels =
+    custom.kvLabels && typeof custom.kvLabels === "object" && !Array.isArray(custom.kvLabels)
+      ? (custom.kvLabels as Record<string, string>)
+      : null;
+  const commentSchemaBlocks = Array.isArray(custom.schemaBlocks)
+    ? (custom.schemaBlocks as SchemaBlock[])
+    : null;
   const queued =
     custom.queueState === "queued" || custom.clientStatus === "queued";
   const sourceTrust = isSourceTrustMetadata(custom.sourceTrust)
@@ -2098,7 +2051,14 @@ function IssueChatUserMessage({
   } = resolveIssueChatHumanAuthor({
     authorName,
     authorUserId,
+    actorProfile,
     currentUserId,
+    userProfileMap,
+  });
+  const profileAttribution = resolveActorProfileAttribution({
+    actorProfile,
+    authorUserId,
+    userLabelMap,
     userProfileMap,
   });
   const authorAvatar = (
@@ -2134,9 +2094,13 @@ function IssueChatUserMessage({
           isCurrentUser ? "justify-end" : "justify-start",
         )}
       >
-        <span className="text-sm font-medium text-foreground">
-          {resolvedAuthorName}
-        </span>
+        {profileAttribution ? (
+          <ActorProfileIdentity attribution={profileAttribution} showAvatar={false} />
+        ) : (
+          <span className="text-sm font-medium text-foreground">
+            {resolvedAuthorName}
+          </span>
+        )}
         <SourceTrustBadge sourceTrust={sourceTrust} artifactLabel="comment" />
         {followUpRequested ? (
           <Badge
@@ -2154,7 +2118,7 @@ function IssueChatUserMessage({
           // the bubble points at it (bottom-right for the right-aligned human).
           isCurrentUser ? "rounded-br-(--rad-4)" : "rounded-bl-(--rad-4)",
           queued
-            ? "bg-amber-50/80 dark:bg-amber-500/10"
+            ? uiStyle("bg-amber-50/80 dark:bg-amber-500/10", "bg-warning-surface")
             : deleted
               ? "bg-muted/50 text-muted-foreground"
               : isCurrentUser
@@ -2169,7 +2133,7 @@ function IssueChatUserMessage({
           <div className="mb-1.5 flex items-center gap-2">
             <Badge
               variant="outline"
-              className="border-amber-400/60 bg-amber-100/70 text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-amber-800 dark:border-amber-400/40 dark:bg-amber-500/20 dark:text-amber-200"
+              className={uiStyle("border-amber-400/60 bg-amber-100/70 text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-amber-800 dark:border-amber-400/40 dark:bg-amber-500/20 dark:text-amber-200", "border-warning/30 bg-warning-surface text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-warning")}
             >
               {queueBadgeLabel}
             </Badge>
@@ -2177,7 +2141,7 @@ function IssueChatUserMessage({
               <Button
                 size="sm"
                 variant="outline"
-                className="h-6 border-red-300 px-2 text-(length:--text-micro) text-red-700 hover:bg-red-50 hover:text-red-800 dark:border-red-500/40 dark:text-red-300 dark:hover:bg-red-500/10"
+                className={uiStyle("h-6 border-red-300 px-2 text-(length:--text-micro) text-red-700 hover:bg-red-50 hover:text-red-800 dark:border-red-500/40 dark:text-red-300 dark:hover:bg-red-500/10", "h-6 border-destructive/30 px-2 text-(length:--text-micro) text-destructive hover:bg-destructive/15 hover:text-foreground")}
                 disabled={isInterruptingQueuedRun}
                 onClick={() => void onInterruptQueued(queueTargetRunId)}
               >
@@ -2188,7 +2152,7 @@ function IssueChatUserMessage({
               <Button
                 size="sm"
                 variant="outline"
-                className="h-6 border-amber-300 px-2 text-(length:--text-micro) text-amber-900 hover:bg-amber-100/80 hover:text-amber-950 dark:border-amber-500/40 dark:text-amber-100 dark:hover:bg-amber-500/10"
+                className={uiStyle("h-6 border-amber-300 px-2 text-(length:--text-micro) text-amber-900 hover:bg-amber-100/80 hover:text-amber-950 dark:border-amber-500/40 dark:text-amber-100 dark:hover:bg-amber-500/10", "h-6 border-warning/30 px-2 text-(length:--text-micro) text-warning hover:bg-warning/15 hover:text-foreground")}
                 onClick={() => onCancelQueued(commentId)}
               >
                 Cancel
@@ -2206,6 +2170,11 @@ function IssueChatUserMessage({
               message={message}
               onAccent={isCurrentUser && !queued}
             />
+            <StandaloneSchemaBlockList
+              markdown={getThreadMessageCopyText(message)}
+              schemaBlocks={commentSchemaBlocks}
+            />
+            <CommentKvLabelsBar kvLabels={commentKvLabels} />
           </div>
         )}
       </div>
@@ -2389,6 +2358,13 @@ function IssueChatAssistantMessage({
   const agentIcon = agentId ? agentMap?.get(agentId)?.icon : undefined;
   const commentId =
     typeof custom.commentId === "string" ? custom.commentId : null;
+  const commentKvLabels =
+    custom.kvLabels && typeof custom.kvLabels === "object" && !Array.isArray(custom.kvLabels)
+      ? (custom.kvLabels as Record<string, string>)
+      : null;
+  const commentSchemaBlocks = Array.isArray(custom.schemaBlocks)
+    ? (custom.schemaBlocks as SchemaBlock[])
+    : null;
   const sourceTrust = isSourceTrustMetadata(custom.sourceTrust)
     ? custom.sourceTrust
     : null;
@@ -2571,8 +2547,8 @@ function IssueChatAssistantMessage({
               disabled={isStoppingRun}
               className={cn(
                 stopRunVariant === "pause"
-                  ? "text-amber-700 focus:text-amber-800 dark:text-amber-300 dark:focus:text-amber-200"
-                  : "text-red-700 focus:text-red-800 dark:text-red-300 dark:focus:text-red-200",
+                  ? uiStyle("text-amber-700 focus:text-amber-800 dark:text-amber-300 dark:focus:text-amber-200", "text-warning focus:text-warning")
+                  : uiStyle("text-red-700 focus:text-red-800 dark:text-red-300 dark:focus:text-red-200", "text-destructive focus:text-destructive"),
               )}
               onSelect={() => {
                 void onStopRun(runId);
@@ -2658,6 +2634,11 @@ function IssueChatAssistantMessage({
             ) : (
               <div className="min-w-0 max-w-full space-y-3">
                 <IssueChatAssistantParts message={message} hasCoT={false} />
+                <StandaloneSchemaBlockList
+                  markdown={copyText}
+                  schemaBlocks={commentSchemaBlocks}
+                />
+                <CommentKvLabelsBar kvLabels={commentKvLabels} />
                 {notices.length > 0 ? (
                   <div className="space-y-2">
                     {notices.map((notice, index) => (
@@ -2890,7 +2871,7 @@ function IssueChatFeedbackButtons({
         className={cn(
           "inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors",
           visibleVote === "up"
-            ? "text-green-600 dark:text-green-400"
+            ? uiStyle("text-green-600 dark:text-green-400", "text-success")
             : "text-muted-foreground hover:bg-accent hover:text-foreground",
         )}
         title="Helpful"
@@ -2907,7 +2888,7 @@ function IssueChatFeedbackButtons({
             className={cn(
               "inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors",
               visibleVote === "down"
-                ? "text-amber-600 dark:text-amber-400"
+                ? uiStyle("text-amber-600 dark:text-amber-400", "text-warning")
                 : "text-muted-foreground hover:bg-accent hover:text-foreground",
             )}
             title="Needs work"
@@ -3452,10 +3433,10 @@ function StaleDispositionWarningRow({
 // conveyed by color alone — the adjacent title text names the notice.
 const COMPACT_TONE_DOT: Record<SystemNoticeTone, string> = {
   neutral: "bg-muted-foreground/40",
-  info: "bg-sky-500 dark:bg-sky-400",
-  success: "bg-emerald-500 dark:bg-emerald-400",
-  warning: "bg-amber-500 dark:bg-amber-400",
-  danger: "bg-red-500 dark:bg-red-400",
+  info: uiStyle("bg-sky-500 dark:bg-sky-400", "bg-info"),
+  success: uiStyle("bg-emerald-500 dark:bg-emerald-400", "bg-success"),
+  warning: uiStyle("bg-amber-500 dark:bg-amber-400", "bg-warning"),
+  danger: uiStyle("bg-red-500 dark:bg-red-400", "bg-destructive"),
 };
 
 // A system notice whose presentation opts into `density: "compact"` collapses to
@@ -3784,6 +3765,7 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
     onSubmitInteractionAnswers,
     onCancelInteraction,
     onSubmitInteractionVerdicts,
+    onSubmitInteractionDecision,
     onUploadImage,
     externalReferences,
   } = useContext(IssueChatCtx);
@@ -3852,6 +3834,7 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
             onSubmitInteractionAnswers={onSubmitInteractionAnswers}
             onCancelInteraction={onCancelInteraction}
             onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
+            onSubmitInteractionDecision={onSubmitInteractionDecision}
             onUploadImage={onUploadImage}
             externalReferences={externalReferences}
           />
@@ -5072,12 +5055,14 @@ const IssueChatComposer = forwardRef<
     [],
   );
 
+  const canShowStop = Boolean(onStop || stopControl.stopping);
   const showStop =
     !submitting &&
     !attaching &&
     body.trim().length === 0 &&
     composerAttachments.length === 0 &&
-    Boolean(onStop || stopControl.stopping);
+    canShowStop;
+  const showSecondaryStop = canShowStop && !showStop;
 
   async function handleSubmit() {
     if (composerPause) return;
@@ -5172,7 +5157,7 @@ const IssueChatComposer = forwardRef<
         setBody(trimmed);
         return;
       }
-      attemptId = crypto.randomUUID();
+      attemptId = createUuid();
       if (requestOwner === undefined) markRequestUnbound(attemptId);
       // The exact request is stored before it is sent, so a lost response or
       // an outage can resend it with the same ID instead of losing it.
@@ -5491,7 +5476,7 @@ const IssueChatComposer = forwardRef<
 
   if (composerDisabledReason) {
     return (
-      <div className="rounded-md border border-amber-300/70 bg-amber-50/80 px-3 py-2 text-sm text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100">
+      <div className={uiStyle("rounded-md border border-amber-300/70 bg-amber-50/80 px-3 py-2 text-sm text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100", "rounded-md border border-warning/50 bg-warning-surface px-3 py-2 text-sm text-warning")}>
         {composerDisabledReason}
       </div>
     );
@@ -5641,7 +5626,7 @@ const IssueChatComposer = forwardRef<
                 {attachment.status === "uploading" ? (
                   <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
                 ) : attachment.status === "attached" ? (
-                  <Check className="h-3.5 w-3.5 shrink-0 text-green-600 dark:text-green-400" />
+                  <Check className={uiStyle("h-3.5 w-3.5 shrink-0 text-green-600 dark:text-green-400", "h-3.5 w-3.5 shrink-0 text-success")} />
                 ) : (
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                 )}
@@ -5782,27 +5767,28 @@ const IssueChatComposer = forwardRef<
         ) : null}
 
         {showStop ? (
-          <Button
-            size="icon-sm"
-            disabled={stopControl.stopping}
-            onClick={() => void stopControl.stop()}
-            aria-label={stopControl.stopping ? "Stopping…" : "Stop"}
-            title="Stop response"
-          >
-            {stopControl.stopping ? (
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-            ) : (
-              <Square className="h-4 w-4 fill-current" aria-hidden />
-            )}
-          </Button>
+          <ComposerStopButton
+            stopping={stopControl.stopping}
+            onStop={() => void stopControl.stop()}
+            variant="primary"
+          />
         ) : (
-          <Button
-            size="sm"
-            disabled={!canSubmit}
-            onClick={() => void handleSubmit()}
-          >
-            {submitting ? "Posting..." : "Send"}
-          </Button>
+          <>
+            {showSecondaryStop ? (
+              <ComposerStopButton
+                stopping={stopControl.stopping}
+                onStop={() => void stopControl.stop()}
+                variant="secondary"
+              />
+            ) : null}
+            <Button
+              size="sm"
+              disabled={!canSubmit}
+              onClick={() => void handleSubmit()}
+            >
+              {submitting ? "Posting..." : "Send"}
+            </Button>
+          </>
         )}
       </div>
 
@@ -5872,6 +5858,7 @@ export function IssueChatThread({
   blockedBy = [],
   liveIssueIds,
   blockerAttention = null,
+  stalledDependencies,
   successfulRunHandoff = null,
   scheduledRetry = null,
   recoveryAction = null,
@@ -5940,6 +5927,7 @@ export function IssueChatThread({
   onSubmitInteractionAnswers,
   onCancelInteraction,
   onSubmitInteractionVerdicts,
+  onSubmitInteractionDecision,
   composerRef,
   composerAccessory,
   issueWorkMode,
@@ -5955,7 +5943,6 @@ export function IssueChatThread({
   onRetryFailedRun: _onRetryFailedRun,
   retryFailedRunId: _retryFailedRunId,
   externalReferences,
-  linkCaseReferences = false,
 }: IssueChatThreadProps) {
   const workspaceRetry = useCurrentWorkspaceRetry();
   const location = useLocation();
@@ -6199,9 +6186,12 @@ export function IssueChatThread({
 
   const {
     pending: submissionPending,
+    preparing: runnerPreparing,
+    attemptId: submissionAttemptId,
     takingLonger: submissionTakingLonger,
     begin: beginSubmission,
     reject: rejectSubmission,
+    cancel: cancelSubmission,
     blocked: startupBlocked,
   } = useRunnerSubmission({
     issueId,
@@ -6216,12 +6206,14 @@ export function IssueChatThread({
     onRefresh: onRefreshLatestComments,
   });
   const sendComposerComment = useCallback<IssueChatThreadProps["onAdd"]>(
-    async (body, reopen, reassignment, attachmentIds, clientRequestId, runSettings) => {
+    async (body, reopen, reassignment, attachmentIds, clientRequestId, runSettings, nativeCommand) => {
       pendingSubmitScrollRef.current = true;
-      clientRequestId ??= crypto.randomUUID();
-      const attempt = beginSubmission(clientRequestId);
+      clientRequestId ??= createUuid();
+      const attempt = beginSubmission(clientRequestId, undefined, reopen);
       try {
-        await (runSettings
+        await (nativeCommand
+          ? onAdd(body, reopen, reassignment, attachmentIds, clientRequestId, runSettings, nativeCommand)
+          : runSettings
           ? onAdd(body, reopen, reassignment, attachmentIds, clientRequestId, runSettings)
           : onAdd(body, reopen, reassignment, attachmentIds, clientRequestId));
       } catch (error) {
@@ -6614,6 +6606,9 @@ export function IssueChatThread({
   const stableOnSubmitInteractionVerdicts = useStableEvent(
     onSubmitInteractionVerdicts,
   );
+  const stableOnSubmitInteractionDecision = useStableEvent(
+    onSubmitInteractionDecision,
+  );
   const stableOnUploadImage = useStableEvent(imageUploadHandler);
 
   const chatCtx = useMemo<IssueChatMessageContext>(
@@ -6639,12 +6634,12 @@ export function IssueChatThread({
       onSubmitInteractionAnswers: stableOnSubmitInteractionAnswers,
       onCancelInteraction: stableOnCancelInteraction,
       onSubmitInteractionVerdicts: stableOnSubmitInteractionVerdicts,
+      onSubmitInteractionDecision: stableOnSubmitInteractionDecision,
       onUploadImage: stableOnUploadImage,
       issueStatus,
       issueAssigneeAgentId,
       successfulRunHandoff: successfulRunHandoffWithLiveness,
       externalReferences,
-      linkCaseReferences,
     }),
     [
       feedbackDataSharingPreference,
@@ -6674,7 +6669,6 @@ export function IssueChatThread({
       issueAssigneeAgentId,
       successfulRunHandoffWithLiveness,
       externalReferences,
-      linkCaseReferences,
     ],
   );
 
@@ -6697,7 +6691,7 @@ export function IssueChatThread({
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <IssueChatCtx.Provider value={chatCtx}>
-        <div className={cn(variant === "embedded" ? "space-y-3" : "space-y-4")}>
+        <div className={cn(variant === "embedded" ? "space-y-3" : "space-y-4", ANALYTICS_MASK_CLASS)}>
           {resolvedShowJumpToLatest ? (
             <div className="flex justify-end">
               <button
@@ -6758,7 +6752,7 @@ export function IssueChatThread({
                     />
                   ))
                 )}
-                {!isRunning && !startupBlocked && issueAssigneeAgentId && (submissionPending || retryPreparing || interruption?.state === "working") ? (
+                {!isRunning && !startupBlocked && issueAssigneeAgentId && (runnerPreparing || retryPreparing) ? (
                   <TaskChatRunnerTurn items={[]} status="queued" startedAtMs={null}
                     agent={agentMap?.get(issueAssigneeAgentId)}
                     agentName={agentMap?.get(issueAssigneeAgentId)?.name}
@@ -6846,6 +6840,7 @@ export function IssueChatThread({
                           : null
                       }
                     />
+                    <StalledDependencyNotice stalled={stalledDependencies} />
                     <IssueAssigneePausedNotice
                       agent={assignedAgent}
                       issueStatus={issueStatus}
@@ -6913,7 +6908,17 @@ export function IssueChatThread({
                 mentions={mentions}
                 agentMap={agentMap}
                 hasActiveRun={!!hasActiveRun}
-                onStop={hasActiveRun ? onCancelRun : undefined}
+                // A run still waiting in line or starting after submission is
+                // stoppable too: Stop cancels it before the environment boots.
+                onStop={
+                  (activeRunIds.size > 0 || (submissionPending && !startupBlocked)) && onCancelRun
+                    ? async () => {
+                        const targetedAttemptId = submissionAttemptId;
+                        await onCancelRun();
+                        cancelSubmission(targetedAttemptId);
+                      }
+                    : undefined
+                }
                 stopPending={stopPending}
                 stopScope={stopScope}
                 currentUserId={currentUserId}

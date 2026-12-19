@@ -1,40 +1,49 @@
 diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index 97cbf7b..851e65a 100644
+index eadce44c..33175269 100644
 --- a/pnpm-lock.yaml
 +++ b/pnpm-lock.yaml
-@@ -43,7 +43,7 @@ patchedDependencies:
-     hash: 6st5fzvttegjv64llnfegwwpca
-     path: patches/acpx@0.12.0.patch
-   acpx@0.13.1:
--    hash: ujlgpkxl4mvt34bejc3uxyvthq
-+    hash: 25xv27loodfejozcsygclyiyau
-     path: patches/acpx@0.13.1.patch
-   embedded-postgres@18.1.0-beta.16:
-     hash: 55uhvnotpqyiy37rn3pqpukhei
-@@ -523,7 +523,7 @@ importers:
-         version: 0.160.0
-       acpx:
-         specifier: 0.13.1
--        version: 0.13.1(patch_hash=ujlgpkxl4mvt34bejc3uxyvthq)
-+        version: 0.13.1(patch_hash=25xv27loodfejozcsygclyiyau)
-       ajv:
-         specifier: ^8.20.0
-         version: 8.20.0
-@@ -1021,7 +1021,7 @@ importers:
-         version: 8.18.0
-       acpx:
-         specifier: 0.13.1
--        version: 0.13.1(patch_hash=ujlgpkxl4mvt34bejc3uxyvthq)
-+        version: 0.13.1(patch_hash=25xv27loodfejozcsygclyiyau)
-       ai:
-         specifier: 7.0.130
-         version: 7.0.130(zod@4.6.7)
-@@ -13916,7 +13916,7 @@ snapshots:
-       - bare-buffer
-       - react-native-b4a
+@@ -39,7 +39,7 @@ overrides:
  
--  acpx@0.13.1(patch_hash=ujlgpkxl4mvt34bejc3uxyvthq):
-+  acpx@0.13.1(patch_hash=25xv27loodfejozcsygclyiyau):
+ patchedDependencies:
+   '@agentclientprotocol/claude-agent-acp@0.73.0':
+-    hash: 26k5shcixfgt3mqvkz7z2olknm
++    hash: ecat3bzliui2ri6vzqslwnv7sq
+     path: patches/@agentclientprotocol__claude-agent-acp@0.73.0.patch
+   '@agentclientprotocol/codex-acp@1.6.2':
+     hash: bvbb42pki4fievxllq5kgmahxa
+@@ -218,7 +218,7 @@ importers:
+     dependencies:
+       '@agentclientprotocol/claude-agent-acp':
+         specifier: ^0.73.0
+-        version: 0.73.0(patch_hash=26k5shcixfgt3mqvkz7z2olknm)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
++        version: 0.73.0(patch_hash=ecat3bzliui2ri6vzqslwnv7sq)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
+       '@anthropic-ai/sdk':
+         specifier: 0.129.0
+         version: 0.129.0(zod@4.6.7)
+@@ -543,7 +543,7 @@ importers:
+     dependencies:
+       '@agentclientprotocol/claude-agent-acp':
+         specifier: 0.73.0
+-        version: 0.73.0(patch_hash=26k5shcixfgt3mqvkz7z2olknm)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
++        version: 0.73.0(patch_hash=ecat3bzliui2ri6vzqslwnv7sq)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
+       '@agentclientprotocol/codex-acp':
+         specifier: 1.6.2
+         version: 1.6.2(patch_hash=bvbb42pki4fievxllq5kgmahxa)
+@@ -936,7 +936,7 @@ importers:
+         version: 0.5.0
+       '@agentclientprotocol/claude-agent-acp':
+         specifier: 0.73.0
+-        version: 0.73.0(patch_hash=26k5shcixfgt3mqvkz7z2olknm)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
++        version: 0.73.0(patch_hash=ecat3bzliui2ri6vzqslwnv7sq)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
+       '@agentclientprotocol/codex-acp':
+         specifier: 1.6.2
+         version: 1.6.2(patch_hash=bvbb42pki4fievxllq5kgmahxa)
+@@ -9670,7 +9670,7 @@ snapshots:
+ 
+   '@adobe/css-tools@4.5.0': {}
+ 
+-  '@agentclientprotocol/claude-agent-acp@0.73.0(patch_hash=26k5shcixfgt3mqvkz7z2olknm)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))':
++  '@agentclientprotocol/claude-agent-acp@0.73.0(patch_hash=ecat3bzliui2ri6vzqslwnv7sq)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))':
      dependencies:
        '@agentclientprotocol/sdk': 1.4.0(zod@4.6.7)
-       commander: 15.0.0
+       '@anthropic-ai/claude-agent-sdk': 0.3.328(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(zod@4.6.7)

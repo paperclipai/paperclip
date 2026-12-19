@@ -9,10 +9,15 @@ import type {
   HarnessSession,
   PersistedHarnessSession,
 } from "../contracts/harness-driver.js";
-import { OpenCodeServerDriver } from "../drivers/opencode/opencode-server-driver.js";
+import { OpenCodeServerDriver, openCodeSessionNewestTurnPage } from "../drivers/opencode/opencode-server-driver.js";
 import { parseNativeRuntimeContext } from "../contracts/runtime-context.js";
-import { openCodeProxyTaskEnvelope } from "./opencode-proxy-task-envelope.js";
 import {
+  openCodeProxyCompletionContract,
+  openCodeProxyTaskEnvelope,
+  sameOpenCodeProxyCompletionContract,
+} from "./opencode-proxy-task-envelope.js";
+import {
+  openCodeProxyDelegationNotification,
   openCodeProxyItemNotification,
   openCodeProxyToolNotification,
   openCodeProxyTerminalNotification,
@@ -20,6 +25,7 @@ import {
   shouldForwardOpenCodeProxyItem,
 } from "./opencode-proxy-events.js";
 import { enqueueOpenCodeProxyInput, openCodeProxyCompletionFeedback } from "./opencode-proxy-input.js";
+import { createOpenCodeFinishDiagnosticForwarder } from "./opencode-proxy-finish-diagnostics.js";
 import { createBackpressuredFrameWriter, createOpenCodeProxyOutput } from "./opencode-proxy-output.js";
 import { createOpenCodeProxyControllerRequests } from "./opencode-proxy-controller.js";
 import {
@@ -31,7 +37,7 @@ import {
   trustedOpenCodeLaunchBinding,
   withoutAmbientOpenCodeCommand,
 } from "./opencode-proxy-command.js";
-import { OpenCodeProxyUsageLedger } from "./opencode-proxy-usage.js";
+import { OpenCodeProxyUsageLedger, openCodeProxyUpstreamUsage } from "./opencode-proxy-usage.js";
 import { parseProviderPerformanceSpans, PROVIDER_PERFORMANCE_DIAGNOSTIC } from "../contracts/provider-performance.js";
 
 type RpcMessage = {
@@ -50,6 +56,11 @@ let cwd = "";
 let activeModel = "";
 let activeTurnId: string | null = null;
 let activeRunId = process.env.PAPERCLIP_RUN_ID ?? "runnerd-run";
+// The contract the open session checks finish claims against. The launch
+// environment and the launch parameters can belong to different runs: runnerd
+// restores a saved session with its saved contract while its environment
+// already names the run being attached.
+let activeCompletionContract: ReturnType<typeof openCodeProxyCompletionContract> = undefined;
 const announcedTurnIds = new Set<string>();
 const launchBinding = trustedOpenCodeLaunchBinding(process.argv.slice(2));
 const usageLedger = new OpenCodeProxyUsageLedger();
@@ -104,6 +115,7 @@ async function open(
         JSON.parse(readFileSync(runtimeContextPath, "utf8")),
       )
     : null;
+  const finishDiagnostics = createOpenCodeFinishDiagnosticForwarder(send);
   driver = new OpenCodeServerDriver({
     model,
     permissionMode: parseOpenCodeProxyPermissionMode(
@@ -113,6 +125,9 @@ async function open(
     commandFd: launchBinding.commandFd,
     commandLifecycle: launchBinding.commandLifecycle,
     runtimeDirectory: runtimeDirectory(),
+    ...(process.env.PAPERCLIP_RUNNER_HARNESS_STATE_DIR
+      ? { harnessStateDirectory: process.env.PAPERCLIP_RUNNER_HARNESS_STATE_DIR }
+      : {}),
     environment: withoutAmbientOpenCodeCommand(process.env),
     runnerInstanceId:
       process.env.PAPERCLIP_RUNNER_INSTANCE_ID ?? "paperclip-runnerd-opencode",
@@ -125,6 +140,9 @@ async function open(
     ),
     runtimeContext,
     dynamicTools,
+    // The Runner ends the session when a provider calls a tool outside its
+    // catalog, so offer exactly that catalog. An account test's is empty.
+    addCompletionTools: !Array.isArray(params.dynamicTools),
     // Runner owns these calls until a durable result, cancellation, or lease
     // expiry. A shorter MCP deadline would leave an unknown effect pending.
     durableToolRequests: true,
@@ -137,7 +155,10 @@ async function open(
         tool: call.tool,
         arguments: call.arguments,
       }, false, call.signal),
-    onDiagnostic: (message) => process.stderr.write(`[opencode] ${message}\n`),
+    onDiagnostic: (message) => {
+      process.stderr.write(`[opencode] ${message}\n`);
+      finishDiagnostics.diagnostic(message);
+    },
     // runnerd gives this proxy its own process group. Keep `opencode serve` in
     // that same group so runnerd's TERM/KILL fallback cannot orphan it.
     isolateProcessGroup: false,
@@ -151,6 +172,11 @@ async function open(
       runId: activeRunId,
       normalizedSessionId:
         process.env.PAPERCLIP_NORMALIZED_SESSION_ID ?? threadId,
+      // runnerd keeps no snapshot of its own for this proxy, so the resumed
+      // session is read from the directory runnerd launched it with.
+      ...(process.env.PAPERCLIP_RUNNER_HARNESS_STATE_DIR
+        ? { harnessStateDirectory: process.env.PAPERCLIP_RUNNER_HARNESS_STATE_DIR }
+        : {}),
       activeTurnId: null,
       lastSourceSequence: 0,
     };
@@ -166,6 +192,8 @@ async function open(
       workingDirectory: cwd,
     });
   }
+  finishDiagnostics.bind(session.ids().driverSessionId);
+  activeCompletionContract = openCodeProxyCompletionContract(params.completionContract);
   eventPump = pumpEvents(session);
   void eventPump.catch((error) => failProxy(error));
   return threadResponse(
@@ -192,9 +220,23 @@ function announceTurnStarted(opened: HarnessSession, turnId: string): void {
 async function pumpEvents(opened: HarnessSession): Promise<void> {
   for await (const event of opened.events()) {
     const payload = record(event.payload);
-    const toolActivity = openCodeProxyToolNotification({ eventType: event.eventType,
-      threadId: opened.ids().driverSessionId, turnId: event.turnId, payload });
-    if (toolActivity) {
+    const delegationActivity = openCodeProxyDelegationNotification({
+      eventType: event.eventType,
+      threadId: opened.ids().driverSessionId,
+      turnId: event.turnId,
+      payload,
+    });
+    const toolActivity = delegationActivity
+      ? null
+      : openCodeProxyToolNotification({
+          eventType: event.eventType,
+          threadId: opened.ids().driverSessionId,
+          turnId: event.turnId,
+          payload,
+        });
+    if (delegationActivity) {
+      send(delegationActivity);
+    } else if (toolActivity) {
       send(toolActivity);
     } else if (event.eventType === "turn.started") {
       if (typeof event.turnId === "string")
@@ -210,8 +252,9 @@ async function pumpEvents(opened: HarnessSession): Promise<void> {
       // correctly trip the facade's strict turn-binding validator.
       if (
         !shouldForwardOpenCodeProxyItem({
+          eventType: event.eventType,
           turnId: event.turnId,
-          kind: payload.kind,
+          payload,
         })
       )
         continue;
@@ -225,11 +268,14 @@ async function pumpEvents(opened: HarnessSession): Promise<void> {
         }),
       );
       if (payload.kind === "usage") {
-        const usage = usageLedger.update({
-          turnId: text(event.turnId),
-          messageId: text(payload.usageMessageId),
-          usage: payload.usage,
-        });
+        const usage = {
+          ...usageLedger.update({
+            turnId: text(event.turnId),
+            messageId: text(payload.usageMessageId),
+            usage: payload.usage,
+          }),
+          ...openCodeProxyUpstreamUsage(payload.usage),
+        };
         send({
           method: "thread/tokenUsage/updated",
           params: {
@@ -354,10 +400,16 @@ async function handle(message: RpcMessage): Promise<void> {
         const runId = params.paperclipRunId;
         if (typeof runId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(runId))
           throw new Error("Invalid Paperclip run identity");
-        if (runId !== activeRunId) {
+        // Runnerd sends the attached run's contract with its run identity;
+        // the launch parameters may still name an earlier run's contract,
+        // even when the launch environment already names this run.
+        const contract = openCodeProxyCompletionContract(params.paperclipCompletionContract);
+        if (runId !== activeRunId
+          || (contract !== undefined && !sameOpenCodeProxyCompletionContract(contract, activeCompletionContract))) {
           if (!session.attachRun) throw new Error("OpenCode run attachment unavailable");
-          await session.attachRun({ runId });
+          await session.attachRun({ runId, ...(contract ? { completionContract: contract } : {}) });
           activeRunId = runId;
+          if (contract !== undefined) activeCompletionContract = contract;
         }
       }
       const inputItems = Array.isArray(params.input)
@@ -402,11 +454,18 @@ async function handle(message: RpcMessage): Promise<void> {
         thread: {
           id: session.ids().driverSessionId,
           cwd,
+          status: { type: activeTurnId ? "active" : "idle" },
           turns: activeTurnId
             ? [{ id: activeTurnId, status: "inProgress" }]
             : [],
         },
       };
+      break;
+    case "thread/turns/list":
+      // runnerd asks only after a resume, to prove that a turn start whose
+      // outcome a timeout or a process loss hid never reached OpenCode.
+      if (!session) throw new Error("OpenCode thread is not open");
+      result = await openCodeSessionNewestTurnPage(session);
       break;
     default:
       throw new Error(`Unsupported OpenCode proxy method ${message.method}`);

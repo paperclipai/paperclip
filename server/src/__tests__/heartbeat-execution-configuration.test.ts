@@ -1,6 +1,8 @@
 import { enableRunFailureReporting } from "./helpers/run-failure-reporting.js";
 import { createHash, randomUUID } from "node:crypto";
 import { trace } from "@opentelemetry/api";
+import { recordS3Failure } from "../storage/s3-failure.js";
+import { promises as fs } from "node:fs";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { access, chmod, mkdir, readdir, readFile, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -12,12 +14,16 @@ import { companySkillService } from "../services/company-skills.js";
 import { withSkillVersionCacheLock } from "../services/skill-version-cache.js";
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
 import { HttpError } from "../errors.js";
+import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
+import { getRunStartupStage } from "../services/run-startup-stage.js";
 import { bindHeartbeatRunnerHomeMode, prepareHeartbeatExecutionConfiguration, type HeartbeatExecutionConfigurationInput } from "../services/heartbeat/execution-configuration.js";
 import { buildEffectiveRunSessionConfigMetadata, resolveTaskSessionConfigFreshness } from "../services/heartbeat/workspaces.js";
 import { aiConnectionBindingSchema, type Environment } from "@paperclipai/shared";
 import { secretService } from "../services/secrets.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import * as aiRuntime from "../services/ai-connection-runtime.js";
 import * as connectorRuntime from "../services/connector-runtime.js";
@@ -25,7 +31,7 @@ import * as assignedMcp from "../services/native-runtime/assigned-mcp-tools.js";
 import * as sentry from "../sentry.js";
 import { waitForPendingRunFailureReports } from "../services/run-failure-report.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
-import { selectHeartbeatEnvironment, type HeartbeatEnvironmentSelectionInput } from "../services/heartbeat/environment-selection.js";
+import { selectHeartbeatEnvironment, resolveSshAuthenticationBeforeRouting, type HeartbeatEnvironmentSelectionInput } from "../services/heartbeat/environment-selection.js";
 import { environmentService } from "../services/environments.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { buildExecutionWorkspaceAdapterConfig } from "../services/execution-workspace-policy.js";
@@ -40,6 +46,21 @@ function deferred<T>() {
 
 const skillFailures = vi.hoisted(() => new Map<string, string>());
 const skillWaits = vi.hoisted(() => new Map<string, () => Promise<void>>());
+
+describe("SSH authentication before account routing", () => {
+  it.each([
+    { agentDefaultEnvironmentId: "agent", lowTrustIssueEnvironmentId: null, executionMode: "any", expectedId: "agent", expected: "host" },
+    { agentDefaultEnvironmentId: null, lowTrustIssueEnvironmentId: null, executionMode: "any", expectedId: "instance", expected: "host" },
+    { agentDefaultEnvironmentId: "agent", lowTrustIssueEnvironmentId: "sandbox", executionMode: "any", expectedId: "sandbox", expected: null },
+    { agentDefaultEnvironmentId: "agent", lowTrustIssueEnvironmentId: null, executionMode: "kubernetes", expectedId: null, expected: null },
+  ] as const)("honors environment precedence and forced execution policy: %j", async value => {
+    const get = vi.fn(async () => ({ defaultEnvironmentId: "instance", general: { executionMode: value.executionMode } }));
+    const getById = vi.fn(async (id: string) => ({ id, driver: id === "sandbox" ? "sandbox" : "ssh", config: {} } as Environment));
+    expect(await resolveSshAuthenticationBeforeRouting({ ...value, instanceSettings: { get }, environmentsSvc: { getById } })).toBe(value.expected);
+    if (value.expectedId) expect(getById).toHaveBeenCalledExactlyOnceWith(value.expectedId);
+    else expect(getById).not.toHaveBeenCalled();
+  });
+});
 
 describe("Runner home mode during recovery preparation", () => {
   const fingerprint = (effectiveAdapterConfig: Record<string, unknown>) => buildEffectiveRunSessionConfigMetadata({
@@ -153,7 +174,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     await db?.$client.end({ timeout: 0 });
     await temporary?.cleanup();
     if (oldHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = oldHome;
-    if (home) await rm(home, { recursive: true, force: true });
+    if (home) await removeRuntimeAssetTree(home);
   });
 
   async function seed(managed = false) {
@@ -187,6 +208,30 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     expect(finished).toBeDefined();
     return { finished, input: captured.get(run!.id) };
   }
+
+  it("ends a direct adapter's startup stage when the adapter takes over", async () => {
+    const f = await seed();
+    const stagesByRun = new Map<unknown, unknown[]>();
+    const unsubscribe = subscribeCompanyLiveEvents(f.companyId, event => {
+      if (event.type !== "heartbeat.run.startup_stage") return;
+      stagesByRun.set(event.payload.runId, [...stagesByRun.get(event.payload.runId) ?? [], event.payload.stage]);
+    });
+    let duringExecution: ReturnType<typeof getRunStartupStage> | undefined;
+    inspect.set(f.agentId, async input => { duringExecution = getRunStartupStage(input.runId); });
+    try {
+      await execute(f);
+    } finally {
+      unsubscribe();
+      inspect.delete(f.agentId);
+    }
+    // The adapter reports its own progress, so no startup stage covers its work.
+    expect(duringExecution).toEqual({ stage: null, sessionResumed: false });
+    // Each run (the wake and any follow-up it starts) moves forward once.
+    expect(stagesByRun.size).toBeGreaterThan(0);
+    for (const stages of stagesByRun.values()) {
+      expect(stages).toEqual(["getting_ready", "starting_environment", "preparing_workspace", null]);
+    }
+  });
 
   it.each([
     { saved: "isolated", managed: true, failure: "saved managed login required" },
@@ -333,7 +378,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     }
   });
 
-  async function configuration(f: Awaited<ReturnType<typeof seed>>, config: Record<string, unknown>, snapshot: Record<string, unknown> = {}, type = "paperclip_runner", explicitTaskDirectory = false, requestedExecutionWorkspaceMode: HeartbeatExecutionConfigurationInput["policy"]["requestedExecutionWorkspaceMode"] = "shared_workspace", selectedEnvironmentForConfig: HeartbeatExecutionConfigurationInput["environment"]["selectedEnvironmentForConfig"] = null, pinnedSkillTest?: HeartbeatExecutionConfigurationInput["task"]["pinnedSkillTest"]) {
+  async function configuration(f: Awaited<ReturnType<typeof seed>>, config: Record<string, unknown>, snapshot: Record<string, unknown> = {}, type = "paperclip_runner", explicitTaskDirectory = false, requestedExecutionWorkspaceMode: HeartbeatExecutionConfigurationInput["policy"]["requestedExecutionWorkspaceMode"] = "shared_workspace", selectedEnvironmentForConfig: HeartbeatExecutionConfigurationInput["environment"]["selectedEnvironmentForConfig"] = null, pinnedSkillTest?: HeartbeatExecutionConfigurationInput["task"]["pinnedSkillTest"], adoptingLiveRunner = false, aiBinding?: HeartbeatExecutionConfigurationInput["config"]["aiBinding"]) {
     const [agent] = await db.update(agents).set({ adapterType: type, adapterConfig: config }).where(eq(agents.id, f.agentId)).returning();
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, scopeKind: "issue", status: "running", contextSnapshot: snapshot }).returning();
     const resolvedInstanceSettings = await instanceSettingsService(db).get();
@@ -341,17 +386,100 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     const environment = selectedEnvironmentForConfig ?? await environmentService(db).ensureLocalEnvironment();
     return { run, appendRunEvent, prepare: () => prepareHeartbeatExecutionConfiguration(db, {
       run, agent,
-      task: { issueId: f.issueId, context: { ...snapshot, issueId: f.issueId }, responsibleUserId: null, pinnedSkillTest,
+      task: { issueId: f.issueId, context: { ...snapshot, issueId: f.issueId }, responsibleUserId: null, pinnedSkillTest, adoptingLiveRunner,
         acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null,
         taskProjectContext: null, routineEnvContext: { routineId: null, env: null, responsibleUserId: null } },
-      config: { sourceWorkspaceConfig: config, aiBinding: undefined },
+      config: { sourceWorkspaceConfig: config, aiBinding },
       policy: { trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} }, useIsolatedTaskDirectory: false, explicitTaskDirectory, requestedExecutionWorkspaceMode },
       environment: { selectedEnvironmentId: environment.id, selectedEnvironmentForConfig: environment,
-        resolvedInstanceSettings, persistedNativeExecutionInput: null },
+        resolvedInstanceSettings, persistedNativeExecutionInput: adoptingLiveRunner
+          // Preparation reads only whether the admitted input carries its runtime context.
+          ? { schema: "paperclip.native-execution-input.v7", runtimeContext: {} } as unknown as HeartbeatExecutionConfigurationInput["environment"]["persistedNativeExecutionInput"]
+          : null },
       services: { secretsSvc: secretService(db), companySkills: companySkillService(db), appendRunEvent, finalizeAiConnectionBusyDeferral: vi.fn() },
       onFailureSecretsResolved: () => {}, onManagedAiRuntimeAcquired: () => {}, onIdentityRedactorPrepared: () => {},
     }) };
   }
+
+  it("stops the run when instructions are saved on the host outside managed storage", async () => {
+    const f = await seed();
+    const outsideDir = await mkdtemp(path.join(tmpdir(), "paperclip-ext-instr-"));
+    const outside = path.join(outsideDir, "AGENTS.md");
+    await writeFile(outside, "host-only instructions the sandbox cannot load");
+    const restore = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
+    try {
+      const opening = await configuration(f, { model: "m", instructionsBundleMode: "external",
+        instructionsRootPath: outsideDir, instructionsEntryFile: "AGENTS.md", instructionsFilePath: outside }, {}, "codex_local");
+      await expect(opening.prepare()).rejects.toMatchObject({ name: "ConfigurationIncompleteFailure",
+        resultJson: { code: "INSTRUCTIONS_OUTSIDE_MANAGED_STORAGE" } });
+      expect(opening.appendRunEvent).not.toHaveBeenCalled();
+    } finally { restore(); await rm(outsideDir, { recursive: true, force: true }); }
+  });
+
+  it.each([true, false])("passes on a saved working folder outside managed storage only when the managed sandbox is not required (required=%s)", async required => {
+    const f = await seed();
+    const outside = await mkdtemp(path.join(tmpdir(), "paperclip-saved-folder-"));
+    const restore = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: required }) });
+    try {
+      const prepared = await (await configuration(f, { model: "m", cwd: outside }, {}, "codex_local")).prepare();
+      const configs = [prepared.mergedConfig, prepared.resolvedConfig, prepared.runtimeConfig];
+      expect(configs.map((config) => config?.cwd)).toEqual(configs.map(() => required ? undefined : outside));
+    } finally { restore(); await rm(outside, { recursive: true, force: true }); }
+  });
+
+  it("carries on with a warning when an outside instructions path has nothing to load", async () => {
+    const f = await seed();
+    const outsideDir = await mkdtemp(path.join(tmpdir(), "paperclip-ext-instr-"));
+    const restore = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
+    try {
+      const opening = await configuration(f, { model: "m", instructionsBundleMode: "external",
+        instructionsFilePath: path.join(outsideDir, "missing.md") }, {}, "codex_local");
+      await opening.prepare().catch(() => {});
+      expect(opening.appendRunEvent).toHaveBeenCalledWith(opening.run, expect.objectContaining({
+        level: "warn", message: expect.stringContaining("did not load them"),
+        payload: { code: "INSTRUCTIONS_OUTSIDE_MANAGED_STORAGE" } }));
+    } finally { restore(); await rm(outsideDir, { recursive: true, force: true }); }
+  });
+
+  it.each([undefined, true, false])("defaults existing SSH environments to remote authentication and honors the saved choice (saved=%s)", async useHostAuth => {
+    const f = await seed(true);
+    const environment = { ...await environmentService(db).ensureLocalEnvironment(), driver: "ssh", config: { ...(useHostAuth !== undefined ? { useHostAuth } : {}), host: "fixture.invalid", username: "fixture", remoteWorkspacePath: "/workspace" } } as Environment;
+    const binding = aiConnectionBindingSchema.parse((await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!.runtimeConfig!.aiConnection);
+    const prepare = vi.spyOn(aiRuntime, "prepareManagedAiRuntime").mockRejectedValue(new Error("fixture managed account reached"));
+    const opening = await configuration(f, { provider: "codex" }, {}, "paperclip_runner", false, "shared_workspace", environment, undefined, false, binding);
+    if (useHostAuth !== false) {
+      const result = await opening.prepare();
+      expect(result.prepared).toBe(true);
+      if (!result.prepared) throw new Error("SSH configuration failed");
+      expect(result.runtimeConfig.homeMode).toBe("preconfigured");
+      expect(prepare).not.toHaveBeenCalled();
+    } else {
+      await expect(opening.prepare()).rejects.toThrow("fixture managed account reached");
+      expect(prepare).toHaveBeenCalledOnce();
+    }
+  });
+
+  it.each([
+    { provider: "opencode", model: "openai/gpt-5" },
+    { provider: "acpx", acpxAgent: "copilot", model: "gpt-5.6-luna" },
+    { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6", acpxPermissionMode: "approve-reads" },
+  ])("keeps native SSH provider home support during preparation: $provider $acpxAgent", async config => {
+    const f = await seed();
+    const environment = { ...await environmentService(db).ensureLocalEnvironment(), driver: "ssh", config: {
+      host: "fixture.invalid", username: "fixture", remoteWorkspacePath: "/workspace",
+    } } as Environment;
+    const opening = await configuration(f, config, {}, "paperclip_runner", false, "shared_workspace", environment);
+    const result = await opening.prepare();
+    if (!result.prepared) throw new Error("SSH preparation failed");
+    expect(result.runtimeConfig.homeMode).toBe("isolated");
+  });
+
+  it("requires an agent AI account for a new SSH environment when remote authentication is off", async () => {
+    const f = await seed();
+    const environment = { ...await environmentService(db).ensureLocalEnvironment(), driver: "ssh", config: { useHostAuth: false } } as Environment;
+    const opening = await configuration(f, { provider: "codex" }, {}, "paperclip_runner", false, "shared_workspace", environment);
+    await expect(opening.prepare()).rejects.toMatchObject({ resultJson: { configurationIncomplete: { reason: "ssh_ai_connection_required" } } });
+  });
 
   it("delivers the Studio pin instead of ordinary assignments and recovers that exact native selection", async () => {
     const f = await seed(), skills = companySkillService(db);
@@ -622,9 +750,9 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     expect(prepared.mergedConfig.workspaceStrategy).toEqual({ type: "project_primary" });
   });
 
-  it.each(["fresh", "saved empty"])("prepares a %s native skill selection while another run holds the company cache lock", async kind => {
+  it.each(["fresh", "saved empty", "selected"])("prepares a %s native skill selection while another run holds the company cache lock", async kind => {
     const f = await seed();
-    const selected = kind === "saved empty" ? await companySkillService(db).createLocalSkill(f.companyId, { name: "Later assignment" }) : null;
+    const selected = kind === "fresh" ? null : await companySkillService(db).createLocalSkill(f.companyId, { name: "Test assignment" });
     const input = await configuration(f, selected ? { paperclipSkillSync: { desiredSkills: [selected.key] } } : {},
       kind === "saved empty" ? { skillVersions: {}, skillSelectionSnapshot: true } : {});
     let release!: () => void;
@@ -633,17 +761,16 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     const barrier = new Promise<void>(resolve => { release = resolve; });
     const holder = withSkillVersionCacheLock(db, f.companyId, async () => { acquired(); await barrier; });
     await ready;
-    const started = performance.now();
     const pending = input.prepare();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const result = await Promise.race([pending, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 2000); })]);
-      expect(result, "An empty native selection must not queue behind skill hydration").not.toBeNull();
-      console.info("Empty-skill preparation under a held cache lock", { kind, elapsedMs: performance.now() - started });
-      expect(result?.prepared).toBe(true);
-      if (result?.prepared) expect(result.runtimeSkillEntries).toEqual([]);
+      if (!result?.prepared) throw new Error("Native preparation did not finish while the cache was locked");
+      const expected = kind === "selected" && selected ? { [selected.key]: selected.currentVersionId } : {};
+      expect(result.runtimeSkillEntries.map(entry => entry.key)).toEqual(Object.keys(expected));
       const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.run.id));
-      expect(saved.contextSnapshot).toMatchObject({ skillVersions: {}, skillSelectionSnapshot: true });
+      expect(saved.contextSnapshot?.skillVersions).toEqual(expected);
+      expect(saved.contextSnapshot?.skillSelectionSnapshot).toBe(true);
     } finally {
       if (timer) clearTimeout(timer);
       release();
@@ -652,10 +779,10 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     }
   });
 
-  it.each(["selected native", "legacy operational"])("retains the cache exclusion for %s skills", async kind => {
+  it("retains the cache exclusion for legacy operational skills", async () => {
     const f = await seed();
-    const selected = await companySkillService(db).createLocalSkill(f.companyId, { name: "Selected lock control" });
-    const input = await configuration(f, { paperclipSkillSync: { desiredSkills: kind === "selected native" ? [selected.key] : [] } }, {}, kind === "selected native" ? "paperclip_runner" : "codex_local");
+    await companySkillService(db).syncBundledSkills(f.companyId);
+    const input = await configuration(f, { paperclipSkillSync: { desiredSkills: [] } }, {}, "codex_local");
     let release!: () => void;
     let acquired!: () => void;
     const ready = new Promise<void>(resolve => { acquired = resolve; });
@@ -670,7 +797,59 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     } finally { release(); await holder; }
     const result = await pending;
     expect(result.prepared).toBe(true);
-    if (result.prepared) expect(result.runtimeSkillEntries.some(entry => entry.key === (kind === "selected native" ? selected.key : "paperclipai/paperclip/paperclip"))).toBe(true);
+    if (result.prepared) expect(result.runtimeSkillEntries.some(entry => entry.key === "paperclipai/paperclip/paperclip")).toBe(true);
+  });
+
+  it("reconnects to a live remote Runner with its admitted skills without re-downloading them or waiting on the cache", async () => {
+    const f = await seed(), skills = companySkillService(db);
+    const selected = await skills.createLocalSkill(f.companyId, { name: "Admitted skill", markdown: "# Admitted\nOriginal bytes.\n" });
+    const config = { provider: "codex", model: "gpt-6.1-sol", homeMode: "isolated", paperclipSkillSync: { desiredSkills: [selected.key] } };
+    const admitted = await configuration(f, config);
+    const first = await admitted.prepare();
+    if (!first.prepared) throw new Error("Admission did not finish");
+    const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, admitted.run.id));
+    const versionId = (saved.contextSnapshot!.skillVersions as Record<string, string>)[selected.key]!;
+    expect(versionId).toBeTruthy();
+    // A newly deployed server starts with an empty skill cache.
+    const cached = first.runtimeSkillEntries[0]!.source;
+    await removeRuntimeAssetTree(cached);
+    const fingerprint = (entries: typeof first.runtimeSkillEntries) => buildEffectiveRunSessionConfigMetadata({
+      adapterType: "paperclip_runner", effectiveAdapterConfig: {}, agentRuntimeConfig: {}, issueOverrides: null,
+      workspaceConfig: {}, environment: null, environmentEnv: null, projectEnv: null, routineEnv: null, runtimeSkills: entries,
+    }).then(metadata => metadata.fingerprint);
+
+    let release!: () => void;
+    let acquired!: () => void;
+    const ready = new Promise<void>(resolve => { acquired = resolve; });
+    const barrier = new Promise<void>(resolve => { release = resolve; });
+    const holder = withSkillVersionCacheLock(db, f.companyId, async () => { acquired(); await barrier; });
+    await ready;
+    const adopting = await configuration(f, config, saved.contextSnapshot!, "paperclip_runner", false, "shared_workspace", null, undefined, true);
+    const normal = await configuration(f, config, saved.contextSnapshot!, "paperclip_runner");
+    const adoptingPending = adopting.prepare();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([adoptingPending, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 5000); })]);
+      expect(result, "A live Runner reattach must not queue behind skill downloads").not.toBeNull();
+      if (!result?.prepared) throw new Error("Reattach preparation did not finish");
+      expect(result.runtimeSkillEntries).toEqual([expect.objectContaining({ key: selected.key, versionId, sourceStatus: "available",
+        runtimeName: first.runtimeSkillEntries[0]!.runtimeName })]);
+      expect(await fingerprint(result.runtimeSkillEntries)).toBe(await fingerprint(first.runtimeSkillEntries));
+      expect(await access(cached).then(() => true, () => false)).toBe(false);
+      expect(adopting.appendRunEvent).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+        payload: { skillPreparation: "reused_admitted", skills: 1 } }));
+    } finally {
+      if (timer) clearTimeout(timer);
+      release();
+      await holder;
+      await adoptingPending.catch(() => undefined);
+    }
+    const restored = await normal.prepare();
+    if (!restored.prepared) throw new Error("Normal preparation did not finish");
+    expect(await readFile(path.join(restored.runtimeSkillEntries[0]!.source, "SKILL.md"), "utf8")).toContain("Original bytes.");
+    expect(await fingerprint(restored.runtimeSkillEntries)).toBe(await fingerprint(first.runtimeSkillEntries));
+    expect(normal.appendRunEvent).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      payload: expect.objectContaining({ skillPreparation: "reused_admitted" }) }));
   });
 
   it("applies project environment and issue overrides and replaces caller-supplied runtime fields", async () => {
@@ -714,6 +893,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
         "configuration_mentions", "configuration_github_identity", "configuration_secrets", "configuration_ai_runtime",
         "configuration_skills", "configuration_connector_assignments", "configuration_connector_skills",
         "configuration_connector_delivery", "configuration_connection_instructions", "configuration_agent_identity",
+        "configuration_mcp_skills", "configuration_mcp_app_context",
       ].map(step => `heartbeat.prepare.${step}`).sort());
       for (const span of steps) {
         expect(span.status).toEqual({ code: 0 });
@@ -813,7 +993,42 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     expect(finished.error).toContain("referenced skill is unavailable");
     expect(input).toBeUndefined();
   });
-});
 
+  it.each(["configuration", "storage"])("keeps %s skill preparation failures actionable and prepares the same version after repair", async kind => {
+    const f = await seed(true);
+    const skill = await companySkillService(db).createLocalSkill(f.companyId, { name: "Referenced workflow", markdown: "# Workflow\nSaved instructions.\n" });
+    await db.update(issues).set({ description: `Use [workflow](skill://${skill.id}).` }).where(eq(issues.id, f.issueId));
+    const copy = fs.copyFile.bind(fs);
+    const error = Object.assign(new Error(`Fixture version copy failed: ${f.credential}`), {
+      name: kind === "storage" ? "ServiceUnavailable" : "AccessDenied", $metadata: { httpStatusCode: kind === "storage" ? 503 : 403 } });
+    recordS3Failure(error, "get_object");
+    const failure = vi.spyOn(fs, "copyFile").mockImplementation(async (...args) => {
+      if (String(args[1]).includes(`.${skill.currentVersionId}-`)) throw error;
+      return copy(...args);
+    });
+    const { finished, input } = await execute(f);
+    failure.mockRestore();
+    if (kind === "storage") {
+      expect(finished).toMatchObject({ status: "failed", errorCode: "storage_unavailable" });
+      const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agentId));
+      expect(runs).toContainEqual(expect.objectContaining({ status: "scheduled_retry", scheduledRetryReason: "storage_unavailable_wait" }));
+    } else {
+      expect(finished).toMatchObject({ status: "failed", errorCode: "configuration_incomplete", resultJson: {
+        configurationIncomplete: { reason: "skill_unavailable", skillKey: skill.key,
+          skillVersionId: skill.currentVersionId, detail: expect.stringContaining("Fixture version copy failed") },
+      } });
+      expect(finished.error).toContain("Fixture version copy failed");
+    }
+    expect(JSON.stringify({ error: finished.error, resultJson: finished.resultJson })).not.toContain(f.credential);
+    expect(finished.contextSnapshot?.skillVersions).toMatchObject({ [skill.key]: skill.currentVersionId });
+    expect(input).toBeUndefined();
+    const retry = await configuration(f, { provider: "codex", homeMode: "isolated" }, finished.contextSnapshot!);
+    const repaired = await retry.prepare();
+    expect(repaired.prepared).toBe(true);
+    if (!repaired.prepared) throw new Error("Skill repair did not finish");
+    expect(repaired.runtimeSkillEntries).toContainEqual(expect.objectContaining({ key: skill.key,
+      versionId: skill.currentVersionId, sourceStatus: "available" }));
+  });
+});
 
 enableRunFailureReporting();

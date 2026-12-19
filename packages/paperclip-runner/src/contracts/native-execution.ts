@@ -4,8 +4,9 @@ import { resolveGrokEffort } from "../drivers/acpx/grok-effort.js";
 import { resolveClaudeEffort } from "../drivers/acpx/claude-effort.js";
 import type { DotBindingSnapshot, MuseBindingSnapshot, ExternalBotProviderKind } from "./external-provider.js";
 import { QUALIFIED_ACPX_VERSION, QUALIFIED_ACPX_PROFILE_DATA } from "../drivers/acpx/generated-profiles.js";
-import { isSupportedAcpxProfileVersion, type AcpxProfileVersion } from "../drivers/acpx/profile-compatibility.js";
+import { isDecodableAcpxVersion, isSupportedAcpxProfileVersion, type AcpxProfileVersion } from "../drivers/acpx/profile-compatibility.js";
 import { isProviderMode } from "./provider-mode.js";
+import { GENERATED_ANTIGRAVITY_SWARM_PROVIDER_MODE, GENERATED_ANTIGRAVITY_SWARM_REQUEST_MAX_CHARS } from "../drivers/acpx/generated-sidecar-contract.js";
 import { createHash } from "node:crypto";
 import type { PrpStructuredRunResult, PrpTerminalState } from "../protocol/replay-contract.js";
 import { explicitTaskSkillNames, parseNativeRuntimeContext, type NativeRuntimeContextSnapshot } from "./runtime-context.js";
@@ -25,6 +26,10 @@ export const NATIVE_MODEL_ENVELOPE_SCHEMA_V1 = "paperclip.native-model-envelope.
 export const NATIVE_MODEL_ENVELOPE_SCHEMA_V2 = "paperclip.native-model-envelope.v2" as const;
 export const NATIVE_MODEL_ENVELOPE_SCHEMA = "paperclip.native-model-envelope.v3" as const;
 export const NATIVE_SESSION_IDLE_TIMEOUT_MAX_MS = 86_400_000;
+/** Antigravity's native swarm provider mode; its request travels in `provider.swarmRequest` (protocol/provider-schemas/acpx-sidecar.schema.json). */
+export const ANTIGRAVITY_SWARM_PROVIDER_MODE = GENERATED_ANTIGRAVITY_SWARM_PROVIDER_MODE;
+/** The longest /swarm request the swarm route sends (the server refuses longer ones up front). */
+export const NATIVE_SWARM_REQUEST_MAX_CHARS = GENERATED_ANTIGRAVITY_SWARM_REQUEST_MAX_CHARS;
 
 export type NativeExecutionMode = "default" | "plan";
 
@@ -51,7 +56,8 @@ export interface NativeInteractionResponseEnvelope {
     | "ask_user_questions"
     | "request_confirmation"
     | "request_checkbox_confirmation"
-    | "request_item_verdicts";
+    | "request_item_verdicts"
+    | "request_decision_view";
   response: Record<string, unknown>;
 }
 
@@ -147,6 +153,7 @@ export type NativeProviderConfig =
       model: string;
       permissionMode?: NativeAcpxPermissionMode;
       mode?: string;
+      swarmRequest?: string;
       piThinkingLevel?: "off" | "low" | "high" | "max";
       /** Present only in persisted v1-v3 inputs. */
       permissionPolicy?: "interactive";
@@ -163,6 +170,8 @@ export type NativeProviderConfigV4 =
       model: string;
       permissionMode: NativeAcpxPermissionMode;
       mode?: string;
+      /** The signed-in user's recorded /swarm request, verbatim; present only for Antigravity's swarm mode. */
+      swarmRequest?: string;
       piThinkingLevel?: "off" | "low" | "high" | "max";
       profile: NativeAcpxProfileSnapshot;
     };
@@ -231,6 +240,8 @@ export interface NativeExecutionInputV4 extends Omit<NativeExecutionInputV3, "sc
   provider: NativeProviderConfigV4;
   /** Used only after the runtime proves provider-session recovery succeeded. */
   continuationPrompt?: string | null;
+  /** A wake that needs the full model envelope but can omit previously delivered history. */
+  resumedTaskPrompt?: string;
   /** Restored only when starting a fresh provider session, never on a resume. */
   initialCommunicationGuidance?: string | null;
 }
@@ -314,6 +325,11 @@ export interface NativeModelEnvelopeV2 {
 export interface NativeModelEnvelopeV3 extends Omit<NativeModelEnvelopeV2, "schema" | "task" | "completionContract"> {
   requestedSkills: string[];
   constraints?: string[];
+  /**
+   * The user's recorded /swarm request, carried apart from `task.prompt` (which
+   * holds rendered wake and task context). The swarm route sends only this.
+   */
+  swarmRequest?: string;
   schema: typeof NATIVE_MODEL_ENVELOPE_SCHEMA;
   task: Pick<NativeExecutionInputV2["task"], "identifier" | "title" | "prompt" | "workMode">;
   completionContract: Omit<StrictCompletionContractInput, "criteria"> & {
@@ -450,7 +466,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     "credentialBindings",
     ...(isV2 ? ["executionMode", "planningContext"] : []),
     ...(isV3 ? ["runtimeContext"] : []),
-    ...(isV4 ? ["continuationPrompt", "initialCommunicationGuidance"] : []),
+    ...(isV4 ? ["continuationPrompt", "resumedTaskPrompt", "initialCommunicationGuidance"] : []),
     ...(isV5 ? ["completionSources"] : []),
     ...(isV7 ? ["homeMode"] : []),
   ], "input");
@@ -590,7 +606,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
       : provider.kind === "aws_agentcore"
         ? ["kind", "model", "agentCoreProfile", "maxEstimatedSessionCostUsd", "invocationLimits"]
       : provider.kind === "acpx"
-        ? ["kind", "agent", "model", isV4 ? "permissionMode" : "permissionPolicy", "profile", "piThinkingLevel", ...(isV4 ? ["mode"] : []), ...(isV9 ? ["claudeEffort"] : []), ...(isV10 ? ["grokEffort", "grokDisableWebSearch"] : [])]
+        ? ["kind", "agent", "model", isV4 ? "permissionMode" : "permissionPolicy", "profile", "piThinkingLevel", ...(isV4 ? ["mode", "swarmRequest"] : []), ...(isV9 ? ["claudeEffort"] : []), ...(isV10 ? ["grokEffort", "grokDisableWebSearch"] : [])]
       : provider.kind === "codex" && isV4
         ? ["kind", "model", "approvalPolicy", ...(isV5 ? ["reasoningEffort", "webSearch"] : [])]
         : provider.kind === "opencode" && isV4
@@ -722,6 +738,14 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     if (provider.mode !== undefined && !isProviderMode(provider.mode)) {
       throw new NativeExecutionInputError("input.provider.mode must be a bounded nonempty provider mode identifier");
     }
+    const swarmMode = provider.agent === "antigravity" && provider.mode === ANTIGRAVITY_SWARM_PROVIDER_MODE;
+    if (swarmMode !== (provider.swarmRequest !== undefined)) {
+      throw new NativeExecutionInputError("input.provider.swarmRequest is required for, and only for, the Antigravity swarm mode");
+    }
+    if (provider.swarmRequest !== undefined && (typeof provider.swarmRequest !== "string" || provider.swarmRequest.trim().length === 0
+      || provider.swarmRequest.length > NATIVE_SWARM_REQUEST_MAX_CHARS)) {
+      throw new NativeExecutionInputError(`input.provider.swarmRequest must be non-empty text of at most ${NATIVE_SWARM_REQUEST_MAX_CHARS} characters`);
+    }
     if (providerModel === null) {
       throw new NativeExecutionInputError("input.provider.model is required for acpx");
     }
@@ -754,7 +778,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     if (
       profile.driverKind !== "acpx_runtime"
       || profile.protocolVersion !== 1
-      || profile.acpxVersion !== QUALIFIED_ACPX_VERSION
+      || !isDecodableAcpxVersion(profile.acpxVersion)
       || profile.agent !== provider.agent
       || !isSupportedAcpxProfileVersion(provider.agent, profile.agentProfileVersion)
     ) {
@@ -776,6 +800,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
         ? { permissionMode: provider.permissionMode as NativeAcpxPermissionMode }
         : { permissionPolicy: "interactive" as const }),
       ...(provider.mode === undefined ? {} : { mode: provider.mode as string }),
+      ...(provider.swarmRequest === undefined ? {} : { swarmRequest: provider.swarmRequest as string }),
       ...(claudeEffort === undefined ? {} : { claudeEffort }),
       ...(grokEffort === undefined ? {} : { grokEffort }),
       ...(grokDisableWebSearch === undefined ? {} : { grokDisableWebSearch }),
@@ -848,6 +873,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
       "request_confirmation",
       "request_checkbox_confirmation",
       "request_item_verdicts",
+      "request_decision_view",
     ].includes(String(response.kind))) {
       throw new NativeExecutionInputError(`input.interactionResponses[${index}].kind is unsupported`);
     }
@@ -933,6 +959,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
   const withPermissions = {
     ...withRuntimeContext,
     ...(input.continuationPrompt !== undefined ? { continuationPrompt: nullableText(input.continuationPrompt, "input.continuationPrompt") } : {}),
+    ...(input.resumedTaskPrompt !== undefined ? { resumedTaskPrompt: text(input.resumedTaskPrompt, "input.resumedTaskPrompt") } : {}),
     ...(input.initialCommunicationGuidance !== undefined ? { initialCommunicationGuidance: nullableText(input.initialCommunicationGuidance, "input.initialCommunicationGuidance") } : {}),
     provider: parsedProvider as NativeProviderConfigV4,
   };
@@ -1002,6 +1029,12 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       },
     };
   }
+  // Source references are bound to task.prompt. Keep that text and its
+  // references together if an input supplies both forms.
+  const taskPrompt = options?.resumedSession && "resumedTaskPrompt" in input &&
+    !("completionSources" in input && input.completionSources)
+    ? input.resumedTaskPrompt ?? input.task.prompt
+    : input.task.prompt;
   if (input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V1) {
     return {
       schema: NATIVE_MODEL_ENVELOPE_SCHEMA_V1,
@@ -1027,9 +1060,11 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
         title: input.task.title,
         prompt: !options?.resumedSession && input.initialCommunicationGuidance
           ? `${input.initialCommunicationGuidance}\n\n${input.task.prompt}`
-          : input.task.prompt,
+          : taskPrompt,
         workMode: input.task.workMode,
       },
+      ...(input.provider.kind === "acpx" && "swarmRequest" in input.provider && input.provider.swarmRequest !== undefined
+        ? { swarmRequest: input.provider.swarmRequest } : {}),
       executionMode: input.executionMode,
       planningContext: structuredClone(input.planningContext),
       workspace: input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V6 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V8 || input.provider.kind === "cursor_cloud" || input.provider.kind === "claude_managed" || input.provider.kind === "aws_agentcore" ? null : { cwd: input.workspace.cwd },
@@ -1051,7 +1086,7 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       ...structuredClone(input.task),
       prompt: !options?.resumedSession && "initialCommunicationGuidance" in input && input.initialCommunicationGuidance
         ? `${input.initialCommunicationGuidance}\n\n${input.task.prompt}`
-        : input.task.prompt,
+        : taskPrompt,
     },
     executionMode: input.executionMode,
     planningContext: structuredClone(input.planningContext),

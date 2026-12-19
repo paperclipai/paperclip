@@ -44,6 +44,7 @@ import {
   readExecutionWorkspaceConfig,
   readMetadataReopenPendingConsumptionSince,
 } from "../services/execution-workspaces.ts";
+import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
 import { issueService } from "../services/issues.ts";
 import { workProductService } from "../services/work-products.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
@@ -606,7 +607,7 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
       expect(scan.mock.calls.filter(([input]) => input.operation === "execution_workspaces.close_readiness_status"))
         .toHaveLength(3);
       expect(select.mock.calls.filter(([fields]) => fields && "completedAt" in fields && "cancelledAt" in fields))
-        .toHaveLength(4);
+        .toHaveLength(1);
     } finally {
       scan.mockRestore();
       select.mockRestore();
@@ -673,6 +674,50 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     expect(await service.sweepTerminalWorkspaces(2)).toMatchObject({ checked: 1, archived: 1 });
     expect(service.hasTerminalWorkspaceSweepContinuation()).toBe(false);
     expect(await service.nextTerminalWorkspaceSweepAt()).toBeNull();
+  });
+
+  it("inspects only the workspaces a hint reaches, however many trees stay open", async () => {
+    const open = [await seedTerminalWorkspace({ childStatus: "todo" }), await seedTerminalWorkspace({ childStatus: "todo" }),
+      await seedTerminalWorkspace({ childStatus: "todo" })];
+    const seed = await seedTerminalWorkspace({ mergedPr: true, childStatus: "done" });
+    const [child] = await db.select().from(issues).where(eq(issues.parentId, seed.sourceIssueId));
+    const service = executionWorkspaceService(db, {
+      workspaceReaperCooldownDays: 0,
+      resolvePullRequestDetails: async () => ({ state: "merged", headRef: "PAP-16015-delivery", headSha: seed.headSha }),
+    });
+    const original = db.select.bind(db);
+    let treeReads = 0;
+    const select = vi.spyOn(db, "select").mockImplementation(((fields: any) => {
+      if (fields?.completedAt && fields?.cancelledAt) treeReads += 1;
+      return original(fields);
+    }) as typeof db.select);
+    try {
+      expect(await service.sweepTerminalWorkspaces(50, undefined, { targets: { workspaceIds: [], issueIds: [child!.id] } }))
+        .toMatchObject({ checked: 1, archived: 1 });
+      expect(treeReads).toBe(1);
+      expect(await service.sweepTerminalWorkspaces(50, undefined, {
+        targets: { workspaceIds: [open[0]!.executionWorkspaceId], issueIds: [] } })).toMatchObject({ checked: 1, skippedNonTerminalTree: 1 });
+      expect(treeReads).toBe(2);
+    } finally { select.mockRestore(); }
+  });
+
+  it("hints the former parent and workspace when a task moves or is removed", async () => {
+    const seed = await seedTerminalWorkspace({ childStatus: "todo" });
+    const [child] = await db.select().from(issues).where(eq(issues.parentId, seed.sourceIssueId));
+    await db.update(issues).set({ executionWorkspaceId: seed.executionWorkspaceId }).where(eq(issues.id, child!.id));
+    const hints: string[] = [];
+    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.terminalWorkspaces, (event, values) => {
+      if (event === "settled") hints.push(...values ?? []);
+    });
+    try {
+      await issueService(db).update(child!.id, { parentId: null });
+      expect(hints).toEqual(expect.arrayContaining([`issue:${child!.id}`, `issue:${seed.sourceIssueId}`]));
+      await db.update(issues).set({ parentId: seed.sourceIssueId }).where(eq(issues.id, child!.id));
+      hints.length = 0;
+      await issueService(db).remove(child!.id);
+      expect(hints).toEqual(expect.arrayContaining([`issue:${child!.id}`, `issue:${seed.sourceIssueId}`,
+        `workspace:${seed.executionWorkspaceId}`]));
+    } finally { unsubscribe(); }
   });
 
   it("retries unread rows from a failed full page before it can park recovery", async () => {
@@ -2717,6 +2762,50 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     ]);
   });
 
+  it("limits summaries to the requested ids while keeping company scope and the read condition", async () => {
+    const companyId = randomUUID();
+    const otherCompanyId = randomUUID();
+    const projectId = randomUUID();
+    const otherProjectId = randomUUID();
+    const requestedId = randomUUID();
+    const hiddenId = randomUUID();
+    const unrequestedId = randomUUID();
+    const otherCompanyWorkspaceId = randomUUID();
+
+    await db.insert(companies).values([
+      { id: companyId, name: "Paperclip", issuePrefix: `I${companyId.slice(0, 5).toUpperCase()}`, requireBoardApprovalForNewAgents: false },
+      { id: otherCompanyId, name: "Other", issuePrefix: `O${otherCompanyId.slice(0, 5).toUpperCase()}`, requireBoardApprovalForNewAgents: false },
+    ]);
+    await db.insert(projects).values([
+      { id: projectId, companyId, name: "Ids", status: "in_progress" },
+      { id: otherProjectId, companyId: otherCompanyId, name: "Other ids", status: "in_progress" },
+    ]);
+    const workspace = (id: string, owner: string, project: string, name: string) => ({
+      id,
+      companyId: owner,
+      projectId: project,
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      name,
+      status: "active",
+      providerType: "git_worktree",
+      cwd: `/tmp/${id}`,
+    });
+    await db.insert(executionWorkspaces).values([
+      workspace(requestedId, companyId, projectId, "Requested"),
+      workspace(hiddenId, companyId, projectId, "Hidden by read condition"),
+      workspace(unrequestedId, companyId, projectId, "Not requested"),
+      workspace(otherCompanyWorkspaceId, otherCompanyId, otherProjectId, "Other company"),
+    ]);
+
+    const summaries = await svc.listSummaries(companyId, {
+      ids: [requestedId, hiddenId, otherCompanyWorkspaceId],
+      readCondition: sql<boolean>`${executionWorkspaces.id} <> ${hiddenId}`,
+    });
+
+    expect(summaries.map((summary) => summary.id)).toEqual([requestedId]);
+  });
+
   it("reconciles a forward branch record, comments on the source issue, and resolves matching workspace recovery", async () => {
     const repoRoot = await createTempRepo();
     tempDirs.add(repoRoot);
@@ -2835,6 +2924,31 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
       resolutionNote: "Execution workspace branch record reconciled from \"feature/recorded\" to \"feature/current\".",
     });
   }, 20_000);
+
+  it("refuses branch reconcile on an unmanaged worktree before any git runs when the managed sandbox is required", async () => {
+    const companyId = randomUUID();
+    const projectId = randomUUID();
+    const issueId = randomUUID();
+    const executionWorkspaceId = randomUUID();
+    const unmanagedPath = path.join(os.tmpdir(), `paperclip-unmanaged-${randomUUID()}`);
+    await db.insert(companies).values({ id: companyId, name: "Paperclip", issuePrefix: "PAP", requireBoardApprovalForNewAgents: false });
+    await db.insert(projects).values({ id: projectId, companyId, name: "Reconcile floor", status: "in_progress" });
+    await db.insert(issues).values({ id: issueId, companyId, projectId, title: "Source task", identifier: "PAP-900", status: "blocked", priority: "medium" });
+    await db.insert(executionWorkspaces).values({
+      id: executionWorkspaceId, companyId, projectId, sourceIssueId: issueId,
+      mode: "isolated_workspace", strategyType: "git_worktree", name: "feature/recorded", status: "idle",
+      providerType: "git_worktree", cwd: unmanagedPath, providerRef: unmanagedPath, branchName: "feature/recorded", baseRef: "main",
+    });
+    const restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
+    try {
+      await expect(
+        svc.reconcileExecutionWorkspaceBranch(executionWorkspaceId, {
+          mode: "forward", reason: null,
+          actor: { actorType: "user", actorId: "local-board", agentId: null, runId: null },
+        }),
+      ).rejects.toMatchObject({ status: 422, details: { code: "managed_sandbox_host_command_unavailable" } });
+    } finally { restoreFloor(); }
+  });
 
   it("reconciles forward when the recorded branch has no resolvable commit and the worktree is clean", async () => {
     const repoRoot = await createTempRepo();

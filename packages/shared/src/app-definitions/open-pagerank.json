@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "slug": "open-pagerank",
+  "name": "Open PageRank",
+  "description": "Look up domain authority, Open PageRank scores, global rank, referring domains, and historical trends via the Keywords Everywhere Open PageRank v1 API.",
+  "categories": [
+    "analytics",
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/open-pagerank.png"
+  },
+  "urlPatterns": [
+    "https://openpagerank.keywordseverywhere.com/*",
+    "https://keywordseverywhere.com/account/openpagerank*"
+  ],
+  "docsUrl": "https://openpagerank.keywordseverywhere.com/",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://openpagerank.keywordseverywhere.com/",
+    "read": [
+      "opr_get_domain_rank",
+      "opr_bulk_domain_ranks"
+    ],
+    "write": [],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "open-pagerank-default-v1",
+    "version": 1,
+    "text": "Use Open PageRank read tools to look up domain authority metrics for a single domain (opr_get_domain_rank) or up to 100 domains in one batch (opr_bulk_domain_ranks); this connector is read-only and never modifies external accounts or domains. Pass bare hostnames (such as example.com without protocol or path), keep include_history false unless historical monthly trends are needed, batch multiple domains into opr_bulk_domain_ranks to conserve quota, and if a call fails or is rate-limited, report the exact status and error without retrying in a tight loop."
+  },
+  "methods": [
+    {
+      "key": "api-key",
+      "label": "Connect Open PageRank",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Open PageRank using your Keywords Everywhere Open PageRank v1 API key.",
+      "defaults": {
+        "serverUrl": "https://openpagerank.keywordseverywhere.com/v1"
+      },
+      "guidanceMd": "Open your Keywords Everywhere Open PageRank account page (https://keywordseverywhere.com/account/openpagerank), ensure your server IP is allowlisted if required, copy your v1 API key, and paste it here. Paperclip stores the key in its encrypted vault and sends it via `Authorization: Bearer`.",
+      "riskTier": "S1",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Open PageRank API Key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Open PageRank v1 API key",
+          "secret": true,
+          "helperMd": "Copy your Open PageRank v1 API key from https://keywordseverywhere.com/account/openpagerank."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://keywordseverywhere.com/account/openpagerank",
+        "docs": "https://openpagerank.keywordseverywhere.com/"
+      }
+    }
+  ]
+}

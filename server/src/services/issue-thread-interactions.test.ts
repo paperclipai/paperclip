@@ -23,6 +23,9 @@ function createSelectChain(rows: SelectRow[] | ((table: unknown) => SelectRow[])
         where() {
           return query;
         },
+        orderBy() {
+          return query;
+        },
         for() {
           return query;
         },
@@ -64,7 +67,17 @@ function createFakeDb(args: {
     select: vi.fn(() => {
       selectCallCount += 1;
       const rows = selectCallCount === 1 ? [interactionRow] : (args.parentRows ?? []);
-      return createSelectChain(table => getTableName(table as never) === "issues" ? [{ status: "in_progress" }] : rows);
+      return createSelectChain(table => {
+        if (getTableName(table as never) === "agent_wakeup_requests") return [];
+        if (getTableName(table as never) === "issues") return [{
+          id: interactionRow.issueId, companyId: interactionRow.companyId, status: "in_progress",
+          assigneeAgentId: interactionRow.createdByAgentId, conversationAgentId: null,
+        }];
+        if (getTableName(table as never) === "agents") return [{
+          id: interactionRow.createdByAgentId, companyId: interactionRow.companyId, permissions: {},
+        }];
+        return rows;
+      });
     }),
     update: vi.fn((table: unknown) => ({
       set(values: Record<string, unknown>) {
@@ -299,16 +312,18 @@ describe("issueThreadInteractionService", () => {
     });
     expect(state.interactionUpdates).toHaveLength(1);
     expect(state.issueTouches).toHaveLength(1);
-    expect(state.inserts).toEqual([
-      expect.objectContaining({
-        table: "issue_question_response_deliveries",
-        values: expect.objectContaining({
-          interactionId: "interaction-2",
-          correlationId: "question-response:interaction-2",
-          payloadSha256: expect.any(String),
+    expect(state.inserts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          table: "issue_question_response_deliveries",
+          values: expect.objectContaining({
+            interactionId: "interaction-2",
+            correlationId: "question-response:interaction-2",
+            payloadSha256: expect.any(String),
+          }),
         }),
-      }),
-    ]);
+      ]),
+    );
   });
 
   it("withdraws an unlinked pending interaction with attribution and rejects repeats", async () => {

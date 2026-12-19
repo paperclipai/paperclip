@@ -1,28 +1,41 @@
 import { isRetainedWorkspaceWorkerStopProof } from "./native-runtime/native-workspace-platform-proof.js";
 import { isPreDispatchReviewWait } from "./pre-dispatch-review-wait.js";
 import { createHash } from "node:crypto";
-import { and, eq, gt, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueTreeHolds, issueTreeHoldMembers, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
-import { claimedAdapterType } from "./conversation-continuation.js";
-import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
+import { claimedAdapterType, isConversationAdapter } from "./conversation-continuation.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { canContinueCancelledRun, readRunCancellation } from "./run-cancellation.js";
-import { legacyControllerBootId } from "./legacy-controller-lease.js";
+import { CONTROLLER_LEASE_LOST_FAILURE_CODE, legacyControllerBootId, legacyControllerProvenGone } from "./legacy-controller-lease.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { readFailedPreparationSettlement } from "./failed-preparation-settlement.js";
+import { failedPreparationOwnsBoundedRetry } from "./failed-preparation-retry.js";
 import { hasVerifiedPreparationLog } from "./verified-preparation-log.js";
-import { executionStartedEventPredicate, noRetainedExecutionPredicate } from "./pre-dispatch-execution-evidence.js";
+import { executionStartedEventPredicate, isPreDispatchResourceWait, noRetainedExecutionPredicate } from "./pre-dispatch-execution-evidence.js";
 
 type Run = Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "status" | "startedAt" | "finishedAt" | "runtimeMode" |
   "runtimeModeResolvedAt" | "errorCode" | "error" | "resultJson" | "runnerProfileJson" |
   "contextSnapshot" | "processPid" | "processGroupId" | "processStartedAt" |
   "sessionIdAfter" | "issueId" | "nativeIssueId" | "nativeSessionId" | "executionStage" |
-  "controllerBootId" | "controllerLeaseExpiresAt">;
+  "controllerBootId" | "controllerLeaseExpiresAt"> & { runnerInstanceId?: string | null };
 type Coordinator = typeof nativeRunFinalizations.$inferSelect;
 const EMPTY_LOG_SHA256 = createHash("sha256").digest("hex");
+
+/**
+ * An unexpired legacy controller lease means the old preparer may still be
+ * unwinding, unless the shared owner prover proves that recorded controller
+ * process gone (a drained or killed server whose replacement is now running).
+ */
+async function preparerMayStillUnwind(run: Run & { controllerProcess?: Record<string, unknown> | null }): Promise<boolean> {
+  if (!run.controllerLeaseExpiresAt || run.controllerLeaseExpiresAt <= new Date()) return false;
+  if (run.runtimeMode !== "legacy" || !run.controllerBootId || run.controllerBootId === legacyControllerBootId
+    || !run.controllerProcess) return true;
+  return !(await legacyControllerProvenGone({ runtimeMode: run.runtimeMode, controllerBootId: run.controllerBootId,
+    controllerProcess: run.controllerProcess }));
+}
 
 export async function isFailedNativePreparation(db: Db, run: Run, coordinator: Coordinator | undefined) {
   return failedNativePreparation(db, run, coordinator, false);
@@ -43,7 +56,7 @@ async function failedNativePreparation(db: Db, run: Run, coordinator: Coordinato
     || run.processPid || run.processGroupId || run.processStartedAt || run.sessionIdAfter
     || run.nativeIssueId || run.nativeSessionId || run.runnerProfileJson?.nativeExecutionInput != null
     || run.runnerProfileJson?.nativeWorkspaceSync != null
-    || run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date()) return false;
+    || await preparerMayStillUnwind(run)) return false;
   const leases = await db.select().from(environmentLeases).where(and(
     eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id),
   ));
@@ -56,7 +69,12 @@ async function failedNativePreparation(db: Db, run: Run, coordinator: Coordinato
   return typeof issueId === "string" && leases.length > 0 && leases.every(lease => lease.issueId === issueId
     && lease.metadata?.pendingCleanupInFlight !== true && hasRemoteTerminationReceipt(lease))
     && await hasSettledFailedPreparationEvidence(db, run, historicalRetryAncestor)
-    && await hasVerifiedWorkspaceRepair(db, run);
+    && (!holdsPreparedFiles(run) || await hasVerifiedWorkspaceRepair(db, run));
+}
+
+function holdsPreparedFiles(run: Run) {
+  return run.runnerProfileJson?.remoteWorkspace != null || run.resultJson?.workspaceRestoreFailure != null
+    || hasRequiredWorkspaceRecovery(run.resultJson);
 }
 
 async function hasSettledFailedPreparationEvidence(db: Db, run: Run, historicalRetryAncestor = false): Promise<boolean> {
@@ -90,12 +108,13 @@ async function hasSettledFailedPreparationEvidence(db: Db, run: Run, historicalR
     !(emptyLog && ["logStore", "logRef", "logBytes", "logSha256", "stdoutExcerpt", "stderrExcerpt"].includes(key)) && value !== null)
     || !hasOnlyPreparationAccountingContext(source.usageJson, run.issueId ?? run.contextSnapshot?.issueId)
     || Object.entries(run.runnerProfileJson ?? {}).some(([key, value]) => !["adapterDispatch", "remoteWorkspace",
-      "chatControlRecoveryAdmission"].includes(key) && !(key === "nativeWorkspaceOwnerStopProof"
-        && isRetainedWorkspaceWorkerStopProof(value, run.id)))
+      "chatControlRecoveryAdmission"].includes(key) && !(key === "aiConnectionNonAssigneeCommentWake" && typeof value === "boolean")
+      && !(key === "nativeWorkspaceOwnerStopProof" && isRetainedWorkspaceWorkerStopProof(value, run.id)))
     || run.resultJson?.stopReason !== "adapter_failed"
     || Object.keys(run.resultJson).some(key => !["stopReason", "timeoutFired", "timeoutSource", "executionRecovery",
       "timeoutConfigured", "effectiveTimeoutSec", "systemRecoveryAdoption", "workspaceRestoreFailure",
-      "workspaceRestoreRecovery"].includes(key))) return false;
+      // A bounded diagnostic code; it carries no execution or replay authority.
+      "workspaceRestoreRecovery", "failureCause"].includes(key))) return false;
   return Boolean(await readFailedPreparationSettlement(db, { ...run, agentId: source.agentId }, historicalRetryAncestor));
 }
 
@@ -116,7 +135,10 @@ export function isInterruptedNativePreparationCandidate(run: Run): boolean {
   const recovery = run.resultJson?.executionRecovery as Record<string, unknown> | undefined;
   // Restart recovery records this certificate only after revoking a preparing
   // controller. A generic process-lost error cannot establish safe replay.
-  const lostPreparation = run.status === "failed" && run.errorCode === "process_lost"
+  const lostPreparation = run.status === "failed"
+    && (run.errorCode === "process_lost" || run.errorCode === CONTROLLER_LEASE_LOST_FAILURE_CODE
+      || hasRequiredWorkspaceRecovery(run.resultJson)
+        && failedPreparationOwnsBoundedRetry({ ...run, runnerInstanceId: run.runnerInstanceId ?? null }))
     && recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false;
   // Older shutdown records predate structured cancellation. Current records
   // identify unexpected system interruption without relying on an error label.
@@ -135,7 +157,7 @@ export async function isInterruptedNativePreparation(db: Db, run: Run): Promise<
   const recovery = run.resultJson?.executionRecovery as Record<string, unknown> | undefined;
   const settled = recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false;
   if (!isInterruptedNativePreparationCandidate(run)
-    || run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date()
+    || await preparerMayStillUnwind(run)
     || !settled && (!run.controllerBootId || run.controllerBootId === legacyControllerBootId)) return false;
   const [coordinator] = await db.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
     eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
@@ -226,7 +248,7 @@ async function isCancelledUnclaimedWorkspaceWaitRetry(db: Db, run: Run): Promise
       heartbeatRuns.nativeIssueId, heartbeatRuns.nativeSessionId, heartbeatRuns.sessionIdAfter].map(column => isNull(column)),
     noProviderOutputPredicate(),
     sql`${heartbeatRuns.runnerProfileJson} #>> '{adapterDispatch,adapterType}' = 'paperclip_runner'`,
-    sql`(${heartbeatRuns.runnerProfileJson} - 'adapterDispatch' - 'chatControlRecoveryAdmission') = '{}'::jsonb`,
+    sql`(${heartbeatRuns.runnerProfileJson} - 'adapterDispatch' - 'chatControlRecoveryAdmission' - 'aiConnectionNonAssigneeCommentWake') = '{}'::jsonb`,
     sql`${heartbeatRuns.resultJson}->'executionRecovery'->>'kind' = 'workspace_wait'`,
     sql`${heartbeatRuns.resultJson}->'executionRecovery'->'providerWorkStarted' = 'false'::jsonb`,
     sql`(${heartbeatRuns.resultJson} - 'cancellation' - 'workspaceBusy' - 'executionRecovery') = '{}'::jsonb`,
@@ -244,56 +266,115 @@ async function isCancelledUnclaimedWorkspaceWaitRetry(db: Db, run: Run): Promise
   return !result;
 }
 
+/**
+ * Batched `isCancelledNativeStartup` across multiple cancelled runs in bounded
+ * DB waves (`environment_leases` + `heartbeat_run_events` batched via `inArray`).
+ * Note: the rare `isCancelledUnclaimedWorkspaceWaitRetry` sub-branch still runs
+ * per qualifying legacy `workspace_busy` / `issue_paused` run without a coordinator.
+ */
+export async function cancelledNativeStartupRunIds(
+  db: Db,
+  companyId: string,
+  runs: readonly Run[],
+  coordinatorByRun: ReadonlyMap<string, Coordinator>,
+): Promise<Set<string>> {
+  const result = new Set<string>();
+  if (!runs.length) return result;
+  const now = new Date();
+  const candidates: Array<{
+    run: Run;
+    settled: boolean;
+    historicalBeforeSelection: boolean;
+    legacyBeforeDispatch: boolean;
+  }> = [];
+
+  for (const run of runs) {
+    if (run.status !== "cancelled" || !run.finishedAt || run.processPid || run.processGroupId ||
+        run.processStartedAt || run.sessionIdAfter) continue;
+    const coordinator = coordinatorByRun.get(run.id);
+    const cancellation = run.resultJson?.startupCancellation as Record<string, unknown> | undefined;
+    // Older builds could omit the cancellation fence or its unwind marker. Their immutable
+    // native-adapter claim and unresolved preparation stage still prove that
+    // provider dispatch did not begin. Require an expired owner from another
+    // server boot; neither a missing PID nor mutable agent settings is proof.
+    const historicalBeforeSelection = run.runtimeMode === "legacy" && !run.runtimeModeResolvedAt &&
+      run.executionStage === "preparing" && !run.nativeIssueId && !run.nativeSessionId && !coordinator &&
+      claimedAdapterType(run) === "paperclip_runner" && run.errorCode === "operator_interrupted" &&
+      (run.resultJson === null || cancellation?.beforeNativeSelection === true) &&
+      Boolean(run.controllerBootId && run.controllerBootId !== legacyControllerBootId &&
+        run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt <= now);
+    const beforeDispatch = !coordinator && (isPreDispatchReviewWait(run) ||
+      isPreDispatchResourceWait(run) && !run.runtimeModeResolvedAt && !run.nativeIssueId && !run.nativeSessionId &&
+      ["preparing", "settled"].includes(run.executionStage ?? "") &&
+      run.runnerProfileJson?.nativeExecutionInput == null && run.runnerProfileJson?.nativeWorkspaceSync == null &&
+      run.runnerProfileJson?.remoteWorkspace == null && run.resultJson?.workspaceRestoreFailure == null &&
+      !hasRequiredWorkspaceRecovery(run.resultJson));
+    const legacyBeforeDispatch = run.runtimeMode === "legacy" &&
+      run.executionStage === "preparing" && !run.nativeIssueId && !run.nativeSessionId && !coordinator &&
+      isConversationAdapter(claimedAdapterType(run) ?? "") &&
+      Boolean(run.controllerBootId && run.controllerBootId !== legacyControllerBootId &&
+        run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt <= now);
+    const unclaimedWorkspaceRetry = !coordinator && await isCancelledUnclaimedWorkspaceWaitRetry(db, run);
+    const beforeSelection = beforeDispatch || unclaimedWorkspaceRetry || historicalBeforeSelection || legacyBeforeDispatch || run.runtimeMode === "legacy" && !run.runtimeModeResolvedAt &&
+      !run.nativeSessionId && !coordinator && claimedAdapterType(run) === "paperclip_runner" &&
+      cancellation?.beforeNativeSelection === true;
+    const neverClaimed = run.runtimeMode === "native" && Boolean(coordinator) &&
+      ["observed", "terminal_failure"].includes(coordinator!.phase) && coordinator!.attempt === 0 &&
+      coordinator!.controllerGeneration === 0 && !coordinator!.controllerBootId &&
+      !coordinator!.controllerPid && !coordinator!.leaseOwner && !coordinator!.leaseExpiresAt &&
+      !coordinator!.resultId && !coordinator!.failureDetail?.successorRunId;
+    if (!beforeSelection && !neverClaimed) continue;
+    const settled = beforeDispatch || unclaimedWorkspaceRetry || typeof run.resultJson?.startupPreparationSettledAt === "string";
+    // The old preparer can still be unwinding even though the run is terminal.
+    if (await preparerMayStillUnwind(run)) continue;
+    candidates.push({ run, settled, historicalBeforeSelection, legacyBeforeDispatch });
+  }
+  if (!candidates.length) return result;
+
+  const candidateRunIds = [...new Set(candidates.map(c => c.run.id))];
+  const [leaseRows, executionEventRows] = await Promise.all([
+    db.select().from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, companyId), inArray(environmentLeases.heartbeatRunId, candidateRunIds),
+    )),
+    db.selectDistinct({ runId: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, companyId), inArray(heartbeatRunEvents.runId, candidateRunIds),
+      executionStartedEventPredicate(),
+    )),
+  ]);
+  const leasesByRun = new Map<string, typeof leaseRows>();
+  for (const lease of leaseRows) {
+    if (!lease.heartbeatRunId) continue;
+    const list = leasesByRun.get(lease.heartbeatRunId) ?? [];
+    list.push(lease);
+    leasesByRun.set(lease.heartbeatRunId, list);
+  }
+  const executedRunIds = new Set(executionEventRows.map(row => row.runId));
+
+  for (const c of candidates) {
+    const leases = leasesByRun.get(c.run.id) ?? [];
+    if ((!c.settled && leases.length === 0 && !c.historicalBeforeSelection && !c.legacyBeforeDispatch) || leases.some(lease =>
+      lease.metadata?.pendingCleanupInFlight === true || (lease.provider === "local"
+        ? !lease.releasedAt || lease.status === "pending_cleanup" || lease.cleanupStatus === "failed"
+        : !hasRemoteTerminationReceipt(lease)))) continue;
+    // Reject contradictory retained evidence, including a crash after a launch
+    // request but before the PID callback. Provider events never certify a stop.
+    if (!executedRunIds.has(c.run.id)) result.add(c.run.id);
+  }
+  return result;
+}
+
 /** Caller holds the coordinator and run locks when using this proof to admit
  * work. Attempt zero is a durable never-claimed receipt: every native executor
  * commits its first claim before it can start or attach a provider. */
 export async function isCancelledNativeStartup(db: Db, run: Run, coordinator: Coordinator | undefined) {
-  if (run.status !== "cancelled" || !run.finishedAt || run.processPid || run.processGroupId ||
-      run.processStartedAt || run.sessionIdAfter) return false;
-  const cancellation = run.resultJson?.startupCancellation as Record<string, unknown> | undefined;
-  // Older builds could omit the cancellation fence or its unwind marker. Their immutable
-  // native-adapter claim and unresolved preparation stage still prove that
-  // provider dispatch did not begin. Require an expired owner from another
-  // server boot; neither a missing PID nor mutable agent settings is proof.
-  const historicalBeforeSelection = run.runtimeMode === "legacy" && !run.runtimeModeResolvedAt &&
-    run.executionStage === "preparing" && !run.nativeIssueId && !run.nativeSessionId && !coordinator &&
-    claimedAdapterType(run) === "paperclip_runner" && run.errorCode === "operator_interrupted" &&
-    (run.resultJson === null || cancellation?.beforeNativeSelection === true) &&
-    Boolean(run.controllerBootId && run.controllerBootId !== legacyControllerBootId &&
-      run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt <= new Date());
-  const beforeReviewDispatch = isPreDispatchReviewWait(run) && !coordinator;
-  const unclaimedWorkspaceRetry = !coordinator && await isCancelledUnclaimedWorkspaceWaitRetry(db, run);
-  const beforeSelection = beforeReviewDispatch || unclaimedWorkspaceRetry || historicalBeforeSelection || run.runtimeMode === "legacy" && !run.runtimeModeResolvedAt &&
-    !run.nativeSessionId && !coordinator && claimedAdapterType(run) === "paperclip_runner" &&
-    cancellation?.beforeNativeSelection === true;
-  const neverClaimed = run.runtimeMode === "native" && coordinator &&
-    ["observed", "terminal_failure"].includes(coordinator.phase) && coordinator.attempt === 0 &&
-    coordinator.controllerGeneration === 0 && !coordinator.controllerBootId &&
-    !coordinator.controllerPid && !coordinator.leaseOwner && !coordinator.leaseExpiresAt &&
-    !coordinator.resultId && !coordinator.failureDetail?.successorRunId;
-  if (!beforeSelection && !neverClaimed) return false;
-  const settled = beforeReviewDispatch || unclaimedWorkspaceRetry || typeof run.resultJson?.startupPreparationSettledAt === "string";
-  // The old preparer can still be unwinding even though the run is terminal.
-  if (!settled && run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date()) return false;
-  const leases = await db.select().from(environmentLeases).where(and(
-    eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id),
-  ));
-  if ((!settled && leases.length === 0 && !historicalBeforeSelection) || leases.some(lease =>
-    lease.provider === "local"
-      ? !lease.releasedAt || lease.status === "pending_cleanup" || lease.cleanupStatus === "failed"
-      : !hasRemoteTerminationReceipt(lease))) return false;
-  // Reject contradictory retained evidence, including a crash after a launch
-  // request but before the PID callback. Provider events never certify a stop.
-  return !await nativeStartupHasExecutionEvidence(db, run);
+  const coordinators = coordinator ? new Map([[run.id, coordinator]]) : new Map<string, Coordinator>();
+  return (await cancelledNativeStartupRunIds(db, run.companyId, [run], coordinators)).has(run.id);
 }
 
 async function nativeStartupHasExecutionEvidence(db: Db, run: Run) {
   const [execution] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
-    or(isNotNull(heartbeatRunEvents.sourceEventId),
-      inArray(heartbeatRunEvents.eventType, ["adapter.invoke", PROCESS_START_REQUESTED, PROCESS_IDENTITY_RECORDED,
-        "harness.ready", "session.started", "session.resumed", "session.updated", "turn.started",
-        "provider.event", "provider.rpc_result", "tool.execution.started"])),
+    executionStartedEventPredicate(),
   )).limit(1);
   return Boolean(execution);
 }

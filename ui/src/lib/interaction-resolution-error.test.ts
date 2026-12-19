@@ -7,8 +7,8 @@ import {
   isInteractionAudienceDenial,
 } from "./interaction-resolution-error";
 
-const addressedAudience = { shortSummary: "Only CodexCoder or the board can respond", isOpen: false };
-const humanOnlyAudience = { shortSummary: "Only the board can respond", isOpen: false };
+const addressedAudience = { shortSummary: "Only CodexCoder or a user can respond", isOpen: false };
+const humanOnlyAudience = { shortSummary: "Only users can respond", isOpen: false };
 const openAudience = { shortSummary: "Anyone can respond", isOpen: true };
 
 /** Shapes an `ApiError` the way `errorHandler` serializes an `HttpError`. */
@@ -58,6 +58,11 @@ describe("isInteractionAudienceDenial", () => {
 });
 
 describe("describeInteractionResolutionFailure", () => {
+  it("does not tell a person to retry a stale tool approval", () => {
+    const message = "The connected account, credentials, or permissions changed. A new review is required.";
+    expect(describeInteractionResolutionFailure(denial(409, "approved_tool_target_changed", message)))
+      .toMatchObject({ kind: "settled", message });
+  });
   it("keeps the server denial reason and names who can respond", () => {
     const failure = describeInteractionResolutionFailure(
       denial(403, "interaction_human_only", "This issue-thread interaction is human-only"),
@@ -67,7 +72,7 @@ describe("describeInteractionResolutionFailure", () => {
     expect(failure.kind).toBe("audience_denied");
     expect(failure.code).toBe("interaction_human_only");
     expect(failure.message).toBe(
-      "This issue-thread interaction is human-only. Only the board can respond.",
+      "This issue-thread interaction is human-only. Only users can respond.",
     );
     // A policy denial is permanent: never invite a retry that will fail again.
     expect(failure.message).not.toMatch(/try again/i);
@@ -83,7 +88,7 @@ describe("describeInteractionResolutionFailure", () => {
         ),
         addressedAudience,
       ),
-    ).toContain("Only CodexCoder or the board can respond.");
+    ).toContain("Only CodexCoder or a user can respond.");
   });
 
   it("still explains a denial when no audience is known", () => {

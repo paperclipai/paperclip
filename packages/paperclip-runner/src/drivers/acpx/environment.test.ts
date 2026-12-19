@@ -3,9 +3,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 afterEach(() => vi.unstubAllEnvs());
 
-import { ACPX_CREDENTIAL_BINDING_ENV, CLAUDE_TODO_TOOLS_ENV, createAcpxCredentialBinding, createAcpxSidecarHostEnvironment, createSanitizedAcpxSpawnInput } from "./environment.js";
+import { ACPX_CREDENTIAL_BINDING_ENV, CLAUDE_CRON_DISABLE_ENV, CLAUDE_TODO_TOOLS_ENV, createAcpxCredentialBinding, createAcpxSidecarHostEnvironment, createSanitizedAcpxSpawnInput } from "./environment.js";
 
-const claudeLauncherEnv = { [CLAUDE_TODO_TOOLS_ENV]: "1" };
+const claudeLauncherEnv = { [CLAUDE_TODO_TOOLS_ENV]: "1", [CLAUDE_CRON_DISABLE_ENV]: "1" };
 
 describe("ACPX launch environment", () => {
   it("enables Claude's task-list tools for the native plan and only for Claude", () => {
@@ -13,6 +13,13 @@ describe("ACPX launch environment", () => {
     expect(createSanitizedAcpxSpawnInput(host, "claude").env[CLAUDE_TODO_TOOLS_ENV]).toBe("1");
     expect(createSanitizedAcpxSpawnInput({ PATH: "/bin" }, "claude").env[CLAUDE_TODO_TOOLS_ENV]).toBe("1");
     expect(createSanitizedAcpxSpawnInput(host, "codex").env[CLAUDE_TODO_TOOLS_ENV]).toBeUndefined();
+  });
+
+  it("disables Claude's own cron scheduler for every Claude launch and only for Claude", () => {
+    const host = { PATH: "/bin", [CLAUDE_CRON_DISABLE_ENV]: "0" };
+    expect(createSanitizedAcpxSpawnInput(host, "claude").env[CLAUDE_CRON_DISABLE_ENV]).toBe("1");
+    expect(createSanitizedAcpxSpawnInput({ PATH: "/bin", PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" }, "claude").env[CLAUDE_CRON_DISABLE_ENV]).toBe("1");
+    expect(createSanitizedAcpxSpawnInput(host, "codex").env[CLAUDE_CRON_DISABLE_ENV]).toBeUndefined();
   });
 
   it("rejects task shell selectors without a controller-owned helper projection", () => {
@@ -49,17 +56,58 @@ describe("ACPX launch environment", () => {
     vi.stubEnv("PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME", "/ambient/claude");
     vi.stubEnv("CLAUDE_CONFIG_DIR", "/ambient/claude");
     vi.stubEnv("PAPERCLIP_RUNNER_HOME_MODE", undefined);
+    vi.stubEnv("USER", "ambient-user");
+    vi.stubEnv("LOGNAME", "ambient-logname");
     const launch = createSanitizedAcpxSpawnInput(undefined, "claude").env;
     expect(launch.PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME).toBeUndefined();
     expect(launch.CLAUDE_CONFIG_DIR).toBeUndefined();
+    expect(launch.USER).toBeUndefined();
+    expect(launch.LOGNAME).toBeUndefined();
   });
   it.each([undefined, "/ignored/claude"])("derives Claude's config directory from prepared storage over %s", configured => {
-    const environment = { PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME: "/prepared/claude", ...(configured ? {CLAUDE_CONFIG_DIR: configured} : {}) };
+    const environment = { PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME: "/prepared/claude", USER: "prepared-user", LOGNAME: "prepared-logname", ...(configured ? {CLAUDE_CONFIG_DIR: configured} : {}) };
     const launch = createSanitizedAcpxSpawnInput(environment, "claude").env;
     expect(launch.CLAUDE_CONFIG_DIR).toBe("/prepared/claude");
+    expect(launch.USER).toBe("prepared-user");
+    expect(launch.LOGNAME).toBe("prepared-logname");
     expect(launch.PAPERCLIP_RUNNER_HOME_MODE).toBeUndefined();
     expect(launch.ACPX_CLAUDE_INCLUDE_USER_SETTINGS).toBeUndefined();
     expect(environment.CLAUDE_CONFIG_DIR).toBe(configured);
+  });
+  it("forwards USER and LOGNAME for preconfigured homes without synthesizing CLAUDE_CONFIG_DIR or leaking into isolated launches", () => {
+    const preconfigured = createSanitizedAcpxSpawnInput({
+      PATH: "/bin",
+      HOME: "/Users/operator",
+      USER: "operator",
+      LOGNAME: "operator-login",
+      PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
+    }, "claude").env;
+    expect(preconfigured.HOME).toBe("/Users/operator");
+    expect(preconfigured.USER).toBe("operator");
+    expect(preconfigured.LOGNAME).toBe("operator-login");
+    expect(preconfigured.CLAUDE_CONFIG_DIR).toBeUndefined();
+
+    const isolated = createSanitizedAcpxSpawnInput({
+      PATH: "/bin",
+      HOME: "/Users/operator",
+      USER: "operator",
+      LOGNAME: "operator-login",
+      ...configuredEnvironmentProjection({ USER: "task-user", LOGNAME: "task-logname", TASK_FLAG: "kept" }),
+    }, "claude").env;
+    expect(isolated.USER).toBeUndefined();
+    expect(isolated.LOGNAME).toBeUndefined();
+    expect(isolated.TASK_FLAG).toBe("kept");
+    expect(isolated.CLAUDE_CONFIG_DIR).toBeUndefined();
+    for (const key of ["USER", "LOGNAME"]) {
+      expect(configuredEnvironmentProjection({ [key]: "task-override" })).not.toHaveProperty(key);
+      expect(() => createSanitizedAcpxSpawnInput({ [key]: "task-override", [CONFIGURED_ENVIRONMENT_KEYS]: JSON.stringify([key]) }, "claude")).toThrow("configured environment");
+    }
+    expect(() => createSanitizedAcpxSpawnInput({
+      PATH: "/bin",
+      HOME: "/Users/operator",
+      USER: "-option",
+      PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
+    }, "claude")).toThrow("preconfigured_home_invalid");
   });
   it.each(["claude", "kimi"] as const)("retains %s Runner notification discovery while denying task-supplied overrides", agent => {
     for (const key of ["PAPERCLIP_RUNTIME_NOTIFICATION_CONTEXT", "PAPERCLIP_RUNTIME_NOTIFICATION_HELPER"]) {
@@ -178,7 +226,7 @@ describe("ACPX launch environment", () => {
     expect(createSanitizedAcpxSpawnInput(source, "pi").env).toEqual({ COPILOT_GITHUB_TOKEN: "copilot-key" });
   });
 
-  it("strips configured Kimi model redirects and home overrides while retaining selected task and MCP values", () => {
+  it("strips configured Kimi model redirects, home overrides and retired gateway values while retaining selected task values", () => {
     const overrides = {
       KIMI_MODEL_NAME: "__kimi_env_model__", KIMI_MODEL_API_KEY: "unselected-model-key",
       KIMI_MODEL_BASE_URL: "https://unselected.invalid/v1", KIMI_MODEL_PROVIDER_TYPE: "openai_legacy",
@@ -193,8 +241,8 @@ describe("ACPX launch environment", () => {
     for (const environment of [sidecar, createSanitizedAcpxSpawnInput(source, "kimi").env,
       createSanitizedAcpxSpawnInput(sidecar, "kimi").env]) {
       for (const name of Object.keys(overrides)) expect(environment).not.toHaveProperty(name);
-      expect(environment).toMatchObject({ KIMI_API_KEY: "selected-code-key", CUSTOM_SETTING: "allowed",
-        PAPERCLIP_NATIVE_MCP_NAME: "assigned", PAPERCLIP_NATIVE_MCP_URL: "https://assigned.example/mcp" });
+      expect(environment).toMatchObject({ KIMI_API_KEY: "selected-code-key", CUSTOM_SETTING: "allowed" });
+      if (environment !== sidecar) for (const name of ["PAPERCLIP_NATIVE_MCP_NAME", "PAPERCLIP_NATIVE_MCP_URL", "PAPERCLIP_NATIVE_MCP_TOKEN"]) expect(environment).not.toHaveProperty(name);
       expect(JSON.parse(environment[CONFIGURED_ENVIRONMENT_KEYS]!)).toEqual(["CUSTOM_SETTING"]);
     }
     expect(createSanitizedAcpxSpawnInput(source, "kimi").env).not.toHaveProperty("PAPERCLIP_NATIVE_MCP_TOKEN");
@@ -236,6 +284,23 @@ describe("ACPX launch environment", () => {
       expect(createAcpxCredentialBinding(source, agent, "session-1")).toBeUndefined();
       expect(createAcpxSidecarHostEnvironment(source, agent, "session-1")).toBe(source);
     }
+  });
+
+  it("forwards CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT only for Claude launches", () => {
+    const source = {
+      PATH: "/bin",
+      ANTHROPIC_BASE_URL: "https://api.inference.boundless.network",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT: "1",
+    };
+    expect(createSanitizedAcpxSpawnInput(source, "claude").env).toMatchObject({
+      ANTHROPIC_BASE_URL: "https://api.inference.boundless.network",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT: "1",
+    });
+    expect(createSanitizedAcpxSpawnInput(source, "codex").env).not.toHaveProperty(
+      "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT",
+    );
   });
 
   it("rejects unsafe or unbounded retained values", () => {

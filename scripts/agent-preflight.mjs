@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-// One-command preflight for an agent worktree: install, the Runner build and
-// the Runner's debug binaries, skipping work whose inputs are unchanged and
+// One-command preflight for an agent worktree: install, the plugin SDK build,
+// the Runner build and the Runner's debug binaries, skipping work whose inputs are unchanged and
 // reusing other worktrees' results through the content-addressed cache in
 // scripts/agent-build-cache.mjs.
 //
 // It replaces this sequence, with the same results:
 //   pnpm install --frozen-lockfile
+//   pnpm --filter @paperclipai/plugin-sdk ensure-build-deps
 //   pnpm --filter @paperclipai/paperclip-runner run ensure:eval-build-deps
 //   pnpm --filter @paperclipai/paperclip-runner run build:rust
 //   pnpm --filter @paperclipai/paperclip-runner build
@@ -14,6 +15,8 @@
 // Steps:
 //   install       skipped when the lockfile, manifests, patches and toolchain
 //                 match the last successful install in this worktree
+//   plugin sdk    skipped when ensure-plugin-build-deps finds the SDK and
+//                 @paperclipai/shared outputs match their source fingerprints
 //   runner build  skipped when the Runner's own build stamp is current;
 //                 restored from the cache when another worktree built the same
 //                 inputs; otherwise built, then published
@@ -25,9 +28,9 @@
 // traceability and similar). They depend only on the same inputs, and CI runs
 // them; run `pnpm --filter @paperclipai/paperclip-runner build` for them locally.
 //
-// Usage: node scripts/agent-preflight.mjs [--no-cache] [--force-install] [--skip-rust-debug] [--explain]
+// Usage: node scripts/agent-preflight.mjs [--no-cache] [--force-install] [--deps-only] [--skip-rust-debug] [--explain]
 
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -73,29 +76,94 @@ function stateDirectory(root) {
 
 // --- install ---------------------------------------------------------------
 
-export function installKey(root, toolchain) {
+// Existing pnpm installations (including Corepack shims) keep precedence.
+function resolvePnpm(root, env) {
+  const version = () => execFileSync("pnpm", ["--version"], {
+    cwd: root, env, encoding: "utf8", stdio: "pipe",
+  }).trim();
+  let pnpmVersion;
+  try {
+    pnpmVersion = version();
+  } catch (probeError) {
+    // A shim can be on PATH before it has an active pnpm version.
+    const { packageManager } = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
+    if (!/^pnpm@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(packageManager)) {
+      throw new Error("Expected package.json to pin a pnpm release before using mise.");
+    }
+    const miseEnv = { ...env, MISE_SAFE: "1" };
+    try {
+      exec("mise", ["install", packageManager], root, miseEnv);
+    } catch (installError) {
+      if (installError.code !== "ENOENT") throw installError;
+      if (probeError.code !== "ENOENT") throw probeError;
+      throw new Error(`Install ${packageManager} or make mise available on PATH.`);
+    }
+    const binary = execFileSync("mise", ["which", "pnpm", "--tool", packageManager], {
+      cwd: root, env: miseEnv, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
+    }).trim();
+    // Nested pnpm scripts need its bin directory; keep Node and Rust on their original PATH.
+    env = { ...env, PATH: [path.dirname(binary), env.PATH].filter(Boolean).join(path.delimiter) };
+    pnpmVersion = version();
+  }
+  return { version: pnpmVersion, run: args => exec("pnpm", args, root, env) };
+}
+
+export function installKey(root, pnpm) {
   // Untracked, non-ignored manifests count too: a new workspace package needs an install.
   const tracked = spawnSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc",
     ":(glob)**/package.json", "patches"], { cwd: root, encoding: "utf8" });
   if (tracked.status !== 0) return null;
   const files = tracked.stdout.split("\0").filter(Boolean);
-  const pnpm = spawnSync("pnpm", ["--version"], { cwd: root, encoding: "utf8" }).stdout?.trim();
-  return hashFiles(root, files).update(JSON.stringify({ node: toolchain.node, platform: toolchain.platform,
-    arch: toolchain.arch, pnpm })).digest("hex");
+  return hashFiles(root, files).update(JSON.stringify({ node: process.version, platform: process.platform,
+    arch: process.arch, pnpm })).digest("hex");
 }
 
-function installStep(root, options, toolchain) {
+function installStep(root, options, pnpm) {
   const stampFile = path.join(stateDirectory(root), "install.json");
-  const key = installKey(root, toolchain);
+  const key = installKey(root, pnpm.version);
   const modules = path.join(root, "node_modules", ".modules.yaml");
   const stamp = readJson(stampFile);
   if (!options.forceInstall && key && existsSync(modules) && stamp?.key === key
     && stamp.modulesMtimeMs === statSync(modules).mtimeMs) {
     return { step: "install", action: "skipped", reason: "lockfile, manifests and toolchain unchanged" };
   }
-  const seconds = exec("pnpm", ["install", "--frozen-lockfile", "--prefer-offline"], root);
+  const seconds = pnpm.run(["install", "--frozen-lockfile", "--prefer-offline"]);
   if (key) writeJson(stampFile, { key, modulesMtimeMs: statSync(modules).mtimeMs });
   return { step: "install", action: "ran", seconds };
+}
+
+// --- plugin SDK build -----------------------------------------------------
+
+// @paperclipai/plugin-sdk exports its built dist rather than its TypeScript
+// source, so plugin workers can load it under plain Node. Apart from the
+// Runner and eval kernel, which the Runner build step covers, it is the only
+// workspace package the server imports that way. The server (and anything that imports
+// server modules, such as the restart-chaos harness) cannot start without it.
+// ensure-plugin-build-deps builds it and its @paperclipai/shared dependency,
+// skips both when its content fingerprints show the outputs are current, and
+// takes the same lock as its other callers (CI, `paperclipai run`, typecheck).
+// The two packages compile in about two seconds, so they skip the shared
+// cache: a clone of their dist would save almost nothing.
+export const PLUGIN_SDK_BUILD_MARKERS = ["packages/shared/dist/.paperclip-build-complete",
+  "packages/plugins/sdk/dist/.paperclip-build-complete"];
+
+function markerState(root, marker) {
+  try {
+    const file = path.join(root, marker);
+    return `${statSync(file).mtimeMs}:${readFileSync(file, "utf8")}`;
+  } catch { return null; }
+}
+
+export function pluginSdkBuildStep(root, run = exec) {
+  const before = PLUGIN_SDK_BUILD_MARKERS.map(marker => markerState(root, marker));
+  const seconds = run(process.execPath, ["scripts/ensure-plugin-build-deps.mjs"], root);
+  const after = PLUGIN_SDK_BUILD_MARKERS.map(marker => markerState(root, marker));
+  const missing = PLUGIN_SDK_BUILD_MARKERS.filter((_, index) => after[index] === null);
+  if (missing.length > 0) throw new Error(`plugin SDK build left no completion marker at ${missing.join(", ")}`);
+  if (before.every((state, index) => state === after[index])) {
+    return { step: "plugin-sdk", action: "skipped", reason: "SDK and shared sources unchanged since this worktree's build" };
+  }
+  return { step: "plugin-sdk", action: "built", seconds };
 }
 
 // --- cargo seed ------------------------------------------------------------
@@ -162,7 +230,7 @@ function stampRestoredBuild(root, packageRoot, inputs, entryKey) {
   return recordedAt;
 }
 
-function runnerBuildStep(root, cache, toolchain) {
+function runnerBuildStep(root, cache, toolchain, pnpm) {
   const packageRoot = path.join(root, RUNNER_PACKAGE);
   const assessment = assessRunnerBuild({ repoRoot: root, packageRoot });
   const inputs = assessment.inputs ?? computeBuildInputsDigest(root);
@@ -201,7 +269,7 @@ function runnerBuildStep(root, cache, toolchain) {
     for (const tree of DIST_TREES) removeTree(path.join(root, tree));
     log("cached Runner build did not match; building");
   }
-  const seconds = exec("pnpm", ["--filter", "@paperclipai/paperclip-runner", "build"], root);
+  const seconds = pnpm.run(["--filter", "@paperclipai/paperclip-runner", "build"]);
   const after = assessRunnerBuild({ repoRoot: root, packageRoot });
   if (!after.current || after.stamp.digest !== inputs.digest) return { step: "runner-build", action: "built", seconds };
   writeJson(keyFile, { key, recordedAt: after.stamp.recordedAt });
@@ -265,10 +333,11 @@ function debugBinsStep(root, cache, toolchain, bins) {
 // --- main ------------------------------------------------------------------
 
 export function parseArguments(argv) {
-  const options = { cache: true, forceInstall: false, rustDebug: true, explain: false };
+  const options = { cache: true, forceInstall: false, depsOnly: false, rustDebug: true, explain: false };
   for (const argument of argv) {
     if (argument === "--no-cache") options.cache = false;
     else if (argument === "--force-install") options.forceInstall = true;
+    else if (argument === "--deps-only") options.depsOnly = true;
     else if (argument === "--skip-rust-debug") options.rustDebug = false;
     else if (argument === "--explain") options.explain = true;
     else throw new Error(`unknown argument ${argument}`);
@@ -286,22 +355,29 @@ export function preflight({ root, options, env = process.env }) {
         + `${result.reason ? ` (${result.reason})` : ""}${result.published ? "; published to the shared cache" : ""}`);
     }
   };
-  // A custom target directory breaks the per-worktree layout the seed and
-  // binary steps assume; fall back to the plain build without the cache.
-  const cache = options.cache && !env.CARGO_TARGET_DIR && !env.CARGO_BUILD_TARGET_DIR ? cacheRoot(env) : null;
-  if (cache) mkdirSync(cache, { recursive: true });
-  log(cache ? `shared cache ${cache}` : "shared cache disabled");
+  const pnpm = resolvePnpm(root, env);
+  record(installStep(root, options, pnpm));
+  record(pluginSdkBuildStep(root));
 
-  const toolchain = toolchainIdentity(root, env);
-  record(installStep(root, options, toolchain));
-  const bins = debugContract(root).bins;
-  record(restoreSeed(root, cache, toolchain));
-  record(runnerBuildStep(root, cache, toolchain));
-  if (options.rustDebug) record(debugBinsStep(root, cache, toolchain, bins));
-  record(publishSeed(root, cache, toolchain, bins));
+  let cache = null;
+  let toolchain;
+  if (!options.depsOnly) {
+    // A custom target directory breaks the per-worktree layout the seed and
+    // binary steps assume; fall back to the plain build without the cache.
+    cache = options.cache && !env.CARGO_TARGET_DIR && !env.CARGO_BUILD_TARGET_DIR ? cacheRoot(env) : null;
+    if (cache) mkdirSync(cache, { recursive: true });
+    log(cache ? `shared cache ${cache}` : "shared cache disabled");
+
+    toolchain = toolchainIdentity(root, env);
+    const bins = debugContract(root).bins;
+    record(restoreSeed(root, cache, toolchain));
+    record(runnerBuildStep(root, cache, toolchain, pnpm));
+    if (options.rustDebug) record(debugBinsStep(root, cache, toolchain, bins));
+    record(publishSeed(root, cache, toolchain, bins));
+  }
   const seconds = (Date.now() - started) / 1000;
   log(`done in ${seconds.toFixed(1)}s`);
-  if (options.explain) console.log(JSON.stringify({ cache, toolchain: createHash("sha256")
+  if (options.explain) console.log(JSON.stringify({ cache, toolchain: toolchain && createHash("sha256")
     .update(JSON.stringify(toolchain)).digest("hex").slice(0, 12), results, seconds }, null, 2));
   return { results, seconds };
 }

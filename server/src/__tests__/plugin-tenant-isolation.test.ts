@@ -322,6 +322,48 @@ describeEmbeddedPostgres("plugin tenant isolation (company_id FK)", () => {
     expect(allRows).toHaveLength(3);
   });
 
+  it("pluginRegistryService.upsertEntity handles concurrent upserts for the same instance-scoped and company-scoped key without 23505 collisions", async () => {
+    const pluginId = await seedPlugin();
+    const companyA = await seedCompany();
+    const registry = pluginRegistryService(db);
+
+    const instanceResults = await Promise.all(
+      Array.from({ length: 8 }, (_, idx) =>
+        registry.upsertEntity(pluginId, {
+          companyId: null,
+          entityType: "computer_task",
+          scopeKind: "instance",
+          scopeId: "task-race-1",
+          externalId: "task-race-1",
+          status: `status-${idx}`,
+          data: { seq: idx },
+        }),
+      ),
+    );
+    expect(instanceResults).toHaveLength(8);
+    expect(new Set(instanceResults.map((r) => r?.id)).size).toBe(1);
+
+    const companyResults = await Promise.all(
+      Array.from({ length: 8 }, (_, idx) =>
+        registry.upsertEntity(pluginId, {
+          companyId: companyA,
+          entityType: "computer_task",
+          scopeKind: "company",
+          scopeId: companyA,
+          externalId: "task-race-1",
+          status: `company-status-${idx}`,
+          data: { seq: idx },
+        }),
+      ),
+    );
+    expect(companyResults).toHaveLength(8);
+    expect(new Set(companyResults.map((r) => r?.id)).size).toBe(1);
+    expect(companyResults[0]?.id).not.toBe(instanceResults[0]?.id);
+
+    const allRows = await db.select().from(pluginEntities);
+    expect(allRows).toHaveLength(2);
+  });
+
   it("pluginRegistryService.getEntityByExternalId scopes by companyId — never returns another tenant's row", async () => {
     const pluginId = await seedPlugin();
     const companyA = await seedCompany();
@@ -371,6 +413,14 @@ describeEmbeddedPostgres("plugin tenant isolation (company_id FK)", () => {
     const fromInstance = await registry.getEntityByExternalId(pluginId, "issue", "ext-shared", null);
     expect(fromInstance?.companyId).toBeNull();
     expect(fromInstance?.title).toBe("instance");
+
+    const services = buildHostServices(db, pluginId, "tenant-isolation-test", createEventBusStub());
+    await expect(services.entities.list({
+      entityType: "issue", scopeKind: "company", scopeId: companyB, externalId: "ext-shared", limit: 1,
+    })).resolves.toEqual([expect.objectContaining({ title: "B" })]);
+    await expect(services.entities.list({
+      entityType: "issue", scopeKind: "company", scopeId: randomUUID(), externalId: "ext-shared", limit: 1,
+    })).resolves.toEqual([]);
 
     // Unknown tenant returns null, not another tenant's row.
     const unknown = await registry.getEntityByExternalId(

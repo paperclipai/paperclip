@@ -9,6 +9,7 @@ import {
   instanceGeneralSettingsSchema,
   type WorkTimelineResult,
 } from "@paperclipai/shared";
+import { uiRefresh } from "@/lib/ui-refresh";
 import { MemoryRouter } from "@/lib/router";
 import { ONBOARDING_STORAGE_KEY } from "@/components/OnboardingWizard";
 import { STORYBOOK_COMPANY_ID } from "../fixtures/onboardingDraft";
@@ -633,9 +634,19 @@ function installStorybookApiFixtures() {
       const [, secretId] = secretUsageMatch;
       return Response.json({
         secretId,
-        bindings: storybookSecretBindings.filter(
-          (binding) => binding.secretId === secretId,
-        ),
+        // The usage endpoint resolves each binding's target; mirror that shape.
+        bindings: storybookSecretBindings
+          .filter((binding) => binding.secretId === secretId)
+          .map((binding) => ({
+            ...binding,
+            target: {
+              type: binding.targetType,
+              id: binding.targetId,
+              label: binding.label ?? binding.targetId,
+              href: null,
+              status: null,
+            },
+          })),
       });
     }
 
@@ -755,6 +766,7 @@ if (typeof window !== "undefined") {
 
 function applyStorybookTheme(theme: "light" | "dark") {
   if (typeof document === "undefined") return;
+  document.documentElement.toggleAttribute("data-ui-refresh", uiRefresh);
   document.documentElement.classList.toggle("dark", theme === "dark");
   document.documentElement.style.colorScheme = theme;
 }

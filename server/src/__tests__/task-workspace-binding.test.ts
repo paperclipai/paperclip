@@ -134,7 +134,7 @@ const support = await getEmbeddedPostgresTestSupport();
     }
   });
 
-  it.each(["create", "createChild"] as const)("inherits a parent task folder through %s with isolated workspaces disabled", async (entryPoint) => {
+  it.each(["create", "createChild"] as const)("gives a child its own task folder instead of the parent's through %s with isolated workspaces disabled", async (entryPoint) => {
     const f = await fixture(), settings = instanceSettingsService(db), previous = await settings.getExperimental();
     await settings.updateExperimental({ enableIsolatedWorkspaces: false });
     try {
@@ -145,10 +145,13 @@ const support = await getEmbeddedPostgresTestSupport();
       const child = entryPoint === "create"
         ? await tasks.create(f.companyId, { ...input, parentId: f.issueId })
         : (await tasks.createChild(f.issueId, input)).issue;
-      expect(child).toMatchObject({ parentId: f.issueId, projectId: null, executionWorkspaceId: f.workspaceId,
-        executionWorkspacePreference: "reuse_existing" });
+      expect(child).toMatchObject({ parentId: f.issueId, projectId: null, executionWorkspaceId: null });
+      expect(child.executionWorkspacePreference).not.toBe("reuse_existing");
       const view = await executionWorkspaceService(db).inspectTaskWorkspace(f.companyId, child.id, f.actor);
-      expect(view.workspace).toMatchObject({ id: f.workspaceId, cwd: `/tmp/task-${f.issueId}` });
+      expect(view.workspace).toBeNull();
+      // The parent keeps its own task folder.
+      expect((await executionWorkspaceService(db).inspectTaskWorkspace(f.companyId, f.issueId, f.actor)).workspace)
+        .toMatchObject({ id: f.workspaceId, cwd: `/tmp/task-${f.issueId}` });
       const explicit = await tasks.create(f.companyId, { ...input, title: "Explicit separate folder", parentId: f.issueId,
         workspaceSelectionSource: "explicit" });
       expect(explicit.executionWorkspaceId).toBeNull();
@@ -233,6 +236,11 @@ const support = await getEmbeddedPostgresTestSupport();
           : source === "inherited" ? {}
             : { workspaceSelection: { kind: "existing" as const, workspaceId: f.workspaceId }, workspaceSelectionSource: source }),
       });
+      if (source === "inherited") {
+        // A child never inherits the files its parent is bound to.
+        expect(created).toMatchObject({ projectId: project.id, executionWorkspaceId: null });
+        return;
+      }
       expect(created).toMatchObject({ projectId: project.id, executionWorkspaceId: f.workspaceId, projectWorkspaceId: null });
       const [original] = await db.select().from(issues).where(eq(issues.id, f.issueId));
       expect(original).toMatchObject({ projectId: null, projectWorkspaceId: null, executionWorkspaceId: f.workspaceId });
@@ -435,6 +443,69 @@ const support = await getEmbeddedPostgresTestSupport();
       expect((await db.select().from(workspaceOperations).where(eq(workspaceOperations.heartbeatRunId, f.run.id)))[0])
         .toMatchObject({ status: "failed" });
     });
+
+    it("unblocks workspace selection after a settled bootstrap_retry failure with no provider work or lease", async () => {
+      const f = await settledNativeTask("native_session_interrupted");
+      await db.update(heartbeatRuns).set({
+        status: "failed",
+        nativePhase: entryPoint === "pending selection" ? "retryable_failure" : "terminal_failure",
+        resultJson: { pluginTaskError: { operation: "prepare", rpcErrorCode: "worker_error" } },
+      }).where(eq(heartbeatRuns.id, f.run.id));
+      await db.update(nativeRunFinalizations).set({
+        phase: entryPoint === "pending selection" ? "retryable_failure" : "terminal_failure",
+        recoveryState: entryPoint === "pending selection" ? "resuming_session" : "blocked",
+        nextAttemptAt: entryPoint === "pending selection" ? new Date(Date.now() + 60_000) : null,
+        failureDetail: {
+          recoveryMode: "bootstrap_retry",
+          providerSessionEstablished: false,
+          providerEventsExist: false,
+          checkpointExists: false,
+          pluginTaskError: { operation: "prepare", rpcErrorCode: "worker_error" },
+        },
+      }).where(eq(nativeRunFinalizations.runId, f.run.id));
+      await db.insert(workspaceOperations).values({
+        companyId: f.companyId, issueId: f.issueId,
+        heartbeatRunId: f.run.id, executionWorkspaceId: f.workspaceId,
+        phase: "workspace_finalize", status: "failed",
+      });
+      await f.change();
+      expect(await f.svc.inspectTaskWorkspace(f.companyId, f.issueId, f.actor)).toMatchObject({
+        workspace: null, pendingSelection: null,
+      });
+      const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.run.id));
+      expect(coordinator).toMatchObject({ phase: "terminal_failure", nextAttemptAt: null });
+    });
+
+    it.each(["active lease", "provider event", "provider session"] as const)(
+      "keeps a bootstrap_retry failure with %s fenced",
+      async (obligation) => {
+        const f = await settledNativeTask("native_session_interrupted");
+        await db.update(heartbeatRuns).set({
+          status: "failed",
+          nativePhase: "retryable_failure",
+        }).where(eq(heartbeatRuns.id, f.run.id));
+        await db.update(nativeRunFinalizations).set({
+          phase: "retryable_failure",
+          recoveryState: "resuming_session",
+          nextAttemptAt: new Date(Date.now() + 60_000),
+          failureDetail: {
+            recoveryMode: "bootstrap_retry",
+            providerSessionEstablished: obligation === "provider session",
+            providerEventsExist: false,
+            checkpointExists: false,
+          },
+        }).where(eq(nativeRunFinalizations.runId, f.run.id));
+        if (obligation === "active lease") {
+          await db.update(environmentLeases).set({ status: "active", releasedAt: null }).where(eq(environmentLeases.id, f.lease.id));
+        }
+        if (obligation === "provider event") {
+          await db.insert(heartbeatRunEvents).values({
+            companyId: f.companyId, agentId: f.run.agentId, runId: f.run.id, seq: 1, eventType: "turn.started", stream: "system", payload: {},
+          });
+        }
+        await expect(f.change()).rejects.toThrow(/workspace|Previous task run/);
+      },
+    );
 
     it.each(["unknown startup", "provider started", "provider event", "process identity", "sync descriptor",
       "copyback owner", "restore failure", "pending cleanup", "accepted result", "unfinished operation"] as const)(
@@ -744,6 +815,23 @@ const support = await getEmbeddedPostgresTestSupport();
     } finally { vi.unstubAllEnvs(); await fs.rm(root, { recursive: true, force: true }); }
   });
 
+  it.each([true, false])("uses configured and saved folders only when the managed sandbox is not required (required: %s)", async (required) => {
+    const f = await fixture();
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "task-folder-selection-"));
+    vi.stubEnv("PAPERCLIP_HOME", root);
+    if (required) vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-server-token");
+    try {
+      const other = path.join(root, "other-folder");
+      await fs.mkdir(other);
+      const [agent] = await db.insert(agents).values({ companyId: f.companyId, name: "Worker", adapterType: "process",
+        adapterConfig: { cwd: other } }).returning();
+      const resolver = createHeartbeatWorkspaceResolver(db);
+      const configured = await resolver.resolveWorkspaceForRun(agent!, { issueId: f.issueId }, null);
+      const saved = await resolver.resolveWorkspaceForRun({ ...agent!, adapterConfig: {} }, {}, { cwd: other });
+      for (const resolved of [configured, saved]) expect(resolved.cwd === other).toBe(!required);
+    } finally { vi.unstubAllEnvs(); await fs.rm(root, { recursive: true, force: true }); }
+  });
+
   it.each(["missing_path", "clone_failure", "deleted_source"] as const)("refuses sibling and session fallbacks for an explicit configured source: %s", async (failure) => {
     const f = await fixture();
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "task-source-selection-"));
@@ -841,5 +929,28 @@ const support = await getEmbeddedPostgresTestSupport();
     await expect(svc.selectTaskWorkspace({ ...f, expectedBindingRevision: 0, requestKey: "foreign",
       selection: { kind: "existing", workspaceId: other.workspaceId } })).rejects.toThrow("unavailable or inaccessible");
     expect((await svc.inspectTaskWorkspace(f.companyId, f.issueId, f.actor)).pendingSelection).toBeNull();
+  });
+
+  it("resolves an issue identifier on the task workspace routes and answers 404 for an unknown reference", async () => {
+    const f = await fixture(), svc = executionWorkspaceService(db);
+    await svc.bindTaskWorkspace(f.companyId, f.issueId, f.workspaceId);
+    const identifier = `W${f.issueId.slice(0, 6).toUpperCase()}-41`;
+    await db.update(issues).set({ identifier }).where(eq(issues.id, f.issueId));
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { req.actor = f.actor; next(); });
+    app.use("/api", taskWorkspaceRoutes(db));
+    app.use(errorHandler);
+    const inspected = await request(app).get(`/api/issues/${identifier.toLowerCase()}/workspace`);
+    expect(inspected.status).toBe(200);
+    expect(inspected.body).toMatchObject({ workspace: { id: f.workspaceId }, bindingRevision: 1 });
+    const selection = { selection: { kind: "task_directory" }, expectedBindingRevision: 1, requestKey: "identifier-selection" };
+    expect((await request(app).put(`/api/issues/${identifier}/workspace`).send(selection)).status).toBe(200);
+    expect((await svc.inspectTaskWorkspace(f.companyId, f.issueId, f.actor)).pendingSelection).toMatchObject({ requestKey: selection.requestKey });
+    for (const ref of ["not-a-task", `${identifier}9`]) {
+      const missing = await request(app).get(`/api/issues/${ref}/workspace`);
+      expect(missing.status).toBe(404);
+      expect(missing.body.error).toBe("Task not found");
+    }
   });
 });

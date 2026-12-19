@@ -412,6 +412,8 @@ mod tests {
             reconnect_delay: Duration::from_millis(1),
             reconnect_grace: None,
             max_runtime: Duration::ZERO,
+            turn_scoped: false,
+            controller_silence: crate::durable::DEFAULT_CONTROLLER_SILENCE,
         }
     }
 
@@ -705,7 +707,7 @@ mod tests {
             args.extend(["-c".into(), format!("permissions.{name}.filesystem={{\":root\"=\"none\",\":minimal\"=\"read\",\":tmpdir\"=\"none\",\":workspace_roots\"={{\".\"=\"read\"}}}}"),
                 "-c".into(), format!("permissions.{name}.network.enabled=false")]);
         }
-        let extra = crate::codex_provider::runtime_notification_codex_args(&args, profile, &paths);
+        crate::codex_provider::merge_runtime_notification_codex_args(&mut args, profile, &paths);
         let script = r#"
 [ -z "${UNRELATED_SECRET:-}" ] || exit 70
 if cat "$1" >/dev/null 2>&1; then exit 71; fi
@@ -719,7 +721,6 @@ context=$("$PAPERCLIP_RUNTIME_NOTIFICATION_HELPER" notification-context) || exit
 "#;
         let mut child = Command::new(command)
             .args(args)
-            .args(extra)
             .args(["app-server", "--stdio", "--strict-config"])
             .current_dir(&workspace)
             .env_clear()

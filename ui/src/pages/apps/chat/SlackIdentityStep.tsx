@@ -8,6 +8,8 @@ import { Button } from "@/components/ui/button";
 import { useQueryView } from "@/components/QueryView";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { queryKeys } from "@/lib/queryKeys";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 
 export function SlackIdentityStep({ endpointId, command, testStartedAt, onConnected, onSaveExit }: {
   endpointId: string;
@@ -31,7 +33,7 @@ export function SlackIdentityStep({ endpointId, command, testStartedAt, onConnec
   const identitiesView = useQueryView(identities);
   const local = health.data?.deploymentMode === "local_trusted";
   const userId = local ? "local-board" : session.data?.user.id;
-  const userLabel = local ? "Local Board" : session.data?.user.name || session.data?.user.email;
+  const userLabel = local ? "Local user" : session.data?.user.name || session.data?.user.email;
   const candidates = (identities.data ?? []).filter((identity) => identity.lastConnectAt &&
     (!testStartedAt || Date.parse(identity.lastConnectAt) >= Date.parse(testStartedAt)));
   const linkedToMe = candidates.some((identity) => identity.status === "linked" && identity.paperclipUserId === userId);
@@ -77,7 +79,7 @@ export function SlackIdentityStep({ endpointId, command, testStartedAt, onConnec
             const mine = identity.status === "linked" && identity.paperclipUserId === userId;
             return (
               <div key={identity.principalId} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border p-3">
-                <div className="min-w-0">
+                <div className={cn("min-w-0", ANALYTICS_MASK_CLASS)}>
                   <p className="text-sm font-medium">{identity.externalLabel}</p>
                   <p className="text-xs text-muted-foreground">{identity.externalDetail}</p>
                 </div>

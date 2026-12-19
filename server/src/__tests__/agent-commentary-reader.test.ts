@@ -128,9 +128,21 @@ describe("agent commentary browsing", () => {
     for (const filters of ["limit=101", "offset=-1", "kind=other", "agentId=bad-id"]) {
       expect((await request(app).get(`${url}?${filters}`)).status).toBe(400);
     }
+    // Agents read only their own commentary unless granted commentary:view.
     actor = { type: "agent", companyId, agentId: firstAgentId };
     expect((await request(app).get(url)).status).toBe(403);
+    expect((await request(app).get(`${url}/${firstId}`)).status).toBe(200);
+    actor = { type: "agent", companyId, agentId: secondAgentId };
     expect((await request(app).get(`${url}/${firstId}`)).status).toBe(403);
+    await db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: secondAgentId, status: "active", membershipRole: "member" }).onConflictDoNothing();
+    await db.insert(principalPermissionGrants).values({ companyId, principalType: "agent", principalId: secondAgentId, permissionKey: "commentary:view" });
+    try {
+      expect((await request(app).get(`${url}/${firstId}`)).status).toBe(200);
+      expect((await request(app).get(url)).status).toBe(200);
+    } finally {
+      await db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.principalId, secondAgentId));
+      await db.delete(companyMemberships).where(eq(companyMemberships.principalId, secondAgentId));
+    }
     actor = { type: "board", source: "session", userId: "viewer", companyIds: [companyId] };
     const denied = await request(app).get(url).expect(403);
     expect(denied.body.error).toContain("commentary:view");
@@ -203,6 +215,33 @@ describe("agent commentary browsing", () => {
     await db.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.id, grant.id));
     expect((await request(app).get(url).expect(200)).body.total).toBe(2);
     await request(app).get(`${url}/${privateId}`).expect(404);
+  });
+
+  it("uses a single window-count query for non-empty and offset=0 empty pages, falling back to count() only when offset > 0 is empty", async () => {
+    const selectSpy = vi.spyOn(db, "select");
+    try {
+      // 1. Non-empty page: 1 query, accurate total, no leaked `total` field on items
+      selectSpy.mockClear();
+      const nonEmpty = await reader.list(companyId, query({ limit: 1, offset: 0 }), sql`true`);
+      expect(selectSpy).toHaveBeenCalledTimes(1);
+      expect(nonEmpty).toMatchObject({ total: 3, limit: 1, offset: 0 });
+      expect(nonEmpty.items).toHaveLength(1);
+      expect(nonEmpty.items[0]).not.toHaveProperty("total");
+
+      // 2. Empty page at offset = 0: 1 query, total = 0
+      selectSpy.mockClear();
+      const emptyFirstPage = await reader.list(companyId, query({ q: "definitely_no_match", offset: 0 }), sql`true`);
+      expect(selectSpy).toHaveBeenCalledTimes(1);
+      expect(emptyFirstPage).toMatchObject({ items: [], total: 0, offset: 0 });
+
+      // 3. Out-of-range offset > 0: falls back to count() (2 queries) and preserves exact total
+      selectSpy.mockClear();
+      const outOfRange = await reader.list(companyId, query({ limit: 10, offset: 50 }), sql`true`);
+      expect(selectSpy).toHaveBeenCalledTimes(2);
+      expect(outOfRange).toMatchObject({ items: [], total: 3, limit: 10, offset: 50 });
+    } finally {
+      selectSpy.mockRestore();
+    }
   });
 
 });

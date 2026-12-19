@@ -1,4 +1,6 @@
+import { CHAT_SETUP_HEALTH_SUITE } from "./chat-setup-health.js";
 import { isEvalRemoteOrigin } from "./eval-remote-gateway.js";
+import { neutralFixtureSuffix } from "./fixture-names.js";
 import { isEverydayReliabilityCase } from "./everyday-reliability-cases.js";
 import type { AiConnectionBinding } from "../../packages/shared/src/ai-connections.js";
 import { verifyInstalledDaytonaPlugin } from "./installed-daytona-plugin.js";
@@ -11,7 +13,6 @@ import { isImmutableDaytonaImage } from "./catalog.js";
 import { TASK_TITLE_BUDGET_CENTS } from "./task-titles.js";
 import { CHAT_FEATURE_SUITE, CHAT_FEATURE_BUDGET_CENTS } from "./chat-feature-cases.js";
 import { codexSubscriptionAgentConfig, stageCodexSubscriptionFixture } from "./codex-subscription-fixture.js";
-import { caseReceiptTask, CASE_RECEIPT_BUDGET_CENTS, CASE_RECEIPT_RUN_TIMEOUT_MS } from "./case-receipt-cases.js";
 import { stageGrokSubscriptionFixture } from "./grok-subscription-fixture.js";
 import { pollUntil, RunnerApiHttpError, type RunnerApi } from "./api.js";
 import { assertCursorCloudQualificationBudgetOptIn, configureCursorCloudQualificationBudget, type CursorCloudQualificationBudget } from "./cursor-cloud-budget.js";
@@ -195,7 +196,6 @@ export async function setupLiveFixtures(input: {
   const cursorCloudQualification = execution.suite.id === "cursor-cloud" && execution.profile.provider === "cursor_cloud";
   if (cursorCloudQualification) assertCursorCloudQualificationBudgetOptIn();
   let qualificationBudget: CursorCloudQualificationBudget | undefined;
-  const receiptSmoke = execution.suite.id === "case-handoffs" && execution.task.id === caseReceiptTask.id;
   const registry = new FixtureRegistry();
   let setupProbe: LiveFixtureValues["setupProbe"];
 
@@ -217,15 +217,14 @@ export async function setupLiveFixtures(input: {
     id: "company",
     async setup() {
       const company = await api.post<CompanyRecord>("/api/companies", {
-        name: `Runner E2E ${execution.id} ${input.executionNonce}`,
-        description: "Ephemeral paid full-stack runner acceptance fixture",
-        budgetMonthlyCents: execution.suite.id === CHAT_FEATURE_SUITE ? CHAT_FEATURE_BUDGET_CENTS
-          : receiptSmoke ? CASE_RECEIPT_BUDGET_CENTS
+        name: `Company ${neutralFixtureSuffix(execution.id, input.executionNonce)}`,
+        description: "Operations company",
+        budgetMonthlyCents: [CHAT_FEATURE_SUITE, CHAT_SETUP_HEALTH_SUITE].includes(execution.suite.id) ? CHAT_FEATURE_BUDGET_CENTS
           : ["native-completion", "native-instruction-consolidation", "native-connection-guidance"].includes(execution.suite.id)
           || (execution.suite.id === "everyday-workflows" && (["hire-reuse", "delegate-feedback"].includes(execution.task.id)
             || isEverydayReliabilityCase(execution.task.id))) ? NATIVE_COMPLETION_BUDGET_CENTS
           : execution.suite.id === "task-titles" ? TASK_TITLE_BUDGET_CENTS
-          : ["cursor-cloud", "stock-harness", "task-workspaces", "case-handoffs", "feedback-persistence", "daytona-restart-continuity", "remote-workspace-storage", "rolling-web-deployment"].includes(execution.suite.id) ? 1_000 : 0,
+          : ["cursor-cloud", "stock-harness", "task-workspaces", "feedback-persistence", "daytona-restart-continuity", "remote-workspace-storage", "rolling-web-deployment"].includes(execution.suite.id) ? 1_000 : 0,
       });
       await input.onCompanyCreated?.(company.id);
       return company;
@@ -243,17 +242,19 @@ export async function setupLiveFixtures(input: {
     async setup(resolved) {
       const company = value<CompanyRecord>(resolved, "company");
       const refs: SecretReferenceMap = {};
-      for (const credentialName of execution.requiredCredentials) {
+      for (const credentialName of execution.suite.id === "chat-features"
+        ? [...new Set([execution.profile.credential, execution.environment.credential].filter((name): name is CredentialName => !!name))]
+        : execution.requiredCredentials) {
         if (["GROK_AUTH_JSON", "CODEX_AUTH_JSON"].includes(credentialName)) continue;
         const rawValue = input.credentials[credentialName];
         if (!rawValue) throw new Error(`Missing credential ${credentialName}`);
         const secret = await api.postSensitive<SecretRecord>(
           `/api/companies/${company.id}/secrets`,
           {
-            name: `Runner E2E ${credentialName} ${input.executionNonce}`,
+            name: `${credentialName} ${neutralFixtureSuffix(input.executionNonce)}`,
             key: credentialName,
             value: rawValue,
-            description: `Ephemeral credential for ${execution.id}`,
+            description: "Model provider credential",
           },
         );
         refs[credentialName] = {
@@ -353,7 +354,7 @@ export async function setupLiveFixtures(input: {
           {
             provider,
             method: "api_key",
-            name: `Runner E2E account ${input.executionNonce}`,
+            name: `Account ${neutralFixtureSuffix(input.executionNonce)}`,
             ownership: budgetedGateway ? "shared" : "personal",
             ...(budgetedGateway ? { routing: { kind: "gateway", protocol: provider === "anthropic" ? "messages" : "responses",
               baseUrl: provider === "anthropic" ? gatewayUrl : `${gatewayUrl}/v1`, auth: "bearer", models: [{ id: execution.profile.model }] } } : {}),
@@ -425,15 +426,6 @@ export async function setupLiveFixtures(input: {
           || isEverydayReliabilityCase(execution.task.id)))) {
         agent.budgetMonthlyCents = 1_000;
       }
-      if (receiptSmoke) {
-        agent.budgetMonthlyCents = CASE_RECEIPT_BUDGET_CENTS;
-        agent.adapterConfig = { ...(agent.adapterConfig as Record<string, unknown>),
-          timeoutSec: CASE_RECEIPT_RUN_TIMEOUT_MS / 1_000, modelReasoningEffort: "low" };
-        const runtimeConfig = (agent.runtimeConfig ?? {}) as Record<string, unknown>;
-        agent.runtimeConfig = { ...runtimeConfig,
-          heartbeat: { ...((runtimeConfig.heartbeat ?? {}) as Record<string, unknown>),
-            enabled: false, maxConcurrentRuns: 1, maxDailyRuns: 1, maxDailyCostCents: CASE_RECEIPT_BUDGET_CENTS } };
-      }
       if (managedHiring || savedCopilot || budgetedGateway) {
         const account = value<ManagedAccountFixture>(resolved, "ai-connection");
         const config = agent.adapterConfig as Record<string, unknown>;
@@ -463,7 +455,7 @@ export async function setupLiveFixtures(input: {
     || execution.task.flow === "finalization_recovery"
     || execution.task.flow === "followup_stop_resume"
     || execution.task.flow === "warm_three_turn"
-    || (["extended-harnesses", "kimi-qualification"].includes(execution.suite.id) && execution.task.id === "file-edit-validate")) {
+    || (["extended-harnesses", "kimi-qualification", "antigravity-qualification"].includes(execution.suite.id) && execution.task.id === "file-edit-validate")) {
     registry.register<ProjectRecord>({
       id: "project",
       dependencies: ["company", "environment"],
@@ -473,9 +465,9 @@ export async function setupLiveFixtures(input: {
         return api.post<ProjectRecord>(
           `/api/companies/${company.id}/projects`,
           {
-            name: `Runner E2E workspace project ${input.executionNonce}`,
+            name: `Workspace project ${neutralFixtureSuffix(input.executionNonce)}`,
             description:
-              "Ephemeral project anchoring the fixture execution workspace and file copy-back",
+              "Project for the execution workspace and file copy-back",
             executionWorkspacePolicy: {
               enabled: true,
               defaultMode: "shared_workspace",

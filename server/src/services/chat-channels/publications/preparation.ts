@@ -10,6 +10,7 @@ import {
 } from "drizzle-orm";
 
 import type { Db } from "@paperclipai/db";
+import type { DbTransaction } from "../runtime-types.js";
 
 import {
   chatEndpoints,
@@ -24,14 +25,26 @@ import {
   splitNativePublicationText,
 } from "../../chat-publication-text-parts.js";
 
+/** Returned only before provider invocation; waiting does not consume a delivery attempt. */
+export type ChatPublicationPreparationWait = Readonly<{
+  kind: "wait";
+  reason: string;
+  retryAfterMs: number;
+  stillWaiting?: (tx: DbTransaction) => Promise<boolean>;
+}>;
+
 type PublicationPreparationOptions = {
   runPublicationToReplace: ReturnType<typeof createChatPublicationReplacement>["runPublicationToReplace"];
+  inboundWakePublicationToReplace?: ReturnType<typeof createChatPublicationReplacement>["inboundWakePublicationToReplace"];
   publicationTransportPreparationBarrier?: (input: { publicationId: string }) => Promise<void>;
 };
 export function createChatPublicationPreparation(db: Db, options: PublicationPreparationOptions) {
-  const { runPublicationToReplace } = options;
+  const { runPublicationToReplace, inboundWakePublicationToReplace } = options;
   const { prepareDiscordPublication } = createDiscordPublicationPreparation(db, { runPublicationToReplace });
-  const { prepareTelegramPublication } = createTelegramPublicationPreparation(db, { runPublicationToReplace });
+  const { prepareTelegramPublication } = createTelegramPublicationPreparation(db, {
+    runPublicationToReplace,
+    inboundWakePublicationToReplace,
+  });
 
 
   async function ensureDurablePublicationTransport(

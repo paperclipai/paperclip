@@ -35,7 +35,7 @@
     {
       "path": "schemas/command-v3.schema.json",
       "id": "https://paperclip.dev/schemas/prp/v3/command.schema.json",
-      "sha256": "6d910a693fba2a7ee77a0aaf0cbfdf4d20998f0b157e64da699671b296ff0769"
+      "sha256": "0757002c91143e89b12efd46d80c981a00a739109adf22992038398c4f84e7c7"
     },
     {
       "path": "schemas/command.schema.json",
@@ -55,17 +55,17 @@
     {
       "path": "schemas/event-v2.schema.json",
       "id": "https://paperclip.dev/schemas/prp/v2/event.schema.json",
-      "sha256": "d7459d9fc186f142b0ea648fd116a2bee52cf7ea71001946be6e2991ccd2ed55"
+      "sha256": "8c1a4264a49b6f8d6713cab666747d2368f57136ebf1c0970a9c67a012bf480a"
     },
     {
       "path": "schemas/event-v3.schema.json",
       "id": "https://paperclip.dev/schemas/prp/v3/event.schema.json",
-      "sha256": "f600e7445e3db04eb394c2d9bb6ab85130f6944b47636372fe9f46f4f8a18939"
+      "sha256": "d661ba8facbbec1389509f17bb6322958d100af98838b98a654e0a7cba15053f"
     },
     {
       "path": "schemas/event.schema.json",
       "id": "https://paperclip.dev/schemas/prp/v1/event.schema.json",
-      "sha256": "8fd8437758a6e75006a8806bd5e64558393f4d5777febf4e64fbb60c1f4b86e6"
+      "sha256": "ee66887550f3a940c34e91549433da8432ff1050f18e0c0a6c801c41fb82665a"
     },
     {
       "path": "schemas/fixture.schema.json",
@@ -98,6 +98,11 @@
       "sha256": "d8bc6a9a165d48c125aa0b2193f6dc212450156086f17ef852f93a3a4c260dd0"
     },
     {
+      "path": "schemas/provider-turn.schema.json",
+      "id": "https://paperclip.dev/schemas/prp/v3/provider-turn.schema.json",
+      "sha256": "5112079cb5ba37b81728437d686cff22317b77cbbd039e1891a53cd37971e06c"
+    },
+    {
       "path": "schemas/question-adapter-fixture.schema.json",
       "id": "https://paperclip.dev/schemas/prp/v1/question-adapter-fixture.schema.json",
       "sha256": "002062abb4df9a98c92003eb4af43afbe8bdedd15d08b8697ad221fcc28ad9c7"
@@ -110,7 +115,7 @@
     {
       "path": "schemas/question-set.schema.json",
       "id": "https://paperclip.dev/schemas/prp/v1/question-set.schema.json",
-      "sha256": "81dc76610e40665dbc4a42e4029296dffc597ba0bbee1fe92a130dffc0c07cba"
+      "sha256": "d6010b0b1ae6c556c43d29b69eae9f1162a31358449bacca9999ea3c4851b7b3"
     },
     {
       "path": "schemas/request.schema.json",
@@ -120,7 +125,7 @@
     {
       "path": "schemas/result.schema.json",
       "id": "https://paperclip.dev/schemas/prp/v1/result.schema.json",
-      "sha256": "e8004ce5539e9c6a2d6357369b7ef94bf282868b284b68bead1074b01fa8f776"
+      "sha256": "86d3b3c4d0f79de34a3e2e37beb183ea08d3bc9f70437a9f6f2b98bdf8faf828"
     },
     {
       "path": "schemas/semantic-tool.schema.json",
@@ -145,7 +150,7 @@
     {
       "path": "schemas/usage.schema.json",
       "id": "https://paperclip.dev/schemas/prp/v1/usage.schema.json",
-      "sha256": "ed06a0b50c311e7d8ac6c6fe53f0178cc37a38b65831531efb53cb35c992319f"
+      "sha256": "3061cdadc8a5a94ab53df442daa9a74b6f7b9d738bac2b33016e04e5b2bb1519"
     },
     {
       "path": "schemas/workspace-diff.schema.json",
@@ -185,7 +190,7 @@
     },
     {
       "path": "fixtures/evals/native-execution-seeded.json",
-      "sha256": "304a03a28617531c395850b5f04c0108188f31a3d8617cd9d58cbb523e1b3b65",
+      "sha256": "28da3436fa7038154e17390d52352ffbd9ca09566a34e459ec453b04a0cfc3e6",
       "expectation": "accept",
       "compatibilityCase": "canonical"
     },
@@ -232,6 +237,12 @@
       "compatibilityCase": "canonical"
     },
     {
+      "path": "fixtures/provider-boundary/acpx-background-tasks.json",
+      "sha256": "25a8ee4368eaded9fd8a6784900c9918bbb5c8f59fffb2c37466971e1d5be438",
+      "expectation": "accept",
+      "compatibilityCase": "canonical"
+    },
+    {
       "path": "fixtures/provider-boundary/local-integrity.json",
       "sha256": "ca3d3eaddd80320b273f48e68f7562f63b1f03152901154ace5ef26232c24f4f",
       "expectation": "accept",
@@ -245,7 +256,7 @@
     },
     {
       "path": "fixtures/questions/codex.json",
-      "sha256": "a02a862b008d8327b4665bbde8ae3b73ad1f8dca7891072b0839b0e84b5920fa",
+      "sha256": "cc622f72e53c4c197407a46f98320893b35029330275fb71acd314f96d7fb683",
       "expectation": "accept",
       "compatibilityCase": "codex-structured-input"
     },

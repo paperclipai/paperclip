@@ -5,6 +5,11 @@ summary: Secrets CRUD
 
 Manage encrypted secrets that agents receive through environment bindings or fetch on demand.
 
+Server-owned connector credentials, including Tailscale enrollment tokens and
+node state, are excluded from company secret catalogs. Generic secret bindings,
+runtime projection, and agent value reads cannot resolve them. Existing bindings
+do not bypass this restriction; those requests return `403`.
+
 ## Agent List and Fetch
 
 These routes require the current run-bound agent JWT. They are not available to
@@ -182,7 +187,7 @@ material to one of the supported provider backends. See the
 [secrets deploy guide](/deploy/secrets#provider-vaults) for the operator model
 and custody rules.
 
-All routes below require board auth and company access. Mutating routes emit
+All routes below require user auth and company access. Mutating routes emit
 `secret_provider_config.*` activity-log entries. No route in this surface
 returns provider credential values; submitting credential-shaped fields in
 `config` is rejected at validation time.
@@ -311,7 +316,7 @@ provider modules.
 `POST /api/secrets/{secretId}/rotate` both accept an optional
 `providerConfigId` field that pins the secret to a specific vault. When
 omitted (or null), the operation runs through the deployment-level provider
-configuration — the same path existing installs already use. The board UI
+configuration — the same path existing installs already use. The web app
 preselects the company's default vault for the chosen provider before
 submitting, so callers should usually send an explicit `providerConfigId`.
 Coming-soon and disabled vaults are rejected with a 422; a vault that does not
@@ -332,7 +337,7 @@ POST /api/companies/{companyId}/secrets
 
 Every route in this surface enforces the same redaction contract:
 
-- Secret values are never returned. The board UI never has a "reveal value"
+- Secret values are never returned. The web app never has a "reveal value"
   affordance; resolution happens server-side at runtime under a binding.
 - Provider credential values are never accepted, stored, returned, logged, or
   echoed in error messages. Submitting credential-shaped fields fails
@@ -346,7 +351,7 @@ Remote import links existing AWS Secrets Manager entries into Paperclip as
 `external_reference` secrets. Import stores provider reference metadata only; it
 does not copy the remote secret plaintext into Paperclip.
 
-The routes are board-only and company-scoped. `providerConfigId` must point to
+The routes are user-only and company-scoped. `providerConfigId` must point to
 a same-company AWS provider vault with status `ready` or `warning`. Disabled,
 coming-soon, non-AWS, and cross-company vaults are rejected. Imported secrets
 resolve later through the selected vault, so runtime reads still need
@@ -476,6 +481,37 @@ Row statuses:
 Activity logs for preview/import store aggregate counts, provider id, and vault
 id only. They must not store remote secret names, ARNs, descriptions, tags,
 plaintext values, provider credentials, or raw AWS error blobs.
+
+## User-Specific Secret Definitions
+
+```
+GET /api/companies/{companyId}/user-secret-definitions
+GET /api/companies/{companyId}/user-secret-definitions?includeCoverage=true
+```
+
+Lists non-deleted user-specific secret definitions for a company. Requires company admin access (active `owner` or `admin` membership, instance admin, or local implicit board access); non-admin members and agents receive `403`.
+
+When `includeCoverage=true` is passed by an authorized company admin, each returned definition includes a `coverage` summary matching `GET /api/companies/{companyId}/user-secret-definitions/{definitionId}/coverage`:
+
+```json
+[
+  {
+    "id": "def-uuid",
+    "companyId": "company-uuid",
+    "key": "github_api_token",
+    "name": "GitHub API Token",
+    "status": "active",
+    "coverage": {
+      "definitionId": "def-uuid",
+      "configuredCount": 3,
+      "inactiveCount": 1,
+      "missingCount": 2
+    }
+  }
+]
+```
+
+Omitting `includeCoverage` (or passing any value other than `true`) returns the plain definition objects without `coverage`.
 
 ## Rotate Secret
 
