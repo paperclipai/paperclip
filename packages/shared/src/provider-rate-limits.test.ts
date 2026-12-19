@@ -86,4 +86,33 @@ describe("provider rate limits", () => {
     expect(mergeProviderRateLimitSnapshots(base, next).windows.map((w) => w.usedPercent)).toEqual([90, 41]);
     expect(mergeProviderRateLimitSnapshots(next, base)).toBe(next);
   });
+
+  it("clears stale usedPercent when reset advances without a fresh percent", () => {
+    const stored: ProviderRateLimitSnapshot = {
+      schema: "paperclip.provider.rate_limits.v1",
+      provider: "anthropic",
+      windows: [{
+        id: "claude.five_hour", label: "5-hour window", shortLabel: "5h", windowMinutes: 300,
+        usedPercent: 96, resetsAt: "2026-12-01T18:00:00.000Z", status: "warning",
+      }],
+      credits: null,
+      limitReached: null,
+      observedAt: "2026-12-01T17:00:00.000Z",
+    };
+    const next: ProviderRateLimitSnapshot = {
+      ...stored,
+      windows: [{
+        ...stored.windows[0]!,
+        usedPercent: null,
+        resetsAt: "2026-12-02T00:10:00.000Z",
+        status: "allowed",
+      }],
+      observedAt: "2026-12-01T19:28:00.000Z",
+    };
+    expect(mergeProviderRateLimitSnapshots(stored, next).windows[0]).toMatchObject({
+      usedPercent: null,
+      resetsAt: "2026-12-02T00:10:00.000Z",
+      status: "allowed",
+    });
+  });
 });
