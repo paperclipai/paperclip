@@ -15,6 +15,7 @@ import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { WORKSPACE_GIT_SCAN_ERROR_CODES } from "./workspace-git-operation-scheduler.js";
 import { PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE } from "./plugin-task-error-codes.js";
 import { PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE } from "./plugin-workspace-lifecycle-error.js";
+import { REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE } from "./remote-workspace-authority-error.js";
 import { WORKSPACE_RUNTIME_UNAVAILABLE_CODE, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "./workspace-provider-failure.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
@@ -29,7 +30,7 @@ export const TRANSIENT_WORKSPACE_PREPARATION_CODES: readonly string[] = [
   STORAGE_UNAVAILABLE_CODE, WORKSPACE_STORAGE_PENDING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE,
   WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UNAVAILABLE_CODE, MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE,
   REPOSITORY_BUSY_CODE, REPOSITORY_NOT_WRITABLE_CODE, PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE,
-  "provider_transport_failed", PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE,
+  "provider_transport_failed", PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE, REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE,
 ];
 
 /** Transient setup codes whose accepted-interaction wakes stay on the interaction continuation retry lane. */
