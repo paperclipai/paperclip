@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ISSUE_SUMMARIES_MAX_IDS, type IssueSummary } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
-import { issuesApi } from "@/api/issues";
 import { recentTasksApi } from "@/api/recentTasks";
 import { queryKeys } from "@/lib/queryKeys";
 import {
@@ -17,6 +16,7 @@ import {
   updateRecentTaskSnapshots,
   type RecentTaskEntry,
 } from "@/lib/recent-tasks";
+import { fetchRecentTaskSummariesWithDelta } from "./recentTasksSummaryCache";
 import { useLiveSidebarTasks } from "./useLiveSidebarTasks";
 
 type RecentTasksUpdatedDetail = {
@@ -158,64 +158,18 @@ export function useRecentTasks({
   };
   const summaryScopeUserId = userId ?? "__local_board__";
   const summaryKey = queryKeys.issues.summaryBatch(companyId ?? "__none__", userId, queryIds);
-  const forceFreshSummaryRef = useRef(false);
   const summaryQuery = useQuery({
     queryKey: summaryKey,
-    queryFn: async ({ signal }) => {
-      const forceFresh = forceFreshSummaryRef.current;
-      forceFreshSummaryRef.current = false;
-      const warmById = new Map<string, { summary: IssueSummary; updatedAt: number }>();
-      if (!forceFresh) {
-        const now = Date.now();
-        const cachedQueries = queryClient.getQueryCache().findAll({
-          queryKey: queryKeys.issues.summaries(companyId!),
-        });
-        for (const query of cachedQueries) {
-          const key = query.queryKey;
-          if (key[1] !== companyId || key[3] !== summaryScopeUserId) continue;
-          if (query.state.fetchStatus === "fetching") continue;
-          if (query.state.status !== "success" || query.state.isInvalidated) continue;
-          if (query.state.dataUpdatedAt <= 0 || now - query.state.dataUpdatedAt >= RECENT_TASK_SUMMARY_STALE_TIME_MS) continue;
-          const rows = query.state.data as IssueSummary[] | undefined;
-          if (!Array.isArray(rows)) continue;
-          for (const row of rows) {
-            if (row.companyId !== companyId) continue;
-            const existing = warmById.get(row.id);
-            if (!existing || query.state.dataUpdatedAt > existing.updatedAt) {
-              warmById.set(row.id, { summary: row, updatedAt: query.state.dataUpdatedAt });
-            }
-          }
-        }
-      }
-      const missingIds = queryIds.filter((id) => !warmById.has(id));
-      let fetched: IssueSummary[] = [];
-      if (missingIds.length > 0) {
-        const chunks: string[][] = [];
-        for (let offset = 0; offset < missingIds.length; offset += ISSUE_SUMMARIES_MAX_IDS) {
-          chunks.push(missingIds.slice(offset, offset + ISSUE_SUMMARIES_MAX_IDS));
-        }
-        const results: IssueSummary[][] = new Array(chunks.length);
-        let next = 0;
-        const worker = async () => {
-          while (next < chunks.length) {
-            const index = next++;
-            results[index] = await issuesApi.summaries(companyId!, chunks[index]!, { signal, navigation: true });
-          }
-        };
-        await Promise.all(Array.from({ length: Math.min(RECENT_TASK_SUMMARY_CONCURRENCY, chunks.length) }, worker));
-        fetched = results.flat();
-      }
-      if (warmById.size === 0) return fetched;
-      const merged = new Map<string, IssueSummary>();
-      for (const id of queryIds) {
-        const warm = warmById.get(id);
-        if (warm) merged.set(id, warm.summary);
-      }
-      for (const row of fetched) {
-        merged.set(row.id, row);
-      }
-      return [...merged.values()];
-    },
+    queryFn: ({ signal }) => fetchRecentTaskSummariesWithDelta({
+      queryClient,
+      companyId: companyId!,
+      scopeUserId: summaryScopeUserId,
+      batchQueryKey: summaryKey,
+      queryIds,
+      staleTimeMs: RECENT_TASK_SUMMARY_STALE_TIME_MS,
+      concurrency: RECENT_TASK_SUMMARY_CONCURRENCY,
+      signal,
+    }),
     enabled: Boolean(companyId && queryIds.length && initialListSettled),
     staleTime: RECENT_TASK_SUMMARY_STALE_TIME_MS,
     refetchOnWindowFocus: false,
@@ -269,10 +223,7 @@ export function useRecentTasks({
       const issue = loaded.get(entry.id);
       return !issue || recentEligibility(issue) !== true;
     });
-    if (needsFreshBatch) {
-      forceFreshSummaryRef.current = true;
-      void summaryQuery.refetch({ cancelRefetch: false });
-    }
+    if (needsFreshBatch) void summaryQuery.refetch({ cancelRefetch: false });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hydratedEntries, storageKey]);
 

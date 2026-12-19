@@ -42,9 +42,10 @@ vi.mock("@/api/recentTasks", () => ({ recentTasksApi: recentTasksApiMock.api }))
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
-const makeTask = (id: string, title: string, updatedAt = 10) => ({
+const makeTask = (id: string, title: string, updatedAt = 10, extra: Record<string, unknown> = {}) => ({
   id, companyId: "company-1", identifier: `TASK-${id}`, title,
-  status: "todo" as const, updatedAt: new Date(updatedAt), hiddenAt: null, projectId: null, isParticipantForMe: true,
+  status: "todo" as const, updatedAt: new Date(updatedAt), hiddenAt: null, projectId: null,
+  isParticipantForMe: true, isRecentEligibleForMe: true, isUnreadForMe: false, ...extra,
 });
 
 describe("useRecentTasks summary dedupe and delta reuse", () => {
@@ -58,7 +59,14 @@ describe("useRecentTasks summary dedupe and delta reuse", () => {
     pinnedTaskIds?: readonly string[];
   }) {
     const { entries, pinnedTasks } = useRecentTasks({ companyId, userId, pinnedTaskIds });
-    return <div data-pins={pinnedTasks.map((i) => i.title).join(",")}>{entries.map((e) => e.title).join(",")}</div>;
+    return (
+      <div
+        data-pins={pinnedTasks.map((i) => i.title).join(",")}
+        data-unread={entries.map((e) => `${e.id}:${e.isUnreadForMe ? "1" : "0"}`).join(",")}
+      >
+        {entries.map((e) => e.title).join(",")}
+      </div>
+    );
   }
 
   async function flush() {
@@ -87,7 +95,7 @@ describe("useRecentTasks summary dedupe and delta reuse", () => {
     vi.restoreAllMocks();
   });
 
-  it("does not refetch summaries on window focus even after staleTime", async () => {
+  it("does not refetch summaries on window focus even after aged staleTime", async () => {
     const t1 = makeTask("issue-1", "Task 1");
     recordRecentTask(t1, "user-1", 10);
     summaries.mockResolvedValue([t1]);
@@ -96,7 +104,7 @@ describe("useRecentTasks summary dedupe and delta reuse", () => {
     await flush();
     expect(summaries).toHaveBeenCalledTimes(1);
 
-    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 120_000);
     await act(async () => {
       focusManager.setFocused(false);
       focusManager.setFocused(true);
@@ -177,5 +185,124 @@ describe("useRecentTasks summary dedupe and delta reuse", () => {
     expect(summaries).toHaveBeenCalledTimes(2);
     expect(summaries.mock.calls[1]?.[1]).toEqual(["issue-1", "issue-2"]);
     expect(container.textContent).toBe("User 2 Task 2,User 2 Task 1");
+  });
+
+  it("never reuses non-navigation summaries cached under queryKeys.issues.summaries", async () => {
+    const nonNavRow = {
+      id: "issue-1", companyId: "company-1", identifier: "TASK-issue-1", title: "Non-nav",
+      status: "todo" as const, updatedAt: new Date(10), hiddenAt: null, projectId: null,
+    };
+    cache.setQueryData(["issues", "company-1", "summaries", "user-1", ["issue-1", "issue-other"]], [nonNavRow]);
+    const navRow = makeTask("issue-1", "Nav Task", 20, { isRecentEligibleForMe: true, isUnreadForMe: true });
+    recordRecentTask(navRow, "user-1", 10);
+    summaries.mockResolvedValue([navRow]);
+
+    await act(async () => root.render(<QueryClientProvider client={cache}><Harness /></QueryClientProvider>));
+    await flush();
+    expect(summaries).toHaveBeenCalledTimes(1);
+    expect(summaries.mock.calls[0]?.[1]).toEqual(["issue-1"]);
+    expect(container.textContent).toBe("Nav Task");
+    expect(container.querySelector("[data-unread]")?.getAttribute("data-unread")).toBe("issue-1:1");
+  });
+
+  it("bypasses pre-recovery navigation rows on active-only invalidation after batch transitions", async () => {
+    const a = makeTask("issue-a", "Task A", 10);
+    const b = makeTask("issue-b", "Task B", 10);
+    const c = makeTask("issue-c", "Task C", 10);
+    const refreshed = [
+      makeTask("issue-a", "Task A Fresh", 50),
+      makeTask("issue-b", "Task B Fresh", 50),
+      makeTask("issue-c", "Task C Fresh", 50),
+    ];
+    recordRecentTask(a, "user-1", 10);
+    recordRecentTask(b, "user-1", 20);
+    summaries
+      .mockResolvedValueOnce([a, b])
+      .mockResolvedValueOnce([c])
+      .mockResolvedValueOnce(refreshed);
+
+    await act(async () => root.render(<QueryClientProvider client={cache}><Harness /></QueryClientProvider>));
+    await flush();
+    expect(summaries).toHaveBeenCalledTimes(1);
+
+    await act(async () => { recordRecentTask(c, "user-1", 30); });
+    await flush();
+    expect(summaries).toHaveBeenCalledTimes(2);
+    expect(summaries.mock.calls[1]?.[1]).toEqual(["issue-c"]);
+
+    await act(async () => { await cache.invalidateQueries({ type: "active" }); });
+    await flush();
+    expect(summaries).toHaveBeenCalledTimes(3);
+    expect(summaries.mock.calls[2]?.[1]).toEqual(["issue-a", "issue-b", "issue-c"]);
+    expect(container.textContent).toBe("Task C Fresh,Task B Fresh,Task A Fresh");
+  });
+
+  it("preserves original per-row fetch timestamps without renewing aged rows on copy", async () => {
+    let now = 100_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const a = makeTask("issue-a", "Task A", 10);
+    const b = makeTask("issue-b", "Task B", 20);
+    const c = makeTask("issue-c", "Task C", 30);
+    const aFresh = makeTask("issue-a", "Task A Renewed", 40);
+    const byId = new Map([[a.id, a], [b.id, b], [c.id, c]]);
+    summaries.mockImplementation(async (_companyId: string, ids: string[]) =>
+      ids.flatMap((id) => {
+        if (id === "issue-a" && now >= 135_000) return [aFresh];
+        return byId.has(id) ? [byId.get(id)!] : [];
+      }),
+    );
+
+    recordRecentTask(a, "user-1", 10);
+    await act(async () => root.render(<QueryClientProvider client={cache}><Harness /></QueryClientProvider>));
+    await flush();
+    expect(summaries).toHaveBeenCalledTimes(1);
+    expect(summaries.mock.calls[0]?.[1]).toEqual(["issue-a"]);
+
+    now = 120_000;
+    await act(async () => { recordRecentTask(b, "user-1", 20); });
+    await flush();
+    expect(summaries).toHaveBeenCalledTimes(2);
+    expect(summaries.mock.calls[1]?.[1]).toEqual(["issue-b"]);
+
+    now = 135_000;
+    await act(async () => { recordRecentTask(c, "user-1", 30); });
+    await flush();
+    expect(summaries).toHaveBeenCalledTimes(3);
+    expect(summaries.mock.calls[2]?.[1]).toEqual(["issue-a", "issue-c"]);
+    expect(container.textContent).toBe("Task C,Task B,Task A Renewed");
+  });
+
+  it("keeps cache lookup work O(k) independent of overlapping cached summary batches", async () => {
+    for (let batch = 0; batch < 80; batch += 1) {
+      const batchRows = Array.from({ length: 20 }, (_, i) =>
+        makeTask(`hist-${batch}-${i}`, `Hist ${batch}-${i}`),
+      );
+      cache.setQueryData(
+        queryKeys.issues.summaryBatch("company-1", "user-1", batchRows.map((r) => r.id)),
+        batchRows,
+      );
+    }
+    const t1 = makeTask("issue-1", "Task 1");
+    const t2 = makeTask("issue-2", "Task 2");
+    const t3 = makeTask("issue-3", "Task 3");
+    const byId = new Map([[t1.id, t1], [t2.id, t2], [t3.id, t3]]);
+    summaries.mockImplementation(async (_companyId: string, ids: string[]) =>
+      ids.flatMap((id) => (byId.has(id) ? [byId.get(id)!] : [])),
+    );
+    recordRecentTask(t1, "user-1", 10);
+    recordRecentTask(t2, "user-1", 20);
+
+    await act(async () => root.render(<QueryClientProvider client={cache}><Harness /></QueryClientProvider>));
+    await flush();
+
+    const getQueryStateSpy = vi.spyOn(cache, "getQueryState");
+    const findAllSpy = vi.spyOn(cache.getQueryCache(), "findAll");
+    await act(async () => { recordRecentTask(t3, "user-1", 30); });
+    await flush();
+
+    expect(summaries).toHaveBeenCalledTimes(2);
+    expect(summaries.mock.calls[1]?.[1]).toEqual(["issue-3"]);
+    expect(findAllSpy).not.toHaveBeenCalled();
+    expect(getQueryStateSpy.mock.calls.length).toBeLessThanOrEqual(3 + 5);
   });
 });
