@@ -254,6 +254,7 @@ export function registerControllerInstanceLeaseWork(db: Db, coordinator: ReturnT
     // All tracked work finished: any ownership write it made has committed or rolled back,
     // so the holdings query is authoritative from here on.
     current.unobservedStampSince = null;
+    current.lastStampWallAt = Number.NEGATIVE_INFINITY;
     if (current.active && !current.stopped && Date.now() - current.lastTickAt >= effectiveSettleRecheckMinMs()) worker.wake();
   });
   current.unsubscribe = () => { unsubscribeStamp(); unsubscribeSettle(); };
