@@ -1101,12 +1101,18 @@ type CachedSecretByNameEntry = {
   peerEpoch: number;
 };
 
+type InFlightSecretByNameEntry = {
+  promise: Promise<typeof companySecrets.$inferSelect | null>;
+  version: number;
+  peerEpoch: number;
+};
+
 type SecretReadCacheState = {
   version: number;
   secretVersions: Map<string, CachedSecretVersionEntry>;
   bindings: Map<string, CachedSecretBindingEntry>;
   byName: Map<string, CachedSecretByNameEntry>;
-  byNameInFlight: Map<string, Promise<typeof companySecrets.$inferSelect | null>>;
+  byNameInFlight: Map<string, InFlightSecretByNameEntry>;
 };
 
 let globalSecretReadCachePeerEpoch = 0;
@@ -1273,13 +1279,17 @@ function createSecretService(db: Db | DbTransaction) {
       }
       readCache.byName.delete(cacheKey);
     }
-    const inFlight = readCache.byNameInFlight.get(cacheKey);
-    if (inFlight) {
-      const resolved = await inFlight;
-      return resolved ? { ...resolved } : null;
-    }
     const readVersion = readCache.version;
     const readPeerEpoch = globalSecretReadCachePeerEpoch;
+    const inFlight = readCache.byNameInFlight.get(cacheKey);
+    if (inFlight) {
+      if (inFlight.version === readVersion && inFlight.peerEpoch === readPeerEpoch) {
+        const resolved = await inFlight.promise;
+        return resolved ? { ...resolved } : null;
+      }
+      readCache.byNameInFlight.delete(cacheKey);
+    }
+    let flightEntry: InFlightSecretByNameEntry;
     const pending = getByNameUncached(companyId, name)
       .then((row) => {
         if (readCache.version === readVersion && globalSecretReadCachePeerEpoch === readPeerEpoch) {
@@ -1298,11 +1308,12 @@ function createSecretService(db: Db | DbTransaction) {
         return row;
       })
       .finally(() => {
-        if (readCache.byNameInFlight.get(cacheKey) === pending) {
+        if (readCache.byNameInFlight.get(cacheKey) === flightEntry) {
           readCache.byNameInFlight.delete(cacheKey);
         }
       });
-    readCache.byNameInFlight.set(cacheKey, pending);
+    flightEntry = { promise: pending, version: readVersion, peerEpoch: readPeerEpoch };
+    readCache.byNameInFlight.set(cacheKey, flightEntry);
     const resolved = await pending;
     return resolved ? { ...resolved } : null;
   }

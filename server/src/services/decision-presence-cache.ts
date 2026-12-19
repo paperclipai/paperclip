@@ -23,10 +23,16 @@ type CompanyDecisionFlagEntry = {
   peerEpoch: number;
 };
 
+type AnyDecisionInFlight = {
+  promise: Promise<boolean>;
+  version: number;
+  peerEpoch: number;
+};
+
 type DecisionPresenceCacheState = {
   version: number;
   anyRow: AnyDecisionEntry | null;
-  anyRowInFlight: Promise<boolean> | null;
+  anyRowInFlight: AnyDecisionInFlight | null;
   companyOpen: Map<string, CompanyDecisionFlagEntry>;
 };
 
@@ -172,12 +178,19 @@ export async function hasAnyDecisionRow(db: Pick<Db, "select">): Promise<boolean
     cache.anyRow = null;
   }
 
-  if (cache.anyRowInFlight) {
-    return cache.anyRowInFlight;
-  }
-
   const readVersion = cache.version;
   const readPeerEpoch = globalDecisionPresencePeerEpoch;
+  if (cache.anyRowInFlight) {
+    if (
+      cache.anyRowInFlight.version === readVersion &&
+      cache.anyRowInFlight.peerEpoch === readPeerEpoch
+    ) {
+      return cache.anyRowInFlight.promise;
+    }
+    cache.anyRowInFlight = null;
+  }
+
+  let flightEntry: AnyDecisionInFlight;
   const pending = db
     .select({ one: sql<number>`1` })
     .from(decisions)
@@ -194,12 +207,13 @@ export async function hasAnyDecisionRow(db: Pick<Db, "select">): Promise<boolean
       return hasAny;
     })
     .finally(() => {
-      if (cache.anyRowInFlight === pending) {
+      if (cache.anyRowInFlight === flightEntry) {
         cache.anyRowInFlight = null;
       }
     });
 
-  cache.anyRowInFlight = pending;
+  flightEntry = { promise: pending, version: readVersion, peerEpoch: readPeerEpoch };
+  cache.anyRowInFlight = flightEntry;
   return pending;
 }
 

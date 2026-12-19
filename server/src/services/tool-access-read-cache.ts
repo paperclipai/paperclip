@@ -60,15 +60,21 @@ type CachedConnectionPolicyEntry = {
   peerEpoch: number;
 };
 
+type InFlightEntry<T> = {
+  promise: Promise<T>;
+  version: number;
+  peerEpoch: number;
+};
+
 type ToolAccessReadCacheState = {
   appVersion: number;
   connectionVersion: number;
   applicationsById: Map<string, CachedApplicationByIdEntry>;
-  applicationsByIdInFlight: Map<string, Promise<ToolApplicationRow | null>>;
+  applicationsByIdInFlight: Map<string, InFlightEntry<ToolApplicationRow | null>>;
   applicationsByCompany: Map<string, CachedCompanyApplicationsEntry>;
-  applicationsByCompanyInFlight: Map<string, Promise<ToolApplicationRow[]>>;
+  applicationsByCompanyInFlight: Map<string, InFlightEntry<ToolApplicationRow[]>>;
   connectionPoliciesById: Map<string, CachedConnectionPolicyEntry>;
-  connectionPoliciesByIdInFlight: Map<string, Promise<ToolConnectionPolicySummary | null>>;
+  connectionPoliciesByIdInFlight: Map<string, InFlightEntry<ToolConnectionPolicySummary | null>>;
 };
 
 let globalToolApplicationsPeerEpoch = 0;
@@ -90,8 +96,10 @@ cacheInvalidationBus.subscribe(
 
 cacheInvalidationBus.subscribe(
   "tool_connections",
-  () => {
-    globalToolConnectionsPeerEpoch += 1;
+  (_event, meta) => {
+    if (meta.source === "remote") {
+      globalToolConnectionsPeerEpoch += 1;
+    }
   },
   { includeLocal: false },
 );
@@ -129,6 +137,21 @@ function cloneApplicationRow(row: ToolApplicationRow): ToolApplicationRow {
 
 function cloneConnectionPolicySummary(row: ToolConnectionPolicySummary): ToolConnectionPolicySummary {
   return { ...row };
+}
+
+function getFreshInFlight<T>(
+  map: Map<string, InFlightEntry<T>>,
+  key: string,
+  expectedVersion: number,
+  expectedPeerEpoch: number,
+): Promise<T> | null {
+  const existing = map.get(key);
+  if (!existing) return null;
+  if (existing.version !== expectedVersion || existing.peerEpoch !== expectedPeerEpoch) {
+    map.delete(key);
+    return null;
+  }
+  return existing.promise;
 }
 
 function shouldIgnoreToolConnectionPolicyMutation(input: {
@@ -258,7 +281,6 @@ function getFreshApplicationById(
     cache.applicationsById.delete(applicationId);
     return { hit: false };
   }
-  // Touch LRU recency.
   cache.applicationsById.delete(applicationId);
   cache.applicationsById.set(applicationId, entry);
   return { hit: true, row: entry.row ? cloneApplicationRow(entry.row) : null };
@@ -297,14 +319,20 @@ export async function readCachedToolApplicationById(
   const hit = getFreshApplicationById(cache, applicationId, nowMs);
   if (hit.hit) return hit.row;
 
-  const existing = cache.applicationsByIdInFlight.get(applicationId);
+  const readVersion = cache.appVersion;
+  const readPeerEpoch = globalToolApplicationsPeerEpoch;
+  const existing = getFreshInFlight(
+    cache.applicationsByIdInFlight,
+    applicationId,
+    readVersion,
+    readPeerEpoch,
+  );
   if (existing) {
     const resolved = await existing;
     return resolved ? cloneApplicationRow(resolved) : null;
   }
 
-  const readVersion = cache.appVersion;
-  const readPeerEpoch = globalToolApplicationsPeerEpoch;
+  let flightEntry: InFlightEntry<ToolApplicationRow | null>;
   const pending = db
     .select()
     .from(toolApplications)
@@ -327,12 +355,13 @@ export async function readCachedToolApplicationById(
       return row;
     })
     .finally(() => {
-      if (cache.applicationsByIdInFlight.get(applicationId) === pending) {
+      if (cache.applicationsByIdInFlight.get(applicationId) === flightEntry) {
         cache.applicationsByIdInFlight.delete(applicationId);
       }
     });
 
-  cache.applicationsByIdInFlight.set(applicationId, pending);
+  flightEntry = { promise: pending, version: readVersion, peerEpoch: readPeerEpoch };
+  cache.applicationsByIdInFlight.set(applicationId, flightEntry);
   const row = await pending;
   return row ? cloneApplicationRow(row) : null;
 }
@@ -356,43 +385,87 @@ export async function readCachedToolApplicationsByIds(
   }
 
   const nowMs = Date.now();
+  const readVersion = cache.appVersion;
+  const readPeerEpoch = globalToolApplicationsPeerEpoch;
+  const joinedInFlight: Array<readonly [string, Promise<ToolApplicationRow | null>]> = [];
   const missingIds: string[] = [];
+
   for (const id of uniqueIds) {
     const hit = getFreshApplicationById(cache, id, nowMs);
     if (hit.hit) {
       if (hit.row) result.set(id, hit.row);
+      continue;
+    }
+    const existing = getFreshInFlight(
+      cache.applicationsByIdInFlight,
+      id,
+      readVersion,
+      readPeerEpoch,
+    );
+    if (existing) {
+      joinedInFlight.push([id, existing]);
     } else {
       missingIds.push(id);
     }
   }
-  if (missingIds.length === 0) return result;
 
-  const readVersion = cache.appVersion;
-  const readPeerEpoch = globalToolApplicationsPeerEpoch;
-  const rows = await db
-    .select()
-    .from(toolApplications)
-    .where(inArray(toolApplications.id, missingIds));
-  const fetchedById = new Map(rows.map((row) => [row.id, row]));
-  const expiresAtMs = Date.now() + TOOL_ACCESS_READ_CACHE_TTL_MS;
-  const canStore =
-    cache.appVersion === readVersion && globalToolApplicationsPeerEpoch === readPeerEpoch;
+  let batchPromise: Promise<Map<string, ToolApplicationRow>> | null = null;
+  if (missingIds.length > 0) {
+    batchPromise = db
+      .select()
+      .from(toolApplications)
+      .where(inArray(toolApplications.id, missingIds))
+      .then((rows) => {
+        const fetchedById = new Map(rows.map((row) => [row.id, row]));
+        if (cache.appVersion === readVersion && globalToolApplicationsPeerEpoch === readPeerEpoch) {
+          const expiresAtMs = Date.now() + TOOL_ACCESS_READ_CACHE_TTL_MS;
+          for (const id of missingIds) {
+            const row = fetchedById.get(id) ?? null;
+            setBoundedLruEntry(
+              cache.applicationsById,
+              id,
+              {
+                companyId: row?.companyId ?? null,
+                row: row ? cloneApplicationRow(row) : null,
+                expiresAtMs,
+                peerEpoch: readPeerEpoch,
+              },
+              MAX_TOOL_APPLICATION_BY_ID_ENTRIES,
+            );
+          }
+        }
+        return fetchedById;
+      });
 
-  for (const id of missingIds) {
-    const row = fetchedById.get(id) ?? null;
+    for (const id of missingIds) {
+      let flightEntry: InFlightEntry<ToolApplicationRow | null>;
+      const perIdPromise = batchPromise
+        .then((fetchedById) => fetchedById.get(id) ?? null)
+        .finally(() => {
+          if (cache.applicationsByIdInFlight.get(id) === flightEntry) {
+            cache.applicationsByIdInFlight.delete(id);
+          }
+        });
+      // Prevent unhandled rejection if a sibling caller doesn't await this derived promise.
+      void perIdPromise.catch(() => {});
+      flightEntry = { promise: perIdPromise, version: readVersion, peerEpoch: readPeerEpoch };
+      cache.applicationsByIdInFlight.set(id, flightEntry);
+    }
+  }
+
+  const [joinedRows, fetchedById] = await Promise.all([
+    joinedInFlight.length > 0
+      ? Promise.all(joinedInFlight.map(async ([id, promise]) => [id, await promise] as const))
+      : Promise.resolve([] as Array<readonly [string, ToolApplicationRow | null]>),
+    batchPromise ?? Promise.resolve(null),
+  ]);
+
+  for (const [id, row] of joinedRows) {
     if (row) result.set(id, cloneApplicationRow(row));
-    if (canStore) {
-      setBoundedLruEntry(
-        cache.applicationsById,
-        id,
-        {
-          companyId: row?.companyId ?? null,
-          row: row ? cloneApplicationRow(row) : null,
-          expiresAtMs,
-          peerEpoch: readPeerEpoch,
-        },
-        MAX_TOOL_APPLICATION_BY_ID_ENTRIES,
-      );
+  }
+  if (fetchedById) {
+    for (const [id, row] of fetchedById) {
+      result.set(id, cloneApplicationRow(row));
     }
   }
   return result;
@@ -422,13 +495,19 @@ export async function readCachedCompanyToolApplications(
     cache.applicationsByCompany.delete(companyId);
   }
 
-  const existing = cache.applicationsByCompanyInFlight.get(companyId);
+  const readVersion = cache.appVersion;
+  const readPeerEpoch = globalToolApplicationsPeerEpoch;
+  const existing = getFreshInFlight(
+    cache.applicationsByCompanyInFlight,
+    companyId,
+    readVersion,
+    readPeerEpoch,
+  );
   if (existing) {
     return (await existing).map(cloneApplicationRow);
   }
 
-  const readVersion = cache.appVersion;
-  const readPeerEpoch = globalToolApplicationsPeerEpoch;
+  let flightEntry: InFlightEntry<ToolApplicationRow[]>;
   const pending = db
     .select()
     .from(toolApplications)
@@ -461,12 +540,13 @@ export async function readCachedCompanyToolApplications(
       return rows;
     })
     .finally(() => {
-      if (cache.applicationsByCompanyInFlight.get(companyId) === pending) {
+      if (cache.applicationsByCompanyInFlight.get(companyId) === flightEntry) {
         cache.applicationsByCompanyInFlight.delete(companyId);
       }
     });
 
-  cache.applicationsByCompanyInFlight.set(companyId, pending);
+  flightEntry = { promise: pending, version: readVersion, peerEpoch: readPeerEpoch };
+  cache.applicationsByCompanyInFlight.set(companyId, flightEntry);
   return (await pending).map(cloneApplicationRow);
 }
 
@@ -497,14 +577,20 @@ export async function readCachedToolConnectionPolicyById(
   const hit = getFreshConnectionPolicyById(cache, connectionId, nowMs);
   if (hit.hit) return hit.row;
 
-  const existing = cache.connectionPoliciesByIdInFlight.get(connectionId);
+  const readVersion = cache.connectionVersion;
+  const readPeerEpoch = globalToolConnectionsPeerEpoch;
+  const existing = getFreshInFlight(
+    cache.connectionPoliciesByIdInFlight,
+    connectionId,
+    readVersion,
+    readPeerEpoch,
+  );
   if (existing) {
     const resolved = await existing;
     return resolved ? cloneConnectionPolicySummary(resolved) : null;
   }
 
-  const readVersion = cache.connectionVersion;
-  const readPeerEpoch = globalToolConnectionsPeerEpoch;
+  let flightEntry: InFlightEntry<ToolConnectionPolicySummary | null>;
   const pending = db
     .select(connectionPolicySelectColumns)
     .from(toolConnections)
@@ -527,12 +613,13 @@ export async function readCachedToolConnectionPolicyById(
       return row;
     })
     .finally(() => {
-      if (cache.connectionPoliciesByIdInFlight.get(connectionId) === pending) {
+      if (cache.connectionPoliciesByIdInFlight.get(connectionId) === flightEntry) {
         cache.connectionPoliciesByIdInFlight.delete(connectionId);
       }
     });
 
-  cache.connectionPoliciesByIdInFlight.set(connectionId, pending);
+  flightEntry = { promise: pending, version: readVersion, peerEpoch: readPeerEpoch };
+  cache.connectionPoliciesByIdInFlight.set(connectionId, flightEntry);
   const row = await pending;
   return row ? cloneConnectionPolicySummary(row) : null;
 }
@@ -556,43 +643,86 @@ export async function readCachedToolConnectionPoliciesByIds(
   }
 
   const nowMs = Date.now();
+  const readVersion = cache.connectionVersion;
+  const readPeerEpoch = globalToolConnectionsPeerEpoch;
+  const joinedInFlight: Array<readonly [string, Promise<ToolConnectionPolicySummary | null>]> = [];
   const missingIds: string[] = [];
+
   for (const id of uniqueIds) {
     const hit = getFreshConnectionPolicyById(cache, id, nowMs);
     if (hit.hit) {
       if (hit.row) result.set(id, hit.row);
+      continue;
+    }
+    const existing = getFreshInFlight(
+      cache.connectionPoliciesByIdInFlight,
+      id,
+      readVersion,
+      readPeerEpoch,
+    );
+    if (existing) {
+      joinedInFlight.push([id, existing]);
     } else {
       missingIds.push(id);
     }
   }
-  if (missingIds.length === 0) return result;
 
-  const readVersion = cache.connectionVersion;
-  const readPeerEpoch = globalToolConnectionsPeerEpoch;
-  const rows = await db
-    .select(connectionPolicySelectColumns)
-    .from(toolConnections)
-    .where(inArray(toolConnections.id, missingIds));
-  const fetchedById = new Map(rows.map((row) => [row.id, row]));
-  const expiresAtMs = Date.now() + TOOL_ACCESS_READ_CACHE_TTL_MS;
-  const canStore =
-    cache.connectionVersion === readVersion && globalToolConnectionsPeerEpoch === readPeerEpoch;
+  let batchPromise: Promise<Map<string, ToolConnectionPolicySummary>> | null = null;
+  if (missingIds.length > 0) {
+    batchPromise = db
+      .select(connectionPolicySelectColumns)
+      .from(toolConnections)
+      .where(inArray(toolConnections.id, missingIds))
+      .then((rows) => {
+        const fetchedById = new Map(rows.map((row) => [row.id, row]));
+        if (cache.connectionVersion === readVersion && globalToolConnectionsPeerEpoch === readPeerEpoch) {
+          const expiresAtMs = Date.now() + TOOL_ACCESS_READ_CACHE_TTL_MS;
+          for (const id of missingIds) {
+            const row = fetchedById.get(id) ?? null;
+            setBoundedLruEntry(
+              cache.connectionPoliciesById,
+              id,
+              {
+                companyId: row?.companyId ?? null,
+                row: row ? cloneConnectionPolicySummary(row) : null,
+                expiresAtMs,
+                peerEpoch: readPeerEpoch,
+              },
+              MAX_TOOL_CONNECTION_POLICY_ENTRIES,
+            );
+          }
+        }
+        return fetchedById;
+      });
 
-  for (const id of missingIds) {
-    const row = fetchedById.get(id) ?? null;
+    for (const id of missingIds) {
+      let flightEntry: InFlightEntry<ToolConnectionPolicySummary | null>;
+      const perIdPromise = batchPromise
+        .then((fetchedById) => fetchedById.get(id) ?? null)
+        .finally(() => {
+          if (cache.connectionPoliciesByIdInFlight.get(id) === flightEntry) {
+            cache.connectionPoliciesByIdInFlight.delete(id);
+          }
+        });
+      void perIdPromise.catch(() => {});
+      flightEntry = { promise: perIdPromise, version: readVersion, peerEpoch: readPeerEpoch };
+      cache.connectionPoliciesByIdInFlight.set(id, flightEntry);
+    }
+  }
+
+  const [joinedRows, fetchedById] = await Promise.all([
+    joinedInFlight.length > 0
+      ? Promise.all(joinedInFlight.map(async ([id, promise]) => [id, await promise] as const))
+      : Promise.resolve([] as Array<readonly [string, ToolConnectionPolicySummary | null]>),
+    batchPromise ?? Promise.resolve(null),
+  ]);
+
+  for (const [id, row] of joinedRows) {
     if (row) result.set(id, cloneConnectionPolicySummary(row));
-    if (canStore) {
-      setBoundedLruEntry(
-        cache.connectionPoliciesById,
-        id,
-        {
-          companyId: row?.companyId ?? null,
-          row: row ? cloneConnectionPolicySummary(row) : null,
-          expiresAtMs,
-          peerEpoch: readPeerEpoch,
-        },
-        MAX_TOOL_CONNECTION_POLICY_ENTRIES,
-      );
+  }
+  if (fetchedById) {
+    for (const [id, row] of fetchedById) {
+      result.set(id, cloneConnectionPolicySummary(row));
     }
   }
   return result;

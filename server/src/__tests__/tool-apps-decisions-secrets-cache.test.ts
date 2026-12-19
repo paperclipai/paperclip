@@ -12,6 +12,7 @@ import {
   toolConnections,
 } from "@paperclipai/db";
 import { cacheInvalidationBus } from "../services/cache-invalidation-bus.js";
+import { attentionService } from "../services/attention.js";
 import {
   getDecisionPresenceCacheToken,
   hasAnyDecisionRow,
@@ -372,5 +373,245 @@ describeDatabase("tool_applications, tool_connections, decisions, and secrets.ge
       const txRow = await txSecrets.getByName(companyId, "GITHUB_TOKEN");
       expect(txRow?.id).toBe(created.id);
     });
+  });
+
+  it("caches empty decisions through attentionService.list (createStatementLimitedDb) and invalidates on insert", async () => {
+    const companyId = await seedCompany();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Attention Decision Agent",
+      role: "engineer",
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: {},
+      status: "idle",
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Attention Origin Issue",
+      status: "todo",
+      priority: "medium",
+      issueNumber: 1,
+      identifier: "A-1",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      invocationSource: "assignment",
+      status: "succeeded",
+    });
+
+    const attention = attentionService(db);
+    // First list call runs through createStatementLimitedDb and marks company open decisions empty.
+    const first = await attention.list(companyId, {});
+    expect(first.items.filter((item) => item.sourceKind === "decision")).toHaveLength(0);
+    expect(isCompanyOpenDecisionsKnownEmpty(db, companyId)).toBe(true);
+
+    // Second list call skips querying `decisions` entirely.
+    const selectSpy = vi.spyOn(db, "select");
+    const second = await attention.list(companyId, {});
+    expect(second.items.filter((item) => item.sourceKind === "decision")).toHaveLength(0);
+    // Verify none of the SQL queries in the second attention.list pass targeted `decisions`.
+    const decisionSelects = selectSpy.mock.calls.filter((args) => {
+      const fields = args[0] as Record<string, unknown> | undefined;
+      return Boolean(fields && "originIssueId" in fields && "ruleKey" in fields);
+    });
+    expect(decisionSelects).toHaveLength(0);
+
+    // Inserting an open decision immediately invalidates the cache so attention.list returns it.
+    const decisionId = randomUUID();
+    await db.insert(decisions).values({
+      id: decisionId,
+      companyId,
+      originAgentId: agentId,
+      originIssueId: issueId,
+      originRunId: runId,
+      title: "Approve release?",
+      body: "Ready",
+      options: [{ id: "yes", label: "Yes", effects: [] }],
+      status: "open",
+      expiresAt: new Date(Date.now() + 3_600_000),
+      signedSpec: "sig",
+      targetSnapshots: {},
+      continuationPolicy: "none",
+      metadata: {},
+    });
+
+    expect(isCompanyOpenDecisionsKnownEmpty(db, companyId)).toBe(false);
+    const third = await attention.list(companyId, {});
+    expect(third.items.some((item) => item.sourceKind === "decision" && item.subject.id === decisionId)).toBe(true);
+  });
+
+  it("coalesces concurrent overlapping batch and single-ID misses for tool_applications and tool_connections", async () => {
+    const companyId = await seedCompany();
+    const pair1 = await seedAppAndConnection(companyId);
+    const pair2 = await seedAppAndConnection(companyId);
+
+    // Warm hooks then clear cache so both pairs are cold.
+    await readCachedToolApplicationById(db, pair1.applicationId);
+    invalidateToolAccessReadCache(db);
+
+    const selectSpy = vi.spyOn(db, "select");
+    const [batchA, batchB, singleApp] = await Promise.all([
+      readCachedToolApplicationsByIds(db, [pair1.applicationId, pair2.applicationId]),
+      readCachedToolApplicationsByIds(db, [pair1.applicationId, pair2.applicationId]),
+      readCachedToolApplicationById(db, pair1.applicationId),
+    ]);
+    expect(batchA.size).toBe(2);
+    expect(batchB.size).toBe(2);
+    expect(singleApp?.id).toBe(pair1.applicationId);
+    expect(selectSpy.mock.calls.length).toBe(1);
+
+    selectSpy.mockClear();
+    const [connBatchA, connBatchB, singleConn] = await Promise.all([
+      readCachedToolConnectionPoliciesByIds(db, [pair1.connectionId, pair2.connectionId]),
+      readCachedToolConnectionPoliciesByIds(db, [pair1.connectionId, pair2.connectionId]),
+      readCachedToolConnectionPolicyById(db, pair1.connectionId),
+    ]);
+    expect(connBatchA.size).toBe(2);
+    expect(connBatchB.size).toBe(2);
+    expect(singleConn?.id).toBe(pair1.connectionId);
+    expect(selectSpy.mock.calls.length).toBe(1);
+  });
+
+  it("refuses to join pre-invalidation in-flight reads after peer invalidation across all caches", async () => {
+    const companyId = await seedCompany();
+    const { applicationId, connectionId } = await seedAppAndConnection(companyId);
+    const secrets = secretService(db);
+    await secrets.create(companyId, {
+      name: "INFLIGHT_SECRET",
+      value: "initial-value",
+      provider: "local_encrypted",
+    });
+
+    // Ensure hooks are installed, then clear all caches.
+    await readCachedToolApplicationById(db, applicationId);
+    await hasAnyDecisionRow(db);
+    await secrets.getByName(companyId, "INFLIGHT_SECRET");
+    invalidateToolAccessReadCache(db);
+    invalidateDecisionPresenceCache(db);
+    cacheInvalidationBus.receivePeerInvalidation({
+      version: 1,
+      originBootId: `peer-reset-${randomUUID()}`,
+      originSeq: 1,
+      emittedAtMs: Date.now(),
+      scope: "company_secrets",
+    });
+
+    function deferFirstSelect() {
+      const origSelect = db.select.bind(db);
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      let selectCalls = 0;
+      const spy = vi.spyOn(db, "select").mockImplementation((...args: Parameters<typeof db.select>) => {
+        selectCalls += 1;
+        const callIndex = selectCalls;
+        const builder = origSelect(...args);
+        if (callIndex !== 1) return builder;
+        const origFrom = builder.from.bind(builder);
+        (builder as unknown as { from: typeof builder.from }).from = ((...fromArgs: Parameters<typeof builder.from>) => {
+          const query = origFrom(...fromArgs);
+          const origThen = query.then.bind(query);
+          // Gate resolution of the first select until releaseFirst() is called.
+          (query as unknown as { then: typeof query.then }).then = (onFulfilled, onRejected) =>
+            firstGate.then(() => origThen(onFulfilled, onRejected));
+          return query;
+        }) as typeof builder.from;
+        return builder;
+      });
+      return {
+        releaseFirst,
+        getCalls: () => selectCalls,
+        restore: () => spy.mockRestore(),
+      };
+    }
+
+    // 1. tool_applications: peer invalidation mid-flight must NOT let caller 2 join caller 1.
+    {
+      const deferred = deferFirstSelect();
+      const firstRead = readCachedToolApplicationById(db, applicationId);
+      cacheInvalidationBus.receivePeerInvalidation({
+        version: 1,
+        originBootId: `peer-app-${randomUUID()}`,
+        originSeq: 1,
+        emittedAtMs: Date.now(),
+        scope: "tool_applications",
+      });
+      const secondRead = readCachedToolApplicationById(db, applicationId);
+      const secondResult = await secondRead;
+      expect(secondResult?.id).toBe(applicationId);
+      expect(deferred.getCalls()).toBe(2);
+      deferred.releaseFirst();
+      await firstRead;
+      deferred.restore();
+    }
+
+    // 2. tool_connections: peer invalidation mid-flight must NOT let caller 2 join caller 1.
+    {
+      const deferred = deferFirstSelect();
+      const firstRead = readCachedToolConnectionPolicyById(db, connectionId);
+      cacheInvalidationBus.receivePeerInvalidation({
+        version: 1,
+        originBootId: `peer-conn-${randomUUID()}`,
+        originSeq: 1,
+        emittedAtMs: Date.now(),
+        scope: "tool_connections",
+      });
+      const secondRead = readCachedToolConnectionPolicyById(db, connectionId);
+      const secondResult = await secondRead;
+      expect(secondResult?.id).toBe(connectionId);
+      expect(deferred.getCalls()).toBe(2);
+      deferred.releaseFirst();
+      await firstRead;
+      deferred.restore();
+    }
+
+    // 3. decisions: peer invalidation mid-flight must NOT let caller 2 join caller 1.
+    {
+      const deferred = deferFirstSelect();
+      const firstRead = hasAnyDecisionRow(db);
+      cacheInvalidationBus.receivePeerInvalidation({
+        version: 1,
+        originBootId: `peer-dec-${randomUUID()}`,
+        originSeq: 1,
+        emittedAtMs: Date.now(),
+        scope: "decisions",
+      });
+      const secondRead = hasAnyDecisionRow(db);
+      await secondRead;
+      expect(deferred.getCalls()).toBe(2);
+      deferred.releaseFirst();
+      await firstRead;
+      deferred.restore();
+    }
+
+    // 4. secrets.getByName: peer invalidation mid-flight must NOT let caller 2 join caller 1.
+    {
+      const deferred = deferFirstSelect();
+      const firstRead = secrets.getByName(companyId, "INFLIGHT_SECRET");
+      cacheInvalidationBus.receivePeerInvalidation({
+        version: 1,
+        originBootId: `peer-sec-${randomUUID()}`,
+        originSeq: 1,
+        emittedAtMs: Date.now(),
+        scope: "company_secrets",
+      });
+      const secondRead = secrets.getByName(companyId, "INFLIGHT_SECRET");
+      const secondResult = await secondRead;
+      expect(secondResult?.name).toBe("INFLIGHT_SECRET");
+      expect(deferred.getCalls()).toBe(2);
+      deferred.releaseFirst();
+      await firstRead;
+      deferred.restore();
+    }
   });
 });

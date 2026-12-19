@@ -109,6 +109,7 @@ function changeHashExpr(
 
 export type AttentionSourceLaneOptions = {
   readDb: Db;
+  cacheDb?: Db;
   companyId: string;
   readCondition: SQL<boolean>;
   dismissals: ReadonlyMap<string, unknown>;
@@ -433,14 +434,15 @@ async function loadBlockedGraphLane(
 
 async function loadDecisionLane(options: AttentionSourceLaneOptions) {
   const { readDb, companyId, summaryOnly, dismissals, includeAllSources, all, openDecisionLimit, timing } = options;
+  const cacheDb = options.cacheDb ?? readDb;
   if (!includeAllSources) {
     return { openDecisions: [], bundleRows: [] as Array<{ id: string; title: string }> };
   }
   return timing.time("lane_decisions", async () => {
-    if (isCompanyOpenDecisionsKnownEmpty(readDb, companyId)) {
+    if (isCompanyOpenDecisionsKnownEmpty(cacheDb, companyId)) {
       return { openDecisions: [], bundleRows: [] as Array<{ id: string; title: string }> };
     }
-    const cacheToken = getDecisionPresenceCacheToken(readDb);
+    const cacheToken = getDecisionPresenceCacheToken(cacheDb);
     const openDecisionQuery = readDb
       .select({
         id: decisions.id,
@@ -467,7 +469,7 @@ async function loadDecisionLane(options: AttentionSourceLaneOptions) {
       .orderBy(desc(decisions.updatedAt), desc(decisions.id));
     const openDecisions = await (all ? openDecisionQuery : openDecisionQuery.limit(openDecisionLimit));
     if (openDecisions.length === 0) {
-      markCompanyOpenDecisionsEmpty(readDb, companyId, cacheToken);
+      markCompanyOpenDecisionsEmpty(cacheDb, companyId, cacheToken);
     }
     const bundleIds = !summaryOnly
       ? [...new Set(openDecisions.map((decision) => decision.bundleId).filter((value): value is string => Boolean(value)))]
