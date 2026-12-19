@@ -330,7 +330,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             r.controller_boot_id as "controllerBootId", r.controller_lease_expires_at as "controllerLeaseExpiresAt",
             r.controller_process as "controllerProcess",
             jsonb_build_object('cancelledByActorType', r.result_json->'cancelledByActorType',
-              'executionRecovery', r.result_json->'executionRecovery') as "resultJson"
+              'executionRecovery', r.result_json->'executionRecovery',
+              'providerFailure', r.result_json->'providerFailure',
+              'workspaceProviderFailure', r.result_json->'workspaceProviderFailure',
+              'connectionFailure', r.result_json->'connectionFailure') as "resultJson"
           from heartbeat_runs r
           where r.company_id = ${companyId} and (r.context_snapshot->>'issueId') = requested.id
           order by r.created_at desc, r.id desc limit 1

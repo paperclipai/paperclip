@@ -4889,6 +4889,8 @@ export function recoveryService(
           executionRecovery: (parseObject(input.latestRun?.resultJson).executionRecovery ?? null) as StrandedHoldRun["executionRecovery"],
           providerFailure: parseObject(input.latestRun?.resultJson).providerFailure,
           configurationIncomplete: parseObject(input.latestRun?.resultJson).configurationIncomplete,
+          workspaceProviderFailure: parseObject(input.latestRun?.resultJson).workspaceProviderFailure,
+          connectionFailure: parseObject(input.latestRun?.resultJson).connectionFailure,
         }),
       recoveryOwner:
         recoveryAction.ownerAgentId && recoveryOwner

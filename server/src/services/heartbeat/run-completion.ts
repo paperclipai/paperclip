@@ -225,46 +225,55 @@ export interface FailHeartbeatRunSetupInput {
   readFailureReportSecrets: () => string[];
 }
 
-function findSecretProviderAccessDenied(error: unknown): boolean {
+function mapErrorInCauseChain<T>(
+  error: unknown,
+  map: (value: unknown) => T | null | undefined,
+): T | null {
   for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth += 1) {
-    if (isSecretProviderClientError(cause) && cause.code === "access_denied") return true;
+    const matched = map(cause);
+    if (matched !== null && matched !== undefined) return matched;
   }
-  return false;
+  return null;
+}
+
+function findSecretProviderAccessDenied(error: unknown): boolean {
+  return Boolean(
+    mapErrorInCauseChain(error, (cause) =>
+      isSecretProviderClientError(cause) && cause.code === "access_denied" ? true : null,
+    ),
+  );
+}
+
+function findGitConnectionFailure(error: unknown) {
+  return mapErrorInCauseChain(error, (cause) => readGitConnectionFailure(cause));
 }
 
 function findGitAuthenticationFailureCode(error: unknown): string | null {
   if (isRemoteWorkspaceGitAuthFailedError(error)) {
     return "github_auth_required";
   }
-  for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth += 1) {
-    const failure = readGitConnectionFailure(cause);
-    if (failure?.provider === "git" && failure.reason === "authentication_failed") {
-      return "github_auth_required";
-    }
-  }
-  return null;
-}
-
-function findErrorInCauseChain<T>(
-  error: unknown,
-  match: (value: unknown) => value is T,
-): T | null {
-  for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth += 1) {
-    if (match(cause)) return cause;
-  }
-  return null;
+  const failure = findGitConnectionFailure(error);
+  return failure?.provider === "git" && failure.reason === "authentication_failed"
+    ? "github_auth_required"
+    : null;
 }
 
 function findProjectAccessDeniedError(error: unknown): ProjectAccessDeniedError | null {
-  return findErrorInCauseChain(error, (value): value is ProjectAccessDeniedError => value instanceof ProjectAccessDeniedError);
+  return mapErrorInCauseChain(error, (value) =>
+    value instanceof ProjectAccessDeniedError ? value : null,
+  );
 }
 
 function findConfigurationIncompleteFailure(error: unknown): ConfigurationIncompleteFailure | null {
-  return findErrorInCauseChain(error, (value): value is ConfigurationIncompleteFailure => value instanceof ConfigurationIncompleteFailure);
+  return mapErrorInCauseChain(error, (value) =>
+    value instanceof ConfigurationIncompleteFailure ? value : null,
+  );
 }
 
 function findWorkspaceValidationFailure(error: unknown) {
-  return findErrorInCauseChain(error, isWorkspaceValidationFailure);
+  return mapErrorInCauseChain(error, (value) =>
+    isWorkspaceValidationFailure(value) ? value : null,
+  );
 }
 
 function nonRetryablePreflightFailureCode(error: unknown): string | null {
@@ -272,14 +281,14 @@ function nonRetryablePreflightFailureCode(error: unknown): string | null {
   if (findSecretProviderAccessDenied(error)) return "permission_denied";
   const gitAuthCode = findGitAuthenticationFailureCode(error);
   if (gitAuthCode) return gitAuthCode;
-  for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth += 1) {
+  return mapErrorInCauseChain(error, (cause) => {
     if (cause instanceof PaperclipRunnerProviderProfileError && cause.code === ANTIGRAVITY_SWARM_UNAVAILABLE) {
       return ANTIGRAVITY_SWARM_UNAVAILABLE;
     }
     if (cause instanceof ChatControlRecoveryUnresolvedError) {
       return CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE;
     }
-    if (!(cause instanceof HttpError)) continue;
+    if (!(cause instanceof HttpError)) return null;
     const code = readNonEmptyString(parseObject(cause.details).code);
     if (cause.status === 409 && code === "chat_failed_run_retry_not_authorized") {
       return "chat_failed_run_retry_not_authorized";
@@ -291,8 +300,8 @@ function nonRetryablePreflightFailureCode(error: unknown): string | null {
     ) {
       return code;
     }
-  }
-  return null;
+    return null;
+  });
 }
 
 export const MAX_TURN_CONTINUATION_WAKE_REASON = "max_turns_continuation_retry";
@@ -2109,7 +2118,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             sandboxProviderPluginNotReadySetupFailure,
           )
         : null);
-    const connectionFailure = readGitConnectionFailure(outerErr);
+    const connectionFailure = findGitConnectionFailure(outerErr);
     const setupFailureResultJson = {
       ...setupFailureDetails,
       ...(failureCause ? { failureCause } : {}),
@@ -2259,7 +2268,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           // carries the interaction and escalates on exhaustion.
           const interactionOwnsRetry = isInteractionOwnedTransientSetupCode(livenessRun.errorCode)
             && isResolvedInteractionContinuationWakeContext(livenessRun.contextSnapshot);
-          const retry = await Promise.resolve(isTransientWorkspacePreparationCode(livenessRun.errorCode) && !interactionOwnsRetry
+          const retry = await (isTransientWorkspacePreparationCode(livenessRun.errorCode) && !interactionOwnsRetry
             ? livenessRun.errorCode === RUNNER_REVISION_MISMATCH_CODE
               ? scheduleBoundedRetryForRun(livenessRun, failedAgent, RUNNER_REVISION_MISMATCH_RETRY)
               : livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE

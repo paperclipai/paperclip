@@ -3496,6 +3496,18 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       expectedCode: "configuration_incomplete",
       expectedResult: (projectId: string) => ({ configurationIncomplete: { reason: "project_storage_environment_incompatible", projectId } }),
     },
+    {
+      label: "wrapped GitConnectionFailureError",
+      buildError: () =>
+        new Error("Inherited workspace could not be restored", {
+          cause: new GitConnectionFailureError(
+            "Failed to prepare managed checkout: Authentication failed. No GitHub credential is configured.",
+            { schemaVersion: 1, provider: "git", operation: "clone", reason: "authentication_failed" },
+          ),
+        }),
+      expectedCode: "github_auth_required",
+      expectedResult: () => ({ connectionFailure: { schemaVersion: 1, provider: "git", operation: "clone", reason: "authentication_failed" } }),
+    },
   ])("classifies $label without setup_failed loops", async ({ label, buildError, expectedCode, expectedResult }) => {
     const projectId = randomUUID();
     const f = await fixture();
