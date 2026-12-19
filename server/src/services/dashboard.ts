@@ -33,36 +33,61 @@ export function dashboardService(db: Db) {
       const runActivityDays = getRecentUtcDateKeys(now, DASHBOARD_RUN_ACTIVITY_DAYS);
       const runActivityStart = new Date(`${runActivityDays[0]}T00:00:00.000Z`);
 
+      let remainingWaveRetries = 2;
+      const runWithWaveRetry = async <T>(run: () => Promise<T>): Promise<T> => {
+        let attempts = 0;
+        let lastError: unknown;
+        const budgetExhausted = Symbol("budgetExhausted");
+        try {
+          return await retryIdempotentDatabaseOperation(async () => {
+            if (attempts > 0) {
+              if (remainingWaveRetries <= 0) throw budgetExhausted;
+              remainingWaveRetries -= 1;
+            }
+            attempts += 1;
+            try {
+              return await run();
+            } catch (error) {
+              lastError = error;
+              throw error;
+            }
+          });
+        } catch (error) {
+          if (error === budgetExhausted) throw lastError;
+          throw error;
+        }
+      };
+
       const [
-        company,
-        agentRows,
-        taskRows,
-        pendingApprovals,
-        [{ monthSpend }],
-        runActivityRows,
-        budgetCounts,
-      ] = await Promise.all([
-        retryIdempotentDatabaseOperation(() => db
+        companySettled,
+        agentSettled,
+        taskSettled,
+        pendingApprovalsSettled,
+        monthSpendSettled,
+        runActivitySettled,
+        budgetCountsSettled,
+      ] = await Promise.allSettled([
+        runWithWaveRetry(() => db
           .select({ budgetMonthlyCents: companies.budgetMonthlyCents })
           .from(companies)
           .where(eq(companies.id, companyId))
           .then((rows) => rows[0] ?? null)),
-        retryIdempotentDatabaseOperation(() => db
+        runWithWaveRetry(() => db
           .select({ status: agents.status, count: sql<number>`count(*)` })
           .from(agents)
           .where(eq(agents.companyId, companyId))
           .groupBy(agents.status)),
-        retryIdempotentDatabaseOperation(() => db
+        runWithWaveRetry(() => db
           .select({ status: issues.status, count: sql<number>`count(*)` })
           .from(issues)
           .where(and(eq(issues.companyId, companyId), executionIssueCondition()))
           .groupBy(issues.status)),
-        retryIdempotentDatabaseOperation(() => db
+        runWithWaveRetry(() => db
           .select({ count: sql<number>`count(*)` })
           .from(approvals)
           .where(and(eq(approvals.companyId, companyId), eq(approvals.status, "pending")))
           .then((rows) => Number(rows[0]?.count ?? 0))),
-        retryIdempotentDatabaseOperation(() => db
+        runWithWaveRetry(() => db
           .select({
             monthSpend: sql<number>`coalesce(sum(${costEvents.costCents}), 0)::double precision`,
           })
@@ -74,7 +99,7 @@ export function dashboardService(db: Db) {
               lte(costEvents.occurredAt, now),
             ),
           )),
-        retryIdempotentDatabaseOperation(() => db.execute(sql`
+        runWithWaveRetry(() => db.execute(sql`
           WITH RECURSIVE
             window_runs AS MATERIALIZED (
               SELECT id, created_at, status, error_code, retry_of_run_id
@@ -105,17 +130,33 @@ export function dashboardService(db: Db) {
           FROM window_runs AS run
           LEFT JOIN recovered_runs AS rr ON rr.id = run.id
           GROUP BY 1, 2, 3, 4
-        `)) as unknown as Promise<Iterable<{
+        `) as unknown as Promise<Iterable<{
           date: string;
           status: string;
           error_code: string | null;
           recovered: boolean | string;
           count: number | string;
-        }>>,
+        }>>),
         budgets.dashboardCounts(companyId),
       ]);
 
+      if (companySettled.status === "rejected") throw companySettled.reason;
+      const company = companySettled.value;
       if (!company) throw notFound("Company not found");
+
+      if (agentSettled.status === "rejected") throw agentSettled.reason;
+      if (taskSettled.status === "rejected") throw taskSettled.reason;
+      if (pendingApprovalsSettled.status === "rejected") throw pendingApprovalsSettled.reason;
+      if (monthSpendSettled.status === "rejected") throw monthSpendSettled.reason;
+      if (runActivitySettled.status === "rejected") throw runActivitySettled.reason;
+      if (budgetCountsSettled.status === "rejected") throw budgetCountsSettled.reason;
+
+      const agentRows = agentSettled.value;
+      const taskRows = taskSettled.value;
+      const pendingApprovals = pendingApprovalsSettled.value;
+      const [{ monthSpend }] = monthSpendSettled.value;
+      const runActivityRows = runActivitySettled.value;
+      const budgetCounts = budgetCountsSettled.value;
 
       const agentCounts: Record<string, number> = {
         active: 0,

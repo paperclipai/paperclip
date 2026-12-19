@@ -19,6 +19,7 @@ function disconnected(code = "CONNECTION_CLOSED") {
 
 function fixture(failures: Error[] = [], options: {
   missingCompany?: boolean;
+  companyGate?: Promise<void>;
   readFailures?: Record<string, Error[]>;
   activityFailures?: Error[];
 } = {}) {
@@ -34,8 +35,11 @@ function fixture(failures: Error[] = [], options: {
         where(value: SQL) { condition = value; return query; },
         groupBy() { return query; },
         then(resolve: (value: unknown[]) => unknown, reject: (error: unknown) => unknown) {
-          return Promise.resolve().then(() => {
+          return Promise.resolve().then(async () => {
             reads.push(name);
+            if (name === "companies" && options.companyGate) {
+              await options.companyGate;
+            }
             const attempts = parameters.get(name) ?? [];
             const failure = options.readFailures?.[name]?.[attempts.length];
             attempts.push(dialect.sqlToQuery(condition!).params);
@@ -205,6 +209,49 @@ describe("dashboard read connection recovery", () => {
     expect(test.reads.filter((table) => table === "agents")).toHaveLength(1);
     expect(test.execute).toHaveBeenCalledTimes(1);
     expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
+  });
+
+  it("starts sibling summary reads concurrently with the companies lookup", async () => {
+    let releaseCompany!: () => void;
+    const companyGate = new Promise<void>((resolve) => {
+      releaseCompany = resolve;
+    });
+    const test = fixture([], { companyGate });
+    const pending = test.service.summary(companyId);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(test.reads).toContain("companies");
+    expect(test.reads).toContain("agents");
+    expect(test.reads).toContain("issues");
+    expect(test.reads).toContain("approvals");
+    expect(test.reads).toContain("cost_events");
+    expect(test.execute).toHaveBeenCalledTimes(1);
+    expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
+    releaseCompany();
+    await expect(pending).resolves.toMatchObject({ companyId });
+  });
+
+  it("prioritizes missing-company 404 over sibling read rejections", async () => {
+    const test = fixture([], {
+      missingCompany: true,
+      readFailures: { agents: [disconnected("42501")] },
+    });
+    await expect(test.service.summary(companyId)).rejects.toMatchObject({ status: 404 });
+  });
+
+  it("caps request-scoped retries across the parallel wave during a pool outage", async () => {
+    const outage = () => [disconnected(), disconnected(), disconnected()];
+    const test = fixture(outage(), {
+      readFailures: {
+        agents: outage(),
+        issues: outage(),
+        approvals: outage(),
+        cost_events: outage(),
+      },
+      activityFailures: outage(),
+    });
+    await expect(test.service.summary(companyId)).rejects.toThrow("Failed query");
+    expect(test.reads.length + test.execute.mock.calls.length).toBeLessThanOrEqual(8);
   });
 
 });
