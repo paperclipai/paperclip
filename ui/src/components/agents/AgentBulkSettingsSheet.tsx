@@ -71,7 +71,7 @@ export function AgentBulkSettingsSheet({ companyId, agents, totalSelected, onClo
           if (openRouter && !["opencode_local", "pi_local"].includes(harness)) models = models.map(m => ({ ...m, id: m.id.replace(/^openrouter\//, "") }));
           if (boundless && routing) models = models.map(m => ({ ...m, id: aiRoutingModel(routing, harness, m.id) }));
         }
-        const restricted = Boolean(routing?.models.length || openRouter || boundless || harness === "copilot_runtime");
+        const restricted = Boolean(routing?.models.length || openRouter || harness === "copilot_runtime");
         return { agent, accounts, binding: effective, models, restricted } satisfies Catalog;
       });
       return results.map((result, index) => result.status === "fulfilled" ? result.value : { agent: targets[index], error: result.reason instanceof Error ? result.reason.message : "Couldn’t load connections or models" });
