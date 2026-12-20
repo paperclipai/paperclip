@@ -714,6 +714,9 @@ export interface PluginWorkerHandle {
   /** The plugin ID this worker serves. */
   readonly pluginId: string;
 
+  /** Unique to this child process, including restarts on the same handle. */
+  readonly processToken: symbol | null;
+
   /** Current worker status. */
   readonly status: WorkerStatus;
 
@@ -943,6 +946,7 @@ export function createPluginWorkerHandle(
 
   // Worker process state
   let childProcess: ChildProcess | null = null;
+  let processToken: symbol | null = null;
   let readline: ReadlineInterface | null = null;
   let stderrReadline: ReadlineInterface | null = null;
   let status: WorkerStatus = "stopped";
@@ -3188,6 +3192,7 @@ export function createPluginWorkerHandle(
       stderrReadline = null;
     }
     childProcess = null;
+    processToken = null;
     startedAt = null;
 
     // Reject all pending requests
@@ -3400,6 +3405,7 @@ export function createPluginWorkerHandle(
 
     const child = spawnProcess();
     childProcess = child;
+    processToken = Symbol();
     attachStdioHandlers(child);
     startedAt = Date.now();
 
@@ -3820,6 +3826,10 @@ export function createPluginWorkerHandle(
 
     get status() {
       return status;
+    },
+
+    get processToken() {
+      return processToken;
     },
 
     get supportedMethods() {

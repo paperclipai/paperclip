@@ -25,16 +25,18 @@ export function importAgentEnvironmentSkillsInBackground(db: Db, agent: { id: st
 /** Environment capabilities join the normal authorized, versioned skill selection. */
 export async function environmentSkillConfig(db: Db, companyId: string,
   environment: { driver: string; config: Record<string, unknown> | null } | null | undefined,
-  config: Record<string, unknown>, installMissing = true, forRuntime = false): Promise<{ environmentRows?: InstalledRuntimeSkill[]; config: Record<string, unknown>; skillKeys: string[]; shadowedSkills?: Array<{ key: string; shadowedBy: string }> }> {
+  config: Record<string, unknown>, installMissing = true, forRuntime = false): Promise<{ runtimeSkillPackagesVersion?: 1; environmentRows?: InstalledRuntimeSkill[]; config: Record<string, unknown>; skillKeys: string[]; shadowedSkills?: Array<{ key: string; shadowedBy: string }> }> {
   if (environment?.driver !== "plugin") return { config, skillKeys: [] };
   const { pluginKey, driverKey } = environment.config ?? {};
   if (typeof pluginKey !== "string" || typeof driverKey !== "string") return { config, skillKeys: [] };
   // Bind the driver's declared keys to their tenant-owned versions in one
   // snapshot. Only installation needs the full plugin manifest.
-  const driverKeys = sql<string[] | null>`(select driver->'skillKeys'
+  const declaration = sql`(select driver
     from jsonb_array_elements(${plugins.manifestJson}->'environmentDrivers') driver
     where driver->>'driverKey' = ${driverKey} limit 1)`;
+  const driverKeys = sql<string[] | null>`${declaration}->'skillKeys'`;
   const rows = await db.select({
+    packages: sql<boolean>`${declaration} @> '{"supportsTasks":true,"runtimeSkillPackagesVersion":1}'::jsonb`,
     id: plugins.id, status: plugins.status, enabled: pluginCompanySettings.enabled,
     managed: sql<boolean>`(${plugins.manifestJson}->'capabilities') ? 'skills.managed'`,
     keys: driverKeys, resourceKey: pluginManagedResources.resourceKey, ...runtimeSkillColumns,
@@ -49,7 +51,9 @@ export async function environmentSkillConfig(db: Db, companyId: string,
     .orderBy(asc(companySkills.name), asc(companySkills.key));
   const plugin = rows[0];
   const keys = plugin?.keys ?? [];
-  if (!plugin || !keys.length) return { config, skillKeys: [] };
+  const delivery = forRuntime && plugin?.packages && plugin.status === "ready" && plugin.enabled !== false
+    ? { runtimeSkillPackagesVersion: 1 as const } : {};
+  if (!plugin || !keys.length) return { config, skillKeys: [], ...delivery };
   if (plugin.status !== "ready" || plugin.enabled === false || !plugin.managed) {
     throw unprocessable("Environment skills require an enabled plugin with skills.managed capability");
   }
@@ -74,7 +78,7 @@ export async function environmentSkillConfig(db: Db, companyId: string,
     const environmentRows = forRuntime && !missing.length
       ? rows.flatMap(({ skill, version, receipt }) => skill && !skill.accessSourceId ? [{ skill, version, receipt }] : [])
       : undefined;
-    return { config: writePaperclipSkillSyncPreference(config, skillKeys), skillKeys, ...(environmentRows ? { environmentRows } : {}) };
+    return { ...delivery, config: writePaperclipSkillSyncPreference(config, skillKeys), skillKeys, ...(environmentRows ? { environmentRows } : {}) };
   }
   const candidates = await db.select({ key: companySkills.key, slug: companySkills.slug, name: companySkills.name })
     .from(companySkills).where(and(eq(companySkills.companyId, companyId),
@@ -92,7 +96,7 @@ export async function environmentSkillConfig(db: Db, companyId: string,
     return winner ? [{ key: skill.key, shadowedBy: winner.key }] : [];
   });
   const shadowed = new Set(shadowedSkills.map(skill => skill.key));
-  return { config: writePaperclipSkillSyncPreference(config, [
+  return { ...delivery, config: writePaperclipSkillSyncPreference(config, [
     ...entries.filter(entry => !shadowed.has(entry.key)),
     ...skillKeys.filter(key => !selectedKeys.has(key))]), skillKeys,
     ...(shadowedSkills.length ? { shadowedSkills } : {}),

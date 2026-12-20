@@ -775,11 +775,11 @@ export async function rehydratePinnedSkillAssets(
         if (authorized) {
           // Bind the saved v1 digest to the authorized version before exposing
           // a transfer. Older mode projections still use the original installer.
-          const canonical = await describeSkillVersion(db, version);
+          const { bundle: canonical, manifestFiles } = await describeAsset(await skillPackageRuntime(db).prepare(version));
           if (canonical.digest === skill.bundle.digest && canonical.manifestDigest === skill.bundle.manifestDigest
             && canonical.fileCount === skill.bundle.fileCount && canonical.totalBytes === skill.bundle.totalBytes) {
             const selected = { ...skill };
-            packages.set(index, { ...authorized, recover: async () => {
+            packages.set(index, { ...authorized, files: manifestFiles, recover: async () => {
               selected.bundle = await installSkillVersion(db, version, skill.bundle);
             } });
             return selected;

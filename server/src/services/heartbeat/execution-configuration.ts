@@ -445,7 +445,11 @@ async function prepareHeartbeatExecutionConfigurationInner(
         identityRedactor.values.push(...observabilitySecretValues(observability));
         identityRedactor.values.sort((a, b) => b.length - a.length);
       }
-      const skillSnapshotPatchToApply = hasStoredVersions ? null : cached.skillSnapshotPatch;
+      // A cached preparation can supply deferred bundles to an already pinned run.
+      // Keep its delivery hint without replacing any of that run's pins.
+      const skillSnapshotPatchToApply = !hasStoredVersions ? cached.skillSnapshotPatch
+        : cached.skillSnapshotPatch?.deferredPluginSkills && !run.contextSnapshot?.deferredPluginSkills
+          ? { deferredPluginSkills: true } : null;
       if (skillSnapshotPatchToApply) {
         Object.assign(context, skillSnapshotPatchToApply);
       }
@@ -577,14 +581,16 @@ async function prepareHeartbeatExecutionConfigurationInner(
   let pendingSkillSnapshotPatch: Record<string, unknown> | null = null;
   const reuseAdmittedSkills = input.task.adoptingLiveRunner === true && hasStoredVersions
     && persistedNativeExecutionInput != null && "runtimeContext" in persistedNativeExecutionInput;
-  // Task plugins must receive readable local paths when preparing a launch.
-  // Only transports staged by Core can defer installation to the Runner.
-  const driver = selectedEnvironmentForConfig?.driver;
-  const stageOnRunner = driver === "ssh" || driver === "sandbox";
   const prepareSkills = async () => {
-    const { config: effectiveResolvedConfig, skillKeys: environmentSkills, shadowedSkills, environmentRows } = hasStoredVersions
-      ? { config: baseSkillConfig, skillKeys: [] as string[], shadowedSkills: savedShadowedSkills }
+    const driver = selectedEnvironmentForConfig?.driver;
+    const { config: effectiveResolvedConfig, skillKeys: environmentSkills, shadowedSkills, environmentRows,
+      runtimeSkillPackagesVersion } = hasStoredVersions
+      ? { config: baseSkillConfig, skillKeys: [] as string[], shadowedSkills: savedShadowedSkills,
+          // A retry keeps its original selection. Only the live driver declaration
+          // at dispatch can authorize sending an offer.
+          runtimeSkillPackagesVersion: driver === "plugin" && run.contextSnapshot?.deferredPluginSkills === true ? 1 : undefined }
       : await environmentSkillConfig(db, agent.companyId, selectedEnvironmentForConfig, baseSkillConfig, false, true);
+    const stageOnRunner = driver === "ssh" || driver === "sandbox" || runtimeSkillPackagesVersion === 1;
     resolvedShadowedSkills = shadowedSkills ?? [];
     skillDeliveryConfig = effectiveResolvedConfig;
     const runtimeSkillPreference = readPaperclipSkillSyncPreference(effectiveResolvedConfig);
@@ -622,7 +628,12 @@ async function prepareHeartbeatExecutionConfigurationInner(
             resolved.map(entry => ({ key: entry.key, versionId: entry.versionId ?? null })));
           if (!hasStoredVersions) {
             const skillVersions = Object.fromEntries(resolved.map(entry => [entry.key, entry.versionId ?? entry.currentVersionId ?? null]));
-            pendingSkillSnapshotPatch = { skillVersions, skillSelectionSnapshot: true, ...(shadowedSkills?.length ? { shadowedSkills } : {}) };
+            pendingSkillSnapshotPatch = {
+              skillVersions, skillSelectionSnapshot: true,
+              ...(shadowedSkills?.length ? { shadowedSkills } : {}),
+              ...(runtimeSkillPackagesVersion === 1 && agent.adapterType === "paperclip_runner" && resolved.length
+                ? { deferredPluginSkills: true } : {}),
+            };
           }
           return availableKeys;
         },
