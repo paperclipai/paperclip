@@ -8,13 +8,13 @@ import {
   currentUserProfileSchema,
   updateCurrentUserProfileSchema,
 } from "@paperclipai/shared";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { unauthorized } from "../errors.js";
+import { boardMutationGuard } from "../middleware/board-mutation-guard.js";
 import { validate } from "../middleware/validate.js";
 import { resolveSentryDsns } from "../sentry-dsn.js";
-import { resolveBrowserTracingConfig, warnOnce } from "../browser-tracing-config.js";
 import { logger } from "../middleware/logger.js";
 import { loadBoardBootstrap } from "../services/board-bootstrap.js";
-import { resolveBrowserAnalyticsConfig } from "../services/cloud-posthog-browser.js";
 import {
   setResolvedCloudTrialInferenceEnabled,
   setResolvedOnboardingVariant,
@@ -22,7 +22,8 @@ import {
 import { getDefaultCloudTrialInferenceController } from "../services/cloud-trial-inference.js";
 
 async function loadCurrentUserProfile(db: Db, userId: string) {
-  const user = await db
+  // A read-only lookup, so a dropped pooled connection can safely replay it.
+  const user = await retryIdempotentDatabaseOperation(() => db
     .select({
       id: authUsers.id,
       email: authUsers.email,
@@ -31,7 +32,7 @@ async function loadCurrentUserProfile(db: Db, userId: string) {
     })
     .from(authUsers)
     .where(eq(authUsers.id, userId))
-    .then((rows) => rows[0] ?? null);
+    .then((rows) => rows[0] ?? null));
 
   if (!user) {
     throw unauthorized("Signed-in user not found");
@@ -45,8 +46,6 @@ async function loadCurrentUserProfile(db: Db, userId: string) {
   });
 }
 
-const warnBrowserTracing = warnOnce((message) => logger.warn(message));
-
 export function authRoutes(db: Db) {
   const router = Router();
 
@@ -57,7 +56,11 @@ export function authRoutes(db: Db) {
 
     const bootstrap = (req.actor.source === "session" || req.actor.source === "cloud_tenant")
       && Array.isArray(req.actor.companyIds)
-      ? loadBoardBootstrap(db, { userId: req.actor.userId, companyIds: req.actor.companyIds }).catch((err) => {
+      ? loadBoardBootstrap(db, {
+          userId: req.actor.userId,
+          companyIds: req.actor.companyIds,
+          isInstanceAdmin: req.actor.isInstanceAdmin,
+        }).catch((err) => {
         logger.warn({ err }, "failed to load optional board bootstrap");
         return undefined;
       })
@@ -92,15 +95,8 @@ export function authRoutes(db: Db) {
       sentryDsn: resolveSentryDsns().frontend,
       // Match the server SDK's runtime environment, including in reused images.
       sentryEnvironment: process.env.SENTRY_ENVIRONMENT || null,
-      // Hosted Paperclip Cloud only; null everywhere else. The ingest key is
-      // ingest-only by construction — see `server/src/browser-tracing-config.ts`.
-      browserTracing: resolveBrowserTracingConfig(process.env, warnBrowserTracing),
-      // Hosted Paperclip Cloud with PAPERCLIP_POSTHOG_BROWSER_ENABLED=1 only;
-      // null everywhere else. See `server/src/services/cloud-posthog-browser.ts`.
-      browserAnalytics: resolveBrowserAnalyticsConfig(process.env, req.headers, {
-        ...(typeof cloudTrialInferenceEnabled === "boolean" ? { cloudTrialInferenceEnabled } : {}),
-        ...(onboardingVariant ? { onboardingVariant } : {}),
-      }),
+      browserTracing: null,
+      browserAnalytics: null,
       ...(onboardingVariant ? { onboardingVariant } : {}),
     });
     res.json({ ...session, ...(boardBootstrap ? { boardBootstrap } : {}) });
@@ -114,7 +110,7 @@ export function authRoutes(db: Db) {
     res.json(await loadCurrentUserProfile(db, req.actor.userId));
   });
 
-  router.patch("/profile", validate(updateCurrentUserProfileSchema), async (req, res) => {
+  router.patch("/profile", boardMutationGuard(), validate(updateCurrentUserProfileSchema), async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
       throw unauthorized("User authentication required");
     }

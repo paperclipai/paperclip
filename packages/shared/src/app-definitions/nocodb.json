@@ -1,0 +1,91 @@
+{
+  "schemaVersion": 1,
+  "slug": "nocodb",
+  "name": "NocoDB",
+  "description": "List workspaces, bases, and tables, and query, create, update, or delete records in NocoDB Cloud databases.",
+  "categories": [
+    "data",
+    "productivity"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/nocodb.png"
+  },
+  "urlPatterns": [
+    "https://app.nocodb.com/*",
+    "https://nocodb.com/*"
+  ],
+  "docsUrl": "https://docs.nocodb.com/developer-resources/rest-apis/",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://docs.nocodb.com/developer-resources/rest-apis/",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "nocodb_list_workspaces",
+      "nocodb_list_bases",
+      "nocodb_list_tables",
+      "nocodb_list_records",
+      "nocodb_get_record"
+    ],
+    "write": [
+      "nocodb_create_record",
+      "nocodb_update_record"
+    ],
+    "destructive": [
+      "nocodb_delete_record"
+    ]
+  },
+  "agentInstructions": {
+    "id": "nocodb-default-v1",
+    "version": 1,
+    "title": "Tell agents to use NocoDB",
+    "text": "Use NocoDB to discover workspaces, bases, and tables and to query or manage structured records in NocoDB Cloud. Start with nocodb_list_workspaces, nocodb_list_bases, and nocodb_list_tables to resolve exact IDs before reading with nocodb_list_records or nocodb_get_record, and verify target table and record IDs before calling nocodb_create_record, nocodb_update_record, or nocodb_delete_record. Share only the non-secret table names, record IDs, and column fields required for the user's task, and if a write fails or times out with an uncertain outcome, inspect the table before retrying."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "API token",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect NocoDB Cloud with a personal API token from Account Settings -> Tokens.",
+      "defaults": {
+        "serverUrl": "https://app.nocodb.com"
+      },
+      "keyPlacement": {
+        "location": "header",
+        "name": "xc-token",
+        "prefix": ""
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "NocoDB API token",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "placeholder": "Paste your NocoDB API token",
+          "helperMd": "Create an API token in NocoDB Cloud under Account Settings -> Tokens."
+        }
+      ],
+      "guidanceMd": "Create an API token in NocoDB Cloud under **Account Settings -> Tokens** and paste it here. Paperclip sends the token in the `xc-token` header to `https://app.nocodb.com` and exposes 8 reviewed tools (5 read, 3 write) defaulted to Allowed.",
+      "consoleLinks": {
+        "console": "https://app.nocodb.com/",
+        "docs": "https://docs.nocodb.com/developer-resources/rest-apis/"
+      },
+      "riskTier": "S3",
+      "recommendedDefaults": {
+        "access": "all_agents",
+        "askFirstRiskLevels": []
+      },
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Discover workspaces, bases, and tables and read, create, update, or delete records in NocoDB Cloud."
+      }
+    }
+  ]
+}

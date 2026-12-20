@@ -14,6 +14,7 @@ import { getSecretProvider } from "../secrets/provider-registry.js";
 import { createToolGatewayService } from "./tool-gateway.js";
 import { isAiAuthenticationBlocked, isAiAuthenticationFailure, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
+import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { attributeBlock, blockedStatusDetailsSql } from "./interruption-block-release.js";
 import {
   hasNativeLocalProcessStop,
@@ -25,6 +26,7 @@ import {
 import { effectiveReconciliationHoldPredicate } from "./pre-dispatch-execution-evidence.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
+import { latestHeartbeatRunIdForIssueSubquery } from "./heartbeat-run-issue-lookup.js";
 
 type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "projectId" | "status" | "assigneeAgentId" | "assigneeUserId" | "responsibleUserId">;
 type Intent = Pick<typeof issueThreadInteractions.$inferSelect, "id" | "companyId" | "issueId" | "kind" | "status" | "payload" | "addresseeUserId"> & Partial<Pick<typeof issueThreadInteractions.$inferSelect, "sourceRunId">>;
@@ -275,12 +277,8 @@ export async function currentAiBlockedTaskRecovery(
   }
   const [latest] = await db.select().from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, task.companyId),
-    or(
-      eq(heartbeatRuns.nativeIssueId, task.id),
-      eq(heartbeatRuns.issueId, task.id),
-      sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${task.id}`,
-    ),
-  )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+    sql`${heartbeatRuns.id} = (${latestHeartbeatRunIdForIssueSubquery(task.companyId, task.id)})`,
+  ));
   if (
     latest?.id !== sourceRunId
     || latest.status !== "failed"
@@ -447,7 +445,13 @@ export async function connectionContinuationPendingResponse(db: Db, task: Task, 
   policyRunId?: string | null): Promise<"interaction" | "approval" | null> {
   const interactions = await db.select().from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, task.companyId), eq(issueThreadInteractions.issueId, task.id),
-    or(eq(issueThreadInteractions.status, "pending"), and(eq(issueThreadInteractions.kind, "connection_intent"), eq(issueThreadInteractions.status, "expired"))),
+    or(
+      and(
+        eq(issueThreadInteractions.status, "pending"),
+        activeIssueInteractionCondition({ runId: policyRunId, responsibleUserId }),
+      ),
+      and(eq(issueThreadInteractions.kind, "connection_intent"), eq(issueThreadInteractions.status, "expired")),
+    ),
   ));
   for (const interaction of interactions) {
     const retired = isRetiredSatisfiedConnectionIntent(interaction);

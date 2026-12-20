@@ -112,7 +112,9 @@ export {
   revertUnattachedRelaunchRotation,
   probeNativeRunnerEnvironment,
   NativeEnvironmentProbeCleanupError,
+  NativeEnvironmentProbeInterruptedError,
   runnerCodexDynamicToolsFit,
+  rejectedInitialCatalogCommand,
   defaultCapabilityRunnerdBinary,
   defaultCapabilityRunnerdBinaryAsync,
   readRunnerdArtifactBinding,
@@ -128,6 +130,7 @@ export {
   type RunnerdCodexTransportOptions,
   type RunnerdStartupStep,
 } from "./live/runnerd-codex-transport.js";
+export { selectRunnerDirectTools } from "./live/direct-tool-selection.js";
 export * from "./live/workspace-file-reference.js";
 export { readLinuxProcessStartedAt, type LinuxProcessStartOptions } from "./live/linux-process-start.js";
 export * from "./protocol/replay-contract.js";
@@ -165,3 +168,9 @@ export { archiveCursorCloudSessionCheckpoint } from "./drivers/cursor-cloud/chec
 export { readProviderFailure, type ProviderFailure } from "./contracts/provider-failure.generated.js";
 export { providerFailureFromError } from "./drivers/provider-failure.js";
 export { SAFE_ERROR_CAUSE_PATTERN, safeErrorCauseCode } from "./control-plane/safe-error-cause.js";
+export {
+  isNativeRunnerCheckpointOwnershipLossCode,
+  nativeRunnerCheckpointError,
+  type NativeRunnerCheckpointErrorCode,
+} from "./control-plane/checkpoint-errors.js";
+export { materializeNativeRuntimeSkills } from "./drivers/runtime-context-materializer.js";

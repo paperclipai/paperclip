@@ -54,10 +54,14 @@ describe("heartbeat task markdown rendering", () => {
     expect(interview).toContain("https://example.test/team");
     expect(interview).toContain("Is that you?");
     expect(interview).toContain("Slack, Gmail, GitHub and Notion");
+    expect(interview).toContain('use “Other apps” for the custom answer and “Name any other tools” for its placeholder');
+    expect(interview).toContain("Keep the daily-apps question optional so the card shows its Skip button");
+    expect(interview).toContain("do not add a Skip choice or mention skipping in option labels, placeholders, or prefilled answers");
     expect(interview).toContain("observable definition of done");
     expect(interview).toContain('interactionKind: "suggest_tasks"');
     const resumed = buildPaperclipTaskMarkdown({ ...input, includeDescription: false });
     expect(resumed).toContain("continue from the answers already given");
+    expect(resumed).toContain("Keep the daily-apps question optional so the card shows its Skip button");
     for (const choice of ["do_task", "show_capabilities"]) {
       const other = buildPaperclipTaskMarkdown({ ...input, onboardingStartingPoint: choice });
       expect(other).not.toContain("https://example.test/team");
@@ -75,7 +79,9 @@ describe("heartbeat task markdown rendering", () => {
     expect(markdown).toContain("Inspect the available task description, plan, conversation, prior answers, and relevant references before asking");
     expect(markdown).toContain("ask one focused question at a time in this task");
     expect(markdown).toContain('interactionKind: "questions", payload.questions');
-    expect(markdown).toContain('resolverPolicy: "human_only", continuationPolicy: "wake_assignee"');
+    expect(markdown).toContain('continuationPolicy: "wake_assignee"');
+    expect(markdown).toContain("omit resolverPolicy");
+    expect(markdown).not.toContain('resolverPolicy: "human_only"');
     expect(markdown).toContain("stable idempotencyKey");
     expect(markdown).toContain("do not send the user to a separate chat or create a replacement task");
     expect(markdown).toContain("Reuse an existing relevant pending question");
@@ -355,5 +361,63 @@ describe("heartbeat task markdown rendering", () => {
     expect(markdown).toContain("````text\nRevise the scope.");
     expect(markdown).not.toContain("Implement the accepted plan");
     expect(markdown).not.toContain("old-approved-revision");
+  });
+
+  it("renders the Code Mode directive only for eligible nativeRunner runs with codeModeEnabled and tailors write advice by workMode", () => {
+    const standard = buildPaperclipTaskMarkdown({
+      issue: { ...issue, workMode: "standard" },
+      nativeRunner: true,
+      codeModeEnabled: true,
+    })!;
+    expect(standard).toContain("Code Mode directive:");
+    expect(standard).toContain("Code Mode (`run_paperclip_script`) is enabled.");
+    expect(standard).toContain("batch-updating");
+    expect(standard).toContain("`await paperclip.<toolName>(...)`");
+    expect(standard).toContain("`Promise.all`");
+
+    const chat = buildPaperclipTaskMarkdown({
+      issue: { ...issue, conversationAgentId: "agent-1" },
+      nativeRunner: true,
+      codeModeEnabled: true,
+    })!;
+    expect(chat).toContain("Code Mode directive:");
+    expect(chat).toContain("batch-updating");
+
+    for (const workMode of ["planning", "ask"] as const) {
+      const readOnlyMarkdown = buildPaperclipTaskMarkdown({
+        issue: { ...issue, workMode },
+        nativeRunner: true,
+        codeModeEnabled: true,
+      })!;
+      expect(readOnlyMarkdown).toContain("Code Mode directive:");
+      expect(readOnlyMarkdown).toContain("enabled in read-only mode");
+      expect(readOnlyMarkdown).toContain("`readOnly: true`");
+      expect(readOnlyMarkdown).not.toContain("batch-updating");
+    }
+
+    const askChat = buildPaperclipTaskMarkdown({
+      issue: { ...issue, workMode: "ask", conversationAgentId: "agent-1" },
+      nativeRunner: true,
+      codeModeEnabled: true,
+    })!;
+    expect(askChat).toContain("enabled in read-only mode");
+    expect(askChat).not.toContain("batch-updating");
+
+    for (const omitted of [
+      { issue, nativeRunner: true },
+      { issue, nativeRunner: true, codeModeEnabled: false },
+      { issue, nativeRunner: false, codeModeEnabled: true },
+      { issue, codeModeEnabled: true },
+      { issue, nativeRunner: true, codeModeEnabled: true, codeModeToolAvailable: false },
+      { issue: { ...issue, workMode: "skill_test" }, nativeRunner: true, codeModeEnabled: true },
+      {
+        issue: { ...issue, conversationAgentId: "agent-1" },
+        nativeRunner: true,
+        codeModeEnabled: true,
+        onboardingGreeting: true,
+      },
+    ]) {
+      expect(buildPaperclipTaskMarkdown(omitted)).not.toContain("Code Mode directive:");
+    }
   });
 });

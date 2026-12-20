@@ -91,6 +91,7 @@ import {
 
 import { publicationTransportOrderKey } from "./order.js";
 import { isExplicitOperatorPublication } from "./policy.js";
+import { chatConversationColumnsWithoutGuidance } from "../conversation-columns.js";
 import type { EndpointRecord } from "../runtime-types.js";
 import type { createChatPublicationAuthorization } from "./authorization.js";
 import type { createChatPublicationTaskControl } from "./task-control.js";
@@ -403,6 +404,7 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
       .from(chatPublications)
       .where(
         and(
+          eq(chatPublications.companyId, publication.companyId),
           eq(chatPublications.conversationId, publication.conversationId),
           or(
             lt(chatPublications.createdAt, publication.createdAt),
@@ -476,7 +478,7 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
             .where(eq(chatEndpoints.id, publication.endpointId))
             .then((result) => result[0] ?? null),
           db
-            .select()
+            .select(chatConversationColumnsWithoutGuidance)
             .from(chatConversations)
             .where(eq(chatConversations.id, publication.conversationId))
             .then((result) => result[0] ?? null),

@@ -240,6 +240,7 @@ const BASE_TIMESTAMP = "2026-12-10T16:30:00.000Z";
 export const AUTONOMOUS_COMPANY_POST_RECORD_ID = "rec-post-autonomous-company";
 export const RECORDS_VS_ISSUES_POST_RECORD_ID = "rec-post-records-vs-issues";
 export const SEARCH_QUERY_ORCHESTRATION_RECORD_ID = "rec-query-orchestration";
+export const GOOGLE_ANTIGRAVITY_CAMPAIGN_RECORD_ID = "rec-campaign-google-antigravity";
 
 export interface RecordsFixtureSeedOptions {
   state?: FixtureState;
@@ -271,6 +272,8 @@ export interface RecordsFixtureSeedOptions {
   unreadableDatabasePaths?: string[];
   /** Seed inline Markdown image, playable video, and PDF attachments on the Autonomous Company blog post record. */
   seedInlineMediaOnAutonomousPost?: boolean;
+  /** Seed Marketing Campaigns + Waves/Assets/Deliverables/Publications databases for multi-relation table previews. */
+  seedMarketingCampaign?: boolean;
 }
 
 interface CanonicalRelationEdge {
@@ -1610,8 +1613,649 @@ function buildInitialStore(options: RecordsFixtureSeedOptions) {
     },
   ];
 
-  const dbById = new Map(databases.map((entry) => [entry.database.id, entry.database]));
-  const records = rawRecords.filter((rec) => {
+  const extraDatabases: StoredDatabaseEntry[] = [];
+  const extraRecords: StoredRecordRow[] = [];
+  const extraEdges: CanonicalRelationEdge[] = [];
+
+  if (options.seedMarketingCampaign) {
+    const dbCampaignsId = "db-marketing-campaigns";
+    const dbWavesId = "db-marketing-waves";
+    const dbAssetsId = "db-marketing-assets";
+    const dbDeliverablesId = "db-marketing-deliverables";
+    const dbPublicationsId = "db-marketing-publications";
+
+    const campaignColumns: RecordColumn[] = [
+      makeColumn(dbCampaignsId, 0, {
+        id: "col-camp-status",
+        key: "status",
+        name: "Status",
+        kind: "status",
+        config: {
+          defaultOptionId: "opt-camp-planning",
+          options: [
+            makeStatusOpt("opt-camp-planning", "planning", "Planning", "not_started", "neutral"),
+            makeStatusOpt("opt-camp-launching", "launching", "Launching", "active", "warning"),
+            makeStatusOpt("opt-camp-live", "live", "Live", "done", "success"),
+          ],
+        },
+      }),
+      makeColumn(dbCampaignsId, 1, {
+        id: "col-camp-tier",
+        key: "tier",
+        name: "Tier",
+        kind: "select",
+        config: {
+          options: [
+            makeSelectOpt("opt-camp-tier1", "tier_1", "Tier 1 — Flagship", "accent"),
+            makeSelectOpt("opt-camp-tier2", "tier_2", "Tier 2 — Notable", "info"),
+            makeSelectOpt("opt-camp-tier3", "tier_3", "Tier 3 — Incremental", "neutral"),
+          ],
+        },
+      }),
+      makeColumn(dbCampaignsId, 2, {
+        id: "col-camp-launch-date",
+        key: "launch_date",
+        name: "Launch Date",
+        kind: "date",
+      }),
+      makeColumn(dbCampaignsId, 3, {
+        id: "col-camp-owner",
+        key: "owner",
+        name: "Owner",
+        kind: "user",
+      }),
+      makeColumn(dbCampaignsId, 4, {
+        id: "col-camp-slug",
+        key: "slug",
+        name: "Slug",
+        kind: "text",
+      }),
+      makeColumn(dbCampaignsId, 5, {
+        id: "col-camp-source-refs",
+        key: "source_refs",
+        name: "Source Refs",
+        kind: "url",
+      }),
+      makeColumn(dbCampaignsId, 6, {
+        id: "col-camp-waves",
+        key: "waves",
+        name: "Waves",
+        kind: "relation",
+        config: { cardinality: "many" },
+        relationTargetDatabaseId: dbWavesId,
+        relationTargetDatabasePath: "marketing/waves",
+        relationTargetDatabaseName: "Waves",
+        pairedColumnId: "col-wave-campaign",
+        pairedColumnKey: "campaign",
+        isCanonicalEdgeOwner: true,
+      }),
+      makeColumn(dbCampaignsId, 7, {
+        id: "col-camp-assets",
+        key: "assets",
+        name: "Assets",
+        kind: "relation",
+        config: { cardinality: "many" },
+        relationTargetDatabaseId: dbAssetsId,
+        relationTargetDatabasePath: "marketing/assets",
+        relationTargetDatabaseName: "Assets",
+        pairedColumnId: "col-asset-campaign",
+        pairedColumnKey: "campaign",
+        isCanonicalEdgeOwner: true,
+      }),
+      makeColumn(dbCampaignsId, 8, {
+        id: "col-camp-deliverables",
+        key: "deliverables",
+        name: "Deliverables",
+        kind: "relation",
+        config: { cardinality: "many" },
+        relationTargetDatabaseId: dbDeliverablesId,
+        relationTargetDatabasePath: "marketing/deliverables",
+        relationTargetDatabaseName: "Deliverables",
+        pairedColumnId: "col-deliv-campaign",
+        pairedColumnKey: "campaign",
+        isCanonicalEdgeOwner: true,
+      }),
+      makeColumn(dbCampaignsId, 9, {
+        id: "col-camp-publications",
+        key: "publications",
+        name: "Publications",
+        kind: "relation",
+        config: { cardinality: "many" },
+        relationTargetDatabaseId: dbPublicationsId,
+        relationTargetDatabasePath: "marketing/publications",
+        relationTargetDatabaseName: "Publications",
+        pairedColumnId: "col-pub-campaign",
+        pairedColumnKey: "campaign",
+        isCanonicalEdgeOwner: true,
+      }),
+    ];
+
+    const waveColumns: RecordColumn[] = [
+      makeColumn(dbWavesId, 0, {
+        id: "col-wave-status",
+        key: "status",
+        name: "Status",
+        kind: "status",
+        config: {
+          defaultOptionId: "opt-wave-planned",
+          options: [
+            makeStatusOpt("opt-wave-planned", "planned", "Planned", "not_started", "neutral"),
+            makeStatusOpt("opt-wave-active", "active", "Active", "active", "info"),
+            makeStatusOpt("opt-wave-shipped", "shipped", "Shipped", "done", "success"),
+          ],
+        },
+      }),
+      makeColumn(dbWavesId, 1, {
+        id: "col-wave-window",
+        key: "window",
+        name: "Window",
+        kind: "text",
+      }),
+      makeColumn(dbWavesId, 2, {
+        id: "col-wave-date",
+        key: "target_date",
+        name: "Target Date",
+        kind: "date",
+      }),
+      makeColumn(dbWavesId, 3, {
+        id: "col-wave-campaign",
+        key: "campaign",
+        name: "Campaign",
+        kind: "relation",
+        config: { cardinality: "one" },
+        relationTargetDatabaseId: dbCampaignsId,
+        relationTargetDatabasePath: "marketing/campaigns",
+        relationTargetDatabaseName: "Campaigns",
+        pairedColumnId: "col-camp-waves",
+        pairedColumnKey: "waves",
+        isCanonicalEdgeOwner: false,
+      }),
+    ];
+
+    const assetColumns: RecordColumn[] = [
+      makeColumn(dbAssetsId, 0, {
+        id: "col-asset-status",
+        key: "status",
+        name: "Status",
+        kind: "status",
+        config: {
+          defaultOptionId: "opt-asset-briefed",
+          options: [
+            makeStatusOpt("opt-asset-briefed", "briefed", "Briefed", "not_started", "neutral"),
+            makeStatusOpt("opt-asset-editing", "editing", "In Production", "active", "info"),
+            makeStatusOpt("opt-asset-ready", "ready", "Ready", "done", "success"),
+          ],
+        },
+      }),
+      makeColumn(dbAssetsId, 1, {
+        id: "col-asset-format",
+        key: "format",
+        name: "Format",
+        kind: "select",
+        config: {
+          options: [
+            makeSelectOpt("opt-asset-fmt-clip", "clip", "Video Clip", "accent"),
+            makeSelectOpt("opt-asset-fmt-card", "card", "Social Card", "info"),
+            makeSelectOpt("opt-asset-fmt-shots", "screenshots", "Screenshots", "neutral"),
+          ],
+        },
+      }),
+      makeColumn(dbAssetsId, 2, {
+        id: "col-asset-owner",
+        key: "owner_agent",
+        name: "Owner",
+        kind: "agent",
+      }),
+      makeColumn(dbAssetsId, 3, {
+        id: "col-asset-campaign",
+        key: "campaign",
+        name: "Campaign",
+        kind: "relation",
+        config: { cardinality: "one" },
+        relationTargetDatabaseId: dbCampaignsId,
+        relationTargetDatabasePath: "marketing/campaigns",
+        relationTargetDatabaseName: "Campaigns",
+        pairedColumnId: "col-camp-assets",
+        pairedColumnKey: "assets",
+        isCanonicalEdgeOwner: false,
+      }),
+    ];
+
+    const deliverableColumns: RecordColumn[] = [
+      makeColumn(dbDeliverablesId, 0, {
+        id: "col-deliv-status",
+        key: "status",
+        name: "Status",
+        kind: "status",
+        config: {
+          defaultOptionId: "opt-deliv-draft",
+          options: [
+            makeStatusOpt("opt-deliv-draft", "draft", "Draft", "not_started", "neutral"),
+            makeStatusOpt("opt-deliv-review", "review", "In Review", "active", "accent"),
+            makeStatusOpt("opt-deliv-approved", "approved", "Approved", "done", "success"),
+          ],
+        },
+      }),
+      makeColumn(dbDeliverablesId, 1, {
+        id: "col-deliv-type",
+        key: "type",
+        name: "Type",
+        kind: "select",
+        config: {
+          options: [
+            makeSelectOpt("opt-deliv-docs", "docs", "Docs Guide", "info"),
+            makeSelectOpt("opt-deliv-thread", "thread", "Launch Thread", "accent"),
+            makeSelectOpt("opt-deliv-post", "post", "Social Post", "warning"),
+            makeSelectOpt("opt-deliv-newsletter", "newsletter", "Newsletter", "success"),
+          ],
+        },
+      }),
+      makeColumn(dbDeliverablesId, 2, {
+        id: "col-deliv-due",
+        key: "due_date",
+        name: "Due Date",
+        kind: "date",
+      }),
+      makeColumn(dbDeliverablesId, 3, {
+        id: "col-deliv-campaign",
+        key: "campaign",
+        name: "Campaign",
+        kind: "relation",
+        config: { cardinality: "one" },
+        relationTargetDatabaseId: dbCampaignsId,
+        relationTargetDatabasePath: "marketing/campaigns",
+        relationTargetDatabaseName: "Campaigns",
+        pairedColumnId: "col-camp-deliverables",
+        pairedColumnKey: "deliverables",
+        isCanonicalEdgeOwner: false,
+      }),
+    ];
+
+    const publicationColumns: RecordColumn[] = [
+      makeColumn(dbPublicationsId, 0, {
+        id: "col-pub-status",
+        key: "status",
+        name: "Status",
+        kind: "status",
+        config: {
+          defaultOptionId: "opt-pub-scheduled",
+          options: [
+            makeStatusOpt("opt-pub-scheduled", "scheduled", "Scheduled", "active", "info"),
+            makeStatusOpt("opt-pub-published", "published", "Published", "done", "success"),
+            makeStatusOpt("opt-pub-draft", "draft", "Draft", "not_started", "neutral"),
+          ],
+        },
+      }),
+      makeColumn(dbPublicationsId, 1, {
+        id: "col-pub-channel",
+        key: "channel",
+        name: "Channel",
+        kind: "select",
+        config: {
+          options: [
+            makeSelectOpt("opt-pub-x", "x", "X (@paperclip)", "neutral"),
+            makeSelectOpt("opt-pub-linkedin", "linkedin", "LinkedIn", "info"),
+            makeSelectOpt("opt-pub-discord", "discord", "Discord", "accent"),
+            makeSelectOpt("opt-pub-docs", "docs", "Docs / Blog", "success"),
+            makeSelectOpt("opt-pub-newsletter", "newsletter", "Newsletter", "warning"),
+          ],
+        },
+      }),
+      makeColumn(dbPublicationsId, 2, {
+        id: "col-pub-day",
+        key: "launch_offset",
+        name: "Day",
+        kind: "text",
+      }),
+      makeColumn(dbPublicationsId, 3, {
+        id: "col-pub-date",
+        key: "publish_date",
+        name: "Publish Date",
+        kind: "date",
+      }),
+      makeColumn(dbPublicationsId, 4, {
+        id: "col-pub-campaign",
+        key: "campaign",
+        name: "Campaign",
+        kind: "relation",
+        config: { cardinality: "one" },
+        relationTargetDatabaseId: dbCampaignsId,
+        relationTargetDatabasePath: "marketing/campaigns",
+        relationTargetDatabaseName: "Campaigns",
+        pairedColumnId: "col-camp-publications",
+        pairedColumnKey: "publications",
+        isCanonicalEdgeOwner: false,
+      }),
+    ];
+
+    const makeDefaultTableView = (dbId: string, viewId: string, name: string): RecordView => ({
+      id: viewId,
+      companyId: RECORDS_STORYBOOK_COMPANY_ID,
+      databaseId: dbId,
+      name,
+      layout: "table",
+      groupByColumnId: null,
+      filters: [],
+      sorts: [{ field: "position", direction: "asc" }],
+      visibleColumnIds: null,
+      position: 0,
+      isDefault: true,
+      createdAt: "2026-12-01T09:00:00.000Z",
+      updatedAt: BASE_TIMESTAMP,
+    });
+
+    const makeDbMeta = (
+      id: string,
+      path: string,
+      name: string,
+      singularName: string,
+      description: string,
+    ): RecordDatabase => ({
+      id,
+      companyId: RECORDS_STORYBOOK_COMPANY_ID,
+      path,
+      name,
+      singularName,
+      description,
+      icon: null,
+      instructions: null,
+      useTitleInNaturalKey: true,
+      naturalKeyColumnIds: [],
+      accessMode: "company_open",
+      schemaVersion: 1,
+      createdByUserId: "user-product",
+      createdByAgentId: null,
+      archivedAt: null,
+      createdAt: "2026-12-01T09:00:00.000Z",
+      updatedAt: BASE_TIMESTAMP,
+    });
+
+    extraDatabases.push(
+      {
+        database: makeDbMeta(
+          dbCampaignsId,
+          "marketing/campaigns",
+          "Campaigns",
+          "Campaign",
+          "Launch campaigns coordinating waves, creative assets, deliverables, and channel publications.",
+        ),
+        columns: campaignColumns,
+        views: [makeDefaultTableView(dbCampaignsId, "view-camp-all", "All campaigns")],
+        permissions: [],
+      },
+      {
+        database: makeDbMeta(
+          dbWavesId,
+          "marketing/waves",
+          "Waves",
+          "Wave",
+          "Phased rollout waves for a launch campaign.",
+        ),
+        columns: waveColumns,
+        views: [makeDefaultTableView(dbWavesId, "view-wave-all", "All waves")],
+        permissions: [],
+      },
+      {
+        database: makeDbMeta(
+          dbAssetsId,
+          "marketing/assets",
+          "Assets",
+          "Asset",
+          "Creative media assets, clips, and screenshot sets.",
+        ),
+        columns: assetColumns,
+        views: [makeDefaultTableView(dbAssetsId, "view-asset-all", "All assets")],
+        permissions: [],
+      },
+      {
+        database: makeDbMeta(
+          dbDeliverablesId,
+          "marketing/deliverables",
+          "Deliverables",
+          "Deliverable",
+          "Written docs, threads, blog posts, and newsletter blurbs.",
+        ),
+        columns: deliverableColumns,
+        views: [makeDefaultTableView(dbDeliverablesId, "view-deliv-all", "All deliverables")],
+        permissions: [],
+      },
+      {
+        database: makeDbMeta(
+          dbPublicationsId,
+          "marketing/publications",
+          "Publications",
+          "Publication",
+          "Scheduled and live channel publications.",
+        ),
+        columns: publicationColumns,
+        views: [makeDefaultTableView(dbPublicationsId, "view-pub-all", "All publications")],
+        permissions: [],
+      },
+    );
+
+    const makeSimpleRow = (
+      id: string,
+      databaseId: string,
+      title: string,
+      rawValues: Record<string, unknown>,
+      position: number,
+      extra?: Partial<StoredRecordRow>,
+    ): StoredRecordRow => ({
+      id,
+      companyId: RECORDS_STORYBOOK_COMPANY_ID,
+      databaseId,
+      title,
+      rawValues,
+      recordKey: null,
+      document: null,
+      linkedIssues: [],
+      externalRef: null,
+      generation: 1,
+      position,
+      createdByUserId: "user-product",
+      createdByAgentId: null,
+      updatedByUserId: "user-product",
+      updatedByAgentId: null,
+      archivedAt: null,
+      createdAt: "2026-12-10T10:00:00.000Z",
+      updatedAt: BASE_TIMESTAMP,
+      ...extra,
+    });
+
+    extraRecords.push(
+      makeSimpleRow(
+        GOOGLE_ANTIGRAVITY_CAMPAIGN_RECORD_ID,
+        dbCampaignsId,
+        "Google Antigravity in Paperclip",
+        {
+          "col-camp-status": "opt-camp-launching",
+          "col-camp-tier": "opt-camp-tier2",
+          "col-camp-slug": "google-antigravity",
+        },
+        0,
+        {
+          recordKey: "google-antigravity",
+          externalRef: {
+            provider: "notion",
+            externalId: "4260f65a-309c-8101-87df-fde15354d4df",
+            url: "https://notion.so/4260f65a309c810187dffde15354d4df",
+          },
+          document: {
+            documentId: "doc-campaign-antigravity",
+            format: "markdown",
+            body: `## Metadata\n\n- **Campaign slug:** \`google-antigravity\`\n- **Core message:** Run Google Antigravity agents natively inside Paperclip with Google Sign-In or Gemini API key, read-only \`/plan\` reviews, and mixed-fleet orchestration alongside Claude Code and Codex.\n\n## Launch notes\n\nWave 1 lands on launch day with the harness setup guide, founder story, and X/LinkedIn announcement cards.`,
+            latestRevisionId: "rev-camp-1",
+            latestRevisionNumber: 1,
+            updatedAt: BASE_TIMESTAMP,
+            updatedByUserId: "user-product",
+            updatedByAgentId: null,
+          },
+        },
+      ),
+      makeSimpleRow(
+        "rec-campaign-records-v1",
+        dbCampaignsId,
+        "Record Databases Launch",
+        {
+          "col-camp-status": "opt-camp-live",
+          "col-camp-tier": "opt-camp-tier1",
+          "col-camp-launch-date": "2026-12-11",
+          "col-camp-slug": "record-databases",
+        },
+        1,
+      ),
+      // Waves
+      makeSimpleRow(
+        "rec-wave-1",
+        dbWavesId,
+        "Google Antigravity — Wave 1: Launch Day",
+        { "col-wave-status": "opt-wave-shipped", "col-wave-window": "D+0", "col-wave-date": "2026-12-14" },
+        0,
+      ),
+      makeSimpleRow(
+        "rec-wave-2",
+        dbWavesId,
+        "Google Antigravity — Wave 2: Workflows & Tutorials",
+        { "col-wave-status": "opt-wave-active", "col-wave-window": "D+3 to D+5", "col-wave-date": "2026-12-17" },
+        1,
+      ),
+      makeSimpleRow(
+        "rec-wave-3",
+        dbWavesId,
+        "Google Antigravity — Wave 3: Tips & Proof (Optional)",
+        { "col-wave-status": "opt-wave-planned", "col-wave-window": "D+9", "col-wave-date": "2026-12-23" },
+        2,
+      ),
+      // Assets
+      makeSimpleRow(
+        "rec-asset-1",
+        dbAssetsId,
+        "Google Antigravity Announcement Card (16:9 + 1:1)",
+        { "col-asset-status": "opt-asset-ready", "col-asset-format": "opt-asset-fmt-card", "col-asset-owner": "agent-codex" },
+        0,
+      ),
+      makeSimpleRow(
+        "rec-asset-2",
+        dbAssetsId,
+        "Antigravity Read-Only /plan Approval Clip",
+        { "col-asset-status": "opt-asset-editing", "col-asset-format": "opt-asset-fmt-clip", "col-asset-owner": "agent-qa" },
+        1,
+      ),
+      makeSimpleRow(
+        "rec-asset-3",
+        dbAssetsId,
+        "Google Antigravity Square Feature Loop",
+        { "col-asset-status": "opt-asset-ready", "col-asset-format": "opt-asset-fmt-clip", "col-asset-owner": "agent-codex" },
+        2,
+      ),
+      makeSimpleRow(
+        "rec-asset-4",
+        dbAssetsId,
+        "Google Antigravity Setup & Runtime UI Screenshots (Set of 3)",
+        { "col-asset-status": "opt-asset-ready", "col-asset-format": "opt-asset-fmt-shots", "col-asset-owner": "agent-qa" },
+        3,
+      ),
+      // Deliverables
+      makeSimpleRow(
+        "rec-deliv-1",
+        dbDeliverablesId,
+        "Google Antigravity Harness Setup & Reference",
+        { "col-deliv-status": "opt-deliv-approved", "col-deliv-type": "opt-deliv-docs", "col-deliv-due": "2026-12-14" },
+        0,
+      ),
+      makeSimpleRow(
+        "rec-deliv-2",
+        dbDeliverablesId,
+        "Founder Launch Story: Why We Pinned Antigravity ACP 1.5.2 in Paperclip",
+        { "col-deliv-status": "opt-deliv-review", "col-deliv-type": "opt-deliv-thread", "col-deliv-due": "2026-12-14" },
+        1,
+      ),
+      makeSimpleRow(
+        "rec-deliv-3",
+        dbDeliverablesId,
+        "X Launch Thread: Hire Google Antigravity Agents in Paperclip",
+        { "col-deliv-status": "opt-deliv-approved", "col-deliv-type": "opt-deliv-thread", "col-deliv-due": "2026-12-14" },
+        2,
+      ),
+      makeSimpleRow(
+        "rec-deliv-4",
+        dbDeliverablesId,
+        "Newsletter Launch Blurb: Google Antigravity in Paperclip",
+        { "col-deliv-status": "opt-deliv-draft", "col-deliv-type": "opt-deliv-newsletter", "col-deliv-due": "2026-12-15" },
+        3,
+      ),
+      // Publications
+      makeSimpleRow(
+        "rec-pub-1",
+        dbPublicationsId,
+        "X (@paperclip) — Google Antigravity Launch Thread (D+0)",
+        { "col-pub-status": "opt-pub-published", "col-pub-channel": "opt-pub-x", "col-pub-day": "D+0", "col-pub-date": "2026-12-14" },
+        0,
+      ),
+      makeSimpleRow(
+        "rec-pub-2",
+        dbPublicationsId,
+        "LinkedIn (Paperclip) — Google Antigravity Agents in Paperclip (D+0)",
+        { "col-pub-status": "opt-pub-published", "col-pub-channel": "opt-pub-linkedin", "col-pub-day": "D+0", "col-pub-date": "2026-12-14" },
+        1,
+      ),
+      makeSimpleRow(
+        "rec-pub-3",
+        dbPublicationsId,
+        "Discord (#announcements) — Google Antigravity Launch Announcement (D+0)",
+        { "col-pub-status": "opt-pub-published", "col-pub-channel": "opt-pub-discord", "col-pub-day": "D+0", "col-pub-date": "2026-12-14" },
+        2,
+      ),
+      makeSimpleRow(
+        "rec-pub-4",
+        dbPublicationsId,
+        "Newsletter — Google Antigravity Launch Blurb (D+1)",
+        { "col-pub-status": "opt-pub-scheduled", "col-pub-channel": "opt-pub-newsletter", "col-pub-day": "D+1", "col-pub-date": "2026-12-15" },
+        3,
+      ),
+      makeSimpleRow(
+        "rec-pub-5",
+        dbPublicationsId,
+        "Docs — Tutorial: Antigravity Read-Only /plan Mode (D+3)",
+        { "col-pub-status": "opt-pub-draft", "col-pub-channel": "opt-pub-docs", "col-pub-day": "D+3", "col-pub-date": "2026-12-17" },
+        4,
+      ),
+    );
+
+    for (const waveId of ["rec-wave-1", "rec-wave-2", "rec-wave-3"]) {
+      extraEdges.push({
+        canonicalColumnId: "col-camp-waves",
+        fromRecordId: GOOGLE_ANTIGRAVITY_CAMPAIGN_RECORD_ID,
+        toRecordId: waveId,
+      });
+    }
+    for (const assetId of ["rec-asset-1", "rec-asset-2", "rec-asset-3", "rec-asset-4"]) {
+      extraEdges.push({
+        canonicalColumnId: "col-camp-assets",
+        fromRecordId: GOOGLE_ANTIGRAVITY_CAMPAIGN_RECORD_ID,
+        toRecordId: assetId,
+      });
+    }
+    for (const delivId of ["rec-deliv-1", "rec-deliv-2", "rec-deliv-3", "rec-deliv-4"]) {
+      extraEdges.push({
+        canonicalColumnId: "col-camp-deliverables",
+        fromRecordId: GOOGLE_ANTIGRAVITY_CAMPAIGN_RECORD_ID,
+        toRecordId: delivId,
+      });
+    }
+    for (const pubId of ["rec-pub-1", "rec-pub-2", "rec-pub-3", "rec-pub-4", "rec-pub-5"]) {
+      extraEdges.push({
+        canonicalColumnId: "col-camp-publications",
+        fromRecordId: GOOGLE_ANTIGRAVITY_CAMPAIGN_RECORD_ID,
+        toRecordId: pubId,
+      });
+    }
+  }
+
+  const allDatabases = [...databases, ...extraDatabases];
+  const allRawRecords = [...rawRecords, ...extraRecords];
+  const dbById = new Map(allDatabases.map((entry) => [entry.database.id, entry.database]));
+  const records = allRawRecords.filter((rec) => {
     const db = dbById.get(rec.databaseId);
     return db ? !emptyPaths.has(db.path.toLowerCase()) : true;
   });
@@ -1666,13 +2310,14 @@ function buildInitialStore(options: RecordsFixtureSeedOptions) {
       fromRecordId: "rec-query-budget-governance",
       toRecordId: "rec-comp-autogen",
     },
+    ...extraEdges,
   ].filter(
     (edge) =>
       activeRecordIds.has(edge.fromRecordId) &&
       activeRecordIds.has(edge.toRecordId),
   );
 
-  return { databases, records, edges };
+  return { databases: allDatabases, records, edges };
 }
 
 /**

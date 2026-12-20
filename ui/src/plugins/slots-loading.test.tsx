@@ -106,3 +106,51 @@ it("shows a load error in the outlet, with a link to the plugin's settings, when
   expect(link?.textContent).toBe("Open plugin settings");
   expect(link?.getAttribute("href")).toBe("/ACM/company/settings/instance/plugins/navigation");
 });
+
+it("does not return cached slots or trigger module loading while enabled is false, and loads once enabled becomes true", async () => {
+  const fetch = vi.fn(() => new Promise<Response>(() => {}));
+  vi.stubGlobal("fetch", fetch);
+  const projectSidebarContribution: PluginUiContribution = {
+    ...contribution,
+    slots: [
+      {
+        type: "projectSidebarItem",
+        entityTypes: ["project"],
+        id: "project-ext",
+        displayName: "Project Ext",
+        exportName: "ProjectExt",
+      },
+    ],
+  };
+  client.setQueryData(queryKeys.plugins.uiContributions, [projectSidebarContribution]);
+
+  function DeferredConsumer({ enabled }: { enabled: boolean }) {
+    const { slots } = usePluginSlots({
+      slotTypes: ["projectSidebarItem"],
+      entityType: "project",
+      companyId: "company-1",
+      enabled,
+    });
+    return <span>{slots.length}</span>;
+  }
+
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={client}>
+        <DeferredConsumer enabled={false} />
+      </QueryClientProvider>,
+    ),
+  );
+  expect(container.textContent).toBe("0");
+  expect(fetch).not.toHaveBeenCalled();
+
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={client}>
+        <DeferredConsumer enabled={true} />
+      </QueryClientProvider>,
+    ),
+  );
+  expect(container.textContent).toBe("1");
+  expect(fetch).toHaveBeenCalledTimes(1);
+});

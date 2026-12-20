@@ -25,6 +25,34 @@ describe("notification avatars", () => {
       else expect(container.querySelector('[data-slot="agent-avatar"] img')?.getAttribute("src")).toContain("/api/agent-avatars/");
     } finally { act(() => root.unmount()); }
   });
+
+  it("places the agent avatar in the top-right slot when actorPosition is top-right", () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      act(() => root.render(
+        <ToastProvider>
+          <Notify
+            toast={{
+              title: "Coder",
+              body: "Checking that now.",
+              actor: { type: "agent", id: "agent-1", name: "Coder" },
+              actorPosition: "top-right",
+            }}
+          />
+        </ToastProvider>,
+      ));
+      const row = container.querySelector("li > div");
+      expect(row).not.toBeNull();
+      const children = Array.from(row!.children);
+      expect(children).toHaveLength(2);
+      expect(children[0].textContent).toContain("Coder");
+      expect(children[0].textContent).toContain("Checking that now.");
+      expect(children[0].querySelector('[data-slot="agent-avatar"]')).toBeNull();
+      expect(children[1].querySelector('[data-slot="agent-avatar"] img')?.getAttribute("src")).toContain("/api/agent-avatars/");
+      expect(children[1].querySelector('button[aria-label="Dismiss notification"]')).not.toBeNull();
+    } finally { act(() => root.unmount()); }
+  });
 });
 describe("toast session replay", () => {
   it("masks both the title and the body", () => {

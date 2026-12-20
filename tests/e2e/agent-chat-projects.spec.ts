@@ -304,6 +304,29 @@ test("first upload creates the chat without invoking its agent; shared attachmen
   }
 });
 
+test("shows the full failed attachment message in narrow Chat", async ({ page, request }) => {
+  await page.setViewportSize({ width: 320, height: 740 });
+  const f = await setup(request);
+  try {
+    await page.goto(f.route);
+    await page.locator('input[type="file"]').last().setInputFiles({
+      name: "oversize.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.alloc(11 * 1024 * 1024),
+    });
+
+    const error = page.getByTestId("task-chat-composer-attachments")
+      .getByText("Attachment is larger than the 10 MB limit", { exact: true });
+    await expect(error).toBeInViewport({ ratio: 1 });
+    await expect.poll(() => error.evaluate((element) => ({
+      horizontalOverflow: element.scrollWidth - element.clientWidth,
+      verticalOverflow: element.scrollHeight - element.clientHeight,
+    }))).toEqual({ horizontalOverflow: 0, verticalOverflow: 0 });
+  } finally {
+    await f.restore();
+  }
+});
+
 for (const mode of ["Ask", "Plan"])
   test(`${mode} denies project mutations; Plan can draft and revise without execution`, async ({
     page,
