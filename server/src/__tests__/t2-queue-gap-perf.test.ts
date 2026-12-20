@@ -20,7 +20,11 @@ import {
   externalAgentHolds,
 } from "@paperclipai/db";
 import { eq, inArray } from "drizzle-orm";
-import { withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import {
+  queuedCommentIdsFromRunContext,
+  queuedCommentIdsFromWakePayload,
+  withQueuedCommentIdsInWakePayload,
+} from "../lib/queued-comment-context.js";
 import { withExternalAdmissionGuard } from "../modules/external-agents/index.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { recheckQueuedRunInteractions } from "../services/agent-interaction-delivery.js";
@@ -531,5 +535,107 @@ describe.skipIf(!support.supported)("Round 17 T2 queue gap optimizations", () =>
     expect(resolved?.status).toBe("resolved");
     expect(resolved?.outcome).toBe("restored");
     expect(resolved?.resolutionNote).toBe("resumed_after_human_input");
+  });
+
+  it("fetches newly coalesced comment IDs from wake.payload when run.contextSnapshot is stale", async () => {
+    const fixture = await seedCommentWakeFixture();
+    const coalescedCommentId = randomUUID();
+    await db.insert(issueComments).values({
+      id: coalescedCommentId,
+      companyId: fixture.companyId,
+      issueId: fixture.issueId,
+      authorUserId: fixture.userId,
+      body: "Follow-up coalesced comment",
+    });
+    const [existingWake] = await db
+      .select()
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, fixture.wakeupRequestId));
+    await db
+      .update(agentWakeupRequests)
+      .set({
+        payload: withQueuedCommentIdsInWakePayload(
+          existingWake?.payload as Record<string, unknown>,
+          [fixture.commentId, coalescedCommentId],
+        ),
+      })
+      .where(eq(agentWakeupRequests.id, fixture.wakeupRequestId));
+
+    const deps = createHeartbeatQueueTestDependencies(db);
+    deps.getAgent.mockImplementation(async (id) =>
+      db
+        .select()
+        .from(agents)
+        .where(eq(agents.id, id))
+        .then((rows) => rows[0] ?? null),
+    );
+    const queue = createHeartbeatQueue(db, deps);
+
+    const claimed = await queue.claimQueuedRun(fixture.run);
+    expect(claimed?.id).toBe(fixture.runId);
+    expect(claimed?.status).toBe("running");
+    expect(queuedCommentIdsFromRunContext(claimed?.contextSnapshot)).toEqual([
+      fixture.commentId,
+      coalescedCommentId,
+    ]);
+
+    const [updatedWake] = await db
+      .select()
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, fixture.wakeupRequestId));
+    expect(updatedWake?.status).toBe("claimed");
+    expect(queuedCommentIdsFromWakePayload(updatedWake?.payload)).toEqual([
+      fixture.commentId,
+      coalescedCommentId,
+    ]);
+
+    const [boundIssue] = await db
+      .select({ executionRunId: issues.executionRunId })
+      .from(issues)
+      .where(eq(issues.id, fixture.issueId));
+    expect(boundIssue?.executionRunId).toBe(fixture.runId);
+  });
+
+  it("overlaps Batch 2 read-only issue checks with Batch 1 without duplicate calls when agent is prefetched", async () => {
+    const fixture = await seedCommentWakeFixture();
+    const [agent] = await db.select().from(agents).where(eq(agents.id, fixture.agentId));
+    expect(agent).toBeDefined();
+
+    const deps = createHeartbeatQueueTestDependencies(db);
+    let releaseBatch1!: () => void;
+    let batch1Held!: () => void;
+    const batch1Gate = new Promise<null>((resolve) => {
+      releaseBatch1 = () => resolve(null);
+    });
+    const batch1Started = new Promise<void>((resolve) => {
+      batch1Held = resolve;
+    });
+    deps.budgets.getInvocationBlock.mockImplementation(async () => {
+      batch1Held();
+      return batch1Gate;
+    });
+    const getIssueExecutionContextSpy = vi.spyOn(deps, "getIssueExecutionContext");
+    const queue = createHeartbeatQueue(db, deps);
+
+    const claimPromise = queue.claimQueuedRun(
+      fixture.run,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { agent: agent! },
+    );
+    await batch1Started;
+    expect(deps.issuesSvc.listDependencyReadiness).toHaveBeenCalledTimes(1);
+    expect(deps.treeControlSvc.getActivePauseHoldGate).toHaveBeenCalledTimes(1);
+    expect(getIssueExecutionContextSpy).toHaveBeenCalledTimes(1);
+
+    releaseBatch1();
+    const claimed = await claimPromise;
+    expect(claimed?.id).toBe(fixture.runId);
+    expect(claimed?.status).toBe("running");
+    expect(deps.issuesSvc.listDependencyReadiness).toHaveBeenCalledTimes(1);
+    expect(deps.treeControlSvc.getActivePauseHoldGate).toHaveBeenCalledTimes(1);
+    expect(getIssueExecutionContextSpy).toHaveBeenCalledTimes(1);
   });
 });
