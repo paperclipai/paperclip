@@ -264,7 +264,7 @@ The server sets `Preference-Applied: return=minimal` and returns exactly:
 
 ## Issue write denials
 
-Every issue write that an authorization boundary refuses — `PATCH /api/issues/{issueId}`, `PUT /api/issues/{issueId}/title`, `POST /api/issues/{issueId}/comments`, `POST /api/issues/{issueId}/children`, and the document, interaction and attachment writes below — answers with one body shape. `error` is a plain-language explanation for the caller. `details.code` is the stable machine-readable reason; `details.boundary`, `details.whoCanAct` and `details.sanctionedPath` are short copy a client can show as they are.
+The issue write routes — `PATCH /api/issues/{issueId}`, `PUT /api/issues/{issueId}/title`, `POST /api/issues/{issueId}/comments`, `POST /api/issues/{issueId}/children`, and the document, interaction and attachment writes below — check that the caller can read the issue before they evaluate the write. A write on an issue the caller cannot read answers `404 { "error": "Issue not found" }`, the same answer the route gives for a missing issue, with no `details`, so the response does not reveal that a private task exists. Once the issue is readable, a write that an authorization boundary refuses answers with one body shape. `error` is a plain-language explanation for the caller. `details.code` is the stable machine-readable reason; `details.boundary`, `details.whoCanAct` and `details.sanctionedPath` are short copy a client can show as they are.
 
 ```json
 {
@@ -282,8 +282,8 @@ Every issue write that an authorization boundary refuses — `PATCH /api/issues/
 
 | `details.code` | Status | When |
 |---|---|---|
-| `issue_write_not_visible` | `403` | The caller cannot read the issue, so every write channel on it is closed. |
-| `issue_write_actor_class_excluded` | `403` | The caller's scope (low-trust, skill-test or task-bridge) cannot write to issues at all. This is a property of the scope, not of the issue; a standard-trust agent or a user can write. |
+| `issue_write_not_visible` | `403` | The write was refused by a visibility or scope boundary that is not one of the named codes below, for example a scoped key (skill-test, task-bridge) writing outside the issues its grant covers. The wall is what the caller may see and touch, not the write itself. |
+| `issue_write_actor_class_excluded` | `403` | The caller's low-trust scope does not extend to this write on this issue (`deny_low_trust_boundary`). Scoped callers can still write within their grant: a low-trust agent inside its task or project boundary, a skill-test token on its harness issue, a task-bridge key on its assigned or bridge-created issues. This code means the requested write falls outside the caller's grant, and the grant cannot be widened per task. A standard-trust agent or a user can write. |
 | `issue_write_policy_restricted` | `403` | A company access policy evaluated against the issue refused the write. Carries two extra fields: `reason`, the authorization decision (`deny_policy_restricted`), and `explanation`, the policy's own sentence, for example `Policy source belongs to a different company.` when the issue's project belongs to another company, or the low-trust scope reason when the agent's scope lacks a task or project boundary. Retrying unchanged returns the same answer; a user corrects the policy input (for example moves the issue to a project this company owns), or an agent the policy does not restrict makes the write. |
 | `issue_write_responsible_user_ceiling` | `403` | The responsible user the agent acts for is not authorized for this write. |
 | `issue_write_responsible_user_unavailable` | `403` | No active responsible user could be resolved for the agent. |
