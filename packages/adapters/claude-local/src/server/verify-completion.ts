@@ -1,5 +1,6 @@
+import { createRequire } from "node:module";
 import path from "node:path";
-import { resolveThrongAcpCommand, version } from "@mattbusel/throng-acp";
+import { resolveThrongAcpCommand, version } from "@mattbusel/throng-acp-host";
 import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import {
   readAdapterExecutionTarget,
@@ -25,7 +26,7 @@ async function checkWorkspace(ctx: Task, cwd: string): Promise<Verification> {
   };
   ctx.signal?.addEventListener("abort", cancel, { once: true });
   try {
-    const [binary] = resolveThrongAcpCommand();
+    const [binary] = resolveThrongAcpCommand(createRequire(import.meta.url).resolve);
     // The shared runner merges host variables. Mask everything except basic tooling paths.
     // Never supply the agent's token, prompt or provider environment to project tests.
     const keep = /^(PATH|PATHEXT|HOME|USERPROFILE|SYSTEMROOT|WINDIR|COMSPEC|TMPDIR|TEMP|TMP|LOCALAPPDATA|APPDATA|LANG)$/i;

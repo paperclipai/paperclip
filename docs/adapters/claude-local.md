@@ -13,8 +13,9 @@ repository commands for every matching agent on that host. Review the
 commands first. They may read files and contact external services.
 Unset the variable and restart the worker to turn this off.
 
-The Claude adapter includes [Throng 0.6.0](https://github.com/Mattbusel/throng/releases/tag/acp-npm-v0.6.0).
-Keep the platform package when you install dependencies. After a successful
+The Claude adapter includes [Throng 0.6.0](https://github.com/Mattbusel/throng/releases/tag/v0.6.0).
+The host adapter and six platform packages use exact Git commit IDs.
+Keep the matching platform package when you install dependencies. After a successful
 local CLI or ACP task with a session in that exact directory, the adapter
 runs `throng check --repo <directory> --json` once. Use a repository
 with a supported test command or define one in `throng.toml`.
