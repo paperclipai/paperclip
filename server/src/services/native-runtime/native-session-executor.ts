@@ -254,6 +254,7 @@ import type {
   PrpStructuredRunResult,
 } from "../../vendor/paperclip-runner/index.js";
 import {
+  NativeFinalizationMissingError,
   NativeProviderSideEffectPendingError,
   NativeProviderStateIncompatibleError,
   NativeProviderTerminalFailure,
@@ -11098,6 +11099,11 @@ function classifyNativeSessionFailure(
     if (isNativeRunPayloadTooLarge(error)) return NATIVE_RUN_PAYLOAD_TOO_LARGE;
     return "native_provider_terminal_failed";
   }
+  if (error instanceof NativeFinalizationMissingError) {
+    return error.dispositionRecoveryAttempted
+      ? "native_provider_terminal_failed"
+      : "native_session_interrupted";
+  }
   if (error instanceof NativeSessionProtocolIntegrityError)
     return "native_event_replay_conflict";
   if (error instanceof NativeSessionCleanupQuarantinedError)
@@ -16096,6 +16102,7 @@ async function executePaperclipNativeSessionAttempt(
         stoppedBeforeFirstTurn
         || error instanceof NativePermissionDeclinedError
         || error instanceof NativeCancellationPendingRecoveryError
+        || error instanceof NativeFinalizationMissingError
         || error.message === "native_finalization_missing: session returned no semantic result"
         || error.message === "Plugin Runner preparation cancelled"
         || error.message === "Plugin Runner startup cancelled"
@@ -16243,7 +16250,7 @@ async function executePaperclipNativeSessionAttempt(
         && input.runnerExecutionTarget?.kind === "remote" && input.runnerExecutionTarget.transport === "sandbox"
         && !input.runnerExecutionTarget.runnerTask && input.runnerExecutionTarget.reusableLeaseConfigured === false
         && error instanceof Error && error.message.includes("runner_harness_state_mismatch: ");
-      const sourceFailureCode =
+      const initialSourceFailureCode =
         refusedInterruptedStart
           ? NATIVE_HARNESS_STATE_MISMATCH
           : classifiedFailureCode === "native_event_replay_conflict"
@@ -16260,14 +16267,14 @@ async function executePaperclipNativeSessionAttempt(
                 environmentLeaseId: durableRunnerBinding?.environmentLeaseId ?? input.execution.binding.executionWorkspaceId,
                 runId: input.execution.binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
                 turnId: `turn-${input.execution.binding.runId}`, itemId: `item-${input.execution.binding.runId}` },
-              transientIngressFailure: sourceFailureCode === "runner_ingress_acquisition_failed" && error instanceof NativeRunnerIngressAcquisitionError
+              transientIngressFailure: initialSourceFailureCode === "runner_ingress_acquisition_failed" && error instanceof NativeRunnerIngressAcquisitionError
                 && (error.failure.httpStatus === 429 || error.failure.httpStatus >= 500),
             } : undefined;
       const recoveryEvidence = await nativeProviderRecoveryEvidence({
         db: input.db,
         runId: input.execution.binding.runId,
         executionTargetKind: input.runnerExecutionTarget?.kind ?? "local",
-        sourceFailureCode,
+        sourceFailureCode: initialSourceFailureCode,
         bootstrap,
       });
       const adoptedRunnerUnanswered = input.runnerExecutionTarget?.kind === "remote"
@@ -16276,18 +16283,31 @@ async function executePaperclipNativeSessionAttempt(
       const disposition = nativeUnansweredRunnerReplacementDisposition(nativeSessionFailureDisposition(
         attempt,
         now,
-        sourceFailureCode,
+        initialSourceFailureCode,
         { freshBootstrap: bootstrap !== undefined },
       ), {
         attempt, now, adoptedRunnerUnanswered,
         replacing: input.restartRecovery?.kind === "reattach_remote_runner" && input.restartRecovery.replaceUnansweredRunner === true,
       });
+      // A clean turn.completed without semantic finalization that cannot schedule
+      // same-run disposition recovery (ambiguous checkpoint or exhausted attempts)
+      // must stop as native_provider_terminal_failed rather than falling back to
+      // restart-class native_session_interrupted.
+      const finalizationMissingTerminal =
+        error instanceof NativeFinalizationMissingError &&
+        initialSourceFailureCode === "native_session_interrupted" &&
+        (recoveryEvidence.recoveryMode === "ambiguous_state" ||
+          disposition.phase === "terminal_failure");
+      const sourceFailureCode = finalizationMissingTerminal
+        ? ("native_provider_terminal_failed" as const)
+        : initialSourceFailureCode;
       const phase =
         recoveryEvidence.recoveryMode === "ambiguous_state"
           ? ("terminal_failure" as const)
           : disposition.phase;
-      const failureCode =
-        recoveryEvidence.recoveryMode === "ambiguous_state"
+      const failureCode = finalizationMissingTerminal
+        ? ("native_provider_terminal_failed" as const)
+        : recoveryEvidence.recoveryMode === "ambiguous_state"
           ? sourceFailureCode
           : disposition.failureCode;
       const providerRefusedResume = sourceFailureCode === NATIVE_PROVIDER_STATE_INCOMPATIBLE && !input.restartRecovery

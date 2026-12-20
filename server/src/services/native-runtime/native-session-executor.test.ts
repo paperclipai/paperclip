@@ -109,6 +109,7 @@ import * as noLaunchProofModule from "./native-maintenance-no-launch.js";
 import { requiresExecutionReconciliation } from "@paperclipai/shared";
 import { LocalRuntimeApiListenerClosedError } from "../../runtime-api.js";
 import {
+  NativeFinalizationMissingError,
   NativeSessionCleanupQuarantinedError,
   NativeSessionCloseUnrecoverableError,
   NativeProviderSideEffectPendingError,
@@ -117,6 +118,7 @@ import {
   NativeGovernedWaitSettlementPendingError,
   NativeSessionProtocolIntegrityError,
 } from "../../vendor/paperclip-runner/index.js";
+import { isRestartClassFailureCode } from "../continuation-cause.js";
 import * as issueServiceModule from "../issues.js";
 import * as runEventWriter from "../heartbeat-run-events.js";
 import { NativePermissionDeclinedError } from "./native-permission-decline.js";
@@ -17952,6 +17954,135 @@ describe("native session bounded recovery", () => {
     expect(state.execute).toHaveBeenCalledTimes(1);
     } finally { service.mockRestore(); }
   });
+  it("terminates NativeFinalizationMissingError after disposition recovery without auto-retry", async () => {
+    const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    const failure = new NativeFinalizationMissingError({
+      terminalEventType: "turn.completed",
+      dispositionRecoveryAttempted: true,
+    });
+    state.execute.mockReset().mockRejectedValueOnce(failure);
+    state.upsertRecoveryAction.mockReset().mockResolvedValue({});
+    const updateIssue = vi.fn(async () => ({ status: "blocked", statusVersion: 9 }));
+    const service = vi.spyOn(issueServiceModule, "issueService").mockReturnValue({ update: updateIssue } as unknown as ReturnType<typeof issueServiceModule.issueService>);
+    try {
+      await expect(executePaperclipNativeSession({
+        db: leaseDb(execution, {}, {}, updates, { sessionCheckpoint: { providerSessionId: "provider-existing" } }),
+        execution,
+        runnerInstanceId: "runner",
+      })).rejects.toBe(failure);
+      const finalizationUpdate = updates.find(update => update.table === nativeRunFinalizations && update.values.phase === "terminal_failure")?.values;
+      expect(finalizationUpdate).toMatchObject({
+        phase: "terminal_failure",
+        failureCode: "native_provider_terminal_failed",
+        nextAttemptAt: null,
+        failureDetail: {
+          originalFailureCode: "native_provider_terminal_failed",
+          recoverable: false,
+        },
+      });
+      const runUpdate = updates.find(update => update.table === heartbeatRuns && update.values.status === "failed")?.values;
+      expect(runUpdate).toMatchObject({
+        status: "failed",
+        nativePhase: "terminal_failure",
+        errorCode: "native_provider_terminal_failed",
+      });
+      expect(updateIssue).toHaveBeenCalledWith(execution.binding.issueId, { status: "blocked" }, expect.anything());
+      expect(state.upsertRecoveryAction).toHaveBeenCalledWith(expect.objectContaining({
+        cause: "native_provider_terminal_failed",
+        ownerType: "board",
+        wakePolicy: null,
+      }));
+    } finally { service.mockRestore(); }
+  });
+  it("schedules same-run disposition recovery for initial NativeFinalizationMissingError when checkpoint resume is exact", async () => {
+    const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    const failure = new NativeFinalizationMissingError({
+      terminalEventType: "turn.completed",
+      dispositionRecoveryAttempted: false,
+    });
+    state.execute.mockReset().mockRejectedValueOnce(failure);
+    state.upsertRecoveryAction.mockReset().mockResolvedValue({});
+    const service = vi.spyOn(issueServiceModule, "issueService").mockReturnValue({ update: vi.fn(async () => null) } as unknown as ReturnType<typeof issueServiceModule.issueService>);
+    try {
+      await expect(executePaperclipNativeSession({
+        db: leaseDb(execution, {}, {}, updates, { sessionCheckpoint: { providerSessionId: "provider-existing" } }),
+        execution,
+        runnerInstanceId: "runner",
+      })).rejects.toBe(failure);
+      const finalizationUpdate = updates.find(update => update.table === nativeRunFinalizations && update.values.phase === "retryable_failure")?.values;
+      expect(finalizationUpdate).toMatchObject({
+        phase: "retryable_failure",
+        recoveryState: "resuming_session",
+        failureCode: "native_session_interrupted",
+        nextAttemptAt: expect.any(Date),
+      });
+      expect(updates.some(update => update.table === heartbeatRuns && update.values.nativePhase === "terminal_failure")).toBe(false);
+    } finally { service.mockRestore(); }
+  });
+  it("stops initial NativeFinalizationMissingError permanently when session state is ambiguous", async () => {
+    const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    const failure = new NativeFinalizationMissingError({
+      terminalEventType: "turn.completed",
+      dispositionRecoveryAttempted: false,
+    });
+    state.execute.mockReset().mockRejectedValueOnce(failure);
+    state.upsertRecoveryAction.mockReset().mockResolvedValue({});
+    const updateIssue = vi.fn(async () => ({ status: "blocked", statusVersion: 11 }));
+    const service = vi.spyOn(issueServiceModule, "issueService").mockReturnValue({ update: updateIssue } as unknown as ReturnType<typeof issueServiceModule.issueService>);
+    try {
+      await expect(executePaperclipNativeSession({
+        db: leaseDb(execution, {}, {}, updates, {}),
+        execution,
+        runnerInstanceId: "runner",
+      })).rejects.toBe(failure);
+      expect(updates.find(update => update.table === nativeRunFinalizations && update.values.phase === "terminal_failure")?.values).toMatchObject({
+        phase: "terminal_failure",
+        failureCode: "native_provider_terminal_failed",
+        nextAttemptAt: null,
+      });
+      expect(updates.find(update => update.table === heartbeatRuns && update.values.status === "failed")?.values).toMatchObject({
+        errorCode: "native_provider_terminal_failed",
+      });
+      expect(state.upsertRecoveryAction).toHaveBeenCalledWith(expect.objectContaining({
+        cause: "native_provider_terminal_failed",
+        ownerType: "board",
+        wakePolicy: null,
+      }));
+    } finally { service.mockRestore(); }
+  });
+  it("preserves an acknowledged operator Stop when NativeFinalizationMissingError with dispositionRecoveryAttempted races cancellation", async () => {
+    const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    const stop: Record<string, unknown> = {};
+    state.execute.mockReset().mockImplementationOnce(async () => {
+      Object.assign(stop, {
+        cancelledByActorType: "user",
+        cancelledByUserId: "board",
+        nativeCancellation: {
+          schema: "paperclip.native-cancellation.v1",
+          ...execution.binding,
+          scope: "run",
+          reasonCode: "cancellation_run_only",
+          dispatched: true,
+          dispatchState: "acknowledged",
+          intentAuditId: "intent",
+          acknowledgementAuditId: "ack",
+        },
+      });
+      throw new NativeFinalizationMissingError({
+        terminalEventType: "turn.completed",
+        dispositionRecoveryAttempted: true,
+      }, "custom wrapped missing finalization");
+    });
+    state.upsertRecoveryAction.mockClear();
+    await expect(executePaperclipNativeSession({
+      db: leaseDb(execution, {}, stop, updates),
+      execution,
+      runnerInstanceId: "stop-before-finalization",
+    })).rejects.toThrow("native_cancellation_pending_recovery");
+    expect(updates.some(update => update.table === heartbeatRuns && update.values.status === "failed")).toBe(false);
+    expect(updates.some(update => update.table === nativeRunFinalizations && update.values.failureCode === "native_retry_cancelled")).toBe(true);
+    expect(state.upsertRecoveryAction).not.toHaveBeenCalled();
+  });
   it.each([["operator", "missing-result"], ["reassignment", "missing-result"], ["operator", "permission-declined"], ["reassignment", "permission-declined"]])("does not turn an acknowledged %s Stop before %s completion into a failure or a retry", async (source, failureKind) => {
     const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
     const stop: Record<string, unknown> = {};
@@ -32327,6 +32458,43 @@ it("classifies saved-identity runner_harness_state_mismatch errors permanently w
   expect(nativeSessionFailureSourceCode(new Error("runner_harness_state_mismatch: resumed_unavailable"))).toBe("native_session_interrupted");
   expect(nativeSessionFailureSourceCode(new Error("runner_harness_state_mismatch: resumed_not_suspended"))).toBe("native_session_interrupted");
   expect(nativeSessionFailureSourceCode(new Error("runner_harness_state_mismatch: provider_state_unreadable"))).toBe("native_session_interrupted");
+});
+
+it("classifies NativeFinalizationMissingError by dispositionRecoveryAttempted while keeping plain interruptions retryable", () => {
+  const now = new Date("2026-12-20T00:00:00.000Z");
+  const exhausted = new NativeFinalizationMissingError({
+    terminalEventType: "turn.completed",
+    dispositionRecoveryAttempted: true,
+  });
+  const exhaustedCode = nativeSessionFailureSourceCode(exhausted);
+  expect(exhaustedCode).toBe("native_provider_terminal_failed");
+  expect(nativeSessionFailureDisposition(1, now, exhaustedCode)).toEqual({
+    phase: "terminal_failure",
+    failureCode: "native_provider_terminal_failed",
+    nextAttemptAt: null,
+  });
+  expect(requiresExecutionReconciliation(exhaustedCode)).toBe(true);
+  expect(isRestartClassFailureCode(exhaustedCode)).toBe(false);
+
+  const initial = new NativeFinalizationMissingError({
+    terminalEventType: "turn.completed",
+    dispositionRecoveryAttempted: false,
+  });
+  const initialCode = nativeSessionFailureSourceCode(initial);
+  expect(initialCode).toBe("native_session_interrupted");
+  expect(nativeSessionFailureDisposition(1, now, initialCode)).toEqual({
+    phase: "retryable_failure",
+    failureCode: "native_session_interrupted",
+    nextAttemptAt: new Date(now.getTime() + 30_000),
+  });
+
+  const interrupted = new Error("native_finalization_missing: session returned no semantic result");
+  expect(nativeSessionFailureSourceCode(interrupted)).toBe("native_session_interrupted");
+  expect(nativeSessionFailureDisposition(1, now, "native_session_interrupted")).toEqual({
+    phase: "retryable_failure",
+    failureCode: "native_session_interrupted",
+    nextAttemptAt: new Date(now.getTime() + 30_000),
+  });
 });
 describe("HTTP Stop during remote runner staging", () => {
   it("does not dispatch after Stop and bounded bootstrap cleanup", async () => {
