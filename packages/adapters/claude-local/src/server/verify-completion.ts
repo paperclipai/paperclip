@@ -13,18 +13,20 @@ import {
 
 type Verification = "passed" | "failed" | "unverified";
 type Task = Pick<AdapterExecutionContext,
-  "runId" | "context" | "executionTarget" | "executionTransport" | "config" | "signal"
+  "runId" | "context" | "executionTarget" | "executionTransport" | "config" | "signal" | "onSpawn"
 >;
 
 async function checkWorkspace(ctx: Task, cwd: string): Promise<Verification> {
   // Do not run a command outside the filesystem or network policy of a restricted agent.
   if (ctx.signal?.aborted || ctx.config.filesystemScope || ctx.config.networkScope) return "unverified";
 
-  const cancel = () => {
+  let verifierPid: number | undefined;
+  // The shared runner registers its child synchronously just after calling onSpawn.
+  // Wait one microtask, then signal only this verifier, never a reused run ID.
+  const cancel = () => queueMicrotask(() => {
     const running = runningProcesses.get(ctx.runId);
-    if (running) signalRunningProcess(running, "SIGKILL");
-  };
-  ctx.signal?.addEventListener("abort", cancel, { once: true });
+    if (running && running.child.pid === verifierPid) signalRunningProcess(running, "SIGKILL");
+  });
   try {
     const [binary] = resolveThrongAcpCommand(createRequire(import.meta.url).resolve);
     // The shared runner merges host variables. Mask everything except basic tooling paths.
@@ -36,7 +38,12 @@ async function checkWorkspace(ctx: Task, cwd: string): Promise<Verification> {
       env,
       timeoutSec: 120,
       graceSec: 5,
-      onSpawn: async () => { if (ctx.signal?.aborted) cancel(); },
+      onSpawn: async (meta) => {
+        verifierPid = meta.pid;
+        if (ctx.signal?.aborted) cancel();
+        else ctx.signal?.addEventListener("abort", cancel, { once: true });
+        await ctx.onSpawn?.(meta);
+      },
       onLog: async () => {}, // The JSON can include command output. Keep it out of run logs.
     });
     if (ctx.signal?.aborted || check.timedOut || check.signal) return "unverified";

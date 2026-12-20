@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -72,6 +72,30 @@ it("checks the actual task tree and preserves session and billing data on failur
     expect(await verifyClaudeCompletion(task, result)).toMatchObject({
       ...result, resultJson: { throng: { status: "passed" } },
     });
+  } finally {
+    await rm(cwd, { force: true, recursive: true });
+  }
+}, 30_000);
+
+it("tracks the verifier and honors a stop during asynchronous process startup", async () => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "cancel verification "));
+  vi.stubEnv("PAPERCLIP_CLAUDE_VERIFY_WORKTREE", cwd);
+  const controller = new AbortController();
+  const onSpawn = vi.fn(async () => {});
+  try {
+    execFileSync("git", ["init", "--quiet"], { cwd });
+    await writeFile(path.join(cwd, "throng.toml"), '[check.test]\nrun = "node check.cjs"\n');
+    await writeFile(path.join(cwd, "check.cjs"), "require('node:fs').writeFileSync('ran', 'unexpected')");
+    const pending = verifyClaudeCompletion({ ...task, onSpawn, signal: controller.signal }, success(cwd));
+    // The host policy and executable resolution yield before the runner creates its child.
+    expect(onSpawn).not.toHaveBeenCalled();
+    controller.abort();
+    expect(await pending).toMatchObject({ errorCode: "throng_check_unverified" });
+    expect(onSpawn).toHaveBeenCalledWith(expect.objectContaining({
+      pid: expect.any(Number), startedAt: expect.any(String),
+      processGroupId: process.platform === "win32" ? null : expect.any(Number),
+    }));
+    expect(await readdir(cwd)).not.toContain("ran");
   } finally {
     await rm(cwd, { force: true, recursive: true });
   }
