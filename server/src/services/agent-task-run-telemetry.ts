@@ -117,6 +117,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   ai_connection_busy: "provider_limit",
   native_provider_model_rejected: "provider_error",
   provider_tool_definition_invalid: "provider_error",
+  provider_input_too_large: "provider_error",
   provider_transport_failed: "provider_error",
   environment_provider_unavailable: "provider_error",
   codex_transient_upstream: "provider_error",

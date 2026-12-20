@@ -1,4 +1,5 @@
 import { withoutServerEnvironmentMarker } from "../remote-command-environment.js";
+import { assertPromptFits, ProviderInputTooLargeError, type PromptLimit } from "../prompt-limit.js";
 import { managedAiSessionFingerprintConfig } from "../managed-ai-runtime-env.js";
 import { findWithinFolder, isOutsideFolderError, readFileWithinFolder, readInstructionsFile, replaceFileWithinFolder } from "../folder-files.js";
 import { assertHostProcessAllowed, hostProcessesRestricted, serverEnvironmentForRuns } from "../host-process-policy.js";
@@ -410,6 +411,7 @@ export interface AcpxCompactionLoopGuard {
 }
 
 export interface AcpxEngineExecutorOptions {
+  promptLimit?: PromptLimit;
   createRuntime?: AcpxRuntimeFactory;
   now?: () => number;
   /** Inspect terminal provider text in memory; return only recovery labels and a timestamp. */
@@ -3758,6 +3760,9 @@ function classifyError(
     ...(stackPreview ? { stackPreview } : {}),
     ...(phase ? { phase } : {}),
   };
+  if (err instanceof ProviderInputTooLargeError) {
+    return { errorCode: err.errorCode, errorMeta: { ...baseMeta, ...err.errorMeta } };
+  }
   // A host-generated handshake-guard error is classified by its type, never
   // by message text, and runs before the message-driven heuristics below. A
   // startup timeout or a duplex control-channel loss must report its own
@@ -5267,6 +5272,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         preparePhaseStart = now();
         const { prompt, promptMetrics, commandNotes } = await buildPrompt(ctx, resumedSession, prepared.env);
         runPrompt = joinPromptSections([prepared.skillPromptInstructions, prompt]);
+        if (deps.promptLimit) assertPromptFits(runPrompt, deps.promptLimit);
         await emitAcpxLog(ctx, {
           type: "acpx.session",
           agent: prepared.acpxAgent,
@@ -5913,20 +5919,22 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           emitted = null;
         }
         const message = emitted?.message ?? preEmitMessage;
+        const oversized = err instanceof ProviderInputTooLargeError ? err : null;
         capturedResult = {
           exitCode: 1,
           signal: timedOut ? "SIGTERM" : null,
           timedOut,
           errorMessage: message,
-          errorCode: timedOut ? "acpx_timeout" : (emitted?.classified.errorCode ?? null),
-          errorMeta: emitted?.classified.errorMeta,
+          errorCode: timedOut ? "acpx_timeout" : (oversized?.errorCode ?? emitted?.classified.errorCode ?? null),
+          errorMeta: oversized?.errorMeta ?? emitted?.classified.errorMeta,
+          ...(oversized ? { errorFamily: oversized.errorFamily } : {}),
           ...observedUsage,
           ...(!turnDispatchAttempted ? { executionRecovery: { kind: "bootstrap" as const, providerWorkStarted: false as const } } : {}),
           ...billingFields,
           ...referencedProjectStagingFailuresField,
           model: accountingModel,
           clearSession: clearSession || timedOut,
-          resultJson: { phase, ...activityDiagnostics },
+          resultJson: { phase, ...activityDiagnostics, ...(oversized ? { errorFamily: oversized.errorFamily } : {}) },
           summary: message,
         };
         // Return a typed failed completion so the coordinator settles for a cause

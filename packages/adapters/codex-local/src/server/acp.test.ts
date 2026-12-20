@@ -755,6 +755,42 @@ describe("codex_local ACP lane", () => {
     );
   });
 
+  it("checks the complete prompt in Unicode characters before starting a Codex turn", async () => {
+    const root = await makeTempRoot("paperclip-codex-acp-limit-");
+    const runtimes: FakeRuntime[] = [];
+    const execute = createCodexAcpExecutor({
+      createRuntime: (options: FakeRuntimeOptions) => {
+        const runtime = new FakeRuntime(options);
+        runtimes.push(runtime);
+        return runtime as never;
+      },
+    });
+    const run = (text: string) => {
+      const ctx = buildContext(root);
+      ctx.config.promptTemplate = text;
+      ctx.config.warmHandleIdleMs = 0;
+      return execute(ctx);
+    };
+    await run("x");
+    const overhead = Array.from(runtimes[0]!.startInputs[0]!.text).length - 1;
+    expect(overhead).toBeGreaterThan(0);
+    const atLimit = "😀" + "a".repeat(1_048_576 - overhead - 1);
+    expect((await run(atLimit)).exitCode).toBe(0);
+    expect(runtimes[1]!.startInputs).toHaveLength(1);
+
+    const rejected = await run(atLimit + "b");
+    expect(rejected).toMatchObject({
+      exitCode: 1, errorCode: "provider_input_too_large", errorFamily: "configuration",
+      errorMeta: { actualChars: 1_048_577, maxChars: 1_048_576 },
+      resultJson: { phase: "prepare_turn" },
+    });
+    expect(rejected.errorMessage).toContain("1 character");
+    expect(rejected.executionRecovery).toEqual({ kind: "bootstrap", providerWorkStarted: false });
+    expect(rejected.retryNotBefore).toBeFalsy();
+    expect(runtimes[2]!.startInputs).toHaveLength(0);
+    expect(runtimes[2]!.closeInputs).toHaveLength(1);
+  });
+
   it("executes through ACPX with Codex session config and ephemeral skills", async () => {
     const root = await makeTempRoot("paperclip-codex-acp-exec-");
     const skill = await createRuntimeSkill(root);

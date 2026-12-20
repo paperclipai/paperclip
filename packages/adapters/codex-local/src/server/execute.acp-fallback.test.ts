@@ -132,6 +132,15 @@ describe("codex_local ACP startup fallback", () => {
     vi.clearAllMocks();
   });
 
+  it("refuses oversized CLI input before launching a Codex turn", async () => {
+    const ctx = buildContext({ engine: "cli", promptTemplate: "x".repeat(1_048_577) });
+    expect(await execute(ctx as never)).toMatchObject({
+      exitCode: 1, errorCode: "provider_input_too_large", errorFamily: "configuration",
+      errorMeta: { maxChars: 1_048_576 },
+    });
+    expect(runAdapterExecutionTargetProcess).not.toHaveBeenCalled();
+  });
+
   it("does not start CLI after default ACP fails", async () => {
     const ctx = buildContext();
     await expect(execute(ctx as never)).rejects.toThrow('Unexpected "<<"');

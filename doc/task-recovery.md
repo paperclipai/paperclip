@@ -261,6 +261,16 @@ GitHub publication reconciliation stays with its dedicated receipt owner.
 
 ## Retry policy and historical adoption
 
+The local Codex adapter checks the complete prompt against the Codex limit of
+1,048,576 Unicode code points before it sends a turn. For GitHub reviews, the
+prompt keeps one copy of repeated instructions for the same author and trust
+level in the selected history. Each request keeps its own message and sender.
+This changes only the rendered prompt. The saved discussion stays intact.
+
+If the prompt still exceeds the limit, the run returns `provider_input_too_large`.
+Paperclip reports the size and blocks automatic retries. Reduce the instructions
+or task context before trying again. A new task can link to the original discussion.
+
 Maintenance allows an initial attempt and five retries at 30, 60, 120, 240 and
 480 seconds with persisted ±20% jitter. Scheduling stops 30 minutes after the
 first failure. A longer provider cooldown takes precedence. Restarts, phase

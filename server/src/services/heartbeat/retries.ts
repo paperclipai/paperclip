@@ -560,6 +560,11 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       return { outcome: "not_scheduled" as const, reason: NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION,
         issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     }
+    if (run.errorCode === "provider_input_too_large") {
+      return { outcome: "not_scheduled" as const,
+        reason: "Reduce the provider input before starting a new attempt.",
+        issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
+    }
     if (run.errorCode === "provider_tool_definition_invalid") {
       return { outcome: "not_scheduled" as const,
         reason: "Repair the invalid tool definitions before starting a new attempt.",

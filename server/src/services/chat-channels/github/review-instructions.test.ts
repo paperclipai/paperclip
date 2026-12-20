@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 import { defaultGitHubReviewPolicy } from "@paperclipai/shared";
+import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
+import { githubManualMessagePrompt } from "../../chat-github-review-policy.js";
 import { resolveGitHubReviewInstructions } from "./review-instructions.js";
 
 const policy = { ...defaultGitHubReviewPolicy(), instructions: "REVIEW_POLICY" };
@@ -22,6 +24,68 @@ const load = (rows: ReturnType<typeof delivery>[], commentIds: string[]) => reso
 });
 
 describe("admitted GitHub review configuration projection", () => {
+  it("keeps every discussion message without replaying the same instructions for every comment", async () => {
+    const large = { ...policy, instructions: "Review checklist. ".repeat(1300) + "POLICY_END" };
+    const messages = Array.from({ length: 36 }, (_, index) => ({
+      id: String(index), authorType: "user", authorId: "owner", deleted: false, sourceTrust: null,
+      body: githubManualMessagePrompt({
+        event: index % 2 ? "comment" : "mention", policy: large, repository: "example/repo",
+        thread: "github:example/repo:1", sender: { id: "1", login: "author" },
+        message: `Request #${index} ends here.\n\nGitHub message context:\n\n{}`,
+      }),
+    }));
+    const last = messages.at(-1)!;
+    const admitted = delivery(last.id, 1, "comment", large);
+    const wake = {
+      issue: { id: "task", title: "Review" }, externalChatProvider: "github",
+      githubReviewConfigurations: await load([admitted], [last.id]),
+      comments: [last], commentIds: [last.id], latestCommentId: last.id,
+      executionContinuation: {
+        version: 1, issueId: "task", messages, originCommentIds: [last.id],
+        resumeDelta: { baseRunId: "previous", messages: [last] },
+      },
+    };
+    const saved = JSON.stringify(wake);
+    const full = renderPaperclipWakePrompt(wake);
+    for (const { id } of messages) expect(full.split(`Request #${id} ends here.`)).toHaveLength(2);
+    expect(full.length).toBeLessThan(100_000);
+    const batch = renderPaperclipWakePrompt({
+      ...wake, comments: messages, commentIds: messages.map(m => m.id),
+    });
+    expect(batch.length).toBeLessThan(100_000);
+    for (const { id } of messages) expect(batch.split(`Request #${id} ends here.`)).toHaveLength(2);
+    const resumed = renderPaperclipWakePrompt(wake, { resumedSession: true });
+    expect(resumed).toContain("Request #35 ends here.");
+    expect(resumed).not.toContain("Request #34 ends here.");
+    expect(resumed).toContain("POLICY_END");
+    expect(JSON.stringify(wake)).toBe(saved);
+  });
+
+  it("keeps distinct policy, trust and author boundaries and leaves unbound histories alone", async () => {
+    const body = githubManualMessagePrompt({
+      event: "comment", policy, repository: "example/repo", thread: "thread",
+      sender: { id: "1", login: "author" }, message: "Please check the update.",
+    });
+    const entry = { authorType: "user", authorId: "owner", body, deleted: false, sourceTrust: null };
+    const messages = [
+      { ...entry, id: "first" },
+      { ...entry, id: "changed", body: body.replace("REVIEW_POLICY", "OLDER_POLICY") },
+      { ...entry, id: "other", authorId: "other" },
+      { ...entry, id: "trust", sourceTrust: { kind: "external" } },
+      { ...entry, id: "run", createdByRunId: "run" },
+      { ...entry, id: "last" },
+    ];
+    const wake = { executionContinuation: { version: 1, issueId: "task", messages } };
+    const unbound = renderPaperclipWakePrompt(wake);
+    expect(unbound.match(/REVIEW_POLICY/g)).toHaveLength(5);
+    const bound = renderPaperclipWakePrompt({
+      ...wake, githubReviewConfigurations: await load([delivery("last", 1)], ["last"]),
+    });
+    expect(bound.match(/REVIEW_POLICY/g)).toHaveLength(5);
+    expect(bound.match(/OLDER_POLICY/g)).toHaveLength(1);
+    expect(bound.match(/Please check the update\./g)).toHaveLength(6);
+  });
+
   it.each(["opened", "synchronize", "comment"] as const)("includes the standard channel rule in admitted %s instructions", async (event) => {
     for (const reviewPolicy of [defaultGitHubReviewPolicy(), policy]) {
       const [configuration] = await load([delivery("request", 5, event, reviewPolicy)], ["request"]);
