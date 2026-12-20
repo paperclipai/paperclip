@@ -25,7 +25,7 @@ export function importAgentEnvironmentSkillsInBackground(db: Db, agent: { id: st
 /** Environment capabilities join the normal authorized, versioned skill selection. */
 export async function environmentSkillConfig(db: Db, companyId: string,
   environment: { driver: string; config: Record<string, unknown> | null } | null | undefined,
-  config: Record<string, unknown>, installMissing = true, forRuntime = false): Promise<{ runtimeSkillPackagesVersion?: 1; environmentRows?: InstalledRuntimeSkill[]; config: Record<string, unknown>; skillKeys: string[]; shadowedSkills?: Array<{ key: string; shadowedBy: string }> }> {
+  config: Record<string, unknown>, installMissing = true, forRuntime = false): Promise<{ runtimeSkillPackagesVersion?: 1 | 2; environmentRows?: InstalledRuntimeSkill[]; config: Record<string, unknown>; skillKeys: string[]; shadowedSkills?: Array<{ key: string; shadowedBy: string }> }> {
   if (environment?.driver !== "plugin") return { config, skillKeys: [] };
   const { pluginKey, driverKey } = environment.config ?? {};
   if (typeof pluginKey !== "string" || typeof driverKey !== "string") return { config, skillKeys: [] };
@@ -36,7 +36,8 @@ export async function environmentSkillConfig(db: Db, companyId: string,
     where driver->>'driverKey' = ${driverKey} limit 1)`;
   const driverKeys = sql<string[] | null>`${declaration}->'skillKeys'`;
   const rows = await db.select({
-    packages: sql<boolean>`${declaration} @> '{"supportsTasks":true,"runtimeSkillPackagesVersion":1}'::jsonb`,
+    packages: sql<number | null>`case when ${declaration} @> '{"supportsTasks":true}'::jsonb
+      then ${declaration}->'runtimeSkillPackagesVersion' end`,
     id: plugins.id, status: plugins.status, enabled: pluginCompanySettings.enabled,
     managed: sql<boolean>`(${plugins.manifestJson}->'capabilities') ? 'skills.managed'`,
     keys: driverKeys, resourceKey: pluginManagedResources.resourceKey, ...runtimeSkillColumns,
@@ -51,8 +52,9 @@ export async function environmentSkillConfig(db: Db, companyId: string,
     .orderBy(asc(companySkills.name), asc(companySkills.key));
   const plugin = rows[0];
   const keys = plugin?.keys ?? [];
-  const delivery = forRuntime && plugin?.packages && plugin.status === "ready" && plugin.enabled !== false
-    ? { runtimeSkillPackagesVersion: 1 as const } : {};
+  const delivery = forRuntime && plugin?.status === "ready" && plugin.enabled !== false
+    && (plugin.packages === 1 || plugin.packages === 2)
+    ? { runtimeSkillPackagesVersion: plugin.packages } as const : {};
   if (!plugin || !keys.length) return { config, skillKeys: [], ...delivery };
   if (plugin.status !== "ready" || plugin.enabled === false || !plugin.managed) {
     throw unprocessable("Environment skills require an enabled plugin with skills.managed capability");

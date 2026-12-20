@@ -590,7 +590,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
           // at dispatch can authorize sending an offer.
           runtimeSkillPackagesVersion: driver === "plugin" && run.contextSnapshot?.deferredPluginSkills === true ? 1 : undefined }
       : await environmentSkillConfig(db, agent.companyId, selectedEnvironmentForConfig, baseSkillConfig, false, true);
-    const stageOnRunner = driver === "ssh" || driver === "sandbox" || runtimeSkillPackagesVersion === 1;
+    const stageOnRunner = driver === "ssh" || driver === "sandbox" || runtimeSkillPackagesVersion !== undefined;
     resolvedShadowedSkills = shadowedSkills ?? [];
     skillDeliveryConfig = effectiveResolvedConfig;
     const runtimeSkillPreference = readPaperclipSkillSyncPreference(effectiveResolvedConfig);
@@ -631,7 +631,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
             pendingSkillSnapshotPatch = {
               skillVersions, skillSelectionSnapshot: true,
               ...(shadowedSkills?.length ? { shadowedSkills } : {}),
-              ...(runtimeSkillPackagesVersion === 1 && agent.adapterType === "paperclip_runner" && resolved.length
+              ...(runtimeSkillPackagesVersion !== undefined && agent.adapterType === "paperclip_runner" && resolved.length
                 ? { deferredPluginSkills: true } : {}),
             };
           }

@@ -11,6 +11,7 @@ type Upload = NonNullable<RuntimeSkillDelivery["uploads"]>[number];
 export type AuthorizedSkillPackage = {
   reference: RuntimeSkillPackage;
   files?: () => Promise<Array<{ path: string; sha256: string; size: number; mode: number }>>;
+  archiveFiles?: AuthorizedSkillPackage["files"];
   recover?: () => Promise<void>;
   stage: (consume: (archive: string, signal?: AbortSignal) => Promise<void>) => Promise<void>;
 };
@@ -43,6 +44,11 @@ export async function authorizedSkillPackage(
   const { digest, fileCount, totalBytes } = bundle;
   return {
     reference: { index, versionId: version.id, digest, fileCount, totalBytes, archiveSha256, archiveBytes, ...projection },
+    // Only authorized whole archives reach this point. A v2 miss carries
+    // the shared tree once, independent of the entrypoint projections.
+    archiveFiles: async () => (await store.manifest(version.companyId, id)).files.map(file => ({
+      path: file.path, sha256: file.sha256, size: file.size, mode: file.executable ? 0o555 : 0o444,
+    })),
     stage: consume => store.withArchive(version.companyId, id, consume),
   };
 }
