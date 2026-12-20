@@ -212,10 +212,16 @@ function lazyValidator(
   frozenSchema: Record<string, unknown>,
 ): ValidateFunction {
   let compiled: ValidateFunction | null = null;
-  const ensureCompiled = (): ValidateFunction => {
+  let compileFailed = false;
+  const ensureCompiled = (): ValidateFunction | null => {
+    if (compileFailed) return null;
     if (compiled !== null) return compiled;
     const cached = getCompiledCacheEntry(cacheKey);
-    if (cached && cached.ok) {
+    if (cached) {
+      if (!cached.ok) {
+        compileFailed = true;
+        return null;
+      }
       compiled = cached.validate;
       return compiled;
     }
@@ -223,6 +229,10 @@ function lazyValidator(
     const clone = structuredClone(frozenSchema) as Record<string, unknown>;
     try {
       compiled = ajv.compile(clone);
+    } catch {
+      compileFailed = true;
+      rememberCompiledSchema(cacheKey, { ok: false, bytes: 0 });
+      return null;
     } finally {
       forgetCompiledSchema(ajv, clone);
     }
@@ -233,6 +243,10 @@ function lazyValidator(
   };
   const validate = ((data: unknown, dataCxt?: Parameters<ValidateFunction>[1]) => {
     const target = ensureCompiled();
+    if (target === null) {
+      validate.errors = [{ keyword: "schema", instancePath: "", schemaPath: "#", params: {}, message: "tool input schema failed to compile" }];
+      return false;
+    }
     try {
       const valid = target(data, dataCxt);
       validate.errors = target.errors ?? null;
