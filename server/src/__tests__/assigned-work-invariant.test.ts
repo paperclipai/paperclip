@@ -193,7 +193,6 @@ describePostgres("assigned-work invariant sweep", () => {
     const issueId = await f.issue({ status: "blocked", blockedTransitionAt: blockedAt, unblockDescriptor: descriptor });
     const running = { status: "running", errorCode: null, livenessState: null, finishedAt: null };
     const writer = await f.run(issueId, running);
-    // The status write is visible before the agent's activity record is published.
     const successor = hasSuccessor ? await f.run(issueId, { ...running, createdAt: new Date(), startedAt: new Date() }) : null;
     const queue = wakeQueue();
     const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup });

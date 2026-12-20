@@ -31,7 +31,7 @@ import { runningProcesses } from "../adapters/index.ts";
 import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
-import { taskWatchdogService } from "../services/task-watchdogs.js";
+import { classifyTaskWatchdogSubtree, taskWatchdogService } from "../services/task-watchdogs.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 
 const mockAdapterExecute = vi.hoisted(() =>
@@ -485,6 +485,65 @@ describeEmbeddedPostgres("issue watchdog routes", () => {
         expect(details.currentState).toBe(scenario === "recorded" ? "already_reviewed" : scenario);
       }
     } else if (operation === "patch") expect(response.body.status).toBe("todo");
+  });
+
+  it.each([
+    { label: "matching reviewed fingerprint", mismatchedReviewedFingerprint: false, expectedState: "already_reviewed" },
+    { label: "mismatching reviewed fingerprint", mismatchedReviewedFingerprint: true, expectedState: "stopped" },
+  ])("shrinks the reviewed snapshot only when the reviewed fingerprint matches: $label", async (
+    { mismatchedReviewedFingerprint, expectedState },
+  ) => {
+    const companyId = "company-shrink";
+    const updatedAt = new Date("2026-01-01T00:00:00.000Z");
+    const issue = (id: string, parentId: string | null, status: string) => ({
+      id,
+      companyId,
+      identifier: id.toUpperCase(),
+      title: id,
+      status,
+      parentId,
+      assigneeAgentId: null,
+      assigneeUserId: null,
+      originKind: null,
+      updatedAt,
+      createdAt: updatedAt,
+    });
+    const root = issue("watched-root", null, "in_progress");
+    const leafA = issue("leaf-a", root.id, "todo");
+    const leafB = issue("leaf-b", root.id, "todo");
+    const baseInput = {
+      issues: [root, leafA, leafB],
+      activeRuns: [],
+      queuedWakeRequests: [],
+      blockers: [],
+      pendingInteractions: [],
+      pendingApprovals: [],
+      completedRunIssueIds: [],
+    };
+    const reviewed = classifyTaskWatchdogSubtree({
+      ...baseInput,
+      watchdog: { companyId, issueId: root.id, lastReviewedFingerprint: null },
+    });
+    expect(reviewed.state).toBe("stopped");
+    if (reviewed.state !== "stopped") return;
+    expect(reviewed.stopSnapshot.materialLeaves.map((leaf) => leaf.issueId)).toEqual([leafA.id, leafB.id]);
+
+    const current = classifyTaskWatchdogSubtree({
+      ...baseInput,
+      issues: [root, leafA, { ...leafB, status: "done" }],
+      watchdog: {
+        companyId,
+        issueId: root.id,
+        lastReviewedFingerprint: mismatchedReviewedFingerprint
+          ? `${reviewed.stopFingerprint}-mismatched`
+          : reviewed.stopFingerprint,
+        lastReviewedStopSnapshot: reviewed.stopSnapshot,
+      },
+    });
+    expect(current.state).toBe(expectedState);
+    if (current.state === "stopped") {
+      expect(current.stopSnapshot.materialLeaves.map((leaf) => leaf.issueId)).toEqual([leafA.id]);
+    }
   });
 
   it("enforces persisted watchdog scope for issue mutations and child creation", async () => {
