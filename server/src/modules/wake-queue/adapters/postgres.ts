@@ -298,9 +298,18 @@ async function hasRunnableDeferredPersonRecoveryWake(tx: Db, companyId: string, 
       .where(and(eq(agents.id, row.agentId), eq(agents.companyId, companyId)))
       .limit(1);
     if (!agent) continue;
-    const runnable = agent.status === "error"
-      ? await evaluateErroredAgentRecoveryInvokabilityFromDb(tx, agent)
-      : await evaluateAgentInvokabilityFromDb(tx, agent);
+    if (agent.status === "error") {
+      // Match the drain: a deferred connection-repair wake only counts as
+      // runnable recovery when its stamp still matches the agent's current
+      // failure. A stale wake is preserved by the drain but never runs, so
+      // counting it here would suppress the blocked escalation that tells a
+      // person the issue is waiting.
+      if (!(await erroredAgentRecoveryWakeupCurrent(tx, row, agent))) continue;
+      const runnable = await evaluateErroredAgentRecoveryInvokabilityFromDb(tx, agent);
+      if (runnable.invokable) return true;
+      continue;
+    }
+    const runnable = await evaluateAgentInvokabilityFromDb(tx, agent);
     if (runnable.invokable) return true;
   }
   return false;
