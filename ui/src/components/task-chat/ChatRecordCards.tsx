@@ -14,6 +14,10 @@ import {
   RotateCcw,
 } from "lucide-react";
 import { Link } from "@/lib/router";
+import {
+  takeTaskRecordPanelClick,
+  useTaskRecordPanelOpener,
+} from "@/context/TaskRecordPanelContext";
 import { describeError } from "@/api/errors";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
@@ -22,6 +26,10 @@ import {
   RecordColumnIcon,
   RecordOptionBadge,
 } from "@/components/records/RecordPrimitives";
+import {
+  buildRecordDatabaseHref,
+  isRecordUuidLike,
+} from "@/components/records/record-utils";
 import { cn } from "@/lib/utils";
 import {
   ChatRecordCardShell,
@@ -57,6 +65,7 @@ export function SingleRecordCard({
   record: ChatRecordSummary;
   actionLabel?: string;
 }) {
+  const openRecordInPanel = useTaskRecordPanelOpener();
   return (
     <ChatRecordCardShell
       testId="chat-record-single"
@@ -75,6 +84,9 @@ export function SingleRecordCard({
           <div className="flex flex-wrap items-center gap-2">
             <Link
               to={record.href}
+              onClick={(event) =>
+                takeTaskRecordPanelClick(event, openRecordInPanel, record.id, record.title)
+              }
               className="break-words text-sm font-semibold text-foreground hover:underline underline-offset-4"
             >
               {record.title}
@@ -88,7 +100,12 @@ export function SingleRecordCard({
           className="self-start sm:shrink-0"
           asChild
         >
-          <Link to={record.href}>
+          <Link
+            to={record.href}
+            onClick={(event) =>
+              takeTaskRecordPanelClick(event, openRecordInPanel, record.id, record.title)
+            }
+          >
             {actionLabel}
             <ArrowUpRight className="size-3.5" aria-hidden="true" />
           </Link>
@@ -125,6 +142,9 @@ export function SingleRecordCard({
                           <Link
                             key={rel.id}
                             to={rel.href}
+                            onClick={(event) =>
+                              takeTaskRecordPanelClick(event, openRecordInPanel, rel.id, rel.title)
+                            }
                             className="inline-flex max-w-full items-center gap-1 rounded bg-muted/60 px-1.5 py-0.5 text-xs font-medium text-foreground transition-colors hover:bg-muted"
                           >
                             <span className="truncate">{rel.title}</span>
@@ -183,6 +203,7 @@ export function SingleRecordCard({
 
 export function CreatedRecordsTableCard({
   database,
+  tableHref,
   columns,
   rows,
   totalCreated,
@@ -193,6 +214,7 @@ export function CreatedRecordsTableCard({
   showMutationBadge = false,
 }: {
   database: ChatRecordDatabaseRef;
+  tableHref?: string;
   columns: ChatRecordTableColumn[];
   rows: ChatRecordTableRow[];
   totalCreated: number;
@@ -208,6 +230,18 @@ export function CreatedRecordsTableCard({
   const resolvedHeadline =
     headline ?? `Created ${totalCreated} ${database.name.toLowerCase()}`;
   const resolvedChip = chipLabel ?? `+${totalCreated} created`;
+  const rowUuidIds = rows
+    .filter((row) => row.mutation !== "archived")
+    .map((row) => row.id)
+    .filter(isRecordUuidLike);
+  const resolvedTableHref =
+    tableHref ??
+    (rowUuidIds.length > 0
+      ? buildRecordDatabaseHref(database.path, {
+          ids: rowUuidIds,
+          overrideFilters: true,
+        })
+      : database.href);
 
   return (
     <ChatRecordCardShell
@@ -234,7 +268,7 @@ export function CreatedRecordsTableCard({
           className="self-start sm:shrink-0"
           asChild
         >
-          <Link to={database.href}>
+          <Link to={resolvedTableHref}>
             Open table
             <ArrowUpRight className="size-3.5" aria-hidden="true" />
           </Link>
@@ -291,6 +325,7 @@ export function UpdatedRecordDiffCard({
   diffs: ChatRecordFieldDiff[];
   notesSummary?: string;
 }) {
+  const openRecordInPanel = useTaskRecordPanelOpener();
   return (
     <ChatRecordCardShell
       testId="chat-record-updated-diff"
@@ -308,6 +343,9 @@ export function UpdatedRecordDiffCard({
           </div>
           <Link
             to={record.href}
+            onClick={(event) =>
+              takeTaskRecordPanelClick(event, openRecordInPanel, record.id, record.title)
+            }
             className="block break-words text-sm font-semibold text-foreground hover:underline underline-offset-4"
           >
             {record.title}
@@ -319,7 +357,12 @@ export function UpdatedRecordDiffCard({
           className="self-start sm:shrink-0"
           asChild
         >
-          <Link to={record.href}>
+          <Link
+            to={record.href}
+            onClick={(event) =>
+              takeTaskRecordPanelClick(event, openRecordInPanel, record.id, record.title)
+            }
+          >
             Inspect record
             <ArrowUpRight className="size-3.5" aria-hidden="true" />
           </Link>
@@ -528,10 +571,14 @@ export function BulkMutationSummaryCard({
                 ) : null}
               </div>
               <Link
-                to={group.database.href}
+                to={group.tableHref ?? group.database.href}
                 className="inline-flex shrink-0 items-center gap-1 font-medium text-foreground hover:underline underline-offset-4"
               >
-                View all {group.totalCount}
+                {(group.visibleCount ?? group.totalCount) === 0
+                  ? "Open table"
+                  : (group.visibleCount ?? group.totalCount) < group.totalCount
+                    ? `View ${group.visibleCount} active`
+                    : `View all ${group.totalCount}`}
                 <ArrowUpRight className="size-3.5" aria-hidden="true" />
               </Link>
             </footer>
@@ -563,6 +610,7 @@ export function CleanupArchiveCard({
   pendingIds?: ReadonlySet<string>;
   errorsById?: Readonly<Record<string, string>>;
 }) {
+  const openRecordInPanel = useTaskRecordPanelOpener();
   const [restoredOverrides, setRestoredOverrides] = useState<Record<string, boolean>>({});
   const [trackedArchivedById, setTrackedArchivedById] = useState<
     Record<string, boolean | undefined>
@@ -667,6 +715,14 @@ export function CleanupArchiveCard({
                       {" · "}
                       <Link
                         to={item.replacedBy.href}
+                        onClick={(event) =>
+                          takeTaskRecordPanelClick(
+                            event,
+                            openRecordInPanel,
+                            item.replacedBy!.id,
+                            item.replacedBy!.title,
+                          )
+                        }
                         className="font-medium text-foreground underline decoration-border underline-offset-4 hover:decoration-foreground"
                       >
                         Replaced by {item.replacedBy.title}

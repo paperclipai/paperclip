@@ -37,6 +37,12 @@ describe("coordinator overlaid composer dock", () => {
     );
   });
 
+  it("keeps the refreshed dock transparent between floating surfaces at every viewport size", () => {
+    const rule = css.split(':where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] > .task-chat-composer-dock {')[1]?.split("}")[0];
+    expect(rule).toContain("background-color: transparent;");
+    expect(rule).toContain("backdrop-filter: none;");
+  });
+
   it("backs only the bottom corner band while the dock holds only its own surfaces, so the thread shows past the composer's top corners and is clipped round at the bottom ones", () => {
     const rule = desktop.match(
       /\.coordinator-workspace \.task-chat-composer-dock:not\(:has\(> :not\(([^)]*)\)\)\)\s*\{([^}]*)\}/,

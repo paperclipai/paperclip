@@ -266,6 +266,13 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       return rows.map((row) => enrichCompany(row));
     },
 
+    listByIds: async (ids: readonly string[]) => {
+      const uniqueIds = [...new Set(ids.filter((id) => UUID_RE.test(id)))];
+      if (uniqueIds.length === 0) return [];
+      const rows = await getCompanyQuery(db).where(inArray(companies.id, uniqueIds));
+      return rows.map((row) => enrichCompany(row));
+    },
+
     getById: async (id: string) => {
       // Non-UUID refs previously reached the uuid-typed query and threw a
       // DrizzleQueryError ("invalid input syntax for type uuid"), surfacing

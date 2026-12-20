@@ -38,6 +38,7 @@ export type TaskSidePanelTabPayload =
   | { kind: "agent-tasks" }
   | { kind: "attachment"; attachmentId: string }
   | { kind: "skill"; skillId: string }
+  | { kind: "record"; recordId: string }
   | { kind: "task"; taskRef: string }
   | { kind: "issue-document"; documentKey: string; revisionId?: string; documentIssueId?: string }
   | {
@@ -105,6 +106,9 @@ function parsePayload(value: unknown): TaskSidePanelTabPayload | null {
   }
   if (kind === "skill") {
     return typeof input.skillId === "string" && input.skillId.length > 0 ? { kind, skillId: input.skillId } : null;
+  }
+  if (kind === "record") {
+    return typeof input.recordId === "string" && input.recordId.length > 0 ? { kind, recordId: input.recordId } : null;
   }
   if (kind === "task") {
     return typeof input.taskRef === "string" && input.taskRef.length > 0 ? { kind, taskRef: input.taskRef } : null;
@@ -247,6 +251,19 @@ export function taskPanelSkillTab(skillId: string, label = "Skill"): SidePanelTa
   return { id: `skill:${skillId}`, type: "skill", label, closable: true, contentMode: "prose", payload: { kind: "skill", skillId } };
 }
 
+export function taskPanelRecordTab(recordId: string, title?: string | null): SidePanelTabRecord<TaskSidePanelTabPayload> {
+  const trimmed = title?.trim();
+  return {
+    id: `record:${recordId}`,
+    type: "record",
+    label: trimmed || "Record",
+    ariaLabel: trimmed ? `Record: ${trimmed}` : undefined,
+    closable: true,
+    contentMode: "padded",
+    payload: { kind: "record", recordId },
+  };
+}
+
 const TASK_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function taskPanelTaskTab(taskRef: string, title?: string | null): SidePanelTabRecord<TaskSidePanelTabPayload> {
@@ -336,7 +353,7 @@ export function carryableTaskPanelState(
   const tabs = state.tabs.flatMap((tab) => {
     const { payload } = tab;
     if (payload.kind === "properties" || payload.kind === "subtasks" || payload.kind === "artifacts"
-      || payload.kind === "task" || payload.kind === "skill") {
+      || payload.kind === "task" || payload.kind === "skill" || payload.kind === "record") {
       idMap.set(tab.id, tab.id);
       return [tab];
     }

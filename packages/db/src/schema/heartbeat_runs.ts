@@ -418,5 +418,20 @@ export const heartbeatRuns = pgTable(
         table.responsibleUserId,
       )
       .concurrently(),
+    // Partial indexes for run-secret-redaction lookups so prepareRedactorForIssues
+    // and valuesForIssue only touch runs that actually have registered secrets,
+    // avoiding TOAST detoasts of context_snapshot on normal runs.
+    companyCtxIssueSecretRedactionsIdx: index("heartbeat_runs_company_ctx_issue_secret_redactions_idx")
+      .on(table.companyId, sql`(${table.contextSnapshot} ->> 'issueId')`)
+      .where(
+        sql`CASE WHEN jsonb_typeof(${table.contextSnapshot} -> 'paperclipSecretRedactions') = 'array' THEN jsonb_array_length(${table.contextSnapshot} -> 'paperclipSecretRedactions') > 0 ELSE false END`,
+      )
+      .concurrently(),
+    companyLegacyIssueSecretRedactionsIdx: index("heartbeat_runs_company_legacy_issue_secret_redactions_idx")
+      .on(table.companyId, sql`(${table.contextSnapshot} -> 'paperclipIssue' ->> 'id')`)
+      .where(
+        sql`CASE WHEN jsonb_typeof(${table.contextSnapshot} -> 'paperclipSecretRedactions') = 'array' THEN jsonb_array_length(${table.contextSnapshot} -> 'paperclipSecretRedactions') > 0 ELSE false END`,
+      )
+      .concurrently(),
   }),
 );

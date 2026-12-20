@@ -1,4 +1,5 @@
 import express from "express";
+import { requestHumanInputExamples } from "../../../packages/paperclip-runner/src/protocol-actions/request-human-input.js";
 import { probeReviewApproval } from "../../../tests/runner-e2e/chat-catalog-domains/external-app-review-probe.js";
 import request from "supertest";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -2396,25 +2397,22 @@ describe("issue thread interaction routes", () => {
     );
   });
 
-  it("delivers generic confirmation rejection feedback as the next turn message", async () => {
+  it("delivers pull request confirmation rejection feedback as the next turn message", async () => {
+    const { prompt, payload, continuationPolicy } = requestHumanInputExamples.pullRequestConfirmation;
     mockInteractionService.rejectInteraction.mockResolvedValueOnce({
       id: "interaction-warm-turn",
       companyId: "company-1",
       issueId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       kind: "request_confirmation",
       status: "rejected",
-      continuationPolicy: "wake_assignee",
+      continuationPolicy,
       idempotencyKey: "warm-turn-1",
       sourceCommentId: null,
       sourceRunId: RUN_3,
       payload: {
         version: 1,
-        prompt: "Continue to turn two?",
-        target: {
-          type: "custom",
-          key: "warm_turn_1",
-          revisionId: "turn-1",
-        },
+        prompt,
+        ...payload,
       },
       result: {
         version: 1,

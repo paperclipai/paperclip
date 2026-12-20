@@ -434,7 +434,9 @@ describe("AgentChat desktop side panel toggle", () => {
     expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
     await clickToggle();
     expect(container.querySelector("aside")?.getAttribute("aria-hidden")).not.toBe("true");
-    expect(panelText()).toContain("Side panel for PAP-9001");
+    await vi.waitFor(() => {
+      expect(panelText()).toContain("Side panel for PAP-9001");
+    });
     await clickToggle();
     expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
   });
@@ -459,8 +461,10 @@ describe("AgentChat desktop side panel toggle", () => {
     expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
     await clickToggle();
     expect(container.querySelector("aside")?.getAttribute("aria-hidden")).not.toBe("true");
-    expect(container.querySelector('section[aria-label="Tasks from this conversation"]')).not.toBeNull();
-    expect(panelText()).toContain("Tasks created from this conversation will appear here.");
+    await vi.waitFor(() => {
+      expect(container.querySelector('section[aria-label="Tasks from this conversation"]')).not.toBeNull();
+      expect(panelText()).toContain("Tasks created from this conversation will appear here.");
+    });
   });
 
   it("opens an unsaved coordinator chat's drawer on its empty task list", async () => {

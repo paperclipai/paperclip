@@ -1130,11 +1130,7 @@ async function materializeDecisionEffect(input: {
       .where(
         and(
           eq(agentWakeupRequests.companyId, input.companyId),
-          inArray(agentWakeupRequests.status, [
-            "queued",
-            "deferred_issue_execution",
-            "claimed",
-          ]),
+          sql`${agentWakeupRequests.status} IN ('queued', 'deferred_issue_execution', 'claimed')`,
           sql`coalesce(
           ${agentWakeupRequests.payload} ->> 'issueId',
           ${agentWakeupRequests.payload} ->> 'taskId',

@@ -366,8 +366,15 @@ Core can then send the `prepare` operation before `submit`.
 
 The requirements contain the provider, model, policy, run identity, instructions,
 and runtime context. They do not contain provider credentials or executable
-choices. Resource paths identify source locations. The plugin must resolve them
-for its execution environment.
+choices. During version 1 `prepare`, Core must make each assigned instruction
+and skill bundle readable at its `bundle.rootPath` on the plugin worker host.
+This includes the selected version's relative files and executable bits, even
+on the first call with an empty cache. Core owns the source and its storage.
+
+The plugin treats these paths as read-only. It resolves the files for its
+execution environment during preparation. It must not assume that the paths
+remain available after the call. If a source is unavailable, fail preparation
+instead of substituting a newer version or dropping the assignment.
 
 The result contains a configuration ID, requirements digest, and provider
 descriptor. The schema is `paperclip.runner.launch-requirements.v1`.

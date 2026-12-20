@@ -40,6 +40,71 @@ import { workspacePreferenceService } from "./workspace-preferences.js";
 /** Parent chains are short; the bound only protects against a corrupt cycle. */
 const MAX_ANCESTOR_DEPTH = 64;
 const ROUTINE_EXECUTION_ORIGIN_KIND = "routine_execution";
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+type ExcludedOriginKind = (typeof RESPONSIBILITY_AUTOMATION_EXCLUDED_ORIGIN_KINDS)[number];
+
+type LineageRule = {
+  originKind: string;
+  message: string;
+  code: string;
+};
+
+const TASK_ELIGIBLE_LINEAGE_RULES: readonly LineageRule[] = [
+  {
+    originKind: ROUTINE_EXECUTION_ORIGIN_KIND,
+    message: "This task already comes from a routine",
+    code: "routine_suggestion_routine_task",
+  },
+  {
+    originKind: ONBOARDING_FIRST_TASK_ORIGIN_KIND,
+    message: "Routines are not offered for the onboarding task",
+    code: "routine_suggestion_onboarding_task",
+  },
+  {
+    originKind: RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND,
+    message: "Routines are not offered for a status update request",
+    code: "routine_suggestion_status_update",
+  },
+  {
+    originKind: RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
+    message: "Routines are not offered for a dashboard conversation",
+    code: "routine_suggestion_dashboard_conversation",
+  },
+];
+
+const REPEATABLE_LINEAGE_ERROR_BY_ORIGIN = {
+  [ROUTINE_EXECUTION_ORIGIN_KIND]: {
+    message: "This task already comes from a routine",
+    code: "routine_suggestion_routine_task",
+  },
+  [ONBOARDING_FIRST_TASK_ORIGIN_KIND]: {
+    message: "The onboarding task cannot become a routine",
+    code: "routine_suggestion_onboarding_task",
+  },
+  [RESPONSIBILITY_BAR_ORIGIN_KIND]: {
+    message: "A bar conversation cannot become a routine",
+    code: "routine_from_task_bar_conversation",
+  },
+  [AUTOMATION_CONVERSATION_ORIGIN_KIND]: {
+    message: "An automation conversation cannot itself be automated",
+    code: "routine_from_task_automation_conversation",
+  },
+  [RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND]: {
+    message: "A request for a status update cannot become a routine",
+    code: "routine_from_task_status_update",
+  },
+  [RESPONSIBILITY_DASHBOARD_ORIGIN_KIND]: {
+    message: "A dashboard conversation cannot become a routine",
+    code: "routine_from_task_dashboard_conversation",
+  },
+} satisfies Record<ExcludedOriginKind, { message: string; code: string }>;
+
+export const REPEATABLE_LINEAGE_RULES: readonly LineageRule[] =
+  RESPONSIBILITY_AUTOMATION_EXCLUDED_ORIGIN_KINDS.map((originKind) => ({
+    originKind,
+    ...REPEATABLE_LINEAGE_ERROR_BY_ORIGIN[originKind],
+  }));
 
 /**
  * Where a new routine is filed when the task it repeats sits under
@@ -112,9 +177,6 @@ export interface AutomationFromTask {
   filed: FiledUnder;
 }
 
-/** Bounded so a corrupt parent cycle cannot recurse forever. */
-const MAX_LINEAGE_DEPTH = 64;
-
 /** What each run of a routine made from a task does: the task's own words. */
 function routineDescriptionFromTask(task: { identifier: string | null; title: string; description: string | null }) {
   // A scheduled routine cannot ask for run inputs, so never carry {{placeholders}} over.
@@ -156,25 +218,95 @@ export function routineSuggestionService(
     if (experimental.enableResponsibilities !== true) throw notFound("Routine suggestions are not enabled");
   }
 
-  /** True when the task or any ancestor matches `predicate`. */
-  async function lineageMatches(
+  async function queryIssueLineageRows(
     companyId: string,
-    issueId: string,
-    predicate: (row: { originKind: string }) => boolean,
-  ) {
-    let currentId: string | null = issueId;
-    const seen = new Set<string>();
-    for (let depth = 0; currentId && depth < MAX_ANCESTOR_DEPTH && !seen.has(currentId); depth += 1) {
-      seen.add(currentId);
-      const [row] = await db
-        .select({ originKind: issues.originKind, parentId: issues.parentId })
-        .from(issues)
-        .where(and(eq(issues.id, currentId), eq(issues.companyId, companyId)));
-      if (!row) return false;
-      if (predicate(row)) return true;
-      currentId = row.parentId;
+    seedIssueIds: readonly string[],
+    options: {
+      initialDepth?: number;
+      maxDepth?: number;
+      excludedIds?: readonly string[];
+      filterOriginKinds?: readonly string[];
+    } = {},
+  ): Promise<Array<{ start_id: string; depth: number; origin_kind: string }>> {
+    const validUuidSeeds = [...new Set(seedIssueIds)].filter((id) => UUID_RE.test(id));
+    if (validUuidSeeds.length === 0) return [];
+    const initialDepth = options.initialDepth ?? 0;
+    const maxDepth = options.maxDepth ?? MAX_ANCESTOR_DEPTH;
+    const validExcludedIds = [...new Set(options.excludedIds ?? [])].filter((id) => UUID_RE.test(id));
+    const visitedSeedSql =
+      validExcludedIds.length > 0
+        ? sql`${sql.param(validExcludedIds)}::uuid[] || i.id`
+        : sql`array[i.id]`;
+    const filterKinds = options.filterOriginKinds;
+    const rows = await db.execute<{ start_id: string; depth: number; origin_kind: string }>(sql`
+      with recursive lineage(start_id, id, parent_id, origin_kind, depth, visited) as (
+        select
+          i.id,
+          i.id,
+          i.parent_id,
+          i.origin_kind,
+          ${initialDepth}::int,
+          ${visitedSeedSql}
+        from ${issues} i
+        where i.company_id = ${companyId}::uuid
+          and i.id = any(${sql.param(validUuidSeeds)}::uuid[])
+        union all
+        select l.start_id, p.id, p.parent_id, p.origin_kind, l.depth + 1, l.visited || p.id
+        from lineage l
+        join ${issues} p
+          on p.id = l.parent_id
+         and p.company_id = ${companyId}::uuid
+        where l.depth < ${maxDepth}
+          and not (p.id = any(l.visited))
+      )
+      select start_id, depth, origin_kind
+      from lineage
+      ${filterKinds ? sql`where origin_kind = any(${sql.param([...filterKinds])}::text[])` : sql``}
+      order by depth asc
+    `);
+    return [...rows].map((row) => ({
+      start_id: String(row.start_id),
+      depth: Number(row.depth),
+      origin_kind: String(row.origin_kind),
+    }));
+  }
+
+  async function loadIssueLineage(issue: {
+    id: string;
+    companyId: string;
+    originKind: string;
+    parentId: string | null;
+  }): Promise<Array<{ originKind: string }>> {
+    const chain: Array<{ originKind: string }> = [{ originKind: issue.originKind }];
+    if (!issue.parentId || issue.parentId === issue.id) {
+      return chain;
     }
-    return false;
+    const rows = await queryIssueLineageRows(issue.companyId, [issue.parentId], {
+      initialDepth: 1,
+      maxDepth: MAX_ANCESTOR_DEPTH,
+      excludedIds: [issue.id],
+    });
+    for (const row of rows) {
+      chain.push({ originKind: row.origin_kind });
+    }
+    return chain;
+  }
+
+  async function assertLineageAllowed(
+    issue: { id: string; companyId: string; originKind: string; parentId: string | null },
+    rules: readonly LineageRule[],
+  ) {
+    const firstRule = rules[0];
+    if (firstRule && issue.originKind === firstRule.originKind) {
+      throw unprocessable(firstRule.message, { code: firstRule.code });
+    }
+    const lineage = await loadIssueLineage(issue);
+    const originKinds = new Set(lineage.map((row) => row.originKind));
+    for (const rule of rules) {
+      if (originKinds.has(rule.originKind)) {
+        throw unprocessable(rule.message, { code: rule.code });
+      }
+    }
   }
 
   /**
@@ -190,6 +322,8 @@ export function routineSuggestionService(
     companyId: string;
     status: string;
     assigneeAgentId: string | null;
+    originKind: string;
+    parentId: string | null;
   }) {
     await assertEnabled();
     if (issue.status === "cancelled") {
@@ -202,26 +336,7 @@ export function routineSuggestionService(
         code: "routine_suggestion_no_agent",
       });
     }
-    if (await lineageMatches(issue.companyId, issue.id, (row) => row.originKind === ROUTINE_EXECUTION_ORIGIN_KIND)) {
-      throw unprocessable("This task already comes from a routine", {
-        code: "routine_suggestion_routine_task",
-      });
-    }
-    if (await lineageMatches(issue.companyId, issue.id, (row) => row.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND)) {
-      throw unprocessable("Routines are not offered for the onboarding task", {
-        code: "routine_suggestion_onboarding_task",
-      });
-    }
-    if (await lineageMatches(issue.companyId, issue.id, (row) => row.originKind === RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND)) {
-      throw unprocessable("Routines are not offered for a status update request", {
-        code: "routine_suggestion_status_update",
-      });
-    }
-    if (await lineageMatches(issue.companyId, issue.id, (row) => row.originKind === RESPONSIBILITY_DASHBOARD_ORIGIN_KIND)) {
-      throw unprocessable("Routines are not offered for a dashboard conversation", {
-        code: "routine_suggestion_dashboard_conversation",
-      });
-    }
+    await assertLineageAllowed(issue, TASK_ELIGIBLE_LINEAGE_RULES);
   }
 
   /**
@@ -249,26 +364,14 @@ export function routineSuggestionService(
     }
   }
 
-  async function assertRepeatable(issue: { id: string; companyId: string }) {
+  async function assertRepeatable(issue: {
+    id: string;
+    companyId: string;
+    originKind: string;
+    parentId: string | null;
+  }) {
     await assertNotPrivate(issue);
-    if (await lineageMatches(issue.companyId, issue.id, (row) => row.originKind === ROUTINE_EXECUTION_ORIGIN_KIND)) {
-      throw unprocessable("This task already comes from a routine", { code: "routine_suggestion_routine_task" });
-    }
-    if (await lineageMatches(issue.companyId, issue.id, (row) => row.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND)) {
-      throw unprocessable("The onboarding task cannot become a routine", { code: "routine_suggestion_onboarding_task" });
-    }
-    if (await lineageMatches(issue.companyId, issue.id, (row) => row.originKind === RESPONSIBILITY_BAR_ORIGIN_KIND)) {
-      throw unprocessable("A bar conversation cannot become a routine", { code: "routine_from_task_bar_conversation" });
-    }
-    if (await lineageMatches(issue.companyId, issue.id, (row) => row.originKind === AUTOMATION_CONVERSATION_ORIGIN_KIND)) {
-      throw unprocessable("An automation conversation cannot itself be automated", { code: "routine_from_task_automation_conversation" });
-    }
-    if (await lineageMatches(issue.companyId, issue.id, (row) => row.originKind === RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND)) {
-      throw unprocessable("A request for a status update cannot become a routine", { code: "routine_from_task_status_update" });
-    }
-    if (await lineageMatches(issue.companyId, issue.id, (row) => row.originKind === RESPONSIBILITY_DASHBOARD_ORIGIN_KIND)) {
-      throw unprocessable("A dashboard conversation cannot become a routine", { code: "routine_from_task_dashboard_conversation" });
-    }
+    await assertLineageAllowed(issue, REPEATABLE_LINEAGE_RULES);
   }
 
   async function loadIssue(issueId: string, companyId: string) {
@@ -282,6 +385,8 @@ export function routineSuggestionService(
         identifier: issues.identifier,
         title: issues.title,
         description: issues.description,
+        originKind: issues.originKind,
+        parentId: issues.parentId,
       })
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)));
@@ -632,24 +737,12 @@ export function routineSuggestionService(
      * under one of those). One query, whatever the count.
      */
     async unrepeatableIssueIds(companyId: string, issueIds: readonly string[]): Promise<Set<string>> {
-      if (issueIds.length === 0) return new Set();
-      const kinds = [...RESPONSIBILITY_AUTOMATION_EXCLUDED_ORIGIN_KINDS];
-      const rows = await db.execute<{ start_id: string }>(sql`
-        with recursive lineage(start_id, parent_id, origin_kind, depth) as (
-          select i.id, i.parent_id, i.origin_kind, 0
-          from ${issues} i
-          where i.company_id = ${companyId}
-            and i.id::text in (select value from jsonb_array_elements_text(${JSON.stringify([...new Set(issueIds)])}::jsonb))
-          union all
-          select l.start_id, p.parent_id, p.origin_kind, l.depth + 1
-          from lineage l
-          join ${issues} p on p.id = l.parent_id and p.company_id = ${companyId}
-          where l.depth < ${MAX_LINEAGE_DEPTH}
-        )
-        select distinct start_id from lineage
-        where origin_kind in (select value from jsonb_array_elements_text(${JSON.stringify(kinds)}::jsonb))
-      `);
-      return new Set([...rows].map((row) => String(row.start_id)));
+      const rows = await queryIssueLineageRows(companyId, issueIds, {
+        initialDepth: 0,
+        maxDepth: MAX_ANCESTOR_DEPTH,
+        filterOriginKinds: RESPONSIBILITY_AUTOMATION_EXCLUDED_ORIGIN_KINDS,
+      });
+      return new Set(rows.map((row) => row.start_id));
     },
 
     /** Declining is quiet and final: the task never shows another offer. */

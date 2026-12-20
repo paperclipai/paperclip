@@ -75,6 +75,7 @@ interface TaskChatBubbleProps {
    * Supplied by TaskChatThreadView when `item.attachedTurn` is set.
    */
   attachedTurn?: ReactNode;
+  afterBody?: ReactNode;
   /** The durable runner turn already owns the shared agent identity row. */
   hideAgentIdentity?: boolean;
   /**
@@ -211,6 +212,7 @@ function TaskChatBubbleContent({
   queuedAction,
   queuedLabel = "Queued",
   attachedTurn,
+  afterBody,
   hideAgentIdentity = false,
   actions,
   attachments = [],
@@ -478,8 +480,9 @@ function TaskChatBubbleContent({
           </ul>
         </div>
       ) : null}
+      {afterBody && <div className="self-stretch">{afterBody}</div>}
       {coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp!} /></span> : null}
-      {item.optimistic ? (
+      {item.hasContinuation ? null : item.optimistic ? (
         <span className="flex min-h-7 items-center gap-1 px-1 text-(length:--text-micro) text-muted-foreground">
           <span>{item.optimistic === "queued" ? queuedLabel : "Sending…"}</span>
           {item.optimistic === "queued" ? queuedAction : null}

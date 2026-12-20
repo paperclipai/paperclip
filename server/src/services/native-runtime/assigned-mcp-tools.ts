@@ -596,6 +596,7 @@ async function loadAssignedCatalog(input: {
 }
 
 export interface AssignedMcpTools {
+  readonly hasCustomByteBudget?: boolean;
   readonly directToolNames?: readonly string[];
   readonly catalogDigest?: string;
   readonly reservedDefinitions?: readonly ToolDefinition[];

@@ -55,6 +55,12 @@ const providers = [
     advanced: true,
   },
   {
+    id: "boundless",
+    name: "Boundless",
+    description: "Open and frontier models with Zero Data Retention",
+    advanced: true,
+  },
+  {
     id: "bedrock",
     name: "Amazon Bedrock",
     description: "Bedrock API key and AWS region",
@@ -117,7 +123,8 @@ export function AiProviderSetup({
     reconnect
       ? reconnect.routing?.kind === "gateway" ||
         reconnect.routing?.kind === "local" ||
-        reconnect.routing?.kind === "bedrock"
+        reconnect.routing?.kind === "bedrock" ||
+        reconnect.routing?.kind === "boundless"
         ? reconnect.routing.kind
         : reconnect.routing?.kind === "plugin"
           ? undefined
@@ -138,7 +145,7 @@ export function AiProviderSetup({
   );
   const [baseUrl, setBaseUrl] = useState(reconnect?.routing?.baseUrl ?? "");
   const [region, setRegion] = useState(
-    reconnect?.routing?.region ?? "us-east-1",
+    reconnect?.routing?.region ?? (initialProvider === "boundless" ? "us" : "us-east-1"),
   );
   const [models, setModels] = useState(
     reconnect?.routing?.models.map((m) => m.id).join(", ") ?? "",
@@ -159,7 +166,7 @@ export function AiProviderSetup({
   const selectedPlugin = pluginKey ? pluginProviders.find((p) => p.pluginKey === pluginKey) : undefined;
   const isPluginProvider = Boolean(pluginKey);
   const label = providerLabel ?? selectedPlugin?.name ?? providers.find((p) => p.id === provider)?.name ?? (provider === "github" ? "GitHub Copilot" : "provider");
-  const advanced = reconnect ? Boolean(reconnect.routing) : isPluginProvider || ["openrouter", "bedrock", "gateway", "local"].includes(provider ?? "");
+  const advanced = reconnect ? Boolean(reconnect.routing) : isPluginProvider || ["openrouter", "boundless", "bedrock", "gateway", "local"].includes(provider ?? "");
   const effectiveProtocol = selectedPlugin?.protocol ?? (reconnect?.routing?.kind === "plugin" ? reconnect.routing.protocol : protocol);
   const nativeProvider: AiProvider =
     isPluginProvider
@@ -168,11 +175,13 @@ export function AiProviderSetup({
         : "openai"
       : provider === "bedrock"
         ? "anthropic"
-        : provider === "gateway" || provider === "local"
-          ? protocol === "messages"
-            ? "anthropic"
-            : "openai"
-          : (provider ?? "openai");
+        : provider === "boundless"
+          ? "openai"
+          : provider === "gateway" || provider === "local"
+            ? protocol === "messages"
+              ? "anthropic"
+              : "openai"
+            : (provider ?? "openai");
   const name =
     reconnect?.name ??
     `${ownership === "personal" ? "My" : "Company"} ${
@@ -217,13 +226,15 @@ export function AiProviderSetup({
         : reconnect?.routing ??
           aiProviderRoutingSchema.parse({
             kind: provider,
-            protocol: provider === "bedrock" ? "bedrock" : protocol,
-            auth: provider === "openrouter" ? "bearer" : auth,
+            protocol: provider === "bedrock" ? "bedrock" : provider === "boundless" ? "chat" : protocol,
+            auth: provider === "openrouter" || provider === "boundless" ? "bearer" : auth,
             ...(provider === "bedrock"
               ? { region }
-              : provider === "gateway" || provider === "local"
-                ? { baseUrl }
-                : {}),
+              : provider === "boundless"
+                ? { region: region === "eu" ? "eu" : "us" }
+                : provider === "gateway" || provider === "local"
+                  ? { baseUrl }
+                  : {}),
             models: models
               .split(",")
               .map((id) => id.trim())
@@ -260,6 +271,8 @@ export function AiProviderSetup({
     } else {
       setPluginKey(undefined);
       setProvider(id as ProviderChoice);
+      if (id === "boundless") setRegion("us");
+      else if (id === "bedrock") setRegion("us-east-1");
     }
     setStep("connect");
     setApiKey("");
@@ -513,7 +526,29 @@ export function AiProviderSetup({
               />
             </label>
           )}
-          {!isPluginProvider && provider !== "openrouter" && (
+          {provider === "boundless" && (
+            <label className="block space-y-2 text-xs text-muted-foreground">
+              Region
+              <Select
+                value={region === "eu" ? "eu" : "us"}
+                onValueChange={(v) => setRegion(v)}
+                disabled={Boolean(reconnect)}
+              >
+                <SelectTrigger aria-label="Region" className={cn("w-full", ANALYTICS_MASK_CLASS)}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent className={ANALYTICS_MASK_CLASS}>
+                  <SelectItem value="us">
+                    US · api.inference.boundless.network
+                  </SelectItem>
+                  <SelectItem value="eu">
+                    EU · api.eu.inference.boundless.network
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            </label>
+          )}
+          {!isPluginProvider && provider !== "openrouter" && provider !== "boundless" && (
             <label className="block space-y-2 text-xs text-muted-foreground">
               Authentication
               <Select

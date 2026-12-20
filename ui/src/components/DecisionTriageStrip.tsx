@@ -6,6 +6,7 @@ import { buildAgentMentionHref, type Agent, type AttentionItem, type AttentionSo
 import { decisionQueuesApi } from "../api/decisionQueues";
 import { issuesApi } from "../api/issues";
 import { useToastActions } from "../context/ToastContext";
+import { decisionQueuesListQueryOptions } from "../lib/decision-queues-query";
 import { queryKeys } from "../lib/queryKeys";
 import {
   attentionTaskRef,
@@ -320,9 +321,8 @@ function QueuePicker({
   const [creating, setCreating] = useState(false);
   const [title, setTitle] = useState("");
   const { data: queues } = useQuery({
-    queryKey: queryKeys.decisionQueues.list(companyId),
-    queryFn: () => decisionQueuesApi.list(companyId),
-    enabled: open,
+    ...decisionQueuesListQueryOptions(companyId),
+    enabled: open && Boolean(companyId),
   });
   const create = useMutation({
     mutationFn: (name: string) =>

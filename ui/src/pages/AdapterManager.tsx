@@ -197,6 +197,7 @@ function ReinstallDialog({
     },
     enabled: open && !!adapter?.packageName,
     staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const isUpToDate = adapter?.version && latestVersion && adapter.version === latestVersion;
@@ -279,6 +280,8 @@ export function AdapterManager() {
   const { data: adapters, isLoading } = useQuery({
     queryKey: queryKeys.adapters.all,
     queryFn: () => adaptersApi.list(),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const invalidate = () => {

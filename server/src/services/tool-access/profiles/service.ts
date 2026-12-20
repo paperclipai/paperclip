@@ -6,7 +6,8 @@ import { assertProfileEntryInputs } from "../../tool-profile-entry-validation.js
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, issues, projects, routines, toolApplications, toolCatalogEntries, toolConnections, toolMcpGateways, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { agents, issues, projects, routines, toolCatalogEntries, toolConnections, toolMcpGateways, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { readCachedCompanyToolApplications } from "../../tool-access-read-cache.js";
 import type { CreateToolProfileBindingForProfile, CreateToolProfileEntryForProfile, CreateToolProfileWithEntries, DeleteToolProfile, DuplicateToolProfile, ToolProfile, ToolProfileBinding, ToolProfileEntry, ToolProfileListItem, ToolProfileNewToolReviewItem, ToolProfileNewToolsReview, ToolProfileNewToolsReviewResult, ToolProfileSummary, ToolProfileWithDetails, ReviewToolProfileNewTools, UpdateToolProfileEntry, UpdateToolProfileWithEntries, UnbindToolProfileBinding } from "@paperclipai/shared";
 import { badRequest, conflict, notFound, unprocessable } from "../../../errors.js";
 import type { ActorInfo, ToolAccessMutationDb } from "../types.js";
@@ -134,10 +135,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
           ),
         )
         .orderBy(asc(toolCatalogEntries.toolName)),
-      db
-        .select({ id: toolApplications.id, name: toolApplications.name })
-        .from(toolApplications)
-        .where(eq(toolApplications.companyId, profile.companyId)),
+      readCachedCompanyToolApplications(db, profile.companyId),
       db
         .select({ id: toolConnections.id, name: toolConnections.name })
         .from(toolConnections)

@@ -168,3 +168,11 @@ test("page loss after intent persistence keeps the intent without replaying Send
   expect(intents).toEqual(["review"]);
   expect(await saved(page, "page-loss-after-intent")).toEqual([]);
 });
+
+test("checklist selects the hire when mention options arrive after the query", async ({ page }) => {
+  const key = "late-options";
+  await open(page, key, key);
+  const text = message();
+  await sendHireHandoffMessage(page, text, references, Date.now() + 10_000);
+  await expect.poll(() => saved(page, key)).toEqual([{ id: "1", body: text }]);
+});

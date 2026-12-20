@@ -1,7 +1,7 @@
-import { and, eq, inArray, isNotNull, ne } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { toolApplications, toolCatalogEntries, toolConnections } from "@paperclipai/db";
-import { readMcpIcons, type ProviderToolIconEntry } from "@paperclipai/shared";
+import { readMcpIcons, type McpIcon, type ProviderToolIconEntry } from "@paperclipai/shared";
 import { connectionToolNamespace, slugSegment } from "../../tool-gateway.js";
 import { assignedToolName } from "../../native-runtime/assigned-mcp-tools.js";
 
@@ -22,6 +22,8 @@ type CachedIconList = {
 
 type DbIconCache = {
   entries: Map<string, CachedIconList>;
+  inFlight: Map<string, Promise<ProviderToolIconEntry[]>>;
+  generation: number;
   totalBytes: number;
 };
 
@@ -37,7 +39,25 @@ export function createProviderToolIconsCache(limits: ProviderToolIconsCacheLimit
   const maxEntries = limits.maxEntries ?? MAX_ICON_CACHE_ENTRIES;
   const maxBytes = limits.maxBytes ?? MAX_ICON_CACHE_BYTES;
   const maxEntryBytes = limits.maxEntryBytes ?? MAX_ICON_CACHE_ENTRY_BYTES;
-  const state: DbIconCache = { entries: new Map(), totalBytes: 0 };
+  const state: DbIconCache = { entries: new Map(), inFlight: new Map(), generation: 0, totalBytes: 0 };
+
+  const setEntry = (key: string, entries: ProviderToolIconEntry[], now = Date.now()): boolean => {
+    pruneExpiredCacheEntries(state, now);
+    const entryBytes = estimateIconEntriesBytes(entries);
+    if (entryBytes > maxEntryBytes) return false;
+    deleteCacheKey(state, key);
+    while (
+      state.entries.size >= maxEntries
+      || (state.entries.size > 0 && state.totalBytes + entryBytes > maxBytes)
+    ) {
+      const oldestKey = state.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      deleteCacheKey(state, oldestKey);
+    }
+    state.entries.set(key, { expiresAt: now + ttlMs, bytes: entryBytes, entries });
+    state.totalBytes += entryBytes;
+    return true;
+  };
 
   return {
     get(key: string, now = Date.now()): ProviderToolIconEntry[] | undefined {
@@ -52,31 +72,40 @@ export function createProviderToolIconsCache(limits: ProviderToolIconsCacheLimit
       deleteCacheKey(state, key);
       return undefined;
     },
-    set(key: string, entries: ProviderToolIconEntry[], now = Date.now()): boolean {
-      pruneExpiredCacheEntries(state, now);
-      const entryBytes = estimateIconEntriesBytes(entries);
-      if (entryBytes > maxEntryBytes) return false;
-      deleteCacheKey(state, key);
-      while (
-        state.entries.size >= maxEntries
-        || (state.entries.size > 0 && state.totalBytes + entryBytes > maxBytes)
-      ) {
-        const oldestKey = state.entries.keys().next().value;
-        if (oldestKey === undefined) break;
-        deleteCacheKey(state, oldestKey);
-      }
-      state.entries.set(key, { expiresAt: now + ttlMs, bytes: entryBytes, entries });
-      state.totalBytes += entryBytes;
-      return true;
+    getInFlight(key: string): Promise<ProviderToolIconEntry[]> | undefined {
+      return state.inFlight.get(key);
     },
+    trackInFlight(key: string, load: () => Promise<ProviderToolIconEntry[]>): Promise<ProviderToolIconEntry[]> {
+      const generation = state.generation;
+      const promise = load()
+        .then((entries) => {
+          if (state.generation === generation) {
+            setEntry(key, entries);
+          }
+          return entries;
+        })
+        .finally(() => {
+          if (state.inFlight.get(key) === promise) {
+            state.inFlight.delete(key);
+          }
+        });
+      state.inFlight.set(key, promise);
+      return promise;
+    },
+    set: setEntry,
     clear(companyPrefix?: string): void {
+      state.generation += 1;
       if (!companyPrefix) {
         state.entries.clear();
+        state.inFlight.clear();
         state.totalBytes = 0;
         return;
       }
       for (const key of [...state.entries.keys()]) {
         if (key.startsWith(companyPrefix)) deleteCacheKey(state, key);
+      }
+      for (const key of [...state.inFlight.keys()]) {
+        if (key.startsWith(companyPrefix)) state.inFlight.delete(key);
       }
     },
     get size(): number {
@@ -154,38 +183,58 @@ export async function listCompanyProviderToolIcons(db: Db, companyId: string, co
   const key = iconCacheKey(companyId, sortedIds);
   const cached = cache.get(key);
   if (cached) return cached;
-  const rows = await db.select({
-    toolName: toolCatalogEntries.toolName,
-    icons: toolCatalogEntries.icons,
-    connectionId: toolConnections.id,
-    connectionName: toolConnections.name,
-    connectionConfig: toolConnections.config,
-    transport: toolConnections.transport,
-    applicationKey: toolApplications.applicationKey,
-    applicationName: toolApplications.name,
-  })
-    .from(toolCatalogEntries)
-    .innerJoin(toolConnections, eq(toolConnections.id, toolCatalogEntries.connectionId))
-    .innerJoin(toolApplications, eq(toolApplications.id, toolCatalogEntries.applicationId))
-    .where(and(
-      eq(toolCatalogEntries.companyId, companyId),
-      eq(toolConnections.companyId, companyId),
-      inArray(toolConnections.id, sortedIds),
-      isNotNull(toolCatalogEntries.icons),
-      eq(toolCatalogEntries.status, "active"),
-      ne(toolConnections.status, "archived"),
-    ))
-    .limit(MAX_ICON_ENTRIES);
-  const entries = rows.flatMap((row) => {
-    const icons = readMcpIcons(row.icons);
-    if (!icons) return [];
-    const namespace = connectionToolNamespace({
-      connectionId: row.connectionId, transport: row.transport, connectionName: row.connectionName,
-      config: row.connectionConfig, applicationKey: row.applicationKey, applicationName: row.applicationName,
-    });
-    const gatewayToolName = `${namespace}:${slugSegment(row.toolName, "tool")}`;
-    return [{ gatewayToolName, nativeToolName: assignedToolName(gatewayToolName), icons }];
+  const inFlight = cache.getInFlight(key);
+  if (inFlight) return inFlight;
+  return cache.trackInFlight(key, async () => {
+    const rows = await db.select({
+      toolName: toolCatalogEntries.toolName,
+      icons: toolCatalogEntries.icons,
+      connectionId: toolConnections.id,
+      connectionName: toolConnections.name,
+      peerToolNamespace: sql<string | null>`CASE WHEN jsonb_typeof(${toolConnections.config}->'paperclipPeerToolNamespace') = 'string' THEN ${toolConnections.config}->>'paperclipPeerToolNamespace' ELSE NULL END`,
+      transport: toolConnections.transport,
+      applicationKey: toolApplications.applicationKey,
+      applicationName: toolApplications.name,
+    })
+      .from(toolCatalogEntries)
+      .innerJoin(toolConnections, eq(toolConnections.id, toolCatalogEntries.connectionId))
+      .innerJoin(toolApplications, eq(toolApplications.id, toolCatalogEntries.applicationId))
+      .where(and(
+        eq(toolCatalogEntries.companyId, companyId),
+        eq(toolConnections.companyId, companyId),
+        inArray(toolCatalogEntries.connectionId, sortedIds),
+        inArray(toolConnections.id, sortedIds),
+        isNotNull(toolCatalogEntries.icons),
+        eq(toolCatalogEntries.status, "active"),
+        ne(toolConnections.status, "archived"),
+      ))
+      .limit(MAX_ICON_ENTRIES);
+    const namespaceByConnectionId = new Map<string, string>();
+    const sanitizedIconsByRaw = new Map<string, McpIcon[] | null>();
+    const entries: ProviderToolIconEntry[] = [];
+    for (const row of rows) {
+      const rawIconsKey = JSON.stringify(row.icons);
+      let icons = sanitizedIconsByRaw.get(rawIconsKey);
+      if (icons === undefined) {
+        icons = readMcpIcons(row.icons);
+        sanitizedIconsByRaw.set(rawIconsKey, icons);
+      }
+      if (!icons) continue;
+      let namespace = namespaceByConnectionId.get(row.connectionId);
+      if (!namespace) {
+        namespace = connectionToolNamespace({
+          connectionId: row.connectionId,
+          transport: row.transport,
+          connectionName: row.connectionName,
+          config: row.peerToolNamespace ? { paperclipPeerToolNamespace: row.peerToolNamespace } : undefined,
+          applicationKey: row.applicationKey,
+          applicationName: row.applicationName,
+        });
+        namespaceByConnectionId.set(row.connectionId, namespace);
+      }
+      const gatewayToolName = `${namespace}:${slugSegment(row.toolName, "tool")}`;
+      entries.push({ gatewayToolName, nativeToolName: assignedToolName(gatewayToolName), icons });
+    }
+    return entries;
   });
-  cache.set(key, entries);
-  return entries;
 }

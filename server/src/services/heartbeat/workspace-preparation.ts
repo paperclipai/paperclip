@@ -915,7 +915,7 @@ async function prepareHeartbeatWorkspaceLocked(
     issueId, runId: run.id, agentId: agent.id, responsibleUserId,
     existingWorkspaceId: providerFresh
       ? providerFresh.previousWorkspaceId
-      : detachedWorkspaceId
+      : detachedWorkspaceId || retiredRemoteWorkspace
         ? null
         : reusableExistingExecutionWorkspace?.id ?? issueRef?.executionWorkspaceId ?? null,
     ...(providerFresh ? { fresh: providerFresh, expectedBindingRevision: previousProviderBindingRevision } : {}),

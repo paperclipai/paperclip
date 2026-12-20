@@ -80,7 +80,7 @@ describe("useAgentChatNavigation", () => {
     await vi.waitFor(() => {
       expect(mockAgentChatsApi.list).toHaveBeenCalledTimes(1);
     });
-    expect(mockAgentChatsApi.list).toHaveBeenCalledWith("company-1");
+    expect(mockAgentChatsApi.list).toHaveBeenCalledWith("company-1", { signal: expect.any(AbortSignal) });
     expect(queryClient.getQueryState(queryKeys.agentChats.list("company-1", null))?.dataUpdateCount ?? 0).toBe(0);
     expect(queryClient.getQueryState(queryKeys.agentChats.list("company-1", "user-1"))?.status).toBe("success");
 

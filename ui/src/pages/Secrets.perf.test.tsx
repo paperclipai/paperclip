@@ -246,7 +246,7 @@ describe("Company Settings & Secrets UI query cache hygiene", () => {
     });
   });
 
-  it("configures staleTime: 30_000 and refetchOnWindowFocus: false on PromptInjectionPreventionSettingsSection", async () => {
+  it("configures staleTime, refetchOnWindowFocus: false, and deferred models query on PromptInjectionPreventionSettingsSection", async () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -278,9 +278,11 @@ describe("Company Settings & Secrets UI query cache hygiene", () => {
         .getQueryCache()
         .find({ queryKey: ["prompt-injection-models", "company-1", "conn-1"] });
       expect(modelsQuery).toBeDefined();
-      expect(modelsQuery?.observers[0]?.options.staleTime).toBe(30_000);
+      expect(modelsQuery?.observers[0]?.options.staleTime).toBe(5 * 60_000);
       expect(modelsQuery?.observers[0]?.options.refetchOnWindowFocus).toBe(false);
+      expect(modelsQuery?.observers[0]?.options.enabled).toBe(false);
     });
+    expect(mocks.pipModels).not.toHaveBeenCalled();
 
     await act(async () => {
       root.unmount();

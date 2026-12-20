@@ -25,16 +25,14 @@ test("the task transcript scrolls from keyboard focus or a plain message click",
   await page.getByRole("button", { name: "Mark reviewed" }).focus();
   await page.keyboard.press("Tab");
   await expect(region).toBeFocused();
-  await expect(region).toHaveCSS("outline-style", "solid");
-  await expect(region).toHaveCSS("outline-offset", "-2px");
+  await expect(region).toHaveCSS("outline-style", "none");
 
   for (const key of ["ArrowUp", "PageUp"]) {
     const before = await position();
     await pressScrollKey(key);
     await expect.poll(position).toBeLessThan(before);
   }
-  await expect(region).toHaveCSS("outline-style", "solid");
-  await expect(region).toHaveCSS("outline-offset", "-2px");
+  await expect(region).toHaveCSS("outline-style", "none");
   await pressScrollKey("Home");
   await expect.poll(position).toBe(0);
   for (const key of ["ArrowDown", "PageDown"]) {

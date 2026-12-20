@@ -9,6 +9,7 @@ import { useCompany } from "@/context/CompanyContext";
 import { useDialogState } from "@/context/DialogContext";
 import { useOptionalToastActions, useOptionalToastState } from "@/context/ToastContext";
 import { useAnnouncement } from "@/hooks/useAnnouncement";
+import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 import { queryKeys } from "@/lib/queryKeys";
 import { AnnouncementCard } from "./AnnouncementCard";
 
@@ -78,8 +79,9 @@ export function AnnouncementWell({ health, placement = "floating" }: { health?: 
   const { onboardingOpen } = useDialogState();
   const toastActions = useOptionalToastActions();
   const toasts = useOptionalToastState();
+  const chatChromeReady = useChatInitialLoadSettled();
   const userId = health?.deploymentMode === "local_trusted" ? "local-board" : (settled ? accountId : null);
-  const onboardingCheckCompanyId = userId && !loading && !onboardingOpen ? selectedCompanyId : null;
+  const onboardingCheckCompanyId = chatChromeReady && userId && !loading && !onboardingOpen ? selectedCompanyId : null;
   const onboardingInProgress = useOnboardingInProgress(onboardingCheckCompanyId);
   const { announcement, dismiss } = useAnnouncement({
     userId, companyId: selectedCompanyId,

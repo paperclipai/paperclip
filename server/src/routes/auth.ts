@@ -56,7 +56,11 @@ export function authRoutes(db: Db) {
 
     const bootstrap = (req.actor.source === "session" || req.actor.source === "cloud_tenant")
       && Array.isArray(req.actor.companyIds)
-      ? loadBoardBootstrap(db, { userId: req.actor.userId, companyIds: req.actor.companyIds }).catch((err) => {
+      ? loadBoardBootstrap(db, {
+          userId: req.actor.userId,
+          companyIds: req.actor.companyIds,
+          isInstanceAdmin: req.actor.isInstanceAdmin,
+        }).catch((err) => {
         logger.warn({ err }, "failed to load optional board bootstrap");
         return undefined;
       })

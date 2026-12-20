@@ -75,7 +75,8 @@ describe("IssueRow and IssueColumns lazy hover tooltips", () => {
     vi.restoreAllMocks();
   });
 
-  it("unmounts the lazy trigger on Escape under the default tooltip behavior", async () => {
+  it("unmounts the lazy trigger on Escape in Legacy UI", async () => {
+    vi.spyOn(refresh, "uiRefresh", "get").mockReturnValue(false);
     await act(async () => {
       root.render(<TooltipProvider>
         <LazyHoverTooltip content="Todo"><button>Task</button></LazyHoverTooltip>

@@ -27,6 +27,13 @@ export function relocateFileManifestVerification(from: string, to: string, files
     if (verified) verifiedFiles.set(path.join(to, file.path), verified);
   }
 }
+/** Check whether `target` already has a verified digest for its exact stat signature. */
+export function hasVerifiedFileManifestDigest(target: string, stat: BigIntStats, expectedDigest: string): boolean {
+  if (!stat.isFile() || stat.isSymbolicLink()) return false;
+  const signature = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.mode}`;
+  const previous = verifiedFiles.get(target);
+  return previous?.signature === signature && previous.digest === expectedDigest;
+}
 /** Record a file whose bytes were verified against `digest` as it was written.
  * Subsequent manifest verification still walks the tree, checks paths, symlinks,
  * count, mode, size and full stat signature, and re-hashes on any mismatch. */

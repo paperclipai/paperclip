@@ -27,6 +27,10 @@ import {
 } from "../services/plugin-workspaces.js";
 import { verifyRetryWorkspace } from "../services/fresh-workspace-continuation.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
+import { environmentService } from "../services/environments.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import { selectHeartbeatEnvironment } from "../services/heartbeat/environment-selection.js";
+import { agents, projects } from "@paperclipai/db";
 import { WorkspaceProviderFailureError } from "../services/workspace-provider-failure.js";
 import { findPluginWorkerUnavailableError, PluginWorkerUnavailableError } from "../services/plugin-worker-unavailable-error.js";
 import { pluginRegistryService } from "../services/plugin-registry.js";
@@ -2083,6 +2087,118 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(existingBranchWs!.branchName).toBe(sharedBranch);
       expect(f1.calls.at(-1).operation.branchName).toBe(sharedBranch);
       expect(f1.calls.at(-1).operation.branchMode).toBe("existing");
+    });
+
+    it("reopens an archived plugin workspace with cleanupReason=null during heartbeat selection so prepare does not 409, while retired workspaces stay closed", async () => {
+      const f = await fixture();
+      const first = (await preparePluginWorkspace(db, f.workers, f.input))!;
+      expect(first.status).toBe("active");
+
+      // Archive with cleanupReason: null while keeping the issue bound (reuse_existing).
+      await db
+        .update(executionWorkspaces)
+        .set({ status: "archived", closedAt: new Date(), cleanupReason: null })
+        .where(eq(executionWorkspaces.id, first.id));
+
+      const [agentRow] = await db.select().from(agents).where(eq(agents.id, f.input.agentId));
+      const [runRow] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      const [issueRow] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      const [projectRow] = await db.select().from(projects).where(eq(projects.id, f.input.projectId));
+
+      const runSelection = () =>
+        selectHeartbeatEnvironment(db, {
+          run: {
+            id: runRow!.id,
+            runtimeMode: "legacy",
+            runnerProfileJson: null,
+            scheduledRetryReason: null,
+            scheduledRetryAttempt: 0,
+            contextSnapshot: {},
+          },
+          agent: {
+            id: agentRow!.id,
+            companyId: agentRow!.companyId,
+            adapterType: agentRow!.adapterType,
+            adapterConfig: {},
+            defaultEnvironmentId: agentRow!.defaultEnvironmentId,
+          },
+          task: {
+            freshWorkspace: null,
+            issueRef: {
+              id: issueRow!.id,
+              projectWorkspaceId: issueRow!.projectWorkspaceId,
+              executionWorkspaceId: issueRow!.executionWorkspaceId,
+              executionWorkspacePreference: issueRow!.executionWorkspacePreference,
+            },
+            issueContext: {
+              assigneeAgentId: issueRow!.assigneeAgentId,
+              executionWorkspaceSettings: issueRow!.executionWorkspaceSettings,
+            },
+            issueId: issueRow!.id,
+            context: { issueId: issueRow!.id },
+            executionProjectId: projectRow!.id,
+            workspaceProjectContext: { hasWorkspace: true },
+            boundSourceWorkspace: null,
+            hasSelectedWorkspaceSource: true,
+            taskWorkspaceIntent: issueRow!.workspaceSelection,
+            responsibleUserId: null,
+          },
+          policy: {
+            trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
+            requestedExecutionWorkspaceMode: "isolated_workspace",
+            isolatedWorkspacesEnabled: true,
+            projectExecutionWorkspacePolicy: projectRow!.executionWorkspacePolicy as never,
+            issueExecutionWorkspaceSettings: null,
+          },
+          config: {
+            config: {},
+            sourceWorkspaceConfig: {},
+            issueAssigneeOverrides: null,
+          },
+          services: {
+            executionWorkspacesSvc: executionWorkspaceService(db, { pluginWorkerManager: f.workers }),
+            environmentsSvc: environmentService(db),
+            instanceSettings: instanceSettingsService(db),
+            findSharedWorkspaceHolder: async () => null,
+            findExecutionWorkspaceHolder: async () => null,
+          },
+        });
+
+      const selection = await runSelection();
+      expect(selection.reusableExistingExecutionWorkspace).toMatchObject({
+        id: first.id,
+        status: "active",
+      });
+      const prepared = await preparePluginWorkspace(db, f.workers, {
+        ...f.input,
+        existingWorkspaceId:
+          selection.reusableExistingExecutionWorkspace?.id ?? issueRow!.executionWorkspaceId,
+      });
+      expect(prepared).toMatchObject({ id: first.id, status: "active" });
+
+      // Negative safety case: a retired archived workspace must NOT be reopened and must fail closed.
+      await db
+        .update(executionWorkspaces)
+        .set({
+          status: "archived",
+          closedAt: new Date(),
+          cleanupReason: null,
+          metadata: { ...prepared!.metadata, workspaceProviderRetired: true },
+        })
+        .where(eq(executionWorkspaces.id, first.id));
+
+      const retiredSelection = await runSelection();
+      expect(retiredSelection.reusableExistingExecutionWorkspace).toBeNull();
+      await expect(
+        preparePluginWorkspace(db, f.workers, {
+          ...f.input,
+          existingWorkspaceId:
+            retiredSelection.reusableExistingExecutionWorkspace?.id ?? issueRow!.executionWorkspaceId,
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        message: "Workspace storage is retired or awaiting cleanup",
+      });
     });
   },
 );

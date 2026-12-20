@@ -3,21 +3,14 @@ import { ChatDetailMobileNav, ChatDetailSidebar } from "./chat/ChatDetailSidebar
 import { ChatSetupSidebar } from "./chat/ChatSetupNavigation";
 import { Store } from "lucide-react";
 import { DEVELOPER_TABS, advancedTabHref } from "@/pages/tools/tool-tabs";
+import { appsRouteHasMobileNav, isChatConnectPath } from "@/pages/apps/apps-rail";
 import { MobileContextualNav } from "./MobileContextualNav";
 import { SidebarNavItem } from "./SidebarNavItem";
 import { contextualSidebarStyles } from "./contextual-sidebar-styles";
 
 const CHAT_DETAIL_PATH_RE = /\/apps\/chat\/([^/]+)(?:\/(?:settings|access|conversations|activity)|\/reviews(?:\/[^/]+)?)?\/?$/;
 
-function isChatConnectPath(pathname: string): boolean {
-  return pathname.replace(/\/+$/, "").endsWith("/apps/chat/connect");
-}
-
-export function appsRouteHasMobileNav(pathname: string, hasDeveloperTabs: boolean): boolean {
-  if (isChatConnectPath(pathname)) return false;
-  if (CHAT_DETAIL_PATH_RE.test(pathname)) return true;
-  return hasDeveloperTabs;
-}
+export { appsRouteHasMobileNav };
 
 /** Developer tabs that are switched on for this instance; Gateways and Profiles stay hidden until they ship. */
 export function useAppsDeveloperTabs(): readonly (typeof DEVELOPER_TABS)[number][] {

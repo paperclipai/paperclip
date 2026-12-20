@@ -3385,19 +3385,29 @@ export function createHeartbeatRunPreparation(db: Db) {
     return input.source === "on_demand" || input.triggerDetail === "manual";
   }
 
-  async function resolveResponsibleUserIdForRunSeed(input: {
-    companyId: string;
-    contextSnapshot: Record<string, unknown>;
-    issueContext: { id: string; responsibleUserId: string | null; parentId: string | null } | null;
-    routineEnvContext: Awaited<
-      ReturnType<typeof getRoutineEnvForExecutionIssue>
-    >;
-    requestedByActorType?: "user" | "agent" | "system" | null;
-    requestedByActorId?: string | null;
-    source?: WakeupOptions["source"] | null;
-    triggerDetail?: WakeupOptions["triggerDetail"] | null;
-    existingRunResponsibleUserId?: string | null;
-  }) {
+  async function resolveResponsibleUserIdForRunSeed(
+    input: {
+      companyId: string;
+      contextSnapshot: Record<string, unknown>;
+      issueContext: { id: string; responsibleUserId: string | null; parentId: string | null } | null;
+      requestedByActorType?: "user" | "agent" | "system" | null;
+      requestedByActorId?: string | null;
+      source?: WakeupOptions["source"] | null;
+      triggerDetail?: WakeupOptions["triggerDetail"] | null;
+      existingRunResponsibleUserId?: string | null;
+    } & (
+      | {
+          routineEnvContext: Awaited<ReturnType<typeof getRoutineEnvForExecutionIssue>>;
+          loadRoutineEnvContext?: never;
+        }
+      | {
+          routineEnvContext?: never;
+          loadRoutineEnvContext: () => Promise<
+            Awaited<ReturnType<typeof getRoutineEnvForExecutionIssue>>
+          >;
+        }
+    ),
+  ) {
     const contextResponsibleUserId = readNonEmptyString(
       input.contextSnapshot.responsibleUserId,
     );
@@ -3456,8 +3466,11 @@ export function createHeartbeatRunPreparation(db: Db) {
     if (contextResponsibleUserId) return contextResponsibleUserId;
     if (input.existingRunResponsibleUserId)
       return input.existingRunResponsibleUserId;
-    if (input.routineEnvContext.responsibleUserId)
-      return input.routineEnvContext.responsibleUserId;
+    const routineEnvContext =
+      input.routineEnvContext ??
+      (input.loadRoutineEnvContext ? await input.loadRoutineEnvContext() : null);
+    if (routineEnvContext?.responsibleUserId)
+      return routineEnvContext.responsibleUserId;
     if (isManualUserRun(input) && requestedUserId) return requestedUserId;
     if (input.issueContext?.responsibleUserId)
       return input.issueContext.responsibleUserId;

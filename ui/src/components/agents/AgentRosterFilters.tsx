@@ -4,8 +4,8 @@ import { useQuery } from "@tanstack/react-query";
 import { Filter, User } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
 import { getAdapterDisplay } from "@/adapters/adapter-display-registry";
-import { accessApi } from "@/api/access";
 import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
+import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
 import {
   agentRosterFilterFields,
   buildAgentRosterIndex,
@@ -19,7 +19,6 @@ import {
   type AgentRosterFilters as FilterState,
   type AgentRosterOption,
 } from "@/lib/agent-roster-filters";
-import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
 import { FilterGroup, FilterRow } from "@/components/CollectionFilterOptions";
 import { deriveInitials } from "@/components/Identity";
@@ -79,11 +78,7 @@ export function useAgentRosterFilters(companyId: string | null, agents: Agent[] 
   const [selection, setSelection] = useState({ companyId, filters: emptyAgentRosterFilters });
   const rawFilters = selection.companyId === companyId ? selection.filters : emptyAgentRosterFilters;
   const accounts = useQuery(aiConnectionsQueryOptions(companyId));
-  const userDirectory = useQuery({
-    queryKey: queryKeys.access.companyUserDirectory(companyId ?? ""),
-    queryFn: () => accessApi.listUserDirectory(companyId!),
-    enabled: !!companyId,
-  });
+  const userDirectory = useQuery(companyUserDirectoryQueryOptions(companyId));
   const index = useMemo(
     () => buildAgentRosterIndex(agents, accounts.data, userDirectory.data?.users),
     [agents, accounts.data, userDirectory.data?.users],

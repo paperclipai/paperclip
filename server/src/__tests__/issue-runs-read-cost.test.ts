@@ -115,7 +115,7 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
     expect(convAll.map(run => run.runId)).toEqual([convViaActivity!.id, convDirect!.id]);
     expect(convSelected.map(run => run.runId)).toEqual(convAll.map(run => run.runId));
 
-    const runReads = queries.filter(({ query }) => /from "heartbeat_runs"/.test(query));
+    const runReads = queries.filter(({ query }) => /from "heartbeat_runs"|from heartbeat_run_events/.test(query));
     expect(runReads.length).toBeGreaterThan(0);
     expect(recent.find(run => run.runId === direct2!.id)?.workPreview).toEqual([
       expect.objectContaining({ kind: "progress", name: "research" }),
@@ -186,8 +186,14 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
     const selected = ids.slice(0, 97);
     expect(await read(selected, [unrelated!.id, ...selected, selected[0]!, foreign!.id])).toEqual(single);
     const full = await read(ids);
-    expect(single).toHaveLength(full.length + 1);
-    for (const table of ["heartbeat_runs", "heartbeat_run_events", "native_run_finalizations", "environment_leases"]) {
+    // `single` (with selectedRunIds) runs 3 extra `= any($::uuid[])` queries:
+    // the selected-ID filter in `matched_runs` plus the eager parallel
+    // `executionProjectionsForRuns` pre-read (`heartbeat_runs` +
+    // `native_run_finalizations`). `full` reuses the single-pass `heartbeat_runs`
+    // projection directly and skips `native_run_finalizations` for legacy runs.
+    expect(single).toHaveLength(full.length + 3);
+    expect(full.filter(({ query }) => query.includes('from "heartbeat_runs"'))).toHaveLength(0);
+    for (const table of ["heartbeat_run_events", "environment_leases"]) {
       const fromTable = ({ query }: { query: string }) => query.includes(`from "${table}"`);
       const matches = full.filter(fromTable);
       expect(matches.length, table).toBeGreaterThan(0);

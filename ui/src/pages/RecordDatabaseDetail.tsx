@@ -4,6 +4,7 @@ import { Database, Kanban, Lock } from "lucide-react";
 import {
   deriveRecordDatabaseFolders,
   flattenRecordDatabaseFolders,
+  isRecordIdFilterField,
   type CompanyRecord,
   type CreateRecordViewDto,
   type RecordFilterClause,
@@ -48,11 +49,14 @@ import { RecordViewSettingsPopover } from "@/components/records/RecordViewSettin
 import {
   RECORD_URL_FILTER_OVERRIDE_PARAM,
   RECORD_URL_FILTER_PARAM,
+  RECORD_URL_ID_PARAM,
+  RECORD_URL_IDS_PARAM,
   buildRecordBreadcrumbs,
   getRecordRelationItems,
   isRecordUuidLike,
   mergeRecordFilterClauses,
   normalizeRecordViewSettings,
+  normalizeUrlRecordIds,
   parseRecordFiltersFromSearchParams,
   persistLastRecordDatabaseView,
   readLastRecordDatabaseView,
@@ -310,7 +314,28 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         (prev) => {
           const next = new URLSearchParams(prev);
           next.delete(RECORD_URL_FILTER_PARAM);
+          next.delete(RECORD_URL_IDS_PARAM);
+          next.delete(RECORD_URL_ID_PARAM);
+          let wroteIdsParam = false;
           for (const clause of nextUrlFilters) {
+            if (
+              !wroteIdsParam &&
+              isRecordIdFilterField(clause.field, activeColumns) &&
+              (clause.operator === "eq" || clause.operator === "in")
+            ) {
+              const ids = normalizeUrlRecordIds(
+                Array.isArray(clause.value)
+                  ? clause.value.map((v) => String(v))
+                  : clause.value !== undefined && clause.value !== null
+                    ? [String(clause.value)]
+                    : [],
+              );
+              if (ids.length > 0) {
+                next.set(RECORD_URL_IDS_PARAM, ids.join(","));
+                wroteIdsParam = true;
+                continue;
+              }
+            }
             next.append(
               RECORD_URL_FILTER_PARAM,
               serializeRecordFilterClause(clause),
@@ -326,7 +351,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         { replace },
       );
     },
-    [setSearchParams],
+    [activeColumns, setSearchParams],
   );
 
   const sorts = useMemo(
@@ -449,6 +474,14 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     }
     return out;
   }, [recordsQuery.data?.pages]);
+
+  const recordLabels = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const rec of combinedRecords) {
+      if (rec.id && rec.title) map.set(rec.id, rec.title);
+    }
+    return map;
+  }, [combinedRecords]);
 
   const routeFilterValueLabels = (
     location.state as { filterValueLabels?: Record<string, string> } | null
@@ -1150,6 +1183,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         userLabels={userLabels}
         agentLabels={agentLabels}
         relationLabels={relationFilterLabels}
+        recordLabels={recordLabels}
       />
 
       {!isViewReady || !isQueryViewSettled(recordsQueryView.kind) ? (

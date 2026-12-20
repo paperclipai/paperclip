@@ -256,6 +256,47 @@ describe("record-activity-items", () => {
     }
   });
 
+  it("builds filtered tableHref with record IDs and filterOverride for table and bulk cards", () => {
+    const id1 = "11111111-1111-4111-8111-111111111111";
+    const id2 = "22222222-2222-4222-8222-222222222222";
+    const id3 = "33333333-3333-4333-8333-333333333333";
+    const rec1 = makeRecord({ id: id1, title: "X Launch Thread", databaseId: DB_DELIVERABLES_ID });
+    const rec2 = makeRecord({ id: id2, title: "Docs Quickstart", databaseId: DB_DELIVERABLES_ID });
+    const rec3 = makeRecord({ id: id3, title: "Slack Campaign", databaseId: DB_CAMPAIGNS_ID });
+
+    const tableItems = buildRecordActivityItems(
+      [
+        makeEvent({ id: "evt-1", entityId: id1, details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" } }),
+        makeEvent({ id: "evt-2", entityId: id2, details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" } }),
+      ],
+      new Map([[id1, rec1], [id2, rec2]]),
+      dbs,
+    );
+    expect(tableItems[0]?.presentation.variant).toBe("table");
+    if (tableItems[0]?.presentation.variant === "table") {
+      const parsed = new URL(tableItems[0].presentation.tableHref!, "https://example.test");
+      expect(parsed.pathname).toBe("/records/marketing/deliverables");
+      expect(parsed.searchParams.get("ids")).toBe(`${id1},${id2}`);
+      expect(parsed.searchParams.get("filterOverride")).toBe("1");
+    }
+
+    const bulkItems = buildRecordActivityItems(
+      [
+        makeEvent({ id: "evt-1", entityId: id1, details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" } }),
+        makeEvent({ id: "evt-3", entityId: id3, details: { databaseId: DB_CAMPAIGNS_ID, databasePath: "marketing/campaigns" } }),
+      ],
+      new Map([[id1, rec1], [id3, rec3]]),
+      dbs,
+    );
+    expect(bulkItems[0]?.presentation.variant).toBe("bulk");
+    if (bulkItems[0]?.presentation.variant === "bulk") {
+      const delivGroup = bulkItems[0].presentation.groups.find((g) => g.id === DB_DELIVERABLES_ID);
+      const parsed = new URL(delivGroup!.tableHref!, "https://example.test");
+      expect(parsed.searchParams.get("ids")).toBe(id1);
+      expect(parsed.searchParams.get("filterOverride")).toBe("1");
+    }
+  });
+
   it("groups records across multiple databases in the same run into a BulkMutationSummaryCard", () => {
     const rec1 = makeRecord({ id: "rec-1", title: "Slack Campaign", databaseId: DB_CAMPAIGNS_ID });
     const rec2 = makeRecord({ id: "rec-2", title: "X Thread", databaseId: DB_DELIVERABLES_ID });
@@ -987,5 +1028,147 @@ describe("record-activity-items", () => {
         }),
       }),
     ]);
+  });
+
+  it("excludes archived record IDs from tableHref in mixed single-DB bursts", () => {
+    const activeId = "11111111-1111-4111-8111-111111111111";
+    const archivedInRunId = "22222222-2222-4222-8222-222222222222";
+    const archivedLaterId = "33333333-3333-4333-8333-333333333333";
+
+    const activeRec = makeRecord({
+      id: activeId,
+      title: "Active Deliverable",
+      databaseId: DB_DELIVERABLES_ID,
+    });
+    const archivedInRunRec = makeRecord({
+      id: archivedInRunId,
+      title: "Archived In Run",
+      databaseId: DB_DELIVERABLES_ID,
+      archivedAt: "2026-12-16T01:00:02.000Z",
+    });
+    const archivedLaterRec = makeRecord({
+      id: archivedLaterId,
+      title: "Archived Later",
+      databaseId: DB_DELIVERABLES_ID,
+      archivedAt: "2026-12-16T02:00:00.000Z",
+    });
+
+    const items = buildRecordActivityItems(
+      [
+        makeEvent({
+          id: "evt-active",
+          action: "record.updated",
+          entityId: activeId,
+          details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" },
+        }),
+        makeEvent({
+          id: "evt-arch-run",
+          action: "record.updated",
+          entityId: archivedInRunId,
+          createdAt: new Date("2026-12-16T01:00:02.000Z"),
+          details: {
+            databaseId: DB_DELIVERABLES_ID,
+            databasePath: "marketing/deliverables",
+            archived: true,
+          },
+        }),
+        makeEvent({
+          id: "evt-arch-later",
+          action: "record.updated",
+          entityId: archivedLaterId,
+          createdAt: new Date("2026-12-16T01:00:03.000Z"),
+          details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" },
+        }),
+      ],
+      new Map([
+        [activeId, activeRec],
+        [archivedInRunId, archivedInRunRec],
+        [archivedLaterId, archivedLaterRec],
+      ]),
+      dbs,
+    );
+
+    expect(items).toHaveLength(1);
+    expect(items[0]?.presentation.variant).toBe("table");
+    if (items[0]?.presentation.variant === "table") {
+      expect(items[0].presentation.tableHref).toBe(
+        `/records/marketing/deliverables?ids=${encodeURIComponent(activeId)}&filterOverride=1`,
+      );
+    }
+  });
+
+  it("excludes archived IDs from mixed bulk groups and uses unfiltered database href for archive-only groups", () => {
+    const activeDelivId = "11111111-1111-4111-8111-111111111111";
+    const archivedDelivId = "22222222-2222-4222-8222-222222222222";
+    const archivedCampaignId = "33333333-3333-4333-8333-333333333333";
+
+    const activeDeliv = makeRecord({
+      id: activeDelivId,
+      title: "Active Deliverable",
+      databaseId: DB_DELIVERABLES_ID,
+    });
+    const archivedDeliv = makeRecord({
+      id: archivedDelivId,
+      title: "Archived Deliverable",
+      databaseId: DB_DELIVERABLES_ID,
+      archivedAt: "2026-12-16T01:00:02.000Z",
+    });
+    const archivedCampaign = makeRecord({
+      id: archivedCampaignId,
+      title: "Archived Campaign",
+      databaseId: DB_CAMPAIGNS_ID,
+      databasePath: "marketing/campaigns",
+      archivedAt: "2026-12-16T01:00:03.000Z",
+    });
+
+    const items = buildRecordActivityItems(
+      [
+        makeEvent({
+          id: "evt-b1",
+          action: "record.updated",
+          entityId: activeDelivId,
+          details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" },
+        }),
+        makeEvent({
+          id: "evt-b2",
+          action: "record.updated",
+          entityId: archivedDelivId,
+          createdAt: new Date("2026-12-16T01:00:02.000Z"),
+          details: {
+            databaseId: DB_DELIVERABLES_ID,
+            databasePath: "marketing/deliverables",
+            archived: true,
+          },
+        }),
+        makeEvent({
+          id: "evt-b3",
+          action: "record.updated",
+          entityId: archivedCampaignId,
+          createdAt: new Date("2026-12-16T01:00:03.000Z"),
+          details: {
+            databaseId: DB_CAMPAIGNS_ID,
+            databasePath: "marketing/campaigns",
+            archived: true,
+          },
+        }),
+      ],
+      new Map([
+        [activeDelivId, activeDeliv],
+        [archivedDelivId, archivedDeliv],
+        [archivedCampaignId, archivedCampaign],
+      ]),
+      dbs,
+    );
+
+    expect(items).toHaveLength(1);
+    expect(items[0]?.presentation.variant).toBe("bulk");
+    if (items[0]?.presentation.variant === "bulk") {
+      const delivGroup = items[0].presentation.groups.find((g) => g.id === DB_DELIVERABLES_ID);
+      const campaignGroup = items[0].presentation.groups.find((g) => g.id === DB_CAMPAIGNS_ID);
+      expect(delivGroup?.tableHref).toBe(
+        `/records/marketing/deliverables?ids=${encodeURIComponent(activeDelivId)}&filterOverride=1`,
+      );
+      expect(campaignGroup?.tableHref).toBe("/records/marketing/campaigns");
+    }
   });
 });

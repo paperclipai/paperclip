@@ -440,4 +440,101 @@ describe("agent file restore locking", () => {
     expect(objects.downloads).toHaveLength(0);
     expect(await stagingLeftovers()).toEqual([]);
   });
+
+  it("serves warm readCommittedForRuntime and exportFiles via lock-free durable MVCC reads without transactions and observes subsequent writes", async () => {
+    const store = agentFileStore(db);
+    await store.write({ companyId, agentId, path: "docs/TOOLS.md", bytes: Buffer.from("## Tools v1\n"), baseHash: null }, board());
+    const [agentRow] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    expect(agentRow).toBeDefined();
+
+    // Warm the content-addressed durable byte cache once.
+    const revisions = agentInstructionRevisionService(db);
+    const instructions = agentInstructionsService(db);
+    const [warmCurrent, warmExport] = await Promise.all([
+      revisions.readCommittedForRuntime(target()),
+      instructions.exportFiles(agentRow!, { rejectSymlinks: true }),
+    ]);
+    expect(warmCurrent?.content).toBe("# Policy\n");
+    expect(warmExport.files).toEqual({
+      "AGENTS.md": "# Policy\n",
+      "docs/TOOLS.md": "## Tools v1\n",
+    });
+
+    // Subsequent warm turn: 0 DB transactions (no FOR UPDATE/FOR SHARE locks) and 0 S3 downloads.
+    objects.downloads.length = 0;
+    const storageDb = fileStorageDb(db);
+    const txSpy = vi.spyOn(storageDb, "transaction");
+    try {
+      const [secondCurrent, secondExport] = await Promise.all([
+        revisions.readCommittedForRuntime(target()),
+        instructions.exportFiles(agentRow!, { rejectSymlinks: true }),
+      ]);
+      expect(secondCurrent?.content).toBe("# Policy\n");
+      expect(secondExport.files).toEqual({
+        "AGENTS.md": "# Policy\n",
+        "docs/TOOLS.md": "## Tools v1\n",
+      });
+      expect(txSpy).not.toHaveBeenCalled();
+      expect(objects.downloads).toEqual([]);
+    } finally {
+      txSpy.mockRestore();
+    }
+
+    // Fail-closed freshness: after a new commit, both readers immediately observe the new head.
+    await store.write({
+      companyId,
+      agentId,
+      path: entryFile,
+      bytes: Buffer.from("# Policy v2\n"),
+      baseHash: fileHash(Buffer.from("# Policy\n")),
+    }, board());
+    const [updatedCurrent, updatedExport] = await Promise.all([
+      revisions.readCommittedForRuntime(target()),
+      instructions.exportFiles(agentRow!, { rejectSymlinks: true }),
+    ]);
+    expect(updatedCurrent?.content).toBe("# Policy v2\n");
+    expect(updatedExport.files["AGENTS.md"]).toBe("# Policy v2\n");
+    expect(updatedExport.files["docs/TOOLS.md"]).toBe("## Tools v1\n");
+  });
+
+  it("reuses verified local files and cache for large (>512 KiB) durable instructions without S3 downloads and falls back to S3 on local mismatch", async () => {
+    const store = agentFileStore(db);
+    const largeBody = `# Large Policy\n${"x".repeat(600 * 1024)}\n`;
+    const largeRef = `## Large Reference\n${"y".repeat(1_200 * 1024)}\n`;
+    await store.write({
+      companyId,
+      agentId,
+      path: entryFile,
+      bytes: Buffer.from(largeBody),
+      baseHash: fileHash(Buffer.from("# Policy\n")),
+    }, board());
+    await store.write({
+      companyId,
+      agentId,
+      path: "docs/LARGE.md",
+      bytes: Buffer.from(largeRef),
+      baseHash: null,
+    }, board());
+    const [agentRow] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    expect(agentRow).toBeDefined();
+
+    // Warm reads of both a 600 KiB entry and a 1.2 MiB supporting file avoid S3 downloads via verified local files / cache.
+    objects.downloads.length = 0;
+    const revisions = agentInstructionRevisionService(db);
+    const instructions = agentInstructionsService(db);
+    const [current, exported] = await Promise.all([
+      revisions.readCommittedForRuntime(target()),
+      instructions.exportFiles(agentRow!, { rejectSymlinks: true }),
+    ]);
+    expect(current?.content).toBe(largeBody);
+    expect(exported.files["AGENTS.md"]).toBe(largeBody);
+    expect(exported.files["docs/LARGE.md"]).toBe(largeRef);
+    expect(objects.downloads).toEqual([]);
+
+    // Tampering with the >1 MiB local file (uncached in memory) fails closed to verified S3 bytes.
+    await fs.writeFile(path.join(root, "docs/LARGE.md"), "corrupted local bytes\n", "utf8");
+    const recovered = await instructions.exportFiles(agentRow!, { rejectSymlinks: true });
+    expect(recovered.files["docs/LARGE.md"]).toBe(largeRef);
+    expect(objects.downloads).toHaveLength(1);
+  });
 });

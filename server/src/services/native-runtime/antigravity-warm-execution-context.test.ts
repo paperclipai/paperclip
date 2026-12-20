@@ -278,9 +278,7 @@ describe("Antigravity warm sandbox NativeExecutionContext handoff consumer", () 
     const second = createAntigravityExecution(root, suffix, `run-${suffix}-2`);
     const warmSession = {
       close: vi.fn(async () => undefined),
-      release: vi.fn(async () => {
-        throw new Error("Antigravity does not support host parking release/resume");
-      }),
+      release: vi.fn(async () => undefined),
     };
     const createOwner = pluginTaskRuntime.createPluginRunnerTaskOwner;
     const rebind = vi.fn();
@@ -351,6 +349,12 @@ describe("Antigravity warm sandbox NativeExecutionContext handoff consumer", () 
           runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
         };
       }
+      if (op.kind === "release") {
+        return { kind: "released", taskId: "antigravity-task-1" };
+      }
+      if (op.kind === "resume") {
+        return { kind: "resumed", taskId: "antigravity-task-1" };
+      }
       return { kind: "accepted", taskId: "antigravity-task-1" };
     });
 
@@ -395,16 +399,16 @@ describe("Antigravity warm sandbox NativeExecutionContext handoff consumer", () 
     expect(observedContexts[0]!.pluginSupported).toBe(advertiseVersion);
     // After executePaperclipNativeSession settles, both paths must close the startup context cleanly.
     expect(observedContexts[0]!.active).toBe(false);
-    expect(warmSession.release).not.toHaveBeenCalled();
+    expect(warmSession.release).toHaveBeenCalled();
     expect(rebind).toHaveBeenCalledOnce();
   });
 
   it.each([
     {
-      name: "withholds releasedSource during remoteWarmRecovery for Antigravity even when plugin advertises releaseResumeVersion=1",
+      name: "populates releasedSource during remoteWarmRecovery for qualified Antigravity when plugin advertises releaseResumeVersion=1",
       harness: "antigravity" as const,
       driftedDigest: false,
-      expectReleasedSource: false,
+      expectReleasedSource: true,
     },
     {
       name: "populates releasedSource during remoteWarmRecovery for qualified Claude when plugin advertises releaseResumeVersion=1",
@@ -443,7 +447,12 @@ describe("Antigravity warm sandbox NativeExecutionContext handoff consumer", () 
             permissionMode: "approve-all" as const,
             profile: driftedDigest ? { ...claudeProfile, commandDigest: `sha256:${"0".repeat(64)}` } : claudeProfile,
           }
-        : baseFirst.provider;
+        : driftedDigest && baseFirst.provider.kind === "acpx" && baseFirst.provider.profile
+          ? {
+              ...baseFirst.provider,
+              profile: { ...baseFirst.provider.profile, commandDigest: `sha256:${"0".repeat(64)}` },
+            }
+          : baseFirst.provider;
     const first = { ...baseFirst, provider: providerForRun } as NativeExecutionInput;
     const second = { ...baseSecond, provider: providerForRun } as NativeExecutionInput;
 
@@ -545,6 +554,12 @@ describe("Antigravity warm sandbox NativeExecutionContext handoff consumer", () 
       }
       if (op.kind === "release") {
         return { kind: "released", taskId: "antigravity-task-1" };
+      }
+      if (op.kind === "release") {
+        return { kind: "released", taskId: "antigravity-task-1" };
+      }
+      if (op.kind === "resume") {
+        return { kind: "resumed", taskId: "antigravity-task-1" };
       }
       return { kind: "accepted", taskId: "antigravity-task-1" };
     });

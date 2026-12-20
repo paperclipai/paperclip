@@ -8,6 +8,7 @@ import { readProcessStartedAt } from "./hot-restart.js";
 import { legacyControllerBootId } from "./legacy-controller-lease.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
+import { preparedStatement, preparedStatements } from "./prepared-statements.js";
 
 const LOCAL_CONVERSATION_ADAPTER_TYPES = [
   "claude_local", "codex_local", "cursor", "gemini_local", "opencode_local",
@@ -174,6 +175,29 @@ type OwnershipCandidateRow = {
   activeLease: boolean;
 };
 
+const ownershipRecoveryLeasesStatement = preparedStatement((db: Db) =>
+  db
+    .select({
+      id: environmentLeases.id,
+      companyId: environmentLeases.companyId,
+      heartbeatRunId: environmentLeases.heartbeatRunId,
+      provider: environmentLeases.provider,
+      providerLeaseId: environmentLeases.providerLeaseId,
+      releasedAt: environmentLeases.releasedAt,
+      cleanupStatus: environmentLeases.cleanupStatus,
+      status: environmentLeases.status,
+      metadata: sql<Record<string, unknown> | null>`case when ${environmentLeases.metadata} is null then null else jsonb_build_object(
+        'remoteExecutionTermination', ${environmentLeases.metadata}->'remoteExecutionTermination'
+      ) end`,
+    })
+    .from(environmentLeases)
+    .where(and(
+      eq(environmentLeases.companyId, sql.placeholder("companyId")),
+      sql`${environmentLeases.heartbeatRunId} = any(${sql.placeholder("runIds")}::uuid[])`,
+    ))
+    .prepare("conv_ownership_recovery_leases"),
+);
+
 async function evaluateConversationOwnershipCandidates(
   db: Db,
   companyId: string,
@@ -184,10 +208,7 @@ async function evaluateConversationOwnershipCandidates(
     [...byIssue.values()].flatMap(list => list.flatMap(run => (hasRequiredWorkspaceRecovery(run.resultJson) ? [run.id] : []))),
   )];
   const leaseRows = recoveryLeaseRunIds.length
-    ? await db.select().from(environmentLeases).where(and(
-        eq(environmentLeases.companyId, companyId),
-        inArray(environmentLeases.heartbeatRunId, recoveryLeaseRunIds),
-      ))
+    ? await ownershipRecoveryLeasesStatement(db).execute({ companyId, runIds: recoveryLeaseRunIds })
     : [];
   const leasesByRun = new Map<string, typeof leaseRows>();
   for (const lease of leaseRows) {
@@ -248,24 +269,11 @@ const ownershipResultJson = sql<Record<string, unknown> | null>`case when ${hear
   'workspaceRestoreFailure', ${heartbeatRuns.resultJson}->'workspaceRestoreFailure',
   'workspaceRestoreRecovery', ${heartbeatRuns.resultJson}->'workspaceRestoreRecovery') end`;
 
-/**
- * Batched terminal-conversation ownership check across multiple issues.
- * Shares `evaluateConversationOwnershipCandidates` with `getConversationOwnershipBlocker`
- * while avoiding Hashed SubPlan sequential scans over `environment_leases` or
- * `heartbeat_run_events` and excluding preparation-cancelled turns lacking ownership signals.
- */
-export async function listConversationOwnershipBlockers(
-  db: Db,
-  companyId: string,
-  issueIds: readonly string[],
-): Promise<Map<string, ConversationOwnershipBlocker>> {
-  const uniqueIds = [...new Set(issueIds)];
-  const result = new Map<string, ConversationOwnershipBlocker>();
-  if (!uniqueIds.length) return result;
+type OwnershipCandidateShape = "single_uuid" | "multi_uuid" | "single_ctx" | "multi_ctx";
 
-  const uuidIssueIds = uniqueIds.filter(id => CANONICAL_UUID_RE.test(id));
+const ownershipCandidatesStatements = preparedStatements((db: Db, shape: OwnershipCandidateShape) => {
   const commonWhere = and(
-    eq(heartbeatRuns.companyId, companyId),
+    eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
     sql`${heartbeatRuns.runtimeMode} = 'legacy'`,
     sql`${heartbeatRuns.status} in ('failed', 'timed_out', 'interrupted', 'cancelled')`,
   );
@@ -301,27 +309,81 @@ export async function listConversationOwnershipBlockers(
   };
   const hasOwnershipSignal = or(directOwnershipSignal, isNotNull(unsettledLeaseProbe.present));
 
-  const ctxIssueFilter = uniqueIds.length === 1
-    ? sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${uniqueIds[0]!}`
-    : inArray(sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`, uniqueIds);
+  const ctxIssueFilter = shape === "single_uuid" || shape === "single_ctx"
+    ? sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${sql.placeholder("issueIdText")}`
+    : sql`${heartbeatRuns.contextSnapshot}->>'issueId' = any(${sql.placeholder("issueIds")}::text[])`;
   const ctxBranch = db
     .select({ issueId: sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`.as("ownership_issue_id"), ...baseFields })
     .from(heartbeatRuns)
     .leftJoinLateral(unsettledLeaseProbe, sql`true`)
     .where(and(commonWhere, isNull(heartbeatRuns.nativeIssueId), ctxIssueFilter, hasOwnershipSignal));
 
-  const nativeIssueFilter = uuidIssueIds.length === 1
-    ? eq(heartbeatRuns.nativeIssueId, uuidIssueIds[0]!)
-    : inArray(heartbeatRuns.nativeIssueId, uuidIssueIds);
+  if (shape === "single_ctx" || shape === "multi_ctx") {
+    return ctxBranch.prepare(`conv_ownership_candidates_${shape}`);
+  }
+
+  const nativeIssueFilter = shape === "single_uuid"
+    ? eq(heartbeatRuns.nativeIssueId, sql.placeholder("issueId"))
+    : sql`${heartbeatRuns.nativeIssueId} = any(${sql.placeholder("uuidIssueIds")}::uuid[])`;
+  return unionAll(
+    db.select({ issueId: sql<string>`${heartbeatRuns.nativeIssueId}::text`.as("ownership_issue_id"), ...baseFields })
+      .from(heartbeatRuns)
+      .leftJoinLateral(unsettledLeaseProbe, sql`true`)
+      .where(and(commonWhere, nativeIssueFilter, hasOwnershipSignal)),
+    ctxBranch,
+  ).prepare(`conv_ownership_candidates_${shape}`);
+});
+
+const ownershipInvokeRunsStatement = preparedStatement((db: Db) =>
+  db
+    .selectDistinct({ runId: heartbeatRunEvents.runId })
+    .from(heartbeatRunEvents)
+    .where(and(
+      eq(heartbeatRunEvents.companyId, sql.placeholder("companyId")),
+      sql`${heartbeatRunEvents.runId} = any(${sql.placeholder("runIds")}::uuid[])`,
+      sql`${heartbeatRunEvents.eventType} = 'adapter.invoke'`,
+      sql`${heartbeatRunEvents.payload}->>'adapterType' in (${localConversationAdaptersSql})`,
+    ))
+    .prepare("conv_ownership_invoke_runs"),
+);
+
+/**
+ * Batched terminal-conversation ownership check across multiple issues.
+ * Shares `evaluateConversationOwnershipCandidates` with `getConversationOwnershipBlocker`
+ * while avoiding Hashed SubPlan sequential scans over `environment_leases` or
+ * `heartbeat_run_events` and excluding preparation-cancelled turns lacking ownership signals.
+ */
+export async function listConversationOwnershipBlockers(
+  db: Db,
+  companyId: string,
+  issueIds: readonly string[],
+): Promise<Map<string, ConversationOwnershipBlocker>> {
+  const uniqueIds = issueIds.length <= 1 ? [...issueIds] : [...new Set(issueIds)];
+  const result = new Map<string, ConversationOwnershipBlocker>();
+  if (!uniqueIds.length) return result;
+
+  const uuidIssueIds = uniqueIds.filter(id => CANONICAL_UUID_RE.test(id));
   const rawCandidates = uuidIssueIds.length
-    ? await unionAll(
-        db.select({ issueId: sql<string>`${heartbeatRuns.nativeIssueId}::text`.as("ownership_issue_id"), ...baseFields })
-          .from(heartbeatRuns)
-          .leftJoinLateral(unsettledLeaseProbe, sql`true`)
-          .where(and(commonWhere, nativeIssueFilter, hasOwnershipSignal)),
-        ctxBranch,
-      )
-    : await ctxBranch;
+    ? uniqueIds.length === 1
+      ? await ownershipCandidatesStatements(db, "single_uuid").execute({
+          companyId,
+          issueId: uuidIssueIds[0]!,
+          issueIdText: uniqueIds[0]!,
+        })
+      : await ownershipCandidatesStatements(db, "multi_uuid").execute({
+          companyId,
+          uuidIssueIds,
+          issueIds: uniqueIds,
+        })
+    : uniqueIds.length === 1
+      ? await ownershipCandidatesStatements(db, "single_ctx").execute({
+          companyId,
+          issueIdText: uniqueIds[0]!,
+        })
+      : await ownershipCandidatesStatements(db, "multi_ctx").execute({
+          companyId,
+          issueIds: uniqueIds,
+        });
   if (!rawCandidates.length) return result;
 
   type OwnershipCandidate = (typeof rawCandidates)[number];
@@ -330,12 +392,7 @@ export async function listConversationOwnershipBlockers(
     || row.resultJson?.conversationContinuation === CONVERSATION_CONTINUATION_POLICY;
   const ambiguousRunIds = [...new Set(rawCandidates.flatMap(row => (isDirectConversationRun(row) ? [] : [row.id])))];
   const invokeRunIds = ambiguousRunIds.length
-    ? new Set((await db.selectDistinct({ runId: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
-        eq(heartbeatRunEvents.companyId, companyId),
-        inArray(heartbeatRunEvents.runId, ambiguousRunIds),
-        sql`${heartbeatRunEvents.eventType} = 'adapter.invoke'`,
-        sql`${heartbeatRunEvents.payload}->>'adapterType' in (${localConversationAdaptersSql})`,
-      ))).map(row => row.runId))
+    ? new Set((await ownershipInvokeRunsStatement(db).execute({ companyId, runIds: ambiguousRunIds })).map(row => row.runId))
     : new Set<string>();
   const candidates = rawCandidates.filter(row => isDirectConversationRun(row) || invokeRunIds.has(row.id));
   if (!candidates.length) return result;

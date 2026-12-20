@@ -3,6 +3,8 @@
 import { act, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { NavigationType, UNSAFE_LocationContext } from "react-router-dom";
+import { markAgentChatPainted, resetAgentChatPaintedForTest } from "@/hooks/useChatInitialLoadSettled";
 import { PluginAppShellOverlays } from "./PluginAppShellOverlays";
 
 const accountState = vi.hoisted(() => ({
@@ -216,5 +218,65 @@ describe("PluginAppShellOverlays", () => {
     await act(async () => {
       root.unmount();
     });
+  });
+
+  it("defers both shell and session plugin overlays until markAgentChatPainted() on /:prefix/chats/:agentRef", async () => {
+    resetAgentChatPaintedForTest();
+    const rafQueue: FrameRequestCallback[] = [];
+    const origRaf = window.requestAnimationFrame;
+    const origCancelRaf = window.cancelAnimationFrame;
+    window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    }) as typeof window.requestAnimationFrame;
+    window.cancelAnimationFrame = vi.fn();
+
+    try {
+      locationState.pathname = "/ACME/chats/ceo";
+      const locationContextValue = {
+        location: { pathname: "/ACME/chats/ceo", search: "", hash: "", state: null, key: "chat" },
+        navigationType: NavigationType.Pop,
+      };
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(
+          <UNSAFE_LocationContext.Provider value={locationContextValue}>
+            <PluginAppShellOverlays scope="shell" />
+            <PluginAppShellOverlays scope="session" />
+          </UNSAFE_LocationContext.Provider>,
+        );
+      });
+
+      // Neither shell nor session plugin overlay mounts before conversation paint.
+      expect(container.querySelector('[data-testid="slot-support-chat"]')).toBeNull();
+      expect(container.querySelector('[data-testid="slot-runtime-analytics"]')).toBeNull();
+      expect(mountCounts.mounts.size).toBe(0);
+
+      // Signal conversation paint and flush the two-frame browser paint boundary.
+      await act(async () => {
+        markAgentChatPainted();
+      });
+      await act(async () => {
+        const first = rafQueue.splice(0);
+        first.forEach((cb) => cb(16));
+      });
+      await act(async () => {
+        const second = rafQueue.splice(0);
+        second.forEach((cb) => cb(32));
+      });
+
+      expect(container.querySelector('[data-testid="slot-support-chat"]')).not.toBeNull();
+      expect(container.querySelector('[data-testid="slot-runtime-analytics"]')).not.toBeNull();
+      expect(mountCounts.mounts.get("support-chat")).toBe(1);
+      expect(mountCounts.mounts.get("runtime-analytics")).toBe(1);
+
+      await act(async () => {
+        root.unmount();
+      });
+    } finally {
+      window.requestAnimationFrame = origRaf;
+      window.cancelAnimationFrame = origCancelRaf;
+      resetAgentChatPaintedForTest();
+    }
   });
 });

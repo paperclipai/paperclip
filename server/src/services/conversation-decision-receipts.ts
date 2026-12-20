@@ -83,43 +83,62 @@ export function conversationDecisionReceiptsService(db: Db) {
     if (!conversation) throw notFound("Conversation not found");
     return conversation;
   }
-  function hasResolvedReceiptCondition(companyId: string): SQL {
-    return sql`(
-      exists (
-        select 1 from ${issueThreadInteractions}
-        where ${issueThreadInteractions.companyId} = ${companyId}
-          and ${issueThreadInteractions.issueId} = ${OUTER_ISSUE_ID}
-          and ${issueThreadInteractions.resolvedAt} is not null
-          and ${issueThreadInteractions.status} <> 'pending'
-      )
-      or exists (
-        select 1 from ${decisions}
-        where ${decisions.companyId} = ${companyId}
-          and ${decisions.originIssueId} = ${OUTER_ISSUE_ID}
-          and ${decisions.status} <> 'open'
-      )
-      or exists (
-        select 1 from ${issueApprovals}
-        inner join ${approvals} on ${approvals.id} = ${issueApprovals.approvalId}
-        where ${issueApprovals.companyId} = ${companyId}
-          and ${issueApprovals.issueId} = ${OUTER_ISSUE_ID}
-          and ${approvals.companyId} = ${companyId}
-          and ${approvals.status} <> 'pending'
-      )
+  function hasResolvedInteractionCondition(companyId: string): SQL<boolean> {
+    return sql<boolean>`exists (
+      select 1 from ${issueThreadInteractions}
+      where ${issueThreadInteractions.companyId} = ${companyId}
+        and ${issueThreadInteractions.issueId} = ${OUTER_ISSUE_ID}
+        and ${issueThreadInteractions.resolvedAt} is not null
+        and ${issueThreadInteractions.status} <> 'pending'
     )`;
+  }
+  function hasResolvedDecisionCondition(companyId: string): SQL<boolean> {
+    return sql<boolean>`exists (
+      select 1 from ${decisions}
+      where ${decisions.companyId} = ${companyId}
+        and ${decisions.originIssueId} = ${OUTER_ISSUE_ID}
+        and ${decisions.status} <> 'open'
+    )`;
+  }
+  function hasResolvedApprovalCondition(companyId: string): SQL<boolean> {
+    const issueApprovalsTable = sql.identifier(getTableName(issueApprovals));
+    const approvalsTable = sql.identifier(getTableName(approvals));
+    return sql<boolean>`exists (
+      select 1 from ${issueApprovals}
+      inner join ${approvals} on ${approvalsTable}.${sql.identifier(approvals.id.name)} = ${issueApprovalsTable}.${sql.identifier(issueApprovals.approvalId.name)}
+      where ${issueApprovalsTable}.${sql.identifier(issueApprovals.companyId.name)} = ${companyId}
+        and ${issueApprovalsTable}.${sql.identifier(issueApprovals.issueId.name)} = ${OUTER_ISSUE_ID}
+        and ${approvalsTable}.${sql.identifier(approvals.companyId.name)} = ${companyId}
+        and ${approvalsTable}.${sql.identifier(approvals.status.name)} <> 'pending'
+    )`;
+  }
+  function hasResolvedReceiptCondition(companyId: string): SQL {
+    return sql`(${hasResolvedInteractionCondition(companyId)} or ${hasResolvedDecisionCondition(companyId)} or ${hasResolvedApprovalCondition(companyId)})`;
   }
   async function taskScopes(companyId: string, conversation: AuthorizedConversation, options: {
     actor: AuthorizationActor;
     userId: string;
     extraIssueCondition?: SQL;
     includeDirect?: boolean;
+    includeReceiptKindFlags?: boolean;
     readable?: SQL;
     verifyLiveConversation?: boolean;
   }) {
     const readable = options.readable ?? await issueReadSqlCondition(db, options.actor);
     const includeDirect = options.includeDirect ?? true;
+    const selectFields = (isHandoff: boolean) => ({
+      id: issues.id,
+      isHandoff: (isHandoff ? sql<boolean>`true` : sql<boolean>`false`).as("is_handoff"),
+      ...(options.includeReceiptKindFlags
+        ? {
+            hasInteraction: hasResolvedInteractionCondition(companyId).as("has_interaction"),
+            hasDecision: hasResolvedDecisionCondition(companyId).as("has_decision"),
+            hasApproval: hasResolvedApprovalCondition(companyId).as("has_approval"),
+          }
+        : {}),
+    });
     const handoffBase = db
-      .select({ id: issues.id, isHandoff: sql<boolean>`true`.as("is_handoff") })
+      .select(selectFields(true))
       .from(chatTaskHandoffs)
       .innerJoin(issues, and(eq(issues.id, chatTaskHandoffs.taskId), eq(issues.companyId, companyId)));
 
@@ -154,10 +173,16 @@ export function conversationDecisionReceiptsService(db: Db) {
     // drives from its own index (chat_task_handoffs_source_idx and
     // issues_company_assignee_status_idx / issues_company_human_creator_idx)
     // in a single database round-trip without OR-defeating index selection.
-    const rows = includeDirect
+    const rows: Array<{
+      id: string;
+      isHandoff: boolean;
+      hasInteraction?: boolean;
+      hasDecision?: boolean;
+      hasApproval?: boolean;
+    }> = includeDirect
       ? await handoffQuery.unionAll(
           db
-            .select({ id: issues.id, isHandoff: sql<boolean>`false`.as("is_handoff") })
+            .select(selectFields(false))
             .from(issues)
             .where(and(
               eq(issues.companyId, companyId),
@@ -173,13 +198,18 @@ export function conversationDecisionReceiptsService(db: Db) {
         )
       : await handoffQuery;
 
-    const handoffIds: string[] = [];
-    const directIds: string[] = [];
+    const handoffRows: typeof rows = [];
+    const directRows: typeof rows = [];
     for (const row of rows) {
-      if (row.isHandoff) handoffIds.push(row.id);
-      else directIds.push(row.id);
+      if (row.isHandoff) handoffRows.push(row);
+      else directRows.push(row);
     }
-    return { handoffIds, directIds };
+    return {
+      handoffIds: handoffRows.map((row) => row.id),
+      directIds: directRows.map((row) => row.id),
+      handoffRows,
+      directRows,
+    };
   }
   return {
     /** Narrow conversation lookup for read-access + ownership checks without TOASTed description, displayStatus, or labels. */
@@ -324,11 +354,12 @@ export function conversationDecisionReceiptsService(db: Db) {
       const conversation = preauthorized ?? await source(companyId, conversationId, { ...options, readable });
       const canHaveDirectHistory =
         Boolean(conversation.conversationBoundaryCommentId) || conversation.conversationSessionGeneration === 0;
-      const [{ handoffIds, directIds }, [boundary]] = await Promise.all([
+      const [{ handoffIds, directIds, handoffRows, directRows }, [boundary]] = await Promise.all([
         taskScopes(companyId, conversation, {
           ...options,
           readable,
           includeDirect: canHaveDirectHistory,
+          includeReceiptKindFlags: true,
           extraIssueCondition: hasResolvedReceiptCondition(companyId),
           verifyLiveConversation: Boolean(preauthorized),
         }),
@@ -342,6 +373,12 @@ export function conversationDecisionReceiptsService(db: Db) {
       if (handoffIds.length === 0 && effectiveDirectIds.length === 0) {
         return { items: [], nextCursor: null };
       }
+      const effectiveRows = directSince ? [...handoffRows, ...directRows] : handoffRows;
+      const includeSourceKinds = {
+        interactions: effectiveRows.some((row) => row.hasInteraction !== false),
+        decisions: effectiveRows.some((row) => row.hasDecision !== false),
+        approvals: effectiveRows.some((row) => row.hasApproval !== false),
+      };
       // Only IDs cross this boundary; the history owner applies task privacy and
       // decision audience checks before selecting a title, answer or artifact.
       const issueScopes = [
@@ -351,6 +388,7 @@ export function conversationDecisionReceiptsService(db: Db) {
       return decisionHistoryService(db).list(companyId, {
         ...options,
         issueScopes,
+        includeSourceKinds,
         precomputedReadCondition: readable,
         sort: "newest",
       });

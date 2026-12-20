@@ -29,6 +29,72 @@ import { consumeMuseHistoryReceipt } from "../../services/muse-assignment-follow
 import type { heartbeatService } from "../../services/heartbeat.js";
 import { buildMuseSetupInstruction, musePublicOrigin } from "../../services/muse-setup.js";
 import type { LiveOrigin } from "../../services/live-origin.js";
+import { preparedStatement } from "../../services/prepared-statements.js";
+
+const museLatestBindingStatement = preparedStatement((db) =>
+  db.select().from(bindings)
+    .where(and(eq(bindings.companyId, sql.placeholder("companyId")), eq(bindings.agentId, sql.placeholder("agentId"))))
+    .orderBy(desc(bindings.generation))
+    .limit(1)
+    .prepare("muse_latest_binding_for_agent"),
+);
+
+const museLiveAssignmentsStatement = preparedStatement((db) =>
+  db.select({ id: assignments.id }).from(assignments)
+    .where(and(
+      eq(assignments.companyId, sql.placeholder("companyId")),
+      eq(assignments.agentId, sql.placeholder("agentId")),
+      sql`${assignments.status} in ('offered', 'claimed', 'accepted')`,
+    ))
+    .prepare("muse_live_assignments_for_agent"),
+);
+
+const museUnknownOperationsStatement = preparedStatement((db) =>
+  db.select({ id: operations.id }).from(operations)
+    .innerJoin(assignments, eq(assignments.id, operations.assignmentId))
+    .where(and(
+      eq(assignments.companyId, sql.placeholder("companyId")),
+      eq(assignments.agentId, sql.placeholder("agentId")),
+      sql`${operations.status} in ('unknown', 'dispatched', 'pending')`,
+    ))
+    .prepare("muse_unknown_operations_for_agent"),
+);
+
+const musePendingInputsStatement = preparedStatement((db) =>
+  db.select({ id: inputs.id }).from(inputs)
+    .innerJoin(assignments, eq(assignments.id, inputs.assignmentId))
+    .where(and(
+      eq(assignments.companyId, sql.placeholder("companyId")),
+      eq(assignments.agentId, sql.placeholder("agentId")),
+      sql`${assignments.status} in ('offered', 'claimed', 'accepted')`,
+      isNull(inputs.consumedAt),
+    ))
+    .prepare("muse_pending_inputs_for_agent"),
+);
+
+const museActiveStopHoldStatement = preparedStatement((db) =>
+  db.select().from(holds)
+    .where(and(
+      eq(holds.companyId, sql.placeholder("companyId")),
+      eq(holds.agentId, sql.placeholder("agentId")),
+      sql`${holds.provider} = 'muse'`,
+      isNull(holds.releasedAt),
+    ))
+    .orderBy(desc(holds.createdAt))
+    .limit(1)
+    .prepare("muse_active_stop_hold_for_agent"),
+);
+
+const museStopBindingRevisionStatement = preparedStatement((db) =>
+  db.select({ revision: bindings.revision }).from(bindings)
+    .where(and(
+      eq(bindings.id, sql.placeholder("bindingId")),
+      eq(bindings.generation, sql.placeholder("generation")),
+      eq(bindings.companyId, sql.placeholder("companyId")),
+      eq(bindings.agentId, sql.placeholder("agentId")),
+    ))
+    .prepare("muse_stop_binding_revision"),
+);
 
 type Heartbeat = Pick<ReturnType<typeof heartbeatService>,"wakeup"|"cancelRun">;
 type Execution = {binding:{companyId:string;agentId:string;runId:string};provider:{binding:MuseBindingSnapshot}};
@@ -192,17 +258,22 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       return {bindingId:b.id,generation:b.generation,revision:b.revision,ticket,expiresAt:b.ticketExpiresAt!.toISOString(),assetVersion:MUSE_ASSET_VERSION,setupInstruction};
     },
     async bindingForAgent(companyId:string,agentId:string):Promise<MuseBinding|null> {
-      const [b]=await db.select().from(bindings).where(and(eq(bindings.companyId,companyId),eq(bindings.agentId,agentId))).orderBy(desc(bindings.generation)).limit(1);
+      const [b]=await museLatestBindingStatement(db).execute({companyId,agentId});
       if(!b)return null;
-      const live=await db.select({id:assignments.id}).from(assignments).where(and(eq(assignments.companyId,companyId),eq(assignments.agentId,agentId),inArray(assignments.status,["offered","claimed","accepted"])));
-      const unknown=await db.select({id:operations.id}).from(operations).innerJoin(assignments,eq(assignments.id,operations.assignmentId)).where(and(eq(assignments.companyId,companyId),eq(assignments.agentId,agentId),inArray(operations.status,["unknown","dispatched","pending"])));
-      // Fenced/settled answers remain audit history and cannot be consumed by
-      // their former worker. Independent stop/effect holds still block work.
-      const pending=await db.select({id:inputs.id}).from(inputs).innerJoin(assignments,eq(assignments.id,inputs.assignmentId)).where(and(eq(assignments.companyId,companyId),eq(assignments.agentId,agentId),inArray(assignments.status,["offered","claimed","accepted"]),isNull(inputs.consumedAt)));
-      const [stop]=await db.select().from(holds).where(and(eq(holds.companyId,companyId),eq(holds.agentId,agentId),eq(holds.provider,"muse"),isNull(holds.releasedAt))).orderBy(desc(holds.createdAt)).limit(1);
-      const [stopBinding]=stop?.stopBoundary ? await db.select({revision:bindings.revision}).from(bindings).where(and(eq(bindings.id,stop.stopBoundary.bindingId),eq(bindings.generation,stop.stopBoundary.generation),eq(bindings.companyId,companyId),eq(bindings.agentId,agentId))) : [];
-      const cleanupEvidence=await detectorEvidence(db,b);
-      const credential=await inspectMuseConnectionCredential(db,b,b.grantId?connectionResource():undefined);
+      const scope={companyId,agentId};
+      const [live,unknown,pending,[stop],cleanupEvidence,credential]=await Promise.all([
+        museLiveAssignmentsStatement(db).execute(scope),
+        museUnknownOperationsStatement(db).execute(scope),
+        // Fenced/settled answers remain audit history and cannot be consumed by
+        // their former worker. Independent stop/effect holds still block work.
+        musePendingInputsStatement(db).execute(scope),
+        museActiveStopHoldStatement(db).execute(scope),
+        detectorEvidence(db,b),
+        inspectMuseConnectionCredential(db,b,b.grantId?connectionResource():undefined),
+      ]);
+      const [stopBinding]=stop?.stopBoundary ? await museStopBindingRevisionStatement(db).execute({
+        bindingId:stop.stopBoundary.bindingId,generation:stop.stopBoundary.generation,companyId,agentId,
+      }) : [];
       return {id:b.id,generation:b.generation,revision:b.revision,status:b.status,paired:!!b.pairedAt,receiverDetected:!!b.receiverContactAt,backgroundReplyVerified:!!b.verifiedReplyAt,
         pairingExpiresAt:iso(b.ticketExpiresAt),challengeExpiresAt:iso(b.challengeExpiresAt),lastReceiverContactAt:iso(b.receiverContactAt),lastWorkerActivityAt:iso(b.workerActivityAt),lastVerifiedReplyAt:iso(b.verifiedReplyAt),credentialState:credential.state,refreshExpiresAt:credential.refreshExpiresAt,receiverContactTrust:"public_untrusted",contactPersistenceLagMs:30000,clientVersion:b.clientVersion,
         qualification:b.qualificationId&&b.qualificationExpiresAt?{id:b.qualificationId,expiresAt:b.qualificationExpiresAt.toISOString()}:null,

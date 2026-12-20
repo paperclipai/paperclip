@@ -169,10 +169,10 @@ import {
 import type { TaskChatIssueBrief } from "./task-chat/TaskChatDescriptionBubble";
 import { WorkspaceFileMarkdownBody } from "./WorkspaceFileMarkdownBody";
 import {
-  MarkdownEditor,
+  LazyMarkdownEditor as MarkdownEditor,
   type MentionOption,
   type MarkdownEditorRef,
-} from "./MarkdownEditor";
+} from "./LazyMarkdownEditor";
 import { Identity } from "./Identity";
 import {
   InlineEntitySelector,

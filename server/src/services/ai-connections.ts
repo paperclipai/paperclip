@@ -148,7 +148,7 @@ export function aiConnectionService(db: Db) {
           ...(metadata.data.provider === "google" && metadata.data.method === "subscription" && !metadata.data.routing
             ? { usePaidCredits: metadata.data.usePaidCredits !== false }
             : {}),
-          usageProbeSupported: supportsAiConnectionUsage(metadata.data.provider, metadata.data.method),
+          usageProbeSupported: supportsAiConnectionUsage(metadata.data.provider, metadata.data.method, metadata.data.routing),
           name: connection.name,
           accountLabel: grant.providerTenant?.name,
           ...(needsReconnect ? { unavailableReason: "Reconnect with a separate sign-in to protect your existing terminal login." } : {}),
@@ -245,7 +245,7 @@ export function aiConnectionService(db: Db) {
       row.connection.healthStatus !== "ok" || aiSubscriptionNeedsIsolatedLogin(row.connection.config)) {
       return { ...empty, status: "unavailable", errorCode: "connection_unavailable", message: "Reconnect or enable this AI connection before checking usage." };
     }
-    if (!supportsAiConnectionUsage(metadata.provider, metadata.method)) {
+    if (!supportsAiConnectionUsage(metadata.provider, metadata.method, metadata.routing)) {
       return { ...identity, ...await probeAiConnectionUsage(metadata, "") };
     }
     const value = await credential(row);

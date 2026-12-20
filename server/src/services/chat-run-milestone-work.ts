@@ -12,6 +12,10 @@ const batchSize = 100;
  * current notices, and retain a retry only for failure or an unfinished batch. */
 export function chatRunMilestoneWork(db: Db, publicBaseUrl?: string | null) {
   async function load(scope?: ChatRunMilestoneScope, signal?: AbortSignal): Promise<Entry[]> {
+    signal?.throwIfAborted();
+    if (scope?.issueId) {
+      return [{ companyId: scope.companyId, issueId: scope.issueId, id: `${scope.companyId}:${scope.issueId}`, dueAt: 0 }];
+    }
     return (await loadChatRunLifecycleMilestoneScopes(db, scope, signal)).map(row => ({
       ...row, id: `${row.companyId}:${row.issueId}`, dueAt: 0,
     }));

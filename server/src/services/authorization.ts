@@ -3994,8 +3994,12 @@ export async function executionWorkspaceReadSqlCondition(db: Db | DbTransaction,
 }
 
 /** An approval may contain task-derived payload; every linked task must be readable. */
-export async function approvalReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
-  const readable = await issueReadSqlCondition(db, actor);
+export async function approvalReadSqlCondition(
+  db: Db | DbTransaction,
+  actor: AuthorizationActor,
+  precomputedReadCondition?: SQL<boolean>,
+): Promise<SQL<boolean>> {
+  const readable = precomputedReadCondition ?? await issueReadSqlCondition(db, actor);
   return sql<boolean>`not exists (
     select 1 from (values (${approvals.payload}->>'issueId'), (${approvals.payload}->>'sourceIssueId')) claimed(id)
       where claimed.id is not null and not exists (

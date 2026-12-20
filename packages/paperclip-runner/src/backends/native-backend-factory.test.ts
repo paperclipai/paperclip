@@ -778,7 +778,7 @@ describe("native backend factory", () => {
     });
   });
 
-  it.each(["codex" as const, "claude" as const, "grok" as const])(
+  it.each(["codex" as const, "claude" as const, "grok" as const, "antigravity" as const])(
     "routes qualified %s ACPX through runnerd",
     async (agent) => {
       const input = acpxExecution();

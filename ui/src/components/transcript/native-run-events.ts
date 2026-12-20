@@ -5,7 +5,7 @@ import type { TranscriptEntry } from "@/adapters";
 type TranscriptToolDetail = NonNullable<Extract<TranscriptEntry, { kind: "tool_call" }>["detail"]>;
 import { isRunLogOnlyProviderEvent } from "./run-log-only-events";
 import { createBridgeCallPairing } from "@paperclipai/shared/bridge-call-pairing";
-import { workspaceChangeEntry } from "@/adapters/paperclip-runner";
+import { workspaceChangeEntry } from "@/adapters/paperclip-runner/workspace-change-entry";
 import { createUnifiedDiffClassifier } from "@/components/task-chat/diff-lines";
 
 function record(value: unknown): Record<string, unknown> | null {

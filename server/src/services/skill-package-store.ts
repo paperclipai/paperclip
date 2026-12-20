@@ -15,11 +15,12 @@ import { getStorageService, type StorageService } from "../storage/index.js";
 import { isStorageUnavailableError, recordedStorageFailureDiagnostics } from "../storage/storage-unavailable.js";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { conflict, notFound } from "../errors.js";
-import { currentControllerBootId, currentControllerProcessStamp } from "./controller-process-identity.js";
-import { proveControllerInstance } from "./controller-instance-lease.js";
+import { currentControllerBootId, currentControllerProcessStamp, readCurrentControllerProcessStamp } from "./controller-process-identity.js";
+import { effectiveControllerLeaseRenewMs, effectiveControllerLeaseTtlMs, proveControllerInstance } from "./controller-instance-lease.js";
 import { proveOwnerGone } from "./owner-proof.js";
 import { assertSkillSnapshotPath, skillFileBytes } from "./skill-snapshot.js";
 import { deferAfterSkillVersionCacheLock, ensureSkillCacheDirectory, hasSkillVersionCacheLock, publishSkillDirectoryAtomically, SkillCacheBusy, withSkillVersionCacheLock } from "./skill-version-cache.js";
+import { recordFileManifestVerification } from "./file-manifest-cache.js";
 import { assertSkillPackageFileSize, boundedHashStream, extractSkillPackageArchive, MAX_SKILL_MANIFEST_BYTES, MAX_SKILL_PACKAGE_BYTES, packageSha256,
   skillPackageManifest, skillPackageManifestBytes, validateSkillPackageManifest, verifySkillPackageDirectory, relocateSkillPackageVerification, writeSkillPackageArchive,
   type SkillPackageManifest } from "./skill-package-files.js";
@@ -266,6 +267,10 @@ export async function withPackageIo<T>(action: (signal: AbortSignal) => Promise<
   }
 }
 export const SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES = 256 * 1024;
+export const SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
+export const SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_ARCHIVE_BYTES = 4 * 1024 * 1024;
+export const SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
+const LEGACY_RESTORE_WRITE_CONCURRENCY = 24;
 export const SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 export const SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRIES = 1024;
 
@@ -428,7 +433,12 @@ async function readBoundedObject(storage: StorageService, companyId: string, key
  * skill/source, and must be checked even when package bytes are already cached.
  * Transaction readers supply their originating DB as cacheOwner for dedicated
  * cache locks; metadata queries remain on the caller's transaction. */
-export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cacheOwner: Db = db) {
+export function skillPackageStore(
+  db: Db,
+  suppliedStorage?: StorageService,
+  cacheOwner: Db = db,
+  options: { leaseNotifyDelayMs?: number } = {},
+) {
   const storage = () => suppliedStorage ?? getStorageService();
   const scope = (companyId: string, id: string) => and(eq(snapshots.companyId, companyId), eq(snapshots.id, id));
   async function descriptor(companyId: string, id: string): Promise<Descriptor> {
@@ -622,12 +632,59 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       legacy = await acquireFiles(row, signal, database);
     }
     if (legacy) {
-      for (const file of legacy) {
-        signal.throwIfAborted();
-        const target = path.join(staging, assertSkillSnapshotPath(file.path));
-        await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-        await fs.writeFile(target, skillFileBytes(file), { flag: "wx", mode: file.executable ? 0o555 : 0o444 });
+      const expectedByPath = new Map(manifest.files.map(entry => [entry.path, entry]));
+      const stagedFiles = legacy.map(file => {
+        const normalizedPath = assertSkillSnapshotPath(file.path);
+        return { file, normalizedPath, target: path.join(staging, normalizedPath) };
+      });
+      const parentDirs = new Set<string>();
+      for (const item of stagedFiles) {
+        const dir = path.dirname(item.target);
+        if (dir !== staging) parentDirs.add(dir);
       }
+      const runPool = async <T>(items: readonly T[], work: (item: T) => Promise<void>) => {
+        if (items.length === 0) return;
+        let nextIndex = 0;
+        let hasError = false;
+        let firstError: unknown;
+        await Promise.all(Array.from({ length: Math.min(LEGACY_RESTORE_WRITE_CONCURRENCY, items.length) }, async () => {
+          while (!hasError) {
+            const index = nextIndex++;
+            if (index >= items.length) return;
+            try {
+              signal.throwIfAborted();
+              await work(items[index]!);
+            } catch (error) {
+              if (!hasError) {
+                hasError = true;
+                firstError = error;
+              }
+              return;
+            }
+          }
+        }));
+        if (hasError) throw firstError;
+      };
+      await runPool([...parentDirs], async dir => {
+        await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+      });
+      await runPool(stagedFiles, async ({ file, normalizedPath, target }) => {
+        const mode = file.executable ? 0o555 : 0o444;
+        const content = skillFileBytes(file);
+        const handle = await fs.open(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, mode);
+        let stat;
+        try {
+          await handle.chmod(mode);
+          if (content.byteLength > 0) await handle.writeFile(content, { signal });
+          stat = await handle.stat({ bigint: true });
+        } finally {
+          await handle.close();
+        }
+        const expected = expectedByPath.get(normalizedPath);
+        if (expected && content.byteLength === expected.size && packageSha256(content) === expected.sha256) {
+          recordFileManifestVerification(target, stat, expected.sha256);
+        }
+      });
     }
     if (!await verifySkillPackageDirectory(staging, manifest.files)) throw new Error("Restored skill package does not match its manifest");
   }
@@ -640,9 +697,9 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     const key = `${paths.manifest}:${receipt?.manifestSha256 ?? row.contentHash}`;
     // Repository installs consume the complete tree beneath .paperclip-repository.
     const map = version.repositorySnapshotId ? null : version.packageFileMap;
-    if (!receipt || receipt.totalBytes > SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES
-      || receipt.archiveBytes > SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES
-      || receipt.manifestBytes > SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES
+    if (!receipt || receipt.totalBytes > SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_TOTAL_BYTES
+      || receipt.archiveBytes > SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_ARCHIVE_BYTES
+      || receipt.manifestBytes > SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_MANIFEST_BYTES
       || (map && (map.length !== receipt.fileCount || map.some(file => file.path !== file.sourcePath)))
       || manifests.has(key)) return null;
     // Keep installed packages usable offline. The normal reader checks the
@@ -822,24 +879,14 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       return withActiveSkillPackage(restored.directory, async () => {
         touchSkillPackage(restored.directory);
         if (restored.created) {
-          // Run package-cache trimming after the outermost shared lock releases
-          // so the try-only exclusive removal can actually acquire the lock
-          // when no other readers are active.
-          const runTrim = () => withDedicatedDbConnection(cacheOwner, async database => {
-            const reader = skillPackageStore(database, storage(), cacheOwner);
-            await trimSkillPackageCache(
-              database,
-              companyId,
-              restored.directory,
-              (candidateId, signal) => reader.verifyDurable(companyId, candidateId, signal).catch(() => false),
-              async remove => {
-                try { await withSkillVersionCacheLock(cacheOwner, companyId, remove, true, "exclusive"); }
-                catch (error) { if (!(error instanceof SkillCacheBusy)) throw error; }
-              },
-            );
-          }, { admitWithoutWaiting: true });
-          if (!deferAfterSkillVersionCacheLock(db, companyId, runTrim)) {
-            await runTrim();
+          // Schedule package-cache trimming off the foreground startup path after
+          // the outermost shared lock releases so cold fills never stall on S3
+          // durability verification of unrelated cached packages.
+          const triggerTrim = async () => {
+            scheduleCacheTrim(companyId, restored.directory);
+          };
+          if (!deferAfterSkillVersionCacheLock(db, companyId, triggerTrim)) {
+            scheduleCacheTrim(companyId, restored.directory);
           }
         }
         return consume(restored.directory, manifest);
@@ -917,7 +964,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       const signal = cancellation ? AbortSignal.any([cancellation, AbortSignal.timeout(180_000)]) : AbortSignal.timeout(180_000);
       const token = randomUUID();
       const prefix = `${companyId}/skill-packages/${token}`;
-      const ownerProcess = currentControllerProcessStamp();
+      const ownerProcess = readCurrentControllerProcessStamp();
       const ownerHost = hostname();
       const makeUploadClaim = (legacy: boolean): SkillPackageUpload => {
         const nowMs = Date.now();
@@ -971,13 +1018,23 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
         }).where(and(scope(companyId, existing.id),
           sql`${snapshots.storage} is null`,
           reclaimGuard)).returning(descriptorColumns);
-        if (claimed) { currentControllerProcessStamp(); existing = claimed; break; }
+        if (claimed) { existing = claimed; break; }
         try { await delay(250, undefined, { signal }); }
         catch (error) { signal.throwIfAborted(); throw error; }
         const [current] = await db.select(descriptorColumns).from(snapshots).where(scope(companyId, existing.id));
         if (!current) throw notFound("Skill package was removed during preparation");
         existing = current;
       }
+      // Fast completed uploads release their temporary upload lease immediately; defer notifying the controller
+      // lease worker so routine package checks and startup syncs do not trigger idle lease renewals, while
+      // bounding the delay by the active controller lease timings so a short-TTL boot renews before fencing.
+      const leaseNotifyDelayMs = options.leaseNotifyDelayMs ?? Math.min(
+        5_000,
+        effectiveControllerLeaseRenewMs(),
+        Math.max(100, Math.floor(effectiveControllerLeaseTtlMs() / 3)),
+      );
+      const leaseNotifyTimer = setTimeout(() => { currentControllerProcessStamp(); }, leaseNotifyDelayMs);
+      leaseNotifyTimer.unref?.();
       return withPackageIo(async () => {
         const root = skillPackagePaths(companyId, existing.id).parent;
         await ensureSkillCacheDirectory(root, true);
@@ -1021,6 +1078,8 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       }, signal).catch(async error => {
         await expireFailedUpload(companyId, existing.id, token);
         throw error;
+      }).finally(() => {
+        clearTimeout(leaseNotifyTimer);
       });
     });
     // An existing durable receipt needs no promotion. Rewriting it before

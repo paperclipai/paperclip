@@ -13,7 +13,7 @@ const OWNERS: Record<keyof typeof DEVICE_STORAGE_KEYS, string[]> = {
   chunkLoadReloadAt: ["lib/chunk-load-recovery.ts"],
   chunkLoadReloadAttempts: ["lib/chunk-load-recovery.ts"],
   sharedPollPrefix: ["lib/cross-tab-poll.ts"],
-  uiRefresh: ["lib/ui-refresh.ts"],
+  legacyUi: ["lib/ui-refresh.ts"],
   theme: ["context/ThemeContext.tsx"],
   analyticsConsent: ["lib/analytics/product-analytics.ts"],
   localOperatorToken: ["lib/local-operator.ts"],

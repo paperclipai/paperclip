@@ -108,6 +108,7 @@ export function useRunnerGoalControl(
   issueId: string | null,
   agentId: string | null,
   agent?: Pick<Agent, "adapterType" | "adapterConfig"> | null,
+  enabled = true,
 ) {
   const queryClient = useQueryClient();
   const canonicalIssueId = resolveCanonicalIssueId(queryClient, issueId);
@@ -129,7 +130,7 @@ export function useRunnerGoalControl(
   const query = useQuery({
     queryKey: key,
     queryFn: () => issuesApi.getRunnerGoal(canonicalIssueId!, agentId),
-    enabled: savedIssue && Boolean(agentId) && unsupportedCapability === null,
+    enabled: enabled && savedIssue && Boolean(agentId) && unsupportedCapability === null,
     staleTime: 30_000,
     refetchOnReconnect: true,
     refetchOnWindowFocus: (state) => state.state.data?.goal != null,

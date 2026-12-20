@@ -465,14 +465,17 @@ async function readVerifiedStore(storeDirectory: string, entries: NativeAcpxDist
     }
     const distribution = join(storeDirectory, "distribution");
     let intact = true;
-    await boundedEach(entries, NATIVE_STAT_CONCURRENCY, async (entry, index) => {
-      const info = await lstat(entryPath(distribution, entry), { bigint: true });
-      if (!info.isFile() || info.nlink !== 1n || info.uid !== runnerUid() || (info.mode & 0o7777n) !== (entry.executable ? 0o500n : 0o400n)
-        || !identityMatches(info, identities[index])) intact = false;
-    });
     // The store's guard is small and fully derivable, so it is compared byte
-    // for byte on every launch rather than trusted from the record.
-    return intact && await storeGuardIntact(join(distribution, GUARD), storeModuleGuard(distribution, entries)) ? identities : "invalid";
+    // for byte on every launch in parallel with entry stat verification.
+    const [, guardIntact] = await Promise.all([
+      boundedEach(entries, NATIVE_STAT_CONCURRENCY, async (entry, index) => {
+        const info = await lstat(entryPath(distribution, entry), { bigint: true });
+        if (!info.isFile() || info.nlink !== 1n || info.uid !== runnerUid() || (info.mode & 0o7777n) !== (entry.executable ? 0o500n : 0o400n)
+          || !identityMatches(info, identities[index])) intact = false;
+      }),
+      storeGuardIntact(join(distribution, GUARD), storeModuleGuard(distribution, entries)),
+    ]);
+    return intact && guardIntact ? identities : "invalid";
   } catch {
     return "invalid";
   }

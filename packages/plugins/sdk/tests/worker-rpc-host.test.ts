@@ -17,8 +17,12 @@ import {
   isJsonRpcResponse,
   isJsonRpcNotification,
   parseMessage,
+  HOST_TO_WORKER_OPTIONAL_METHODS,
+  HOST_TO_WORKER_REQUIRED_METHODS,
+  JSONRPC_ERROR_CODES,
   PLUGIN_RPC_ERROR_CODES,
   serializeMessage,
+  type HostToWorkerMethodName,
   type JsonRpcNotification,
   type JsonRpcResponse,
   type PluginInvocationContext,
@@ -333,7 +337,7 @@ describe("worker invocation scope propagation", () => {
   });
 });
 
-describe("worker configChanged cross-tenant guard", () => {
+describe("worker RPC contract", () => {
   // Spin up a worker-rpc-host wired to in-memory streams and expose a
   // request/response `callWorker` plus `initialize`/`stop` helpers.
   function makeWorker(plugin: ReturnType<typeof definePlugin>) {
@@ -341,6 +345,7 @@ describe("worker configChanged cross-tenant guard", () => {
     const workerToHost = new PassThrough();
     const hostReadline = createInterface({ input: workerToHost });
     const pending = new Map<string, (response: JsonRpcResponse) => void>();
+    const notifications: JsonRpcNotification[] = [];
     let nextRequestId = 1;
 
     const worker = startWorkerRpcHost({
@@ -371,6 +376,7 @@ describe("worker configChanged cross-tenant guard", () => {
 
     hostReadline.on("line", (line) => {
       const message = parseMessage(line);
+      if (isJsonRpcNotification(message)) notifications.push(message);
       if (!isJsonRpcResponse(message)) return;
       pending.get(String(message.id))?.(message);
       pending.delete(String(message.id));
@@ -401,8 +407,68 @@ describe("worker configChanged cross-tenant guard", () => {
       workerToHost.destroy();
     }
 
-    return { callWorker, initialize, stop };
+    return { callWorker, initialize, stop, notifications };
   }
+
+  it("distinguishes supported calls, absent hooks and unknown methods across the worker API", async () => {
+    const worker = makeWorker(definePlugin({
+      async setup(ctx) {
+        ctx.jobs.register("sample", async () => {});
+        ctx.data.register("sample", async (params) => params);
+        ctx.actions.register("sample", async (_, context) => context.companyId);
+        ctx.tools.register("sample", { displayName: "Sample", description: "Test", parametersSchema: {} },
+          async (input, run) => {
+            ctx.streams.open("updates", run.companyId);
+            ctx.streams.emit("updates", input);
+            ctx.streams.close("updates");
+            return { content: "done" };
+          });
+      },
+    }));
+    const { callWorker } = worker;
+    try {
+      expect([...HOST_TO_WORKER_REQUIRED_METHODS].sort()).toEqual(["health", "initialize", "shutdown"]);
+      expect(new Set(HOST_TO_WORKER_OPTIONAL_METHODS).size).toBe(HOST_TO_WORKER_OPTIONAL_METHODS.length);
+      await expect(worker.initialize()).resolves.toMatchObject({ ok: true, supportedMethods: [] });
+      await expect(callWorker("health", {})).resolves.toEqual({ status: "ok" });
+
+      // The SDK itself handles these calls even without optional definition hooks.
+      const hold = { ownerId: "host", expiresAt: Date.now() + 60_000 };
+      const request = { key: "sample", params: { companyId: "untrusted" }, companyId: "company" };
+      const runContext = { agentId: "agent", runId: "run", companyId: "company", projectId: "" };
+      const event = { eventId: "event", eventType: "issue.created", companyId: "company", occurredAt: new Date().toISOString(), payload: {} };
+      const job = { jobKey: "sample", runId: "run", trigger: "manual", scheduledAt: event.occurredAt };
+      const actorContext = { type: "user", userId: "user", agentId: null, runId: null, companyId: "company" };
+      const defaults = new Map<HostToWorkerMethodName, [unknown, unknown]>([
+        ["prepareIdleSleep", [hold, { ...hold, backgroundWork: "present" }]],
+        ["releaseIdleSleep", [{ ownerId: hold.ownerId }, null]],
+        ["configChanged", [{ config: {} }, null]],
+        ["onEvent", [{ event }, null]],
+        ["runJob", [{ job }, null]],
+        ["getData", [request, { companyId: "company" }]],
+        ["performAction", [{ ...request, actorContext }, "company"]],
+        ["executeTool", [{ toolName: "sample", parameters: { value: 1 }, runContext }, { content: "done" }]],
+      ]);
+      for (const method of HOST_TO_WORKER_OPTIONAL_METHODS) {
+        const example = defaults.get(method);
+        if (example) {
+          await expect(callWorker(method, example[0]), method).resolves.toEqual(example[1]);
+        } else {
+          await expect(callWorker(method, {}), method).rejects.toMatchObject({ code: PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED });
+        }
+      }
+      const stream = { channel: "updates", companyId: "company" };
+      expect(worker.notifications.filter(({ method }) => method.startsWith("streams."))).toMatchObject([
+        { method: "streams.open", params: stream },
+        { method: "streams.emit", params: { ...stream, event: { value: 1 } } },
+        { method: "streams.close", params: stream },
+      ]);
+      await expect(callWorker("unknown", {})).rejects.toMatchObject({ code: JSONRPC_ERROR_CODES.METHOD_NOT_FOUND });
+      await expect(callWorker("shutdown", {})).resolves.toBeNull();
+    } finally {
+      worker.stop();
+    }
+  });
 
   it.each([false, true])("advertises a fixed login credential read only with an explicit hook: %s", async supported => {
     const params = { driverKey: "computer", companyId: "company", environmentId: "environment", providerLeaseId: "login", loginCommandKey: "codex" as const };

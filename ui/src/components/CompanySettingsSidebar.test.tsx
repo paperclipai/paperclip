@@ -48,7 +48,7 @@ vi.mock("@/api/plugins", () => ({
   },
 }));
 
-describe("CompanySettingsSidebar joins-scoped badge query", () => {
+describe("CompanySettingsSidebar", () => {
   let container: HTMLDivElement;
   let root: Root | null = null;
 
@@ -66,6 +66,27 @@ describe("CompanySettingsSidebar joins-scoped badge query", () => {
       root = null;
     }
     container.remove();
+  });
+
+  it.each([
+    ["Back to app", CompanySettingsSidebar],
+    ["Acme", ProductionCompanySettingsSidebar],
+  ] as const)("links %s to the current company's chat", async (label, SidebarComponent) => {
+    vi.spyOn(api, "get").mockResolvedValue({ joinRequests: 0 });
+    const client = new QueryClient();
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/company/settings/instance/experimental"]}>
+            <SidebarComponent />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    const back = Array.from(container.querySelectorAll("a")).find(link => link.textContent?.trim() === label);
+    expect(back?.getAttribute("href")).toBe("/ACME/chats");
   });
 
   it.each([

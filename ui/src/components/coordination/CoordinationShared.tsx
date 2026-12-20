@@ -32,7 +32,7 @@ import { agentsApi } from "@/api/agents";
 import { describeError } from "@/api/errors";
 import { issuesApi } from "@/api/issues";
 import { MarkdownBody } from "@/components/MarkdownBody";
-import { MarkdownEditor, type MentionOption } from "@/components/MarkdownEditor";
+import { LazyMarkdownEditor as MarkdownEditor, type MentionOption } from "@/components/LazyMarkdownEditor";
 import { usePrimaryAgentPresentation } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { StatusGlyph } from "@/components/StatusGlyph";
 import { Button } from "@/components/ui/button";

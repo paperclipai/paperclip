@@ -88,4 +88,11 @@ describe("Claude model defaults", () => {
     expect(resolveClaudeModel(undefined, env)).toBe("");
     expect(resolveClaudeModel("provider-model", env)).toBe("provider-model");
   });
+
+  it("exposes the 1M context variant for Claude Sonnet 5.5 in the static catalog", () => {
+    expect(models).toContainEqual({
+      id: "claude-sonnet-5-5[1m]",
+      label: "Claude Sonnet 5.5 (1M context)",
+    });
+  });
 });

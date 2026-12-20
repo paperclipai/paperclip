@@ -36,6 +36,17 @@ export const SCRIPT_DENIED_TOOLS: ReadonlySet<string> = new Set([
   "block_task",
 ]);
 
+const SCRIPT_TOOL_NAME = /^[A-Za-z0-9_.-]{1,256}$/;
+
+export function scriptDefinitionWithTools(tools: readonly Record<string, unknown>[]) {
+  const names = tools.map(tool => String(tool.name))
+    .filter(name => SCRIPT_TOOL_NAME.test(name) && !isScriptDeniedTool(name));
+  return {
+    ...RUN_PAPERCLIP_SCRIPT_DEFINITION,
+    description: RUN_PAPERCLIP_SCRIPT_DEFINITION.description + ` Script tools at launch: ${names.join(", ")}.`,
+  };
+}
+
 export const runPaperclipScriptSchema = z
   .object({
     code: z.string().min(1).max(65_536),
@@ -57,7 +68,7 @@ export const RUN_PAPERCLIP_SCRIPT_DEFINITION = {
   name: RUN_PAPERCLIP_SCRIPT,
   description:
     "Execute an async JavaScript function body in an isolated Node sandbox with `paperclip`, `args`, and `console` in scope to orchestrate multiple Paperclip or assigned app tools in one turn without inflating context. "
-    + "Call `paperclip.tools()` to inspect callable tools, or `await paperclip.<toolName>(input)` / `await paperclip.call(toolName, input)` to invoke them. "
+    + "If unsure, first run `return paperclip.tools()` to check current names and read-only flags. Use `await paperclip.<toolName>(input)` / `await paperclip.call(toolName, input)` to invoke them. "
     + "Set `readOnly: true` for read-only aggregation (automatically enforced outside standard mode); pass `idempotencyKey` for write scripts so retries replay safely. "
     + "Return a compact JSON-serializable summary.",
   inputSchema: {
@@ -694,6 +705,10 @@ export async function executePaperclipScript(
         } catch (error) {
           if (terminating || abortController.signal.aborted) return;
           const info = extractScriptErrorInfo(error);
+          if (info.code === "paperclip_runner_tool_not_advertised" && info.message === info.code) {
+            const label = SCRIPT_TOOL_NAME.test(tool) ? `Tool "${tool}"` : "This tool";
+            info.message = `${info.code}: ${label} is unavailable. Run \`return paperclip.tools()\` to find a current tool name.`;
+          }
           writeFrame({ type: "response", id, ok: false, error: info });
         } finally {
           release?.();

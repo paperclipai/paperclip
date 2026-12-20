@@ -81,6 +81,8 @@ export const DELIVERY_QUEUES = {
   decisionContinuation: "decision-continuation",
 
   decisionArchiveDelivery: "decision-archive-delivery",
+  decisionPrioritization: "decision-prioritization",
+  decisionProfileDistillation: "decision-profile-distillation",
   toolConnectionHealth: "tool-connection-health",
   toolConnectionContentDeletion: "tool-connection-content-deletion",
   googlePendingRevocation: "google-pending-revocation",

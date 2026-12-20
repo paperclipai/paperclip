@@ -3,7 +3,7 @@ import { agents } from "./agents.js";
 
 export type DurableAgentFileEntry = { path: string } & (
   | { kind: "dir" }
-  | { kind: "file"; mode: number; size: number; sha256: string; objectKey: string | null }
+  | { kind: "file"; mode: number; size: number; sha256: string; objectKey: string | null; binary?: boolean }
 );
 
 /** Current managed files. The filesystem is a projection once this row exists. */

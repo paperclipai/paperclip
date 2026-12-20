@@ -182,3 +182,73 @@ export function commentsToTaskChatItems(
   }
   return items;
 }
+
+function continuationAt(item: TaskChatItem | undefined) {
+  const turn = item?.kind === "turn" && item.standaloneHeader ? item : undefined;
+  const reply = item?.kind === "message" ? item : turn?.finalResponse;
+  if (!reply || reply.author !== "agent" || reply.origin === "fast_response" ||
+      reply.chatMessage || reply.optimistic || reply.interstitial || !reply.text.trim() ||
+      turn?.summary.failed || reply.attachedTurn?.summary.failed) return;
+  return {
+    reply, turn,
+    runId: reply.sourceRunId ?? turn?.sourceRunId,
+    authorId: reply.agent?.id ?? turn?.agent?.id,
+  };
+}
+
+export function groupFastReplies(
+  items: TaskChatItem[],
+  comments: ReadonlyMap<string, IssueChatComment>,
+  { tailRunId, tailAgentId, initialRunId }: {
+    tailRunId?: string | null;
+    tailAgentId?: string | null;
+    initialRunId?: string;
+  } = {},
+) {
+  let grouped: TaskChatItem[] | undefined;
+  let tailOpening: string | undefined;
+  for (let i = 0; i < items.length; i++) {
+    const receipt = items[i];
+    if (receipt.kind !== "message" || receipt.origin !== "fast_response" || !receipt.text.trim()) continue;
+    const agentId = receipt.agent?.id;
+    if (!agentId || receipt.author !== "agent") continue;
+    const next = items[i + 1];
+    let current = continuationAt(next);
+    const runId = next ? current?.runId : tailRunId;
+    const authorId = next ? current?.authorId : tailAgentId;
+    if (!runId || authorId !== agentId) continue;
+
+    const sourceId = comments.get(receipt.id)?.fastResponseSourceCommentId;
+    const previous = items[i - 1];
+    if (sourceId === null) {
+      if (runId !== initialRunId || (i !== 0 && !(i === 1 && previous.kind === "brief"))) continue;
+    } else if (
+      !sourceId || previous?.kind !== "message" || previous.author !== "human" ||
+      previous.id !== sourceId || comments.get(sourceId)?.consumedByRunId !== runId
+    ) continue;
+
+    grouped ??= items.slice();
+    grouped[i] = { ...receipt, hasContinuation: true };
+    const opening = [receipt.text];
+    if (!current) tailOpening = receipt.text;
+    while (current) {
+      const { reply, turn } = current;
+      const following = continuationAt(items[i + 2]);
+      const more = following?.runId === runId && following.authorId === agentId;
+      const continuation = {
+        ...reply,
+        fastReplyText: more ? receipt.text : opening.join("\n\n"),
+        ...(more ? { hasContinuation: true } : {}),
+      };
+      grouped[++i] = turn ? { ...turn, finalResponse: continuation } : continuation;
+      if (!more) break;
+      opening.push(reply.text);
+      current = following;
+    }
+  }
+  return { items: grouped ?? items, tailOpening };
+}
+
+export function replyCopyText(item: TaskChatMessageItem) {
+  return item.fastReplyText ? `${item.fastReplyText}\n\n${item.text}` : item.text;
+}

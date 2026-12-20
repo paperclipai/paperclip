@@ -3,6 +3,8 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agentConfigRevisions,
+  agents,
+  chatEndpoints,
   companySecrets,
   companySkills,
   connectionGrantDelegations,
@@ -11,8 +13,11 @@ import {
   projects,
   toolApplications,
   toolCatalogEntries,
+  toolConnectionInstalls,
   toolConnections,
+  toolMcpGateways,
   toolMcpSkills,
+  toolPolicies,
   toolProfileBindings,
   toolProfileEntries,
   toolProfiles,
@@ -73,7 +78,7 @@ describeEmbedded("WarmTurnPrepareCache watermark fast-path and query plan", () =
       })),
     ).returning();
 
-    await db.insert(toolCatalogEntries).values(
+    const catalogRows = await db.insert(toolCatalogEntries).values(
       Array.from({ length: 1200 }, (_, i) => ({
         companyId: f.companyId,
         applicationId: appRows[i % appRows.length]!.id,
@@ -84,6 +89,53 @@ describeEmbedded("WarmTurnPrepareCache watermark fast-path and query plan", () =
         description: "Tool description ".repeat(20),
         versionHash: `vh-${i}`,
         status: "active" as const,
+      })),
+    ).returning();
+
+    const otherAgents = await db.insert(agents).values(
+      Array.from({ length: 10 }, (_, i) => ({
+        companyId: f.companyId,
+        name: `Other Bot ${i}`,
+        adapterType: "paperclip_runner" as const,
+        status: "idle" as const,
+        adapterConfig: { provider: "codex" },
+        runtimeConfig: {},
+      })),
+    ).returning();
+
+    const channelConnRows = await db.insert(toolConnections).values(
+      Array.from({ length: 40 }, (_, i) => ({
+        companyId: f.companyId,
+        applicationId: appRows[i % appRows.length]!.id,
+        name: `Channel Conn ${i}`,
+        uid: `ch-conn-${i}-${randomUUID().slice(0, 8)}`,
+        connectionPurpose: "channel" as const,
+        transport: "chat_sdk" as const,
+        status: "active" as const,
+        healthStatus: "healthy" as const,
+        enabled: true,
+        config: { provider: "discord", idx: i },
+        transportConfig: { provider: "discord", idx: i },
+      })),
+    ).returning();
+
+    await db.insert(chatEndpoints).values(
+      channelConnRows.map((c, i) => ({
+        companyId: f.companyId,
+        connectionId: c.id,
+        provider: "discord" as const,
+        publicId: `ep-${i}-${randomUUID().slice(0, 8)}`,
+        status: "active" as const,
+        assignedAgentId: otherAgents[i % otherAgents.length]!.id,
+      })),
+    );
+
+    await db.insert(toolConnectionInstalls).values(
+      connRows.slice(0, 50).map((c, i) => ({
+        companyId: f.companyId,
+        connectionId: c.id,
+        targetType: "agent" as const,
+        targetId: otherAgents[i % otherAgents.length]!.id,
       })),
     );
 
@@ -110,9 +162,10 @@ describeEmbedded("WarmTurnPrepareCache watermark fast-path and query plan", () =
       Array.from({ length: 1500 }, (_, i) => ({
         companyId: f.companyId,
         profileId: profileRows[i % profileRows.length]!.id,
-        selectorType: "connection" as const,
-        applicationId: appRows[i % appRows.length]!.id,
-        connectionId: connRows[i % connRows.length]!.id,
+        selectorType: (i % 2 === 0 ? "connection" : "catalog_entry") as "connection" | "catalog_entry",
+        applicationId: i % 2 === 0 ? appRows[i % appRows.length]!.id : null,
+        connectionId: i % 2 === 0 ? connRows[i % connRows.length]!.id : null,
+        catalogEntryId: i % 2 === 1 ? catalogRows[i % catalogRows.length]!.id : null,
         effect: "include" as const,
       })),
     );
@@ -221,6 +274,54 @@ describeEmbedded("WarmTurnPrepareCache watermark fast-path and query plan", () =
       })),
     );
 
+    const nativeProfileRows = await db.insert(toolProfiles).values(
+      Array.from({ length: 200 }, (_, i) => ({
+        companyId: f.companyId,
+        name: `Native Snapshot ${i}`,
+        profileKey: `native:${f.agentId}:digest-${i}`,
+        metadata: { source: "paperclip_runner", snapshotIndex: i },
+        status: "active" as const,
+      })),
+    ).returning();
+
+    const nativeGatewayRows = await db.insert(toolMcpGateways).values(
+      nativeProfileRows.map((profile, i) => ({
+        companyId: f.companyId,
+        name: `Native Gateway ${i}`,
+        slug: `native-gw-${i}-${randomUUID().slice(0, 6)}`,
+        profileId: profile.id,
+        agentId: i % 2 === 0 ? f.agentId : otherAgents[i % otherAgents.length]!.id,
+        status: "active" as const,
+      })),
+    ).returning();
+
+    await db.insert(toolProfileBindings).values(
+      nativeGatewayRows.map((gw, i) => ({
+        companyId: f.companyId,
+        profileId: nativeProfileRows[i]!.id,
+        targetType: "gateway" as const,
+        targetId: gw.id,
+      })),
+    );
+
+    await db.insert(toolPolicies).values(
+      Array.from({ length: 100 }, (_, i) => ({
+        companyId: f.companyId,
+        name: `perf-trust-policy-${i}-${randomUUID().slice(0, 6)}`,
+        policyType: "trust_rule" as const,
+        priority: i,
+        enabled: true,
+        selectors: { connectionId: connRows[i % connRows.length]!.id },
+        config: {
+          trustRule: {
+            action: "allow",
+            hitCount: i + 1,
+            lastHitAt: "2026-12-19T12:00:00Z",
+          },
+        },
+      })),
+    );
+
     await db.execute(sql`ANALYZE`);
 
     const cold = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
@@ -255,18 +356,67 @@ describeEmbedded("WarmTurnPrepareCache watermark fast-path and query plan", () =
     expect(warmQueryCount).toBe(1);
     expect(capturedWarmQuery).toBeTruthy();
 
-    const explainRows = await db.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) ${capturedWarmQuery as never}`);
-    const planLines = (Array.isArray(explainRows) ? explainRows : (explainRows as { rows?: Array<Record<string, string>> }).rows ?? [])
-      .map((row) => Object.values(row)[0])
-      .filter((line): line is string => typeof line === "string");
-    const jsonbLines = planLines.filter((line) => line.includes("jsonb_array_elements"));
-    for (const line of jsonbLines) {
-      expect(line).toContain("(never executed)");
+    const explainRows = await db.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${capturedWarmQuery as never}`);
+    const firstExplainRow = (Array.isArray(explainRows) ? explainRows : (explainRows as { rows?: Array<Record<string, unknown>> }).rows ?? [])[0];
+    const rawPlan = firstExplainRow ? Object.values(firstExplainRow)[0] : null;
+    type ExplainPlanNode = {
+      "Node Type"?: string;
+      "Relation Name"?: string;
+      "Subplan Name"?: string;
+      "Function Name"?: string;
+      "Actual Loops"?: number;
+      "Total Cost"?: number;
+      Plans?: ExplainPlanNode[];
+    };
+    const parsedPlan = (typeof rawPlan === "string" ? JSON.parse(rawPlan) : rawPlan) as Array<{
+      Plan?: ExplainPlanNode;
+      "Planning Time"?: number;
+      "Execution Time"?: number;
+    }>;
+    const collectPlanNodes = (root: ExplainPlanNode): ExplainPlanNode[] => {
+      const nodes: ExplainPlanNode[] = [];
+      const stack: ExplainPlanNode[] = [root];
+      while (stack.length > 0) {
+        const current = stack.pop()!;
+        nodes.push(current);
+        if (Array.isArray(current.Plans)) {
+          for (const child of current.Plans) {
+            stack.push(child);
+          }
+        }
+      }
+      return nodes;
+    };
+    const rootEntry = parsedPlan?.[0];
+    expect(rootEntry?.Plan).toBeDefined();
+    const allNodes = collectPlanNodes(rootEntry!.Plan!);
+    const jsonbNodes = allNodes.filter((node) => node["Function Name"] === "jsonb_array_elements");
+    expect(jsonbNodes.length).toBeGreaterThan(0);
+    expect(jsonbNodes.length).toBeLessThanOrEqual(12);
+    for (const node of jsonbNodes) {
+      expect(node["Actual Loops"] ?? 0).toBe(0);
     }
-    const profileBindingScans = planLines.filter((line) => line.includes("on tool_profile_bindings"));
+    const profileBindingScans = allNodes.filter((node) => node["Relation Name"] === "tool_profile_bindings");
     expect(profileBindingScans.length).toBe(1);
-    const executionLine = planLines.find((line) => line.startsWith("Execution Time:")) ?? "";
-    console.log(`[warm-cache-validate-bench] warmWallMs=${warmMs.toFixed(2)} ${executionLine}`);
+    const profileEntryScans = allNodes.filter((node) => node["Relation Name"] === "tool_profile_entries");
+    expect(profileEntryScans.length).toBe(1);
+    const chatEndpointScans = allNodes.filter((node) => node["Relation Name"] === "chat_endpoints");
+    expect(chatEndpointScans.length).toBe(1);
+    const installScans = allNodes.filter((node) => node["Relation Name"] === "tool_connection_installs");
+    expect(installScans.length).toBe(1);
+    const executedPolicyScans = allNodes.filter((node) => node["Relation Name"] === "tool_policies" && (node["Actual Loops"] ?? 0) > 0);
+    expect(executedPolicyScans.length).toBe(1);
+    const executedConnectionScans = allNodes.filter((node) => node["Relation Name"] === "tool_connections" && (node["Actual Loops"] ?? 0) > 0);
+    expect(executedConnectionScans.length).toBe(1);
+    const wmRoot = allNodes.find((node) => node["Subplan Name"] === "CTE relevant_tool_connections");
+    expect(wmRoot).toBeDefined();
+    const wmNodes = collectPlanNodes(wmRoot!);
+    expect(wmNodes.length).toBeGreaterThan(1);
+    expect(wmNodes.some((node) => node["Node Type"] === "Nested Loop")).toBe(false);
+    expect(wmRoot!["Total Cost"] ?? Number.POSITIVE_INFINITY).toBeLessThan(200);
+    console.log(
+      `[warm-cache-validate-bench] warmWallMs=${warmMs.toFixed(2)} planningMs=${rootEntry?.["Planning Time"] ?? -1} executionMs=${rootEntry?.["Execution Time"] ?? -1} wmCost=${wmRoot?.["Total Cost"] ?? -1} jsonbNodes=${jsonbNodes.length}`,
+    );
   }, 60_000);
 
   it("detects raw updates without updated_at changes via xmin/ctid watermarks and self-heals watermarks after harmless OAuth refresh", async () => {

@@ -1,5 +1,6 @@
 import { useEffect, useMemo } from "react";
 import { useQueries, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 
 const ISSUE_ID_BATCH_SIZE = 100;
 
@@ -47,9 +48,10 @@ export function seedIssueIdBatch<T>(
   updatedAt: number,
 ) {
   if (!ids.length || ids.length > ISSUE_ID_BATCH_SIZE) return false;
-  if (client.getQueryData<string[][]>([...key, "batch-ids"])?.length) return false;
+  const batchIdsKey = [...key, "batch-ids"];
+  if (client.getQueryData<string[][]>(batchIdsKey)?.length && !isRestoredSavedRead(client, batchIdsKey)) return false;
   const batch = [...ids];
-  client.setQueryData<string[][]>([...key, "batch-ids"], [batch]);
+  client.setQueryData<string[][]>(batchIdsKey, [batch], { updatedAt });
   client.setQueryData([...key, "batch", batch], data, { updatedAt });
   return true;
 }

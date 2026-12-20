@@ -3,6 +3,7 @@ import { useContext, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { queryKeys } from "@/lib/queryKeys";
 import { chatEndpointsApi } from "@/api/chatEndpoints";
+import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 import { Button } from "@/components/ui/button";
 import { VoiceCallContext } from "./VoiceCallContext";
 import { NativeVoiceConversation } from "./NativeVoiceConversation";
@@ -11,10 +12,11 @@ export function TaskVoiceLauncher({ companyId, issueId, agentId, boundEndpointId
   const launcher = useRef<HTMLButtonElement>(null), restoreFocus = useRef(false);
   const host = useContext(VoiceCallContext), previouslyActive = useRef(false);
   const [open, setOpen] = useState(false), [selected, setSelected] = useState("");
+  const chatChromeReady = useChatInitialLoadSettled();
   const connections = useQuery({
     queryKey: queryKeys.chatEndpoints.list(companyId),
     queryFn: () => chatEndpointsApi.list(companyId),
-    enabled: Boolean(agentId || boundEndpointId),
+    enabled: Boolean(agentId || boundEndpointId) && chatChromeReady,
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });

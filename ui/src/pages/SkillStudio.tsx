@@ -113,7 +113,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { FileTree, buildFileTree, type FileTreeNode } from "@/components/FileTree";
-import { MarkdownEditor } from "@/components/MarkdownEditor";
+import { LazyMarkdownEditor as MarkdownEditor } from "@/components/LazyMarkdownEditor";
 import { FrontmatterPanel } from "@/components/FrontmatterPanel";
 import { joinFrontmatterBlock, splitFrontmatterBlock } from "@paperclipai/shared";
 import { MarkdownBody } from "@/components/MarkdownBody";

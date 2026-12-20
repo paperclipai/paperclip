@@ -44,8 +44,13 @@ async function assembleDatabaseSummariesInTx(
 ): Promise<RecordDatabase[]> {
   if (dbRows.length === 0) return [];
 
+  const targetDbById = new Map(opts?.preloadedTargetDbById);
+  for (const dbRow of dbRows) {
+    targetDbById.set(dbRow.id, { path: dbRow.path, name: dbRow.name });
+  }
+
   const enrichedCols = await enrichColumnRows(tx, companyId, activeColRows, {
-    targetDbById: opts?.preloadedTargetDbById,
+    targetDbById,
     columnKeyById: opts?.preloadedColumnKeyById,
   });
 

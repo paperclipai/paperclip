@@ -80,7 +80,8 @@ export function createAgentAvatarPool(
     typeof concurrencyOrOptions === "number"
       ? { concurrency: concurrencyOrOptions }
       : concurrencyOrOptions;
-  const concurrency = options.concurrency ?? DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY;
+  const concurrency = Math.max(1, Math.floor(options.concurrency ?? DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY));
+  const lowConcurrencyCap = Math.max(1, concurrency - 1);
   const maxQueue = options.maxQueue ?? 64;
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS;
   const highQueue: Job[] = [];
@@ -129,7 +130,11 @@ export function createAgentAvatarPool(
     return spawned;
   }
   function drain() {
-    while (!closed && active < concurrency && (highQueue.length > 0 || (activeHigh === 0 && lowQueue.length > 0))) {
+    while (
+      !closed
+      && active < concurrency
+      && (highQueue.length > 0 || (activeHigh === 0 && active < lowConcurrencyCap && lowQueue.length > 0))
+    ) {
       const job = highQueue.shift() ?? lowQueue.shift()!;
       let worker: Worker;
       try { worker = idle.pop() ?? spawn(); }
@@ -210,6 +215,7 @@ export function createAgentAvatarPool(
     prewarm,
     close,
     dispose: close,
+    get concurrency() { return concurrency; },
     get workerCount() { return workers.size; },
     get idleCount() { return idle.length; },
   };

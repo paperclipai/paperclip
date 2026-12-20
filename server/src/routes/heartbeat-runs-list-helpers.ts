@@ -4,9 +4,11 @@ import type { Db } from "@paperclipai/db";
 import {
   HEARTBEAT_RUN_LIST_DEFAULT_LIMIT,
   HEARTBEAT_RUN_LIST_MAX_LIMIT,
+  isUuidLike,
   latestFailedRunsByAgent,
 } from "@paperclipai/shared";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
+import { badRequest } from "../errors.js";
 import {
   issueReadSqlCondition,
   type authorizationService,
@@ -55,6 +57,21 @@ type HeartbeatRunListRedactions = {
   redactForRuns: ReturnType<typeof createRunSecretRedactionRegistry>["redactForRuns"];
 };
 
+/**
+ * The optional `agentId` filter is compared with a PostgreSQL uuid column, so
+ * a malformed value (for example a truncated ID such as `f48ef3e2-`) made the
+ * query fail with a 500. Reject anything that is not exactly one UUID as a
+ * client error instead. isUuidLike accepts surrounding whitespace, but
+ * PostgreSQL UUID inputs do not.
+ */
+function readAgentIdFilter(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || value !== value.trim() || !isUuidLike(value)) {
+    throw badRequest("Agent ID filter must be an agent UUID");
+  }
+  return value;
+}
+
 export async function handleListCompanyHeartbeatRuns(
   deps: {
     db: Db;
@@ -67,6 +84,7 @@ export async function handleListCompanyHeartbeatRuns(
   res: Response,
   companyId: string,
 ): Promise<void> {
+  const agentId = readAgentIdFilter(req.query.agentId);
   const canInlineBoardReadDecision = Boolean(
     deps.access.decideReads
     && typeof (deps.db as { select?: unknown })?.select === "function"
@@ -89,7 +107,6 @@ export async function handleListCompanyHeartbeatRuns(
   const boardReadCondition =
     boardReadConditionResult.status === "fulfilled" ? boardReadConditionResult.value : undefined;
 
-  const agentId = req.query.agentId as string | undefined;
   const limitParam = req.query.limit as string | undefined;
   const limit = limitParam
     ? Math.max(1, Math.min(HEARTBEAT_RUN_LIST_MAX_LIMIT, parseInt(limitParam, 10) || HEARTBEAT_RUN_LIST_DEFAULT_LIMIT))

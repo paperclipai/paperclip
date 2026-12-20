@@ -3,10 +3,15 @@
 import { QueryClient } from "@tanstack/react-query";
 import type { Issue, IssueRecentComments } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { EARLY_CHAT_BOOTSTRAP_GLOBAL } from "./issue-detail-preload-events";
 import {
+  EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL,
+  EARLY_CHAT_BOOTSTRAP_GLOBAL,
+} from "./issue-detail-preload-events";
+import {
+  adoptHardLoadChatBootstrap,
   CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS,
   CHAT_BOOTSTRAP_SHARE_DEADLINE_MS,
+  getAdoptedEarlyAgentChatBootstrap,
   issueChatBootstrapEntryCountForTest,
   loadIssueChatBootstraps,
   readFromIssueChatBootstrap,
@@ -14,6 +19,7 @@ import {
   resolveCanonicalIssueId,
   startIssueChatBootstrap,
   type ChatBootstrapItem,
+  type EarlyAgentChatBootstrapPayload,
 } from "./issue-chat-bootstrap";
 import { queryKeys } from "./queryKeys";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "./issueChatBootstrapCache";
@@ -61,6 +67,7 @@ afterEach(() => {
   client.clear();
   vi.useRealTimers();
   delete (window as unknown as Record<string, unknown>)[EARLY_CHAT_BOOTSTRAP_GLOBAL];
+  delete (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL];
 });
 
 describe("loadIssueChatBootstraps", () => {
@@ -788,5 +795,113 @@ describe("readFromIssueChatBootstrap in-flight fallback coalescing", () => {
     // Removing the last owner evicts the alias even though auth.session is still in cache.
     client.removeQueries({ queryKey: queryKeys.agentChats.list("company-1", "user-1"), exact: true });
     expect(resolveCanonicalIssueId(client, identifier)).toBe(identifier);
+  });
+});
+
+describe("early agent chat bootstrap adoption", () => {
+  function makeEarlyPayload(overrides: Partial<EarlyAgentChatBootstrapPayload> = {}): EarlyAgentChatBootstrapPayload {
+    const boot = item("ABC-55");
+    const chatIssue = {
+      ...boot.issue,
+      companyId: "company-1",
+      conversationAgentId: "agent-codie",
+      conversationUserId: "user-1",
+    } as Issue;
+    return {
+      companyId: "company-1",
+      userId: "user-1",
+      agentRef: "codie",
+      agent: { id: "agent-codie", companyId: "company-1", name: "Codie", urlKey: "codie" } as never,
+      chat: chatIssue,
+      bootstrap: { ...boot, ref: chatIssue.id, issue: chatIssue },
+      ...overrides,
+    };
+  }
+
+  it("adopts early agent chat bootstrap at app start, seeds chat & bootstrap caches, and suppresses duplicate chat-bootstrap fetches", async () => {
+    const payload = makeEarlyPayload();
+    (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL] = {
+      prefix: "PAP",
+      agentRef: "codie",
+      startedAt: Date.now(),
+      promise: Promise.resolve(payload),
+    };
+
+    adoptHardLoadChatBootstrap(client);
+    expect((window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL]).toBeUndefined();
+
+    const handle = getAdoptedEarlyAgentChatBootstrap(client, "pap", "codie");
+    expect(handle).not.toBeNull();
+    await expect(handle!.promise).resolves.toEqual(payload);
+
+    // Chat detail and issue chat-bootstrap caches are seeded.
+    expect(client.getQueryData(queryKeys.agentChats.detail("company-1", "user-1", "agent-codie"))).toEqual(payload.chat);
+    expect(client.getQueryData([...queryKeys.issues.detail(payload.chat!.id), "core"])).toMatchObject({ id: payload.chat!.id });
+    expect(client.getQueryData(queryKeys.issues.liveRuns(payload.chat!.id))).toEqual([]);
+
+    // Subsequent startIssueChatBootstrap reuses it with 0 network calls.
+    await startIssueChatBootstrap(client, "company-1", payload.chat!.id, [payload.chat!.id, payload.chat!.identifier]);
+    expect(chatBootstrap).not.toHaveBeenCalled();
+
+    // A cold/unseeded read for the tracked issue shares the recently settled bootstrap with 0 fallback calls.
+    const fallback = vi.fn().mockResolvedValue([{ id: "fallback" }]);
+    const customSlice = await readFromIssueChatBootstrap(
+      client,
+      ["issues", "custom-early-slice", payload.chat!.id],
+      payload.chat!.id,
+      (b) => b.liveRuns,
+      fallback,
+    );
+    expect(customSlice).toEqual([]);
+    expect(fallback).not.toHaveBeenCalled();
+  });
+
+  it("rejects early agent chat bootstrap when session belongs to another user or has no user", async () => {
+    const payload = makeEarlyPayload({ userId: "user-1" });
+    client.setQueryData(queryKeys.auth.session, { user: { id: "user-other" } });
+    (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL] = {
+      prefix: "PAP",
+      agentRef: "codie",
+      startedAt: Date.now(),
+      promise: Promise.resolve(payload),
+    };
+
+    adoptHardLoadChatBootstrap(client);
+    const handle = getAdoptedEarlyAgentChatBootstrap(client, "PAP", "codie");
+    if (handle) {
+      await expect(handle.promise).resolves.toBeNull();
+    }
+    expect(client.getQueryData(queryKeys.agentChats.detail("company-1", "user-1", "agent-codie"))).toBeUndefined();
+    expect(getAdoptedEarlyAgentChatBootstrap(client, "PAP", "codie")).toBeNull();
+
+    // Anonymous session (null) also revokes early bootstrap.
+    resetIssueChatBootstrapsForTest();
+    client.setQueryData(queryKeys.auth.session, null);
+    (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL] = {
+      prefix: "PAP",
+      agentRef: "codie",
+      startedAt: Date.now(),
+      promise: Promise.resolve(payload),
+    };
+    adoptHardLoadChatBootstrap(client);
+    expect(getAdoptedEarlyAgentChatBootstrap(client, "PAP", "codie")).toBeNull();
+  });
+
+  it("ignores stale or non-matching prefix/agentRef early agent chat bootstraps", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const payload = makeEarlyPayload();
+    (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL] = {
+      prefix: "PAP",
+      agentRef: "codie",
+      startedAt: Date.now(),
+      promise: Promise.resolve(payload),
+    };
+
+    expect(getAdoptedEarlyAgentChatBootstrap(client, "OTHER", "codie")).toBeNull();
+    expect(getAdoptedEarlyAgentChatBootstrap(client, "PAP", "other-agent")).toBeNull();
+    expect(getAdoptedEarlyAgentChatBootstrap(client, "PAP", "codie")).not.toBeNull();
+
+    vi.setSystemTime(Date.now() + ISSUE_CHAT_BOOTSTRAP_FRESH_MS + 1);
+    expect(getAdoptedEarlyAgentChatBootstrap(client, "PAP", "codie")).toBeNull();
   });
 });

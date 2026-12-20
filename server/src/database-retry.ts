@@ -95,3 +95,85 @@ export async function retryIdempotentDatabaseOperation<T>(run: () => Promise<T>)
     }
   }
 }
+
+export async function retryIdempotentDatabaseWave<
+  const T extends readonly (() => PromiseLike<unknown>)[],
+>(
+  operations: T,
+  options?: {
+    nonRetriedIndices?: readonly number[];
+    stopWhenNullIndex?: number;
+  },
+): Promise<{ [K in keyof T]: PromiseSettledResult<Awaited<ReturnType<T[K]>>> }> {
+  const nonRetriedSet = new Set(options?.nonRetriedIndices ?? []);
+  const stopWhenNullIndex = options?.stopWhenNullIndex;
+  const settled: PromiseSettledResult<unknown>[] = await Promise.allSettled(
+    operations.map((op) => op()),
+  );
+
+  let waitedForPoolerLoginRetry = false;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (stopWhenNullIndex !== undefined) {
+      const guard = settled[stopWhenNullIndex];
+      if (guard?.status === "fulfilled" && guard.value == null) break;
+    }
+
+    const hasTerminalFailure = settled.some(
+      (entry, index) =>
+        entry.status === "rejected" &&
+        (nonRetriedSet.has(index) || !isTransientDbConnectionError(entry.reason)),
+    );
+
+    const retryIndices: number[] = [];
+    if (hasTerminalFailure) {
+      if (stopWhenNullIndex !== undefined) {
+        const guard = settled[stopWhenNullIndex];
+        if (
+          guard?.status === "rejected" &&
+          !nonRetriedSet.has(stopWhenNullIndex) &&
+          isTransientDbConnectionError(guard.reason)
+        ) {
+          retryIndices.push(stopWhenNullIndex);
+        }
+      }
+    } else {
+      for (let index = 0; index < settled.length; index += 1) {
+        const entry = settled[index]!;
+        if (
+          !nonRetriedSet.has(index) &&
+          entry.status === "rejected" &&
+          isTransientDbConnectionError(entry.reason)
+        ) {
+          retryIndices.push(index);
+        }
+      }
+    }
+
+    if (retryIndices.length === 0) break;
+
+    let pause = 50 * (attempt + 1);
+    if (
+      retryIndices.some((index) => {
+        const entry = settled[index];
+        return entry?.status === "rejected" && isPoolerLoginFailure(entry.reason);
+      })
+    ) {
+      pause = waitedForPoolerLoginRetry
+        ? POOLER_LOGIN_SETTLE_WAIT_MS
+        : POOLER_LOGIN_RETRY_WAIT_MS;
+      waitedForPoolerLoginRetry = true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, pause));
+
+    const retried = await Promise.allSettled(
+      retryIndices.map((index) => operations[index]!()),
+    );
+    for (let i = 0; i < retryIndices.length; i += 1) {
+      settled[retryIndices[i]!] = retried[i]!;
+    }
+  }
+
+  return settled as unknown as {
+    [K in keyof T]: PromiseSettledResult<Awaited<ReturnType<T[K]>>>;
+  };
+}

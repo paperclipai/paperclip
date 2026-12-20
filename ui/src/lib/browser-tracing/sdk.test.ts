@@ -452,6 +452,7 @@ describe("browser tracing helpers", () => {
   it("maps API URLs to a closed low-cardinality route allowlist without leaking ids, slugs, or queries", () => {
     const companyUuid = "0f6b6d1e-2c4f-4b5e-9a1b-1234567890ab";
     const cases: Array<[string, string | null]> = [
+      ["https://x.test/api/companies/by-prefix/DEMO/chats/codie/bootstrap", "/companies/by-prefix/:prefix/chats/:agentRef/bootstrap"],
       [`https://x.test/api/companies/${companyUuid}/inbox/mine`, "/companies/:id/inbox/mine"],
       [`https://x.test/api/companies/${companyUuid}/attention/summary`, "/companies/:id/attention/summary"],
       [`https://x.test/api/companies/${companyUuid}/attention?all=true&view=mine`, "/companies/:id/attention"],

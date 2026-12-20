@@ -69,5 +69,19 @@ export const executionWorkspaces = pgTable(
       .on(table.companyId, table.id)
       .where(sql`${table.metadata} ? 'remoteWorkspaceAbandonedEpochs'`)
       .concurrently(),
+    remoteDirtyIdIdx: index("execution_workspaces_remote_dirty_id_idx")
+      .on(table.id)
+      .where(sql`(${table.metadata}->'remoteWorkspace'->>'dirty') = 'true'`)
+      .concurrently(),
+    gitCacheExpirationPendingIdIdx: index("execution_workspaces_git_cache_expiration_pending_id_idx")
+      .on(table.id)
+      .where(
+        sql`${table.metadata} ? 'gitCacheExpiration' AND coalesce(${table.metadata}->'gitCacheExpiration'->>'completed', 'false') <> 'true'`,
+      )
+      .concurrently(),
+    companyRemoteLeaseIdx: index("execution_workspaces_company_remote_lease_idx")
+      .on(table.companyId, sql`((${table.metadata}->'remoteWorkspace'->'location'->>'leaseId'))`)
+      .where(sql`(${table.metadata}->'remoteWorkspace'->'location'->>'leaseId') IS NOT NULL`)
+      .concurrently(),
   }),
 );

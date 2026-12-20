@@ -90,7 +90,7 @@ export interface MentionOption {
 
 /* ---- Editor props ---- */
 
-interface MarkdownEditorProps {
+export interface MarkdownEditorProps {
   value: string;
   onChange: (value: string) => void;
   ariaLabel?: string;
@@ -1155,6 +1155,18 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     }
     setMentionState(result);
   }, [mentions, slashCommands.length]);
+
+  const hasMentionOptions = Boolean(mentions?.length);
+  const hadMentionOptions = useRef(hasMentionOptions);
+  useEffect(() => {
+    const becameAvailable = hasMentionOptions && !hadMentionOptions.current;
+    hadMentionOptions.current = hasMentionOptions;
+    // Input may have arrived before the directory loaded. The caret can
+    // stay still after that, so there may be no further selection event.
+    if (becameAvailable && containerRef.current?.contains(document.activeElement)) {
+      checkMention();
+    }
+  }, [checkMention, hasMentionOptions]);
 
   useEffect(() => {
     if ((!mentions || mentions.length === 0) && slashCommands.length === 0) return;

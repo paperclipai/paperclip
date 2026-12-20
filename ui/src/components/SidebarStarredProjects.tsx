@@ -26,6 +26,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import type { Project } from "@paperclipai/shared";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 
 // Sidebar star reveals with the row's own group, not the shared unnamed group.
 const STAR_ROW_REVEAL =
@@ -42,10 +43,11 @@ export function SidebarStarredProjects() {
   const { selectedCompanyId } = useCompany();
   const { isMobile, setSidebarOpen } = useSidebar();
   const location = useLocation();
+  const chatChromeReady = useChatInitialLoadSettled();
 
   const { data: projects } = useQuery({
     ...companyProjectsQuery(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
+    enabled: !!selectedCompanyId && chatChromeReady,
   });
   const membershipsQuery = useResourceMemberships(selectedCompanyId);
   const membershipMutation = useResourceMembershipMutation(selectedCompanyId);

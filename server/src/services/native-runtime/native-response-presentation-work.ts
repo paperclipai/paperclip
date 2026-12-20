@@ -1,4 +1,4 @@
-import { nativeResponsePresentationCandidates, readNativeResponsePresentationCandidates } from "./native-response-presentation-query.js";
+import { readNativeResponsePresentationCandidates } from "./native-response-presentation-query.js";
 import type { Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
@@ -45,8 +45,8 @@ export function nativeResponsePresentationWork(db: Db) {
   async function checkWithinTrace(entry: Entry, signal?: AbortSignal): Promise<Entry | null> {
     if (signal?.aborted) throw new Error("Native response presentation recovery stopped");
     const scope = { companyId: entry.companyId, issueId: entry.issueId, runId: entry.id };
-    // This entry passed discovery. Recheck current evidence and deadlines in one read.
-    const [current] = await measureRunPhase("response.resolve", () => nativeResponsePresentationCandidates(db, scope));
+    // This entry passed discovery. Recheck current evidence and deadlines in one prepared read.
+    const [current] = await measureRunPhase("response.resolve", () => readNativeResponsePresentationCandidates(db, scope, undefined, { skipPrecheck: true }));
     if (!current) return null;
     if (dueAt(current) > Date.now()) return { ...entry, dueAt: dueAt(current) };
     if (signal?.aborted) throw new Error("Native response presentation recovery stopped");
@@ -61,7 +61,7 @@ export function nativeResponsePresentationWork(db: Db) {
       if (!current.taskReply) throw error;
       failure = error;
     }
-    const [remaining] = await measureRunPhase("response.resolve", () => readNativeResponsePresentationCandidates(db, scope));
+    const [remaining] = await measureRunPhase("response.resolve", () => readNativeResponsePresentationCandidates(db, scope, undefined, { skipPrecheck: true }));
     // A published reply settles its retry receipt in the same write that
     // records the comment, so a vanished candidate needs no cleanup here.
     if (!remaining) return null;
@@ -87,6 +87,7 @@ export function nativeResponsePresentationWork(db: Db) {
         ...(entry.principalId ? [`principal:${entry.companyId}:${entry.principalId}`] : []),
       ] },
       decodeScope: (hint: string): NativeResponsePresentationScope | undefined => hint === "*" ? undefined : JSON.parse(hint),
+      scopeKey: { entry: entry => entry.companyId, scope: scope => scope.companyId },
       matches: (entry: Entry, scope?: NativeResponsePresentationScope) => !scope || entry.companyId === scope.companyId && (!scope.issueId || entry.issueId === scope.issueId) && (!scope.runId || entry.id === scope.runId) && (!scope.agentId || entry.agentId === scope.agentId),
       load: (scope, signal) => load(scope, signal, canRun),
       check: (entry, signal) => {

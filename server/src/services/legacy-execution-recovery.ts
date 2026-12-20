@@ -1,4 +1,5 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { invalidatePendingPreparationContinuationCache } from "./deferred-execution-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { notifyInstructionCollection } from "./instruction-collection-notifications.js";
@@ -430,6 +431,7 @@ export async function settleInterruptedNativeBootstrap(
       executionRecovery: { kind: "bootstrap", providerWorkStarted: false, preparationSettledAt: now.toISOString() },
     }, updatedAt: now }).where(eq(heartbeatRuns.id, run.id)).returning();
     if (holds.length) {
+      invalidatePendingPreparationContinuationCache(task.companyId);
       await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: task.companyId, issueId: task.id });
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery);
     }
@@ -466,6 +468,7 @@ export async function recordInterruptedPreparationContinuation(db: Db, run: Pick
       !["delivered", "delegated", "exhausted", "blocked"].includes(String(action.evidence.bootstrapPreparationContinuation))
       && action.evidence.bootstrapPreparationContinuation !== state);
     if (!pending.length) return;
+    invalidatePendingPreparationContinuationCache(run.companyId);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery);
     for (const action of pending) await tx.update(issueRecoveryActions).set({ updatedAt: new Date(), evidence: {
       ...action.evidence, bootstrapPreparationContinuation: state,

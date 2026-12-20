@@ -8,7 +8,7 @@ import { decodeIssueRecoveryHint, ISSUE_RECOVERY_BACKSTOP_MS, ISSUE_RECOVERY_FUL
 import { setDatabaseWorkReconnectHint } from "@paperclipai/db/work-signals";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { workSignalDebug } from "@paperclipai/db/work-signal-debug";
-import { recoveryActionSweepCondition } from "./blocker-stall-wakeups.js";
+import { hasRecentEmptyPendingRecoveryWakes, recordEmptyPendingRecoveryWakes } from "./legacy-workspace-rehome.js";
 import type { PrefetchedAssignedWork } from "./assigned-work-sweep.js";
 import { changedTaskCondition } from "./changed-tasks.js";
 import { createRecoveryPassReads, type RecoveryPassReads } from "./pass-reads.js";
@@ -443,22 +443,64 @@ export function registerIssueRecoveryWork(
                   ))
                   .limit(1);
                 if (blockedStall) return [blockedStall];
-                return db.select({ id: issueRecoveryActions.companyId, companyId: issueRecoveryActions.companyId })
+                if (hasRecentEmptyPendingRecoveryWakes(scope.companyId)) return [];
+                const pendingWakes = await db.select({ id: issueRecoveryActions.companyId, companyId: issueRecoveryActions.companyId })
                   .from(issueRecoveryActions)
                   .where(and(
                     eq(issueRecoveryActions.companyId, scope.companyId),
-                    eq(issueRecoveryActions.status, "resolved"),
-                    or(
-                      sql`${issueRecoveryActions.evidence}#>>'{legacyWorkspaceRehome,wake}' = 'pending'`,
-                      sql`${issueRecoveryActions.evidence}#>>'{releasedWorkspaceWriter,wake}' = 'pending'`,
-                    ),
+                    sql`${issueRecoveryActions.status} = 'resolved'`,
+                    sql`((${issueRecoveryActions.evidence}#>>'{legacyWorkspaceRehome,wake}') = 'pending' or (${issueRecoveryActions.evidence}#>>'{releasedWorkspaceWriter,wake}') = 'pending')`,
                   ))
                   .limit(1);
+                if (!pendingWakes.length) recordEmptyPendingRecoveryWakes(scope.companyId);
+                return pendingWakes;
               })()
-            : await db.selectDistinct({ id: issueRecoveryActions.companyId, companyId: issueRecoveryActions.companyId })
-              .from(issueRecoveryActions).where(and(recoveryActionSweepCondition(),
-                cursor ? gt(issueRecoveryActions.companyId, cursor) : undefined))
-              .orderBy(asc(issueRecoveryActions.companyId)).limit(PAGE_SIZE)
+            : await (async () => {
+                // Split the unscoped sweep into three indexed branches (active/escalated,
+                // blocked-issue board stalls driven from `issues`, and resolved pending wakes)
+                // instead of a single OR-predicate full table scan on `issue_recovery_actions`.
+                const [activeCompanies, blockedStallCompanies, pendingWakeCompanies] = await Promise.all([
+                  db.selectDistinct({ id: issueRecoveryActions.companyId, companyId: issueRecoveryActions.companyId })
+                    .from(issueRecoveryActions)
+                    .where(and(
+                      sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
+                      cursor ? gt(issueRecoveryActions.companyId, cursor) : undefined,
+                    ))
+                    .orderBy(asc(issueRecoveryActions.companyId))
+                    .limit(PAGE_SIZE),
+                  db.selectDistinct({ id: issues.companyId, companyId: issues.companyId })
+                    .from(issues)
+                    .innerJoin(issueRecoveryActions, and(
+                      eq(issueRecoveryActions.companyId, issues.companyId),
+                      eq(issueRecoveryActions.sourceIssueId, issues.id),
+                    ))
+                    .where(and(
+                      eq(issues.status, "blocked"),
+                      eq(issueRecoveryActions.status, "resolved"),
+                      eq(issueRecoveryActions.outcome, "blocked"),
+                      eq(issueRecoveryActions.ownerType, "board"),
+                      cursor ? gt(issues.companyId, cursor) : undefined,
+                    ))
+                    .orderBy(asc(issues.companyId))
+                    .limit(PAGE_SIZE),
+                  db.selectDistinct({ id: issueRecoveryActions.companyId, companyId: issueRecoveryActions.companyId })
+                    .from(issueRecoveryActions)
+                    .where(and(
+                      sql`${issueRecoveryActions.status} = 'resolved'`,
+                      sql`((${issueRecoveryActions.evidence}#>>'{legacyWorkspaceRehome,wake}') = 'pending' or (${issueRecoveryActions.evidence}#>>'{releasedWorkspaceWriter,wake}') = 'pending')`,
+                      cursor ? gt(issueRecoveryActions.companyId, cursor) : undefined,
+                    ))
+                    .orderBy(asc(issueRecoveryActions.companyId))
+                    .limit(PAGE_SIZE),
+                ]);
+                const merged = new Map<string, { id: string; companyId: string }>();
+                for (const row of [...activeCompanies, ...blockedStallCompanies, ...pendingWakeCompanies]) {
+                  if (!merged.has(row.companyId)) merged.set(row.companyId, row);
+                }
+                return [...merged.values()]
+                  .sort((a, b) => (a.companyId < b.companyId ? -1 : a.companyId > b.companyId ? 1 : 0))
+                  .slice(0, PAGE_SIZE);
+              })()
           : await db.selectDistinct({ id: issues.companyId, companyId: issues.companyId }).from(issues).where(and(
               inArray(issues.status, ["todo", "blocked"]), isNull(issues.assigneeAgentId), isNull(issues.assigneeUserId),
               isNotNull(issues.createdByAgentId),

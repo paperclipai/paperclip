@@ -11,7 +11,7 @@ impl AcpxCommandExecutor {
     fn generation_restartable(&self, session_ready: fn(&AcpxProviderSession) -> bool) -> bool {
         self.candidate_admission().is_none()
             && self.state.as_ref().is_some_and(|state| {
-                state.descriptor.agent == "claude"
+                matches!(state.descriptor.agent.as_str(), "claude" | "antigravity")
                     && state.lifecycle == "session_open"
                     && state.descriptor.run_id == self.context.run_id
                     && state.identity.is_some()

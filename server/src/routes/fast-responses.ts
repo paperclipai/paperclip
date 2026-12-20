@@ -13,6 +13,7 @@ import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { fastResponseService } from "../services/fast-responses.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { listOpenRouterModels } from "../services/openrouter-models.js";
+import { listBoundlessModels } from "../services/boundless-models.js";
 import { fastResponseCatalogModels } from "../services/fast-response-models.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import { parseCostDateRange, parseCostLimit } from "./costs.js";
@@ -101,7 +102,9 @@ export function fastResponseRoutes(db: Db) {
               ...m,
               id: m.id.replace(/^openrouter\//, ""),
             }))
-          : fastResponseCatalogModels(connection);
+          : connection.routing?.kind === "boundless" && !connection.routing.models.length
+            ? await listBoundlessModels()
+            : fastResponseCatalogModels(connection);
       res.json(models);
     },
   );

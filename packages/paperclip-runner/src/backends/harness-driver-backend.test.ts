@@ -193,6 +193,34 @@ describe("HarnessDriverBackend", () => {
     expect((await recovered.session!.capabilities()).steering).toBe(supported);
     expect(steer).not.toHaveBeenCalled();
   });
+  it("preserves a later accepting turn when the same result already has a terminal", async () => {
+    class LaterTurnSession extends FakeHarnessSession {
+      override async snapshot(): Promise<PersistedHarnessSession> {
+        const snapshot = await super.snapshot();
+        return {
+          ...snapshot, activeTurnId: "turn-2",
+          semanticResult: { ...snapshot.semanticResult!, turnId: "turn-2" },
+          terminalTurns: [{ turnId: "turn-1", fingerprint: JSON.stringify({
+            status: "completed", semanticResult: canonicalTestJson(result),
+          }) }],
+        };
+      }
+    }
+    const session = new LaterTurnSession();
+    const recoverSession = vi.fn(async (_snapshot: PersistedHarnessSession) => ({ recovered: true, session }));
+    const backend = new HarnessDriverBackend({ ...driver, openSession: async () => session, recoverSession });
+    const opened = await backend.openSession({ identity: {
+      runId: "run-1", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1",
+    } });
+    const checkpoint = JSON.parse(JSON.stringify(await opened.snapshot()));
+    await backend.recoverSession(checkpoint, { signal: new AbortController().signal });
+    expect(recoverSession.mock.calls[0]![0].semanticResult?.turnId).toBe("turn-2");
+    // Legacy checkpoints cannot distinguish a later acceptance from the first terminal.
+    delete checkpoint.activeSemanticTurnId;
+    await backend.recoverSession(checkpoint, { signal: new AbortController().signal });
+    expect(recoverSession.mock.calls[1]![0].semanticResult?.turnId).toBe("turn-1");
+  });
+
   it("retains Codex accounting and startup state through a serialized native checkpoint", async () => {
     const fields = { workingDirectory: "/workspace/selected", codexUsageBaseline: {
       baseline: { inputTokens: 100, outputTokens: 20 },

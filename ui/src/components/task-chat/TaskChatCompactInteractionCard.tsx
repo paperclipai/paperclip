@@ -214,7 +214,10 @@ function InteractionShell({
   const Icon = kind.icon;
   const title = (
     <div className="flex min-w-0 items-center gap-2">
-      <Icon aria-hidden className="h-4 w-4 shrink-0 text-muted-foreground" />
+      <Icon
+        aria-hidden
+        className={cn("h-4 w-4 shrink-0 text-muted-foreground", interaction.kind === "ask_user_questions" && "tc-question-icon")}
+      />
       <strong className={cn("min-w-0 text-sm font-medium text-foreground", mobile ? "line-clamp-2 break-words" : "truncate")}>
         {interaction.title ?? kind.fallbackTitle}
       </strong>

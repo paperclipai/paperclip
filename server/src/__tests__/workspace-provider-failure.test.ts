@@ -247,7 +247,7 @@ describe("workspace provider call failures", () => {
     for (const reason of ["context_changed", "deadline_exceeded"] as const) {
       const failure = workspaceProviderCallFailure(await providerRejection(new PluginWorkspaceOperationError(reason, "private detail")));
       expect(failure.summary()).toEqual({ kind: "provider", reason, retryable: true });
-      expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: failure }))).toBeNull();
+      expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: failure }))).toBe("workspace_storage_incomplete");
     }
 
     const nonRetryable = workspaceProviderCallFailure(await providerRejection(new PluginWorkspaceOperationError("credential_unavailable", "private detail")));

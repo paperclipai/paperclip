@@ -147,6 +147,7 @@ export const NativeEnvironmentProbeInterruptedError = runner.NativeEnvironmentPr
 export const SemanticToolOutcomeUnknownError = runner.SemanticToolOutcomeUnknownError;
 export const dispatchToolCallback = runner.dispatchToolCallback;
 export const recoverToolCallback = runner.recoverToolCallback;
+export const interruptedToolCallbackOutcome = runner.interruptedToolCallbackOutcome;
 export const toolCallbackOwnedByThisProcess = runner.toolCallbackOwnedByThisProcess;
 export const toolCallbackRunningInThisProcess = runner.toolCallbackRunningInThisProcess;
 export type SemanticInputAdmission = import("@paperclipai/paperclip-runner").SemanticInputAdmission;
@@ -231,6 +232,7 @@ export const parseProviderPerformanceSpans = runner.parseProviderPerformanceSpan
 export const validatePrpStructuredRunResult =
   runner.validatePrpStructuredRunResult;
 
+export const NativeFinalizationMissingError = runner.NativeFinalizationMissingError;
 export const NativeProviderTerminalFailure = runner.NativeProviderTerminalFailure;
 export const NativeGovernedWaitSettlementPendingError = runner.NativeGovernedWaitSettlementPendingError;
 export const runAttachRecoveryClass = runner.runAttachRecoveryClass;

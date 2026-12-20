@@ -11,14 +11,13 @@ import {
   type RecordColumnRow,
   type RecordDatabaseRow,
 } from "@paperclipai/db";
-import type {
-  ListCompanyRecordsQueryInput,
-  QueryCompanyRecordsInput,
-  QueryCompanyRecordsResponse,
-  RecordFilterClause,
-  RecordSelectOption,
-  RecordSortClause,
-  RecordStatusOption,
+import {
+  isRecordIdFilterField,
+  type ListCompanyRecordsQueryInput,
+  type QueryCompanyRecordsInput,
+  type QueryCompanyRecordsResponse,
+  type RecordFilterClause,
+  type RecordSortClause,
 } from "@paperclipai/shared";
 import { badRequest } from "../../errors.js";
 import { sqlPositiveIntLiteral } from "../../database-id-filter.js";
@@ -34,165 +33,18 @@ import {
 } from "./common.js";
 import { resolveDatabaseOrThrow } from "./databases.js";
 import {
+  buildTextExpressionCondition,
+  buildTimestampExpressionCondition,
+  buildUuidExpressionCondition,
+  escapeLikePattern,
+  parseBooleanValue,
+  parseNumericValue,
+  resolveOptionIdForFilter,
+} from "./record-filter-expressions.js";
+import {
   hydrateCompanyRecordsInTx,
   loadActiveColumnsForDatabase,
 } from "./records-hydrate.js";
-
-function escapeLikePattern(raw: string): string {
-  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
-}
-
-function resolveOptionIdForFilter(
-  options: ReadonlyArray<RecordSelectOption | RecordStatusOption> | undefined,
-  rawInput: unknown,
-): string {
-  const str = String(rawInput ?? "").trim();
-  if (!options || options.length === 0 || !str) return str;
-  for (const opt of options) {
-    if (opt.id === str) return opt.id;
-  }
-  const lower = str.toLowerCase();
-  for (const opt of options) {
-    if (opt.key.toLowerCase() === lower) return opt.id;
-  }
-  for (const opt of options) {
-    if (opt.label.trim().toLowerCase() === lower) return opt.id;
-  }
-  return str;
-}
-
-function parseNumericValue(raw: unknown, fieldName: string): number {
-  const num = typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() !== "" ? Number(raw) : NaN;
-  if (!Number.isFinite(num)) {
-    throw badRequest(`Filter on numeric field "${fieldName}" requires a finite number`);
-  }
-  return num;
-}
-
-function parseBooleanValue(raw: unknown, fieldName: string): boolean {
-  if (typeof raw === "boolean") return raw;
-  if (raw === "true") return true;
-  if (raw === "false") return false;
-  throw badRequest(`Filter on boolean field "${fieldName}" requires a boolean value`);
-}
-
-function parseTimestampIsoValue(raw: unknown, fieldName: string): string {
-  if (typeof raw !== "string" || raw.trim().length === 0 || Number.isNaN(Date.parse(raw.trim()))) {
-    throw badRequest(`Filter on date/timestamp field "${fieldName}" requires a valid ISO-8601 date or timestamp`);
-  }
-  return new Date(raw.trim()).toISOString();
-}
-
-function buildTextExpressionCondition(
-  expr: SQL,
-  clause: RecordFilterClause,
-  mapScalar: (v: unknown) => string = (v) => String(v ?? ""),
-): SQL {
-  const op = clause.operator;
-  switch (op) {
-    case "is_empty":
-      return sql`(${expr} IS NULL OR ${expr} = '')`;
-    case "is_not_empty":
-      return sql`(${expr} IS NOT NULL AND ${expr} <> '')`;
-    case "eq": {
-      if (clause.value === null) return sql`${expr} IS NULL`;
-      const val = mapScalar(clause.value);
-      return sql`${expr} = ${val}::text`;
-    }
-    case "neq": {
-      if (clause.value === null) return sql`${expr} IS NOT NULL`;
-      const val = mapScalar(clause.value);
-      return sql`${expr} IS DISTINCT FROM ${val}::text`;
-    }
-    case "in": {
-      const arr = Array.isArray(clause.value) ? clause.value.map(mapScalar) : [];
-      if (arr.length === 0) return sql`false`;
-      return sql`${expr} IN (${sql.join(
-        arr.map((v) => sql`${v}::text`),
-        sql`, `,
-      )})`;
-    }
-    case "not_in": {
-      const arr = Array.isArray(clause.value) ? clause.value.map(mapScalar) : [];
-      if (arr.length === 0) return sql`true`;
-      return sql`(${expr} IS NULL OR ${expr} NOT IN (${sql.join(
-        arr.map((v) => sql`${v}::text`),
-        sql`, `,
-      )}))`;
-    }
-    case "contains": {
-      const pattern = `%${escapeLikePattern(mapScalar(clause.value))}%`;
-      return sql`${expr} ILIKE ${pattern}::text ESCAPE '\\'`;
-    }
-    case "not_contains": {
-      const pattern = `%${escapeLikePattern(mapScalar(clause.value))}%`;
-      return sql`(${expr} IS NULL OR ${expr} NOT ILIKE ${pattern}::text ESCAPE '\\')`;
-    }
-    case "gt":
-      return sql`${expr} > ${mapScalar(clause.value)}::text`;
-    case "gte":
-      return sql`${expr} >= ${mapScalar(clause.value)}::text`;
-    case "lt":
-      return sql`${expr} < ${mapScalar(clause.value)}::text`;
-    case "lte":
-      return sql`${expr} <= ${mapScalar(clause.value)}::text`;
-  }
-}
-
-function buildTimestampExpressionCondition(
-  expr: SQL,
-  clause: RecordFilterClause,
-): SQL {
-  const op = clause.operator;
-  switch (op) {
-    case "is_empty":
-      return sql`${expr} IS NULL`;
-    case "is_not_empty":
-      return sql`${expr} IS NOT NULL`;
-    case "eq": {
-      if (clause.value === null) return sql`${expr} IS NULL`;
-      const iso = parseTimestampIsoValue(clause.value, clause.field);
-      return sql`${expr} = ${iso}::timestamptz`;
-    }
-    case "neq": {
-      if (clause.value === null) return sql`${expr} IS NOT NULL`;
-      const iso = parseTimestampIsoValue(clause.value, clause.field);
-      return sql`${expr} IS DISTINCT FROM ${iso}::timestamptz`;
-    }
-    case "gt":
-      return sql`${expr} > ${parseTimestampIsoValue(clause.value, clause.field)}::timestamptz`;
-    case "gte":
-      return sql`${expr} >= ${parseTimestampIsoValue(clause.value, clause.field)}::timestamptz`;
-    case "lt":
-      return sql`${expr} < ${parseTimestampIsoValue(clause.value, clause.field)}::timestamptz`;
-    case "lte":
-      return sql`${expr} <= ${parseTimestampIsoValue(clause.value, clause.field)}::timestamptz`;
-    case "in": {
-      const arr = Array.isArray(clause.value)
-        ? clause.value.map((v) => parseTimestampIsoValue(v, clause.field))
-        : [];
-      if (arr.length === 0) return sql`false`;
-      return sql`${expr} IN (${sql.join(
-        arr.map((v) => sql`${v}::timestamptz`),
-        sql`, `,
-      )})`;
-    }
-    case "not_in": {
-      const arr = Array.isArray(clause.value)
-        ? clause.value.map((v) => parseTimestampIsoValue(v, clause.field))
-        : [];
-      if (arr.length === 0) return sql`true`;
-      return sql`(${expr} IS NULL OR ${expr} NOT IN (${sql.join(
-        arr.map((v) => sql`${v}::timestamptz`),
-        sql`, `,
-      )}))`;
-    }
-    default:
-      throw badRequest(
-        `Operator "${op}" is not supported for date/timestamp field "${clause.field}"`,
-      );
-  }
-}
 
 async function resolveFilterTargetIdsInTx(
   tx: DbOrTx,
@@ -420,6 +272,9 @@ async function buildFilterConditionInTx(
   const lowerField = field.toLowerCase();
 
   // Built-in fields
+  if (isRecordIdFilterField(field, activeColumns)) {
+    return buildUuidExpressionCondition(sql`${records.id}`, clause);
+  }
   if (lowerField === "title") {
     return buildTextExpressionCondition(sql`${records.title}`, clause);
   }

@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { flushSync } from "react-dom";
+import { uiRefresh } from "@/lib/ui-refresh";
+import { parseCssTimeMs } from "./motion-tokens";
 
 const DESKTOP_SCRUB_DISTANCE_PX = 240;
 const MOBILE_SCRUB_DISTANCE_PX = 180;
@@ -9,6 +12,19 @@ const UNPIN_SCROLL_DELTA_PX = -4;
 const UNPIN_DISTANCE_PX = 44;
 const BOTTOM_RESET_PX = 12;
 const TOUCH_DRAG_SLOP_PX = 4;
+const FOLD_AFTER_PX = 78;
+const BODY_FADE_FRACTION = 0.7;
+
+function lastRowEnters(scroller: HTMLElement, dockTop: number): boolean {
+  let row = scroller.querySelector(":scope > .paperclip-mobile-thread")?.lastElementChild;
+  while (row) {
+    const lastQueued = row.querySelector('[data-testid="task-chat-queued-messages-list"]')?.lastElementChild;
+    const rect = (lastQueued ?? row).getBoundingClientRect();
+    if (rect.height > 0) return rect.top <= dockTop;
+    row = row.previousElementSibling;
+  }
+  return false;
+}
 
 interface ScrubSpacingTokens {
   padYExpanded: number;
@@ -105,7 +121,6 @@ export interface UseTakeoverScrollScrubOptions {
   active: boolean;
   mobile: boolean;
   reducedMotion: boolean;
-  resizeOnScroll?: boolean;
   manualCollapsed: boolean;
   takeoverKey: string | null;
   takeoverRef: RefObject<HTMLElement | null>;
@@ -123,10 +138,6 @@ export interface UseTakeoverScrollScrubResult {
 }
 
 /**
- * Continuously scrubs a docked takeover card down to its 1-line header bar as
- * the reader scrolls up through the thread, and smoothly restores it as they
- * scroll back toward the latest message.
- *
  * To avoid the flex-height feedback loop (where shrinking a flex child grows
  * the scroller, clamps scrollTop, and bounces the card back open), this hook
  * marks the enclosing `[data-testid="task-chat-thread"]` with
@@ -137,7 +148,6 @@ export function useTakeoverScrollScrub({
   active,
   mobile,
   reducedMotion,
-  resizeOnScroll = true,
   manualCollapsed,
   takeoverKey,
   takeoverRef,
@@ -146,6 +156,9 @@ export function useTakeoverScrollScrub({
 }: UseTakeoverScrollScrubOptions): UseTakeoverScrollScrubResult {
   const [scrubbedCompact, setScrubbedCompact] = useState(false);
 
+  const foldedHeightRef = useRef(0);
+  const foldAnimationRef = useRef<Animation | null>(null);
+  const foldStartRef = useRef<{ height: number; opacity: number; padding: string; headerGap: string } | null>(null);
   const pinnedExpandedRef = useRef(false);
   const scrubbedCompactRef = useRef(false);
   const naturalBodyHeightRef = useRef(0);
@@ -186,7 +199,7 @@ export function useTakeoverScrollScrub({
   }, []);
 
   const applyProgress = useCallback(
-    (rawProgress: number) => {
+    (rawProgress: number, tween = false) => {
       const p = clamp(rawProgress, 0, 1);
       progressRef.current = p;
 
@@ -194,6 +207,15 @@ export function useTakeoverScrollScrub({
       const headerEl = headerRef.current;
       const bodyEl = bodyRef.current;
       if (!takeoverEl || !bodyEl) return;
+
+      if (tween && !optsRef.current.reducedMotion && typeof takeoverEl.animate === "function") {
+        foldStartRef.current = {
+          height: takeoverEl.getBoundingClientRect().height,
+          opacity: Number(getComputedStyle(bodyEl).opacity),
+          padding: getComputedStyle(takeoverEl).padding,
+          headerGap: headerEl ? getComputedStyle(headerEl).marginBottom : "0px",
+        };
+      }
 
       if (p <= 0.001 || optsRef.current.manualCollapsed) {
         clearInlineScrubStyles();
@@ -247,6 +269,52 @@ export function useTakeoverScrollScrub({
     [takeoverRef, headerRef, bodyRef, clearInlineScrubStyles, updateLiveDockHeight],
   );
 
+  useLayoutEffect(() => {
+    const start = foldStartRef.current;
+    foldStartRef.current = null;
+    const card = takeoverRef.current;
+    const body = bodyRef.current;
+    if (!card || !body || !active || manualCollapsed) return;
+    if (!start || reducedMotion) return;
+
+    const style = getComputedStyle(card);
+    const duration = parseCssTimeMs(style.getPropertyValue("--motion-question-fold"));
+    if (!(duration > 0)) return;
+    const easing = style.getPropertyValue("--motion-ease-question-fold").trim();
+    const endHeight = card.getBoundingClientRect().height;
+    if (scrubbedCompact) foldedHeightRef.current = endHeight;
+    const fold = card.animate(
+      [
+        { height: `${start.height}px`, padding: start.padding, overflow: "hidden" },
+        { height: `${endHeight}px`, padding: style.padding, overflow: "hidden" },
+      ],
+      { duration, easing },
+    );
+    foldAnimationRef.current = fold;
+    const header = headerRef.current;
+    const gap = header?.animate?.(
+      [{ marginBottom: start.headerGap }, { marginBottom: getComputedStyle(header).marginBottom }],
+      { duration, easing },
+    );
+    const maxHeight = `${naturalBodyHeightRef.current}px`;
+    const fade = body.animate(
+      [
+        { opacity: start.opacity, maxHeight },
+        scrubbedCompact
+          ? { opacity: start.opacity, maxHeight, offset: 1 - BODY_FADE_FRACTION }
+          : { opacity: 1, maxHeight, offset: BODY_FADE_FRACTION },
+        { opacity: scrubbedCompact ? 0 : 1, maxHeight },
+      ],
+      { duration, easing },
+    );
+    return () => {
+      foldAnimationRef.current = null;
+      fold.cancel();
+      gap?.cancel();
+      fade.cancel();
+    };
+  }, [active, manualCollapsed, reducedMotion, takeoverKey, scrubbedCompact, takeoverRef, headerRef, bodyRef]);
+
   // Clear inline scrub styles if the user manually collapses or takeover hides
   useEffect(() => {
     if (!active || manualCollapsed) {
@@ -262,6 +330,7 @@ export function useTakeoverScrollScrub({
   useLayoutEffect(() => {
     // Reset per-takeover state BEFORE measuring and syncing scroll position so a new
     // takeover mounting while scrolled up immediately starts at its scrubbed size.
+    foldedHeightRef.current = 0;
     pinnedExpandedRef.current = false;
     scrubbedCompactRef.current = false;
     naturalBodyHeightRef.current = 0;
@@ -282,20 +351,45 @@ export function useTakeoverScrollScrub({
 
     threadRef.current = thread;
     dockRef.current = dock;
-    if (resizeOnScroll) {
-      scrollerRef.current = scroller;
-      spacingTokensRef.current = readScrubSpacingTokens(takeoverEl, headerRef.current);
-    }
+    scrollerRef.current = scroller;
+    spacingTokensRef.current = readScrubSpacingTokens(takeoverEl, headerRef.current);
 
+    let expandedCardHeight = 0;
+    let availableRoom: number | undefined;
     const measureResting = () => {
-      if (!resizeOnScroll) return updateLiveDockHeight();
-      if (optsRef.current.manualCollapsed || progressRef.current > 0.01) return;
+      const expanded = !optsRef.current.manualCollapsed && progressRef.current <= 0.01;
+      if (uiRefresh) {
+        const cardHeight = takeoverEl.getBoundingClientRect().height;
+        const otherHeight = Math.round(dock.getBoundingClientRect().height - cardHeight);
+        const room = scroller.clientHeight - otherHeight;
+        const roomChanged = availableRoom !== room;
+        if (roomChanged) {
+          availableRoom = room;
+          takeoverEl.style.setProperty("--tc-takeover-room", `${room}px`);
+        }
+        const liveHeight = roomChanged ? takeoverEl.getBoundingClientRect().height : cardHeight;
+        const resting = expanded && foldAnimationRef.current?.playState !== "running";
+        if (resting) expandedCardHeight = Math.round(liveHeight);
+        const spacer = expandedCardHeight + otherHeight;
+        if (spacer !== restingDockHeightRef.current) {
+          const pinned = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 1;
+          restingDockHeightRef.current = spacer;
+          thread.style.setProperty("--task-takeover-resting-dock-height", `${spacer}px`);
+          if (pinned) scroller.scrollTop = scroller.scrollHeight;
+        }
+        thread.style.setProperty("--task-composer-dock-height", `${Math.round(liveHeight) + otherHeight}px`);
+        if (!resting) return;
+      } else if (!expanded) {
+        updateLiveDockHeight();
+        return;
+      }
       const bodyEl = bodyRef.current;
       if (bodyEl) {
         const renderedH = Math.round(bodyEl.getBoundingClientRect().height);
         const bodyH = renderedH > 0 ? renderedH : bodyEl.scrollHeight;
         if (bodyH > 0) naturalBodyHeightRef.current = Math.max(naturalBodyHeightRef.current, bodyH);
       }
+      if (uiRefresh) return;
       const dockH = Math.round(dock.getBoundingClientRect().height);
       if (dockH > 0) {
         restingDockHeightRef.current = Math.max(restingDockHeightRef.current, dockH);
@@ -305,18 +399,64 @@ export function useTakeoverScrollScrub({
     };
 
     const wasPinned = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 48;
-    measureResting();
+    if (!uiRefresh) measureResting();
     thread.dataset.takeoverScrollScrub = "true";
+    if (uiRefresh) measureResting();
     // Keep the reader pinned to the bottom when switching into overlay mode at rest.
     if (wasPinned) {
       scroller.scrollTop = scroller.scrollHeight;
     }
 
-    const syncFromScroll = (delta: number) => {
+    let upwardTravel = 0;
+    let foldTimer: number | undefined;
+    const cancelFold = () => {
+      window.clearTimeout(foldTimer);
+      foldTimer = undefined;
+    };
+    const fold = () => {
+      foldTimer = undefined;
+      upwardTravel = 0;
+      if (optsRef.current.manualCollapsed || scrubbedCompactRef.current) return;
+      flushSync(() => applyProgress(1, true));
+    };
+
+    const syncTimedCard = (delta: number, dist: number) => {
+      if (delta < 0) {
+        if (scrubbedCompactRef.current || foldTimer !== undefined) return;
+        upwardTravel -= delta;
+        if (upwardTravel < FOLD_AFTER_PX) return;
+        const delay = parseCssTimeMs(getComputedStyle(takeoverEl).getPropertyValue("--motion-question-fold-delay"));
+        if (optsRef.current.reducedMotion || delay <= 0) fold();
+        else foldTimer = window.setTimeout(fold, delay);
+      } else if (delta > 0) {
+        upwardTravel = 0;
+        if (foldTimer !== undefined) cancelFold();
+        if (!scrubbedCompactRef.current) return;
+        const remainingFold = foldAnimationRef.current?.playState === "running"
+          ? takeoverEl.getBoundingClientRect().height - foldedHeightRef.current
+          : 0;
+        const dockTop = dock.getBoundingClientRect().top + remainingFold;
+        if (dist < 1 || lastRowEnters(scroller, dockTop)) {
+          flushSync(() => applyProgress(0, true));
+        }
+      }
+    };
+
+    const syncFromScroll = (delta: number, initial = false) => {
       const s = optsRef.current;
       if (!s.active || s.manualCollapsed) return;
 
       const dist = Math.max(0, scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight);
+      if (uiRefresh) {
+        if (dist < 1 && delta < 0) return;
+        if (initial) {
+          if (dist >= FOLD_AFTER_PX) applyProgress(1);
+        } else {
+          syncTimedCard(delta, dist);
+        }
+        return;
+      }
+
       if (dist <= BOTTOM_RESET_PX) {
         pinnedExpandedRef.current = false;
       } else if (delta < UNPIN_SCROLL_DELTA_PX && dist > UNPIN_DISTANCE_PX && pinnedExpandedRef.current) {
@@ -342,15 +482,20 @@ export function useTakeoverScrollScrub({
     let scheduled = false;
     let rafId: number | null = null;
 
+    const readScroll = () => {
+      const delta = scroller.scrollTop - lastScrollTop;
+      lastScrollTop = scroller.scrollTop;
+      syncFromScroll(delta);
+    };
+
     const onScroll = () => {
+      if (uiRefresh) return readScroll();
       if (scheduled) return;
       scheduled = true;
       rafId = requestAnimationFrame(() => {
         scheduled = false;
         rafId = null;
-        const delta = scroller.scrollTop - lastScrollTop;
-        lastScrollTop = scroller.scrollTop;
-        syncFromScroll(delta);
+        readScroll();
       });
     };
 
@@ -415,29 +560,21 @@ export function useTakeoverScrollScrub({
       touchTarget = null;
     };
 
-    const resizeObserver =
-      typeof ResizeObserver === "undefined"
-        ? null
-        : new ResizeObserver(() => {
-            if (!optsRef.current.manualCollapsed && progressRef.current <= 0.01) {
-              measureResting();
-            } else {
-              updateLiveDockHeight();
-            }
-          });
+    const resizeObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measureResting);
     resizeObserver?.observe(dock);
+    if (uiRefresh) resizeObserver?.observe(scroller);
 
-    if (resizeOnScroll) {
-      scroller.addEventListener("scroll", onScroll, { passive: true });
-      syncFromScroll(0);
-    }
+    scroller.addEventListener("scroll", onScroll, { passive: true });
     takeoverEl.addEventListener("wheel", onWheel, { passive: false });
     takeoverEl.addEventListener("touchstart", onTouchStart, { passive: true });
     takeoverEl.addEventListener("touchmove", onTouchMove, { passive: false });
     takeoverEl.addEventListener("touchend", onTouchEnd, { passive: true });
     takeoverEl.addEventListener("touchcancel", onTouchEnd, { passive: true });
 
+    syncFromScroll(0, true);
+
     return () => {
+      cancelFold();
       if (rafId !== null) cancelAnimationFrame(rafId);
       resizeObserver?.disconnect();
       scroller.removeEventListener("scroll", onScroll);
@@ -447,17 +584,18 @@ export function useTakeoverScrollScrub({
       takeoverEl.removeEventListener("touchend", onTouchEnd);
       takeoverEl.removeEventListener("touchcancel", onTouchEnd);
       delete thread.dataset.takeoverScrollScrub;
+      if (uiRefresh) takeoverEl.style.removeProperty("--tc-takeover-room");
       thread.style.removeProperty("--task-takeover-resting-dock-height");
       clearInlineScrubStyles();
       threadRef.current = null;
       dockRef.current = null;
       scrollerRef.current = null;
     };
-  }, [active, resizeOnScroll, takeoverKey, takeoverRef, headerRef, bodyRef, applyProgress, clearInlineScrubStyles, updateLiveDockHeight]);
+  }, [active, takeoverKey, takeoverRef, headerRef, bodyRef, applyProgress, clearInlineScrubStyles, updateLiveDockHeight]);
 
   const expandFromScrub = useCallback(() => {
-    pinnedExpandedRef.current = true;
-    applyProgress(0);
+    pinnedExpandedRef.current = !uiRefresh;
+    applyProgress(0, uiRefresh);
   }, [applyProgress]);
 
   const collapseOrScrubAway = useCallback((): boolean => {

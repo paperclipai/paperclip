@@ -18,5 +18,6 @@ export function companyUserDirectoryQueryOptions(
     },
     enabled: Boolean(companyId) && (options?.enabled ?? true),
     staleTime: COMPANY_USER_DIRECTORY_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
 }

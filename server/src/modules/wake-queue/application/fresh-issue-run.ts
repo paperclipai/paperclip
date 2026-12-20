@@ -23,6 +23,7 @@ type QueuedRunSeed = {
   contextSnapshot: Record<string, unknown>;
   sessionIdBefore: string | null;
   continuationAttempt: number;
+  runnerProfileJson?: Record<string, unknown>;
   scheduledRetryAttempt?: number;
   scheduledRetryReason?: "transient_failure";
 };
@@ -79,6 +80,7 @@ type FreshIssueRunInput = {
   retryOfRunId: string | null;
   reconciledSourceRunId: string | null;
   reconciledRestoreRetryCount: number | null;
+  initialRunnerProfileJson?: Record<string, unknown>;
   resolveResponsibleUserId(): Promise<string>;
   recordContinuationDelivery(runId: string): Promise<void>;
 };
@@ -156,7 +158,10 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     }
 
     await store.notifyRunMilestones(issue.id);
-    const responsibleUserId = await input.resolveResponsibleUserId();
+    const [responsibleUserId, sessionIdBefore] = await Promise.all([
+      input.resolveResponsibleUserId(),
+      input.explicitContinuationRunId ? Promise.resolve(null) : input.resolveSessionIdBefore(),
+    ]);
     const scopedIssueId = readNonEmptyString(contextSnapshot.issueId);
     const run = await store.insertQueuedRun({
       ...(input.explicitContinuationRunId ? { id: input.explicitContinuationRunId } : {}),
@@ -169,8 +174,9 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       wakeupRequestId: primary.id,
       retryOfRunId: input.reconciledSourceRunId || input.retryOfRunId,
       contextSnapshot: adopted.length ? withQueuedCommentIdsInRunContext(contextSnapshot, commentIds, adoptedWakeIds) : contextSnapshot,
-      sessionIdBefore: input.explicitContinuationRunId ? null : await input.resolveSessionIdBefore(),
+      sessionIdBefore,
       continuationAttempt: input.continuationAttempt,
+      ...(input.initialRunnerProfileJson ? { runnerProfileJson: input.initialRunnerProfileJson } : {}),
       ...(input.reconciledRestoreRetryCount !== null ? {
         scheduledRetryAttempt: input.reconciledRestoreRetryCount,
         scheduledRetryReason: "transient_failure",

@@ -1,12 +1,13 @@
 import { unprocessable } from "../errors.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
-import { promises as fs } from "node:fs";
+import { constants as fsConstants, promises as fs } from "node:fs";
 import path from "node:path";
 import type { Db } from "@paperclipai/db";
 import { skillPackageStore, skillVersionUsesWholePackage, type StoredSkillVersion } from "./skill-package-store.js";
 import { extractSkillPackageArchive, assertSkillPackageFileSize, packageSha256, skillPackageManifest, verifySkillPackageDirectory, relocateSkillPackageVerification, type SkillPackageFile, type SkillPackageManifest } from "./skill-package-files.js";
 import { REPOSITORY_CONTENT_DIR, repositoryPolicyPath, repositorySkillWrapper } from "./skill-repository-package.js";
 import { assertSkillSnapshotPath, skillFileBytes } from "./skill-snapshot.js";
+import { recordFileManifestVerification } from "./file-manifest-cache.js";
 import { ensureSkillCacheDirectory, publishSkillDirectoryAtomically } from "./skill-version-cache.js";
 
 type ProjectedFile = SkillPackageFile & { sourcePath?: string; generated?: Buffer };
@@ -146,9 +147,23 @@ export function skillPackageRuntime(db: Db) {
         await runBoundedPool(files, POPULATE_CONCURRENCY, async file => {
           const target = path.join(staging, file.path);
           const mode = file.executable ? 0o555 : 0o444;
-          if (file.generated) await fs.writeFile(target, file.generated, { mode });
-          else await fs.copyFile(path.join(root!, file.sourcePath!), target);
-          await fs.chmod(target, mode);
+          if (file.generated) {
+            const handle = await fs.open(target, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW, mode);
+            let stat;
+            try {
+              await handle.chmod(mode);
+              if (file.generated.byteLength > 0) await handle.writeFile(file.generated);
+              stat = await handle.stat({ bigint: true });
+            } finally {
+              await handle.close();
+            }
+            if (file.generated.byteLength === file.size && packageSha256(file.generated) === file.sha256) {
+              recordFileManifestVerification(target, stat, file.sha256);
+            }
+          } else {
+            await fs.copyFile(path.join(root!, file.sourcePath!), target);
+            await fs.chmod(target, mode);
+          }
         });
       }
       if (repository) return write(repository);

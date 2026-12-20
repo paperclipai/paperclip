@@ -643,7 +643,7 @@ function QuestionFormForRequest({
             imageUploadHandler={imageUploadHandler && images.stage}
             imagePreviewHandler={images.preview}
             mentions={mentions}
-            autoFocus={!decision}
+            autoFocus={!decision && Boolean(takeoverActions)}
             onUploadingChange={setInputUploading}
             onSubmit={() => {
               progressOrSubmit();

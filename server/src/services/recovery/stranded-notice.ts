@@ -57,6 +57,7 @@ const STRANDED_RECOVERY_NOTICE_TITLES_BY_CAUSE: Record<string, string> = {
   workspace_validation_failed: "Workspace validation failed",
   configuration_incomplete: "Configuration incomplete",
   execution_review_participant_recovery: "Review recovery stalled",
+  context_window_exhausted: "Context window full — session reset",
 };
 
 // Titles keyed by the source run's classified error code. The raw failure text
@@ -68,6 +69,7 @@ const STRANDED_RECOVERY_NOTICE_TITLES_BY_RUN_ERROR_CODE: Record<string, string> 
   provider_quota: "Error: usage limit reached",
   claude_auth_required: "Error: not logged in to Claude",
   acpx_auth_required: "Error: agent login required",
+  context_window_exhausted: "Context window full — session reset",
 };
 
 const TEMPORARY_SETUP_NEXT_ACTION = "Setting up the workspace took too long, so no agent work started. "

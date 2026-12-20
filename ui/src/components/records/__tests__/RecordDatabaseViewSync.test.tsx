@@ -336,6 +336,124 @@ describe("URL record filter serialization and parsing", () => {
       "status:is_empty",
     );
   });
+
+  it("parses and builds record ID URL parameters (?ids=..., ?id=..., and filter=id:in:...) without shadowing custom id columns", () => {
+    const id1 = "11111111-1111-4111-8111-111111111111";
+    const id2 = "22222222-2222-4222-8222-222222222222";
+
+    const href = buildRecordDatabaseHref("support/plain-requests", {
+      ids: [id1, id2, "not-a-uuid", id1],
+      overrideFilters: true,
+    });
+    const parsedUrl = new URL(href, "https://example.test");
+    expect(parsedUrl.pathname).toBe("/records/support/plain-requests");
+    expect(parsedUrl.searchParams.get("ids")).toBe(`${id1},${id2}`);
+    expect(parsedUrl.searchParams.get("filterOverride")).toBe("1");
+    expect(parseRecordFiltersFromSearchParams(parsedUrl.searchParams, columns)).toEqual([
+      { field: "recordId", operator: "in", value: [id1, id2] },
+    ]);
+
+    const singleParams = new URLSearchParams(`id=${id1}`);
+    expect(parseRecordFiltersFromSearchParams(singleParams, columns)).toEqual([
+      { field: "recordId", operator: "eq", value: id1 },
+    ]);
+
+    const filterParams = new URLSearchParams(`filter=id:in:${id1},${id2}`);
+    expect(parseRecordFiltersFromSearchParams(filterParams, columns)).toEqual([
+      { field: "recordId", operator: "in", value: [id1, id2] },
+    ]);
+
+    expect(parseRecordFilterParam("id:eq:not-a-uuid", columns)).toBeNull();
+    expect(parseRecordFilterParam(`id:contains:${id1}`, columns)).toBeNull();
+
+    const columnsWithCustomId = [
+      ...columns,
+      {
+        ...columns[0]!,
+        id: "col-custom-id",
+        key: "id",
+        name: "External ID",
+        kind: "text" as const,
+        config: {},
+        position: 6,
+      },
+    ];
+    expect(parseRecordFilterParam("id:eq:INV-001", columnsWithCustomId)).toEqual({
+      field: "id",
+      operator: "eq",
+      value: "INV-001",
+    });
+    expect(parseRecordFiltersFromSearchParams(parsedUrl.searchParams, columnsWithCustomId)).toEqual([
+      { field: "recordId", operator: "in", value: [id1, id2] },
+    ]);
+
+    // Custom `recordid` column: `filter=id:eq:<uuid>` must resolve to `record_id`, not `recordId`
+    const columnsWithCustomRecordid = [
+      ...columns,
+      {
+        ...columns[0]!,
+        id: "col-custom-recordid",
+        key: "recordid",
+        name: "Legacy Record ID",
+        kind: "text" as const,
+        config: {},
+        position: 6,
+      },
+    ];
+    expect(parseRecordFilterParam(`id:eq:${id1}`, columnsWithCustomRecordid)).toEqual({
+      field: "record_id",
+      operator: "eq",
+      value: id1,
+    });
+    expect(parseRecordFilterParam("recordId:eq:LEG-01", columnsWithCustomRecordid)).toEqual({
+      field: "recordId",
+      operator: "eq",
+      value: "LEG-01",
+    });
+
+    // Three-way collision (`id`, `recordid`, `record_id`): falls back to reserved `$recordId`
+    const columnsWithAllThree = [
+      ...columnsWithCustomId,
+      {
+        ...columns[0]!,
+        id: "col-custom-recordid",
+        key: "recordid",
+        name: "Legacy Record ID",
+        kind: "text" as const,
+        config: {},
+        position: 7,
+      },
+      {
+        ...columns[0]!,
+        id: "col-custom-record-snake-id",
+        key: "record_id",
+        name: "Snake Record ID",
+        kind: "text" as const,
+        config: {},
+        position: 8,
+      },
+    ];
+    expect(parseRecordFiltersFromSearchParams(parsedUrl.searchParams, columnsWithAllThree)).toEqual([
+      { field: "$recordId", operator: "in", value: [id1, id2] },
+    ]);
+    expect(parseRecordFilterParam(`$recordId:eq:${id1}`, columnsWithAllThree)).toEqual({
+      field: "$recordId",
+      operator: "eq",
+      value: id1,
+    });
+
+    // Overflow (>100 unique valid IDs): falls back to unfiltered database href instead of silently truncating
+    const overflowIds = Array.from({ length: 101 }, (_, idx) => {
+      const hex = (idx + 1).toString(16).padStart(12, "0");
+      return `11111111-1111-4111-8111-${hex}`;
+    });
+    expect(
+      buildRecordDatabaseHref("support/plain-requests", {
+        ids: overflowIds,
+        overrideFilters: true,
+      }),
+    ).toBe("/records/support/plain-requests");
+  });
 });
 
 describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
@@ -1394,5 +1512,48 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       }),
       { signal: expect.any(AbortSignal) },
     );
+  });
+
+  it("preserves multiple ID filter clauses when removing an unrelated filter chip", async () => {
+    const idA = "11111111-1111-4111-8111-111111111111";
+    const idB = "22222222-2222-4222-8222-222222222222";
+    const idC = "33333333-3333-4333-8333-333333333333";
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter
+            initialEntries={[
+              `/records/marketing/assets?ids=${idA},${idB}&filter=${encodeURIComponent(`recordId:in:${idB},${idC}`)}&filter=${encodeURIComponent("title:contains:launch")}`,
+            ]}
+          >
+            <LocationObserver />
+            <Routes>
+              <Route
+                path="/records/*"
+                element={<RecordDatabaseDetail databasePath="marketing/assets" />}
+              />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushTicks();
+
+    const removeTitleBtn = container.querySelector(
+      'button[aria-label="Remove filter on Title"]',
+    ) as HTMLButtonElement | null;
+    expect(removeTitleBtn).not.toBeNull();
+    await act(async () => {
+      removeTitleBtn!.click();
+    });
+    await flushTicks();
+
+    const updatedParams = new URLSearchParams(latestSearch);
+    expect(updatedParams.get("ids")).toBe(`${idA},${idB}`);
+    expect(updatedParams.getAll("filter")).toEqual([
+      `recordId:in:${JSON.stringify([idB, idC])}`,
+    ]);
   });
 });

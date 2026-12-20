@@ -93,6 +93,7 @@ export function TaskChatRecordActivityCard({
         return (
           <CreatedRecordsTableCard
             database={presentation.database}
+            tableHref={presentation.tableHref}
             columns={presentation.columns}
             rows={presentation.rows}
             totalCreated={presentation.totalCount}

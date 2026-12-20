@@ -224,7 +224,7 @@ Manually triggers a wakeup or heartbeat for the agent.
 GET /api/companies/{companyId}/heartbeat-runs?agentId={agentId}&summary=true
 ```
 
-Returns recent runs, newest first. Omit `agentId` for company-wide results. A readable run dispatched by a routine includes `triggeredByRoutine: true`, even when its `invocationSource` is `assignment`. The list omits this flag for other runs and for redacted rows.
+Returns recent runs, newest first. Omit `agentId` for company-wide results. When you send `agentId`, it must be exactly one agent UUID, with no surrounding whitespace. A shortname, a truncated or empty ID, or a repeated `agentId` parameter returns `400` with `Agent ID filter must be an agent UUID`. A readable run dispatched by a routine includes `triggeredByRoutine: true`, even when its `invocationSource` is `assignment`. The list omits this flag for other runs and for redacted rows.
 
 ## Stop a Run
 

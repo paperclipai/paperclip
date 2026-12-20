@@ -113,6 +113,8 @@ export function PluginManager() {
   const pluginsQuery = useQuery({
     queryKey: queryKeys.plugins.all,
     queryFn: () => pluginsApi.list(),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const { data: plugins, isLoading } = pluginsQuery;
   const pluginsView = useQueryView(pluginsQuery);
@@ -120,6 +122,8 @@ export function PluginManager() {
   const bundledQuery = useQuery({
     queryKey: queryKeys.plugins.examples,
     queryFn: () => pluginsApi.listBundled(),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const bundledView = useQueryView(bundledQuery);
   usePageContentReady(

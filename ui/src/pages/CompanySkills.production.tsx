@@ -46,7 +46,7 @@ import { copyTextToClipboard } from "../lib/clipboard";
 import { useCopyAction } from "../lib/use-copy-action";
 import { EmptyState } from "../components/EmptyState";
 import { MarkdownBody } from "../components/MarkdownBody";
-import { MarkdownEditor } from "../components/MarkdownEditor";
+import { LazyMarkdownEditor as MarkdownEditor } from "../components/LazyMarkdownEditor";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView, type QueryViewSource } from "@/components/QueryView";
 import { CopyText } from "../components/CopyText";

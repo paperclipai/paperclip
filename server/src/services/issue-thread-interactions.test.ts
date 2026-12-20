@@ -312,16 +312,18 @@ describe("issueThreadInteractionService", () => {
     });
     expect(state.interactionUpdates).toHaveLength(1);
     expect(state.issueTouches).toHaveLength(1);
-    expect(state.inserts).toEqual([
-      expect.objectContaining({
-        table: "issue_question_response_deliveries",
-        values: expect.objectContaining({
-          interactionId: "interaction-2",
-          correlationId: "question-response:interaction-2",
-          payloadSha256: expect.any(String),
+    expect(state.inserts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          table: "issue_question_response_deliveries",
+          values: expect.objectContaining({
+            interactionId: "interaction-2",
+            correlationId: "question-response:interaction-2",
+            payloadSha256: expect.any(String),
+          }),
         }),
-      }),
-    ]);
+      ]),
+    );
   });
 
   it("withdraws an unlinked pending interaction with attribution and rejects repeats", async () => {

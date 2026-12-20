@@ -1,6 +1,7 @@
 import { useAccountIdentity } from "@/api/companies-query";
 import { useCompany } from "@/context/CompanyContext";
 import { useDialogState } from "@/context/DialogContext";
+import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 import { useLocation } from "@/lib/router";
 import { isOnboardingPath } from "@/lib/onboarding-route";
 import type { PluginHostContext } from "@/plugins/bridge";
@@ -72,6 +73,8 @@ export function PluginAppShellOverlays({
   const { selectedCompanyId, selectedCompany, loading } = useCompany();
   const { onboardingOpen, onboardingRouteDismissed } = useDialogState();
   const { pathname } = useLocation();
+  const chatChromeReady = useChatInitialLoadSettled();
+  if (!chatChromeReady) return null;
   // Local-trusted instances intentionally have no login requirement. Still
   // prefer any real account and wait for identity resolution so account changes
   // cannot reuse the prior account's in-memory plugin state.

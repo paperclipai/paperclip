@@ -4,7 +4,8 @@ import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-quer
 import { attentionApi } from "@/api/attention";
 import { isAttentionFeedLocation, isAttentionTasksLocation } from "@/lib/live-invalidation-policy";
 import { useCoordinatorWorkspaceEnabled } from "./useCoordinatorWorkspaceEnabled";
-import { seedSharedAttentionSummaryCache, selectLatestAttentionCounts, useCoordinatorAttentionCounts } from "./useAttentionViews";
+import { useChatInitialLoadSettled } from "./useChatInitialLoadSettled";
+import { seedSharedAttentionSummaryCache, selectLatestAttentionCounts, useCoordinatorAttentionCounts } from "./useAttentionSummary";
 import { coordinatorAttentionTasksQueryKey } from "@/lib/coordinator-attention";
 import { useLocation } from "@/lib/router";
 
@@ -46,6 +47,7 @@ export function useCoordinatorAttentionCount(
   const { enabled: coordinatorWorkspaceEnabled, userId } = useCoordinatorWorkspaceEnabled();
   const location = useLocation();
   const canRead = enabled && !!companyId && !!userId;
+  const chatChromeReady = useChatInitialLoadSettled();
   const feedPage = isAttentionFeedLocation(location.pathname, location.search ?? "");
   const taskPage = coordinatorWorkspaceEnabled !== false && isAttentionTasksLocation(location.pathname, location.search ?? "");
   const queryClient = useQueryClient();
@@ -53,7 +55,7 @@ export function useCoordinatorAttentionCount(
     view: "mine",
     enabled: canRead,
     enableFeed: false,
-    enableSummaryFallback: !feedPage && !taskPage,
+    enableSummaryFallback: !feedPage && !taskPage && chatChromeReady,
     refetchInterval: options.refetchInterval,
   });
   const tasks = useQuery({ queryKey: coordinatorAttentionTasksQueryKey(companyId!, userId),

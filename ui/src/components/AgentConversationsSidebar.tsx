@@ -3,6 +3,7 @@ import type { Agent, Issue } from "@paperclipai/shared";
 import { AgentConversationSidebar } from "./AgentConversationSidebar";
 import { queryViewKind } from "./QueryView";
 import { useAgentChatNavigation, useOpenAgentChat } from "@/hooks/useAgentChatNavigation";
+import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 import { topTaskTargets, usePreloadTaskChats } from "@/hooks/usePreloadTaskChats";
 import { loadIssueChatBootstraps, startIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { isColdIssueChat } from "@/lib/issueDetailCache";
@@ -24,6 +25,7 @@ const AGENT_NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base" }
 export function AgentConversationsSidebar({ compact = false, mobileSwitcher = false }: { compact?: boolean; mobileSwitcher?: boolean } = {}) {
   const queryClient = useQueryClient();
   const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
+  const chatChromeReady = useChatInitialLoadSettled();
   const agentChatPins = useAgentChatPins();
   const chatByAgentId = useMemo(
     () =>
@@ -55,13 +57,14 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
   const historyAgents = useQueries({ queries: missingIds.map(id => ({
     queryKey: queryKeys.agents.detail(id),
     queryFn: ({ signal }: { signal?: AbortSignal }) => agentsApi.get(id, companyId!, { signal }),
+    enabled: chatChromeReady,
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   })) });
   const historyAgentsSignature = historyAgents
     .map(result => `${result.data?.id ?? ""}:${String(result.data?.updatedAt ?? "")}`)
     .join("|");
-  const { active, orderedAgents } = useMemo(() => {
+  const { active, activeId, orderedAgents } = useMemo(() => {
     const byId = new Map(roster.map(agent => [agent.id, agent]));
     for (const result of historyAgents) if (result.data) byId.set(result.data.id, result.data);
     let resolvedActive: Agent | undefined;
@@ -91,10 +94,10 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
       .sort((left, right) => AGENT_NAME_COLLATOR.compare(left.name, right.name));
     return {
       active: resolvedActive,
+      activeId: resolvedActive?.id,
       orderedAgents: [...conversations, ...teammates],
     };
   }, [roster, chats.data, activeRef, historyAgentsSignature, memberships.isSuccess, memberships.data]);
-  const activeId = active?.id;
   const existingChatAgentIds = useMemo(() => {
     const ids = (chats.data ?? []).flatMap(chat => chat.conversationAgentId ? [chat.conversationAgentId] : []);
     if (activeId && !chatByAgentId.has(activeId)) ids.unshift(activeId);
@@ -191,36 +194,114 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     [agentByEncodedRef],
   );
 
-  const sidebar = <AgentConversationSidebar key={`${companyId}:${userId}`} agents={orderedAgents} availableAgents={roster}
-    compact={compact}
-    mobileSwitcher={mobileSwitcher}
-    existingChatAgentIds={existingChatAgentIds}
-    activeId={active?.id}
-    activeAgent={active}
-    previews={previews}
-    unreadAgentIds={unreadAgentIds}
-    unreadMessageCounts={unreadMessageCounts}
-    pinnedAgentIds={pinnedAgentIds}
-    pinError={agentChatPins.error}
-    onReorderPins={ids => agentChatPins.reorder(ids.map(id => agentChatPinKey(companyId!, id)))}
-    onCreateAgent={openNewAgent}
-    onConfigureAgent={isMobile ? () => setSidebarOpen(false) : undefined}
-    renderAgentAction={agent => <AgentChatPin agent={agent} pins={agentChatPins} inline />}
-    // Loaded chats stay listed through an outage (the banner covers it); an
-    // outage before the first load is a skeleton, and only a real failure is an error.
-    loading={[agents, chats, session].some(query => { const kind = queryViewKind(query); return kind === "loading" || kind === "reconnecting"; })}
-    error={[agents, chats, session].find(query => queryViewKind(query) === "error")?.error ?? null}
-    onRetry={() => { void agents.refetch(); void chats.refetch(); void session.refetch(); }}
-    historyLoading={historyAgents.some(result => result.isPending)}
-    historyError={historyAgents.find(result => queryViewKind(result) === "error")?.error}
-    onRetryHistory={() => { historyAgents.filter(result => result.isError).forEach(result => { void result.refetch(); }); }}
-    onAddChat={compact || mobileSwitcher ? undefined : openChat}
-    onSelect={agent => {
+  const openNewAgentRef = useRef(openNewAgent);
+  openNewAgentRef.current = openNewAgent;
+  const handleCreateAgent = useCallback(() => openNewAgentRef.current(), []);
+  const openChatRef = useRef(openChat);
+  openChatRef.current = openChat;
+  const handleAddChat = useCallback((agent: Agent) => openChatRef.current(agent), []);
+  const setSidebarOpenRef = useRef(setSidebarOpen);
+  setSidebarOpenRef.current = setSidebarOpen;
+  const agentChatPinsRef = useRef(agentChatPins);
+  agentChatPinsRef.current = agentChatPins;
+  const historyAgentsRef = useRef(historyAgents);
+  historyAgentsRef.current = historyAgents;
+  const handleReorderPins = useCallback(
+    (ids: string[]) => agentChatPinsRef.current.reorder(ids.map((id) => agentChatPinKey(companyId!, id))),
+    [companyId],
+  );
+  const handleConfigureAgent = useMemo(
+    () => (isMobile ? () => setSidebarOpenRef.current(false) : undefined),
+    [isMobile],
+  );
+  const renderAgentAction = useCallback(
+    (agent: Agent) => <AgentChatPin agent={agent} pins={agentChatPinsRef.current} inline />,
+    [],
+  );
+  const sidebarLoading = [agents, chats, session].some((query) => {
+    const kind = queryViewKind(query);
+    return kind === "loading" || kind === "reconnecting";
+  });
+  const sidebarError = [agents, chats, session].find((query) => queryViewKind(query) === "error")?.error ?? null;
+  const handleRetry = useCallback(() => {
+    void agents.refetch();
+    void chats.refetch();
+    void session.refetch();
+  }, [agents.refetch, chats.refetch, session.refetch]);
+  const historyLoading = historyAgents.some((result) => result.isPending);
+  const historyError = historyAgents.find((result) => queryViewKind(result) === "error")?.error;
+  const handleRetryHistory = useCallback(() => {
+    historyAgentsRef.current.filter((result) => result.isError).forEach((result) => {
+      void result.refetch();
+    });
+  }, []);
+  const handleSelect = useCallback(
+    (agent: Agent) => {
       clearHoverTimer();
       warmConversation(agent, { foreground: true });
       navigate(`/chats/${encodeURIComponent(agent.status === "terminated" ? agent.id : agentRouteRef(agent))}`);
-      if (isMobile) setSidebarOpen(false);
-    }} />;
+      if (isMobile) setSidebarOpenRef.current(false);
+    },
+    [clearHoverTimer, warmConversation, navigate, isMobile],
+  );
+
+  const sidebar = useMemo(
+    () => (
+      <AgentConversationSidebar key={`${companyId}:${userId}`} agents={orderedAgents} availableAgents={roster}
+        compact={compact}
+        mobileSwitcher={mobileSwitcher}
+        existingChatAgentIds={existingChatAgentIds}
+        activeId={activeId}
+        activeAgent={active}
+        previews={previews}
+        unreadAgentIds={unreadAgentIds}
+        unreadMessageCounts={unreadMessageCounts}
+        pinnedAgentIds={pinnedAgentIds}
+        pinError={agentChatPins.error}
+        onReorderPins={handleReorderPins}
+        onCreateAgent={handleCreateAgent}
+        onConfigureAgent={handleConfigureAgent}
+        renderAgentAction={renderAgentAction}
+        // Loaded chats stay listed through an outage (the banner covers it); an
+        // outage before the first load is a skeleton, and only a real failure is an error.
+        loading={sidebarLoading}
+        error={sidebarError}
+        onRetry={handleRetry}
+        historyLoading={historyLoading}
+        historyError={historyError}
+        onRetryHistory={handleRetryHistory}
+        onAddChat={compact || mobileSwitcher ? undefined : handleAddChat}
+        onSelect={handleSelect} />
+    ),
+    [
+      companyId,
+      userId,
+      orderedAgents,
+      roster,
+      compact,
+      mobileSwitcher,
+      existingChatAgentIds,
+      activeId,
+      active,
+      previews,
+      unreadAgentIds,
+      unreadMessageCounts,
+      pinnedAgentIds,
+      agentChatPins.error,
+      handleReorderPins,
+      handleCreateAgent,
+      handleConfigureAgent,
+      renderAgentAction,
+      sidebarLoading,
+      sidebarError,
+      handleRetry,
+      historyLoading,
+      historyError,
+      handleRetryHistory,
+      handleAddChat,
+      handleSelect,
+    ],
+  );
 
   if (compact || mobileSwitcher) return sidebar;
   return (

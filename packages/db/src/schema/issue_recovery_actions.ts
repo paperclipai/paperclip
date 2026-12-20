@@ -97,5 +97,17 @@ export const issueRecoveryActions = pgTable(
       .on(table.id)
       .where(sql`${table.status} = 'resolved' and ${table.evidence}->>'continuationDelivery' = 'pending'`)
       .concurrently(),
+    pendingRecoveryWakeIdx: index("issue_recovery_actions_pending_recovery_wake_idx")
+      .on(table.companyId, table.sourceIssueId, table.id)
+      .where(sql`${table.status} = 'resolved' and ((${table.evidence}#>>'{legacyWorkspaceRehome,wake}') = 'pending' or (${table.evidence}#>>'{releasedWorkspaceWriter,wake}') = 'pending')`)
+      .concurrently(),
+    nonTerminalIdIdx: index("issue_recovery_actions_non_terminal_id_idx")
+      .on(table.id)
+      .where(sql`${table.status} not in ('resolved', 'cancelled')`)
+      .concurrently(),
+    ownershipActiveIdIdx: index("issue_recovery_actions_ownership_active_id_idx")
+      .on(table.id)
+      .where(sql`(${table.resolvedAt} is null and ((${table.evidence}->'systemRecovery'->>'state') in ('scheduled', 'running', 'awaiting_evidence') or (${table.evidence}->'workspaceOwnerRecovery'->>'state') = 'operator_required')) or (${table.evidence}->'observedWorkspacePreservation'->>'state') = 'stop_pending'`)
+      .concurrently(),
   }),
 );
