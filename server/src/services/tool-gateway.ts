@@ -4920,21 +4920,27 @@ export function createToolGatewayService(
     if (!rows.length) return [];
     const channels = rows.filter(row => row.transport === "chat_sdk" || row.transport === "voice");
     const channelIds = new Set(channels.map(row => row.connectionId));
+    const chatChannelIds = new Set(
+      channels.filter(row => row.transport === "chat_sdk").map(row => row.connectionId),
+    );
+    const voiceChannelIds = new Set(
+      channels.filter(row => row.transport === "voice").map(row => row.connectionId),
+    );
     const ordinary = rows.filter(row => !channelIds.has(row.connectionId));
     const policyCatalog: PreloadedPolicyCatalog = { connections: [], applications: [], catalogEntries: [] };
     const prewarmedDecisionCache = purpose === "discovery" ? createToolAccessDecisionCache() : undefined;
     const allRowConnectionIds = prewarmedDecisionCache ? [...new Set(rows.map(row => row.connectionId))] : [];
     const candidates = await measureToolDiscovery(work => toolDiscoveryScheduler.run(work, signal), async () => {
-      const guestBotPromise = (ordinary.length || channelIds.size)
+      const guestBotPromise = (ordinary.length || chatChannelIds.size)
         ? measureRunPhase("connectors.discovery.github", () => githubGuestBotConnectionForSession(db, session))
         : Promise.resolve(null);
       const [tools, github, slack, voice, guestBot] = await Promise.all([
         ordinary.length
           ? connectionToolsForContext(session, undefined, undefined, ordinary, guestBotPromise, verified.run, policyCatalog)
           : Array<ToolGatewayDescriptor>(),
-        channelIds.size ? githubBotToolsForSession(db, session, channelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
-        channelIds.size ? slackToolsForSession(db, session, channelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
-        channelIds.size ? spekoToolsForSession(db, session, channelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
+        chatChannelIds.size ? githubBotToolsForSession(db, session, chatChannelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
+        chatChannelIds.size ? slackToolsForSession(db, session, chatChannelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
+        voiceChannelIds.size ? spekoToolsForSession(db, session, voiceChannelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
         guestBotPromise,
         ...(prewarmedDecisionCache ? [
           basePolicyService.prefetchEvaluationContext(

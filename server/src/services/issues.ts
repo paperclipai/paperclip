@@ -9307,35 +9307,41 @@ export function issueService(db: Db) {
     });
   }
 
+  const heartbeatRunLockSummaryColumns = {
+    id: heartbeatRuns.id,
+    companyId: heartbeatRuns.companyId,
+    runtimeMode: heartbeatRuns.runtimeMode,
+    status: heartbeatRuns.status,
+    contextSnapshot: heartbeatRuns.contextSnapshot,
+  };
+
   async function clearExecutionRunIfTerminal(
     issueId: string,
     expectedCompanyId?: string,
   ): Promise<boolean> {
     return db.transaction(async (tx) => {
-      await tx.execute(
-        sql`select ${issues.id} from ${issues} where ${issues.id} = ${issueId} for no key update`,
-      );
       const issue = await tx
         .select({ id: issues.id, companyId: issues.companyId, executionRunId: issues.executionRunId })
         .from(issues)
         .where(eq(issues.id, issueId))
+        .for("no key update")
         .then((rows) => rows[0] ?? null);
       if (!issue?.executionRunId || (expectedCompanyId && issue.companyId !== expectedCompanyId)) return false;
 
-      await tx.execute(
-        sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.executionRunId} for no key update`,
-      );
       const run = await tx
-        .select()
+        .select(heartbeatRunLockSummaryColumns)
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, issue.executionRunId))
+        .for("no key update")
         .then((rows) => rows[0] ?? null);
       if (run && !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status)) return false;
       if (isExplicitContinuationRetryClaim(issue, run) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
         { companyId: issue.companyId, runId: issue.executionRunId, issueId })) return false;
 
-      await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: issue.companyId, issueId });
-      await notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId });
+      await Promise.all([
+        notifyUnsafeWorkspaceExportRecovery(tx, { companyId: issue.companyId, issueId }),
+        notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId }),
+      ]);
       const updated = await tx
         .update(issues)
         .set({
@@ -9366,9 +9372,6 @@ export function issueService(db: Db) {
     expectedCompanyId?: string,
   ): Promise<boolean> {
     return db.transaction(async (tx) => {
-      await tx.execute(
-        sql`select ${issues.id} from ${issues} where ${issues.id} = ${issueId} for no key update`,
-      );
       const issue = await tx
         .select({
           id: issues.id,
@@ -9378,17 +9381,23 @@ export function issueService(db: Db) {
         })
         .from(issues)
         .where(eq(issues.id, issueId))
+        .for("no key update")
         .then((rows) => rows[0] ?? null);
       if (!issue?.checkoutRunId || (expectedCompanyId && issue.companyId !== expectedCompanyId)) return false;
 
-      await tx.execute(
-        sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.checkoutRunId} for no key update`,
-      );
-      const run = await tx
-        .select()
+      const distinctRunIds = [
+        ...new Set(
+          [issue.checkoutRunId, issue.executionRunId].filter((value): value is string => Boolean(value)),
+        ),
+      ].sort();
+      const lockedRuns = await tx
+        .select(heartbeatRunLockSummaryColumns)
         .from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, issue.checkoutRunId))
-        .then((rows) => rows[0] ?? null);
+        .where(inArray(heartbeatRuns.id, distinctRunIds))
+        .for("no key update");
+      const runById = new Map(lockedRuns.map((row) => [row.id, row]));
+
+      const run = runById.get(issue.checkoutRunId) ?? null;
       if (run && !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status)) return false;
       if (isExplicitContinuationRetryClaim(issue, run) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
         { companyId: issue.companyId, runId: issue.checkoutRunId, issueId })) return false;
@@ -9397,14 +9406,7 @@ export function issueService(db: Db) {
         issue.executionRunId &&
         issue.executionRunId !== issue.checkoutRunId
       ) {
-        await tx.execute(
-          sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.executionRunId} for no key update`,
-        );
-        const executionRun = await tx
-          .select()
-          .from(heartbeatRuns)
-          .where(eq(heartbeatRuns.id, issue.executionRunId))
-          .then((rows) => rows[0] ?? null);
+        const executionRun = runById.get(issue.executionRunId) ?? null;
         if (
           executionRun &&
           !TERMINAL_HEARTBEAT_RUN_STATUSES.has(executionRun.status)
@@ -9414,8 +9416,10 @@ export function issueService(db: Db) {
           { companyId: issue.companyId, runId: issue.executionRunId, issueId })) return false;
       }
 
-      await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: issue.companyId, issueId });
-      await notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId });
+      await Promise.all([
+        notifyUnsafeWorkspaceExportRecovery(tx, { companyId: issue.companyId, issueId }),
+        notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId }),
+      ]);
       const updated = await tx
         .update(issues)
         .set({
@@ -9438,6 +9442,106 @@ export function issueService(db: Db) {
         .then((rows) => rows[0] ?? null);
 
       return Boolean(updated);
+    });
+  }
+
+  async function clearStaleRunLocksIfTerminal(
+    issueId: string,
+    expectedCompanyId?: string,
+  ): Promise<void> {
+    await db.transaction(async (tx) => {
+      const issue = await tx
+        .select({
+          id: issues.id,
+          companyId: issues.companyId,
+          checkoutRunId: issues.checkoutRunId,
+          executionRunId: issues.executionRunId,
+        })
+        .from(issues)
+        .where(eq(issues.id, issueId))
+        .for("no key update")
+        .then((rows) => rows[0] ?? null);
+      if (
+        !issue ||
+        (expectedCompanyId && issue.companyId !== expectedCompanyId) ||
+        (!issue.executionRunId && !issue.checkoutRunId)
+      ) {
+        return;
+      }
+
+      const distinctRunIds = [
+        ...new Set(
+          [issue.executionRunId, issue.checkoutRunId].filter((value): value is string => Boolean(value)),
+        ),
+      ].sort();
+      const lockedRuns = await tx
+        .select(heartbeatRunLockSummaryColumns)
+        .from(heartbeatRuns)
+        .where(inArray(heartbeatRuns.id, distinctRunIds))
+        .for("no key update");
+      const runById = new Map(lockedRuns.map((row) => [row.id, row]));
+
+      const canClearRun = async (runId: string) => {
+        const run = runById.get(runId) ?? null;
+        if (run && !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status)) return false;
+        if (
+          isExplicitContinuationRetryClaim(issue, run) ||
+          await nativeManualAdmissionHoldsExecution(tx as unknown as Db, {
+            companyId: issue.companyId,
+            runId,
+            issueId,
+          })
+        ) {
+          return false;
+        }
+        return true;
+      };
+
+      const clearExecution = issue.executionRunId ? await canClearRun(issue.executionRunId) : false;
+      let clearCheckout = false;
+      if (issue.checkoutRunId) {
+        const checkoutClearable =
+          issue.checkoutRunId === issue.executionRunId
+            ? clearExecution
+            : await canClearRun(issue.checkoutRunId);
+        const executionAllowsCheckoutClear =
+          !issue.executionRunId ||
+          issue.executionRunId === issue.checkoutRunId ||
+          clearExecution;
+        clearCheckout = checkoutClearable && executionAllowsCheckoutClear;
+      }
+
+      if (!clearExecution && !clearCheckout) return;
+
+      await Promise.all([
+        notifyUnsafeWorkspaceExportRecovery(tx, { companyId: issue.companyId, issueId }),
+        notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId }),
+      ]);
+      const clearExecutionFields = clearExecution || clearCheckout;
+      await tx
+        .update(issues)
+        .set({
+          ...(clearCheckout ? { checkoutRunId: null } : {}),
+          ...(clearExecutionFields
+            ? {
+                executionRunId: null,
+                executionAgentNameKey: null,
+                executionLockedAt: null,
+              }
+            : {}),
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(issues.id, issueId),
+            issue.executionRunId
+              ? eq(issues.executionRunId, issue.executionRunId)
+              : isNull(issues.executionRunId),
+            issue.checkoutRunId
+              ? eq(issues.checkoutRunId, issue.checkoutRunId)
+              : isNull(issues.checkoutRunId),
+          ),
+        );
     });
   }
 
@@ -14562,6 +14666,7 @@ export function issueService(db: Db) {
         blockedState?: { lastStatusDecisionId: string; statusVersion: number };
         actorUserId?: string | null;
         companyId?: string;
+        includeLabels?: boolean;
       } = {},
     ): Promise<
       Awaited<ReturnType<typeof withIssueLabels>>[number] & {
@@ -14609,8 +14714,7 @@ export function issueService(db: Db) {
         });
       }
 
-      await clearExecutionRunIfTerminal(id, companyId);
-      await clearCheckoutRunIfTerminal(id, companyId);
+      await clearStaleRunLocksIfTerminal(id, companyId);
 
       const readiness = dependencyReadiness.get(id);
       const unresolvedBlockerIssueIds =
@@ -14740,7 +14844,9 @@ export function issueService(db: Db) {
       });
 
       if (checkoutResult.row) {
-        const [enriched] = await withIssueLabels(db, [checkoutResult.row]);
+        const enriched = options.includeLabels === false
+          ? { ...checkoutResult.row, labelIds: [] as string[], labels: [] as Awaited<ReturnType<typeof withIssueLabels>>[number]["labels"] }
+          : (await withIssueLabels(db, [checkoutResult.row]))[0]!;
         if (checkoutResult.responsibleUserChange) {
           return {
             ...enriched,
