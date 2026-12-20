@@ -14,7 +14,12 @@ import { ThemeProvider } from "@/context/ThemeContext";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ConnectivityProvider, createConnectivityStore } from "@/lib/connectivity";
-import { INITIAL_TRANSCRIPT_REVEAL_BUDGET_MS, loadTaskChatQueuedMessages, TaskChatThread } from "./TaskChatThread";
+import {
+  INITIAL_TRANSCRIPT_REVEAL_BUDGET_MS,
+  loadTaskChatInteractionCard,
+  loadTaskChatQueuedMessages,
+  TaskChatThread,
+} from "./TaskChatThread";
 import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
 import { STARTUP_LABEL_SHOW_DELAY_MS, startupLabelHoldMs } from "./task-chat/run-startup-stage";
 import { IssueChatThread } from "./IssueChatThread";
@@ -139,7 +144,11 @@ let root: Root | null = null;
 let queryClient: QueryClient;
 
 beforeAll(async () => {
-  await Promise.all([loadMarkdownEditor(), loadTaskChatQueuedMessages()]);
+  await Promise.all([
+    loadMarkdownEditor(),
+    loadTaskChatInteractionCard(),
+    loadTaskChatQueuedMessages(),
+  ]);
 });
 
 beforeEach(() => {
@@ -979,7 +988,11 @@ describe.each(["legacy", "native"] as const)("%s task history readiness", (runti
   };
 
   beforeAll(async () => {
-  await Promise.all([loadMarkdownEditor(), loadTaskChatQueuedMessages()]);
+  await Promise.all([
+    loadMarkdownEditor(),
+    loadTaskChatInteractionCard(),
+    loadTaskChatQueuedMessages(),
+  ]);
 });
 
 beforeEach(() => {
@@ -7705,9 +7718,10 @@ it("shows one disclosure for the two IDs of a recorded Antigravity call live and
   expect(container.querySelector("[data-work-disclosure]")!.textContent).toBe(liveDetails);
 });
 
-it("renders only the latest viewport tail synchronously on initial conversation paint and hydrates older messages after the next frame", async () => {
-  const comments = Array.from({ length: 24 }, (_, idx) => {
-    const num = String(idx + 1).padStart(2, "0");
+it("caps synchronous frame-0 work to the latest 16 viewport-tail items on a 200-message conversation and hydrates older messages after the next frame", async () => {
+  const TOTAL_MESSAGES = 200;
+  const comments = Array.from({ length: TOTAL_MESSAGES }, (_, idx) => {
+    const num = String(idx + 1).padStart(3, "0");
     return {
       ...createLongThreadComments()[0],
       id: `conv-msg-${num}`,
@@ -7724,7 +7738,7 @@ it("renders only the latest viewport tail synchronously on initial conversation 
   try {
     render(
       <TaskChatThread
-        issueId="long-conv"
+        issueId="long-conv-200"
         conversationMode
         preferImmediateReveal
         comments={comments}
@@ -7732,13 +7746,15 @@ it("renders only the latest viewport tail synchronously on initial conversation 
       />,
     );
 
-    // Frame 0: latest 16 messages render immediately; offscreen older messages are deferred.
-    expect(container.textContent).toContain("Conversation message #24");
-    expect(container.textContent).toContain("Conversation message #09");
-    expect(container.textContent).not.toContain("Conversation message #01");
-    expect(container.textContent).not.toContain("Conversation message #08");
+    // Frame 0: deterministic render-work cap — strictly 16 tail rows mounted, not all 200.
+    const frame0Rows = container.querySelectorAll("[data-thread-anchor]");
+    expect(frame0Rows).toHaveLength(16);
+    expect(container.textContent).toContain("Conversation message #200");
+    expect(container.textContent).toContain("Conversation message #185");
+    expect(container.textContent).not.toContain("Conversation message #001");
+    expect(container.textContent).not.toContain("Conversation message #184");
 
-    // Flushing animation frames hydrates the remaining older messages cleanly.
+    // Flushing animation frames hydrates the remaining older rows once, reaching all 200.
     await act(async () => {
       while (rafCallbacks.length > 0) {
         const next = rafCallbacks.shift()!;
@@ -7747,9 +7763,48 @@ it("renders only the latest viewport tail synchronously on initial conversation 
       await Promise.resolve();
     });
 
-    expect(container.textContent).toContain("Conversation message #01");
-    expect(container.textContent).toContain("Conversation message #08");
-    expect(container.textContent).toContain("Conversation message #24");
+    const expandedRows = container.querySelectorAll("[data-thread-anchor]");
+    expect(expandedRows).toHaveLength(TOTAL_MESSAGES);
+    expect(container.textContent).toContain("Conversation message #001");
+    expect(container.textContent).toContain("Conversation message #184");
+    expect(container.textContent).toContain("Conversation message #200");
+  } finally {
+    rafSpy.mockRestore();
+  }
+});
+
+it("skips tail-only deferral when restoring a saved reading position on browser Back", () => {
+  const TOTAL_MESSAGES = 200;
+  const comments = Array.from({ length: TOTAL_MESSAGES }, (_, idx) => {
+    const num = String(idx + 1).padStart(3, "0");
+    return {
+      ...createLongThreadComments()[0],
+      id: `back-msg-${num}`,
+      body: `Back-nav message #${num}`,
+      createdAt: new Date(Date.UTC(2026, 0, 1, 0, idx)),
+    };
+  });
+  const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 1);
+
+  try {
+    render(
+      <TaskChatScrollNavigation.Provider
+        value={{ key: "back-entry", restore: true, hash: "", pathname: "/ACME/chats/helper" }}
+      >
+        <TaskChatThread
+          issueId="long-conv-back"
+          conversationMode
+          preferImmediateReveal
+          comments={comments}
+          onAdd={async () => {}}
+        />
+      </TaskChatScrollNavigation.Provider>,
+    );
+
+    // Every saved row must already be mounted on frame 0 so anchor restoration never loses the reader's place.
+    expect(container.querySelectorAll("[data-thread-anchor]")).toHaveLength(TOTAL_MESSAGES);
+    expect(container.textContent).toContain("Back-nav message #001");
+    expect(container.textContent).toContain("Back-nav message #200");
   } finally {
     rafSpy.mockRestore();
   }
