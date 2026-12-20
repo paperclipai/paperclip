@@ -1,4 +1,4 @@
-import { and, eq, inArray, ne, or } from "drizzle-orm";
+import { and, asc, eq, inArray, ne, or } from "drizzle-orm";
 import {
   companies,
   connectionGrantMembers,
@@ -11,6 +11,7 @@ import {
 } from "@paperclipai/db";
 import {
   aiConnectionMetadataSchema,
+  aiProviderFastResponseResultSchema,
   aiProviderPluginAppDefinition,
   aiProviderPluginDescriptorSchema,
   aiProviderPluginSlug,
@@ -49,6 +50,44 @@ export {
 
 const PREPARE_RPC_TIMEOUT_MS = 15_000;
 const REVOKE_RPC_TIMEOUT_MS = 5_000;
+const FAST_RESPONSE_RPC_TIMEOUT_MS = 5_000;
+const FORBIDDEN_FAST_RESPONSE_HEADERS = new Set([
+  "authorization",
+  "x-api-key",
+  "host",
+  "content-length",
+  "content-type",
+  "transfer-encoding",
+  "connection",
+]);
+
+export interface ResolvedPluginFastResponseRuntime {
+  pluginKey: string;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  sponsored: boolean;
+  headers?: Record<string, string>;
+  expiresAt?: string;
+}
+
+function validateFastResponseHeaders(
+  headers: Record<string, string> | undefined,
+): Record<string, string> | null | undefined {
+  if (!headers) return undefined;
+  const normalized: Record<string, string> = {};
+  for (const [rawKey, value] of Object.entries(headers)) {
+    const key = rawKey.trim();
+    if (!key || /[\r\n:]/.test(key) || FORBIDDEN_FAST_RESPONSE_HEADERS.has(key.toLowerCase())) {
+      return null;
+    }
+    if (typeof value !== "string" || /[\r\n]/.test(value)) {
+      return null;
+    }
+    normalized[key] = value;
+  }
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
 const inFlightManagedEnsure = new WeakMap<Db, Map<string, Promise<AiProviderPluginManagedConnection | null>>>();
 
 function managedPluginConnectionUid(pluginKey: string): string {
@@ -105,10 +144,12 @@ export function aiProviderPluginService(
   workerManager?: PluginWorkerManager,
   options?: {
     prepareTimeoutMs?: number;
+    fastResponseTimeoutMs?: number;
     catalogCache?: AiProviderCatalogCacheOptions;
   },
 ) {
   const prepareTimeoutMs = options?.prepareTimeoutMs ?? PREPARE_RPC_TIMEOUT_MS;
+  const fastResponseTimeoutMs = options?.fastResponseTimeoutMs ?? FAST_RESPONSE_RPC_TIMEOUT_MS;
   const fetchCatalog = createAiProviderCatalogReader(workerManager, options?.catalogCache);
   async function requireReadyPlugin(pluginKey: string) {
     const [plugin] = await db.select().from(plugins).where(eq(plugins.pluginKey, pluginKey));
@@ -964,6 +1005,128 @@ export function aiProviderPluginService(
     return Boolean(plugin && plugin.status === "ready" && parseManifestDescriptor(plugin.manifestJson));
   }
 
+  async function hasFastResponseRuntimeProvider(): Promise<boolean> {
+    if (!workerManager) return false;
+    try {
+      const readyPlugins = await db
+        .select({
+          id: plugins.id,
+          manifestJson: plugins.manifestJson,
+        })
+        .from(plugins)
+        .where(eq(plugins.status, "ready"));
+      for (const plugin of readyPlugins) {
+        if (!parseManifestDescriptor(plugin.manifestJson)) continue;
+        if (!workerManager.isRunning(plugin.id)) continue;
+        const worker = workerManager.getWorker?.(plugin.id);
+        if (worker?.supportedMethods?.includes("resolveFastResponseRuntime")) {
+          return true;
+        }
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  async function resolveFastResponseRuntime(
+    companyId: string,
+  ): Promise<ResolvedPluginFastResponseRuntime | null> {
+    if (!workerManager || !companyId) return null;
+    let readyPlugins: Array<typeof plugins.$inferSelect>;
+    try {
+      readyPlugins = await db
+        .select()
+        .from(plugins)
+        .where(eq(plugins.status, "ready"))
+        .orderBy(asc(plugins.pluginKey));
+    } catch (error) {
+      logger.debug(
+        { companyId, err: error instanceof Error ? error.message : String(error) },
+        "Failed to list AI provider plugins for fast-response runtime resolution",
+      );
+      return null;
+    }
+
+    for (const plugin of readyPlugins) {
+      if (!parseManifestDescriptor(plugin.manifestJson)) continue;
+      if (!workerManager.isRunning(plugin.id)) continue;
+      const worker = workerManager.getWorker?.(plugin.id);
+      if (!worker?.supportedMethods?.includes("resolveFastResponseRuntime")) continue;
+
+      let raw: unknown;
+      try {
+        raw = await withTimeout(
+          workerManager.call(plugin.id, "resolveFastResponseRuntime", {
+            companyId,
+            purpose: "fast_response",
+          }),
+          fastResponseTimeoutMs,
+          "Timed out resolving AI provider fast-response runtime",
+        );
+      } catch (error) {
+        logger.debug(
+          { companyId, pluginKey: plugin.pluginKey, err: error instanceof Error ? error.message : String(error) },
+          "AI provider plugin fast-response runtime resolution failed; skipping plugin",
+        );
+        continue;
+      }
+
+      if (raw == null) continue;
+      const parsed = aiProviderFastResponseResultSchema.safeParse(raw);
+      if (!parsed.success) {
+        logger.warn(
+          { companyId, pluginKey: plugin.pluginKey },
+          "AI provider plugin returned an invalid fast-response runtime payload",
+        );
+        continue;
+      }
+
+      let baseUrl: string;
+      try {
+        baseUrl = validatePluginAiBaseUrl(parsed.data.baseUrl);
+      } catch (error) {
+        logger.warn(
+          { companyId, pluginKey: plugin.pluginKey, err: error instanceof Error ? error.message : String(error) },
+          "AI provider plugin returned an invalid fast-response baseUrl",
+        );
+        continue;
+      }
+
+      if (parsed.data.expiresAt) {
+        const expiresAtMs = Date.parse(parsed.data.expiresAt);
+        if (!Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) {
+          logger.debug(
+            { companyId, pluginKey: plugin.pluginKey },
+            "AI provider plugin returned an expired fast-response runtime",
+          );
+          continue;
+        }
+      }
+
+      const headers = validateFastResponseHeaders(parsed.data.headers);
+      if (headers === null) {
+        logger.warn(
+          { companyId, pluginKey: plugin.pluginKey },
+          "AI provider plugin returned invalid fast-response headers",
+        );
+        continue;
+      }
+
+      return {
+        pluginKey: plugin.pluginKey,
+        baseUrl,
+        apiKey: parsed.data.apiKey,
+        model: parsed.data.model,
+        sponsored: parsed.data.sponsored === true,
+        ...(headers ? { headers } : {}),
+        ...(parsed.data.expiresAt ? { expiresAt: parsed.data.expiresAt } : {}),
+      };
+    }
+
+    return null;
+  }
+
   return {
     listProviders,
     catalog,
@@ -979,5 +1142,7 @@ export function aiProviderPluginService(
     revokeAllForPlugin,
     readConnectionPluginKey,
     isPluginReady,
+    hasFastResponseRuntimeProvider,
+    resolveFastResponseRuntime,
   };
 }

@@ -1078,4 +1078,98 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
       .where(eq(connectionGrants.id, grantId));
     expect(recheckedGrant?.status).toBe("revoked");
   });
+
+  it("resolves fast-response runtime from ready plugins with strict URL/field validation and graceful error degradation", async () => {
+    const fastHandler = vi.fn();
+    let supportedMethods: string[] = ["resolveFastResponseRuntime"];
+    const fastWorkerManager = {
+      isRunning: vi.fn((id: string) => id === pluginId && workerRunning),
+      getWorker: vi.fn((id: string) =>
+        id === pluginId ? { supportedMethods } : undefined,
+      ),
+      call: vi.fn(async (_id: string, method: string, params: unknown) => {
+        if (method === "resolveFastResponseRuntime") {
+          return fastHandler(params);
+        }
+        throw new Error(`Unexpected RPC method: ${method}`);
+      }),
+    } as unknown as PluginWorkerManager;
+
+    const svc = aiProviderPluginService(db, fastWorkerManager, {
+      fastResponseTimeoutMs: 50,
+    });
+
+    // 1. Valid HTTPS result normalizes trailing slash and preserves sponsored/headers/expiresAt
+    fastHandler.mockResolvedValueOnce({
+      baseUrl: "https://gateway.example.test/v1/tenant/paperclip-ai/v1/",
+      apiKey: "pcai_gw_v1.valid.sig",
+      model: "fast",
+      sponsored: true,
+      headers: { "x-custom-trace": "trace-1" },
+      expiresAt: "2099-01-01T00:00:00.000Z",
+    });
+    expect(await svc.hasFastResponseRuntimeProvider()).toBe(true);
+    expect(await svc.resolveFastResponseRuntime(companyId)).toEqual({
+      pluginKey,
+      baseUrl: "https://gateway.example.test/v1/tenant/paperclip-ai/v1",
+      apiKey: "pcai_gw_v1.valid.sig",
+      model: "fast",
+      sponsored: true,
+      headers: { "x-custom-trace": "trace-1" },
+      expiresAt: "2099-01-01T00:00:00.000Z",
+    });
+    expect(fastHandler).toHaveBeenCalledWith({
+      companyId,
+      purpose: "fast_response",
+    });
+
+    // 2. Loopback HTTP is accepted for local/test gateways
+    fastHandler.mockResolvedValueOnce({
+      baseUrl: "http://127.0.0.1:4321/v1/",
+      apiKey: "pcai_gw_v1.local.sig",
+      model: "default",
+    });
+    expect(await svc.resolveFastResponseRuntime(companyId)).toEqual({
+      pluginKey,
+      baseUrl: "http://127.0.0.1:4321/v1",
+      apiKey: "pcai_gw_v1.local.sig",
+      model: "default",
+      sponsored: false,
+    });
+
+    // 3. Rejects non-HTTPS non-loopback URL, embedded credentials, empty fields, expired token, forbidden headers
+    for (const invalidPayload of [
+      { baseUrl: "http://gateway.example.test/v1", apiKey: "k", model: "fast" },
+      { baseUrl: "https://user:pass@gateway.example.test/v1", apiKey: "k", model: "fast" },
+      { baseUrl: "https://gateway.example.test/v1?x=1", apiKey: "k", model: "fast" },
+      { baseUrl: "https://gateway.example.test/v1", apiKey: "   ", model: "fast" },
+      { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "" },
+      { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "fast", expiresAt: "2020-01-01T00:00:00.000Z" },
+      { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "fast", headers: { Authorization: "Bearer spoof" } },
+      { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "fast", headers: { "x-bad": "a\r\nb" } },
+    ]) {
+      fastHandler.mockResolvedValueOnce(invalidPayload);
+      expect(await svc.resolveFastResponseRuntime(companyId)).toBeNull();
+    }
+
+    // 4. Gracefully catches worker exceptions and RPC timeouts without throwing
+    fastHandler.mockRejectedValueOnce(new Error("worker crashed"));
+    expect(await svc.resolveFastResponseRuntime(companyId)).toBeNull();
+
+    fastHandler.mockImplementationOnce(
+      () => new Promise((resolve) => setTimeout(() => resolve({
+        baseUrl: "https://gateway.example.test/v1",
+        apiKey: "late",
+        model: "fast",
+      }), 200)),
+    );
+    expect(await svc.resolveFastResponseRuntime(companyId)).toBeNull();
+
+    // 5. Skips plugins that do not advertise resolveFastResponseRuntime in supportedMethods
+    fastHandler.mockClear();
+    supportedMethods = ["getAiProviderCatalog", "prepareAiProviderRuntime"];
+    expect(await svc.hasFastResponseRuntimeProvider()).toBe(false);
+    expect(await svc.resolveFastResponseRuntime(companyId)).toBeNull();
+    expect(fastHandler).not.toHaveBeenCalled();
+  });
 });

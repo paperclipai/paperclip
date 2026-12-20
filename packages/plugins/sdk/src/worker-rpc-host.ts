@@ -6,6 +6,7 @@ import type { AgentLifecycleRequest, AgentLifecycleResult } from "@paperclipai/s
 import type {
   AiConnectionRouterRequest,
   AiConnectionRouterResult,
+  AiProviderFastResponseRequest,
   AiProviderRevokeRequest,
   AiProviderRuntimeRequest,
 } from "@paperclipai/shared";
@@ -1822,6 +1823,9 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       case "revokeAiProviderRuntime":
         if (!plugin.definition.onRevokeAiProviderRuntime) throw methodNotImplemented("revokeAiProviderRuntime");
         return plugin.definition.onRevokeAiProviderRuntime(params as AiProviderRevokeRequest);
+      case "resolveFastResponseRuntime":
+        if (!plugin.definition.onResolveFastResponseRuntime) throw methodNotImplemented("resolveFastResponseRuntime");
+        return plugin.definition.onResolveFastResponseRuntime(params as AiProviderFastResponseRequest);
       case "resolveExternalObject":
         return handleResolveExternalObject(params as ResolveExternalObjectParams);
       case "refreshExternalObjects":
@@ -1983,6 +1987,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     if (plugin.definition.onGetAiProviderCatalog) supportedMethods.push("getAiProviderCatalog");
     if (plugin.definition.onPrepareAiProviderRuntime) supportedMethods.push("prepareAiProviderRuntime");
     if (plugin.definition.onRevokeAiProviderRuntime) supportedMethods.push("revokeAiProviderRuntime");
+    if (plugin.definition.onResolveFastResponseRuntime) supportedMethods.push("resolveFastResponseRuntime");
     if (plugin.definition.onResolveExternalObject) supportedMethods.push("resolveExternalObject");
     if (plugin.definition.onRefreshExternalObjects) supportedMethods.push("refreshExternalObjects");
     if (plugin.definition.onEnvironmentValidateConfig) supportedMethods.push("environmentValidateConfig");

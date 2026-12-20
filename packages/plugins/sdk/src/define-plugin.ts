@@ -5,6 +5,8 @@ import type {
   AiConnectionRouterRequest,
   AiConnectionRouterResult,
   AiProviderCatalogResult,
+  AiProviderFastResponseRequest,
+  AiProviderFastResponseResult,
   AiProviderRevokeRequest,
   AiProviderRuntimeRequest,
   AiProviderRuntimeResult,
@@ -394,6 +396,9 @@ export interface PluginDefinition {
 
   /** Best-effort revoke one active lease or all leases for a connection/grant/agent. Requires ai.providers.provide. */
   onRevokeAiProviderRuntime?(params: AiProviderRevokeRequest): Promise<void>;
+
+  /** Optional: resolve short-lived runtime credentials/endpoint for fast-response acknowledgements. Requires ai.providers.provide. */
+  onResolveFastResponseRuntime?(params: AiProviderFastResponseRequest): Promise<AiProviderFastResponseResult | null>;
 
   /**
    * Called when Paperclip needs the current normalized status for one external
