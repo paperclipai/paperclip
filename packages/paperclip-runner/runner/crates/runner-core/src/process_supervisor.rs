@@ -2166,4 +2166,41 @@ mod tests {
         assert!(!private_directory.exists());
         fs::remove_dir_all(directory).unwrap();
     }
+
+    #[test]
+    fn copy_verified_truncates_preallocated_destination_when_copied_bytes_are_shorter() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "paperclip-copy-verified-truncate-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let source_path = directory.join("source.bin");
+        let dest_path = directory.join("dest.bin");
+        let full = b"prefix-bytes-remaining-payload";
+        let prefix_len = b"prefix-bytes-".len();
+        let expected_tail = &full[prefix_len..];
+        fs::write(&source_path, full).unwrap();
+
+        let mut source = File::open(&source_path).unwrap();
+        source.seek(SeekFrom::Start(prefix_len as u64)).unwrap();
+        let mut destination = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&dest_path)
+            .unwrap();
+        let expected_sha = format!("sha256:{:x}", Sha256::digest(expected_tail));
+
+        copy_verified(&mut source, &mut destination, &source_path, &expected_sha).unwrap();
+
+        let written = fs::read(&dest_path).unwrap();
+        assert_eq!(written.len(), expected_tail.len());
+        assert_eq!(written, expected_tail);
+        fs::remove_dir_all(directory).unwrap();
+    }
 }

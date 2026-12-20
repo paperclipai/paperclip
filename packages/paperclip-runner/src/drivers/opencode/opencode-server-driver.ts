@@ -3414,29 +3414,7 @@ async function startRuntime(input: {
         throw error;
       }
     }
-    let listeningSignaled = false;
-    let listeningWakePending = false;
-    let wakeHealthWaiter: (() => void) | null = null;
-    const signalHealthWaiter = () => {
-      const wake = wakeHealthWaiter;
-      wakeHealthWaiter = null;
-      if (wake) {
-        wake();
-      } else {
-        listeningWakePending = true;
-      }
-    };
-    let stdoutTail = "";
-    child.stdout?.on("data", (chunk) => {
-      if (listeningSignaled) return;
-      stdoutTail = `${stdoutTail}${Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk)}`.slice(-512);
-      if (stdoutTail.includes("opencode server listening on")) {
-        listeningSignaled = true;
-        stdoutTail = "";
-        signalHealthWaiter();
-      }
-    });
-    child.once("exit", signalHealthWaiter);
+    const waitForNextProbe = createOpenCodeListeningWake(child);
     let diagnostics = "";
     child.stderr?.on("data", (chunk) => {
       const raw = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
@@ -3491,27 +3469,7 @@ async function startRuntime(input: {
       child,
       () => diagnostics,
       input.trace,
-      (delayMs) => {
-        if (child?.exitCode !== null || child?.signalCode !== null) {
-          return Promise.resolve();
-        }
-        if (listeningWakePending) {
-          listeningWakePending = false;
-          return Promise.resolve();
-        }
-        return new Promise<void>((resolveDelay) => {
-          let settled = false;
-          const finish = () => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            if (wakeHealthWaiter === finish) wakeHealthWaiter = null;
-            resolveDelay();
-          };
-          const timer = setTimeout(finish, delayMs);
-          wakeHealthWaiter = finish;
-        });
-      },
+      waitForNextProbe,
     );
     const version = text(record(health).version);
     if (!/^\d+\.\d+\.\d+$/.test(version))
@@ -4236,7 +4194,64 @@ async function openCodeEventStreamFailure(
   return { kind: "stream_error" };
 }
 
-export const openCodeServerDriverInternals = { parseSse, openCodeEventStreamFailure, startOpenCodeProviderProxy };
+function createOpenCodeListeningWake(child: {
+  stdout: NodeJS.ReadableStream | null;
+  once(event: "exit", listener: () => void): unknown;
+  exitCode: number | null;
+  signalCode: NodeJS.Signals | null;
+}): (delayMs: number) => Promise<void> {
+  let listeningSignaled = false;
+  let listeningWakePending = false;
+  let wakeHealthWaiter: (() => void) | null = null;
+  const signalHealthWaiter = () => {
+    const wake = wakeHealthWaiter;
+    wakeHealthWaiter = null;
+    if (wake) {
+      wake();
+    } else {
+      listeningWakePending = true;
+    }
+  };
+  let stdoutTail = "";
+  child.stdout?.on("data", (chunk) => {
+    if (listeningSignaled) return;
+    stdoutTail = `${stdoutTail}${Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk)}`.slice(-512);
+    if (stdoutTail.includes("opencode server listening on")) {
+      listeningSignaled = true;
+      stdoutTail = "";
+      signalHealthWaiter();
+    }
+  });
+  child.once("exit", signalHealthWaiter);
+  return (delayMs: number) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      return Promise.resolve();
+    }
+    if (listeningWakePending) {
+      listeningWakePending = false;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolveDelay) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (wakeHealthWaiter === finish) wakeHealthWaiter = null;
+        resolveDelay();
+      };
+      const timer = setTimeout(finish, delayMs);
+      wakeHealthWaiter = finish;
+    });
+  };
+}
+
+export const openCodeServerDriverInternals = {
+  parseSse,
+  openCodeEventStreamFailure,
+  startOpenCodeProviderProxy,
+  createOpenCodeListeningWake,
+};
 
 class AsyncQueue<T> implements AsyncIterable<T> {
   #items: T[] = [];

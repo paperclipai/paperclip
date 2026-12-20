@@ -5534,4 +5534,50 @@ describe("OpenCodeServerDriver", () => {
       await session.close({ reason: "test complete" });
     }
   }, 30_000);
+
+  it("wakes waitForHealth once on stdout listening banner (before or during wait), backs off on retries, and keeps draining stdout", async () => {
+    const { PassThrough } = await import("node:stream");
+    const makeFakeChild = () => {
+      const emitter = new EventEmitter();
+      const stdout = new PassThrough();
+      return Object.assign(emitter, {
+        stdout,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+      });
+    };
+
+    const childBefore = makeFakeChild();
+    const waitBefore = openCodeServerDriverInternals.createOpenCodeListeningWake(childBefore);
+    childBefore.stdout.write("opencode server listening on http://127.0.0.1:4321\n");
+    const t0 = Date.now();
+    await waitBefore(250);
+    expect(Date.now() - t0).toBeLessThan(100);
+    const t1 = Date.now();
+    await waitBefore(30);
+    expect(Date.now() - t1).toBeGreaterThanOrEqual(20);
+
+    const childDuring = makeFakeChild();
+    const waitDuring = openCodeServerDriverInternals.createOpenCodeListeningWake(childDuring);
+    const t2 = Date.now();
+    const pending = waitDuring(400);
+    setTimeout(() => {
+      childDuring.stdout.write("opencode server ");
+      childDuring.stdout.write("listening on http://127.0.0.1:4322\n");
+    }, 20);
+    await pending;
+    expect(Date.now() - t2).toBeLessThan(200);
+    const t3 = Date.now();
+    await waitDuring(30);
+    expect(Date.now() - t3).toBeGreaterThanOrEqual(20);
+
+    const drained = new Promise<void>((resolveDrain) => {
+      childDuring.stdout.once("end", resolveDrain);
+    });
+    for (let i = 0; i < 64; i += 1) {
+      childDuring.stdout.write("x".repeat(4096));
+    }
+    childDuring.stdout.end();
+    await drained;
+  });
 });
