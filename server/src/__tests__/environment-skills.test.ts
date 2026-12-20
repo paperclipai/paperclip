@@ -18,7 +18,7 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import { withSkillActor } from "../services/skill-access.js";
 import { getStorageService } from "../storage/index.js";
 import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
-import { buildNativeRuntimeContext, publishSkillVersion } from "../services/native-runtime/runtime-context.js";
+import { buildNativeRuntimeContext } from "../services/native-runtime/runtime-context.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describeDatabase = support.supported ? describe : describe.skip;
@@ -114,7 +114,7 @@ describeDatabase("environment managed skills", () => {
       const selection = await environmentSkillConfig(db, companyId, environment, {}, false, true);
       return companySkillService(db).listRuntimeSkillEntries(companyId, {
         selectionConfig: selection.config, environmentRows: selection.environmentRows,
-        snapshotLatest: true, publishVersion: publishSkillVersion,
+        snapshotLatest: true,
       });
     };
     try {
