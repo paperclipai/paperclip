@@ -218,6 +218,7 @@ jobs:
         id: upsert-pr
         env:
           GH_TOKEN: ${{ steps.bot-token.outputs.token }}
+          ACTIONS_GH_TOKEN: ${{ github.token }}
           PREPARED_HEAD_SHA: ${{ steps.prepare.outputs.head_sha }}
         run: node .github/scripts/lockfile-refresh-pr.mjs
 
