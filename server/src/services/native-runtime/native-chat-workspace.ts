@@ -3,7 +3,7 @@ import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { chatConversations, issues, executionWorkspaces, projectWorkspaces, type Db } from "@paperclipai/db";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
-import { COMPACT_SEED_DIRECTORY, compactSeedAttempt, compactSeedKey } from "../git-workspace-paths.js";
+import { COMPACT_SEED_DIRECTORY, compactSeedAttempt, compactSeedKey, isCompactSeedKey } from "../git-workspace-paths.js";
 
 export type NativeChatWorkspaceScope = {
   companyId: string;
@@ -120,7 +120,7 @@ function isNativeChatTaskRoot(scope: NativeChatWorkspaceScope): boolean {
   if (attempt[0] === COMPACT_SEED_DIRECTORY) {
     return Boolean(scope.projectId) && attempt.length === 5 && attempt[4] === "workspace" &&
       attempt[1] === scope.companyId && attempt[2] === scope.issueId &&
-      /^[0-9a-z]{25}$/.test(attempt[3]!) && attempt[3]! <= ((1n << 128n) - 1n).toString(36) &&
+      isCompactSeedKey(attempt[3]!) &&
       (!scope.freshAttemptId || compactSeedKey(scope.freshAttemptId) === attempt[3]) &&
       path.join(scope.instanceRoot, relative) === scope.taskRoot;
   }

@@ -17,6 +17,10 @@ async function exists(target: string) {
   }
 }
 
+export function isCompactSeedKey(value: string) {
+  return /^[0-9a-z]{25}$/.test(value) && value <= ((1n << 128n) - 1n).toString(36);
+}
+
 export function compactSeedKey(attempt: string) {
   if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(attempt)) return null;
   return BigInt("0x" + attempt.replaceAll("-", "")).toString(36).padStart(25, "0");
