@@ -5,7 +5,7 @@ import {
   externalOverlapSubqueriesSql,
   resolveExternalOverlapCheck,
   type ExternalAdmissionTransaction,
-} from "../../modules/external-agents/admission.js";
+} from "../../modules/external-agents/index.js";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
 
 export class AgentRunSlotsFull extends Error {
