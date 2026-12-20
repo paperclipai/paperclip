@@ -184,7 +184,7 @@ export function publicationAdapter(db: Db, packageDb: Db, storage: StorageServic
     const candidate = Array.isArray(content) ? await prepare(values.companyId, content) : content;
     return db.transaction(async tx => {
       const [company] = await tx.select({ id: companies.id }).from(companies)
-        .where(eq(companies.id, values.companyId)).for("share");
+        .where(eq(companies.id, values.companyId)).for("key share");
       if (!company) throw notFound("Company not found");
       await options.beforeLock?.(tx);
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${values.companyId}:${values.slug}`}, 0))`);
