@@ -1342,7 +1342,26 @@ export function createPostgresRunDispatchAdapter(
       };
   }
 
-  async function decideCurrentRunStaleness(tx: Db, run: HeartbeatRun, now: Date, publications?: ActivityPublication[]) {
+  type StalenessIssueRow = {
+    id: string;
+    companyId: string;
+    projectId: string | null;
+    assigneeUserId: string | null;
+    responsibleUserId: string | null;
+    status: string;
+    assigneeAgentId: string | null;
+    executionRunId: string | null;
+    checkoutRunId: string | null;
+    executionState: unknown;
+  };
+
+  async function decideCurrentRunStaleness(
+    tx: Db,
+    run: HeartbeatRun,
+    now: Date,
+    publications?: ActivityPublication[],
+    prefetchedIssue?: StalenessIssueRow | null,
+  ) {
     const contextSnapshot = parseObject(run.contextSnapshot);
     const issueId = readNonEmptyString(contextSnapshot.issueId);
     if (!issueId) return { issueId: null, facts: null, executionBlocker: null, decision: { stale: false as const } };
@@ -1363,8 +1382,6 @@ export function createPostgresRunDispatchAdapter(
         } };
       }
     }
-    // A native run's own scheduled resume is not a hold against that run: the
-    // same-run attempt is how its saved state (e.g. a governed wait) settles.
     const [recovery, facts] = await Promise.all([
       getExecutionBlocker(tx, run.companyId, issueId, {
         conversationResetCommentId: deriveCommentId(contextSnapshot),
@@ -1383,6 +1400,7 @@ export function createPostgresRunDispatchAdapter(
         },
         now,
         tx,
+        prefetchedIssue,
       ),
     ]);
     if (recovery) return { issueId, facts: null, executionBlocker: recovery, decision: { stale: true as const,
@@ -1489,73 +1507,61 @@ export function createPostgresRunDispatchAdapter(
             return readNonEmptyString(parseObject(row.contextSnapshot).issueId);
           }));
       if (hintedIssueId) {
-        const fastPathOutcome = await db.transaction(async (rawTx) => {
-          const tx = rawTx as unknown as Db;
-          const [lockedIssueRows, lockedRunRows] = await Promise.all([
-            tx
-              .select({
-                id: issues.id,
-                companyId: issues.companyId,
-                projectId: issues.projectId,
-                assigneeUserId: issues.assigneeUserId,
-                responsibleUserId: issues.responsibleUserId,
-                status: issues.status,
-                assigneeAgentId: issues.assigneeAgentId,
-                executionRunId: issues.executionRunId,
-                checkoutRunId: issues.checkoutRunId,
-                executionState: issues.executionState,
-              })
-              .from(issues)
-              .where(and(eq(issues.id, hintedIssueId), eq(issues.companyId, input.companyId)))
-              .for("update"),
-            tx
-              .select()
-              .from(heartbeatRuns)
-              .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
-              .for("update"),
-          ]);
-          const lockedRun = lockedRunRows[0] ?? null;
-          if (!lockedRun) return { kind: "missing" as const };
-          if (lockedRun.status !== "queued") return { kind: "lost_race" as const };
-          const precheckContext = parseObject(lockedRun.contextSnapshot);
-          const lockedIssueId = readNonEmptyString(precheckContext.issueId);
-          if (!lockedIssueId) return { kind: "not_stale" as const };
-          if (lockedIssueId !== hintedIssueId) return { kind: "fallback" as const };
-          if (typeof precheckContext.workspaceReconstructionActionId === "string") {
-            return { kind: "fallback" as const };
-          }
-          const lockedIssue = lockedIssueRows[0] ?? null;
-          const [recovery, facts] = await Promise.all([
-            getExecutionBlocker(tx, lockedRun.companyId, lockedIssueId, {
-              conversationResetCommentId: deriveCommentId(precheckContext),
-              resumingNativeRunId: lockedRun.runtimeMode === "native" ? lockedRun.id : null,
-            }),
-            loadStalenessFacts(
-              {
-                runId: lockedRun.id,
-                companyId: lockedRun.companyId,
-                agentId: lockedRun.agentId,
-                responsibleUserId: lockedRun.responsibleUserId,
-                conversationContinuation: lockedRun.runtimeMode === "legacy" && hasConversationContinuationPolicy(lockedRun.resultJson),
-                issueId: lockedIssueId,
-                contextSnapshot: precheckContext,
-                scheduledRetryReason: lockedRun.scheduledRetryReason,
-              },
-              input.now,
+        const fastPathOutcome = await db.transaction(
+          async (rawTx) => {
+            const tx = rawTx as unknown as Db;
+            const [lockedIssueRows, lockedRunRows] = await Promise.all([
+              tx
+                .select({
+                  id: issues.id,
+                  companyId: issues.companyId,
+                  projectId: issues.projectId,
+                  assigneeUserId: issues.assigneeUserId,
+                  responsibleUserId: issues.responsibleUserId,
+                  status: issues.status,
+                  assigneeAgentId: issues.assigneeAgentId,
+                  executionRunId: issues.executionRunId,
+                  checkoutRunId: issues.checkoutRunId,
+                  executionState: issues.executionState,
+                })
+                .from(issues)
+                .where(and(eq(issues.id, hintedIssueId), eq(issues.companyId, input.companyId)))
+                .for("update"),
+              tx
+                .select()
+                .from(heartbeatRuns)
+                .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
+                .for("update"),
+            ]);
+            const lockedRun = lockedRunRows[0] ?? null;
+            if (!lockedRun) return { kind: "missing" as const };
+            if (lockedRun.status !== "queued") return { kind: "lost_race" as const };
+            const precheckContext = parseObject(lockedRun.contextSnapshot);
+            const lockedIssueId = readNonEmptyString(precheckContext.issueId);
+            if (!lockedIssueId) return { kind: "not_stale" as const };
+            if (
+              lockedIssueId !== hintedIssueId ||
+              typeof precheckContext.workspaceReconstructionActionId === "string"
+            ) {
+              return { kind: "fallback" as const };
+            }
+            const { facts, decision } = await decideCurrentRunStaleness(
               tx,
-              lockedIssue,
-            ),
-          ]);
-          if (recovery || decideQueuedRunStaleness(facts, input.now).stale) {
-            return { kind: "fallback" as const };
-          }
-          const existingProfile = parseObject(lockedRun.runnerProfileJson);
-          const nextNonAssigneeCommentWake = facts.issueAssigneeAgentId !== lockedRun.agentId;
-          if (facts.isInteractionWake && existingProfile.aiConnectionNonAssigneeCommentWake !== nextNonAssigneeCommentWake) {
-            return { kind: "fallback" as const };
-          }
-          return { kind: "not_stale" as const };
-        });
+              lockedRun,
+              input.now,
+              undefined,
+              lockedIssueRows[0] ?? null,
+            );
+            if (decision.stale || !facts) return { kind: "fallback" as const };
+            const existingProfile = parseObject(lockedRun.runnerProfileJson);
+            const nextNonAssigneeCommentWake = facts.issueAssigneeAgentId !== lockedRun.agentId;
+            if (facts.isInteractionWake && existingProfile.aiConnectionNonAssigneeCommentWake !== nextNonAssigneeCommentWake) {
+              return { kind: "fallback" as const };
+            }
+            return { kind: "not_stale" as const };
+          },
+          { isolationLevel: "read committed" },
+        );
         if (fastPathOutcome.kind === "missing") {
           throw new RunDispatchApplicationError(
             "run_not_found",

@@ -2103,7 +2103,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     sourceRunId: lockedRun.id,
                   },
                   true,
-                  { run: lockedRun, wake },
+                  { lockedInTransaction: true, run: lockedRun, wake },
                 );
                 if (proof.kind === "unresolved")
                   return { kind: "stale" as const, run: null };

@@ -7,6 +7,7 @@ export {
   withExternalExecutionAdmission,
   assertNoExternalOverlap,
   externalOverlapSubqueriesSql,
+  extractSingleSqlRow,
   resolveExternalOverlapCheck,
   type ExternalAdmissionTransaction,
 } from "./admission.js";

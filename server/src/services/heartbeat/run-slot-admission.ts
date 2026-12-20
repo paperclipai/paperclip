@@ -3,6 +3,7 @@ import { isUuidLike } from "@paperclipai/shared";
 import { and, eq, notInArray, sql } from "drizzle-orm";
 import {
   externalOverlapSubqueriesSql,
+  extractSingleSqlRow,
   resolveExternalOverlapCheck,
   type ExternalAdmissionTransaction,
 } from "../../modules/external-agents/index.js";
@@ -70,17 +71,14 @@ export async function assertNoExternalOverlapAndRunSlotFree(
         WHERE ${agents.id} = ${run.agentId} AND ${agents.companyId} = ${run.companyId}
       ) AS "agentLimit"
   `);
-  const row = Array.isArray(rows)
-    ? rows[0]
-    : (rows as { rows?: Array<{
-        hasHold: boolean;
-        hasMuse: boolean;
-        dotBindingId: string | null;
-        hasClaimed: boolean;
-        runningCount: number;
-        agentLimit: number | null;
-      }> })?.rows?.[0];
-  if (!row) return;
+  const row = extractSingleSqlRow<{
+    hasHold: boolean;
+    hasMuse: boolean;
+    dotBindingId: string | null;
+    hasClaimed: boolean;
+    runningCount: number;
+    agentLimit: number | null;
+  }>(rows, "assertNoExternalOverlapAndRunSlotFree");
   await resolveExternalOverlapCheck(tx, run.companyId, run.agentId, {
     hasHold: Boolean(row.hasHold),
     hasMuse: Boolean(row.hasMuse),

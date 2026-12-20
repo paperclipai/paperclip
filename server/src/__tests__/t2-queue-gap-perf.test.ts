@@ -358,8 +358,21 @@ describe.skipIf(!support.supported)("Round 17 T2 queue gap optimizations", () =>
       });
       expect(result.outcome).toBe("not_stale");
       expect(preTxRunSelects).toBe(0);
-      expect(txIsolationLevels).toEqual([undefined]);
+      expect(txIsolationLevels).toEqual(["read committed"]);
       expect(companyOrAgentSelects).toBe(0);
+
+      await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, fixture.issueId));
+      const fallbackResult = await adapter.cancelStaleQueuedRun({
+        companyId: fixture.companyId,
+        runId: fixture.runId,
+        expectedStatus: "queued",
+        issueId: fixture.issueId,
+        now: new Date(),
+      });
+      expect(fallbackResult.outcome).toBe("not_stale");
+      expect(txIsolationLevels).toEqual(["read committed", "read committed", "repeatable read"]);
+      const [updatedRun] = await db.select({ runnerProfileJson: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+      expect((updatedRun?.runnerProfileJson as Record<string, unknown>)?.aiConnectionNonAssigneeCommentWake).toBe(true);
     } finally {
       selectSpy.mockRestore();
       txSpy.mockRestore();
@@ -444,7 +457,7 @@ describe.skipIf(!support.supported)("Round 17 T2 queue gap optimizations", () =>
           sourceRunId: fixture.runId,
         },
         false,
-        { run: fixture.run, wake: wake! },
+        { lockedInTransaction: true, run: fixture.run, wake: wake! },
       );
       expect(proof).toEqual({ kind: "clear" });
       expect(selectCount).toBeLessThanOrEqual(1);

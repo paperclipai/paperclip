@@ -216,7 +216,8 @@ export async function readChatControlNativeParent(
     : { kind: "clear" };
 }
 
-export type ChatControlRecoveryPrefetch = {
+export type ChatControlRecoveryLockedPrefetch = {
+  lockedInTransaction: true;
   run?: {
     id: string;
     companyId: string;
@@ -239,7 +240,7 @@ export async function readChatControlRecoveryStop(
   db: Db,
   scope: ChatControlRecoveryScope,
   lockConversation = false,
-  prefetched?: ChatControlRecoveryPrefetch,
+  prefetched?: ChatControlRecoveryLockedPrefetch,
 ): Promise<ChatControlRecoveryStop> {
   if (!Object.values(scope).every(id)) return { kind: "unresolved" };
   const usePrepared = supportsPreparedStatements(db);

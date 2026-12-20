@@ -74,6 +74,16 @@ export async function resolveExternalOverlapCheck(
   }
 }
 
+export function extractSingleSqlRow<T>(rows: unknown, operation: string): T {
+  const row = Array.isArray(rows)
+    ? (rows[0] as T | undefined)
+    : (rows as { rows?: T[] } | null | undefined)?.rows?.[0];
+  if (row === undefined) {
+    throw new Error(`${operation}: expected a single SQL result row`);
+  }
+  return row;
+}
+
 export async function assertNoExternalOverlap(tx: ExternalAdmissionTransaction, companyId: string, agentId: string): Promise<void> {
   const rows = await tx.execute<{
     hasHold: boolean;
@@ -81,8 +91,12 @@ export async function assertNoExternalOverlap(tx: ExternalAdmissionTransaction, 
     dotBindingId: string | null;
     hasClaimed: boolean;
   }>(sql`SELECT ${externalOverlapSubqueriesSql(companyId, agentId)}`);
-  const row = Array.isArray(rows) ? rows[0] : (rows as { rows?: Array<{ hasHold: boolean; hasMuse: boolean; dotBindingId: string | null; hasClaimed: boolean }> })?.rows?.[0];
-  if (!row) return;
+  const row = extractSingleSqlRow<{
+    hasHold: boolean;
+    hasMuse: boolean;
+    dotBindingId: string | null;
+    hasClaimed: boolean;
+  }>(rows, "assertNoExternalOverlap");
   await resolveExternalOverlapCheck(tx, companyId, agentId, {
     hasHold: Boolean(row.hasHold),
     hasMuse: Boolean(row.hasMuse),
