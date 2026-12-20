@@ -35,6 +35,9 @@ describe("findUserAskInClosingComment", () => {
     "Is 3 > 2? Should I merge?",
     "Should`x`I merge?",
     "Before the release you must\n   approve the migration.",
+    "Should I merge the\nrelease?",
+    "Do you want me to open\nthe upstream PR?",
+    "~~~text\nexample\n~~~\nShould I merge?",
   ])("finds a plain ask: %s", (body) => {
     expect(findUserAskInClosingComment(body)).not.toBeNull();
   });
@@ -43,6 +46,7 @@ describe("findUserAskInClosingComment", () => {
     ["### Your decision\nPick one.", "Your decision"],
     ["**Your call**: keep it or drop it.", "Your call"],
     ["Should I merge it now?", "Should I merge it now?"],
+    ["Should I merge the\nrelease?", "Should I merge the release?"],
   ])("returns the ask without markdown: %s", (body, ask) => {
     expect(findUserAskInClosingComment(body)).toBe(ask);
   });
@@ -53,6 +57,11 @@ describe("findUserAskInClosingComment", () => {
     "You asked this, and I kept it as agreed:\n\n> Should I raise it?",
     "Ran this:\n```sh\n# should I? yes\necho ok\n```",
     "Ran `should I merge?` from the old script.",
+    "Example:\n~~~text\nShould I merge?\n~~~",
+    "Example:\n````md\n```\nShould I merge?\n```\n````\nDone.",
+    "Unclosed example:\n~~~\nShould I merge?",
+    "Should I merge the release.\n\nIt is merged?",
+    "- Should I merge the release\n- It is merged?",
     "  > Should I raise it?",
     "Done. Thanks for **your input** earlier.",
     null,
@@ -60,5 +69,13 @@ describe("findUserAskInClosingComment", () => {
     "",
   ])("ignores a comment with no ask for the user: %s", (body) => {
     expect(findUserAskInClosingComment(body)).toBeNull();
+  });
+
+  it("reads a long comment quickly and still finds an ask at its end", () => {
+    const filler = `${"should I ".repeat(20_000)}\n`.repeat(10);
+    const started = performance.now();
+    expect(findUserAskInClosingComment(`${filler}Tell me which one you want.`)).toBe("Tell me which");
+    expect(findUserAskInClosingComment(filler)).toBeNull();
+    expect(performance.now() - started).toBeLessThan(1_000);
   });
 });

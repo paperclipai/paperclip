@@ -5371,9 +5371,12 @@ export function issueRoutes(
   }) {
     if (input.actorType !== "agent" || input.nextStatus !== "done") return;
     if (input.existing.status === "done" || isConversation(input.existing)) return;
-    const closingComments: Array<string | null | undefined> = [input.commentBody];
-    if (input.actorRunId) {
-      const runComments = await db
+    // Only the run's last word counts: the closing comment, or, when the update
+    // carries none, the latest comment the same run posted on the issue. An
+    // earlier ask that the run settled itself is superseded by a later comment.
+    let closingComment = input.commentBody?.trim() ? input.commentBody : null;
+    if (!closingComment && input.actorRunId) {
+      const [latestRunComment] = await db
         .select({ body: issueComments.body })
         .from(issueComments)
         .where(
@@ -5381,12 +5384,12 @@ export function issueRoutes(
             eq(issueComments.issueId, input.existing.id),
             eq(issueComments.createdByRunId, input.actorRunId),
           ),
-        );
-      closingComments.push(...runComments.map((row) => row.body));
+        )
+        .orderBy(desc(issueComments.createdAt))
+        .limit(1);
+      closingComment = latestRunComment?.body ?? null;
     }
-    const ask = closingComments
-      .map((body) => findUserAskInClosingComment(body))
-      .find((match) => match !== null);
+    const ask = findUserAskInClosingComment(closingComment);
     if (!ask) return;
     throw unprocessable(UNROUTED_USER_ASK_ON_DONE_MESSAGE, {
       code: "invalid_issue_disposition",
@@ -17100,7 +17103,9 @@ export function issueRoutes(
       });
       await assertDoneCarriesNoUserAsk({
         existing,
-        nextStatus: updateFields.status,
+        // A native agent's final-stage approval completes the issue later,
+        // through paperclip_finish, so it is checked here as a move to done.
+        nextStatus: deferredNativeStageApproval ? "done" : updateFields.status,
         actorType: actor.actorType,
         actorRunId: actor.runId,
         commentBody,
