@@ -241,8 +241,6 @@ export function evaluateAssignedWork(facts: AssignedWorkFacts, now: Date = new D
   const live = facts.activeRuns.find(isLive);
   if (live) {
     if (issue.status === "blocked" && !waitingReason(facts, now)) {
-      // The blocking run may still be alive before its activity is visible.
-      // Only a later admission for this assignee proves continuation.
       const blockedAt = issue.blockedTransitionAt ?? issue.updatedAt;
       const successor = facts.activeRuns.find(run => isLive(run) && !run.queuedStall
         && run.agentId === issue.assigneeAgentId && run.createdAt && run.createdAt > blockedAt);
