@@ -1,3 +1,4 @@
+import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import * as recovery from '../services/skill-package-recovery.js';
 import { skillPackageStore, skillPackagePaths } from '../services/skill-package-store.js';
 import { getStorageService } from '../storage/index.js';
@@ -7,7 +8,6 @@ import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { promises as fs } from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { activityLog, agents, folders, companySkillSources, companySkillSourceEntries, companies, companySkills, companySkillVersions, companySkillRepositorySnapshots, heartbeatRuns, resourceLifecycleEvents, createDb, type Db } from '@paperclipai/db';
@@ -27,6 +27,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
 describe.skipIf(!support.supported)('skill source persistence', () => {
   let testDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
+  let cleanupHome: (() => void) | undefined;
   let home: string;
   const originalHome = process.env.PAPERCLIP_HOME;
   const companyId = randomUUID();
@@ -42,7 +43,7 @@ describe.skipIf(!support.supported)('skill source persistence', () => {
     if (externalUrl) await applyPendingMigrations(externalUrl);
     else testDb = await startEmbeddedPostgresTestDatabase('paperclip-skill-sources-');
     db = createDb(externalUrl ?? testDb.connectionString, { maxConnections: 4 });
-    home = await fs.mkdtemp(path.join(os.tmpdir(), 'paperclip-source-test-')); process.env.PAPERCLIP_HOME = home;
+    ({ home, cleanup: cleanupHome } = createIsolatedTestHome()); process.env.PAPERCLIP_HOME = home;
     await db.insert(companies).values({ id: companyId, name: 'Skills', issuePrefix: 'SKL' });
   }, 30000);
   afterAll(async () => {
@@ -50,7 +51,7 @@ describe.skipIf(!support.supported)('skill source persistence', () => {
     else process.env.PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED = previousPackageStorage;
     if (originalHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = originalHome;
     await db?.$client.end({ timeout: 1 });
-    await testDb?.cleanup(); if (home) await fs.rm(home, { recursive: true, force: true });
+    await testDb?.cleanup(); cleanupHome?.();
   });
   it('checks a pinned commit without downloading it again and keeps the last publication after access loss', async () => {
     const id = randomUUID();
@@ -77,7 +78,7 @@ describe.skipIf(!support.supported)('skill source persistence', () => {
     await expect(sync.refreshSource(id, created.source.id, setup)).rejects.toThrow(/access revoked/);
     const skill = repaired.imported[0]!;
     const skills = companySkillService(db);
-    expect((await skills.listRuntimeSkillEntries(id, { onlyKeys: new Set([skill.key]), snapshotLatest: true })))
+    expect((await skills.listRuntimeSkillEntries(id, { onlyKeys: new Set([skill.key]) })))
       .toMatchObject([{ key: skill.key, versionId: skill.currentVersionId }]);
     expect((await skills.readFile(id, skill.id, 'SKILL.md'))?.content).toEqual(md('one'));
     await expect(skills.installUpdate(id, skill.id)).rejects.toThrow(/repository source/);
@@ -216,7 +217,7 @@ describe.skipIf(!support.supported)('skill source persistence', () => {
       await tx.execute(sql`SET LOCAL lock_timeout = '8s'`);
       await tx.select().from(companySkills).where(eq(companySkills.id, second.id)).for('update');
       locked(); await maySave;
-      return companySkillService(versionDb).createVersion(companyId, second.id, {}, null, { database: tx, skipInventoryRefresh: true, skill: second, fileInventory: [{ path: 'SKILL.md', kind: 'skill', content: md('manual') }] });
+      return companySkillService(versionDb).createVersion(companyId, second.id, {}, null, { database: tx, skill: second, fileInventory: [{ path: 'SKILL.md', kind: 'skill', content: md('manual') }] });
     });
     await secondLocked;
     const changed = { 'a/SKILL.md': `${md('a')}Changed A.`, 'b/SKILL.md': `${md('b')}Changed B.` };

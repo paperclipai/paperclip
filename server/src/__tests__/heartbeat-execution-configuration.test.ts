@@ -1,17 +1,26 @@
 import { enableRunFailureReporting } from "./helpers/run-failure-reporting.js";
+import { execFileSync } from "node:child_process";
+import { Readable } from "node:stream";
+import { NativeExecutionContext } from "../services/native-runtime/native-execution-context.js";
+import { executeEnvironmentTask } from "../services/environment-task-runtime.js";
+import { environmentTaskOperationSchema, type PluginEnvironmentTaskParams } from "@paperclipai/plugin-sdk";
+import * as storageModule from "../storage/index.js";
+import { createStorageService } from "../storage/service.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createHash, randomUUID } from "node:crypto";
 import { trace } from "@opentelemetry/api";
 import { recordS3Failure } from "../storage/s3-failure.js";
-import { promises as fs } from "node:fs";
+import * as runtimeContext from "../services/native-runtime/runtime-context.js";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { access, chmod, mkdir, readdir, readFile, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, companySkills, companySkillTestRuns, createDb, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, projects, plugins, environments } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, environmentLeases, companySkills, companySkillTestRuns, createDb, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, projects, plugins, environments } from "@paperclipai/db";
+import { environmentSkillConfig } from "../services/environment-skills.js";
 import { companySkillService } from "../services/company-skills.js";
-import { withSkillVersionCacheLock } from "../services/skill-version-cache.js";
+import { holdLegacySkillLock } from "./helpers/legacy-skill-lock.js";
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
 import { HttpError } from "../errors.js";
 import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
@@ -324,13 +333,13 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     }
   });
 
-  async function runnerTaskEnvironment(supportsTasks = true): Promise<Environment> {
+  async function runnerTaskEnvironment(supportsTasks = true, runtimeSkillPackagesVersion?: 1): Promise<Environment> {
     const pluginId = randomUUID(), pluginKey = `test.runner-tasks.${pluginId}`;
     await db.insert(plugins).values({ id: pluginId, pluginKey, packageName: "@test/runner-tasks", version: "1.0.0", apiVersion: 1,
       categories: ["automation"], status: "ready", manifestJson: { id: pluginKey, apiVersion: 1, version: "1.0.0",
         displayName: "Runner tasks", description: "Runner task fixture", author: "Paperclip", categories: ["automation"],
         capabilities: ["environment.drivers.register"], entrypoints: { worker: "worker.js" },
-        environmentDrivers: [{ driverKey: "tasks", displayName: "Tasks", supportsTasks, configSchema: { type: "object" } }] } });
+        environmentDrivers: [{ driverKey: "tasks", displayName: "Tasks", kind: "environment_driver", supportsTasks, runtimeSkillPackagesVersion, configSchema: { type: "object" } }] } });
     const [environment] = await db.insert(environments).values({ name: `Runner tasks ${pluginId}`, driver: "plugin", status: "active",
       config: { pluginKey, driverKey: "tasks", driverConfig: {} } }).returning();
     return environment as unknown as Environment;
@@ -484,6 +493,138 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     await expect(opening.prepare()).rejects.toMatchObject({ resultJson: { configurationIncomplete: { reason: "ssh_ai_connection_required" } } });
   });
 
+  it("offers only pinned packages to a task plugin, scopes misses to prepare and keeps inline skills readable", async () => {
+    const f = await seed(true);
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    const binding = aiConnectionBindingSchema.parse(agent.runtimeConfig!.aiConnection);
+    const storage = createStorageService(createLocalDiskStorageProvider(path.join(home, f.companyId, "objects")));
+    vi.spyOn(storageModule, "getStorageService").mockReturnValue(storage);
+    const skills = companySkillService(db);
+    vi.stubEnv("PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED", "false");
+    const inline = await skills.createLocalSkill(f.companyId, { name: "Directory input" });
+    vi.stubEnv("PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED", "true");
+    const skill = await skills.createLocalSkill(f.companyId, { name: "Archive input" });
+    const script = `#!/bin/sh\necho ${randomUUID()}\n`;
+    const pin = await skills.updateFile(f.companyId, skill.id, "scripts/run.sh", script, null, { executable: true });
+    const env = await runnerTaskEnvironment(true, 1);
+    const config = { provider: "codex", paperclipSkillSync: { desiredSkills: [skill.key, inline.key] } };
+    const reads = vi.spyOn(storage, "getObject");
+    const opening = await configuration(f, config, {}, "paperclip_runner", false, "shared_workspace", env, undefined, false, binding);
+    const result = await opening.prepare();
+    if (!result.prepared) throw new Error("Configuration did not finish");
+    const context = await buildNativeRuntimeContext({ db, agent: opening.agent, runId: opening.run.id, appTools: "disabled",
+      runtimeConfig: result.runtimeConfig, runtimeSkillEntries: result.runtimeSkillEntries });
+    const slot = context.skills.findIndex(item => item.key === skill.key);
+    const legacy = context.skills.findIndex(item => item.key === inline.key);
+    const { bundle } = context.skills[slot]!;
+    await expect(access(bundle.rootPath)).rejects.toMatchObject({ code: "ENOENT" });
+    const [plugin] = await db.select().from(plugins).where(eq(plugins.pluginKey, String(env.config.pluginKey)));
+    const taskId = "task";
+    const [lease] = await db.insert(environmentLeases).values({ companyId: f.companyId, issueId: f.issueId, environmentId: env.id,
+      heartbeatRunId: opening.run.id, provider: "plugin:test:tasks", providerLeaseId: taskId, leasePolicy: "ephemeral",
+      status: "active", metadata: { driver: "plugin", pluginId: plugin!.id, driverKey: "tasks" } }).returning();
+    const requirements = environmentRunnerLaunchRequirementsSchema.parse(runnerProviderLaunchRequirements({ provider: "codex" }, {
+      runnerInstanceId: "runner", environmentLeaseId: lease!.id, runId: opening.run.id,
+      normalizedSessionId: "session", turnId: "turn", itemId: "item",
+    }, {}, context, "Core instructions"));
+    const launch = { kind: "prepared", taskId, launch: { configurationId: "config",
+      requirementsDigest: `sha256:${"a".repeat(64)}`, provider: { kind: "codex" } } };
+    let cached = false;
+    let borrowed = "";
+    const call = vi.fn(async (_id: string, _method: string, params: PluginEnvironmentTaskParams,
+      _timeout?: number, _options?: unknown, settled?: () => void) => {
+      settled?.();
+      const operation = environmentTaskOperationSchema.parse(params.operation);
+      if (operation.kind !== "prepare" || !operation.assets) throw new Error("Expected asset offer");
+      expect(operation.requirements).toEqual(requirements);
+      const { instructions, skills, archives } = operation.assets;
+      expect(instructions.files.map(file => file.path)).toContain(context.instructions.entryPath);
+      const offer = skills[slot]!, local = skills[legacy]!;
+      if (!("package" in offer) || !("rootPath" in local)) throw new Error("Expected mixed delivery");
+      expect(await readFile(path.join(local.rootPath, "SKILL.md"), "utf8")).toContain("Directory input");
+      expect(offer.package).toMatchObject({ index: slot, versionId: pin.versionId, digest: bundle.digest });
+      expect(offer.files).toContainEqual(expect.objectContaining({ path: "scripts/run.sh", mode: 0o555,
+        sha256: createHash("sha256").update(script).digest("hex") }));
+      if (cached) return launch;
+      if (!archives) return { kind: "missing_skill_packages", taskId, missing: [slot] };
+      expect(archives).toHaveLength(1);
+      borrowed = archives[0]!.path;
+      const bytes = await readFile(borrowed);
+      expect(bytes.length).toBe(offer.package.archiveBytes);
+      expect(createHash("sha256").update(bytes).digest("hex")).toBe(offer.package.archiveSha256);
+      expect(execFileSync("tar", ["-xOzf", borrowed, "files/scripts/run.sh"], { encoding: "utf8" })).toBe(script);
+      // The worker retained verified bytes before its reply was lost.
+      cached = true;
+      throw new Error("lost reply");
+    });
+    const worker = { processToken: Symbol(), supportedMethods: ["environmentTask"] };
+    const prepare = (executionContext?: NativeExecutionContext) => executeEnvironmentTask(db, {
+      getWorker: () => worker,
+      call,
+    } as never, { companyId: f.companyId, leaseId: lease!.id, executionContext,
+      operation: { kind: "prepare", requirements, projectIds: [] } });
+    const downloads = () => reads.mock.calls.filter(([, key]) => key.endsWith("files.tar.gz"));
+    expect(downloads()).toHaveLength(0);
+
+    // Stop after the storage slot opens. The actual download pipeline must
+    // close the pending stream and must not fall back to a directory or retry.
+    const execution = new NativeExecutionContext({ binding: {
+      companyId: f.companyId, agentId: f.agentId, runId: opening.run.id,
+    } } as never, 10_000);
+    const blocked = new Readable({ read() { execution.abort(new Error("Stopped")); } });
+    reads.mockImplementationOnce(async () => ({ stream: blocked }));
+    try {
+      await expect(prepare(execution)).rejects.toThrow();
+      expect(blocked.destroyed).toBe(true);
+      expect(downloads()).toHaveLength(1);
+      expect(downloads()[0]![2]?.signal?.aborted).toBe(true);
+      expect(call).toHaveBeenCalledTimes(1);
+      await expect(access(bundle.rootPath)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      execution.finish();
+      blocked.destroy();
+    }
+    reads.mockClear();
+    call.mockClear();
+
+    // Crash recovery can restart the process without changing the handle.
+    call.mockImplementationOnce(async () => {
+      worker.processToken = Symbol();
+      return { kind: "missing_skill_packages", taskId, missing: [slot] };
+    });
+    await expect(prepare()).rejects.toThrow();
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(downloads()).toHaveLength(1);
+    reads.mockClear();
+    call.mockClear();
+
+    await expect(prepare()).rejects.toThrow("reconcile the same task");
+    expect(cached).toBe(true);
+    await expect(access(borrowed)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(prepare()).resolves.toEqual(launch);
+    expect(call).toHaveBeenCalledTimes(3);
+    expect(downloads()).toHaveLength(1);
+    await expect(access(bundle.rootPath)).rejects.toMatchObject({ code: "ENOENT" });
+    // Roll the plugin back after selection. The old worker receives only
+    // readable directories, even though a newer version is now current.
+    await skills.updateFile(f.companyId, skill.id, "scripts/run.sh", "#!/bin/sh\necho newer\n");
+    const manifest = plugin!.manifestJson;
+    delete manifest.environmentDrivers![0]!.runtimeSkillPackagesVersion;
+    await db.update(plugins).set({ manifestJson: manifest }).where(eq(plugins.id, plugin!.id));
+    call.mockImplementationOnce(async (_id, _method, params) => {
+      expect(params.operation).toEqual({ kind: "prepare", requirements, projectIds: [] });
+      const scriptPath = path.join(bundle.rootPath, "scripts/run.sh");
+      expect(await readFile(scriptPath, "utf8")).toBe(script);
+      expect((await stat(scriptPath)).mode & 0o111).not.toBe(0);
+      return launch;
+    });
+    await expect(prepare()).resolves.toEqual(launch);
+    call.mockClear();
+    await db.update(heartbeatRuns).set({ contextSnapshot: { skillVersions: {}, deferredPluginSkills: true } }).where(eq(heartbeatRuns.id, opening.run.id));
+    await expect(prepare()).rejects.toThrow();
+    expect(call).not.toHaveBeenCalled();
+  });
+
   it("gives a task plugin readable pinned skill files on a cold launch", async () => {
     const f = await seed(true);
     const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
@@ -614,8 +755,11 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     const restoring = await configuration(f, config, { skillVersions: {}, skillSelectionSnapshot: true }, "paperclip_runner", false, "shared_workspace", environment as Environment);
     expect(await restoring.prepare()).toMatchObject({ prepared: true, runtimeSkillEntries: [] });
     const fresh = await configuration(f, config, {}, "paperclip_runner", false, "shared_workspace", environment as Environment);
-    const rejected = await fresh.prepare().then(() => false, error => { expect(error.message).toMatch(/pinned Git commit/); return true; });
-    expect(rejected).toBe(true);
+    await expect(fresh.prepare()).rejects.toMatchObject({
+      name: "ConfigurationIncompleteFailure", code: "configuration_incomplete",
+      resultJson: { configurationIncomplete: { reason: "skill_unavailable", actionUrl: "/skills" } },
+    });
+    await expect(environmentSkillConfig(db, f.companyId, environment, config)).rejects.toThrow(/pinned Git commit/);
   });
 
   it("reports a shadowed assignment and captures only the required plugin skill", async () => {
@@ -629,6 +773,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
         skills: [{ skillKey: "desktop", displayName: "Desktop" }] } });
     const [environment] = await db.insert(environments).values({ name: randomUUID(), driver: "plugin", config: { pluginKey, driverKey: "tasks" } }).returning();
     await db.update(issues).set({ description: `Use [company skill](skill://${existing.id}).` }).where(eq(issues.id, f.issueId));
+    await environmentSkillConfig(db, f.companyId, environment, {});
     const config = { paperclipSkillSync: { desiredSkills: [existing.key] } };
     const run = await configuration(f, config, {}, "paperclip_runner", false, "shared_workspace", environment as Environment);
     const result = await run.prepare();
@@ -791,7 +936,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     let acquired!: () => void;
     const ready = new Promise<void>(resolve => { acquired = resolve; });
     const barrier = new Promise<void>(resolve => { release = resolve; });
-    const holder = withSkillVersionCacheLock(db, f.companyId, async () => { acquired(); await barrier; });
+    const holder = holdLegacySkillLock(db, f.companyId, async () => { acquired(); await barrier; });
     await ready;
     const pending = input.prepare();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -811,7 +956,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     }
   });
 
-  it("retains the cache exclusion for legacy operational skills", async () => {
+  it("prepares legacy directory skills while an older server holds the company cache lock", async () => {
     const f = await seed();
     await companySkillService(db).syncBundledSkills(f.companyId);
     const input = await configuration(f, { paperclipSkillSync: { desiredSkills: [] } }, {}, "codex_local");
@@ -819,17 +964,25 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     let acquired!: () => void;
     const ready = new Promise<void>(resolve => { acquired = resolve; });
     const barrier = new Promise<void>(resolve => { release = resolve; });
-    const holder = withSkillVersionCacheLock(db, f.companyId, async () => { acquired(); await barrier; });
+    const holder = holdLegacySkillLock(db, f.companyId, async () => { acquired(); await barrier; });
     await ready;
-    let settled = false;
-    const pending = input.prepare().finally(() => { settled = true; });
+    const pending = input.prepare();
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await new Promise(resolve => setTimeout(resolve, 100));
-      expect(settled).toBe(false);
-    } finally { release(); await holder; }
-    const result = await pending;
-    expect(result.prepared).toBe(true);
-    if (result.prepared) expect(result.runtimeSkillEntries.some(entry => entry.key === "paperclipai/paperclip/paperclip")).toBe(true);
+      const result = await Promise.race([pending, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 5000); })]);
+      if (!result?.prepared) throw new Error("Directory preparation blocked on the retired cache lock");
+      const entry = result.runtimeSkillEntries.find(skill => skill.key === "paperclipai/paperclip/paperclip");
+      expect(entry?.sourceStatus).toBe("available");
+      expect(entry?.source).toContain("runtime-context-assets");
+      await access(path.join(entry!.source, "SKILL.md"));
+      const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.run.id));
+      expect(saved!.contextSnapshot?.skillAssetDigests).toContain(path.basename(entry!.source));
+    } finally {
+      if (timer) clearTimeout(timer);
+      release();
+      await holder;
+      await pending;
+    }
   });
 
   it("reconnects to a live remote Runner with its admitted skills without re-downloading them or waiting on the cache", async () => {
@@ -854,7 +1007,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     let acquired!: () => void;
     const ready = new Promise<void>(resolve => { acquired = resolve; });
     const barrier = new Promise<void>(resolve => { release = resolve; });
-    const holder = withSkillVersionCacheLock(db, f.companyId, async () => { acquired(); await barrier; });
+    const holder = holdLegacySkillLock(db, f.companyId, async () => { acquired(); await barrier; });
     await ready;
     const adopting = await configuration(f, config, saved.contextSnapshot!, "paperclip_runner", false, "shared_workspace", null, undefined, true);
     const normal = await configuration(f, config, saved.contextSnapshot!, "paperclip_runner");
@@ -1008,7 +1161,8 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     expect(inventory.some(entry => entry.key === unused.key || entry.key === restricted.key)).toBe(false);
     const delivered = inventory.find(entry => entry.key === selected.key)!;
     expect(delivered.versionId).toBe(selected.currentVersionId);
-    expect(delivered.source).toContain(selected.currentVersionId!);
+    expect(path.basename(delivered.source)).toMatch(/^[a-f0-9]{64}$/);
+    expect(finished.contextSnapshot?.skillAssetDigests).toContain(path.basename(delivered.source));
     expect(await readFile(path.join(delivered.source, "SKILL.md"), "utf8")).toContain("Use the original workflow.");
     expect(finished.contextSnapshot).toMatchObject({ skillSelectionSnapshot: true, skillVersions: { [selected.key]: selected.currentVersionId } });
     expect(Object.keys(finished.contextSnapshot!.skillVersions as object)).not.toContain(unused.key);
@@ -1030,13 +1184,13 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     const f = await seed(true);
     const skill = await companySkillService(db).createLocalSkill(f.companyId, { name: "Referenced workflow", markdown: "# Workflow\nSaved instructions.\n" });
     await db.update(issues).set({ description: `Use [workflow](skill://${skill.id}).` }).where(eq(issues.id, f.issueId));
-    const copy = fs.copyFile.bind(fs);
-    const error = Object.assign(new Error(`Fixture version copy failed: ${f.credential}`), {
+    const publish = runtimeContext.publishSkillVersion;
+    const error = Object.assign(new Error(`Fixture version installation failed: ${f.credential}`), {
       name: kind === "storage" ? "ServiceUnavailable" : "AccessDenied", $metadata: { httpStatusCode: kind === "storage" ? 503 : 403 } });
     recordS3Failure(error, "get_object");
-    const failure = vi.spyOn(fs, "copyFile").mockImplementation(async (...args) => {
-      if (String(args[1]).includes(`.${skill.currentVersionId}-`)) throw error;
-      return copy(...args);
+    const failure = vi.spyOn(runtimeContext, "publishSkillVersion").mockImplementation(async (database, version) => {
+      if (version.id === skill.currentVersionId) throw error;
+      return publish(database, version);
     });
     const { finished, input } = await execute(f);
     failure.mockRestore();
@@ -1047,9 +1201,9 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     } else {
       expect(finished).toMatchObject({ status: "failed", errorCode: "configuration_incomplete", resultJson: {
         configurationIncomplete: { reason: "skill_unavailable", skillKey: skill.key,
-          skillVersionId: skill.currentVersionId, detail: expect.stringContaining("Fixture version copy failed") },
+          skillVersionId: skill.currentVersionId, detail: expect.stringContaining("Fixture version installation failed") },
       } });
-      expect(finished.error).toContain("Fixture version copy failed");
+      expect(finished.error).toContain("Fixture version installation failed");
     }
     expect(JSON.stringify({ error: finished.error, resultJson: finished.resultJson })).not.toContain(f.credential);
     expect(finished.contextSnapshot?.skillVersions).toMatchObject({ [skill.key]: skill.currentVersionId });

@@ -2087,6 +2087,8 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   runtimeContext?: NativeRuntimeContextSnapshot | null;
   /** Runtime-context paths rewritten for the runner-owned filesystem. */
   runnerRuntimeContext?: NativeRuntimeContextSnapshot | null;
+  /** Core stages assigned skills with the remote launch assets after negotiation. */
+  deferRemoteSkills?: boolean;
   /** Root path visible to runnerd when it is not on the Paperclip host. */
   runnerFilesystemRoot?: string;
   /** Workspace cwd to retain when a local provider session is reopened. */
@@ -6924,6 +6926,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
       await prepareIsolatedCodexHome({
         context: sourceRuntimeContext,
+        deferSkills: this.options.deferRemoteSkills,
         codexHome: localCodexHome,
         observability: this.options.observability,
         sourceCodexHome:
@@ -7273,6 +7276,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (!this.options.runnerProcessLauncher) crashPoint("runner.process.after_spawn_before_identity");
     await this.#publishSpawnedProcess(handle);
     this.#assertStartupOpen();
+    registration?.prefetchEndpoint?.();
     await registration?.activate?.();
     this.#assertStartupOpen();
     if (registration?.failure) {
@@ -7804,6 +7808,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#assertStartupOpen();
       this.#recordPreparedWorkingDirectory({ provider: record(record(controlPlaneState!.runAttachTemplate).provider) });
     }
+    type RecoveryRegistration = Awaited<
+      ReturnType<
+        NonNullable<
+          CapabilityRunnerdCodexTransportOptions["controlPlaneRegistration"]
+        >
+      >
+    >;
+    let overlappedResumeRegistration: RecoveryRegistration | null = null;
     let environmentPrepared: PreparedRunnerProviderLaunch | undefined;
     if (this.options.recoveryLaunch) {
       const requirements = this.options.recoveryLaunch.requirements;
@@ -7870,8 +7882,38 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         recoveryPrepared = reconstructedPrepared;
         recoveryRequirements = reconstructedRequirements;
       }
-      environmentPrepared = await measureResumeStep("runner.resume.prepare_provider", () => this.#prepareOwnedProvider(template, resumeDesiredIdentity,
-        preparedContext, preparedInstructions, recoveryPrepared, recoveryRequirements));
+      const canOverlapResumeRegistration =
+        Boolean(this.options.controlPlaneRegistration)
+        && rotatedAuthority
+        && !sourceAttachmentTarget
+        && !warmRecovery
+        && !queuedSourceAttachment
+        && !staged
+        && !this.options.adoptExistingRunner
+        && !(provider === "acpx" && this.options.acpxAgent === "copilot" && typeof this.options.baseInstructions !== "string");
+      if (canOverlapResumeRegistration) {
+        const [prepareResult, registrationResult] = await Promise.allSettled([
+          measureResumeStep("runner.resume.prepare_provider", () => this.#prepareOwnedProvider(template, resumeDesiredIdentity,
+            preparedContext, preparedInstructions, recoveryPrepared, recoveryRequirements)),
+          measureResumeStep("runner.resume.registration", () => this.#registerControlPlane(core, this.#retainsSourceInputs() ? identity : this.#sourceRecoveryIdentity ?? undefined)),
+        ]);
+        if (prepareResult.status === "rejected") {
+          if (registrationResult.status === "fulfilled") {
+            await Promise.resolve().then(() => registrationResult.value.release()).catch(() => undefined);
+          }
+          throw prepareResult.reason;
+        }
+        if (registrationResult.status === "rejected") {
+          throw registrationResult.reason;
+        }
+        environmentPrepared = prepareResult.value;
+        overlappedResumeRegistration = registrationResult.value;
+        this.#controlPlaneCheckpoint = overlappedResumeRegistration.checkpoint ?? null;
+        this.#controlPlaneRelease = overlappedResumeRegistration.release;
+      } else {
+        environmentPrepared = await measureResumeStep("runner.resume.prepare_provider", () => this.#prepareOwnedProvider(template, resumeDesiredIdentity,
+          preparedContext, preparedInstructions, recoveryPrepared, recoveryRequirements));
+      }
       this.#runAttachTemplate = structuredClone(template);
     }
     if (rotatedAuthority || sourceAttachmentTarget) {
@@ -8013,13 +8055,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (warmRecovery && this.options.adoptExistingRunner) core.prepareWarmTransitionAdoption({
         transitionId: warmRecovery.transitionId, runnerState: warmRecovery.runnerState });
     }
-    type RecoveryRegistration = Awaited<
-      ReturnType<
-        NonNullable<
-          CapabilityRunnerdCodexTransportOptions["controlPlaneRegistration"]
-        >
-      >
-    >;
     let oldTransitionRegistration: RecoveryRegistration | null = null;
     let newTransitionRegistration: RecoveryRegistration | null = null;
     this.#assertStartupOpen();
@@ -8051,8 +8086,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const registration = oldTransitionRegistration && newTransitionRegistration
       ? recoveryIdentityMatches(warmRecovery?.runnerIdentity ?? queuedSourceAttachment!.sourceIdentity, recoverySource!)
         ? oldTransitionRegistration : newTransitionRegistration
-      : this.options.controlPlaneRegistration
-        ? await measureResumeStep("runner.resume.registration", () => this.#registerControlPlane(core, this.#retainsSourceInputs() ? identity : this.#sourceRecoveryIdentity ?? undefined)) : null;
+      : overlappedResumeRegistration !== null
+        ? overlappedResumeRegistration
+        : this.options.controlPlaneRegistration
+          ? await measureResumeStep("runner.resume.registration", () => this.#registerControlPlane(core, this.#retainsSourceInputs() ? identity : this.#sourceRecoveryIdentity ?? undefined)) : null;
     this.#startupFailureCode =
       registration?.startupFailureCode ?? "runner_local_connect_failed";
     if (registration === null) {
@@ -8111,6 +8148,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         await prepareIsolatedCodexHome({
           ...auth,
           context: sourceRuntimeContext,
+          deferSkills: this.options.deferRemoteSkills,
           observability: this.options.observability,
         });
       }
@@ -8208,6 +8246,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       await this.#publishSpawnedProcess(handle);
     }
     this.#assertStartupOpen();
+    if (!adoptedRunner) {
+      registration?.prefetchEndpoint?.();
+    }
     let targetRecoveryActivated = registration === newTransitionRegistration;
     if (oldTransitionRegistration && newTransitionRegistration) {
       const targetTransitionRegistration = newTransitionRegistration;

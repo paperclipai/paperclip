@@ -628,6 +628,34 @@ export class AcpxRuntimeHost {
         void pending.catch(() => undefined);
         return pending;
       };
+      const startBridge = (stdioMcpServerCount = 0) => options.semanticTools
+        ? acquireAbortableAdmissionResource({
+            signal: options.signal,
+            acquire: () => startRunnerToolBridge({
+              ...options.semanticTools!,
+              ...(swarmRoute && options.semanticTools!.tools ? { tools: antigravitySwarmTools(options.semanticTools!.tools) } : {}),
+              preserveToolNames: options.assignedMcpTransport === "prp",
+              preloadClaudeTaskTools: options.agent === "claude",
+              // The Antigravity CLI checks tool schemas with RE2, adds ~360 B of
+              // per-tool wrapper metadata, and packs MCP declarations smallest-first
+              // under a ~90 KB global cap across all MCP servers, silently dropping
+              // large tools like `paperclip_finish` / `paperclip_block` when combined
+              // catalogs overflow. Reserve headroom for any attached stdio MCP servers
+              // and keep the Runner bridge within the remaining safe budget.
+              ...(options.agent === "antigravity"
+                ? {
+                    schemaPatternDialect: "re2" as const,
+                    compactToolSchemas: true,
+                    toolListBudget: antigravityBridgeToolListBudget(stdioMcpServerCount),
+                  }
+                : {}),
+            }),
+            resource: "tool_bridge",
+            releaseLate: (lateToolBridge) => lateToolBridge.close(),
+            reportFailure: (failure) =>
+              dependencies.reportRetainedCleanupFailure(failure),
+          })
+        : Promise.resolve(null);
       admissionStage = "credential";
       if (options.agent === "antigravity") {
         assertAcpxProfileEnvironment(options.agent, options.environment ?? {});
@@ -637,10 +665,14 @@ export class AcpxRuntimeHost {
         // closure in parallel with credential staging, configuration, and mkdir.
         prefetchedCommand = startPrefetchedCommand();
       } else if (options.agent === "grok" || options.agent === "claude") {
-        // Grok and Claude's verified command closures do not depend on staged
-        // credentials/lifetime leases, owned configuration, or skill
-        // materialization; overlap them with those admission steps.
+        // Grok and Claude's verified command closures and loopback tool bridge do
+        // not depend on staged credentials/lifetime leases, owned configuration,
+        // or skill materialization; overlap them with those admission steps.
         prefetchedCommand = startPrefetchedCommand();
+        if (options.semanticTools) {
+          prefetchedBridge = startBridge();
+          void prefetchedBridge.catch(() => undefined);
+        }
       }
       if (options.agent === "codex" && !preconfigured) {
         credential = await acquireAbortableAdmissionResource({
@@ -778,43 +810,12 @@ export class AcpxRuntimeHost {
           PAPERCLIP_PI_READ_ROOTS: JSON.stringify([...(options.providerPolicy?.readRoots ?? []), ...skills.readRoots]),
         });
       }
-      const extraStdioMcpServers = options.providerPolicy?.readOnly
-        ? []
-        : prepareStdioMcpBindings(options.environment ?? {}, sandbox.root);
-      const startBridge = () => options.semanticTools
-        ? acquireAbortableAdmissionResource({
-            signal: options.signal,
-            acquire: () => startRunnerToolBridge({
-              ...options.semanticTools!,
-              ...(swarmRoute && options.semanticTools!.tools ? { tools: antigravitySwarmTools(options.semanticTools!.tools) } : {}),
-              preserveToolNames: options.assignedMcpTransport === "prp",
-              preloadClaudeTaskTools: options.agent === "claude",
-              // The Antigravity CLI checks tool schemas with RE2, adds ~360 B of
-              // per-tool wrapper metadata, and packs MCP declarations smallest-first
-              // under a ~90 KB global cap across all MCP servers, silently dropping
-              // large tools like `paperclip_finish` / `paperclip_block` when combined
-              // catalogs overflow. Reserve headroom for any attached stdio MCP servers
-              // and keep the Runner bridge within the remaining safe budget.
-              ...(options.agent === "antigravity"
-                ? {
-                    schemaPatternDialect: "re2" as const,
-                    compactToolSchemas: true,
-                    toolListBudget: antigravityBridgeToolListBudget(extraStdioMcpServers.length),
-                  }
-                : {}),
-            }),
-            resource: "tool_bridge",
-            releaseLate: (lateToolBridge) => lateToolBridge.close(),
-            reportFailure: (failure) =>
-              dependencies.reportRetainedCleanupFailure(failure),
-          })
-        : Promise.resolve(null);
       if (!preconfigured && !preparedHome && (options.agent === "claude" || options.agent === "grok" || options.agent === "kimi")) {
         // The lifetime lease proves the previous provider has stopped. Refresh
         // the assigned snapshot before every launch, including durable resume;
         // Claude discovers user skills beneath its isolated CLAUDE_CONFIG_DIR.
         // Overlap loopback tool-bridge startup with skill materialization.
-        if (options.semanticTools) {
+        if (options.semanticTools && prefetchedBridge === null) {
           prefetchedBridge = startBridge();
           void prefetchedBridge.catch(() => undefined);
         }
@@ -826,6 +827,9 @@ export class AcpxRuntimeHost {
         );
         options.signal?.throwIfAborted();
       }
+      const extraStdioMcpServers = options.providerPolicy?.readOnly
+        ? []
+        : prepareStdioMcpBindings(options.environment ?? {}, sandbox.root);
       // Pi verifies signed command bytes at the command boundary before opening
       // any tool bridge; other agents can overlap command open with tool bridge setup.
       await measureBootstrapPhase("acpx.command_and_bridge", async () => {
@@ -833,12 +837,12 @@ export class AcpxRuntimeHost {
           admissionStage = "command";
           command = await openProviderCommand();
           admissionStage = "tool_bridge";
-          toolBridge = await startBridge();
+          toolBridge = await startBridge(extraStdioMcpServers.length);
         } else {
           admissionStage = "command";
           const commandPromise = prefetchedCommand ?? openProviderCommand();
           prefetchedCommand = null;
-          const bridgePromise = prefetchedBridge ?? startBridge();
+          const bridgePromise = prefetchedBridge ?? startBridge(extraStdioMcpServers.length);
           prefetchedBridge = null;
           const [commandResult, toolBridgeResult] = await Promise.allSettled([
             commandPromise,
