@@ -16,7 +16,7 @@ const MAX_RECORD_BYTES = 2 * 1024 * 1024;
 export const QUERY_CACHE_WRITE_BYTES_PER_SECOND = 100_000;
 const UNCHANGED_RECORD_REFRESH = 60 * 60 * 1000;
 export const REVISION_PREFIX = "paperclip:query-cache-revision:";
-const controllers = new WeakMap<QueryClient, { clear: () => void; open?: (issueId: string) => void }>();
+const controllers = new WeakMap<QueryClient, { clear: () => void; failClosed: () => void; open?: (issueId: string) => void }>();
 /** Per client: each restored query's hash and the read time it was restored with. */
 const restoredReads = new WeakMap<QueryClient, Map<string, number>>();
 type CacheStorage = Pick<Storage, "getItem" | "setItem" | "removeItem" | "key" | "length">;
@@ -30,6 +30,11 @@ const recordKey = (userId: string, companyId: string | null) => `${QUERY_CACHE_P
 const issueIdentity = (query: { queryKey: readonly unknown[]; state: { data: unknown } }) => String(object(query.state.data)?.id ?? query.queryKey[2]).toLowerCase();
 const issueRefs = (query: { queryKey: readonly unknown[]; state: { data: unknown } }) => [query.queryKey[2], object(query.state.data)?.id, object(query.state.data)?.identifier]
   .filter((id): id is string => typeof id === "string").map(id => id.toLowerCase());
+const agentChatIssueRefs = (query: { queryKey: readonly unknown[]; state: { data: unknown } }) => {
+  if (query.queryKey[0] !== "agent-chat") return [];
+  const row = object(query.state.data);
+  return [row?.id, row?.identifier].filter((id): id is string => typeof id === "string").map(id => id.toLowerCase());
+};
 const excludedFields = new Set(["planDocument", "legacyPlanDocument", "documentSummaries", "documents", "comments", "workProducts", "browsers", "pairingCode", "viewerUrl", "accessToken", "refreshToken", "sessionToken", "token", "password", "apiKey", "privateKey", "authorization", "access_token", "refresh_token", "id_token", "clientSecret", "client_secret", "api_key", "private_key", "credentials", "env"].map(key => key.toLowerCase()));
 // A saved task's chat keeps its comments (the owner approved saving recent
 // comments on 2026-11-14); every other exclusion still applies.
@@ -200,6 +205,23 @@ export function clearPersistedQueryCache(client: QueryClient) {
   controllers.get(client)?.clear();
 }
 
+/**
+ * Immediately fail closed when a live auth/bootstrap response contradicts an
+ * unverified persisted session (e.g. 401/403 or a different userId): clears
+ * persisted storage, wipes in-memory account queries, and resets auth.session
+ * to null so access gates lock on the next render.
+ */
+export function failClosedPersistedSession(client: QueryClient) {
+  const controller = controllers.get(client);
+  if (controller) {
+    controller.failClosed();
+    return;
+  }
+  verifyCachedSession(client);
+  clearAccountData(client);
+  client.setQueryData(queryKeys.auth.session, null);
+}
+
 function companyIdsFor(client: QueryClient, userId: string): string[] {
   const result = client.getQueryData<{ companies?: Array<{ id: string }> }>(queryKeys.companies.list(userId));
   return (result?.companies ?? []).map(company => company.id).filter(id => typeof id === "string" && id.length > 0);
@@ -233,6 +255,15 @@ export function persistedQueryScope(key: readonly unknown[], data: unknown, user
   if (root === "sidebar-badges" && key.length === 3 && third === "joins") return second;
   if (root === "projects" && key.length <= 3) return second;
   if (root === "agent-chats" && key.length === 3 && third === userId) return second;
+  if (root === "agent-chat" && key.length === 4 && third === userId && typeof key[3] === "string" && key[3].length > 0) {
+    const row = object(data);
+    return row && typeof row.id === "string" && row.id.length > 0
+      && row.companyId === second
+      && (row.conversationUserId ?? null) === userId
+      && row.conversationAgentId === key[3]
+      ? second
+      : undefined;
+  }
   if (root === "primary-agent" && third === userId && key.length === 3) return second;
   if (root === "issues" && third === "mine-context" && key.length === 4 && key[3] === userId && object(data)?.userId === userId) return second;
   if (root === "inbox" && third === "mine-reveal-sources" && key.length === 4 && key[3] === userId
@@ -326,10 +357,15 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     ownerRevision = null;
     verifyCachedSession(client);
   };
+  const failClosed = () => {
+    clearAccountData(client);
+    clear();
+    client.setQueryData(queryKeys.auth.session, null);
+  };
   // Unstamped bundles do not hydrate or save reads, but sign-out still uses
   // the same revocation and cleanup path as a stamped bundle.
   if (!buildId?.trim()) {
-    controllers.set(client, { clear });
+    controllers.set(client, { clear, failClosed });
     return { flush: () => {}, clear, dispose: () => { controllers.delete(client); } };
   }
   const suspendAccount = () => {
@@ -427,6 +463,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
   const allowedIssue = (query: { queryKey: readonly unknown[]; state: { data: unknown } }) => {
     const chatRef = taskChatFirstFrameRef(query.queryKey);
     if (chatRef !== null) return !deniedIssues.has(chatRef.toLowerCase());
+    if (query.queryKey[0] === "agent-chat") return !agentChatIssueRefs(query).some(id => deniedIssues.has(id));
     return !(query.queryKey[0] === "issues" && query.queryKey[1] === "detail" && issueRefs(query).some(id => deniedIssues.has(id)));
   };
   const scrubSaved = (userId: string, entries: Envelope[]) => {
@@ -511,7 +548,17 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     for (const entry of entries) for (const query of savedQueries(entry, companies)) merged.set(hashKey(query.queryKey), query);
     for (const entry of entries) rememberVisits(entry);
     for (const query of client.getQueryCache().getAll()) {
-      if (query.state.status === "error" && !isTransientError(query.state.error)) merged.delete(hashKey(query.queryKey));
+      const key = hashKey(query.queryKey);
+      if (query.state.status === "error" && !isTransientError(query.state.error)) {
+        merged.delete(key);
+      } else if (
+        query.queryKey[0] === "agent-chat"
+        && query.state.status === "success"
+        && query.state.data === null
+        && (merged.get(key)?.state.dataUpdatedAt ?? -Infinity) <= query.state.dataUpdatedAt
+      ) {
+        merged.delete(key);
+      }
     }
     const state = dehydrate(client, { shouldDehydrateMutation: () => false, shouldDehydrateQuery: eligible });
     for (const query of state.queries) {
@@ -665,10 +712,12 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       owner = next;
     }
     const issueDetail = event.query.queryKey[0] === "issues" && event.query.queryKey[1] === "detail";
+    const agentChatDetail = event.query.queryKey[0] === "agent-chat" && event.query.queryKey.length === 4;
     const chatRef = taskChatFirstFrameRef(event.query.queryKey);
     if (event.type === "updated" && event.action.type === "success" && !event.action.manual) {
       blockedQueries.delete(hashKey(event.query.queryKey));
       if (issueDetail) for (const id of issueRefs(event.query)) deniedIssues.delete(id);
+      if (agentChatDetail) for (const id of agentChatIssueRefs(event.query)) deniedIssues.delete(id);
     }
     if (event.type === "updated" && event.action.type === "error" && !isTransientError(event.action.error)) {
       blockedQueries.add(hashKey(event.query.queryKey));
@@ -677,14 +726,24 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       const refusal = classifyError(event.action.error);
       const revokesTask = issueDetail
         ? ["auth", "forbidden", "not_found"].includes(refusal)
-        : chatRef !== null && (["auth", "forbidden"].includes(refusal) || (refusal === "not_found" && event.query.queryKey[1] === "comments"));
+        : agentChatDetail
+          ? ["auth", "forbidden", "not_found"].includes(refusal)
+          : chatRef !== null && (["auth", "forbidden"].includes(refusal) || (refusal === "not_found" && event.query.queryKey[1] === "comments"));
       if (revokesTask) {
         // A refused task read, or a refused read of its saved chat, removes the
         // task and its saved chat at once, from memory and from storage.
-        const ids = new Set(issueDetail ? issueRefs(event.query) : [chatRef!.toLowerCase()]);
+        const ids = new Set(
+          issueDetail
+            ? issueRefs(event.query)
+            : agentChatDetail
+              ? agentChatIssueRefs(event.query)
+              : [chatRef!.toLowerCase()],
+        );
         const matches = (query: Query) => {
+          if (agentChatDetail && query === event.query) return true;
           const ref = taskChatFirstFrameRef(query.queryKey);
           if (ref !== null) return ids.has(ref.toLowerCase());
+          if (query.queryKey[0] === "agent-chat") return agentChatIssueRefs(query).some(id => ids.has(id));
           return query.queryKey[0] === "issues" && query.queryKey[1] === "detail" && issueRefs(query).some(id => ids.has(id));
         };
         for (const query of [...client.getQueryCache().getAll(), ...saved.flatMap(entry => entry.state.queries)].filter(query => Array.isArray(query?.queryKey) && query.queryKey[0] === "issues" && query.queryKey[1] === "detail" && issueRefs(query).some(id => ids.has(id)))) {
@@ -737,6 +796,6 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     const at = now();
     visits.set(issueId.toLowerCase(), at);
   };
-  controllers.set(client, { clear, open });
+  controllers.set(client, { clear, failClosed, open });
   return { flush, clear, dispose };
 }

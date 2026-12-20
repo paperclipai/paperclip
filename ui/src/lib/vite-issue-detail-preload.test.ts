@@ -406,3 +406,36 @@ it("excludes lazy-only editor chunks (MarkdownEditor, CodeMirror, Lexical) and t
     "/assets/shared.js",
   ]);
 });
+
+it("preserves 401 and 403 HTTP status markers on early agent-chat bootstrap responses while turning other non-ok statuses into null", async () => {
+  const hook = preloadIssueDetail().transformIndexHtml;
+  if (typeof hook !== "function") throw new Error("Missing HTML transform");
+  const tags = hook.call({} as never, "", {
+    bundle: {
+      detail: { type: "chunk", fileName: "assets/issue-detail-fixture.js", moduleIds: ["/app/src/pages/IssueDetail.tsx"], imports: [] },
+      chat: { type: "chunk", fileName: "assets/agent-chat-fixture.js", moduleIds: ["/app/src/pages/AgentChat.tsx"], imports: [] },
+    },
+  } as never) as { tag: string; children: string }[];
+
+  const runBootstrapStatus = async (status: number) => {
+    const win: Record<string, unknown> = { addEventListener: () => {} };
+    runInNewContext(tags[0].children, {
+      URLSearchParams,
+      location: { pathname: "/ACME/chats/builder", origin: "https://board.example" },
+      fetch: (url: string) => {
+        if (url.includes("/chats/builder/bootstrap")) {
+          return Promise.resolve({ ok: false, status, headers: { get: () => "" }, json: () => Promise.resolve({ error: "denied" }) });
+        }
+        return Promise.resolve({ ok: true, status: 200, headers: { get: () => "" }, json: () => Promise.resolve(null), arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) });
+      },
+      window: win,
+      document: { createElement: () => ({}), head: { appendChild: () => {} }, addEventListener: () => {} },
+    });
+    const early = win[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL] as { promise: Promise<unknown> } | undefined;
+    return early?.promise;
+  };
+
+  await expect(runBootstrapStatus(401)).resolves.toEqual({ __earlyBootstrapHttpStatus: 401 });
+  await expect(runBootstrapStatus(403)).resolves.toEqual({ __earlyBootstrapHttpStatus: 403 });
+  await expect(runBootstrapStatus(500)).resolves.toBeNull();
+});
