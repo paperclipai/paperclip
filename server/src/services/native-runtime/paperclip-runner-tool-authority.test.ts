@@ -122,6 +122,47 @@ describe("PaperclipRunnerToolAuthority", () => {
   });
 
 
+  it("keeps script discovery without a preview when the attach budget is exhausted", () => {
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId, agentId, issueId, runId, codeModeEnabled: true, runAttachReservedBytes: Number.MAX_SAFE_INTEGER,
+    });
+    const tools = authority.definitions();
+    expect(tools.some(tool => tool.name === "get_identity")).toBe(true);
+    const description = tools.find(tool => tool.name === "run_paperclip_script")?.description;
+    expect(description).toContain("paperclip.tools()");
+    expect(description).not.toContain("get_identity");
+  });
+
+  it("explains unavailable script calls and lets the caller discover a bound alternative", async () => {
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId, agentId, issueId, runId, codeModeEnabled: true, apiToolsEnabled: false,
+    });
+    const script = (code: string) => authority.execute({
+      tool: "run_paperclip_script", callId: randomUUID(), arguments: { code },
+    });
+    await expect(script('return paperclip.review_missing({ private: "never-print" })')).rejects.toMatchObject({
+      code: "paperclip_runner_tool_not_advertised",
+      message: expect.stringMatching(/review_missing.*paperclip\.tools\(\)/),
+    });
+    const malformed = await script('return paperclip.call("bad\\nname", { private: "never-print" })')
+      .catch(error => error);
+    expect(malformed.code).toBe("paperclip_runner_tool_not_advertised");
+    expect(malformed.message).toContain("paperclip.tools()");
+    expect(malformed.message).not.toMatch(/bad|never-print|search_api|\n/);
+    const description = authority.definitions().find(tool => tool.name === "run_paperclip_script")?.description;
+    expect(description).toContain("get_identity");
+    expect(description).not.toMatch(/call_api|paperclip_finish|paperclip_block/);
+    await expect(script(`
+      try { await paperclip.call("call_api", { private: "never-print" }); }
+      catch (error) {
+        const tool = paperclip.tools().find(t => t.name === "get_identity");
+        return [error.code, error.message, (await paperclip.call(tool.name, {})).agent.id];
+      }
+    `)).resolves.toMatchObject({
+      result: ["paperclip_runner_tool_not_advertised", expect.stringMatching(/call_api.*paperclip\.tools\(\)/), agentId],
+    });
+  });
+
   it("routes call_api through the private controller instead of the public callback origin", async () => {
     const privateRequests: Array<{ path: string | undefined; authenticated: boolean }> = [];
     const callbackRequests: string[] = [];
