@@ -82,7 +82,7 @@ interface TaskChatBubbleProps {
    * copy · 👍 · 👎 controls for an agent bubble's footer line (PAP-413).
    * Rendered here only for a runless reply (leading the bare timestamp); when
    * an attached turn is present it owns these via its `leading` slot instead,
-   * so this bubble skips them. The viewer's own sent messages pass copy and
+   * so this bubble skips them. The viewer's own sent comments pass copy and
    * delete; other human and system bubbles pass nothing.
    */
   actions?: ReactNode;

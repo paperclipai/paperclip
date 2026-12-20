@@ -7869,3 +7869,23 @@ it.each([true, false])("deletes the viewer's own sent message after confirmation
   await act(async () => confirm!.click());
   expect(onDeleteComment).toHaveBeenCalledWith("mine");
 });
+
+it.each([true, false])("does not offer delete on the viewer's own question answers or plan decisions (streamlined=%s)", (streamlined) => {
+  streamlinedState.enabled = streamlined;
+  render(
+    <TaskChatThread
+      comments={[{
+        id: "interaction-response:plan-1", companyId: "company", issueId: "issue", authorType: "user" as const,
+        authorAgentId: null, authorUserId: "board", body: "Approved the plan.", presentation: null, metadata: null,
+        createdAt: new Date("2026-12-18T19:50:26Z"), updatedAt: new Date("2026-12-18T19:50:26Z"),
+      }]}
+      currentUserId="board"
+      onDeleteComment={vi.fn()}
+      onAdd={async () => {}}
+    />,
+  );
+  const message = Array.from(container.querySelectorAll('[data-conversation-message="human"]'))
+    .find((element) => element.textContent?.includes("Approved the plan."));
+  expect(message).toBeDefined();
+  expect(message!.querySelector('button[aria-label="Delete comment"]')).toBeNull();
+});

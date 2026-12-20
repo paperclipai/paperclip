@@ -3175,14 +3175,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [feedbackVotes]);
 
   // copy · 👍 · 👎 cluster for an agent bubble's footer line (PAP-413). The
-  // viewer's own sent messages get copy and delete; other human and system
-  // bubbles get nothing. Copy is always available on agent bubbles, and the
-  // feedback buttons render only when the host wired a vote handler.
+  // viewer's own sent comments get copy and delete; their question answers and
+  // plan decisions, other human bubbles and system bubbles get nothing. Copy is
+  // always available on agent bubbles, and the feedback buttons render only
+  // when the host wired a vote handler.
   const renderMessageActions = useCallback(
     (item: TaskChatMessageItem) => {
       if (item.optimistic) return null;
       if (item.author === "human") {
-        if (!item.isCurrentUser || !onDeleteComment) return null;
+        if (!item.isCurrentUser || !onDeleteComment || item.id.startsWith("interaction-response:")) return null;
         return (
           <TaskChatBubbleActions
             copyText={item.text}
