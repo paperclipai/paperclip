@@ -3415,11 +3415,16 @@ async function startRuntime(input: {
       }
     }
     let listeningSignaled = false;
+    let listeningWakePending = false;
     let wakeHealthWaiter: (() => void) | null = null;
     const signalHealthWaiter = () => {
       const wake = wakeHealthWaiter;
       wakeHealthWaiter = null;
-      wake?.();
+      if (wake) {
+        wake();
+      } else {
+        listeningWakePending = true;
+      }
     };
     let stdoutTail = "";
     child.stdout?.on("data", (chunk) => {
@@ -3487,7 +3492,11 @@ async function startRuntime(input: {
       () => diagnostics,
       input.trace,
       (delayMs) => {
-        if (listeningSignaled || child?.exitCode !== null || child?.signalCode !== null) {
+        if (child?.exitCode !== null || child?.signalCode !== null) {
+          return Promise.resolve();
+        }
+        if (listeningWakePending) {
+          listeningWakePending = false;
           return Promise.resolve();
         }
         return new Promise<void>((resolveDelay) => {
