@@ -2679,6 +2679,59 @@ describe("ACPX runtime host", () => {
     });
     expect(openRuntime).not.toHaveBeenCalled();
   });
+
+  it("overlaps Antigravity openCommand with credential staging and owned configuration, closing fail-closed on configuration error", async () => {
+    const fixture = await hostFixture();
+    const commandClose = vi.fn(async () => undefined);
+    let openCommandStarted = false;
+    const openCommand = vi.fn(async () => {
+      openCommandStarted = true;
+      return {
+        spawn: () => {
+          throw new Error("must not spawn");
+        },
+        close: commandClose,
+      };
+    });
+    const openRuntime = vi.fn(async () => runtimePort());
+    let sawOpenCommandBeforeConfig = false;
+
+    await expect(
+      AcpxRuntimeHost.open(
+        {
+          ...fixture.options,
+          agent: "antigravity",
+          model: "gemini-4-neon-medium",
+          permissionMode: "approve-all",
+          environment: { GEMINI_API_KEY: "test-gemini-key" },
+        },
+        fixture.dependencies({
+          openRuntime,
+          verifyInstallation: async (profile) => ({
+            commandDigest: profile.commandDigest,
+            agentServerPackageJsonPath: join(fixture.root, "package.json"),
+            agentRuntimePackageJsonPath: null,
+            openCommand,
+          }),
+          prepareSandbox: async (sandboxInput) => {
+            const sandbox = await prepareAcpxRuntimeSandbox(sandboxInput);
+            return {
+              ...sandbox,
+              initializeOwnedConfiguration: async () => {
+                sawOpenCommandBeforeConfig = openCommandStarted;
+                throw new Error("antigravity_owned_config_failed");
+              },
+            };
+          },
+        }),
+      ),
+    ).rejects.toThrow("antigravity_owned_config_failed");
+
+    expect(sawOpenCommandBeforeConfig).toBe(true);
+    expect(openCommand).toHaveBeenCalledOnce();
+    expect(commandClose).toHaveBeenCalledOnce();
+    expect(openRuntime).not.toHaveBeenCalled();
+  });
 });
 
 // Runtime lifecycle tests exercise admission and cleanup, not kernel lease

@@ -38,8 +38,10 @@ export async function stageManagedAntigravityCredential(input: {
   const legacyToken = join(acpDirectory, "acp_token.json");
   const cliLog = join(input.agentHomeDirectory, "cli.log");
   const refresh = join(acpDirectory, "auth-refresh.json");
-  await ensurePrivateSubdir(acpDirectory);
-  await ensurePrivateSubdir(cliDirectory);
+  await Promise.all([
+    ensurePrivateSubdir(acpDirectory),
+    ensurePrivateSubdir(cliDirectory),
+  ]);
   // Reuse the established crash scrub, durable cleanup intent, crash quarantine,
   // and inherited quorum, extending them to cover the CLI token and log paths.
   const lease = await stageManagedCodexCredential({
@@ -48,7 +50,7 @@ export async function stageManagedAntigravityCredential(input: {
     additionalCleanupPaths: [cliToken, legacyToken, cliLog],
   });
   try {
-    for (const filename of [cliToken, legacyToken, cliLog, refresh, `${refresh}.tmp`]) await rm(filename, { force: true });
+    await Promise.all([cliToken, legacyToken, cliLog, refresh, `${refresh}.tmp`].map(filename => rm(filename, { force: true })));
     if (canonical) {
       await writeFile(cliToken, antigravityCliStoredTokenFromCanonical(canonical), { flag: "wx", mode: 0o600 });
     }
@@ -100,10 +102,12 @@ export async function stageManagedAntigravityCredential(input: {
           // reopening the token removed only after this durable handoff.
           tokenProcessed = true;
         }
-        await rm(cliToken, { force: true });
-        await rm(legacyToken, { force: true });
-        await rm(cliLog, { force: true });
-        await rm(join(acpDirectory, "logs"), { recursive: true, force: true });
+        await Promise.all([
+          rm(cliToken, { force: true }),
+          rm(legacyToken, { force: true }),
+          rm(cliLog, { force: true }),
+          rm(join(acpDirectory, "logs"), { recursive: true, force: true }),
+        ]);
         await lease.close();
         closed = true;
       })().finally(() => { closing = undefined; });

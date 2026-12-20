@@ -408,27 +408,20 @@ export async function prepareAcpxRuntimeSandbox(input: {
   }
   const preparedHome = preparedHarnessHome(input.environment, input.agent);
   const preparedIdentity = preparedHome ? preconfiguredIdentityEnvironment(input.environment) : undefined;
-  const homeDirectory = preparedHome ? preconfiguredHomeEnvironment(input.environment).HOME
-    : await ensurePrivateDirectory(join(root, "home"), root);
-  const configDirectory = await ensurePrivateDirectory(
-    join(root, "config"),
-    root,
-  );
-  const dataDirectory = await ensurePrivateDirectory(join(stateRoot, "data"), stateRoot);
-  const cacheDirectory = await ensurePrivateDirectory(
-    join(root, "cache"),
-    root,
-  );
-  const agentHomeDirectory = preparedHome ?? await ensurePrivateDirectory(
-    join(stateRoot, `${input.agent}-home`),
-    stateRoot,
-  );
-  const protectedPaths = Object.freeze([...new Set([...runtimeProtectedPaths, ...(preparedHome ? [preparedHome] : []), ...policy.protectedPaths])]);
   const workspaceRecordPath = join(root, "workspace");
-  await writePrivateFile(
-    workspaceRecordPath,
-    `${input.binding.workspacePath}\n`,
-  );
+  const [homeDirectory, configDirectory, dataDirectory, cacheDirectory, agentHomeDirectory] = await Promise.all([
+    preparedHome
+      ? Promise.resolve(preconfiguredHomeEnvironment(input.environment).HOME)
+      : ensurePrivateDirectory(join(root, "home"), root),
+    ensurePrivateDirectory(join(root, "config"), root),
+    ensurePrivateDirectory(join(stateRoot, "data"), stateRoot),
+    ensurePrivateDirectory(join(root, "cache"), root),
+    preparedHome
+      ? Promise.resolve(preparedHome)
+      : ensurePrivateDirectory(join(stateRoot, `${input.agent}-home`), stateRoot),
+    writePrivateFile(workspaceRecordPath, `${input.binding.workspacePath}\n`),
+  ]);
+  const protectedPaths = Object.freeze([...new Set([...runtimeProtectedPaths, ...(preparedHome ? [preparedHome] : []), ...policy.protectedPaths])]);
   if (input.agent === "kimi") {
     await writePrivateFile(join(agentHomeDirectory, "config.toml"), kimiManagedConfiguration(input.binding.requestedModel));
   }
