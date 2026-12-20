@@ -732,7 +732,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       : operation.kind === "prepare" ? 60_000 : 15_000;
     const dispatch = async () => {
       if (operation.kind === "prepare" && operation.requirements.runtimeContext && run
-          && (driver.runtimeSkillPackagesVersion === 1 || run.contextSnapshot?.deferredPluginSkills === true)) {
+          && (driver.runtimeSkillPackagesVersion || run.contextSnapshot?.deferredPluginSkills === true)) {
         const deadline = Date.now() + timeout;
         const { preparePluginAssets } = await import("./native-runtime/plugin-skill-delivery.js");
         return preparePluginAssets(db, { companyId: input.companyId, runId: run.id, agentId: run.agentId },

@@ -398,20 +398,25 @@ and saves the result before it submits its configuration ID.
 ### Optional skill archive delivery
 
 A task driver can declare `kind: "environment_driver"`, `supportsTasks: true`
-and `runtimeSkillPackagesVersion: 1` in its manifest. Keep the existing
-`launchPreparationVersion: 1` handshake. Core confirms the extension with
-`operation.assets.version === 1` on `prepare`. Without `assets`, use the
-original directory contract. Install the updated worker before enabling
-the declaration.
+and `runtimeSkillPackagesVersion: 2` for compact offers or `1` for full
+projected inventories. Keep the existing `launchPreparationVersion: 1`
+handshake. Check `operation.assets.version` on each `prepare`. Without
+`assets`, use the original directory contract. Update Core and the worker
+before enabling version 2.
 
 Core selects and authorizes pinned versions for this company and run.
 The SDK exports `PluginEnvironmentTaskAssets` and `environmentTaskAssetsSchema`.
 Delivery data is outside `requirements` and never changes the launch digest.
 
-- `assets.instructions` and each entry in `assets.skills` include the projected
-  file manifest in `files`. Each file has a relative `path`, `size` in bytes,
-  lowercase hexadecimal `sha256` and numeric read/execute `mode`. Skill order
-  matches `requirements.runtimeContext.skills`. Use these entries directly.
+- Directories and v1 package entries include the projected manifest in
+  `files`. Each file has a relative `path`, `size` in bytes, lowercase
+  hexadecimal `sha256` and numeric read/execute `mode`. Skill order matches
+  `requirements.runtimeContext.skills`.
+- A v2 package entry has only `package`. Use the projected `digest` to
+  identify an installation and `archiveSha256` to identify reusable bytes.
+  Two entrypoints can share an archive and have different projected digests.
+  If an installation is missing, rebuild it from a verified archive and
+  inventory or request the whole archive. A change never requires a delta.
 - An entry with `rootPath` is a readable directory on the worker host.
   Instructions, inline versions and partial selections that would disclose
   other files use directories. These can coexist with packages.
@@ -437,6 +442,14 @@ with the same task and requirements and an `assets.archives` array. Each
 distinct requested digest has one read-only worker-host `path` and its
 `archiveSha256`. Match by digest. A recovered slot can instead switch to a
 directory for the same pinned version. An empty array is final too.
+
+In v2 each delivered archive includes one `files` inventory shared by all
+its entrypoints. Paths are relative to the archive tree after stripping
+`files/`, before any wrapper or policy projection. Check each member against
+this inventory. Use the wrapper and policy from each offered reference.
+Retain the inventory with the verified archive if you cache it. A missing
+inventory is a cache miss. No archive inventory is sent on a hit.
+
 Both calls share the preparation deadline. Use all paths only during the
 call. Copy any bytes needed later to storage scoped to this tenant.
 On retry, inspect the new offer even if a previous reply was lost.

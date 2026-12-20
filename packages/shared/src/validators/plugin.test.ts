@@ -694,7 +694,8 @@ it("negotiates skill archives only for task drivers implementing version one", (
     pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...driver, ...overrides })).success;
   expect(accepts({})).toBe(true);
   expect(accepts({ supportsTasks: false })).toBe(false);
-  expect(accepts({ runtimeSkillPackagesVersion: 2 })).toBe(false);
+  expect(accepts({ runtimeSkillPackagesVersion: 2 })).toBe(true);
+  expect(accepts({ runtimeSkillPackagesVersion: 3 })).toBe(false);
 });
 
 describe("warm adapters", () => {

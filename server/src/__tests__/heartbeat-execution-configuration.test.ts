@@ -333,7 +333,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     }
   });
 
-  async function runnerTaskEnvironment(supportsTasks = true, runtimeSkillPackagesVersion?: 1): Promise<Environment> {
+  async function runnerTaskEnvironment(supportsTasks = true, runtimeSkillPackagesVersion?: 1 | 2): Promise<Environment> {
     const pluginId = randomUUID(), pluginKey = `test.runner-tasks.${pluginId}`;
     await db.insert(plugins).values({ id: pluginId, pluginKey, packageName: "@test/runner-tasks", version: "1.0.0", apiVersion: 1,
       categories: ["automation"], status: "ready", manifestJson: { id: pluginKey, apiVersion: 1, version: "1.0.0",
@@ -493,6 +493,94 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     await expect(opening.prepare()).rejects.toMatchObject({ resultJson: { configurationIncomplete: { reason: "ssh_ai_connection_required" } } });
   });
 
+  it("offers compact entrypoints and delivers one whole archive per missing digest", async () => {
+    const f = await seed(true);
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    const binding = aiConnectionBindingSchema.parse(agent.runtimeConfig!.aiConnection);
+    const storage = createStorageService(createLocalDiskStorageProvider(path.join(home, f.companyId, "objects")));
+    vi.spyOn(storageModule, "getStorageService").mockReturnValue(storage);
+    const skills = companySkillService(db);
+    vi.stubEnv("PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED", "true");
+    const { githubFixture } = await import("./helpers/github-skills.js");
+    const { skillSourceService } = await import("../services/skill-sources.js");
+    const paths = ["one/SKILL.md", "two/SKILL.md"];
+    const files = { "one/SKILL.md": "---\nname: one\ndescription: First\n---\nOne",
+      "two/SKILL.md": "---\nname: two\ndescription: Second\n---\nTwo", "shared/run.sh": "echo ok" };
+    const { imported } = await skillSourceService(db).create(f.companyId, {
+      repositoryUrl: "https://github.com/acme/skills", trackingRef: "main", packageMode: "repository",
+      commitSha: "a".repeat(40), selectedPaths: paths,
+    }, { actor: { type: "user", userId: "board" }, read: () => githubFixture(files, { "shared/run.sh": "100755" }),
+      authorize: async () => {}, audit: async () => {} });
+    const extra = await skills.createLocalSkill(f.companyId, { name: "Independent" });
+    const env = await runnerTaskEnvironment(true, 2);
+    const config = { provider: "codex", paperclipSkillSync: { desiredSkills: [...imported, extra].map(skill => skill.key) } };
+    const reads = vi.spyOn(storage, "getObject");
+    const opening = await configuration(f, config, {}, "paperclip_runner", false, "shared_workspace", env, undefined, false, binding);
+    const result = await opening.prepare();
+    if (!result.prepared) throw new Error("Configuration did not finish");
+    const context = await buildNativeRuntimeContext({ db, agent: opening.agent, runId: opening.run.id, appTools: "disabled",
+      runtimeConfig: result.runtimeConfig, runtimeSkillEntries: result.runtimeSkillEntries });
+    const [plugin] = await db.select().from(plugins).where(eq(plugins.pluginKey, String(env.config.pluginKey)));
+    const taskId = "task";
+    const [lease] = await db.insert(environmentLeases).values({ companyId: f.companyId, issueId: f.issueId, environmentId: env.id,
+      heartbeatRunId: opening.run.id, provider: "plugin:test:tasks", providerLeaseId: taskId, leasePolicy: "ephemeral",
+      status: "active", metadata: { driver: "plugin", pluginId: plugin!.id, driverKey: "tasks" } }).returning();
+    const requirements = environmentRunnerLaunchRequirementsSchema.parse(runnerProviderLaunchRequirements({ provider: "codex" }, {
+      runnerInstanceId: "runner", environmentLeaseId: lease!.id, runId: opening.run.id,
+      normalizedSessionId: "session", turnId: "turn", itemId: "item",
+    }, {}, context, "Core instructions"));
+    const launch = { kind: "prepared", taskId, launch: { configurationId: "config",
+      requirementsDigest: `sha256:${"a".repeat(64)}`, provider: { kind: "codex" } } };
+    const worker = { processToken: Symbol(), supportedMethods: ["environmentTask"] };
+    const held = new Set<string>();
+    const deliveries: number[] = [];
+    const call = vi.fn(async (_id: string, _method: string, params: PluginEnvironmentTaskParams) => {
+      const operation = environmentTaskOperationSchema.parse(params.operation);
+      if (operation.kind !== "prepare" || operation.assets?.version !== 2) throw new Error("Missing compact offer");
+      const { skills, archives } = operation.assets;
+      expect(skills).toHaveLength(3);
+      const refs = skills.map(item => {
+        if (!("package" in item)) throw new Error("Missing package");
+        expect(item).not.toHaveProperty("files");
+        return item.package;
+      });
+      expect(new Set(refs.map(ref => ref.digest)).size).toBe(3);
+      expect(new Set(refs.map(ref => ref.archiveSha256)).size).toBe(2);
+      if (!archives) {
+        const missing = refs.filter(ref => !held.has(ref.archiveSha256)).map(ref => ref.index);
+        if (missing.length) return { kind: "missing_skill_packages", taskId, missing };
+      } else {
+        deliveries.push(archives.length);
+        for (const archive of archives) {
+          expect(createHash("sha256").update(await readFile(archive.path)).digest("hex")).toBe(archive.archiveSha256);
+          if (archive.files.length > 1) {
+            expect(archive.files).toHaveLength(3);
+            expect(archive.files).toContainEqual(expect.objectContaining({ path: "shared/run.sh", mode: 0o555 }));
+          }
+          held.add(archive.archiveSha256);
+        }
+      }
+      return launch;
+    });
+    const prepare = () => executeEnvironmentTask(db, { getWorker: () => worker, call } as never,
+      { companyId: f.companyId, leaseId: lease!.id, operation: { kind: "prepare", requirements, projectIds: [] } });
+    expect(reads).not.toHaveBeenCalled();
+    await expect(prepare()).resolves.toEqual(launch);
+    expect(deliveries).toEqual([2]);
+    reads.mockClear();
+    call.mockClear();
+    await expect(prepare()).resolves.toEqual(launch);
+    expect(call).toHaveBeenCalledOnce();
+    expect(reads).not.toHaveBeenCalled();
+    held.delete(held.values().next().value!);
+    await expect(prepare()).resolves.toEqual(launch);
+    expect(reads.mock.calls.filter(([, key]) => key.endsWith("files.tar.gz"))).toHaveLength(1);
+    held.clear();
+    await expect(prepare()).resolves.toEqual(launch);
+    expect(deliveries).toEqual([2, 1, 2]);
+    for (const { bundle } of context.skills) await expect(access(bundle.rootPath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it("offers only pinned packages to a task plugin, scopes misses to prepare and keeps inline skills readable", async () => {
     const f = await seed(true);
     const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
@@ -536,7 +624,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
       _timeout?: number, _options?: unknown, settled?: () => void) => {
       settled?.();
       const operation = environmentTaskOperationSchema.parse(params.operation);
-      if (operation.kind !== "prepare" || !operation.assets) throw new Error("Expected asset offer");
+      if (operation.kind !== "prepare" || operation.assets?.version !== 1) throw new Error("Expected asset offer");
       expect(operation.requirements).toEqual(requirements);
       const { instructions, skills, archives } = operation.assets;
       expect(instructions.files.map(file => file.path)).toContain(context.instructions.entryPath);
