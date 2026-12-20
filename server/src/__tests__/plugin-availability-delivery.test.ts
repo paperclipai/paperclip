@@ -31,6 +31,7 @@ import {
   registerPluginAvailabilityDelivery,
 } from "../services/plugin-availability-delivery.js";
 import { registerCloudPluginNotifications } from "../services/cloud-plugin-notifications.js";
+import { pluginRegistryService } from "../services/plugin-registry.js";
 
 interface FakePluginRow {
   id: string;
@@ -46,12 +47,13 @@ interface FakePluginConfigRow {
 }
 
 interface FakePluginCompanySettingsRow {
+  id?: string;
   pluginId: string;
   companyId: string;
   enabled: boolean;
 }
 
-function extractCompanyIdFromSql(node: unknown, column: unknown): string | undefined {
+function extractValueFromSql(node: unknown, column: unknown): string | undefined {
   if (!node || typeof node !== "object") return undefined;
   const chunks = (node as { queryChunks?: unknown[] }).queryChunks;
   if (!Array.isArray(chunks)) return undefined;
@@ -65,7 +67,7 @@ function extractCompanyIdFromSql(node: unknown, column: unknown): string | undef
         }
       }
     }
-    const nested = extractCompanyIdFromSql(chunk, column);
+    const nested = extractValueFromSql(chunk, column);
     if (nested !== undefined) return nested;
   }
   return undefined;
@@ -77,62 +79,145 @@ function createFakeDb(state: {
   pluginConfigs?: FakePluginConfigRow[];
   pluginCompanySettings?: FakePluginCompanySettingsRow[];
 }): Db {
-  const fakeDb = {
-    transaction: async <T>(cb: (tx: unknown) => Promise<T>) => cb({}),
-    execute: async () => [],
-    selectDistinct: () => ({
-      from: (table: unknown) => ({
-        where: async () =>
-          table === pluginAvailabilityNotifications
-            ? state.companyIds.map((id) => ({ id }))
-            : [],
+  const createSurface = () => {
+    const surface = {
+      transaction: async <T>(cb: (tx: unknown) => Promise<T>) => cb(createSurface()),
+      execute: async () => [{ xid: "1" }],
+      selectDistinct: () => ({
+        from: (table: unknown) => ({
+          where: async () =>
+            table === pluginAvailabilityNotifications
+              ? state.companyIds.map((id) => ({ id }))
+              : [],
+        }),
       }),
-    }),
-    select: () => ({
-      from: (table: unknown) => {
-        let configCompanyId: string | undefined;
-        let settingsCompanyId: string | undefined;
-        const query = {
-          leftJoin: (joinTable: unknown, onCondition: unknown) => {
-            if (joinTable === pluginConfig) {
-              configCompanyId = extractCompanyIdFromSql(onCondition, pluginConfig.companyId);
-            } else if (joinTable === pluginCompanySettings) {
-              settingsCompanyId = extractCompanyIdFromSql(onCondition, pluginCompanySettings.companyId);
-            }
-            return query;
-          },
-          where: () => ({
-            orderBy: async () => {
-              if (table !== plugins) return [];
-              const configs = state.pluginConfigs ?? [];
-              const settings = state.pluginCompanySettings ?? [];
-              return state.plugins
-                .filter((row) => row.status === "ready")
-                .map((row) => {
-                  const cfg = configCompanyId
-                    ? configs.find((c) => c.pluginId === row.id && c.companyId === configCompanyId)
-                    : undefined;
-                  const setting = settingsCompanyId
-                    ? settings.find((s) => s.pluginId === row.id && s.companyId === settingsCompanyId)
-                    : undefined;
-                  return {
-                    id: row.id,
-                    pluginKey: row.pluginKey,
-                    manifestJson: row.manifestJson,
-                    configId: cfg ? (cfg.id ?? `cfg:${cfg.pluginId}:${cfg.companyId}`) : null,
-                    companyEnabled: setting ? setting.enabled : null,
-                  };
-                })
-                .filter((row) => row.companyEnabled !== false)
-                .sort((a, b) => a.pluginKey.localeCompare(b.pluginKey) || a.id.localeCompare(b.id));
+      select: () => ({
+        from: (table: unknown) => {
+          let configCompanyId: string | undefined;
+          let settingsCompanyId: string | undefined;
+          const query = {
+            leftJoin: (joinTable: unknown, onCondition: unknown) => {
+              if (joinTable === pluginConfig) {
+                configCompanyId = extractValueFromSql(onCondition, pluginConfig.companyId);
+              } else if (joinTable === pluginCompanySettings) {
+                settingsCompanyId = extractValueFromSql(onCondition, pluginCompanySettings.companyId);
+              }
+              return query;
+            },
+            where: (condition: unknown) => {
+              const resolveRows = async () => {
+                if (table === pluginCompanySettings) {
+                  const pluginId = extractValueFromSql(condition, pluginCompanySettings.pluginId);
+                  const companyId = extractValueFromSql(condition, pluginCompanySettings.companyId);
+                  const settings = state.pluginCompanySettings ?? [];
+                  return settings
+                    .filter(
+                      (row) =>
+                        (pluginId === undefined || row.pluginId === pluginId) &&
+                        (companyId === undefined || row.companyId === companyId),
+                    )
+                    .map((row) => ({
+                      id: row.id ?? `settings:${row.pluginId}:${row.companyId}`,
+                      pluginId: row.pluginId,
+                      companyId: row.companyId,
+                      enabled: row.enabled,
+                      settingsJson: {},
+                      lastError: null,
+                    }));
+                }
+                if (table !== plugins) return [];
+                const pluginId = extractValueFromSql(condition, plugins.id);
+                if (pluginId !== undefined && configCompanyId === undefined && settingsCompanyId === undefined) {
+                  return state.plugins.filter((row) => row.id === pluginId);
+                }
+                const configs = state.pluginConfigs ?? [];
+                const settings = state.pluginCompanySettings ?? [];
+                return state.plugins
+                  .filter((row) => row.status === "ready")
+                  .map((row) => {
+                    const cfg = configCompanyId
+                      ? configs.find((c) => c.pluginId === row.id && c.companyId === configCompanyId)
+                      : undefined;
+                    const setting = settingsCompanyId
+                      ? settings.find((s) => s.pluginId === row.id && s.companyId === settingsCompanyId)
+                      : undefined;
+                    return {
+                      id: row.id,
+                      pluginKey: row.pluginKey,
+                      manifestJson: row.manifestJson,
+                      configId: cfg ? (cfg.id ?? `cfg:${cfg.pluginId}:${cfg.companyId}`) : null,
+                      companyEnabled: setting ? setting.enabled : null,
+                    };
+                  })
+                  .filter((row) => row.companyEnabled !== false)
+                  .sort((a, b) => a.pluginKey.localeCompare(b.pluginKey) || a.id.localeCompare(b.id));
+              };
+              return {
+                orderBy: resolveRows,
+                then: (
+                  onFulfilled?: (value: unknown[]) => unknown,
+                  onRejected?: (reason: unknown) => unknown,
+                ) => resolveRows().then(onFulfilled, onRejected),
+              };
+            },
+          };
+          return query;
+        },
+      }),
+      update: (table: unknown) => ({
+        set: (values: Record<string, unknown>) => ({
+          where: (condition: unknown) => ({
+            returning: async () => {
+              if (table !== pluginCompanySettings) return [];
+              const targetId = extractValueFromSql(condition, pluginCompanySettings.id);
+              const settings = (state.pluginCompanySettings ??= []);
+              const row = settings.find(
+                (entry) => (entry.id ?? `settings:${entry.pluginId}:${entry.companyId}`) === targetId,
+              );
+              if (!row) return [];
+              if (typeof values.enabled === "boolean") {
+                row.enabled = values.enabled;
+              }
+              return [
+                {
+                  id: row.id ?? `settings:${row.pluginId}:${row.companyId}`,
+                  pluginId: row.pluginId,
+                  companyId: row.companyId,
+                  enabled: row.enabled,
+                  settingsJson: values.settingsJson ?? {},
+                  lastError: values.lastError ?? null,
+                },
+              ];
             },
           }),
-        };
-        return query;
-      },
-    }),
+        }),
+      }),
+      insert: (table: unknown) => ({
+        values: (values: Record<string, unknown>) => ({
+          returning: async () => {
+            if (table !== pluginCompanySettings) return [];
+            const settings = (state.pluginCompanySettings ??= []);
+            const row: FakePluginCompanySettingsRow = {
+              id: `settings:${String(values.pluginId)}:${String(values.companyId)}`,
+              pluginId: String(values.pluginId),
+              companyId: String(values.companyId),
+              enabled: values.enabled !== false,
+            };
+            settings.push(row);
+            return [
+              {
+                ...row,
+                settingsJson: values.settingsJson ?? {},
+                lastError: values.lastError ?? null,
+              },
+            ];
+          },
+        }),
+      }),
+    };
+    return surface;
   };
-  return installDatabaseWorkSignals(fakeDb) as unknown as Db;
+  return installDatabaseWorkSignals(createSurface()) as unknown as Db;
 }
 
 function createFakeWorkerManager(options?: {
@@ -1123,5 +1208,173 @@ describe("plugin availability delivery", () => {
       pluginKey: "e-unconfigured",
     });
     await expect(findAvailabilityNotifierPlugin(db, "company-none", wm.manager)).resolves.toBeNull();
+  });
+
+  it("wakes delivery and delivers pending notices when a disabled notifier is re-enabled via upsertCompanySettings", async () => {
+    const state = {
+      companyIds: ["company-1"],
+      plugins: [
+        {
+          id: "notifier-1",
+          pluginKey: "custom.notifier",
+          status: "ready",
+          manifestJson: { capabilities: ["plugin.availability.notify"] },
+        },
+      ],
+      pluginConfigs: [{ pluginId: "notifier-1", companyId: "company-1" }],
+      pluginCompanySettings: [
+        { pluginId: "notifier-1", companyId: "company-1", enabled: false },
+      ] as FakePluginCompanySettingsRow[],
+    };
+    const db = createFakeDb(state);
+    const wm = createFakeWorkerManager({
+      running: new Set(["notifier-1"]),
+      supportedMethods: new Map([["notifier-1", ["notifyPluginAvailability"]]]),
+    });
+
+    let delivered = false;
+    mockDeliverAvailable.mockImplementation(async (_db, _companyId, send) => {
+      await send(sampleNotice);
+      delivered = true;
+      state.companyIds = [];
+    });
+
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: db,
+      canRun: () => true,
+      onError: (err) => errors.push(err),
+    });
+
+    try {
+      const worker = registerPluginAvailabilityDelivery(db, coordinator, () => true, {
+        pluginWorkerManager: wm.manager,
+        fallbackSend: null,
+      });
+      await worker!.ready;
+
+      // Disabled notifier and no fallback: skipped with no error and no retry scheduled.
+      expect(errors).toEqual([]);
+      expect(wm.callSpy).not.toHaveBeenCalled();
+      expect(delivered).toBe(false);
+      expect(coordinator.nextWakeAt()).toBeNull();
+
+      // Re-enable via pluginRegistryService.upsertCompanySettings (worker is already running,
+      // emitting neither onWorkerReady nor onConfigApplied).
+      const registry = pluginRegistryService(db);
+      await registry.upsertCompanySettings("notifier-1", "company-1", {
+        enabled: true,
+        settingsJson: {},
+      });
+
+      await vi.waitFor(() => {
+        expect(delivered).toBe(true);
+      });
+      expect(errors).toEqual([]);
+      expect(wm.callSpy).toHaveBeenCalledTimes(1);
+      expect(wm.callSpy).toHaveBeenCalledWith(
+        "notifier-1",
+        "notifyPluginAvailability",
+        { ...sampleNotice, companyId: "company-1" },
+        20_000,
+      );
+      await worker!.stop();
+    } finally {
+      await coordinator.stop();
+    }
+  });
+
+  it("allows an operator-managed autoInstall plugin without enabledCompanies while honoring per-company disablement, excluding third-party plugins, and restricting when enabledCompanies is set", async () => {
+    const enabledCompanyId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const disabledCompanyId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const unlistedCompanyId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const root = await createDistributionCatalogRoot("account", "paperclip-cloud.plugin-account");
+    try {
+      vi.stubEnv(BUNDLED_CATALOG_ROOT_ENV_VAR, root);
+      const basePlugins: FakePluginRow[] = [
+        {
+          id: "third-party-id",
+          pluginKey: "a.third-party-notifier",
+          status: "ready",
+          manifestJson: { capabilities: ["plugin.availability.notify"] },
+        },
+        {
+          id: "plugin-account-id",
+          pluginKey: "paperclip-cloud.plugin-account",
+          status: "ready",
+          manifestJson: { capabilities: ["ui.sidebar.register", "plugin.availability.notify"] },
+        },
+      ];
+      const wm = createFakeWorkerManager({
+        running: new Set(["third-party-id", "plugin-account-id"]),
+        supportedMethods: new Map([
+          ["third-party-id", ["notifyPluginAvailability"]],
+          ["plugin-account-id", ["notifyPluginAvailability"]],
+        ]),
+      });
+
+      // 1) autoInstall without enabledCompanies: delivers to enabled companies, honors
+      //    pluginCompanySettings.enabled = false, and keeps unconfigured third-party plugins excluded.
+      const autoInstallOnlyEnv = {
+        [BUNDLED_CATALOG_ROOT_ENV_VAR]: root,
+        [MANAGED_CONFIG_ENV_KEY]: JSON.stringify({
+          v: 1,
+          mode: "cloud",
+          catalogVersion: "1",
+          features: {},
+          plugins: {
+            autoInstall: ["account"],
+          },
+        }),
+      };
+      const db = createFakeDb({
+        companyIds: [enabledCompanyId, disabledCompanyId],
+        plugins: basePlugins,
+        pluginCompanySettings: [
+          { pluginId: "plugin-account-id", companyId: disabledCompanyId, enabled: false },
+        ],
+      });
+
+      await expect(
+        findAvailabilityNotifierPlugin(db, enabledCompanyId, wm.manager, autoInstallOnlyEnv),
+      ).resolves.toEqual({
+        id: "plugin-account-id",
+        pluginKey: "paperclip-cloud.plugin-account",
+      });
+      await expect(
+        findAvailabilityNotifierPlugin(db, disabledCompanyId, wm.manager, autoInstallOnlyEnv),
+      ).resolves.toBeNull();
+
+      // 2) autoInstall WITH narrower enabledCompanies: restricts to listed companies only,
+      //    still honoring pluginCompanySettings.enabled = false.
+      const restrictedEnv = {
+        [BUNDLED_CATALOG_ROOT_ENV_VAR]: root,
+        [MANAGED_CONFIG_ENV_KEY]: JSON.stringify({
+          v: 1,
+          mode: "cloud",
+          catalogVersion: "1",
+          features: {},
+          plugins: {
+            autoInstall: ["account"],
+            enabledCompanies: { account: [enabledCompanyId, disabledCompanyId] },
+          },
+        }),
+      };
+
+      await expect(
+        findAvailabilityNotifierPlugin(db, enabledCompanyId, wm.manager, restrictedEnv),
+      ).resolves.toEqual({
+        id: "plugin-account-id",
+        pluginKey: "paperclip-cloud.plugin-account",
+      });
+      await expect(
+        findAvailabilityNotifierPlugin(db, disabledCompanyId, wm.manager, restrictedEnv),
+      ).resolves.toBeNull();
+      await expect(
+        findAvailabilityNotifierPlugin(db, unlistedCompanyId, wm.manager, restrictedEnv),
+      ).resolves.toBeNull();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

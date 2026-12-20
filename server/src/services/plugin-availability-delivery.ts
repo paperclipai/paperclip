@@ -9,7 +9,7 @@ import {
 import { registerDeadlineWork } from "./deadline-work.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { ManagedConfigEnv } from "./managed-config.js";
-import { managedPluginEnabledCompanies } from "./managed-plugin-worker-env.js";
+import { isManagedPluginEnabledForCompany } from "./managed-plugin-worker-env.js";
 import {
   deliverAvailablePluginNotifications,
   type PluginAvailabilityOptions,
@@ -61,9 +61,10 @@ export interface AvailabilityNotifierPlugin {
 /**
  * Dynamically look up the first active, ready plugin that declares
  * `"plugin.availability.notify"`, is enabled and authorized for `companyId`
- * (via a `pluginConfig` row or `PAPERCLIP_MANAGED_CONFIG` `plugins.enabledCompanies`,
- * and not disabled in `pluginCompanySettings`), and has a running worker
- * advertising `notifyPluginAvailability`.
+ * (via a `pluginConfig` row, `PAPERCLIP_MANAGED_CONFIG` `plugins.enabledCompanies`,
+ * or `PAPERCLIP_MANAGED_CONFIG` `plugins.autoInstall` without a narrower
+ * `plugins.enabledCompanies` entry, and not disabled in `pluginCompanySettings`),
+ * and has a running worker advertising `notifyPluginAvailability`.
  */
 export async function findAvailabilityNotifierPlugin(
   db: Db,
@@ -112,7 +113,7 @@ export async function findAvailabilityNotifierPlugin(
     const isConfiguredForCompany = plugin.configId !== null && plugin.configId !== undefined;
     const isManagedEnabledForCompany =
       !isConfiguredForCompany &&
-      managedPluginEnabledCompanies(plugin.pluginKey, env).includes(companyId);
+      isManagedPluginEnabledForCompany(plugin.pluginKey, companyId, env);
     if (!isConfiguredForCompany && !isManagedEnabledForCompany) {
       continue;
     }
