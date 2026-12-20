@@ -207,7 +207,8 @@ export async function claimNativeSessionResumptions(input: {
       const agent = await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run, coordinator });
       if (!agent) return false;
       if (await agentRunLimitReached(tx as unknown as Db, { companyId: row.run.companyId,
-        agentId: row.run.agentId, excludeRunIds: [row.run.id], heldBehindIssueIds: [issue.id] })) return false;
+        agentId: row.run.agentId, excludeRunIds: [row.run.id], heldBehindIssueIds: [issue.id],
+        ownerHoldsSlot: row.run.status === "running" })) return false;
 
       const profile = row.run.runnerProfileJson ?? {};
       const persistedInput = profile.nativeExecutionInput;

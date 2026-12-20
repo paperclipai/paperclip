@@ -102,22 +102,28 @@ export async function findLiveAgentRun(db: Pick<Db, "select">, input: { companyI
 export async function agentRunLimitReached(
   db: Pick<Db, "select">,
   input: { companyId: string; agentId: string; excludeRunIds?: readonly string[];
-    heldBehindIssueIds?: readonly string[] },
+    heldBehindIssueIds?: readonly string[]; ownerHoldsSlot?: boolean },
 ) {
   const excluded = (input.excludeRunIds ?? []).filter(id => isUuidLike(id));
   const heldBehind = (input.heldBehindIssueIds ?? []).filter(id => isUuidLike(id));
+  // A queued run cannot claim the slot the owner still holds, so while the owner's run is
+  // "running" every queued run waits behind it. Exempt them all, or the owner and the queued
+  // run block each other (the queued claim counts the running owner, this check counts the queued run).
+  const queuedExemption = input.ownerHoldsSlot
+    ? eq(heartbeatRuns.status, "queued")
+    : heldBehind.length ? sql`coalesce(${and(
+        eq(heartbeatRuns.status, "queued"),
+        or(
+          inArray(heartbeatRuns.issueId, heldBehind),
+          inArray(heartbeatRuns.nativeIssueId, heldBehind),
+          inArray(sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`, heldBehind),
+        ),
+      )!}, false)` : undefined;
   const [live] = await db.select({ count: sql<number>`count(*)::int` }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
     inArray(heartbeatRuns.status, ["running", "queued", "scheduled_retry"]),
     excluded.length ? notInArray(heartbeatRuns.id, excluded) : undefined,
-    heldBehind.length ? not(sql`coalesce(${and(
-      eq(heartbeatRuns.status, "queued"),
-      or(
-        inArray(heartbeatRuns.issueId, heldBehind),
-        inArray(heartbeatRuns.nativeIssueId, heldBehind),
-        inArray(sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`, heldBehind),
-      ),
-    )!}, false)`) : undefined,
+    queuedExemption ? not(queuedExemption) : undefined,
   ));
   const [agent] = await db.select({ limit: maxConcurrentRunsSql() }).from(agents)
     .where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)));

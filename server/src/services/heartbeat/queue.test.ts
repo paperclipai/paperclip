@@ -1544,8 +1544,29 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect((await db.select().from(issues).where(eq(issues.id, issue.id)))[0].executionRunId).toBe(waiter.id);
   });
 
-  it("keeps a native owner behind another task's run at the concurrency limit", async () => {
+  it("resumes a running native owner ahead of another task's queued run at the concurrency limit", async () => {
     const { run, issue, agent, company } = await fixture("running");
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } })
+      .where(eq(agents.id, agent.id));
+    await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issue.id, runnerProfileJson: {
+      nativeExecutionInput: { binding: { runId: run.id } },
+      sessionCheckpoint: { providerSessionId: "original-session" },
+    } }).where(eq(heartbeatRuns.id, run.id));
+    await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId: company.id,
+      issueId: issue.id, phase: "retryable_failure", attempt: 1 });
+    const [otherIssue] = await db.insert(issues).values({ companyId: company.id, title: "Other task",
+      status: "todo", assigneeAgentId: agent.id }).returning();
+    const [otherRun] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id,
+      status: "queued", invocationSource: "assignment", contextSnapshot: { issueId: otherIssue.id } }).returning();
+    const claims = await claimNativeSessionResumptions({ db, runnerInstanceId: "owner", runIds: [run.id],
+      deferIneligible: false });
+    expect(claims.map(claim => claim.runId)).toEqual([run.id]);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, otherRun.id)))[0])
+      .toMatchObject({ status: "queued" });
+  });
+
+  it("keeps a failed native owner behind another task's queued run at the concurrency limit", async () => {
+    const { run, issue, agent, company } = await fixture("failed");
     await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } })
       .where(eq(agents.id, agent.id));
     await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issue.id, runnerProfileJson: {
