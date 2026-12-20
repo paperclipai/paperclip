@@ -96,54 +96,58 @@ export async function bundleVerifiedProviderEntrypoints({ write = true } = {}) {
     await mkdir(resolve(packageRoot, "dist/cli"), { recursive: true });
     await copyFile(resolve(packageRoot, "scripts/patch-antigravity-runtime.admission.py"), resolve(packageRoot, "dist/cli/patch-antigravity-runtime.admission.py"));
   }
-  const results = [];
-  for (const entrypoint of verifiedProviderEntrypoints) {
-    const buildBundle = async (outfile, format) => {
-      const result = await build({
-        entryPoints: [entrypoint.source],
-        outfile,
-        bundle: true,
-        platform: "node",
-        format,
-        target: "node24",
-        absWorkingDir: entrypoint.name === "kimi-metadata-probe" ? packageRoot : undefined,
-        packages: "bundle",
-        splitting: false,
-        sourcemap: false,
-        legalComments: "none",
-        metafile: true,
-        treeShaking: true,
-        write,
-        logLevel: "silent",
-        banner:
-          format === "cjs"
-            ? {
-                js: 'const __paperclipVerifiedEntrypointUrl = require("node:url").pathToFileURL(__filename).href;',
-              }
-            : undefined,
-        define:
-          format === "cjs"
-            ? {
-                "import.meta.dirname": "__dirname",
-                "import.meta.url": "__paperclipVerifiedEntrypointUrl",
-              }
-            : undefined,
-      });
-      assertSelfContainedBundle(entrypoint, result);
-      return result;
-    };
-    const result = await buildBundle(entrypoint.output, "esm");
-    const verifiedResult = await buildBundle(entrypoint.verifiedOutput, "cjs");
-    if (write && process.platform !== "win32") {
-      await Promise.all([
-        chmod(entrypoint.output, 0o755),
-        chmod(entrypoint.verifiedOutput, 0o755),
+  const results = await Promise.all(
+    verifiedProviderEntrypoints.map(async (entrypoint) => {
+      const buildBundle = async (outfile, format) => {
+        const result = await build({
+          entryPoints: [entrypoint.source],
+          outfile,
+          bundle: true,
+          platform: "node",
+          format,
+          target: "node24",
+          absWorkingDir: entrypoint.name === "kimi-metadata-probe" ? packageRoot : undefined,
+          packages: "bundle",
+          splitting: false,
+          sourcemap: false,
+          legalComments: "none",
+          minifyWhitespace: true,
+          minifySyntax: true,
+          metafile: true,
+          treeShaking: true,
+          write,
+          logLevel: "silent",
+          banner:
+            format === "cjs"
+              ? {
+                  js: 'const __paperclipVerifiedEntrypointUrl = require("node:url").pathToFileURL(__filename).href;',
+                }
+              : undefined,
+          define:
+            format === "cjs"
+              ? {
+                  "import.meta.dirname": "__dirname",
+                  "import.meta.url": "__paperclipVerifiedEntrypointUrl",
+                }
+              : undefined,
+        });
+        assertSelfContainedBundle(entrypoint, result);
+        return result;
+      };
+      const [result, verifiedResult] = await Promise.all([
+        buildBundle(entrypoint.output, "esm"),
+        buildBundle(entrypoint.verifiedOutput, "cjs"),
       ]);
-    }
-    results.push({ entrypoint, result, verifiedResult });
-  }
-  await bundlePiProvisioner({ write });
-  await bundleKimiProvisioner({ write });
+      if (write && process.platform !== "win32") {
+        await Promise.all([
+          chmod(entrypoint.output, 0o755),
+          chmod(entrypoint.verifiedOutput, 0o755),
+        ]);
+      }
+      return { entrypoint, result, verifiedResult };
+    }),
+  );
+  await Promise.all([bundlePiProvisioner({ write }), bundleKimiProvisioner({ write })]);
   return results;
 }
 

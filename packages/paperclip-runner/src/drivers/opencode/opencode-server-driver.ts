@@ -3371,6 +3371,7 @@ async function startRuntime(input: {
         OPENCODE_DISABLE_TERMINAL_TITLE: "true",
         OPENCODE_DISABLE_CLAUDE_CODE_PROMPT: "true",
         OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER: "true",
+        ...(outputCustody ? {} : { OPENCODE_PURE: "1" }),
         ...outputCustody?.environment,
         OPENCODE_SERVER_USERNAME: username,
         OPENCODE_SERVER_PASSWORD: password,
