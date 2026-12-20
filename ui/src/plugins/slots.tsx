@@ -29,6 +29,7 @@ import {
   type ReactNode,
   type ComponentType,
 } from "react";
+import { ensurePluginBridge } from "./bridge-loader";
 import * as ReactModule from "react";
 import { useQuery } from "@tanstack/react-query";
 import type {
@@ -423,6 +424,7 @@ function rewriteBareSpecifiers(source: string): string {
  * @returns The module's exports
  */
 async function importPluginModule(url: string, pluginKey: string): Promise<Record<string, unknown>> {
+  await ensurePluginBridge();
   // Check if the bridge registry is available. If not, fall back to direct
   // import (which will fail on bare specifiers but won't crash the loader).
   if (!globalThis.__paperclipPluginBridge__) {
