@@ -182,9 +182,15 @@ describe.skipIf(!support.supported)("warm agent directory handoff shared-lock se
     while (Date.now() < deadline) {
       const [row] = await db.execute<{ waiting: number }>(sql`
         select count(*)::int as waiting
-        from pg_locks
-        where not granted
-          and (relation = 'agents'::regclass or locktype = 'transactionid')
+        from pg_locks l
+        join pg_stat_activity a on a.pid = l.pid
+        where not l.granted
+          and a.datname = current_database()
+          and a.query ilike '%from "agents"%'
+          and (
+            (l.relation = 'agents'::regclass and l.database = (select oid from pg_database where datname = current_database()))
+            or l.locktype = 'transactionid'
+          )
       `);
       if (Number(row?.waiting ?? 0) > 0) {
         writerBlockedInPg = true;
