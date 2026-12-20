@@ -106,8 +106,6 @@ type ExecutionReconciliationBaseInput = {
   decision: ExecutionReconciliation | undefined;
   /** Board-only source repair: never authorize a continuation of this run. */
   workspaceRepairOnly?: boolean;
-  /** Board-only reconciliation of a legacy hold whose execution moved to a new
-   * task owner: record verified outcomes without replaying or waking the run. */
   legacyHoldOnly?: boolean;
 };
 
@@ -194,6 +192,7 @@ async function validateExecutionReconciliationInScope(
     !run ||
     !task ||
     (!repairOnly && !input.legacyHoldOnly && (task.assigneeAgentId !== agentId || (run.agentId !== agentId && !isCurrentReviewer))) ||
+    (input.legacyHoldOnly && run.agentId === task.assigneeAgentId) ||
     (run.nativeIssueId ?? run.contextSnapshot?.issueId) !== issueId ||
     !terminalRepairSource
   ) {
