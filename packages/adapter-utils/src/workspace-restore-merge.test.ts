@@ -110,7 +110,7 @@ describe("workspace restore merge", () => {
     await writeFile(source, "unchanged");
     await chmod(source, 0o444);
     const baseline = await captureDirectorySnapshot(targetDir);
-    await mergeDirectoryWithBaseline({ baseline, sourceDir, targetDir });
+    await mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir, targetDir });
     for (const file of [source, path.join(targetDir, "read-only.txt")]) {
       expect(await readFile(file, "utf8")).toBe("unchanged");
       expect((await stat(file)).mode & 0o200).toBe(0);
