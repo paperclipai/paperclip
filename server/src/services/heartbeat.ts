@@ -2898,22 +2898,17 @@ export function heartbeatService(
       let responsibleUserId: string | null = identityContext.responsibleUserId;
       const boundSharedLocalProject = boundSourceWorkspace && isLocalSharedProjectWorkspace(boundSourceWorkspace);
       const suppressFreshIsolationForSharedProject = Boolean(boundSharedLocalProject && !isolatedWorkspacesEnabled);
-      const freshContinuationRequestsIsolation = () =>
-        freshWorkspace?.mode === "fresh_isolated_workspace"
-        && (isolatedWorkspacesEnabled || !boundSharedLocalProject);
-      let freshRetryFallback = freshWorkspace?.mode === "fresh_isolated_workspace" ? freshWorkspace : undefined;
+      const freshIsolatedAdmissionFallback = freshWorkspace?.mode === "fresh_isolated_workspace" ? freshWorkspace : undefined;
       let retryWorkspaceCandidate: Extract<ContinuationReadiness, { mode: "reuse_issue_workspace" }> | undefined;
-      const freshRetryToVerify = freshRetryFallback;
-      if (issueId && freshRetryToVerify && !externalProvider &&
-          parseObject(context.retryWorkspaceRefusal).intentId !== freshRetryToVerify.retryIntentId) {
+      if (issueId && freshIsolatedAdmissionFallback && !externalProvider &&
+          parseObject(context.retryWorkspaceRefusal).intentId !== freshIsolatedAdmissionFallback.retryIntentId) {
         let verifyManagedWorkspace = false;
         const retained = await timePreparation("workspace_verification", () =>
-          verifyRetryWorkspace(db, pluginWorkerManager, run, issueId, responsibleUserId, freshRetryToVerify,
+          verifyRetryWorkspace(db, pluginWorkerManager, run, issueId, responsibleUserId, freshIsolatedAdmissionFallback,
             agent.adapterType === "paperclip_runner" && pluginWorkerManager
               ? { selectCandidate: async () => { verifyManagedWorkspace = true; return true; } } : undefined));
         if (retained.mode === "reuse_issue_workspace") {
           freshWorkspace = retained;
-          freshRetryFallback = undefined;
           if (verifyManagedWorkspace)
             retryWorkspaceCandidate = retained;
         }
@@ -2954,7 +2949,8 @@ export function heartbeatService(
           defaultIsolatedWorkspacesEnabled,
           hasProjectWorkspace: workspaceProjectContext?.hasWorkspace ?? false,
         });
-      const runtimeWorkspaceSelectionEnabled = !externalProvider && (freshContinuationRequestsIsolation() || taskWorkspaceRuntimeSelectionEnabled({ legacyUiEnabled: isolatedWorkspacesEnabled || Boolean(projectExecutionWorkspacePolicy?.storageProviderPluginId), hasTypedSelection: Boolean(taskWorkspaceIntentRow?.intent), hasBinding: Boolean(issueContext?.executionWorkspaceId) }));
+      const runtimeWorkspaceSelectionEnabled = !externalProvider && ((freshWorkspace?.mode === "fresh_isolated_workspace"
+        && (isolatedWorkspacesEnabled || !boundSharedLocalProject)) || taskWorkspaceRuntimeSelectionEnabled({ legacyUiEnabled: isolatedWorkspacesEnabled || Boolean(projectExecutionWorkspacePolicy?.storageProviderPluginId), hasTypedSelection: Boolean(taskWorkspaceIntentRow?.intent), hasBinding: Boolean(issueContext?.executionWorkspaceId) }));
       const parsedIssueExecutionWorkspaceSettings =
         parseIssueExecutionWorkspaceSettings(
           issueContext?.executionWorkspaceSettings,
@@ -3083,7 +3079,10 @@ export function heartbeatService(
           issueAssigneeOverrides?.useProjectWorkspace ?? null,
       });
       const workspaceInputs = () => {
-        const requestedExecutionWorkspaceMode = freshContinuationRequestsIsolation()
+        const freshWorkspaceMode = freshWorkspace?.mode;
+        const freshWorkspaceRequestsNewIsolation = freshWorkspaceMode === "fresh_isolated_workspace"
+          && (isolatedWorkspacesEnabled || !boundSharedLocalProject);
+        const requestedExecutionWorkspaceMode = freshWorkspaceRequestsNewIsolation
           ? "isolated_workspace" : trustPreset.kind === "low_trust_review" &&
           resolvedExecutionWorkspaceMode === "shared_workspace"
             ? "isolated_workspace"
@@ -3102,8 +3101,8 @@ export function heartbeatService(
               description: issueContext.description,
               projectId: issueContext.projectId,
               projectWorkspaceId: issueContext.projectWorkspaceId,
-              executionWorkspaceId: freshContinuationRequestsIsolation() ? null : issueContext.executionWorkspaceId,
-              executionWorkspacePreference: freshContinuationRequestsIsolation() ? "create_new" : issueContext.executionWorkspacePreference,
+              executionWorkspaceId: freshWorkspaceRequestsNewIsolation ? null : issueContext.executionWorkspaceId,
+              executionWorkspacePreference: freshWorkspaceRequestsNewIsolation ? "create_new" : issueContext.executionWorkspacePreference,
             }
           : null;
         return { requestedExecutionWorkspaceMode, issueRef };
@@ -3307,9 +3306,9 @@ export function heartbeatService(
         executionControl.controller.signal.throwIfAborted();
         preparedWorkspace = await prepareWorkspace();
       } catch (error) {
-        if (!(error instanceof RetryWorkspaceRefused) || !freshRetryFallback) throw error;
+        if (!(error instanceof RetryWorkspaceRefused) || !freshIsolatedAdmissionFallback) throw error;
         retryWorkspaceCandidate = undefined;
-        freshWorkspace = freshRetryFallback;
+        freshWorkspace = freshIsolatedAdmissionFallback;
         ({ requestedExecutionWorkspaceMode, issueRef } = workspaceInputs());
         const selected = await selectWorkspace();
         if (selected.selectedEnvironmentId !== workspaceSelection.selectedEnvironmentId)

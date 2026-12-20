@@ -39,6 +39,7 @@ describe.skipIf(!support.supported)("Retry workspace continuity after exhausted 
     await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: false });
   }, 90_000);
   afterAll(async () => {
+    if (db) await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: false });
     await db?.$client.end();
     await database?.cleanup();
     if (root) await rm(root, { recursive: true, force: true });
