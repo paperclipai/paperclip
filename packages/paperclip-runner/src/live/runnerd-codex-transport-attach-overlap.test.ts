@@ -613,6 +613,7 @@ describe("runnerd warm attach registration and prepareLaunch overlap", () => {
 
       const observedResumeSpans: string[] = [];
       let prepareInFlight = false;
+      let sawPrepareAndArchiveOverlap = false;
       let sawPrepareAndRegistrationOverlap = false;
       let sawQueuedRunAttachAtActivate = false;
       let sawPrefetchBeforeActivate = false;
@@ -654,6 +655,7 @@ describe("runnerd warm attach registration and prepareLaunch overlap", () => {
         readRunnerState: async () => JSON.parse(await readFile(join(root, "runner/runner-state.json"), "utf8")),
         prepareExternalRunnerState: async () => undefined,
         archiveExternalRunnerState: async () => {
+          if (prepareInFlight) sawPrepareAndArchiveOverlap = true;
           const path = join(root, "runner/runner-state.json");
           const prior = JSON.parse(await readFile(path, "utf8"));
           await rename(path, join(root, "prior-runner-state.json"));
@@ -672,6 +674,7 @@ describe("runnerd warm attach registration and prepareLaunch overlap", () => {
         },
       });
       await resumed.transport.request("thread/read", {});
+      expect(sawPrepareAndArchiveOverlap).toBe(true);
       expect(sawPrepareAndRegistrationOverlap).toBe(true);
       expect(sawPrefetchBeforeActivate).toBe(true);
       expect(sawQueuedRunAttachAtActivate).toBe(true);
@@ -771,6 +774,74 @@ describe("runnerd warm attach registration and prepareLaunch overlap", () => {
       await expect(resumed.transport.request("thread/read", {})).rejects.toThrow("resume_prepare_launch_rejected");
       expect(overlapped).toBe(true);
       expect(release).toHaveBeenCalledTimes(1);
+    } finally {
+      await resumed?.transport.close().catch(() => undefined);
+      await first.transport.close().catch(() => undefined);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("propagates authority rotation error without committing prefetched prepareLaunch when archive fails", async () => {
+    const root = await mkdtemp(join(tmpdir(), "runnerd-resume-archive-fail-"));
+    const binary = defaultCapabilityRunnerdBinary();
+    const artifact = {
+      version: "0.3.0",
+      digest: `sha256:${createHash("sha256").update(await readFile(binary)).digest("hex")}`,
+    };
+    const identity = {
+      runnerInstanceId: "resume-archive-fail-runner",
+      environmentLeaseId: "resume-archive-fail-lease",
+      runId: "run-1",
+      normalizedSessionId: "resume-archive-fail-session",
+      turnId: "turn-1",
+      itemId: "item-1",
+    };
+    const first = createCapabilityRunnerdCodexTransport({
+      provider: "codex",
+      runnerArtifact: artifact,
+      runnerProcessLauncher: localRunnerLauncher(binary),
+      stateDirectory: root,
+      prpIdentity: identity,
+      controlPlaneRegistration: async (authority) => {
+        await authority.start();
+        return { release: vi.fn(), checkpoint: vi.fn() };
+      },
+      prepareLaunch: async (requirements) => preparedLaunch(requirements, root, "cfg-run-1"),
+    });
+    let resumed: ReturnType<typeof createCapabilityRunnerdCodexTransport> | undefined;
+    try {
+      const opened = (await first.transport.request("thread/start", {
+        cwd: root,
+        model: "selected-model",
+        dynamicTools: [],
+      })) as { thread: { id: string; sessionId: string } };
+      await first.transport.close();
+
+      const controlPlaneRegistration = vi.fn();
+      resumed = createCapabilityRunnerdCodexTransport({
+        provider: "codex",
+        runnerArtifact: artifact,
+        runnerProcessLauncher: localRunnerLauncher(binary),
+        stateDirectory: root,
+        readRunnerState: async () => JSON.parse(await readFile(join(root, "runner/runner-state.json"), "utf8")),
+        prepareExternalRunnerState: async () => undefined,
+        archiveExternalRunnerState: async () => {
+          throw new Error("external_archive_failed");
+        },
+        prpIdentity: { ...identity, runId: "run-2", turnId: "turn-2", itemId: "item-2" },
+        resumeProviderSession: {
+          driverSessionId: opened.thread.id,
+          providerSessionId: opened.thread.sessionId,
+        },
+        controlPlaneRegistration,
+        prepareLaunch: async (requirements) => preparedLaunch(requirements, root, "cfg-run-2"),
+      });
+      await expect(resumed.transport.request("thread/read", {})).rejects.toThrow("external_archive_failed");
+      expect(controlPlaneRegistration).not.toHaveBeenCalled();
+      const saved = JSON.parse(await readFile(join(root, "launch-preparation.json"), "utf8")) as {
+        entries: Array<{ prepared: { configurationId: string } }>;
+      };
+      expect(saved.entries.map((entry) => entry.prepared.configurationId)).toEqual(["cfg-run-1"]);
     } finally {
       await resumed?.transport.close().catch(() => undefined);
       await first.transport.close().catch(() => undefined);
