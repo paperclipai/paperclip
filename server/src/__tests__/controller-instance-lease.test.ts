@@ -530,6 +530,43 @@ suite("controller instance lease: a replaced container's records are provable", 
     }
   });
 
+  it("keeps retry backoff after a timed-out renewal instead of waking immediately on self-settle", async () => {
+    vi.useFakeTimers();
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: err => { throw err; } });
+    try {
+      let attempt = 0;
+      const renew = vi.fn(async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return await new Promise<"holding" | "idle">((_, reject) => {
+            setTimeout(() => reject(new Error("statement timeout")), 8_000);
+          });
+        }
+        return "idle" as const;
+      });
+      registerControllerInstanceDb(db);
+      registerControllerInstanceLeaseWork(db, coordinator, { renew, onLost: vi.fn() });
+      await vi.advanceTimersByTimeAsync(1);
+      currentControllerProcessStamp();
+      await vi.advanceTimersByTimeAsync(8_050);
+      expect(renew).toHaveBeenCalledTimes(1);
+      const failureAt = Date.now();
+      expect(coordinator.nextWakeAt()).not.toBeNull();
+      expect(coordinator.nextWakeAt()!).toBeGreaterThanOrEqual(failureAt + 4_500);
+
+      // Wait partway through retry backoff: self-settle must not trigger an immediate retry.
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(renew).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(3_500);
+      expect(renew).toHaveBeenCalledTimes(2);
+      expect(coordinator.nextWakeAt()).toBeNull();
+    } finally {
+      await coordinator.stop();
+      vi.useRealTimers();
+    }
+  });
+
   it("preserves settle owner identity through the maintenance idle-work capture wrapper", () => {
     const capture = createMaintenanceIdleWorkCapture({ beginIdleTrackedWork, trackIdleWork, idleWorkSnapshot });
     const owners: Array<object | undefined> = [];

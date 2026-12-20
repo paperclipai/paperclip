@@ -277,7 +277,7 @@ export function registerControllerInstanceLeaseWork(db: Db, coordinator: ReturnT
     current.lastStampWallAt = Number.NEGATIVE_INFINITY;
     const expectedOwnGen = current.ownRunEndGeneration;
     current.ownRunEndGeneration = null;
-    if (!current.active || current.stopped) return;
+    if (!current.active || current.stopped || current.failingSince !== null) return;
     if (current.sawOtherWorkDuringTick) {
       current.sawOtherWorkDuringTick = false;
       current.settleRecheckAt = null;
@@ -381,6 +381,11 @@ export async function tickControllerInstanceLease(): Promise<void> {
   if (current.now() - current.failingSince >= effectiveControllerLeaseSelfFenceMs() && (current.active || stampedRecently)) {
     current.stopped = true;
     current.onLost("lease_lost");
+    return;
+  }
+  const endSnapshot = idleWorkSnapshot();
+  if (current.coordinatorRunActive && endSnapshot.active === ownActive && endSnapshot.generation === startSnapshot.generation) {
+    current.ownRunEndGeneration = endSnapshot.generation;
   }
 }
 
