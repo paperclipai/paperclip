@@ -756,12 +756,10 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     );
     const resumeStatePromise = loadResumeState();
     const readOnlyInputsPromise = persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshReadOnlyInputs();
-    const completionContractPromise = loadCompletionContract();
     const interactionsPromise = persistedNativeExecutionInput ? Promise.resolve(undefined) : loadFreshInteractions();
     const antigravitySwarmPromise = persistedNativeExecutionInput ? Promise.resolve(false as const) : loadFreshAntigravitySwarm();
     resumeStatePromise.catch(() => {});
     readOnlyInputsPromise.catch(() => {});
-    completionContractPromise.catch(() => {});
     interactionsPromise.catch(() => {});
     antigravitySwarmPromise.catch(() => {});
     let preparedInstructions: Pick<HeartbeatRuntimeSelectionInput["config"], "runtimeConfig" | "instructionCopy">;
@@ -773,7 +771,6 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       await Promise.allSettled([
         resumeStatePromise,
         readOnlyInputsPromise,
-        completionContractPromise,
         interactionsPromise,
         antigravitySwarmPromise,
       ]);
@@ -798,7 +795,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     const [resumeStateResult, readOnlyInputsResult, completionContractResult, postInstructionInputsResult] = await Promise.allSettled([
       resumeStatePromise,
       readOnlyInputsPromise,
-      completionContractPromise,
+      loadCompletionContract(),
       persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshPostInstructionInputs(),
     ]);
     if (resumeStateResult.status === "rejected") throw resumeStateResult.reason;
