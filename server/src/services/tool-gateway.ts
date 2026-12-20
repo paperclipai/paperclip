@@ -13791,6 +13791,7 @@ export function createToolGatewayService(
             status: heartbeatRuns.status,
             responsibleUserId: heartbeatRuns.responsibleUserId,
             invocationSource: heartbeatRuns.invocationSource,
+            activeIdentityContextId: heartbeatRuns.activeIdentityContextId,
             issueId: boundRunIssueIdSql(),
             snapshotProjectId: runContextSnapshotString("projectId"),
             routineId: runContextSnapshotString("routineId"),
@@ -13884,7 +13885,12 @@ export function createToolGatewayService(
           throw new ToolGatewayHttpError(403, "Project context is outside the run company", "run_context_mismatch");
         }
       }
-      if (input.createdByUserId || issueId !== input.issueId || (issueId && !workMode)) {
+      if (
+        input.createdByUserId ||
+        snapshotIssueId !== (input.issueId ?? null) ||
+        issueId !== input.issueId ||
+        (issueId && !workMode)
+      ) {
         throw new ToolGatewayHttpError(403, "Invalid tool session for this run", "run_tool_scope_mismatch");
       }
       if (!candidatesValid) {
@@ -13895,7 +13901,7 @@ export function createToolGatewayService(
       const now = new Date();
       const sessionId = randomUUID();
       const token = generateGatewayToken(sessionId);
-      const session: ToolGatewaySession = {
+      const baseSession: ToolGatewaySession = {
         id: sessionId,
         token,
         companyId: input.companyId,
@@ -13908,6 +13914,7 @@ export function createToolGatewayService(
         createdAt: now,
         expiresAt: new Date(now.getTime() + sessionTtlMs(input.ttlMs)),
       };
+      const session = await captureSessionIdentity(baseSession, run.activeIdentityContextId);
       const verifiedRows: VerifiedRunToolBinding["verifiedRows"] = {
         agent: { companyId: input.companyId, agentId: input.agentId },
         run: {
@@ -13929,6 +13936,20 @@ export function createToolGatewayService(
           invocationSource: run.invocationSource ?? null,
         },
         verifiedRows,
+      };
+
+      const retirePersistedSessionOnFailure = async () => {
+        const revokedAt = new Date();
+        await db
+          .update(toolGatewaySessions)
+          .set({ revokedAt, updatedAt: revokedAt })
+          .where(
+            and(
+              eq(toolGatewaySessions.id, session.id),
+              eq(toolGatewaySessions.companyId, session.companyId),
+            ),
+          )
+          .catch(() => {});
       };
 
       const persistSessionPromise = db.transaction(async tx => {
@@ -13964,40 +13985,48 @@ export function createToolGatewayService(
         resolveToolsPromise,
       ]);
       if (persistResult.status === "rejected") throw persistResult.reason;
-      if (toolsResult.status === "rejected") throw toolsResult.reason;
+      if (toolsResult.status === "rejected") {
+        await retirePersistedSessionOnFailure();
+        throw toolsResult.reason;
+      }
       const tools = toolsResult.value;
 
-      await Promise.all([
-        writeAudit({
-          session,
-          companyId: session.companyId,
-          agentId: session.agentId,
-          runId: session.runId,
-          issueId: session.issueId,
-          actorType: input.actorType,
-          actorId: input.actorId,
-          action: "tool_gateway.session_created",
-          details: {
-            decision: "allow",
-            reasonCode: "session_created",
-            expiresAt: session.expiresAt.toISOString(),
-          },
-        }),
-        writeAudit({
-          session,
-          companyId: session.companyId,
-          agentId: session.agentId,
-          runId: session.runId,
-          issueId: session.issueId,
-          action: "tool_gateway.discovery",
-          details: {
-            decision: "allow",
-            reasonCode: "discovery_filtered",
-            visibleToolCount: tools.length,
-            candidateToolCount: input.catalogEntryIds.length,
-          },
-        }),
-      ]);
+      try {
+        await Promise.all([
+          writeAudit({
+            session,
+            companyId: session.companyId,
+            agentId: session.agentId,
+            runId: session.runId,
+            issueId: session.issueId,
+            actorType: input.actorType,
+            actorId: input.actorId,
+            action: "tool_gateway.session_created",
+            details: {
+              decision: "allow",
+              reasonCode: "session_created",
+              expiresAt: session.expiresAt.toISOString(),
+            },
+          }),
+          writeAudit({
+            session,
+            companyId: session.companyId,
+            agentId: session.agentId,
+            runId: session.runId,
+            issueId: session.issueId,
+            action: "tool_gateway.discovery",
+            details: {
+              decision: "allow",
+              reasonCode: "discovery_filtered",
+              visibleToolCount: tools.length,
+              candidateToolCount: input.catalogEntryIds.length,
+            },
+          }),
+        ]);
+      } catch (error) {
+        await retirePersistedSessionOnFailure();
+        throw error;
+      }
 
       if (!tools.length) return { session, tools: [] };
       const codec = referenceCodec(session);

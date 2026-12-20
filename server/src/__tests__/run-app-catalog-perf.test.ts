@@ -485,5 +485,57 @@ describe.skipIf(!support.supported)("runAppCatalog direct-tool batching and quer
         catalogEntryIds: f.entries.map((entry) => entry.id),
       }),
     ).rejects.toThrow("Run is not active");
+
+    await db
+      .update(heartbeatRuns)
+      .set({ status: "running", nativeIssueId: null, issueId: null, contextSnapshot: {} })
+      .where(eq(heartbeatRuns.id, f.run.id));
+    await expect(
+      gateway.createSessionAndResolveRunTools({
+        ...binding,
+        catalogEntryIds: f.entries.map((entry) => entry.id),
+      }),
+    ).rejects.toThrow("Invalid tool session for this run");
+
+    await db
+      .update(heartbeatRuns)
+      .set({ nativeIssueId: f.issue.id, issueId: f.issue.id, contextSnapshot: { issueId: f.issue.id } })
+      .where(eq(heartbeatRuns.id, f.run.id));
+    const origInsert = db.insert.bind(db);
+    const insertSpy = vi.spyOn(db, "insert").mockImplementation(((table: unknown) => {
+      if ((table as { [key: symbol]: unknown })?.toString?.() === undefined && table === (db as unknown)) {
+        return origInsert(table as never);
+      }
+      const builder = origInsert(table as never);
+      const origValues = builder.values.bind(builder);
+      builder.values = ((vals: unknown) => {
+        if (
+          typeof vals === "object" &&
+          vals !== null &&
+          "action" in vals &&
+          (vals as { action?: string }).action === "discovery"
+        ) {
+          throw new Error("simulated_discovery_audit_failure");
+        }
+        return origValues(vals as never);
+      }) as typeof builder.values;
+      return builder;
+    }) as typeof db.insert);
+    try {
+      await expect(
+        gateway.createSessionAndResolveRunTools({
+          ...binding,
+          catalogEntryIds: f.entries.map((entry) => entry.id),
+        }),
+      ).rejects.toThrow("simulated_discovery_audit_failure");
+    } finally {
+      insertSpy.mockRestore();
+    }
+    const activeSessionsAfterFailure = await db.execute<{ count: string }>(sql`
+      select count(*)::text as count
+      from tool_gateway_sessions
+      where run_id = ${f.run.id} and revoked_at is null
+    `);
+    expect(Number(activeSessionsAfterFailure[0]?.count ?? 0)).toBe(0);
   });
 });
