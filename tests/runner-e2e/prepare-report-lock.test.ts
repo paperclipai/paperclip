@@ -342,7 +342,6 @@ it('admits a verified trusted lock that already resolves without a correction', 
     expect(policy).toMatchObject({ inputSha256: hash(original), outputSha256: hash(original), patchSha256: hash('') });
     expect(await readFile(path.join(relative, 'report-lock.patch'), 'utf8')).toBe('');
     expect(await prepareReportLock(root)).toBe('already-reviewed');
-    // Tampering with the empty patch file or lockfile still fails closed.
     await writeFile(path.join(relative, 'report-lock.patch'), 'changed');
     await expect(prepareReportLock(root)).rejects.toThrow('patch changed');
     await writeFile(path.join(relative, 'report-lock.patch'), '');
