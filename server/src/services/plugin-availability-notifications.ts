@@ -11,6 +11,8 @@ import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
 export interface PluginNotice { issueId: string; pluginName: string; email: string }
 
+export type PluginAvailabilityTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
 export interface PluginAvailabilityOptions {
   pluginWorkerManager?: PluginWorkerManager;
 }
@@ -47,7 +49,7 @@ export async function availablePluginNames(db: Db, options?: PluginAvailabilityO
 export async function deliverAvailablePluginNotifications(
   db: Db,
   companyId: string,
-  send: (notice: PluginNotice) => Promise<void>,
+  send: (notice: PluginNotice, tx: PluginAvailabilityTransaction) => Promise<void>,
   options?: PluginAvailabilityOptions,
 ) {
   const pending = and(eq(notices.companyId, companyId), isNull(notices.sentAt));
@@ -64,7 +66,7 @@ export async function deliverAvailablePluginNotifications(
         const condition = and(pending, eq(notices.issueId, row.issueId));
         const [notice] = await tx.select().from(notices).where(condition).for("update", { skipLocked: true });
         if (!notice) return;
-        await send({ issueId: notice.deliveryKey, email: notice.email, pluginName });
+        await send({ issueId: notice.deliveryKey, email: notice.email, pluginName }, tx);
         await tx.update(notices).set({ sentAt: new Date() }).where(and(group, isNull(notices.sentAt)));
       });
     } catch (error) { errors.push(error); }

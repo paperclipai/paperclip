@@ -1,10 +1,12 @@
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { registerCloudPluginNotifications } from "../services/cloud-plugin-notifications.js";
+import { registerPluginAvailabilityDelivery } from "../services/plugin-availability-delivery.js";
+import type { PluginWorkerHandle, PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { issues, authUsers, companies, createDb, plugins, startEmbeddedPostgresTestDatabase, pluginAvailabilityNotifications } from "@paperclipai/db";
+import { issues, authUsers, companies, createDb, pluginConfig, plugins, startEmbeddedPostgresTestDatabase, pluginAvailabilityNotifications } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { createStorageService } from "../storage/service.js";
@@ -156,6 +158,145 @@ it("discovers pending opt-ins in two companies on Cloud scheduler startup", asyn
     expect(coordinator.nextWakeAt()).toBeNull();
     await worker!.stop();
     const rows = await db.select().from(pluginAvailabilityNotifications);
+    expect(rows.every(row => row.sentAt instanceof Date)).toBe(true);
+  } finally {
+    await coordinator.stop();
+    await db.$client.end();
+    await database.cleanup();
+  }
+}, 120_000);
+
+it("delivers two-notice batches via plugin and fallback on a single-connection pool without deadlocking", async () => {
+  const database = await startEmbeddedPostgresTestDatabase("plugin-notice-pool1-", { localOnly: true });
+  const db = createDb(database.connectionString, { maxConnections: 1 });
+  const errors: unknown[] = [];
+  const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
+  try {
+    const [pluginCompany, fallbackCompany] = await db.insert(companies).values([
+      { name: "Plugin Batch QA", issuePrefix: "PBQ" },
+      { name: "Fallback Batch QA", issuePrefix: "FBQ" },
+    ]).returning();
+
+    const pluginKey = "qa.pool-one-notifier";
+    const [notifierPlugin] = await db.insert(plugins).values({
+      pluginKey,
+      packageName: pluginKey,
+      version: "1.0.0",
+      status: "ready",
+      manifestJson: {
+        id: pluginKey,
+        apiVersion: 1,
+        version: "1.0.0",
+        displayName: "Pool One Notifier",
+        description: "Test availability notifier plugin",
+        author: "QA",
+        categories: [],
+        capabilities: ["plugin.availability.notify"],
+        entrypoints: { worker: "worker.js" },
+      },
+    }).returning();
+
+    // Configure notifier plugin ONLY for pluginCompany; fallbackCompany uses fallbackSend.
+    await db.insert(pluginConfig).values({
+      pluginId: notifierPlugin.id,
+      companyId: pluginCompany.id,
+      configJson: {},
+    });
+
+    const [pIssue1, pIssue2, fIssue1, fIssue2] = await db.insert(issues).values([
+      { companyId: pluginCompany.id, title: "Request plugin/tool: Slack (1)" },
+      { companyId: pluginCompany.id, title: "Request plugin/tool: Slack (2)" },
+      { companyId: fallbackCompany.id, title: "Request plugin/tool: Slack (3)" },
+      { companyId: fallbackCompany.id, title: "Request plugin/tool: Slack (4)" },
+    ]).returning();
+
+    await db.insert(pluginAvailabilityNotifications).values([
+      {
+        issueId: pIssue1.id,
+        deliveryKey: pIssue1.id,
+        companyId: pluginCompany.id,
+        pluginName: "Slack",
+        email: "plugin-first@example.test",
+      },
+      {
+        issueId: pIssue2.id,
+        deliveryKey: pIssue2.id,
+        companyId: pluginCompany.id,
+        pluginName: "Slack",
+        email: "plugin-second@example.test",
+      },
+      {
+        issueId: fIssue1.id,
+        deliveryKey: fIssue1.id,
+        companyId: fallbackCompany.id,
+        pluginName: "Slack",
+        email: "fallback-first@example.test",
+      },
+      {
+        issueId: fIssue2.id,
+        deliveryKey: fIssue2.id,
+        companyId: fallbackCompany.id,
+        pluginName: "Slack",
+        email: "fallback-second@example.test",
+      },
+    ]);
+
+    const pluginDelivered: Array<PluginNotice & { companyId: string }> = [];
+    const fallbackDelivered: PluginNotice[] = [];
+    const workerManager: PluginWorkerManager = {
+      startWorker: vi.fn(),
+      stopWorker: vi.fn(),
+      getWorker: (id: string) =>
+        id === notifierPlugin.id
+          ? ({ pluginId: id, supportedMethods: ["notifyPluginAvailability"] } as unknown as PluginWorkerHandle)
+          : undefined,
+      isRunning: (id: string) => id === notifierPlugin.id,
+      setProactiveCompanyScopes: vi.fn(),
+      stopAll: vi.fn(),
+      diagnostics: vi.fn(() => []),
+      call: vi.fn(async (_pluginId: string, method: string, params: unknown) => {
+        expect(method).toBe("notifyPluginAvailability");
+        pluginDelivered.push(params as PluginNotice & { companyId: string });
+        return { accepted: true };
+      }) as unknown as PluginWorkerManager["call"],
+      openLoginPtySession: vi.fn(),
+      onConfigApplied: vi.fn(() => () => {}),
+      onWorkerReady: vi.fn(() => () => {}),
+    };
+
+    const worker = registerPluginAvailabilityDelivery(db, coordinator, () => true, {
+      pluginWorkerManager: workerManager,
+      fallbackSend: async (notice) => {
+        fallbackDelivered.push(notice);
+      },
+    });
+    expect(worker).toBeDefined();
+
+    // Fail fast if a mid-batch recheck ever tries to borrow a second connection from the max=1 pool.
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        worker!.ready,
+        new Promise<never>((_, reject) => {
+          deadlineTimer = setTimeout(
+            () => reject(new Error("Timed out delivering two-notice batches on a max=1 connection pool")),
+            10_000,
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(deadlineTimer);
+    }
+
+    expect(errors).toEqual([]);
+    expect(pluginDelivered.map(n => n.issueId).sort()).toEqual([pIssue1.id, pIssue2.id].sort());
+    expect(pluginDelivered.every(n => n.companyId === pluginCompany.id)).toBe(true);
+    expect(fallbackDelivered.map(n => n.issueId).sort()).toEqual([fIssue1.id, fIssue2.id].sort());
+    expect(coordinator.nextWakeAt()).toBeNull();
+    await worker!.stop();
+
+    const rows = await db.select().from(pluginAvailabilityNotifications);
+    expect(rows).toHaveLength(4);
     expect(rows.every(row => row.sentAt instanceof Date)).toBe(true);
   } finally {
     await coordinator.stop();

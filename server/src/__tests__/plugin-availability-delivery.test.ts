@@ -919,6 +919,80 @@ describe("plugin availability delivery", () => {
     }
   });
 
+  it("uses the active transaction handle (not outer db) when rechecking enablement between notices in a batch", async () => {
+    const notice1 = {
+      issueId: "11111111-1111-1111-1111-111111111111",
+      pluginName: "Slack",
+      email: "first@example.test",
+    };
+    const notice2 = {
+      issueId: "22222222-2222-2222-2222-222222222222",
+      pluginName: "Linear",
+      email: "second@example.test",
+    };
+    const state = {
+      companyIds: ["company-1"],
+      plugins: [
+        {
+          id: "notifier-1",
+          pluginKey: "custom.notifier",
+          status: "ready",
+          manifestJson: { capabilities: ["plugin.availability.notify"] },
+        },
+      ],
+      pluginConfigs: [{ pluginId: "notifier-1", companyId: "company-1" }],
+      pluginCompanySettings: [] as FakePluginCompanySettingsRow[],
+    };
+    const outerDb = createFakeDb(state);
+    const txDb = createFakeDb(state);
+    let inTransaction = false;
+    const originalOuterSelect = outerDb.select.bind(outerDb);
+    (outerDb as unknown as { select: typeof outerDb.select }).select = ((...args: Parameters<typeof outerDb.select>) => {
+      if (inTransaction) {
+        throw new Error("Outer db.select() called while transaction is open (would deadlock max=1 pool)");
+      }
+      return originalOuterSelect(...args);
+    }) as typeof outerDb.select;
+    const txSelectSpy = vi.spyOn(txDb, "select");
+
+    const wm = createFakeWorkerManager({
+      running: new Set(["notifier-1"]),
+      supportedMethods: new Map([["notifier-1", ["notifyPluginAvailability"]]]),
+    });
+    mockDeliverAvailable.mockImplementation(async (_db, _companyId, send) => {
+      for (const notice of [notice1, notice2]) {
+        inTransaction = true;
+        try {
+          await send(notice, txDb);
+        } finally {
+          inTransaction = false;
+        }
+      }
+    });
+
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: outerDb,
+      canRun: () => true,
+      onError: (err) => errors.push(err),
+    });
+
+    try {
+      const worker = registerPluginAvailabilityDelivery(outerDb, coordinator, () => true, {
+        pluginWorkerManager: wm.manager,
+        fallbackSend: null,
+      });
+      await worker!.ready;
+
+      expect(errors).toEqual([]);
+      expect(wm.callSpy).toHaveBeenCalledTimes(2);
+      expect(txSelectSpy).toHaveBeenCalledTimes(1);
+      await worker!.stop();
+    } finally {
+      await coordinator.stop();
+    }
+  });
+
   it("leaves notice unsent without retry failure when disabled mid-batch and no fallback exists", async () => {
     const notice1 = {
       issueId: "11111111-1111-1111-1111-111111111111",

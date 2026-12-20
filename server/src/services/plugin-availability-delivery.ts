@@ -13,6 +13,7 @@ import { isManagedPluginEnabledForCompany } from "./managed-plugin-worker-env.js
 import {
   deliverAvailablePluginNotifications,
   type PluginAvailabilityOptions,
+  type PluginAvailabilityTransaction,
   type PluginNotice,
 } from "./plugin-availability-notifications.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
@@ -67,7 +68,7 @@ export interface AvailabilityNotifierPlugin {
  * and has a running worker advertising `notifyPluginAvailability`.
  */
 export async function findAvailabilityNotifierPlugin(
-  db: Db,
+  db: Db | PluginAvailabilityTransaction,
   companyId: string,
   workerManager?: PluginWorkerManager,
   env: ManagedConfigEnv = process.env,
@@ -178,12 +179,15 @@ export function registerPluginAvailabilityDelivery(
           continue;
         }
         let needsRecheck = false;
-        const send = async (notice: PluginNotice): Promise<void> => {
+        const send = async (
+          notice: PluginNotice,
+          tx?: PluginAvailabilityTransaction,
+        ): Promise<void> => {
           if (signal.aborted) {
             throw new Error("Plugin availability delivery aborted");
           }
           if (needsRecheck && workerManager) {
-            activeNotifier = await findAvailabilityNotifierPlugin(db, company.id, workerManager);
+            activeNotifier = await findAvailabilityNotifierPlugin(tx ?? db, company.id, workerManager);
             needsRecheck = false;
           }
           if (activeNotifier && workerManager) {
