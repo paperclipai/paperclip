@@ -602,10 +602,22 @@ describe.skipIf(!support.supported)("Round 17 T2 queue gap optimizations", () =>
     expect(agent).toBeDefined();
 
     const deps = createHeartbeatQueueTestDependencies(db);
+    let releaseBatch1!: () => void;
+    let batch1Held!: () => void;
+    const batch1Gate = new Promise<null>((resolve) => {
+      releaseBatch1 = () => resolve(null);
+    });
+    const batch1Started = new Promise<void>((resolve) => {
+      batch1Held = resolve;
+    });
+    deps.budgets.getInvocationBlock.mockImplementation(async () => {
+      batch1Held();
+      return batch1Gate;
+    });
     const getIssueExecutionContextSpy = vi.spyOn(deps, "getIssueExecutionContext");
     const queue = createHeartbeatQueue(db, deps);
 
-    const claimed = await queue.claimQueuedRun(
+    const claimPromise = queue.claimQueuedRun(
       fixture.run,
       undefined,
       undefined,
@@ -613,6 +625,13 @@ describe.skipIf(!support.supported)("Round 17 T2 queue gap optimizations", () =>
       undefined,
       { agent: agent! },
     );
+    await batch1Started;
+    expect(deps.issuesSvc.listDependencyReadiness).toHaveBeenCalledTimes(1);
+    expect(deps.treeControlSvc.getActivePauseHoldGate).toHaveBeenCalledTimes(1);
+    expect(getIssueExecutionContextSpy).toHaveBeenCalledTimes(1);
+
+    releaseBatch1();
+    const claimed = await claimPromise;
     expect(claimed?.id).toBe(fixture.runId);
     expect(claimed?.status).toBe("running");
     expect(deps.issuesSvc.listDependencyReadiness).toHaveBeenCalledTimes(1);

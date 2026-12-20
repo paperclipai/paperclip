@@ -2352,9 +2352,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 await assertNoExternalOverlapAndRunSlotFree(tx, run);
               });
               const bindIssueExecution = Boolean(issueId && issueClaim.ownsIssue);
-              const [, , , [claimedRun]] = await Promise.all([
+              await Promise.all([
                 notifyChatRunMilestones(tx, { companyId: run.companyId, issueId }),
                 bindIssueExecution ? notifyStatusCardIssueChange(tx, run.companyId) : Promise.resolve(),
+              ]);
+              const [, [claimedRun]] = await Promise.all([
                 tx
                   .update(agentWakeupRequests)
                   .set({
