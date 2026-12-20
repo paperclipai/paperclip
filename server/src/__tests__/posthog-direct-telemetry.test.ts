@@ -20,14 +20,18 @@ vi.mock("posthog-node", () => {
 });
 
 import {
+  createPluginWorkerTelemetrySink,
   getTelemetryClient,
   initTelemetry,
   isPostHogDirectTelemetryActive,
   resetTelemetryForTests,
+  setServerTelemetryPluginSink,
   shutdownTelemetry,
   trackCloudPostHogEvent,
   trackCloudTrialExposure,
 } from "../telemetry.js";
+import type { TelemetryPluginEvent } from "@paperclipai/plugin-sdk";
+import type { PluginWorkerHandle } from "../services/plugin-worker-manager.js";
 import type { PostHogNodeClient } from "../services/posthog-direct/index.js";
 import {
   capturePostHogEventContext,
@@ -846,5 +850,158 @@ describe("server telemetry sender selection", () => {
     trackCloudPostHogEvent("cloud_trial.started", { source: "onboarding_wizard" }, { userId: "user-1" });
     await shutdownTelemetry();
     expect(hoisted.posthogNodeLoads).toBe(0);
+  });
+
+  it("Cloud: hands off trackCloudPostHogEvent and trackCloudTrialExposure to a subscribed plugin sink and skips directTransport", async () => {
+    const posthog = fakePostHog();
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", CLOUD_ENV.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN);
+    vi.stubEnv("PAPERCLIP_CLOUD_STACK_ID", CLOUD_ENV.PAPERCLIP_CLOUD_STACK_ID);
+    initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory });
+
+    const callMock = vi.fn().mockResolvedValue(null);
+    const makeWorker = (
+      pluginId: string,
+      capabilities: string[],
+      supportedMethods: string[],
+      status: PluginWorkerHandle["status"] = "running",
+    ): PluginWorkerHandle =>
+      ({
+        pluginId,
+        status,
+        supportedMethods,
+        manifest: { capabilities },
+      }) as unknown as PluginWorkerHandle;
+
+    const sink = createPluginWorkerTelemetrySink({
+      listRunningWorkers: () => [
+        makeWorker("other.plugin", ["ui.action.register"], ["emitTelemetryEvent"]),
+        makeWorker("no-method.plugin", ["telemetry.events.subscribe"], []),
+        makeWorker("stopped.plugin", ["telemetry.events.subscribe"], ["emitTelemetryEvent"], "stopped"),
+        makeWorker("analytics.plugin", ["ui.action.register", "telemetry.events.subscribe"], ["emitTelemetryEvent"]),
+      ],
+      call: callMock as unknown as Parameters<typeof createPluginWorkerTelemetrySink>[0]["call"],
+    });
+    setServerTelemetryPluginSink(sink);
+
+    trackCloudPostHogEvent(
+      "cloud_trial.migrated",
+      { provider: "anthropic", count: 2, ignoredObject: { secret: "nope" }, badNumber: Number.NaN },
+      { userId: "user-42", companyId: "co-1" },
+      { occurredAt: "2026-12-08T12:00:00.000Z" },
+    );
+    trackCloudTrialExposure({
+      surface: "onboarding_wizard",
+      userId: "user-42",
+      companyId: "co-1",
+      onboardingVariantOverride: "free_inference_1",
+    });
+    // Second exposure for the same actor/company is deduplicated.
+    trackCloudTrialExposure({
+      surface: "onboarding_wizard",
+      userId: "user-42",
+      companyId: "co-1",
+      onboardingVariantOverride: "free_inference_1",
+    });
+
+    await shutdownTelemetry();
+
+    expect(callMock).toHaveBeenCalledTimes(2);
+    expect(callMock).toHaveBeenNthCalledWith(
+      1,
+      "analytics.plugin",
+      "emitTelemetryEvent",
+      {
+        event: "cloud_trial.migrated",
+        distinctId: "user-42",
+        properties: {
+          company_id: "co-1",
+          user_id: "user-42",
+          provider: "anthropic",
+          count: 2,
+        },
+        groups: { workspace: CLOUD_ENV.PAPERCLIP_CLOUD_STACK_ID },
+        occurredAt: "2026-12-08T12:00:00.000Z",
+      },
+      5_000,
+    );
+    expect(callMock).toHaveBeenNthCalledWith(
+      2,
+      "analytics.plugin",
+      "emitTelemetryEvent",
+      expect.objectContaining({
+        event: "$feature_flag_called",
+        distinctId: "user-42",
+        properties: expect.objectContaining({
+          $feature_flag: "onboarding-flow",
+          $feature_flag_response: "free_inference_1",
+          surface: "onboarding_wizard",
+          onboarding_variant: "free_inference_1",
+          cloud_trial_inference_cohort: "treatment",
+          company_id: "co-1",
+          user_id: "user-42",
+        }),
+        groups: { workspace: CLOUD_ENV.PAPERCLIP_CLOUD_STACK_ID },
+        occurredAt: expect.any(String),
+      }),
+      5_000,
+    );
+
+    // Direct transport must NOT receive duplicate copies of plugin-claimed events.
+    expect(posthog.captured.find((m) => m.event === "cloud_trial.migrated")).toBeUndefined();
+    expect(posthog.captured.find((m) => m.event === "$feature_flag_called")).toBeUndefined();
+  });
+
+  it("Cloud: falls back to directTransport when no plugin declares telemetry.events.subscribe", async () => {
+    const posthog = fakePostHog();
+    initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory });
+    const callMock = vi.fn().mockResolvedValue(null);
+    setServerTelemetryPluginSink(
+      createPluginWorkerTelemetrySink({
+        listRunningWorkers: () => [],
+        call: callMock as unknown as Parameters<typeof createPluginWorkerTelemetrySink>[0]["call"],
+      }),
+    );
+
+    trackCloudPostHogEvent(
+      "cloud_trial.started",
+      { source: "onboarding_wizard" },
+      { userId: "user-9", companyId: "co-9" },
+    );
+    await shutdownTelemetry();
+
+    expect(callMock).not.toHaveBeenCalled();
+    expect(posthog.captured.find((m) => m.event === "cloud_trial.started")).toBeDefined();
+  });
+
+  it("delivers server telemetry events to a plugin sink even when directTransport is inactive and swallows RPC failures", async () => {
+    const received: TelemetryPluginEvent[] = [];
+    const callMock = vi.fn(async (_id: string, _method: string, event: TelemetryPluginEvent) => {
+      received.push(event);
+      throw new Error("worker unavailable");
+    });
+    setServerTelemetryPluginSink(
+      createPluginWorkerTelemetrySink({
+        listRunningWorkers: () => [
+          ({
+            pluginId: "analytics.plugin",
+            status: "running",
+            supportedMethods: ["emitTelemetryEvent"],
+            manifest: { capabilities: ["telemetry.events.subscribe"] },
+          }) as unknown as PluginWorkerHandle,
+        ],
+        call: callMock as unknown as Parameters<typeof createPluginWorkerTelemetrySink>[0]["call"],
+      }),
+    );
+
+    expect(() =>
+      trackCloudPostHogEvent("cloud_trial.started", { source: "seed" }, { userId: "user-7" }),
+    ).not.toThrow();
+    await Promise.resolve();
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({
+      event: "cloud_trial.started",
+      distinctId: "user-7",
+      properties: { user_id: "user-7", source: "seed" },
+    });
   });
 });

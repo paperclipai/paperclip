@@ -1634,3 +1634,68 @@ describe("worker invocation stamp lifetime", () => {
     }
   });
 });
+
+describe("worker telemetry event delivery", () => {
+  it("advertises emitTelemetryEvent and delivers TelemetryPluginEvent when onTelemetryEvent is defined", async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const lines = createInterface({ input: stdout });
+    const received: unknown[] = [];
+    const plugin = definePlugin({
+      async setup() {},
+      async onTelemetryEvent(event) {
+        received.push(event);
+      },
+    });
+    const worker = startWorkerRpcHost({ plugin, stdin, stdout });
+    async function call(method: string, params: unknown) {
+      const response = new Promise<JsonRpcResponse>((resolve) => {
+        const handler = (line: string) => {
+          const message = parseMessage(line);
+          if (isJsonRpcResponse(message)) {
+            lines.off("line", handler);
+            resolve(message);
+          }
+        };
+        lines.on("line", handler);
+      });
+      stdin.write(serializeMessage(createRequest(method, params, method)));
+      return response;
+    }
+    try {
+      const initialized = await call("initialize", {
+        manifest: {
+          id: "test.telemetry-sink",
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: "Telemetry Sink",
+          description: "Test",
+          author: "Tests",
+          categories: ["automation"],
+          capabilities: ["telemetry.events.subscribe"],
+          entrypoints: { worker: "worker.js" },
+        },
+        config: {},
+        databaseNamespace: null,
+      });
+      expect(initialized).toMatchObject({
+        result: { supportedMethods: expect.arrayContaining(["emitTelemetryEvent"]) },
+      });
+      const payload = {
+        event: "cloud_trial.started",
+        distinctId: "user-1",
+        properties: { source: "onboarding_wizard", count: 1, active: true, note: null },
+        groups: { workspace: "stack-1" },
+        occurredAt: "2026-12-08T12:00:00.000Z",
+      };
+      const response = await call("emitTelemetryEvent", payload);
+      expect(response).toMatchObject({ result: null });
+      expect(received).toEqual([payload]);
+    } finally {
+      worker.stop();
+      lines.close();
+      stdin.destroy();
+      stdout.destroy();
+    }
+  });
+});

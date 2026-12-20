@@ -1,3 +1,4 @@
+import type { TelemetryPluginEvent } from "@paperclipai/plugin-sdk";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import {
@@ -20,6 +21,8 @@ import {
   type OnboardingVariant,
 } from "@paperclipai/shared";
 import {
+  getResolvedCloudTrialInferenceEnabled,
+  getResolvedOnboardingVariant,
   resetResolvedCloudTrialInferenceEnabledForTests,
   setResolvedCloudTrialInferenceEnabled,
   setResolvedOnboardingVariant,
@@ -29,17 +32,130 @@ import {
   isPostHogDirectDeliveryEnabled,
   resolveCloudPostHogConfig,
 } from "./services/cloud-posthog-config.js";
+import type { PluginWorkerManager } from "./services/plugin-worker-manager.js";
 import {
+  capturePostHogEventContext,
   createPostHogDirectTransport,
   type PostHogDirectTransport,
   type PostHogEventContext,
   type PostHogNodeFactory,
 } from "./services/posthog-direct/index.js";
 
+export type ServerTelemetryPluginSink = (event: TelemetryPluginEvent) => boolean;
+
+const PLUGIN_TELEMETRY_RPC_TIMEOUT_MS = 5_000;
+
 let client: TelemetryClient | null = null;
 let directTransport: PostHogDirectTransport | null = null;
+let pluginSink: ServerTelemetryPluginSink | null = null;
 let initializationFailed = false;
 const exposedTrialActors = new Set<string>();
+
+/**
+ * Registers or clears the server-side telemetry plugin sink. When a sink
+ * returns `true` for an event, Core treats the event as claimed by an active
+ * plugin and skips direct PostHog delivery to avoid double-counting.
+ */
+export function setServerTelemetryPluginSink(sink: ServerTelemetryPluginSink | null): void {
+  pluginSink = sink;
+}
+
+/**
+ * Builds a fire-and-forget telemetry sink backed by running plugin workers
+ * that declare the `telemetry.events.subscribe` capability and advertise the
+ * `emitTelemetryEvent` RPC method. Never throws or blocks the caller.
+ */
+export function createPluginWorkerTelemetrySink(
+  workerManager: Pick<PluginWorkerManager, "listRunningWorkers" | "call">,
+  options?: { timeoutMs?: number },
+): ServerTelemetryPluginSink {
+  const timeoutMs = options?.timeoutMs ?? PLUGIN_TELEMETRY_RPC_TIMEOUT_MS;
+  return (event: TelemetryPluginEvent): boolean => {
+    const running = workerManager.listRunningWorkers?.() ?? [];
+    let accepted = false;
+    for (const worker of running) {
+      if (
+        worker.status !== "running"
+        || !worker.manifest?.capabilities?.includes("telemetry.events.subscribe")
+        || !worker.supportedMethods.includes("emitTelemetryEvent")
+      ) {
+        continue;
+      }
+      accepted = true;
+      void workerManager
+        .call(worker.pluginId, "emitTelemetryEvent", event, timeoutMs)
+        .catch(() => {
+          // Best-effort plugin telemetry must never interrupt request paths.
+        });
+    }
+    return accepted;
+  };
+}
+
+function sanitizeTelemetryPluginProperties(
+  raw?: Record<string, unknown>,
+): Record<string, string | number | boolean | null> {
+  const result: Record<string, string | number | boolean | null> = {};
+  if (!raw) return result;
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value === "string" || typeof value === "boolean" || value === null) {
+      result[key] = value;
+    } else if (typeof value === "number" && Number.isFinite(value)) {
+      result[key] = value;
+    }
+  }
+  return result;
+}
+
+function buildTelemetryPluginEvent(
+  event: string,
+  properties?: Record<string, unknown>,
+  contextOverride?: {
+    userId?: string | null;
+    companyId?: string | null;
+    sessionId?: string | null;
+    windowId?: string | null;
+  },
+  occurredAt?: string,
+): TelemetryPluginEvent {
+  const reqCtx = capturePostHogEventContext();
+  const mergedContext: PostHogEventContext = {
+    ...(reqCtx ?? {}),
+    ...(contextOverride?.userId ? { userId: contextOverride.userId } : {}),
+    ...(contextOverride?.companyId ? { companyId: contextOverride.companyId } : {}),
+    ...(contextOverride?.sessionId ? { sessionId: contextOverride.sessionId } : {}),
+    ...(contextOverride?.windowId ? { windowId: contextOverride.windowId } : {}),
+  };
+  const stack = getCloudStackContext(process.env);
+  const distinctId =
+    mergedContext.userId ?? (stack?.stackId ? `workspace:${stack.stackId}` : "workspace:unknown");
+  const normalizedProperties: Record<string, string | number | boolean | null> = {
+    ...(mergedContext.companyId ? { company_id: mergedContext.companyId } : {}),
+    ...(mergedContext.userId ? { user_id: mergedContext.userId } : {}),
+    ...(mergedContext.taskId ? { task_id: mergedContext.taskId } : {}),
+    ...(mergedContext.runId ? { run_id: mergedContext.runId } : {}),
+    ...sanitizeTelemetryPluginProperties(properties),
+    ...(mergedContext.sessionId ? { $session_id: mergedContext.sessionId } : {}),
+    ...(mergedContext.windowId ? { $window_id: mergedContext.windowId } : {}),
+  };
+  return {
+    event,
+    distinctId,
+    ...(Object.keys(normalizedProperties).length > 0 ? { properties: normalizedProperties } : {}),
+    ...(stack?.stackId ? { groups: { workspace: stack.stackId } } : {}),
+    occurredAt: occurredAt ?? new Date().toISOString(),
+  };
+}
+
+function dispatchTelemetryEventToPlugins(event: TelemetryPluginEvent): boolean {
+  const sink = pluginSink;
+  if (!sink) return false;
+  try {
+    return sink(event) === true;
+  } catch {
+    return false;
+  }
+}
 
 export type InitTelemetryOptions = {
   env?: Record<string, string | undefined>;
@@ -141,6 +257,15 @@ export function trackCloudPostHogEvent(
     occurredAt?: string;
   },
 ): void {
+  if (pluginSink) {
+    const pluginEvent = buildTelemetryPluginEvent(
+      event,
+      properties,
+      contextOverride,
+      options?.occurredAt,
+    );
+    if (dispatchTelemetryEventToPlugins(pluginEvent)) return;
+  }
   const transport = directTransport;
   if (!transport) return;
   const normalizedContext: Partial<PostHogEventContext> | undefined = contextOverride
@@ -176,34 +301,58 @@ export function trackCloudTrialExposure(input: {
   onboardingVariantOverride?: OnboardingVariant;
 }): void {
   const transport = directTransport;
-  if (!transport) return;
+  if (!transport && !pluginSink) return;
   const dedupeKey = `${input.userId ?? "workspace"}:${input.companyId ?? ""}`;
   if (exposedTrialActors.has(dedupeKey)) return;
-  exposedTrialActors.add(dedupeKey);
   const onboardingVariant = input.onboardingVariantOverride
     ? normalizeOnboardingVariant(input.onboardingVariantOverride)
     : typeof input.enabledOverride === "boolean"
       ? (input.enabledOverride ? FREE_INFERENCE_ONBOARDING_VARIANT : DEFAULT_ONBOARDING_VARIANT)
-      : transport.onboardingVariant;
+      : transport
+        ? transport.onboardingVariant
+        : (getResolvedOnboardingVariant() ?? DEFAULT_ONBOARDING_VARIANT);
   const enabled =
     typeof input.enabledOverride === "boolean"
       ? input.enabledOverride
       : input.onboardingVariantOverride
         ? isFreeInferenceOnboardingVariant(onboardingVariant)
-        : transport.cloudTrialInferenceEnabled;
+        : transport
+          ? transport.cloudTrialInferenceEnabled
+          : (getResolvedCloudTrialInferenceEnabled() ?? false);
   setResolvedCloudTrialInferenceEnabled(enabled);
   setResolvedOnboardingVariant(onboardingVariant);
-  transport.setCloudTrialInferenceEnabled(enabled);
-  transport.setOnboardingVariant(onboardingVariant);
+  transport?.setCloudTrialInferenceEnabled(enabled);
+  transport?.setOnboardingVariant(onboardingVariant);
   const cohort = cloudTrialInferenceCohort(enabled);
+  const exposureProperties = {
+    $feature_flag: ONBOARDING_FLOW_FLAG_KEY,
+    $feature_flag_response: onboardingVariant,
+    surface: input.surface,
+  };
+  if (pluginSink) {
+    const pluginEvent = buildTelemetryPluginEvent(
+      "$feature_flag_called",
+      {
+        ...exposureProperties,
+        onboarding_variant: onboardingVariant,
+        cloud_trial_inference_cohort: cohort,
+      },
+      {
+        ...(input.userId ? { userId: input.userId } : {}),
+        ...(input.companyId ? { companyId: input.companyId } : {}),
+      },
+    );
+    if (dispatchTelemetryEventToPlugins(pluginEvent)) {
+      exposedTrialActors.add(dedupeKey);
+      return;
+    }
+  }
+  if (!transport) return;
+  exposedTrialActors.add(dedupeKey);
   void transport
     .captureCloudEvent({
       event: "$feature_flag_called",
-      properties: {
-        $feature_flag: ONBOARDING_FLOW_FLAG_KEY,
-        $feature_flag_response: onboardingVariant,
-        surface: input.surface,
-      },
+      properties: exposureProperties,
       contextOverride: {
         ...(input.userId ? { userId: input.userId } : {}),
         ...(input.companyId ? { companyId: input.companyId } : {}),
@@ -235,6 +384,7 @@ export function resetTelemetryForTests(): void {
   client?.stop();
   client = null;
   directTransport = null;
+  pluginSink = null;
   initializationFailed = false;
   exposedTrialActors.clear();
   resetResolvedCloudTrialInferenceEnabledForTests();
