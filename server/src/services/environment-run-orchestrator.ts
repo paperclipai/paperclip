@@ -103,6 +103,16 @@ async function allSettledOrThrow<T extends readonly Promise<unknown>[]>(
 // Error types
 // ---------------------------------------------------------------------------
 
+/**
+ * Same-run plugin task recovery refuses to start a replacement task when a
+ * prior lease is not this run's runner task, or when the prior task's stop is
+ * not confirmed. Both refusals carry a stable code so run-failure reporting
+ * groups each one separately. The message stays the bare code because
+ * restart recovery matches it.
+ */
+const NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH = "native_plugin_recovery_lease_mismatch";
+const NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED = "native_plugin_recovery_termination_unconfirmed";
+
 export type EnvironmentErrorCode =
   | "environment_not_found"
   | "environment_inactive"
@@ -456,7 +466,9 @@ export function environmentRunOrchestrator(
       ));
       if (prior.some(lease => lease.metadata?.runnerTaskLease !== true || lease.environmentId !== environment.id ||
           lease.issueId !== input.issueId || lease.executionWorkspaceId !== (input.persistedExecutionWorkspace?.id ?? null) ||
-          lease.metadata?.agentId !== input.agentId)) throw new Error("native_plugin_recovery_lease_mismatch");
+          lease.metadata?.agentId !== input.agentId)) {
+        throw Object.assign(new Error(NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH), { code: NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH });
+      }
       const errors: unknown[] = [];
       await environmentRuntime.releaseRunLeases(input.heartbeatRunId, "released", (_id, error) => { errors.push(error); });
       const pendingLeaseIds = prior.filter(lease => lease.status === "pending_cleanup").map(lease => lease.id);
@@ -472,7 +484,12 @@ export function environmentRunOrchestrator(
       // Same-run task resume requires every prior lease released with its receipt;
       // a stop recorded before a held release is not enough here.
       if (errors.length || (prior.length && !await remoteExecutionHasReleased(db, input.companyId, input.heartbeatRunId))) {
-        throw new Error("native_plugin_recovery_termination_unconfirmed", { cause: errors[0] });
+        throw Object.assign(
+          new Error(NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED, { cause: errors[0] }),
+          // A plain cleanup error as the cause must not hide this refusal in
+          // run-failure reporting's uncoded catch-all group.
+          { code: NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED, groupsUncodedCause: true },
+        );
       }
     }
 
