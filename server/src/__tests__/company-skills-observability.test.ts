@@ -111,11 +111,9 @@ describeDatabase("runtime skill observability", () => {
     if (reused) expect(spans.some(value => value.name.startsWith("skills.inventory"))).toBe(false);
     else for (const [child,parent] of [
       ["skills.inventory", "heartbeat.prepare.configuration_skills"],
-      ["skills.inventory.bundled", "skills.inventory"],
-      ["skills.inventory.releases", "skills.inventory"],
-      ["skills.inventory.folders", "skills.inventory"],
       ["skills.inventory.local_sources", "skills.inventory"],
     ]) expect(span(child!).parentSpanContext?.spanId,child).toBe(span(parent!).spanContext().spanId);
+    expect(spans.some(value => /^skills\.inventory\.(bundled|releases|folders)$/.test(value.name))).toBe(false);
     const acquisition = span("skills.cache.acquire");
     expect(acquisition.status.code).not.toBe(SpanStatusCode.ERROR);
     // SDK timestamps can differ by less than a millisecond at this boundary.

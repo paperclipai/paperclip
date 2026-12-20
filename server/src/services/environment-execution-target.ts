@@ -3,6 +3,10 @@ import type { Db } from "@paperclipai/db";
 import type { Environment, EnvironmentLease } from "@paperclipai/shared";
 import { adapterSupportsRemoteManagedEnvironments } from "@paperclipai/shared";
 import {
+  resolveDefaultPaperclipRunnerIdleTimeoutMs,
+  resolvePaperclipRunnerIdleTimeoutMs,
+} from "@paperclipai/adapter-utils";
+import {
   adapterExecutionTargetToRemoteSpec,
   type AdapterExecutionTarget,
   type SandboxLeaseAcquisition,
@@ -418,10 +422,10 @@ export async function resolveEnvironmentExecutionTarget(input: {
         parsed.config.runnerLifecycleMode === "warm"
           ? {
               mode: "warm",
-              idleTimeoutMs:
-                typeof parsed.config.runnerIdleTimeoutMs === "number"
-                  ? parsed.config.runnerIdleTimeoutMs
-                  : 300_000,
+              idleTimeoutMs: resolvePaperclipRunnerIdleTimeoutMs(
+                parsed.config.runnerIdleTimeoutMs,
+                resolveDefaultPaperclipRunnerIdleTimeoutMs(),
+              ),
             }
           : parsed.config.runnerLifecycleMode === "per_turn"
             ? { mode: "per_turn", idleTimeoutMs: null }
@@ -699,12 +703,22 @@ export async function resolveEnvironmentExecutionTarget(input: {
     typeof input.leaseMetadata?.remoteCwd === "string" && input.leaseMetadata.remoteCwd.trim().length > 0
       ? input.leaseMetadata.remoteCwd.trim()
       : parsed.config.remoteWorkspacePath;
+  const lease = input.lease;
+  const saved = lease?.metadata;
+  const sshLeaseBinding = lease?.companyId === input.companyId && lease.environmentId === input.environment.id
+    && lease.id === input.leaseId && lease.provider === "ssh" && typeof lease.providerLeaseId === "string"
+    && saved?.driver === "ssh" && typeof saved.host === "string" && typeof saved.port === "number"
+    && typeof saved.username === "string" && typeof saved.remoteWorkspacePath === "string"
+    ? { providerLeaseId: lease.providerLeaseId, host: saved.host, port: saved.port,
+        username: saved.username, remoteWorkspacePath: saved.remoteWorkspacePath }
+    : undefined;
 
   return {
     kind: "remote",
     transport: "ssh",
     environmentId: input.environment.id ?? null,
     leaseId: input.leaseId ?? null,
+    ...(sshLeaseBinding ? { sshLeaseBinding } : {}),
     remoteCwd,
     spec: {
       useHostAuth: parsed.config.useHostAuth !== false,

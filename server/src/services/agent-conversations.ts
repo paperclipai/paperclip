@@ -649,10 +649,13 @@ export async function heldConversationComments(
     eq(agents.id, issue.conversationAgentId), eq(agents.companyId, issue.companyId),
   ));
   if (!agent) return null;
+  const policy = parseHeartbeatPolicy(agent);
+  if (policy.maxDailyRuns === null && policy.maxDailyCostCents === null) return null;
+  const comments = await undeliveredConversationComments(db, issue.companyId, issue.id);
+  if (comments.length === 0) return null;
   const hold = await conversationDeliveryHold(db, agent);
   if (!hold) return null;
-  const comments = await undeliveredConversationComments(db, issue.companyId, issue.id);
-  return comments.length ? { hold, comments } : null;
+  return { hold, comments };
 }
 
 /** Serialize durable outbox delivery across API servers; the normal wake queue owns execution. */

@@ -349,6 +349,37 @@ describe("plugin UI slot validators", () => {
     if (parsed.success) return;
     expect(parsed.error.issues.some((issue) => issue.message.includes("reserved by the host"))).toBe(true);
   });
+
+  it("accepts mountScope on appShellOverlay slots and rejects it on other slot types", () => {
+    const sessionSlot = pluginUiSlotDeclarationSchema.parse({
+      type: "appShellOverlay",
+      id: "runtime-analytics",
+      displayName: "Analytics",
+      exportName: "AnalyticsRuntime",
+      mountScope: "session",
+    });
+    expect(sessionSlot.mountScope).toBe("session");
+
+    const shellSlot = pluginUiSlotDeclarationSchema.parse({
+      type: "appShellOverlay",
+      id: "support-chat",
+      displayName: "Support",
+      exportName: "SupportChat",
+      mountScope: "shell",
+    });
+    expect(shellSlot.mountScope).toBe("shell");
+
+    const invalid = pluginUiSlotDeclarationSchema.safeParse({
+      type: "sidebar",
+      id: "bad-scope",
+      displayName: "Bad Scope",
+      exportName: "BadScope",
+      mountScope: "session",
+    });
+    expect(invalid.success).toBe(false);
+    if (invalid.success) return;
+    expect(invalid.error.issues[0]?.message).toBe("mountScope is only supported for appShellOverlay slots");
+  });
 });
 
 describe("sandbox provider capability declaration validators", () => {
@@ -654,5 +685,21 @@ describe("supported adapters", () => {
     }
     expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...taskDriver, supportsTasks: false, supportedAdapters: ["copilot_runtime"] })).success).toBe(false);
     expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...taskDriver, supportedAdapters: ["claude_local", "claude_local"] })).success).toBe(false);
+  });
+});
+
+describe("warm adapters", () => {
+  const taskDriver = { kind: "environment_driver", supportsTasks: true, warmTaskVersion: 1 };
+  const accepts = (driver: Record<string, unknown>) => pluginManifestV1Schema.safeParse(buildSandboxProviderManifest(driver)).success;
+  it("accepts a list only on a warm Runner task driver, without duplicates", () => {
+    expect(accepts({ ...taskDriver, warmAdapters: ["antigravity_runtime"] })).toBe(true);
+    expect(accepts({ ...taskDriver, warmAdapters: ["antigravity_runtime", "antigravity_runtime"] })).toBe(false);
+    expect(accepts({ ...taskDriver, warmTaskVersion: undefined, warmAdapters: ["antigravity_runtime"] })).toBe(false);
+    expect(accepts({ ...taskDriver, supportsTasks: false, warmAdapters: ["antigravity_runtime"] })).toBe(false);
+  });
+  it("accepts only names from supportedAdapters when the driver lists them", () => {
+    const supportedAdapters = ["antigravity_runtime", "acme_runtime"];
+    expect(accepts({ ...taskDriver, supportedAdapters, warmAdapters: ["acme_runtime"] })).toBe(true);
+    expect(accepts({ ...taskDriver, supportedAdapters, warmAdapters: ["antigravity"] })).toBe(false);
   });
 });

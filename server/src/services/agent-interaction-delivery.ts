@@ -6,13 +6,143 @@ import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteract
 import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { currentPluginInteractionOrigin, withPluginInteractionOrigin } from "./plugin-interaction-context.js";
+import { preparedStatement, preparedStatements, supportsPreparedStatements } from "./prepared-statements.js";
 
 export const INTERACTION_DELIVERY_DENIED = "agent_interaction_delivery_denied";
 const DENIALS_KEY = "interactionPermissionDenials";
 const ORIGIN_KEY = "interactionOrigin";
 type Executor = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
-type Wake = typeof agentWakeupRequests.$inferSelect;
+type Wake = Pick<
+  typeof agentWakeupRequests.$inferSelect,
+  | "id"
+  | "status"
+  | "reason"
+  | "source"
+  | "payload"
+  | "requestedByActorType"
+  | "requestedByActorId"
+>;
 type Run = typeof heartbeatRuns.$inferSelect;
+type AssignmentDenialRun = Pick<
+  Run,
+  | "id"
+  | "companyId"
+  | "agentId"
+  | "retryOfRunId"
+  | "wakeupRequestId"
+  | "invocationSource"
+  | "contextSnapshot"
+  | "resultJson"
+>;
+const INTERACTION_WAKE_COLUMNS = {
+  id: agentWakeupRequests.id,
+  status: agentWakeupRequests.status,
+  reason: agentWakeupRequests.reason,
+  source: agentWakeupRequests.source,
+  payload: agentWakeupRequests.payload,
+  requestedByActorType: agentWakeupRequests.requestedByActorType,
+  requestedByActorId: agentWakeupRequests.requestedByActorId,
+};
+const ASSIGNMENT_DENIAL_RUN_COLUMNS = {
+  id: heartbeatRuns.id,
+  companyId: heartbeatRuns.companyId,
+  agentId: heartbeatRuns.agentId,
+  retryOfRunId: heartbeatRuns.retryOfRunId,
+  wakeupRequestId: heartbeatRuns.wakeupRequestId,
+  invocationSource: heartbeatRuns.invocationSource,
+  contextSnapshot: sql<Record<string, unknown> | null>`case when ${heartbeatRuns.contextSnapshot} ? 'wakeReason' then jsonb_build_object('wakeReason', ${heartbeatRuns.contextSnapshot}->'wakeReason') else null end`,
+  resultJson: sql<Record<string, unknown> | null>`case when ${heartbeatRuns.resultJson} ? 'interactionPermissionDenials' then jsonb_build_object('interactionPermissionDenials', ${heartbeatRuns.resultJson}->'interactionPermissionDenials') else null end`,
+};
+
+const unknownOriginTargetAgentStatement = preparedStatement<any, Executor>((db) =>
+  db
+    .select({ permissions: agents.permissions })
+    .from(agents)
+    .where(and(eq(agents.id, sql.placeholder("targetAgentId")), eq(agents.companyId, sql.placeholder("companyId"))))
+    .prepare("agent_interaction_unknown_origin_target_agent"),
+);
+
+const dismissedInteractionStatement = preparedStatement<any, Executor>((db) =>
+  db
+    .select({ userId: issueThreadInteractions.dismissedByUserId })
+    .from(issueThreadInteractions)
+    .where(and(
+      eq(issueThreadInteractions.companyId, sql.placeholder("companyId")),
+      eq(issueThreadInteractions.issueId, sql.placeholder("issueId")),
+      eq(issueThreadInteractions.id, sql.placeholder("dismissedId")),
+      eq(issueThreadInteractions.createdByAgentId, sql.placeholder("agentId")),
+    ))
+    .prepare("agent_interaction_dismissed_interaction"),
+);
+
+const decisionSourceRunStatement = preparedStatement<any, Executor>((db) =>
+  db
+    .select({ agentId: heartbeatRuns.agentId })
+    .from(statusDecisions)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, statusDecisions.runId), eq(heartbeatRuns.companyId, statusDecisions.companyId)))
+    .where(and(eq(statusDecisions.id, sql.placeholder("decisionId")), eq(statusDecisions.companyId, sql.placeholder("companyId"))))
+    .prepare("agent_interaction_decision_source_run"),
+);
+
+const reviewInteractionStatement = preparedStatement<any, Executor>((db) =>
+  db
+    .select({
+      summary: issueThreadInteractions.summary,
+      prompt: sql<unknown>`${issueThreadInteractions.payload}->'prompt'`,
+      detailsMarkdown: sql<unknown>`${issueThreadInteractions.payload}->'detailsMarkdown'`,
+    })
+    .from(issueThreadInteractions)
+    .where(and(eq(issueThreadInteractions.companyId, sql.placeholder("companyId")), eq(issueThreadInteractions.id, sql.placeholder("reviewId"))))
+    .prepare("agent_interaction_review_interaction"),
+);
+
+const retrySourceRunStatement = preparedStatement<any, Executor>((db) =>
+  db
+    .select(ASSIGNMENT_DENIAL_RUN_COLUMNS)
+    .from(heartbeatRuns)
+    .where(and(
+      eq(heartbeatRuns.id, sql.placeholder("retryOfRunId")),
+      eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
+      eq(heartbeatRuns.agentId, sql.placeholder("agentId")),
+    ))
+    .prepare("agent_interaction_retry_source_run"),
+);
+
+const retrySourceWakeStatement = preparedStatement<any, Executor>((db) =>
+  db
+    .select(INTERACTION_WAKE_COLUMNS)
+    .from(agentWakeupRequests)
+    .where(and(eq(agentWakeupRequests.id, sql.placeholder("wakeupRequestId")), eq(agentWakeupRequests.companyId, sql.placeholder("companyId"))))
+    .prepare("agent_interaction_retry_source_wake"),
+);
+
+const assignmentActivityLogStatements = preparedStatements<"wake" | "run", any, Executor>((db, shape) => {
+  const requestedAt = shape === "wake"
+    ? sql`(select ${agentWakeupRequests.requestedAt} from ${agentWakeupRequests} where ${agentWakeupRequests.id} = ${sql.placeholder("wakeId")} and ${agentWakeupRequests.companyId} = ${sql.placeholder("companyId")})`
+    : sql`(select ${heartbeatRuns.createdAt} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${sql.placeholder("runId")} and ${heartbeatRuns.companyId} = ${sql.placeholder("companyId")})`;
+  return db
+    .select({ actorType: activityLog.actorType, actorId: activityLog.actorId })
+    .from(activityLog)
+    .where(and(
+      eq(activityLog.companyId, sql.placeholder("companyId")),
+      sql`${activityLog.entityType} = 'issue'`,
+      eq(activityLog.entityId, sql.placeholder("issueId")),
+      lte(activityLog.createdAt, requestedAt),
+      sql`${activityLog.action} in ('issue.created', 'issue.updated')`,
+      sql`${activityLog.details}->>'assigneeAgentId' = ${sql.placeholder("agentId")}`,
+    ))
+    .orderBy(desc(activityLog.createdAt), desc(activityLog.id))
+    .limit(1)
+    .prepare(`agent_interaction_assignment_activity_${shape}`);
+});
+
+const issueCreatorStatement = preparedStatement<any, Executor>((db) =>
+  db
+    .select({ createdByAgentId: issues.createdByAgentId, createdByUserId: issues.createdByUserId })
+    .from(issues)
+    .where(and(eq(issues.id, sql.placeholder("issueId")), eq(issues.companyId, sql.placeholder("companyId"))))
+    .prepare("agent_interaction_issue_creator"),
+);
 type DeliveryDenial = AgentInteractionDenial | {
   code: "agent_interaction_provenance_unavailable";
   operation: "assign" | "comment";
@@ -112,8 +242,10 @@ async function recheckAssignmentWakes(db: Executor, run: Run, wakes: Wake[], iss
 
 async function unknownOriginDenial(db: Executor, companyId: string, targetAgentId: string,
   operation: "assign" | "comment", issueId: string | null): Promise<DeliveryDenial | null> {
-  const [target] = await db.select({ permissions: agents.permissions }).from(agents)
-    .where(and(eq(agents.id, targetAgentId), eq(agents.companyId, companyId)));
+  const [target] = supportsPreparedStatements(db)
+    ? await unknownOriginTargetAgentStatement(db).execute({ targetAgentId, companyId })
+    : await db.select({ permissions: agents.permissions }).from(agents)
+        .where(and(eq(agents.id, targetAgentId), eq(agents.companyId, companyId)));
   const key = operation === "comment" ? "canReceiveCommentsFromAgents" : "canReceiveAssignmentsFromAgents";
   return record(record(target?.permissions).interactions)[key] === false
     ? { code: "agent_interaction_provenance_unavailable", operation, targetAgentId, issueId } : null;
@@ -168,19 +300,24 @@ export async function filterQueuedInteractionComments(db: Executor, input: {
   return { allowedIds, denials };
 }
 
-async function assignmentDenial(db: Executor, run: Run, wake: Wake | undefined, issueId: string | null, lock: boolean, depth = 0): Promise<DeliveryDenial | null> {
+async function assignmentDenial(db: Executor, run: AssignmentDenialRun, wake: Wake | undefined, issueId: string | null, lock: boolean, depth = 0): Promise<DeliveryDenial | null> {
   const origin = record(record(wake?.payload)[ORIGIN_KEY]);
   const reason = wake?.reason ?? string(record(run.contextSnapshot).wakeReason);
   let operation: "assign" | "comment" = origin.operation === "comment" ? "comment" : "assign";
   const capturedAgent = origin.actorType === "agent" ? string(origin.actorId) : null;
   let actorType = capturedAgent ? "agent" : wake?.requestedByActorType;
   let actorId = capturedAgent ?? wake?.requestedByActorId;
+  const usePrepared = supportsPreparedStatements(db);
   if (wake && actorType === "system" && reason === "issue_question_dismissed" && issueId) {
     const dismissedId = string(record(wake.payload).dismissedInteractionId);
     const [dismissed] = dismissedId && /^[0-9a-f-]{36}$/i.test(dismissedId)
-      ? await db.select({ userId: issueThreadInteractions.dismissedByUserId }).from(issueThreadInteractions).where(and(
-        eq(issueThreadInteractions.companyId, run.companyId), eq(issueThreadInteractions.issueId, issueId),
-        eq(issueThreadInteractions.id, dismissedId), eq(issueThreadInteractions.createdByAgentId, run.agentId)))
+      ? usePrepared
+        ? await dismissedInteractionStatement(db).execute({
+            companyId: run.companyId, issueId, dismissedId, agentId: run.agentId,
+          })
+        : await db.select({ userId: issueThreadInteractions.dismissedByUserId }).from(issueThreadInteractions).where(and(
+            eq(issueThreadInteractions.companyId, run.companyId), eq(issueThreadInteractions.issueId, issueId),
+            eq(issueThreadInteractions.id, dismissedId), eq(issueThreadInteractions.createdByAgentId, run.agentId)))
       : [];
     if (dismissed?.userId) return null;
   }
@@ -190,9 +327,11 @@ async function assignmentDenial(db: Executor, run: Run, wake: Wake | undefined, 
       ?? string(payload.nativeChildCompletionDecisionId) ?? string(context.nativeReviewDecisionId)
       ?? string(context.nativeChildCompletionDecisionId);
     if (decisionId && /^[0-9a-f-]{36}$/i.test(decisionId)) {
-      const [source] = await db.select({ agentId: heartbeatRuns.agentId }).from(statusDecisions)
-        .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, statusDecisions.runId), eq(heartbeatRuns.companyId, statusDecisions.companyId)))
-        .where(and(eq(statusDecisions.id, decisionId), eq(statusDecisions.companyId, run.companyId)));
+      const [source] = usePrepared
+        ? await decisionSourceRunStatement(db).execute({ decisionId, companyId: run.companyId })
+        : await db.select({ agentId: heartbeatRuns.agentId }).from(statusDecisions)
+            .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, statusDecisions.runId), eq(heartbeatRuns.companyId, statusDecisions.companyId)))
+            .where(and(eq(statusDecisions.id, decisionId), eq(statusDecisions.companyId, run.companyId)));
       if (source) { actorType = "agent"; actorId = source.agentId; }
       if (reason === "issue_children_completed") operation = "comment";
     }
@@ -203,9 +342,14 @@ async function assignmentDenial(db: Executor, run: Run, wake: Wake | undefined, 
     const texts = agentWakeInteractionTexts(payload);
     const reviewId = string(payload.nativeReviewInteractionId);
     if (reviewId && /^[0-9a-f-]{36}$/i.test(reviewId)) {
-      const [review] = await db.select({ summary: issueThreadInteractions.summary, payload: issueThreadInteractions.payload })
-        .from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, run.companyId), eq(issueThreadInteractions.id, reviewId)));
-      for (const value of [review?.summary, record(review?.payload).prompt, record(review?.payload).detailsMarkdown]) {
+      const [review] = usePrepared
+        ? await reviewInteractionStatement(db).execute({ companyId: run.companyId, reviewId })
+        : await db.select({ summary: issueThreadInteractions.summary, payload: issueThreadInteractions.payload })
+            .from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, run.companyId), eq(issueThreadInteractions.id, reviewId)));
+      const reviewValues = usePrepared
+        ? [review?.summary, review?.prompt, review?.detailsMarkdown]
+        : [review?.summary, record(review?.payload).prompt, record(review?.payload).detailsMarkdown];
+      for (const value of reviewValues) {
         if (typeof value === "string") texts.push(value);
       }
     }
@@ -217,11 +361,19 @@ async function assignmentDenial(db: Executor, run: Run, wake: Wake | undefined, 
   }
   if (run.retryOfRunId && (actorType === "system" || !actorType)) {
     if (depth >= 16) return unknownOriginDenial(db, run.companyId, run.agentId, operation, issueId);
-    const [source] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, run.retryOfRunId),
-      eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId)));
+    const [source] = usePrepared
+      ? await retrySourceRunStatement(db).execute({
+          retryOfRunId: run.retryOfRunId, companyId: run.companyId, agentId: run.agentId,
+        })
+      : await db.select(ASSIGNMENT_DENIAL_RUN_COLUMNS).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, run.retryOfRunId),
+          eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId)));
     if (source) {
-      const [sourceWake] = source.wakeupRequestId ? await db.select().from(agentWakeupRequests)
-        .where(and(eq(agentWakeupRequests.id, source.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId))) : [];
+      const [sourceWake] = source.wakeupRequestId
+        ? usePrepared
+          ? await retrySourceWakeStatement(db).execute({ wakeupRequestId: source.wakeupRequestId, companyId: run.companyId })
+          : await db.select(INTERACTION_WAKE_COLUMNS).from(agentWakeupRequests)
+              .where(and(eq(agentWakeupRequests.id, source.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId)))
+        : [];
       const savedDenial = record(record(source.resultJson)[DENIALS_KEY]).assignment;
       return savedDenial as DeliveryDenial | undefined ?? assignmentDenial(db, source, sourceWake, issueId, lock, depth + 1);
     }
@@ -233,28 +385,41 @@ async function assignmentDenial(db: Executor, run: Run, wake: Wake | undefined, 
   if (wake?.source !== "assignment" && run.invocationSource !== "assignment") return null;
   if (issueId) {
     if (!actorType || actorType === "system") {
-      const requestedAt = wake
-        ? sql`(select ${agentWakeupRequests.requestedAt} from ${agentWakeupRequests} where ${agentWakeupRequests.id} = ${wake.id} and ${agentWakeupRequests.companyId} = ${run.companyId})`
-        : sql`(select ${heartbeatRuns.createdAt} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${run.id} and ${heartbeatRuns.companyId} = ${run.companyId})`;
-      const [assignment] = await db.select({ actorType: activityLog.actorType, actorId: activityLog.actorId })
-        .from(activityLog).where(and(eq(activityLog.companyId, run.companyId), eq(activityLog.entityType, "issue"),
-          eq(activityLog.entityId, issueId), lte(activityLog.createdAt, requestedAt),
-          or(eq(activityLog.action, "issue.created"), eq(activityLog.action, "issue.updated")),
-          sql`${activityLog.details}->>'assigneeAgentId' = ${run.agentId}`))
-        .orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
+      const [assignment] = usePrepared
+        ? await assignmentActivityLogStatements(db, wake ? "wake" : "run").execute({
+            companyId: run.companyId,
+            issueId,
+            agentId: run.agentId,
+            ...(wake ? { wakeId: wake.id } : { runId: run.id }),
+          })
+        : await (() => {
+            const requestedAt = wake
+              ? sql`(select ${agentWakeupRequests.requestedAt} from ${agentWakeupRequests} where ${agentWakeupRequests.id} = ${wake.id} and ${agentWakeupRequests.companyId} = ${run.companyId})`
+              : sql`(select ${heartbeatRuns.createdAt} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${run.id} and ${heartbeatRuns.companyId} = ${run.companyId})`;
+            return db.select({ actorType: activityLog.actorType, actorId: activityLog.actorId })
+              .from(activityLog).where(and(eq(activityLog.companyId, run.companyId), eq(activityLog.entityType, "issue"),
+                eq(activityLog.entityId, issueId), lte(activityLog.createdAt, requestedAt),
+                or(eq(activityLog.action, "issue.created"), eq(activityLog.action, "issue.updated")),
+                sql`${activityLog.details}->>'assigneeAgentId' = ${run.agentId}`))
+              .orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
+          })();
       if (assignment?.actorType === "agent") return agentInteractionDeliveryDenial(db, {
         companyId: run.companyId, actorAgentId: assignment.actorId, operation: "assign",
         targetAgentId: run.agentId, issueId, delivery: true, lock,
       });
       if (assignment?.actorType === "user") return null;
     }
-    const [issue] = await db.select({ createdByAgentId: issues.createdByAgentId, createdByUserId: issues.createdByUserId })
-      .from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)));
-    if (reason === "issue_created" && issue?.createdByAgentId) return agentInteractionDeliveryDenial(db, {
-      companyId: run.companyId, actorAgentId: issue.createdByAgentId, operation: "assign",
-      targetAgentId: run.agentId, issueId, delivery: true, lock,
-    });
-    if (reason === "issue_created" && issue?.createdByUserId) return null;
+    if (reason === "issue_created") {
+      const [issue] = usePrepared
+        ? await issueCreatorStatement(db).execute({ issueId, companyId: run.companyId })
+        : await db.select({ createdByAgentId: issues.createdByAgentId, createdByUserId: issues.createdByUserId })
+            .from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)));
+      if (issue?.createdByAgentId) return agentInteractionDeliveryDenial(db, {
+        companyId: run.companyId, actorAgentId: issue.createdByAgentId, operation: "assign",
+        targetAgentId: run.agentId, issueId, delivery: true, lock,
+      });
+      if (issue?.createdByUserId) return null;
+    }
   }
   return unknownOriginDenial(db, run.companyId, run.agentId, "assign", issueId);
 }
@@ -267,7 +432,7 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
   return db.transaction(async tx => {
     if (issueId) await tx.select({ id: issues.id }).from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).for("update");
-    const wakes = await tx.select().from(agentWakeupRequests).where(and(
+    const wakes = await tx.select(INTERACTION_WAKE_COLUMNS).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
       or(eq(agentWakeupRequests.runId, run.id), run.wakeupRequestId ? eq(agentWakeupRequests.id, run.wakeupRequestId) : undefined),
     )).orderBy(asc(agentWakeupRequests.id)).for("update");
@@ -282,19 +447,26 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
     const denials: Record<string, unknown> = {};
     const allowed = new Set(allIds);
     if (issueId && allIds.length) {
+      const checkedIds = new Set<string>();
       for (const wake of wakes) {
         const wakeIds = [...new Set([...commentIds(wake.payload), ...commentIds(record(wake.payload)._paperclipWakeContext)])];
         const checked = await filterQueuedInteractionComments(tx, {
           companyId: run.companyId, issueId, agentId: run.agentId, commentIds: wakeIds, wake, lock: true,
         });
         Object.assign(denials, checked.denials);
-        for (const id of wakeIds) if (!checked.allowedIds.includes(id)) allowed.delete(id);
+        for (const id of wakeIds) {
+          checkedIds.add(id);
+          if (!checked.allowedIds.includes(id)) allowed.delete(id);
+        }
       }
-      const remaining = await filterQueuedInteractionComments(tx, {
-        companyId: run.companyId, issueId, agentId: run.agentId, commentIds: [...allowed], lock: true,
-      });
-      Object.assign(denials, remaining.denials);
-      for (const id of [...allowed]) if (!remaining.allowedIds.includes(id)) allowed.delete(id);
+      const uncheckedAllowed = [...allowed].filter((id) => !checkedIds.has(id));
+      if (uncheckedAllowed.length > 0) {
+        const remaining = await filterQueuedInteractionComments(tx, {
+          companyId: run.companyId, issueId, agentId: run.agentId, commentIds: uncheckedAllowed, lock: true,
+        });
+        Object.assign(denials, remaining.denials);
+        for (const id of uncheckedAllowed) if (!remaining.allowedIds.includes(id)) allowed.delete(id);
+      }
     }
     const assignment = await recheckAssignmentWakes(tx, current, wakes, issueId, allIds.length > 0, true);
     if (assignment) denials.assignment = assignment;
@@ -331,7 +503,7 @@ export async function recheckQueuedCommentInteractionDelivery(db: Db, input: {
   const denial = await db.transaction(async tx => {
     await tx.select({ id: issues.id }).from(issues).where(and(
       eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).for("update");
-    const [wake] = await tx.select().from(agentWakeupRequests).where(and(
+    const [wake] = await tx.select(INTERACTION_WAKE_COLUMNS).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.id, input.queueId), eq(agentWakeupRequests.companyId, input.companyId),
       eq(agentWakeupRequests.agentId, input.agentId))).for("update");
     if (!wake || string(record(wake.payload).issueId) !== input.issueId) return null;
@@ -379,7 +551,7 @@ export async function preparedRunInteractionDeliveryDenied(db: Db, run: Run): Pr
       eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
       or(eq(heartbeatRunEvents.eventType, "turn.accepted"), eq(heartbeatRunEvents.eventType, "turn.started")),
     )).limit(1),
-    db.select().from(agentWakeupRequests).where(and(
+    db.select(INTERACTION_WAKE_COLUMNS).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
       or(eq(agentWakeupRequests.runId, run.id), run.wakeupRequestId ? eq(agentWakeupRequests.id, run.wakeupRequestId) : undefined),
     )).orderBy(asc(agentWakeupRequests.id)),

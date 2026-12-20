@@ -363,7 +363,21 @@ type AdmissionContext = { issueId?: string | null; projectId?: string | null; ru
    * recovery owner, or a running run's own tool mutations. It reuses its
    * original reservation, so other runs' holds filling the budget never
    * refuse it. Hard stops and pauses still apply. */
-  admittedRecovery?: boolean };
+  admittedRecovery?: boolean;
+  /** Company and agent rows the caller read in this request, so admission does not re-read them. */
+  retainedScopeRows?: {
+    company?: Parameters<typeof companyScopeRecord>[0];
+    agent?: Parameters<typeof agentScopeRecord>[0] & { id: string };
+  } };
+
+function admissionScopeRecord(db: Db, companyId: string, scope: { scopeType: BudgetScopeType; scopeId: string },
+  retained: AdmissionContext["retainedScopeRows"]): Promise<ScopeRecord> | ScopeRecord {
+  if (scope.scopeType === "company" && retained?.company?.companyId === scope.scopeId) return companyScopeRecord(retained.company);
+  if (scope.scopeType === "agent" && retained?.agent?.id === scope.scopeId && retained.agent.companyId === companyId) {
+    return agentScopeRecord(retained.agent);
+  }
+  return resolveScopeRecord(db, scope.scopeType, scope.scopeId);
+}
 
 async function readAdmissionScopes(db: Db, companyId: string, agentId: string | null, context?: AdmissionContext) {
   const scopes: Array<{ scopeType: BudgetScopeType; scopeId: string }> = [
@@ -371,7 +385,7 @@ async function readAdmissionScopes(db: Db, companyId: string, agentId: string | 
     ...(context?.projectId ? [{ scopeType: "project" as const, scopeId: context.projectId }] : []),
   ];
   const [records, policies] = await Promise.all([
-    Promise.all(scopes.map(scope => resolveScopeRecord(db, scope.scopeType, scope.scopeId))),
+    Promise.all(scopes.map(scope => admissionScopeRecord(db, companyId, scope, context?.retainedScopeRows))),
     db.select().from(budgetPolicies).where(and(eq(budgetPolicies.companyId, companyId),
       budgetPoliciesForRun(companyId, agentId, context?.projectId ?? null))),
   ]);
@@ -418,20 +432,34 @@ export async function policyBlocks(db: Db, policy: PolicyRow) {
  * charge targets already-admitted work through the normal durable Stop path. */
 export async function recheckAdmittedRunBudgetReadOnly(db: Db, input: {
   companyId: string; agentId: string; runId: string; projectId: string | null; reservationId: string;
+  reservationAmountCents?: typeof budgetReservations.$inferSelect["amountCents"];
   /** See AdmissionContext.admittedRecovery. */
   admittedRecovery?: boolean;
 }): Promise<string | null> {
   return withBudgetSpan("budget.admission.evaluate", async () => {
-    const [reservation] = await db.select({ amountCents: budgetReservations.amountCents }).from(budgetReservations).where(and(
-      eq(budgetReservations.id, input.reservationId), eq(budgetReservations.companyId, input.companyId),
-      eq(budgetReservations.runId, input.runId), eq(budgetReservations.agentId, input.agentId),
-      sql`${budgetReservations.projectId} is not distinct from ${input.projectId}::uuid`,
-      eq(budgetReservations.state, "held"),
-    ));
-    if (!reservation) return "Provider dispatch no longer owns a held budget reservation";
-    const policies = await db.select().from(budgetPolicies).where(and(eq(budgetPolicies.companyId, input.companyId),
-      eq(budgetPolicies.isActive, true), eq(budgetPolicies.hardStopEnabled, true), eq(budgetPolicies.metric, "billed_cents"),
-      sql`${budgetPolicies.amount} > 0`, budgetPoliciesForRun(input.companyId, input.agentId, input.projectId)));
+    const policiesQuery = () =>
+      db.select().from(budgetPolicies).where(and(eq(budgetPolicies.companyId, input.companyId),
+        eq(budgetPolicies.isActive, true), eq(budgetPolicies.hardStopEnabled, true), eq(budgetPolicies.metric, "billed_cents"),
+        sql`${budgetPolicies.amount} > 0`, budgetPoliciesForRun(input.companyId, input.agentId, input.projectId)));
+    let reservationAmountCents = input.reservationAmountCents;
+    let policies: PolicyRow[];
+    if (reservationAmountCents !== undefined) {
+      policies = await policiesQuery();
+    } else {
+      const [[reservation], loadedPolicies] = await Promise.all([
+        db.select({ amountCents: budgetReservations.amountCents }).from(budgetReservations).where(and(
+          eq(budgetReservations.id, input.reservationId), eq(budgetReservations.companyId, input.companyId),
+          eq(budgetReservations.runId, input.runId), eq(budgetReservations.agentId, input.agentId),
+          sql`${budgetReservations.projectId} is not distinct from ${input.projectId}::uuid`,
+          eq(budgetReservations.state, "held"),
+        )),
+        policiesQuery(),
+      ]);
+      if (!reservation) return "Provider dispatch no longer owns a held budget reservation";
+      reservationAmountCents = reservation.amountCents;
+      policies = loadedPolicies;
+    }
+    if (policies.length === 0) return null;
     const observations = await computeObservedSpends(db, policies);
     for (const [index, policy] of policies.entries()) {
       const observed = observations[index];
@@ -440,7 +468,7 @@ export async function recheckAdmittedRunBudgetReadOnly(db: Db, input: {
       // other runs' holds filling the budget must not refuse it.
       if (input.admittedRecovery) continue;
       const capacity = compareCents(addCents(observed.ledgerCents, observed.effectiveHeldCents), policy.amount);
-      if (capacity > 0 || (compareCents(reservation.amountCents, 0) === 0 && capacity >= 0))
+      if (capacity > 0 || (compareCents(reservationAmountCents, 0) === 0 && capacity >= 0))
         return "Available budget is reserved by unfinished runs";
     }
     return null;
@@ -985,23 +1013,33 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
   async function evaluateAdmissionInTransaction(companyId: string, agentId: string | null,
     context?: AdmissionContext) {
     const { scopes, records, policies } = await readAdmissionScopes(db, companyId, agentId, context);
-    const observations = await computeObservedSpends(db, policies, now, 128, { excludeRunId: context?.runId ?? null });
-    const reservationIndexes = policies.map((policy, i) => policy.isActive && policy.hardStopEnabled && policy.metric === "billed_cents" && policy.amount > 0 ? i : -1).filter(i => i >= 0);
+    const enforcedPolicies = policies.filter(
+      (policy) => policy.isActive && policy.hardStopEnabled && policy.amount > 0,
+    );
+    const enforcedObservations = enforcedPolicies.length > 0
+      ? await computeObservedSpends(db, enforcedPolicies, now, 128, { excludeRunId: context?.runId ?? null })
+      : [];
+    const reservationIndexes = enforcedPolicies
+      .map((policy, i) => (policy.metric === "billed_cents" ? i : -1))
+      .filter((i) => i >= 0);
     const admission = (block: Awaited<ReturnType<typeof reconcileScope>>) => ({ block,
-      policies: reservationIndexes.map(i => policies[i]), observations: reservationIndexes.map(i => observations[i]) });
+      policies: reservationIndexes.map(i => enforcedPolicies[i]), observations: reservationIndexes.map(i => enforcedObservations[i]) });
     for (const [index, { scopeType, scopeId }] of scopes.entries()) {
       const scope = records[index];
       const cause: InvocationBlockCause = scopeType === "company" && scope.paused ? "company_paused" : "budget_exhausted";
-      const scoped = policies.map((policy, i) => ({ policy, observed: observations[i] }))
-        .filter(({ policy }) => policy.scopeType === scopeType && policy.scopeId === scopeId);
-      const pause = scopePauseBlock(scopeType, scopeId, scope, scoped.length > 0);
+      const hasAnyScopePolicy = policies.some(
+        (policy) => policy.scopeType === scopeType && policy.scopeId === scopeId,
+      );
+      const pause = scopePauseBlock(scopeType, scopeId, scope, hasAnyScopePolicy);
       if (pause) return admission(pause);
       // Admission is independent of cleanup (SPEC 11.6, invariant 3): only a
       // reached hard stop or an explicit pause refuses work. Unfinished
       // accounting adds its bounded estimate to exposure, never a gate, and a
       // budget-owned scope hold with no reached hard stop is stale: the budget
       // worker releases it, admission does not wait for that.
-      for (const { policy, observed } of scoped) {
+      for (const [enforcedIndex, policy] of enforcedPolicies.entries()) {
+        if (policy.scopeType !== scopeType || policy.scopeId !== scopeId) continue;
+        const observed = enforcedObservations[enforcedIndex];
         const title = scopeType === "company" ? "Company" : scopeType === "agent" ? "Agent" : "Project";
         if (hardStopReached(policy, observed)) return admission({ scopeType, scopeId, scopeName: scope.name, cause,
           reason: unpricedUsageBlocks(policy, observed) ? `${title} cannot start work because recorded usage has no reliable price.`
@@ -1235,28 +1273,15 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
         END
         ELSE 0
       END`;
-      // De Morgan 3-valued equivalent top-level AND conjuncts so PostgreSQL's
-      // order_qual_clauses evaluates cheap scalar exclusions before probing heartbeat_runs.
-      const unpricedNotExemptExpr = sql`ce.cost_cents <= 0
+      // Cheap scalar exclusions run inside each unpriced candidate branch so
+      // zero-token metered rows are dropped before UNION deduplication and before
+      // probing heartbeat_runs for lost-receipt exemptions.
+      const unpricedCheapFilterExpr = sql`ce.cost_cents <= 0
         AND NOT (
           ce.billing_type IN ('metered_api', 'api', 'subscription')
           AND ce.input_tokens = 0
           AND ce.cached_input_tokens = 0
           AND ce.output_tokens = 0
-        )
-        AND NOT (
-          ce.idempotency_key = 'heartbeat:' || ce.heartbeat_run_id::text || ':final'
-          AND EXISTS (
-            SELECT 1 FROM ${heartbeatRuns} AS lost_receipt_run
-            WHERE lost_receipt_run.id = ce.heartbeat_run_id
-              AND lost_receipt_run.company_id = ce.company_id
-              AND (
-                lost_receipt_run.usage_json->>'accountingReceiptUnavailable' = 'true'
-                OR lost_receipt_run.usage_json->>'accountingClosureTimedOut' = 'true'
-                OR lost_receipt_run.usage_json->>'accountingCaptureFailed' = 'true'
-                OR coalesce(lost_receipt_run.usage_json->'pricingProvenance'->>'evidence', '') LIKE '%lost on restore%'
-              )
-          )
         )`;
       const mtdScopedTotalsSql = (scopeType: "agent" | "project", scopeColumn: SQL) => sql`
         SELECT
@@ -1324,13 +1349,13 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
         ) AS totals
       `;
       const unpricedCandidateBranchSql = (extraWhere: SQL) => sql`
-        SELECT ce.id, ce.agent_id, ce.project_id, ce.occurred_at
+        SELECT ce.id, ce.company_id, ce.agent_id, ce.project_id, ce.occurred_at, ce.heartbeat_run_id, ce.idempotency_key
         FROM ${costEvents} AS ce
         WHERE ce.company_id = ${companyId}
           AND ce.cost_status = 'unpriced'
           AND ce.billing_type <> 'subscription_included'
           ${extraWhere}
-          AND ${unpricedNotExemptExpr}
+          AND ${unpricedCheapFilterExpr}
       `;
       const browserHoldExpr = sql`bur.result->'paperclipBudgetHold'`;
       const hasBrowserHoldExpr = sql`coalesce(jsonb_typeof(${browserHoldExpr}) = 'object'
@@ -1447,6 +1472,108 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
           UNION ALL
           SELECT
             CASE
+              WHEN grouping(ce.agent_id) = 1 THEN 'company'
+              ELSE 'agent'
+            END AS scope_kind,
+            CASE
+              WHEN grouping(ce.agent_id) = 1 THEN ${companyId}::uuid
+              ELSE ce.agent_id
+            END AS scope_id,
+            coalesce(sum(ce.cost_cents), 0)::text AS total
+          FROM ${costEvents} AS ce
+          WHERE EXISTS (
+              SELECT 1 FROM billable_policies
+              WHERE scope_type = 'company'
+                AND window_kind NOT IN ('lifetime', 'rolling_24h', 'rolling_72h', 'rolling_7d')
+            )
+            AND EXISTS (
+              SELECT 1 FROM billable_policies
+              WHERE scope_type = 'agent'
+                AND window_kind NOT IN ('lifetime', 'rolling_24h', 'rolling_72h', 'rolling_7d')
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM billable_policies
+              WHERE scope_type = 'project'
+                AND window_kind NOT IN ('lifetime', 'rolling_24h', 'rolling_72h', 'rolling_7d')
+            )
+            AND ce.company_id = ${companyId}
+            ${costEventScopeFilterSql}
+            AND ce.occurred_at >= ${monthStartIso}::timestamptz
+            AND ce.occurred_at < ${monthEndIso}::timestamptz
+          GROUP BY GROUPING SETS ((), (ce.agent_id))
+          HAVING EXISTS (
+              SELECT 1 FROM billable_policies
+              WHERE scope_type = 'company'
+                AND window_kind NOT IN ('lifetime', 'rolling_24h', 'rolling_72h', 'rolling_7d')
+            )
+            AND EXISTS (
+              SELECT 1 FROM billable_policies
+              WHERE scope_type = 'agent'
+                AND window_kind NOT IN ('lifetime', 'rolling_24h', 'rolling_72h', 'rolling_7d')
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM billable_policies
+              WHERE scope_type = 'project'
+                AND window_kind NOT IN ('lifetime', 'rolling_24h', 'rolling_72h', 'rolling_7d')
+            )
+            AND (
+              grouping(ce.agent_id) = 1
+              OR ce.agent_id IS NOT NULL
+            )
+          UNION ALL
+          SELECT
+            CASE
+              WHEN grouping(ce.project_id) = 1 THEN 'company'
+              ELSE 'project'
+            END AS scope_kind,
+            CASE
+              WHEN grouping(ce.project_id) = 1 THEN ${companyId}::uuid
+              ELSE ce.project_id
+            END AS scope_id,
+            coalesce(sum(ce.cost_cents), 0)::text AS total
+          FROM ${costEvents} AS ce
+          WHERE EXISTS (
+              SELECT 1 FROM billable_policies
+              WHERE scope_type = 'company'
+                AND window_kind NOT IN ('lifetime', 'rolling_24h', 'rolling_72h', 'rolling_7d')
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM billable_policies
+              WHERE scope_type = 'agent'
+                AND window_kind NOT IN ('lifetime', 'rolling_24h', 'rolling_72h', 'rolling_7d')
+            )
+            AND EXISTS (
+              SELECT 1 FROM billable_policies
+              WHERE scope_type = 'project'
+                AND window_kind NOT IN ('lifetime', 'rolling_24h', 'rolling_72h', 'rolling_7d')
+            )
+            AND ce.company_id = ${companyId}
+            ${costEventScopeFilterSql}
+            AND ce.occurred_at >= ${monthStartIso}::timestamptz
+            AND ce.occurred_at < ${monthEndIso}::timestamptz
+          GROUP BY GROUPING SETS ((), (ce.project_id))
+          HAVING EXISTS (
+              SELECT 1 FROM billable_policies
+              WHERE scope_type = 'company'
+                AND window_kind NOT IN ('lifetime', 'rolling_24h', 'rolling_72h', 'rolling_7d')
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM billable_policies
+              WHERE scope_type = 'agent'
+                AND window_kind NOT IN ('lifetime', 'rolling_24h', 'rolling_72h', 'rolling_7d')
+            )
+            AND EXISTS (
+              SELECT 1 FROM billable_policies
+              WHERE scope_type = 'project'
+                AND window_kind NOT IN ('lifetime', 'rolling_24h', 'rolling_72h', 'rolling_7d')
+            )
+            AND (
+              grouping(ce.project_id) = 1
+              OR ce.project_id IS NOT NULL
+            )
+          UNION ALL
+          SELECT
+            CASE
               WHEN grouping(ce.agent_id) = 1 AND grouping(ce.project_id) = 1 THEN 'company'
               WHEN grouping(ce.agent_id) = 0 THEN 'agent'
               ELSE 'project'
@@ -1465,7 +1592,12 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
             )
             AND EXISTS (
               SELECT 1 FROM billable_policies
-              WHERE scope_type IN ('agent', 'project')
+              WHERE scope_type = 'agent'
+                AND window_kind NOT IN ('lifetime', 'rolling_24h', 'rolling_72h', 'rolling_7d')
+            )
+            AND EXISTS (
+              SELECT 1 FROM billable_policies
+              WHERE scope_type = 'project'
                 AND window_kind NOT IN ('lifetime', 'rolling_24h', 'rolling_72h', 'rolling_7d')
             )
             AND ce.company_id = ${companyId}
@@ -1480,7 +1612,12 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
             )
             AND EXISTS (
               SELECT 1 FROM billable_policies
-              WHERE scope_type IN ('agent', 'project')
+              WHERE scope_type = 'agent'
+                AND window_kind NOT IN ('lifetime', 'rolling_24h', 'rolling_72h', 'rolling_7d')
+            )
+            AND EXISTS (
+              SELECT 1 FROM billable_policies
+              WHERE scope_type = 'project'
                 AND window_kind NOT IN ('lifetime', 'rolling_24h', 'rolling_72h', 'rolling_7d')
             )
             AND (
@@ -1582,7 +1719,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
           WHERE bp.scope_type = 'project'
             AND bp.window_kind IN ('rolling_24h', 'rolling_72h', 'rolling_7d')
         ),
-        unpriced_events AS MATERIALIZED (
+        unpriced_candidates AS (
           ${unpricedCandidateBranchSql(sql`
             AND EXISTS (SELECT 1 FROM billable_policies WHERE window_kind <> 'lifetime')
             AND NOT EXISTS (SELECT 1 FROM billable_policies WHERE scope_type = 'company' AND window_kind = 'lifetime')
@@ -1591,6 +1728,17 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
             AND ce.occurred_at < ${latestNonLifetimeEndIso}::timestamptz
             AND ce.occurred_at >= (SELECT min(w_start) FROM billable_policies WHERE window_kind <> 'lifetime')
             AND ce.occurred_at < (SELECT max(w_end) FROM billable_policies WHERE window_kind <> 'lifetime')
+            AND EXISTS (
+              SELECT 1 FROM billable_policies AS bp
+              WHERE bp.window_kind <> 'lifetime'
+                AND ce.occurred_at >= bp.w_start
+                AND ce.occurred_at < bp.w_end
+                AND (
+                  bp.scope_type = 'company'
+                  OR (bp.scope_type = 'agent' AND bp.scope_id = ce.agent_id)
+                  OR (bp.scope_type = 'project' AND bp.scope_id = ce.project_id)
+                )
+            )
           `)}
           UNION
           ${unpricedCandidateBranchSql(sql`
@@ -1612,6 +1760,29 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
               SELECT scope_id FROM billable_policies WHERE scope_type = 'project' AND window_kind = 'lifetime'
             ))
           `)}
+        ),
+        unpriced_events AS MATERIALIZED (
+          SELECT uc.id, uc.agent_id, uc.project_id, uc.occurred_at
+          FROM unpriced_candidates AS uc
+          LEFT JOIN LATERAL (
+            SELECT 1 AS exempt
+            FROM ${heartbeatRuns} AS lost_receipt_run
+            WHERE uc.heartbeat_run_id IS NOT NULL
+              AND (
+                uc.idempotency_key IS NULL
+                OR uc.idempotency_key = 'heartbeat:' || uc.heartbeat_run_id::text || ':final'
+              )
+              AND lost_receipt_run.id = uc.heartbeat_run_id
+              AND lost_receipt_run.company_id = uc.company_id
+              AND (
+                lost_receipt_run.usage_json->>'accountingReceiptUnavailable' = 'true'
+                OR lost_receipt_run.usage_json->>'accountingClosureTimedOut' = 'true'
+                OR lost_receipt_run.usage_json->>'accountingCaptureFailed' = 'true'
+                OR coalesce(lost_receipt_run.usage_json->'pricingProvenance'->>'evidence', '') LIKE '%lost on restore%'
+              )
+            LIMIT 1
+          ) AS lost_receipt ON true
+          WHERE lost_receipt.exempt IS NULL
         ),
         unpriced_event_rollups AS MATERIALIZED (
           SELECT
@@ -1662,6 +1833,10 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
             ${agentOnlyFilter(sql`hr.agent_id`)}
             AND hr.cost_accounting_pending = true
             AND hr.status IN ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted', 'queued', 'running', 'scheduled_retry')
+            AND (
+              EXISTS (SELECT 1 FROM billable_policies WHERE scope_type IN ('company', 'project'))
+              OR hr.agent_id = ANY(ARRAY(SELECT scope_id FROM billable_policies WHERE scope_type = 'agent'))
+            )
         ),
         candidate_unknown_browser_runs AS MATERIALIZED (
           SELECT
@@ -1691,7 +1866,10 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
           INNER JOIN ${browserUseSessions} AS bus
             ON bus.id = bur.session_id AND bus.company_id = bur.company_id
           LEFT JOIN ${issues} AS i
-            ON NOT bur.has_hold AND i.id = bus.issue_id AND i.company_id = bus.company_id
+            ON NOT bur.has_hold
+            AND EXISTS (SELECT 1 FROM billable_policies WHERE scope_type = 'project' AND unpriced_usage_policy <> 'allow')
+            AND i.id = bus.issue_id
+            AND i.company_id = bus.company_id
           WHERE 1 = 1
             ${agentOnlyFilter(sql`bus.agent_id`)}
         ),

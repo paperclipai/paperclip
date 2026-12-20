@@ -29,6 +29,7 @@ import { githubAutomaticReviewEvent } from "../../services/chat-github-events.js
 import { githubResponseCommentService } from "../../services/chat-github-response-comments.js";
 import { githubBotToolsForSession } from "../../services/chat-github-tools.js";
 import { formatAssignedToolGatewayError } from "../../services/native-runtime/assigned-mcp-tools.js";
+import { nativeCompletionFeedback } from "../../services/native-runtime/native-completion-feedback.js";
 import { ToolGatewayHttpError } from "../../services/tool-gateway.js";
 import { resolveRunScopedMentionedSkillKeys } from "../../services/heartbeat/run-preparation.js";
 import { heartbeatService } from "../../services/heartbeat.js";
@@ -91,7 +92,26 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
         .then(() => null, (caught: unknown) => caught as { message: string; details?: Record<string, unknown> });
       expect(error?.message).toContain(reason);
       expect(error?.message).toContain(ending);
-      if (state === "received") expect(error?.message).not.toContain("finish the task as done");
+      if (state === "received") {
+        expect(error?.message).not.toContain("finish the task as done");
+        expect(error?.message).not.toContain("Leave artifacts empty");
+      } else {
+        expect(error?.message).toContain("cite the reviewed pull request and this response in evidence");
+        expect(error?.message).toContain("Leave artifacts empty");
+        expect(error?.message).toContain("Do not register the reviewed pull request as a work product");
+        await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: f.session.issueId })
+          .where(eq(heartbeatRuns.id, f.run.id));
+        await expect(nativeCompletionFeedback(db, f.run.id, {
+          schema: "paperclip.run_result.v1",
+          reportedWorkDisposition: "done",
+          summary: "The review request was superseded.",
+          completionClaim: { contractRevision: "test", objectiveSatisfied: true, criteria: [], remainingWork: [] },
+          evidence: [{ ref: "https://github.com/paperclipai/paperclip/pull/418" }, { ref: "github_review_superseded" }],
+          verification: [],
+          attentionRequests: [],
+          artifacts: [],
+        })).resolves.toContain("Completion report accepted");
+      }
       if (requestedHead === "f") expect(error?.message).not.toContain("older pull request head");
       expect(error?.message).not.toContain("An authorized person can request");
       expect(error?.details).toMatchObject({ reasonCode: "github_review_superseded", pullRequestClosed: state === "closed",

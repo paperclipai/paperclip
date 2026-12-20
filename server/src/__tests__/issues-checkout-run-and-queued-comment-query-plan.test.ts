@@ -15,7 +15,12 @@ import { createPostgresWakeQueueAdapter, type WakeQueuePostgresAdapterDeps } fro
 import { undeliveredLegacyUserCommentIds } from "../services/queued-comment-delivery.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
-import { captureClientQueries, explainGenericPlan, explainGenericPlanTree } from "./helpers/query-plan.js";
+import {
+  captureClientQueries,
+  captureTransactionQueries,
+  explainGenericPlanTree,
+  flattenPlan,
+} from "./helpers/query-plan.js";
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_CHECKOUT_QUEUED_PLAN_TEST_DATABASE_URL");
 const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -28,35 +33,6 @@ const stubDeps: WakeQueuePostgresAdapterDeps = {
 
 function totalSharedBuffers(plan: Record<string, unknown>): number {
   return Number(plan["Shared Hit Blocks"] ?? 0) + Number(plan["Shared Read Blocks"] ?? 0);
-}
-
-async function captureTransactionQueries<T>(
-  baseDb: ReturnType<typeof createDb>,
-  fn: (wrappedDb: ReturnType<typeof createDb>) => Promise<T>,
-): Promise<{ result: T; queries: Array<{ query: string; params: unknown[] }> }> {
-  const queries: Array<{ query: string; params: unknown[] }> = [];
-  const wrappedDb = new Proxy(baseDb, {
-    get(target, prop, receiver) {
-      if (prop === "transaction") {
-        return (cb: (tx: unknown) => Promise<unknown>, config?: unknown) =>
-          target.transaction(async (rawTx) => {
-            const txClient = (rawTx as unknown as { session?: { client?: { unsafe: (...args: unknown[]) => unknown } } }).session?.client;
-            const origUnsafe = txClient?.unsafe.bind(txClient);
-            if (txClient && origUnsafe) {
-              txClient.unsafe = (query: unknown, params?: unknown, opts?: unknown) => {
-                if (typeof query === "string") {
-                  queries.push({ query, params: Array.isArray(params) ? params : [] });
-                }
-                return origUnsafe(query, params, opts);
-              };
-            }
-            return cb(rawTx);
-          }, config as never);
-      }
-      return Reflect.get(target, prop, receiver);
-    },
-  });
-  return { result: await fn(wrappedDb), queries };
 }
 
 describe.skipIf(!support.supported)("issues checkout_run_id and queued-comment-delivery query plans", () => {
@@ -223,6 +199,7 @@ describe.skipIf(!support.supported)("issues checkout_run_id and queued-comment-d
       select ${companyId}::uuid, 'Noise Issue ' || g, 'done', ${agentId}::uuid
       from generate_series(1, 20000) g
     `;
+    await db.$client.unsafe("ANALYZE issues");
 
     const largeIncompressiblePayload = randomBytes(2500).toString("hex");
 
@@ -303,7 +280,7 @@ describe.skipIf(!support.supported)("issues checkout_run_id and queued-comment-d
     const lockQuery = lockCapture.queries.find((q) => q.query.includes("for update") && q.query.includes("checkout_run_id"));
     expect(lockQuery).toBeDefined();
     const lockTree = await explainGenericPlanTree(db, lockQuery!);
-    const lockNodes = await explainGenericPlan(db, lockQuery!);
+    const lockNodes = flattenPlan(lockTree);
 
     expect(lockNodes.filter((n) => n.type === "Seq Scan" && n.relation === "issues")).toEqual([]);
     expect(lockNodes.some((n) => n.index === "issues_company_id_uq" || n.index === "issues_pkey")).toBe(true);
@@ -327,7 +304,7 @@ describe.skipIf(!support.supported)("issues checkout_run_id and queued-comment-d
     const noContextLockQuery = noContextLockCapture.queries.find((q) => q.query.includes("for update") && q.query.includes("checkout_run_id"));
     expect(noContextLockQuery).toBeDefined();
     const noContextLockTree = await explainGenericPlanTree(db, noContextLockQuery!);
-    const noContextLockNodes = await explainGenericPlan(db, noContextLockQuery!);
+    const noContextLockNodes = flattenPlan(noContextLockTree);
 
     expect(noContextLockNodes.filter((n) => n.type === "Seq Scan" && n.relation === "issues")).toEqual([]);
     expect(noContextLockNodes.some((n) => n.index === "issues_company_execution_run_idx")).toBe(true);
@@ -366,7 +343,7 @@ describe.skipIf(!support.supported)("issues checkout_run_id and queued-comment-d
     const previousQuery = qcdCapture.queries.find((q) => q.query.includes("candidate_runs") && q.query.includes("wakeCommentIds"));
     expect(previousQuery).toBeDefined();
     const qcdTree = await explainGenericPlanTree(db, previousQuery!);
-    const qcdNodes = await explainGenericPlan(db, previousQuery!);
+    const qcdNodes = flattenPlan(qcdTree);
 
     expect(qcdNodes.filter((n) => n.type === "Seq Scan" && n.relation === "heartbeat_runs")).toEqual([]);
     expect(qcdNodes.some((n) => n.index === "heartbeat_runs_company_wake_comment_idx")).toBe(true);

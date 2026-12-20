@@ -16,6 +16,7 @@ import {
   evaluateEffectivePermissions, toAuthorizationActorForRecords,
   type DbOrTx, type EvaluableRecordDatabasePermission, type RecordServiceActor,
 } from "../records/common.js";
+import { matchesBuiltInRecordIdFilter } from "../records/record-filter-expressions.js";
 
 export function normalizeValuesToCanonicalProps(
   rawValues: Readonly<Record<string, unknown>> | null | undefined,
@@ -227,9 +228,12 @@ export async function loadOneHopRelationsInTx(
   return result;
 }
 
-function matchesFilterClause(view: CanonicalRecordView, clause: RecordFilterClause): boolean {
-  const fieldKey = clause.field;
+export function matchesFilterClause(view: CanonicalRecordView, clause: RecordFilterClause): boolean {
+  const fieldKey = clause.field.trim();
   if (!fieldKey) return true;
+  const recordIdMatch = matchesBuiltInRecordIdFilter(view.id, view.props, clause);
+  if (recordIdMatch !== null) return recordIdMatch;
+
   const actual =
     fieldKey === "title" ? view.title
       : fieldKey === "recordKey" ? view.recordKey

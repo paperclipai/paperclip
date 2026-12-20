@@ -184,6 +184,13 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableDreamdataConnector: {
+    title: "Dreamdata connector",
+    description: "Show and allow the built-in Dreamdata MCP connector while Dreamdata OAuth client allowlist approval is pending.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableGoogleWorkspaceSelfManagedConnector: {
     title: "Google Workspace Paperclip Closed Beta",
     description: "Show and allow the self-managed Google Workspace Closed Beta connector using your own Google OAuth client while Paperclip's official Google connector is in review.",
@@ -338,11 +345,27 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableInteractiveDecisionViews: {
+    title: "Interactive Decision Views",
+    description:
+      "Allow agents to attach sandboxed interactive HTML/JS review and decision surfaces (request_decision_view) to task decisions. Agents only receive the decision view tool when enabled.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableFastResponses: {
     title: "Experimental fast responses",
     description:
       "Allow short acknowledgements while agents begin work. Configure them in Settings → Connections.",
     tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
+  enableDecisionPrioritization: {
+    title: "Personalized Decisions Prioritization",
+    description:
+      "Prioritize /decisions for each user using a daily learned preference profile and the company Decision Model. Requires a Decision Model in Settings → Connections.",
+    tier: "preference",
     cloudDefault: false,
     selfHostedDefault: false,
   },
@@ -461,6 +484,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     title: "Cloud starter inference",
     description:
       "Lets new Cloud workspaces start their first agent right away (OpenCode / GPT-6 Luna via server proxy) before asking the user to connect a model provider.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
+  enableCodeMode: {
+    title: "Code Mode",
+    description:
+      "Expose the sandboxed run_paperclip_script tool to Paperclip Runner agents so they can compose multiple Paperclip and connector tool calls, filter payloads, and reduce results in a single JavaScript step.",
     tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,

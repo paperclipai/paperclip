@@ -4,6 +4,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   agents,
   chatEndpoints,
+  companySecretBindings,
+  companySecrets,
   connectionGrantDelegations,
   connectionGrants,
   projectAccessMembers,
@@ -15,7 +17,12 @@ import {
   toolProfiles,
 } from "@paperclipai/db";
 import * as agentObservability from "../services/agent-observability.js";
+import * as aiConnectionRuntime from "../services/ai-connection-runtime.js";
+import * as agentInstructionsPolicy from "../services/agent-instructions-policy.js";
 import * as connectorRuntime from "../services/connector-runtime.js";
+import { bindHeartbeatRunnerHomeMode } from "../services/heartbeat/execution-configuration.js";
+import { prefetchHeartbeatWarmExecutionConfiguration } from "../services/heartbeat/warm-prepare-speculation.js";
+import { secretService } from "../services/secrets.js";
 import {
   WarmTurnPrepareCache,
   diffFingerprints,
@@ -439,5 +446,430 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
     });
     const afterOwnBinding = await readFp();
     expect(diffFingerprints(afterCompanyEntry, afterOwnBinding)).toEqual(["toolProfileBindingsRev"]);
+  });
+
+  it("ignores OAuth refresh, health-check, grant-usage, and other-agent churn on secretsRev, toolConnectionsRev, and connectionGrantsRev while invalidating on real config changes", async () => {
+    const f = await harness.seedFixture();
+    const { db } = harness;
+    const otherAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: otherAgentId,
+      companyId: f.companyId,
+      name: "Other OAuth Bot",
+      adapterType: "paperclip_runner",
+      status: "idle",
+      adapterConfig: { provider: "codex" },
+      runtimeConfig: {},
+    });
+    const secretsSvc = secretService(db);
+    const createdSecret = await secretsSvc.create(
+      f.companyId,
+      { name: "OAuth Token Secret", provider: "local_encrypted", value: "token-v1" },
+      { userId: f.userId },
+    );
+    const [app] = await db.insert(toolApplications).values({
+      companyId: f.companyId,
+      name: "OAuth App",
+      type: "mcp_http",
+    }).returning();
+    const [conn] = await db.insert(toolConnections).values({
+      companyId: f.companyId,
+      applicationId: app!.id,
+      name: "OAuth Conn",
+      uid: `oauth-conn-${randomUUID().slice(0, 8)}`,
+      transport: "mcp_remote",
+      status: "active",
+      healthStatus: "healthy",
+      enabled: true,
+    }).returning();
+    const [orgGrant] = await db.insert(connectionGrants).values({
+      companyId: f.companyId,
+      connectionId: conn!.id,
+      kind: "organization",
+      status: "active",
+      providerTenant: {
+        oauth: {
+          strategy: "oauth2",
+          scopes: ["read", "write"],
+          requestedScopes: ["write", "read"],
+          scope: "read write",
+          scopeSource: "requested_fallback",
+          unrequestedScopes: [],
+          expiresAt: "2026-12-16T12:00:00Z",
+          accessTokenExpiresAt: "2026-12-16T12:00:00Z",
+          refreshedAt: "2026-12-16T11:00:00Z",
+          refreshLease: { id: "lease-1", expiresAt: "2026-12-16T11:01:00Z" },
+        } as never,
+        github: {
+          userId: "123",
+          login: "octocat",
+          installationCount: 1,
+          repositoryCount: 1,
+          repositorySelection: "all",
+          installationIds: ["1"],
+          installationOwnerLogins: ["octocat"],
+          repositories: [{ id: "10", fullName: "octocat/demo", installationId: "1" }],
+          accessRevision: "rev-1",
+          lastAccessRefreshAt: "2026-12-16T11:00:00Z",
+          lastWebhookAt: "2026-12-16T11:00:00Z",
+          bindingSync: { state: "ok", syncedAt: "2026-12-16T11:00:00Z" },
+          continuityRetry: { attempt: 0 },
+          webhookHealth: { status: "ok", lastDeliveryAt: "2026-12-16T11:00:00Z" },
+        } as never,
+      },
+      externalCredential: {
+        provider: "vercel_connect",
+        subjectType: "project",
+        subjectId: "prj-1",
+        teamId: "team-1",
+        expiresAt: "2026-01-01T01:00:00.000Z",
+        lastVerifiedAt: "2026-01-01T00:00:00.000Z",
+      } as never,
+    }).returning();
+    await db.insert(connectionGrants).values({
+      companyId: f.companyId,
+      connectionId: conn!.id,
+      kind: "user",
+      subjectUserId: f.userId,
+      status: "active",
+      providerTenant: { oauth: null as never },
+    });
+
+    const readFp = async () => {
+      const res = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
+        companyId: f.companyId,
+        agentId: f.agentId,
+        issueId: f.issueId,
+      });
+      expect(res.ok).toBe(true);
+      if (!res.ok) throw new Error("fingerprint read failed");
+      return res.fingerprint;
+    };
+
+    const cache = new WarmTurnPrepareCache();
+    const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
+    const turn1 = await harness.runPrepare(f, cache);
+    expect(turn1.prepared.prepared).toBe(true);
+    expect(cache.size).toBe(1);
+    connectorSpy.mockClear();
+
+    const base = await readFp();
+
+    await secretsSvc.rotate(
+      createdSecret.id,
+      { value: "token-v2-refreshed", preserveAiSessionEpoch: true },
+      { userId: f.userId },
+    );
+    await db.update(companySecrets)
+      .set({ lastResolvedAt: new Date(Date.now() + 5_000), updatedAt: new Date(Date.now() + 5_000) })
+      .where(eq(companySecrets.id, createdSecret.id));
+    await db.insert(companySecretBindings).values({
+      companyId: f.companyId,
+      secretId: createdSecret.id,
+      targetType: "agent",
+      targetId: otherAgentId,
+      configPath: "env.OTHER_BOT_KEY",
+    });
+    await db.update(toolConnections)
+      .set({
+        healthStatus: "healthy",
+        healthMessage: "ok",
+        healthCheckedAt: new Date(Date.now() + 5_000),
+        lastHealthAt: new Date(Date.now() + 5_000),
+        lastCatalogRefreshAt: new Date(Date.now() + 5_000),
+        lastError: null,
+        updatedAt: new Date(Date.now() + 5_000),
+      })
+      .where(eq(toolConnections.id, conn!.id));
+    await db.update(connectionGrants)
+      .set({
+        lastUsedAt: new Date(Date.now() + 5_000),
+        updatedAt: new Date(Date.now() + 5_000),
+        providerTenant: {
+          oauth: {
+            strategy: "oauth2",
+            scopes: ["write", "read", "read"],
+            requestedScopes: ["read", "write"],
+            scope: "write read",
+            scopeSource: "requested_fallback",
+            unrequestedScopes: ["offline_access"],
+            expiresAt: "2026-12-16T13:00:00Z",
+            accessTokenExpiresAt: "2026-12-16T13:00:00Z",
+            refreshedAt: "2026-12-16T12:00:00Z",
+            refreshLease: { id: "lease-2", expiresAt: "2026-12-16T12:01:00Z" },
+          } as never,
+          github: {
+            userId: "123",
+            login: "octocat",
+            installationCount: 1,
+            repositoryCount: 1,
+            repositorySelection: "all",
+            installationIds: ["1"],
+            installationOwnerLogins: ["octocat"],
+            repositories: [{ id: "10", fullName: "octocat/demo", installationId: "1" }],
+            accessRevision: "rev-2-rotated",
+            lastAccessRefreshAt: "2026-12-16T12:00:00Z",
+            lastWebhookAt: "2026-12-16T12:00:00Z",
+            bindingSync: { state: "ok", syncedAt: "2026-12-16T12:00:00Z" },
+            continuityRetry: { attempt: 1, nextRetryAt: "2026-12-16T12:05:00Z" },
+            webhookHealth: { status: "degraded", lastDeliveryAt: "2026-12-16T12:00:00Z" },
+          } as never,
+        },
+        externalCredential: {
+          provider: "vercel_connect",
+          subjectType: "project",
+          subjectId: "prj-1",
+          teamId: "team-1",
+          expiresAt: "2026-01-01T02:00:00.000Z",
+          lastVerifiedAt: "2026-01-01T01:00:00.000Z",
+        } as never,
+      })
+      .where(eq(connectionGrants.id, orgGrant!.id));
+    const [otherAgentGrant] = await db.insert(connectionGrants).values({
+      companyId: f.companyId,
+      connectionId: conn!.id,
+      kind: "agent",
+      subjectAgentId: otherAgentId,
+      status: "active",
+    }).returning();
+
+    expect(diffFingerprints(base, await readFp())).toEqual([]);
+
+    const turn2 = await harness.runPrepare(f, cache);
+    expect(turn2.prepared.prepared).toBe(true);
+    expect(connectorSpy).not.toHaveBeenCalled();
+
+    await db.insert(connectionGrantDelegations).values({
+      companyId: f.companyId,
+      grantId: otherAgentGrant!.id,
+      agentId: f.agentId,
+      createdByUserId: f.userId,
+    });
+    const afterSharedGrantDelegated = await readFp();
+    expect(diffFingerprints(base, afterSharedGrantDelegated).sort()).toEqual([
+      "connectionGrantAccessRev",
+      "connectionGrantsRev",
+    ]);
+
+    await db.update(connectionGrants)
+      .set({ status: "revoked", revokedAt: new Date(Date.now() + 8_000), updatedAt: new Date(Date.now() + 8_000) })
+      .where(eq(connectionGrants.id, otherAgentGrant!.id));
+    const afterSharedGrantRevoked = await readFp();
+    expect(diffFingerprints(afterSharedGrantDelegated, afterSharedGrantRevoked)).toEqual(["connectionGrantsRev"]);
+
+    await secretsSvc.rotate(
+      createdSecret.id,
+      { value: "token-v3-manual-rotate" },
+      { userId: f.userId },
+    );
+    const afterManualRotate = await readFp();
+    expect(diffFingerprints(afterSharedGrantRevoked, afterManualRotate)).toEqual(["secretsRev"]);
+
+    await db.insert(companySecretBindings).values({
+      companyId: f.companyId,
+      secretId: createdSecret.id,
+      targetType: "agent",
+      targetId: f.agentId,
+      configPath: "env.OWN_BOT_KEY",
+    });
+    const afterOwnSecretBinding = await readFp();
+    expect(diffFingerprints(afterManualRotate, afterOwnSecretBinding)).toEqual(["secretsRev"]);
+
+    await db.update(toolConnections)
+      .set({ healthStatus: "error", updatedAt: new Date(Date.now() + 10_000) })
+      .where(eq(toolConnections.id, conn!.id));
+    const afterConnUnhealthy = await readFp();
+    expect(diffFingerprints(afterOwnSecretBinding, afterConnUnhealthy)).toEqual(["toolConnectionsRev"]);
+
+    await db.update(toolConnections)
+      .set({ healthStatus: "healthy", updatedAt: new Date(Date.now() + 11_000) })
+      .where(eq(toolConnections.id, conn!.id));
+    const afterConnRecovered = await readFp();
+    expect(diffFingerprints(afterConnUnhealthy, afterConnRecovered)).toEqual(["toolConnectionsRev"]);
+
+    await db.update(toolConnections)
+      .set({ agentInstructions: { text: "Updated standing guidance" } as never, updatedAt: new Date(Date.now() + 12_000) })
+      .where(eq(toolConnections.id, conn!.id));
+    const afterConnConfigChange = await readFp();
+    expect(diffFingerprints(afterConnRecovered, afterConnConfigChange)).toEqual(["toolConnectionsRev"]);
+
+    await db.update(connectionGrants)
+      .set({
+        updatedAt: new Date(Date.now() + 13_000),
+        providerTenant: {
+          oauth: {
+            strategy: "oauth2",
+            scopes: ["write", "read"],
+            requestedScopes: ["read", "write"],
+            scopeSource: "provider",
+          } as never,
+          github: {
+            userId: "123",
+            login: "octocat",
+            installationCount: 1,
+            repositoryCount: 2,
+            repositorySelection: "all",
+            installationIds: ["1"],
+            installationOwnerLogins: ["octocat"],
+            repositories: [
+              { id: "10", fullName: "octocat/demo", installationId: "1" },
+              { id: "11", fullName: "octocat/new-repo", installationId: "1" },
+            ],
+            accessRevision: "rev-2-rotated",
+          } as never,
+        },
+      })
+      .where(eq(connectionGrants.id, orgGrant!.id));
+    const afterScopeSourceChange = await readFp();
+    expect(diffFingerprints(afterConnConfigChange, afterScopeSourceChange)).toEqual(["connectionGrantsRev"]);
+
+    await db.update(connectionGrants)
+      .set({
+        updatedAt: new Date(Date.now() + 13_500),
+        externalCredential: {
+          provider: "vercel_connect",
+          subjectType: "project",
+          subjectId: "prj-1",
+          teamId: "team-2",
+          expiresAt: "2026-01-01T02:00:00.000Z",
+          lastVerifiedAt: "2026-01-01T01:00:00.000Z",
+        } as never,
+      })
+      .where(eq(connectionGrants.id, orgGrant!.id));
+    const afterVercelTeamChange = await readFp();
+    expect(diffFingerprints(afterScopeSourceChange, afterVercelTeamChange)).toEqual(["connectionGrantsRev"]);
+
+    await db.update(connectionGrants)
+      .set({ status: "needs_reauthorization", updatedAt: new Date(Date.now() + 14_000) })
+      .where(eq(connectionGrants.id, orgGrant!.id));
+    const afterGrantStatusChange = await readFp();
+    expect(diffFingerprints(afterVercelTeamChange, afterGrantStatusChange)).toEqual(["connectionGrantsRev"]);
+
+    await db.insert(connectionGrants).values({
+      companyId: f.companyId,
+      connectionId: conn!.id,
+      kind: "agent",
+      subjectAgentId: f.agentId,
+      status: "active",
+    });
+    const afterOwnAgentGrant = await readFp();
+    expect(diffFingerprints(afterGrantStatusChange, afterOwnAgentGrant)).toEqual(["connectionGrantsRev"]);
+  });
+
+  it("disposes prefetched warm AI runtime on early configuration failure and preserves ownership on successful handoff", async () => {
+    const f = await harness.seedFixture();
+    const { db } = harness;
+    const cache = new WarmTurnPrepareCache();
+    const aiBinding = { provider: "openai" as const, method: "api_key" as const, mode: "responsible_user" as const };
+
+    const turn1Cleanup = vi.fn(async () => {});
+    const aiSpy = vi.spyOn(aiConnectionRuntime, "prepareManagedAiRuntime").mockResolvedValueOnce({
+      config: { env: { OPENAI_API_KEY: "sk-turn-1" } },
+      attribution: { connectionId: "conn-1", provider: "openai", method: "api_key" },
+      accountName: "Account A",
+      identity: "acct-a",
+      sessionIdentity: "sess-a",
+      cleanup: turn1Cleanup,
+    } as never);
+
+    const turn1 = await harness.runPrepare(f, cache, { aiBinding });
+    expect(turn1.prepared.prepared).toBe(true);
+    expect(cache.size).toBe(1);
+
+    const [agentRow] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    const earlyFailCleanup = vi.fn(async () => {});
+    aiSpy.mockResolvedValueOnce({
+      config: { env: { OPENAI_API_KEY: "sk-early-fail" } },
+      attribution: { connectionId: "conn-1", provider: "openai", method: "api_key" },
+      accountName: "Account A",
+      identity: "acct-a",
+      sessionIdentity: "sess-a",
+      cleanup: earlyFailCleanup,
+    } as never);
+
+    const earlySpec = prefetchHeartbeatWarmExecutionConfiguration(db, {
+      run: turn1.run,
+      agent: agentRow!,
+      issueId: f.issueId,
+      context: { issueId: f.issueId },
+      responsibleUserId: f.userId,
+      acceptedPlanContinuationWake: false,
+      taskProjectContext: null,
+      routineEnvContext: { routineId: null, env: null },
+      sourceWorkspaceConfig: agentRow!.adapterConfig as Record<string, unknown>,
+      aiBinding,
+      policy: {
+        trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
+        useIsolatedTaskDirectory: false,
+        explicitTaskDirectory: false,
+        requestedExecutionWorkspaceMode: "agent_default",
+      },
+      environment: {
+        selectedEnvironmentId: null,
+        selectedEnvironmentForConfig: null,
+        persistedNativeExecutionInput: null,
+      },
+      warmPrepareCache: cache,
+      bindHomeMode: bindHeartbeatRunnerHomeMode,
+    });
+    expect(earlySpec).not.toBeNull();
+
+    const instructionsSpy = vi
+      .spyOn(agentInstructionsPolicy, "permittedInstructionsConfig")
+      .mockRejectedValueOnce(new Error("early_instructions_boom"));
+    await expect(
+      harness.runPrepare(f, cache, { aiBinding, prefetchedWarm: earlySpec }),
+    ).rejects.toThrow("early_instructions_boom");
+    instructionsSpy.mockRestore();
+    expect(earlyFailCleanup).toHaveBeenCalledTimes(1);
+
+    const handoffCleanup = vi.fn(async () => {});
+    const handoffRuntime = {
+      config: { env: { OPENAI_API_KEY: "sk-handoff" } },
+      attribution: { connectionId: "conn-1", provider: "openai", method: "api_key" },
+      accountName: "Account A",
+      identity: "acct-a",
+      sessionIdentity: "sess-a",
+      cleanup: handoffCleanup,
+    };
+    aiSpy.mockResolvedValueOnce(handoffRuntime as never);
+
+    const handoffSpec = prefetchHeartbeatWarmExecutionConfiguration(db, {
+      run: turn1.run,
+      agent: agentRow!,
+      issueId: f.issueId,
+      context: { issueId: f.issueId },
+      responsibleUserId: f.userId,
+      acceptedPlanContinuationWake: false,
+      taskProjectContext: null,
+      routineEnvContext: { routineId: null, env: null },
+      sourceWorkspaceConfig: agentRow!.adapterConfig as Record<string, unknown>,
+      aiBinding,
+      policy: {
+        trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
+        useIsolatedTaskDirectory: false,
+        explicitTaskDirectory: false,
+        requestedExecutionWorkspaceMode: "agent_default",
+      },
+      environment: {
+        selectedEnvironmentId: null,
+        selectedEnvironmentForConfig: null,
+        persistedNativeExecutionInput: null,
+      },
+      warmPrepareCache: cache,
+      bindHomeMode: bindHeartbeatRunnerHomeMode,
+    });
+    expect(handoffSpec).not.toBeNull();
+
+    const acquired = vi.fn();
+    const turn2 = await harness.runPrepare(f, cache, {
+      aiBinding,
+      prefetchedWarm: handoffSpec,
+      onManagedAiRuntimeAcquired: acquired,
+    });
+    expect(turn2.prepared.prepared).toBe(true);
+    expect(acquired).toHaveBeenCalledWith(handoffRuntime);
+    await handoffSpec!.dispose();
+    expect(handoffCleanup).not.toHaveBeenCalled();
   });
 });

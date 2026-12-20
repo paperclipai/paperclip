@@ -981,6 +981,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut turn_start_count = 0_u64;
     let mut interrupt_count = 0_u64;
     let mut delayed_interrupt_terminal_scheduled = false;
+    // A real Codex app-server that resumes a thread whose turn was in flight
+    // when the previous process died reports that turn active in its history,
+    // then interrupts it: no live task in this process owns the turn.
+    let interrupt_restored_turn_after_history = args
+        .iter()
+        .any(|value| value == "--interrupt-restored-turn-after-history");
+    let mut restored_turn_interrupt_pending = false;
     let mut answered_questions = 0u8;
     let mut replayed_completed_tool_calls = 0_u64;
     let mut rejected_helper_requests = 0_u8;
@@ -1475,6 +1482,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     return Err("thread/resume omitted the durable completion contract".into());
                 }
+                restored_turn_interrupt_pending =
+                    interrupt_restored_turn_after_history && state.active_turn_id.is_some();
                 let unowned_turn_marker = state_path.with_file_name("resume-unowned-turn");
                 if resume_unowned_turn_when_marked && unowned_turn_marker.exists() {
                     state.active_turn_id = Some("provider-turn-unowned".to_owned());
@@ -1498,6 +1507,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if descendant_notifications {
                     // Restoration must retain lineage without a replay of thread/started.
+                    send(json!({"method": "item/completed", "params": {
+                        "threadId": "descendant-299", "turnId": "child-turn",
+                        "item": {
+                            "id": "restored-child-answer",
+                            "type": "agentMessage",
+                            "phase": "final_answer",
+                            "text": "restored descendant-299 result"
+                        }
+                    }}))?;
                     send(json!({"method": "turn/completed", "params": {
                         "threadId": "descendant-299", "turnId": "child-turn", "status": "completed"
                     }}))?;
@@ -1558,6 +1576,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     })
                     .collect::<Vec<_>>();
                 send(json!({"id": id, "result": {"data": turns, "nextCursor": null}}))?;
+                if restored_turn_interrupt_pending && state.active_turn_id.is_some() {
+                    restored_turn_interrupt_pending = false;
+                    finish_turn(&state_path, &mut state, "interrupted")?;
+                }
             }
             "thread/read" => {
                 if let Some(path) = argument(&args, "--cursor-cloud-terminal-file") {

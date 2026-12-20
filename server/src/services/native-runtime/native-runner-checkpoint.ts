@@ -2,10 +2,17 @@ import { readNativeCheckpointRetirement } from "./native-runner-checkpoint-retir
 import { NATIVE_PREPARATION_FENCING_VERSION } from "./native-active-runs.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { createHash } from "node:crypto";
+import { promisify } from "node:util";
+import { deflateRaw, inflateRaw, inflateRawSync } from "node:zlib";
 import { and, eq, exists, gt, isNotNull, isNull, lte, inArray, notExists, or, sql, type SQL } from "drizzle-orm";
 import { checkpointDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, primeDatabaseWorkTransactionId, type Db } from "@paperclipai/db";
-import { inspectDurablePrpCheckpointHeader, inspectUnauthenticatedBootstrapCheckpoint, inspectUnclaimedBootstrapCheckpoint, decodeDurablePrpCheckpoint, type DurablePrpCheckpoint, type DurablePrpControlPlane, type DurableRecoveryIdentity } from "../../vendor/paperclip-runner/index.js";
-import { createLocalEncryptedCipher, deriveLocalEncryptedInstanceSecret } from "../../secrets/local-encrypted-provider.js";
+import { inspectDurablePrpCheckpointHeader, inspectUnauthenticatedBootstrapCheckpoint, inspectUnclaimedBootstrapCheckpoint, decodeDurablePrpCheckpoint, nativeRunnerCheckpointError, type DurablePrpCheckpoint, type DurablePrpControlPlane, type DurableRecoveryIdentity, type NativeRunnerCheckpointErrorCode } from "../../vendor/paperclip-runner/index.js";
+import { copyLocalEncryptedCipherKey, createLocalEncryptedCipher, deriveLocalEncryptedInstanceSecret } from "../../secrets/local-encrypted-provider.js";
+import {
+  CHECKPOINT_CRYPTO_WORKER_LIMIT,
+  decryptCheckpointPartsOffThread,
+  encryptCheckpointPartsOffThread,
+} from "./native-runner-checkpoint-crypto-pool.js";
 import { legacyControllerBootId } from "../legacy-controller-lease.js";
 import { assertNativeSourceCheckpointConsumer, lockSourceRecoveryCoordinators } from "./native-source-recovery-ownership.js";
 import { runnerdStateHasNoProviderTurn, runnerdStateIsIncompleteBootstrap } from "./native-bootstrap-proof.js";
@@ -14,24 +21,160 @@ import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js
 import { SAME_RUN_RESUME_DISPOSITION } from "./same-run-resume-disposition.js";
 
 type Binding = { companyId: string; issueId: string; runId: string };
+export { nativeRunnerCheckpointError, type NativeRunnerCheckpointErrorCode };
 export const NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES = 1024 * 1024;
 export const NATIVE_CHECKPOINT_INSPECTION_TOTAL_MAX_BYTES = 8 * 1024 * 1024;
 export type NativeRunnerCheckpointOwner = Binding & { bootId: string; leaseOwner: string; generation: number; authorityRunId: string };
 export type NativeRunnerCheckpointFenceOwner = Omit<NativeRunnerCheckpointOwner, "leaseOwner"> & { leaseOwner: string | null };
-function encryptParts(binding: Binding, records: ReadonlyMap<string, string>) {
+
+const CHECKPOINT_DEFLATE_MAGIC = Buffer.from([0x50, 0x43, 0x5a, 0x01]);
+const MIN_CHECKPOINT_DEFLATE_BYTES = 128;
+const MAX_CHECKPOINT_PART_PLAINTEXT_BYTES = 32 * 1024 * 1024;
+const CHECKPOINT_COMPRESS_CONCURRENCY = 4;
+const CHECKPOINT_DECOMPRESS_CONCURRENCY = 8;
+const CHECKPOINT_WORKER_MAX_PARTS_PER_BATCH = 16;
+const CHECKPOINT_WORKER_MAX_CHARS_PER_BATCH = 2 * 1024 * 1024;
+const deflateRawAsync = promisify(deflateRaw);
+const inflateRawAsync = promisify(inflateRaw);
+
+function partitionCheckpointWork<T>(items: readonly T[], sizeOf: (item: T) => number): T[][] {
+  if (items.length <= 1) return items.length === 1 ? [[items[0]!]] : [];
+  const maxParts = Math.min(
+    CHECKPOINT_WORKER_MAX_PARTS_PER_BATCH,
+    Math.max(1, Math.ceil(items.length / CHECKPOINT_CRYPTO_WORKER_LIMIT)),
+  );
+  const batches: T[][] = [];
+  let current: T[] = [];
+  let currentChars = 0;
+  for (const item of items) {
+    const itemChars = sizeOf(item);
+    if (
+      current.length > 0
+      && (current.length >= maxParts || currentChars + itemChars > CHECKPOINT_WORKER_MAX_CHARS_PER_BATCH)
+    ) {
+      batches.push(current);
+      current = [];
+      currentChars = 0;
+    }
+    current.push(item);
+    currentChars += itemChars;
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
+
+function hasDeflateMagic(raw: Buffer): boolean {
+  return raw.length > CHECKPOINT_DEFLATE_MAGIC.length
+    && raw[0] === CHECKPOINT_DEFLATE_MAGIC[0]
+    && raw[1] === CHECKPOINT_DEFLATE_MAGIC[1]
+    && raw[2] === CHECKPOINT_DEFLATE_MAGIC[2]
+    && raw[3] === CHECKPOINT_DEFLATE_MAGIC[3];
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const laneCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(Array.from({ length: laneCount }, async () => {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      results[index] = await worker(items[index]!, index);
+    }
+  }));
+  return results;
+}
+
+async function encodeCheckpointEnvelopeBytes(envelopeJson: string): Promise<Buffer> {
+  const plain = Buffer.from(envelopeJson, "utf8");
+  if (plain.length < MIN_CHECKPOINT_DEFLATE_BYTES) return plain;
+  const deflated = await deflateRawAsync(plain);
+  if (deflated.length + CHECKPOINT_DEFLATE_MAGIC.length >= plain.length) return plain;
+  return Buffer.concat([CHECKPOINT_DEFLATE_MAGIC, deflated]);
+}
+
+async function decodeCheckpointEnvelopeBytes(raw: Buffer): Promise<string> {
+  if (hasDeflateMagic(raw)) {
+    const inflated = await inflateRawAsync(raw.subarray(CHECKPOINT_DEFLATE_MAGIC.length), {
+      maxOutputLength: MAX_CHECKPOINT_PART_PLAINTEXT_BYTES,
+    });
+    return inflated.toString("utf8");
+  }
+  return raw.toString("utf8");
+}
+
+function decodeCheckpointHeaderEnvelopeBytesSync(raw: Buffer): string {
+  if (hasDeflateMagic(raw)) {
+    return inflateRawSync(raw.subarray(CHECKPOINT_DEFLATE_MAGIC.length), {
+      maxOutputLength: 2 * NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES,
+    }).toString("utf8");
+  }
+  return raw.toString("utf8");
+}
+
+function validateDecryptedEnvelope(binding: Binding, part: string, envelopeJson: string): string {
+  const envelope = JSON.parse(envelopeJson);
+  if (envelope.companyId !== binding.companyId || envelope.issueId !== binding.issueId
+    || envelope.runId !== binding.runId || envelope.part !== part || typeof envelope.contents !== "string") {
+    throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
+  }
+  return envelope.contents;
+}
+
+export async function encryptNativeRunnerCheckpointParts(binding: Binding, records: ReadonlyMap<string, string>) {
   if (!records.size) return [];
   const cipher = createLocalEncryptedCipher("write");
-  return [...records].map(([part, contents]) => ({
-    companyId: binding.companyId, issueId: binding.issueId, runId: binding.runId, part,
-    material: cipher.encrypt(JSON.stringify({ companyId: binding.companyId, issueId: binding.issueId, runId: binding.runId, part, contents })),
-  }));
+  const key = copyLocalEncryptedCipherKey(cipher);
+  const entries = [...records];
+  if (key) {
+    const batches = partitionCheckpointWork(
+      entries.map(([part, contents]) => ({ part, contents })),
+      item => item.contents.length,
+    );
+    try {
+      const results = await mapWithConcurrency(
+        batches,
+        CHECKPOINT_CRYPTO_WORKER_LIMIT,
+        parts => encryptCheckpointPartsOffThread({
+          key,
+          binding,
+          parts,
+          minDeflateBytes: MIN_CHECKPOINT_DEFLATE_BYTES,
+        }),
+      );
+      return results.flat();
+    } finally {
+      key.fill(0);
+    }
+  }
+  return mapWithConcurrency(entries, CHECKPOINT_COMPRESS_CONCURRENCY, async ([part, contents]) => {
+    const encoded = await encodeCheckpointEnvelopeBytes(
+      JSON.stringify({ companyId: binding.companyId, issueId: binding.issueId, runId: binding.runId, part, contents }),
+    );
+    return {
+      companyId: binding.companyId,
+      issueId: binding.issueId,
+      runId: binding.runId,
+      part,
+      material: cipher.encryptBytes(encoded),
+    };
+  });
+}
+
+function encryptParts(binding: Binding, records: ReadonlyMap<string, string>) {
+  return encryptNativeRunnerCheckpointParts(binding, records);
 }
 
 export async function insertMigratedNativeRunnerCheckpoint(tx: CheckpointTransaction, binding: Binding, checkpoint: DurablePrpCheckpoint) {
-  if (checkpoint.runId !== binding.runId) throw new Error("native_runner_checkpoint_binding_mismatch");
-  let batch: ReturnType<typeof encryptParts> = [];
+  if (checkpoint.runId !== binding.runId) throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
+  let batch: Awaited<ReturnType<typeof encryptParts>> = [];
   let batchBytes = 0;
-  for (const part of encryptParts(binding, checkpoint.records)) {
+  for (const part of await encryptParts(binding, checkpoint.records)) {
     const bytes = Buffer.byteLength(JSON.stringify(part));
     if (batch.length && (batch.length >= 64 || batchBytes + bytes > 512 * 1024)) {
       await tx.insert(nativeRunnerCheckpoints).values(batch);
@@ -44,14 +187,74 @@ export async function insertMigratedNativeRunnerCheckpoint(tx: CheckpointTransac
   if (batch.length) await tx.insert(nativeRunnerCheckpoints).values(batch);
 }
 
-function decryptPart(cipher: ReturnType<typeof createLocalEncryptedCipher>, binding: Binding,
-  part: string, material: Record<string, unknown>): string {
-  const envelope = JSON.parse(cipher.decrypt(material));
-  if (envelope.companyId !== binding.companyId || envelope.issueId !== binding.issueId
-    || envelope.runId !== binding.runId || envelope.part !== part || typeof envelope.contents !== "string") {
-    throw new Error("native_runner_checkpoint_binding_mismatch");
+export async function decryptNativeRunnerCheckpointPart(
+  cipher: ReturnType<typeof createLocalEncryptedCipher>,
+  binding: Binding,
+  part: string,
+  material: Record<string, unknown>,
+): Promise<string> {
+  const key = copyLocalEncryptedCipherKey(cipher);
+  if (key) {
+    let job: ReturnType<typeof decryptCheckpointPartsOffThread>;
+    try {
+      job = decryptCheckpointPartsOffThread({
+        key,
+        binding,
+        parts: [{ part, material }],
+        maxOutputLength: MAX_CHECKPOINT_PART_PLAINTEXT_BYTES,
+      });
+    } finally {
+      key.fill(0);
+    }
+    const [entry] = await job;
+    return entry![1];
   }
-  return envelope.contents;
+  const envelopeJson = await decodeCheckpointEnvelopeBytes(cipher.decryptBytes(material));
+  return validateDecryptedEnvelope(binding, part, envelopeJson);
+}
+
+export async function decryptNativeRunnerCheckpointParts(
+  cipher: ReturnType<typeof createLocalEncryptedCipher>,
+  binding: Binding,
+  rows: ReadonlyArray<{ readonly part: string; readonly material: Record<string, unknown> }>,
+): Promise<Map<string, string>> {
+  if (rows.length === 0) return new Map();
+  const key = copyLocalEncryptedCipherKey(cipher);
+  if (key) {
+    const batches = partitionCheckpointWork(
+      rows,
+      row => (typeof row.material?.ciphertext === "string" ? row.material.ciphertext.length : 0),
+    );
+    try {
+      const results = await mapWithConcurrency(
+        batches,
+        CHECKPOINT_CRYPTO_WORKER_LIMIT,
+        parts => decryptCheckpointPartsOffThread({
+          key,
+          binding,
+          parts,
+          maxOutputLength: MAX_CHECKPOINT_PART_PLAINTEXT_BYTES,
+        }),
+      );
+      return new Map(results.flat());
+    } finally {
+      key.fill(0);
+    }
+  }
+  const entries = await mapWithConcurrency(rows, CHECKPOINT_DECOMPRESS_CONCURRENCY, async row => [
+    row.part,
+    await decryptNativeRunnerCheckpointPart(cipher, binding, row.part, row.material),
+  ] as const);
+  return new Map(entries);
+}
+
+function decryptHeaderPartSync(
+  cipher: ReturnType<typeof createLocalEncryptedCipher>,
+  binding: Binding,
+  material: Record<string, unknown>,
+): string {
+  const envelopeJson = decodeCheckpointHeaderEnvelopeBytesSync(cipher.decryptBytes(material));
+  return validateDecryptedEnvelope(binding, "header", envelopeJson);
 }
 
 type CheckpointTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -82,7 +285,7 @@ export async function lockNativeRunnerCheckpointOwner(
   const [row] = await tx.with(locked).select({ leaseOwner: locked.leaseOwner,
     leaseExpiresAt: locked.leaseExpiresAt, resultId: locked.resultId, phase: locked.phase, now: sql<Date>`clock_timestamp()`,
     xid: sql<string>`pg_current_xact_id()::text` }).from(locked);
-  if (!row) throw new Error("native_runner_checkpoint_owner_lost");
+  if (!row) throw nativeRunnerCheckpointError("native_runner_checkpoint_owner_lost");
   const { xid, ...owned } = row;
   primeDatabaseWorkTransactionId(tx, xid);
   return owned;
@@ -134,7 +337,7 @@ export async function validateNativeRunnerCheckpointOwner(
       ? await unstartedSuccessorOfOwner(tx, owner, task.executionRunId) : [];
     if (!current.resultId || newWork || !task
       || (task.executionRunId && task.executionRunId !== owner.runId && !successor && !preparingSuccessor && !waitingSuccessor && !unstartedSuccessor)) {
-      throw new Error("native_runner_checkpoint_owner_lost");
+      throw nativeRunnerCheckpointError("native_runner_checkpoint_owner_lost");
     }
   }
 }
@@ -227,8 +430,8 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
   let previousWork = new Set<string>();
   let leaseExpiredOrSettled = false;
   return async (checkpoint: DurablePrpCheckpoint): Promise<void> => {
-    if (checkpoint.runId !== owner.runId) throw new Error("native_runner_checkpoint_binding_mismatch");
-    const changed = encryptParts(owner, checkpoint.changedRecords);
+    if (checkpoint.runId !== owner.runId) throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
+    const changed = await encryptParts(owner, checkpoint.changedRecords);
     const hasNewWork = checkpoint.workCommandIds.some(id => !previousWork.has(id));
     if (!leaseExpiredOrSettled && changed.length > 0 && !checkpoint.reset && checkpoint.removedRecords.length === 0
       && !checkpoint.changedRecords.has("header") && !checkpoint.predecessor && owner.runId === owner.authorityRunId) {
@@ -250,10 +453,16 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
       const activeOwner = owner.leaseOwner !== null && locked.leaseOwner === owner.leaseOwner
         && locked.leaseExpiresAt !== null && locked.leaseExpiresAt > new Date(locked.now);
       if (!activeOwner) leaseExpiredOrSettled = true;
+      let notifiedRecovery = false;
+      const notifyRecoveryOnce = async () => {
+        if (notifiedRecovery) return;
+        notifiedRecovery = true;
+        await notifyLiveRunRecovery(tx, { companyId: owner.companyId, runId: owner.runId });
+      };
       const canUsePostLockFastSave = changed.length > 0 && !checkpoint.reset && checkpoint.removedRecords.length === 0
         && !checkpoint.predecessor && owner.runId === owner.authorityRunId;
       if (canUsePostLockFastSave && activeOwner) {
-        await notifyLiveRunRecovery(tx, { companyId: owner.companyId, runId: owner.runId });
+        await notifyRecoveryOnce();
         const payload = JSON.stringify(changed.map(part => ({ part: part.part, material: part.material })));
         const written = await tx.execute<{ written: number }>(sql`
           insert into "native_runner_checkpoints" (company_id, issue_id, run_id, part, material)
@@ -268,11 +477,36 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
         const [header] = await tx.select({ material: nativeRunnerCheckpoints.material }).from(nativeRunnerCheckpoints).where(and(
           eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId),
           eq(nativeRunnerCheckpoints.part, "header"))).limit(1);
-        if (header && readNativeCheckpointRetirement(header.material, owner)) throw new Error("native_runner_checkpoint_retired");
-        throw new Error("native_runner_checkpoint_retired");
+        if (header && readNativeCheckpointRetirement(header.material, owner)) throw nativeRunnerCheckpointError("native_runner_checkpoint_retired");
+        throw nativeRunnerCheckpointError("native_runner_checkpoint_retired");
+      }
+      if (activeOwner && checkpoint.reset && changed.length > 0 && owner.runId === owner.authorityRunId) {
+        await notifyRecoveryOnce();
+        const payload = JSON.stringify(changed.map(part => ({ part: part.part, material: part.material })));
+        const predecessorGuard = checkpoint.predecessor
+          ? sql`and exists (
+              select 1 from heartbeat_runs prior
+              where prior.id = ${checkpoint.predecessor.runId}::uuid
+                and prior.company_id = ${owner.companyId}::uuid
+                and prior.native_issue_id = ${owner.issueId}::uuid
+                and prior.native_session_id = ${checkpoint.predecessor.normalizedSessionId}::uuid
+            )`
+          : sql``;
+        const written = await tx.execute<{ written: number }>(sql`
+          insert into "native_runner_checkpoints" (company_id, issue_id, run_id, part, material)
+          select ${owner.companyId}::uuid, ${owner.issueId}::uuid, ${owner.runId}::uuid,
+            part.value ->> 'part', part.value -> 'material'
+          from jsonb_array_elements(${payload}::jsonb) as part(value)
+          where not exists (
+            select 1 from "native_runner_checkpoints" existing
+            where existing.company_id = ${owner.companyId}::uuid and existing.run_id = ${owner.runId}::uuid
+          )
+          ${predecessorGuard}
+          returning 1 as written`);
+        if (written.length === changed.length) return;
       }
       if (canUsePostLockFastSave && !activeOwner && !hasNewWork && locked.resultId !== null) {
-        await notifyLiveRunRecovery(tx, { companyId: owner.companyId, runId: owner.runId });
+        await notifyRecoveryOnce();
         const payload = JSON.stringify(changed.map(part => ({ part: part.part, material: part.material })));
         const [saved] = await tx.execute<{ admitted: number; written: number }>(sql`
           with admitted as (
@@ -312,8 +546,8 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
           const [header] = await tx.select({ material: nativeRunnerCheckpoints.material }).from(nativeRunnerCheckpoints).where(and(
             eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId),
             eq(nativeRunnerCheckpoints.part, "header"))).limit(1);
-          if (header && readNativeCheckpointRetirement(header.material, owner)) throw new Error("native_runner_checkpoint_retired");
-          throw new Error("native_runner_checkpoint_retired");
+          if (header && readNativeCheckpointRetirement(header.material, owner)) throw nativeRunnerCheckpointError("native_runner_checkpoint_retired");
+          throw nativeRunnerCheckpointError("native_runner_checkpoint_retired");
         }
       }
       await validateNativeRunnerCheckpointOwner(tx, owner, locked, hasNewWork);
@@ -321,16 +555,16 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
         const [header] = await tx.select({ material: nativeRunnerCheckpoints.material }).from(nativeRunnerCheckpoints).where(and(
           eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId),
           eq(nativeRunnerCheckpoints.part, "header"))).for("share").limit(1);
-        if (header && readNativeCheckpointRetirement(header.material, owner)) throw new Error("native_runner_checkpoint_retired");
+        if (header && readNativeCheckpointRetirement(header.material, owner)) throw nativeRunnerCheckpointError("native_runner_checkpoint_retired");
       }
       if (checkpoint.predecessor) {
         const [prior] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
           eq(heartbeatRuns.id, checkpoint.predecessor.runId), eq(heartbeatRuns.companyId, owner.companyId),
           eq(heartbeatRuns.nativeIssueId, owner.issueId),
           eq(heartbeatRuns.nativeSessionId, checkpoint.predecessor.normalizedSessionId)));
-        if (!prior) throw new Error("native_runner_checkpoint_binding_mismatch");
+        if (!prior) throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
       }
-      await notifyLiveRunRecovery(tx, { companyId: owner.companyId, runId: owner.runId });
+      await notifyRecoveryOnce();
       if (checkpoint.reset) await tx.delete(nativeRunnerCheckpoints).where(and(
         eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId)));
       else if (checkpoint.removedRecords.length) await tx.delete(nativeRunnerCheckpoints).where(and(
@@ -379,14 +613,14 @@ export async function registerNativeRunnerCheckpoint(input: {
     eq(nativeRunFinalizations.runId, authorityRunId),
     eq(nativeRunFinalizations.controllerBootId, input.bootId),
     gt(nativeRunFinalizations.leaseExpiresAt, sql`now()`)));
-  if (!owner?.leaseOwner) throw new Error("native_runner_checkpoint_owner_lost");
+  if (!owner?.leaseOwner) throw nativeRunnerCheckpointError("native_runner_checkpoint_owner_lost");
   let writers = authorities.get(input.authority);
   if (!writers) {
     writers = new Map();
     const boundWriters = writers;
     input.authority.setCheckpointPersistence(async snapshot => {
       const writer = boundWriters.get(snapshot.runId);
-      if (!writer) throw new Error("native_runner_checkpoint_owner_lost");
+      if (!writer) throw nativeRunnerCheckpointError("native_runner_checkpoint_owner_lost");
       await writer.write(snapshot);
     });
     authorities.set(input.authority, writers);
@@ -413,8 +647,8 @@ export async function loadNativeRunnerCheckpointHeader(db: Pick<Db, "select">, b
     eq(nativeRunnerCheckpoints.companyId, binding.companyId), eq(nativeRunnerCheckpoints.issueId, binding.issueId),
     eq(nativeRunnerCheckpoints.runId, binding.runId), eq(nativeRunnerCheckpoints.part, "header"))).limit(1);
   if (!row) return null;
-  if (readNativeCheckpointRetirement(row.material, binding)) throw new Error("native_runner_checkpoint_retired");
-  try { return decryptPart(createLocalEncryptedCipher("read"), binding, "header", row.material); }
+  if (readNativeCheckpointRetirement(row.material, binding)) throw nativeRunnerCheckpointError("native_runner_checkpoint_retired");
+  try { return await decryptNativeRunnerCheckpointPart(createLocalEncryptedCipher("read"), binding, "header", row.material); }
   catch { return null; }
 }
 
@@ -424,12 +658,11 @@ export async function loadNativeRunnerCheckpoint(db: Pick<Db, "select">, binding
     eq(nativeRunnerCheckpoints.runId, binding.runId)));
   if (!rows.length) return null;
   const header = rows.find(row => row.part === "header");
-  if (header && readNativeCheckpointRetirement(header.material, binding)) throw new Error("native_runner_checkpoint_retired");
+  if (header && readNativeCheckpointRetirement(header.material, binding)) throw nativeRunnerCheckpointError("native_runner_checkpoint_retired");
   const cipher = createLocalEncryptedCipher("read");
-  const parts = new Map(rows.map(row =>
-    [row.part, decryptPart(cipher, binding, row.part, row.material)] as const));
+  const parts = await decryptNativeRunnerCheckpointParts(cipher, binding, rows);
   const checkpoint = decodeDurablePrpCheckpoint(parts);
-  if (checkpoint.runId !== binding.runId) throw new Error("native_runner_checkpoint_binding_mismatch");
+  if (checkpoint.runId !== binding.runId) throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
   return checkpoint;
 }
 
@@ -440,11 +673,12 @@ export async function loadNativeUnclaimedBootstrapCheckpoint(
     if (binding.runId !== identity.runId) return null;
     const rows = await db.select().from(nativeRunnerCheckpoints).where(and(
       eq(nativeRunnerCheckpoints.companyId, binding.companyId), eq(nativeRunnerCheckpoints.issueId, binding.issueId),
-      eq(nativeRunnerCheckpoints.runId, binding.runId))).limit(5);
-    if (rows.length !== 4 || rows.reduce((bytes, row) => bytes + Buffer.byteLength(JSON.stringify(row.material)), 0)
+      eq(nativeRunnerCheckpoints.runId, binding.runId))).limit(6);
+    const expectedRows = 4 + (rows.some(row => row.part === "run-attach-template") ? 1 : 0);
+    if (rows.length !== expectedRows || rows.reduce((bytes, row) => bytes + Buffer.byteLength(JSON.stringify(row.material)), 0)
       > 2 * NATIVE_CHECKPOINT_INSPECTION_TOTAL_MAX_BYTES) return null;
     const cipher = createLocalEncryptedCipher("read");
-    const records = new Map(rows.map(row => [row.part, decryptPart(cipher, binding, row.part, row.material)] as const));
+    const records = await decryptNativeRunnerCheckpointParts(cipher, binding, rows);
     return inspectUnclaimedBootstrapCheckpoint(records, identity);
   } catch { return null; }
 }
@@ -457,17 +691,18 @@ export async function nativeRunnerNeverAuthenticated(
     if (binding.runId !== identity.runId) return false;
     const rows = await db.select().from(nativeRunnerCheckpoints).where(and(
       eq(nativeRunnerCheckpoints.companyId, binding.companyId), eq(nativeRunnerCheckpoints.issueId, binding.issueId),
-      eq(nativeRunnerCheckpoints.runId, binding.runId))).limit(MAX_BOOTSTRAP_CHECKPOINT_COMMANDS + 3);
-    if (rows.length < 4 || rows.length > MAX_BOOTSTRAP_CHECKPOINT_COMMANDS + 2
+      eq(nativeRunnerCheckpoints.runId, binding.runId))).limit(MAX_BOOTSTRAP_CHECKPOINT_COMMANDS + 4);
+    const extraParts = rows.some(row => row.part === "run-attach-template") ? 1 : 0;
+    if (rows.length < 4 + extraParts || rows.length > MAX_BOOTSTRAP_CHECKPOINT_COMMANDS + 2 + extraParts
       || rows.reduce((bytes, row) => bytes + Buffer.byteLength(JSON.stringify(row.material)), 0)
         > 2 * NATIVE_CHECKPOINT_INSPECTION_TOTAL_MAX_BYTES) return false;
     const cipher = createLocalEncryptedCipher("read");
-    const records = new Map(rows.map(row => [row.part, decryptPart(cipher, binding, row.part, row.material)] as const));
+    const records = await decryptNativeRunnerCheckpointParts(cipher, binding, rows);
     return inspectUnauthenticatedBootstrapCheckpoint(records, identity);
   } catch { return false; }
 }
 
-const BOOTSTRAP_CHECKPOINT_PARTS = new Set(["header", "cursor"]);
+const BOOTSTRAP_CHECKPOINT_PARTS = new Set(["header", "cursor", "run-attach-template"]);
 const MAX_BOOTSTRAP_CHECKPOINT_COMMANDS = 8;
 /** Session-open events are few; a longer journal is never a bootstrap. */
 const MAX_BOOTSTRAP_CHECKPOINT_EVENTS = 16;
@@ -500,6 +735,26 @@ export async function nativeRunnerCheckpointRemoteBootstrapProof(
 export async function nativeRunnerCheckpointRemoteBootstrapEvidence(
   db: Pick<Db, "select">, binding: Binding, normalizedSessionId: string,
 ): Promise<{ proof: NativeRemoteBootstrapProof; runnerInstanceId: string } | null> {
+  const saved = await readBootstrapControllerState(db, binding, normalizedSessionId);
+  if (!saved) return null;
+  if (runnerdStateIsIncompleteBootstrap(saved.state)) return { proof: "bootstrap_incomplete", runnerInstanceId: saved.runnerInstanceId };
+  return runnerdStateHasNoProviderTurn(saved.state)
+    ? { proof: "session_opened_without_turn", runnerInstanceId: saved.runnerInstanceId } : null;
+}
+
+export async function nativeRunnerCheckpointNeverOpened(
+  db: Pick<Db, "select">, binding: Binding, expected: { runnerInstanceId: string; normalizedSessionId: string },
+): Promise<boolean> {
+  const saved = await readBootstrapControllerState(db, binding, expected.normalizedSessionId);
+  const deliveries = saved?.state.commandDeliveryCounts;
+  return saved !== null && (saved.state.commands as unknown[]).length === 2
+    && typeof deliveries === "object" && deliveries !== null && Object.keys(deliveries).length === 0
+    && await nativeRunnerNeverAuthenticated(db, binding, { runId: binding.runId, ...expected });
+}
+
+async function readBootstrapControllerState(
+  db: Pick<Db, "select">, binding: Binding, normalizedSessionId: string,
+): Promise<{ state: Record<string, unknown>; runnerInstanceId: string } | null> {
   try {
     const limit = BOOTSTRAP_CHECKPOINT_PARTS.size + MAX_BOOTSTRAP_CHECKPOINT_COMMANDS + MAX_BOOTSTRAP_CHECKPOINT_EVENTS;
     const parts = await db.select({ part: nativeRunnerCheckpoints.part }).from(nativeRunnerCheckpoints).where(and(
@@ -522,19 +777,21 @@ export async function nativeRunnerCheckpointRemoteBootstrapEvidence(
     };
     const header = read("header");
     const cursor = read("cursor");
+    const attachTemplate = read("run-attach-template");
     if (header?.schema !== "paperclip.runner.controller-checkpoint.v2" || !cursor
       || cursor.commandCount !== commandParts.length) return null;
     const state: Record<string, unknown> = {
       ...(header.state as Record<string, unknown>),
+      ...(attachTemplate !== undefined ? { runAttachTemplate: attachTemplate } : {}),
       ackedSourceSeq: cursor.ackedSourceSeq,
+      replayDeliveries: cursor.replayDeliveries,
       commands: commandParts.map(part => Number(part.slice("command:".length))).sort((a, b) => a - b)
         .map(seq => read(`command:${seq}`)),
       committedEvents: eventParts.map(part => Number(part.slice("event:".length))).sort((a, b) => a - b)
         .map(seq => read(`event:${seq}`)),
     };
     if ((state.identity as { runId?: unknown } | undefined)?.runId !== binding.runId) return null;
-    if (runnerdStateIsIncompleteBootstrap(state)) return { proof: "bootstrap_incomplete", runnerInstanceId };
-    return runnerdStateHasNoProviderTurn(state) ? { proof: "session_opened_without_turn", runnerInstanceId } : null;
+    return { state, runnerInstanceId };
   } catch {
     return null;
   }
@@ -544,7 +801,7 @@ export async function restoreNativeRunnerCheckpoint(db: Db, binding: Binding, ro
   const checkpoint = await loadNativeRunnerCheckpoint(db, binding);
   if (!checkpoint) return null;
   if (normalizedSessionId !== undefined && checkpoint.recoveryEvidence.normalizedSessionId !== normalizedSessionId) {
-    throw new Error("native_runner_checkpoint_binding_mismatch");
+    throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
   }
   checkpoint.restoreSessionDirectory(root);
   return checkpoint;
@@ -598,7 +855,7 @@ export async function listExpiredNativeRunnerAuthorities(db: Db, now: Date, runI
 /** Only a header that decrypted has a repeatable answer: a key or material failure may not recur. */
 function inspectUpgradeHeaderMaterial(binding: Binding, material: Record<string, unknown>) {
   let contents: string;
-  try { contents = decryptPart(createLocalEncryptedCipher("read"), binding, "header", material); }
+  try { contents = decryptHeaderPartSync(createLocalEncryptedCipher("read"), binding, material); }
   catch { return { decrypted: false as const, identity: null }; }
   return { decrypted: true as const, identity: inspectDurablePrpCheckpointHeader(contents) };
 }

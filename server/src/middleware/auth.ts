@@ -496,7 +496,16 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         return;
       }
 
-      const agentRecord = await loadAgentAuthentication(db, claims.sub);
+      const normalizedRunIdHeader = normalizeOptionalString(runIdHeader);
+      const runHeaderMismatch = Boolean(normalizedRunIdHeader && normalizedRunIdHeader !== claims.run_id);
+      const [agentRecord, [identityRun]] = await Promise.all([
+        loadAgentAuthentication(db, claims.sub),
+        runHeaderMismatch ? Promise.resolve([]) : loadAgentRunAuthentication(db, {
+          runId: claims.run_id,
+          companyId: claims.company_id,
+          agentId: claims.sub,
+        }),
+      ]);
 
       if (!agentRecord || agentRecord.companyId !== claims.company_id) {
         next(unauthorized("Agent record is missing or belongs to another company; obtain fresh credentials and retry"));
@@ -516,8 +525,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         return;
       }
 
-      const normalizedRunIdHeader = normalizeOptionalString(runIdHeader);
-      if (normalizedRunIdHeader && normalizedRunIdHeader !== claims.run_id) {
+      if (normalizedRunIdHeader && runHeaderMismatch) {
         await auditAgentJwtRunHeaderMismatch(db, {
           companyId: claims.company_id,
           agentId: claims.sub,
@@ -536,11 +544,6 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         return;
       }
 
-      const [identityRun] = await loadAgentRunAuthentication(db, {
-        runId: claims.run_id,
-        companyId: claims.company_id,
-        agentId: claims.sub,
-      });
       if (agentRunWritesRevoked(identityRun)
         && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
         const conversation = identityRun?.contextSnapshot?.conversationMode === true;
@@ -1087,11 +1090,8 @@ async function repairCloudTenantCompanyName(
  * Claims the tenant company row for this stack.
  *
  * The prefix derives from the company name, exactly as it does for a
- * self-hosted company. Each attempt is a standalone INSERT, so a failed
- * attempt is its own implicit transaction and cannot poison a surrounding
- * one. `onConflictDoNothing` only absorbs the `companies.id` conflict — a
- * prefix that another company already holds still raises `23505`, so the loop
- * moves on to the next suffix.
+ * self-hosted company. Each prefix attempt gets its own transaction so
+ * concurrent requests cannot see a new company before its skills exist.
  */
 async function insertCloudTenantCompany(
   db: Db,
@@ -1100,19 +1100,20 @@ async function insertCloudTenantCompany(
   const base = deriveIssuePrefixBase(input.companyName);
   for (let attempt = 1; attempt <= MAX_ISSUE_PREFIX_ATTEMPTS; attempt += 1) {
     try {
-      await db
-        .insert(companies)
-        .values({
+      await db.transaction(async tx => {
+        const [created] = await tx.insert(companies).values({
           id: input.companyId,
           name: input.companyName,
           description: null,
           status: "active",
           issuePrefix: `${base}${issuePrefixSuffixForAttempt(attempt)}`,
           updatedAt: input.now,
-        })
-        .onConflictDoNothing({
-          target: companies.id,
-        });
+        }).onConflictDoNothing({ target: companies.id }).returning({ id: companies.id });
+        if (created?.id) {
+          const { initializeCompanySkills } = await import("../services/company-skills.js");
+          await initializeCompanySkills(tx, created.id);
+        }
+      });
       return;
     } catch (error) {
       if (!isIssuePrefixConflict(error)) throw error;

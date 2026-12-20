@@ -2,15 +2,13 @@ import "./csp-bootstrap";
 import { VoiceCallProvider } from "./components/voice/VoiceCallProvider";
 import { useAccountIdentity } from "./api/companies-query";
 import * as React from "react";
-import { StrictMode, useEffect } from "react";
+import { lazy, StrictMode, Suspense, useEffect } from "react";
 import * as ReactDOM from "react-dom";
 import { BrowserRouter } from "@/lib/router";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { App } from "./App";
 import { AppErrorBoundary } from "./components/AppErrorBoundary";
 import { SentryGate } from "./components/SentryGate";
-import { ProductAnalyticsGate } from "./components/ProductAnalyticsGate";
-import { ReplayWorkContentVisibility } from "./lib/analytics/replay-work-content";
 import { CompanyProvider, useCompany } from "./context/CompanyContext";
 import { LinkPreviewProvider } from "./context/LinkPreviewContext";
 import { LiveUpdatesProvider } from "./context/LiveUpdatesProvider";
@@ -21,12 +19,13 @@ import { DialogProvider } from "./context/DialogContext";
 import { TaskCancellationProvider } from "./context/TaskCancellationContext";
 import { EditorAutocompleteProvider } from "./context/EditorAutocompleteContext";
 import { applyLiveEventFreeQueryDefaults } from "./lib/live-reconcile";
+import { applyRootShellQueryDefaults } from "./lib/root-shell-query-defaults";
 import { PrimaryAgentProvider } from "./context/PrimaryAgentProvider";
 import { ToastProvider, useToastActions, type ToastInput } from "./context/ToastContext";
 import { ThemeProvider } from "./context/ThemeContext";
 import { DesignSandboxProvider } from "./context/DesignSandboxContext";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { initPluginBridge } from "./plugins/bridge-init";
+import { registerPluginBridgeHost } from "./plugins/bridge-loader";
 import { PluginLauncherProvider } from "./plugins/launchers";
 import { startChunkLoadRecovery } from "./lib/chunk-load-recovery";
 import { startPerfMeasureReaper } from "./lib/perf-measure-reaper";
@@ -39,6 +38,7 @@ import { captureQueryException } from "./lib/sentry";
 import { startPersistedQueryCache } from "./lib/persisted-query-cache";
 import { startBrowserDataOwnerGuard } from "./lib/account-browser-data";
 import { adoptHardLoadChatBootstrap } from "./lib/issue-chat-bootstrap";
+import { preloadRouteChunkForPathname } from "./lib/route-chunk-preload";
 import { hasPendingWrites, subscribePendingWrites } from "./lib/reload-safety";
 import {
   captureLocalOperatorToken,
@@ -49,11 +49,17 @@ import {
 import "@mdxeditor/editor/style.css";
 import "./index.css";
 
+const ReplayWorkContentVisibility = lazy(() =>
+  import("./lib/analytics/replay-work-content").then((module) => ({
+    default: module.ReplayWorkContentVisibility,
+  })),
+);
+
 captureLocalOperatorToken();
 installLocalOperatorFetch();
 installLocalOperatorWebSocket();
 startLocalOperatorReadCookieRefresh();
-initPluginBridge(React, ReactDOM);
+registerPluginBridgeHost(React, ReactDOM);
 
 // React 19.2 emits an unbounded stream of performance.measure() entries for its
 // DevTools performance tracks and never clears them; on a long-lived tab they
@@ -102,6 +108,8 @@ const queryClient = createAppQueryClient(
 );
 // Instance and personal preference reads have no live events; see live-reconcile.ts.
 applyLiveEventFreeQueryDefaults(queryClient);
+// Root-shell reads stay fresh across route transitions while remaining live-reconciled.
+applyRootShellQueryDefaults(queryClient);
 // Outages pause queries and replayable mutations instead of failing them, and
 // live queries refresh once when the server answers again.
 bindConnectivity(queryClient, connectivity);
@@ -113,6 +121,8 @@ startPersistedQueryCache(queryClient, {
 startBrowserDataOwnerGuard(queryClient);
 // Readers that start before the task page mounts share a hard load's bootstrap.
 adoptHardLoadChatBootstrap(queryClient);
+// Begin resolving the hard-loaded route chunk immediately while access checks run.
+preloadRouteChunkForPathname(window.location.pathname);
 window.addEventListener("load", () => {
   startServiceWorkerUpdates({
     canReload: () => connectivity.getSnapshot().status === "online"
@@ -149,11 +159,12 @@ getOrCreatePaperclipReactRoot(window, rootElement).render(
     <AppErrorBoundary>
       <QueryClientProvider client={queryClient}>
         <SentryGate />
-        <ProductAnalyticsGate />
         <ThemeProvider>
           <BrowserRouter>
             <CompanyProvider>
-              <ReplayWorkContentVisibility />
+              <Suspense fallback={null}>
+                <ReplayWorkContentVisibility />
+              </Suspense>
               <EditorAutocompleteProvider>
                 <ToastProvider>
                   <MutationErrorToastBridge />
