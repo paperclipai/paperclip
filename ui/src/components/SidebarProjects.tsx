@@ -242,7 +242,7 @@ export function SidebarProjects() {
     slotTypes: ["projectSidebarItem"],
     entityType: "project",
     companyId: selectedCompanyId,
-    enabled: !!selectedCompanyId,
+    enabled: !!selectedCompanyId && chatChromeReady,
   });
 
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;

@@ -71,6 +71,8 @@ function queryDisplayData(key: readonly unknown[], data: unknown, denied: Readon
 export const SAVED_TASK_CHAT_MAX_COMMENTS = 50;
 /** Saved chat bytes per task; a larger task opens through the bootstrap as before. */
 export const SAVED_TASK_CHAT_MAX_TASK_BYTES = 192 * 1024;
+/** Byte budget for the persisted comments slice within a task's saved chat budget. */
+export const SAVED_TASK_CHAT_MAX_COMMENTS_BYTES = 144 * 1024;
 /** Saved chat bytes per user across companies, newest tasks first. Keeps room for the rest of the cache. */
 export const SAVED_TASK_CHAT_MAX_BYTES = 1024 * 1024;
 
@@ -98,9 +100,23 @@ export function taskChatFirstFrameRef(key: readonly unknown[]): string | null {
 
 function boundedChatData(key: readonly unknown[], data: unknown): unknown {
   const recent = object(data);
-  if (key[1] !== "comments" || !Array.isArray(recent?.comments) || recent.comments.length <= SAVED_TASK_CHAT_MAX_COMMENTS) return data;
-  // The window is chronological; keep its newest comments and say more exist.
-  const comments = recent.comments.slice(-SAVED_TASK_CHAT_MAX_COMMENTS);
+  if (key[1] !== "comments" || !Array.isArray(recent?.comments) || recent.comments.length === 0) return data;
+  // The window is chronological; keep its newest comments within both the
+  // count and byte budgets so verbose conversations still persist their tail
+  // for frame-0 paint instead of being dropped wholesale by the per-task cap.
+  const capped = recent.comments.length > SAVED_TASK_CHAT_MAX_COMMENTS
+    ? recent.comments.slice(-SAVED_TASK_CHAT_MAX_COMMENTS)
+    : recent.comments;
+  let start = capped.length - 1;
+  let usedBytes = JSON.stringify(capped[start]).length;
+  for (let i = capped.length - 2; i >= 0; i -= 1) {
+    const nextBytes = JSON.stringify(capped[i]).length + 1;
+    if (usedBytes + nextBytes > SAVED_TASK_CHAT_MAX_COMMENTS_BYTES) break;
+    usedBytes += nextBytes;
+    start = i;
+  }
+  if (start === 0 && capped.length === recent.comments.length) return data;
+  const comments = capped.slice(start);
   return { ...recent, comments, hasMore: true, oldestCommentId: object(comments[0])?.id ?? null };
 }
 
