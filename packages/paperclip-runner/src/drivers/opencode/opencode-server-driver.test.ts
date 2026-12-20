@@ -5460,8 +5460,78 @@ describe("OpenCodeServerDriver", () => {
       expect(config.snapshot).toBe(false);
       expect(config.autoupdate).toBe(false);
       expect(config.share).toBe("disabled");
+      const childEnv = JSON.parse(
+        await readFile(join(root, sessionDir, "data", "fake-environment.json"), "utf8"),
+      ) as { keys: string[] };
+      expect(childEnv.keys).toEqual(expect.arrayContaining([
+        "OPENCODE_DISABLE_EMBEDDED_WEB_UI",
+        "OPENCODE_DISABLE_LSP_DOWNLOAD",
+        "OPENCODE_DISABLE_AUTOUPDATE",
+        "OPENCODE_DISABLE_PRUNE",
+        "OPENCODE_DISABLE_SHARE",
+        "OPENCODE_DISABLE_TERMINAL_TITLE",
+        "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT",
+        "OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER",
+      ]));
+      for (const disallowed of [
+        "OPENCODE_DISABLE_CLAUDE_CODE",
+        "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS",
+        "OPENCODE_DISABLE_EXTERNAL_SKILLS",
+      ]) {
+        expect(childEnv.keys).not.toContain(disallowed);
+      }
     } finally {
       await session.close({ reason: "test complete" });
     }
   });
+
+  it("discovers assigned skills in the pinned OpenCode release with headless flags enabled", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-real-headless-skills-"));
+    const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-real-headless-ws-"));
+    const skillRoot = join(root, "skill-bundle");
+    const instructionRoot = join(root, "instruction-bundle");
+    roots.push(root, workspace);
+    await mkdir(skillRoot, { recursive: true });
+    await mkdir(instructionRoot, { recursive: true });
+    await writeFile(
+      join(skillRoot, "SKILL.md"),
+      "---\nname: assigned\ndescription: Assigned skill verified under headless flags\n---\nUse this skill.\n",
+      "utf8",
+    );
+    await writeFile(join(instructionRoot, "AGENTS.md"), "# Instructions\n", "utf8");
+    let serverOrigin = "";
+    let authHeader = "";
+    const driver = new OpenCodeServerDriver({
+      model: "openrouter/deepseek/deepseek-v4-flash-0731",
+      runtimeDirectory: root,
+      command: resolvePinnedOpenCodeCommand(),
+      environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "fixture-key" },
+      runtimeContext: runtimeContext(skillRoot, instructionRoot),
+      fetch: async (input, init) => {
+        const url = String(input);
+        if (!serverOrigin && url.endsWith("/global/health")) {
+          serverOrigin = new URL(url).origin;
+          const headers = init?.headers as Record<string, string> | undefined;
+          authHeader = headers?.Authorization ?? "";
+        }
+        return fetch(input, init);
+      },
+    });
+    const session = await driver.openSession({
+      runId: "real-headless-skills",
+      normalizedSessionId: "real-headless-skills-session",
+      workingDirectory: workspace,
+    });
+    try {
+      expect(serverOrigin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+      const response = await fetch(`${serverOrigin}/skill`, {
+        headers: { Authorization: authHeader },
+      });
+      expect(response.ok).toBe(true);
+      const skills = (await response.json()) as Array<{ name?: string }>;
+      expect(skills.some((skill) => skill.name === "assigned")).toBe(true);
+    } finally {
+      await session.close({ reason: "test complete" });
+    }
+  }, 30_000);
 });

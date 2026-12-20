@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { openCodeStartupPerformanceSpans } from "./native-session-executor.js";
+import { partitionProviderPerformanceSpans } from "./native-session-executor.js";
 
-describe("openCodeStartupPerformanceSpans", () => {
-  it("projects only opencode.* startup spans under runner.session.startup", () => {
-    const result = openCodeStartupPerformanceSpans([
+describe("partitionProviderPerformanceSpans", () => {
+  it("routes opencode.* spans only to runner.session.startup and leaves provider.* in runtimeSpans", () => {
+    const result = partitionProviderPerformanceSpans([
       {
         name: "opencode.prepare_state",
         startedAtMs: 1000,
@@ -30,7 +30,7 @@ describe("openCodeStartupPerformanceSpans", () => {
       },
     ]);
 
-    expect(result).toEqual([
+    expect(result.openCodeStartupSpans).toEqual([
       {
         name: "opencode.prepare_state",
         parentName: "runner.session.startup",
@@ -51,6 +51,14 @@ describe("openCodeStartupPerformanceSpans", () => {
         startedAtMs: 1120,
         endedAtMs: 2500,
         outcome: "failed",
+      },
+    ]);
+    expect(result.runtimeSpans).toEqual([
+      {
+        name: "provider.model.stream",
+        startedAtMs: 2500,
+        endedAtMs: 4000,
+        outcome: "ok",
       },
     ]);
   });

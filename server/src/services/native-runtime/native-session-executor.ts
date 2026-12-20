@@ -12890,18 +12890,28 @@ async function executePaperclipNativeSessionWithinScope(
   }
 }
 
-export function openCodeStartupPerformanceSpans(
+export function partitionProviderPerformanceSpans(
   spans: readonly NativeRunHistoricalSpan[],
-): NativeRunHistoricalSpan[] {
-  return spans
-    .filter(span => span.name.startsWith("opencode."))
-    .map(span => ({
-      name: span.name,
-      parentName: "runner.session.startup",
-      startedAtMs: span.startedAtMs,
-      endedAtMs: span.endedAtMs,
-      outcome: span.outcome,
-    }));
+): {
+  runtimeSpans: NativeRunHistoricalSpan[];
+  openCodeStartupSpans: NativeRunHistoricalSpan[];
+} {
+  const runtimeSpans: NativeRunHistoricalSpan[] = [];
+  const openCodeStartupSpans: NativeRunHistoricalSpan[] = [];
+  for (const span of spans) {
+    if (span.name.startsWith("opencode.")) {
+      openCodeStartupSpans.push({
+        name: span.name,
+        parentName: "runner.session.startup",
+        startedAtMs: span.startedAtMs,
+        endedAtMs: span.endedAtMs,
+        outcome: span.outcome,
+      });
+    } else {
+      runtimeSpans.push(span);
+    }
+  }
+  return { runtimeSpans, openCodeStartupSpans };
 }
 
 const ACPX_BOOTSTRAP_TIMING_SPAN_NAMES = new Set([
@@ -14221,9 +14231,10 @@ async function executePaperclipNativeSessionAttempt(
         }
         if (event.eventType === "harness.diagnostic") {
           const observedAtMs = Date.now();
-          const providerPerformanceSpans = parseProviderPerformanceSpans(event.payload, observedAtMs);
-          await recordNativeProviderPerformanceSpans(trace, providerPerformanceSpans);
-          const openCodeStartupSpans = openCodeStartupPerformanceSpans(providerPerformanceSpans);
+          const { runtimeSpans, openCodeStartupSpans } = partitionProviderPerformanceSpans(
+            parseProviderPerformanceSpans(event.payload, observedAtMs),
+          );
+          await recordNativeProviderPerformanceSpans(trace, runtimeSpans);
           if (openCodeStartupSpans.length > 0) {
             trace.defer(async () => {
               await Promise.all(openCodeStartupSpans.map(span => trace.record(span, { deferRunLog: true })));
