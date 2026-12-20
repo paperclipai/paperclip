@@ -12890,6 +12890,20 @@ async function executePaperclipNativeSessionWithinScope(
   }
 }
 
+export function openCodeStartupPerformanceSpans(
+  spans: readonly NativeRunHistoricalSpan[],
+): NativeRunHistoricalSpan[] {
+  return spans
+    .filter(span => span.name.startsWith("opencode."))
+    .map(span => ({
+      name: span.name,
+      parentName: "runner.session.startup",
+      startedAtMs: span.startedAtMs,
+      endedAtMs: span.endedAtMs,
+      outcome: span.outcome,
+    }));
+}
+
 const ACPX_BOOTSTRAP_TIMING_SPAN_NAMES = new Set([
   "acpx.verify_installation",
   "acpx.sandbox",
@@ -14207,7 +14221,14 @@ async function executePaperclipNativeSessionAttempt(
         }
         if (event.eventType === "harness.diagnostic") {
           const observedAtMs = Date.now();
-          await recordNativeProviderPerformanceSpans(trace, parseProviderPerformanceSpans(event.payload, observedAtMs));
+          const providerPerformanceSpans = parseProviderPerformanceSpans(event.payload, observedAtMs);
+          await recordNativeProviderPerformanceSpans(trace, providerPerformanceSpans);
+          const openCodeStartupSpans = openCodeStartupPerformanceSpans(providerPerformanceSpans);
+          if (openCodeStartupSpans.length > 0) {
+            trace.defer(async () => {
+              await Promise.all(openCodeStartupSpans.map(span => trace.record(span, { deferRunLog: true })));
+            });
+          }
           const acpxBootstrapSpans = parseAcpxBootstrapTimingSpans(event.payload, nativeSessionExecuteStartedAtMs, observedAtMs);
           if (acpxBootstrapSpans.length > 0) {
             trace.defer(async () => {

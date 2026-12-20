@@ -5433,4 +5433,35 @@ describe("OpenCodeServerDriver", () => {
       expect(remaining).toEqual([]);
     }
   });
+
+  it("disables unused headless subsystems in opencode.json and environment while keeping skills enabled", async () => {
+    await chmod(fixture, 0o755);
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-headless-flags-"));
+    const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-headless-flags-ws-"));
+    roots.push(root, workspace);
+    const driver = new OpenCodeServerDriver({
+      model: "opencode/big-pickle",
+      runtimeDirectory: root,
+      command: fixture,
+      environment: { PATH: process.env.PATH },
+    });
+    const session = await driver.openSession({
+      runId: "headless-flags",
+      normalizedSessionId: "headless-flags-session",
+      workingDirectory: workspace,
+    });
+    try {
+      const sessionDirs = await readdir(root);
+      const sessionDir = sessionDirs[0]!;
+      const config = JSON.parse(
+        await readFile(join(root, sessionDir, "config", "opencode", "opencode.json"), "utf8"),
+      ) as Record<string, unknown>;
+      expect(config.lsp).toBe(false);
+      expect(config.snapshot).toBe(false);
+      expect(config.autoupdate).toBe(false);
+      expect(config.share).toBe("disabled");
+    } finally {
+      await session.close({ reason: "test complete" });
+    }
+  });
 });
