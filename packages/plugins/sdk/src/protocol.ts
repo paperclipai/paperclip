@@ -516,6 +516,7 @@ export interface ListConnectorToolsResult {
  * Delivered when a requested plugin or integration becomes available.
  */
 export interface PluginAvailabilityNotice {
+  companyId: string;
   issueId: string;
   pluginName: string;
   email: string;

@@ -1317,6 +1317,7 @@ describe("plugin availability notification RPC", () => {
     const input = new PassThrough(), output = new PassThrough();
     const reader = createInterface({ input: output });
     const notice = {
+      companyId: "company-123",
       issueId: "issue-123",
       pluginName: "Linear",
       email: "user@example.test",
@@ -1416,6 +1417,7 @@ describe("plugin availability notification RPC", () => {
         "notifyPluginAvailability",
       );
       const response = (await call("notifyPluginAvailability", {
+        companyId: "company-123",
         issueId: "issue-123",
         pluginName: "Linear",
         email: "user@example.test",

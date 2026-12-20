@@ -165,7 +165,7 @@ describe("plugin availability delivery", () => {
       expect(wm.callSpy).toHaveBeenCalledWith(
         "plugin-account-id",
         "notifyPluginAvailability",
-        sampleNotice,
+        { ...sampleNotice, companyId: "company-1" },
         20_000,
       );
       // Handover guard: fallback is skipped when plugin handles delivery.
@@ -371,7 +371,7 @@ describe("plugin availability delivery", () => {
       expect(wm.callSpy).toHaveBeenCalledWith(
         "late-notifier-id",
         "notifyPluginAvailability",
-        sampleNotice,
+        { ...sampleNotice, companyId: "company-1" },
         20_000,
       );
       await worker!.stop();

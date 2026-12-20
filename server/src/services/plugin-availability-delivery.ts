@@ -108,33 +108,32 @@ export function registerPluginAvailabilityDelivery(
       if (!companies.length) return;
 
       const notifier = await findAvailabilityNotifierPlugin(db, workerManager);
-      let send: (notice: PluginNotice) => Promise<void>;
-      if (notifier && workerManager) {
-        send = async (notice) => {
-          if (signal.aborted) {
-            throw new Error("Plugin availability delivery aborted");
-          }
-          const result = await workerManager.call(
-            notifier.id,
-            "notifyPluginAvailability",
-            notice,
-            notifyTimeoutMs,
-          );
-          if (!result || result.accepted !== true) {
-            throw new Error(
-              `Plugin "${notifier.pluginKey}" did not accept availability notification`,
-            );
-          }
-        };
-      } else if (fallbackSend) {
-        send = (notice) => fallbackSend(notice, signal);
-      } else {
+      if (!notifier && !fallbackSend) {
         return;
       }
 
       let failed = false;
       for (const company of companies) {
         if (signal.aborted || !canRun()) break;
+        const send: (notice: PluginNotice) => Promise<void> =
+          notifier && workerManager
+            ? async (notice) => {
+                if (signal.aborted) {
+                  throw new Error("Plugin availability delivery aborted");
+                }
+                const result = await workerManager.call(
+                  notifier.id,
+                  "notifyPluginAvailability",
+                  { ...notice, companyId: company.id },
+                  notifyTimeoutMs,
+                );
+                if (!result || result.accepted !== true) {
+                  throw new Error(
+                    `Plugin "${notifier.pluginKey}" did not accept availability notification`,
+                  );
+                }
+              }
+            : (notice) => fallbackSend!(notice, signal);
         try {
           await deliverAvailablePluginNotifications(db, company.id, send, {
             pluginWorkerManager: workerManager,
