@@ -184,6 +184,7 @@ describe("SlackSetup chatSetupMethod plugin slot", () => {
     mockUsePluginSlots.mockReturnValue({
       slots: [],
       isLoading: true,
+      hasDiscoveryFailure: false,
       errorMessage: null,
       error: null,
       retry: vi.fn(),
@@ -193,6 +194,22 @@ describe("SlackSetup chatSetupMethod plugin slot", () => {
 
     expect(container.querySelector('[data-testid="legacy-managed-slack-setup"]')).toBeNull();
     expect(container.textContent).toContain("Loading Slack");
+  });
+
+  it("falls back to legacy ManagedSlackSetup when discovery fails transiently (e.g. exhausted 429)", async () => {
+    mockUsePluginSlots.mockReturnValue({
+      slots: [],
+      isLoading: true,
+      hasDiscoveryFailure: true,
+      errorMessage: null,
+      error: null,
+      retry: vi.fn(),
+    });
+
+    await renderSlackSetup(makeEndpoint("managed"));
+
+    expect(container.querySelector('[data-testid="legacy-managed-slack-setup"]')).toBeTruthy();
+    expect(container.textContent).not.toContain("Loading Slack");
   });
 
   it("renders OwnSlackAppSetup without querying managed plugin slots for non-managed setup", async () => {

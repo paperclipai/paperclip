@@ -21,7 +21,7 @@ export function SlackSetup(
     queryFn: () => chatEndpointsApi.slackSetupOptions(props.endpoint.companyId),
     enabled: !isManaged,
   });
-  const { slots, isLoading, errorMessage } = usePluginSlots({
+  const { slots, isLoading, hasDiscoveryFailure, errorMessage } = usePluginSlots({
     slotTypes: ["chatSetupMethod"],
     companyId: props.endpoint.companyId,
     enabled: isManaged,
@@ -49,12 +49,12 @@ export function SlackSetup(
     id: props.endpoint.assignedAgentId,
     name: props.endpoint.assignedAgentName,
   };
-  if (isLoading && !errorMessage) {
+  if (isLoading && !errorMessage && !hasDiscoveryFailure) {
     return <SlackConnectingCard agent={resolvedAgent} label="Loading Slack" />;
   }
 
   const legacyFallback = <ManagedSlackSetup {...props} />;
-  if (errorMessage || slots.length !== 1) {
+  if (errorMessage || hasDiscoveryFailure || slots.length !== 1) {
     return legacyFallback;
   }
 
