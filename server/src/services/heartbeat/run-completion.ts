@@ -684,6 +684,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           expectedRunId: finalizedRun.id,
         });
       } else {
+        const rejectedBeforeDelivery = adapterResult.errorCode === "provider_input_too_large"
+          && adapterResult.executionRecovery?.kind === "bootstrap";
+        if (rejectedBeforeDelivery) return;
         await upsertTaskSession({
           companyId: agent.companyId,
           agentId: agent.id,

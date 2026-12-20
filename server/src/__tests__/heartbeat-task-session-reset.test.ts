@@ -5,10 +5,16 @@ import {
   agents,
   agentRuntimeState,
   agentTaskSessions,
+  authUsers,
   companies,
+  companyMemberships,
   createDb,
+  issueComments,
   issues,
 } from "@paperclipai/db";
+import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
+import { getServerAdapter, registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
+import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -32,6 +38,75 @@ describePostgres("task-scoped runtime session reset", () => {
   afterAll(async () => {
     await database?.cleanup();
   });
+
+  it("delivers an oversized turn's unread request when the same session resumes", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const userId = randomUUID();
+    const issueId = randomUUID();
+    const sessionId = randomUUID();
+    const issuePrefix = `R${companyId.slice(0, 8).toUpperCase()}`;
+    await db.insert(authUsers).values({
+      id: userId, name: "Reviewer", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date(),
+    });
+    await db.insert(companies).values({ id: companyId, name: "Review", issuePrefix, defaultResponsibleUserId: userId });
+    await db.insert(companyMemberships).values({
+      companyId, principalType: "user", principalId: userId, membershipRole: "member", status: "active",
+    });
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "Reviewer", status: "idle", adapterType: "codex_local",
+      runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } },
+    });
+    await db.insert(issues).values({
+      id: issueId, companyId, title: "Review", assigneeAgentId: agentId, responsibleUserId: userId,
+      issueNumber: 1, identifier: `${issuePrefix}-1`,
+    });
+
+    const heartbeat = heartbeatService(db);
+    const turns: Array<{ resumed: boolean; prompt: string }> = [];
+    registerServerAdapter({
+      ...getServerAdapter("codex_local"),
+      execute: async ({ context, runtime }) => {
+        const resumed = runtime.sessionId === sessionId || runtime.sessionParams?.sessionId === sessionId;
+        const prompt = renderPaperclipWakePrompt(context.paperclipWake, { resumedSession: resumed });
+        turns.push({ resumed, prompt });
+        if (turns.length === 2) {
+          return {
+            exitCode: 1, signal: null, timedOut: false, errorCode: "provider_input_too_large",
+            errorFamily: "configuration", errorMessage: "Codex input is too large",
+            executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+            resultJson: { phase: "prepare_turn", errorFamily: "configuration" },
+          };
+        }
+        await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, issueId));
+        return { exitCode: 0, signal: null, timedOut: false, sessionId };
+      },
+    });
+
+    async function comment(body: string) {
+      await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, issueId));
+      const commentId = randomUUID();
+      await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorType: "user", authorUserId: userId, body });
+      const run = await heartbeat.wakeup(agentId, {
+        source: "assignment", triggerDetail: "system", reason: "issue_commented",
+        contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented", commentId, wakeCommentId: commentId },
+      });
+      await drainHeartbeatRunsToQuiescence(db, heartbeat);
+      return heartbeat.getRun(run!.id);
+    }
+
+    try {
+      expect(await comment("Initial review request")).toMatchObject({ status: "succeeded" });
+      expect(await comment("Check the new validation")).toMatchObject({ status: "failed", errorCode: "provider_input_too_large" });
+      expect(await comment("Check the latest commit")).toMatchObject({ status: "succeeded" });
+      expect(turns.map(turn => turn.resumed)).toEqual([false, true, true]);
+      expect(turns[2]!.prompt).toContain("Check the new validation");
+      expect(turns[2]!.prompt).toContain("Check the latest commit");
+      expect(turns[2]!.prompt).not.toContain("Initial review request");
+    } finally {
+      unregisterServerAdapter("codex_local");
+    }
+  }, 60_000);
 
   async function fixture() {
     const companyId = randomUUID();
