@@ -79,6 +79,8 @@ import type {
   PluginExecutionWorkspaceMetadata,
   PluginWorkspace,
   PluginProjectSnapshot,
+  PluginProjectRoutingIdentity,
+  PluginAgentRoutingIdentity,
   ToolRunContext,
   ToolResult,
   PluginLocalFolderListing,
@@ -1908,6 +1910,10 @@ export interface WorkerToHostMethods {
     params: { projectId: string; companyId: string },
     result: Project | null,
   ];
+  "projects.getRoutingIdentity": [
+    params: { projectId: string; companyId: string },
+    result: PluginProjectRoutingIdentity | null,
+  ];
   "projects.listWorkspaces": [
     params: { projectId: string; companyId: string },
     result: PluginWorkspace[],
@@ -2263,6 +2269,10 @@ export interface WorkerToHostMethods {
   "agents.get": [
     params: { agentId: string; companyId: string },
     result: Agent | null,
+  ];
+  "agents.getRoutingIdentity": [
+    params: { agentId: string; companyId: string },
+    result: PluginAgentRoutingIdentity | null,
   ];
 
   // Agents (write)
