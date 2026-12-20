@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   agentInstructionWorkingCopies,
@@ -162,7 +162,6 @@ describe.skipIf(!support.supported)("warm agent directory handoff shared-lock se
 
     await handoffPaused;
 
-    const events: string[] = [];
     let writerEntered = false;
     const store = agentFileStore(db);
     const writerPromise = store.locked(
@@ -172,28 +171,39 @@ describe.skipIf(!support.supported)("warm agent directory handoff shared-lock se
       true,
       async () => {
         writerEntered = true;
-        events.push("writer");
         return "written";
       },
     );
 
-    // Give PostgreSQL ample time to acquire FOR UPDATE if the handoff did NOT hold FOR SHARE.
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    // Deterministically wait until PostgreSQL reports the canonical writer blocked
+    // on the `agents` tuple/transaction lock held FOR SHARE by the warm handoff.
+    const deadline = Date.now() + 5_000;
+    let writerBlockedInPg = false;
+    while (Date.now() < deadline) {
+      const [row] = await db.execute<{ waiting: number }>(sql`
+        select count(*)::int as waiting
+        from pg_locks
+        where not granted
+          and (relation = 'agents'::regclass or locktype = 'transactionid')
+      `);
+      if (Number(row?.waiting ?? 0) > 0) {
+        writerBlockedInPg = true;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(writerBlockedInPg).toBe(true);
     expect(writerEntered).toBe(false);
 
     releaseHandoff();
     const [successor, writerResult] = await Promise.all([
-      handoffPromise.then((result) => {
-        events.push("handoff");
-        return result;
-      }),
+      handoffPromise,
       writerPromise,
     ]);
 
     expect(successor?.state).toBe("prepared");
     expect(writerResult).toBe("written");
     expect(writerEntered).toBe(true);
-    expect(events[0]).toBe("handoff");
 
     const rows = await db
       .select()
