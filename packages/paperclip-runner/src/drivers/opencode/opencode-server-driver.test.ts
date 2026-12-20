@@ -3541,7 +3541,7 @@ describe("OpenCodeServerDriver", () => {
     await session.close({ reason: "test" });
   });
 
-  it("tells a provider that a turn's accepted done result is final when it reports again", async () => {
+  it.each([1, 2])("keeps the accepted done result final after recovery in turn %i", async (turnNumber) => {
     await chmod(fixture, 0o755);
     const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-finish-finish-"));
     const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-workspace-"));
@@ -3571,13 +3571,20 @@ describe("OpenCodeServerDriver", () => {
       expect(rejected.result.content[0].text).toContain("Do not call paperclip_finish or paperclip_block again in this turn");
       expect(rejected.result.content[0].text).toContain("end the turn");
     }
+    let activeTurnId = results[0].turnId!;
+    if (turnNumber === 2) {
+      const later = await session.startTurn({ message: { role: "user", text: "finish" } });
+      await collectTurnEvents(session.events());
+      activeTurnId = later.turnId;
+      expect(completionFeedback).toHaveBeenCalledTimes(2);
+    }
     const snapshot = await session.snapshot();
     await session.close({ reason: "simulate reconnect" });
 
     expect(JSON.stringify(snapshot)).not.toContain("Accepted. Await review.");
     // Recreate the interval after acceptance but before the terminal event.
     const recovery = await driver.recoverSession({
-      ...snapshot, activeTurnId: snapshot.semanticResult!.turnId, terminalTurns: [],
+      ...snapshot, activeTurnId, terminalTurns: snapshot.terminalTurns?.filter(turn => turn.turnId !== activeTurnId),
     });
     const restored = recovery.session!;
     try {
@@ -3594,7 +3601,7 @@ describe("OpenCodeServerDriver", () => {
       expect(await response.json()).toMatchObject({
         result: { isError: true, content: [{ text: PRP_RESULT_ALREADY_ACCEPTED_MESSAGE }] },
       });
-      expect(completionFeedback).toHaveBeenCalledTimes(1);
+      expect(completionFeedback).toHaveBeenCalledTimes(turnNumber);
     } finally {
       await restored.close({ reason: "test" });
     }

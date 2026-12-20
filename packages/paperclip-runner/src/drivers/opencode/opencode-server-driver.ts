@@ -1489,12 +1489,14 @@ class OpenCodeHarnessSession implements HarnessSession {
           throw new Error("Completion feedback omitted its response text");
         if (this.#resultFingerprint && this.#resultFingerprint !== fingerprint)
           throw new Error(prpSemanticResultConflictMessage(this.#result));
-        this.#acceptedReceipt = { turnId, feedback };
+        if (receipt?.turnId !== turnId) {
+          this.#resultCallId = call.callId;
+          this.#resultTurnId = turnId;
+          this.#acceptedReceipt = { turnId, feedback };
+        }
         if (!this.#resultFingerprint) {
           this.#result = structuredClone(validation.result);
           this.#resultFingerprint = fingerprint;
-          this.#resultCallId = call.callId;
-          this.#resultTurnId = turnId;
           this.#semanticResultTextBoundary = this.#completedTextParts.length;
           this.#emit("run.result.proposed", validation.result, {
             turnId,
