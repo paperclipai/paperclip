@@ -1857,8 +1857,6 @@ test("cancellation reaps a config process and its descendant that ignore SIGTERM
 });
 
 test("release verification workflows mint read-only GitHub App tokens on canonical master with github.token fallback", () => {
-  // Accept both reviewed SHA pins so the Dependabot v3.4.0 bump and master both pass policy.
-  // Drop the v3.3.0 entry once every workflow has moved to v3.4.0.
   const pinnedActions = [
     "uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0",
     "uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0",
