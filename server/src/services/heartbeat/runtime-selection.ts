@@ -712,7 +712,22 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           )
         : Promise.resolve(undefined),
     ]);
-    const loadFreshInteractions = () => (
+    const resumeStatePromise = loadResumeState();
+    const readOnlyInputsPromise = persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshReadOnlyInputs();
+    resumeStatePromise.catch(() => {});
+    readOnlyInputsPromise.catch(() => {});
+    let preparedInstructions: Pick<HeartbeatRuntimeSelectionInput["config"], "runtimeConfig" | "instructionCopy">;
+    try {
+      preparedInstructions = input.config.preparedInstructionsPromise
+        ? await input.config.preparedInstructionsPromise
+        : { runtimeConfig, instructionCopy };
+    } catch (error) {
+      await Promise.allSettled([resumeStatePromise, readOnlyInputsPromise]);
+      throw error;
+    }
+    const preparedRuntimeConfig = preparedInstructions.runtimeConfig;
+    const preparedInstructionCopy = preparedInstructions.instructionCopy;
+    const loadFreshPostInstructionInputs = () => Promise.allSettled([
       context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY]
         ? measureRunPhase("runtime_selection.interactions", () => materializeExternalChatQuestionResponseInput({
             db,
@@ -742,44 +757,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               : interactionId
                 ? [interactionId]
                 : [],
-          }))
-    );
-    const loadFreshAntigravitySwarm = () => (
-      agent.adapterType === "paperclip_runner"
-        ? measureRunPhase("runtime_selection.antigravity_swarm", () =>
-            resolveAntigravitySwarmRun(db, {
-              companyId: agent.companyId, issueId: issueRef.id, runId: run.id, retryOfRunId: run.retryOfRunId, agent,
-              context, remote: executionTarget?.kind === "remote", planning: executionMode === "plan", workMode: issueRef.workMode ?? null,
-            }),
-          )
-        : Promise.resolve(false as const)
-    );
-    const resumeStatePromise = loadResumeState();
-    const readOnlyInputsPromise = persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshReadOnlyInputs();
-    const interactionsPromise = persistedNativeExecutionInput ? Promise.resolve(undefined) : loadFreshInteractions();
-    const antigravitySwarmPromise = persistedNativeExecutionInput ? Promise.resolve(false as const) : loadFreshAntigravitySwarm();
-    resumeStatePromise.catch(() => {});
-    readOnlyInputsPromise.catch(() => {});
-    interactionsPromise.catch(() => {});
-    antigravitySwarmPromise.catch(() => {});
-    let preparedInstructions: Pick<HeartbeatRuntimeSelectionInput["config"], "runtimeConfig" | "instructionCopy">;
-    try {
-      preparedInstructions = input.config.preparedInstructionsPromise
-        ? await input.config.preparedInstructionsPromise
-        : { runtimeConfig, instructionCopy };
-    } catch (error) {
-      await Promise.allSettled([
-        resumeStatePromise,
-        readOnlyInputsPromise,
-        interactionsPromise,
-        antigravitySwarmPromise,
-      ]);
-      throw error;
-    }
-    const preparedRuntimeConfig = preparedInstructions.runtimeConfig;
-    const preparedInstructionCopy = preparedInstructions.instructionCopy;
-    const loadFreshPostInstructionInputs = () => Promise.allSettled([
-      interactionsPromise,
+          })),
       measureRunPhase("runtime_selection.runtime_context", () => buildNativeRuntimeContext({
         appTools: nativeReview || issueRef.workMode === "skill_test" ||
           ["grok_bot_mcp", "muse_external"].includes(nativeRuntimeResolution.profile.backend) ? "disabled" : "live",
@@ -790,7 +768,14 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         runtimeSkillEntries,
         instructionWorkingCopy: preparedInstructionCopy ? { rootPath: preparedInstructionCopy.executionRoot, entryPath: preparedInstructionCopy.entryFile, ...(isAgentDirectoryCopy(preparedInstructionCopy) ? { kind: "agent_files" as const } : {}) } : undefined,
       })),
-      antigravitySwarmPromise,
+      agent.adapterType === "paperclip_runner"
+        ? measureRunPhase("runtime_selection.antigravity_swarm", () =>
+            resolveAntigravitySwarmRun(db, {
+              companyId: agent.companyId, issueId: issueRef.id, runId: run.id, retryOfRunId: run.retryOfRunId, agent,
+              context, remote: executionTarget?.kind === "remote", planning: executionMode === "plan", workMode: issueRef.workMode ?? null,
+            }),
+          )
+        : Promise.resolve(false as const),
     ]);
     const [resumeStateResult, readOnlyInputsResult, completionContractResult, postInstructionInputsResult] = await Promise.allSettled([
       resumeStatePromise,

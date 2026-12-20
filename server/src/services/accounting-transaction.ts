@@ -29,17 +29,51 @@ export async function withAccountingTransaction<T>(db: Db, companyId: string, wo
  * snapshot. Multi-aggregate readers keep the default consistent snapshot. */
 export async function withOperationAccountingTransaction<T>(db: Db, companyId: string,
   work: (tx: Db, publications: ActivityPublication[]) => Promise<T>,
-  options: { isolationLevel?: "read committed"; skipCompanyCheck?: boolean } = {}): Promise<T> {
+  options: { isolationLevel?: "read committed" } = {}): Promise<T> {
+  return withAccountingTransactionRetry(db, companyId, async (tx, publications) => {
+    const [company] = await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId));
+    if (!company) throw notFound("Company not found");
+    return work(tx, publications);
+  }, options);
+}
+
+/** Like `withOperationAccountingTransaction`, but lets callers pipeline their
+ * own `companies` lock query alongside sibling row locks in a single round trip
+ * while still enforcing the company existence/tenant check in the shared helper
+ * before `work` runs. */
+export async function withPipelinedCompanyLockAccountingTransaction<
+  T,
+  TLocks extends { company: { id: string } | null | undefined },
+>(
+  db: Db,
+  companyId: string,
+  acquireLocks: (tx: Db) => Promise<TLocks>,
+  work: (
+    tx: Db,
+    locks: Omit<TLocks, "company"> & { company: NonNullable<TLocks["company"]> },
+    publications: ActivityPublication[],
+  ) => Promise<T>,
+  options: { isolationLevel?: "read committed" } = {},
+): Promise<T> {
+  return withAccountingTransactionRetry(db, companyId, async (tx, publications) => {
+    const locks = await acquireLocks(tx);
+    if (!locks.company || locks.company.id !== companyId) throw notFound("Company not found");
+    return work(tx, locks as Omit<TLocks, "company"> & { company: NonNullable<TLocks["company"]> }, publications);
+  }, options);
+}
+
+async function withAccountingTransactionRetry<T>(
+  db: Db,
+  companyId: string,
+  runInTx: (tx: Db, publications: ActivityPublication[]) => Promise<T>,
+  options: { isolationLevel?: "read committed" } = {},
+): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     const publications: ActivityPublication[] = [];
     try {
       const result = await withBudgetSpan("budget.accounting.transaction", () => db.transaction(async transaction => {
         const tx = transaction as unknown as Db;
-        if (!options.skipCompanyCheck) {
-          const [company] = await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId));
-          if (!company) throw notFound("Company not found");
-        }
-        return work(tx, publications);
+        return runInTx(tx, publications);
       }, { isolationLevel: options.isolationLevel ?? "repeatable read" }));
       publishAccountingActivities(companyId, publications);
       return result;
