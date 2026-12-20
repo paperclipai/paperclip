@@ -20,6 +20,7 @@ import { queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { PersistedExecutionWaitRefusal, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
+import { sharedRetryWorkspaceWriter } from "../fresh-workspace-continuation.js";
 import { assignmentWakePayloadSql, isAssignmentWakePayload, notifyDeferredExecutionWork } from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
@@ -4452,6 +4453,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 if (!origin || origin.commentId !== retry.boardMessageOrigin.commentId ||
                     origin.identityContextId !== retry.boardMessageOrigin.identityContextId)
                   return declineRetry("retry_source_changed", "The saved message this Retry continues has changed.");
+              }
+              if (await sharedRetryWorkspaceWriter(tx as unknown as Db, { companyId: agent.companyId, issueId,
+                sourceRunId: retry.sourceRunId, successorRunId: pending.id })) {
+                await writeDeferredExecutionWait(tx as unknown as Db, { companyId: agent.companyId, requestId: pending.id },
+                  { reason: "shared_workspace_busy",
+                    message: "Retry is waiting until other work in the shared project folder finishes. Your Retry is saved." },
+                  { replace: true, publications: issueActivityPublications });
+                return { kind: "deferred" as const };
               }
             }
             if (opts.queuedCommentRequestId) {

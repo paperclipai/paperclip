@@ -22,7 +22,12 @@ repeating the failed step. A Retry never silently drops the agent's work:
   Uncommitted files, Git history and the task branch stay in place. Reuse
   requires the same one local directory the failed run used, still bound to and
   owned by this task, and not under remote storage authority. Shared project
-  workspace reuse applies only while isolated workspaces stay disabled.
+  workspace reuse applies only while isolated workspaces stay disabled. There
+  the binding may name another task's row for the project directory; the
+  failed run must have used that same directory, and the binding is kept.
+  While another run or workspace operation holds that shared folder, the
+  Retry waits (`shared_workspace_busy`) and starts by itself once the folder
+  is free, instead of starting in a fresh isolated checkout.
   The prior executor must be stopped, its leases released, and the recovery
   generation settled. No other lease, failed cleanup or running workspace
   operation may hold the directory. A restart orphan does not count: an

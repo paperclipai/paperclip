@@ -13,7 +13,7 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../__tests__/helpers/external-test-database.js";
 import { admitExplicitNativeContinuation } from "./explicit-native-continuation.js";
-import { readFreshWorkspaceReadiness, verifyRetryWorkspace } from "./fresh-workspace-continuation.js";
+import { readFreshWorkspaceReadiness, sharedRetryWorkspaceWriter, verifyRetryWorkspace } from "./fresh-workspace-continuation.js";
 import { describeRetainedPriorWorkspace, parsePorcelainZ } from "./fresh-workspace-seed.js";
 import { recordNativeLocalProcessStop } from "./native-local-process-stop.js";
 import { createSystemRecovery, failSystemRecovery, readSystemRecovery, SystemRecoveryFailure } from "./system-recovery-state.js";
@@ -198,6 +198,53 @@ describe.skipIf(!support.supported)("Retry workspace continuity after exhausted 
       .where(eq(executionWorkspaces.id, f.workspace.id));
     const { readiness } = await retry(f);
     expect(readiness).toMatchObject({ mode: "reuse_issue_workspace", cwd: sharedPrimary, workspaceId: f.workspace.id });
+  }, 30_000);
+
+  it.each([
+    { label: "the bound directory", sameDirectory: true, mode: "reuse_issue_workspace" },
+    { label: "another directory", sameDirectory: false, mode: "fresh_isolated_workspace" },
+  ] as const)("on Retry with isolated workspaces off, a source that ran in $label through its own shared row gets $mode",
+    async ({ sameDirectory, mode }) => {
+      const f = await seed("exhausted_generation");
+      const sharedPrimary = join(root, `${f.issueId}-shared`);
+      await cp(f.primary, sharedPrimary, { recursive: true });
+      const otherIssueId = randomUUID();
+      await db.insert(issues).values({ id: otherIssueId, companyId: f.companyId, projectId: f.workspace.projectId!,
+        title: "Earlier task in the same project" });
+      // The task inherited an earlier task's shared row; its run recorded its own row for the directory.
+      await db.update(executionWorkspaces).set({ mode: "shared_workspace", strategyType: "project_primary",
+        sourceIssueId: otherIssueId, cwd: sharedPrimary, providerType: "local_fs", providerRef: sharedPrimary })
+        .where(eq(executionWorkspaces.id, f.workspace.id));
+      const sourceCwd = sameDirectory ? sharedPrimary : f.primary;
+      const [sourceRow] = await db.insert(executionWorkspaces).values({ companyId: f.companyId,
+        projectId: f.workspace.projectId, sourceIssueId: f.issueId, mode: "shared_workspace", strategyType: "project_primary",
+        name: "Shared project files", status: "active", cwd: sourceCwd, providerType: "local_fs", providerRef: sourceCwd })
+        .returning();
+      await db.update(environmentLeases).set({ executionWorkspaceId: sourceRow.id })
+        .where(eq(environmentLeases.heartbeatRunId, f.source.id));
+      const { readiness } = await retry(f);
+      expect(readiness).toMatchObject(mode === "reuse_issue_workspace"
+        ? { mode, cwd: sharedPrimary, workspaceId: f.workspace.id } : { mode, sourceRunId: f.source.id });
+      const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(task.executionWorkspaceId).toBe(f.workspace.id);
+    }, 30_000);
+
+  it.each([
+    { label: "another run leases the shared folder", writer: true, isolated: false, expected: "lease_held" },
+    { label: "the shared folder is free", writer: false, isolated: false, expected: null },
+    { label: "isolated workspaces are on", writer: true, isolated: true, expected: null },
+  ] as const)("Retry admission waits for the shared project folder only when needed: $label", async ({ writer, isolated, expected }) => {
+    const f = await seed("exhausted_generation");
+    const sharedPrimary = join(root, `${f.issueId}-shared`);
+    await cp(f.primary, sharedPrimary, { recursive: true });
+    await db.update(executionWorkspaces).set({ mode: "shared_workspace", strategyType: "project_primary",
+      cwd: sharedPrimary, providerType: "local_fs", providerRef: sharedPrimary })
+      .where(eq(executionWorkspaces.id, f.workspace.id));
+    if (writer) await db.insert(environmentLeases).values({ companyId: f.companyId, issueId: f.issueId,
+      provider: "local", status: "active", leasePolicy: "ephemeral", executionWorkspaceId: f.workspace.id });
+    if (isolated) await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+    expect(await sharedRetryWorkspaceWriter(db, { companyId: f.companyId, issueId: f.issueId,
+      sourceRunId: f.source.id, successorRunId: randomUUID() })).toBe(expected);
   }, 30_000);
 
   it("ignores a workspace operation orphaned by a restart of the stopped source", async () => {

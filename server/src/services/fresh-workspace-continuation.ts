@@ -117,7 +117,7 @@ export function isReusableLocalWorkspaceForRetry(workspace: typeof executionWork
   isolatedWorkspacesEnabled: boolean) {
   if (workspace.mode === "shared_workspace") {
     if (isolatedWorkspacesEnabled) return false;
-    return isLocalSharedProjectWorkspace(workspace) && Boolean(workspace.cwd) && workspace.sourceIssueId === issueId;
+    return isLocalSharedProjectWorkspace(workspace) && Boolean(workspace.cwd);
   }
   return isTaskOwnedLocalWorkspace(workspace, issueId);
 }
@@ -175,9 +175,24 @@ export async function retainedIssueWorkspaceForRetry(db: Db, input: {
     eq(issues.assigneeAgentId, input.agentId))).limit(1);
   const isolatedWorkspacesEnabled = (await instanceSettingsService(db).getExperimental()).enableIsolatedWorkspaces === true;
   const workspace = bound?.workspace;
-  if (!workspace || workspace.sourceIssueId !== input.issueId || !reusableWorkspaceStatuses.includes(workspace.status))
-    return keepFresh("workspace_not_task_owned");
+  // A shared project directory has one row per task that first used it, so the
+  // binding can name another task's row for the directory this source ran in.
+  const sharedDirectory = workspace?.mode === "shared_workspace" && !isolatedWorkspacesEnabled;
+  if (!workspace || (!sharedDirectory && workspace.sourceIssueId !== input.issueId) ||
+      !reusableWorkspaceStatuses.includes(workspace.status)) return keepFresh("workspace_not_task_owned");
   if (workspace.mode === "shared_workspace" && isolatedWorkspacesEnabled) return keepFresh("workspace_not_task_owned");
+  if (sharedDirectory && sourceWorkspaceIds.size === 1 && !sourceWorkspaceIds.has(workspace.id)) {
+    const [sourceWorkspace] = await db.select().from(executionWorkspaces).where(and(
+      eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, [...sourceWorkspaceIds][0]!)));
+    if (!sourceWorkspace || !isLocalSharedProjectWorkspace(sourceWorkspace) || !sourceWorkspace.cwd ||
+        sourceWorkspace.cwd !== workspace.cwd || sourceWorkspace.projectWorkspaceId !== workspace.projectWorkspaceId)
+      return keepFresh("binding_not_source_workspace");
+    const sourceWriter = await workspaceHasOtherWriter(db, { companyId: input.companyId, workspaceId: sourceWorkspace.id,
+      successorRunId: input.successorRunId, stoppedSource: input.source });
+    if (sourceWriter) return keepFresh(sourceWriter);
+    sourceWorkspaceIds.delete(sourceWorkspace.id);
+    sourceWorkspaceIds.add(workspace.id);
+  }
   const verifyProvider = workspace.providerType === "plugin" ? input.verifyProviderWorkspace : undefined;
   const fresh = workspace.metadata?.workspaceProviderFresh as { attemptId?: unknown } | undefined;
   const reservedBySource = verifyProvider && !leases.length &&
@@ -208,6 +223,33 @@ export async function retainedIssueWorkspaceForRetry(db: Db, input: {
   }
   if (!await probe) return keepFresh("git_unreadable");
   return { id: workspace.id, cwd: workspace.cwd };
+}
+
+/** With isolated workspaces off, a Retry of a task bound to a local shared
+ * project directory waits while another run or workspace operation writes
+ * there, instead of starting in a fresh isolated checkout. Names the writer,
+ * or null when the Retry may start.
+ * ponytail: checks the bound row and the rows the source leased; other tasks'
+ * rows for the same directory are ordinary shared use and are not checked. */
+export async function sharedRetryWorkspaceWriter(db: Db, input: {
+  companyId: string; issueId: string; sourceRunId: string; successorRunId: string;
+}) {
+  if ((await instanceSettingsService(db).getExperimental()).enableIsolatedWorkspaces === true) return null;
+  const [bound] = await db.select({ workspace: executionWorkspaces }).from(issues).innerJoin(executionWorkspaces, and(
+    eq(executionWorkspaces.companyId, issues.companyId), eq(executionWorkspaces.id, issues.executionWorkspaceId),
+  )).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).limit(1);
+  if (!bound || !isLocalSharedProjectWorkspace(bound.workspace)) return null;
+  const [source] = await db.select({ id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.sourceRunId)));
+  const leased = await db.select({ workspaceId: environmentLeases.executionWorkspaceId }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.sourceRunId)));
+  const workspaceIds = new Set([bound.workspace.id, ...leased.flatMap(lease => lease.workspaceId ? [lease.workspaceId] : [])]);
+  for (const workspaceId of workspaceIds) {
+    const writer = await workspaceHasOtherWriter(db, { companyId: input.companyId, workspaceId,
+      successorRunId: input.successorRunId, stoppedSource: source ?? null });
+    if (writer) return writer;
+  }
+  return null;
 }
 
 /** This chooses a strategy, never establishes termination or effect safety.
