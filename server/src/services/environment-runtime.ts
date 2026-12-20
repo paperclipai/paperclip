@@ -931,42 +931,65 @@ async function buildEnvironmentSecretMetadataForLeaseFingerprint(input: {
   if (refs.length === 0) return [];
 
   const secretIds = [...new Set(refs.map((ref) => ref.secretId))];
-  const secretRows = await input.db
-    .select()
+  const joinedRows = await input.db
+    .select({
+      secret: companySecrets,
+      latestVersionRow: companySecretVersions,
+    })
     .from(companySecrets)
-    .where(inArray(companySecrets.id, secretIds));
-  const secretsById = new Map(
-    secretRows
-      .filter((secret) => secret.companyId === input.companyId)
-      .map((secret) => [secret.id, secret]),
-  );
+    .leftJoin(
+      companySecretVersions,
+      and(
+        eq(companySecretVersions.secretId, companySecrets.id),
+        eq(companySecretVersions.version, companySecrets.latestVersion),
+      ),
+    )
+    .where(
+      and(
+        eq(companySecrets.companyId, input.companyId),
+        inArray(companySecrets.id, secretIds),
+      ),
+    );
+  const secretsById = new Map<string, typeof companySecrets.$inferSelect>();
+  const versionsBySecretAndNumber = new Map<string, typeof companySecretVersions.$inferSelect>();
+  for (const row of joinedRows) {
+    secretsById.set(row.secret.id, row.secret);
+    if (row.latestVersionRow) {
+      versionsBySecretAndNumber.set(
+        `${row.latestVersionRow.secretId}:${row.latestVersionRow.version}`,
+        row.latestVersionRow,
+      );
+    }
+  }
 
-  const versionRequests = refs.flatMap((ref) => {
+  const pinnedVersionRequests = refs.flatMap((ref) => {
     const secret = secretsById.get(ref.secretId);
     if (!secret) return [];
     const resolvedVersion = ref.versionSelector === "latest" || ref.versionSelector === undefined
       ? secret.latestVersion
       : ref.versionSelector;
     return typeof resolvedVersion === "number"
+      && !versionsBySecretAndNumber.has(`${secret.id}:${resolvedVersion}`)
+      && resolvedVersion !== secret.latestVersion
       ? [{ secretId: secret.id, version: resolvedVersion }]
       : [];
   });
-  const versionSecretIds = [...new Set(versionRequests.map((request) => request.secretId))];
-  const versions = [...new Set(versionRequests.map((request) => request.version))];
-  const versionRows = versionSecretIds.length > 0 && versions.length > 0
-    ? await input.db
-        .select()
-        .from(companySecretVersions)
-        .where(
-          and(
-            inArray(companySecretVersions.secretId, versionSecretIds),
-            inArray(companySecretVersions.version, versions),
-          ),
-        )
-    : [];
-  const versionsBySecretAndNumber = new Map(
-    versionRows.map((row) => [`${row.secretId}:${row.version}`, row]),
-  );
+  if (pinnedVersionRequests.length > 0) {
+    const versionSecretIds = [...new Set(pinnedVersionRequests.map((request) => request.secretId))];
+    const versions = [...new Set(pinnedVersionRequests.map((request) => request.version))];
+    const pinnedRows = await input.db
+      .select()
+      .from(companySecretVersions)
+      .where(
+        and(
+          inArray(companySecretVersions.secretId, versionSecretIds),
+          inArray(companySecretVersions.version, versions),
+        ),
+      );
+    for (const row of pinnedRows) {
+      versionsBySecretAndNumber.set(`${row.secretId}:${row.version}`, row);
+    }
+  }
 
   const metadata: EffectiveRunConfigSecretVersionMetadata[] = [];
   for (const ref of refs) {
@@ -1876,6 +1899,19 @@ function createSandboxEnvironmentDriver(
         storedParsed.driver === "sandbox" && !isBuiltinSandboxProvider(storedParsed.config.provider)
           ? storedParsed.config.provider
           : null;
+      const filterUnprotectedReusableCandidates = async (candidates: EnvironmentLease[]): Promise<EnvironmentLease[]> => {
+        if (candidates.length === 0) return [];
+        const checked = await Promise.all(
+          candidates.map(async (lease) => {
+            const [exportPending, shutdownProtected] = await Promise.all([
+              nativeWorkspaceExportPendingForResource(db, lease, input.heartbeatRunId),
+              legacyShutdownWorkspaceResourceProtected(db, lease),
+            ]);
+            return exportPending || shutdownProtected ? null : lease;
+          }),
+        );
+        return checked.filter((lease): lease is EnvironmentLease => lease !== null);
+      };
       const prefetchReusableLeaseInputs =
         storedParsed.driver === "sandbox" &&
         storedParsed.config.reuseLease &&
@@ -2017,7 +2053,7 @@ function createSandboxEnvironmentDriver(
           !preResolvedSettling.waited &&
           preResolvedCandidates !== null &&
           preResolvedCandidates.length > 0
-            ? Promise.resolve(preResolvedCandidates)
+            ? filterUnprotectedReusableCandidates(preResolvedCandidates)
             : (preResolvedSettling !== null
                 ? Promise.resolve(preResolvedSettling)
                 : waitForSettlingReusableLease(db, {
@@ -2037,29 +2073,14 @@ function createSandboxEnvironmentDriver(
                   agentId: input.agentId!,
                   heartbeatRunId: input.heartbeatRunId!,
                   environmentsSvc,
-                }),
+                }).then(filterUnprotectedReusableCandidates),
               ),
         ]);
         if (fingerprintResult.status === "rejected") throw fingerprintResult.reason;
         if (candidatesResult.status === "rejected") throw candidatesResult.reason;
-        const rawCandidates = candidatesResult.value;
-        const protectionChecks =
-          rawCandidates.length > 0
-            ? await Promise.all(
-                rawCandidates.map(async (lease) => {
-                  const [exportPending, shutdownProtected] = await Promise.all([
-                    nativeWorkspaceExportPendingForResource(db, lease, input.heartbeatRunId),
-                    legacyShutdownWorkspaceResourceProtected(db, lease),
-                  ]);
-                  return exportPending || shutdownProtected ? null : lease;
-                }),
-              )
-            : [];
         return {
           leaseFingerprint: fingerprintResult.value,
-          reusableCandidateLeases: protectionChecks.filter(
-            (lease): lease is EnvironmentLease => lease !== null,
-          ),
+          reusableCandidateLeases: candidatesResult.value,
         };
       };
       let pinnedSnapshotId: string | null = null;

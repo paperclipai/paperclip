@@ -29,6 +29,44 @@ import { issueService } from "../../services/issues.js";
 import { directHumanCommentCondition } from "../../services/issue-participation.js";
 import { deriveCommentId, extractWakeCommentIds } from "../run-dispatch/index.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../../services/native-runtime/native-review-participant.js";
+import { columnPlaceholder, preparedStatement } from "../../services/prepared-statements.js";
+
+const dotActiveBindingStatement = preparedStatement((db) =>
+  db.select().from(bindings)
+    .where(and(
+      eq(bindings.companyId, sql.placeholder("companyId")),
+      eq(bindings.agentId, sql.placeholder("agentId")),
+      isNull(bindings.revokedAt),
+    ))
+    .prepare("dot_active_binding_for_agent"),
+);
+
+const dotActiveSubscriptionStatement = preparedStatement((db) =>
+  db.select({ id: mcpEventSubscriptions.id }).from(mcpEventSubscriptions)
+    .where(and(
+      eq(mcpEventSubscriptions.grantId, sql.placeholder("grantId")),
+      eq(mcpEventSubscriptions.bindingId, sql.placeholder("bindingId")),
+      isNull(mcpEventSubscriptions.stoppedAt),
+      gt(mcpEventSubscriptions.expiresAt, columnPlaceholder("now", mcpEventSubscriptions.expiresAt)),
+    ))
+    .limit(1)
+    .prepare("dot_active_subscription_for_binding"),
+);
+
+const dotActiveAssignmentStatement = preparedStatement((db) =>
+  db.select({
+    id: assignments.id,
+    runId: assignments.runId,
+    status: assignments.status,
+    lastActivityAt: assignments.lastActivityAt,
+  }).from(assignments)
+    .where(and(
+      eq(assignments.bindingId, sql.placeholder("bindingId")),
+      sql`${assignments.status} in ('offered', 'accepted')`,
+    ))
+    .limit(1)
+    .prepare("dot_active_assignment_for_binding"),
+);
 
 const DOT_COMPLETION_INSTRUCTIONS =
   "Use paperclip_dot_tool to call paperclip_finish or paperclip_block for every accepted assignment, including a short chat reply. " +
@@ -211,21 +249,27 @@ function createBroker(db: Db) {
       }));
     },
     async bindingForAgent(companyId: string, agentId: string) {
-      const [b] = await db.select().from(bindings).where(and(eq(bindings.companyId, companyId), eq(bindings.agentId, agentId), isNull(bindings.revokedAt)));
+      const [b] = await dotActiveBindingStatement(db).execute({ companyId, agentId });
       if (!b) return null;
-      const activeSubscriptions = b.grantId ? await db.select({ id: mcpEventSubscriptions.id }).from(mcpEventSubscriptions).where(and(
-        eq(mcpEventSubscriptions.grantId, b.grantId), eq(mcpEventSubscriptions.bindingId, b.id), isNull(mcpEventSubscriptions.stoppedAt), gt(mcpEventSubscriptions.expiresAt, new Date()))) : [];
-      const [active] = await db.select({ id: assignments.id, runId: assignments.runId, status: assignments.status, lastActivityAt: assignments.lastActivityAt }).from(assignments)
-        .where(and(eq(assignments.bindingId, b.id), inArray(assignments.status, ["offered", "accepted"])));
-      const routine = b.providerKind === "grok_bot" ? await grokRoutineService(db).state(companyId, agentId, b.id) : null;
+      const now = new Date();
+      const [activeSubscriptions, [active], routine] = await Promise.all([
+        b.grantId
+          ? dotActiveSubscriptionStatement(db).execute({ grantId: b.grantId, bindingId: b.id, now })
+          : Promise.resolve([]),
+        dotActiveAssignmentStatement(db).execute({ bindingId: b.id }),
+        b.providerKind === "grok_bot"
+          ? grokRoutineService(db).state(companyId, agentId, b.id)
+          : Promise.resolve(null),
+      ]);
+      const nowMs = Date.now();
       return { id: b.id, companyId: b.companyId, agentId: b.agentId, generation: b.generation, status: b.status, providerKind: b.providerKind, dotUrl: b.dotUrl,
         readyAt: b.readyAt, pairingExpiresAt: b.pairingExpiresAt, challengeExpiresAt: b.challengeExpiresAt, connected: !!b.grantId, subscriptionVerified: b.providerKind === "openai_dot" && activeSubscriptions.length > 0,
         // Event subscriptions last at most 24 hours. A ready binding keeps its
         // pairing; the Dot only needs to subscribe again.
         subscriptionExpired: b.providerKind === "openai_dot" && b.status === "ready" && !!b.readyAt && !!b.grantId && activeSubscriptions.length === 0,
         wakeVerified: b.providerKind === "grok_bot" ? routine?.verified === true && !await grokRoutineService(db).recoveryNeeded(companyId, agentId) : activeSubscriptions.length > 0 && !!b.readyAt, routine,
-        hasPendingChallenge: !!b.challengeHash && !!b.challengeExpiresAt && b.challengeExpiresAt > new Date(),
-        assignment: active ? { ...active, attentionRequired: active.status === "accepted" && active.lastActivityAt.getTime() < Date.now() - 15 * 60_000 } : null };
+        hasPendingChallenge: !!b.challengeHash && !!b.challengeExpiresAt && b.challengeExpiresAt.getTime() > nowMs,
+        assignment: active ? { ...active, attentionRequired: active.status === "accepted" && active.lastActivityAt.getTime() < nowMs - 15 * 60_000 } : null };
     },
     async reconcileTerminalAssignments(companyId: string, agentId: string, bindingId: string) {
       await db.transaction(tx => withExternalAdmissionGuard(tx, companyId, agentId,

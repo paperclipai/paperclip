@@ -38,6 +38,7 @@ import { completeConnectionIntentSchema } from "@paperclipai/shared";
 import { agentFileStore, agentFileTokenFromHash } from "../services/agent-file-store.js";
 import { pipelineToResponse } from "../http/response-pipeline.js";
 import { listOpenRouterModels } from "../services/openrouter-models.js";
+import { listBoundlessModels } from "../services/boundless-models.js";
 import { withManagedAiProbe, stripAiAuthBindings } from "../services/ai-connection-runtime.js";
 import {
   ADAPTER_AUTH_MISSING_CHECK_CODE,
@@ -135,6 +136,7 @@ import { trackAgentCreated } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
 import { registerAgentProjectAccessRoutes } from "./agent-project-access.js";
 import { inheritNativeRunnerAdapterConfig } from "../services/native-runtime/native-agent-runtime-inheritance.js";
+import { getSnapshotDurableGeneration } from "../services/agent-file-durability.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { agentInstructionWorkingCopyService } from "../services/agent-instruction-working-copies.js";
 import { authorizeInstructionRead } from "../services/agent-instruction-authorization.js";
@@ -867,7 +869,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
   async function instructionFileDetail(agent: NonNullable<Awaited<ReturnType<typeof svc.getById>>>, snapshot: import("@paperclipai/shared").AgentInstructionSnapshot,
     receipt?: import("@paperclipai/shared").AgentInstructionCommitReceipt) {
     const path = snapshot.revision.entryFile;
-    return { path, ...await instructions.getFileDates(agent, path, snapshot.revision.contentHash), content: snapshot.content, contentHash: snapshot.revision.contentHash, size: snapshot.revision.byteLength, revision: snapshot.revision, receipt,
+    return { path, ...await instructions.getFileDates(agent, path, snapshot.revision.contentHash, getSnapshotDurableGeneration(snapshot)), content: snapshot.content, contentHash: snapshot.revision.contentHash, size: snapshot.revision.byteLength, revision: snapshot.revision, receipt,
       language: path.toLowerCase().endsWith(".md") ? "markdown" : "text", markdown: path.toLowerCase().endsWith(".md"),
       isEntryFile: true, editable: true, deprecated: false, virtual: false };
   }
@@ -3385,6 +3387,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
       res.json(await listOpenRouterModels(refresh));
       return;
     }
+    if (type === "opencode_local" && provider === "boundless") {
+      res.json(await listBoundlessModels(refresh));
+      return;
+    }
     if (type === "paperclip_runner" && provider && !isPaperclipRunnerProvider(provider)) {
       throw unprocessable("Unknown Paperclip Runner provider");
     }
@@ -4163,7 +4169,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
         ),
       getExperimentalSettings: () => instanceSettings.getExperimental(),
       listReadOnlyRuntimeSkillEntries: companySkills.listReadOnlyRuntimeSkillEntries,
-      listRuntimeSkillEntries: companySkills.listRuntimeSkillEntries,
       withAssignedSkillVersions,
     });
     res.json(payload);
@@ -5790,10 +5795,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       await pipelineToResponse(download.stream, res); return;
     }
     if (agentInstructionsBundleMode(existing) !== "external" && instructionPath(relativePath) === deriveBundleState(existing).entryFile) {
-      const snapshot = await instructionRevisions.readCurrentAuthorized(
-        { companyId: existing.companyId, agentId: existing.id },
-        req.actor,
-      );
+      const snapshot = await instructionRevisions.readCurrentAuthorized({ companyId: existing.companyId, agentId: existing.id }, req.actor);
       if (snapshot) { res.json(await instructionFileDetail(existing, snapshot)); return; }
     }
     res.json(await instructions.readFile(existing, relativePath));

@@ -24,6 +24,7 @@ import { readNativeModelRejectionDiagnostic, readNativeTurnFailureDiagnostic } f
 import { readRemoteRunnerRecoveryDiagnostic, readRemoteRunnerRecoveryError } from "./native-runtime/remote-runner-recovery-diagnostics.js";
 import { readNativeSupervisorBusyError } from "./native-runtime/native-supervisor-busy-diagnostics.js";
 import { readNativeStagedAttachmentError } from "./native-runtime/native-staged-attachment-diagnostics.js";
+import { readNativeHarnessRestoreError } from "./native-runtime/native-harness-restore-diagnostics.js";
 import { MANAGED_GIT_WORKTREE_REASON_CODES, PERSISTED_WORKSPACE_SOURCE_REASON_CODES, readManagedGitInspectionDiagnostic } from "./workspace-validation-diagnostics.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -65,6 +66,7 @@ export interface RunFailureReportOptions {
    * could not finish before dispatch, with the same `pending` handshake.
    */
   projectAuthCheckRetry?: "pending" | "scheduled" | "not_scheduled";
+  pluginTaskCleanupRetry?: "pending" | "scheduled" | "not_scheduled";
   /**
    * The `runner_revision_wait` decision for a typed `runner_revision_mismatch`
    * (the remote Runner host is still updating), from setup or a pre-turn native
@@ -287,6 +289,14 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
   if (stagedAttachment) {
     execution.nativeStagedAttachmentCheck = stagedAttachment.check;
     if (stagedAttachment.refusedBy.length) execution.nativeStagedAttachmentRefusedBy = stagedAttachment.refusedBy.join(",");
+  }
+  const harnessRestore = readNativeHarnessRestoreError(options.error) ??
+    readNativeHarnessRestoreError(options.nativeCloseFailure);
+  if (harnessRestore) {
+    execution.nativeHarnessRestoreLimit = harnessRestore.limit;
+    execution.nativeHarnessRestorePhase = harnessRestore.phase;
+    execution.nativeHarnessRestoreReceivedBytes = harnessRestore.receivedBytes;
+    if (harnessRestore.byteSize !== null) execution.nativeHarnessRestoreByteSize = harnessRestore.byteSize;
   }
   const configuration = read(result, "configurationIncomplete");
   if (run.errorCode === "configuration_incomplete" && read(configuration, "reason") === "workspace_base_ref_unresolved") {

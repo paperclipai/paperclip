@@ -1459,9 +1459,12 @@ Dev server endpoints:
 ### Persistent application shell contributions
 
 An `appShellOverlay` slot uses `ui.action.register` and the standard
-`PluginWidgetProps` context. It survives navigation and unmounts on account or
-company changes, sign-out and onboarding. Plugins own panel accessibility and
-request cleanup. See [the distribution and lifecycle contract](../../../doc/plugins/DISTRIBUTION-PLUGINS.md).
+`PluginWidgetProps` context. By default (`mountScope: "shell"`), it survives
+navigation inside the company shell and unmounts on account or company changes,
+sign-out, and onboarding. Slots that declare `mountScope: "session"` mount once
+at the signed-in app root across routes (including onboarding and company
+switches) and unmount only on account change or sign-out. Plugins own panel
+accessibility and request cleanup. See [the distribution and lifecycle contract](../../../doc/plugins/DISTRIBUTION-PLUGINS.md).
 
 ## Project storage and task workspaces
 

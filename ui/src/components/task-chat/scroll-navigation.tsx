@@ -41,6 +41,7 @@ export function useTaskChatScrollNavigation() {
     hash: navigation?.hash,
     pathname: navigation?.pathname,
     ready,
+    hasSavedPosition: Boolean(navigation?.restore && positionKey && positions.has(positionKey)),
     initialPosition(root: Element, viewportTop: number, scrollTop: number, options?: { restore?: boolean }): number | null {
       if (!navigation) return null;
       if (options?.restore !== false && navigation.restore && positionKey && positions.has(positionKey)) {

@@ -7,6 +7,15 @@ import { runAdapterExecutionTargetShellCommand, type AdapterExecutionTarget } fr
 import { RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError } from "./remote-workspace-transport.js";
 
 export const MAX_INSTRUCTION_BYTES = 1024 * 1024;
+export function isBinaryInstructionBuffer(bytes: Buffer | null): boolean {
+  if (bytes === null || bytes.length > MAX_INSTRUCTION_BYTES || bytes.includes(0)) return true;
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return false;
+  } catch {
+    return true;
+  }
+}
 export function instructionPath(value: string): string {
   if (
     !value ||

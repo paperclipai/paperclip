@@ -8,6 +8,7 @@ import type { RunToolBinding, ToolGatewayDescriptor, ToolGatewaySession } from "
 const scanLimit = 20;
 const cursorTtlMs = 15 * 60_000;
 const maxPageBytes = 640 * 1024;
+const paginationGuidance = "More candidates remain. If you haven't found the action you need, repeat the same query with nextCursor as cursor, or refine your search.";
 
 interface Position {
   toolName: string;
@@ -32,6 +33,10 @@ type Result = {
   inputSchema?: Record<string, unknown>;
   inputSchemaRef?: string;
 };
+
+function pageResponse(tools: Result[], nextCursor: string | null) {
+  return nextCursor ? { tools, nextCursor, guidance: paginationGuidance } : { tools, nextCursor };
+}
 
 export function runInstallFilter(binding: RunToolBinding) {
   return sql`${toolCatalogEntries.connectionId} = any(array(
@@ -85,7 +90,10 @@ export async function searchRunPage(
     return { error: "run_search_arguments_invalid" } as const;
   }
   const query = input.query.trim();
-  const terms = [...new Set(query.toLowerCase().split(/\s+/).filter(Boolean))].sort();
+  // Match the gateway suffix (pull-request-read) and upstream name (pull_request_read)
+  // with the same terms as a word search. Keep separator-only input distinct from browsing.
+  const words = query.toLowerCase().split(/[\s_-]+/).filter(Boolean);
+  const terms = query && !words.length ? [query] : [...new Set(words)].sort();
   const cursorCodec = discoveryCodec(secret, session, "cursor");
   const refCodec = discoveryCodec(secret, session, "operation");
   const directRef = input.directToolRefs?.get(query);
@@ -115,7 +123,7 @@ export async function searchRunPage(
     const cursor = index + 1 < rows.length
       ? cursorCodec.seal({ query: queryHash, position, expires: Date.now() + cursorTtlMs })
       : null;
-    const envelope = bytes({ tools: [], nextCursor: cursor });
+    const envelope = bytes(pageResponse([], cursor));
     if ((cursor && cursor.length > maxCursorLength) || bodyBytes + envelope > maxBytes) {
       if (!nextCursor) return { error: "run_search_page_too_small" } as const;
       break;
@@ -140,5 +148,5 @@ export async function searchRunPage(
     nextCursor = cursor;
     if (tools.length === limit) break;
   }
-  return { tools, nextCursor, scanned: batch.length };
+  return { page: pageResponse(tools, nextCursor), scanned: batch.length };
 }

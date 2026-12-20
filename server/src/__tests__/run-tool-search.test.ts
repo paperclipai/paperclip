@@ -99,6 +99,17 @@ const secret = "run-search-test";
     await expect(f.search({ query: "nothing" })).resolves.toEqual({ tools: [], nextCursor: null });
   });
 
+  it("finds an app action by its gateway suffix, upstream name or words", async () => {
+    const f = await fixture();
+    await db.update(toolCatalogEntries).set({ toolName: "pull_request_read" })
+      .where(eq(toolCatalogEntries.id, f.entries[0]!.id));
+    for (const query of ["pull-request-read", "pull_request_read", "pull request read"]) {
+      const page = await f.search({ query });
+      expect(page.tools.map(tool => tool.name), query).toEqual([expect.stringMatching(/:pull-request-read$/)]);
+    }
+    expect((await f.search({ query: "---" })).tools).toEqual([]);
+  });
+
   it("finds the exact gateway name and direct alias without treating the alias as a grant", async () => {
     const f = await fixture(30);
     const [direct] = await f.gateway.resolveRunTools({ ...f.auth, catalogEntryIds: [f.entries[29]!.id] });
@@ -122,10 +133,12 @@ const secret = "run-search-test";
     const first = await f.search();
     expect(first.tools).toEqual([]);
     expect(first.nextCursor).toBeTruthy();
+    expect(first).toHaveProperty("guidance", expect.stringContaining("nextCursor as cursor"));
     expect(JSON.stringify(first)).not.toContain("tool_0019");
     const next = await f.search({ cursor: first.nextCursor! });
     expect(next.tools.map(t => t.description)).toEqual(f.entries.slice(20).map(row => row.description));
     expect(next.nextCursor).toBeNull();
+    expect(next).not.toHaveProperty("guidance");
   });
 
   it("keeps equal names on two connections distinct and prevents a stale call after revocation", async () => {
@@ -274,6 +287,7 @@ const secret = "run-search-test";
     expect(apps.has(names[1]!)).toBe(false);
     const page = await apps.execute({ tool: SEARCH_TOOL, arguments: { query: "", limit: 1 } }) as Page;
     expect(page.nextCursor).toBeTruthy();
+    expect(page).toHaveProperty("guidance", expect.stringContaining("refine your search"));
     const next = await apps.execute({ tool: SEARCH_TOOL, arguments: { query: "", cursor: page.nextCursor } }) as Page;
     const call = (item: Page["tools"][number]) => ({
       tool: CALL_TOOL, arguments: { name: item.name, ref: item.ref, arguments: { query: "deferred" } },

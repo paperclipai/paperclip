@@ -15,6 +15,7 @@ import { createXai } from "@ai-sdk/xai";
 import { createAmazonBedrock } from "@ai-sdk/amazon-bedrock";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import {
+  boundlessApiOrigin,
   FAST_RESPONSE_MAX_BYTES,
   FAST_RESPONSE_MAX_CHARACTERS,
   unitsToCents,
@@ -172,7 +173,9 @@ export function fastResponseModel(
   const baseURL =
     route?.kind === "openrouter"
       ? "https://openrouter.ai/api/v1"
-      : route?.baseUrl?.replace(/\/+$/, "");
+      : route?.kind === "boundless"
+        ? `${boundlessApiOrigin(route.region)}/v1`
+        : route?.baseUrl?.replace(/\/+$/, "");
   const common = { fetch: guardedFetch, ...(baseURL ? { baseURL } : {}) };
   if (route?.kind === "bedrock")
     return createAmazonBedrock({
@@ -208,7 +211,7 @@ export function fastResponseModel(
       ...common,
       apiKey: route?.auth === "none" ? "" : credential,
     });
-    return route?.protocol === "chat"
+    return route?.protocol === "chat" || route?.kind === "boundless"
       ? provider.chat(model)
       : provider.responses(model);
   }

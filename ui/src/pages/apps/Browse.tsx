@@ -140,6 +140,7 @@ import {
   aggregatorAppsSyncQueryOptions,
   aggregatorLastCompletedAtMs,
   seedAggregatorAppsCache,
+  shouldAutoSyncAggregatorApps,
 } from "./aggregator-apps-query";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
@@ -652,8 +653,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         && isAggregatorGatewayRelevantToPlugin(connection, pluginKey, openRowSlug, openEntryName)
         && identitySettled
         && accountQuery?.isSuccess === true
-        && data?.discovery.availability === "available"
-        && data.sync.status !== "syncing";
+        && shouldAutoSyncAggregatorApps(data, { passiveBrowse: !pluginKey });
       return enabled ? (aggregatorLastCompletedAtMs(data) ?? 0) : -1;
     }),
   );

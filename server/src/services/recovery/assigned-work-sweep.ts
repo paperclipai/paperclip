@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, gte, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { textAsUuid } from "../../database-id-filter.js";
 import {
   activityLog,
   agentTaskSessions,
@@ -329,7 +330,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             r.controller_boot_id as "controllerBootId", r.controller_lease_expires_at as "controllerLeaseExpiresAt",
             r.controller_process as "controllerProcess",
             jsonb_build_object('cancelledByActorType', r.result_json->'cancelledByActorType',
-              'executionRecovery', r.result_json->'executionRecovery') as "resultJson"
+              'executionRecovery', r.result_json->'executionRecovery',
+              'providerFailure', r.result_json->'providerFailure',
+              'workspaceProviderFailure', r.result_json->'workspaceProviderFailure',
+              'connectionFailure', r.result_json->'connectionFailure') as "resultJson"
           from heartbeat_runs r
           where r.company_id = ${companyId} and (r.context_snapshot->>'issueId') = requested.id
           order by r.created_at desc, r.id desc limit 1
@@ -371,10 +375,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         isNull(nativeRunFinalizations.resultId),
         // Same native paths as the stranded sweep's active-path check: a
         // restart recovery the coordinator owns, or a retryable failure it
-        // will finalize — unless a person's Retry already replaced the run.
+        // will finalize — unless a continuation already replaced the run.
         or(inArray(nativeRunFinalizations.recoveryState, NATIVE_PENDING_RECOVERY_STATES),
           eq(nativeRunFinalizations.phase, "retryable_failure")),
-        sql`coalesce(${nativeRunFinalizations.failureDetail}->>'replacementDenied', '') <> 'explicit_user_continuation'`)),
+        sql`coalesce(${nativeRunFinalizations.failureDetail}->>'replacementDenied', '') = ''`)),
       database.select({ taskKey: agentTaskSessions.taskKey, agentId: agentTaskSessions.agentId, goalStatus: agentTaskSessions.goalStatus,
         goalDesiredState: agentTaskSessions.goalDesiredState })
         .from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId), inArray(agentTaskSessions.taskKey, ids),
@@ -457,7 +461,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson,
       executionRecovery: sql<StrandedHoldRun["executionRecovery"]>`${heartbeatRuns.resultJson}->'executionRecovery'`,
       providerFailure: sql<unknown>`${heartbeatRuns.resultJson}->'providerFailure'`,
-      configurationIncomplete: sql<unknown>`${heartbeatRuns.resultJson}->'configurationIncomplete'` })
+      configurationIncomplete: sql<unknown>`${heartbeatRuns.resultJson}->'configurationIncomplete'`,
+      workspaceProviderFailure: sql<unknown>`${heartbeatRuns.resultJson}->'workspaceProviderFailure'`,
+      connectionFailure: sql<unknown>`${heartbeatRuns.resultJson}->'connectionFailure'` })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, strandedRunIds))) : [])
       .map(({ id, ...run }) => [id, run]));
     const writerPending = (run: { errorCode: string | null; error: string | null } | null | undefined) =>
@@ -1371,7 +1377,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       .groupBy(agents.id, agents.name).orderBy(desc(sql`count(distinct ${heartbeatRuns.id})`)).limit(20);
     const queuedRows = stalledRows.length ? await db.select({ agentId: heartbeatRuns.agentId, queuedRuns: sql<number>`count(*)::int` })
       .from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
-        sql`${issues.id}::text = ${heartbeatRuns.contextSnapshot}->>'issueId'`))
+        eq(issues.id, textAsUuid(sql`${heartbeatRuns.contextSnapshot}->>'issueId'`))))
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued"),
         inArray(heartbeatRuns.agentId, stalledRows.map(row => row.agentId)), options.readCondition))
       .groupBy(heartbeatRuns.agentId) : [];

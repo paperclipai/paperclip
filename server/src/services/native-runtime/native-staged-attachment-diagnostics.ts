@@ -52,3 +52,25 @@ export function readNativeStagedAttachmentError(error: unknown): NativeStagedAtt
   }
   return null;
 }
+
+export const STAGED_ATTACHMENT_REFUSAL_ACTION =
+  "The staged Runner attachment could not be verified against its current sandbox and checkpoint state, so automatic retries stopped. Retry starts a new run with a fresh provider session.";
+
+const STAGED_ATTACHMENT_REFUSAL_PATTERN = /\bnative_runner_staged_attachment_recovery_unproven\b/;
+
+/** Returns true when a staged attachment refusal is deterministic against unchanged persisted state. */
+export function hasDeterministicStagedAttachmentRefusal(error: unknown, depth = 0): boolean {
+  if (!error || depth > 5) return false;
+  if (readNativeStagedAttachmentError(error)) {
+    return true;
+  }
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  if (STAGED_ATTACHMENT_REFUSAL_PATTERN.test(message)) {
+    return true;
+  }
+  if (typeof error !== "object") return false;
+  const value = error as Record<string, unknown>;
+  return hasDeterministicStagedAttachmentRefusal(value.cause, depth + 1)
+    || (Array.isArray(value.errors)
+      && value.errors.slice(0, 3).some((item) => hasDeterministicStagedAttachmentRefusal(item, depth + 1)));
+}

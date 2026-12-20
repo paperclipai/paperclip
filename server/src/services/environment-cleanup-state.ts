@@ -61,15 +61,21 @@ export function pendingCleanupMetadataObjectSql() {
 }
 
 export function recoverableSandboxCreationCondition() {
-  return or(eq(sandboxCreationOperations.state, "pending"), and(
-    eq(sandboxCreationOperations.state, "needs_reconciliation"),
-    sql`coalesce(${sandboxCreationOperations.metadata}->>'creationReconciliationReason', '') <> 'company_deleted'`,
-    sql`${sandboxCreationOperations.metadata}->>'runnerTaskLease' = 'true'`,
-    sql`jsonb_typeof(${sandboxCreationOperations.metadata}->'runnerTaskCreationContextId') = 'string' and ${sandboxCreationOperations.metadata}->>'runnerTaskCreationContextId' <> ''`,
-    or(sql`jsonb_typeof(${sandboxCreationOperations.metadata}->'creationProviderLeaseId') = 'string' and ${sandboxCreationOperations.metadata}->>'creationProviderLeaseId' <> ''`,
-      and(sql`${sandboxCreationOperations.metadata}->>'creationOperationVersion' = '1'`,
-        sql`jsonb_typeof(${sandboxCreationOperations.metadata}->'providerMetadata') = 'object'`)),
-  ));
+  return and(
+    sql`${sandboxCreationOperations.state} in ('pending', 'needs_reconciliation')`,
+    or(
+      sql`${sandboxCreationOperations.state} = 'pending'`,
+      and(
+        sql`${sandboxCreationOperations.state} = 'needs_reconciliation'`,
+        sql`coalesce(${sandboxCreationOperations.metadata}->>'creationReconciliationReason', '') <> 'company_deleted'`,
+        sql`${sandboxCreationOperations.metadata}->>'runnerTaskLease' = 'true'`,
+        sql`jsonb_typeof(${sandboxCreationOperations.metadata}->'runnerTaskCreationContextId') = 'string' and ${sandboxCreationOperations.metadata}->>'runnerTaskCreationContextId' <> ''`,
+        or(sql`jsonb_typeof(${sandboxCreationOperations.metadata}->'creationProviderLeaseId') = 'string' and ${sandboxCreationOperations.metadata}->>'creationProviderLeaseId' <> ''`,
+          and(sql`${sandboxCreationOperations.metadata}->>'creationOperationVersion' = '1'`,
+            sql`jsonb_typeof(${sandboxCreationOperations.metadata}->'providerMetadata') = 'object'`)),
+      ),
+    ),
+  );
 }
 
 export function recoveredCleanupFirstAttemptSql() {

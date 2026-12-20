@@ -30,7 +30,10 @@ import {
   readConfigValueAtPath,
   writeConfigValueAtPath,
 } from "./json-schema-secret-refs.js";
-import { resolveActiveEnvironmentCustomImageTemplateForRuntime } from "./environment-custom-image-runtime.js";
+import {
+  applyActiveEnvironmentCustomImageTemplateRowForRuntime,
+  fetchActiveEnvironmentCustomImageTemplateRow,
+} from "./environment-custom-image-runtime.js";
 
 const secretRefSchema = z.object({
   type: z.literal("secret_ref"),
@@ -327,31 +330,43 @@ async function resolveConfigSecretRefsForRuntime(input: {
   };
 }): Promise<Record<string, unknown>> {
   const secrets = secretService(input.db);
-  let nextConfig = { ...input.config };
+  const targets: Array<{ path: string; secretId: string }> = [];
   for (const path of collectSecretRefPaths(input.schema)) {
-    const current = canonicalizeSecretRefValue(readConfigValueAtPath(nextConfig, path), path);
+    const current = canonicalizeSecretRefValue(readConfigValueAtPath(input.config, path), path);
     if (typeof current !== "string") continue;
     const trimmed = current.trim();
     if (!isUuidSecretRef(trimmed)) continue;
     if (!input.context.consumerId) {
       throw unprocessable("Runtime secret resolution requires an environment id");
     }
-    nextConfig = writeConfigValueAtPath(
-      nextConfig,
-      path,
-      input.readOnlyInspection ? await secrets.resolveSecretValueForReadOnlyEnvironmentInspection(input.companyId, trimmed, "latest", {
-        environmentId: input.context.consumerId, configPath: path,
-        issueId: input.context.issueId, heartbeatRunId: input.context.heartbeatRunId,
-      }) : await secrets.resolveSecretValue(input.companyId, trimmed, "latest", {
-        consumerType: "environment",
-        consumerId: input.context.consumerId,
-        actorType: "system",
-        actorId: null,
-        issueId: input.context.issueId ?? null,
-        heartbeatRunId: input.context.heartbeatRunId ?? null,
-        configPath: path,
-      }),
-    );
+    targets.push({ path, secretId: trimmed });
+  }
+  if (targets.length === 0) return { ...input.config };
+
+  const resolvedValues = await Promise.all(
+    targets.map(({ path, secretId }) =>
+      input.readOnlyInspection
+        ? secrets.resolveSecretValueForReadOnlyEnvironmentInspection(input.companyId, secretId, "latest", {
+            environmentId: input.context.consumerId,
+            configPath: path,
+            issueId: input.context.issueId,
+            heartbeatRunId: input.context.heartbeatRunId,
+          })
+        : secrets.resolveSecretValue(input.companyId, secretId, "latest", {
+            consumerType: "environment",
+            consumerId: input.context.consumerId,
+            actorType: "system",
+            actorId: null,
+            issueId: input.context.issueId ?? null,
+            heartbeatRunId: input.context.heartbeatRunId ?? null,
+            configPath: path,
+          }),
+    ),
+  );
+
+  let nextConfig = { ...input.config };
+  for (let i = 0; i < targets.length; i += 1) {
+    nextConfig = writeConfigValueAtPath(nextConfig, targets[i]!.path, resolvedValues[i]!);
   }
   return nextConfig;
 }
@@ -775,7 +790,17 @@ export async function resolveEnvironmentDriverConfigForRuntime(
   }
 
   if (parsed.driver === "sandbox" && parsed.config.provider !== "fake") {
-    const schema = await getSandboxProviderConfigSchema(db, parsed.config.provider);
+    const shouldApplyCustomImage = Boolean(
+      environmentId && (context?.issueId || context?.heartbeatRunId || context?.applyCustomImageTemplate),
+    );
+    const [schemaResult, templateRowResult] = await Promise.allSettled([
+      getSandboxProviderConfigSchema(db, parsed.config.provider),
+      shouldApplyCustomImage
+        ? fetchActiveEnvironmentCustomImageTemplateRow(db, environmentId!, parsed.config.provider)
+        : Promise.resolve(null),
+    ]);
+    if (schemaResult.status === "rejected") throw schemaResult.reason;
+    const schema = schemaResult.value;
     let runtimeConfig = parsed.config;
     if (companyId) {
       runtimeConfig = await resolveConfigSecretRefsForRuntime({
@@ -798,21 +823,23 @@ export async function resolveEnvironmentDriverConfigForRuntime(
         }
       }
     }
+    if (!shouldApplyCustomImage) {
+      return { driver: "sandbox", config: runtimeConfig };
+    }
+    if (templateRowResult.status === "rejected") throw templateRowResult.reason;
     return {
       driver: "sandbox",
-      config: environmentId && (context?.issueId || context?.heartbeatRunId || context?.applyCustomImageTemplate)
-        ? await resolveActiveEnvironmentCustomImageTemplateForRuntime(db, {
-            environmentId,
-            baseConfig: parsed.config,
-            runtimeConfig,
-            // Match the capture-time fingerprint exclusions: secret-ref paths
-            // are excluded when the template's source fingerprint is computed,
-            // so they must be excluded when re-checking it here.
-            secretRefExcludePaths: collectSecretRefPaths(schema),
-            readOnly: context?.readOnlyCustomImageTemplate,
-            onResolvedTemplate: context?.onResolvedCustomImageTemplate,
-          })
-        : runtimeConfig,
+      config: await applyActiveEnvironmentCustomImageTemplateRowForRuntime(db, {
+        row: templateRowResult.value,
+        baseConfig: parsed.config,
+        runtimeConfig,
+        // Match the capture-time fingerprint exclusions: secret-ref paths
+        // are excluded when the template's source fingerprint is computed,
+        // so they must be excluded when re-checking it here.
+        secretRefExcludePaths: collectSecretRefPaths(schema),
+        readOnly: context?.readOnlyCustomImageTemplate,
+        onResolvedTemplate: context?.onResolvedCustomImageTemplate,
+      }),
     };
   }
 
