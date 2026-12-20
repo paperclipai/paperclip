@@ -760,6 +760,57 @@ databaseSuite("environment task lease authority", () => {
     })).rejects.toThrow("native_portable_task_ownership_unverified (reason: reusable_chain_unverified)");
   });
 
+  it("names the lease state when a reattached plugin task lease has no portable or reusable claim", async () => {
+    const { companyId, agentId, environmentId, pin } = await seedTaskPlugin("reattach-claim-missing-reasons");
+    const issueId = randomUUID();
+    const run1Id = randomUUID(), run2Id = randomUUID();
+    const sessionId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Claim missing reasons", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values([
+      { id: run1Id, companyId, agentId, issueId, nativeIssueId: issueId, nativeSessionId: sessionId, scopeKind: "issue", invocationSource: "manual", status: "succeeded" },
+      { id: run2Id, companyId, agentId, issueId, nativeIssueId: issueId, nativeSessionId: sessionId, scopeKind: "issue", invocationSource: "manual", status: "running" },
+    ]);
+    const envSvc = environmentService(db);
+    const provider = "plugin:fixture:tasks";
+    const taskId = "claim-missing-task";
+    const origin = await envSvc.acquireLease({
+      companyId, environmentId, issueId, heartbeatRunId: run1Id, leasePolicy: "reuse_by_environment",
+      provider, providerLeaseId: taskId, metadata: { ...pin, agentId, runnerTaskDispatched: true },
+    });
+    const baseMetadata = { ...pin, agentId, runnerTaskDispatched: true, runnerTaskExecutionStopped: false };
+    const target = await envSvc.acquireLease({
+      companyId, environmentId, issueId, heartbeatRunId: run2Id, leasePolicy: "reuse_by_environment",
+      provider, providerLeaseId: taskId, metadata: baseMetadata,
+    });
+    const identity = {
+      runnerInstanceId: "runner-1", environmentLeaseId: origin.id, runId: run2Id,
+      normalizedSessionId: sessionId, turnId: "turn-2", itemId: "item-2",
+    };
+    const attach = (overrides: Record<string, unknown> = {}) => assertAttachedPortableTask(db, {
+      companyId, leaseId: target.id, taskId, runId: run2Id, identity: { ...identity, ...overrides },
+    });
+    const setTargetMetadata = (metadata: Record<string, unknown>) =>
+      db.update(environmentLeases).set({ metadata }).where(eq(environmentLeases.id, target.id));
+
+    await expect(attach()).rejects.toThrow("native_portable_task_ownership_unverified (reason: portable_claim_missing_same_task)");
+    await db.update(environmentLeases).set({ providerLeaseId: "other-task" }).where(eq(environmentLeases.id, origin.id));
+    await expect(attach()).rejects.toThrow("native_portable_task_ownership_unverified (reason: portable_claim_missing_other_task)");
+    await expect(attach({ environmentLeaseId: randomUUID() }))
+      .rejects.toThrow("native_portable_task_ownership_unverified (reason: portable_claim_missing)");
+
+    await setTargetMetadata({ ...baseMetadata, runnerTaskReused: true, runnerTaskPreviousLeaseId: origin.id });
+    await expect(attach()).rejects.toThrow("native_portable_task_ownership_unverified (reason: reused_lease_receipt_missing)");
+
+    await setTargetMetadata({ ...baseMetadata, portableTaskPreviousLeaseId: origin.id });
+    await expect(attach()).rejects.toThrow("native_portable_task_ownership_unverified (reason: portable_claim_unready)");
+
+    await setTargetMetadata({
+      ...baseMetadata, portableTaskPreviousLeaseId: origin.id, portableTaskOwnershipReady: true,
+      portableTaskCheckpointUnavailable: true, portableTaskPredecessor: { sourceLeaseId: origin.id },
+    });
+    await expect(attach()).rejects.toThrow("native_portable_task_ownership_unverified (reason: portable_checkpoint_unavailable)");
+  });
+
   it("verifies reattached plugin task ownership across a portable handoff followed by reusable lease replacement", async () => {
     const { companyId, agentId, environmentId, pin } = await seedTaskPlugin("reattach-portable-then-reusable");
     const issueId = randomUUID();
