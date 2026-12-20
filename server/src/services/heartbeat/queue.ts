@@ -4677,6 +4677,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 return { kind: "deferred" as const };
               // The parent board Retry is checked separately below after the
               // connected conversation reauthorizes this exact child receipt.
+              if (await sharedRetryWorkspaceWriter(tx as unknown as Db, { companyId: agent.companyId, issueId,
+                sourceRunId: durableRequest.failedRunRetry.failedRunId, successorRunId: pending.id })) {
+                await writeDeferredExecutionWait(tx as unknown as Db, { companyId: agent.companyId, requestId: pending.id },
+                  { reason: "shared_workspace_busy",
+                    message: "Retry is waiting until other work in the shared project folder finishes. Your Retry is saved." },
+                  { replace: true, publications: issueActivityPublications });
+                return { kind: "deferred" as const };
+              }
             } else if (opts.taskRetryRequestId) {
               const retry = readTaskRetryIntent(pending.payload);
               if (pending.id !== opts.taskRetryRequestId || retry?.generationId !== pending.id || retry.chatActionId ||
