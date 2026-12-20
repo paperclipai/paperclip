@@ -29,6 +29,7 @@ rl.on("line", (line) => {
         supportedMethods: [
           "resolveFastResponseRuntime",
           "prepareAiProviderRuntime",
+          "environmentAcquireLease",
           "configChanged",
           "prepareIdleSleep",
           "releaseIdleSleep",
@@ -56,6 +57,15 @@ rl.on("line", (line) => {
     if (message.id !== undefined) {
       send({ jsonrpc: "2.0", id: message.id, result: {} });
     }
+    return;
+  }
+
+  if (method === "environmentAcquireLease") {
+    if (workerConfig.hangAcquire) {
+      // Intentionally omit reply to simulate a missing acquisition reply recovered by startup.
+      return;
+    }
+    send({ jsonrpc: "2.0", id: message.id, result: { providerLeaseId: "lease-ok" } });
     return;
   }
 

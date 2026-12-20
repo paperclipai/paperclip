@@ -966,6 +966,7 @@ export function createPluginWorkerHandle(
     creationOperationId?: string; track: () => void;
     observe: (result: unknown) => Promise<void>; finish: () => void;
   }>();
+  const activeObservedResults = new Set<string | number>();
   const startupCalls = new Map<string, Set<() => void>>();
   const startupRetirements = new Map<string, Promise<void>>();
   const startupHostHandlers = new Map<string, Set<Promise<void>>>();
@@ -3606,7 +3607,7 @@ export function createPluginWorkerHandle(
     }
     return (
       activeHostHandlers > 0 ||
-      observedResults.size > 0 ||
+      activeObservedResults.size > 0 ||
       loginPtyRoutesByHostRouteId.size > 0 ||
       liveDuplexRoutes.size > 0 ||
       openingDuplexRoutes.size > 0 ||
@@ -3770,6 +3771,7 @@ export function createPluginWorkerHandle(
         let processing: Promise<void> | undefined, finish!: () => void;
         const track = () => {
           if (processing) return;
+          activeObservedResults.add(id);
           processing = new Promise<void>(resolve => { finish = resolve; });
           let handlers = startupHostHandlers.get(startupContextId);
           if (!handlers) { handlers = new Set(); startupHostHandlers.set(startupContextId, handlers); }
@@ -3780,11 +3782,13 @@ export function createPluginWorkerHandle(
           creationOperationId: method === "environmentAcquireLease" && isRecord(params) ? readNonEmptyString((params as Record<string, unknown>).creationOperationId) ?? undefined : undefined,
           track, observe: observeResult as (result: unknown) => Promise<void>, finish: () => {
             if (!processing) return;
+            activeObservedResults.delete(id);
             startupHostHandlers.get(startupContextId)?.delete(processing);
             if (startupHostHandlers.get(startupContextId)?.size === 0) startupHostHandlers.delete(startupContextId);
             processing = undefined;
             finish();
             onStartupWorkChanged?.();
+            maybeRetireAbandonedFastResponseWorker();
           } });
       }
       const timeout = resolveRpcCallTimeoutMs(timeoutMs, rpcTimeoutMs);

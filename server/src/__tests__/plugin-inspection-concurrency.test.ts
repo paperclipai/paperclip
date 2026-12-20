@@ -239,3 +239,86 @@ it("defers abandoned resolveFastResponseRuntime retirement until concurrent prep
   }
   expect(idleWorkSnapshot().active).toBe(baseline);
 }, 15_000);
+
+it("does not let recovered observedResults entries block abandoned resolveFastResponseRuntime retirement", async () => {
+  const baseline = idleWorkSnapshot().active;
+  const manager = createPluginWorkerManager();
+  const pluginId = "fixture.fast-response-recovered-observer";
+  const manifest: PaperclipPluginManifestV1 = {
+    id: pluginId,
+    apiVersion: 1,
+    version: "1.0.0",
+    displayName: "Recovered observer fixture",
+    description: "Fixture proving recovered startup acquisition observers do not block fast-response worker cleanup",
+    author: "Paperclip",
+    categories: ["connector"],
+    capabilities: ["ai.providers.provide"],
+    entrypoints: { worker: "worker.cjs" },
+  };
+  const entrypointPath = path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "fixtures/plugin-worker-fast-response-hang.cjs",
+  );
+  try {
+    const handle = await manager.startWorker(pluginId, {
+      entrypointPath,
+      manifest,
+      config: { mode: "hang", hangAcquire: true },
+      instanceInfo: { instanceId: "fixture-instance", hostVersion: "1.0.0" },
+      apiVersion: 1,
+      hostHandlers: {},
+      crashRecovery: { minBackoffMs: 25 },
+    });
+    const initialToken = handle.processToken;
+
+    // 1. Trigger a startup environmentAcquireLease whose reply never arrives, then recover + retire startup
+    //    (which finishes the observer wait while retaining the observedResults entry for a possible late reply).
+    await expect(
+      handle.call(
+        "environmentAcquireLease",
+        {
+          driverKey: "fixture",
+          companyId: "c1",
+          environmentId: "env-1",
+          runId: "run-1",
+          creationOperationId: "op-recovered-1",
+          config: {},
+        },
+        40,
+        undefined,
+        undefined,
+        "startup-ctx-1",
+        async () => {},
+      ),
+    ).rejects.toThrow("timed out");
+    handle.recoverStartupAcquisition!("startup-ctx-1", "op-recovered-1");
+    await handle.retireStartup!("startup-ctx-1");
+
+    // 2. Now run a hung resolveFastResponseRuntime lookup; the retained recovered observer must NOT block retirement.
+    await expect(
+      manager.call(pluginId, "resolveFastResponseRuntime", { companyId: "c1", purpose: "fast_response" }, 50),
+    ).rejects.toThrow("timed out");
+
+    await vi.waitFor(() => {
+      expect(idleWorkSnapshot().active).toBe(baseline);
+      expect(handle.status).toBe("running");
+      expect(handle.processToken).not.toBe(initialToken);
+    }, { timeout: 4_000 });
+
+    const drain = startTaskDrain({ ttlMs: 5_000, purpose: "idle" });
+    try {
+      const idle = await manager.inspectIdleSleep!({
+        ownerId: drain.ownerId!,
+        expiresAt: drain.expiresAt!.getTime(),
+      });
+      expect(idle.backgroundWork).toBe("none");
+      expect(idle.pluginIds).toContain(pluginId);
+    } finally {
+      manager.releaseIdleSleep?.();
+      stopTaskDrain();
+    }
+  } finally {
+    await manager.stopAll();
+  }
+  expect(idleWorkSnapshot().active).toBe(baseline);
+}, 15_000);
