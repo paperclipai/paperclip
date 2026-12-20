@@ -66,7 +66,7 @@
     "packages/shared/src/agent-runner.test.ts": "147f949b8682495018c13f377d747692e6a31985",
     "packages/shared/src/agent-runner.ts": "626f8cbd19bd016627343dbe19588183b4026c7e",
     "packages/shared/src/agent-setup-progress.ts": "d94a4a945d6b1eea595a515eb0d600c1b0bf2f7e",
-    "packages/shared/src/agent-url-key.ts": "c49eed7898d578bc79deca410864bf4b58b87100",
+    "packages/shared/src/agent-url-key.ts": "b19ff742f2cc1cff148dbf1d9fdb9eb1bcacda50",
     "packages/shared/src/aggregator-app-catalog.test.ts": "1a7a7051c24895a96ccae2a913bc86d509cc879c",
     "packages/shared/src/aggregator-app-catalog.ts": "6439f0328c83af7b3e4489c9ab39719882db1e63",
     "packages/shared/src/aggregator-apps.ts": "2a69a54ee0cb305170275b6f4e97689c107defb1",
