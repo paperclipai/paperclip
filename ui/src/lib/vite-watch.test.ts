@@ -93,4 +93,15 @@ describe("uiWatchErrorHintPlugin", () => {
     }));
     expect(warn).toHaveBeenCalledTimes(1);
   });
+
+  it("warns once when the watcher reports repeated limit errors", () => {
+    const plugin = uiWatchErrorHintPlugin();
+    const watcher = new EventEmitter();
+    const warn = vi.fn();
+    const configureServer = plugin.configureServer as unknown as (server: unknown) => void;
+    configureServer({ watcher, config: { logger: { warn } } });
+    watcher.emit("error", WATCHER_LIMIT_ERROR);
+    watcher.emit("error", WATCHER_LIMIT_ERROR);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
 });

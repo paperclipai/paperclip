@@ -84,10 +84,9 @@ Raise the limit (recommended):
 ```sh
 sudo sysctl -w fs.inotify.max_user_watches=524288
 sudo sysctl -w fs.inotify.max_user_instances=512
-sudo sysctl --system
 ```
 
-Persist those values in `/etc/sysctl.d/99-paperclip-inotify.conf` so they survive reboots.
+Persist those values in `/etc/sysctl.d/99-paperclip-inotify.conf`, then run `sudo sysctl --system` so they survive reboots.
 
 Or opt into polling (slower HMR, no sudo needed):
 

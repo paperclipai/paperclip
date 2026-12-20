@@ -75,9 +75,13 @@ export function uiWatchErrorHintPlugin(): Plugin {
   return {
     name: "paperclip-ui-watch-error-hint",
     configureServer(server) {
+      let warned = false;
       server.watcher.on("error", (error) => {
         const hint = formatUiDevWatchErrorHint(error);
-        if (hint) server.config.logger.warn(hint);
+        if (hint && !warned) {
+          warned = true;
+          server.config.logger.warn(hint);
+        }
       });
     },
   };
