@@ -18,12 +18,17 @@ export type EarlyAgentChatBootstrapPayload = {
   bootstrap: IssueChatBootstrapEntry | null;
 };
 
+/** Non-ok 401/403 marker preserved by the inline `<head>` bootstrap script. */
+export type EarlyAgentChatBootstrapAuthRefusal = {
+  __earlyBootstrapHttpStatus: 401 | 403;
+};
+
 /** Set by the inline script on a hard load of `/:companyPrefix/chats/:agentRef`. */
 type EarlyAgentChatBootstrap = {
   prefix: string;
   agentRef: string;
   startedAt?: number;
-  promise: Promise<EarlyAgentChatBootstrapPayload | null>;
+  promise: Promise<EarlyAgentChatBootstrapPayload | EarlyAgentChatBootstrapAuthRefusal | null>;
 };
 
 type Owner = { account: string | null | undefined; revoked: boolean };
@@ -106,6 +111,12 @@ function agentChatBootstrapOwnerMatches(
   return true;
 }
 
+function isEarlyAgentChatAuthRefusal(value: unknown): value is EarlyAgentChatBootstrapAuthRefusal {
+  if (!value || typeof value !== "object") return false;
+  const status = (value as { __earlyBootstrapHttpStatus?: unknown }).__earlyBootstrapHttpStatus;
+  return status === 401 || status === 403;
+}
+
 function isValidEarlyAgentChatPayload(value: unknown): value is EarlyAgentChatBootstrapPayload {
   if (!value || typeof value !== "object") return false;
   const candidate = value as Partial<EarlyAgentChatBootstrapPayload>;
@@ -158,6 +169,13 @@ export function consumeGlobalEarlyAgentChatBootstrap(
   };
   adopted.promise = Promise.resolve(early.promise).then((raw) => {
     adopted.settledAt = Date.now();
+    if (isEarlyAgentChatAuthRefusal(raw)) {
+      adopted.owner.revoked = true;
+      if (hasUnverifiedSession(queryClient)) {
+        failClosedPersistedSession(queryClient);
+      }
+      return null;
+    }
     if (Date.now() - startedAt >= ISSUE_CHAT_BOOTSTRAP_FRESH_MS) return null;
     if (!isValidEarlyAgentChatPayload(raw)) return null;
     const currentAccount = sessionAccount(queryClient);

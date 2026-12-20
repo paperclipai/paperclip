@@ -656,6 +656,97 @@ describe("AgentChat warm persisted-cache instant paint and fail-closed security"
     expect(storage.getItem(QUERY_CACHE_ACTIVE)).toBeNull();
   });
 
+  it("fails closed immediately and clears persisted cache when /by-prefix/.../bootstrap resolves with an inline 401/403 refusal marker", async () => {
+    for (const status of [401, 403] as const) {
+      const storage = new MemoryStorage();
+      seedPersistedSnapshot(storage);
+
+      let resolveEarly!: (value: unknown) => void;
+      (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL] = {
+        prefix: "ACME",
+        agentRef: "builder",
+        startedAt: Date.now(),
+        promise: new Promise((resolve) => {
+          resolveEarly = resolve;
+        }),
+      };
+
+      const testClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const testHandle = startPersistedQueryCache(testClient, {
+        storage,
+        buildId: BUILD_ID,
+        eventTarget: null,
+        debounceMs: 100_000,
+      });
+      adoptHardLoadChatBootstrap(testClient);
+
+      await renderApp(root, testClient);
+      await flushFrames(4);
+      expect(container.textContent).toContain("Ready to review your release checklist.");
+
+      await act(async () => {
+        resolveEarly({ __earlyBootstrapHttpStatus: status });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await flushFrames(4);
+
+      expect(container.textContent).not.toContain("Ready to review your release checklist.");
+      expect(container.querySelector('[data-testid="auth-redirect-page"]')).not.toBeNull();
+      expect(storage.hasPersistedCacheRecords()).toBe(false);
+      expect(storage.getItem(QUERY_CACHE_ACTIVE)).toBeNull();
+
+      await act(async () => {
+        root.unmount();
+      });
+      root = createRoot(container);
+      testHandle.dispose();
+      testClient.clear();
+      resetIssueChatBootstrapsForTest();
+    }
+  });
+
+  it("removes a previously saved agent-chat detail from storage when a newer live read returns null", async () => {
+    const storage = new MemoryStorage();
+    const detailKey = queryKeys.agentChats.detail(COMPANY_ID, USER_ID, AGENT.id);
+    seedPersistedSnapshot(storage);
+
+    // Reload #1: restores saved chat, verifies live session, then live chat read returns null (deleted).
+    const secondClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const secondHandle = startPersistedQueryCache(secondClient, {
+      storage,
+      buildId: BUILD_ID,
+      eventTarget: null,
+      debounceMs: 100_000,
+    });
+    expect(secondClient.getQueryData(detailKey)).toMatchObject({ id: CHAT_ID });
+
+    await secondClient.fetchQuery({
+      queryKey: queryKeys.auth.session,
+      queryFn: async () => ({
+        session: { id: "sess-warm-2", userId: USER_ID },
+        user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
+        sentryDsn: null,
+      }),
+    });
+    secondClient.setQueryData(detailKey, null, { updatedAt: Date.now() + 1_000 });
+    secondHandle.flush();
+    secondHandle.dispose();
+    secondClient.clear();
+
+    // Reload #2: deleted chat must NOT reappear from persisted storage.
+    const thirdClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const thirdHandle = startPersistedQueryCache(thirdClient, {
+      storage,
+      buildId: BUILD_ID,
+      eventTarget: null,
+      debounceMs: 100_000,
+    });
+    expect(thirdClient.getQueryData(detailKey)).toBeUndefined();
+    thirdHandle.dispose();
+    thirdClient.clear();
+  });
+
   it("fails closed immediately and clears persisted cache when /by-prefix/.../bootstrap rejects with 401", async () => {
     const storage = new MemoryStorage();
     seedPersistedSnapshot(storage);

@@ -548,7 +548,17 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     for (const entry of entries) for (const query of savedQueries(entry, companies)) merged.set(hashKey(query.queryKey), query);
     for (const entry of entries) rememberVisits(entry);
     for (const query of client.getQueryCache().getAll()) {
-      if (query.state.status === "error" && !isTransientError(query.state.error)) merged.delete(hashKey(query.queryKey));
+      const key = hashKey(query.queryKey);
+      if (query.state.status === "error" && !isTransientError(query.state.error)) {
+        merged.delete(key);
+      } else if (
+        query.queryKey[0] === "agent-chat"
+        && query.state.status === "success"
+        && query.state.data === null
+        && (merged.get(key)?.state.dataUpdatedAt ?? -Infinity) <= query.state.dataUpdatedAt
+      ) {
+        merged.delete(key);
+      }
     }
     const state = dehydrate(client, { shouldDehydrateMutation: () => false, shouldDehydrateQuery: eligible });
     for (const query of state.queries) {
