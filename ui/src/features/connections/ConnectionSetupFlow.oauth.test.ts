@@ -236,6 +236,93 @@ describe("retained reconnect definition lookup", () => {
     expect(resume("github", githubDraft)).toBe(true);
   });
 
+  it("resumes a draft without a stored connection source when its application identifies the provider", () => {
+    const application = {
+      id: "app-clickup",
+      companyId: "company-1",
+      metadata: { sourceTemplateKey: "clickup" },
+    } as unknown as ToolApplication;
+    const legacyDraft = {
+      id: "connection-legacy",
+      companyId: "company-1",
+      applicationId: "app-clickup",
+      status: "draft",
+      config: {},
+      transportConfig: {},
+    } as unknown as ToolConnection;
+
+    expect(retainedResumeMatches({
+      requestedAppKey: "clickup",
+      resumeConnection: legacyDraft,
+      resumeApplication: application,
+      completedResumeConnectionId: null,
+    })).toBe(true);
+    expect(retainedResumeMatches({
+      requestedAppKey: "notion",
+      resumeConnection: legacyDraft,
+      resumeApplication: application,
+      completedResumeConnectionId: null,
+    })).toBe(false);
+  });
+
+  it("resumes an older Google Workspace draft through the current unified provider slug", () => {
+    const application = {
+      id: "app-workspace",
+      companyId: "company-1",
+      metadata: { sourceTemplateKey: "google-workspace-closed-beta" },
+    } as unknown as ToolApplication;
+    const workspaceDraft = {
+      id: "connection-workspace",
+      companyId: "company-1",
+      applicationId: "app-workspace",
+      status: "draft",
+      config: { sourceTemplateKey: "google-workspace-closed-beta" },
+      transportConfig: { sourceTemplateKey: "google-workspace-closed-beta" },
+    } as unknown as ToolConnection;
+
+    expect(retainedResumeMatches({
+      requestedAppKey: "google-workspace",
+      resumeConnection: workspaceDraft,
+      resumeApplication: application,
+      completedResumeConnectionId: null,
+    })).toBe(true);
+    expect(retainedResumeMatches({
+      requestedAppKey: "notion",
+      resumeConnection: workspaceDraft,
+      resumeApplication: application,
+      completedResumeConnectionId: null,
+    })).toBe(false);
+  });
+
+  it("resumes a draft by its connection source when application metadata carries a different legacy source", () => {
+    const application = {
+      id: "app-legacy",
+      companyId: "company-1",
+      metadata: { sourceTemplateKey: "legacy-provider" },
+    } as unknown as ToolApplication;
+    const draft = {
+      id: "connection-legacy-source",
+      companyId: "company-1",
+      applicationId: "app-legacy",
+      status: "draft",
+      config: { sourceTemplateKey: "clickup" },
+      transportConfig: { sourceTemplateKey: "clickup" },
+    } as unknown as ToolConnection;
+
+    expect(retainedResumeMatches({
+      requestedAppKey: "clickup",
+      resumeConnection: draft,
+      resumeApplication: application,
+      completedResumeConnectionId: null,
+    })).toBe(true);
+    expect(retainedResumeMatches({
+      requestedAppKey: "legacy-provider",
+      resumeConnection: draft,
+      resumeApplication: application,
+      completedResumeConnectionId: null,
+    })).toBe(false);
+  });
+
   it("does not apply fresh-setup availability to an exact retained reconnect", () => {
     expect(isVercelConnectUnavailable({
       credentialSource: "vercel_connect",

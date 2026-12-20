@@ -266,9 +266,15 @@ export function requestedConnectionEntry(input: {
 
 // AI accounts saved before their provider had its own catalog entry stay on
 // the earlier application, so their AI metadata also identifies the source.
+function retainedSourceMatches(requestedAppKey: string, sourceSlug: string | null): boolean {
+  if (!sourceSlug) return false;
+  return sourceSlug === requestedAppKey
+    || (isGoogleWorkspaceUnifiedSlug(sourceSlug) && isGoogleWorkspaceUnifiedSlug(requestedAppKey));
+}
+
 function retainedApplicationMatches(application: ToolApplication, connection: ToolConnection, requestedAppKey: string) {
-  return appApplicationSourceSlug(application) === requestedAppKey
-    || aiConnectionSourceSlug(connection) === requestedAppKey;
+  return retainedSourceMatches(requestedAppKey, appApplicationSourceSlug(application))
+    || retainedSourceMatches(requestedAppKey, aiConnectionSourceSlug(connection));
 }
 
 export function retainedResumeMatches(input: {
@@ -278,18 +284,20 @@ export function retainedResumeMatches(input: {
   completedResumeConnectionId: string | null;
 }): boolean {
   const { requestedAppKey, resumeConnection, resumeApplication, completedResumeConnectionId } = input;
-  return Boolean(
-    resumeConnection
-    && (
-      resumeConnection.status === "draft"
-      || (resumeConnection.status === "active" && resumeConnection.id === completedResumeConnectionId)
-    )
-    && resumeApplication
-    && resumeConnection.applicationId === resumeApplication.id
-    && resumeConnection.companyId === resumeApplication.companyId
-    && retainedApplicationMatches(resumeApplication, resumeConnection, requestedAppKey)
-    && appConnectionSourceSlug(resumeConnection) === requestedAppKey,
-  );
+  if (
+    !resumeConnection
+    || !resumeApplication
+    || resumeConnection.applicationId !== resumeApplication.id
+    || resumeConnection.companyId !== resumeApplication.companyId
+  ) return false;
+  if (
+    resumeConnection.status !== "draft"
+    && !(resumeConnection.status === "active" && resumeConnection.id === completedResumeConnectionId)
+  ) return false;
+  const connectionSource = appConnectionSourceSlug(resumeConnection);
+  return connectionSource !== null
+    ? retainedSourceMatches(requestedAppKey, connectionSource)
+    : retainedApplicationMatches(resumeApplication, resumeConnection, requestedAppKey);
 }
 
 export function retainedReconnectMatches(input: {
@@ -2540,9 +2548,18 @@ function StandardConnectionSetupFlow({
         <p className="mt-2 text-sm text-muted-foreground">
           This saved draft does not match the requested provider. The connection was not changed.
         </p>
-        <Button type="button" variant="outline" className="mt-5" onClick={() => navigate("/apps")}>
-          Back to apps
-        </Button>
+        <div className="mt-5 flex flex-wrap gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => navigate(`/apps/${resumeConnection.id}/permissions`)}
+          >
+            Open saved connection
+          </Button>
+          <Button type="button" variant="outline" onClick={() => navigate("/apps")}>
+            Back to apps
+          </Button>
+        </div>
       </div>
     );
   }
