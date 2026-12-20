@@ -90,52 +90,75 @@ function isSubmitKeyEvent(
   return event.metaKey || event.ctrlKey;
 }
 
+/**
+ * Clean post-paint settle delay on `/chats/:agentRef` before idle-upgrading
+ * the lightweight `<textarea>` shell to the full `MarkdownEditor` chunk.
+ * Explicit user interaction (pointerdown, focus, typing, drop, `ref.focus()`)
+ * still upgrades immediately with zero delay.
+ */
+export const AGENT_CHAT_POST_PAINT_IDLE_DELAY_MS = 500;
+
 function schedulePostPaintIdle(callback: () => void): () => void {
   let cancelled = false;
   let rafId: number | null = null;
   let idleId: number | null = null;
   let timerId: ReturnType<typeof setTimeout> | null = null;
+  let delayTimerId: ReturnType<typeof setTimeout> | null = null;
   let cancelPaintWait: (() => void) | null = null;
   const run = () => {
     if (!cancelled) callback();
   };
 
-  const scheduleIdleAfterFrame = () => {
+  const scheduleIdleNow = () => {
     if (cancelled) return;
-    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-      rafId = window.requestAnimationFrame(() => {
-        rafId = null;
-        if (cancelled) return;
-        const win = window as Window & {
-          requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
-          cancelIdleCallback?: (id: number) => void;
-        };
-        if (typeof win.requestIdleCallback === "function") {
-          idleId = win.requestIdleCallback(run, { timeout: 400 });
-        } else {
-          timerId = setTimeout(run, 120);
-        }
-      });
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof win.requestIdleCallback === "function") {
+      idleId = win.requestIdleCallback(run, { timeout: 400 });
     } else {
-      timerId = setTimeout(run, 0);
+      timerId = setTimeout(run, 120);
     }
   };
 
-  // On initial agent-chat loads, defer idle editor chunk loading until
-  // Conversation messages has passed its paint boundary so downloading/parsing
-  // MarkdownEditor never competes with first paint. Explicit user interaction
-  // (focus, pointerdown, typing, drop, ref.focus) still loads immediately.
-  if (
-    typeof window !== "undefined" &&
-    isAgentChatRoute(window.location.pathname) &&
-    !hasAgentChatPainted()
-  ) {
+  const scheduleIdleAfterFrame = (minDelayMs: number) => {
+    if (cancelled) return;
+    const afterFrame = () => {
+      if (cancelled) return;
+      if (minDelayMs > 0) {
+        delayTimerId = setTimeout(() => {
+          delayTimerId = null;
+          scheduleIdleNow();
+        }, minDelayMs);
+      } else {
+        scheduleIdleNow();
+      }
+    };
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        afterFrame();
+      });
+    } else {
+      timerId = setTimeout(run, minDelayMs);
+    }
+  };
+
+  // On agent-chat routes, keep the lightweight `<textarea>` shell through
+  // first paint AND a clean post-paint settle window so downloading/parsing
+  // MarkdownEditor never competes with initial paint or `load`. Explicit user
+  // interaction (focus, pointerdown, typing, drop, ref.focus) still loads
+  // immediately.
+  const onAgentChat =
+    typeof window !== "undefined" && isAgentChatRoute(window.location.pathname);
+  if (onAgentChat && !hasAgentChatPainted()) {
     cancelPaintWait = whenAgentChatPainted(() => {
       cancelPaintWait = null;
-      scheduleIdleAfterFrame();
+      scheduleIdleAfterFrame(AGENT_CHAT_POST_PAINT_IDLE_DELAY_MS);
     });
   } else {
-    scheduleIdleAfterFrame();
+    scheduleIdleAfterFrame(onAgentChat ? AGENT_CHAT_POST_PAINT_IDLE_DELAY_MS : 0);
   }
 
   return () => {
@@ -148,6 +171,9 @@ function schedulePostPaintIdle(callback: () => void): () => void {
     if (idleId !== null && typeof window !== "undefined") {
       const win = window as Window & { cancelIdleCallback?: (id: number) => void };
       win.cancelIdleCallback?.(idleId);
+    }
+    if (delayTimerId !== null) {
+      clearTimeout(delayTimerId);
     }
     if (timerId !== null) {
       clearTimeout(timerId);

@@ -47,10 +47,28 @@ const LazyTaskChatRecordActivityCard = lazy(() =>
     default: m.TaskChatRecordActivityCard,
   })),
 );
+type TaskChatProtocolCardComponent =
+  typeof import("./TaskChatProtocolCard")["TaskChatProtocolCard"];
+let resolvedTaskChatProtocolCard: TaskChatProtocolCardComponent | null = null;
+let taskChatProtocolCardPromise: Promise<TaskChatProtocolCardComponent> | null = null;
+
+export function getResolvedTaskChatProtocolCard(): TaskChatProtocolCardComponent | null {
+  return resolvedTaskChatProtocolCard;
+}
+
+export function loadTaskChatProtocolCard(): Promise<TaskChatProtocolCardComponent> {
+  if (resolvedTaskChatProtocolCard) return Promise.resolve(resolvedTaskChatProtocolCard);
+  if (!taskChatProtocolCardPromise) {
+    taskChatProtocolCardPromise = import("./TaskChatProtocolCard").then((m) => {
+      resolvedTaskChatProtocolCard = m.TaskChatProtocolCard;
+      return m.TaskChatProtocolCard;
+    });
+  }
+  return taskChatProtocolCardPromise;
+}
+
 const LazyTaskChatProtocolCard = lazy(() =>
-  import("./TaskChatProtocolCard").then((m) => ({
-    default: m.TaskChatProtocolCard,
-  })),
+  loadTaskChatProtocolCard().then((Component) => ({ default: Component })),
 );
 
 const EMPTY_ATTACHMENTS: IssueAttachment[] = [];
@@ -411,15 +429,17 @@ function renderItem(
         </>
       );
     }
-    case "protocol":
+    case "protocol": {
+      const ProtocolCard = resolvedTaskChatProtocolCard ?? LazyTaskChatProtocolCard;
       return (
         <Suspense fallback={null}>
-          <LazyTaskChatProtocolCard
+          <ProtocolCard
             item={item}
             onRuntimeRequestDecision={onRuntimeRequestDecision}
           />
         </Suspense>
       );
+    }
     default: {
       // Exhaustiveness guard: a new item kind must add a branch above.
       const _never: never = item;
