@@ -25,7 +25,7 @@ import { ToastProvider, useToastActions, type ToastInput } from "./context/Toast
 import { ThemeProvider } from "./context/ThemeContext";
 import { DesignSandboxProvider } from "./context/DesignSandboxContext";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { initPluginBridge } from "./plugins/bridge-init";
+import { registerPluginBridgeHost } from "./plugins/bridge-loader";
 import { PluginLauncherProvider } from "./plugins/launchers";
 import { startChunkLoadRecovery } from "./lib/chunk-load-recovery";
 import { startPerfMeasureReaper } from "./lib/perf-measure-reaper";
@@ -59,7 +59,7 @@ captureLocalOperatorToken();
 installLocalOperatorFetch();
 installLocalOperatorWebSocket();
 startLocalOperatorReadCookieRefresh();
-initPluginBridge(React, ReactDOM);
+registerPluginBridgeHost(React, ReactDOM);
 
 // React 19.2 emits an unbounded stream of performance.measure() entries for its
 // DevTools performance tracks and never clears them; on a long-lived tab they

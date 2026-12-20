@@ -2,9 +2,21 @@ import { lazy, Suspense, useLayoutEffect, useMemo, useState, type ReactNode } fr
 import { groupImageResources } from "./image-resources";
 import { McpAppTurnViews } from "@/components/mcp-app/McpAppTurnViews";
 import { TaskBrowserActivity } from "../task-side-panel/TaskBrowserActivity";
-import { TaskChatProjectCreatedCard } from "./TaskChatProjectCreatedCard";
-import { TaskChatSkillCreatedCard } from "./TaskChatSkillCreatedCard";
-import { TaskChatTaskCreatedCard } from "./TaskChatTaskCreatedCard";
+const LazyTaskChatProjectCreatedCard = lazy(() =>
+  import("./TaskChatProjectCreatedCard").then((m) => ({
+    default: m.TaskChatProjectCreatedCard,
+  })),
+);
+const LazyTaskChatSkillCreatedCard = lazy(() =>
+  import("./TaskChatSkillCreatedCard").then((m) => ({
+    default: m.TaskChatSkillCreatedCard,
+  })),
+);
+const LazyTaskChatTaskCreatedCard = lazy(() =>
+  import("./TaskChatTaskCreatedCard").then((m) => ({
+    default: m.TaskChatTaskCreatedCard,
+  })),
+);
 import { motionTokenMs } from "./motion-tokens";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { afterVisibleConversationPaint, useVisibleWelcomeEntry, type WelcomeAnimation } from "@/lib/onboarding-chat";
@@ -252,9 +264,9 @@ function renderItem(
     case "task_handoff": return <CoordinatorChatTaskHandoff handoff={item.handoff} animateEntry={item.animateEntry} />;
     case "decision_receipt": return <CoordinatorChatDecisionReceipt receipt={item.receipt} />;
     case "browser": return <TaskBrowserActivity browser={item.browser} label={item.label} onOpen={onOpenBrowser} />;
-    case "project_created": return <TaskChatProjectCreatedCard item={item} />;
-    case "skill_created": return <TaskChatSkillCreatedCard item={item} onOpen={onOpenSkill} />;
-    case "task_created": return <TaskChatTaskCreatedCard item={item} />;
+    case "project_created": return <Suspense fallback={null}><LazyTaskChatProjectCreatedCard item={item} /></Suspense>;
+    case "skill_created": return <Suspense fallback={null}><LazyTaskChatSkillCreatedCard item={item} onOpen={onOpenSkill} /></Suspense>;
+    case "task_created": return <Suspense fallback={null}><LazyTaskChatTaskCreatedCard item={item} /></Suspense>;
     case "record_activity": return (
       <Suspense fallback={null}>
         <LazyTaskChatRecordActivityCard item={item} companyId={companyId} />

@@ -37,7 +37,7 @@ import { useCompany } from "./context/CompanyContext";
 import { QueryClientContext, useQuery } from "@tanstack/react-query";
 import { prefetchInboxMineIssues } from "./hooks/useInboxMineIssues";
 import { useDialogActions, useDialogState } from "./context/DialogContext";
-import { loadLastInboxTab } from "./lib/inbox";
+import { loadLastInboxTab } from "./lib/inbox-storage";
 import { isLikelyMineRoute, saveTasksBareRouteContext, TASK_VIEW_PARAM, taskViewForInboxTab, type TaskViewKey } from "./lib/task-views";
 import {
   isOnboardingWizardActive,

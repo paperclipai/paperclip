@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { agentChatsApi } from "@/api/agentChats";
 import { agentsApi } from "@/api/agents";
-import { authApi } from "@/api/auth";
+import { accountSessionQueryOptions } from "@/api/companies-query";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useCompany } from "@/context/CompanyContext";
 import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
@@ -35,7 +35,7 @@ export function AgentChat() {
   const routeCompanyId = companyPrefix
     ? companies.find((company) => company.issuePrefix.toLowerCase() === companyPrefix.toLowerCase())?.id ?? null
     : null;
-  const resolvedCompanyId = selectedCompanyId ?? routeCompanyId;
+  const resolvedCompanyId = routeCompanyId ?? selectedCompanyId;
   const location = useLocation();
   const { enabled, loaded } = useAgentChatEnabled();
   const client = useQueryClient();
@@ -84,10 +84,7 @@ export function AgentChat() {
     staleTime: AGENT_CHAT_STALE_TIME_MS,
     refetchOnWindowFocus: false,
   });
-  const session = useQuery({
-    queryKey: queryKeys.auth.session,
-    queryFn: () => authApi.getSession(),
-  });
+  const session = useQuery(accountSessionQueryOptions);
   const userId =
     session.data?.user?.id ?? session.data?.session?.userId ?? null;
   const rawEarlyPayload =

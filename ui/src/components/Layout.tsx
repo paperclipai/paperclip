@@ -12,12 +12,7 @@ import { ArrowLeft } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { Outlet, useLocation, useNavigate, useNavigationType, useParams } from "@/lib/router";
 import { Sidebar } from "./Sidebar";
-import { CompanySettingsSidebar } from "./CompanySettingsSidebar";
-import { CompanySettingsNav } from "./access/CompanySettingsNav";
-import { AppsMobileNav, AppsSidebar, appsRouteHasMobileNav, useAppsDeveloperTabs } from "./AppsSidebar";
-import { appsRouteHasRail } from "../pages/apps/apps-rail";
-import { AgentContextualMobileNav, AgentContextualSidebar } from "./AgentContextualSidebar";
-import { SkillsContextualSidebar } from "./SkillsContextualSidebar";
+import { appsRouteHasMobileNav, appsRouteHasRail, hasAppsDeveloperTabs } from "../pages/apps/apps-rail";
 import { BreadcrumbBar } from "./BreadcrumbBar";
 import { PropertiesPanel } from "./PropertiesPanel";
 import { DeferredCommandPalette } from "./DeferredCommandPalette";
@@ -82,6 +77,27 @@ const AppDetailSidebar = lazy(() =>
 );
 const AppDetailMobileNav = lazy(() =>
   import("./AppConnectionSidebar").then((module) => ({ default: module.AppDetailMobileNav })),
+);
+const CompanySettingsSidebar = lazy(() =>
+  import("./CompanySettingsSidebar").then((module) => ({ default: module.CompanySettingsSidebar })),
+);
+const CompanySettingsNav = lazy(() =>
+  import("./access/CompanySettingsNav").then((module) => ({ default: module.CompanySettingsNav })),
+);
+const AppsSidebar = lazy(() =>
+  import("./AppsSidebar").then((module) => ({ default: module.AppsSidebar })),
+);
+const AppsMobileNav = lazy(() =>
+  import("./AppsSidebar").then((module) => ({ default: module.AppsMobileNav })),
+);
+const AgentContextualSidebar = lazy(() =>
+  import("./AgentContextualSidebar").then((module) => ({ default: module.AgentContextualSidebar })),
+);
+const AgentContextualMobileNav = lazy(() =>
+  import("./AgentContextualSidebar").then((module) => ({ default: module.AgentContextualMobileNav })),
+);
+const SkillsContextualSidebar = lazy(() =>
+  import("./SkillsContextualSidebar").then((module) => ({ default: module.SkillsContextualSidebar })),
 );
 
 function getCompanyRouteSegment(pathname: string, companyPrefix: string | undefined): string | null {
@@ -202,7 +218,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   const useInsetTaskDetailHeader = useStreamlinedTaskDetailShell && !isAgentChatRoute;
   const isToolsRoute = companyPathSegments[0]?.toLowerCase() === "tools";
   const isAppsRoute = companyPathSegments[0]?.toLowerCase() === "apps";
-  const appsDeveloperTabs = useAppsDeveloperTabs();
+  const showAppsDeveloperTabs = hasAppsDeveloperTabs();
   const appDetailApplicationId =
     isAppsRoute && companyPathSegments[1]?.toLowerCase() === "app" && companyPathSegments[2]
       ? companyPathSegments[2]
@@ -258,15 +274,21 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   // exceptions in Streamlined UI: their local navigation is a second rail
   // beside the persistent company nav.
   const sharedSecondarySidebar = isCompanySettingsRoute ? (
-    <CompanySettingsSidebar />
+    <Suspense fallback={null}>
+      <CompanySettingsSidebar />
+    </Suspense>
   ) : !streamlinedUiEnabled && shellRoute.builtInContextualSurface === "skills" ? (
-    <SkillsContextualSidebar />
+    <Suspense fallback={null}>
+      <SkillsContextualSidebar />
+    </Suspense>
   ) : appDetailApplicationId ? (
     <Suspense fallback={null}>
       <AppDetailSidebar kind="application" applicationId={appDetailApplicationId} />
     </Suspense>
-  ) : appsRouteHasRail(companyPathSegments, appsDeveloperTabs.length > 0) ? (
-    <AppsSidebar />
+  ) : appsRouteHasRail(companyPathSegments, showAppsDeveloperTabs) ? (
+    <Suspense fallback={null}>
+      <AppsSidebar />
+    </Suspense>
   ) : routeSidebarSlot ? (
     streamlinedUiEnabled ? (
       <ContextualSidebarFrame
@@ -290,24 +312,32 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     )
   ) : null;
   const secondarySidebar = isAgentChatRoute ? <AgentConversationsSidebar /> : shellRoute.builtInContextualSurface === "agent" && agentId ? (
-    <AgentContextualSidebar agentRef={agentId} />
+    <Suspense fallback={null}>
+      <AgentContextualSidebar agentRef={agentId} />
+    </Suspense>
   ) : sharedSecondarySidebar;
   const hasSecondarySidebar = secondarySidebar != null;
   const mobileContextualNav = !isMobile ? null : isCompanySettingsRoute ? (
     <div className="border-b border-border px-4 pb-3">
-      <CompanySettingsNav />
+      <Suspense fallback={null}>
+        <CompanySettingsNav />
+      </Suspense>
     </div>
   ) : isAgentChatRoute ? (
     <AgentConversationsSidebar mobileSwitcher />
   ) : shellRoute.builtInContextualSurface === "agent" && agentId ? (
-    <AgentContextualMobileNav agentRef={agentId} />
+    <Suspense fallback={null}>
+      <AgentContextualMobileNav agentRef={agentId} />
+    </Suspense>
   ) : appDetailApplicationId ? (
     <Suspense fallback={null}>
       <AppDetailMobileNav kind="application" applicationId={appDetailApplicationId} />
     </Suspense>
-  ) : appsRouteHasRail(companyPathSegments, appsDeveloperTabs.length > 0)
-    && appsRouteHasMobileNav(location.pathname, appsDeveloperTabs.length > 0) ? (
-    <AppsMobileNav />
+  ) : appsRouteHasRail(companyPathSegments, showAppsDeveloperTabs)
+    && appsRouteHasMobileNav(location.pathname, showAppsDeveloperTabs) ? (
+    <Suspense fallback={null}>
+      <AppsMobileNav />
+    </Suspense>
   ) : null;
   const mobileDrawerContextualLabel = isAgentChatRoute
     ? "Chats"

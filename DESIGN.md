@@ -175,9 +175,10 @@ and on the completed connection page so automatic completion does not remove
 the way to use the bot. Omit Save & exit after the connection has been confirmed.
 The shared footer rule applies to its unfinished setup steps.
 
-The New task form opens immediately. Load its code with the board and fill
-agent and project choices in place as their requests finish. Keep text entered
-while those requests are pending.
+The New task form opens immediately. Warm its lazy chunk once the board settles
+after first paint (without blocking initial bundle parse) and fill agent and
+project choices in place as their requests finish. Keep text entered while those
+requests are pending.
 
 Submitting a new task closes and clears its composer immediately. Save the
 submitted text, settings, and files separately while the request runs in the
