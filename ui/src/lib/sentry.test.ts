@@ -820,6 +820,60 @@ describe("captured event shape against the real @sentry/browser SDK", () => {
     }
   });
 
+  it("drops a network failure the API client handled when an outside fetch wrapper leaks it", async () => {
+    const captured: Record<string, unknown>[] = [];
+    const Sentry = await initRealSentryForTest((event) => { captured.push(event); });
+    const { apiFetch } = await import("../api/client");
+    const previousFetch = window.fetch;
+    const failure = new TypeError("Failed to fetch");
+    // A browser extension's `fetch` wrapper returns the real request to the
+    // app, which handles its rejection, and also rejects an extra promise of
+    // its own with the same value. The browser reports that extra promise.
+    window.fetch = (() => Promise.reject(failure)) as typeof fetch;
+    try {
+      await expect(apiFetch("/api/tool-connections/connection-1/installs")).rejects.toBe(failure);
+      window.onunhandledrejection?.call(window, { reason: failure } as PromiseRejectionEvent);
+      await Sentry.flush(2000);
+      expect(captured).toEqual([]);
+
+      // The same message on a value the API client never received.
+      window.onunhandledrejection?.call(window, {
+        reason: new TypeError("Failed to fetch"),
+      } as PromiseRejectionEvent);
+      await Sentry.flush(2000);
+      expect(captured).toHaveLength(1);
+
+      // Paperclip code that captures a handled value itself still reports it.
+      const captureFailure = new TypeError("Failed to fetch");
+      window.fetch = (() => Promise.reject(captureFailure)) as typeof fetch;
+      await expect(apiFetch("/api/tool-connections/connection-1/catalog")).rejects.toBe(captureFailure);
+      Sentry.captureException(captureFailure);
+      await Sentry.flush(2000);
+      expect(captured).toHaveLength(2);
+    } finally {
+      window.fetch = previousFetch;
+      await Sentry.close();
+    }
+  });
+
+  it("still reports a non-network rejection that passed through the API client", async () => {
+    const captured: Record<string, unknown>[] = [];
+    const Sentry = await initRealSentryForTest((event) => { captured.push(event); });
+    const { apiFetch } = await import("../api/client");
+    const previousFetch = window.fetch;
+    const failure = new TypeError("Cannot read properties of undefined (reading 'headers')");
+    window.fetch = (() => Promise.reject(failure)) as typeof fetch;
+    try {
+      await expect(apiFetch("/api/health")).rejects.toBe(failure);
+      window.onunhandledrejection?.call(window, { reason: failure } as PromiseRejectionEvent);
+      await Sentry.flush(2000);
+      expect(captured).toHaveLength(1);
+    } finally {
+      window.fetch = previousFetch;
+      await Sentry.close();
+    }
+  });
+
   it("tags a stackless network rejection with who started the request, and no URL", async () => {
     const captured: Record<string, unknown>[] = [];
     const Sentry = await initRealSentryForTest((event) => { captured.push(event); });

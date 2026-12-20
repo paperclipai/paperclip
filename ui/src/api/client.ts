@@ -1,8 +1,9 @@
+import { markApiFetchNetworkFailure } from "@/lib/api-fetch-network-failure";
 import { intentionalAbortReason } from "@/lib/intentional-abort";
 import { getPageVisibility, getVisibilityHeaderValue } from "@/lib/page-visibility";
 import { tenantSessionRecovery } from "@/lib/tenant-session-recovery";
 import { ApiError, apiErrorFromResponse } from "./api-error";
-import { errorCopy } from "./errors";
+import { errorCopy, isTransientError } from "./errors";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 export { ApiError, apiErrorFromResponse, type ApiErrorOptions } from "./api-error";
 import { readApiJson } from "./response";
@@ -88,7 +89,8 @@ function simulatedOutageResponse(outage: Extract<SimulatedOutage, { kind: "statu
 
 /**
  * `fetch` for same-origin API calls. Identical to `fetch` except that the
- * dev/QA outage simulator can intercept it.
+ * dev/QA outage simulator can intercept it, and a network failure is marked
+ * as received by the app (see `lib/api-fetch-network-failure.ts`).
  */
 export async function apiFetch(input: string, init?: RequestInit): Promise<Response> {
   const outage = activeSimulatedOutage();
@@ -97,7 +99,12 @@ export async function apiFetch(input: string, init?: RequestInit): Promise<Respo
     if (outage.kind === "network") throw new TypeError("Failed to fetch");
     return simulatedOutageResponse(outage);
   }
-  return fetch(input, init);
+  try {
+    return await fetch(input, init);
+  } catch (err) {
+    if (isTransientError(err)) markApiFetchNetworkFailure(err);
+    throw err;
+  }
 }
 
 export interface RequestOptions {

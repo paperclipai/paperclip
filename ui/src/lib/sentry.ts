@@ -44,6 +44,11 @@
 // tags an unhandled rejection with an enum for who started the request. It
 // sends no URL, path, or stack text.
 //
+// A browser extension can wrap `fetch` and drop a promise that rejects with
+// a network failure the app already handled. `api-fetch-network-failure.ts`
+// marks those exact values in `apiFetch`, and `beforeSend` drops an unhandled
+// rejection that carries one.
+//
 // Plugin UI modules run from random `blob:` URLs. `plugin-module-origins.ts`
 // maps such a frame back to its plugin key and tags the event with it.
 
@@ -64,6 +69,7 @@ import {
   startFetchRejectionDiagnostics,
 } from "./fetch-rejection-origin";
 import { readChunkLoadRecoveryOutcome, readChunkLoadRecoveryPriorOutcome } from "./chunk-load-recovery";
+import { isApiFetchNetworkFailure } from "./api-fetch-network-failure";
 import { isIntentionalAbortReason } from "./intentional-abort";
 import { readPluginModuleOrigin } from "./plugin-module-origins";
 
@@ -366,6 +372,9 @@ export function buildBrowserSentryInitOptions(
         isUnhandledRejection
         && (
           isIntentionalAbortReason(hint.originalException)
+          // The app handled this network failure. An outside `fetch` wrapper
+          // dropped another promise that carries the same value.
+          || isApiFetchNetworkFailure(hint.originalException)
           || isPostHogRequestTimeout(hint.originalException)
           || isInjectedPageScriptError(event)
         )
