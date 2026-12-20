@@ -4571,11 +4571,11 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
   });
 
   it.each([
-    [{ providerLeaseId: null, metadata: { expired: true } }, "RetainedSandboxAbsentError"],
-    [{ providerLeaseId: null, metadata: { expired: true, workspaceSentinel: { result: "mismatch" } } }, "RetainedSandboxAbsentError"],
-    [{ providerLeaseId: "another-sandbox", metadata: {} }, "Error"],
-    [{ providerLeaseId: null, metadata: {} }, "Error"],
-  ] as const)("names only a provider-confirmed missing sandbox as absent on exact resume (%j)", async (reply, name) => {
+    [{ providerLeaseId: null, metadata: { expired: true } }, "RetainedSandboxAbsentError", null],
+    [{ providerLeaseId: null, metadata: { expired: true, workspaceSentinel: { result: "mismatch" } } }, "RetainedSandboxAbsentError", "mismatch"],
+    [{ providerLeaseId: "another-sandbox", metadata: {} }, "Error", null],
+    [{ providerLeaseId: null, metadata: {} }, "Error", null],
+  ] as const)("names only a provider-confirmed missing sandbox as absent on exact resume (%j)", async (reply, name, sentinel) => {
     const seeded = await seedReusablePluginSandboxLease("paperclip_runner", { timeoutMs: 1234 });
     const lease = (await environmentService(db).getLeaseById(seeded.reusableLease.id))!;
     const call = vi.fn(async (_id: string, method: string) => {
@@ -4589,6 +4589,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     const error = await runtime.resumeRunLease({ environment: seeded.environment, lease }).catch(caught => caught);
     expect(error).toBeInstanceOf(Error);
     expect(error.name).toBe(name);
+    expect((error as { workspaceSentinel?: string | null }).workspaceSentinel ?? null).toBe(sentinel);
     expect(call).toHaveBeenCalledOnce();
   });
 

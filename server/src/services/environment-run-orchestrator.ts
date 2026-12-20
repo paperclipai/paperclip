@@ -1,4 +1,4 @@
-import { RetainedSandboxAbsentError } from "./retained-sandbox-absent-error.js";
+import { RetainedSandboxAbsentError, resumeReplyFailedSentinel } from "./retained-sandbox-absent-error.js";
 import { freshWorkspaceSchema } from "@paperclipai/plugin-sdk";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, remoteWorkspaceRepositoryPath, supportsSshRemoteWorkspace } from "./remote-workspaces.js";
@@ -514,14 +514,21 @@ export function environmentRunOrchestrator(
           }) }).catch((error: unknown) => {
           // Confirmed provider absence is a named lease mismatch; other
           // failures (for example a transient refusal) keep their own error.
-          if (error instanceof RetainedSandboxAbsentError) throw remoteRecoveryLeaseMismatch("environment_resume", "lease_expired");
+          // A failed workspace sentinel is an identity mismatch, not confirmed
+          // absence: that sandbox may still exist and run.
+          if (error instanceof RetainedSandboxAbsentError) {
+            throw remoteRecoveryLeaseMismatch("environment_resume", error.workspaceSentinel ? "workspace_sentinel" : "lease_expired");
+          }
           throw error;
         });
         if (!resumed) throw remoteRecoveryLeaseMismatch("environment_resume", "lease");
         if (resumed.providerLeaseId !== expected.providerLeaseId) {
           throw remoteRecoveryLeaseMismatch("environment_resume", "provider_lease_id");
         }
-        if (resumed.metadata?.expired === true) throw remoteRecoveryLeaseMismatch("environment_resume", "lease_expired");
+        if (resumed.metadata?.expired === true) {
+          throw remoteRecoveryLeaseMismatch("environment_resume",
+            resumeReplyFailedSentinel(resumed.metadata) ? "workspace_sentinel" : "lease_expired");
+        }
         // Resume confirms allocation readiness. Its optional metadata may
         // describe the allocation root; keep the validated lease's workspace.
         sandboxLeaseAcquisition = { outcome: "resumed", providerLeaseId: expected.providerLeaseId };

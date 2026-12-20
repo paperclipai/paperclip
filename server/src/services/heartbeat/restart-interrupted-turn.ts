@@ -52,7 +52,9 @@ async function provenRunnerExit(db: Db, run: { companyId: string; id: string; er
   // The resume path can fail before the executor records the recovery event.
   // Its run error is still a provider-confirmed proof: the lease reply named
   // the sandbox expired or absent, so the Runner cannot be alive. The
-  // acquire-stage lease_expired is only a stale lease row and proves nothing.
+  // acquire-stage lease_expired is only a stale lease row and proves nothing,
+  // and a failed workspace sentinel reports field=workspace_sentinel instead:
+  // that sandbox may still exist and run, so it is not exit proof either.
   if (run.error === `${NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH}: stage=environment_resume field=lease_expired`)
     return { stage: "environment_resume", reason: "sandbox_absent" };
   return null;
