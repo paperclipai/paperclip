@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { constants, createReadStream, createWriteStream, promises as fs } from "node:fs";
 import { hostname } from "node:os";
 import path from "node:path";
+import { addAbortSignal } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { and, eq, getTableColumns, inArray, sql } from "drizzle-orm";
@@ -443,7 +444,7 @@ async function readBoundedObject(storage: StorageService, companyId: string, key
   const chunks: Buffer[] = [];
   let bytes = 0;
   try {
-    for await (const chunk of object.stream) {
+    for await (const chunk of addAbortSignal(signal, object.stream)) {
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       bytes += buffer.length;
       if (bytes > length) throw new Error("Skill manifest exceeds its recorded size");

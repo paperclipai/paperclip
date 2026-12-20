@@ -62,7 +62,7 @@ export async function preparePluginAssets(
       const item = packages.get(index);
       if (!item) return directory(bundle);
       if (!item.files) throw new Error("Missing authorized skill manifest");
-      return { files: item.files, package: item.reference };
+      return { files: await item.files(), package: item.reference };
     });
     const assets: PluginEnvironmentTaskAssets = { version: 1, instructions, skills };
     const result = await send({ ...operation, assets });

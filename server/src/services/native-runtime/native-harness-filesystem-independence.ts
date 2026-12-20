@@ -155,7 +155,8 @@ async function databaseFacts(db: Db, input: Scope, lock: boolean, webOnly = fals
 // Conversion deadlines are mutable, even at first preservation. Older v1
 // proofs omit the wrapper. The runtime digest still checks projected bytes.
 function versionDigest(version: typeof companySkillVersions.$inferSelect, previous?: string) {
-  const { repositoryWrapper, ...row } = version;
+  // A receipt backfill must preserve pre-migration recovery proofs.
+  const { repositoryWrapper, runtimeReceipt: _receipt, ...row } = version;
   const stable = { ...row, migrationAt: null };
   const original = digest(stable);
   return repositoryWrapper == null || previous === original ? original : digest({ ...stable, repositoryWrapper });

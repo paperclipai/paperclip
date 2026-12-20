@@ -508,6 +508,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     const pin = await skills.updateFile(f.companyId, skill.id, "scripts/run.sh", script, null, { executable: true });
     const env = await runnerTaskEnvironment(true, 1);
     const config = { provider: "codex", paperclipSkillSync: { desiredSkills: [skill.key, inline.key] } };
+    const getObject = storage.getObject.bind(storage);
     const reads = vi.spyOn(storage, "getObject");
     const opening = await configuration(f, config, {}, "paperclip_runner", false, "shared_workspace", env, undefined, false, binding);
     const result = await opening.prepare();
@@ -566,26 +567,30 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     const downloads = () => reads.mock.calls.filter(([, key]) => key.endsWith("files.tar.gz"));
     expect(downloads()).toHaveLength(0);
 
-    // Stop after the storage slot opens. The actual download pipeline must
-    // close the pending stream and must not fall back to a directory or retry.
-    const execution = new NativeExecutionContext({ binding: {
-      companyId: f.companyId, agentId: f.agentId, runId: opening.run.id,
-    } } as never, 10_000);
-    const blocked = new Readable({ read() { execution.abort(new Error("Stopped")); } });
-    reads.mockImplementationOnce(async () => ({ stream: blocked }));
-    try {
-      await expect(prepare(execution)).rejects.toThrow();
-      expect(blocked.destroyed).toBe(true);
-      expect(downloads()).toHaveLength(1);
-      expect(downloads()[0]![2]?.signal?.aborted).toBe(true);
-      expect(call).toHaveBeenCalledTimes(1);
-      await expect(access(bundle.rootPath)).rejects.toMatchObject({ code: "ENOENT" });
-    } finally {
-      execution.finish();
-      blocked.destroy();
+    // Selection no longer opens the manifest. A v1 worker needs it on the
+    // first call. Both a stalled inventory and a stalled archive must cancel.
+    expect(reads).not.toHaveBeenCalled();
+    for (const archive of [false, true]) {
+      const execution = new NativeExecutionContext({ binding: {
+        companyId: f.companyId, agentId: f.agentId, runId: opening.run.id,
+      } } as never, 10_000);
+      const blocked = new Readable({ read() { execution.abort(new Error("Stopped")); } });
+      reads.mockImplementation(async (...args) =>
+        args[1].endsWith("files.tar.gz") === archive ? { stream: blocked } : getObject(...args));
+      try {
+        await expect(prepare(execution)).rejects.toThrow();
+        expect(blocked.destroyed).toBe(true);
+        expect(downloads()).toHaveLength(archive ? 1 : 0);
+        expect(reads.mock.calls.at(-1)![2]?.signal?.aborted).toBe(true);
+        expect(call).toHaveBeenCalledTimes(archive ? 1 : 0);
+        await expect(access(bundle.rootPath)).rejects.toMatchObject({ code: "ENOENT" });
+      } finally {
+        execution.finish();
+        blocked.destroy();
+      }
+      reads.mockReset();
+      call.mockClear();
     }
-    reads.mockClear();
-    call.mockClear();
 
     // Crash recovery can restart the process without changing the handle.
     call.mockImplementationOnce(async () => {

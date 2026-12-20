@@ -6,6 +6,7 @@ import { companySkillRepositorySnapshots as snapshots, companySkillVersions as v
   skillPackageDeletions, type Db } from "@paperclipai/db";
 import { getStorageService, type StorageService } from "../storage/index.js";
 import { skillPackageStore, skillVersionFileMap } from "./skill-package-store.js";
+import { projectRuntimeReceipt } from "./skill-runtime-receipt.js";
 import { packageSha256 } from "./skill-package-files.js";
 import { skillFileBytes, skillSnapshotHash } from "./skill-snapshot.js";
 import { runtimeSkillPackageUnreferencedSql } from "./native-runtime/runtime-skill-preservation-reference.js";
@@ -16,6 +17,7 @@ const pageSize = (options: PageOptions) => Math.min(50, Math.max(1, options.limi
 // Older publishers may explicitly clear migration_at. Re-enqueue these on
 // startup; leave active jobs and deferred retries on their existing deadlines.
 export const missingSkillRepresentation = or(
+  isNull(versions.runtimeReceipt),
   and(isNotNull(versions.repositorySnapshotId), isNull(versions.repositoryWrapper)),
   and(isNotNull(versions.packageSnapshotId), isNull(versions.packageFileMap)),
   and(isNull(versions.packageSnapshotId), isNull(versions.repositorySnapshotId)),
@@ -86,12 +88,24 @@ export function skillPackageMaintenance(db: Db, storage?: StorageService) {
         });
         if (!verified) throw new Error(`Package verification failed: ${row.repositorySnapshotId}`);
       }
-      if (!files.length) {
+      // Older versions with verified packages need only their manifest. Do not
+      // read the archive or rewrite release bodies to fill the runtime identity.
+      async function runtimeReceipt(id: string, packageFileMap: typeof row.packageFileMap) {
+        const sourceId = row.repositorySnapshotId ?? id;
+        const { storage } = await store.descriptor(companyId, sourceId);
+        if (!storage) throw new Error("Runtime receipt requires a verified package");
+        const manifest = await store.manifest(companyId, sourceId, options.signal);
+        return projectRuntimeReceipt({ ...row, repositoryWrapper, packageFileMap },
+          sourceId, storage.manifestSha256, manifest);
+      }
+      if (!files.length || (row.releaseId && row.packageSnapshotId && row.packageFileMap && !row.runtimeReceipt)) {
         if (!row.packageSnapshotId && !row.repositorySnapshotId) throw new Error(`Missing version content: ${row.id}`);
         const packageFileMap = row.packageFileMap ?? (row.packageSnapshotId
           ? skillVersionFileMap((await store.manifest(row.companyId, row.packageSnapshotId, options.signal)).files) : null);
         options.signal?.throwIfAborted();
-        const changed = await db.update(versions).set({ packageFileMap, repositoryWrapper, migrationAt: null })
+        const receipt = await runtimeReceipt(row.packageSnapshotId ?? row.repositorySnapshotId!, packageFileMap);
+        options.signal?.throwIfAborted();
+        const changed = await db.update(versions).set({ packageFileMap, repositoryWrapper, runtimeReceipt: receipt, migrationAt: null })
           .where(unchanged).returning({ id: versions.id });
         migrated += changed.length;
         continue;
@@ -120,7 +134,10 @@ export function skillPackageMaintenance(db: Db, storage?: StorageService) {
       }
       options.signal?.throwIfAborted();
       // Preserve the inline release contract for validators on both sides of a rolling upgrade.
+      const projected = await runtimeReceipt(packageId, fileMap);
+      options.signal?.throwIfAborted();
       const changed = await db.update(versions).set({ packageSnapshotId: packageId, packageFileMap: fileMap, repositoryWrapper,
+        runtimeReceipt: projected,
         ...(options.clearLegacy && !row.releaseId ? { fileInventory: [] } : {}),
         ...(options.clearLegacy || row.releaseId ? { migrationAt: null } : {}) })
         .where(unchanged).returning({ id: versions.id });
