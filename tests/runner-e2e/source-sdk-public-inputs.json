@@ -16,7 +16,7 @@
     "packages/plugins/sdk/src/environment-tasks.ts": "460cf811fcd11dc84d5264a0d0349650603b4270",
     "packages/plugins/sdk/src/host-call-refusal.ts": "ec8993cc189984d8ad4f093403160ecaccfafeb4",
     "packages/plugins/sdk/src/host-client-factory.ts": "8f76d518b4b43a41436b516cb2929165611bd483",
-    "packages/plugins/sdk/src/http-body.ts": "aba2588c074ad9e8e77bb7baeabefb9aa29e49f8",
+    "packages/plugins/sdk/src/http-body.ts": "162ae09e59f0ac40f0648783213d8492507588b6",
     "packages/plugins/sdk/src/idle-drain.test.ts": "cc59f7881e7d46c89395a1d93d74f6c6b9b0a64a",
     "packages/plugins/sdk/src/idle-drain.ts": "ae6e4c6be4657a3d541396922b3bc551b8db557f",
     "packages/plugins/sdk/src/index.ts": "c07dc01ed35e89ee3c04019cd94447f88d054a4d",
