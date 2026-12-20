@@ -7910,7 +7910,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           if (registrationResult.status === "rejected") {
             throw registrationResult.reason;
           }
-          this.#commitPreparedOwnedProvider(prefetched.template, resumeDesiredIdentity, prefetched.requirements, prepareResult.value);
+          try {
+            this.#commitPreparedOwnedProvider(prefetched.template, resumeDesiredIdentity, prefetched.requirements, prepareResult.value);
+          } catch (error) {
+            await Promise.resolve().then(() => registrationResult.value.release()).catch(() => undefined);
+            throw error;
+          }
           environmentPrepared = prepareResult.value;
           overlappedResumeRegistration = registrationResult.value;
           this.#controlPlaneCheckpoint = overlappedResumeRegistration.checkpoint ?? null;
