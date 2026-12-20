@@ -13,6 +13,7 @@ import {
   nextCursor,
   type slackClient,
 } from "./slack-client.js";
+import { bindSlackThread } from "./slack-thread-binding.js";
 
 /** Reconciliation is read-only at Slack. Missing evidence never means safe to resend. */
 export async function slackDelivery(
@@ -111,17 +112,38 @@ export async function slackDelivery(
         };
     }
     if (receipt) {
+      const settledReceipt = receipt;
       const [settled] = await db.transaction(async (tx) => {
         await notifyChatPublicationWork(tx);
-        return tx
+        const [claimed] = await tx
           .update(chatActions)
-          .set({ status: "processed", result: receipt, updatedAt: new Date() })
+          .set({
+            status: "processed",
+            result: settledReceipt,
+            updatedAt: new Date(),
+          })
           .where(
             and(
               eq(chatActions.id, action.id),
               inArray(chatActions.status, ["uncertain", "processing"]),
             ),
           )
+          .returning();
+        if (
+          !claimed ||
+          action.payload.name !== "slack_post_message" ||
+          args.continue_task !== true
+        )
+          return claimed ? [claimed] : [];
+        const thread = await bindSlackThread(tx, authority, {
+          channel: settledReceipt.channel,
+          ts: settledReceipt.ts,
+          threadTs: args.thread_ts,
+        });
+        return tx
+          .update(chatActions)
+          .set({ result: { ...settledReceipt, thread } })
+          .where(eq(chatActions.id, action.id))
           .returning();
       });
       if (settled) action = settled;

@@ -201,7 +201,18 @@ export const SLACK_TOOLS = [
     ["chat:write"],
     "write",
     "Send an explicitly requested message or thread reply as the bot in an allowed destination. Paperclip delivers the normal final reply to the current chat automatically; do not post a second copy here. Preserve the same idempotency key and arguments on retries; inspect slack_delivery for queued or uncertain operations.",
-    { channel, text, thread_ts: timestamp.optional(), ...write },
+    {
+      channel,
+      text,
+      thread_ts: timestamp.optional(),
+      continue_task: z
+        .boolean()
+        .optional()
+        .describe(
+          "Set true only when this message asks a question this task needs answered in Slack. Replies in its channel thread then continue this task instead of starting a new one. Leave unset for status updates and FYIs. A task can own one Slack thread; check the result's thread field for whether it was bound.",
+        ),
+      ...write,
+    },
   ),
   tool(
     "update_message",
