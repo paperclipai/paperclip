@@ -9,11 +9,6 @@ export function isUuidLike(value: string | null | undefined): boolean {
 
 const PG_UUID_INPUT_BODY_RE = /^[0-9a-f]{4}(?:-?[0-9a-f]{4}){7}$/i;
 
-/**
- * Canonicalize every spelling PostgreSQL's uuid_in accepts: 32 hex digits with
- * an optional hyphen after each group of four, optionally wrapped in braces.
- * Returns the canonical lower-case 8-4-4-4-12 form, or null otherwise.
- */
 export function canonicalizePostgresUuidInput(
   value: string | null | undefined,
 ): string | null {
