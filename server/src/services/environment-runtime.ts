@@ -1950,10 +1950,7 @@ function createSandboxEnvironmentDriver(
                 agentId: input.agentId!,
                 heartbeatRunId: input.heartbeatRunId!,
                 environmentsSvc,
-              }).then(async (raw) => ({
-                raw,
-                unprotected: await filterUnprotectedReusableCandidates(raw),
-              }))
+              })
             : Promise.resolve(null),
         ]);
         if (parsedResult.status === "rejected") throw parsedResult.reason;
@@ -2031,8 +2028,8 @@ function createSandboxEnvironmentDriver(
           preResolvedSettling !== null &&
           !preResolvedSettling.waited &&
           preResolvedCandidates !== null &&
-          preResolvedCandidates.raw.length > 0
-            ? Promise.resolve(preResolvedCandidates.unprotected)
+          preResolvedCandidates.length > 0
+            ? filterUnprotectedReusableCandidates(preResolvedCandidates)
             : (preResolvedSettling !== null
                 ? Promise.resolve(preResolvedSettling)
                 : waitForSettlingReusableLease(db, {

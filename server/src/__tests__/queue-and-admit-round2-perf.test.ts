@@ -20,6 +20,7 @@ import {
   issueComments,
   issueTreeHolds,
   issues,
+  projects,
 } from "@paperclipai/db";
 import { eq, inArray } from "drizzle-orm";
 import { withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
@@ -34,7 +35,7 @@ import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
-import { captureClientQueries } from "./helpers/query-plan.js";
+import { captureClientQueries, captureTransactionQueries } from "./helpers/query-plan.js";
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_INGRESS_QUEUE_DB_TEST_DATABASE_URL");
 const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -71,6 +72,7 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
       await db.delete(agentRuntimeState).where(inArray(agentRuntimeState.companyId, createdCompanyIds));
       await db.delete(completionContracts).where(inArray(completionContracts.companyId, createdCompanyIds));
       await db.delete(issues).where(inArray(issues.companyId, createdCompanyIds));
+      await db.delete(projects).where(inArray(projects.companyId, createdCompanyIds));
       await db.delete(agents).where(inArray(agents.companyId, createdCompanyIds));
       await db.delete(companyMemberships).where(inArray(companyMemberships.companyId, createdCompanyIds));
       await db.delete(companies).where(inArray(companies.id, createdCompanyIds));
@@ -281,6 +283,59 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
     await expect(
       reserveRunBudget(db, fixture.companyId, fixture.runId, randomUUID(), {}, undefined, fixture.agentId),
     ).rejects.toThrow("Budget project not found");
+  });
+
+  it("preserves strict SQL lock dispatch order (companies -> projects -> agents -> issues -> heartbeat_runs) in pipelined reserveRunBudget and dispatchResolvedInteractionIfCurrent", async () => {
+    const fixture = await seedFixture({ runStatus: "running" });
+    const projectId = randomUUID();
+    const now = new Date();
+    await db.insert(projects).values({
+      id: projectId,
+      companyId: fixture.companyId,
+      name: "Lock Order Project",
+      status: "in_progress",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.update(issues).set({ projectId, executionRunId: fixture.runId }).where(eq(issues.id, fixture.issueId));
+
+    const { result: reservation, queries: reserveQueries } = await captureTransactionQueries(db, (wrappedDb) =>
+      reserveRunBudget(wrappedDb, fixture.companyId, fixture.runId, projectId, {}, undefined, fixture.agentId),
+    );
+    const findLockIndex = (queries: Array<{ query: string }>, pattern: RegExp) =>
+      queries.findIndex((entry) => pattern.test(entry.query));
+
+    const reserveCompanyIdx = findLockIndex(reserveQueries, /from\s+"companies".*for\s+share/i);
+    const reserveProjectIdx = findLockIndex(reserveQueries, /from\s+"projects".*for\s+share/i);
+    const reserveAgentIdx = findLockIndex(reserveQueries, /from\s+"agents".*for\s+share/i);
+    const reserveRunIdx = findLockIndex(reserveQueries, /from\s+"heartbeat_runs".*for\s+update/i);
+    expect(reserveCompanyIdx).toBeGreaterThanOrEqual(0);
+    expect(reserveProjectIdx).toBeGreaterThan(reserveCompanyIdx);
+    expect(reserveAgentIdx).toBeGreaterThan(reserveProjectIdx);
+    expect(reserveRunIdx).toBeGreaterThan(reserveAgentIdx);
+
+    const { result: outcome, queries: dispatchQueries } = await captureTransactionQueries(db, (wrappedDb) =>
+      createPostgresRunDispatchAdapter(wrappedDb).dispatchResolvedInteractionIfCurrent({
+        companyId: fixture.companyId,
+        runId: fixture.runId,
+        expectedStatus: "running",
+        reservationId: reservation.id,
+        enforceContinuationOwnership: true,
+        now: new Date(),
+        dispatch: async () => "ok",
+      }),
+    );
+    expect(outcome.dispatched).toBe(true);
+    const dispatchCompanyIdx = findLockIndex(dispatchQueries, /from\s+"companies".*for\s+share/i);
+    const dispatchProjectIdx = findLockIndex(dispatchQueries, /from\s+"projects".*for\s+share/i);
+    const dispatchAgentIdx = findLockIndex(dispatchQueries, /from\s+"agents".*for\s+share/i);
+    const dispatchIssueIdx = findLockIndex(dispatchQueries, /from\s+"issues".*for\s+update/i);
+    const dispatchRunIdx = findLockIndex(dispatchQueries, /from\s+"heartbeat_runs".*for\s+update/i);
+    expect(dispatchCompanyIdx).toBeGreaterThanOrEqual(0);
+    expect(dispatchProjectIdx).toBeGreaterThan(dispatchCompanyIdx);
+    expect(dispatchAgentIdx).toBeGreaterThan(dispatchProjectIdx);
+    expect(dispatchIssueIdx).toBeGreaterThan(dispatchAgentIdx);
+    expect(dispatchRunIdx).toBeGreaterThan(dispatchIssueIdx);
   });
 
   it("fails closed in recheckRunBudgetReservationInTransaction when agent is paused", async () => {

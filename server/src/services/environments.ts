@@ -104,16 +104,35 @@ export async function attachSandboxCreation(db: Db, id: string, scope: { company
   }));
 }
 
-export async function assertEnvironmentCompanyBinding(db: Db, environmentId: string, companyId: string): Promise<void> {
-  // Keep both Drizzle queries lazy so Promise.all dispatches environments FOR UPDATE
-  // strictly before built_in_managed_resources SELECT on the same connection.
-  const [envRows, bindings] = await Promise.all([
-    db.select({ id: environments.id }).from(environments)
-      .where(eq(environments.id, environmentId)).for("update"),
-    db.select({ companyId: builtInManagedResources.companyId }).from(builtInManagedResources)
-      .where(and(eq(builtInManagedResources.resourceKind, "environment"), eq(builtInManagedResources.resourceId, environmentId))),
-  ]);
-  if (!envRows[0]) throw new Error("Sandbox creation environment no longer exists");
+export async function assertEnvironmentCompanyBinding(
+  db: Db,
+  environmentId: string,
+  companyId: string,
+  options?: { inTransaction?: boolean },
+): Promise<void> {
+  let envExists: boolean;
+  let bindings: Array<{ companyId: string }>;
+  if (options?.inTransaction) {
+    // Only pipeline when the caller already supplies a single transaction
+    // connection so environments FOR UPDATE executes strictly before the
+    // built_in_managed_resources read on the same backend.
+    const [envRows, bindingRows] = await Promise.all([
+      db.select({ id: environments.id }).from(environments)
+        .where(eq(environments.id, environmentId)).for("update"),
+      db.select({ companyId: builtInManagedResources.companyId }).from(builtInManagedResources)
+        .where(and(eq(builtInManagedResources.resourceKind, "environment"), eq(builtInManagedResources.resourceId, environmentId))),
+    ]);
+    envExists = Boolean(envRows[0]);
+    bindings = bindingRows;
+  } else {
+    const [environment] = await db.select({ id: environments.id }).from(environments)
+      .where(eq(environments.id, environmentId)).for("update");
+    envExists = Boolean(environment);
+    if (!envExists) throw new Error("Sandbox creation environment no longer exists");
+    bindings = await db.select({ companyId: builtInManagedResources.companyId }).from(builtInManagedResources)
+      .where(and(eq(builtInManagedResources.resourceKind, "environment"), eq(builtInManagedResources.resourceId, environmentId)));
+  }
+  if (!envExists) throw new Error("Sandbox creation environment no longer exists");
   if (bindings.length && !bindings.some(binding => binding.companyId === companyId)) {
     throw forbidden("The selected environment belongs to another company.", { code: "environment_company_mismatch" });
   }
@@ -1641,7 +1660,7 @@ export function environmentService(db: Db) {
                   ? notifyNativeEnvironmentSettlement(tx, { companyId: input.companyId, runId: input.heartbeatRunId })
                   : Promise.resolve(),
                 input.assertCompanyBinding
-                  ? assertEnvironmentCompanyBinding(tx as unknown as Db, input.environmentId, input.companyId)
+                  ? assertEnvironmentCompanyBinding(tx as unknown as Db, input.environmentId, input.companyId, { inTransaction: true })
                   : Promise.resolve(),
                 input.replacesReusableLeaseId
                   ? notifyChatInboundWakeNotices(tx, { companyId: input.companyId })
