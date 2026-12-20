@@ -274,7 +274,6 @@ interface OpenCodeRuntime {
   trace: ProviderTraceFileSink | null;
   sensitiveValues: readonly string[];
   performanceDiagnostics: Awaited<ReturnType<typeof startOpenCodePerformanceDiagnostics>> | null;
-  startupSpans: readonly ProviderPerformanceSpan[];
   close(input?: {
     finalizeTrace?: boolean;
     reason?: string | null;
@@ -444,11 +443,15 @@ export class OpenCodeServerDriver implements HarnessDriver {
       this.#options.runtimeDirectory,
       input.normalizedSessionId,
     );
-    const [rootResult, harnessStateResult, traceResult] = await Promise.allSettled([
+    const [, harnessState] = await Promise.all([
       mkdir(root, { recursive: true, mode: 0o700 }),
       this.#options.harnessStateDirectory === undefined
         ? Promise.resolve(undefined)
         : prepareOpenCodeHarnessState(this.#options.harnessStateDirectory, input.normalizedSessionId, cwd),
+    ]);
+    const [workspaceResult, legacyHomesResult, traceResult] = await Promise.allSettled([
+      writeFile(join(harnessState?.root ?? root, "workspace"), `${cwd}\n`, { mode: 0o600 }),
+      removeLegacyIsolatedHomes(root),
       createProviderTraceFileSink({
         path: this.#options.environment?.PAPERCLIP_PROVIDER_TRACE_PATH,
         provider: "opencode",
@@ -457,38 +460,32 @@ export class OpenCodeServerDriver implements HarnessDriver {
       }),
     ]);
     const trace = traceResult.status === "fulfilled" ? traceResult.value : null;
-    if (rootResult.status === "rejected") {
+    if (workspaceResult.status === "rejected") {
       await trace?.finish({ reason: "opencode_session_start_failed" });
-      throw rootResult.reason;
+      throw workspaceResult.reason;
     }
-    if (harnessStateResult.status === "rejected") {
+    if (legacyHomesResult.status === "rejected") {
       await trace?.finish({ reason: "opencode_session_start_failed" });
-      throw harnessStateResult.reason;
+      throw legacyHomesResult.reason;
     }
     if (traceResult.status === "rejected") {
       throw traceResult.reason;
     }
-    const harnessState = harnessStateResult.value;
-    try {
-      await Promise.all([
-        writeFile(join(harnessState?.root ?? root, "workspace"), `${cwd}\n`, { mode: 0o600 }),
-        removeLegacyIsolatedHomes(root),
-      ]);
-    } catch (error) {
-      await trace?.finish({ reason: "opencode_session_start_failed" });
-      throw error;
-    }
-    const prepareStateSpan: ProviderPerformanceSpan = {
-      name: "opencode.prepare_state",
-      startedAtMs: prepareStateStartedAt,
-      endedAtMs: Date.now(),
-      outcome: "ok",
-    };
+    const startupSpans: ProviderPerformanceSpan[] = [
+      {
+        name: "opencode.prepare_state",
+        startedAtMs: prepareStateStartedAt,
+        endedAtMs: Date.now(),
+        outcome: "ok",
+      },
+    ];
     const dataHome = harnessState?.dataHome;
     let lastError: unknown = null;
     for (let attempt = 1; attempt <= 3; attempt += 1) {
       let session: OpenCodeHarnessSession | null = null;
       let runtime: OpenCodeRuntime | null = null;
+      let mcpAndSessionStartedAt: number | null = null;
+      let mcpAndSessionRecorded = false;
       try {
         runtime = await startRuntime({
           options: this.#options,
@@ -496,6 +493,9 @@ export class OpenCodeServerDriver implements HarnessDriver {
           ...(dataHome === undefined ? {} : { dataHome }),
           cwd,
           trace,
+          onStartupSpan: (span) => {
+            startupSpans.push(span);
+          },
           onRejectedCall: (call, error) => session?.observeRejectedToolCall(call, error),
           onUpstreamServed: (served) => session?.observeUpstreamServed(served),
           dispatch: (call) => {
@@ -504,7 +504,7 @@ export class OpenCodeServerDriver implements HarnessDriver {
             return session.dispatchTool(call);
           },
         });
-        const mcpAndSessionStartedAt = Date.now();
+        mcpAndSessionStartedAt = Date.now();
         const fetcher = this.#options.fetch ?? globalThis.fetch;
         const paperclipTools = ensurePaperclipMcpConnected(
           fetcher,
@@ -532,12 +532,13 @@ export class OpenCodeServerDriver implements HarnessDriver {
             throw new Error("OpenCode session creation omitted its id");
         }
         await paperclipTools;
-        const mcpAndSessionSpan: ProviderPerformanceSpan = {
+        startupSpans.push({
           name: "opencode.mcp_and_session",
           startedAtMs: mcpAndSessionStartedAt,
           endedAtMs: Date.now(),
           outcome: "ok",
-        };
+        });
+        mcpAndSessionRecorded = true;
         session = new OpenCodeHarnessSession({
           runtime,
           fetcher,
@@ -570,11 +571,19 @@ export class OpenCodeServerDriver implements HarnessDriver {
           observabilityEnvironment: this.#options.environment,
           managedToolNames: this.#options.dynamicTools?.map(tool => text(tool.name)).filter(Boolean),
           onDiagnostic: this.#options.onDiagnostic,
-          startupSpans: [prepareStateSpan, ...runtime.startupSpans, mcpAndSessionSpan],
+          startupSpans: [...startupSpans],
         });
         session.startEventPump();
         return session;
       } catch (error) {
+        if (mcpAndSessionStartedAt !== null && !mcpAndSessionRecorded) {
+          startupSpans.push({
+            name: "opencode.mcp_and_session",
+            startedAtMs: mcpAndSessionStartedAt,
+            endedAtMs: Date.now(),
+            outcome: "failed",
+          });
+        }
         lastError = error;
         await runtime?.close({ finalizeTrace: false });
         if (attempt === 3 || !retryableOpenCodeStartupError(error)) {
@@ -3104,6 +3113,7 @@ async function startRuntime(input: {
   dataHome?: string;
   cwd: string;
   trace: ProviderTraceFileSink | null;
+  onStartupSpan?: (span: ProviderPerformanceSpan) => void;
   onRejectedCall?: OpenCodeMcpBridgeOptions["onRejectedCall"];
   onUpstreamServed?: (served: UpstreamServed | null) => void;
   dispatch: (call: {
@@ -3139,6 +3149,9 @@ async function startRuntime(input: {
   let performanceDiagnostics: Awaited<ReturnType<typeof startOpenCodePerformanceDiagnostics>> | null = null;
   let child: ChildProcess | undefined;
   let launchPrepared = false;
+  let prepareRuntimeRecorded = false;
+  let spawnStartedAt: number | null = null;
+  let spawnRecorded = false;
   const sensitiveValues: string[] = [];
   const releaseExecutable = () => {
     if (!launchPrepared) return;
@@ -3357,7 +3370,14 @@ async function startRuntime(input: {
       },
     );
     const prepareRuntimeEndedAt = Date.now();
-    const spawnStartedAt = prepareRuntimeEndedAt;
+    input.onStartupSpan?.({
+      name: "opencode.prepare_runtime",
+      startedAtMs: prepareRuntimeStartedAt,
+      endedAtMs: prepareRuntimeEndedAt,
+      outcome: "ok",
+    });
+    prepareRuntimeRecorded = true;
+    spawnStartedAt = prepareRuntimeEndedAt;
     const isolateProcessGroup = input.options.isolateProcessGroup ?? true;
     const stdio: Array<"ignore" | "pipe" | number> = ["ignore", "ignore", "pipe"];
     if (input.options.commandFd !== undefined) {
@@ -3453,6 +3473,13 @@ async function startRuntime(input: {
       );
     }
     const spawnEndedAt = Date.now();
+    input.onStartupSpan?.({
+      name: "opencode.spawn_and_health",
+      startedAtMs: spawnStartedAt,
+      endedAtMs: spawnEndedAt,
+      outcome: "ok",
+    });
+    spawnRecorded = true;
     return {
       baseUrl,
       authHeader,
@@ -3465,20 +3492,6 @@ async function startRuntime(input: {
       trace: input.trace,
       sensitiveValues,
       performanceDiagnostics,
-      startupSpans: [
-        {
-          name: "opencode.prepare_runtime",
-          startedAtMs: prepareRuntimeStartedAt,
-          endedAtMs: prepareRuntimeEndedAt,
-          outcome: "ok",
-        },
-        {
-          name: "opencode.spawn_and_health",
-          startedAtMs: spawnStartedAt,
-          endedAtMs: spawnEndedAt,
-          outcome: "ok",
-        },
-      ],
       close: async (closeInput = {}) => {
         await providerProxy?.close();
         await activeBridge.close().catch(() => {});
@@ -3513,6 +3526,21 @@ async function startRuntime(input: {
       },
     };
   } catch (error) {
+    if (!prepareRuntimeRecorded) {
+      input.onStartupSpan?.({
+        name: "opencode.prepare_runtime",
+        startedAtMs: prepareRuntimeStartedAt,
+        endedAtMs: Date.now(),
+        outcome: "failed",
+      });
+    } else if (spawnStartedAt !== null && !spawnRecorded) {
+      input.onStartupSpan?.({
+        name: "opencode.spawn_and_health",
+        startedAtMs: spawnStartedAt,
+        endedAtMs: Date.now(),
+        outcome: "failed",
+      });
+    }
     await performanceDiagnostics?.close().catch(() => {});
     await providerProxy?.close().catch(() => {});
     await bridge?.close().catch(() => {});

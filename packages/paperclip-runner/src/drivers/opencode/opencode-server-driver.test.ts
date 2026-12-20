@@ -4555,6 +4555,22 @@ describe("OpenCodeServerDriver", () => {
     expect(commandLifecycle).toEqual(
       [...Array.from({ length: spawns.length - 1 }, () => ["before", "after", "exit"]).flat(), "before", "after"],
     );
+    let startupSpans: Array<{ name: string; outcome: string }> = [];
+    for await (const event of session.events()) {
+      if (
+        event.eventType === "harness.diagnostic" &&
+        event.payload.code === PROVIDER_PERFORMANCE_DIAGNOSTIC
+      ) {
+        startupSpans = parseProviderPerformanceSpans(event.payload, Date.now());
+        break;
+      }
+    }
+    expect(startupSpans).toContainEqual(
+      expect.objectContaining({ name: "opencode.mcp_and_session", outcome: "failed" }),
+    );
+    expect(startupSpans).toContainEqual(
+      expect.objectContaining({ name: "opencode.mcp_and_session", outcome: "ok" }),
+    );
     await session.close({ reason: "test" });
     expect(commandLifecycle).toEqual(
       Array.from({ length: spawns.length }, () => ["before", "after", "exit"]).flat(),
