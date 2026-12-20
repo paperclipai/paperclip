@@ -1,7 +1,19 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { pluginAvailabilityNotifications, plugins, type Db } from "@paperclipai/db";
+import {
+  pluginAvailabilityNotifications,
+  pluginCompanySettings,
+  pluginConfig,
+  plugins,
+  type Db,
+} from "@paperclipai/db";
 import { installDatabaseWorkSignals } from "@paperclipai/db/work-signals";
+import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "../services/bundled-plugins.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { distributionBundleDigest } from "../services/distribution-plugin-catalog.js";
+import { MANAGED_CONFIG_ENV_KEY } from "../services/managed-config.js";
 import type { PluginWorkerHandle, PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
 const mockDeliverAvailable = vi.hoisted(() => vi.fn());
@@ -27,9 +39,43 @@ interface FakePluginRow {
   manifestJson: { capabilities?: string[] };
 }
 
+interface FakePluginConfigRow {
+  id?: string;
+  pluginId: string;
+  companyId: string;
+}
+
+interface FakePluginCompanySettingsRow {
+  pluginId: string;
+  companyId: string;
+  enabled: boolean;
+}
+
+function extractCompanyIdFromSql(node: unknown, column: unknown): string | undefined {
+  if (!node || typeof node !== "object") return undefined;
+  const chunks = (node as { queryChunks?: unknown[] }).queryChunks;
+  if (!Array.isArray(chunks)) return undefined;
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    if (chunk === column) {
+      for (let j = i + 1; j < chunks.length; j++) {
+        const next = chunks[j];
+        if (next && typeof next === "object" && "value" in next && typeof (next as { value: unknown }).value === "string") {
+          return (next as { value: string }).value;
+        }
+      }
+    }
+    const nested = extractCompanyIdFromSql(chunk, column);
+    if (nested !== undefined) return nested;
+  }
+  return undefined;
+}
+
 function createFakeDb(state: {
   companyIds: string[];
   plugins: FakePluginRow[];
+  pluginConfigs?: FakePluginConfigRow[];
+  pluginCompanySettings?: FakePluginCompanySettingsRow[];
 }): Db {
   const fakeDb = {
     transaction: async <T>(cb: (tx: unknown) => Promise<T>) => cb({}),
@@ -43,16 +89,47 @@ function createFakeDb(state: {
       }),
     }),
     select: () => ({
-      from: (table: unknown) => ({
-        where: () => ({
-          orderBy: async () =>
-            table === plugins
-              ? state.plugins
-                  .filter((row) => row.status === "ready")
-                  .sort((a, b) => a.pluginKey.localeCompare(b.pluginKey) || a.id.localeCompare(b.id))
-              : [],
-        }),
-      }),
+      from: (table: unknown) => {
+        let configCompanyId: string | undefined;
+        let settingsCompanyId: string | undefined;
+        const query = {
+          leftJoin: (joinTable: unknown, onCondition: unknown) => {
+            if (joinTable === pluginConfig) {
+              configCompanyId = extractCompanyIdFromSql(onCondition, pluginConfig.companyId);
+            } else if (joinTable === pluginCompanySettings) {
+              settingsCompanyId = extractCompanyIdFromSql(onCondition, pluginCompanySettings.companyId);
+            }
+            return query;
+          },
+          where: () => ({
+            orderBy: async () => {
+              if (table !== plugins) return [];
+              const configs = state.pluginConfigs ?? [];
+              const settings = state.pluginCompanySettings ?? [];
+              return state.plugins
+                .filter((row) => row.status === "ready")
+                .map((row) => {
+                  const cfg = configCompanyId
+                    ? configs.find((c) => c.pluginId === row.id && c.companyId === configCompanyId)
+                    : undefined;
+                  const setting = settingsCompanyId
+                    ? settings.find((s) => s.pluginId === row.id && s.companyId === settingsCompanyId)
+                    : undefined;
+                  return {
+                    id: row.id,
+                    pluginKey: row.pluginKey,
+                    manifestJson: row.manifestJson,
+                    configId: cfg ? (cfg.id ?? `cfg:${cfg.pluginId}:${cfg.companyId}`) : null,
+                    companyEnabled: setting ? setting.enabled : null,
+                  };
+                })
+                .filter((row) => row.companyEnabled !== false)
+                .sort((a, b) => a.pluginKey.localeCompare(b.pluginKey) || a.id.localeCompare(b.id));
+            },
+          }),
+        };
+        return query;
+      },
     }),
   };
   return installDatabaseWorkSignals(fakeDb) as unknown as Db;
@@ -66,6 +143,7 @@ function createFakeWorkerManager(options?: {
   const running = options?.running ?? new Set<string>();
   const supportedMethods = options?.supportedMethods ?? new Map<string, string[]>();
   const readyListeners = new Set<(pluginId: string) => void>();
+  const configAppliedListeners = new Set<() => void>();
   const callSpy = vi.fn(
     async (pluginId: string, method: string, params: unknown, timeoutMs?: number) => {
       if (options?.callHandler) {
@@ -92,7 +170,12 @@ function createFakeWorkerManager(options?: {
     diagnostics: vi.fn(() => []),
     call: callSpy as unknown as PluginWorkerManager["call"],
     openLoginPtySession: vi.fn(),
-    onConfigApplied: vi.fn(() => () => {}),
+    onConfigApplied: vi.fn((listener: () => void) => {
+      configAppliedListeners.add(listener);
+      return () => {
+        configAppliedListeners.delete(listener);
+      };
+    }),
     onWorkerReady: vi.fn((listener: (pluginId: string) => void) => {
       readyListeners.add(listener);
       return () => {
@@ -109,13 +192,49 @@ function createFakeWorkerManager(options?: {
     emitReady: (pluginId: string) => {
       for (const listener of readyListeners) listener(pluginId);
     },
+    emitConfigApplied: () => {
+      for (const listener of configAppliedListeners) listener();
+    },
     listenerCount: () => readyListeners.size,
+    configAppliedListenerCount: () => configAppliedListeners.size,
   };
+}
+
+async function createDistributionCatalogRoot(key: string, pluginKey: string): Promise<string> {
+  const root = await mkdtemp(path.join(tmpdir(), "plugin-availability-managed-"));
+  const directory = path.join(root, "distribution", key);
+  await mkdir(path.join(directory, "dist"), { recursive: true });
+  await writeFile(
+    path.join(directory, "package.json"),
+    JSON.stringify({
+      version: "1.0.0",
+      paperclipPlugin: { manifest: "./dist/manifest.js", worker: "./dist/worker.js" },
+    }),
+  );
+  await writeFile(path.join(directory, "dist/manifest.js"), "export default {};");
+  await writeFile(path.join(directory, "dist/worker.js"), "export {};");
+  await writeFile(
+    path.join(root, "distribution/catalog.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      plugins: [
+        {
+          key,
+          pluginKey,
+          version: "1.0.0",
+          directory: key,
+          digest: distributionBundleDigest(directory),
+        },
+      ],
+    }),
+  );
+  return root;
 }
 
 describe("plugin availability delivery", () => {
   afterEach(() => {
     vi.clearAllMocks();
+    vi.unstubAllEnvs();
   });
 
   const sampleNotice = {
@@ -135,6 +254,7 @@ describe("plugin availability delivery", () => {
           manifestJson: { capabilities: ["ui.sidebar.register", "plugin.availability.notify"] },
         },
       ],
+      pluginConfigs: [{ pluginId: "plugin-account-id", companyId: "company-1" }],
     });
     const wm = createFakeWorkerManager({
       running: new Set(["plugin-account-id"]),
@@ -173,6 +293,7 @@ describe("plugin availability delivery", () => {
       expect(coordinator.nextWakeAt()).toBeNull();
       await worker!.stop();
       expect(wm.listenerCount()).toBe(0);
+      expect(wm.configAppliedListenerCount()).toBe(0);
     } finally {
       await coordinator.stop();
     }
@@ -189,6 +310,7 @@ describe("plugin availability delivery", () => {
           manifestJson: { capabilities: ["plugin.availability.notify"] },
         },
       ],
+      pluginConfigs: [{ pluginId: "plugin-account-id", companyId: "company-1" }],
     });
     const wm = createFakeWorkerManager({
       running: new Set(["plugin-account-id"]),
@@ -235,6 +357,7 @@ describe("plugin availability delivery", () => {
           manifestJson: { capabilities: ["plugin.availability.notify"] },
         },
       ],
+      pluginConfigs: [{ pluginId: "plugin-account-id", companyId: "company-1" }],
     });
     const wm = createFakeWorkerManager({
       running: new Set(["plugin-account-id"]),
@@ -283,6 +406,7 @@ describe("plugin availability delivery", () => {
           manifestJson: { capabilities: ["ui.sidebar.register"] },
         },
       ],
+      pluginConfigs: [{ pluginId: "old-account-id", companyId: "company-1" }],
     });
     const wm = createFakeWorkerManager({
       running: new Set(["old-account-id"]),
@@ -317,10 +441,479 @@ describe("plugin availability delivery", () => {
     }
   });
 
-  it("checks plugin availability dynamically on each run and wakes when a notifier plugin activates after startup", async () => {
+  it("does not send requester data to a plugin explicitly disabled for company B while delivering for company A", async () => {
+    const noticeA = {
+      issueId: "11111111-1111-1111-1111-111111111111",
+      pluginName: "Slack",
+      email: "company-a@example.test",
+    };
+    const noticeB = {
+      issueId: "22222222-2222-2222-2222-222222222222",
+      pluginName: "Linear",
+      email: "company-b@example.test",
+    };
+    const db = createFakeDb({
+      companyIds: ["company-a", "company-b"],
+      plugins: [
+        {
+          id: "notifier-1",
+          pluginKey: "custom.notifier",
+          status: "ready",
+          manifestJson: { capabilities: ["plugin.availability.notify"] },
+        },
+      ],
+      pluginConfigs: [
+        { pluginId: "notifier-1", companyId: "company-a" },
+        { pluginId: "notifier-1", companyId: "company-b" },
+      ],
+      pluginCompanySettings: [
+        { pluginId: "notifier-1", companyId: "company-a", enabled: true },
+        { pluginId: "notifier-1", companyId: "company-b", enabled: false },
+      ],
+    });
+    const wm = createFakeWorkerManager({
+      running: new Set(["notifier-1"]),
+      supportedMethods: new Map([["notifier-1", ["notifyPluginAvailability"]]]),
+    });
+    const fallbackSend = vi.fn(async () => {});
+    mockDeliverAvailable.mockImplementation(async (_db, companyId, send) => {
+      await send(companyId === "company-a" ? noticeA : noticeB);
+    });
+
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: db,
+      canRun: () => true,
+      onError: (err) => errors.push(err),
+    });
+
+    try {
+      const worker = registerPluginAvailabilityDelivery(db, coordinator, () => true, {
+        pluginWorkerManager: wm.manager,
+        fallbackSend,
+      });
+      await worker!.ready;
+
+      expect(errors).toEqual([]);
+      expect(wm.callSpy).toHaveBeenCalledTimes(1);
+      expect(wm.callSpy).toHaveBeenCalledWith(
+        "notifier-1",
+        "notifyPluginAvailability",
+        { ...noticeA, companyId: "company-a" },
+        20_000,
+      );
+      expect(fallbackSend).toHaveBeenCalledTimes(1);
+      expect(fallbackSend).toHaveBeenCalledWith(noticeB, expect.any(AbortSignal));
+      await worker!.stop();
+    } finally {
+      await coordinator.stop();
+    }
+  });
+
+  it("selects another eligible plugin for company B when the first plugin is disabled for company B", async () => {
+    const noticeA = {
+      issueId: "11111111-1111-1111-1111-111111111111",
+      pluginName: "Slack",
+      email: "company-a@example.test",
+    };
+    const noticeB = {
+      issueId: "22222222-2222-2222-2222-222222222222",
+      pluginName: "Linear",
+      email: "company-b@example.test",
+    };
+    const db = createFakeDb({
+      companyIds: ["company-a", "company-b"],
+      plugins: [
+        {
+          id: "notifier-a",
+          pluginKey: "a.notifier",
+          status: "ready",
+          manifestJson: { capabilities: ["plugin.availability.notify"] },
+        },
+        {
+          id: "notifier-b",
+          pluginKey: "b.notifier",
+          status: "ready",
+          manifestJson: { capabilities: ["plugin.availability.notify"] },
+        },
+      ],
+      pluginConfigs: [
+        { pluginId: "notifier-a", companyId: "company-a" },
+        { pluginId: "notifier-a", companyId: "company-b" },
+        { pluginId: "notifier-b", companyId: "company-b" },
+      ],
+      pluginCompanySettings: [
+        { pluginId: "notifier-a", companyId: "company-b", enabled: false },
+      ],
+    });
+    const wm = createFakeWorkerManager({
+      running: new Set(["notifier-a", "notifier-b"]),
+      supportedMethods: new Map([
+        ["notifier-a", ["notifyPluginAvailability"]],
+        ["notifier-b", ["notifyPluginAvailability"]],
+      ]),
+    });
+    const fallbackSend = vi.fn(async () => {});
+    mockDeliverAvailable.mockImplementation(async (_db, companyId, send) => {
+      await send(companyId === "company-a" ? noticeA : noticeB);
+    });
+
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: db,
+      canRun: () => true,
+      onError: (err) => errors.push(err),
+    });
+
+    try {
+      const worker = registerPluginAvailabilityDelivery(db, coordinator, () => true, {
+        pluginWorkerManager: wm.manager,
+        fallbackSend,
+      });
+      await worker!.ready;
+
+      expect(errors).toEqual([]);
+      expect(wm.callSpy).toHaveBeenCalledTimes(2);
+      expect(wm.callSpy).toHaveBeenNthCalledWith(
+        1,
+        "notifier-a",
+        "notifyPluginAvailability",
+        { ...noticeA, companyId: "company-a" },
+        20_000,
+      );
+      expect(wm.callSpy).toHaveBeenNthCalledWith(
+        2,
+        "notifier-b",
+        "notifyPluginAvailability",
+        { ...noticeB, companyId: "company-b" },
+        20_000,
+      );
+      expect(fallbackSend).not.toHaveBeenCalled();
+      await worker!.stop();
+    } finally {
+      await coordinator.stop();
+    }
+  });
+
+  it("does not send company B's requester email to a plugin configured only for company A", async () => {
+    const noticeA = {
+      issueId: "11111111-1111-1111-1111-111111111111",
+      pluginName: "Slack",
+      email: "company-a@example.test",
+    };
+    const noticeB = {
+      issueId: "22222222-2222-2222-2222-222222222222",
+      pluginName: "Linear",
+      email: "company-b@example.test",
+    };
+    const db = createFakeDb({
+      companyIds: ["company-a", "company-b"],
+      plugins: [
+        {
+          id: "notifier-1",
+          pluginKey: "custom.notifier",
+          status: "ready",
+          manifestJson: { capabilities: ["plugin.availability.notify"] },
+        },
+      ],
+      pluginConfigs: [{ pluginId: "notifier-1", companyId: "company-a" }],
+    });
+    const wm = createFakeWorkerManager({
+      running: new Set(["notifier-1"]),
+      supportedMethods: new Map([["notifier-1", ["notifyPluginAvailability"]]]),
+    });
+    const fallbackSend = vi.fn(async () => {});
+    mockDeliverAvailable.mockImplementation(async (_db, companyId, send) => {
+      await send(companyId === "company-a" ? noticeA : noticeB);
+    });
+
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: db,
+      canRun: () => true,
+      onError: (err) => errors.push(err),
+    });
+
+    try {
+      const worker = registerPluginAvailabilityDelivery(db, coordinator, () => true, {
+        pluginWorkerManager: wm.manager,
+        fallbackSend,
+      });
+      await worker!.ready;
+
+      expect(errors).toEqual([]);
+      expect(wm.callSpy).toHaveBeenCalledTimes(1);
+      expect(wm.callSpy).toHaveBeenCalledWith(
+        "notifier-1",
+        "notifyPluginAvailability",
+        { ...noticeA, companyId: "company-a" },
+        20_000,
+      );
+      expect(fallbackSend).toHaveBeenCalledTimes(1);
+      expect(fallbackSend).toHaveBeenCalledWith(noticeB, expect.any(AbortSignal));
+      await worker!.stop();
+    } finally {
+      await coordinator.stop();
+    }
+  });
+
+  it("delivers via a Cloud-managed plugin enabled via PAPERCLIP_MANAGED_CONFIG without a pluginConfig row while honoring per-company disablement and company allowlist", async () => {
+    const enabledCompanyId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const disabledCompanyId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const unlistedCompanyId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const root = await createDistributionCatalogRoot("account", "paperclip-cloud.plugin-account");
+    try {
+      vi.stubEnv(BUNDLED_CATALOG_ROOT_ENV_VAR, root);
+      vi.stubEnv(
+        MANAGED_CONFIG_ENV_KEY,
+        JSON.stringify({
+          v: 1,
+          mode: "cloud",
+          catalogVersion: "1",
+          features: {},
+          plugins: {
+            autoInstall: ["account"],
+            enabledCompanies: { account: [enabledCompanyId, disabledCompanyId] },
+          },
+        }),
+      );
+
+      const db = createFakeDb({
+        companyIds: [enabledCompanyId, disabledCompanyId, unlistedCompanyId],
+        plugins: [
+          {
+            id: "plugin-account-id",
+            pluginKey: "paperclip-cloud.plugin-account",
+            status: "ready",
+            manifestJson: { capabilities: ["ui.sidebar.register", "plugin.availability.notify"] },
+          },
+        ],
+        pluginCompanySettings: [
+          { pluginId: "plugin-account-id", companyId: disabledCompanyId, enabled: false },
+        ],
+      });
+      const wm = createFakeWorkerManager({
+        running: new Set(["plugin-account-id"]),
+        supportedMethods: new Map([["plugin-account-id", ["notifyPluginAvailability"]]]),
+      });
+      const fallbackSend = vi.fn(async () => {});
+      mockDeliverAvailable.mockImplementation(async (_db, companyId, send) => {
+        await send({
+          issueId: `issue-${companyId}`,
+          pluginName: "Slack",
+          email: `${companyId}@example.test`,
+        });
+      });
+
+      const errors: unknown[] = [];
+      const coordinator = createDeliveryWorkCoordinator({
+        owner: db,
+        canRun: () => true,
+        onError: (err) => errors.push(err),
+      });
+
+      try {
+        const worker = registerPluginAvailabilityDelivery(db, coordinator, () => true, {
+          pluginWorkerManager: wm.manager,
+          fallbackSend,
+        });
+        await worker!.ready;
+
+        expect(errors).toEqual([]);
+        expect(wm.callSpy).toHaveBeenCalledTimes(1);
+        expect(wm.callSpy).toHaveBeenCalledWith(
+          "plugin-account-id",
+          "notifyPluginAvailability",
+          {
+            issueId: `issue-${enabledCompanyId}`,
+            pluginName: "Slack",
+            email: `${enabledCompanyId}@example.test`,
+            companyId: enabledCompanyId,
+          },
+          20_000,
+        );
+        expect(fallbackSend).toHaveBeenCalledTimes(2);
+        expect(fallbackSend).toHaveBeenNthCalledWith(
+          1,
+          {
+            issueId: `issue-${disabledCompanyId}`,
+            pluginName: "Slack",
+            email: `${disabledCompanyId}@example.test`,
+          },
+          expect.any(AbortSignal),
+        );
+        expect(fallbackSend).toHaveBeenNthCalledWith(
+          2,
+          {
+            issueId: `issue-${unlistedCompanyId}`,
+            pluginName: "Slack",
+            email: `${unlistedCompanyId}@example.test`,
+          },
+          expect.any(AbortSignal),
+        );
+        await worker!.stop();
+      } finally {
+        await coordinator.stop();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rechecks per-company enablement between notices in a batch and stops sending when disabled mid-batch", async () => {
+    const notice1 = {
+      issueId: "11111111-1111-1111-1111-111111111111",
+      pluginName: "Slack",
+      email: "first@example.test",
+    };
+    const notice2 = {
+      issueId: "22222222-2222-2222-2222-222222222222",
+      pluginName: "Linear",
+      email: "second@example.test",
+    };
+    const state = {
+      companyIds: ["company-1"],
+      plugins: [
+        {
+          id: "notifier-1",
+          pluginKey: "custom.notifier",
+          status: "ready",
+          manifestJson: { capabilities: ["plugin.availability.notify"] },
+        },
+      ],
+      pluginConfigs: [{ pluginId: "notifier-1", companyId: "company-1" }],
+      pluginCompanySettings: [] as FakePluginCompanySettingsRow[],
+    };
+    const db = createFakeDb(state);
+    const wm = createFakeWorkerManager({
+      running: new Set(["notifier-1"]),
+      supportedMethods: new Map([["notifier-1", ["notifyPluginAvailability"]]]),
+      callHandler: async () => {
+        // Operator disables plugin for company-1 while notice 1 is delivered.
+        state.pluginCompanySettings.push({
+          pluginId: "notifier-1",
+          companyId: "company-1",
+          enabled: false,
+        });
+        return { accepted: true };
+      },
+    });
+    const fallbackSend = vi.fn(async () => {});
+    mockDeliverAvailable.mockImplementation(async (_db, _companyId, send) => {
+      await send(notice1);
+      await send(notice2);
+    });
+
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: db,
+      canRun: () => true,
+      onError: (err) => errors.push(err),
+    });
+
+    try {
+      const worker = registerPluginAvailabilityDelivery(db, coordinator, () => true, {
+        pluginWorkerManager: wm.manager,
+        fallbackSend,
+      });
+      await worker!.ready;
+
+      expect(errors).toEqual([]);
+      expect(wm.callSpy).toHaveBeenCalledTimes(1);
+      expect(wm.callSpy).toHaveBeenCalledWith(
+        "notifier-1",
+        "notifyPluginAvailability",
+        { ...notice1, companyId: "company-1" },
+        20_000,
+      );
+      expect(fallbackSend).toHaveBeenCalledTimes(1);
+      expect(fallbackSend).toHaveBeenCalledWith(notice2, expect.any(AbortSignal));
+      await worker!.stop();
+    } finally {
+      await coordinator.stop();
+    }
+  });
+
+  it("leaves notice unsent without retry failure when disabled mid-batch and no fallback exists", async () => {
+    const notice1 = {
+      issueId: "11111111-1111-1111-1111-111111111111",
+      pluginName: "Slack",
+      email: "first@example.test",
+    };
+    const notice2 = {
+      issueId: "22222222-2222-2222-2222-222222222222",
+      pluginName: "Linear",
+      email: "second@example.test",
+    };
+    const state = {
+      companyIds: ["company-1"],
+      plugins: [
+        {
+          id: "notifier-1",
+          pluginKey: "custom.notifier",
+          status: "ready",
+          manifestJson: { capabilities: ["plugin.availability.notify"] },
+        },
+      ],
+      pluginConfigs: [{ pluginId: "notifier-1", companyId: "company-1" }],
+      pluginCompanySettings: [] as FakePluginCompanySettingsRow[],
+    };
+    const db = createFakeDb(state);
+    const wm = createFakeWorkerManager({
+      running: new Set(["notifier-1"]),
+      supportedMethods: new Map([["notifier-1", ["notifyPluginAvailability"]]]),
+      callHandler: async () => {
+        state.pluginCompanySettings.push({
+          pluginId: "notifier-1",
+          companyId: "company-1",
+          enabled: false,
+        });
+        return { accepted: true };
+      },
+    });
+    const markedSent: string[] = [];
+    mockDeliverAvailable.mockImplementation(async (_db, _companyId, send) => {
+      const batchErrors: unknown[] = [];
+      for (const notice of [notice1, notice2]) {
+        try {
+          await send(notice);
+          markedSent.push(notice.issueId);
+        } catch (err) {
+          batchErrors.push(err);
+        }
+      }
+      if (batchErrors.length) throw new AggregateError(batchErrors, "Plugin availability delivery failed");
+    });
+
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: db,
+      canRun: () => true,
+      onError: (err) => errors.push(err),
+    });
+
+    try {
+      const worker = registerPluginAvailabilityDelivery(db, coordinator, () => true, {
+        pluginWorkerManager: wm.manager,
+        fallbackSend: null,
+      });
+      await worker!.ready;
+
+      expect(errors).toEqual([]);
+      expect(wm.callSpy).toHaveBeenCalledTimes(1);
+      expect(markedSent).toEqual([notice1.issueId]);
+      expect(coordinator.nextWakeAt()).toBeNull();
+      await worker!.stop();
+    } finally {
+      await coordinator.stop();
+    }
+  });
+
+  it("checks plugin availability dynamically on each run and wakes when a notifier plugin activates or config is applied after startup", async () => {
     const state = {
       companyIds: ["company-1"],
       plugins: [] as FakePluginRow[],
+      pluginConfigs: [] as FakePluginConfigRow[],
     };
     const db = createFakeDb(state);
     const wm = createFakeWorkerManager();
@@ -352,7 +945,7 @@ describe("plugin availability delivery", () => {
       expect(wm.callSpy).not.toHaveBeenCalled();
       expect(delivered).toBe(false);
 
-      // Plugin activates right after startup.
+      // Plugin activates before company configuration exists -> still does not receive company-1's notice.
       state.plugins.push({
         id: "late-notifier-id",
         pluginKey: "custom.notifier",
@@ -362,6 +955,14 @@ describe("plugin availability delivery", () => {
       wm.running.add("late-notifier-id");
       wm.supportedMethods.set("late-notifier-id", ["notifyPluginAvailability"]);
       wm.emitReady("late-notifier-id");
+
+      await Promise.resolve();
+      expect(delivered).toBe(false);
+      expect(wm.callSpy).not.toHaveBeenCalled();
+
+      // Operator configures plugin for company-1 and config is applied -> wakes and delivers.
+      state.pluginConfigs.push({ pluginId: "late-notifier-id", companyId: "company-1" });
+      wm.emitConfigApplied();
 
       await vi.waitFor(() => {
         expect(delivered).toBe(true);
@@ -380,7 +981,7 @@ describe("plugin availability delivery", () => {
     }
   });
 
-  it("registerCloudPluginNotifications skips HTTP request when a notifier plugin is active", async () => {
+  it("registerCloudPluginNotifications skips HTTP request when a notifier plugin is enabled for the company", async () => {
     const db = createFakeDb({
       companyIds: ["company-1"],
       plugins: [
@@ -391,6 +992,7 @@ describe("plugin availability delivery", () => {
           manifestJson: { capabilities: ["plugin.availability.notify"] },
         },
       ],
+      pluginConfigs: [{ pluginId: "plugin-account-id", companyId: "company-1" }],
     });
     const wm = createFakeWorkerManager({
       running: new Set(["plugin-account-id"]),
@@ -432,7 +1034,7 @@ describe("plugin availability delivery", () => {
     }
   });
 
-  it("findAvailabilityNotifierPlugin ignores plugins that lack capability, readiness, running status, or method support", async () => {
+  it("findAvailabilityNotifierPlugin enforces capability, readiness, running status, method support, company config/managed allowlist, and company settings", async () => {
     const db = createFakeDb({
       companyIds: [],
       plugins: [
@@ -461,27 +1063,65 @@ describe("plugin availability delivery", () => {
           manifestJson: { capabilities: ["plugin.availability.notify"] },
         },
         {
+          id: "p-unconfigured",
+          pluginKey: "e-unconfigured",
+          status: "ready",
+          manifestJson: { capabilities: ["plugin.availability.notify"] },
+        },
+        {
+          id: "p-company-disabled",
+          pluginKey: "f-company-disabled",
+          status: "ready",
+          manifestJson: { capabilities: ["plugin.availability.notify"] },
+        },
+        {
           id: "p-good",
-          pluginKey: "e-good",
+          pluginKey: "g-good",
           status: "ready",
           manifestJson: { capabilities: ["plugin.availability.notify"] },
         },
       ],
+      pluginConfigs: [
+        { pluginId: "p-disabled", companyId: "company-1" },
+        { pluginId: "p-no-cap", companyId: "company-1" },
+        { pluginId: "p-stopped", companyId: "company-1" },
+        { pluginId: "p-no-method", companyId: "company-1" },
+        { pluginId: "p-unconfigured", companyId: "other-company" },
+        { pluginId: "p-company-disabled", companyId: "company-1" },
+        { pluginId: "p-good", companyId: "company-1" },
+      ],
+      pluginCompanySettings: [
+        { pluginId: "p-company-disabled", companyId: "company-1", enabled: false },
+      ],
     });
     const wm = createFakeWorkerManager({
-      running: new Set(["p-disabled", "p-no-cap", "p-no-method", "p-good"]),
+      running: new Set([
+        "p-disabled",
+        "p-no-cap",
+        "p-no-method",
+        "p-unconfigured",
+        "p-company-disabled",
+        "p-good",
+      ]),
       supportedMethods: new Map([
         ["p-disabled", ["notifyPluginAvailability"]],
         ["p-no-cap", ["notifyPluginAvailability"]],
         ["p-stopped", ["notifyPluginAvailability"]],
         ["p-no-method", ["health"]],
+        ["p-unconfigured", ["notifyPluginAvailability"]],
+        ["p-company-disabled", ["notifyPluginAvailability"]],
         ["p-good", ["notifyPluginAvailability"]],
       ]),
     });
 
-    await expect(findAvailabilityNotifierPlugin(db, wm.manager)).resolves.toEqual({
+    await expect(findAvailabilityNotifierPlugin(db, "company-1", wm.manager)).resolves.toEqual({
       id: "p-good",
-      pluginKey: "e-good",
+      pluginKey: "g-good",
     });
+    await expect(findAvailabilityNotifierPlugin(db, "other-company", wm.manager)).resolves.toEqual({
+      id: "p-unconfigured",
+      pluginKey: "e-unconfigured",
+    });
+    await expect(findAvailabilityNotifierPlugin(db, "company-none", wm.manager)).resolves.toBeNull();
   });
 });
