@@ -79,6 +79,9 @@ import { traceparentFromContextToken } from "../instrumentation.js";
 // Constants
 // ---------------------------------------------------------------------------
 
+/** Maximum grace period before retiring a worker whose read-only fast-response lookup hung past its timeout. */
+const FAST_RESPONSE_ABANDON_RETIRE_GRACE_MS = 2_000;
+
 /** Default timeout for RPC calls in milliseconds. */
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
 
@@ -984,6 +987,8 @@ export function createPluginWorkerHandle(
     } finally { clearTimeout(timer); }
   };
   const unsettledInspections = new Set<() => void>();
+  const unsettledFastResponseLookups = new Set<() => void>();
+  const timedOutFastResponseLookups = new Set<string | number>();
   let activeHostHandlers = 0;
   let idleHold: { ownerId: string; expiresAt: number; ready: boolean } | null = null;
 
@@ -1116,6 +1121,7 @@ export function createPluginWorkerHandle(
   // Crash tracking for exponential backoff
   let consecutiveCrashes = 0;
   let totalCrashes = 0;
+  let untrustedCrashes = 0;
   let lastCrashAt: number | null = null;
   let backoffTimer: ReturnType<typeof setTimeout> | null = null;
   let nextRestartAt: number | null = null;
@@ -1125,6 +1131,8 @@ export function createPluginWorkerHandle(
   // follows replaces the process with a fresh one, bounded by
   // `maxConsecutiveRetirements` within the crash window.
   let retirementPending = false;
+  let readOnlyRetirementPending = false;
+  let nonReadOnlyRetirementPending = false;
   let consecutiveRetirements = 0;
   let lastRetirementAt: number | null = null;
 
@@ -3180,7 +3188,10 @@ export function createPluginWorkerHandle(
   ): void {
     const wasIntentional = intentionalStop;
     const wasRetired = retirementPending;
+    const wasReadOnlyRetirement = readOnlyRetirementPending && !nonReadOnlyRetirementPending;
     retirementPending = false;
+    readOnlyRetirementPending = false;
+    nonReadOnlyRetirementPending = false;
 
     // Clean up readline interfaces
     if (readline) {
@@ -3206,6 +3217,15 @@ export function createPluginWorkerHandle(
     // Read-only requests cannot continue in an exited worker. Do not infer
     // completion for execute/cleanup calls, whose provider work may outlive it.
     for (const finish of [...unsettledInspections]) finish();
+    for (const finish of [...unsettledFastResponseLookups]) finish();
+    const hadOtherInFlightWork =
+      unsettledCalls.size > 0 ||
+      activeHostHandlers > 0 ||
+      loginPtyRoutesByHostRouteId.size > 0 ||
+      liveDuplexRoutes.size > 0 ||
+      openingDuplexRoutes.size > 0 ||
+      terminalDuplexRoutes.size > 0;
+    const cleanReadOnlyRetirement = wasReadOnlyRetirement && !hadOtherInFlightWork;
     for (const [id, observer] of observedResults) {
       if (observer.response) continue;
       observedResults.delete(id);
@@ -3245,12 +3265,13 @@ export function createPluginWorkerHandle(
     }
 
     if (wasRetired) {
-      handleRetiredProcessExit(code, signal);
+      handleRetiredProcessExit(code, signal, cleanReadOnlyRetirement);
       return;
     }
 
     // Unexpected exit — crash recovery
     totalCrashes++;
+    untrustedCrashes++;
     const now = Date.now();
 
     // Reset consecutive crash counter if enough time passed
@@ -3291,8 +3312,12 @@ export function createPluginWorkerHandle(
   function handleRetiredProcessExit(
     code: number | null,
     signal: NodeJS.Signals | null,
+    cleanReadOnlyRetirement = false,
   ): void {
     totalCrashes++;
+    if (!cleanReadOnlyRetirement) {
+      untrustedCrashes++;
+    }
     const now = Date.now();
     if (lastRetirementAt !== null && now - lastRetirementAt > CRASH_WINDOW_MS) {
       consecutiveRetirements = 0;
@@ -3400,6 +3425,8 @@ export function createPluginWorkerHandle(
 
     intentionalStop = false;
     retirementPending = false;
+    readOnlyRetirementPending = false;
+    nonReadOnlyRetirementPending = false;
     setStatus("starting");
     stderrExcerpt = "";
 
@@ -3562,9 +3589,17 @@ export function createPluginWorkerHandle(
   // `killProcess`, this is not a deliberate stop: the exit replaces the process
   // with a fresh one. A deliberate stop already in progress wins, so a plugin
   // disable, upgrade, or shutdown still ends stopped.
-  function retireWorkerProcess(): void {
+  function retireWorkerProcess(retireOptions?: { readOnlyLookupTimeout?: boolean }): void {
     if (!childProcess) return;
-    if (!intentionalStop) retirementPending = true;
+    if (!intentionalStop) {
+      retirementPending = true;
+      if (retireOptions?.readOnlyLookupTimeout && !nonReadOnlyRetirementPending) {
+        readOnlyRetirementPending = true;
+      } else {
+        nonReadOnlyRetirementPending = true;
+        readOnlyRetirementPending = false;
+      }
+    }
     try {
       childProcess.kill("SIGKILL");
     } catch {
@@ -3647,16 +3682,33 @@ export function createPluginWorkerHandle(
         );
         return;
       }
+      if (method === "resolveFastResponseRuntime" && timedOutFastResponseLookups.size > 0) {
+        onWorkerSettled?.();
+        reject(
+          new JsonRpcCallError({
+            code: PLUGIN_RPC_ERROR_CODES.TIMEOUT,
+            message: `Worker for "${pluginId}" has an unsettled timed-out fast-response lookup`,
+          }),
+        );
+        return;
+      }
 
       const id = nextRequestId++;
+      let abandonRetireTimer: ReturnType<typeof setTimeout> | null = null;
       if (!idleControl) {
         const finishIdle = beginIdleTrackedWork();
         let completed = false;
         const finish = () => {
           if (completed) return;
           completed = true;
+          if (abandonRetireTimer !== null) {
+            clearTimeout(abandonRetireTimer);
+            abandonRetireTimer = null;
+          }
           finishIdle();
           unsettledInspections.delete(finish);
+          unsettledFastResponseLookups.delete(finish);
+          timedOutFastResponseLookups.delete(id);
           unsettledCalls.delete(id);
           startupCalls.get(startupContextId ?? "")?.delete(finish);
           if (startupContextId && startupCalls.get(startupContextId)?.size === 0) startupCalls.delete(startupContextId);
@@ -3670,6 +3722,7 @@ export function createPluginWorkerHandle(
           calls.add(finish);
         }
         if (method === "environmentInspectLease") unsettledInspections.add(finish);
+        if (method === "resolveFastResponseRuntime") unsettledFastResponseLookups.add(finish);
       }
       if (observeResult && startupContextId) {
         let processing: Promise<void> | undefined, finish!: () => void;
@@ -3728,6 +3781,20 @@ export function createPluginWorkerHandle(
             message: `RPC call "${method}" timed out after ${timeout}ms`,
           }),
         );
+        if (method === "resolveFastResponseRuntime" && unsettledCalls.has(id)) {
+          timedOutFastResponseLookups.add(id);
+          const abandonGraceMs = Math.min(timeout, FAST_RESPONSE_ABANDON_RETIRE_GRACE_MS);
+          abandonRetireTimer = setTimeout(() => {
+            abandonRetireTimer = null;
+            if (!unsettledCalls.has(id)) return;
+            log.warn(
+              { pluginId, requestId: id, timeoutMs: timeout, graceMs: abandonGraceMs },
+              "fast-response runtime lookup remained unsettled past grace period; retiring worker",
+            );
+            retireWorkerProcess({ readOnlyLookupTimeout: true });
+          }, abandonGraceMs);
+          abandonRetireTimer.unref?.();
+        }
       }, timeout);
 
       const pending: PendingRequest = {
@@ -3796,7 +3863,7 @@ export function createPluginWorkerHandle(
       // Clear a previous hold even when this idle worker received no ordinary
       // call between two controller attempts.
       idleSleepHeld();
-      if (status !== "running" || totalCrashes > 0) return "unknown";
+      if (status !== "running" || untrustedCrashes > 0) return "unknown";
       if (!supportedMethods.includes("prepareIdleSleep")) return "present";
       if (unsettledCalls.size || activeHostHandlers || loginPtyRoutesByHostRouteId.size ||
           liveDuplexRoutes.size || openingDuplexRoutes.size || terminalDuplexRoutes.size) return "present";

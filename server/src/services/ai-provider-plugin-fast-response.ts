@@ -1,5 +1,5 @@
-import { asc, eq } from "drizzle-orm";
-import { plugins, type Db } from "@paperclipai/db";
+import { and, asc, eq } from "drizzle-orm";
+import { pluginCompanySettings, pluginConfig, plugins, type Db } from "@paperclipai/db";
 import {
   aiProviderFastResponseResultSchema,
   aiProviderPluginDescriptorSchema,
@@ -8,6 +8,11 @@ import {
 import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { isLoopbackHost } from "../url-utils.js";
+import type { ManagedConfigEnv } from "./managed-config.js";
+import {
+  isManagedAutoInstalledPlugin,
+  isManagedPluginAuthorizedForCompany,
+} from "./managed-plugin-worker-env.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
 const FAST_RESPONSE_RPC_TIMEOUT_MS = 1_000;
@@ -38,6 +43,7 @@ export interface ResolveFastResponseRuntimeOptions {
 
 export interface AiProviderFastResponseResolverOptions {
   fastResponseTimeoutMs?: number;
+  env?: ManagedConfigEnv;
 }
 
 export function validatePluginAiBaseUrl(rawUrl: string): string {
@@ -108,26 +114,51 @@ export function createAiProviderFastResponseResolver(
   options?: AiProviderFastResponseResolverOptions,
 ) {
   const fastResponseTimeoutMs = options?.fastResponseTimeoutMs ?? FAST_RESPONSE_RPC_TIMEOUT_MS;
+  const env = options?.env ?? process.env;
 
-  async function hasFastResponseRuntimeProvider(): Promise<boolean> {
-    if (!workerManager) return false;
-    try {
-      const readyPlugins = await db
-        .select({
-          id: plugins.id,
-          manifestJson: plugins.manifestJson,
-        })
-        .from(plugins)
-        .where(eq(plugins.status, "ready"));
-      for (const plugin of readyPlugins) {
-        if (!parseAiProviderManifestDescriptor(plugin.manifestJson)) continue;
-        if (!workerManager.isRunning(plugin.id)) continue;
+  async function listAuthorizedFastResponsePlugins(
+    companyId: string,
+  ): Promise<Array<typeof plugins.$inferSelect>> {
+    if (!workerManager || !companyId) return [];
+    const rows = await db
+      .select({
+        plugin: plugins,
+        configId: pluginConfig.id,
+        companyEnabled: pluginCompanySettings.enabled,
+      })
+      .from(plugins)
+      .leftJoin(
+        pluginConfig,
+        and(eq(pluginConfig.pluginId, plugins.id), eq(pluginConfig.companyId, companyId)),
+      )
+      .leftJoin(
+        pluginCompanySettings,
+        and(
+          eq(pluginCompanySettings.pluginId, plugins.id),
+          eq(pluginCompanySettings.companyId, companyId),
+        ),
+      )
+      .where(eq(plugins.status, "ready"))
+      .orderBy(asc(plugins.pluginKey));
+
+    return rows
+      .filter(({ plugin, configId, companyEnabled }) => {
+        if (companyEnabled === false) return false;
+        if (!parseAiProviderManifestDescriptor(plugin.manifestJson)) return false;
+        if (!workerManager.isRunning(plugin.id)) return false;
         const worker = workerManager.getWorker?.(plugin.id);
-        if (worker?.supportedMethods?.includes("resolveFastResponseRuntime")) {
-          return true;
-        }
-      }
-      return false;
+        if (!worker?.supportedMethods?.includes("resolveFastResponseRuntime")) return false;
+        if (configId !== null) return true;
+        return isManagedPluginAuthorizedForCompany(plugin.pluginKey, companyId, env);
+      })
+      .map(({ plugin }) => plugin);
+  }
+
+  async function hasFastResponseRuntimeProvider(companyId: string): Promise<boolean> {
+    if (!workerManager || !companyId) return false;
+    try {
+      const authorized = await listAuthorizedFastResponsePlugins(companyId);
+      return authorized.length > 0;
     } catch {
       return false;
     }
@@ -146,13 +177,9 @@ export function createAiProviderFastResponseResolver(
     if (!Number.isFinite(rawBudgetMs) || rawBudgetMs <= 0) return null;
 
     const deadlineAt = Date.now() + rawBudgetMs;
-    let readyPlugins: Array<typeof plugins.$inferSelect>;
+    let candidates: Array<typeof plugins.$inferSelect>;
     try {
-      readyPlugins = await db
-        .select()
-        .from(plugins)
-        .where(eq(plugins.status, "ready"))
-        .orderBy(asc(plugins.pluginKey));
+      candidates = await listAuthorizedFastResponsePlugins(companyId);
     } catch (error) {
       logger.debug(
         { companyId, err: error instanceof Error ? error.message : String(error) },
@@ -160,13 +187,6 @@ export function createAiProviderFastResponseResolver(
       );
       return null;
     }
-
-    const candidates = readyPlugins.filter((plugin) => {
-      if (!parseAiProviderManifestDescriptor(plugin.manifestJson)) return false;
-      if (!workerManager.isRunning(plugin.id)) return false;
-      const worker = workerManager.getWorker?.(plugin.id);
-      return Boolean(worker?.supportedMethods?.includes("resolveFastResponseRuntime"));
-    });
     if (candidates.length === 0) return null;
 
     const remainingBudgetMs = deadlineAt - Date.now();
@@ -177,10 +197,15 @@ export function createAiProviderFastResponseResolver(
     ): Promise<ResolvedPluginFastResponseRuntime | null> {
       let raw: unknown;
       try {
-        raw = await workerManager!.call(plugin.id, "resolveFastResponseRuntime", {
-          companyId,
-          purpose: "fast_response",
-        });
+        raw = await workerManager!.call(
+          plugin.id,
+          "resolveFastResponseRuntime",
+          {
+            companyId,
+            purpose: "fast_response",
+          },
+          remainingBudgetMs,
+        );
       } catch (error) {
         logger.debug(
           { companyId, pluginKey: plugin.pluginKey, err: error instanceof Error ? error.message : String(error) },
@@ -227,12 +252,13 @@ export function createAiProviderFastResponseResolver(
         return null;
       }
 
+      const allowSponsored = isManagedAutoInstalledPlugin(plugin.pluginKey, env);
       return {
         pluginKey: plugin.pluginKey,
         baseUrl,
         apiKey: parsed.data.apiKey,
         model: parsed.data.model,
-        sponsored: parsed.data.sponsored === true,
+        sponsored: parsed.data.sponsored === true && allowSponsored,
         ...(headers ? { headers } : {}),
         ...(parsed.data.expiresAt ? { expiresAt: parsed.data.expiresAt } : {}),
       };

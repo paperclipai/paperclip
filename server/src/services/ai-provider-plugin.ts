@@ -46,6 +46,7 @@ import {
   type ResolveFastResponseRuntimeOptions,
   type ResolvedPluginFastResponseRuntime,
 } from "./ai-provider-plugin-fast-response.js";
+import type { ManagedConfigEnv } from "./managed-config.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
 export {
@@ -90,6 +91,7 @@ export function aiProviderPluginService(
     prepareTimeoutMs?: number;
     fastResponseTimeoutMs?: number;
     catalogCache?: AiProviderCatalogCacheOptions;
+    env?: ManagedConfigEnv;
   },
 ) {
   const prepareTimeoutMs = options?.prepareTimeoutMs ?? PREPARE_RPC_TIMEOUT_MS;
@@ -97,6 +99,7 @@ export function aiProviderPluginService(
   const { hasFastResponseRuntimeProvider, resolveFastResponseRuntime } =
     createAiProviderFastResponseResolver(db, workerManager, {
       fastResponseTimeoutMs: options?.fastResponseTimeoutMs,
+      env: options?.env,
     });
   async function requireReadyPlugin(pluginKey: string) {
     const [plugin] = await db.select().from(plugins).where(eq(plugins.pluginKey, pluginKey));

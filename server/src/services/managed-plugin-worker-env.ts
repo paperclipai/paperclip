@@ -6,10 +6,25 @@ let cache: { config: ManagedInstanceConfig; catalogRoot: string; installs: reado
 function managedInstalls(config: ManagedInstanceConfig, env: ManagedConfigEnv) {
   const catalogRoot = resolveBundledCatalogRoot(env);
   if (cache?.config === config && cache.catalogRoot === catalogRoot) return cache.installs;
-  const keys = new Set([...Object.keys(config.plugins.workerEnv ?? {}), ...Object.keys(config.plugins.enabledCompanies ?? {})]);
+  const keys = new Set([
+    ...config.plugins.autoInstall,
+    ...Object.keys(config.plugins.workerEnv ?? {}),
+    ...Object.keys(config.plugins.enabledCompanies ?? {}),
+  ]);
   const installs = resolveBundledPluginInstalls([...keys], { catalogRoot, env, enforceCatalogRoot: true });
   cache = { config, catalogRoot, installs };
   return installs;
+}
+
+function managedAutoInstalledCatalogKey(pluginKey: string, env: ManagedConfigEnv): string | null {
+  const config = getManagedInstanceConfig(env);
+  if (!config || config.plugins.autoInstall.length === 0) return null;
+  try {
+    const install = managedInstalls(config, env).find((entry) => entry.pluginKey === pluginKey);
+    return install && config.plugins.autoInstall.includes(install.key) ? install.key : null;
+  } catch {
+    return null;
+  }
 }
 
 function managedEntry(section: "workerEnv" | "enabledCompanies", pluginKey: string, env: ManagedConfigEnv): readonly string[] {
@@ -26,4 +41,25 @@ export function managedPluginWorkerEnvGrant(pluginKey: string, env: ManagedConfi
 
 export function managedPluginEnabledCompanies(pluginKey: string, env: ManagedConfigEnv = process.env): readonly string[] {
   return managedEntry("enabledCompanies", pluginKey, env);
+}
+
+export function isManagedAutoInstalledPlugin(pluginKey: string, env: ManagedConfigEnv = process.env): boolean {
+  return managedAutoInstalledCatalogKey(pluginKey, env) !== null;
+}
+
+export function isManagedPluginAuthorizedForCompany(
+  pluginKey: string,
+  companyId: string,
+  env: ManagedConfigEnv = process.env,
+): boolean {
+  if (!companyId) return false;
+  const config = getManagedInstanceConfig(env);
+  if (!config) return false;
+  const key = managedAutoInstalledCatalogKey(pluginKey, env);
+  if (key === null) return false;
+  const enabledCompanies = config.plugins.enabledCompanies;
+  if (enabledCompanies && Object.hasOwn(enabledCompanies, key)) {
+    return enabledCompanies[key]!.includes(companyId);
+  }
+  return true;
 }

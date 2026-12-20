@@ -1,8 +1,11 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import express from "express";
 import request from "supertest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import {
   activityLog,
   agents,
@@ -13,6 +16,8 @@ import {
   connectionGrantMembers,
   connectionGrants,
   createDb,
+  pluginCompanySettings,
+  pluginConfig,
   plugins,
   toolConnections,
 } from "@paperclipai/db";
@@ -40,6 +45,9 @@ import {
   validatePluginAiBaseUrl,
 } from "../services/ai-provider-plugin.js";
 import { availablePluginNames } from "../services/plugin-availability-notifications.js";
+import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "../services/bundled-plugins.js";
+import { distributionBundleDigest } from "../services/distribution-plugin-catalog.js";
+import { MANAGED_CONFIG_ENV_KEY } from "../services/managed-config.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { fastResponseService } from "../services/fast-responses.js";
 import { fastResponseModel } from "../services/fast-response-provider.js";
@@ -1080,123 +1088,324 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
   });
 
   it("resolves fast-response runtime from ready plugins with strict URL/field validation and graceful error degradation", async () => {
+    await db
+      .insert(pluginConfig)
+      .values({ pluginId, companyId, configJson: {} })
+      .onConflictDoNothing();
     const fastHandler = vi.fn();
     let supportedMethods: string[] = ["resolveFastResponseRuntime"];
+    const callSpy = vi.fn(async (_id: string, method: string, params: unknown, _timeoutMs?: number) => {
+      if (method === "resolveFastResponseRuntime") {
+        return fastHandler(params);
+      }
+      throw new Error(`Unexpected RPC method: ${method}`);
+    });
     const fastWorkerManager = {
       isRunning: vi.fn((id: string) => id === pluginId && workerRunning),
       getWorker: vi.fn((id: string) =>
         id === pluginId ? { supportedMethods } : undefined,
       ),
-      call: vi.fn(async (_id: string, method: string, params: unknown) => {
-        if (method === "resolveFastResponseRuntime") {
-          return fastHandler(params);
-        }
-        throw new Error(`Unexpected RPC method: ${method}`);
-      }),
+      call: callSpy,
     } as unknown as PluginWorkerManager;
 
     const svc = aiProviderPluginService(db, fastWorkerManager, {
       fastResponseTimeoutMs: 50,
     });
 
-    // 1. Valid HTTPS result normalizes trailing slash and preserves sponsored/headers/expiresAt
-    fastHandler.mockResolvedValueOnce({
-      baseUrl: "https://gateway.example.test/v1/tenant/paperclip-ai/v1/",
-      apiKey: "pcai_gw_v1.valid.sig",
-      model: "fast",
-      sponsored: true,
-      headers: { "x-custom-trace": "trace-1" },
-      expiresAt: "2099-01-01T00:00:00.000Z",
-    });
-    expect(await svc.hasFastResponseRuntimeProvider()).toBe(true);
-    expect(await svc.resolveFastResponseRuntime(companyId)).toEqual({
-      pluginKey,
-      baseUrl: "https://gateway.example.test/v1/tenant/paperclip-ai/v1",
-      apiKey: "pcai_gw_v1.valid.sig",
-      model: "fast",
-      sponsored: true,
-      headers: { "x-custom-trace": "trace-1" },
-      expiresAt: "2099-01-01T00:00:00.000Z",
-    });
-    expect(fastHandler).toHaveBeenCalledWith({
-      companyId,
-      purpose: "fast_response",
-    });
+    try {
+      // 1. Valid HTTPS result normalizes trailing slash, preserves headers/expiresAt, and strips sponsored on non-managed plugins
+      fastHandler.mockResolvedValueOnce({
+        baseUrl: "https://gateway.example.test/v1/tenant/paperclip-ai/v1/",
+        apiKey: "pcai_gw_v1.valid.sig",
+        model: "fast",
+        sponsored: true,
+        headers: { "x-custom-trace": "trace-1" },
+        expiresAt: "2099-01-01T00:00:00.000Z",
+      });
+      expect(await svc.hasFastResponseRuntimeProvider(companyId)).toBe(true);
+      expect(await svc.resolveFastResponseRuntime(companyId)).toEqual({
+        pluginKey,
+        baseUrl: "https://gateway.example.test/v1/tenant/paperclip-ai/v1",
+        apiKey: "pcai_gw_v1.valid.sig",
+        model: "fast",
+        sponsored: false,
+        headers: { "x-custom-trace": "trace-1" },
+        expiresAt: "2099-01-01T00:00:00.000Z",
+      });
+      expect(fastHandler).toHaveBeenCalledWith({
+        companyId,
+        purpose: "fast_response",
+      });
+      // Verifies bounded timeoutMs is passed through to workerManager.call
+      expect(callSpy.mock.calls[0]?.[3]).toBeGreaterThan(0);
+      expect(callSpy.mock.calls[0]?.[3]).toBeLessThanOrEqual(50);
 
-    // 2. Loopback HTTP is accepted for local/test gateways
-    fastHandler.mockResolvedValueOnce({
-      baseUrl: "http://127.0.0.1:4321/v1/",
-      apiKey: "pcai_gw_v1.local.sig",
-      model: "default",
-    });
-    expect(await svc.resolveFastResponseRuntime(companyId)).toEqual({
-      pluginKey,
-      baseUrl: "http://127.0.0.1:4321/v1",
-      apiKey: "pcai_gw_v1.local.sig",
-      model: "default",
-      sponsored: false,
-    });
+      // 2. Loopback HTTP is accepted for local/test gateways
+      fastHandler.mockResolvedValueOnce({
+        baseUrl: "http://127.0.0.1:4321/v1/",
+        apiKey: "pcai_gw_v1.local.sig",
+        model: "default",
+      });
+      expect(await svc.resolveFastResponseRuntime(companyId)).toEqual({
+        pluginKey,
+        baseUrl: "http://127.0.0.1:4321/v1",
+        apiKey: "pcai_gw_v1.local.sig",
+        model: "default",
+        sponsored: false,
+      });
 
-    // 3. Rejects non-HTTPS non-loopback URL, embedded credentials, empty fields, expired token, forbidden headers
-    for (const invalidPayload of [
-      { baseUrl: "http://gateway.example.test/v1", apiKey: "k", model: "fast" },
-      { baseUrl: "https://user:pass@gateway.example.test/v1", apiKey: "k", model: "fast" },
-      { baseUrl: "https://gateway.example.test/v1?x=1", apiKey: "k", model: "fast" },
-      { baseUrl: "https://gateway.example.test/v1", apiKey: "   ", model: "fast" },
-      { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "" },
-      { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "fast", expiresAt: "2020-01-01T00:00:00.000Z" },
-      { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "fast", headers: { Authorization: "Bearer spoof" } },
-      { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "fast", headers: { "x-bad": "a\r\nb" } },
-      { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "fast", headers: { "x trace": "invalid-header-name" } },
-      { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "fast", headers: { "x(bad)": "invalid-token" } },
-      { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "fast", headers: { "x-unicode": "bad-\u2603" } },
-    ]) {
-      fastHandler.mockResolvedValueOnce(invalidPayload);
+      // 3. Rejects non-HTTPS non-loopback URL, embedded credentials, empty fields, expired token, forbidden headers
+      for (const invalidPayload of [
+        { baseUrl: "http://gateway.example.test/v1", apiKey: "k", model: "fast" },
+        { baseUrl: "https://user:pass@gateway.example.test/v1", apiKey: "k", model: "fast" },
+        { baseUrl: "https://gateway.example.test/v1?x=1", apiKey: "k", model: "fast" },
+        { baseUrl: "https://gateway.example.test/v1", apiKey: "   ", model: "fast" },
+        { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "" },
+        { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "fast", expiresAt: "2020-01-01T00:00:00.000Z" },
+        { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "fast", headers: { Authorization: "Bearer spoof" } },
+        { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "fast", headers: { "x-bad": "a\r\nb" } },
+        { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "fast", headers: { "x trace": "invalid-header-name" } },
+        { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "fast", headers: { "x(bad)": "invalid-token" } },
+        { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "fast", headers: { "x-unicode": "bad-\u2603" } },
+      ]) {
+        fastHandler.mockResolvedValueOnce(invalidPayload);
+        expect(await svc.resolveFastResponseRuntime(companyId)).toBeNull();
+      }
+
+      // 4. Gracefully catches worker exceptions and RPC timeouts without throwing
+      fastHandler.mockRejectedValueOnce(new Error("worker crashed"));
       expect(await svc.resolveFastResponseRuntime(companyId)).toBeNull();
+
+      fastHandler.mockImplementationOnce(
+        () => new Promise((resolve) => setTimeout(() => resolve({
+          baseUrl: "https://gateway.example.test/v1",
+          apiKey: "late",
+          model: "fast",
+        }), 200)),
+      );
+      expect(await svc.resolveFastResponseRuntime(companyId)).toBeNull();
+
+      // 4b. Honors explicit caller timeoutMs, zero budget, and AbortSignal
+      fastHandler.mockClear();
+      expect(await svc.resolveFastResponseRuntime(companyId, { timeoutMs: 0 })).toBeNull();
+      expect(fastHandler).not.toHaveBeenCalled();
+
+      const abortController = new AbortController();
+      fastHandler.mockImplementationOnce(
+        () => new Promise((resolve) => setTimeout(() => resolve({
+          baseUrl: "https://gateway.example.test/v1",
+          apiKey: "aborted",
+          model: "fast",
+        }), 500)),
+      );
+      const abortStart = Date.now();
+      setTimeout(() => abortController.abort(), 15);
+      expect(
+        await svc.resolveFastResponseRuntime(companyId, {
+          timeoutMs: 500,
+          signal: abortController.signal,
+        }),
+      ).toBeNull();
+      expect(Date.now() - abortStart).toBeLessThan(200);
+
+      // 5. Skips plugins that do not advertise resolveFastResponseRuntime in supportedMethods
+      fastHandler.mockClear();
+      supportedMethods = ["getAiProviderCatalog", "prepareAiProviderRuntime"];
+      expect(await svc.hasFastResponseRuntimeProvider(companyId)).toBe(false);
+      expect(await svc.resolveFastResponseRuntime(companyId)).toBeNull();
+      expect(fastHandler).not.toHaveBeenCalled();
+    } finally {
+      await db.delete(pluginConfig).where(and(eq(pluginConfig.pluginId, pluginId), eq(pluginConfig.companyId, companyId)));
     }
+  });
 
-    // 4. Gracefully catches worker exceptions and RPC timeouts without throwing
-    fastHandler.mockRejectedValueOnce(new Error("worker crashed"));
-    expect(await svc.resolveFastResponseRuntime(companyId)).toBeNull();
+  it("enforces per-company plugin scoping, pluginCompanySettings.enabled=false, and operator-managed autoInstall authorization/sponsorship", async () => {
+    const companyA = randomUUID();
+    const companyB = randomUUID();
+    const thirdPartyPluginId = randomUUID();
+    const managedPluginId = randomUUID();
+    const thirdPartyKey = `thirdparty.ai-fr-${runSuffix}`;
+    const managedKey = "paperclip-cloud.plugin-paperclip-ai";
+    await db.insert(companies).values([
+      { id: companyA, name: "Fast Resp Co A", issuePrefix: `FRA${runSuffix.slice(0, 4).toUpperCase()}` },
+      { id: companyB, name: "Fast Resp Co B", issuePrefix: `FRB${runSuffix.slice(0, 4).toUpperCase()}` },
+    ]);
+    await db.insert(plugins).values([
+      {
+        id: thirdPartyPluginId,
+        pluginKey: thirdPartyKey,
+        packageName: thirdPartyKey,
+        version: "0.1.0",
+        status: "ready",
+        manifestJson: { ...manifest, id: thirdPartyKey },
+      },
+      {
+        id: managedPluginId,
+        pluginKey: managedKey,
+        packageName: managedKey,
+        version: "0.1.0",
+        status: "ready",
+        manifestJson: { ...manifest, id: managedKey },
+      },
+    ]);
+    // Configure third-party plugin ONLY for companyA
+    await db.insert(pluginConfig).values({
+      pluginId: thirdPartyPluginId,
+      companyId: companyA,
+      configJson: {},
+    });
 
-    fastHandler.mockImplementationOnce(
-      () => new Promise((resolve) => setTimeout(() => resolve({
-        baseUrl: "https://gateway.example.test/v1",
-        apiKey: "late",
-        model: "fast",
-      }), 200)),
-    );
-    expect(await svc.resolveFastResponseRuntime(companyId)).toBeNull();
-
-    // 4b. Honors explicit caller timeoutMs, zero budget, and AbortSignal
-    fastHandler.mockClear();
-    expect(await svc.resolveFastResponseRuntime(companyId, { timeoutMs: 0 })).toBeNull();
-    expect(fastHandler).not.toHaveBeenCalled();
-
-    const abortController = new AbortController();
-    fastHandler.mockImplementationOnce(
-      () => new Promise((resolve) => setTimeout(() => resolve({
-        baseUrl: "https://gateway.example.test/v1",
-        apiKey: "aborted",
-        model: "fast",
-      }), 500)),
-    );
-    const abortStart = Date.now();
-    setTimeout(() => abortController.abort(), 15);
-    expect(
-      await svc.resolveFastResponseRuntime(companyId, {
-        timeoutMs: 500,
-        signal: abortController.signal,
+    const thirdPartyHandler = vi.fn().mockResolvedValue({
+      baseUrl: "https://thirdparty.example.test/v1",
+      apiKey: "tp-key",
+      model: "tp-fast",
+      sponsored: true,
+    });
+    const managedHandler = vi.fn().mockResolvedValue({
+      baseUrl: "https://managed.example.test/v1",
+      apiKey: "managed-key",
+      model: "managed-fast",
+      sponsored: true,
+    });
+    const trackedIds = new Set<string>([thirdPartyPluginId, managedPluginId]);
+    const scopedWorkerManager = {
+      isRunning: vi.fn((id: string) => trackedIds.has(id)),
+      getWorker: vi.fn((id: string) =>
+        trackedIds.has(id) ? { supportedMethods: ["resolveFastResponseRuntime"] } : undefined,
+      ),
+      call: vi.fn(async (id: string, method: string, params: unknown) => {
+        if (method !== "resolveFastResponseRuntime") throw new Error(`Unexpected method: ${method}`);
+        if (id === thirdPartyPluginId) return thirdPartyHandler(params);
+        if (id === managedPluginId) return managedHandler(params);
+        throw new Error(`Unexpected plugin id: ${id}`);
       }),
-    ).toBeNull();
-    expect(Date.now() - abortStart).toBeLessThan(200);
+    } as unknown as PluginWorkerManager;
 
-    // 5. Skips plugins that do not advertise resolveFastResponseRuntime in supportedMethods
-    fastHandler.mockClear();
-    supportedMethods = ["getAiProviderCatalog", "prepareAiProviderRuntime"];
-    expect(await svc.hasFastResponseRuntimeProvider()).toBe(false);
-    expect(await svc.resolveFastResponseRuntime(companyId)).toBeNull();
-    expect(fastHandler).not.toHaveBeenCalled();
+    const catalogRoot = await mkdtemp(path.join(tmpdir(), "fr-managed-catalog-"));
+    try {
+      const distDir = path.join(catalogRoot, "distribution", "paperclip-ai");
+      await mkdir(path.join(distDir, "dist"), { recursive: true });
+      await writeFile(
+        path.join(distDir, "package.json"),
+        JSON.stringify({
+          version: "1.0.0",
+          paperclipPlugin: { manifest: "./dist/manifest.js", worker: "./dist/worker.js" },
+        }),
+      );
+      await writeFile(path.join(distDir, "dist/manifest.js"), "export default {};");
+      await writeFile(path.join(distDir, "dist/worker.js"), "export {};");
+      await writeFile(
+        path.join(catalogRoot, "distribution/catalog.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          plugins: [
+            {
+              key: "paperclip-ai",
+              pluginKey: managedKey,
+              version: "1.0.0",
+              directory: "paperclip-ai",
+              digest: distributionBundleDigest(distDir),
+            },
+          ],
+        }),
+      );
+
+      // 1. Self-hosted (no PAPERCLIP_MANAGED_CONFIG): third-party plugin runs ONLY for companyA (with sponsored stripped) and NEVER for companyB
+      const selfHostedSvc = aiProviderPluginService(db, scopedWorkerManager, { env: {} });
+      expect(await selfHostedSvc.hasFastResponseRuntimeProvider(companyA)).toBe(true);
+      expect(await selfHostedSvc.hasFastResponseRuntimeProvider(companyB)).toBe(false);
+      expect(await selfHostedSvc.resolveFastResponseRuntime(companyB)).toBeNull();
+      expect(thirdPartyHandler).not.toHaveBeenCalled();
+      expect(managedHandler).not.toHaveBeenCalled();
+
+      expect(await selfHostedSvc.resolveFastResponseRuntime(companyA)).toEqual({
+        pluginKey: thirdPartyKey,
+        baseUrl: "https://thirdparty.example.test/v1",
+        apiKey: "tp-key",
+        model: "tp-fast",
+        sponsored: false,
+      });
+      expect(thirdPartyHandler).toHaveBeenCalledTimes(1);
+      expect(managedHandler).not.toHaveBeenCalled();
+
+      // 2. Disabling third-party plugin via pluginCompanySettings.enabled=false skips it even though pluginConfig exists
+      thirdPartyHandler.mockClear();
+      await db.insert(pluginCompanySettings).values({
+        pluginId: thirdPartyPluginId,
+        companyId: companyA,
+        enabled: false,
+      });
+      expect(await selfHostedSvc.hasFastResponseRuntimeProvider(companyA)).toBe(false);
+      expect(await selfHostedSvc.resolveFastResponseRuntime(companyA)).toBeNull();
+      expect(thirdPartyHandler).not.toHaveBeenCalled();
+
+      // 3. Operator-managed autoInstall plugin works for enabled companies and honors sponsored: true
+      const managedEnv = {
+        [BUNDLED_CATALOG_ROOT_ENV_VAR]: catalogRoot,
+        [MANAGED_CONFIG_ENV_KEY]: JSON.stringify({
+          v: 1,
+          mode: "cloud",
+          catalogVersion: "1",
+          features: {},
+          plugins: { autoInstall: ["paperclip-ai"] },
+        }),
+      };
+      const managedSvc = aiProviderPluginService(db, scopedWorkerManager, { env: managedEnv });
+      expect(await managedSvc.hasFastResponseRuntimeProvider(companyB)).toBe(true);
+      expect(await managedSvc.resolveFastResponseRuntime(companyB)).toEqual({
+        pluginKey: managedKey,
+        baseUrl: "https://managed.example.test/v1",
+        apiKey: "managed-key",
+        model: "managed-fast",
+        sponsored: true,
+      });
+      expect(managedHandler).toHaveBeenCalledTimes(1);
+
+      // 3b. Narrower enabledCompanies restricts operator-managed plugin to listed companies only
+      managedHandler.mockClear();
+      const narrowedEnv = {
+        [BUNDLED_CATALOG_ROOT_ENV_VAR]: catalogRoot,
+        [MANAGED_CONFIG_ENV_KEY]: JSON.stringify({
+          v: 1,
+          mode: "cloud",
+          catalogVersion: "1",
+          features: {},
+          plugins: {
+            autoInstall: ["paperclip-ai"],
+            enabledCompanies: { "paperclip-ai": [companyA] },
+          },
+        }),
+      };
+      const narrowedSvc = aiProviderPluginService(db, scopedWorkerManager, { env: narrowedEnv });
+      expect(await narrowedSvc.hasFastResponseRuntimeProvider(companyB)).toBe(false);
+      expect(await narrowedSvc.resolveFastResponseRuntime(companyB)).toBeNull();
+      expect(managedHandler).not.toHaveBeenCalled();
+      expect(await narrowedSvc.hasFastResponseRuntimeProvider(companyA)).toBe(true);
+      expect(await narrowedSvc.resolveFastResponseRuntime(companyA)).toMatchObject({
+        pluginKey: managedKey,
+        sponsored: true,
+      });
+
+      // 4. pluginCompanySettings.enabled=false disables even an operator-managed autoInstall plugin
+      managedHandler.mockClear();
+      await db.insert(pluginCompanySettings).values({
+        pluginId: managedPluginId,
+        companyId: companyA,
+        enabled: false,
+      });
+      expect(await managedSvc.hasFastResponseRuntimeProvider(companyA)).toBe(false);
+      expect(await managedSvc.resolveFastResponseRuntime(companyA)).toBeNull();
+      expect(managedHandler).not.toHaveBeenCalled();
+    } finally {
+      await rm(catalogRoot, { recursive: true, force: true });
+      await db.delete(pluginCompanySettings).where(eq(pluginCompanySettings.pluginId, thirdPartyPluginId));
+      await db.delete(pluginCompanySettings).where(eq(pluginCompanySettings.pluginId, managedPluginId));
+      await db.delete(pluginConfig).where(eq(pluginConfig.pluginId, thirdPartyPluginId));
+      await db.delete(plugins).where(eq(plugins.id, thirdPartyPluginId));
+      await db.delete(plugins).where(eq(plugins.id, managedPluginId));
+      await db.delete(companies).where(eq(companies.id, companyA));
+      await db.delete(companies).where(eq(companies.id, companyB));
+    }
   });
 
   it("queries multiple fast-response plugins concurrently under a shared deadline and falls through on invalid headers", async () => {
@@ -1221,6 +1430,10 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
         status: "ready",
         manifestJson: { ...manifest, id: secondKey },
       },
+    ]);
+    await db.insert(pluginConfig).values([
+      { pluginId: firstPluginId, companyId, configJson: {} },
+      { pluginId: secondPluginId, companyId, configJson: {} },
     ]);
 
     const firstHandler = vi.fn();
@@ -1332,6 +1545,11 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
         status: "ready",
         manifestJson: { ...manifest, id: thirdKey },
       },
+    ]);
+    await db.insert(pluginConfig).values([
+      { pluginId: firstPluginId, companyId, configJson: {} },
+      { pluginId: secondPluginId, companyId, configJson: {} },
+      { pluginId: thirdPluginId, companyId, configJson: {} },
     ]);
 
     const firstHandler = vi.fn();

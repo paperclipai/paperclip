@@ -63,6 +63,7 @@ import {
   aiProviderPluginService,
   type ResolvedPluginFastResponseRuntime,
 } from "./ai-provider-plugin.js";
+import { isManagedAutoInstalledPlugin } from "./managed-plugin-worker-env.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import { logger } from "../middleware/logger.js";
@@ -346,7 +347,9 @@ export async function enqueueFastResponse(
       const cloudSponsored = isCloudManagedInstance(env) && experimentalEnabled;
       const hasPluginProvider =
         experimentalEnabled && pluginWorkerManager
-          ? await aiProviderPluginService(dbTx, pluginWorkerManager).hasFastResponseRuntimeProvider()
+          ? await aiProviderPluginService(dbTx, pluginWorkerManager, { env }).hasFastResponseRuntimeProvider(
+              source.companyId,
+            )
           : false;
       if (cloudSponsored) {
         if (!hasPluginProvider && keyStore.isInCooldown()) return;
@@ -601,13 +604,15 @@ export function fastResponseService(
     options.cloudFastResponseKeyStore ?? getDefaultCloudFastResponseKeyStore();
   const pluginWorkerManager =
     options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
-  async function hasPluginFastResponseProvider(tx: Db): Promise<boolean> {
+  async function hasPluginFastResponseProvider(tx: Db, companyId: string): Promise<boolean> {
     if (!pluginWorkerManager) return false;
-    return aiProviderPluginService(tx, pluginWorkerManager).hasFastResponseRuntimeProvider();
+    return aiProviderPluginService(tx, pluginWorkerManager, { env }).hasFastResponseRuntimeProvider(
+      companyId,
+    );
   }
   async function settings(companyId: string): Promise<FastResponseSettings> {
+    const experimentalEnabled = (await instanceSettingsService(db).getExperimental()).enableFastResponses;
     if (isCloudManagedInstance(env)) {
-      const experimentalEnabled = (await instanceSettingsService(db).getExperimental()).enableFastResponses;
       if (experimentalEnabled) {
         return {
           companyId,
@@ -642,7 +647,26 @@ export function fastResponseService(
         .from(companyFastResponses)
         .where(eq(companyFastResponses.companyId, companyId));
       if (row) {
+        if (!row.connectionId && experimentalEnabled && (await hasPluginFastResponseProvider(db, companyId))) {
+          return {
+            ...row,
+            provider: row.provider as AiProvider | null,
+            usingPluginDefault: true,
+          };
+        }
         return { ...row, provider: row.provider as AiProvider };
+      }
+      if (experimentalEnabled && (await hasPluginFastResponseProvider(db, companyId))) {
+        return {
+          companyId,
+          enabled: true,
+          connectionId: null,
+          grantId: null,
+          provider: null,
+          model: null,
+          allowSponsored: true,
+          usingPluginDefault: true,
+        };
       }
     }
     const cloudTrialController = await getCloudTrialController();
@@ -692,6 +716,44 @@ export function fastResponseService(
           .select()
           .from(companyFastResponses)
           .where(eq(companyFastResponses.companyId, companyId));
+        const experimentalEnabled = (await instanceSettingsService(tx).getExperimental()).enableFastResponses;
+        const pluginDefaultAvailable =
+          !data.connectionId &&
+          !data.grantId &&
+          !data.model &&
+          experimentalEnabled &&
+          (await hasPluginFastResponseProvider(tx, companyId));
+        if (data.enabled && !data.connectionId) {
+          if (!pluginDefaultAvailable) {
+            throw unprocessable("Choose a connection and model before enabling fast responses");
+          }
+          await tx
+            .delete(companyFastResponses)
+            .where(eq(companyFastResponses.companyId, companyId));
+          await logActivity(
+            tx,
+            {
+              companyId,
+              actorType: "user",
+              actorId: userId,
+              action: "fast_response.configured",
+              entityType: "company",
+              entityId: companyId,
+              details: data,
+            },
+            publications,
+          );
+          return {
+            companyId,
+            enabled: true,
+            connectionId: null,
+            grantId: null,
+            provider: null,
+            model: null,
+            allowSponsored: data.allowSponsored,
+            usingPluginDefault: true,
+          };
+        }
         const disabling =
           !data.enabled &&
           previous?.connectionId === data.connectionId &&
@@ -733,7 +795,11 @@ export function fastResponseService(
           },
           publications,
         );
-        return { ...values, provider: values.provider as AiProvider | null };
+        return {
+          ...values,
+          provider: values.provider as AiProvider | null,
+          ...(pluginDefaultAvailable ? { usingPluginDefault: true } : {}),
+        };
       },
     );
   }
@@ -780,7 +846,7 @@ export function fastResponseService(
       const allowPluginRuntime =
         !resolveOptions.skipPluginRuntime &&
         (!request.provider || isPluginFastResponseProvider(request.provider));
-      if (!config && experimentalEnabled && allowPluginRuntime && (await hasPluginFastResponseProvider(tx))) {
+      if (!config && experimentalEnabled && allowPluginRuntime && (await hasPluginFastResponseProvider(tx, request.companyId))) {
         usingPluginRuntime = true;
         if (request.connectionId || request.grantId) {
           throw forbidden("configuration_changed");
@@ -944,7 +1010,7 @@ export function fastResponseService(
       if (
         resolved.mode === "cloud_sponsored" &&
         cloudFastResponseKeyStore.isInCooldown() &&
-        !(await hasPluginFastResponseProvider(db))
+        !(await hasPluginFastResponseProvider(db, companyId))
       ) {
         return { available: false as const, reason: "disabled" };
       }
@@ -1275,6 +1341,7 @@ export function fastResponseService(
             pluginRuntime = await aiProviderPluginService(
               db,
               pluginWorkerManager,
+              { env },
             ).resolveFastResponseRuntime(request.companyId, {
               timeoutMs: pluginLookupTimeoutMs,
               signal,
@@ -1387,12 +1454,17 @@ export function fastResponseService(
       await skip(request, reason);
       return { status: "unavailable", reason };
     }
-    // Platform-funded fast responses (either legacy cloud_sponsored or a plugin
-    // returning sponsored: true) must bypass customer budget evaluation,
-    // budgetReservations, and withOperationAccountingTransaction.
+    // Platform-funded fast responses (either legacy cloud_sponsored or an
+    // operator-managed autoInstall plugin returning sponsored: true) bypass
+    // customer budget evaluation, budgetReservations, and
+    // withOperationAccountingTransaction. Third-party plugins are never allowed
+    // to self-declare sponsored: true.
+    const pluginRuntimeSponsored =
+      pluginRuntime?.sponsored === true &&
+      isManagedAutoInstalledPlugin(pluginRuntime.pluginKey, env);
     const bypassCustomerBudget =
-      (selected.mode === "cloud_sponsored" && (!pluginRuntime || pluginRuntime.sponsored)) ||
-      (selected.mode === "plugin_runtime" && pluginRuntime?.sponsored === true);
+      (selected.mode === "cloud_sponsored" && (!pluginRuntime || pluginRuntimeSponsored)) ||
+      (selected.mode === "plugin_runtime" && pluginRuntimeSponsored);
     let admitted: Request | null = null;
     try {
       const runAdmission = async (tx: Db): Promise<Request | null> => {
@@ -1512,7 +1584,7 @@ export function fastResponseService(
                     metadata.routing,
                   )
                 : pluginRuntime
-                  ? `${pluginRuntime.sponsored ? PLUGIN_SPONSORED_FAST_RESPONSE_PROVIDER_PREFIX : PLUGIN_FAST_RESPONSE_PROVIDER_PREFIX}${pluginRuntime.pluginKey}`
+                  ? `${pluginRuntimeSponsored ? PLUGIN_SPONSORED_FAST_RESPONSE_PROVIDER_PREFIX : PLUGIN_FAST_RESPONSE_PROVIDER_PREFIX}${pluginRuntime.pluginKey}`
                   : current.provider,
             projectId: current.issue?.projectId ?? null,
           })
