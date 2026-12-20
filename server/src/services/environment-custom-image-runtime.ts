@@ -560,7 +560,7 @@ export async function fetchActiveEnvironmentCustomImageTemplateRow(
   environmentId: string,
   provider: string,
 ): Promise<EnvironmentCustomImageTemplateRow | null> {
-  const rows = await db
+  return db
     .select()
     .from(environmentCustomImageTemplates)
     .where(and(
@@ -569,8 +569,7 @@ export async function fetchActiveEnvironmentCustomImageTemplateRow(
       eq(environmentCustomImageTemplates.status, "active"),
     ))
     .orderBy(desc(environmentCustomImageTemplates.capturedAt), desc(environmentCustomImageTemplates.createdAt))
-    .limit(1);
-  return rows[0] ?? null;
+    .then((rows) => rows[0] ?? null);
 }
 
 export async function applyActiveEnvironmentCustomImageTemplateRowForRuntime(

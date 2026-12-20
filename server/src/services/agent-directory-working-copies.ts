@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
-import { agents, environmentLeases, environments, agentInstructionWorkingCopies as copies, withDedicatedDbConnection, type Db } from "@paperclipai/db";
+import { agents, environmentLeases, environments, agentInstructionWorkingCopies as copies, fileStorageDb, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { runSshCommand, syncDirectoryToSsh, restoreWorkspaceFromSshExecution } from "@paperclipai/adapter-utils/ssh";
 import { pointWorktreesToRun } from "@paperclipai/adapter-utils/worktree-run-paths";
 import { prepareAdapterExecutionTargetRuntime, runAdapterExecutionTargetShellCommand, type AdapterExecutionTarget, type PreparedAdapterExecutionTargetRuntime } from "@paperclipai/adapter-utils/execution-target";
@@ -81,7 +81,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     if (entry?.kind !== "file" || entry.hash !== row.receipt?.sessionEntryHash) return false;
     const copyActor = actor(row);
     return withSharedAgentFileProjectionRead(
-      db,
+      fileStorageDb(db),
       { companyId, id: agentId },
       (agent) => (agentInstructionsBundleMode(agent) !== "external" ? resolveManagedInstructionsRoot(agent) : null),
       async (tx, agent, root) => {
