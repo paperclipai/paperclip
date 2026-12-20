@@ -1532,10 +1532,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const remoteWorkspacePreparationTimeout = !legacyAdapterEntered && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null && err instanceof RemoteWorkspacePreparationTimeoutError
       ? err : null;
+    const nonRetryablePreflightCode = nonRetryablePreflightFailureCode(err);
     const failureErrorCode =
+      nonRetryablePreflightCode ??
       (workspaceValidationFailure ? resolveWorkspaceValidationErrorCode(workspaceValidationFailure) : null) ??
       configurationIncompleteFailure?.code ??
-      nonRetryablePreflightFailureCode(err) ??
       recordedResponsibleUserDenialCode ??
       nativeTerminalFailureCode ??
       (storageUnavailable ? STORAGE_UNAVAILABLE_CODE : null) ??
@@ -1622,7 +1623,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             refusal: thrownMessage,
           } } : {}),
           ...requiredWorkspaceRestoreEvidence,
-          ...(workspaceValidationFailure?.resultJson ??
+          ...((!nonRetryablePreflightCode ? workspaceValidationFailure?.resultJson : null) ??
             configurationIncompleteFailure?.resultJson ??
             {}),
           ...(stoppedDuringFailure ? controllerLeaseLossResultJson(signal) : {}),
@@ -1693,7 +1694,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
       keepIdleOnFailure:
         autoRetryScheduled ||
-        Boolean(nonRetryablePreflightFailureCode(err)) ||
+        Boolean(nonRetryablePreflightCode) ||
         Boolean(permanentWorkspaceProviderCode) ||
         isWorkspaceSyncConflictFailure(thrownMessage) ||
         runnerRevisionWaitOutcome === "scheduled" ||
@@ -2042,6 +2043,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       repositoryBusy?.code ??
       (runnerRevisionMismatch ? RUNNER_REVISION_MISMATCH_CODE : null) ??
       workspaceGitScanFailure?.code ??
+      nonRetryablePreflightCode ??
       (workspaceValidationSetupFailure ? resolveWorkspaceValidationErrorCode(workspaceValidationSetupFailure) : null) ??
       configurationIncompleteSetupFailure?.code ??
       (unresolvedBaseRefSetupFailure ||
@@ -2049,7 +2051,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         ? CONFIGURATION_INCOMPLETE_FAILURE_CODE
         : null) ??
       recordedResponsibleUserDenialCode ??
-      nonRetryablePreflightCode ??
       (sandboxDiskFull ? NATIVE_SANDBOX_DISK_FULL : null) ??
       (remoteWorkspaceGitNetworkFailure ? "provider_transport_failed" : null) ??
       (pluginWorkspaceLifecycleChanged ? PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE : null) ??
@@ -2104,7 +2105,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           retryable: isTransientWorkspacePreparationCode(workspaceGitScanFailure.code),
         },
       } : null) ??
-      workspaceValidationSetupFailure?.resultJson ??
+      (!nonRetryablePreflightCode ? workspaceValidationSetupFailure?.resultJson : null) ??
       configurationIncompleteSetupFailure?.resultJson ??
       (unresolvedBaseRefSetupFailure
         ? buildUnresolvedWorkspaceBaseRefResultJson(
