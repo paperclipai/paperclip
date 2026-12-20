@@ -3582,4 +3582,89 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       expect(sqlRow, `run ${runId}`).toEqual({ continues: false, setupBeforeWork: false });
     }
   });
+
+  it("classifies wrapped 422 RepositoryCatalogUnavailableError from visibility discovery as bounded repository_catalog_unavailable with retryNotBefore", async () => {
+    const f = await fixture();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "scheduled" } as never);
+    const retryAt = Date.parse("2026-12-20T00:15:00.000Z");
+    const discoveryError = Object.assign(
+      unprocessable("Repository visibility is unavailable; retry discovery or refresh the GitHub repository selection before provisioning."),
+      { cause: new RepositoryCatalogUnavailableError(retryAt) },
+    );
+    const wrapped = new Error("Inherited workspace could not be restored", { cause: discoveryError });
+    await f.completion.failRunSetup(f.setup(wrapped));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "repository_catalog_unavailable",
+      resultJson: {
+        errorFamily: "transient_upstream",
+        retryNotBefore: new Date(retryAt).toISOString(),
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+      },
+    });
+    expect(failedPreparationOwnsBoundedRetry(failed!)).toBe(true);
+    expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+  });
+
+  it.each([
+    {
+      label: "WorkspaceValidationFailure wrapping GitConnectionFailureError",
+      buildError: () => Object.assign(
+        new WorkspaceValidationFailure("Configured project workspace is unavailable", {
+          workspaceValidation: { reason: "git_worktree_base_materialization_failed" },
+        }),
+        {
+          cause: new GitConnectionFailureError(
+            "Failed to prepare managed checkout: Authentication failed.",
+            { schemaVersion: 1, provider: "git", operation: "clone", reason: "authentication_failed" },
+          ),
+        },
+      ),
+      expectedCode: "github_auth_required",
+    },
+    {
+      label: "WorkspaceValidationFailure wrapping RemoteWorkspaceOperationError git_auth_failed",
+      buildError: () => Object.assign(
+        new WorkspaceValidationFailure("Configured project workspace is unavailable", {
+          workspaceValidation: { reason: "git_worktree_base_materialization_failed" },
+        }),
+        {
+          cause: new RemoteWorkspaceOperationError(
+            "remote_workspace_operation_failed: operation=prepare exit=1; remote_workspace_prepare_failed: stage=clone git=auth_failed exit=128 program=git",
+          ),
+        },
+      ),
+      expectedCode: "github_auth_required",
+    },
+    {
+      label: "WorkspaceValidationFailure wrapping 422 github_repo_not_accessible",
+      buildError: () => Object.assign(
+        new WorkspaceValidationFailure("Configured project workspace is unavailable", {
+          workspaceValidation: { reason: "git_worktree_base_materialization_failed" },
+        }),
+        {
+          cause: unprocessable("Repository visibility is unavailable", { code: "github_repo_not_accessible" }),
+        },
+      ),
+      expectedCode: "github_repo_not_accessible",
+    },
+  ] as const)("prioritizes non-retryable preflight code over workspace_validation_failed for $label in setup and execution failure", async ({ label, buildError, expectedCode }) => {
+    const fSetup = await fixture({}, "PRE1");
+    await fSetup.completion.failRunSetup(fSetup.setup(buildError()));
+    const failedSetup = await read(fSetup.run.id);
+    expect(failedSetup, `${label} setup`).toMatchObject({ status: "failed", errorCode: expectedCode });
+    expect((failedSetup?.resultJson as Record<string, unknown> | null)?.workspaceValidation).toBeUndefined();
+    expect(continuesAutomatically(failedSetup!)).toBe(false);
+    expect(agentRunFailureCause({ errorCode: failedSetup!.errorCode, providerFailureCategory: null })).toBe("missing_access");
+    expect(fSetup.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+
+    const fExec = await fixture({}, "PRE2");
+    await fExec.completion.failRun(fExec.failure(buildError()));
+    const failedExec = await read(fExec.run.id);
+    expect(failedExec, `${label} exec`).toMatchObject({ status: "failed", errorCode: expectedCode });
+    expect((failedExec?.resultJson as Record<string, unknown> | null)?.workspaceValidation).toBeUndefined();
+    expect(continuesAutomatically(failedExec!)).toBe(false);
+    expect(agentRunFailureCause({ errorCode: failedExec!.errorCode, providerFailureCategory: null })).toBe("missing_access");
+  });
 });
