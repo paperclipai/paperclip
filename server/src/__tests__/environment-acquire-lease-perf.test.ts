@@ -592,4 +592,63 @@ describePostgres("environment-runtime acquireRunLease overlap and sub-spans", ()
     },
     EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   );
+
+  it(
+    "writes reusableLeaseSuccessor and reusableLeasePredecessor atomically in pipelined acquireLease handoff and rejects concurrent double-replacement",
+    async () => {
+      const f = await seedPluginSandboxFixture();
+      const envSvc = environmentService(db);
+      const providerLeaseId = `sandbox-handoff-${randomUUID().slice(0, 8)}`;
+      const initial = await envSvc.acquireLease({
+        companyId: f.companyId,
+        environmentId: f.environment.id,
+        executionWorkspaceId: f.executionWorkspaceId,
+        heartbeatRunId: f.run1Id,
+        leasePolicy: "reuse_by_environment",
+        provider: f.environment.config.provider as string,
+        providerLeaseId,
+        metadata: { agentId: f.agentId },
+        assertCompanyBinding: true,
+      });
+      await envSvc.releaseLease(initial.id, "retained");
+
+      const replacement = await envSvc.acquireLease({
+        companyId: f.companyId,
+        environmentId: f.environment.id,
+        executionWorkspaceId: f.executionWorkspaceId,
+        heartbeatRunId: f.run2Id,
+        leasePolicy: "reuse_by_environment",
+        provider: f.environment.config.provider as string,
+        providerLeaseId,
+        metadata: { agentId: f.agentId },
+        replacesReusableLeaseId: initial.id,
+        assertCompanyBinding: true,
+      });
+      const retired = await envSvc.getLeaseById(initial.id);
+      expect(retired?.status).toBe("expired");
+      expect(retired?.metadata?.reusableLeaseSuccessor).toMatchObject({
+        successorLeaseId: replacement.id,
+      });
+      expect(replacement.metadata?.reusableLeasePredecessor).toMatchObject({
+        previousLeaseId: initial.id,
+      });
+
+      // A second replacement against the already-retired lease must fail closed with conflict.
+      await expect(
+        envSvc.acquireLease({
+          companyId: f.companyId,
+          environmentId: f.environment.id,
+          executionWorkspaceId: f.executionWorkspaceId,
+          heartbeatRunId: f.run2Id,
+          leasePolicy: "reuse_by_environment",
+          provider: f.environment.config.provider as string,
+          providerLeaseId,
+          metadata: { agentId: f.agentId },
+          replacesReusableLeaseId: initial.id,
+          assertCompanyBinding: true,
+        }),
+      ).rejects.toThrow("Reusable sandbox lease ownership changed during acquisition.");
+    },
+    EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  );
 });

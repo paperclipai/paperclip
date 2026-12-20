@@ -265,6 +265,22 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
       /select\s+"amount_cents"\s+from\s+"budget_reservations"/i.test(entry.query),
     );
     expect(standaloneAmountSelects).toHaveLength(0);
+    // Phase 2 skips the unused pre-transaction heartbeat_runs LEFT JOIN budget_reservations
+    // hint query when enforceContinuationOwnership is false (runs once in Phase 1 only).
+    const preTxHintSelects = queries.filter((entry) =>
+      /from\s+"heartbeat_runs"\s+left\s+join\s+"budget_reservations"/i.test(entry.query),
+    );
+    expect(preTxHintSelects).toHaveLength(1);
+  });
+
+  it("preserves fail-closed error precedence in pipelined reserveRunBudget when company or project is missing", async () => {
+    const fixture = await seedFixture({ runStatus: "running" });
+    await expect(
+      reserveRunBudget(db, randomUUID(), fixture.runId, randomUUID(), {}, undefined, fixture.agentId),
+    ).rejects.toThrow("Company not found");
+    await expect(
+      reserveRunBudget(db, fixture.companyId, fixture.runId, randomUUID(), {}, undefined, fixture.agentId),
+    ).rejects.toThrow("Budget project not found");
   });
 
   it("fails closed in recheckRunBudgetReservationInTransaction when agent is paused", async () => {
