@@ -82,6 +82,7 @@ export type ScheduledRetryFacts = {
   runAgentId: string;
   issueId: string | null;
   retryReasonKind: RetryReasonKind;
+  retryReason?: string | null;
   enforceIssueExecutionLock: boolean;
 
   budgetBlock: BudgetBlockFacts | null;
@@ -236,6 +237,11 @@ type ExecutionLockFacts = {
 
 type ExecutionLockOutcome = "ok" | "lock_changed";
 
+function canContinueBlockedReplacement(facts: ScheduledRetryFacts | QueuedRunFacts): boolean {
+  return facts.continuesNoWorkRunOnBlockedTask === true ||
+    (facts.retryReason === "interrupted_preparation" && facts.pendingInteraction === "verified");
+}
+
 function requiresProviderWaitLock(facts: ScheduledRetryFacts | QueuedRunFacts): boolean {
   return facts.retryReasonKind === "ai_connection_wait" && !facts.isNonAssigneeWorkspaceBusyRetry &&
     !(facts.pendingInteraction === "verified" && facts.issueAssigneeAgentId !== facts.runAgentId);
@@ -386,7 +392,7 @@ export function decideScheduledRetryGate(
     };
   }
 
-  if (facts.retryReasonKind === "native_safe_replacement" && facts.issueStatus === "blocked" && !facts.continuesNoWorkRunOnBlockedTask) {
+  if (facts.retryReasonKind === "native_safe_replacement" && facts.issueStatus === "blocked" && !canContinueBlockedReplacement(facts)) {
     return { allowed: false, issueId: facts.issueId, errorCode: "issue_blocked",
       reason: "Scheduled replacement suppressed because the task was blocked after recovery",
       details: { issueId: facts.issueId } };
@@ -635,7 +641,7 @@ export function decideQueuedRunStaleness(
     };
   }
 
-  if (facts.retryReasonKind === "native_safe_replacement" && facts.dependenciesBlocked && !facts.continuesNoWorkRunOnBlockedTask) {
+  if (facts.retryReasonKind === "native_safe_replacement" && facts.dependenciesBlocked && !canContinueBlockedReplacement(facts)) {
     return { stale: true, errorCode: "issue_dependencies_blocked",
       reason: "Cancelled because issue dependencies became blocked before replacement dispatch",
       details: { issueId: facts.issueId,
@@ -643,7 +649,7 @@ export function decideQueuedRunStaleness(
         unresolvedBlockerCount: facts.dependenciesBlocked.unresolvedBlockerCount } };
   }
 
-  if (facts.retryReasonKind === "native_safe_replacement" && facts.issueStatus === "blocked" && !facts.continuesNoWorkRunOnBlockedTask) {
+  if (facts.retryReasonKind === "native_safe_replacement" && facts.issueStatus === "blocked" && !canContinueBlockedReplacement(facts)) {
     return { stale: true, errorCode: "issue_blocked",
       reason: "Cancelled because the task was blocked before replacement dispatch",
       details: { issueId: facts.issueId } };

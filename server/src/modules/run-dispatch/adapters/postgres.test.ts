@@ -287,6 +287,24 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
         expect(issue).toMatchObject({ assigneeAgentId: f.owner, executionRunId: null, checkoutRunId: null });
       });
 
+    it("preserves an interrupted preparation retry while the blocked task still needs its recipient", async () => {
+      const f = await addressedQuestion();
+      await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, f.issueId));
+      const retryReason = "interrupted_preparation";
+      const runId = await seedRun({ companyId: f.companyId, agentId: f.recipient, status: "scheduled_retry",
+        scheduledRetryReason: retryReason, contextSnapshot: { ...f.contextSnapshot, retryReason } });
+      const adapter = createPostgresRunDispatchAdapter(db);
+      const key = { companyId: f.companyId, runId, now: new Date() };
+      expect(await adapter.evaluateScheduledRetryGate({ ...key, retryReasonOverride: retryReason })).toMatchObject({ allowed: true });
+      await db.update(heartbeatRuns).set({ status: "queued" }).where(eq(heartbeatRuns.id, runId));
+      expect(await adapter.cancelStaleQueuedRun({ ...key, expectedStatus: "queued" })).toMatchObject({ outcome: "not_stale" });
+      await db.update(issueThreadInteractions).set({ dismissedAt: new Date() }).where(eq(issueThreadInteractions.id, f.interactionId));
+      expect(await adapter.cancelStaleQueuedRun({ ...key, expectedStatus: "queued" }))
+        .toMatchObject({ outcome: "cancelled", errorCode: "interaction_not_actionable" });
+      const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(issue).toMatchObject({ status: "blocked", assigneeAgentId: f.owner, executionRunId: null, checkoutRunId: null });
+    });
+
     it("rechecks the recipient after a provider change and before a queued retry starts", async () => {
       const f = await addressedQuestion();
       const adapter = createPostgresRunDispatchAdapter(db);

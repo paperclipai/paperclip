@@ -2258,7 +2258,9 @@ describe("OpenCodeServerDriver", () => {
       join(tmpdir(), "paperclip-opencode-multi-turn-workspace-"),
     );
     roots.push(root, workspace);
+    const completionFeedback = vi.fn(async () => "Accepted.");
     const driver = new OpenCodeServerDriver({
+      completionFeedback,
       model: "openrouter/deepseek/deepseek-v4-flash-0731",
       runtimeDirectory: root,
       command: fixture,
@@ -2310,6 +2312,7 @@ describe("OpenCodeServerDriver", () => {
       secondTurnEvents.some((event) => event.eventType === "harness.diagnostic"),
     ).toBe(false);
 
+    expect(completionFeedback).toHaveBeenCalledTimes(2);
     await session.close({ reason: "test" });
   });
 
@@ -3538,12 +3541,13 @@ describe("OpenCodeServerDriver", () => {
     await session.close({ reason: "test" });
   });
 
-  it("tells a provider that a turn's accepted done result is final when it reports again", async () => {
+  it.each([1, 2])("keeps the accepted done result final after recovery in turn %i", async (turnNumber) => {
     await chmod(fixture, 0o755);
     const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-finish-finish-"));
     const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-workspace-"));
     roots.push(root, workspace);
-    const driver = new OpenCodeServerDriver({ model: "openrouter/deepseek/deepseek-v4-flash-0731", runtimeDirectory: root, command: fixture, environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "fixture-key" } });
+    const completionFeedback = vi.fn(async () => "Accepted. Await review.");
+    const driver = new OpenCodeServerDriver({ completionFeedback, model: "openrouter/deepseek/deepseek-v4-flash-0731", runtimeDirectory: root, command: fixture, environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "fixture-key" } });
     const session = await driver.openSession({ runId: "finish-then-finish", normalizedSessionId: "finish-then-finish", workingDirectory: workspace });
     await session.startTurn({ message: { role: "user", text: "finish-after-finish" } });
     const events = await collectTurnEvents(session.events());
@@ -3556,13 +3560,51 @@ describe("OpenCodeServerDriver", () => {
     expect(evidence).toBeDefined();
     const calls = JSON.parse(await readFile(join(root, evidence!), "utf8"));
     expect(calls.first.result.isError).not.toBe(true);
+    expect(completionFeedback).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(calls.first.result.content[0].text)).toMatchObject({
+      accepted: true, feedback: "Accepted. Await review.", nextAction: expect.stringContaining("without further tool calls"),
+    });
+    expect(calls.repeated.result.content).toEqual(calls.first.result.content);
     expect(calls.repeated.result.isError).not.toBe(true);
     for (const rejected of [calls.rejected, calls.rejectedBlock]) {
       expect(rejected).toMatchObject({ result: { isError: true, content: [{ text: expect.stringContaining(PRP_RESULT_ALREADY_ACCEPTED_MESSAGE) }] } });
       expect(rejected.result.content[0].text).toContain("Do not call paperclip_finish or paperclip_block again in this turn");
       expect(rejected.result.content[0].text).toContain("end the turn");
     }
-    await session.close({ reason: "test" });
+    let activeTurnId = results[0].turnId!;
+    if (turnNumber === 2) {
+      const later = await session.startTurn({ message: { role: "user", text: "finish" } });
+      await collectTurnEvents(session.events());
+      activeTurnId = later.turnId;
+      expect(completionFeedback).toHaveBeenCalledTimes(2);
+    }
+    const snapshot = await session.snapshot();
+    await session.close({ reason: "simulate reconnect" });
+
+    expect(JSON.stringify(snapshot)).not.toContain("Accepted. Await review.");
+    // Recreate the interval after acceptance but before the terminal event.
+    const recovery = await driver.recoverSession({
+      ...snapshot, activeTurnId, terminalTurns: snapshot.terminalTurns?.filter(turn => turn.turnId !== activeTurnId),
+    });
+    const restored = recovery.session!;
+    try {
+      const config = JSON.parse(await readFile(join(root, "finish-then-finish/config/opencode/opencode.json"), "utf8"));
+      const { url, headers } = config.mcp.paperclip;
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+        body: JSON.stringify({
+          jsonrpc: "2.0", id: 101, method: "tools/call",
+          params: { name: "paperclip_finish", arguments: snapshot.semanticResult!.result },
+        }),
+      });
+      expect(await response.json()).toMatchObject({
+        result: { isError: true, content: [{ text: PRP_RESULT_ALREADY_ACCEPTED_MESSAGE }] },
+      });
+      expect(completionFeedback).toHaveBeenCalledTimes(turnNumber);
+    } finally {
+      await restored.close({ reason: "test" });
+    }
   });
 
   it.each(["monitor", "response_wake"] as const)("resolves an omitted %s through the real OpenCode MCP boundary only from current server state", async kind => {
