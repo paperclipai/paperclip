@@ -47,6 +47,7 @@ export function createDeliveryWorkCoordinator(input: {
       if (stopped) throw new Error("Delivery coordinator is stopped");
       if (workers.has(queue)) throw new Error(`Delivery worker already registered: ${queue}`);
       let dirty = false;
+      let reschedulePending = false;
       let scheduledAt: number | null = null;
       let running: Promise<void> | null = null;
       let workerStopped = false;
@@ -79,7 +80,8 @@ export function createDeliveryWorkCoordinator(input: {
           return;
         }
         dirty = false;
-        const finish = beginIdleTrackedWork();
+        reschedulePending = false;
+        const finish = beginIdleTrackedWork(worker);
         const attempt = new AbortController();
         let runFailed = false;
         controller = attempt;
@@ -121,9 +123,14 @@ export function createDeliveryWorkCoordinator(input: {
           controller = null;
           finish();
           if (dirty) schedule(task.coalesceMs ?? 0);
+          else if (reschedulePending) {
+            reschedulePending = false;
+            scheduleNextRun();
+          }
         }));
       }
       function scheduleNextRun() {
+        reschedulePending = false;
         const next = task.nextRunAt?.();
         if (next == null) return;
         const delay = Math.max(0, next - Date.now());
@@ -135,7 +142,11 @@ export function createDeliveryWorkCoordinator(input: {
         if (!running) schedule(task.coalesceMs ?? 0);
       }
       function reschedule() {
-        if (workerStopped || running) return;
+        if (workerStopped) return;
+        if (running) {
+          reschedulePending = true;
+          return;
+        }
         scheduleNextRun();
       }
       function applySettled(hints?: ReadonlySet<string>) {
@@ -154,23 +165,23 @@ export function createDeliveryWorkCoordinator(input: {
         }
         if (event === "settled") { applySettled(hints); wake(); }
       });
-      const worker = { wake, reschedule, async stop() {
-        workerStopped = true;
-        task.onStop?.();
-        controller?.abort(new Error("Delivery worker stopped"));
-        unsubscribe();
-        scheduler.cancel(queue);
-        await running;
-        finishIntent?.(); finishIntent = undefined;
-      } };
-      workers.set(queue, worker);
-      const ready = Promise.resolve().then(() => { start(); return running; });
-      return { ready, ...worker } as {
-        ready: Promise<void | null>;
-        wake: () => void;
-        reschedule?: () => void;
-        stop: () => Promise<void>;
+      const worker = {
+        ready: Promise.resolve<void | null>(null),
+        wake,
+        reschedule,
+        async stop() {
+          workerStopped = true;
+          task.onStop?.();
+          controller?.abort(new Error("Delivery worker stopped"));
+          unsubscribe();
+          scheduler.cancel(queue);
+          await running;
+          finishIntent?.(); finishIntent = undefined;
+        },
       };
+      workers.set(queue, worker);
+      worker.ready = Promise.resolve().then(() => { start(); return running; });
+      return worker;
     },
     // Stop dispatch queues first, keeping only already-admitted controller
     // commands alive until their execution owners finish the handoff. A later

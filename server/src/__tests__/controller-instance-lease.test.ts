@@ -43,7 +43,7 @@ suite("controller instance lease: a replaced container's records are provable", 
 
   afterAll(async () => { await temporary?.cleanup(); });
 
-  const coordinator = { register: () => ({ ready: Promise.resolve(), wake: vi.fn(), stop: async () => {} }) } as unknown as
+  const coordinator = { register: () => ({ ready: Promise.resolve(), wake: vi.fn(), reschedule: vi.fn(), stop: async () => {} }) } as unknown as
     ReturnType<typeof createDeliveryWorkCoordinator>;
 
   /** A server boot in another container: its own PID space, no platform deployment identity. */
@@ -365,7 +365,7 @@ suite("controller instance lease: a replaced container's records are provable", 
     vi.useFakeTimers({ toFake: ["Date"], now: new Date() });
     try {
       const wake = vi.fn();
-      const capturing = { register: () => ({ ready: Promise.resolve(), wake, stop: async () => {} }) } as unknown as
+      const capturing = { register: () => ({ ready: Promise.resolve(), wake, reschedule: vi.fn(), stop: async () => {} }) } as unknown as
         ReturnType<typeof createDeliveryWorkCoordinator>;
       registerControllerInstanceDb(db);
       registerControllerInstanceLeaseWork(db, capturing, { renew: async () => "holding" as const });
@@ -439,6 +439,43 @@ suite("controller instance lease: a replaced container's records are provable", 
       expect(renew).toHaveBeenCalledTimes(2);
       expect(coordinator.nextWakeAt()).toBeNull();
     } finally {
+      await coordinator.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-checks once when concurrent tracked work settles while renewal is in flight", async () => {
+    vi.useFakeTimers();
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: err => { throw err; } });
+    let finishConcurrent: (() => void) | undefined;
+    try {
+      finishConcurrent = beginIdleTrackedWork();
+      let resolveFirstRenew!: (value: "holding" | "idle") => void;
+      let calls = 0;
+      const renew = vi.fn(() => {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise<"holding" | "idle">(resolve => { resolveFirstRenew = resolve; });
+        }
+        return Promise.resolve("idle" as const);
+      });
+      registerControllerInstanceDb(db);
+      registerControllerInstanceLeaseWork(db, coordinator, { renew });
+      await vi.advanceTimersByTimeAsync(1);
+      currentControllerProcessStamp();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(renew).toHaveBeenCalledTimes(1);
+
+      // Concurrent work settles mid-renewal while the coordinator still holds its own token.
+      finishConcurrent();
+      finishConcurrent = undefined;
+      resolveFirstRenew("holding");
+      await vi.advanceTimersByTimeAsync(50);
+
+      expect(renew).toHaveBeenCalledTimes(2);
+      expect(coordinator.nextWakeAt()).toBeNull();
+    } finally {
+      finishConcurrent?.();
       await coordinator.stop();
       vi.useRealTimers();
     }
@@ -733,7 +770,7 @@ suite("controller instance lease: a replaced container's records are provable", 
     const capturingCoordinator = {
       register: (_queue: unknown, task: { nextRunAt?: () => number | null }) => {
         capturedNextRunAt = task.nextRunAt;
-        return { ready: Promise.resolve(), wake: vi.fn(), stop: async () => {} };
+        return { ready: Promise.resolve(), wake: vi.fn(), reschedule: vi.fn(), stop: async () => {} };
       },
     } as unknown as ReturnType<typeof createDeliveryWorkCoordinator>;
     vi.useFakeTimers({ toFake: ["Date"], now: new Date() });

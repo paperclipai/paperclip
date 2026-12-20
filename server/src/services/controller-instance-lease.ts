@@ -100,8 +100,10 @@ type LeaseState = {
   unobservedStampSince: number | null;
   /** Another tracked unit of work overlapped the last renewal, so its settle invalidates the holding check at once. */
   sawOtherWorkDuringTick: boolean;
-  /** Idle-work generation expected when the coordinator's own run settles alone. */
-  ownSettleGeneration: number | null;
+  /** True while running inside the coordinator worker wrapper (which holds one active tracked token for this run). */
+  coordinatorRunActive: boolean;
+  /** Worker handle registered with the coordinator, compared against settle owner identity to absorb self-settles. */
+  workerHandle: object | null;
   /** Bounded settle-recheck deadline when a non-self settle fell inside the 5 s rate-limit window. */
   settleRecheckAt: number | null;
   unsubscribe: () => void;
@@ -232,7 +234,7 @@ export function registerControllerInstanceLeaseWork(db: Db, coordinator: ReturnT
     onLost: options.onLost ?? exitOnLostLease, now: options.now ?? (() => performance.now()),
     renew: options.renew ?? renewInDatabase(db, options.peerMetadata), lastStampAt: Number.NEGATIVE_INFINITY, failingSince: null,
     active: false, epoch: null, stopped: false,
-    sawOtherWorkDuringTick: false, ownSettleGeneration: null, settleRecheckAt: null,
+    sawOtherWorkDuringTick: false, coordinatorRunActive: false, workerHandle: null, settleRecheckAt: null,
     unsubscribe: () => {}, wake: () => {}, reschedule: () => {},
     lastStampWallAt: Number.NEGATIVE_INFINITY, lastTickAt: Number.NEGATIVE_INFINITY, stampSeq: 0,
     unobservedStampSince: null,
@@ -241,12 +243,17 @@ export function registerControllerInstanceLeaseWork(db: Db, coordinator: ReturnT
   const worker = coordinator.register(DELIVERY_QUEUES.controllerInstanceLease, {
     retryMs: effectiveRetryMs(),
     runDuringDrain: true,
-    run: () => tickControllerInstanceLease(true),
+    run: async () => {
+      current.coordinatorRunActive = true;
+      try { await tickControllerInstanceLease(); }
+      finally { current.coordinatorRunActive = false; }
+    },
     hasPending: async () => false,
     nextRunAt: () => nextLeaseDeadline(current),
   });
+  current.workerHandle = worker;
   current.wake = worker.wake;
-  current.reschedule = worker.reschedule ?? (() => {});
+  current.reschedule = worker.reschedule;
   const unsubscribeStamp = onControllerStamp(() => {
     const wasActive = current.active;
     current.lastStampAt = current.now();
@@ -261,7 +268,7 @@ export function registerControllerInstanceLeaseWork(db: Db, coordinator: ReturnT
   // so an idle server issues no statement after its last work.
   // Absorb our own run's settle, wake immediately when concurrent work settles, and
   // clamp non-self settles within the rate-limit window to at most effectiveSettleRecheckMinMs().
-  const unsubscribeSettle = subscribeIdleWorkSettled(() => {
+  const unsubscribeSettle = subscribeIdleWorkSettled((settlingOwner) => {
     // All tracked work finished: any ownership write it made has committed or rolled back,
     // so the holdings query is authoritative from here on.
     current.unobservedStampSince = null;
@@ -269,16 +276,11 @@ export function registerControllerInstanceLeaseWork(db: Db, coordinator: ReturnT
     if (!current.active || current.stopped) return;
     if (current.sawOtherWorkDuringTick) {
       current.sawOtherWorkDuringTick = false;
-      current.ownSettleGeneration = null;
       current.settleRecheckAt = null;
       worker.wake();
       return;
     }
-    if (current.ownSettleGeneration !== null && idleWorkSnapshot().generation === current.ownSettleGeneration) {
-      current.ownSettleGeneration = null;
-      return;
-    }
-    current.ownSettleGeneration = null;
+    if (current.workerHandle !== null && settlingOwner === current.workerHandle) return;
     if (Date.now() - current.lastTickAt >= effectiveSettleRecheckMinMs()) {
       current.settleRecheckAt = null;
       worker.wake();
@@ -309,13 +311,12 @@ function nextLeaseDeadline(current: LeaseState): number | null {
 }
 
 /** Renew while holding work; quiesce on failure; stop only if the failure outlasts the self-fence window with work held. */
-export async function tickControllerInstanceLease(trackedByCoordinator = false): Promise<void> {
+export async function tickControllerInstanceLease(): Promise<void> {
   const current = state;
   if (!current || current.stopped || (!current.active && current.failingSince === null)) return;
-  const ownActive = trackedByCoordinator ? 1 : 0;
+  const ownActive = current.coordinatorRunActive ? 1 : 0;
   const startSnapshot = idleWorkSnapshot();
   current.sawOtherWorkDuringTick = false;
-  current.ownSettleGeneration = null;
   current.settleRecheckAt = null;
   const attemptStartedAt = current.now();
   const stampSeqAtStart = current.stampSeq;
@@ -354,8 +355,6 @@ export async function tickControllerInstanceLease(trackedByCoordinator = false):
       if (otherWorkDuringTick) {
         if (endSnapshot.active === 0) current.wake();
         else current.sawOtherWorkDuringTick = true;
-      } else if (trackedByCoordinator && endSnapshot.active === ownActive) {
-        current.ownSettleGeneration = endSnapshot.generation + 1;
       }
     }
     setControllerLeaseQuiesce(false);
