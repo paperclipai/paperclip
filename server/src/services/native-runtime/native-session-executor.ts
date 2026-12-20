@@ -20338,6 +20338,13 @@ async function createRunnerdBackendWithinSessionClaim(
     pluginTaskPrefetchCancelled = true;
     await Promise.allSettled([pluginTaskDescriptionPromise, pluginTaskResumeFromPromise]);
   };
+  let localRuntimeApiUrl: string;
+  try {
+    localRuntimeApiUrl = resolveLocalRuntimeApiUrl();
+  } catch (error) {
+    await drainPluginTaskPrefetch();
+    throw error;
+  }
   const adoptingPersistedRemoteRunner = remoteTarget !== null
     && input.restartRecovery?.kind === "reattach_remote_runner"
     && input.controllerPersistence?.runnerArtifact !== undefined;
@@ -20348,15 +20355,7 @@ async function createRunnerdBackendWithinSessionClaim(
     && !pluginTask
     && !input.executionContext?.signal.aborted
     && !nativeRunsDetachingForRestart.has(input.execution.binding.runId)
-    && getStartupRecoveryState().phase !== "draining"
-    && (() => {
-      try {
-        resolveLocalRuntimeApiUrl();
-        return true;
-      } catch {
-        return false;
-      }
-    })();
+    && getStartupRecoveryState().phase !== "draining";
   const settledRemoteCodexBinaryPromise = canPrefetchRemoteCodexBinary
     ? toSettled(timeController("runner_binary", () =>
         resolveRemotePaperclipRunnerBinary({
@@ -20483,7 +20482,7 @@ async function createRunnerdBackendWithinSessionClaim(
     ? createRemoteWorkspaceBindings(remoteTarget.remoteCwd, remoteCommandRunner)
     : undefined;
   const authority = new PaperclipRunnerToolAuthority(input.db, {
-    apiUrl: resolveLocalRuntimeApiUrl(),
+    apiUrl: localRuntimeApiUrl,
     runAttachReservedBytes: nativeRunAttachReservedBytes(input.execution),
     responsibilitiesEnabled: input.responsibilitiesEnabled === true,
     codeModeEnabled: input.codeModeEnabled === true,
