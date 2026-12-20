@@ -395,7 +395,10 @@ import {
   type SettledRemoteRunnerExitPolicy,
 } from "./remote-runner-recovery-diagnostics.js";
 import {
-  nativeStagedAttachmentRefusal, type NativeStagedAttachmentCheck, type NativeStagedAttachmentRefusal,
+  hasDeterministicStagedAttachmentRefusal,
+  nativeStagedAttachmentRefusal,
+  type NativeStagedAttachmentCheck,
+  type NativeStagedAttachmentRefusal,
 } from "./native-staged-attachment-diagnostics.js";
 import { isPluginRpcTimeout, readRemoteRunnerRecoveryProbe, REMOTE_RUNNER_PLUGIN_STALL_BUDGET_MS, REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS, remoteRunnerPluginStall, type RemoteRunnerPluginStall } from "./remote-runner-recovery-probe.js";
 import { describeOwnFailedAttachment, inspectRemoteWarmSessionRecovery, isSettledRemoteWarmControlState, summarizePostTerminalEvents, type RemoteWarmSessionRecovery, unsettledControllerCommands, waitForLiveWarmSessionOwner } from "./remote-warm-session-recovery.js";
@@ -10897,8 +10900,16 @@ function hasDeterministicPluginResumeRefusal(error: unknown, depth = 0): boolean
 }
 const PLUGIN_RESUME_REFUSAL_ACTION =
   "The saved plugin Runner session could not be authorized against its persisted lease state, so automatic retries stopped. Retry starts a new run with a fresh provider session.";
+const STAGED_ATTACHMENT_REFUSAL_ACTION =
+  "The staged Runner attachment could not be verified against its current sandbox and checkpoint state, so automatic retries stopped. Retry starts a new run with a fresh provider session.";
 const REFUSED_INTERRUPTED_START_ACTION =
   "The server restarted while this run was starting, and its saved session could not be restored there. A new run continues the task.";
+
+function harnessStateMismatchAction(error: unknown): string {
+  if (hasDeterministicPluginResumeRefusal(error)) return PLUGIN_RESUME_REFUSAL_ACTION;
+  if (hasDeterministicStagedAttachmentRefusal(error)) return STAGED_ATTACHMENT_REFUSAL_ACTION;
+  return REFUSED_INTERRUPTED_START_ACTION;
+}
 export const NATIVE_CONTROLLER_JOURNAL_BEHIND_RUNNER = "native_controller_journal_behind_runner";
 export const NATIVE_CONTROLLER_JOURNAL_BEHIND_RUNNER_ACTION =
   "The saved controller journal was behind its Runner, so the Runner refused this run's commands and no provider work began. Retry starts a new run, which reconciles the journal from the saved checkpoint before it opens the session, or stops with a precise error if it cannot.";
@@ -11162,13 +11173,15 @@ function classifyNativeSessionFailure(
   if (harnessStateMismatch && PERMANENT_HARNESS_STATE_MISMATCH_REASONS.has(harnessStateMismatch)) {
     return NATIVE_HARNESS_STATE_MISMATCH;
   }
-  // Plugin Runner lease/resume identity refusals and unproven portable warm
-  // recovery are deterministic saved-state mismatches: retrying the same run
-  // against the same persisted lease/checkpoint repeats the refusal.
+  // Plugin Runner lease/resume identity refusals, unproven portable warm
+  // recovery, and unproven staged attachment recovery are deterministic
+  // saved-state mismatches: retrying the same run against unchanged persisted
+  // lease/checkpoint/sandbox state repeats the refusal.
   if (
     /\bPlugin Runner (?:resume|state) identity mismatch\b/.test(message)
     || /\brunner_state_identity_mismatch:\s*remote_warm_session_unproven\b/.test(message)
     || hasDeterministicPluginResumeRefusal(error)
+    || hasDeterministicStagedAttachmentRefusal(error)
   ) {
     return NATIVE_HARNESS_STATE_MISMATCH;
   }
@@ -16506,7 +16519,7 @@ async function executePaperclipNativeSessionAttempt(
                   : sourceFailureCode === NATIVE_PROVIDER_STARTUP_REJECTED
                   ? startupRejectedAction
                   : sourceFailureCode === NATIVE_HARNESS_STATE_MISMATCH
-                  ? (hasDeterministicPluginResumeRefusal(error) ? PLUGIN_RESUME_REFUSAL_ACTION : REFUSED_INTERRUPTED_START_ACTION)
+                  ? harnessStateMismatchAction(error)
                   : sourceFailureCode === NATIVE_CONTROLLER_JOURNAL_BEHIND_RUNNER
                   ? NATIVE_CONTROLLER_JOURNAL_BEHIND_RUNNER_ACTION
                   : sourceFailureCode === "native_session_cleanup_quarantined"
@@ -16826,7 +16839,7 @@ async function executePaperclipNativeSessionAttempt(
               : sourceFailureCode === NATIVE_PROVIDER_STARTUP_REJECTED
               ? startupRejectedAction
               : sourceFailureCode === NATIVE_HARNESS_STATE_MISMATCH
-              ? (hasDeterministicPluginResumeRefusal(error) ? PLUGIN_RESUME_REFUSAL_ACTION : REFUSED_INTERRUPTED_START_ACTION)
+              ? harnessStateMismatchAction(error)
               : sourceFailureCode === NATIVE_CONTROLLER_JOURNAL_BEHIND_RUNNER
               ? NATIVE_CONTROLLER_JOURNAL_BEHIND_RUNNER_ACTION
               : sourceFailureCode === "native_session_cleanup_quarantined"

@@ -8,6 +8,7 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { executePaperclipNativeSession, closeIdleWarmNativeSessionsForRestart, nativeSessionFailureDisposition, nativeSessionFailureSourceCode } from "../native-runtime/native-session-executor.js";
+import { nativeStagedAttachmentRefusal } from "../native-runtime/native-staged-attachment-diagnostics.js";
 import { createHeartbeatRunOutput } from "./run-output.js";
 import { createHeartbeatRunControl } from "./run-control.js";
 import { callbacks as controlCallbacks } from "./__tests__/run-control-fixtures.js";
@@ -2932,6 +2933,15 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(nativeSessionFailureDisposition(1, new Date(), sourceCode)).toMatchObject({
       phase: "retryable_failure",
       failureCode: "native_session_interrupted",
+    });
+  });
+
+  it("classifies pre-claim staged attachment refusals in failRun as runner_harness_state_mismatch", async () => {
+    const f = await fixture({ runtimeMode: "native" });
+    await f.completion.failRun(f.failure(nativeStagedAttachmentRefusal({ check: "restart_proof", refusedBy: ["sandbox_replaced"] })));
+    expect(await read(f.run.id)).toMatchObject({
+      status: "failed",
+      errorCode: "runner_harness_state_mismatch",
     });
   });
 

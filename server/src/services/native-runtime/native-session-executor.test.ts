@@ -20,6 +20,12 @@ import { DurablePrpControlPlane, dispatchToolCallback } from "../../vendor/paper
 import * as environmentTaskRuntime from "../environment-task-runtime.js";
 import * as pluginCredentialWriteback from "../plugin-task-credential-writeback.js";
 import { pluginTaskResumeRefused, type PluginTaskResumeRefusal } from "../plugin-task-resume.js";
+import {
+  NATIVE_STAGED_ATTACHMENT_CHECKS,
+  NATIVE_STAGED_ATTACHMENT_REFUSALS,
+  nativeStagedAttachmentRefusal,
+  type NativeStagedAttachmentRefusal,
+} from "./native-staged-attachment-diagnostics.js";
 import * as pluginTaskRuntime from "./plugin-runner-task.js";
 import * as completionFeedback from "./native-completion-feedback.js";
 import { environmentTaskOperationSchema } from "@paperclipai/plugin-sdk";
@@ -119,7 +125,7 @@ import {
   NativeGovernedWaitSettlementPendingError,
   NativeSessionProtocolIntegrityError,
 } from "../../vendor/paperclip-runner/index.js";
-import { isRestartClassFailureCode } from "../continuation-cause.js";
+import { continuesAutomatically, isRestartClassFailureCode } from "../continuation-cause.js";
 import * as issueServiceModule from "../issues.js";
 import * as runEventWriter from "../heartbeat-run-events.js";
 import { NativePermissionDeclinedError } from "./native-permission-decline.js";
@@ -26930,6 +26936,63 @@ describe("runnerd provider runtime wiring", () => {
     },
   );
 
+  it.each([
+    ["restart_proof", "sandbox_replaced"],
+    ["remote_runner_state", "warm_transition_unproven"],
+    ["warm_authorization", "template_changed"],
+    ["connect_recheck", "target_identity_changed"],
+  ] as const)(
+    "records %s/%s staged attachment refusal in executePaperclipNativeSession as terminal_failure (runner_harness_state_mismatch)",
+    async (check, reason) => {
+      const current = scopedNativeExecution(`staged-attachment-refusal-${check}-${reason}`);
+      const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+      const refusal = nativeStagedAttachmentRefusal({ check, refusedBy: [reason] });
+      state.execute.mockReset().mockRejectedValueOnce(refusal);
+      state.upsertRecoveryAction.mockReset().mockResolvedValue({});
+      const updateIssue = vi.fn(async () => ({ status: "blocked", statusVersion: 1 }));
+      const service = vi.spyOn(issueServiceModule, "issueService").mockReturnValue(
+        { update: updateIssue } as unknown as ReturnType<typeof issueServiceModule.issueService>,
+      );
+      const backend = {
+        descriptor: async () => ({
+          kind: "mock" as const,
+          name: "staged-attachment-refusal",
+          version: "1",
+          capabilities: { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true },
+          runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" },
+        }),
+        openSession: vi.fn(),
+      };
+      try {
+        await expect(executePaperclipNativeSession({
+          db: leaseDb(current, {}, {}, updates, { sessionCheckpoint: { providerSessionId: "provider-existing" } }),
+          execution: current,
+          runnerInstanceId: "staged-attachment-runner",
+          backend: backend as never,
+        })).rejects.toThrow("native_runner_staged_attachment_recovery_unproven");
+        expect(updates.find(update => update.table === nativeRunFinalizations && update.values.phase === "retryable_failure")).toBeUndefined();
+        expect(updates.find(update => update.table === nativeRunFinalizations && update.values.phase === "terminal_failure")?.values)
+          .toMatchObject({
+            phase: "terminal_failure",
+            failureCode: NATIVE_HARNESS_STATE_MISMATCH,
+            nextAttemptAt: null,
+            failureDetail: {
+              nextAction: expect.stringContaining("staged Runner attachment"),
+            },
+          });
+        expect(updateIssue).toHaveBeenCalledWith(current.binding.issueId, { status: "blocked" }, expect.anything());
+        expect(state.upsertRecoveryAction).toHaveBeenCalledWith(expect.objectContaining({
+          cause: NATIVE_HARNESS_STATE_MISMATCH,
+          ownerType: "board",
+          wakePolicy: null,
+          nextAction: expect.stringContaining("staged Runner attachment"),
+        }));
+      } finally {
+        service.mockRestore();
+      }
+    },
+  );
+
   it.each(["verified", "portable", "wrong-claim", "wrong-state", "wrong-lease"] as const)("reattaches a surviving plugin task through its owner: %s", async mode => {
     const current = scopedNativeExecution(`plugin-live-${mode}`);
     const moved = mode === "portable" || mode === "wrong-claim";
@@ -32580,6 +32643,58 @@ it("classifies deterministic plugin task resume authorization refusals permanent
   }
 
   expect(nativeSessionFailureSourceCode(new Error("Plugin Runner retained session is not authorized"))).toBe("native_session_interrupted");
+});
+
+it("classifies all staged attachment recovery refusals permanently as runner_harness_state_mismatch", () => {
+  const now = new Date("2026-12-20T00:00:00.000Z");
+  const expectedByReason: Record<NativeStagedAttachmentRefusal, "permanent"> = {
+    restart_not_remote_reattach: "permanent",
+    target_not_sandbox_runner: "permanent",
+    sandbox_replaced: "permanent",
+    provider_lease_changed: "permanent",
+    remote_cwd_changed: "permanent",
+    run_not_running: "permanent",
+    checkpoint_header_missing: "permanent",
+    recovery_unresolved: "permanent",
+    admission_changed: "permanent",
+    preparation_changed: "permanent",
+    template_changed: "permanent",
+    source_identity_changed: "permanent",
+    local_stage_changed: "permanent",
+    warm_transition_unproven: "permanent",
+    target_identity_changed: "permanent",
+  };
+  for (const [index, reason] of (Object.keys(expectedByReason) as NativeStagedAttachmentRefusal[]).entries()) {
+    const check = NATIVE_STAGED_ATTACHMENT_CHECKS[index % NATIVE_STAGED_ATTACHMENT_CHECKS.length]!;
+    const direct = nativeStagedAttachmentRefusal({ check, refusedBy: [reason] });
+    const wrappedCause = new Error("runner recovery failed", { cause: direct });
+    const deepCause = new Error("d1", { cause: new Error("d2", { cause: new Error("d3", { cause: new Error("d4", { cause: direct }) }) }) });
+    const aggregate = new AggregateError([direct], "runner recovery aggregate");
+    const wrappedMessage = new Error(`native_session_recovery_failed: Error: ${direct.message}`);
+    const bareMessage = new Error("native_runner_staged_attachment_recovery_unproven");
+
+    for (const err of [direct, wrappedCause, deepCause, aggregate, wrappedMessage, bareMessage]) {
+      const code = nativeSessionFailureSourceCode(err);
+      expect(code, reason).toBe(NATIVE_HARNESS_STATE_MISMATCH);
+      expect(nativeSessionFailureDisposition(1, now, code), reason).toEqual({
+        phase: "terminal_failure",
+        failureCode: NATIVE_HARNESS_STATE_MISMATCH,
+        nextAttemptAt: null,
+      });
+      expect(isRestartClassFailureCode(code)).toBe(true);
+      expect(continuesAutomatically({
+        status: "failed",
+        errorCode: code,
+        error: direct.message,
+        retryOfRunId: null,
+        scheduledRetryReason: null,
+        contextSnapshot: null,
+        runnerProfileJson: null,
+        resultJson: null,
+      })).toBe(true);
+    }
+  }
+  expect(NATIVE_STAGED_ATTACHMENT_REFUSALS).toHaveLength(Object.keys(expectedByReason).length);
 });
 
 it("classifies NativeFinalizationMissingError by dispositionRecoveryAttempted while keeping plain interruptions retryable", () => {
