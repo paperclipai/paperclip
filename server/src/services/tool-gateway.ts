@@ -16077,14 +16077,6 @@ export function createToolGatewayService(
           ))
           .orderBy(asc(toolMcpGatewayTokens.expiresAt), asc(toolMcpGatewayTokens.id))
           .limit(500);
-<<<<<<< /tmp/tg-o.ts
-        if (expiredTokens.length > 0) {
-          await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
-            db.delete(toolMcpGatewayTokens)
-              .where(and(inArray(toolMcpGatewayTokens.id, expiredTokens.map((token) => token.id)), lte(toolMcpGatewayTokens.expiresAt, now)))
-              .returning({ id: toolMcpGatewayTokens.id }),
-          );
-=======
         let deletableTokenIds = expiredTokens.map((token) => token.id);
         const runScopedSubjectIds = expiredTokens
           .filter((token) => token.subjectType === "heartbeat_run" && token.subjectId && GATEWAY_RUN_SUBJECT_ID_PATTERN.test(token.subjectId))
@@ -16105,10 +16097,11 @@ export function createToolGatewayService(
             .map((token) => token.id);
         }
         if (deletableTokenIds.length > 0) {
-          await db.delete(toolMcpGatewayTokens)
-            .where(and(inArray(toolMcpGatewayTokens.id, deletableTokenIds), lte(toolMcpGatewayTokens.expiresAt, now)))
-            .returning({ id: toolMcpGatewayTokens.id });
->>>>>>> /tmp/tg-t.ts
+          await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+            db.delete(toolMcpGatewayTokens)
+              .where(and(inArray(toolMcpGatewayTokens.id, deletableTokenIds), lte(toolMcpGatewayTokens.expiresAt, now)))
+              .returning({ id: toolMcpGatewayTokens.id }),
+          );
         }
         const expiredSessions = await db.select({ id: toolGatewaySessions.id })
           .from(toolGatewaySessions)
