@@ -46,6 +46,7 @@ import {
 } from "../api/companies-query";
 import { queryKeys } from "../lib/queryKeys";
 import { useCoordinatorAttentionCount } from "../hooks/useCoordinatorAttentionCount";
+import { useChatInitialLoadSettled } from "../hooks/useChatInitialLoadSettled";
 import { useInboxBadge } from "../hooks/useInboxBadge";
 import { useInboxMinePrefetchHandlers } from "../hooks/useInboxMineIssues";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
@@ -74,12 +75,13 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
   const inboxBadge = useInboxBadge(selectedCompanyId);
   const { data: experimentalSettings } = useQuery(experimentalSettingsQueryOptions);
+  const chatChromeReady = useChatInitialLoadSettled();
   const liveRunsQueryKey = queryKeys.liveRuns(selectedCompanyId!);
   const sharedLiveRuns = useSharedPollingQuery({
     companyId: selectedCompanyId,
     resourceKey: "live-runs",
     queryKey: liveRunsQueryKey,
-    enabled: !!selectedCompanyId,
+    enabled: !!selectedCompanyId && chatChromeReady,
     // Event-sourced via LiveUpdatesProvider (GitHub issue 9627) + reconnect reconcile — no
     // interval poll needed. Polling here also re-armed React Query's timer on
     // every live-event cache write, a major source of steady-state churn.

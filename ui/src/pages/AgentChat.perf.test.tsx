@@ -1316,6 +1316,15 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
       );
     });
 
+    // History-agent detail fetches stay deferred until the active chat paints.
+    expect(mocks.getAgent).not.toHaveBeenCalled();
+
+    await act(async () => {
+      markAgentChatPainted();
+    });
+    await flushAnimationFrameWithPerCallbackMicrotasks();
+    await flushAnimationFrameWithPerCallbackMicrotasks();
+
     await vi.waitFor(() => {
       expect(mocks.getAgent).toHaveBeenCalledTimes(1);
     });
