@@ -53,34 +53,16 @@ export function readNativeStagedAttachmentError(error: unknown): NativeStagedAtt
   return null;
 }
 
-export const STAGED_ATTACHMENT_REFUSAL_PERMANENT: Record<NativeStagedAttachmentRefusal, boolean> = {
-  restart_not_remote_reattach: true,
-  target_not_sandbox_runner: true,
-  sandbox_replaced: true,
-  provider_lease_changed: true,
-  remote_cwd_changed: true,
-  run_not_running: true,
-  checkpoint_header_missing: true,
-  recovery_unresolved: true,
-  admission_changed: true,
-  preparation_changed: true,
-  template_changed: true,
-  source_identity_changed: true,
-  local_stage_changed: true,
-  warm_transition_unproven: true,
-  target_identity_changed: true,
-};
+export const STAGED_ATTACHMENT_REFUSAL_ACTION =
+  "The staged Runner attachment could not be verified against its current sandbox and checkpoint state, so automatic retries stopped. Retry starts a new run with a fresh provider session.";
 
 const STAGED_ATTACHMENT_REFUSAL_PATTERN = /\bnative_runner_staged_attachment_recovery_unproven\b/;
 
 /** Returns true when a staged attachment refusal is deterministic against unchanged persisted state. */
 export function hasDeterministicStagedAttachmentRefusal(error: unknown, depth = 0): boolean {
   if (!error || depth > 5) return false;
-  const diagnostic = readNativeStagedAttachmentError(error);
-  if (diagnostic) {
-    return diagnostic.refusedBy.length > 0
-      ? diagnostic.refusedBy.some((reason) => STAGED_ATTACHMENT_REFUSAL_PERMANENT[reason])
-      : true;
+  if (readNativeStagedAttachmentError(error)) {
+    return true;
   }
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
   if (STAGED_ATTACHMENT_REFUSAL_PATTERN.test(message)) {

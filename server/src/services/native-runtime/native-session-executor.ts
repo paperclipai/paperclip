@@ -397,6 +397,7 @@ import {
 import {
   hasDeterministicStagedAttachmentRefusal,
   nativeStagedAttachmentRefusal,
+  STAGED_ATTACHMENT_REFUSAL_ACTION,
   type NativeStagedAttachmentCheck,
   type NativeStagedAttachmentRefusal,
 } from "./native-staged-attachment-diagnostics.js";
@@ -10900,8 +10901,6 @@ function hasDeterministicPluginResumeRefusal(error: unknown, depth = 0): boolean
 }
 const PLUGIN_RESUME_REFUSAL_ACTION =
   "The saved plugin Runner session could not be authorized against its persisted lease state, so automatic retries stopped. Retry starts a new run with a fresh provider session.";
-const STAGED_ATTACHMENT_REFUSAL_ACTION =
-  "The staged Runner attachment could not be verified against its current sandbox and checkpoint state, so automatic retries stopped. Retry starts a new run with a fresh provider session.";
 const REFUSED_INTERRUPTED_START_ACTION =
   "The server restarted while this run was starting, and its saved session could not be restored there. A new run continues the task.";
 
