@@ -38,6 +38,7 @@ function createTestApp(
 describe("POST /api/onboarding/telemetry", () => {
   beforeEach(() => {
     mockTrackCloudPostHogEvent.mockReset();
+    mockTrackCloudPostHogEvent.mockResolvedValue(true);
     mockIsServerTelemetryActive.mockReset();
     mockIsServerTelemetryActive.mockReturnValue(true);
   });
@@ -269,6 +270,26 @@ describe("POST /api/onboarding/telemetry", () => {
     expect(res.status).toBe(204);
     expect(res.headers[TELEMETRY_DELIVERED_HEADER.toLowerCase()]).toBe("0");
     expect(mockTrackCloudPostHogEvent).not.toHaveBeenCalled();
+  });
+
+  it("signals X-Paperclip-Telemetry-Delivered: 0 when a plugin is the only server sender and refuses delivery", async () => {
+    mockIsServerTelemetryActive.mockReturnValue(true);
+    mockTrackCloudPostHogEvent.mockResolvedValue(false);
+    const app = createTestApp({
+      type: "board",
+      userId: "paperclip-id:user-1",
+      source: "cloud_tenant",
+      isInstanceAdmin: false,
+      companyIds: [COMPANY_ID],
+    });
+
+    const res = await request(app)
+      .post("/api/onboarding/telemetry")
+      .send({ event: "onboarding_opened", step: "create_agent" });
+
+    expect(res.status).toBe(204);
+    expect(res.headers[TELEMETRY_DELIVERED_HEADER.toLowerCase()]).toBe("0");
+    expect(mockTrackCloudPostHogEvent).toHaveBeenCalledTimes(1);
   });
 
   it("rate limits excessive events per actor", async () => {

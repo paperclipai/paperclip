@@ -1,5 +1,5 @@
-import type { TelemetryPluginEvent } from "@paperclipai/plugin-sdk";
-import { createHash } from "node:crypto";
+import { PLUGIN_RPC_ERROR_CODES, type TelemetryPluginEvent } from "@paperclipai/plugin-sdk";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import {
   TelemetryClient,
@@ -41,8 +41,17 @@ import {
   type PostHogNodeFactory,
 } from "./services/posthog-direct/index.js";
 
+export type ServerTelemetryPluginDispatchOutcome = "accepted" | "refused" | "timed_out";
+
+export type ServerTelemetryPluginSinkResult =
+  | boolean
+  | ServerTelemetryPluginDispatchOutcome
+  | { handled: boolean; timedOut?: boolean };
+
 export interface ServerTelemetryPluginSink {
-  (event: TelemetryPluginEvent): boolean | Promise<boolean>;
+  (event: TelemetryPluginEvent):
+    | ServerTelemetryPluginSinkResult
+    | Promise<ServerTelemetryPluginSinkResult>;
   hasSubscribers?: () => boolean;
 }
 
@@ -83,29 +92,106 @@ function getEligibleTelemetryWorkers(
   );
 }
 
+function isPluginTelemetryTimeoutError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = (error as { code?: unknown }).code;
+  if (code === PLUGIN_RPC_ERROR_CODES.TIMEOUT || code === "ETIMEDOUT" || code === "TIMEOUT") {
+    return true;
+  }
+  return error instanceof Error && /\btimed out\b/i.test(error.message);
+}
+
+function normalizePluginSinkResult(
+  result: ServerTelemetryPluginSinkResult,
+): ServerTelemetryPluginDispatchOutcome {
+  if (result === true || result === "accepted") return "accepted";
+  if (result === "timed_out") return "timed_out";
+  if (result === false || result === "refused") return "refused";
+  if (result && typeof result === "object" && "handled" in result) {
+    if (result.handled === true) return "accepted";
+    if (result.timedOut === true) return "timed_out";
+    return "refused";
+  }
+  return "refused";
+}
+
 /**
- * Builds a fire-and-forget telemetry sink backed by running plugin workers
- * that declare the `telemetry.events.subscribe` capability and advertise the
- * `emitTelemetryEvent` RPC method. Resolves to `true` only when at least one
- * worker accepts the RPC call, so rejected/closed/sleeping workers fall back
- * cleanly to direct delivery. Never throws or blocks the caller.
+ * Builds a telemetry sink backed by running plugin workers that declare the
+ * `telemetry.events.subscribe` capability and advertise the `emitTelemetryEvent`
+ * RPC method. Distinguishes accepted delivery (`"accepted"`), ambiguous
+ * post-dispatch RPC timeout (`"timed_out"`, where the worker may still complete
+ * in-flight and Core must not double-send), and definite refusal/unavailable
+ * failure (`"refused"`, where Core falls back to direct delivery or signals the
+ * browser fallback). Never throws or blocks the caller synchronously.
  */
 export function createPluginWorkerTelemetrySink(
   workerManager: Pick<PluginWorkerManager, "listRunningWorkers" | "call">,
   options?: { timeoutMs?: number },
 ): ServerTelemetryPluginSink {
   const timeoutMs = options?.timeoutMs ?? PLUGIN_TELEMETRY_RPC_TIMEOUT_MS;
-  const sink: ServerTelemetryPluginSink = (event: TelemetryPluginEvent): boolean | Promise<boolean> => {
+  const sink: ServerTelemetryPluginSink = (
+    event: TelemetryPluginEvent,
+  ): ServerTelemetryPluginDispatchOutcome | Promise<ServerTelemetryPluginDispatchOutcome> => {
     const eligible = getEligibleTelemetryWorkers(workerManager);
-    if (eligible.length === 0) return false;
+    if (eligible.length === 0) return "refused";
     return Promise.allSettled(
       eligible.map((worker) =>
         workerManager.call(worker.pluginId, "emitTelemetryEvent", event, timeoutMs),
       ),
-    ).then((results) => results.some((result) => result.status === "fulfilled"));
+    ).then((results): ServerTelemetryPluginDispatchOutcome => {
+      if (
+        results.some(
+          (result) =>
+            result.status === "fulfilled"
+            && (result.value as { handled?: unknown } | null | undefined)?.handled !== false,
+        )
+      ) {
+        return "accepted";
+      }
+      if (
+        results.some(
+          (result) =>
+            result.status === "rejected" && isPluginTelemetryTimeoutError(result.reason),
+        )
+      ) {
+        return "timed_out";
+      }
+      return "refused";
+    });
   };
   sink.hasSubscribers = () => getEligibleTelemetryWorkers(workerManager).length > 0;
   return sink;
+}
+
+function ensureInsertId(
+  properties?: Record<string, unknown>,
+): Record<string, unknown> {
+  if (typeof properties?.$insert_id === "string" && properties.$insert_id.length > 0) {
+    return properties;
+  }
+  return {
+    ...(properties ?? {}),
+    $insert_id: randomUUID(),
+  };
+}
+
+function captureMergedEventContext(
+  contextOverride?: {
+    userId?: string | null;
+    companyId?: string | null;
+    sessionId?: string | null;
+    windowId?: string | null;
+  },
+): PostHogEventContext | undefined {
+  const reqCtx = capturePostHogEventContext();
+  const merged: PostHogEventContext = {
+    ...(reqCtx ?? {}),
+    ...(contextOverride?.userId ? { userId: contextOverride.userId } : {}),
+    ...(contextOverride?.companyId ? { companyId: contextOverride.companyId } : {}),
+    ...(contextOverride?.sessionId ? { sessionId: contextOverride.sessionId } : {}),
+    ...(contextOverride?.windowId ? { windowId: contextOverride.windowId } : {}),
+  };
+  return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
 function sanitizeTelemetryPluginProperties(
@@ -126,33 +212,20 @@ function sanitizeTelemetryPluginProperties(
 function buildTelemetryPluginEvent(
   event: string,
   properties?: Record<string, unknown>,
-  contextOverride?: {
-    userId?: string | null;
-    companyId?: string | null;
-    sessionId?: string | null;
-    windowId?: string | null;
-  },
+  mergedContext?: PostHogEventContext,
   occurredAt?: string,
 ): TelemetryPluginEvent {
-  const reqCtx = capturePostHogEventContext();
-  const mergedContext: PostHogEventContext = {
-    ...(reqCtx ?? {}),
-    ...(contextOverride?.userId ? { userId: contextOverride.userId } : {}),
-    ...(contextOverride?.companyId ? { companyId: contextOverride.companyId } : {}),
-    ...(contextOverride?.sessionId ? { sessionId: contextOverride.sessionId } : {}),
-    ...(contextOverride?.windowId ? { windowId: contextOverride.windowId } : {}),
-  };
   const stack = getCloudStackContext(process.env);
   const distinctId =
-    mergedContext.userId ?? (stack?.stackId ? `workspace:${stack.stackId}` : "workspace:unknown");
+    mergedContext?.userId ?? (stack?.stackId ? `workspace:${stack.stackId}` : "workspace:unknown");
   const normalizedProperties: Record<string, string | number | boolean | null> = {
-    ...(mergedContext.companyId ? { company_id: mergedContext.companyId } : {}),
-    ...(mergedContext.userId ? { user_id: mergedContext.userId } : {}),
-    ...(mergedContext.taskId ? { task_id: mergedContext.taskId } : {}),
-    ...(mergedContext.runId ? { run_id: mergedContext.runId } : {}),
+    ...(mergedContext?.companyId ? { company_id: mergedContext.companyId } : {}),
+    ...(mergedContext?.userId ? { user_id: mergedContext.userId } : {}),
+    ...(mergedContext?.taskId ? { task_id: mergedContext.taskId } : {}),
+    ...(mergedContext?.runId ? { run_id: mergedContext.runId } : {}),
     ...sanitizeTelemetryPluginProperties(properties),
-    ...(mergedContext.sessionId ? { $session_id: mergedContext.sessionId } : {}),
-    ...(mergedContext.windowId ? { $window_id: mergedContext.windowId } : {}),
+    ...(mergedContext?.sessionId ? { $session_id: mergedContext.sessionId } : {}),
+    ...(mergedContext?.windowId ? { $window_id: mergedContext.windowId } : {}),
   };
   return {
     event,
@@ -165,21 +238,20 @@ function buildTelemetryPluginEvent(
 
 function dispatchTelemetryEventToPlugins(
   event: TelemetryPluginEvent,
-): boolean | Promise<boolean> {
-  if (isTelemetryDisallowed()) return false;
-  const sink = pluginSink;
-  if (!sink) return false;
+  sink: ServerTelemetryPluginSink,
+): ServerTelemetryPluginDispatchOutcome | Promise<ServerTelemetryPluginDispatchOutcome> {
+  if (isTelemetryDisallowed()) return "refused";
   try {
     const result = sink(event);
-    if (result && typeof (result as Promise<boolean>).then === "function") {
-      return (result as Promise<boolean>).then(
-        (accepted) => accepted === true,
-        () => false,
+    if (result && typeof (result as Promise<ServerTelemetryPluginSinkResult>).then === "function") {
+      return (result as Promise<ServerTelemetryPluginSinkResult>).then(
+        (resolved) => normalizePluginSinkResult(resolved),
+        (error) => (isPluginTelemetryTimeoutError(error) ? "timed_out" : "refused"),
       );
     }
-    return result === true;
-  } catch {
-    return false;
+    return normalizePluginSinkResult(result as ServerTelemetryPluginSinkResult);
+  } catch (error) {
+    return isPluginTelemetryTimeoutError(error) ? "timed_out" : "refused";
   }
 }
 
@@ -283,7 +355,9 @@ export function isServerTelemetryActive(): boolean {
 
 /**
  * Emits a Cloud-only direct PostHog event (never sent through the self-hosted
- * collector). Fire-and-forget; never throws to callers.
+ * collector). Resolves to `true` when delivered to a server-side sender (either
+ * an active telemetry plugin or direct PostHog transport) and `false` when no
+ * sender accepted it. Never rejects or throws to callers.
  */
 export function trackCloudPostHogEvent(
   event: string,
@@ -297,47 +371,54 @@ export function trackCloudPostHogEvent(
   options?: {
     occurredAt?: string;
   },
-): void {
-  if (isTelemetryDisallowed()) return;
+): Promise<boolean> {
+  if (isTelemetryDisallowed()) return Promise.resolve(false);
   const transport = directTransport;
-  const sendDirect = () => {
-    if (!transport) return;
-    const normalizedContext: Partial<PostHogEventContext> | undefined = contextOverride
-      ? {
-          ...(contextOverride.userId ? { userId: contextOverride.userId } : {}),
-          ...(contextOverride.companyId ? { companyId: contextOverride.companyId } : {}),
-          ...(contextOverride.sessionId ? { sessionId: contextOverride.sessionId } : {}),
-          ...(contextOverride.windowId ? { windowId: contextOverride.windowId } : {}),
-        }
-      : undefined;
+  const sink = pluginSink;
+  if (!transport && !sink) return Promise.resolve(false);
+
+  // Capture request-scoped identity synchronously before awaiting any plugin
+  // RPC so delayed fallback keeps the originating user/company/session even if
+  // the HTTP response finishes first.
+  const capturedContext = captureMergedEventContext(contextOverride);
+  // Generate one shared PostHog `$insert_id` before plugin dispatch so plugin
+  // and direct-fallback delivery always carry the same deduplication key.
+  const eventProperties = ensureInsertId(properties);
+
+  const sendDirect = (): boolean => {
+    if (!transport) return false;
     void transport
       .captureCloudEvent({
         event,
         ...(options?.occurredAt ? { occurredAt: options.occurredAt } : {}),
-        properties,
-        contextOverride: normalizedContext,
+        properties: eventProperties,
+        contextOverride: capturedContext,
       })
       .catch(() => {
         // Best-effort analytics must never break product flows.
       });
+    return true;
   };
-  if (pluginSink) {
+  if (sink) {
     const pluginEvent = buildTelemetryPluginEvent(
       event,
-      properties,
-      contextOverride,
+      eventProperties,
+      capturedContext,
       options?.occurredAt,
     );
-    const dispatched = dispatchTelemetryEventToPlugins(pluginEvent);
-    if (dispatched === true) return;
-    if (dispatched && typeof dispatched.then === "function") {
-      void dispatched.then((accepted) => {
-        if (!accepted) sendDirect();
-      });
-      return;
+    const dispatched = dispatchTelemetryEventToPlugins(pluginEvent, sink);
+    if (typeof dispatched === "string") {
+      if (dispatched === "accepted" || dispatched === "timed_out") {
+        return Promise.resolve(true);
+      }
+      return Promise.resolve(sendDirect());
     }
+    return dispatched.then((outcome) => {
+      if (outcome === "accepted" || outcome === "timed_out") return true;
+      return sendDirect();
+    });
   }
-  sendDirect();
+  return Promise.resolve(sendDirect());
 }
 
 /**
@@ -354,8 +435,13 @@ export function trackCloudTrialExposure(input: {
 }): void {
   if (isTelemetryDisallowed()) return;
   const transport = directTransport;
-  if (!transport && !pluginSink) return;
-  const dedupeKey = `${input.userId ?? "workspace"}:${input.companyId ?? ""}`;
+  const sink = pluginSink;
+  if (!transport && !sink) return;
+  const capturedContext = captureMergedEventContext({
+    userId: input.userId,
+    companyId: input.companyId,
+  });
+  const dedupeKey = `${capturedContext?.userId ?? "workspace"}:${capturedContext?.companyId ?? ""}`;
   if (exposedTrialActors.has(dedupeKey) || pendingTrialActors.has(dedupeKey)) return;
   const onboardingVariant = input.onboardingVariantOverride
     ? normalizeOnboardingVariant(input.onboardingVariantOverride)
@@ -377,11 +463,11 @@ export function trackCloudTrialExposure(input: {
   transport?.setCloudTrialInferenceEnabled(enabled);
   transport?.setOnboardingVariant(onboardingVariant);
   const cohort = cloudTrialInferenceCohort(enabled);
-  const exposureProperties = {
+  const exposureProperties = ensureInsertId({
     $feature_flag: ONBOARDING_FLOW_FLAG_KEY,
     $feature_flag_response: onboardingVariant,
     surface: input.surface,
-  };
+  });
   const sendDirect = () => {
     if (!transport) return;
     exposedTrialActors.add(dedupeKey);
@@ -389,10 +475,7 @@ export function trackCloudTrialExposure(input: {
       .captureCloudEvent({
         event: "$feature_flag_called",
         properties: exposureProperties,
-        contextOverride: {
-          ...(input.userId ? { userId: input.userId } : {}),
-          ...(input.companyId ? { companyId: input.companyId } : {}),
-        },
+        contextOverride: capturedContext,
         setOncePersonProperties: {
           initial_onboarding_variant: onboardingVariant,
           cloud_trial_inference_cohort: cohort,
@@ -402,7 +485,7 @@ export function trackCloudTrialExposure(input: {
         // Best-effort analytics must never break product flows.
       });
   };
-  if (pluginSink) {
+  if (sink) {
     const pluginEvent = buildTelemetryPluginEvent(
       "$feature_flag_called",
       {
@@ -410,28 +493,27 @@ export function trackCloudTrialExposure(input: {
         onboarding_variant: onboardingVariant,
         cloud_trial_inference_cohort: cohort,
       },
-      {
-        ...(input.userId ? { userId: input.userId } : {}),
-        ...(input.companyId ? { companyId: input.companyId } : {}),
-      },
+      capturedContext,
     );
-    const dispatched = dispatchTelemetryEventToPlugins(pluginEvent);
-    if (dispatched === true) {
-      exposedTrialActors.add(dedupeKey);
+    const dispatched = dispatchTelemetryEventToPlugins(pluginEvent, sink);
+    if (typeof dispatched === "string") {
+      if (dispatched === "accepted" || dispatched === "timed_out") {
+        exposedTrialActors.add(dedupeKey);
+        return;
+      }
+      sendDirect();
       return;
     }
-    if (dispatched && typeof dispatched.then === "function") {
-      pendingTrialActors.add(dedupeKey);
-      void dispatched.then((accepted) => {
-        pendingTrialActors.delete(dedupeKey);
-        if (accepted) {
-          exposedTrialActors.add(dedupeKey);
-        } else {
-          sendDirect();
-        }
-      });
-      return;
-    }
+    pendingTrialActors.add(dedupeKey);
+    void dispatched.then((outcome) => {
+      pendingTrialActors.delete(dedupeKey);
+      if (outcome === "accepted" || outcome === "timed_out") {
+        exposedTrialActors.add(dedupeKey);
+      } else {
+        sendDirect();
+      }
+    });
+    return;
   }
   sendDirect();
 }

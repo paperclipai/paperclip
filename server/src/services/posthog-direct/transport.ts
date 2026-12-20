@@ -472,18 +472,15 @@ export function createPostHogDirectTransport(
     },
 
     async captureCloudEvent(input): Promise<void> {
-      let client: PostHogNodeClient;
-      try {
-        client = await getClient();
-      } catch {
-        return;
-      }
       const reqCtx = capturePostHogEventContext();
       const mergedContext: PostHogEventContext | undefined =
         reqCtx || input.contextOverride
           ? {
               ...(reqCtx ?? {}),
               ...(input.contextOverride?.userId ? { userId: input.contextOverride.userId } : {}),
+              ...(input.contextOverride?.attributedVia
+                ? { attributedVia: input.contextOverride.attributedVia }
+                : {}),
               ...(input.contextOverride?.companyId ? { companyId: input.contextOverride.companyId } : {}),
               ...(input.contextOverride?.taskId ? { taskId: input.contextOverride.taskId } : {}),
               ...(input.contextOverride?.runId ? { runId: input.contextOverride.runId } : {}),
@@ -491,6 +488,12 @@ export function createPostHogDirectTransport(
               ...(input.contextOverride?.windowId ? { windowId: input.contextOverride.windowId } : {}),
             }
           : undefined;
+      let client: PostHogNodeClient;
+      try {
+        client = await getClient();
+      } catch {
+        return;
+      }
       const message = buildCloudDirectEvent(
         {
           event: input.event,
