@@ -4,6 +4,7 @@ import path from "node:path";
 
 import type { AdapterModel } from "./types.js";
 import { models as codexFallbackModels } from "@paperclipai/adapter-codex-local";
+import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { readConfigFile } from "../config-file.js";
 
 const OPENAI_MODELS_ENDPOINT = "https://api.openai.com/v1/models";
@@ -105,7 +106,7 @@ function resolveOpenAiApiKey(): string | null {
 }
 
 export function canDiscoverCodexModels(): boolean {
-  return !resolveOpenAiApiKey();
+  return !isCloudManagedInstance() && !resolveOpenAiApiKey();
 }
 
 async function fetchOpenAiModels(apiKey: string): Promise<AdapterModel[]> {

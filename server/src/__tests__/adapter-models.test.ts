@@ -76,6 +76,16 @@ describe("adapter model listing", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  it("keeps the server CLI catalog private on managed instances", async () => {
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-cloud-token");
+    fs.writeFileSync(path.join(codexHome, "models_cache.json"), JSON.stringify({
+      models: [{ slug: "host-only", visibility: "list" }],
+    }));
+    expect(canRefreshAdapterModels("codex_local")).toBe(false);
+    expect(await listAdapterModels("codex_local")).toEqual(codexFallbackModels);
+    expect(await refreshAdapterModels("codex_local")).toEqual(codexFallbackModels);
+  });
+
   it("returns codex fallback models when no OpenAI key is available", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     const models = await listAdapterModels("codex_local");
