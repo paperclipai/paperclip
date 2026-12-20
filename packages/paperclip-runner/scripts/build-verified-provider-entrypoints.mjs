@@ -49,6 +49,7 @@ export const verifiedProviderEntrypoints = Object.freeze([
     source: resolve(packageRoot, "src/cli/acpx-runtime-sidecar.ts"),
     output: resolve(packageRoot, "dist/cli/acpx-runtime-sidecar.js"),
     verifiedOutput: resolve(packageRoot, "dist/cli/acpx-runtime-sidecar.cjs"),
+    preserveUnminifiedLayout: true,
   }),
   Object.freeze({
     name: "opencode-app-server-proxy",
@@ -111,8 +112,8 @@ export async function bundleVerifiedProviderEntrypoints({ write = true } = {}) {
           splitting: false,
           sourcemap: false,
           legalComments: "none",
-          minifyWhitespace: true,
-          minifySyntax: true,
+          minifyWhitespace: !entrypoint.preserveUnminifiedLayout,
+          minifySyntax: !entrypoint.preserveUnminifiedLayout,
           metafile: true,
           treeShaking: true,
           write,
