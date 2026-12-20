@@ -18,6 +18,7 @@ import {
   isCloudTrialExhaustedError,
   isCloudTrialWorkRequiresModelError,
 } from "../cloud-trial-inference.js";
+import { isManagedAiBudgetExhaustedMessage } from "../managed-ai-exhaustion.js";
 import { nativeTaskSessionPublicationHandled } from "../native-runtime/native-task-session-publication.js";
 import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResumeCause } from "../native-runtime/native-exact-resume-failure.js";
 import { settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
@@ -640,16 +641,35 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             );
     const recordedResponsibleUserDenialCode =
       normalizeResponsibleUserDenialCode(latestRun?.errorCode);
+    const managedAiBudgetExhausted =
+      outcome === "failed" &&
+      (isManagedAiBudgetExhaustedMessage(adapterResult.errorMessage) ||
+        isManagedAiBudgetExhaustedMessage(output.stderrExcerpt) ||
+        isManagedAiBudgetExhaustedMessage(output.stdoutExcerpt));
     const runErrorCode =
       outcome === "timed_out"
         ? "timeout"
         : outcome === "cancelled"
           ? (latestRun?.errorCode ?? "cancelled")
           : outcome === "failed"
-            ? (adapterResult.errorCode ??
-              recordedResponsibleUserDenialCode ??
-              "adapter_failed")
+            ? (managedAiBudgetExhausted
+                ? CLOUD_TRIAL_EXHAUSTED_ERROR_CODE
+                : (adapterResult.errorCode ??
+                  recordedResponsibleUserDenialCode ??
+                  "adapter_failed"))
             : null;
+    if (managedAiBudgetExhausted) {
+      publishLiveEvent({
+        companyId: run.companyId,
+        type: "cloud_trial.status.updated",
+        payload: {
+          status: "exhausted",
+          gateReason: "exhausted",
+          llmBlocked: true,
+          heldIssueCount: 0,
+        },
+      });
+    }
     // A generic code alone does not say what failed; record a bounded cause.
     const failureCause = outcome === "failed" && runErrorCode && GENERIC_RUN_FAILURE_CODES.has(runErrorCode)
       ? failureCauseFromAdapterResult(adapterResult, { processCancellationFailed: Boolean(processCancellation?.failed) })

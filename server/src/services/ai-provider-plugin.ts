@@ -28,6 +28,8 @@ import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { isLoopbackHost } from "../url-utils.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { CloudTrialExhaustedError } from "./cloud-trial-key-store.js";
+import { publishLiveEvent } from "./live-events.js";
 import {
   createAiProviderCatalogReader,
   deleteManagedProvisionedEntry,
@@ -40,6 +42,13 @@ import {
   type AiProviderCatalogCacheOptions,
 } from "./ai-provider-catalog-cache.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
+
+const MANAGED_AI_BUDGET_EXHAUSTED_PATTERN =
+  /managed_ai_budget_exhausted|budget_exceeded|budget_exhausted|starter credit has been used up/i;
+
+export function isManagedAiBudgetExhaustedMessage(message: string | null | undefined): boolean {
+  return typeof message === "string" && MANAGED_AI_BUDGET_EXHAUSTED_PATTERN.test(message);
+}
 
 export {
   invalidateAiProviderCatalogCache,
@@ -569,6 +578,7 @@ export function aiProviderPluginService(
             available: catalogState.available,
             ...(catalogState.reason ? { reason: catalogState.reason } : {}),
             ...(catalogState.defaultModel ? { defaultModel: catalogState.defaultModel } : {}),
+            ...(catalogState.budgetExhausted ? { budgetExhausted: true } : {}),
             models: catalogState.models,
           } as AiProviderPluginSummary,
           catalogState,
@@ -773,6 +783,26 @@ export function aiProviderPluginService(
   async function prepareRuntime(pluginKey: string, request: AiProviderRuntimeRequest) {
     const { plugin, descriptor } = await requireReadyPlugin(pluginKey);
     const currentCatalog = await fetchCatalog(plugin.id, { forceRefresh: true });
+    if (currentCatalog.budgetExhausted) {
+      publishLiveEvent({
+        companyId: request.companyId,
+        type: "cloud_trial.status.updated",
+        payload: {
+          status: "exhausted",
+          gateReason: "exhausted",
+          llmBlocked: true,
+          heldIssueCount: 0,
+        },
+      });
+      throw new CloudTrialExhaustedError(
+        currentCatalog.reason || "Your starter credit has been used up. Connect a model provider to continue.",
+        {
+          companyId: request.companyId,
+          agentId: request.agentId,
+          gateReason: "exhausted",
+        },
+      );
+    }
     if (!currentCatalog.available) {
       throw unprocessable(currentCatalog.reason || `${descriptor.name} is not currently available.`);
     }
@@ -817,6 +847,24 @@ export function aiProviderPluginService(
     } catch (error) {
       abandoned = true;
       const message = error instanceof Error && error.message ? error.message : `${descriptor.name} could not prepare runtime credentials.`;
+      if (isManagedAiBudgetExhaustedMessage(message)) {
+        invalidateAiProviderCatalogCache(workerManager, plugin.id);
+        publishLiveEvent({
+          companyId: request.companyId,
+          type: "cloud_trial.status.updated",
+          payload: {
+            status: "exhausted",
+            gateReason: "exhausted",
+            llmBlocked: true,
+            heldIssueCount: 0,
+          },
+        });
+        throw new CloudTrialExhaustedError(message, {
+          companyId: request.companyId,
+          agentId: request.agentId,
+          gateReason: "exhausted",
+        });
+      }
       throw unprocessable(message);
     }
     const parsed = aiProviderRuntimeResultSchema.safeParse(raw);

@@ -478,4 +478,141 @@ describe("OnboardingWizard managed AI harness", () => {
     expect(document.body.textContent).not.toContain("Sign in to Claude");
     expect(document.body.textContent).not.toContain("Use an API key");
   });
+
+  it("skips Connect a model and hires directly into Step 5 when onboardingAutoAssign and hideFromProviderPicker are set", async () => {
+    mockAiConnectionsList.mockResolvedValue({
+      currentUserId: "u1",
+      pools: [],
+      canManageConnections: true,
+      connections: [
+        {
+          id: "conn-managed-1",
+          grantId: "grant-managed-1",
+          companyId: "company-1",
+          name: "Managed AI",
+          provider: "openai",
+          method: "api_key",
+          ownership: "shared",
+          isDefault: false,
+          status: "connected",
+          routing: { kind: "plugin", pluginKey: "acme.managed-ai", protocol: "chat", auth: "bearer", models: [] },
+        },
+      ],
+      pluginProviders: [
+        {
+          pluginKey: "acme.managed-ai",
+          slug: "managed-ai",
+          name: "Managed AI",
+          description: "Managed AI models",
+          protocol: "chat",
+          harnesses: ["opencode_local"],
+          managedHarness: {
+            baseHarness: "opencode_local",
+            label: "Managed AI",
+            hideFromPlugins: true,
+            hideModelSelector: true,
+            autoEnable: true,
+            hideFromProviderPicker: true,
+            onboardingAutoAssign: true,
+          },
+          managedConnection: {
+            connectionId: "conn-managed-1",
+            grantId: "grant-managed-1",
+            provider: "openai",
+            method: "api_key",
+          },
+          available: true,
+          defaultModel: "default",
+          models: [{ id: "default", label: "Managed Default" }],
+        },
+      ],
+    });
+
+    mountWizard();
+    await flushQueries();
+
+    const nameInput = document.querySelector<HTMLInputElement>("#onboarding-agent-name");
+    expect(nameInput).toBeTruthy();
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(nameInput, "Chief");
+      nameInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flushQueries();
+
+    const nextBtn = findButton("Next");
+    expect(nextBtn).toBeDefined();
+    act(() => {
+      nextBtn!.click();
+    });
+    await flushQueries();
+
+    // Hired directly on the managed harness without ever showing Step 4 ("Model source")
+    expect(mockAgentsHire).toHaveBeenCalledWith(
+      "company-1",
+      expect.objectContaining({
+        name: "Chief",
+        adapterType: "opencode_local",
+        adapterConfig: { model: "paperclip/default" },
+        runtimeConfig: expect.objectContaining({
+          aiConnection: {
+            mode: "shared",
+            provider: "openai",
+            method: "api_key",
+            connectionId: "conn-managed-1",
+            grantId: "grant-managed-1",
+          },
+        }),
+      }),
+    );
+    // Landed on Step 5 ("Get started" ready screen), skipping provider tiles completely
+    expect(findButton("Get started")).toBeDefined();
+    expect(document.body.textContent).not.toContain("Sign in to Claude");
+  });
+
+  it("hides hideFromProviderPicker managed harnesses from Step 4 and falls back to Step 4 when budgetExhausted is true", async () => {
+    mockAiConnectionsList.mockResolvedValue({
+      currentUserId: "u1",
+      pools: [],
+      canManageConnections: true,
+      connections: [],
+      pluginProviders: [
+        {
+          pluginKey: "acme.managed-ai",
+          slug: "managed-ai",
+          name: "Managed AI",
+          description: "Managed AI models",
+          protocol: "chat",
+          harnesses: ["opencode_local"],
+          managedHarness: {
+            baseHarness: "opencode_local",
+            label: "Managed AI",
+            hideFromPlugins: true,
+            hideModelSelector: true,
+            autoEnable: true,
+            hideFromProviderPicker: true,
+            onboardingAutoAssign: true,
+          },
+          managedConnection: {
+            connectionId: "conn-managed-1",
+            grantId: "grant-managed-1",
+            provider: "openai",
+            method: "api_key",
+          },
+          available: true,
+          budgetExhausted: true,
+          defaultModel: "default",
+          models: [{ id: "default", label: "Managed Default" }],
+        },
+      ],
+    });
+
+    await advanceToStep4();
+
+    // Must land on Step 4 (not auto-assign exhausted harness) AND hide Managed AI from picker tiles.
+    const radios = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
+    expect(radios.length).toBeGreaterThan(0);
+    expect(radios.some((radio) => radio.textContent?.trim() === "Managed AI")).toBe(false);
+    expect(mockAgentsHire).not.toHaveBeenCalled();
+  });
 });

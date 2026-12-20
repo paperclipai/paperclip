@@ -20,6 +20,8 @@ export interface ManagedAiHarnessOption {
   darkLogoUrl?: string;
   hideFromPlugins: boolean;
   hideModelSelector: boolean;
+  hideFromProviderPicker: boolean;
+  onboardingAutoAssign: boolean;
   defaultModel?: string;
   resolvedModel: string;
   managedConnection: AiProviderPluginManagedConnection;
@@ -76,6 +78,8 @@ function toManagedHarnessOption(
     ...(provider.darkLogoUrl ? { darkLogoUrl: provider.darkLogoUrl } : {}),
     hideFromPlugins: managedHarness.hideFromPlugins !== false,
     hideModelSelector: managedHarness.hideModelSelector !== false,
+    hideFromProviderPicker: managedHarness.hideFromProviderPicker === true,
+    onboardingAutoAssign: managedHarness.onboardingAutoAssign === true,
     ...(provider.defaultModel ? { defaultModel: provider.defaultModel } : {}),
     resolvedModel: resolveDefaultManagedModel(provider, managedHarness.baseHarness),
     managedConnection,
@@ -86,15 +90,33 @@ function toManagedHarnessOption(
 export function listManagedAiHarnesses(
   pluginProviders?: readonly AiProviderPluginSummary[],
   allowedBaseHarnesses?: ReadonlySet<string>,
+  options?: { includeHiddenFromPicker?: boolean },
 ): ManagedAiHarnessOption[] {
   if (!pluginProviders?.length) return [];
+  const includeHiddenFromPicker = options?.includeHiddenFromPicker === true;
   const result: ManagedAiHarnessOption[] = [];
   for (const provider of pluginProviders) {
-    if (!provider.available || !provider.managedHarness || !provider.managedConnection) continue;
+    if (!provider.available || provider.budgetExhausted || !provider.managedHarness || !provider.managedConnection) continue;
+    if (!includeHiddenFromPicker && provider.managedHarness.hideFromProviderPicker === true) continue;
     if (allowedBaseHarnesses && !allowedBaseHarnesses.has(provider.managedHarness.baseHarness)) continue;
     result.push(toManagedHarnessOption(provider, provider.managedConnection));
   }
   return result;
+}
+
+/**
+ * Returns the first available, non-exhausted managed AI harness configured with
+ * `onboardingAutoAssign: true`. Onboarding uses this to skip the Connect Model
+ * step and automatically assign the starter harness to the customer's first agent.
+ */
+export function findOnboardingAutoAssignManagedHarness(
+  pluginProviders?: readonly AiProviderPluginSummary[],
+  allowedBaseHarnesses?: ReadonlySet<string>,
+): ManagedAiHarnessOption | null {
+  const candidates = listManagedAiHarnesses(pluginProviders, allowedBaseHarnesses, {
+    includeHiddenFromPicker: true,
+  });
+  return candidates.find((option) => option.onboardingAutoAssign) ?? null;
 }
 
 export function findManagedAiHarnessForAgent({

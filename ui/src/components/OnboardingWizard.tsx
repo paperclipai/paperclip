@@ -25,7 +25,10 @@ import {
   type ManagedAiHarnessOption,
 } from "./ai-connections/managed-harness";
 import { useConnectionModelsState } from "./ai-connections/useConnectionModels";
-import { useManagedAiHarnessChoices } from "./new-agent/ManagedAiHarnessTiles";
+import {
+  useManagedAiHarnessChoices,
+  useOnboardingAutoAssignManagedHarness,
+} from "./new-agent/ManagedAiHarnessTiles";
 import { OnboardingGatewaySetup } from "./onboarding/OnboardingGatewaySetup";
 import { OnboardingManagedHarnessStep } from "./onboarding/OnboardingManagedHarnessStep";
 import { AppLogo } from "@/pages/apps/AppLogo";
@@ -1260,9 +1263,23 @@ function OnboardingWizardInner({
   }, [allAdapters, cloudInstance, disabledTypes, harnessPolicy, runnerDiscovery.data]);
   const managedHarnesses = useManagedAiHarnessChoices({
     companyId: createdCompanyId,
-    open: effectiveOnboardingOpen && step === 4,
+    open: effectiveOnboardingOpen && step >= 3,
     availableBaseHarnesses: availableManagedBaseHarnesses,
   });
+  const {
+    harness: autoAssignManagedHarness,
+    hasUserAiConnection: hasExistingUserAiConnection,
+  } = useOnboardingAutoAssignManagedHarness({
+    companyId: createdCompanyId,
+    open: effectiveOnboardingOpen && step >= 3,
+    availableBaseHarnesses: availableManagedBaseHarnesses,
+  });
+  const [step4SkippedForManagedHarness, setStep4SkippedForManagedHarness] = useState(false);
+  const isManagedHarnessAutoOnboarding =
+    !isFreeInferenceOnboarding &&
+    Boolean(autoAssignManagedHarness) &&
+    !hasExistingUserAiConnection;
+  const skipConnectStepToReview = isManagedHarnessAutoOnboarding || step4SkippedForManagedHarness;
   const activeManagedHarness = useMemo(
     () =>
       selectedManagedHarnessKey
@@ -1313,7 +1330,7 @@ function OnboardingWizardInner({
   useEffect(() => {
     if (step !== 3 || !createdCompanyId || !adapterRegistryLoaded || setupAgentId || createdAgentId
       || setupPrepared || preparingSetup.current.has(createdCompanyId) || earlySetupTried.current.has(createdCompanyId)
-      || setupError || mobileDesktopHandoffAvailable
+      || setupError || mobileDesktopHandoffAvailable || isManagedHarnessAutoOnboarding
       || shouldSkipEarlyOnboardingSetupDraft({ isFreeInferenceOnboarding, onboardingVariantPending })) return;
     const companyId = createdCompanyId;
     earlySetupTried.current.add(companyId);
@@ -1344,7 +1361,7 @@ function OnboardingWizardInner({
       preparingSetup.current.delete(companyId);
       setSetupAttempt(attempt => attempt + 1);
     });
-  }, [step, createdCompanyId, adapterRegistryLoaded, setupAgentId, createdAgentId, setupPrepared, setupError, mobileDesktopHandoffAvailable, isFreeInferenceOnboarding, onboardingVariantPending]);
+  }, [step, createdCompanyId, adapterRegistryLoaded, setupAgentId, createdAgentId, setupPrepared, setupError, mobileDesktopHandoffAvailable, isFreeInferenceOnboarding, onboardingVariantPending, isManagedHarnessAutoOnboarding]);
 
   useEffect(() => {
     if (step !== 4 || !createdCompanyId || !agentName.trim() || !adapterRegistryLoaded
@@ -1507,6 +1524,7 @@ function OnboardingWizardInner({
   function reset() {
     onboardingDraftStorage.clear();
     setStep(1);
+    setStep4SkippedForManagedHarness(false);
     setLoading(false);
     setError(null);
     setCompanyName("");
@@ -2231,7 +2249,10 @@ function OnboardingWizardInner({
     }
   }
 
-  async function handleConnectManagedHarness(managed: ManagedAiHarnessOption) {
+  async function handleConnectManagedHarness(
+    managed: ManagedAiHarnessOption,
+    options?: { skippedConnectStep?: boolean },
+  ) {
     if (!createdCompanyId || loading) return;
     const companyId = createdCompanyId;
     const attempt = ++connectAttemptRef.current;
@@ -2268,6 +2289,7 @@ function OnboardingWizardInner({
           adapterType: managed.baseHarness,
           provider: managed.slug,
         });
+        setStep4SkippedForManagedHarness(Boolean(options?.skippedConnectStep));
         setStep(5);
         return;
       }
@@ -2303,6 +2325,7 @@ function OnboardingWizardInner({
         adapterType: managed.baseHarness,
         provider: managed.slug,
       });
+      setStep4SkippedForManagedHarness(Boolean(options?.skippedConnectStep));
       setStep(5);
     } catch (err) {
       if (!isCurrent()) return;
@@ -2392,6 +2415,8 @@ function OnboardingWizardInner({
         captureOnboardingStepSubmitted({ step: "create_agent", via: "enter", companyId: createdCompanyId });
         if (isFreeInferenceOnboarding) {
           void handleStartWithCloudTrial({ launchToChat: true });
+        } else if (isManagedHarnessAutoOnboarding && autoAssignManagedHarness) {
+          void handleConnectManagedHarness(autoAssignManagedHarness, { skippedConnectStep: true });
         } else {
           setStep(4);
         }
@@ -2416,6 +2441,7 @@ function OnboardingWizardInner({
   // back to step 1 rather than to a screen the customer never saw.
   function backStepFrom(current: Step): Step {
     if (current === 3) return 1;
+    if (current === 5 && skipConnectStepToReview) return 3;
     return (current - 1) as Step;
   }
 
@@ -2530,15 +2556,33 @@ function OnboardingWizardInner({
                   count would visibly skip from 1 to 3. */}
               {!showsAgentArcStepper && (
                 <Stepper
-                  step={isFreeInferenceOnboarding ? (step === 1 ? 1 : 2) : onboardingStepPositionFor(step)}
-                  total={isFreeInferenceOnboarding ? 2 : ONBOARDING_WIZARD_STEPS.length}
+                  step={
+                    isFreeInferenceOnboarding
+                      ? (step === 1 ? 1 : 2)
+                      : skipConnectStepToReview
+                        ? (step === 1 ? 1 : step === 3 ? 2 : 3)
+                        : onboardingStepPositionFor(step)
+                  }
+                  total={
+                    isFreeInferenceOnboarding
+                      ? 2
+                      : skipConnectStepToReview
+                        ? 3
+                        : ONBOARDING_WIZARD_STEPS.length
+                  }
                   labels={
                     isFreeInferenceOnboarding
                       ? (["Name your organization", "Create your first agent"] as const)
-                      : onboardingStepLabels
+                      : skipConnectStepToReview
+                        ? (["Name your organization", "Create your first agent", "Review"] as const)
+                        : onboardingStepLabels
                   }
                   canJumpToStep={(target) => {
-                    const targetSteps = isFreeInferenceOnboarding ? [1, 3] : ONBOARDING_WIZARD_STEPS;
+                    const targetSteps = isFreeInferenceOnboarding
+                      ? [1, 3]
+                      : skipConnectStepToReview
+                        ? [1, 3, 5]
+                        : ONBOARDING_WIZARD_STEPS;
                     return canJumpToOnboardingStep({
                       targetStep: targetSteps[target - 1]!,
                       currentStep: step,
@@ -2546,7 +2590,11 @@ function OnboardingWizardInner({
                     });
                   }}
                   onJumpToStep={(target) => {
-                    const targetSteps = isFreeInferenceOnboarding ? [1, 3] : ONBOARDING_WIZARD_STEPS;
+                    const targetSteps = isFreeInferenceOnboarding
+                      ? [1, 3]
+                      : skipConnectStepToReview
+                        ? [1, 3, 5]
+                        : ONBOARDING_WIZARD_STEPS;
                     navigateToStep(targetSteps[target - 1]! as Step, "step_indicator");
                   }}
                 />
@@ -2557,16 +2605,25 @@ function OnboardingWizardInner({
                   and the mission step is skipped when it did. */}
               {showsAgentArcStepper && !isFreeInferenceOnboarding && (
                 <Stepper
-                  step={agentArcStepFor(step)!}
-                  labels={agentArcStepLabels}
-                  canJumpToStep={(target) =>
-                    canJumpToOnboardingStep({
-                      targetStep: AGENT_ARC_WIZARD_STEPS[target - 1]!,
+                  step={skipConnectStepToReview ? (step === 3 ? 1 : 2) : agentArcStepFor(step)!}
+                  total={skipConnectStepToReview ? 2 : undefined}
+                  labels={
+                    skipConnectStepToReview
+                      ? (["Create your first agent", "Review"] as const)
+                      : agentArcStepLabels
+                  }
+                  canJumpToStep={(target) => {
+                    const targetSteps = skipConnectStepToReview ? [3, 5] : AGENT_ARC_WIZARD_STEPS;
+                    return canJumpToOnboardingStep({
+                      targetStep: targetSteps[target - 1]!,
                       currentStep: step,
                       entryStep,
-                    })
-                  }
-                  onJumpToStep={(target) => navigateToStep(AGENT_ARC_WIZARD_STEPS[target - 1]! as Step, "step_indicator")}
+                    });
+                  }}
+                  onJumpToStep={(target) => {
+                    const targetSteps = skipConnectStepToReview ? [3, 5] : AGENT_ARC_WIZARD_STEPS;
+                    navigateToStep(targetSteps[target - 1]! as Step, "step_indicator");
+                  }}
                 />
               )}
 
@@ -2735,6 +2792,8 @@ function OnboardingWizardInner({
                           e.preventDefault();
                           if (isFreeInferenceOnboarding) {
                             void handleStartWithCloudTrial({ launchToChat: true });
+                          } else if (isManagedHarnessAutoOnboarding && autoAssignManagedHarness) {
+                            void handleConnectManagedHarness(autoAssignManagedHarness, { skippedConnectStep: true });
                           } else {
                             setStep(4);
                           }
@@ -3300,14 +3359,22 @@ function OnboardingWizardInner({
                       ? "Creating..."
                       : step === 3 && isFreeInferenceOnboarding
                         ? "Starting..."
-                        : "Launching..."
+                        : step === 3 && isManagedHarnessAutoOnboarding
+                          ? "Creating..."
+                          : "Launching..."
                   }
-                  loading={step === 4 ? false : step === 3 ? (isFreeInferenceOnboarding && startingCloudTrial) : loading}
+                  loading={
+                    step === 4
+                      ? false
+                      : step === 3
+                        ? (isFreeInferenceOnboarding ? startingCloudTrial : (isManagedHarnessAutoOnboarding && loading))
+                        : loading
+                  }
                   primaryDisabled={
                     step === 1
                       ? !companyName.trim() || loading
                       : step === 3
-                        ? !agentName.trim() || (isFreeInferenceOnboarding && (startingCloudTrial || loading))
+                        ? !agentName.trim() || ((isFreeInferenceOnboarding || isManagedHarnessAutoOnboarding) && (startingCloudTrial || loading))
                         : step === 4
                           ? true
                           : loading || launchStateIncomplete
@@ -3320,6 +3387,8 @@ function OnboardingWizardInner({
                       captureOnboardingStepSubmitted({ step: "create_agent", via: "button", companyId: createdCompanyId });
                       if (isFreeInferenceOnboarding) {
                         void handleStartWithCloudTrial({ launchToChat: true });
+                      } else if (isManagedHarnessAutoOnboarding && autoAssignManagedHarness) {
+                        void handleConnectManagedHarness(autoAssignManagedHarness, { skippedConnectStep: true });
                       } else {
                         setStep(4);
                       }

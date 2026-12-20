@@ -30,6 +30,7 @@ import {
   findHeldTrialIssuesFromDb,
   findLatestExhaustedTrialRun,
 } from "./cloud-trial-status.js";
+import { findActiveManagedAiAgentIds } from "./managed-ai-exhaustion.js";
 
 export interface CloudTrialMigrationActor {
   userId: string;
@@ -99,9 +100,12 @@ export async function migrateCloudTrialAgents(
       ),
     );
 
+  const managedAiAgentIds = await findActiveManagedAiAgentIds(db, companyId, input.connectionId);
   const requestedIds = input.agentIds ? new Set(input.agentIds) : null;
   const targets = companyAgents.filter((agent) => {
-    if (!isAgentUsingCloudTrialInference(agent.runtimeConfig)) return false;
+    if (!isAgentUsingCloudTrialInference(agent.runtimeConfig) && !managedAiAgentIds.has(agent.id)) {
+      return false;
+    }
     if (requestedIds && !requestedIds.has(agent.id)) return false;
     return true;
   });

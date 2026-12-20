@@ -27,6 +27,8 @@ export const aiProviderPluginManagedHarnessSchema = z.object({
   hideFromPlugins: z.boolean().default(true),
   hideModelSelector: z.boolean().default(true),
   autoEnable: z.boolean().default(true),
+  hideFromProviderPicker: z.boolean().optional(),
+  onboardingAutoAssign: z.boolean().optional(),
 }).strict();
 export type AiProviderPluginManagedHarness = z.infer<typeof aiProviderPluginManagedHarnessSchema>;
 
@@ -84,6 +86,7 @@ export const aiProviderCatalogResultSchema = z.object({
   available: z.boolean(),
   reason: z.string().trim().max(300).optional(),
   defaultModel: z.string().trim().min(1).max(256).optional(),
+  budgetExhausted: z.boolean().optional(),
   models: z.array(aiProviderCatalogModelSchema).max(200).default([]),
 }).strict();
 export type AiProviderCatalogResult = z.infer<typeof aiProviderCatalogResultSchema>;
@@ -138,6 +141,7 @@ export interface AiProviderPluginSummary {
   available: boolean;
   reason?: string;
   defaultModel?: string;
+  budgetExhausted?: boolean;
   models: AiProviderCatalogModel[];
 }
 
