@@ -1875,6 +1875,19 @@ function createSandboxEnvironmentDriver(
         storedParsed.driver === "sandbox" && !isBuiltinSandboxProvider(storedParsed.config.provider)
           ? storedParsed.config.provider
           : null;
+      const filterUnprotectedReusableCandidates = async (candidates: EnvironmentLease[]): Promise<EnvironmentLease[]> => {
+        if (candidates.length === 0) return [];
+        const checked = await Promise.all(
+          candidates.map(async (lease) => {
+            const [exportPending, shutdownProtected] = await Promise.all([
+              nativeWorkspaceExportPendingForResource(db, lease, input.heartbeatRunId),
+              legacyShutdownWorkspaceResourceProtected(db, lease),
+            ]);
+            return exportPending || shutdownProtected ? null : lease;
+          }),
+        );
+        return checked.filter((lease): lease is EnvironmentLease => lease !== null);
+      };
       const prefetchReusableLeaseInputs =
         storedParsed.driver === "sandbox" &&
         storedParsed.config.reuseLease &&
@@ -2016,7 +2029,7 @@ function createSandboxEnvironmentDriver(
           !preResolvedSettling.waited &&
           preResolvedCandidates !== null &&
           preResolvedCandidates.length > 0
-            ? Promise.resolve(preResolvedCandidates)
+            ? filterUnprotectedReusableCandidates(preResolvedCandidates)
             : (preResolvedSettling !== null
                 ? Promise.resolve(preResolvedSettling)
                 : waitForSettlingReusableLease(db, {
@@ -2036,29 +2049,14 @@ function createSandboxEnvironmentDriver(
                   agentId: input.agentId!,
                   heartbeatRunId: input.heartbeatRunId!,
                   environmentsSvc,
-                }),
+                }).then(filterUnprotectedReusableCandidates),
               ),
         ]);
         if (fingerprintResult.status === "rejected") throw fingerprintResult.reason;
         if (candidatesResult.status === "rejected") throw candidatesResult.reason;
-        const rawCandidates = candidatesResult.value;
-        const protectionChecks =
-          rawCandidates.length > 0
-            ? await Promise.all(
-                rawCandidates.map(async (lease) => {
-                  const [exportPending, shutdownProtected] = await Promise.all([
-                    nativeWorkspaceExportPendingForResource(db, lease, input.heartbeatRunId),
-                    legacyShutdownWorkspaceResourceProtected(db, lease),
-                  ]);
-                  return exportPending || shutdownProtected ? null : lease;
-                }),
-              )
-            : [];
         return {
           leaseFingerprint: fingerprintResult.value,
-          reusableCandidateLeases: protectionChecks.filter(
-            (lease): lease is EnvironmentLease => lease !== null,
-          ),
+          reusableCandidateLeases: candidatesResult.value,
         };
       };
       let pinnedSnapshotId: string | null = null;

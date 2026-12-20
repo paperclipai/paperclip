@@ -1,3 +1,4 @@
+import { notFound } from "../../../errors.js";
 import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
 import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../../services/deferred-execution-notifications.js";
 import { hasRequiredWorkspaceRecovery } from "../../../services/workspace-restore-recovery-state.js";
@@ -256,48 +257,94 @@ export function createPostgresRunDispatchAdapter(
     // immutable issue reference without a lock first, then acquire issue ->
     // run here as well. Locking the run first can deadlock with a claimant
     // that owns the issue lock and is waiting for the run.
+    const skipPreTxHint = mode === "ownership" && input.enforceContinuationOwnership === false;
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      const hint = await db
-        .select({ contextSnapshot: heartbeatRuns.contextSnapshot, agentId: heartbeatRuns.agentId, projectId: budgetReservations.projectId })
-        .from(heartbeatRuns)
-        .leftJoin(budgetReservations, and(eq(budgetReservations.runId, heartbeatRuns.id), eq(budgetReservations.companyId, heartbeatRuns.companyId)))
-        .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
-        .then((rows) => rows[0] ?? null);
-      if (!hint) return onMissing();
+      const hint = skipPreTxHint
+        ? null
+        : await db
+            .select({ contextSnapshot: heartbeatRuns.contextSnapshot, agentId: heartbeatRuns.agentId, projectId: budgetReservations.projectId })
+            .from(heartbeatRuns)
+            .leftJoin(budgetReservations, and(eq(budgetReservations.runId, heartbeatRuns.id), eq(budgetReservations.companyId, heartbeatRuns.companyId)))
+            .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
+            .then((rows) => rows[0] ?? null);
+      if (!skipPreTxHint && !hint) return onMissing();
       // Already-admitted ordinary work owes the budget/run gate, not another
       // continuation or chat-control issue lock. Its authority is captured on
       // the run and reservation; protected recovery retains its admission.
       const hintedIssueId = input.enforceContinuationOwnership === false ? null
-        : readNonEmptyString(parseObject(hint.contextSnapshot).issueId);
+        : readNonEmptyString(parseObject(hint!.contextSnapshot).issueId);
 
       const locked = async (typedTx: Db, publications: ActivityPublication[]) => {
-        if (mode === "accounting") {
-          await lockBudgetAdmissionControls(typedTx, input.companyId, hint.projectId);
-          await typedTx.select({ id: agents.id }).from(agents)
-            .where(and(eq(agents.id, hint.agentId), eq(agents.companyId, input.companyId))).for("share");
+        let run: HeartbeatRun | null;
+        if (mode === "accounting" && !input.recoveryLeaseOwner) {
+          // Pipeline shared admission fences + agent/issue/run locks using lazy
+          // Drizzle queries so lock acquisition order stays strictly:
+          // companies -> projects -> agents -> issues -> heartbeat_runs.
+          const [companyRows, projectRows, , , runRows] = await Promise.all([
+            typedTx.select({ id: companies.id }).from(companies).where(eq(companies.id, input.companyId)).for("share"),
+            hint!.projectId
+              ? typedTx.select({ id: projects.id }).from(projects)
+                  .where(and(eq(projects.id, hint!.projectId), eq(projects.companyId, input.companyId))).for("share")
+              : Promise.resolve(null),
+            typedTx.select({ id: agents.id }).from(agents)
+              .where(and(eq(agents.id, hint!.agentId), eq(agents.companyId, input.companyId))).for("share"),
+            hintedIssueId
+              ? typedTx
+                  .select({ id: issues.id })
+                  .from(issues)
+                  .where(and(eq(issues.id, hintedIssueId), eq(issues.companyId, input.companyId)))
+                  .for("update")
+              : Promise.resolve(null),
+            typedTx
+              .select()
+              .from(heartbeatRuns)
+              .where(
+                and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)),
+              )
+              .for("update"),
+          ]);
+          if (!companyRows[0]) throw notFound("Company not found");
+          if (hint!.projectId && !projectRows?.[0]) throw notFound("Budget project not found");
+          run = runRows[0] ?? null;
+        } else {
+          if (mode === "accounting") {
+            await lockBudgetAdmissionControls(typedTx, input.companyId, hint!.projectId);
+            await typedTx.select({ id: agents.id }).from(agents)
+              .where(and(eq(agents.id, hint!.agentId), eq(agents.companyId, input.companyId))).for("share");
+          }
+          // Recovery keeps coordinator -> issue -> run order after the shared
+          // dispatch-control fences. Settlement never uses these authority locks.
+          await lockRunBudgetRecoveryOwnerInTransaction(typedTx, input.companyId, input.runId, input.recoveryLeaseOwner);
+          if (hintedIssueId) {
+            const [, runRows] = await Promise.all([
+              typedTx
+                .select({ id: issues.id })
+                .from(issues)
+                .where(and(eq(issues.id, hintedIssueId), eq(issues.companyId, input.companyId)))
+                .for("update"),
+              typedTx
+                .select()
+                .from(heartbeatRuns)
+                .where(
+                  and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)),
+                )
+                .for("update"),
+            ]);
+            run = runRows[0] ?? null;
+          } else {
+            run = await typedTx
+              .select()
+              .from(heartbeatRuns)
+              .where(
+                and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)),
+              )
+              // Keep the run status stable through the semantic decision and any
+              // resulting mutation and synchronous dispatch handoff. Never await
+              // adapter-owned work while this transaction holds the row locks.
+              .for("update")
+              .then((rows) => rows[0] ?? null);
+          }
         }
-        // Recovery keeps coordinator -> issue -> run order after the shared
-        // dispatch-control fences. Settlement never uses these authority locks.
-        await lockRunBudgetRecoveryOwnerInTransaction(typedTx, input.companyId, input.runId, input.recoveryLeaseOwner);
-        if (hintedIssueId) {
-          await typedTx
-            .select({ id: issues.id })
-            .from(issues)
-            .where(and(eq(issues.id, hintedIssueId), eq(issues.companyId, input.companyId)))
-            .for("update");
-        }
-
-        const run = await typedTx
-          .select()
-          .from(heartbeatRuns)
-          .where(
-            and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)),
-          )
-          // Keep the run status stable through the semantic decision and any
-          // resulting mutation and synchronous dispatch handoff. Never await
-          // adapter-owned work while this transaction holds the row locks.
-          .for("update")
-          .then((rows) => rows[0] ?? null);
         if (!run) return { kind: "missing" as const };
 
         const lockedIssueId = input.enforceContinuationOwnership === false ? null
