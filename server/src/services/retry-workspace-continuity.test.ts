@@ -36,6 +36,7 @@ describe.skipIf(!support.supported)("Retry workspace continuity after exhausted 
       database = { connectionString: externalUrl, cleanup: async () => {} } as typeof database;
     } else database = await startEmbeddedPostgresTestDatabase("retry-workspace-continuity-");
     db = createDb(database.connectionString);
+    await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: false });
   }, 90_000);
   afterAll(async () => {
     await db?.$client.end();
@@ -182,10 +183,11 @@ describe.skipIf(!support.supported)("Retry workspace continuity after exhausted 
       observedRunId: f.source.id, idempotencyKey: randomUUID() });
     const successorRunId = randomUUID();
     await db.insert(heartbeatRuns).values({ id: successorRunId, companyId: f.companyId, agentId: f.agentId,
-      nativeIssueId: f.issueId, runtimeMode: "native", status: "queued",
+      nativeIssueId: f.issueId, runtimeMode: "native", status: "queued", runnerProfileJson: null,
       contextSnapshot: { issueId: f.issueId, taskRetryRequestId: receipt.requestId } });
     expect(await readFreshWorkspaceReadiness(db, { id: successorRunId, companyId: f.companyId, agentId: f.agentId,
-      issueId: f.issueId, nativeIssueId: f.issueId, contextSnapshot: { issueId: f.issueId, taskRetryRequestId: receipt.requestId },
+      issueId: f.issueId, nativeIssueId: f.issueId, runnerProfileJson: null,
+      contextSnapshot: { issueId: f.issueId, taskRetryRequestId: receipt.requestId },
       runtimeMode: "native" })).toBeNull();
   }, 30_000);
 
@@ -212,6 +214,7 @@ describe.skipIf(!support.supported)("Retry workspace continuity after exhausted 
 
   it.each(["live_lease", "running_operation", "corrupt_git", "missing_directory", "remote_authority", "shared_workspace", "export_pending", "repair_required", "live_source_operation"] as const)(
     "keeps the fresh isolated attempt when the prior workspace is unsafe: %s", async unsafe => {
+      let restoreIsolation: (() => Promise<void>) | undefined;
       const f = await seed("exhausted_generation");
       if (unsafe === "live_lease") await db.insert(environmentLeases).values({ companyId: f.companyId, issueId: f.issueId,
         provider: "local", status: "active", leasePolicy: "ephemeral", executionWorkspaceId: f.workspace.id });
@@ -226,9 +229,13 @@ describe.skipIf(!support.supported)("Retry workspace continuity after exhausted 
         location: null, writerRunId: null, dirty: false } } })
         .where(eq(executionWorkspaces.id, f.workspace.id));
       if (unsafe === "shared_workspace") {
+        const isolationWasEnabled = (await instanceSettingsService(db).getExperimental()).enableIsolatedWorkspaces;
         await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
         await db.update(executionWorkspaces).set({ mode: "shared_workspace" })
           .where(eq(executionWorkspaces.id, f.workspace.id));
+        restoreIsolation = async () => {
+          await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: isolationWasEnabled });
+        };
       }
       if (unsafe === "repair_required") await db.update(heartbeatRuns).set({ resultJson: { workspaceRestoreFailure: "restore_failed" } })
         .where(eq(heartbeatRuns.id, f.source.id));
@@ -241,16 +248,20 @@ describe.skipIf(!support.supported)("Retry workspace continuity after exhausted 
       if (unsafe === "export_pending") await db.update(issueRecoveryActions).set({ evidence: { ...f.action.evidence,
         systemRecovery: { ...readSystemRecovery(f.action.evidence)!, state: "running" } } })
         .where(eq(issueRecoveryActions.id, f.action.id));
-      const { readiness, successor } = await retry(f);
-      expect(readiness).toMatchObject({ mode: "fresh_isolated_workspace", sourceRunId: f.source.id });
-      // The fresh attempt names the retained directory only when reuse would also
-      // trust it as a source: task-owned, local, settled and with no other writer.
-      const prior = await describeRetainedPriorWorkspace(db, { companyId: f.companyId, issueId: f.issueId,
-        sourceRunId: f.source.id, successorRunId: successor.id, freshCwd: join(root, "fresh") });
-      if (unsafe === "corrupt_git") expect(prior).toEqual({ sourceRunId: f.source.id, path: f.worktree,
-        branchName: f.branchName, changedFilesKnown: false, changedFileCount: 0, changedFiles: [] });
-      else expect(prior).toBeNull();
-      const [task] = await db.select().from(issues).where(and(eq(issues.id, f.issueId), eq(issues.companyId, f.companyId)));
-      expect(task.executionWorkspaceId).toBe(f.workspace.id);
+      try {
+        const { readiness, successor } = await retry(f);
+        expect(readiness).toMatchObject({ mode: "fresh_isolated_workspace", sourceRunId: f.source.id });
+        // The fresh attempt names the retained directory only when reuse would also
+        // trust it as a source: task-owned, local, settled and with no other writer.
+        const prior = await describeRetainedPriorWorkspace(db, { companyId: f.companyId, issueId: f.issueId,
+          sourceRunId: f.source.id, successorRunId: successor.id, freshCwd: join(root, "fresh") });
+        if (unsafe === "corrupt_git") expect(prior).toEqual({ sourceRunId: f.source.id, path: f.worktree,
+          branchName: f.branchName, changedFilesKnown: false, changedFileCount: 0, changedFiles: [] });
+        else expect(prior).toBeNull();
+        const [task] = await db.select().from(issues).where(and(eq(issues.id, f.issueId), eq(issues.companyId, f.companyId)));
+        expect(task.executionWorkspaceId).toBe(f.workspace.id);
+      } finally {
+        await restoreIsolation?.();
+      }
     }, 30_000);
 });

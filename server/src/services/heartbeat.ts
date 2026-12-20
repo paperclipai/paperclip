@@ -2901,18 +2901,19 @@ export function heartbeatService(
       const freshContinuationRequestsIsolation = () =>
         freshWorkspace?.mode === "fresh_isolated_workspace"
         && (isolatedWorkspacesEnabled || !boundSharedLocalProject);
-      const freshRetryFallback = freshContinuationRequestsIsolation() && freshWorkspace?.mode === "fresh_isolated_workspace"
-        ? freshWorkspace : undefined;
+      let freshRetryFallback = freshWorkspace?.mode === "fresh_isolated_workspace" ? freshWorkspace : undefined;
       let retryWorkspaceCandidate: Extract<ContinuationReadiness, { mode: "reuse_issue_workspace" }> | undefined;
-      if (issueId && freshRetryFallback && !externalProvider &&
-          parseObject(context.retryWorkspaceRefusal).intentId !== freshRetryFallback.retryIntentId) {
+      const freshRetryToVerify = freshRetryFallback;
+      if (issueId && freshRetryToVerify && !externalProvider &&
+          parseObject(context.retryWorkspaceRefusal).intentId !== freshRetryToVerify.retryIntentId) {
         let verifyManagedWorkspace = false;
         const retained = await timePreparation("workspace_verification", () =>
-          verifyRetryWorkspace(db, pluginWorkerManager, run, issueId, responsibleUserId, freshRetryFallback,
+          verifyRetryWorkspace(db, pluginWorkerManager, run, issueId, responsibleUserId, freshRetryToVerify,
             agent.adapterType === "paperclip_runner" && pluginWorkerManager
               ? { selectCandidate: async () => { verifyManagedWorkspace = true; return true; } } : undefined));
         if (retained.mode === "reuse_issue_workspace") {
           freshWorkspace = retained;
+          freshRetryFallback = undefined;
           if (verifyManagedWorkspace)
             retryWorkspaceCandidate = retained;
         }

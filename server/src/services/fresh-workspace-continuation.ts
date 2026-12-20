@@ -410,7 +410,11 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
   )).limit(1);
   if (!action) {
     const carried = await readCarriedRetryReadiness(db, run, issueId);
-    if (carried) return carried;
+    if (carried) {
+      if (carried.mode === "fresh_isolated_workspace"
+        && await suppressFreshIsolatedForBoundSharedProject(db, run.companyId, issueId)) return null;
+      return carried;
+    }
     const [wake] = await db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
       eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.reason, "task_retry"),
@@ -544,6 +548,8 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
   )).limit(1);
   if (!wake) throw new Error("Fresh workspace admission lost its input receipt");
+  if (readiness.mode === "fresh_isolated_workspace"
+    && await suppressFreshIsolatedForBoundSharedProject(db, run.companyId, issueId)) return null;
   return readiness;
 }
 
