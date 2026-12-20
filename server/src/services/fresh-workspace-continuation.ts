@@ -225,6 +225,8 @@ export async function retainedIssueWorkspaceForRetry(db: Db, input: {
   return { id: workspace.id, cwd: workspace.cwd };
 }
 
+export const SHARED_WORKSPACE_BUSY_WAIT = "shared_workspace_busy";
+
 /** With isolated workspaces off, a Retry of a task bound to a local shared
  * project directory waits while another run or workspace operation writes
  * there, instead of starting in a fresh isolated checkout. Names the writer,

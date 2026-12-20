@@ -28,7 +28,8 @@ repeating the failed step. A Retry never silently drops the agent's work:
   While another run or workspace operation holds that shared folder, the
   Retry waits (`shared_workspace_busy`) and starts by itself once the folder
   is free, instead of starting in a fresh isolated checkout. Board Retry and
-  connected-conversation Retry both wait.
+  connected-conversation Retry both wait. A finished workspace operation sends
+  no notification, so a waiting Retry is rechecked every 30 seconds.
   The prior executor must be stopped, its leases released, and the recovery
   generation settled. No other lease, failed cleanup or running workspace
   operation may hold the directory. A restart orphan does not count: an
