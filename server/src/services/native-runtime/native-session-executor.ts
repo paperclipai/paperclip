@@ -21278,7 +21278,8 @@ async function createRunnerdBackendWithinSessionClaim(
   // it does not wait on this server's skill cache before reaching the Runner.
   const runtimeContextSource = "runtimeContext" in input.execution
     ? await prepareRuntimeContextSource(input.db, input.execution.binding, input.execution.runtimeContext,
-      { deferUntilStaged: input.restartRecovery?.kind === "reattach_remote_runner" && remoteRunnerFilesystemRoot !== null })
+      { deferUntilStaged: input.restartRecovery?.kind === "reattach_remote_runner" && remoteRunnerFilesystemRoot !== null,
+        remoteLaunch: remoteRunnerFilesystemRoot !== null && input.restartRecovery?.kind !== "reattach_remote_runner" })
     : null;
   const sourceRuntimeContext = runtimeContextSource?.described ?? null;
   const remoteRuntimeContext: NativeRuntimeContextSnapshot | null =
@@ -22366,6 +22367,8 @@ async function createRunnerdBackendWithinSessionClaim(
         // still stage those fresh files even when history was already restored.
         // Launch material is never recovered from a failover backup.
         if (remoteTarget && remoteCommandRunner) {
+          const skillDelivery = launchScope === "launch" && remoteBinary && remoteNativeArtifacts?.supportsSkillPackages()
+            ? { binary: remoteBinary, workspace: remoteTarget.remoteCwd, packages: new Map() } : undefined;
           await stageRemoteLaunchAssets({
             scope: launchScope,
             retainedSession: sandboxLeaseAcquisition?.outcome === "resumed" || remoteTarget.transport === "ssh",
@@ -22378,7 +22381,8 @@ async function createRunnerdBackendWithinSessionClaim(
               targetPath: remotePersistencePath(directory),
             })),
             runtimeContext: remoteRunnerFilesystemRoot && runtimeContextSource && remoteRuntimeContext
-              ? { source: await runtimeContextSource.forStaging(), target: remoteRuntimeContext, filesystemRoot: remoteRunnerFilesystemRoot }
+              ? { source: await runtimeContextSource.forStaging(skillDelivery?.packages), target: remoteRuntimeContext,
+                filesystemRoot: remoteRunnerFilesystemRoot, skillDelivery, deferredSkills: true }
               : null,
             caBundleMapping: remoteCaBundleMapping,
             stageFile: asset => stageRemoteRunnerFile({ target: remoteTarget, runner: remoteCommandRunner, ...asset }),
@@ -23185,6 +23189,7 @@ async function createRunnerdBackendWithinSessionClaim(
             ? input.execution.runtimeContext
             : null,
         runnerRuntimeContext: remoteRuntimeContext,
+        deferRemoteSkills: remoteRunnerFilesystemRoot !== null && !!runtimeContextSource,
         baseInstructions: recoveryContext?.baseInstructions,
         runnerFilesystemRoot: remoteRunnerFilesystemRoot ?? undefined,
         resumeWorkingDirectory: runnerExecution.workspace.cwd,
@@ -23612,6 +23617,7 @@ export function createRemoteNativeArtifactPreparation(input: {
   const remoteCodexNpmSpec = input.runnerRemoteCodexNpmSpec?.trim() || null;
   if (explicitRemoteCodex && remoteCodexNpmSpec) throw new Error("runner_remote_codex_source_conflict");
   let providerPackInventory: ProviderPackInstallation[] = [];
+  let runtimeSkillPackages = false;
   const verifyRemoteRunner = async (
     requiredMode: RemoteRunnerTransportMode,
     executable = remoteBinary,
@@ -23642,6 +23648,7 @@ export function createRemoteNativeArtifactPreparation(input: {
       });
     }
     assertRemoteRunnerBuildMetadata(metadata, requiredMode);
+    runtimeSkillPackages = metadata.runtimeSkillPackagesVersion === 1;
     if (inspectProviderPacks) {
       providerPackInventory = Array.isArray(metadata.providerPacks)
         ? metadata.providerPacks.filter((pack): pack is ProviderPackInstallation =>
@@ -23997,5 +24004,6 @@ export function createRemoteNativeArtifactPreparation(input: {
       await prepareHarness();
     }
   };
-  return { prepare, verifyRemoteRunner, verifyRemoteCodex, providerPackInventory: () => providerPackInventory };
+  return { prepare, verifyRemoteRunner, verifyRemoteCodex, providerPackInventory: () => providerPackInventory,
+    supportsSkillPackages: () => runtimeSkillPackages };
 }

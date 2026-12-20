@@ -2087,6 +2087,8 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   runtimeContext?: NativeRuntimeContextSnapshot | null;
   /** Runtime-context paths rewritten for the runner-owned filesystem. */
   runnerRuntimeContext?: NativeRuntimeContextSnapshot | null;
+  /** Core stages assigned skills with the remote launch assets after negotiation. */
+  deferRemoteSkills?: boolean;
   /** Root path visible to runnerd when it is not on the Paperclip host. */
   runnerFilesystemRoot?: string;
   /** Workspace cwd to retain when a local provider session is reopened. */
@@ -6924,6 +6926,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
       await prepareIsolatedCodexHome({
         context: sourceRuntimeContext,
+        deferSkills: this.options.deferRemoteSkills,
         codexHome: localCodexHome,
         observability: this.options.observability,
         sourceCodexHome:
@@ -8111,6 +8114,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         await prepareIsolatedCodexHome({
           ...auth,
           context: sourceRuntimeContext,
+          deferSkills: this.options.deferRemoteSkills,
           observability: this.options.observability,
         });
       }

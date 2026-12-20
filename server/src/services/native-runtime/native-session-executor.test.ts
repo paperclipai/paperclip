@@ -228,6 +228,7 @@ type BackendFactoryOptions = {
 };
 
 type RunnerTransportOptions = {
+  deferRemoteSkills?: boolean;
   inheritControllerNetworkSettings?: boolean;
   authorityRunId?: string;
   onAccountingEvent?: (event: PrpEvent) => Promise<void>;
@@ -31843,7 +31844,7 @@ describe("runnerd provider runtime wiring", () => {
       // those files without trying to claim/restore the session a second time.
       const home = join(options.stateDirectory!, "codex-home");
       if (homeMode === "isolated") {
-        await prepareIsolatedCodexHome({ codexHome: home, context: runtimeContext });
+        await prepareIsolatedCodexHome({ codexHome: home, context: runtimeContext, deferSkills: options.deferRemoteSkills });
         await writeFile(join(home, "auth.json"), "fixture-current-credential");
         await writeFile(join(home, "config.toml"), "fixture-current-config");
       }

@@ -1,0 +1,121 @@
+import { randomUUID } from "node:crypto";
+import { posix } from "node:path";
+import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import type { Db } from "@paperclipai/db";
+import type { NativeRuntimeAssetReference, RuntimeSkillDelivery, RuntimeSkillPackage } from "../../vendor/paperclip-runner/index.js";
+import { skillPackageStore, type StoredSkillVersion } from "../skill-package-store.js";
+import { repositoryPolicyPath } from "../skill-repository-package.js";
+
+type Upload = NonNullable<RuntimeSkillDelivery["uploads"]>[number];
+export type AuthorizedSkillPackage = {
+  reference: RuntimeSkillPackage;
+  recover?: () => Promise<void>;
+  stage: (consume: (archive: string, signal?: AbortSignal) => Promise<void>) => Promise<void>;
+};
+
+// Called inside the existing run/actor/version read scope. Do not delegate
+// authorization or allow a Runner to name a package, company or storage key.
+export async function authorizedSkillPackage(
+  db: Db, version: StoredSkillVersion, index: number, bundle: NativeRuntimeAssetReference,
+): Promise<AuthorizedSkillPackage | null> {
+  const id = version.repositorySnapshotId ?? version.packageSnapshotId;
+  if (!id) return null;
+  const store = skillPackageStore(db);
+  const { storage } = await store.descriptor(version.companyId, id);
+  if (!storage) return null;
+  const projection: Pick<RuntimeSkillPackage, "wrapper" | "policy"> = {};
+  if (version.repositorySnapshotId) {
+    if (version.repositoryWrapper == null || !version.repositorySkillPath) return null;
+    projection.wrapper = version.repositoryWrapper;
+    const policy = repositoryPolicyPath(version.repositorySkillPath);
+    if ((await store.manifest(version.companyId, id)).files.some(file => file.path === policy)) projection.policy = policy;
+  } else if (version.packageFileMap) {
+    // A projection over a subset must never disclose its sibling files.
+    const { files } = await store.manifest(version.companyId, id);
+    const paths = new Set(version.packageFileMap.map(file => file.path));
+    if (version.packageFileMap.length !== files.length || paths.size !== files.length
+      || version.packageFileMap.some(file => file.path !== file.sourcePath)
+      || files.some(file => !paths.has(file.path))) return null;
+  }
+  const { archiveSha256, archiveBytes } = storage;
+  const { digest, fileCount, totalBytes } = bundle;
+  return {
+    reference: { index, versionId: version.id, digest, fileCount, totalBytes, archiveSha256, archiveBytes, ...projection },
+    stage: consume => store.withArchive(version.companyId, id, consume),
+  };
+}
+
+export type RemoteSkillDelivery = {
+  binary: string;
+  workspace: string;
+  packages: Map<number, AuthorizedSkillPackage>;
+};
+
+export async function deliverSkillPackages(
+  delivery: RemoteSkillDelivery,
+  filesystemRoot: string,
+  runner: CommandManagedRuntimeRunner,
+  stageFile: (asset: { sourcePath: string; targetPath: string; mode: number; signal?: AbortSignal }) => Promise<void>,
+  stageBatch: (jobs: Array<() => Promise<void>>) => Promise<void>,
+): Promise<void> {
+  const { binary, workspace, packages } = delivery;
+  if (!packages.size) return;
+  const request: RuntimeSkillDelivery = {
+    schema: "paperclip.runtime-skill-packages.v1", workspace, filesystemRoot,
+    packages: [...packages.values()].map(({ reference }) => reference),
+  };
+  async function exchange(payload: RuntimeSkillDelivery): Promise<number[]> {
+    const result = await runner.execute({ command: binary, args: ["runtime-skill-packages"],
+      stdin: JSON.stringify(payload), bypassSession: true, timeoutMs: 300_000 });
+    if (result.exitCode !== 0 || result.timedOut) throw new Error("runner_skill_delivery_failed");
+    let missing: unknown;
+    try { missing = JSON.parse(result.stdout)?.missing; }
+    catch { throw new Error("runner_skill_delivery_invalid_response"); }
+    if (!Array.isArray(missing) || missing.length > packages.size || new Set(missing).size !== missing.length
+      || missing.some(index => !Number.isSafeInteger(index) || !packages.has(index))) {
+      throw new Error("runner_skill_delivery_invalid_response");
+    }
+    return missing;
+  }
+
+  const missing = await exchange(request);
+  if (!missing.length) return;
+  const groups = new Map<string, AuthorizedSkillPackage[]>();
+  for (const index of missing) {
+    const item = packages.get(index)!;
+    const hash = item.reference.archiveSha256;
+    const group = groups.get(hash) ?? [];
+    group.push(item);
+    groups.set(hash, group);
+  }
+  const uploads: Upload[] = [];
+  try {
+    await stageBatch([...groups].map(([archiveSha256, group]) => async () => {
+      let transferring = false;
+      try {
+        await group[0]!.stage(async (sourcePath, signal) => {
+          transferring = true;
+          const id = randomUUID();
+          uploads.push({ archiveSha256, id });
+          await stageFile({ sourcePath, signal, targetPath: posix.join(filesystemRoot, "context", "skill-uploads", id), mode: 0o600 });
+        });
+      } catch (error) {
+        // Only acquisition failures can use the pinned directory recovery path.
+        if (transferring) throw error;
+        for (const item of group) {
+          if (!item.recover) throw error;
+          await item.recover();
+          packages.delete(item.reference.index);
+        }
+      }
+    }));
+    if (!uploads.length) return;
+    const requested = missing.flatMap(index => packages.has(index) ? [packages.get(index)!.reference] : []);
+    const outstanding = await exchange({ ...request, packages: requested, uploads });
+    if (outstanding.length) throw new Error("runner_skill_delivery_incomplete");
+  } catch (error) {
+    // Release unused or interrupted uploads from this request.
+    await exchange({ ...request, packages: [], discard: uploads.map(item => item.id) }).catch(() => {});
+    throw error;
+  }
+}
