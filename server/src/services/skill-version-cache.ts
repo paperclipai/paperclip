@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { companySkillVersions, heartbeatRuns, issueRecoveryActions,
+import { companySkillVersions, heartbeatRuns, issueRecoveryActions, issues,
   nativeRunFinalizations, environmentLeases, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { assertSkillSnapshotPath } from "./skill-snapshot.js";
@@ -204,9 +204,16 @@ export function skillRunNeedsFilesSql(options: { releaseBlockedFailures?: boolea
   // For version pins, a blocked terminal failure is a recorded dead end: Retry
   // and fresh continuation start new runs that select skills again. Only a
   // same-run resume, a scheduled attempt, or a lease holder reads its pins again.
+  // A stopped run is the same dead end: Stop leaves its finalization in
+  // terminal_failure with no recovery state, and it never becomes committed.
+  // So is a terminal failure whose task is done or cancelled. Only a
+  // retryable_failure is claimed again when a task is reopened.
   // Runtime asset preservation keeps its broader retention.
   const blockedFailureSettled = options.releaseBlockedFailures ? sql`and not (f.phase = 'terminal_failure'
-          and f.recovery_state is not distinct from 'blocked' and f.lease_owner is null and f.next_attempt_at is null
+          and f.lease_owner is null and f.next_attempt_at is null
+          and (f.recovery_state is not distinct from 'blocked' or (f.recovery_state is null
+            and (${heartbeatRuns.status} = 'cancelled' or exists (select 1 from ${issues} i
+              where i.company_id = f.company_id and i.id = f.issue_id and i.status in ('done', 'cancelled')))))
           and not exists (select 1 from ${issueRecoveryActions} a
             where a.company_id = f.company_id and a.source_issue_id = f.issue_id and a.status in ('active', 'escalated')
             and a.wake_policy->>'kind' = 'resume_native_run' and a.wake_policy->>'runId' = f.run_id::text))` : sql``;
