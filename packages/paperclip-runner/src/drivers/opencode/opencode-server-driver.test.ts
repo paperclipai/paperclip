@@ -3543,7 +3543,8 @@ describe("OpenCodeServerDriver", () => {
     const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-finish-finish-"));
     const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-workspace-"));
     roots.push(root, workspace);
-    const driver = new OpenCodeServerDriver({ model: "openrouter/deepseek/deepseek-v4-flash-0731", runtimeDirectory: root, command: fixture, environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "fixture-key" } });
+    const completionFeedback = vi.fn(async () => "Accepted. Await review.");
+    const driver = new OpenCodeServerDriver({ completionFeedback, model: "openrouter/deepseek/deepseek-v4-flash-0731", runtimeDirectory: root, command: fixture, environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "fixture-key" } });
     const session = await driver.openSession({ runId: "finish-then-finish", normalizedSessionId: "finish-then-finish", workingDirectory: workspace });
     await session.startTurn({ message: { role: "user", text: "finish-after-finish" } });
     const events = await collectTurnEvents(session.events());
@@ -3556,6 +3557,11 @@ describe("OpenCodeServerDriver", () => {
     expect(evidence).toBeDefined();
     const calls = JSON.parse(await readFile(join(root, evidence!), "utf8"));
     expect(calls.first.result.isError).not.toBe(true);
+    expect(completionFeedback).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(calls.first.result.content[0].text)).toMatchObject({
+      accepted: true, feedback: "Accepted. Await review.", nextAction: expect.stringContaining("without further tool calls"),
+    });
+    expect(calls.repeated.result.content).toEqual(calls.first.result.content);
     expect(calls.repeated.result.isError).not.toBe(true);
     for (const rejected of [calls.rejected, calls.rejectedBlock]) {
       expect(rejected).toMatchObject({ result: { isError: true, content: [{ text: expect.stringContaining(PRP_RESULT_ALREADY_ACCEPTED_MESSAGE) }] } });

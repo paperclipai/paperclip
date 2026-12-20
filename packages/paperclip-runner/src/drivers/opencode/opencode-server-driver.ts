@@ -621,6 +621,7 @@ class OpenCodeHarnessSession implements HarnessSession {
   #performanceBoundaryMs = 0;
   #result: PrpStructuredRunResult | null;
   #resultFingerprint: string | null;
+  #acceptedFeedback: string | null = null;
   #resultCallId: string | null;
   #resultTurnId: string | null;
   #semanticResultTextBoundary: number | null = null;
@@ -787,6 +788,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     }
     this.#result = null;
     this.#resultFingerprint = null;
+    this.#acceptedFeedback = null;
     this.#resultCallId = null;
     this.#resultTurnId = null;
     this.#semanticResultTextBoundary = null;
@@ -1473,12 +1475,12 @@ class OpenCodeHarnessSession implements HarnessSession {
           throw new Error(prpSemanticResultConflictMessage(this.#result));
         // Wait for the bound controller before committing or resolving the
         // provider call. A rejection remains repairable in this same turn.
-        const feedback = this.#completionFeedback
+        const feedback = this.#acceptedFeedback ?? (this.#completionFeedback
           ? await this.#completionFeedback(validation.result, {
               tool, callId: call.callId, threadId: this.#providerSessionId, turnId,
               ...(call.signal ? { signal: call.signal } : {}),
             })
-          : "Semantic completion accepted.";
+          : "Semantic completion accepted.");
         if (typeof feedback !== "string" || !feedback.trim())
           throw new Error("Completion feedback omitted its response text");
         if (this.#resultFingerprint && this.#resultFingerprint !== fingerprint)
@@ -1486,6 +1488,7 @@ class OpenCodeHarnessSession implements HarnessSession {
         if (!this.#resultFingerprint) {
           this.#result = structuredClone(validation.result);
           this.#resultFingerprint = fingerprint;
+          this.#acceptedFeedback = feedback;
           this.#resultCallId = call.callId;
           this.#resultTurnId = turnId;
           this.#semanticResultTextBoundary = this.#completedTextParts.length;
@@ -1507,7 +1510,11 @@ class OpenCodeHarnessSession implements HarnessSession {
           },
           { turnId, itemId: call.callId },
         );
-        return { accepted: true, feedback };
+        return {
+          accepted: true,
+          feedback,
+          nextAction: "This turn’s first accepted report is final. Follow the feedback and send your final response without further tool calls.",
+        };
       } catch (error) {
         // A rejected semantic call still completes its tool activity item.
         // Otherwise a later question can appear to have an in-flight tool.
