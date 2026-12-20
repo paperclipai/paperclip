@@ -149,6 +149,7 @@ export class HarnessDriverBackend implements NativeSessionBackend {
               result: snapshot.semanticResult,
               fingerprint: canonicalJson(snapshot.semanticResult),
               turnId: semanticTurnId ?? "recovered",
+              ...(snapshot.semanticReceipt ? { receipt: { ...snapshot.semanticReceipt } } : {}),
             },
           }),
       terminalTurns: snapshot.terminalTurns ?? [],
@@ -935,6 +936,9 @@ class HarnessNativeSession implements NativeSession {
       semanticResult: this.#explicitlyCancelled
         ? null
         : (snapshot.semanticResult?.result ?? null),
+      ...(!this.#explicitlyCancelled && snapshot.semanticResult?.receipt
+        ? { semanticReceipt: { ...snapshot.semanticResult.receipt } }
+        : {}),
       terminal: this.#terminal,
       // Harness snapshots use an explicit null to record a settled turn. Keep
       // the semantic-result fallback solely for legacy snapshots that omitted

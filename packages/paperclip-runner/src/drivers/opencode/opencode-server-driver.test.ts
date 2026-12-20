@@ -2258,7 +2258,9 @@ describe("OpenCodeServerDriver", () => {
       join(tmpdir(), "paperclip-opencode-multi-turn-workspace-"),
     );
     roots.push(root, workspace);
+    const completionFeedback = vi.fn(async () => "Accepted.");
     const driver = new OpenCodeServerDriver({
+      completionFeedback,
       model: "openrouter/deepseek/deepseek-v4-flash-0731",
       runtimeDirectory: root,
       command: fixture,
@@ -2310,6 +2312,7 @@ describe("OpenCodeServerDriver", () => {
       secondTurnEvents.some((event) => event.eventType === "harness.diagnostic"),
     ).toBe(false);
 
+    expect(completionFeedback).toHaveBeenCalledTimes(2);
     await session.close({ reason: "test" });
   });
 
@@ -3568,7 +3571,30 @@ describe("OpenCodeServerDriver", () => {
       expect(rejected.result.content[0].text).toContain("Do not call paperclip_finish or paperclip_block again in this turn");
       expect(rejected.result.content[0].text).toContain("end the turn");
     }
-    await session.close({ reason: "test" });
+    const snapshot = await session.snapshot();
+    await session.close({ reason: "simulate reconnect" });
+
+    // Recreate the interval after acceptance but before the terminal event.
+    const recovery = await driver.recoverSession({
+      ...snapshot, activeTurnId: snapshot.semanticResult!.turnId, terminalTurns: [],
+    });
+    const restored = recovery.session!;
+    try {
+      const config = JSON.parse(await readFile(join(root, "finish-then-finish/config/opencode/opencode.json"), "utf8"));
+      const { url, headers } = config.mcp.paperclip;
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+        body: JSON.stringify({
+          jsonrpc: "2.0", id: 101, method: "tools/call",
+          params: { name: "paperclip_finish", arguments: snapshot.semanticResult!.result },
+        }),
+      });
+      expect(await response.json()).toMatchObject({ result: { content: calls.first.result.content } });
+      expect(completionFeedback).toHaveBeenCalledTimes(1);
+    } finally {
+      await restored.close({ reason: "test" });
+    }
   });
 
   it.each(["monitor", "response_wake"] as const)("resolves an omitted %s through the real OpenCode MCP boundary only from current server state", async kind => {
