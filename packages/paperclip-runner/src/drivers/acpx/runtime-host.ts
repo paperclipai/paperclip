@@ -635,6 +635,10 @@ export class AcpxRuntimeHost {
         // only read the state-directory path; start opening the verified command
         // closure in parallel with credential staging, configuration, and mkdir.
         prefetchedCommand = startPrefetchedCommand();
+      } else if (options.agent === "grok") {
+        // Grok's verified command closure does not depend on staged credentials,
+        // owned configuration, or skill materialization; overlap it with them.
+        prefetchedCommand = startPrefetchedCommand();
       }
       if (options.agent === "codex" && !preconfigured) {
         credential = await acquireAbortableAdmissionResource({
@@ -717,10 +721,10 @@ export class AcpxRuntimeHost {
         if (swarmRoute) {
           launchEnvironment = Object.freeze(antigravitySwarmLaunchEnvironment(launchEnvironment, { agentHomeDirectory: sandbox.agentHomeDirectory }));
         }
-      } else if (options.agent !== "pi") {
+      } else if (options.agent !== "pi" && prefetchedCommand === null) {
         // Non-Pi agents have already passed environment and lifetime admission
         // above; overlap verified command open with post-credential setup
-        // (Copilot instruction refresh, Claude/Grok/Kimi skill materialization,
+        // (Copilot instruction refresh, Claude/Kimi skill materialization,
         // and tool bridge startup).
         prefetchedCommand = startPrefetchedCommand();
       }
