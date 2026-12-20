@@ -493,7 +493,8 @@ export function decideScheduledRetryGate(
     };
   }
 
-  if (facts.dependenciesBlocked && facts.pendingInteraction !== "verified") {
+  if (facts.dependenciesBlocked && (facts.pendingInteraction !== "verified" ||
+    (facts.retryReasonKind === "native_safe_replacement" && !canContinueBlockedReplacement(facts)))) {
     return {
       allowed: false,
       reason: "Scheduled retry suppressed because issue dependencies are still blocked",

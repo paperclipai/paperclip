@@ -290,6 +290,9 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
     it("preserves an interrupted preparation retry while the blocked task still needs its recipient", async () => {
       const f = await addressedQuestion();
       await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, f.issueId));
+      const blockerId = randomUUID();
+      await seedIssue({ companyId: f.companyId, issueId: blockerId, status: "todo" });
+      await db.insert(issueRelations).values({ companyId: f.companyId, issueId: blockerId, relatedIssueId: f.issueId, type: "blocks" });
       const retryReason = "interrupted_preparation";
       const runId = await seedRun({ companyId: f.companyId, agentId: f.recipient, status: "scheduled_retry",
         scheduledRetryReason: retryReason, contextSnapshot: { ...f.contextSnapshot, retryReason } });

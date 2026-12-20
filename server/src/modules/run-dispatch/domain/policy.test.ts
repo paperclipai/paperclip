@@ -299,6 +299,8 @@ describe("addressed pending interactions", () => {
     expect(decideQueuedRunStaleness(queued, NOW)).toEqual({ stale: false });
     expect(decideScheduledRetryGate({ ...retry, retryReason: "native_safe_replacement" }, NOW))
       .toMatchObject({ errorCode: "issue_blocked" });
+    expect(decideScheduledRetryGate({ ...retry, issueStatus: "in_review", retryReason: "native_safe_replacement" }, NOW))
+      .toMatchObject({ errorCode: "issue_dependencies_blocked" });
     expect(decideQueuedRunStaleness({ ...queued, retryReason: "native_safe_replacement" }, NOW))
       .toMatchObject({ errorCode: "issue_dependencies_blocked" });
     expect(decideScheduledRetryGate({ ...retry, issueCheckoutRunId: "owner-run" }, NOW))
