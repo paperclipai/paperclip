@@ -18,7 +18,8 @@ import { describeError } from "@/api/errors";
 import { responsibilitiesApi } from "@/api/responsibilities";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { PageSkeleton } from "@/components/PageSkeleton";
-import { QueryView } from "@/components/QueryView";
+import { QueryView, isQueryViewSettled, useQueryView } from "@/components/QueryView";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { MetricGlance } from "@/components/responsibilities/MetricGlance";
 import { ResponsibilityHealthBadge } from "@/components/responsibilities/ResponsibilityHealthBadge";
 import { IssueStatusBadge } from "@/components/StatusBadge";
@@ -96,6 +97,8 @@ export function ResponsibilityCoordinationView({
     queryFn: () => coordinationApi.getResponsibilityOverview(responsibilityId),
     enabled: Boolean(responsibilityId && companyId),
   });
+  const overviewView = useQueryView(overviewQuery);
+  usePageContentReady(!responsibilityId || !companyId || isQueryViewSettled(overviewView.kind));
 
   const agentsQuery = useQuery({
     queryKey: queryKeys.agents.list(companyId),

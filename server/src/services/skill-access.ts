@@ -95,6 +95,11 @@ export function invalidateSkillRequestCache(db: object, companyId: string): void
   }
 }
 
+/** The project bindings that grant access to a company's project-scoped skill source. */
+function sourceBindingRule(companyId: string) {
+  return and(eq(projectSkillSources.companyId, companyId), isNotNull(projectSkillSources.sourceId))!;
+}
+
 export function skillAccessService(db: Db, actor = currentSkillActor()) {
   function canReadCompany(companyId: string) {
     return actor?.type !== 'none' && !(actor?.type === 'agent' && actor.companyId !== companyId)
@@ -103,7 +108,7 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
   }
   async function projectIds(companyId: string, sourceId?: string) {
     const bindings = await db.select({ sourceId: projectSkillSources.sourceId, projectId: projectSkillSources.projectId })
-      .from(projectSkillSources).where(and(eq(projectSkillSources.companyId, companyId), isNotNull(projectSkillSources.sourceId),
+      .from(projectSkillSources).where(and(sourceBindingRule(companyId),
         ...(sourceId ? [eq(projectSkillSources.sourceId, sourceId)] : [])));
     if (!actor) return bindings;
     const access = authorizationService(db);
@@ -115,13 +120,25 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
   async function loadVisibleSourceIds(companyId: string) {
     if (!canReadCompany(companyId)) return [];
     if (!actor) return null;
-    const sources = await db.select({ id: companySkillSources.id, scope: companySkillSources.accessScope })
-      .from(companySkillSources).where(eq(companySkillSources.companyId, companyId));
-    if (!sources.some(source => source.scope !== 'company')) {
-      return sources.map(source => source.id);
+    // One read returns every source with the projects bound to it, so a library
+    // with project-scoped sources needs no separate binding query.
+    const sources = await db.select({
+      id: companySkillSources.id,
+      scope: companySkillSources.accessScope,
+      // The outer column is qualified explicitly: a single-table select renders it unqualified.
+      projectIds: sql<string[] | null>`case when ${companySkillSources.accessScope} = 'company' then null else (
+        select json_agg(distinct ${projectSkillSources.projectId}) from ${projectSkillSources}
+        where ${sourceBindingRule(companyId)} and ${projectSkillSources.sourceId} = "company_skill_sources"."id") end`,
+    }).from(companySkillSources).where(eq(companySkillSources.companyId, companyId));
+    const boundProjectIds = [...new Set(sources.flatMap(source => source.scope === 'company' ? [] : source.projectIds ?? []))];
+    if (!boundProjectIds.length) {
+      return sources.filter(source => source.scope === 'company').map(source => source.id);
     }
-    const permitted = new Set((await projectIds(companyId)).map(binding => binding.sourceId));
-    return sources.filter(source => source.scope === 'company' || permitted.has(source.id)).map(source => source.id);
+    const decisions = await authorizationService(db).decideReads(actor,
+      boundProjectIds.map(projectId => ({ type: 'project', companyId, projectId })));
+    const readable = new Set(boundProjectIds.filter((_, index) => decisions[index]?.allowed));
+    return sources.filter(source => source.scope === 'company'
+      || (source.projectIds ?? []).some(projectId => readable.has(projectId))).map(source => source.id);
   }
   async function visibleSourceIds(companyId: string) {
     const store = contexts.getStore();

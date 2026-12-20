@@ -78,6 +78,8 @@ export interface PersistedNativeSession {
   /** At-most-once marker for resultless disposition repair or restart continuation. */
   dispositionOnlyRecoveryConsumed?: boolean;
   dispositionOnlyRecoveryTurnId?: string | null;
+  dispositionRecoveryTurnId?: string | null;
+  dispositionRecoveryRunId?: string | null;
   pendingRuntimeRequests?: HarnessRuntimeRequest[];
   goal?: HarnessThreadGoal | null;
   lineage?: HarnessThreadLineageEntry[];
@@ -387,5 +389,23 @@ export class NativeProviderTerminalFailure extends Error {
     super(message);
     this.name = "NativeProviderTerminalFailure";
     if (providerFailure) Object.defineProperty(this, "providerFailure", { value: providerFailure, enumerable: false });
+  }
+}
+
+export class NativeFinalizationMissingError extends Error {
+  readonly code = "native_finalization_missing";
+  readonly terminalEventType: string;
+  readonly dispositionRecoveryAttempted: boolean;
+  constructor(
+    input: {
+      terminalEventType: string;
+      dispositionRecoveryAttempted: boolean;
+    },
+    message = "native_finalization_missing: session returned no semantic result",
+  ) {
+    super(message);
+    this.name = "NativeFinalizationMissingError";
+    this.terminalEventType = input.terminalEventType;
+    this.dispositionRecoveryAttempted = input.dispositionRecoveryAttempted;
   }
 }

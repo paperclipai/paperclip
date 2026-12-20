@@ -553,8 +553,15 @@ describe("task project-access interruption", () => {
   });
 
   it("does not reinterpret unrelated failures or an old assignee's denial", () => {
-    for (const otherRun of [{ ...run, errorCode: "setup_failed", error: "Disk full", resultJson: null },
-      { ...run, agentId: "previous-agent" }]) {
+    for (const otherRun of [
+      { ...run, errorCode: "setup_failed", error: "Disk full", resultJson: null },
+      { ...run, agentId: "previous-agent" },
+      {
+        ...run,
+        error: "Project is private and the actor is not an access member.",
+        resultJson: { projectAccessDenied: { projectId: issue.projectId, reason: "private_project" } },
+      },
+    ]) {
       expect(projectTaskInterruption(issue, { run: otherRun, agent, paused: false, approval: false }))
         .not.toHaveProperty("projectAccess");
     }

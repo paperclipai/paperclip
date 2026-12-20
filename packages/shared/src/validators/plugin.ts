@@ -439,7 +439,15 @@ export const pluginUiSlotDeclarationSchema = z.object({
     message: "routePath must be a lowercase single-segment slug (letters, numbers, hyphens)",
   }).optional(),
   order: z.number().int().optional(),
+  mountScope: z.enum(["shell", "session"]).optional(),
 }).superRefine((value, ctx) => {
+  if (value.mountScope && value.type !== "appShellOverlay") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "mountScope is only supported for appShellOverlay slots",
+      path: ["mountScope"],
+    });
+  }
   if (value.agentEnvironmentDriver && (value.type !== "detailTab" || value.entityTypes?.length !== 1 || value.entityTypes[0] !== "agent")) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: "agentEnvironmentDriver requires an agent-only detailTab", path: ["agentEnvironmentDriver"] });
   }

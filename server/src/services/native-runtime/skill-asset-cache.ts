@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import type { NativeRuntimeAssetReference } from "../../vendor/paperclip-runner/index.js";
-import type { FileManifestEntry } from "../file-manifest-cache.js";
+import { hasVerifiedFileManifestDigest, type FileManifestEntry } from "../file-manifest-cache.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 
 // A server-only receipt accompanies the directory through this preparation.
@@ -162,6 +162,19 @@ export async function verifyAndCaptureTreeSnapshot(
       if (!expected) return false;
       seenFiles.add(nextRelative);
       const target = path.join(root, nextRelative);
+      const fastStat = await withStatSlot(() => fs.lstat(target, { bigint: true }).catch(() => null));
+      if (
+        fastStat
+        && fastStat.isFile()
+        && !fastStat.isSymbolicLink()
+        && fastStat.size === BigInt(expected.size)
+        && Boolean(fastStat.mode & 0o111n) === expected.executable
+        && (expected.mode === undefined || Number(fastStat.mode & 0o555n) === expected.mode)
+        && hasVerifiedFileManifestDigest(target, fastStat, expected.sha256)
+      ) {
+        files.push({ path: nextRelative, signature: fileStatSignature(fastStat) });
+        return true;
+      }
       return withReadSlot(async () => {
         const handle = await fs.open(target, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW).catch(() => null);
         if (!handle) return false;
@@ -177,8 +190,12 @@ export async function verifyAndCaptureTreeSnapshot(
             return false;
           }
           const hash = createHash("sha256");
-          for await (const chunk of handle.createReadStream({ autoClose: false })) {
-            hash.update(chunk);
+          if (before.size <= 1024n * 1024n) {
+            hash.update(await handle.readFile());
+          } else {
+            for await (const chunk of handle.createReadStream({ autoClose: false })) {
+              hash.update(chunk);
+            }
           }
           if (hash.digest("hex") !== expected.sha256) return false;
           const after = await handle.stat({ bigint: true });

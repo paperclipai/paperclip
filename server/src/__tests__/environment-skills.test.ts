@@ -229,20 +229,17 @@ describeDatabase("environment managed skills", () => {
     expect(restored!.skills.map(skill => skill.key)).toEqual([original.key]);
     expect(restored!.shadowedSkills).toBeUndefined();
   });
-  it("checks the bundled skills once for every skill that it installs", async () => {
+  it("installs plugin skills without discovering bundled skills", async () => {
     const skills = ["second", "third"].map(skillKey => ({ skillKey, displayName: skillKey }));
     await db.update(plugins).set({ manifestJson: { ...manifest, skills: [...manifest.skills!, ...skills],
       environmentDrivers: manifest.environmentDrivers!.map(driver => ({ ...driver, skillKeys: ["computer-use", "second", "third"] })) } }).where(eq(plugins.id, pluginId));
     const readFile = vi.spyOn(fs, "readFile");
     const bundledChecks = () => readFile.mock.calls.filter(([file]) => String(file).endsWith(path.join("skills", "first-task", "SKILL.md"))).length;
     try {
-      await companySkillService(db).refreshInventory(companyId);
-      const readsPerCheck = bundledChecks();
-      expect(readsPerCheck).toBeGreaterThan(0);
       expect((await environmentSkillConfig(db, companyId, environment, {})).skillKeys).toHaveLength(3);
-      expect(bundledChecks()).toBe(readsPerCheck);
+      expect(bundledChecks()).toBe(0);
       await environmentSkillConfig(db, companyId, environment, {});
-      expect(bundledChecks()).toBe(readsPerCheck);
+      expect(bundledChecks()).toBe(0);
     } finally { readFile.mockRestore(); }
   });
   it("imports the skills in the background when a setup draft is created", async () => {

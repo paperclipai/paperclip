@@ -716,16 +716,16 @@ databaseSuite("environment task lease authority", () => {
     // Negative cases on lease2: foreign origin, missing/mismatched runnerTaskIdentity, retiring/stopped/broken chain.
     await expect(assertAttachedPortableTask(db, {
       companyId, leaseId: lease2.id, taskId, runId: run2Id, identity: { ...run2Identity, environmentLeaseId: randomUUID() },
-    })).rejects.toThrow("native_portable_task_ownership_unverified");
+    })).rejects.toThrow("native_portable_task_ownership_unverified (reason: attached_identity_mismatch)");
     await expect(assertAttachedPortableTask(db, {
       companyId, leaseId: lease2.id, taskId, runId: run2Id, identity: { ...run2Identity, turnId: "wrong-turn" },
-    })).rejects.toThrow("native_portable_task_ownership_unverified");
+    })).rejects.toThrow("native_portable_task_ownership_unverified (reason: attached_identity_mismatch)");
     await db.update(environmentLeases).set({
       metadata: { ...lease2.metadata, runnerTaskRetiring: true },
     }).where(eq(environmentLeases.id, lease2.id));
     await expect(assertAttachedPortableTask(db, {
       companyId, leaseId: lease2.id, taskId, runId: run2Id, identity: run2Identity,
-    })).rejects.toThrow("native_portable_task_ownership_unverified");
+    })).rejects.toThrow("native_portable_task_ownership_unverified (reason: target_retiring)");
 
     // Multi-hop reusable replacement: lease1 -> lease2 -> lease3 still verifies origin lease1.
     await db.update(environmentLeases).set({
@@ -757,7 +757,7 @@ databaseSuite("environment task lease authority", () => {
     }).where(eq(environmentLeases.id, lease1.id));
     await expect(assertAttachedPortableTask(db, {
       companyId, leaseId: lease3.id, taskId, runId: run3Id, identity: run3Identity,
-    })).rejects.toThrow("native_portable_task_ownership_unverified");
+    })).rejects.toThrow("native_portable_task_ownership_unverified (reason: reusable_chain_unverified)");
   });
 
   it("verifies reattached plugin task ownership across a portable handoff followed by reusable lease replacement", async () => {
@@ -838,7 +838,7 @@ databaseSuite("environment task lease authority", () => {
     })).resolves.toBeUndefined();
     await expect(assertAttachedPortableTask(db, {
       companyId, leaseId: lease2.id, taskId: "task-1", runId: run2Id, identity: { ...run2Identity, runnerInstanceId: "foreign-runner" },
-    })).rejects.toThrow("native_portable_task_ownership_unverified");
+    })).rejects.toThrow("native_portable_task_ownership_unverified (reason: attached_identity_mismatch)");
   });
 
   it("resets reusable lease lineage on in-place task replacement so later reuses verify on restart", async () => {

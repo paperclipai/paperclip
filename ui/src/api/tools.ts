@@ -77,6 +77,7 @@ import type {
   ToolAppMetadataPreflightResult,
 } from "@paperclipai/shared";
 import { api, detachInflightGet, type RequestOptions } from "./client";
+import { providerToolIconsApi } from "./provider-tool-icons";
 
 /**
  * Tools & Access API client (Phase 6, PAP-10389).
@@ -507,7 +508,7 @@ export const toolsApi = {
   refreshCatalog: (connectionId: string) =>
     api.post<ToolCatalogRefreshResult>(`/tool-connections/${connectionId}/catalog/refresh`, {}),
   listProviderToolIcons: (companyId: string) =>
-    api.get<ProviderToolIconsResponse>(`/companies/${companyId}/tool-icons`),
+    providerToolIconsApi.list(companyId),
   listCatalog: (connectionId: string, options?: RequestOptions) =>
     options
       ? api.get<ToolCatalogResponse>(`/tool-connections/${connectionId}/catalog`, options)

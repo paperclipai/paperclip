@@ -29,6 +29,7 @@ import {
   type ReactNode,
   type ComponentType,
 } from "react";
+import { ensurePluginBridge } from "./bridge-loader";
 import * as ReactModule from "react";
 import { useQuery } from "@tanstack/react-query";
 import type {
@@ -105,6 +106,7 @@ type SlotFilters = {
   chatEmbed?: boolean;
   entityType?: PluginUiSlotEntityType | null;
   companyId?: string | null;
+  pluginRef?: string | null;
   enabled?: boolean;
 };
 
@@ -113,6 +115,8 @@ type UsePluginSlotsResult = {
   slots: ResolvedPluginSlot[];
   /** True while nothing has loaded yet, including while reconnecting after an outage. */
   isLoading: boolean;
+  isDiscoveryLoading: boolean;
+  isSlotLoading: (pluginIdOrKey?: string | null) => boolean;
   /**
    * Readable copy for a non-transient failure (`describeError`), or null. A
    * transient failure never sets this: outlets collapse or render the last
@@ -420,6 +424,7 @@ function rewriteBareSpecifiers(source: string): string {
  * @returns The module's exports
  */
 async function importPluginModule(url: string, pluginKey: string): Promise<Record<string, unknown>> {
+  await ensurePluginBridge();
   // Check if the bridge registry is available. If not, fall back to direct
   // import (which will fail on bare specifiers but won't crash the loader).
   if (!globalThis.__paperclipPluginBridge__) {
@@ -667,9 +672,17 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
   const slotTypesKey = useMemo(() => [...filters.slotTypes].sort().join("|"), [filters.slotTypes]);
 
   const slots = useMemo(() => {
+    if (!queryEnabled) return [];
     const allowedTypes = new Set(slotTypesKey.split("|").filter(Boolean) as PluginUiSlotType[]);
     const rows: ResolvedPluginSlot[] = [];
     for (const contribution of data ?? []) {
+      if (
+        filters.pluginRef
+        && contribution.pluginId !== filters.pluginRef
+        && contribution.pluginKey !== filters.pluginRef
+      ) {
+        continue;
+      }
       for (const slot of contribution.slots) {
         if (!allowedTypes.has(slot.type)) continue;
         if (filters.taskSidePanel && !slot.taskSidePanel) continue;
@@ -696,13 +709,14 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
       return a.displayName.localeCompare(b.displayName);
     });
     return rows;
-  }, [data, filters.chatEmbed, filters.entityType, filters.taskSidePanel, slotTypesKey]);
+  }, [data, filters.chatEmbed, filters.entityType, filters.pluginRef, filters.taskSidePanel, queryEnabled, slotTypesKey]);
 
   // A replacement surface must not disappear while an unrelated plugin loads.
   const contributions = useMemo(() => {
+    if (!queryEnabled) return undefined;
     const pluginIds = new Set(slots.map(slot => slot.pluginId));
     return data?.filter(contribution => pluginIds.has(contribution.pluginId));
-  }, [data, slots]);
+  }, [data, queryEnabled, slots]);
   usePluginModuleLoader(contributions);
   const modulesLoaded = contributions ? aggregateLoadState(contributions) === "loaded" : true;
   // Plugin chrome never shows red for a transient failure, even one that
@@ -710,11 +724,26 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
   // loaded the outlets stay collapsed, and the next mount or focus refetches.
   const transientFailure = viewKind === "error" && isTransientError(error);
   const reportedError = viewKind === "error" && !transientFailure ? error : null;
-  const isLoading = queryEnabled && (isQueryLoading || viewKind === "reconnecting" || transientFailure || !modulesLoaded);
+  const isDiscoveryLoading = queryEnabled && (isQueryLoading || viewKind === "reconnecting" || transientFailure);
+  const isLoading = isDiscoveryLoading || (queryEnabled && !modulesLoaded);
+  const isSlotLoading = useCallback(
+    (pluginIdOrKey?: string | null) => {
+      if (isDiscoveryLoading) return true;
+      if (!pluginIdOrKey || !contributions) return false;
+      const matching = contributions.filter(
+        (contribution) =>
+          contribution.pluginId === pluginIdOrKey || contribution.pluginKey === pluginIdOrKey,
+      );
+      return matching.length > 0 && aggregateLoadState(matching) !== "loaded";
+    },
+    [contributions, isDiscoveryLoading],
+  );
 
   return {
     slots,
     isLoading,
+    isDiscoveryLoading,
+    isSlotLoading,
     errorMessage: reportedError ? describeError(reportedError).body : null,
     error: reportedError,
     retry,

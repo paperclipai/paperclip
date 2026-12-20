@@ -1,3 +1,4 @@
+import { textAsUuid } from "../../database-id-filter.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { notifyIssueReviewState } from "../issue-review-state-notifications.js";
@@ -986,7 +987,9 @@ export function createHeartbeatScheduling(
           or exists (select 1 from ${nativeRunFinalizations} monitor_finalization
             where monitor_finalization.company_id = monitor_run.company_id
               and monitor_finalization.run_id = monitor_run.id
-              and monitor_finalization.phase not in ('committed', 'terminal_failure'))))`;
+              and monitor_finalization.phase not in ('committed', 'terminal_failure')
+              and not (monitor_finalization.result_id is null
+                and coalesce(monitor_finalization.failure_detail->>'replacementDenied', '') <> ''))))`;
   }
 
   async function triggerIssueMonitor(
@@ -1208,7 +1211,7 @@ export function createHeartbeatScheduling(
       .innerJoin(
         issues,
         and(
-          sql`${issues.id}::text = ${agentTaskSessions.taskKey}`,
+          eq(issues.id, textAsUuid(agentTaskSessions.taskKey)),
           eq(issues.companyId, agentTaskSessions.companyId),
           eq(issues.assigneeAgentId, agentTaskSessions.agentId),
         ),
@@ -1263,7 +1266,7 @@ export function createHeartbeatScheduling(
       .innerJoin(
         issues,
         and(
-          sql`${issues.id}::text = ${agentTaskSessions.taskKey}`,
+          eq(issues.id, textAsUuid(agentTaskSessions.taskKey)),
           eq(issues.companyId, agentTaskSessions.companyId),
           eq(issues.assigneeAgentId, agentTaskSessions.agentId),
         ),

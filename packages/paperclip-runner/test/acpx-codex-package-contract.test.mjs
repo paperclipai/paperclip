@@ -191,6 +191,7 @@ test("the Claude patch forwards async subagent state and progress regardless of 
     claudePatch.indexOf('case "task_started":'),
   );
   assert.match(progressBlock, /subagentProgress:/);
+  assert.match(progressBlock, /message\.summary\s*\|\|\s*message\.description\s*\|\|\s*message\.last_tool_name/);
   assert.doesNotMatch(progressBlock, /PAPERCLIP_ACPX_ISOLATED_CONTEXT/);
 });
 

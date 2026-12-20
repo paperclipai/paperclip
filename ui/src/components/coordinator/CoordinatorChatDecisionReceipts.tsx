@@ -16,9 +16,10 @@ export function useCoordinatorChatDecisionReceipts(issueId: string | null, conve
   const queryClient = useQueryClient();
   const canonicalIssueId = resolveCanonicalIssueId(queryClient, issueId);
   const { enabled, userId } = useCoordinatorWorkspaceEnabled();
+  const active = enabled && !!canonicalIssueId && !!userId && conversationMode === true;
   const query = useInfiniteQuery({
     queryKey: ["issues", "decision-receipts", canonicalIssueId, userId],
-    enabled: enabled && !!canonicalIssueId && !!userId && conversationMode === true,
+    enabled: active,
     staleTime: COORDINATOR_CHAT_PROJECTION_STALE_TIME_MS,
     refetchOnWindowFocus: false,
     initialPageParam: null as string | null,
@@ -36,7 +37,7 @@ export function useCoordinatorChatDecisionReceipts(issueId: string | null, conve
     // Overlapping pages after a live invalidation represent the same event.
     return [...new Map((query.data?.pages ?? []).flatMap(page => page.items).map(item => [item.id, item])).values()];
   }, [enabled, conversationMode, query.data, accessUnavailable]);
-  return { ...query, receipts, enabled: enabled && conversationMode === true };
+  return { ...query, receipts, enabled: active };
 }
 
 export function CoordinatorChatDecisionReceipt({ receipt }: { receipt: DecisionHistoryItem }) {

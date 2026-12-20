@@ -799,6 +799,27 @@ export function isWorkspaceValidationFailure(
   );
 }
 
+/**
+ * Resolve the persisted run error code for a `WorkspaceValidationFailure`.
+ * Deterministic ownership or plugin capability rejections carry their own
+ * non-retryable codes instead of generic `workspace_validation_failed`.
+ */
+export function resolveWorkspaceValidationErrorCode(
+  failure: WorkspaceValidationFailureLike,
+): string {
+  const reason = readNonEmptyString(failure.resultJson.reason);
+  if (reason === "plugin_workspace_owner_mismatch") {
+    return "plugin_workspace_owner_mismatch";
+  }
+  if (
+    reason === "plugin_workspace_strategy_unsupported" ||
+    reason === "plugin_workspace_services_unsupported"
+  ) {
+    return "configuration_incomplete";
+  }
+  return failure.code;
+}
+
 export function isWorkspaceValidationFailedRun(
   run: Pick<typeof heartbeatRuns.$inferSelect, "errorCode"> | null | undefined,
 ) {
@@ -2388,12 +2409,14 @@ export async function provisionExecutionWorkspaceForFreshnessDecision<
 
   let restored: T | null = null;
   let reuseFailure: string | null = null;
+  let reuseCause: unknown;
   try {
     restored = (await input.restoreExistingWorkspace?.()) ?? null;
   } catch (error) {
     if (isWorkspaceValidationFailure(error)) {
       throw error;
     }
+    reuseCause = error;
     reuseFailure = formatInheritedExecutionWorkspaceReuseFailure({
       reason: "inherited_workspace_reuse_failed",
       issueRef: input.issueRef,
@@ -2416,7 +2439,9 @@ export async function provisionExecutionWorkspaceForFreshnessDecision<
       });
   }
 
-  if (reuseFailure) throw new Error(reuseFailure);
+  if (reuseFailure) {
+    throw new Error(reuseFailure, reuseCause !== undefined ? { cause: reuseCause } : undefined);
+  }
   if (!restored) {
     throw new Error(
       "Expected restored execution workspace after reuse fallback handling",

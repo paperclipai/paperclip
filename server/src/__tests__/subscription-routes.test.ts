@@ -183,4 +183,34 @@ describe("subscription reporting authorization", () => {
     expect(pr3.body).toEqual([{ provider: "openai", costCents: 43 }]);
     expect(mocks.byProvider).toHaveBeenCalledTimes(2);
   });
+
+  it("coalesces identical concurrent in-flight GET /costs/subscriptions bursts without caching completed responses", async () => {
+    let releaseReport!: (report: unknown) => void;
+    mocks.report.mockImplementationOnce(
+      () => new Promise((resolve) => { releaseReport = resolve; }),
+    );
+
+    const server = app();
+    const path = `/api/companies/${companyId}/costs/subscriptions?from=2026-10-01&to=2026-10-08`;
+    const r1 = request(server).get(path).then((r) => r);
+    const r2 = request(server).get(path).then((r) => r);
+
+    await vi.waitFor(() => {
+      expect(mocks.report).toHaveBeenCalledTimes(1);
+    });
+    releaseReport({ accounts: [{ id: "sub-1" }] });
+
+    const [res1, res2] = await Promise.all([r1, r2]);
+    expect(res1.status).toBe(200);
+    expect(res2.status).toBe(200);
+    expect(res1.body).toEqual({ accounts: [{ id: "sub-1" }] });
+    expect(res2.body).toEqual({ accounts: [{ id: "sub-1" }] });
+    expect(mocks.report).toHaveBeenCalledTimes(1);
+
+    mocks.report.mockResolvedValueOnce({ accounts: [{ id: "sub-2" }] });
+    const res3 = await request(server).get(path);
+    expect(res3.status).toBe(200);
+    expect(res3.body).toEqual({ accounts: [{ id: "sub-2" }] });
+    expect(mocks.report).toHaveBeenCalledTimes(2);
+  });
 });

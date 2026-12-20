@@ -1,7 +1,14 @@
+import { mkdtemp, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 import { readPaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
-import { annotateConnectorSkills, applyConnectorSkills, resolveConnectorAssignments, type ConnectorAssignment } from "./connector-runtime.js";
+import { canonicalNativeRuntimeContextDigest, parseNativeRuntimeContext } from "../vendor/paperclip-runner/index.js";
+import { deliveredConnectionInstructions } from "./connection-instructions.js";
+import { nativeRuntimeContextFixture } from "./native-runtime/runtime-context.test-fixture.js";
+import { removeRuntimeAssetTree } from "./native-runtime/runtime-asset-retention.js";
+import { annotateConnectorSkills, applyConnectorSkills, resolveConnectorAssignments, withConnectorResources, type ConnectorAssignment } from "./connector-runtime.js";
 
 const resolvers = vi.hoisted(() => ({
   browser: vi.fn(), speko: vi.fn(), slack: vi.fn(), inboxes: vi.fn(),
@@ -80,7 +87,7 @@ describe("connector assignment preparation", () => {
   });
 });
 
-describe("applyConnectorSkills read-only mode", () => {
+describe("connector skill delivery", () => {
   const slackAssignment: ConnectorAssignment = {
     key: "slack",
     label: "Slack",
@@ -146,17 +153,47 @@ describe("applyConnectorSkills read-only mode", () => {
     });
   });
 
-  it("still materializes connector skill files to disk by default", async () => {
-    mockMaterializeAsset.mockResolvedValueOnce({ rootPath: "/tmp/materialized-slack" });
-    const runtime = await applyConnectorSkills({}, [], [slackAssignment]);
-    expect(mockMaterializeAsset).toHaveBeenCalledOnce();
-    expect(JSON.parse(JSON.stringify(runtime.paperclipRuntimeSkills))).toEqual([
-      {
-        key: "paperclipai/paperclip/slack",
-        runtimeName: "slack",
-        source: "/tmp/materialized-slack",
-        sourceStatus: "available",
-      },
-    ]);
+  it("shares static files across simultaneous assignments and keeps session identity scoped to each run", async () => {
+    const home = await mkdtemp(join(tmpdir(), "connector-delivery-"));
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    try {
+      const runtime = await vi.importActual<typeof import("./native-runtime/runtime-context.js")>("./native-runtime/runtime-context.js");
+      mockMaterializeAsset.mockImplementation(runtime.materializeAsset);
+      const prepare = async (assignment: ConnectorAssignment) => {
+        const config = await applyConnectorSkills({}, [], [assignment]);
+        const skills = await runtime.materializeSelectedSkills(config, config.paperclipRuntimeSkills, true);
+        const guidance = { text: "## Connection instructions\n\nExisting app guidance.", digest: "prior" };
+        const connectionInstructions = withConnectorResources(guidance, [assignment])!;
+        const snapshot = { ...nativeRuntimeContextFixture(), skills, connectionInstructions };
+        const context = parseNativeRuntimeContext({ ...snapshot, aggregateDigest: canonicalNativeRuntimeContextDigest(snapshot) });
+        return { config, context, text: connectionInstructions.text, bundle: skills[0]!.bundle };
+      };
+      const other = { ...slackAssignment, resources: [{ id: "conn-2", label: "other", connectionId: "conn-2" }] };
+      const [first, second] = await Promise.all([prepare(slackAssignment), prepare(other)]);
+      expect(first.bundle).toEqual(second.bundle);
+      expect(first.config.paperclipConnectorSkillDigest).not.toBe(second.config.paperclipConnectorSkillDigest);
+      expect(first.context.aggregateDigest).not.toBe(second.context.aggregateDigest);
+      expect(first.text).toContain("conn-1");
+      expect(first.text).not.toContain("conn-2");
+      expect(second.text).not.toContain("conn-1");
+      expect(deliveredConnectionInstructions(first.text, "Existing app guidance.")).toBe(true);
+      expect(withConnectorResources(null, [])).toBeNull();
+      const markdown = await readFile(join(first.bundle.rootPath, "SKILL.md"), "utf8");
+      expect(markdown).not.toContain("conn-1");
+      expect(markdown).not.toContain("conn-2");
+      expect(JSON.parse(await readFile(join(first.bundle.rootPath, "TOOLS.json"), "utf8"))).toEqual(slackAssignment.tools);
+
+      await removeRuntimeAssetTree(first.bundle.rootPath);
+      const repaired = await prepare(slackAssignment);
+      expect(repaired.context).toEqual(first.context);
+      expect(repaired.config.paperclipConnectorSkillDigest).toBe(first.config.paperclipConnectorSkillDigest);
+      expect(await readFile(join(repaired.bundle.rootPath, "SKILL.md"), "utf8")).toBe(markdown);
+      const changed = await prepare({ ...slackAssignment, tools: [] });
+      expect(changed.bundle.digest).not.toBe(first.bundle.digest);
+      expect(changed.config.paperclipConnectorSkillDigest).not.toBe(first.config.paperclipConnectorSkillDigest);
+    } finally {
+      vi.unstubAllEnvs();
+      await removeRuntimeAssetTree(home);
+    }
   });
 });

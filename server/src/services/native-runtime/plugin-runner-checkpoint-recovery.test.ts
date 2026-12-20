@@ -38,6 +38,32 @@ describe("plugin Runner suspension checkpoint recovery", () => {
     expect(inspectPluginRunnerCheckpointSettlement(control, identity, runnerState)).toBe("not_settled");
   });
 
+  it.each([
+    ["top-level execution_indeterminate", { code: "execution_indeterminate" }],
+    ["nested execution_indeterminate", { result: { code: "execution_indeterminate" } }],
+  ] as const)("recovers a failed runner.suspend with %s when the Runner proves completion", (_label, result) => {
+    const { control, runnerState, suspend, receipt } = fixture();
+    suspend.status = "failed";
+    (suspend as Record<string, unknown>).result = result;
+    expect(pendingPluginRunnerSuspend(control, identity)).toBe(suspend);
+    expect(inspectPluginRunnerCheckpointSettlement(control, identity, runnerState)).toBe("settled");
+
+    receipt.status = "failed";
+    expect(inspectPluginRunnerCheckpointSettlement(control, identity, runnerState)).toBe("not_settled");
+  });
+
+  it.each([
+    ["failed with non-indeterminate code", "failed", { code: "runner_busy" }],
+    ["failed without result", "failed", null],
+    ["rejected", "rejected", { code: "execution_indeterminate" }],
+  ] as const)("refuses a runner.suspend that is %s before reading a checkpoint", (_label, status, result) => {
+    const { control, runnerState, suspend } = fixture();
+    suspend.status = status;
+    (suspend as Record<string, unknown>).result = result;
+    expect(pendingPluginRunnerSuspend(control, identity)).toBeNull();
+    expect(inspectPluginRunnerCheckpointSettlement(control, identity, runnerState)).toBe("not_settled");
+  });
+
   it.each(Object.keys(identity))("refuses another %s in the retained Runner", field => {
     const { control, runnerState } = fixture();
     runnerState[field] = "different";

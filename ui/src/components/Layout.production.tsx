@@ -1,11 +1,12 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { useDesignSandbox } from "@/context/DesignSandboxContext";
-import { DesignSandboxSidebar } from "./DesignSandboxSidebar";
 import { BoardDialogs } from "./BoardDialogs";
 import { CloudTrialGate } from "./CloudTrialGate";
 import { ChatSetupSidebarProvider } from "@/context/ChatSetupSidebarContext";
 import { PluginAppShellOverlays } from "./PluginAppShellOverlays";
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -27,11 +28,9 @@ import { CompanySettingsSidebar } from "./CompanySettingsSidebar.production";
 import { CompanySettingsNav } from "./access/CompanySettingsNav";
 import { AppsSidebar } from "./AppsSidebar.production";
 import { appsRouteHasRail } from "../pages/apps/apps-rail";
-import { AppDetailSidebar } from "./AppConnectionSidebar.production";
 import { BreadcrumbBar } from "./BreadcrumbBar.production";
 import { PropertiesPanel } from "./PropertiesPanel";
-import { CommandPalette } from "./CommandPalette";
-import { KeyboardShortcutsCheatsheet } from "./KeyboardShortcutsCheatsheet";
+import { DeferredCommandPalette } from "./DeferredCommandPalette";
 import { ToastViewport } from "./ToastViewport";
 import { MobileBottomNav } from "./MobileBottomNav";
 import { WorktreeBanner } from "./WorktreeBanner";
@@ -75,6 +74,16 @@ import {
   usePluginSlots,
 } from "../plugins/slots";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
+
+const DesignSandboxSidebar = lazy(() =>
+  import("./DesignSandboxSidebar").then((module) => ({ default: module.DesignSandboxSidebar })),
+);
+const KeyboardShortcutsCheatsheet = lazy(() =>
+  import("./KeyboardShortcutsCheatsheet").then((module) => ({ default: module.KeyboardShortcutsCheatsheet })),
+);
+const AppDetailSidebar = lazy(() =>
+  import("./AppConnectionSidebar.production").then((module) => ({ default: module.AppDetailSidebar })),
+);
 
 function getCompanyRouteSegment(
   pathname: string,
@@ -213,10 +222,12 @@ export function Layout() {
   const secondarySidebar = isCompanySettingsRoute ? (
     <CompanySettingsSidebar />
   ) : appDetailApplicationId ? (
-    <AppDetailSidebar
-      kind="application"
-      applicationId={appDetailApplicationId}
-    />
+    <Suspense fallback={null}>
+      <AppDetailSidebar
+        kind="application"
+        applicationId={appDetailApplicationId}
+      />
+    </Suspense>
   ) : appsRouteHasRail(companyPathSegments, true) ? (
     <AppsSidebar />
   ) : routeSidebarSlot ? (
@@ -524,7 +535,7 @@ export function Layout() {
               resizable
               storageKey={designSandbox ? DEVICE_STORAGE_KEYS.designSandboxSidebarWidth : undefined}
             >
-              {designSandbox ? <DesignSandboxSidebar /> : <>
+              {designSandbox ? <Suspense fallback={null}><DesignSandboxSidebar /></Suspense> : <>
                 <div className="flex flex-1 min-h-0">
                   <Sidebar />
                 </div>
@@ -614,13 +625,18 @@ export function Layout() {
           </div>
         </div>
         {isMobile && <MobileBottomNav visible={mobileNavVisible} />}
-        <CommandPalette />
+        <DeferredCommandPalette />
         <BoardDialogs />
         <CloudTrialGate />
-        <KeyboardShortcutsCheatsheet
-          open={shortcutsOpen}
-          onOpenChange={setShortcutsOpen}
-        />
+        {shortcutsOpen ? (
+          <Suspense fallback={null}>
+            <KeyboardShortcutsCheatsheet
+              open={shortcutsOpen}
+              onOpenChange={setShortcutsOpen}
+              coordinatorDecisions={false}
+            />
+          </Suspense>
+        ) : null}
         <ToastViewport />
         <PluginAppShellOverlays localTrusted={health?.deploymentMode === "local_trusted"} />
       </div>
