@@ -55,6 +55,7 @@
   "dependencies": {
     "@agentclientprotocol/claude-agent-acp": "^0.73.0",
     "@anthropic-ai/sdk": "0.129.0",
+    "@mattbusel/throng-acp": "https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-0.6.0.tgz",
     "@paperclipai/adapter-utils": "workspace:*",
     "@paperclipai/shared": "workspace:*",
     "picocolors": "^1.1.1"

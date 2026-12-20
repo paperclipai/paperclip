@@ -1,3 +1,4 @@
+import { verifyClaudeCompletion } from "./verify-completion.js";
 import { readInstructionsFile } from "@paperclipai/adapter-utils/folder-files";
 import { isOpenRouterUrl, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
 import { serverEnvironmentForRuns } from "@paperclipai/adapter-utils/host-process-policy";
@@ -419,6 +420,10 @@ export async function runClaudeLogin(input: {
 }
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
+  return verifyClaudeCompletion(ctx, await executeClaude(ctx));
+}
+
+async function executeClaude(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
   const engineSelection = await resolveClaudeExecutionEngineForRun(ctx);
   if (engineSelection.unavailableReason) {
