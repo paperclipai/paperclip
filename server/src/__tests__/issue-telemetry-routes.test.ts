@@ -174,6 +174,7 @@ describe("issue telemetry routes", () => {
       const query = {
         where: () => query,
         orderBy: () => query,
+        limit: () => query,
         for: () => query,
         then: (resolve: (rows: unknown[]) => unknown, reject?: (reason: unknown) => unknown) =>
           Promise.resolve(rows).then(resolve, reject),
