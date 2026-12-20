@@ -504,7 +504,7 @@ describeEmbeddedPostgres("issue watchdog routes", () => {
       parentId,
       assigneeAgentId: null,
       assigneeUserId: null,
-      originKind: null,
+      originKind: "manual",
       updatedAt,
       createdAt: updatedAt,
     });
