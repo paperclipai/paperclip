@@ -34,13 +34,12 @@ import { CoordinatorChatReceiptStatus, useCoordinatorChatDecisionReceipts } from
 import { CoordinatorChatQuestionStatus, useCoordinatorChatPendingQuestions } from "@/components/coordinator/CoordinatorChatPendingQuestions";
 import { requiresExecutionReconciliation } from "@paperclipai/shared";
 import { TaskChatExpansionState } from "@/components/task-chat/expansion-state";
-import { TaskChatScrollNavigation, TaskChatScrollReady, taskChatHashAnchor, useTaskChatScrollNavigation } from "@/components/task-chat/scroll-navigation";
+import { TaskChatScrollReady, taskChatHashAnchor, useTaskChatScrollNavigation } from "@/components/task-chat/scroll-navigation";
 import {
   lazy,
   startTransition,
   Suspense,
   useCallback,
-  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -138,9 +137,7 @@ const LazyTaskChatInteractionCard = lazy(() =>
   loadTaskChatInteractionCard().then((Component) => ({ default: Component })),
 );
 const LazyTaskChatProtocolCard = lazy(() =>
-  import("@/components/task-chat/TaskChatProtocolCard").then((m) => ({
-    default: m.TaskChatProtocolCard,
-  })),
+  loadTaskChatProtocolCard().then((Component) => ({ default: Component })),
 );
 import { TaskChatRequestHistoryContext } from "@/components/task-chat/TaskChatComposerTakeoverContext";
 import {
@@ -161,6 +158,8 @@ import type {
   IssueThreadInteraction,
 } from "@paperclipai/shared";
 import {
+  getResolvedTaskChatProtocolCard,
+  loadTaskChatProtocolCard,
   TaskChatThreadView,
   taskChatContentKey,
 } from "@/components/task-chat/TaskChatThreadView";
@@ -3247,7 +3246,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const [interactionCardLoaded, setInteractionCardLoaded] = useState(() =>
     Boolean(resolvedTaskChatInteractionCard),
   );
+  const [protocolCardLoaded, setProtocolCardLoaded] = useState(() =>
+    Boolean(getResolvedTaskChatProtocolCard()),
+  );
   const InteractionCardComponent = resolvedTaskChatInteractionCard ?? LazyTaskChatInteractionCard;
+  const ProtocolCardComponent = getResolvedTaskChatProtocolCard() ?? LazyTaskChatProtocolCard;
   const renderInteraction = useCallback(
     (item: TaskChatInteractionItem) => item.interaction.id === mobileComposerInteractionId ? null : (
       <Suspense fallback={null}>
@@ -3329,7 +3332,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const takeoverContent = selectedPendingInput ? (
     selectedPendingInput.kind === "runtime" ? (
       <Suspense fallback={null}>
-        <LazyTaskChatProtocolCard
+        <ProtocolCardComponent
           key={selectedPendingInput.key}
           item={selectedPendingInput.item}
           presentation="takeover"
@@ -3504,6 +3507,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const hasVisibleInteractionCards =
     selectedPendingInput?.kind === "durable" ||
     displayedItems.some((item) => item.kind === "interaction");
+  const hasVisibleProtocolCards =
+    selectedPendingInput?.kind === "runtime" ||
+    displayedItems.some((item) => item.kind === "protocol");
   useEffect(() => {
     if (!hasVisibleInteractionCards || interactionCardLoaded) return;
     let cancelled = false;
@@ -3518,11 +3524,27 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       cancelled = true;
     };
   }, [hasVisibleInteractionCards, interactionCardLoaded]);
-  const interactionChunkPending = hasVisibleInteractionCards && !interactionCardLoaded;
+  useEffect(() => {
+    if (!hasVisibleProtocolCards || protocolCardLoaded) return;
+    let cancelled = false;
+    void loadTaskChatProtocolCard()
+      .then(() => {
+        if (!cancelled) setProtocolCardLoaded(true);
+      })
+      .catch(() => {
+        if (!cancelled) setProtocolCardLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasVisibleProtocolCards, protocolCardLoaded]);
+  const deferredCardChunkPending =
+    (hasVisibleInteractionCards && !interactionCardLoaded) ||
+    (hasVisibleProtocolCards && !protocolCardLoaded);
 
   const coreHistoryPending =
-    initialHistoryPending || planLoading || transcriptHistoryPending || interactionChunkPending;
-  const savedHistoryPending = initialHistoryPending || planLoading || interactionChunkPending;
+    initialHistoryPending || planLoading || transcriptHistoryPending || deferredCardChunkPending;
+  const savedHistoryPending = initialHistoryPending || planLoading || deferredCardChunkPending;
   const historyPending = savedHistoryPending || transcriptHistoryPending;
   useEffect(() => {
     recordIssueDetailReadiness({ plan: !planLoading, transcripts: !transcriptHistoryPending, history: !historyPending });
@@ -3640,13 +3662,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // tail synchronously so MarkdownBody parsing for dozens of offscreen older
   // messages never blocks frame 0; hydrate the older items after first paint
   // in a non-urgent transition while TaskMessageScroller remains pinned.
-  const scrollNavigationContext = useContext(TaskChatScrollNavigation);
   const INITIAL_CONVERSATION_TAIL_ITEMS = 16;
   const [expandedTailHistoryKey, setExpandedTailHistoryKey] = useState<string | null | undefined>(undefined);
   const olderConversationItemsDeferred = Boolean(
     conversationMode &&
     !scrollNavigation.hash &&
-    !scrollNavigationContext?.restore &&
+    !scrollNavigation.hasSavedPosition &&
     displayedItems.length > INITIAL_CONVERSATION_TAIL_ITEMS &&
     expandedTailHistoryKey !== historyKey,
   );

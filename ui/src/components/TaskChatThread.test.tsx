@@ -7773,7 +7773,7 @@ it("caps synchronous frame-0 work to the latest 16 viewport-tail items on a 200-
   }
 });
 
-it("skips tail-only deferral when restoring a saved reading position on browser Back", () => {
+it("skips tail-only deferral only when restoring an actually saved reading position on browser Back, while keeping tail-first paint on direct POP loads", () => {
   const TOTAL_MESSAGES = 200;
   const comments = Array.from({ length: TOTAL_MESSAGES }, (_, idx) => {
     const num = String(idx + 1).padStart(3, "0");
@@ -7787,6 +7787,35 @@ it("skips tail-only deferral when restoring a saved reading position on browser 
   const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 1);
 
   try {
+    // 1. Direct POP open (restore=true, no saved reading position): MUST still cap frame 0 to 16 rows.
+    render(
+      <TaskChatScrollNavigation.Provider
+        value={{ key: "direct-pop-entry", restore: true, hash: "", pathname: "/ACME/chats/helper" }}
+      >
+        <TaskChatThread
+          issueId="long-conv-direct-pop"
+          conversationMode
+          preferImmediateReveal
+          comments={comments}
+          onAdd={async () => {}}
+        />
+      </TaskChatScrollNavigation.Provider>,
+    );
+    expect(container.querySelectorAll("[data-thread-anchor]")).toHaveLength(16);
+
+    // 2. Seed a saved reading position for "back-entry", then re-open with restore=true.
+    function SeedSavedPosition() {
+      const nav = useTaskChatScrollNavigation();
+      nav.remember(420, null, false);
+      return null;
+    }
+    render(
+      <TaskChatScrollNavigation.Provider
+        value={{ key: "back-entry", restore: true, hash: "", pathname: "/ACME/chats/helper" }}
+      >
+        <SeedSavedPosition />
+      </TaskChatScrollNavigation.Provider>,
+    );
     render(
       <TaskChatScrollNavigation.Provider
         value={{ key: "back-entry", restore: true, hash: "", pathname: "/ACME/chats/helper" }}
