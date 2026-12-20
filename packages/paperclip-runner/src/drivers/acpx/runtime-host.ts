@@ -614,8 +614,28 @@ export class AcpxRuntimeHost {
           }),
         dependencies.retainAdmissionCleanup,
       ));
+      const openProviderCommand = () => acquireAbortableAdmissionResource({
+        signal: options.signal,
+        acquire: () => installation.openCommand({ signal: options.signal }),
+        resource: "command",
+        releaseLate: (lateCommand) => lateCommand.close(),
+        reportFailure: (failure) =>
+          dependencies.reportRetainedCleanupFailure(failure),
+      });
+      const startPrefetchedCommand = () => {
+        const pending = openProviderCommand();
+        void pending.catch(() => undefined);
+        return pending;
+      };
       admissionStage = "credential";
-      if (options.agent === "antigravity") assertAcpxProfileEnvironment(options.agent, options.environment ?? {});
+      if (options.agent === "antigravity") {
+        assertAcpxProfileEnvironment(options.agent, options.environment ?? {});
+        antigravityStateDirectory = antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
+        // Antigravity's environment is already validated and its lazy command args
+        // only read the state-directory path; start opening the verified command
+        // closure in parallel with credential staging, configuration, and mkdir.
+        prefetchedCommand = startPrefetchedCommand();
+      }
       if (options.agent === "codex" && !preconfigured) {
         credential = await acquireAbortableAdmissionResource({
           signal: options.signal,
@@ -691,20 +711,8 @@ export class AcpxRuntimeHost {
       if (options.agent !== "antigravity") assertAcpxProfileEnvironment(options.agent, sandbox.launchEnvironment);
       admissionStage = "configuration";
       let launchEnvironment = sandbox.launchEnvironment;
-      const openProviderCommand = () => acquireAbortableAdmissionResource({
-        signal: options.signal,
-        acquire: () => installation.openCommand({ signal: options.signal }),
-        resource: "command",
-        releaseLate: (lateCommand) => lateCommand.close(),
-        reportFailure: (failure) =>
-          dependencies.reportRetainedCleanupFailure(failure),
-      });
       if (options.agent === "antigravity") {
-        antigravityStateDirectory = antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
-        // Antigravity's lazy command args only read the state-directory path;
-        // start opening the verified command closure in parallel with mkdir.
-        prefetchedCommand = openProviderCommand();
-        void prefetchedCommand.catch(() => undefined);
+        antigravityStateDirectory ??= antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
         await mkdir(antigravityStateDirectory, { recursive: true, mode: 0o700 });
         if (swarmRoute) {
           launchEnvironment = Object.freeze(antigravitySwarmLaunchEnvironment(launchEnvironment, { agentHomeDirectory: sandbox.agentHomeDirectory }));
@@ -714,8 +722,7 @@ export class AcpxRuntimeHost {
         // above; overlap verified command open with post-credential setup
         // (Copilot instruction refresh, Claude/Grok/Kimi skill materialization,
         // and tool bridge startup).
-        prefetchedCommand = openProviderCommand();
-        void prefetchedCommand.catch(() => undefined);
+        prefetchedCommand = startPrefetchedCommand();
       }
       // This copy is registered by the authenticated controller for its company,
       // agent and run. Environment/config values cannot widen the grant. Each
