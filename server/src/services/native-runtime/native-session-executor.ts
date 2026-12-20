@@ -13474,9 +13474,6 @@ async function executePaperclipNativeSessionAttempt(
             const startup = nativeSessionStartups.get(input.execution.binding.runId);
             if (startup) startup.executionContext = startupContextBeforeClaim;
           }
-          // Pipeline coordinator -> heartbeat_runs FOR UPDATE locks on the single
-          // transaction connection so lock order stays strictly coordinator -> run
-          // while saving a serial DB round trip.
           const [coordinator, boundRun] = await Promise.all([
             tx
               .select()
@@ -13661,9 +13658,6 @@ async function executePaperclipNativeSessionAttempt(
             ? nativeToolCatalogFallbackMode(boundRun.runnerProfileJson, coordinator.runId)
             : toolCatalogMode;
           const providerPackAdmission = prepareNativeProviderPackAdmission(coordinator.runId, boundRun.runnerProfileJson, providerPackAdmissionEpoch);
-          // Pipeline both updates inside the same transaction (both rows are already
-          // locked FOR UPDATE). If the coordinator CAS update matches 0 rows, throwing
-          // `native_session_lease_lost` rolls back the entire transaction atomically.
           const [claimed] = await Promise.all([
             tx
               .update(nativeRunFinalizations)

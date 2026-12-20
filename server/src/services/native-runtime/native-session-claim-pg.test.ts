@@ -312,10 +312,8 @@ describe.skipIf(!support.supported)("native.coordinator.claim PostgreSQL invaria
                     return (table: unknown) => {
                       const upd = (txTarget.update as (t: unknown) => unknown)(table);
                       if (table !== nativeRunFinalizations) {
-                        // Let heartbeat_runs UPDATE genuinely execute against PostgreSQL!
                         return upd;
                       }
-                      // Force the coordinator CAS UPDATE to match 0 rows inside the real PG transaction.
                       return {
                         set: (values: unknown) => ({
                           where: () =>
@@ -347,7 +345,6 @@ describe.skipIf(!support.supported)("native.coordinator.claim PostgreSQL invaria
       }),
     ).rejects.toThrow("native_session_lease_lost");
 
-    // Verify PostgreSQL rolled back BOTH tables atomically.
     const [coord] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     expect(coord?.phase).toBe("pending");
@@ -461,7 +458,6 @@ describe.skipIf(!support.supported)("native.coordinator.claim PostgreSQL invaria
       tempDirs.push(credHome);
       await writeFile(join(credHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "sk-test-not-a-real-key" }), { mode: 0o600 });
       const runnerEnvironment = { OPENAI_API_KEY: "sk-test-not-a-real-key" };
-      // Turn 1: establishes warm plugin-task entry
       await executePaperclipNativeSession({
         db,
         execution: first,
@@ -476,8 +472,6 @@ describe.skipIf(!support.supported)("native.coordinator.claim PostgreSQL invaria
         runnerExecutionTarget: makePluginTarget(lease1Id, "created") as never,
       });
 
-      // Turn 2: model changed -> syncPreDescribeIncompatible -> retires Turn 1 and builds REAL createRunnerdBackend.
-      // Must call describe at most ONCE (inside createRunnerdBackend, skipping pre-retirement describe).
       await db.update(issues).set({ executionRunId: turn2RunId }).where(eq(issues.id, turn1Seed.issueId));
       describeCount = 0;
       const recordedSpans: string[] = [];
@@ -505,8 +499,6 @@ describe.skipIf(!support.supported)("native.coordinator.claim PostgreSQL invaria
       expect(describeCount).toBe(1);
       expect(recordedSpans.filter((s) => s === "native.controller.plugin_task_describe")).toHaveLength(1);
 
-      // Separate issue for Case B: passes a freshly fetched matching pluginTaskDescription into a
-      // retirement path; retireWarmEntry must preserve it so real createRunnerdBackend issues 0 describe calls.
       const caseBSeed = await seedRun();
       const caseB2RunId = randomUUID();
       const caseB2RunnerId = randomUUID();
