@@ -145,8 +145,9 @@ describe("PaperclipRunnerToolAuthority", () => {
       message: expect.stringMatching(/review_missing.*paperclip\.tools\(\)/),
     });
     const malformed = await script('return paperclip.call("bad\\nname", { private: "never-print" })')
-      .catch(error => error);
-    expect(malformed.code).toBe("paperclip_runner_tool_not_advertised");
+      .catch((error: unknown) => error);
+    if (!(malformed instanceof Error)) throw new Error("Expected the malformed call to fail");
+    expect(malformed).toMatchObject({ code: "paperclip_runner_tool_not_advertised" });
     expect(malformed.message).toContain("paperclip.tools()");
     expect(malformed.message).not.toMatch(/bad|never-print|search_api|\n/);
     const description = authority.definitions().find(tool => tool.name === "run_paperclip_script")?.description;
