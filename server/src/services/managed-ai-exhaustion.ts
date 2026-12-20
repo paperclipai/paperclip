@@ -6,8 +6,11 @@ import {
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
   type AiProviderPluginSummary,
 } from "@paperclipai/shared";
-import { invalidateAiProviderCatalogCache } from "./ai-provider-catalog-cache.js";
-import { aiProviderPluginService, isManagedAiBudgetExhaustedMessage } from "./ai-provider-plugin.js";
+import {
+  isManagedAiBudgetExhaustedMessage,
+  readSingleAiProviderPluginCatalog,
+} from "./ai-provider-exhaustion-signal.js";
+import { aiProviderPluginService } from "./ai-provider-plugin.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
 export { isManagedAiBudgetExhaustedMessage };
@@ -243,13 +246,10 @@ export async function isManagedAiAgentProviderExhausted(
     const parsed = aiProviderPluginDescriptorSchema.safeParse(manifest.aiProvider);
     if (!parsed.success || !parsed.data.managedHarness) return false;
 
-    // Refresh the authenticated plugin worker catalog so a mid-run budget exhaustion is observed immediately.
-    invalidateAiProviderCatalogCache(pluginWorkerManager, pluginRow.id);
-    const providers = await aiProviderPluginService(db, pluginWorkerManager).listProviders({
-      companyId: agent.companyId,
-    });
-    const matched = providers.find((provider) => provider.pluginKey === pluginKey);
-    return matched?.budgetExhausted === true;
+    // Query ONLY this selected plugin's live worker catalog (never listProviders)
+    // so slow or unrelated provider workers can never delay run completion or create connections.
+    const catalog = await readSingleAiProviderPluginCatalog(pluginWorkerManager, pluginRow.id);
+    return catalog?.budgetExhausted === true;
   } catch {
     return false;
   }

@@ -26,10 +26,13 @@ import {
 } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
-import { isLoopbackHost } from "../url-utils.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
-import { CloudTrialExhaustedError } from "./cloud-trial-key-store.js";
-import { publishLiveEvent } from "./live-events.js";
+import {
+  isManagedAiBudgetExhaustedMessage,
+  throwManagedAiBudgetExhausted,
+  validatePluginAiBaseUrl,
+  withRpcTimeout as withTimeout,
+} from "./ai-provider-exhaustion-signal.js";
 import {
   createAiProviderCatalogReader,
   deleteManagedProvisionedEntry,
@@ -43,12 +46,7 @@ import {
 } from "./ai-provider-catalog-cache.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
-const MANAGED_AI_BUDGET_EXHAUSTED_PATTERN =
-  /managed_ai_budget_exhausted|budget_exceeded|budget_exhausted|starter credit has been used up/i;
-
-export function isManagedAiBudgetExhaustedMessage(message: string | null | undefined): boolean {
-  return typeof message === "string" && MANAGED_AI_BUDGET_EXHAUSTED_PATTERN.test(message);
-}
+export { isManagedAiBudgetExhaustedMessage, validatePluginAiBaseUrl };
 
 export {
   invalidateAiProviderCatalogCache,
@@ -66,36 +64,6 @@ function managedPluginConnectionUid(pluginKey: string): string {
 
 function managedProviderForProtocol(protocol: AiProviderPluginDescriptor["protocol"]): "openai" | "anthropic" {
   return protocol === "messages" ? "anthropic" : "openai";
-}
-
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(message)), timeoutMs);
-    }),
-  ]).finally(() => {
-    if (timer) clearTimeout(timer);
-  });
-}
-
-export function validatePluginAiBaseUrl(rawUrl: string): string {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw unprocessable("The AI provider plugin returned an invalid endpoint URL.");
-  }
-  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
-    throw unprocessable("The AI provider plugin endpoint URL must not contain credentials, query parameters, or fragments.");
-  }
-  const isHttps = parsed.protocol === "https:";
-  const isLoopbackHttp = parsed.protocol === "http:" && isLoopbackHost(parsed.hostname);
-  if (!isHttps && !isLoopbackHttp) {
-    throw unprocessable("The AI provider plugin endpoint URL must use HTTPS (or loopback HTTP for local development).");
-  }
-  return parsed.toString().replace(/\/+$/, "");
 }
 
 function parseManifestDescriptor(manifest: {
@@ -784,24 +752,12 @@ export function aiProviderPluginService(
     const { plugin, descriptor } = await requireReadyPlugin(pluginKey);
     const currentCatalog = await fetchCatalog(plugin.id, { forceRefresh: true });
     if (currentCatalog.budgetExhausted) {
-      publishLiveEvent({
+      throwManagedAiBudgetExhausted({
         companyId: request.companyId,
-        type: "cloud_trial.status.updated",
-        payload: {
-          status: "exhausted",
-          gateReason: "exhausted",
-          llmBlocked: true,
-          heldIssueCount: 0,
-        },
+        agentId: request.agentId,
+        message:
+          currentCatalog.reason || "Your starter credit has been used up. Connect a model provider to continue.",
       });
-      throw new CloudTrialExhaustedError(
-        currentCatalog.reason || "Your starter credit has been used up. Connect a model provider to continue.",
-        {
-          companyId: request.companyId,
-          agentId: request.agentId,
-          gateReason: "exhausted",
-        },
-      );
     }
     if (!currentCatalog.available) {
       throw unprocessable(currentCatalog.reason || `${descriptor.name} is not currently available.`);
@@ -849,20 +805,10 @@ export function aiProviderPluginService(
       const message = error instanceof Error && error.message ? error.message : `${descriptor.name} could not prepare runtime credentials.`;
       if (isManagedAiBudgetExhaustedMessage(message)) {
         invalidateAiProviderCatalogCache(workerManager, plugin.id);
-        publishLiveEvent({
-          companyId: request.companyId,
-          type: "cloud_trial.status.updated",
-          payload: {
-            status: "exhausted",
-            gateReason: "exhausted",
-            llmBlocked: true,
-            heldIssueCount: 0,
-          },
-        });
-        throw new CloudTrialExhaustedError(message, {
+        throwManagedAiBudgetExhausted({
           companyId: request.companyId,
           agentId: request.agentId,
-          gateReason: "exhausted",
+          message,
         });
       }
       throw unprocessable(message);

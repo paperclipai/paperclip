@@ -446,19 +446,31 @@ describe("managed AI provider exhaustion & migration", () => {
       expect(status.llmBlocked).toBe(false);
       expect(status.trialAgentIds).toEqual([]);
 
-      // When the agent's own provider becomes exhausted, authoritative check returns true.
+      // When the agent's own provider becomes exhausted, authoritative check returns true,
+      // and a slow/hanging unrelated provider worker never delays or blocks completion.
       catalogState = {
         available: true,
         budgetExhausted: true,
         defaultModel: "default",
         models: [{ id: "default", label: "Starter Default" }],
       };
+      const slowUnrelatedCall = vi.fn(() => new Promise(() => {}));
+      const isolatedWorkerManager = {
+        isRunning: vi.fn((id: string) => id === pluginId || id === unusedPluginId),
+        getWorker: vi.fn((id: string) => (id === pluginId || id === unusedPluginId ? { id } : undefined)),
+        call: vi.fn(async (id: string, method: string) => {
+          if (id === unusedPluginId) return slowUnrelatedCall();
+          if (method === "getAiProviderCatalog") return catalogState;
+          throw new Error(`Unexpected RPC ${method}`);
+        }),
+      } as unknown as PluginWorkerManager;
       expect(
-        await isManagedAiAgentProviderExhausted(db, multiWorkerManager, {
+        await isManagedAiAgentProviderExhausted(db, isolatedWorkerManager, {
           companyId,
           runtimeConfig: healthyRuntimeConfig,
         }),
       ).toBe(true);
+      expect(slowUnrelatedCall).not.toHaveBeenCalled();
     } finally {
       await db.delete(plugins).where(eq(plugins.id, unusedPluginId));
     }
