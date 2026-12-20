@@ -227,6 +227,55 @@ describeEmbeddedPostgres("heartbeat execution-start gate on an errored agent", (
     expect(await agentStatus(agentId)).toBe("error");
   });
 
+  it("does not waive the error gate for an automatic retry queued while the agent is errored", async () => {
+    const { companyId, agentId } = await insertAgent("error");
+    const failedRunId = await insertFinishedFailedRun(companyId, agentId,
+      new Date(Date.now() - 120_000));
+    const { runId } = await insertQueuedRun(companyId, agentId, {
+      source: "automation",
+      triggerDetail: "system",
+      requestedByActorType: "system",
+      requestedByActorId: "heartbeat_test",
+      reason: "transient_failure_retry",
+      payload: { retryOfRunId: failedRunId, retryReason: "transient_failure" },
+    }, new Date());
+    await db.update(heartbeatRuns)
+      .set({ retryOfRunId: failedRunId, scheduledRetryReason: "transient_failure" })
+      .where(eq(heartbeatRuns.id, runId));
+
+    await expect(heartbeat.resumeQueuedRuns()).resolves.toBeUndefined();
+    await heartbeat.drainActiveRunExecutions();
+
+    expect(mockAdapterExecute).not.toHaveBeenCalled();
+    expect(await runStatus(runId)).toMatchObject({ status: "queued" });
+    expect(await agentStatus(agentId)).toBe("error");
+  });
+
+  it("does not promote an automatic retry whose agent errored after the claim", async () => {
+    const { companyId, agentId } = await insertAgent("idle");
+    const failedRunId = await insertFinishedFailedRun(companyId, agentId,
+      new Date(Date.now() - 120_000));
+    const { runId } = await insertQueuedRun(companyId, agentId, {
+      source: "automation",
+      triggerDetail: "system",
+      requestedByActorType: "system",
+      requestedByActorId: "heartbeat_test",
+      reason: "transient_failure_retry",
+      payload: { retryOfRunId: failedRunId, retryReason: "transient_failure" },
+    }, new Date());
+    await db.update(heartbeatRuns)
+      .set({ retryOfRunId: failedRunId, scheduledRetryReason: "transient_failure" })
+      .where(eq(heartbeatRuns.id, runId));
+    errorAtExecutionStart.armed = { db, agentId };
+
+    await expect(heartbeat.resumeQueuedRuns()).resolves.toBeUndefined();
+    await heartbeat.drainActiveRunExecutions();
+
+    expect(mockAdapterExecute).not.toHaveBeenCalled();
+    expect(await runStatus(runId)).toMatchObject({ status: "cancelled" });
+    expect(await agentStatus(agentId)).toBe("error");
+  });
+
   it("claims only the person-requested recovery run on an errored agent and promotes the agent at execution-start", async () => {
     const { companyId, agentId } = await insertAgent("error");
     const { runId: automaticRunId } = await insertAutomaticRun(companyId, agentId, new Date(Date.now() - 60_000));

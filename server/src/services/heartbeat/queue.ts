@@ -1735,12 +1735,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         reason: recoveryWake.reason,
         payload: recoveryWake.payload,
       }, agent) : false;
-      const runInvokability = personRequestedRecovery || run.retryOfRunId
+      const runInvokability = personRequestedRecovery
         ? (companyAgents
           ? evaluateErroredAgentRecoveryInvokability(toAgentOrgRow(agent), companyAgents)
           : await evaluateErroredAgentRecoveryInvokabilityFromDb(db, agent))
         : invokability;
       if (!runInvokability || !runInvokability.invokable) {
+        // An errored agent parks unstarted work rather than cancelling it:
+        // cancelling settles the agent to idle, which would clear the error a
+        // person still has to resolve and reopen the automatic-run loop. The
+        // retry stays queued until a person-requested recovery claims it.
+        if (!run.startedAt && runInvokability?.reason === "error") {
+          logger.info({ runId: run.id, agentId: run.agentId, companyId: run.companyId,
+            reason: "agent_error" },
+            "claimQueuedRun: queued run kept queued behind an errored agent");
+          return null;
+        }
         await cancelRunInternal(
           run.id,
           `Cancelled because the agent is not invokable: ${runInvokability?.reason ?? "unknown"}`,

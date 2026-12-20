@@ -735,8 +735,7 @@ async function runReleaseRecoveryTail(
       recoveryAgentPresent: recoveryAgent !== null,
       recoveryAgentInvokable: recoveryAgent
         ? (recoveryAgent.invokable ||
-            ((Boolean(run.retryOfRunId) ||
-                Boolean(run.contextSnapshot?.explicitUserContinuation)) &&
+            (Boolean(run.contextSnapshot?.explicitUserContinuation) &&
               recoveryAgent.errored === true &&
               recoveryAgent.errorRecoveryInvokable === true))
         : false,

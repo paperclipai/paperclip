@@ -3983,7 +3983,7 @@ export function heartbeatService(
               .where(eq(agentWakeupRequests.id, run.wakeupRequestId))
               .then((rows) => rows[0] ?? {}), agent)
           : false;
-        const recoveryPromotion = personRequestedRecovery || run.retryOfRunId
+        const recoveryPromotion = personRequestedRecovery
           || runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner
           || runOptions.portablePreparationLeaseId
           ? await timePreparation("execution_start", () =>
