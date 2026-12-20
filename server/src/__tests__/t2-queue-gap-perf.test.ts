@@ -806,4 +806,35 @@ describe.skipIf(!support.supported)("Round 17 T2 queue gap optimizations", () =>
     expect(deps.budgets.recordRunAttempt).toHaveBeenCalledTimes(1);
     expect(cancelStaleSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("settles committed staleness cancellation follow-up even when overlapped recordRunAttempt rejects", async () => {
+    const fixture = await seedCommentWakeFixture();
+    const [agent] = await db.select().from(agents).where(eq(agents.id, fixture.agentId));
+    expect(agent).toBeDefined();
+
+    const deps = createHeartbeatQueueTestDependencies(db);
+    deps.budgets.recordRunAttempt = vi.fn(async () => {
+      throw new Error("simulated_budget_attempt_failure");
+    });
+    vi.spyOn(deps.runDispatch, "cancelStaleQueuedRun").mockResolvedValue({
+      outcome: "cancelled",
+      reason: "Issue assignee changed",
+      errorCode: "issue_assignee_changed",
+      postCommitEffects: [],
+    });
+    const releaseSpy = vi.spyOn(deps, "releaseIssueExecutionAndPromote");
+    const queue = createHeartbeatQueue(db, deps);
+
+    await expect(
+      queue.claimQueuedRun(
+        fixture.run,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { agent: agent! },
+      ),
+    ).rejects.toThrow("simulated_budget_attempt_failure");
+    expect(releaseSpy).toHaveBeenCalledTimes(1);
+  });
 });

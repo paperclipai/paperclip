@@ -1837,24 +1837,33 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         ]);
       batch2Ms = 0;
       stalenessMs = Date.now() - batch2StartMs;
-      if (attemptResultOutcome.status === "rejected") throw attemptResultOutcome.reason;
+      const settleCommittedStaleness = async () => {
+        if (
+          overlappedStalenessResult.status !== "fulfilled" ||
+          !overlappedStalenessResult.value ||
+          (overlappedStalenessResult.value.outcome !== "cancelled" &&
+            overlappedStalenessResult.value.outcome !== "deferred")
+        ) {
+          return false;
+        }
+        applyRunDispatchPostCommitEffects(overlappedStalenessResult.value.postCommitEffects);
+        if (
+          overlappedStalenessResult.value.outcome === "cancelled" &&
+          overlappedStalenessResult.value.errorCode !== "execution_reconciliation_required"
+        ) {
+          await releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true, deferredPostCommitEffects }).catch((err) => {
+            logger.warn({ err, runId: run.id, issueId }, "claimQueuedRun: new owner's wake will be promoted by recovery");
+          });
+        }
+        return true;
+      };
+      if (attemptResultOutcome.status === "rejected") {
+        await settleCommittedStaleness();
+        throw attemptResultOutcome.reason;
+      }
       const attemptResult = attemptResultOutcome.value;
       if (attemptResult && !attemptResult.allowed && attemptResult.block) {
-        if (
-          overlappedStalenessResult.status === "fulfilled" &&
-          overlappedStalenessResult.value &&
-          (overlappedStalenessResult.value.outcome === "cancelled" ||
-            overlappedStalenessResult.value.outcome === "deferred")
-        ) {
-          applyRunDispatchPostCommitEffects(overlappedStalenessResult.value.postCommitEffects);
-          if (
-            overlappedStalenessResult.value.outcome === "cancelled" &&
-            overlappedStalenessResult.value.errorCode !== "execution_reconciliation_required"
-          ) {
-            await releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true, deferredPostCommitEffects }).catch((err) => {
-              logger.warn({ err, runId: run.id, issueId }, "claimQueuedRun: new owner's wake will be promoted by recovery");
-            });
-          }
+        if (await settleCommittedStaleness()) {
           return null;
         }
         await cancelRunInternal(run.id, attemptResult.block.reason, {
