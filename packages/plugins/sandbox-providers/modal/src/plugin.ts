@@ -265,16 +265,24 @@ async function ensureRemoteWorkspace(sandbox: Sandbox, remoteCwd: string): Promi
       `Failed to create remote workspace directory '${remoteCwd}': mkdir exited with code ${exitCode}`,
     );
   }
+  await trustGitWorkspace(sandbox, remoteCwd);
+}
+
+async function trustGitWorkspace(sandbox: Sandbox, remoteCwd: string): Promise<void> {
+  const dir = shellQuote(remoteCwd);
+  const script = [
+    "command -v git >/dev/null 2>&1 || exit 0",
+    `git config --get-all safe.directory 2>/dev/null | grep -qxF ${dir} && exit 0`,
+    `git config --system --add safe.directory ${dir} 2>/dev/null || git config --global --add safe.directory ${dir} 2>/dev/null || true`,
+  ].join("\n");
+  await sandbox
+    .exec(["sh", "-lc", script])
+    .then((proc) => proc.wait())
+    .catch(() => undefined);
 }
 
 async function stageStdin(sandbox: Sandbox, stdin: string, remotePath: string): Promise<void> {
-  const file = await sandbox.open(remotePath, "w");
-  try {
-    await file.write(new TextEncoder().encode(stdin));
-    await file.flush();
-  } finally {
-    await file.close().catch(() => undefined);
-  }
+  await sandbox.filesystem.writeText(stdin, remotePath);
 }
 
 async function deleteStdinPath(sandbox: Sandbox, remotePath: string): Promise<void> {
