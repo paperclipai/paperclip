@@ -20237,6 +20237,7 @@ async function createRunnerdBackendWithinSessionClaim(
     input.execution.schema !== "paperclip.native-execution-input.v6" &&
     input.execution.schema !== "paperclip.native-execution-input.v8",
   );
+  const localRuntimeApiUrl = resolveLocalRuntimeApiUrl();
   const earlyPluginTaskOwner = isPluginTaskWorkspace && input.beginRetainedRunAttachment
     && input.retainedPluginTaskOwner && !input.remoteWarmRecovery && !input.restartRecovery && !input.prepareRunnerEnvironment
     ? pluginTaskOwner = preparePluginTaskOwner().then(prepared => { input.beginRetainedRunAttachment!(); return prepared; })
@@ -20338,6 +20339,25 @@ async function createRunnerdBackendWithinSessionClaim(
     pluginTaskPrefetchCancelled = true;
     await Promise.allSettled([pluginTaskDescriptionPromise, pluginTaskResumeFromPromise]);
   };
+  const adoptingPersistedRemoteRunner = remoteTarget !== null
+    && input.restartRecovery?.kind === "reattach_remote_runner"
+    && input.controllerPersistence?.runnerArtifact !== undefined;
+  const targetMatchedCodexArtifact = remoteTarget !== null && input.execution.provider.kind === "codex";
+  const canPrefetchRemoteCodexBinary = targetMatchedCodexArtifact
+    && !adoptingPersistedRemoteRunner
+    && Boolean(remoteCommandRunner)
+    && !pluginTask
+    && !input.executionContext?.signal.aborted
+    && !nativeRunsDetachingForRestart.has(input.execution.binding.runId)
+    && getStartupRecoveryState().phase !== "draining";
+  const settledRemoteCodexBinaryPromise = canPrefetchRemoteCodexBinary
+    ? toSettled(timeController("runner_binary", () =>
+        resolveRemotePaperclipRunnerBinary({
+          runner: remoteCommandRunner!,
+          remoteCwd: remoteTarget.remoteCwd,
+          configuredPath: input.runnerRemoteBinaryPath,
+        })))
+    : undefined;
   const settledRunnerEnvPromise = toSettled(
     input.prepareRunnerEnvironment
       ? timeController("runner_env", async () => (await input.prepareRunnerEnvironment!()) ?? input.runnerEnvironment)
@@ -20347,7 +20367,11 @@ async function createRunnerdBackendWithinSessionClaim(
     earlyPluginTaskOwner ?? Promise.resolve(undefined),
   );
   const drainIndependentSetup = async () => {
-    await Promise.allSettled([settledRunnerEnvPromise, settledPluginTaskOwnerPromise]);
+    await Promise.allSettled([
+      settledRunnerEnvPromise,
+      settledPluginTaskOwnerPromise,
+      settledRemoteCodexBinaryPromise,
+    ]);
     await drainPluginTaskPrefetch();
   };
   const resolveIndependentPrecedenceError = async (fallbackError: unknown, includeOwner = true): Promise<unknown> => {
@@ -20452,7 +20476,7 @@ async function createRunnerdBackendWithinSessionClaim(
     ? createRemoteWorkspaceBindings(remoteTarget.remoteCwd, remoteCommandRunner)
     : undefined;
   const authority = new PaperclipRunnerToolAuthority(input.db, {
-    apiUrl: resolveLocalRuntimeApiUrl(),
+    apiUrl: localRuntimeApiUrl,
     runAttachReservedBytes: nativeRunAttachReservedBytes(input.execution),
     responsibilitiesEnabled: input.responsibilitiesEnabled === true,
     codeModeEnabled: input.codeModeEnabled === true,
@@ -20533,8 +20557,8 @@ async function createRunnerdBackendWithinSessionClaim(
     settledRunnerEnvPromise,
     settledPluginTaskOwnerPromise,
   ]);
-  if (preparedEnvironment.status === "rejected") { authorityEpoch.revoke(); await drainPluginTaskPrefetch(); throw preparedEnvironment.reason; }
-  if (preparedPluginTaskOwner.status === "rejected") { authorityEpoch.revoke(); await drainPluginTaskPrefetch(); throw preparedPluginTaskOwner.reason; }
+  if (preparedEnvironment.status === "rejected") { authorityEpoch.revoke(); await drainIndependentSetup(); throw preparedEnvironment.reason; }
+  if (preparedPluginTaskOwner.status === "rejected") { authorityEpoch.revoke(); await drainIndependentSetup(); throw preparedPluginTaskOwner.reason; }
   const runnerEnvironment = preparedEnvironment.value;
   const assignedMcpKey = computeWarmAssignedMcpKey({
     companyId: input.execution.binding.companyId,
@@ -20547,7 +20571,7 @@ async function createRunnerdBackendWithinSessionClaim(
   });
   if (input.executionContext?.signal.aborted) {
     authorityEpoch.revoke();
-    await drainPluginTaskPrefetch();
+    await drainIndependentSetup();
     input.executionContext.signal.throwIfAborted();
   }
   const { root, durableIdentity, durableBinding } = durableState ??= readDurableState();
@@ -21123,9 +21147,6 @@ async function createRunnerdBackendWithinSessionClaim(
     signal: providerArtifactsSignal() });
   const restoredArtifactDirectory = artifactBackup ? join(artifactBackup.root, "provider-artifacts") : join(root, "provider-artifacts");
   let openCodeLaunchArtifacts: OpenCodeLaunchArtifacts | undefined;
-  const adoptingPersistedRemoteRunner = remoteTarget !== null
-    && input.restartRecovery?.kind === "reattach_remote_runner"
-    && input.controllerPersistence?.runnerArtifact !== undefined;
   const remoteOpenCodeArtifacts = remoteTarget?.transport === "ssh" && input.execution.provider.kind === "opencode" && !adoptingPersistedRemoteRunner
     ? await timeController("companion_selection", () => resolveRemoteOpenCodeArtifacts({
       runner: remoteCommandRunner!, remoteCwd: remoteTarget.remoteCwd,
@@ -21195,13 +21216,15 @@ async function createRunnerdBackendWithinSessionClaim(
   // filesystem; the remote launcher separately owns the sandbox command path.
   // When an explicit remote artifact is configured, prepareRemoteRunner stages
   // these exact bytes at remoteBinary before launch.
-  const targetMatchedCodexArtifact = remoteTarget !== null && input.execution.provider.kind === "codex";
-  // The persisted admission owns a surviving runner's identity. Local release
-  // files are launch inputs and may no longer exist on a replacement controller.
   const controllerRunnerBinary = adoptingPersistedRemoteRunner
     ? input.runnerRemoteBinaryPath?.trim() || await resolvePaperclipRunnerBinaryAsync()
     : targetMatchedCodexArtifact
-    ? await timeController("runner_binary", () => resolveRemotePaperclipRunnerBinary({ runner: remoteCommandRunner!, remoteCwd: remoteTarget.remoteCwd, configuredPath: input.runnerRemoteBinaryPath }))
+    ? (settledRemoteCodexBinaryPromise
+      ? await settledRemoteCodexBinaryPromise.then((res) => {
+          if (res.status === "rejected") throw res.reason;
+          return res.value;
+        })
+      : await timeController("runner_binary", () => resolveRemotePaperclipRunnerBinary({ runner: remoteCommandRunner!, remoteCwd: remoteTarget.remoteCwd, configuredPath: input.runnerRemoteBinaryPath })))
     : remoteTarget
     ? remoteOpenCodeArtifacts?.runnerBinary || remoteClaudeRunnerBinary || input.runnerRemoteBinaryPath?.trim() || remotePiCompanion?.runnerBinary || (useBundledRemoteImageAssets ? await verifiedBundledRemoteRunnerBinary() : await resolvePaperclipRunnerBinaryAsync())
     : await resolvePaperclipRunnerBinaryAsync();
