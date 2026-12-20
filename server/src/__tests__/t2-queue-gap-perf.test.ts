@@ -638,4 +638,131 @@ describe.skipIf(!support.supported)("Round 17 T2 queue gap optimizations", () =>
     expect(deps.treeControlSvc.getActivePauseHoldGate).toHaveBeenCalledTimes(1);
     expect(getIssueExecutionContextSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("claims ordinary automation runs in a single transaction without nested savepoint or post-commit setWakeupStatus", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const userId = `user-${randomUUID()}`;
+    const wakeupRequestId = randomUUID();
+    const runId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Ordinary Claim Perf Co",
+      issuePrefix: `O${companyId.slice(0, 5).toUpperCase()}`,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Codie",
+      role: "engineer",
+      status: "idle",
+      adapterType: "paperclip_runner",
+      adapterConfig: {},
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 2 } },
+      permissions: {},
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Ordinary reopen perf task",
+      status: "todo",
+      priority: "medium",
+      assigneeAgentId: agentId,
+      createdByUserId: userId,
+    });
+    await db.insert(agentWakeupRequests).values({
+      id: wakeupRequestId,
+      companyId,
+      agentId,
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_reopened_via_comment",
+      payload: { issueId },
+      status: "queued",
+      requestedByActorType: "user",
+      requestedByActorId: userId,
+      runId,
+    });
+    const [run] = await db
+      .insert(heartbeatRuns)
+      .values({
+        id: runId,
+        companyId,
+        agentId,
+        issueId,
+        status: "queued",
+        invocationSource: "automation",
+        triggerDetail: "system",
+        responsibleUserId: userId,
+        wakeupRequestId,
+        runtimeMode: "native",
+        contextSnapshot: {
+          issueId,
+          taskId: issueId,
+          wakeReason: "issue_reopened_via_comment",
+          reopenedFrom: "done",
+        },
+      })
+      .returning();
+
+    const deps = createHeartbeatQueueTestDependencies(db);
+    deps.getAgent.mockImplementation(async (id) =>
+      db
+        .select()
+        .from(agents)
+        .where(eq(agents.id, id))
+        .then((rows) => rows[0] ?? null),
+    );
+    const setWakeupStatusSpy = vi.spyOn(deps, "setWakeupStatus");
+    let nestedTxCount = 0;
+    let heartbeatRunUpdateCount = 0;
+    const origTransaction = db.transaction.bind(db);
+    const txSpy = vi.spyOn(db, "transaction").mockImplementation(((fn: unknown, opts?: unknown) =>
+      (origTransaction as unknown as (cb: (tx: typeof db) => Promise<unknown>, o?: unknown) => Promise<unknown>)(
+        async (tx) => {
+          const origNestedTx = tx.transaction.bind(tx);
+          tx.transaction = ((...nestedArgs: unknown[]) => {
+            nestedTxCount += 1;
+            return (origNestedTx as unknown as (...a: unknown[]) => Promise<unknown>)(...nestedArgs);
+          }) as typeof tx.transaction;
+          const origUpdate = tx.update.bind(tx);
+          tx.update = ((table: unknown) => {
+            if (table === heartbeatRuns) heartbeatRunUpdateCount += 1;
+            return (origUpdate as unknown as (t: unknown) => unknown)(table);
+          }) as typeof tx.update;
+          return (fn as (t: typeof db) => Promise<unknown>)(tx);
+        },
+        opts,
+      )) as typeof db.transaction);
+
+    try {
+      const queue = createHeartbeatQueue(db, deps);
+      const claimed = await queue.claimQueuedRun(run!);
+      expect(claimed?.id).toBe(runId);
+      expect(claimed?.status).toBe("running");
+      expect(nestedTxCount).toBe(0);
+      expect(heartbeatRunUpdateCount).toBe(1);
+      expect(setWakeupStatusSpy).not.toHaveBeenCalled();
+
+      const profile = claimed?.runnerProfileJson as Record<string, unknown>;
+      expect(profile?.chatControlRecoveryAdmission).toBeDefined();
+      expect(profile?.adapterDispatch).toEqual({ adapterType: "paperclip_runner" });
+
+      const [updatedWake] = await db
+        .select({ status: agentWakeupRequests.status, claimedAt: agentWakeupRequests.claimedAt })
+        .from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.id, wakeupRequestId));
+      expect(updatedWake?.status).toBe("claimed");
+      expect(updatedWake?.claimedAt).not.toBeNull();
+
+      const [boundIssue] = await db
+        .select({ executionRunId: issues.executionRunId })
+        .from(issues)
+        .where(eq(issues.id, issueId));
+      expect(boundIssue?.executionRunId).toBe(runId);
+    } finally {
+      txSpy.mockRestore();
+    }
+  });
 });
