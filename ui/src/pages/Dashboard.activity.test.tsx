@@ -25,7 +25,8 @@ vi.mock("../context/CompanyContext", () => ({
 vi.mock("../context/DesignSandboxContext", () => ({ useDesignSandbox: () => state.sandbox }));
 vi.mock("../context/DialogContext", () => ({ useDialogActions: () => ({ openOnboarding: state.openOnboarding }) }));
 vi.mock("../context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: state.setBreadcrumbs }) }));
-vi.mock("../hooks/useSharedPolling", () => ({ useSharedPollingQuery: () => ({}), usePublishSharedQueryData: () => {} }));
+vi.mock("../hooks/useSharedPolling", () => ({ useSharedPollingQuery: () => ({ enabled: false }), usePublishSharedQueryData: () => {} }));
+vi.mock("../hooks/useAgentlessOnboardingAutoOpen", () => ({ useAgentlessOnboardingAutoOpen: () => {} }));
 vi.mock("../components/TaskSummaryList", () => ({ TaskSummaryList: () => null }));
 vi.mock("../components/ActiveAgentsPanel", () => ({ ActiveAgentsPanel: () => null }));
 vi.mock("../components/SmokeLabDashboardCard", () => ({ SmokeLabDashboardCard: () => null }));
