@@ -430,9 +430,44 @@ export async function policyBlocks(db: Db, policy: PolicyRow) {
  * Read only: the caller can hold issue/run ownership, so this must never take
  * the company lock, reconcile holds, or deliver effects. A later concurrent
  * charge targets already-admitted work through the normal durable Stop path. */
+/** Load active hard-stop billed_cents budget policies for a held reservation's
+ * company, agent, and project in one query so callers holding the run lock can
+ * pipeline it alongside scope validation. */
+export function loadActiveHardStopBudgetPoliciesForReservation(
+  db: Db,
+  input: { companyId: string; agentId: string; runId: string; reservationId: string },
+) {
+  return db.select().from(budgetPolicies).where(and(
+    eq(budgetPolicies.companyId, input.companyId),
+    eq(budgetPolicies.isActive, true),
+    eq(budgetPolicies.hardStopEnabled, true),
+    eq(budgetPolicies.metric, "billed_cents"),
+    sql`${budgetPolicies.amount} > 0`,
+    or(
+      and(eq(budgetPolicies.scopeType, "company"), eq(budgetPolicies.scopeId, input.companyId)),
+      and(eq(budgetPolicies.scopeType, "agent"), eq(budgetPolicies.scopeId, input.agentId)),
+      and(
+        eq(budgetPolicies.scopeType, "project"),
+        sql`${budgetPolicies.scopeId} = (
+          select ${budgetReservations.projectId}
+          from ${budgetReservations}
+          where ${budgetReservations.id} = ${input.reservationId}
+            and ${budgetReservations.companyId} = ${input.companyId}
+            and ${budgetReservations.runId} = ${input.runId}
+            and ${budgetReservations.agentId} = ${input.agentId}
+            and ${budgetReservations.state} = 'held'
+          limit 1
+        )`,
+      ),
+    ),
+  ));
+}
+
 export async function recheckAdmittedRunBudgetReadOnly(db: Db, input: {
   companyId: string; agentId: string; runId: string; projectId: string | null; reservationId: string;
   reservationAmountCents?: typeof budgetReservations.$inferSelect["amountCents"];
+  /** Pre-fetched active hard-stop policies from the same transaction snapshot. */
+  preloadedPolicies?: PolicyRow[];
   /** See AdmissionContext.admittedRecovery. */
   admittedRecovery?: boolean;
 }): Promise<string | null> {
@@ -444,7 +479,7 @@ export async function recheckAdmittedRunBudgetReadOnly(db: Db, input: {
     let reservationAmountCents = input.reservationAmountCents;
     let policies: PolicyRow[];
     if (reservationAmountCents !== undefined) {
-      policies = await policiesQuery();
+      policies = input.preloadedPolicies ?? await policiesQuery();
     } else {
       const [[reservation], loadedPolicies] = await Promise.all([
         db.select({ amountCents: budgetReservations.amountCents }).from(budgetReservations).where(and(
@@ -453,7 +488,7 @@ export async function recheckAdmittedRunBudgetReadOnly(db: Db, input: {
           sql`${budgetReservations.projectId} is not distinct from ${input.projectId}::uuid`,
           eq(budgetReservations.state, "held"),
         )),
-        policiesQuery(),
+        input.preloadedPolicies ? Promise.resolve(input.preloadedPolicies) : policiesQuery(),
       ]);
       if (!reservation) return "Provider dispatch no longer owns a held budget reservation";
       reservationAmountCents = reservation.amountCents;

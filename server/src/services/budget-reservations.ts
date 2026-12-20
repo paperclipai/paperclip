@@ -41,11 +41,20 @@ export async function recheckRunBudgetReservationInTransaction(
     return "Run cancellation already requested";
   if (run.costAccountedAt || !["queued", "running"].includes(run.status))
     return "Run can no longer start provider work";
-  const [reservation] = await tx.select().from(budgetReservations).where(and(
-    eq(budgetReservations.id, reservationId), eq(budgetReservations.companyId, run.companyId),
-    eq(budgetReservations.runId, run.id), eq(budgetReservations.agentId, run.agentId),
-    eq(budgetReservations.state, "held"),
-  )).for("update");
+  // Pipeline reservation lock + read-only agent status check on the same
+  // transaction connection; keep both queries lazy so reservation FOR UPDATE
+  // dispatches strictly first.
+  const [[reservation], [agent]] = await Promise.all([
+    tx.select().from(budgetReservations).where(and(
+      eq(budgetReservations.id, reservationId), eq(budgetReservations.companyId, run.companyId),
+      eq(budgetReservations.runId, run.id), eq(budgetReservations.agentId, run.agentId),
+      eq(budgetReservations.state, "held"),
+    )).for("update"),
+    tx
+      .select({ status: agents.status, lifecycleState: agents.lifecycleState })
+      .from(agents)
+      .where(and(eq(agents.companyId, run.companyId), eq(agents.id, run.agentId))),
+  ]);
   if (!reservation) return "Provider dispatch no longer owns a held budget reservation";
   if (recoveryLeaseOwner && (run.runtimeMode !== "native" || await readOwnNativeRecoveryClaimLease(tx,
     { companyId: run.companyId, runId: run.id, leaseOwner: recoveryLeaseOwner }) === "lost"))
@@ -54,17 +63,15 @@ export async function recheckRunBudgetReservationInTransaction(
     { companyId: run.companyId, runId: run.id, leaseOwner: recoveryLeaseOwner })
     ? null : "Native recovery no longer owns provider dispatch";
   if (stopRecovery) return keepRecoveryClaim();
-  const [{ block, policies, observations }, [agent]] = await Promise.all([
-    budgetServiceInTransaction(tx, publications).evaluateAdmission(run.companyId, run.agentId, {
+  const { block, policies, observations } = await budgetServiceInTransaction(tx, publications).evaluateAdmission(
+    run.companyId,
+    run.agentId,
+    {
       projectId: reservation.projectId,
       runId: run.id,
       admittedRecovery: Boolean(recoveryLeaseOwner),
-    }),
-    tx
-      .select({ status: agents.status, lifecycleState: agents.lifecycleState })
-      .from(agents)
-      .where(and(eq(agents.companyId, run.companyId), eq(agents.id, run.agentId))),
-  ]);
+    },
+  );
   if (block) return block.reason;
   if (!agent || agent.lifecycleState !== "ready" || ["paused", "terminated", "pending_approval"].includes(agent.status))
     return "Agent is paused or its lifecycle is not ready for new work";
