@@ -29,14 +29,16 @@ export async function withAccountingTransaction<T>(db: Db, companyId: string, wo
  * snapshot. Multi-aggregate readers keep the default consistent snapshot. */
 export async function withOperationAccountingTransaction<T>(db: Db, companyId: string,
   work: (tx: Db, publications: ActivityPublication[]) => Promise<T>,
-  options: { isolationLevel?: "read committed" } = {}): Promise<T> {
+  options: { isolationLevel?: "read committed"; skipCompanyCheck?: boolean } = {}): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     const publications: ActivityPublication[] = [];
     try {
       const result = await withBudgetSpan("budget.accounting.transaction", () => db.transaction(async transaction => {
         const tx = transaction as unknown as Db;
-        const [company] = await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId));
-        if (!company) throw notFound("Company not found");
+        if (!options.skipCompanyCheck) {
+          const [company] = await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId));
+          if (!company) throw notFound("Company not found");
+        }
         return work(tx, publications);
       }, { isolationLevel: options.isolationLevel ?? "repeatable read" }));
       publishAccountingActivities(companyId, publications);

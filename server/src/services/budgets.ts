@@ -247,15 +247,15 @@ function normalizeScopeName(scopeType: BudgetScopeType, name: string) {
   return name.trim().length > 0 ? name : scopeType;
 }
 
-const companyScopeFields = {
+export const companyScopeFields = {
   companyId: companies.id, name: companies.name, status: companies.status,
   pauseReason: companies.pauseReason, pausedAt: companies.pausedAt,
 };
-const agentScopeFields = {
+export const agentScopeFields = {
   companyId: agents.companyId, name: agents.name, status: agents.status,
   pauseReason: agents.pauseReason, lifecycleHolds: agents.lifecycleHolds,
 };
-const projectScopeFields = {
+export const projectScopeFields = {
   companyId: projects.companyId, name: projects.name,
   pauseReason: projects.pauseReason, pausedAt: projects.pausedAt,
 };
@@ -357,6 +357,12 @@ export function budgetPoliciesForRun(companyId: string, agentId: string | null, 
   );
 }
 
+export type RetainedBudgetScopeRows = {
+  company?: Parameters<typeof companyScopeRecord>[0];
+  agent?: Parameters<typeof agentScopeRecord>[0] & { id: string; lifecycleState?: string };
+  project?: Parameters<typeof projectScopeRecord>[0] & { id: string };
+};
+
 /** `runId` names the run being admitted, so its own pending accounting never holds it. */
 type AdmissionContext = { issueId?: string | null; projectId?: string | null; runId?: string | null;
   /** The caller continues work that was already admitted: a validated
@@ -364,17 +370,17 @@ type AdmissionContext = { issueId?: string | null; projectId?: string | null; ru
    * original reservation, so other runs' holds filling the budget never
    * refuse it. Hard stops and pauses still apply. */
   admittedRecovery?: boolean;
-  /** Company and agent rows the caller read in this request, so admission does not re-read them. */
-  retainedScopeRows?: {
-    company?: Parameters<typeof companyScopeRecord>[0];
-    agent?: Parameters<typeof agentScopeRecord>[0] & { id: string };
-  } };
+  /** Company, agent, and project rows the caller read under lock in this transaction, so admission does not re-read them. */
+  retainedScopeRows?: RetainedBudgetScopeRows };
 
 function admissionScopeRecord(db: Db, companyId: string, scope: { scopeType: BudgetScopeType; scopeId: string },
   retained: AdmissionContext["retainedScopeRows"]): Promise<ScopeRecord> | ScopeRecord {
   if (scope.scopeType === "company" && retained?.company?.companyId === scope.scopeId) return companyScopeRecord(retained.company);
   if (scope.scopeType === "agent" && retained?.agent?.id === scope.scopeId && retained.agent.companyId === companyId) {
     return agentScopeRecord(retained.agent);
+  }
+  if (scope.scopeType === "project" && retained?.project?.id === scope.scopeId && retained.project.companyId === companyId) {
+    return projectScopeRecord(retained.project);
   }
   return resolveScopeRecord(db, scope.scopeType, scope.scopeId);
 }

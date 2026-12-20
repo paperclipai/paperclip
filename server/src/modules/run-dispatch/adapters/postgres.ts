@@ -43,10 +43,14 @@ import type { ActivityPublication } from "../../../services/activity-log.js";
 import { parseObject } from "../../../adapters/utils.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
 import {
+  agentScopeFields,
   budgetService,
   budgetServiceInTransaction,
+  companyScopeFields,
   loadActiveHardStopBudgetPoliciesForReservation,
+  projectScopeFields,
   recheckAdmittedRunBudgetReadOnly,
+  type RetainedBudgetScopeRows,
 } from "../../../services/budgets.js";
 import { lockRunBudgetRecoveryOwnerInTransaction, recheckRunBudgetReservationInTransaction } from "../../../services/budget-reservations.js";
 import { isCompletedOnboardingHandoffWake } from "../../../services/chat-completion-delivery.js";
@@ -254,7 +258,12 @@ export function createPostgresRunDispatchAdapter(
   async function withRunOwnershipLocks<T>(
     input: { runId: string; companyId: string; recoveryLeaseOwner?: string; enforceContinuationOwnership?: boolean },
     onMissing: () => T,
-    operation: (tx: Db, run: HeartbeatRun, publications: ActivityPublication[]) => Promise<T>,
+    operation: (
+      tx: Db,
+      run: HeartbeatRun,
+      publications: ActivityPublication[],
+      retainedScopeRows?: RetainedBudgetScopeRows,
+    ) => Promise<T>,
     mode: "accounting" | "ownership",
     isolation: "snapshot" | "read committed" = "snapshot",
   ): Promise<T> {
@@ -281,17 +290,20 @@ export function createPostgresRunDispatchAdapter(
 
       const locked = async (typedTx: Db, publications: ActivityPublication[]) => {
         let run: HeartbeatRun | null;
+        let retainedScopeRows: RetainedBudgetScopeRows | undefined;
         if (mode === "accounting" && !input.recoveryLeaseOwner) {
           // Pipeline shared admission fences + agent/issue/run locks using lazy
           // Drizzle queries so lock acquisition order stays strictly:
           // companies -> projects -> agents -> issues -> heartbeat_runs.
-          const [companyRows, projectRows, , , runRows] = await Promise.all([
-            typedTx.select({ id: companies.id }).from(companies).where(eq(companies.id, input.companyId)).for("share"),
+          // Select the budget scope fields on these locked rows so Phase 1
+          // admission reuses them without re-querying companies/projects/agents.
+          const [companyRows, projectRows, agentRows, , runRows] = await Promise.all([
+            typedTx.select(companyScopeFields).from(companies).where(eq(companies.id, input.companyId)).for("share"),
             hint!.projectId
-              ? typedTx.select({ id: projects.id }).from(projects)
+              ? typedTx.select({ id: projects.id, ...projectScopeFields }).from(projects)
                   .where(and(eq(projects.id, hint!.projectId), eq(projects.companyId, input.companyId))).for("share")
               : Promise.resolve(null),
-            typedTx.select({ id: agents.id }).from(agents)
+            typedTx.select({ id: agents.id, lifecycleState: agents.lifecycleState, ...agentScopeFields }).from(agents)
               .where(and(eq(agents.id, hint!.agentId), eq(agents.companyId, input.companyId))).for("share"),
             hintedIssueId
               ? typedTx
@@ -311,6 +323,11 @@ export function createPostgresRunDispatchAdapter(
           if (!companyRows[0]) throw notFound("Company not found");
           if (hint!.projectId && !projectRows?.[0]) throw notFound("Budget project not found");
           run = runRows[0] ?? null;
+          retainedScopeRows = {
+            company: companyRows[0],
+            ...(agentRows[0] ? { agent: agentRows[0] } : {}),
+            ...(projectRows?.[0] ? { project: projectRows[0] } : {}),
+          };
         } else {
           if (mode === "accounting") {
             await lockBudgetAdmissionControls(typedTx, input.companyId, hint!.projectId);
@@ -355,11 +372,14 @@ export function createPostgresRunDispatchAdapter(
         const lockedIssueId = input.enforceContinuationOwnership === false ? null
           : readNonEmptyString(parseObject(run.contextSnapshot).issueId);
         if (lockedIssueId !== hintedIssueId) return { kind: "retry" as const };
-        return { kind: "value" as const, value: await operation(typedTx, run, publications) };
+        return { kind: "value" as const, value: await operation(typedTx, run, publications, retainedScopeRows) };
       };
       const result: { kind: "missing" | "retry" } | { kind: "value"; value: T } = mode === "accounting"
-        ? await withOperationAccountingTransaction(db, input.companyId, locked,
-          isolation === "read committed" ? { isolationLevel: "read committed" } : {})
+        ? await withOperationAccountingTransaction(db, input.companyId, locked, {
+            ...(isolation === "read committed" ? { isolationLevel: "read committed" as const } : {}),
+            // `locked` immediately locks `companies FOR SHARE` and throws `notFound("Company not found")` if absent.
+            skipCompanyCheck: true,
+          })
         : await db.transaction(tx => locked(tx as unknown as Db, []));
 
       if (result.kind === "missing") return onMissing();
@@ -382,7 +402,12 @@ export function createPostgresRunDispatchAdapter(
   function withIssueThenRunLocks<T>(
     input: { runId: string; companyId: string; recoveryLeaseOwner?: string; enforceContinuationOwnership?: boolean },
     onMissing: () => T,
-    operation: (tx: Db, run: HeartbeatRun, publications: ActivityPublication[]) => Promise<T>,
+    operation: (
+      tx: Db,
+      run: HeartbeatRun,
+      publications: ActivityPublication[],
+      retainedScopeRows?: RetainedBudgetScopeRows,
+    ) => Promise<T>,
     isolation: "snapshot" | "read committed" = "snapshot",
   ) {
     return withRunOwnershipLocks(input, onMissing, operation, "accounting", isolation);
@@ -1667,7 +1692,12 @@ export function createPostgresRunDispatchAdapter(
   async function dispatchResolvedInteractionIfCurrent<T>(
     input: DispatchResolvedInteractionInput<T>,
   ): Promise<DispatchResolvedInteractionOutcome<T>> {
-    const dispatchLockedRun = async (tx: Db, run: HeartbeatRun, publications: ActivityPublication[]) => {
+    const dispatchLockedRun = async (
+      tx: Db,
+      run: HeartbeatRun,
+      publications: ActivityPublication[],
+      retainedScopeRows?: RetainedBudgetScopeRows,
+    ) => {
       const stopRecovery = await readClaimedNativeStopRecovery(tx, run, input.recoveryLeaseOwner);
       if (run.status !== input.expectedStatus || ((run.resultJson?.cancellation || run.resultJson?.startupCancellation) && !stopRecovery)) {
         return { dispatched: false as const, cancellation: { outcome: "lost_race" as const } };
@@ -1718,7 +1748,7 @@ export function createPostgresRunDispatchAdapter(
       }
 
       const admissionBlockReason = await recheckRunBudgetReservationInTransaction(
-        tx, publications, run, input.reservationId, input.recoveryLeaseOwner,
+        tx, publications, run, input.reservationId, input.recoveryLeaseOwner, retainedScopeRows,
       );
       // Commit budget-owned hold/enforcement changes before the caller handles
       // denial. Throwing here would roll back the very stop intent we found.
