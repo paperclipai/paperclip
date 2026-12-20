@@ -577,6 +577,10 @@ async function prepareHeartbeatExecutionConfigurationInner(
   let pendingSkillSnapshotPatch: Record<string, unknown> | null = null;
   const reuseAdmittedSkills = input.task.adoptingLiveRunner === true && hasStoredVersions
     && persistedNativeExecutionInput != null && "runtimeContext" in persistedNativeExecutionInput;
+  // Task plugins must receive readable local paths when preparing a launch.
+  // Only transports staged by Core can defer installation to the Runner.
+  const driver = selectedEnvironmentForConfig?.driver;
+  const stageOnRunner = driver === "ssh" || driver === "sandbox";
   const prepareSkills = async () => {
     const { config: effectiveResolvedConfig, skillKeys: environmentSkills, shadowedSkills, environmentRows } = hasStoredVersions
       ? { config: baseSkillConfig, skillKeys: [] as string[], shadowedSkills: savedShadowedSkills }
@@ -595,7 +599,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
       return await withSkillActor(skillActor, () => companySkills.withRuntimeSkillEntries(agent.companyId, {
         environmentRows,
         publishVersion: agent.adapterType !== "paperclip_runner" ? undefined
-          : selectedEnvironmentForConfig && selectedEnvironmentForConfig.driver !== "local"
+          : stageOnRunner
             ? async (database, version) => preparedSkillSource(await describeSkillVersion(database, version), "runner")
             : publishSkillVersion,
         versionSelections, ...(reuseAdmittedSkills ? { admittedVersionsOnly: true } : { snapshotLatest: true }),
