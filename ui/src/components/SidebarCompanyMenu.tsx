@@ -68,31 +68,43 @@ const SortableCompanyMenuList = lazy(() =>
 
 function StaticCompanyItem({
   company,
+  isEditing = false,
   isSelected,
   onSelect,
 }: {
   company: Company;
+  isEditing?: boolean;
   isSelected: boolean;
   onSelect: (company: Company) => void;
 }) {
   return (
     <DropdownMenuItem
       data-selected={isSelected || undefined}
-      onSelect={() => onSelect(company)}
-      className={ORGANIZATION_ROW_CLASS}
+      onSelect={(event) => {
+        if (isEditing) {
+          event.preventDefault();
+          return;
+        }
+        onSelect(company);
+      }}
+      className={cn(ORGANIZATION_ROW_CLASS, isEditing && "cursor-grab")}
     >
       <WorkspaceIcon company={company} inPopover />
       <span className="min-w-0 flex-1">
         <TruncatedText className="block truncate font-medium leading-(--organization-popover-name-line-height)">
           {company.name}
         </TruncatedText>
-        <TruncatedText className="block truncate text-(length:--text-nano) leading-(--organization-popover-prefix-line-height) text-muted-foreground">
-          {company.issuePrefix}
-        </TruncatedText>
+        {isEditing ? null : (
+          <TruncatedText className="block truncate text-(length:--text-nano) leading-(--organization-popover-prefix-line-height) text-muted-foreground">
+            {company.issuePrefix}
+          </TruncatedText>
+        )}
       </span>
-      <span className="flex size-5 shrink-0 items-center justify-center">
-        {isSelected ? <Check className="size-4 text-foreground" /> : null}
-      </span>
+      {isEditing ? null : (
+        <span className="flex size-5 shrink-0 items-center justify-center">
+          {isSelected ? <Check className="size-4 text-foreground" /> : null}
+        </span>
+      )}
     </DropdownMenuItem>
   );
 }
@@ -243,6 +255,7 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange, showChevron = 
                 <StaticCompanyItem
                   key={company.id}
                   company={company}
+                  isEditing
                   isSelected={company.id === selectedCompany?.id}
                   onSelect={selectCompany}
                 />

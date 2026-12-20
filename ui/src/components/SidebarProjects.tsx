@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { NavLink, useLocation } from "@/lib/router";
 import { useQuery } from "@tanstack/react-query";
 import { FolderOpen, Lock, Loader2, LogOut, MoreHorizontal, Plus } from "lucide-react";
@@ -198,15 +198,29 @@ function ProjectItem({
   );
 }
 
-const SortableSidebarProjectList = lazy(() =>
-  import("./SortableSidebarProjectList").then((module) => ({
-    default: module.SortableSidebarProjectList,
-  })),
-);
+type SortableSidebarProjectListComponent = typeof import("./SortableSidebarProjectList").SortableSidebarProjectList;
+
+let cachedSortableProjectList: SortableSidebarProjectListComponent | null = null;
+let loadingSortableProjectList: Promise<SortableSidebarProjectListComponent> | null = null;
+
+function loadSortableSidebarProjectList(): Promise<SortableSidebarProjectListComponent> {
+  if (cachedSortableProjectList) return Promise.resolve(cachedSortableProjectList);
+  if (!loadingSortableProjectList) {
+    loadingSortableProjectList = import("./SortableSidebarProjectList").then((module) => {
+      cachedSortableProjectList = module.SortableSidebarProjectList;
+      return module.SortableSidebarProjectList;
+    });
+  }
+  return loadingSortableProjectList;
+}
 
 export function SidebarProjects() {
   const [open, setOpen] = useState(true);
-  const [reorderActivated, setReorderActivated] = useState(false);
+  const [SortableList, setSortableList] = useState<SortableSidebarProjectListComponent | null>(
+    () => cachedSortableProjectList,
+  );
+  const listHostRef = useRef<HTMLDivElement | null>(null);
+  const pendingFocusTargetRef = useRef<{ attr: "href" | "aria-label"; value: string } | null>(null);
   const { selectedCompany, selectedCompanyId } = useCompany();
   const { openNewProject } = useDialogActions();
   const { isMobile, setSidebarOpen } = useSidebar();
@@ -337,11 +351,40 @@ export function SidebarProjects() {
     />
   );
 
+  const activateReorder = useCallback(() => {
+    if (SortableList || !canReorderProjects || orderedProjects.length <= 1) return;
+    const host = listHostRef.current;
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    if (host && active instanceof HTMLElement && host.contains(active)) {
+      const href = active.getAttribute("href");
+      const label = active.getAttribute("aria-label");
+      if (href) {
+        pendingFocusTargetRef.current = { attr: "href", value: href };
+      } else if (label) {
+        pendingFocusTargetRef.current = { attr: "aria-label", value: label };
+      }
+    }
+    void loadSortableSidebarProjectList().then((Component) => {
+      setSortableList(() => Component);
+    });
+  }, [SortableList, canReorderProjects, orderedProjects.length]);
+
+  useLayoutEffect(() => {
+    if (!SortableList) return;
+    const target = pendingFocusTargetRef.current;
+    pendingFocusTargetRef.current = null;
+    if (!target) return;
+    const host = listHostRef.current;
+    if (!host) return;
+    const match = Array.from(host.querySelectorAll<HTMLElement>("a[href], button[aria-label]"))
+      .find((el) => el.getAttribute(target.attr) === target.value);
+    match?.focus();
+  }, [SortableList]);
+
   const staticProjectList = (
     <div
       className="flex flex-col gap-0.5"
-      onPointerEnter={canReorderProjects && orderedProjects.length > 1 ? () => setReorderActivated(true) : undefined}
-      onFocus={canReorderProjects && orderedProjects.length > 1 ? () => setReorderActivated(true) : undefined}
+      onPointerEnter={canReorderProjects && orderedProjects.length > 1 ? activateReorder : undefined}
     >
       {(canReorderProjects ? orderedProjects : sortedProjects).map((project: Project) => renderProject(project))}
     </div>
@@ -368,17 +411,17 @@ export function SidebarProjects() {
         onRadioValueChange: persistSortMode,
       }}
     >
-      {canReorderProjects && orderedProjects.length > 1 && reorderActivated ? (
-        <Suspense fallback={staticProjectList}>
-          <SortableSidebarProjectList
+      <div ref={listHostRef} className="contents">
+        {canReorderProjects && orderedProjects.length > 1 && SortableList ? (
+          <SortableList
             orderedProjects={orderedProjects}
             onPersistOrder={persistOrder}
             renderProject={renderProject}
           />
-        </Suspense>
-      ) : (
-        staticProjectList
-      )}
+        ) : (
+          staticProjectList
+        )}
+      </div>
     </SidebarSection>
   );
 }
