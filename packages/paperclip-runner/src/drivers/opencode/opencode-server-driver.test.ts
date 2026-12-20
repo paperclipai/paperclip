@@ -5472,6 +5472,7 @@ describe("OpenCodeServerDriver", () => {
         "OPENCODE_DISABLE_TERMINAL_TITLE",
         "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT",
         "OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER",
+        "OPENCODE_PURE",
       ]));
       for (const disallowed of [
         "OPENCODE_DISABLE_CLAUDE_CODE",
@@ -5482,6 +5483,32 @@ describe("OpenCodeServerDriver", () => {
       }
     } finally {
       await session.close({ reason: "test complete" });
+    }
+
+    const custodyDriver = new OpenCodeServerDriver({
+      model: "opencode/big-pickle",
+      runtimeDirectory: root,
+      command: fixture,
+      environment: {
+        PATH: process.env.PATH,
+        ...configuredEnvironmentProjection(
+          { CUSTODY_SECRET: "secret-value-for-output-custody" },
+          ["CUSTODY_SECRET"],
+        ),
+      },
+    });
+    const custodySession = await custodyDriver.openSession({
+      runId: "headless-flags-custody",
+      normalizedSessionId: "headless-flags-custody-session",
+      workingDirectory: workspace,
+    });
+    try {
+      const custodyEnv = JSON.parse(
+        await readFile(join(root, "headless-flags-custody-session", "data", "fake-environment.json"), "utf8"),
+      ) as { keys: string[] };
+      expect(custodyEnv.keys).not.toContain("OPENCODE_PURE");
+    } finally {
+      await custodySession.close({ reason: "test custody complete" });
     }
   });
 
