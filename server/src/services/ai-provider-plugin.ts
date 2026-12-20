@@ -50,7 +50,7 @@ export {
 
 const PREPARE_RPC_TIMEOUT_MS = 15_000;
 const REVOKE_RPC_TIMEOUT_MS = 5_000;
-const FAST_RESPONSE_RPC_TIMEOUT_MS = 5_000;
+const FAST_RESPONSE_RPC_TIMEOUT_MS = 1_000;
 const FORBIDDEN_FAST_RESPONSE_HEADERS = new Set([
   "authorization",
   "x-api-key",
@@ -76,12 +76,18 @@ function validateFastResponseHeaders(
 ): Record<string, string> | null | undefined {
   if (!headers) return undefined;
   const normalized: Record<string, string> = {};
+  const validator = new Headers();
   for (const [rawKey, value] of Object.entries(headers)) {
     const key = rawKey.trim();
     if (!key || /[\r\n:]/.test(key) || FORBIDDEN_FAST_RESPONSE_HEADERS.has(key.toLowerCase())) {
       return null;
     }
     if (typeof value !== "string" || /[\r\n]/.test(value)) {
+      return null;
+    }
+    try {
+      validator.set(key, value);
+    } catch {
       return null;
     }
     normalized[key] = value;
@@ -1031,8 +1037,20 @@ export function aiProviderPluginService(
 
   async function resolveFastResponseRuntime(
     companyId: string,
+    resolveOptions?: {
+      timeoutMs?: number;
+      signal?: AbortSignal;
+    },
   ): Promise<ResolvedPluginFastResponseRuntime | null> {
     if (!workerManager || !companyId) return null;
+    if (resolveOptions?.signal?.aborted) return null;
+    const rawBudgetMs =
+      resolveOptions?.timeoutMs !== undefined
+        ? Math.min(fastResponseTimeoutMs, resolveOptions.timeoutMs)
+        : fastResponseTimeoutMs;
+    if (!Number.isFinite(rawBudgetMs) || rawBudgetMs <= 0) return null;
+
+    const deadlineAt = Date.now() + rawBudgetMs;
     let readyPlugins: Array<typeof plugins.$inferSelect>;
     try {
       readyPlugins = await db
@@ -1048,38 +1066,42 @@ export function aiProviderPluginService(
       return null;
     }
 
-    for (const plugin of readyPlugins) {
-      if (!parseManifestDescriptor(plugin.manifestJson)) continue;
-      if (!workerManager.isRunning(plugin.id)) continue;
+    const candidates = readyPlugins.filter((plugin) => {
+      if (!parseManifestDescriptor(plugin.manifestJson)) return false;
+      if (!workerManager.isRunning(plugin.id)) return false;
       const worker = workerManager.getWorker?.(plugin.id);
-      if (!worker?.supportedMethods?.includes("resolveFastResponseRuntime")) continue;
+      return Boolean(worker?.supportedMethods?.includes("resolveFastResponseRuntime"));
+    });
+    if (candidates.length === 0) return null;
 
+    const remainingBudgetMs = deadlineAt - Date.now();
+    if (remainingBudgetMs <= 0 || resolveOptions?.signal?.aborted) return null;
+
+    async function resolvePluginCandidate(
+      plugin: typeof plugins.$inferSelect,
+    ): Promise<ResolvedPluginFastResponseRuntime | null> {
       let raw: unknown;
       try {
-        raw = await withTimeout(
-          workerManager.call(plugin.id, "resolveFastResponseRuntime", {
-            companyId,
-            purpose: "fast_response",
-          }),
-          fastResponseTimeoutMs,
-          "Timed out resolving AI provider fast-response runtime",
-        );
+        raw = await workerManager!.call(plugin.id, "resolveFastResponseRuntime", {
+          companyId,
+          purpose: "fast_response",
+        });
       } catch (error) {
         logger.debug(
           { companyId, pluginKey: plugin.pluginKey, err: error instanceof Error ? error.message : String(error) },
           "AI provider plugin fast-response runtime resolution failed; skipping plugin",
         );
-        continue;
+        return null;
       }
 
-      if (raw == null) continue;
+      if (raw == null) return null;
       const parsed = aiProviderFastResponseResultSchema.safeParse(raw);
       if (!parsed.success) {
         logger.warn(
           { companyId, pluginKey: plugin.pluginKey },
           "AI provider plugin returned an invalid fast-response runtime payload",
         );
-        continue;
+        return null;
       }
 
       let baseUrl: string;
@@ -1090,7 +1112,7 @@ export function aiProviderPluginService(
           { companyId, pluginKey: plugin.pluginKey, err: error instanceof Error ? error.message : String(error) },
           "AI provider plugin returned an invalid fast-response baseUrl",
         );
-        continue;
+        return null;
       }
 
       if (parsed.data.expiresAt) {
@@ -1100,7 +1122,7 @@ export function aiProviderPluginService(
             { companyId, pluginKey: plugin.pluginKey },
             "AI provider plugin returned an expired fast-response runtime",
           );
-          continue;
+          return null;
         }
       }
 
@@ -1110,7 +1132,7 @@ export function aiProviderPluginService(
           { companyId, pluginKey: plugin.pluginKey },
           "AI provider plugin returned invalid fast-response headers",
         );
-        continue;
+        return null;
       }
 
       return {
@@ -1124,7 +1146,75 @@ export function aiProviderPluginService(
       };
     }
 
-    return null;
+    return await new Promise<ResolvedPluginFastResponseRuntime | null>((resolvePromise) => {
+      const results: Array<ResolvedPluginFastResponseRuntime | null | undefined> =
+        new Array(candidates.length).fill(undefined);
+      let done = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+
+      const finish = (value: ResolvedPluginFastResponseRuntime | null) => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        resolveOptions?.signal?.removeEventListener("abort", onAbort);
+        resolvePromise(value);
+      };
+
+      const pickBestAvailable = (): ResolvedPluginFastResponseRuntime | null => {
+        for (const result of results) {
+          if (result) return result;
+        }
+        return null;
+      };
+
+      const tryResolveEarly = () => {
+        for (let i = 0; i < results.length; i += 1) {
+          const result = results[i];
+          if (result === undefined) {
+            return;
+          }
+          if (result !== null) {
+            finish(result);
+            return;
+          }
+        }
+        finish(null);
+      };
+
+      const onAbort = () => {
+        finish(null);
+      };
+
+      if (resolveOptions?.signal) {
+        if (resolveOptions.signal.aborted) {
+          finish(null);
+          return;
+        }
+        resolveOptions.signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      timer = setTimeout(() => {
+        logger.debug(
+          { companyId, timeoutMs: remainingBudgetMs, candidateCount: candidates.length },
+          "Timed out resolving AI provider fast-response runtime within budget",
+        );
+        finish(pickBestAvailable());
+      }, remainingBudgetMs);
+
+      for (let i = 0; i < candidates.length; i += 1) {
+        const plugin = candidates[i]!;
+        void resolvePluginCandidate(plugin).then(
+          (resolved) => {
+            results[i] = resolved;
+            if (!done) tryResolveEarly();
+          },
+          () => {
+            results[i] = null;
+            if (!done) tryResolveEarly();
+          },
+        );
+      }
+    });
   }
 
   return {

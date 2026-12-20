@@ -71,6 +71,7 @@ import { firstTurnClaimedCommentIds } from "./native-runtime/first-turn-queued-i
 
 const PLUGIN_SPONSORED_FAST_RESPONSE_PROVIDER_PREFIX = "plugin_sponsored:" as const;
 const PLUGIN_FAST_RESPONSE_PROVIDER_PREFIX = "plugin:" as const;
+const PLUGIN_FAST_RESPONSE_LOOKUP_MAX_MS = 1_000;
 
 function isCloudSponsoredProvider(provider: string | null | undefined): boolean {
   return (
@@ -749,6 +750,7 @@ export function fastResponseService(
     > &
       Partial<Pick<Request, "connectionId" | "grantId" | "model" | "provider">>,
     lockConfiguration = false,
+    resolveOptions: { skipPluginRuntime?: boolean } = {},
   ) {
     const experimentalEnabled = (await instanceSettingsService(tx).getExperimental()).enableFastResponses;
     const usingCloudSponsored = isCloudManagedInstance(env) && experimentalEnabled;
@@ -775,7 +777,10 @@ export function fastResponseService(
         .from(companyFastResponses)
         .where(eq(companyFastResponses.companyId, request.companyId));
       [config] = await (lockConfiguration ? configQuery.for("share") : configQuery);
-      if (!config && experimentalEnabled && (await hasPluginFastResponseProvider(tx))) {
+      const allowPluginRuntime =
+        !resolveOptions.skipPluginRuntime &&
+        (!request.provider || isPluginFastResponseProvider(request.provider));
+      if (!config && experimentalEnabled && allowPluginRuntime && (await hasPluginFastResponseProvider(tx))) {
         usingPluginRuntime = true;
         if (request.connectionId || request.grantId) {
           throw forbidden("configuration_changed");
@@ -1258,10 +1263,23 @@ export function fastResponseService(
       prompt = fastResponsePrompt(context);
       if (selected.mode === "cloud_sponsored" || selected.mode === "plugin_runtime") {
         if (pluginWorkerManager) {
-          pluginRuntime = await aiProviderPluginService(
-            db,
-            pluginWorkerManager,
-          ).resolveFastResponseRuntime(request.companyId);
+          const remainingMs = request.expiresAt.getTime() - Date.now();
+          const pluginLookupTimeoutMs =
+            remainingMs > 0
+              ? Math.min(
+                  PLUGIN_FAST_RESPONSE_LOOKUP_MAX_MS,
+                  Math.floor(remainingMs / 2),
+                )
+              : 0;
+          if (pluginLookupTimeoutMs > 0 && !signal?.aborted) {
+            pluginRuntime = await aiProviderPluginService(
+              db,
+              pluginWorkerManager,
+            ).resolveFastResponseRuntime(request.companyId, {
+              timeoutMs: pluginLookupTimeoutMs,
+              signal,
+            });
+          }
         }
         if (pluginRuntime) {
           credential = pluginRuntime.apiKey;
@@ -1295,8 +1313,32 @@ export function fastResponseService(
           credential = cloudSponsored.credential;
           metadata = cloudSponsored.metadata;
         } else {
-          await skip(request, "plugin_fast_response_unavailable");
-          return { status: "unavailable", reason: "plugin_fast_response_unavailable" };
+          let trialSelected: Awaited<ReturnType<typeof resolve>> | null = null;
+          try {
+            const candidate = await resolve(db, request, false, {
+              skipPluginRuntime: true,
+            });
+            if (candidate.mode === "cloud_trial") {
+              trialSelected = candidate;
+            }
+          } catch {
+            trialSelected = null;
+          }
+          if (!trialSelected) {
+            await skip(request, "plugin_fast_response_unavailable");
+            return { status: "unavailable", reason: "plugin_fast_response_unavailable" };
+          }
+          selected = trialSelected;
+          cloudTrial = await (await getCloudTrialController()).prepareCloudTrialFastResponse(
+            db,
+            {
+              companyId: request.companyId,
+              agentId: request.agentId,
+              requestId: request.id,
+            },
+          );
+          credential = cloudTrial.credential;
+          metadata = cloudTrial.metadata;
         }
       } else if (selected.mode === "cloud_trial") {
         cloudTrial = await (await getCloudTrialController()).prepareCloudTrialFastResponse(
@@ -1365,7 +1407,9 @@ export function fastResponseService(
           )).for("share");
           if (!project) return null;
         }
-        const current = await resolve(tx, request, true);
+        const current = await resolve(tx, request, true, {
+          skipPluginRuntime: selected.mode === "cloud_trial",
+        });
         if (current.issue?.projectId !== selected.issue?.projectId) return null;
         if (selected.mode === "connection") {
           if (

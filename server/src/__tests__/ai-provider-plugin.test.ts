@@ -1147,6 +1147,9 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
       { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "fast", expiresAt: "2020-01-01T00:00:00.000Z" },
       { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "fast", headers: { Authorization: "Bearer spoof" } },
       { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "fast", headers: { "x-bad": "a\r\nb" } },
+      { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "fast", headers: { "x trace": "invalid-header-name" } },
+      { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "fast", headers: { "x(bad)": "invalid-token" } },
+      { baseUrl: "https://gateway.example.test/v1", apiKey: "k", model: "fast", headers: { "x-unicode": "bad-\u2603" } },
     ]) {
       fastHandler.mockResolvedValueOnce(invalidPayload);
       expect(await svc.resolveFastResponseRuntime(companyId)).toBeNull();
@@ -1165,11 +1168,139 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
     );
     expect(await svc.resolveFastResponseRuntime(companyId)).toBeNull();
 
+    // 4b. Honors explicit caller timeoutMs, zero budget, and AbortSignal
+    fastHandler.mockClear();
+    expect(await svc.resolveFastResponseRuntime(companyId, { timeoutMs: 0 })).toBeNull();
+    expect(fastHandler).not.toHaveBeenCalled();
+
+    const abortController = new AbortController();
+    fastHandler.mockImplementationOnce(
+      () => new Promise((resolve) => setTimeout(() => resolve({
+        baseUrl: "https://gateway.example.test/v1",
+        apiKey: "aborted",
+        model: "fast",
+      }), 500)),
+    );
+    const abortStart = Date.now();
+    setTimeout(() => abortController.abort(), 15);
+    expect(
+      await svc.resolveFastResponseRuntime(companyId, {
+        timeoutMs: 500,
+        signal: abortController.signal,
+      }),
+    ).toBeNull();
+    expect(Date.now() - abortStart).toBeLessThan(200);
+
     // 5. Skips plugins that do not advertise resolveFastResponseRuntime in supportedMethods
     fastHandler.mockClear();
     supportedMethods = ["getAiProviderCatalog", "prepareAiProviderRuntime"];
     expect(await svc.hasFastResponseRuntimeProvider()).toBe(false);
     expect(await svc.resolveFastResponseRuntime(companyId)).toBeNull();
     expect(fastHandler).not.toHaveBeenCalled();
+  });
+
+  it("queries multiple fast-response plugins concurrently under a shared deadline and falls through on invalid headers", async () => {
+    const firstPluginId = randomUUID();
+    const secondPluginId = randomUUID();
+    const firstKey = `aaa.fast-provider-1-${runSuffix}`;
+    const secondKey = `bbb.fast-provider-2-${runSuffix}`;
+    await db.insert(plugins).values([
+      {
+        id: firstPluginId,
+        pluginKey: firstKey,
+        packageName: firstKey,
+        version: "0.1.0",
+        status: "ready",
+        manifestJson: { ...manifest, id: firstKey },
+      },
+      {
+        id: secondPluginId,
+        pluginKey: secondKey,
+        packageName: secondKey,
+        version: "0.1.0",
+        status: "ready",
+        manifestJson: { ...manifest, id: secondKey },
+      },
+    ]);
+
+    const firstHandler = vi.fn();
+    const secondHandler = vi.fn();
+    const multiWorkerManager = {
+      isRunning: vi.fn((id: string) => id === firstPluginId || id === secondPluginId),
+      getWorker: vi.fn((id: string) =>
+        id === firstPluginId || id === secondPluginId
+          ? { supportedMethods: ["resolveFastResponseRuntime"] }
+          : undefined,
+      ),
+      call: vi.fn(async (id: string, method: string, params: unknown) => {
+        if (method !== "resolveFastResponseRuntime") throw new Error(`Unexpected method: ${method}`);
+        if (id === firstPluginId) return firstHandler(params);
+        if (id === secondPluginId) return secondHandler(params);
+        throw new Error(`Unexpected plugin id: ${id}`);
+      }),
+    } as unknown as PluginWorkerManager;
+
+    const svc = aiProviderPluginService(db, multiWorkerManager);
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    const hangFor = (ms: number) =>
+      new Promise((resolve) => {
+        timers.push(setTimeout(() => resolve({
+          baseUrl: "https://late.example.test/v1",
+          apiKey: "late",
+          model: "fast",
+        }), ms));
+      });
+
+    try {
+      // 1. Invalid header name from first plugin falls through to second plugin
+      firstHandler.mockResolvedValueOnce({
+        baseUrl: "https://first.example.test/v1",
+        apiKey: "first-key",
+        model: "fast-1",
+        headers: { "x trace": "bad-name" },
+      });
+      secondHandler.mockResolvedValueOnce({
+        baseUrl: "https://second.example.test/v1",
+        apiKey: "second-key",
+        model: "fast-2",
+        headers: { "x-trace": "good-name" },
+      });
+      expect(await svc.resolveFastResponseRuntime(companyId, { timeoutMs: 250 })).toEqual({
+        pluginKey: secondKey,
+        baseUrl: "https://second.example.test/v1",
+        apiKey: "second-key",
+        model: "fast-2",
+        sponsored: false,
+        headers: { "x-trace": "good-name" },
+      });
+
+      // 2. First plugin hangs while second plugin succeeds quickly -> resolves second plugin within shared budget
+      firstHandler.mockImplementationOnce(() => hangFor(5_000));
+      secondHandler.mockResolvedValueOnce({
+        baseUrl: "https://second.example.test/v1",
+        apiKey: "second-key-fast",
+        model: "fast-2",
+      });
+      const partialHangStart = Date.now();
+      expect(await svc.resolveFastResponseRuntime(companyId, { timeoutMs: 80 })).toEqual({
+        pluginKey: secondKey,
+        baseUrl: "https://second.example.test/v1",
+        apiKey: "second-key-fast",
+        model: "fast-2",
+        sponsored: false,
+      });
+      expect(Date.now() - partialHangStart).toBeLessThan(300);
+
+      // 3. Both plugins hang -> single shared deadline caps total lookup (not 2x timeout)
+      firstHandler.mockImplementationOnce(() => hangFor(5_000));
+      secondHandler.mockImplementationOnce(() => hangFor(5_000));
+      const bothHangStart = Date.now();
+      expect(await svc.resolveFastResponseRuntime(companyId, { timeoutMs: 80 })).toBeNull();
+      expect(Date.now() - bothHangStart).toBeLessThan(300);
+    } finally {
+      for (const timer of timers) clearTimeout(timer);
+      await db.delete(plugins).where(eq(plugins.id, firstPluginId));
+      await db.delete(plugins).where(eq(plugins.id, secondPluginId));
+    }
   });
 });

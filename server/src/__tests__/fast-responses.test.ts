@@ -57,6 +57,10 @@ import { withAccountingTransaction } from "../services/accounting-transaction.js
 import { deleteAgentDependencies } from "../services/agent-deletion.js";
 import { billingReconciliationService } from "../services/billing-reconciliation.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
+import {
+  registerDbPluginWorkerManager,
+  unregisterDbPluginWorkerManager,
+} from "../services/plugin-worker-registry.js";
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined,
   db: ReturnType<typeof createDb>,
   home: string;
@@ -2084,7 +2088,7 @@ describe("fast response accepted turns", () => {
       PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: Buffer.alloc(32, 9).toString("base64url"),
     };
     const fallbackKey = "sk-or-v1-fallback-fast-response-key-0001";
-    const keyStoreFetch = vi.fn().mockResolvedValue(
+    const keyStoreFetch = vi.fn().mockImplementation(async () =>
       new Response(
         JSON.stringify({
           provider: CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER,
@@ -2171,36 +2175,6 @@ describe("fast response accepted turns", () => {
         await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, f.companyId)),
       ).toHaveLength(0);
 
-      // Stale running plugin_sponsored row also settles with zero customer costEvents/reservations
-      const staleId = randomUUID();
-      await db.insert(fastResponseRequests).values({
-        id: staleId,
-        companyId: f.companyId,
-        issueId: f.issueId,
-        agentId: f.agentId,
-        responsibleUserId: "alice",
-        sourceKey: `stale-plugin:${staleId}`,
-        status: "running",
-        provider: `plugin_sponsored:${pluginKey}`,
-        model: "fast",
-        acceptedAt: new Date(Date.now() - 120_000),
-        startedAt: new Date(Date.now() - 120_000),
-        expiresAt: new Date(Date.now() - 60_000),
-      });
-      await service.sweepPending();
-      const [settledStale] = await db
-        .select()
-        .from(fastResponseRequests)
-        .where(eq(fastResponseRequests.id, staleId));
-      expect(settledStale).toMatchObject({
-        status: "failed",
-        errorCode: "interrupted",
-        costEventId: null,
-      });
-      expect(
-        await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId)),
-      ).toHaveLength(0);
-
       // 2. When plugin returns null (or throws), cleanly falls back to cloudFastResponseKeyStore
       provider.mockClear();
       keyStoreFetch.mockClear();
@@ -2245,8 +2219,476 @@ describe("fast response accepted turns", () => {
       expect(
         await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId)),
       ).toHaveLength(0);
+
+      // 3. Stale running plugin_sponsored row also settles with zero customer costEvents/reservations
+      const staleId = randomUUID();
+      await db.insert(fastResponseRequests).values({
+        id: staleId,
+        companyId: f.companyId,
+        issueId: f.issueId,
+        agentId: f.agentId,
+        responsibleUserId: "alice",
+        sourceKey: `stale-plugin:${staleId}`,
+        status: "running",
+        provider: `plugin_sponsored:${pluginKey}`,
+        model: "fast",
+        acceptedAt: new Date(Date.now() - 120_000),
+        startedAt: new Date(Date.now() - 120_000),
+        expiresAt: new Date(Date.now() - 60_000),
+      });
+      await service.sweepPending();
+      const [settledStale] = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.id, staleId));
+      expect(settledStale).toMatchObject({
+        status: "failed",
+        errorCode: "interrupted",
+        costEventId: null,
+      });
+      expect(
+        await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId)),
+      ).toHaveLength(0);
     } finally {
       await db.delete(plugins).where(eq(plugins.id, pluginId));
+    }
+  });
+
+  it("queues and processes plugin-only fast responses when enqueueFastResponse receives a transaction tx from a root db with a registered worker manager", async () => {
+    const f = await fixture();
+    // Remove BYOK config and ensure non-cloud-managed, non-trial mode (plugin-only).
+    await db.delete(companyFastResponses).where(eq(companyFastResponses.companyId, f.companyId));
+    await instanceSettingsService(db).updateExperimental({
+      enableFastResponses: true,
+      enableCloudTrialInference: false,
+    });
+
+    const pluginId = randomUUID();
+    const pluginKey = `fixture.plugin-only-tx-${++sequence}`;
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey,
+      packageName: pluginKey,
+      version: "0.1.0",
+      status: "ready",
+      manifestJson: {
+        id: pluginKey,
+        apiVersion: 1,
+        version: "0.1.0",
+        displayName: "Plugin Only Tx",
+        description: "Fixture AI provider plugin",
+        author: "Tests",
+        categories: ["connector"],
+        capabilities: ["ai.providers.provide", "http.outbound"],
+        aiProvider: {
+          name: "Plugin Only",
+          description: "Managed AI",
+          protocol: "chat",
+          harnesses: ["opencode_local"],
+        },
+        entrypoints: { worker: "worker.js" },
+      },
+    });
+
+    const resolveHandler = vi.fn().mockResolvedValue({
+      baseUrl: "https://plugin-only.example.test/v1",
+      apiKey: "plugin-tx-key",
+      model: "fast-plugin",
+      sponsored: true,
+      expiresAt: "2099-01-01T00:00:00.000Z",
+    });
+    const mockWorkerManager = {
+      isRunning: vi.fn((id: string) => id === pluginId),
+      getWorker: vi.fn((id: string) =>
+        id === pluginId ? { supportedMethods: ["resolveFastResponseRuntime"] } : undefined,
+      ),
+      call: vi.fn(async (_id: string, method: string, params: unknown) => {
+        if (method === "resolveFastResponseRuntime") return resolveHandler(params);
+        throw new Error(`Unexpected method: ${method}`);
+      }),
+    } as unknown as PluginWorkerManager;
+
+    registerDbPluginWorkerManager(db, mockWorkerManager);
+    try {
+      let txWasDistinct = false;
+      // Caller passes transaction `tx` WITHOUT explicit pluginWorkerManager option
+      await db.transaction(async (tx) => {
+        txWasDistinct = (tx as unknown) !== (db as unknown);
+        await enqueueFastResponse(tx as unknown as typeof db, f.source, { env: {} });
+      });
+      expect(txWasDistinct).toBe(true);
+
+      const [req] = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.sourceKey, f.source.sourceKey));
+      expect(req).toBeTruthy();
+
+      const provider = vi.fn().mockResolvedValue(structuredClone(outcome));
+      // Service constructed from root `db` without explicit pluginWorkerManager also resolves via registry
+      const service = fastResponseService(db, { provider, env: {} });
+      const result = await service.process(req!);
+      expect(result.status).toBe("succeeded");
+      expect(provider).toHaveBeenCalledTimes(1);
+      expect(provider.mock.calls[0]![0]).toMatchObject({
+        credential: "plugin-tx-key",
+        model: "fast-plugin",
+      });
+    } finally {
+      unregisterDbPluginWorkerManager(db);
+      await db.delete(plugins).where(eq(plugins.id, pluginId));
+    }
+  });
+
+  it("caps slow/hung plugin runtime lookup within the fast-response deadline and rejects invalid plugin headers so cloud fallback succeeds", async () => {
+    const f = await fixture();
+    await db.delete(companyFastResponses).where(eq(companyFastResponses.companyId, f.companyId));
+
+    const pluginId = randomUUID();
+    const pluginKey = `fixture.slow-or-bad-header-${++sequence}`;
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey,
+      packageName: pluginKey,
+      version: "0.1.0",
+      status: "ready",
+      manifestJson: {
+        id: pluginKey,
+        apiVersion: 1,
+        version: "0.1.0",
+        displayName: "Slow/Bad Plugin",
+        description: "Fixture AI provider plugin",
+        author: "Tests",
+        categories: ["connector"],
+        capabilities: ["ai.providers.provide", "http.outbound"],
+        aiProvider: {
+          name: "Slow Plugin",
+          description: "Managed AI",
+          protocol: "chat",
+          harnesses: ["opencode_local"],
+        },
+        entrypoints: { worker: "worker.js" },
+      },
+    });
+
+    const hostedEnv = {
+      PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-budget-test",
+      PAPERCLIP_CLOUD_STACK_ID: "stack-budget-1",
+      PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
+      PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: Buffer.alloc(32, 9).toString("base64url"),
+    };
+    const fallbackKey = "sk-or-v1-fallback-after-hang-key";
+    const keyStoreFetch = vi.fn().mockImplementation(async () =>
+      new Response(
+        JSON.stringify({
+          provider: CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER,
+          status: "active",
+          apiKey: fallbackKey,
+          defaultModel: FAST_RESPONSE_DEFAULT_MODEL,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const keyStore = createCloudFastResponseKeyStore({
+      env: hostedEnv,
+      fetchImpl: keyStoreFetch,
+    });
+
+    const resolveHandler = vi.fn();
+    const mockWorkerManager = {
+      isRunning: vi.fn((id: string) => id === pluginId),
+      getWorker: vi.fn((id: string) =>
+        id === pluginId ? { supportedMethods: ["resolveFastResponseRuntime"] } : undefined,
+      ),
+      call: vi.fn(async (_id: string, method: string, params: unknown) => {
+        if (method === "resolveFastResponseRuntime") return resolveHandler(params);
+        throw new Error(`Unexpected method: ${method}`);
+      }),
+    } as unknown as PluginWorkerManager;
+
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    try {
+      const provider = vi.fn().mockResolvedValue(structuredClone(outcome));
+      const service = fastResponseService(db, {
+        provider,
+        cloudFastResponseKeyStore: keyStore,
+        pluginWorkerManager: mockWorkerManager,
+        env: hostedEnv,
+      });
+
+      // 1. Hung plugin (5s) times out within bounded plugin lookup budget (<1.5s), leaving time for fallback + admission
+      resolveHandler.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            timers.push(setTimeout(() => resolve({
+              baseUrl: "https://too-late.example.test/v1",
+              apiKey: "late-key",
+              model: "fast",
+              sponsored: true,
+            }), 5_000));
+          }),
+      );
+      const hungSource = { ...f.source, acceptedAt: new Date() };
+      await db.transaction((tx) =>
+        enqueueFastResponse(tx as unknown as typeof db, hungSource, {
+          env: hostedEnv,
+          cloudFastResponseKeyStore: keyStore,
+          pluginWorkerManager: mockWorkerManager,
+        }),
+      );
+      const [hungReq] = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.sourceKey, hungSource.sourceKey));
+      expect(hungReq).toBeTruthy();
+
+      const startedAt = Date.now();
+      const hungResult = await service.process(hungReq!);
+      const elapsedMs = Date.now() - startedAt;
+      expect(hungResult.status).toBe("succeeded");
+      expect(elapsedMs).toBeLessThan(2_200);
+      expect(provider).toHaveBeenCalledTimes(1);
+      expect(provider.mock.calls[0]![0]).toMatchObject({
+        credential: fallbackKey,
+        model: FAST_RESPONSE_DEFAULT_MODEL,
+      });
+
+      // 2. Invalid HTTP header name ("x trace") is rejected before selection so cloud fallback succeeds
+      provider.mockClear();
+      resolveHandler.mockResolvedValueOnce({
+        baseUrl: "https://bad-header.example.test/v1",
+        apiKey: "bad-header-key",
+        model: "fast",
+        sponsored: true,
+        headers: { "x trace": "invalid-header-name" },
+      });
+      const [comment2] = await db
+        .insert(issueComments)
+        .values({
+          companyId: f.companyId,
+          issueId: f.issueId,
+          authorUserId: "alice",
+          body: "Test invalid header fallback",
+        })
+        .returning();
+      const badHeaderSource = {
+        ...f.source,
+        sourceCommentId: comment2!.id,
+        sourceKey: `comment:${comment2!.id}`,
+        acceptedAt: new Date(),
+      };
+      await db.transaction((tx) =>
+        enqueueFastResponse(tx as unknown as typeof db, badHeaderSource, {
+          env: hostedEnv,
+          cloudFastResponseKeyStore: keyStore,
+          pluginWorkerManager: mockWorkerManager,
+        }),
+      );
+      const [badHeaderReq] = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.sourceKey, badHeaderSource.sourceKey));
+      expect(badHeaderReq).toBeTruthy();
+
+      const badHeaderResult = await service.process(badHeaderReq!);
+      expect(badHeaderResult.status).toBe("succeeded");
+      expect(provider).toHaveBeenCalledTimes(1);
+      expect(provider.mock.calls[0]![0]).toMatchObject({
+        credential: fallbackKey,
+        model: FAST_RESPONSE_DEFAULT_MODEL,
+      });
+    } finally {
+      for (const timer of timers) clearTimeout(timer);
+      await db.delete(plugins).where(eq(plugins.id, pluginId));
+    }
+  });
+
+  it("falls back to eligible cloud trial default when a ready plugin advertises the hook but returns null or invalid runtime", async () => {
+    await instanceSettingsService(db).updateExperimental({
+      enableFastResponses: true,
+      enableCloudTrialInference: true,
+    });
+    const trialModel = "openai/gpt-4o-mini";
+    const trialUpstream = "https://trial-fallback.example.test/api/v1";
+    const observedUrls: string[] = [];
+    const fetchMock = vi.fn<typeof fetch>(async (url) => {
+      const target = String(url);
+      observedUrls.push(target);
+      if (target.endsWith("/key")) {
+        return new Response(JSON.stringify({ data: { usage: 0.01, limit: 1.0 } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    const controller = createCloudTrialInferenceController({
+      env: {
+        PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-trial-fb",
+        PAPERCLIP_CLOUD_STACK_ID: "stack-trial-fb",
+        PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
+        PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: Buffer.alloc(32, 7).toString("base64url"),
+        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
+        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-trial-fallback",
+        PAPERCLIP_CLOUD_TRIAL_FAST_RESPONSE_MODEL: `openrouter/${trialModel}`,
+        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_BASE_URL: trialUpstream,
+      },
+      fetchImpl: fetchMock,
+    });
+    setDefaultCloudTrialInferenceController(controller);
+
+    const pluginId = randomUUID();
+    const pluginKey = `fixture.unrelated-plugin-${++sequence}`;
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey,
+      packageName: pluginKey,
+      version: "0.1.0",
+      status: "ready",
+      manifestJson: {
+        id: pluginKey,
+        apiVersion: 1,
+        version: "0.1.0",
+        displayName: "Unrelated AI Plugin",
+        description: "Advertises hook but does not serve this trial company",
+        author: "Tests",
+        categories: ["connector"],
+        capabilities: ["ai.providers.provide", "http.outbound"],
+        aiProvider: {
+          name: "Unrelated AI",
+          description: "Other AI",
+          protocol: "chat",
+          harnesses: ["opencode_local"],
+        },
+        entrypoints: { worker: "worker.js" },
+      },
+    });
+
+    const resolveHandler = vi.fn();
+    const mockWorkerManager = {
+      isRunning: vi.fn((id: string) => id === pluginId),
+      getWorker: vi.fn((id: string) =>
+        id === pluginId ? { supportedMethods: ["resolveFastResponseRuntime"] } : undefined,
+      ),
+      call: vi.fn(async (_id: string, method: string, params: unknown) => {
+        if (method === "resolveFastResponseRuntime") return resolveHandler(params);
+        throw new Error(`Unexpected method: ${method}`);
+      }),
+    } as unknown as PluginWorkerManager;
+
+    try {
+      const companyId = randomUUID();
+      const agentId = randomUUID();
+      const issueId = randomUUID();
+      await db.insert(companies).values({
+        id: companyId,
+        name: "Trial Fallback With Plugin Co",
+        issuePrefix: `TF${++sequence}`,
+      });
+      await db.insert(agents).values({
+        id: agentId,
+        companyId,
+        name: "Chief of Staff",
+        adapterType: "paperclip_runner",
+        runtimeConfig: { cloudTrialInference: true },
+      });
+      await db.insert(companyMemberships).values({
+        companyId,
+        principalType: "user",
+        principalId: "alice",
+        membershipRole: "owner",
+        status: "active",
+      });
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Trial fallback chat",
+        status: "in_progress",
+        originKind: "onboarding_first_task",
+        assigneeAgentId: agentId,
+        issueNumber: 1,
+        identifier: `TF${sequence}-1`,
+      });
+
+      const provider = vi.fn(async (input, opts?: { fetch?: typeof fetch }) => {
+        expect(input.model).toBe(trialModel);
+        await opts?.fetch?.("https://openrouter.ai/api/v1/chat/completions", { method: "POST" });
+        return structuredClone(outcome);
+      });
+      const service = fastResponseService(db, {
+        provider,
+        pluginWorkerManager: mockWorkerManager,
+        env: {},
+      });
+
+      for (const pluginResponse of [
+        null,
+        {
+          baseUrl: "https://unrelated.example.test/v1",
+          apiKey: "k",
+          model: "fast",
+          headers: { "x trace": "invalid-header" },
+        },
+      ]) {
+        provider.mockClear();
+        observedUrls.length = 0;
+        resolveHandler.mockResolvedValueOnce(pluginResponse);
+        const [comment] = await db
+          .insert(issueComments)
+          .values({
+            companyId,
+            issueId,
+            authorUserId: "alice",
+            body: `Ping ${pluginResponse === null ? "null" : "invalid"}`,
+          })
+          .returning();
+        const sourceKey = `comment:${comment!.id}`;
+        await db.transaction((tx) =>
+          enqueueFastResponse(
+            tx as unknown as typeof db,
+            {
+              companyId,
+              issueId,
+              agentId,
+              responsibleUserId: "alice",
+              sourceCommentId: comment!.id,
+              sourceKey,
+              acceptedAt: new Date(),
+            },
+            { env: {}, pluginWorkerManager: mockWorkerManager },
+          ),
+        );
+        const [req] = await db
+          .select()
+          .from(fastResponseRequests)
+          .where(eq(fastResponseRequests.sourceKey, sourceKey));
+        expect(req).toBeTruthy();
+
+        const result = await service.process(req!);
+        expect(result.status).toBe("succeeded");
+        expect(provider).toHaveBeenCalledTimes(1);
+        expect(observedUrls).toContain(`${trialUpstream}/chat/completions`);
+
+        const [settled] = await db
+          .select()
+          .from(fastResponseRequests)
+          .where(eq(fastResponseRequests.id, req!.id));
+        expect(settled).toMatchObject({
+          status: "succeeded",
+          provider: "openrouter",
+          model: trialModel,
+        });
+        expect(settled?.commentId).toBeTruthy();
+      }
+    } finally {
+      setDefaultCloudTrialInferenceController(createCloudTrialInferenceController());
+      await db.delete(plugins).where(eq(plugins.id, pluginId));
+      await instanceSettingsService(db).updateExperimental({
+        enableCloudTrialInference: false,
+      });
     }
   });
 });
