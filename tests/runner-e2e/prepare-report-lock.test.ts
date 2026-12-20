@@ -270,7 +270,6 @@ async function verifyReportLockVariants(
     expect(await prepareReportLock(root)).toBe('already-reviewed');
     if (onValid) await onValid(await readFile(lock, 'utf8'));
   } else if (variant === 'changed-patch' && !hasCorrection) {
-    // When inputSha256 === outputSha256, prepareReportLock returns already-reviewed without reading report-lock.patch.
     expect(await prepareReportLock(root)).toBe('already-reviewed');
     expect(await readFile(lock)).toEqual(input);
   } else {
