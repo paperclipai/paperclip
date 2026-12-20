@@ -11959,7 +11959,9 @@ export function issueRoutes(
             return { issue: lockedIssue, recoveryAction: legacyTarget, replayed: true };
           }
           const activeLegacyHold = ["active", "escalated"].includes(legacyTarget.status)
-            || (legacyTarget.status === "resolved" && legacyTarget.outcome === "blocked" && automaticRecovery?.replay === "blocked");
+            || (legacyTarget.status === "resolved"
+              && (legacyTarget.outcome === "blocked" || legacyTarget.outcome === "cancelled")
+              && automaticRecovery?.replay === "blocked");
           if (!activeLegacyHold) {
             throw conflict("This legacy execution hold is no longer active.");
           }

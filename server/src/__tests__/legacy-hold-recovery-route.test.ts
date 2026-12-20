@@ -88,6 +88,8 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     { label: "active hold", actionStatus: "active", actionOutcome: null, evidence: {} },
     { label: "settled no-replay hold", actionStatus: "resolved", actionOutcome: "blocked",
       evidence: { automaticRecovery: { replay: "blocked", actionOutcome: "unknown" } } },
+    { label: "settled reassigned hold", actionStatus: "resolved", actionOutcome: "cancelled",
+      evidence: { automaticRecovery: { replay: "blocked", actionOutcome: "unknown" } } },
   ])("clears a $label for a previous task owner without changing the task or requesting a retry", async (variant) => {
     const f = await seed({ actionStatus: variant.actionStatus, actionOutcome: variant.actionOutcome });
     await db.update(issueRecoveryActions).set({ evidence: { ...variant.evidence, runId: f.sourceRunId } })
