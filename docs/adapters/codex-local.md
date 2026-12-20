@@ -16,6 +16,8 @@ The `codex_local` adapter runs OpenAI's Codex CLI locally. It supports session p
 
 ## Configuration Fields
 
+Without an OpenAI API key, the built-in Codex picker combines visible entries from the server's Codex CLI cache (`$CODEX_HOME/models_cache.json`, by default `~/.codex/models_cache.json`) with the bundled models. **Refresh models** rereads the file immediately. Codex updates the file during normal use. With an OpenAI API key, the picker keeps the bundled list. An explicit `PAPERCLIP_ADAPTER_MODELS` list takes priority in both cases.
+
 For models with a verified minimum CLI version, the environment test checks
 `codex --version` before the hello probe. A prerelease meets a stable minimum
 when its major, minor, and patch version is higher. For example,
