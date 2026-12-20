@@ -3860,10 +3860,37 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       routineId: string | null;
       issueId: string | null;
       gatewayId: string | null;
+      boundaryConnectionIds?: readonly string[];
     },
     cache: ToolAccessDecisionCache,
   ): Promise<void> {
     const cacheState = getDecisionCacheState(cache);
+    const boundaryAgentId = input.agentId ?? null;
+    const missingBoundaryIds = [...new Set((input.boundaryConnectionIds ?? []).filter(Boolean))]
+      .filter((id) => !cache.has(`connection-access-boundary:${input.companyId}:${boundaryAgentId ?? "none"}:${id}`));
+    const loadBoundaries = () => {
+      if (missingBoundaryIds.length === 0) return Promise.resolve();
+      const boundariesPromise = readConnectionAccessBoundaries(db, {
+        companyId: input.companyId,
+        agentId: boundaryAgentId,
+        connectionIds: missingBoundaryIds,
+      });
+      for (const id of missingBoundaryIds) {
+        const key = `connection-access-boundary:${input.companyId}:${boundaryAgentId ?? "none"}:${id}`;
+        const entryPromise = boundariesPromise.then((boundaries) => {
+          const value = boundaries.get(id) ?? null;
+          if (cacheState && cache.get(key) === entryPromise) {
+            cacheState.resolved.set(key, value);
+          }
+          return value;
+        });
+        cache.set(key, entryPromise);
+        entryPromise.catch(() => {
+          if (cache.get(key) === entryPromise) cache.delete(key);
+        });
+      }
+      return boundariesPromise;
+    };
     const loadProfilesAndEntries = async () => {
       const bindingRows = await loadProfileBindingsWithProfiles(input, cache, cacheState);
       if (bindingRows.length === 0 || input.gatewayId) return;
@@ -3902,6 +3929,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       });
     };
     await Promise.all([
+      loadBoundaries(),
       loadProfilesAndEntries(),
       loadEnabledPoliciesForCompany(input.companyId, cache, cacheState),
     ]);

@@ -4902,15 +4902,6 @@ export function createToolGatewayService(
         channelIds.size ? spekoToolsForSession(db, session, channelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
         guestBotPromise,
         ...(prewarmedDecisionCache ? [
-          basePolicyService.prefetchForListing(
-            {
-              companyId: binding.companyId,
-              actorType: "agent",
-              agentId: binding.agentId,
-              connectionIds: allRowConnectionIds,
-            },
-            prewarmedDecisionCache,
-          ),
           basePolicyService.prefetchEvaluationContext(
             {
               companyId: binding.companyId,
@@ -4919,6 +4910,7 @@ export function createToolGatewayService(
               routineId: verified.verifiedRows.run.routineId ?? null,
               issueId: binding.issueId ?? null,
               gatewayId: session.gatewayId ?? null,
+              boundaryConnectionIds: allRowConnectionIds,
             },
             prewarmedDecisionCache,
           ),
