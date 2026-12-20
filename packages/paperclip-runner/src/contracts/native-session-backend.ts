@@ -68,6 +68,8 @@ export interface PersistedNativeSession {
     | "allow_replacement_after_resume_failure";
   cursor?: string | null;
   semanticResult?: PrpStructuredRunResult | null;
+  /** Disambiguates a repeat accepted in an active turn from an earlier terminal. */
+  activeSemanticTurnId?: string;
   terminal?: PrpTerminalState | null;
   activeTurnId?: string | null;
   terminalTurns?: PersistedHarnessTurnTerminal[];
