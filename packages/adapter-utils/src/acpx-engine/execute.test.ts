@@ -3649,6 +3649,37 @@ describe("gemini ACP flag selection", () => {
 });
 
 describe("ACP activity diagnostics", () => {
+  it.each([
+    { message: "Prompt is too long", activity: false, air: true },
+    { message: "request_too_large", activity: false, air: false },
+    { message: "Prompt is too long · the request is ~201000 tokens (limit 200000)", activity: false, air: true },
+    { message: "Request too large (max 32MB). Reduce the attachments.", activity: false, air: true },
+    { message: "context_length_exceeded", activity: true, air: false },
+  ])("handles oversized input from any ACP provider: %j", async ({ message, activity, air }) => {
+    const root = await makeTempRoot();
+    const execute = createAcpxEngineExecutor({
+      createCompactionLoopGuard: message.includes("tokens") ? () => ({
+        observeEvent: () => null, isExhaustedFailureMessage: text => Boolean(text?.includes("Prompt is too long")),
+      }) : undefined,
+      createRuntime: () => ({ ...buildRuntime(), startTurn: () => ({
+        events: (async function* () {
+          if (activity) yield { type: "text_delta", stream: "assistant", text: "Started" };
+        })(),
+        cancel: async () => {},
+        result: Promise.resolve(air ? {
+          status: "completed", stopReason: "end_turn",
+          _meta: { jetbrains: { air: { version: 1, sessionFailure: { severity: "error", category: "request", details: message } } } },
+        } : { status: "failed", error: { message: "Request rejected", detailCode: message } }),
+      }) }) as never,
+    });
+    const result = await execute({ runId: "input-size", agent: { id: "agent-1", companyId: "company-1" }, runtime: {},
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), cwd: root },
+      context: {}, onMeta: async () => {}, onLog: async () => {} } as never);
+    expect(result).toMatchObject({ errorCode: "provider_input_too_large", errorFamily: "configuration" });
+    expect(result.inputRejectedBeforeWork).toBe(activity ? undefined : true);
+    expect(result.executionRecovery).toBeUndefined();
+  });
+
   it("classifies rejected definitions before redaction and overrides a transient adapter label", async () => {
     const root = await makeTempRoot(), cwd = path.join(root, "worktree");
     await fs.mkdir(cwd, { recursive: true });

@@ -113,7 +113,7 @@ export const INPUT_TOO_LARGE_NEXT_ACTION =
 const SETUP_FAILURE_NOTICES: Record<string, StrandedRecoveryNoticeSeed> = {
   provider_input_too_large: {
     title: "Input too large",
-    body: "The input exceeded the provider limit. No model turn started. " + INPUT_TOO_LARGE_NEXT_ACTION,
+    body: "The input exceeded the provider limit. " + INPUT_TOO_LARGE_NEXT_ACTION,
     nextAction: INPUT_TOO_LARGE_NEXT_ACTION,
     tone: "danger",
   },

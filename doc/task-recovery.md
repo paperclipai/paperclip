@@ -261,15 +261,26 @@ GitHub publication reconciliation stays with its dedicated receipt owner.
 
 ## Retry policy and historical adoption
 
-The local Codex adapter checks the complete prompt against the Codex limit of
-1,048,576 Unicode code points before it sends a turn. For GitHub reviews, the
-prompt keeps one copy of repeated instructions for the same author and trust
-level in the selected history. Each request keeps its own message and sender.
-This changes only the rendered prompt. The saved discussion stays intact.
+For GitHub reviews, the prompt keeps one copy of repeated instructions for
+the same author and trust level in the selected history. Each request keeps
+its own message and sender. The saved discussion stays intact.
 
-If the prompt still exceeds the limit, the run returns `provider_input_too_large`.
-Paperclip reports the size and blocks automatic retries. Reduce the instructions
-or task context before trying again. A new task can link to the original discussion.
+Any adapter can report `provider_input_too_large`. Paperclip also recognizes
+`request_too_large`, `input_too_large`, `prompt_too_long` and
+`context_length_exceeded` as adapter error codes. The shared ACP engine and
+Claude CLI adapter check terminal failures. Only local Codex checks the
+complete prompt before dispatch against its limit of 1,048,576 Unicode
+code points. Other providers keep their own limits.
+Claude can report a full session with just "Prompt is too long". Without
+more specific evidence, its existing context recovery still applies.
+
+Paperclip stops automatic retries for these failures. Shorten the instructions
+or task context before trying again. A new task can link to the original
+discussion. For a resumable task session, a failed local size check or an
+adapter reporting `inputRejectedBeforeWork: true` leaves the unread request
+for the next turn. Only set that flag for a confirmed initial rejection.
+An error after output or tool use does not qualify. Explicit session resets
+still apply. A generic error alone does not establish an input limit.
 
 Maintenance allows an initial attempt and five retries at 30, 60, 120, 240 and
 480 seconds with persisted ±20% jitter. Scheduling stops 30 minutes after the

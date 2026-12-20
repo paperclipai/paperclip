@@ -1,3 +1,4 @@
+import { isBarePromptLimit, isInputSizeFailure } from "@paperclipai/adapter-utils/prompt-limit";
 import type { UsageSummary } from "@paperclipai/adapter-utils";
 import {
   asString,
@@ -75,6 +76,7 @@ export function createClaudeStreamParser() {
   let promptBlockedReason: string | null = null;
   let sawToolUse = false;
   const assistantTexts: string[] = [];
+  let observedWork = false;
   const messageUsage = new Map<string, UsageSummary>();
   let anonymousMessage = 0;
   const observedTotals = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 };
@@ -101,9 +103,11 @@ export function createClaudeStreamParser() {
         continue;
       }
 
+      if (type === "tool_progress" || type === "user") observedWork = true;
       if (type === "assistant") {
         sessionId = asString(event.session_id, sessionId ?? "") || sessionId;
         const message = parseObject(event.message);
+        if (event.is_api_error_message !== true || message.model !== "<synthetic>") observedWork = true;
         const observed = parseObject(message.usage);
         if (Object.keys(observed).length > 0) {
           const key = asString(message.id, "") || `anonymous:${anonymousMessage++}`;
@@ -147,6 +151,7 @@ export function createClaudeStreamParser() {
         usageBasis: "per_run" as const,
         summary: assistantTexts.join("\n\n").trim(),
         resultJson: null as Record<string, unknown> | null,
+        observedWork,
         promptBlockedReason,
         sawToolUse,
       };
@@ -173,6 +178,7 @@ export function createClaudeStreamParser() {
       usageBasis: "per_run" as const,
       summary,
       resultJson: finalResult,
+      observedWork,
       promptBlockedReason,
       sawToolUse,
     };
@@ -362,6 +368,15 @@ export function isClaudeRefusalResult(parsed: Record<string, unknown> | null | u
   ].map((value) => asString(value, "").trim().toLowerCase());
 
   return structuredStopReasons.some((reason) => reason === "refusal");
+}
+
+export function isClaudeInputSizeFailure(parsed: Record<string, unknown>): boolean {
+  const error = parseObject(parsed.error);
+  return parsed.api_error_status === 413 || parsed.error_status === 413
+    || [parsed.terminal_reason, parsed.api_error_type, parsed.result, parsed.error,
+      error.type, error.code, error.message, ...extractClaudeErrorMessages(parsed)].some(
+        value => !isBarePromptLimit(value) && isInputSizeFailure(value),
+      );
 }
 
 export function isClaudeUnknownSessionError(parsed: Record<string, unknown>): boolean {

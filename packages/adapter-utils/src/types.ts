@@ -100,6 +100,8 @@ export type AdapterExecutionErrorFamily =
   | "refresh_token_invalidated";
 
 export interface AdapterExecutionResult {
+  /** The provider explicitly rejected this input before work. Preserve the unread request without authorizing a retry. */
+  inputRejectedBeforeWork?: true;
   /** Positive evidence for retrying bootstrap; absent evidence never authorizes replay. */
   executionRecovery?: { kind: "bootstrap"; providerWorkStarted: false } | {
     kind: "interrupted";

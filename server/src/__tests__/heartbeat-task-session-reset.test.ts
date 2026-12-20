@@ -39,7 +39,11 @@ describePostgres("task-scoped runtime session reset", () => {
     await database?.cleanup();
   });
 
-  it("delivers an oversized turn's unread request when the same session resumes", async () => {
+  it.each([
+    { adapterType: "codex_local", errorCode: "provider_input_too_large", bootstrap: true },
+    { adapterType: "claude_local", errorCode: "provider_input_too_large", bootstrap: false },
+    { adapterType: "gemini_local", errorCode: "request_too_large", bootstrap: false },
+  ])("delivers an oversized turn's unread request when $adapterType resumes", async ({ adapterType, errorCode, bootstrap }) => {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const userId = randomUUID();
@@ -54,7 +58,7 @@ describePostgres("task-scoped runtime session reset", () => {
       companyId, principalType: "user", principalId: userId, membershipRole: "member", status: "active",
     });
     await db.insert(agents).values({
-      id: agentId, companyId, name: "Reviewer", status: "idle", adapterType: "codex_local",
+      id: agentId, companyId, name: "Reviewer", status: "idle", adapterType,
       runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } },
     });
     await db.insert(issues).values({
@@ -65,17 +69,18 @@ describePostgres("task-scoped runtime session reset", () => {
     const heartbeat = heartbeatService(db);
     const turns: Array<{ resumed: boolean; prompt: string }> = [];
     registerServerAdapter({
-      ...getServerAdapter("codex_local"),
+      ...getServerAdapter(adapterType),
       execute: async ({ context, runtime }) => {
         const resumed = runtime.sessionId === sessionId || runtime.sessionParams?.sessionId === sessionId;
         const prompt = renderPaperclipWakePrompt(context.paperclipWake, { resumedSession: resumed });
         turns.push({ resumed, prompt });
         if (turns.length === 2) {
           return {
-            exitCode: 1, signal: null, timedOut: false, errorCode: "provider_input_too_large",
-            errorFamily: "configuration", errorMessage: "Codex input is too large",
-            executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
-            resultJson: { phase: "prepare_turn", errorFamily: "configuration" },
+            exitCode: 1, signal: null, timedOut: false, errorCode,
+            errorFamily: "configuration", errorMessage: "Input is too large",
+            ...(bootstrap
+              ? { executionRecovery: { kind: "bootstrap" as const, providerWorkStarted: false as const } }
+              : { inputRejectedBeforeWork: true as const, sessionId }),
           };
         }
         await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, issueId));
@@ -104,7 +109,7 @@ describePostgres("task-scoped runtime session reset", () => {
       expect(turns[2]!.prompt).toContain("Check the latest commit");
       expect(turns[2]!.prompt).not.toContain("Initial review request");
     } finally {
-      unregisterServerAdapter("codex_local");
+      unregisterServerAdapter(adapterType);
     }
   }, 60_000);
 
