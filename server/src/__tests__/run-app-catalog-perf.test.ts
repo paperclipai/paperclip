@@ -63,6 +63,7 @@ describe.skipIf(!support.supported)("runAppCatalog direct-tool batching and quer
     await db.delete(toolPolicies).where(eq(toolPolicies.companyId, companyId));
 
     const gateway = createToolGatewayService(db);
+    const createAndResolveSpy = vi.spyOn(gateway, "createSessionAndResolveRunTools");
     const resolveSpy = vi.spyOn(gateway, "resolveRunTools");
     const catalog = runAppCatalog(db, gateway, binding);
 
@@ -79,16 +80,21 @@ describe.skipIf(!support.supported)("runAppCatalog direct-tool batching and quer
     );
 
     expect(result.definitions.length).toBeGreaterThan(80);
-    expect(resolveSpy).toHaveBeenCalledTimes(1);
-    expect(resolveSpy.mock.calls[0]![0].catalogEntryIds).toHaveLength(120);
+    expect(createAndResolveSpy).toHaveBeenCalledTimes(1);
+    expect(createAndResolveSpy.mock.calls[0]![0].catalogEntryIds).toHaveLength(120);
+    expect(resolveSpy).toHaveBeenCalledTimes(0);
 
     const sessionReads = queries.filter((q) =>
       q.query.includes('from "tool_gateway_sessions"'),
     );
+    const runReads = queries.filter((q) =>
+      q.query.includes('from "heartbeat_runs"'),
+    );
     const auditInserts = queries.filter((q) =>
       q.query.includes('insert into "tool_access_audit_events"'),
     );
-    expect(sessionReads).toHaveLength(1);
+    expect(sessionReads).toHaveLength(0);
+    expect(runReads.length).toBeLessThanOrEqual(2);
     expect(auditInserts).toHaveLength(2);
 
     const auth = await catalog.authenticate();
@@ -406,5 +412,78 @@ describe.skipIf(!support.supported)("runAppCatalog direct-tool batching and quer
     catalog.close();
     restrictedCatalog.close();
     inactiveMemberCatalog.close();
+  });
+
+  it("fails closed in createSessionAndResolveRunTools and retires sessions if closed in flight", async () => {
+    const f = await createListingFixture(db, 4);
+    const binding = {
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      runId: f.run.id,
+      issueId: f.issue.id,
+    };
+    await db.insert(toolConnectionInstalls).values({
+      companyId: f.company.id,
+      connectionId: f.connection.id,
+      targetType: "agent",
+      targetId: f.agent.id,
+    });
+    await db.insert(connectionGrants).values({
+      companyId: f.company.id,
+      connectionId: f.connection.id,
+      kind: "organization",
+      isDefault: true,
+    });
+    await db.update(toolProfiles).set({ defaultAction: "allow" }).where(eq(toolProfiles.companyId, f.company.id));
+    await db.delete(toolPolicies).where(eq(toolPolicies.companyId, f.company.id));
+
+    const gateway = createToolGatewayService(db);
+    const oversized = Array.from({ length: 257 }, () => randomUUID());
+    await expect(
+      gateway.createSessionAndResolveRunTools({ ...binding, catalogEntryIds: oversized }),
+    ).rejects.toThrow("Invalid tool candidate batch");
+
+    const sessionsAfterOversized = await db.execute<{ count: string }>(sql`
+      select count(*)::text as count from tool_gateway_sessions where run_id = ${f.run.id}
+    `);
+    expect(Number(sessionsAfterOversized[0]?.count ?? 0)).toBe(0);
+
+    let releaseCombined!: () => void;
+    let combinedStarted!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseCombined = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      combinedStarted = resolve;
+    });
+    const origCombined = gateway.createSessionAndResolveRunTools.bind(gateway);
+    const revokeSpy = vi.spyOn(gateway, "revokeSession");
+    vi.spyOn(gateway, "createSessionAndResolveRunTools").mockImplementationOnce(async (input) => {
+      combinedStarted();
+      const result = await origCombined(input);
+      await gate;
+      return result;
+    });
+
+    const catalog = runAppCatalog(db, gateway, binding);
+    const selectPromise = catalog.select(
+      { toolCatalog: { maxOperations: 50, maxBytes: 256 * 1024 } },
+      [],
+    );
+    await started;
+    catalog.close();
+    releaseCombined();
+    await expect(selectPromise).rejects.toThrow("run_tool_session_closed");
+    await vi.waitFor(() => {
+      expect(revokeSpy).toHaveBeenCalledTimes(1);
+    });
+
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.run.id));
+    await expect(
+      gateway.createSessionAndResolveRunTools({
+        ...binding,
+        catalogEntryIds: f.entries.map((entry) => entry.id),
+      }),
+    ).rejects.toThrow("Run is not active");
   });
 });
