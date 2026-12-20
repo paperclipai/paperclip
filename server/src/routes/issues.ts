@@ -22392,6 +22392,22 @@ export function issueRoutes(
       >;
       let commentIsFromAssigneeRun: boolean;
       let lostReviewPathRef: string | null = null;
+      const inHandAssigneeIdForWake = currentIssue.assigneeAgentId;
+      const prefetchedWakeHeldByWorkspacePromise =
+        inHandAssigneeIdForWake && !claudeCodeBlocksCommentWake
+          ? agentWakeHeldByWorkspace(db, {
+              actorType: actor.actorType,
+              companyId: currentIssue.companyId,
+              issueId: currentIssue.id,
+              assigneeAgentId: inHandAssigneeIdForWake,
+            }).catch((err) => {
+              logger.warn(
+                { err, issueId: currentIssue.id, assigneeAgentId: inHandAssigneeIdForWake },
+                "failed to prefetch workspace wake hold for comment wake decision",
+              );
+              return undefined;
+            })
+          : Promise.resolve(undefined);
       try {
         const [
           goalSteeredResult,
@@ -22561,12 +22577,14 @@ export function issueRoutes(
             return null;
           }),
           inHandAssigneeId && !goalCommentSteered && !claudeCodeBlocksCommentWake
-            ? agentWakeHeldByWorkspace(db, {
-                actorType: actor.actorType,
-                companyId: currentIssue.companyId,
-                issueId: currentIssue.id,
-                assigneeAgentId: inHandAssigneeId,
-              })
+            ? inHandAssigneeId === inHandAssigneeIdForWake
+              ? prefetchedWakeHeldByWorkspacePromise
+              : agentWakeHeldByWorkspace(db, {
+                  actorType: actor.actorType,
+                  companyId: currentIssue.companyId,
+                  issueId: currentIssue.id,
+                  assigneeAgentId: inHandAssigneeId,
+                })
             : Promise.resolve(undefined),
         ]);
         const wakeIssueSnapshot = refetchedWakeIssue ?? currentIssue;

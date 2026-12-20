@@ -24,6 +24,7 @@ import { readNativeModelRejectionDiagnostic, readNativeTurnFailureDiagnostic } f
 import { readRemoteRunnerRecoveryDiagnostic, readRemoteRunnerRecoveryError } from "./native-runtime/remote-runner-recovery-diagnostics.js";
 import { readNativeSupervisorBusyError } from "./native-runtime/native-supervisor-busy-diagnostics.js";
 import { readNativeStagedAttachmentError } from "./native-runtime/native-staged-attachment-diagnostics.js";
+import { readNativeHarnessRestoreError } from "./native-runtime/native-harness-restore-diagnostics.js";
 import { MANAGED_GIT_WORKTREE_REASON_CODES, PERSISTED_WORKSPACE_SOURCE_REASON_CODES, readManagedGitInspectionDiagnostic } from "./workspace-validation-diagnostics.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -81,6 +82,12 @@ export interface RunFailureException {
   code?: string;
   status?: number;
   requestId?: string;
+  /**
+   * The error opted in with `groupsUncodedCause: true`: its own code names the
+   * failure when the deepest cause carries no code. Reporting then groups by
+   * this code instead of the cause's bare class name.
+   */
+  groupsUncodedCause?: true;
 }
 
 export interface RunFailureDiagnostics {
@@ -289,6 +296,14 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     execution.nativeStagedAttachmentCheck = stagedAttachment.check;
     if (stagedAttachment.refusedBy.length) execution.nativeStagedAttachmentRefusedBy = stagedAttachment.refusedBy.join(",");
   }
+  const harnessRestore = readNativeHarnessRestoreError(options.error) ??
+    readNativeHarnessRestoreError(options.nativeCloseFailure);
+  if (harnessRestore) {
+    execution.nativeHarnessRestoreLimit = harnessRestore.limit;
+    execution.nativeHarnessRestorePhase = harnessRestore.phase;
+    execution.nativeHarnessRestoreReceivedBytes = harnessRestore.receivedBytes;
+    if (harnessRestore.byteSize !== null) execution.nativeHarnessRestoreByteSize = harnessRestore.byteSize;
+  }
   const configuration = read(result, "configurationIncomplete");
   if (run.errorCode === "configuration_incomplete" && read(configuration, "reason") === "workspace_base_ref_unresolved") {
     const diagnostic = readWorkspaceBaseRefDiagnostic(read(configuration, "baseRefDiagnostic"));
@@ -464,6 +479,7 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     if (typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599) entry.status = status;
     const requestId = read(error, "requestId") ?? read(error, "request_id");
     if (typeof requestId === "string") entry.requestId = requestId;
+    if (entry.code !== undefined && read(error, "groupsUncodedCause") === true) entry.groupsUncodedCause = true;
     if (Object.keys(entry).length > 0) exceptions.push(entry);
     else break;
     error = read(error, "cause");

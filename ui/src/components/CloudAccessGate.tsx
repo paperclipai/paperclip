@@ -171,10 +171,13 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
 
   const isAuthenticatedMode = healthQuery.data?.deploymentMode === "authenticated";
   const isBootstrapPending = isAuthenticatedMode && healthQuery.data?.bootstrapStatus === "bootstrap_pending";
+  const cachedSessionState = queryClient.getQueryState<{ user?: { id?: string } } | null>(queryKeys.auth.session);
+  const hasCachedAuthenticatedSession = Boolean(cachedSessionState?.data?.user?.id);
+  const sessionQueryEnabled = isAuthenticatedMode || (healthQuery.isLoading && hasCachedAuthenticatedSession);
   const sessionQuery = useQuery({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
-    enabled: isAuthenticatedMode,
+    enabled: sessionQueryEnabled,
     retry: retryWhileTransient,
     retryDelay: reconnectDelayFor,
   });
@@ -210,7 +213,7 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
 
   const activeQueries = [
     healthQuery,
-    ...(isAuthenticatedMode ? [sessionQuery] : []),
+    ...(sessionQueryEnabled ? [sessionQuery] : []),
     ...(isAuthenticatedMode && !isBootstrapPending && sessionQuery.data ? [boardAccessQuery] : []),
   ];
   const isServerStarting = healthQuery.data?.status === "starting";
@@ -245,6 +248,31 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
         !isBootstrapPending &&
         sessionQuery.data?.user.id === resolvedEarlyAgentChat?.userId &&
         boardAccessQuery.isLoading));
+  const persistedSessionUserId = sessionQuery.data?.user.id ?? null;
+  const persistedRouteCompanyId = agentChatRoute && persistedSessionUserId
+    ? queryClient
+        .getQueryData<{ companies?: Array<{ id?: string; issuePrefix?: string }> }>(
+          queryKeys.companies.list(persistedSessionUserId),
+        )
+        ?.companies?.find(
+          (company) => company.issuePrefix?.toUpperCase() === agentChatRoute.companyPrefix.toUpperCase(),
+        )?.id ?? null
+    : null;
+  // On a warm reload of `/:prefix/chats/:agentRef`, a restored user-scoped
+  // authenticated session plus matching persisted company allows opening
+  // `<Outlet />` immediately while `/api/health`, `/api/auth/get-session`, and
+  // board access revalidate in the background. Any 401/403, sign-out (`null`
+  // session), user mismatch, or revoked board access still fails closed as
+  // soon as the background check settles.
+  const canOpenFromPersistedAgentChat =
+    Boolean(agentChatRoute && persistedSessionUserId && persistedRouteCompanyId) &&
+    !blockingError &&
+    !isWaitingForConnection &&
+    !isServerStarting &&
+    !healthQuery.data?.localOperatorSignInRequired &&
+    !isBootstrapPending &&
+    (healthQuery.isLoading ||
+      (isAuthenticatedMode && !isBootstrapPending && boardAccessQuery.isLoading));
   const hasBoardAccess = allowMembershipRequest || !isAuthenticatedMode
     || !!boardAccessQuery.data?.isInstanceAdmin || (boardAccessQuery.data?.companyIds.length ?? 0) > 0;
   const canAccessBoard = !isLoading && !blockingError && !isBootstrapPending
@@ -280,7 +308,7 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
     );
   }
 
-  if (canOpenFromEarlyAgentChat) {
+  if (canOpenFromEarlyAgentChat || canOpenFromPersistedAgentChat) {
     return <Outlet />;
   }
 

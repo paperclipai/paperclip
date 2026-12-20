@@ -99,6 +99,7 @@ export function createLiveAssignedMcpTools(input: {
     call.tool === SEARCH_TOOL || selected?.actions.get(call.tool)?.risk === "read";
 
   return {
+    hasCustomByteBudget: budget.toolCatalog?.maxBytes != null || budget.toolCatalog?.bridge != null,
     async prepareDirectTools(reserved) {
       if (deferred) return;
       const normalizedReserved = directRefs.size > 0

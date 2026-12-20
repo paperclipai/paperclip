@@ -1,6 +1,6 @@
 import { pluginTaskResumeRefused, resolvePluginTaskResume } from "./plugin-task-resume.js";
 export { resolvePluginTaskResume } from "./plugin-task-resume.js";
-import { isRetryablePluginTaskCleanupReason, PluginRunnerTaskCleanupPendingError } from "./plugin-runner-task-cleanup-pending-error.js";
+import { pluginRunnerTaskCleanupError } from "./plugin-runner-task-cleanup-pending-error.js";
 import { attachSandboxCreation, environmentService } from "./environments.js";
 import { createOwnedSandbox, queueSandboxCreationCleanup, recordSandboxCreationResource } from "./sandbox-creation-operations.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
@@ -216,6 +216,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
   expectedTaskId?: string;
 }): Promise<PluginEnvironmentTaskResult> {
   const operation = environmentTaskOperationSchema.parse(input.operation);
+  if (operation.kind === "prepare" && operation.assets) throw new Error("Only Core can offer task assets");
   if (operation.kind === "prepare" && (operation.preparationDigest !== undefined || operation.runDigest !== undefined)) {
     const preparationDigest = runnerLaunchPreparationDigest(operation.requirements as Parameters<typeof runnerLaunchPreparationDigest>[0]);
     if (operation.preparationDigest !== preparationDigest || operation.runDigest !== runnerLaunchRunDigest(preparationDigest, operation.requirements as Parameters<typeof runnerLaunchRunDigest>[1])) {
@@ -396,6 +397,8 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
   const savedProjectIds = metadata.runnerTaskProjectIds ?? [];
   const validSavedProjectIds = Array.isArray(savedProjectIds) && savedProjectIds.every(id => typeof id === "string");
   const prefetchProjectIds: string[] = scopesProjects ? operation.projectIds : (retainedTask && validSavedProjectIds ? [...savedProjectIds as string[]] : []);
+  // Bind the declaration lookup and both preparation calls to one process.
+  const preparingProcess = operation.kind === "prepare" ? workers.getWorker(metadata.pluginId)?.processToken : null;
   const [plugin, issue, prefetchedWorkspaceRows, prefetchedAuthorizedProjects] = await Promise.all([
     pluginRegistryService(db).getById(metadata.pluginId),
     scopesProjects && lease.issueId
@@ -727,7 +730,23 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       : executionContext ? Math.max(1, context!.deadlineAtMs - Date.now())
       : driver.sessionHandoffVersion === 1 && (ownership || operation.kind === "describe") ? 90_000
       : operation.kind === "prepare" ? 60_000 : 15_000;
-    const result = await callWorker("environmentTask", params, timeout).catch(error => {
+    const dispatch = async () => {
+      if (operation.kind === "prepare" && operation.requirements.runtimeContext && run
+          && (driver.runtimeSkillPackagesVersion || run.contextSnapshot?.deferredPluginSkills === true)) {
+        const deadline = Date.now() + timeout;
+        const { preparePluginAssets } = await import("./native-runtime/plugin-skill-delivery.js");
+        return preparePluginAssets(db, { companyId: input.companyId, runId: run.id, agentId: run.agentId },
+          taskId, operation, { version: driver.runtimeSkillPackagesVersion, deadline, cancellation: context?.signal },
+          (request, remaining) => {
+            context?.assertOpen();
+            if (!preparingProcess || workers.getWorker(plugin.id)?.processToken !== preparingProcess)
+              throw new Error("Plugin worker changed during task preparation");
+            return callWorker("environmentTask", { ...params, operation: request }, remaining);
+          });
+      }
+      return callWorker("environmentTask", params, timeout);
+    };
+    const result = await dispatch().catch(error => {
       // The plugin may have applied the saved claim before its reply was lost.
       // Keep the same operation ID; the RPC response below still needs validation.
       if (ownership && (!(error instanceof JsonRpcCallError) ||
@@ -913,17 +932,11 @@ export async function settleDispatchedEnvironmentTask(db: Db, workers: PluginWor
       },
       "Plugin Runner task cleanup failed; retaining lease for cleanup",
     );
-    const message = "Plugin Runner termination is unconfirmed; the saved lease requires cleanup";
-    if (isRetryablePluginTaskCleanupReason(reason)) {
-      throw new PluginRunnerTaskCleanupPendingError({
-        message,
-        cleanupDiagnostic: cleanupDiagnostic as unknown as Record<string, unknown>,
-        ...(pluginTaskError ? { pluginTaskError: pluginTaskError as unknown as Record<string, unknown> } : {}),
-      });
-    }
-    throw Object.assign(new Error(message), {
-      cleanupDiagnostic,
-      ...(pluginTaskError ? { pluginTaskError } : {}),
+    throw pluginRunnerTaskCleanupError({
+      message: "Plugin Runner termination is unconfirmed; the saved lease requires cleanup",
+      reason,
+      cleanupDiagnostic: cleanupDiagnostic as unknown as Record<string, unknown>,
+      ...(pluginTaskError ? { pluginTaskError: pluginTaskError as unknown as Record<string, unknown> } : {}),
     });
   };
   if (current?.metadata?.runnerTaskDispatched !== true && !startup && !startupCleanup) {

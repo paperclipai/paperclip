@@ -31,7 +31,19 @@ import { TaskRecordPanelContext } from "../context/TaskRecordPanelContext";
 import { TaskPanelPeekContext, type TaskPanelPeek, type TaskPanelPeekTarget } from "../context/TaskPanelPeekContext";
 import { useTaskPluginPanels, taskPluginPanelActivationKey, taskPluginPanelId } from "@/hooks/useTaskPluginPanels";
 import { useTaskBrowsers, useBrowserArrivals } from "@/hooks/useTaskBrowsers";
-import { isPreviousServerStopCause, WorkspaceExportRecovery } from "../components/WorkspaceExportRecovery";
+const LazyWorkspaceExportRecovery = lazy(() =>
+  import("../components/WorkspaceExportRecovery").then((m) => ({
+    default: m.WorkspaceExportRecovery,
+  })),
+);
+
+function isPreviousServerStopCause(cause: string | null | undefined) {
+  return (
+    cause === "native_workspace_finalization_owner_unverified" ||
+    cause === "native_controller_host_unverified" ||
+    cause === "ownership_owner_unprovable"
+  );
+}
 import { DispositionRecoveryProvider } from "../components/DispositionRecoveryNotice";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { mergeComposerRunSettings, type ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
@@ -47,7 +59,11 @@ import type { TaskComposerPause } from "../components/task-chat/TaskChatPausedTa
 import { IssueCreatedFromNote } from "@/components/task-detail/IssueCreatedFromNote";
 import { EmailThreadProvider } from "../components/EmailMessageCard";
 import { TaskTranscriptAgents } from "../components/task-chat/TaskChatBubble";
-import { EmailTaskActivity } from "../components/EmailTaskActivity";
+const LazyEmailTaskActivity = lazy(() =>
+  import("../components/EmailTaskActivity").then((m) => ({
+    default: m.EmailTaskActivity,
+  })),
+);
 import { TaskChatScrollNavigation, taskChatScrollEntry } from "@/components/task-chat/scroll-navigation";
 import { CloudTrialBlockedBanner } from "@/components/CloudTrialBlockedBanner";
 import { useCloudTrialStatus } from "@/hooks/useCloudTrialStatus";
@@ -251,7 +267,6 @@ import {
 import { agentDetailHref } from "./agent-detail-navigation";
 import { routinePath } from "@/components/routine-page/routine-routes";
 import { liveBlueBadge } from "../lib/status-colors";
-import { ApprovalCard } from "../components/ApprovalCard";
 import { ProjectTile } from "../components/ProjectTile";
 import { InlineEditor } from "../components/InlineEditor";
 import { useDesignSandbox } from "../context/DesignSandboxContext";
@@ -265,7 +280,6 @@ import type { TaskChatIssueBrief } from "../components/task-chat/TaskChatDescrip
 import { useClassicTaskInterfaceEnabled } from "../hooks/useClassicTaskInterfaceEnabled";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { workModeMetaFor } from "../lib/work-mode-meta";
-import { IssueContinuationHandoff } from "../components/IssueContinuationHandoff";
 import { isImageAttachment, isVideoAttachment } from "../lib/issue-attachments";
 import {
   getIssueOutputs,
@@ -273,23 +287,16 @@ import {
   isImageLikeOutput,
   isVideoLikeOutput,
 } from "../lib/issue-output";
-import { IssueSiblingNavigation } from "../components/IssueSiblingNavigation";
 import type { MarkdownExternalReferenceMap } from "../components/MarkdownBody";
-import { StandaloneSchemaBlockList } from "../components/SchemaBlockCard";
 import { IssueReferenceActivitySummary } from "../components/IssueReferenceActivitySummary";
 import { IssueFieldChangeReceipt } from "../components/IssueFieldChangeReceipt";
 import { IssueWriteDenialNotice } from "../components/IssueWriteDenialNotice";
 import { issueWriteDenialForActivity } from "../lib/issue-write-denial-activity";
-import {
-  IssueMonitorBanner,
-  IssueMonitorComposerStrip,
-  hasVisibleMonitorSurface,
-} from "../components/IssueMonitorBanner";
+import { hasVisibleMonitorSurface } from "../lib/issue-monitor";
 import {
   getPendingExecutionStageForUser,
   statusRequiresExecutionStageDecision,
 } from "../lib/issue-execution-policy";
-import { IssueScheduledRetryCard } from "../components/IssueScheduledRetryCard";
 import type { ExternalComposerDraft } from "../components/chat/ExternallyConnectedTaskBanner";
 import type { IssuePropertiesDocumentDeepLink } from "../components/IssueProperties";
 import type { TaskSidePanelProps } from "../components/task-side-panel";
@@ -547,6 +554,41 @@ const LazyExecutionStageDecisionCard = lazy(() =>
 const LazyAgentChatDraftTasksPanel = lazy(() =>
   import("@/components/chat/AgentWorkPanels").then((m) => ({
     default: m.AgentChatDraftTasksPanel,
+  })),
+);
+const LazyApprovalCard = lazy(() =>
+  import("../components/ApprovalCard").then((m) => ({
+    default: m.ApprovalCard,
+  })),
+);
+const LazyIssueContinuationHandoff = lazy(() =>
+  import("../components/IssueContinuationHandoff").then((m) => ({
+    default: m.IssueContinuationHandoff,
+  })),
+);
+const LazyIssueSiblingNavigation = lazy(() =>
+  import("../components/IssueSiblingNavigation").then((m) => ({
+    default: m.IssueSiblingNavigation,
+  })),
+);
+const LazyStandaloneSchemaBlockList = lazy(() =>
+  import("../components/SchemaBlockCard").then((m) => ({
+    default: m.StandaloneSchemaBlockList,
+  })),
+);
+const LazyIssueMonitorBanner = lazy(() =>
+  import("../components/IssueMonitorBanner").then((m) => ({
+    default: m.IssueMonitorBanner,
+  })),
+);
+const LazyIssueMonitorComposerStrip = lazy(() =>
+  import("../components/IssueMonitorBanner").then((m) => ({
+    default: m.IssueMonitorComposerStrip,
+  })),
+);
+const LazyIssueScheduledRetryCard = lazy(() =>
+  import("../components/IssueScheduledRetryCard").then((m) => ({
+    default: m.IssueScheduledRetryCard,
   })),
 );
 
@@ -3420,39 +3462,49 @@ function IssueDetailActivityTab({
         />
         </Suspense>
       </div>
-      <IssueContinuationHandoff
-        document={continuationHandoff}
-        focusSignal={handoffFocusSignal}
-        externalReferences={externalReferences}
-      />
+      {continuationHandoff ? (
+        <Suspense fallback={null}>
+          <LazyIssueContinuationHandoff
+            document={continuationHandoff}
+            focusSignal={handoffFocusSignal}
+            externalReferences={externalReferences}
+          />
+        </Suspense>
+      ) : null}
       {linkedApprovals && linkedApprovals.length > 0 && (
         <div className="mb-3 space-y-3">
-          {linkedApprovals.map((approval) => (
-            <ApprovalCard
-              key={approval.id}
-              approval={approval}
-              requesterAgent={
-                approval.requestedByAgentId
-                  ? (agentMap.get(approval.requestedByAgentId) ?? null)
-                  : null
-              }
-              onApprove={() => onApprovalAction(approval.id, "approve")}
-              onReject={() => onApprovalAction(approval.id, "reject")}
-              detailLink={`/approvals/${approval.id}`}
-              isPending={pendingApprovalAction?.approvalId === approval.id}
-              pendingAction={
-                pendingApprovalAction?.approvalId === approval.id
-                  ? pendingApprovalAction.action
-                  : null
-              }
-            />
-          ))}
+          <Suspense fallback={null}>
+            {linkedApprovals.map((approval) => (
+              <LazyApprovalCard
+                key={approval.id}
+                approval={approval}
+                requesterAgent={
+                  approval.requestedByAgentId
+                    ? (agentMap.get(approval.requestedByAgentId) ?? null)
+                    : null
+                }
+                onApprove={() => onApprovalAction(approval.id, "approve")}
+                onReject={() => onApprovalAction(approval.id, "reject")}
+                detailLink={`/approvals/${approval.id}`}
+                isPending={pendingApprovalAction?.approvalId === approval.id}
+                pendingAction={
+                  pendingApprovalAction?.approvalId === approval.id
+                    ? pendingApprovalAction.action
+                    : null
+                }
+              />
+            ))}
+          </Suspense>
         </div>
       )}
-      <IssueScheduledRetryCard
-        issueId={issue.id}
-        scheduledRetry={issue.scheduledRetry ?? null}
-      />
+      {issue.scheduledRetry ? (
+        <Suspense fallback={null}>
+          <LazyIssueScheduledRetryCard
+            issueId={issue.id}
+            scheduledRetry={issue.scheduledRetry}
+          />
+        </Suspense>
+      ) : null}
       {/* Waiting-monitor state now lives in the pinned top banner (IssueMonitorBanner) — PAP-14557 decision 1. */}
     </>
   );
@@ -8868,16 +8920,20 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         ? subTasksTree
         : null}
 
-      <IssueMonitorBanner
-        key={issue.id}
-        hasActiveRun={hasLiveRuns}
-        onCancelMonitor={() => cancelIssueMonitor.mutateAsync()}
-        issue={issue}
-        workProducts={workProducts}
-        checkError={checkIssueMonitorNow.error ? describeError(checkIssueMonitorNow.error, { action: "check the monitor" }).body : null}
-        onCheckNow={(source) => checkIssueMonitorNow.mutate(source)}
-        checkingNow={checkIssueMonitorNow.isPending}
-      />
+      {hasVisibleMonitorSurface(issue, hasLiveRuns) ? (
+        <Suspense fallback={null}>
+          <LazyIssueMonitorBanner
+            key={issue.id}
+            hasActiveRun={hasLiveRuns}
+            onCancelMonitor={() => cancelIssueMonitor.mutateAsync()}
+            issue={issue}
+            workProducts={workProducts}
+            checkError={checkIssueMonitorNow.error ? describeError(checkIssueMonitorNow.error, { action: "check the monitor" }).body : null}
+            onCheckNow={(source) => checkIssueMonitorNow.mutate(source)}
+            checkingNow={checkIssueMonitorNow.isPending}
+          />
+        </Suspense>
+      ) : null}
 
       {taskChatShellEnabled ? null : (
         <>
@@ -8906,10 +8962,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               await uploadAttachment.mutateAsync({ file, issueLevel: true });
             }}
           />
-          <StandaloneSchemaBlockList
-            markdown={issue.description}
-            schemaBlocks={issue.schemaBlocks}
-          />
+          <Suspense fallback={null}>
+            <LazyStandaloneSchemaBlockList
+              markdown={issue.description}
+              schemaBlocks={issue.schemaBlocks}
+            />
+          </Suspense>
         </>
       )}
     </div>
@@ -9049,13 +9107,15 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
 
           {taskChatShellEnabled && isMobile ? null : externallyConnectedBanner}
 
-          {resolvedDetailTab === "chat" && (
-            <WorkspaceExportRecovery key={`workspace-export:${issue.activeRecoveryAction?.id ?? issue.id}`}
-              className={shellSectionClass}
-              issueId={issue.id} companyId={issue.companyId}
-              showStatus={!issue.interruption && !issue.executionBlocker?.workspaceRecovery}
-              onRecoveryControlChange={setRetainedRecoveryOwnsRetry}
-              action={issue.activeRecoveryAction ?? null} />
+          {resolvedDetailTab === "chat" && issue.activeRecoveryAction && (
+            <Suspense fallback={null}>
+              <LazyWorkspaceExportRecovery key={`workspace-export:${issue.activeRecoveryAction.id}`}
+                className={shellSectionClass}
+                issueId={issue.id} companyId={issue.companyId}
+                showStatus={!issue.interruption && !issue.executionBlocker?.workspaceRecovery}
+                onRecoveryControlChange={setRetainedRecoveryOwnsRetry}
+                action={issue.activeRecoveryAction} />
+            </Suspense>
           )}
           {resolvedDetailTab === "chat" && (
             <Suspense fallback={null}>
@@ -9417,7 +9477,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   onOpenSkill={handleOpenSkill}
                   browsers={browserQuery.data}
                   onOpenBrowser={(id) => { setOpenBrowserId(id); if (isMobile) setMobilePropsOpen(true); else openTaskSidePanel(); }}
-                  threadHeader={<>{taskChatThreadHeader}<EmailTaskActivity key={issue.id} companyId={issue.companyId} issueId={issue.id} externalChannelBinding={issue.externalChannelBinding} disabled={emailChannelDisabled} />
+                  threadHeader={<>{taskChatThreadHeader}{!emailChannelDisabled && !issue.id.startsWith("chat:") && !(issue.externalChannelBinding != null && issue.externalChannelBinding.provider !== "agentmail") ? (
+                    <Suspense fallback={null}>
+                      <LazyEmailTaskActivity key={issue.id} companyId={issue.companyId} issueId={issue.id} externalChannelBinding={issue.externalChannelBinding} disabled={emailChannelDisabled} />
+                    </Suspense>
+                  ) : null}
                     {(childIssuesError || createdTasksQuery.isError) && (
                       <div role="alert" className="flex items-center gap-2 px-4 text-sm text-destructive">
                         <span>Could not load created tasks.</span>
@@ -9576,23 +9640,27 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                         />
                       ) : null}
                       {hasVisibleMonitorSurface(issue, hasLiveRuns) ? (
-                        <IssueMonitorComposerStrip
-                          issue={issue}
-                          hasActiveRun={hasLiveRuns}
-                          workProducts={workProducts}
-                          checkError={checkIssueMonitorNow.error ? describeError(checkIssueMonitorNow.error, { action: "check the monitor" }).body : null}
-                          onCheckNow={(source) => checkIssueMonitorNow.mutate(source)}
-                          checkingNow={checkIssueMonitorNow.isPending}
-                        />
+                        <Suspense fallback={null}>
+                          <LazyIssueMonitorComposerStrip
+                            issue={issue}
+                            hasActiveRun={hasLiveRuns}
+                            workProducts={workProducts}
+                            checkError={checkIssueMonitorNow.error ? describeError(checkIssueMonitorNow.error, { action: "check the monitor" }).body : null}
+                            onCheckNow={(source) => checkIssueMonitorNow.mutate(source)}
+                            checkingNow={checkIssueMonitorNow.isPending}
+                          />
+                        </Suspense>
                       ) : null}
                     </>
                   }
                   footer={
                     !taskChatShellEnabled && siblingNavigation ? (
-                      <IssueSiblingNavigation
-                        navigation={siblingNavigation}
-                        linkState={resolvedIssueDetailState ?? location.state}
-                      />
+                      <Suspense fallback={null}>
+                        <LazyIssueSiblingNavigation
+                          navigation={siblingNavigation}
+                          linkState={resolvedIssueDetailState ?? location.state}
+                        />
+                      </Suspense>
                     ) : null
                   }
                   feedbackVotes={feedbackVotes}

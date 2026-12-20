@@ -9,7 +9,8 @@ import type { StorageService } from "../../storage/types.js";
 import { getStorageService } from "../../storage/index.js";
 import { skillPackageStore, withSkillPackageReadScope } from "../skill-package-store.js";
 import { assertSkillSnapshotPath, snapshotFile, skillSnapshotHash } from "../skill-snapshot.js";
-import { ensureSkillCacheDirectory, skillRunNeedsFilesSql } from "../skill-version-cache.js";
+import { ensureSkillCacheDirectory } from "../skill-package-cache.js";
+import { skillRunNeedsFilesSql } from "../skill-version-pins.js";
 import { inspectFileManifest, verifyFileManifest } from "../file-manifest-cache.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { withRuntimeAssetUse } from "./runtime-asset-retention.js";
@@ -80,7 +81,7 @@ async function preservedAssetDurable(store: ReturnType<typeof skillPackageStore>
   if (!preservedAssetRowDurable(asset, row)) return false;
   return verify === "metadata" || await store.verifyDurable(companyId, asset.packageSnapshotId, signal);
 }
-async function readLocalManifest(asset: NativeRuntimeAssetReference) {
+export async function readLocalManifest(asset: NativeRuntimeAssetReference) {
   const root = path.join(resolvePaperclipInstanceRoot(), "runtime-context-assets");
   const expected = path.join(root, "bundles", asset.digest);
   if (asset.rootPath !== expected) throw new RuntimeSkillSourceAbsent("path_mismatch");
@@ -205,7 +206,7 @@ async function captureSkills(
       }
       cacheMap.delete(cachedEntry.cacheKey);
     }
-    const captured = await withRuntimeAssetUse(skill.bundle.digest, () => readSource(skill.bundle), true);
+    const captured = await withRuntimeAssetUse(skill.bundle.digest, () => readSource(skill.bundle), "exclusive");
     const packageSnapshotId = await store.prepare(companyId, captured.files, true, signal);
     if (!await store.verifyDurable(companyId, packageSnapshotId, signal)) throw new Error("runtime_skill_package_not_durable");
     const packageContentHash = skillSnapshotHash(captured.files);

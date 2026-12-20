@@ -147,7 +147,9 @@ export function preloadIssueDetail(): Plugin {
                       "/api/companies/by-prefix/" + encodeURIComponent(decodedPrefix) + "/chats/" + encodeURIComponent(decodedAgentRef) + "/bootstrap",
                       { credentials: "include", headers: { Accept: "application/json" } },
                     )
-                      .then(response => response.ok ? response.json() : null)
+                      .then(response => response.ok
+                        ? response.json()
+                        : (response.status === 401 || response.status === 403 ? { __earlyBootstrapHttpStatus: response.status } : null))
                       .catch(() => null),
                   };
                 }

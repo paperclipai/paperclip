@@ -29,7 +29,7 @@ import type {
   VerifiedAcpxCommandLease,
   VerifiedAcpxInstallation,
 } from "./installation-integrity.js";
-import { resolveQualifiedAcpxProfile } from "./qualified-profiles.js";
+import { acpxProfileSupportsHostParking, resolveQualifiedAcpxProfile } from "./qualified-profiles.js";
 import type { AcpxExpectedSessionIdentity } from "./sidecar-protocol.js";
 import { acpxProviderSessionIdentity } from "./recovery-identity.js";
 import {
@@ -2677,6 +2677,127 @@ describe("ACPX runtime host", () => {
       attempt: 1,
       error: firstCloseError,
     });
+    expect(openRuntime).not.toHaveBeenCalled();
+  });
+
+  it("overlaps Antigravity openCommand with credential staging and owned configuration, closing fail-closed on configuration error", async () => {
+    const fixture = await hostFixture();
+    const commandClose = vi.fn(async () => undefined);
+    let openCommandStarted = false;
+    const openCommand = vi.fn(async () => {
+      openCommandStarted = true;
+      return {
+        spawn: () => {
+          throw new Error("must not spawn");
+        },
+        close: commandClose,
+      };
+    });
+    const openRuntime = vi.fn(async () => runtimePort());
+    let sawOpenCommandBeforeConfig = false;
+
+    await expect(
+      AcpxRuntimeHost.open(
+        {
+          ...fixture.options,
+          agent: "antigravity",
+          model: "gemini-4-neon-medium",
+          permissionMode: "approve-all",
+          environment: { GEMINI_API_KEY: "test-gemini-key" },
+        },
+        fixture.dependencies({
+          openRuntime,
+          verifyInstallation: async (profile) => ({
+            commandDigest: profile.commandDigest,
+            agentServerPackageJsonPath: join(fixture.root, "package.json"),
+            agentRuntimePackageJsonPath: null,
+            openCommand,
+          }),
+          prepareSandbox: async (sandboxInput) => {
+            const sandbox = await prepareAcpxRuntimeSandbox(sandboxInput);
+            return {
+              ...sandbox,
+              initializeOwnedConfiguration: async () => {
+                sawOpenCommandBeforeConfig = openCommandStarted;
+                throw new Error("antigravity_owned_config_failed");
+              },
+            };
+          },
+        }),
+      ),
+    ).rejects.toThrow("antigravity_owned_config_failed");
+
+    expect(sawOpenCommandBeforeConfig).toBe(true);
+    expect(openCommand).toHaveBeenCalledOnce();
+    expect(commandClose).toHaveBeenCalledOnce();
+    expect(openRuntime).not.toHaveBeenCalled();
+
+    // Also prove openCommand starts before stageManagedAntigravityCredential
+    // completes (failing inside credential staging with malformed OAuth JSON)
+    // and closes the prefetched command lease fail-closed.
+    openCommand.mockClear();
+    commandClose.mockClear();
+    await expect(
+      AcpxRuntimeHost.open(
+        {
+          ...fixture.options,
+          agent: "antigravity",
+          model: "gemini-4-neon-medium",
+          permissionMode: "approve-all",
+          environment: { PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: "not-valid-json" },
+        },
+        fixture.dependencies({
+          openRuntime,
+          verifyInstallation: async (profile) => ({
+            commandDigest: profile.commandDigest,
+            agentServerPackageJsonPath: join(fixture.root, "package.json"),
+            agentRuntimePackageJsonPath: null,
+            openCommand,
+          }),
+        }),
+      ),
+    ).rejects.toThrow();
+
+    expect(openCommand).toHaveBeenCalledOnce();
+    expect(commandClose).toHaveBeenCalledOnce();
+    expect(openRuntime).not.toHaveBeenCalled();
+  });
+
+  it("overlaps Grok openCommand with credential staging, closes fail-closed on credential error, and enables Grok host parking", async () => {
+    expect(acpxProfileSupportsHostParking("grok")).toBe(true);
+    const fixture = await hostFixture();
+    const commandClose = vi.fn(async () => undefined);
+    const openCommand = vi.fn(async () => ({
+      spawn: () => {
+        throw new Error("must not spawn");
+      },
+      close: commandClose,
+    }));
+    const openRuntime = vi.fn(async () => runtimePort());
+
+    await expect(
+      AcpxRuntimeHost.open(
+        {
+          ...fixture.options,
+          agent: "grok",
+          model: "grok-4.7",
+          permissionMode: "approve-all",
+          environment: {},
+        },
+        fixture.dependencies({
+          openRuntime,
+          verifyInstallation: async (profile) => ({
+            commandDigest: profile.commandDigest,
+            agentServerPackageJsonPath: join(fixture.root, "package.json"),
+            agentRuntimePackageJsonPath: null,
+            openCommand,
+          }),
+        }),
+      ),
+    ).rejects.toThrow();
+
+    expect(openCommand).toHaveBeenCalledOnce();
+    expect(commandClose).toHaveBeenCalledOnce();
     expect(openRuntime).not.toHaveBeenCalled();
   });
 });

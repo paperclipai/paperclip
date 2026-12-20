@@ -173,4 +173,4 @@ export {
   nativeRunnerCheckpointError,
   type NativeRunnerCheckpointErrorCode,
 } from "./control-plane/checkpoint-errors.js";
-export { materializeNativeRuntimeSkills } from "./drivers/runtime-context-materializer.js";
+export { materializeNativeRuntimeSkills, remoteSkillNameFormatter } from "./drivers/runtime-context-materializer.js";

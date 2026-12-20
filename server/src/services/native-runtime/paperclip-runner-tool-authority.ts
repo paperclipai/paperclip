@@ -35,6 +35,7 @@ import {
   isScriptDeniedTool,
   resolveScriptReceiptEntry,
   runPaperclipScriptSchema,
+  scriptDefinitionWithTools,
   scriptInputDigest,
   type ScriptExecutionEnvelope,
 } from "./run-paperclip-script.js";
@@ -93,7 +94,7 @@ import {
 } from "../routine-tools.js";
 import { callRecordTool, RECORD_TOOL_NAMES } from "../record-tools.js";
 import { isConnectorTool, isReadOnlyConnectorTool, executeConnectorTool, type ConnectorAssignment } from "../connector-runtime.js";
-import { resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
+import { rehydratePinnedSkillAssets, resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { RUNTIME_CONNECTION_TOOL_DEFINITIONS } from "../connection-tool-definitions.js";
 import { connectionsSearchInputSchema, connectionRequestInputSchema, CONNECTION_INTENT_AGENT_GUIDANCE } from "@paperclipai/shared";
@@ -555,13 +556,15 @@ export class PaperclipRunnerToolAuthority {
   async prepareDirectTools() {
     if (this.binding.firstPartyOnly || this.binding.museRuntime || this.binding.nativeReview || this.binding.workMode === "skill_test") return;
     const existingDirect = new Set(this.binding.assignedMcpTools?.directToolNames ?? []);
+    // Reserve only the base description so the preview cannot displace an app tool.
+    const base = this.definitions({ scriptPreview: false });
     const reserved = existingDirect.size > 0
-      ? this.definitions().filter(def => !(typeof def.name === "string" && existingDirect.has(def.name)))
-      : this.definitions();
+      ? base.filter(def => !(typeof def.name === "string" && existingDirect.has(def.name)))
+      : base;
     await this.binding.assignedMcpTools?.prepareDirectTools?.(reserved);
   }
 
-  definitions(): Array<Record<string, unknown>> {
+  definitions({ scriptPreview = true }: { scriptPreview?: boolean } = {}): Array<Record<string, unknown>> {
     if (this.binding.nativeReview) {
       // Scope Paperclip control-plane actions. Provider file and shell access
       // still follow the configured agent/environment policy, including tests.
@@ -655,7 +658,14 @@ export class PaperclipRunnerToolAuthority {
       runnerCodexDynamicToolsFit([...connectionTools, ...tools, ...definitions], this.binding.runAttachReservedBytes ?? 0)) ?? [];
     const all = [...connectionTools, ...assignedTools, ...definitions]
       .filter(tool => workMode !== "skill_test" || nativeSkillTestToolAllowed(String(tool.name)));
-    return this.binding.museRuntime ? all.filter(definition => MUSE_NATIVE_OPERATIONS.has(String(definition.name))) : all;
+    const visible = this.binding.museRuntime ? all.filter(definition => MUSE_NATIVE_OPERATIONS.has(String(definition.name))) : all;
+    if (!scriptPreview || this.binding.assignedMcpTools?.hasCustomByteBudget) return visible;
+    // Keep the original catalog when a preview would displace a tool or exceed the attach budget.
+    if (visible.includes(RUN_PAPERCLIP_SCRIPT_DEFINITION)) {
+      const preview = visible.map(tool => tool === RUN_PAPERCLIP_SCRIPT_DEFINITION ? scriptDefinitionWithTools(visible) : tool);
+      if (runnerCodexDynamicToolsFit(preview, this.binding.runAttachReservedBytes ?? 0)) return preview;
+    }
+    return visible;
   }
 
   async recover(call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0]): Promise<{ result: unknown; isError?: boolean } | null> {
@@ -960,7 +970,10 @@ export class PaperclipRunnerToolAuthority {
           });
           return runtimeContext.skills.map(skill => ({ key: skill.key, name: skill.runtimeName, versionId: skill.versionId, digest: skill.bundle.digest }));
         }
-        const readResult = await settleRunnerBridgeRead(() => readAssignedSkill(runtimeContext, input));
+        const readResult = await settleRunnerBridgeRead(() => readAssignedSkill(runtimeContext, input, async (skill, relative) => {
+          const restored = await rehydratePinnedSkillAssets(this.db, this.binding, { ...runtimeContext, skills: [skill] }, relative);
+          return restored.skills[0]!;
+        }));
         const requestedOffset = typeof (input as Record<string, unknown>)?.offset === "number" ? (input as Record<string, unknown>).offset : 0;
         if (requestedOffset === 0 && readResult && typeof readResult === "object" && !("outcome" in readResult && (readResult as { outcome?: unknown }).outcome === "failed")) {
           const readKey = typeof (readResult as { skill?: unknown }).skill === "string" ? (readResult as { skill: string }).skill : null;
@@ -5037,7 +5050,7 @@ export class PaperclipRunnerToolAuthority {
       if (priorReceipt?.replayed) return priorReceipt.result;
     }
 
-    const availableTools = this.definitions()
+    const availableTools = this.definitions({ scriptPreview: false })
       .filter((definition) => !isScriptDeniedTool(String(definition.name)))
       .map((definition) => ({
         name: String(definition.name),
