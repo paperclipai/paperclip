@@ -32,9 +32,6 @@ export function BoardDialogs() {
   useEffect(() => {
     if (!queryClient) return;
     return whenPageSettles(queryClient, () => {
-      // A background warmup has no user waiting on it. If the chunk is missing,
-      // chunk-load recovery has already seen the error, and opening the dialog
-      // retries the import, so a failure there reaches the error boundary.
       void preloadNewIssueDialog().catch(() => undefined);
     });
   }, [queryClient]);

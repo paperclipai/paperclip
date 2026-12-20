@@ -35,7 +35,6 @@ vi.mock("./GitHubStarPrompt", () => ({
   GitHubStarPrompt: () => null,
 }));
 
-// The chunk is missing, as after a deploy or while a recovery reload is pending.
 vi.mock("./NewIssueDialog", () => {
   throw new TypeError("Failed to fetch dynamically imported module: https://example.test/assets/NewIssueDialog.js");
 });
