@@ -7207,8 +7207,39 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     const unclaimedBootstrap = core.unclaimedBootstrapCheckpoint();
     this.#startupSteps?.begin("runner.runtime.stage");
-    const prepared = await this.#prepareLaunch(params, identity, dynamicTools);
-    this.#startupSteps?.end();
+    type BootstrapRegistration = Awaited<
+      ReturnType<
+        NonNullable<
+          CapabilityRunnerdCodexTransportOptions["controlPlaneRegistration"]
+        >
+      >
+    >;
+    const prepareBootstrap = () => this.#prepareLaunch(params, identity, dynamicTools);
+    let prepared: Awaited<ReturnType<typeof prepareBootstrap>>;
+    let registration: BootstrapRegistration | null = null;
+    if (this.options.prepareLaunch && this.options.controlPlaneRegistration) {
+      const [prepareResult, registrationResult] = await Promise.allSettled([
+        prepareBootstrap(),
+        this.#registerControlPlane(core),
+      ]);
+      this.#startupSteps?.end();
+      if (prepareResult.status === "rejected") {
+        if (registrationResult.status === "fulfilled") {
+          await Promise.resolve().then(() => registrationResult.value.release()).catch(() => undefined);
+        }
+        throw prepareResult.reason;
+      }
+      if (registrationResult.status === "rejected") {
+        throw registrationResult.reason;
+      }
+      prepared = prepareResult.value;
+      registration = registrationResult.value;
+      this.#controlPlaneCheckpoint = registration.checkpoint ?? null;
+      this.#controlPlaneRelease = registration.release;
+    } else {
+      prepared = await prepareBootstrap();
+      this.#startupSteps?.end();
+    }
     const { runAttachTemplate } = prepared;
     // Preserve the first generation's provider attachment seed independently
     // of bounded command history. The in-memory copy serves a live warm
@@ -7220,9 +7251,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const opening: { commandId?: string } | undefined = core.queueCommand("session.open", { reuse: "same_session" });
       this.#openingCommandId = opening?.commandId ?? null;
     }
-    const registration = this.options.controlPlaneRegistration
-      ? await this.#registerControlPlane(core)
-      : null;
+    if (registration === null && this.options.controlPlaneRegistration) {
+      registration = await this.#registerControlPlane(core);
+    }
     this.#startupFailureCode =
       registration?.startupFailureCode ?? "runner_local_connect_failed";
     if (registration === null) await core.start();
@@ -7273,6 +7304,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (!this.options.runnerProcessLauncher) crashPoint("runner.process.after_spawn_before_identity");
     await this.#publishSpawnedProcess(handle);
     this.#assertStartupOpen();
+    registration?.prefetchEndpoint?.();
     await registration?.activate?.();
     this.#assertStartupOpen();
     if (registration?.failure) {
@@ -7804,6 +7836,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#assertStartupOpen();
       this.#recordPreparedWorkingDirectory({ provider: record(record(controlPlaneState!.runAttachTemplate).provider) });
     }
+    type RecoveryRegistration = Awaited<
+      ReturnType<
+        NonNullable<
+          CapabilityRunnerdCodexTransportOptions["controlPlaneRegistration"]
+        >
+      >
+    >;
+    let overlappedResumeRegistration: RecoveryRegistration | null = null;
     let environmentPrepared: PreparedRunnerProviderLaunch | undefined;
     if (this.options.recoveryLaunch) {
       const requirements = this.options.recoveryLaunch.requirements;
@@ -7870,8 +7910,38 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         recoveryPrepared = reconstructedPrepared;
         recoveryRequirements = reconstructedRequirements;
       }
-      environmentPrepared = await measureResumeStep("runner.resume.prepare_provider", () => this.#prepareOwnedProvider(template, resumeDesiredIdentity,
-        preparedContext, preparedInstructions, recoveryPrepared, recoveryRequirements));
+      const canOverlapResumeRegistration =
+        Boolean(this.options.controlPlaneRegistration)
+        && rotatedAuthority
+        && !sourceAttachmentTarget
+        && !warmRecovery
+        && !queuedSourceAttachment
+        && !staged
+        && !this.options.adoptExistingRunner
+        && !(provider === "acpx" && this.options.acpxAgent === "copilot" && typeof this.options.baseInstructions !== "string");
+      if (canOverlapResumeRegistration) {
+        const [prepareResult, registrationResult] = await Promise.allSettled([
+          measureResumeStep("runner.resume.prepare_provider", () => this.#prepareOwnedProvider(template, resumeDesiredIdentity,
+            preparedContext, preparedInstructions, recoveryPrepared, recoveryRequirements)),
+          measureResumeStep("runner.resume.registration", () => this.#registerControlPlane(core, this.#retainsSourceInputs() ? identity : this.#sourceRecoveryIdentity ?? undefined)),
+        ]);
+        if (prepareResult.status === "rejected") {
+          if (registrationResult.status === "fulfilled") {
+            await Promise.resolve().then(() => registrationResult.value.release()).catch(() => undefined);
+          }
+          throw prepareResult.reason;
+        }
+        if (registrationResult.status === "rejected") {
+          throw registrationResult.reason;
+        }
+        environmentPrepared = prepareResult.value;
+        overlappedResumeRegistration = registrationResult.value;
+        this.#controlPlaneCheckpoint = overlappedResumeRegistration.checkpoint ?? null;
+        this.#controlPlaneRelease = overlappedResumeRegistration.release;
+      } else {
+        environmentPrepared = await measureResumeStep("runner.resume.prepare_provider", () => this.#prepareOwnedProvider(template, resumeDesiredIdentity,
+          preparedContext, preparedInstructions, recoveryPrepared, recoveryRequirements));
+      }
       this.#runAttachTemplate = structuredClone(template);
     }
     if (rotatedAuthority || sourceAttachmentTarget) {
@@ -8013,13 +8083,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (warmRecovery && this.options.adoptExistingRunner) core.prepareWarmTransitionAdoption({
         transitionId: warmRecovery.transitionId, runnerState: warmRecovery.runnerState });
     }
-    type RecoveryRegistration = Awaited<
-      ReturnType<
-        NonNullable<
-          CapabilityRunnerdCodexTransportOptions["controlPlaneRegistration"]
-        >
-      >
-    >;
     let oldTransitionRegistration: RecoveryRegistration | null = null;
     let newTransitionRegistration: RecoveryRegistration | null = null;
     this.#assertStartupOpen();
@@ -8051,8 +8114,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const registration = oldTransitionRegistration && newTransitionRegistration
       ? recoveryIdentityMatches(warmRecovery?.runnerIdentity ?? queuedSourceAttachment!.sourceIdentity, recoverySource!)
         ? oldTransitionRegistration : newTransitionRegistration
-      : this.options.controlPlaneRegistration
-        ? await measureResumeStep("runner.resume.registration", () => this.#registerControlPlane(core, this.#retainsSourceInputs() ? identity : this.#sourceRecoveryIdentity ?? undefined)) : null;
+      : overlappedResumeRegistration !== null
+        ? overlappedResumeRegistration
+        : this.options.controlPlaneRegistration
+          ? await measureResumeStep("runner.resume.registration", () => this.#registerControlPlane(core, this.#retainsSourceInputs() ? identity : this.#sourceRecoveryIdentity ?? undefined)) : null;
     this.#startupFailureCode =
       registration?.startupFailureCode ?? "runner_local_connect_failed";
     if (registration === null) {
@@ -8208,6 +8273,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       await this.#publishSpawnedProcess(handle);
     }
     this.#assertStartupOpen();
+    if (!adoptedRunner) {
+      registration?.prefetchEndpoint?.();
+    }
     let targetRecoveryActivated = registration === newTransitionRegistration;
     if (oldTransitionRegistration && newTransitionRegistration) {
       const targetTransitionRegistration = newTransitionRegistration;
