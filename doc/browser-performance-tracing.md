@@ -1,5 +1,7 @@
 # Browser Performance Tracing
 
+> **Retired from Core:** Built-in Cloud browser tracing (`server/src/browser-tracing-config.ts`, `PAPERCLIP_BROWSER_TRACES_*`, `PageLoadTracker`, and `HoneycombRunLink`) has been retired from Paperclip Core. Hosted deployments now provide browser tracing and run trace links through deployment-managed plugins mounted in the `appShellOverlay` and `run` `toolbarButton` plugin slots. The sections below remain as historical reference for the page-readiness measurement architecture.
+
 The board UI can send real-user page-load measurements, Core Web Vitals, and
 API request spans to Honeycomb (or any OTLP/HTTP collector). The data answers
 questions such as "what is the P95 time to load the all-tasks page?" and can

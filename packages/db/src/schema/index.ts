@@ -222,7 +222,7 @@ export {
   companySkillTestRunTemplates,
   companySkillTestRuns,
 } from "./company_skills.js";
-export type { SkillPackageStorageReceipt, SkillPackageUpload, SkillPackageRestoreRecipe, SkillPackageFileMapping } from "./company_skills.js";
+export type { SkillPackageStorageReceipt, SkillPackageUpload, SkillPackageUploadOwnerStamp, SkillPackageRestoreRecipe, SkillPackageFileMapping } from "./company_skills.js";
 export { plugins } from "./plugins.js";
 export { pluginConfig } from "./plugin_config.js";
 export { pluginCompanySettings } from "./plugin_company_settings.js";
@@ -327,6 +327,7 @@ export {
   recordViews,
   recordDatabasePermissions,
   recordAttachments,
+  recordChanges,
   type RecordDatabaseRow,
   type NewRecordDatabaseRow,
   type RecordColumnRow,
@@ -343,7 +344,14 @@ export {
   type NewRecordDatabasePermissionRow,
   type RecordAttachmentRow,
   type NewRecordAttachmentRow,
+  type RecordChangeRow,
+  type NewRecordChangeRow,
 } from "./records.js";
+export {
+  userDecisionProfiles,
+  userAttentionScores,
+  userDecisionBehaviorEvents,
+} from "./decision_prioritization.js";
 export {
   requirements,
   databaseRequirementRules,

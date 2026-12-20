@@ -328,6 +328,19 @@ async function createMcpConnectionWithTools(
       expect(allGh.length).toBeGreaterThan(0);
       expect(allSpeko.map((t) => t.upstreamToolName)).toEqual(["call_my_phone"]);
 
+      const gateway = createToolGatewayService(db, { toolActionSigningSecret: "scope-test" });
+      const sessionToken = (await gateway.createSession(session)).token;
+      const search = (query: string) => gateway.searchRunTools({ ...session, sessionToken, query, limit: 20 });
+      const companion = allGh.find(t => t.upstreamToolName === "publish_artifact")!;
+      await db.delete(toolCatalogEntries).where(eq(toolCatalogEntries.id, companion.catalogEntryId!));
+      expect((await search("publish_artifact")).tools.map(t => t.name)).toEqual([companion.name]);
+      const github = await search("GitHub");
+      expect(github.tools.map(tool => tool.name).sort()).toEqual(allGh.map(tool => tool.name).sort());
+      const voice = await search("Speko");
+      expect(voice.tools.map(tool => tool.name)).toEqual(allSpeko.map(tool => tool.name));
+      await expect(gateway.readRunToolSchema({ ...session, sessionToken, ref: voice.tools[0]!.ref, schemaOffset: 0 }))
+        .resolves.toMatchObject({ name: allSpeko[0]!.name });
+
       // Filtered to only the MCP connection: neither GitHub nor Speko returns tools.
       const onlyMcp = new Set([mcp.connection.id]);
       const selectSpy = vi.spyOn(db, "select");
@@ -357,7 +370,7 @@ async function createMcpConnectionWithTools(
       }
 
       // Filtered to matching connection IDs: returns identical descriptors to unfiltered.
-      expect(await githubBotToolsForSession(db, session, new Set([ghConn.id]))).toEqual(allGh);
+      expect(await githubBotToolsForSession(db, session, new Set([ghConn.id]))).toEqual(await githubBotToolsForSession(db, session));
       expect(await spekoToolsForSession(db, session, new Set([spekoConn.id]))).toEqual(allSpeko);
     } finally {
       unregisterVoice();
@@ -762,7 +775,7 @@ async function createMcpConnectionWithTools(
       expectedAssignmentDigest: digest,
     });
     const coldMs = performance.now() - coldStart;
-    expect(first.cacheMeta).toEqual({ cacheHit: false, missReason: "no_digest_entry" });
+    expect(first.cacheMeta).toMatchObject({ cacheHit: false, missReason: "no_digest_entry" });
     const firstDefs = first.definitions();
     expect(firstDefs.length).toBeGreaterThan(0);
     first.close();
@@ -809,6 +822,23 @@ async function createMcpConnectionWithTools(
         .where(eq(connectionGrants.companyId, f.company.id));
     });
 
+    // Expired-token garbage collection (`cleanupExpiredSessions`) deleting already-expired
+    // gateway tokens must NOT wipe the warm digest catalog cache across runs.
+    const expiredTok = await gateway.createNamedGatewayToken({
+      companyId: f.company.id,
+      gatewayId: named.id,
+      body: {
+        name: "Expired Token",
+        subjectType: "heartbeat_run",
+        subjectId: randomUUID(),
+        clientLabel: "Expired",
+        ownerNote: "",
+        expiresAt: new Date(Date.now() - 60_000),
+      },
+    });
+    expect(expiredTok.id).toBeTruthy();
+    await gateway.cleanupExpiredSessions({ now: new Date() });
+
     await expect(
       createAssignedMcpTools({
         gateway,
@@ -847,7 +877,7 @@ async function createMcpConnectionWithTools(
       issueId: randomUUID(),
       expectedAssignmentDigest: digest,
     });
-    expect(otherIssue.cacheMeta).toEqual({ cacheHit: false, missReason: "no_digest_entry" });
+    expect(otherIssue.cacheMeta).toMatchObject({ cacheHit: false, missReason: "no_digest_entry" });
     otherIssue.close();
 
     // Fail-closed: changing healthStatus (e.g. ok -> missing_secret or back) MUST invalidate
@@ -865,7 +895,11 @@ async function createMcpConnectionWithTools(
       issueId: f.issue.id,
       expectedAssignmentDigest: digest,
     });
-    expect(afterHealthDrop.cacheMeta).toEqual({ cacheHit: false, missReason: "no_digest_entry" });
+    expect(afterHealthDrop.cacheMeta).toMatchObject({
+      cacheHit: false,
+      missReason: "no_digest_entry",
+      lastInvalidatedBy: "local:update:tool_connections",
+    });
     afterHealthDrop.close();
     await db
       .update(toolConnections)
@@ -880,7 +914,11 @@ async function createMcpConnectionWithTools(
       issueId: f.issue.id,
       expectedAssignmentDigest: digest,
     });
-    expect(afterHealthRecover.cacheMeta).toEqual({ cacheHit: false, missReason: "no_digest_entry" });
+    expect(afterHealthRecover.cacheMeta).toMatchObject({
+      cacheHit: false,
+      missReason: "no_digest_entry",
+      lastInvalidatedBy: "local:update:tool_connections",
+    });
     afterHealthRecover.close();
 
     // Fail-closed: setting revokedAt != null inside the guard MUST still invalidate.
@@ -899,7 +937,11 @@ async function createMcpConnectionWithTools(
       issueId: f.issue.id,
       expectedAssignmentDigest: digest,
     });
-    expect(afterGuardedRevokedAt.cacheMeta).toEqual({ cacheHit: false, missReason: "no_digest_entry" });
+    expect(afterGuardedRevokedAt.cacheMeta).toMatchObject({
+      cacheHit: false,
+      missReason: "no_digest_entry",
+      lastInvalidatedBy: "local:update:connection_grants",
+    });
     afterGuardedRevokedAt.close();
 
     // Fail-closed: a grant transitioning to needs_reauthorization MUST invalidate the
@@ -919,7 +961,11 @@ async function createMcpConnectionWithTools(
       issueId: f.issue.id,
       expectedAssignmentDigest: digest,
     });
-    expect(afterReauthRequired.cacheMeta).toEqual({ cacheHit: false, missReason: "no_digest_entry" });
+    expect(afterReauthRequired.cacheMeta).toMatchObject({
+      cacheHit: false,
+      missReason: "no_digest_entry",
+      lastInvalidatedBy: "local:update:connection_grants",
+    });
     afterReauthRequired.close();
 
     console.log(`[assigned-mcp-digest-cache-bench] cold=${coldMs.toFixed(1)}ms -> warm=${warmMs.toFixed(1)}ms`);

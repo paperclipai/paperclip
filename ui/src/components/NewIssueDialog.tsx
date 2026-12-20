@@ -1,4 +1,6 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { mentionPoolIndexQuery } from "@/lib/mention-pool-query";
 import { usePrimaryAgentPresentation } from "./primary-agent/PrimaryAgentPresentation";
 import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationControls";
 import { useState, useEffect, useRef, useCallback, useMemo, type CSSProperties } from "react";
@@ -534,14 +536,8 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     enabled: !!effectiveCompanyId && newIssueOpen,
   });
   const { data: mentionIssues } = useQuery({
-    queryKey: queryKeys.issues.mentionPool(effectiveCompanyId!),
-    queryFn: () => issuesApi.list(effectiveCompanyId!, {
-      limit: 100,
-      sortField: "updated",
-      sortDir: "desc",
-    }),
+    ...mentionPoolIndexQuery(effectiveCompanyId),
     enabled: Boolean(effectiveCompanyId) && newIssueOpen,
-    staleTime: 60_000,
   });
   const { data: session, isFetched: sessionFetched } = useQuery({
     queryKey: queryKeys.auth.session,
@@ -1751,9 +1747,9 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                     {assigneeValue && status === "backlog" ? (
                       <div
                         data-testid="new-issue-assigned-backlog-note"
-                        className="mx-4 mb-2 flex items-start gap-2 rounded-md border border-amber-300/70 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100"
+                        className={`mx-4 mb-2 flex items-start gap-2 rounded-md border ${uiStyle("border-amber-300/70 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100", "border-warning/50 bg-warning-surface px-3 py-2 text-xs text-warning")}`}
                       >
-                        <Flag className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
+                        <Flag className={uiStyle("mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-300", "mt-0.5 h-3.5 w-3.5 shrink-0 text-warning")} />
                         <span className="leading-snug">
                           Assigning implies executable intent - leave status as{" "}
                           <span className="font-medium">Backlog</span> only to deliberately park this. The assignee will
@@ -1779,9 +1775,9 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                     {currentAssigneeLowTrust ? (
                       <div
                         data-testid="new-issue-low-trust-assignee-note"
-                        className="mx-4 mb-2 flex items-start gap-2 rounded-md border border-amber-300/70 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100"
+                        className={`mx-4 mb-2 flex items-start gap-2 rounded-md border ${uiStyle("border-amber-300/70 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100", "border-warning/50 bg-warning-surface px-3 py-2 text-xs text-warning")}`}
                       >
-                        <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
+                        <ShieldAlert className={uiStyle("mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-300", "mt-0.5 h-3.5 w-3.5 shrink-0 text-warning")} />
                         <span className="leading-snug">
                           Low-trust review agent. It can only act inside its assigned review boundary; task, project, or
                           run policy defines the concrete scope.

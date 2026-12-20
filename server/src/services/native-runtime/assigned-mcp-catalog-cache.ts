@@ -8,6 +8,8 @@ export type AssignedTool = Readonly<{
   displayName: string;
   description: string;
   risk: ToolGatewayDescriptor["risk"];
+  /** The gateway connection that serves this tool; a read-narrowing hint only. */
+  connectionId?: string | null;
 }>;
 export type AssignedCatalogTool = Readonly<{
   tool: AssignedTool;
@@ -64,7 +66,15 @@ export type AssignedMcpToolsCacheInvalidationScope = {
   companyId?: string;
   agentId?: string;
   gatewayPublicId?: string;
+  reason?: string;
 };
+
+export type AssignedCatalogLastInvalidation = Readonly<{
+  reason: string;
+  source: "local" | "remote";
+  atMs: number;
+  generation: number;
+}>;
 
 export type AcquiredAssignedCatalog = {
   catalog: AssignedCatalog;
@@ -77,7 +87,7 @@ export const ASSIGNED_CATALOG_CACHE_ENTRIES = 512;
 export const ASSIGNED_CATALOG_CACHE_BYTES = 256 * 1024 * 1024;
 export const ASSIGNED_CATALOG_RETAIN_ENTRIES = 64;
 export const ASSIGNED_CATALOG_RETAIN_BYTES = 32 * 1024 * 1024;
-export const ASSIGNED_CATALOG_RETAIN_TTL_MS = 60_000;
+export const ASSIGNED_CATALOG_RETAIN_TTL_MS = 30 * 60_000;
 export const ASSIGNED_CATALOG_WARNING_CACHE_ENTRIES = 512;
 export const ASSIGNED_CATALOG_WARNING_DEDUP_MS = 10 * 60_000;
 export const ASSIGNED_CATALOG_MAX_SCOPE_IDS = 64;
@@ -91,6 +101,8 @@ const loggedCatalogWarnings = new Map<string, LoggedCatalogWarningEntry>();
 let nextCatalogGeneration = 0;
 let globalCatalogGeneration = 0;
 const companyCatalogGenerations = new Map<string, number>();
+let lastGlobalInvalidation: AssignedCatalogLastInvalidation | null = null;
+const lastCompanyInvalidations = new Map<string, AssignedCatalogLastInvalidation>();
 let sharedCatalogBytes = 0;
 let retainedCatalogBytes = 0;
 
@@ -179,8 +191,53 @@ function matchesCatalogInvalidationScope(
   return true;
 }
 
-function applyLocalAssignedMcpToolsInvalidation(scope?: AssignedMcpToolsCacheInvalidationScope): void {
-  bumpAssignedCatalogGeneration(scope?.companyId);
+function recordAssignedCatalogInvalidation(
+  companyId: string | undefined,
+  generation: number,
+  reason: string | undefined,
+  source: "local" | "remote",
+): void {
+  const entry: AssignedCatalogLastInvalidation = {
+    reason: reason && reason.trim().length > 0 ? reason.trim() : "explicit",
+    source,
+    atMs: Date.now(),
+    generation,
+  };
+  if (!companyId) {
+    lastGlobalInvalidation = entry;
+    lastCompanyInvalidations.clear();
+    return;
+  }
+  if (!lastCompanyInvalidations.has(companyId) && lastCompanyInvalidations.size >= MAX_COMPANY_GENERATION_ENTRIES) {
+    const oldest = lastCompanyInvalidations.keys().next().value;
+    if (oldest !== undefined) lastCompanyInvalidations.delete(oldest);
+  }
+  lastCompanyInvalidations.delete(companyId);
+  lastCompanyInvalidations.set(companyId, entry);
+}
+
+export function getAssignedCatalogLastInvalidation(companyId?: string): AssignedCatalogLastInvalidation | null {
+  const companyEntry = companyId ? (lastCompanyInvalidations.get(companyId) ?? null) : null;
+  if (!companyEntry) return lastGlobalInvalidation;
+  if (!lastGlobalInvalidation) return companyEntry;
+  return companyEntry.generation >= lastGlobalInvalidation.generation ? companyEntry : lastGlobalInvalidation;
+}
+
+export function countDigestCatalogEntriesForCompany(companyId?: string): number {
+  if (!companyId) return assignedCatalogByDigest.size;
+  let count = 0;
+  for (const entry of assignedCatalogByDigest.values()) {
+    if (entry.companyId === companyId) count += 1;
+  }
+  return count;
+}
+
+function applyLocalAssignedMcpToolsInvalidation(
+  scope?: AssignedMcpToolsCacheInvalidationScope,
+  source: "local" | "remote" = "local",
+): void {
+  const generation = bumpAssignedCatalogGeneration(scope?.companyId);
+  recordAssignedCatalogInvalidation(scope?.companyId, generation, scope?.reason, source);
   for (const [key, entry] of retainedCatalogs) if (matchesCatalogInvalidationScope(entry, scope)) forgetRetainedCatalog(key);
   for (const [key, entry] of sharedCatalogs) if (matchesCatalogInvalidationScope(entry, scope)) forgetSharedCatalog(key);
   for (const [key, entry] of pendingCatalogs) if (matchesCatalogInvalidationScope(entry.meta, scope)) pendingCatalogs.delete(key);
@@ -189,7 +246,7 @@ function applyLocalAssignedMcpToolsInvalidation(scope?: AssignedMcpToolsCacheInv
 }
 
 export function invalidateAssignedMcpToolsCache(scope?: AssignedMcpToolsCacheInvalidationScope): void {
-  applyLocalAssignedMcpToolsInvalidation(scope);
+  applyLocalAssignedMcpToolsInvalidation(scope, "local");
   publishCacheInvalidation(
     { scope: "assigned_mcp_tools", ...scope },
     { skipLocalSubscribers: true },
@@ -198,11 +255,15 @@ export function invalidateAssignedMcpToolsCache(scope?: AssignedMcpToolsCacheInv
 
 cacheInvalidationBus.subscribe(
   "assigned_mcp_tools",
-  (event) => applyLocalAssignedMcpToolsInvalidation({
-    companyId: event.companyId,
-    agentId: event.agentId,
-    gatewayPublicId: event.gatewayPublicId,
-  }),
+  (event, meta) => applyLocalAssignedMcpToolsInvalidation(
+    {
+      companyId: event.companyId,
+      agentId: event.agentId,
+      gatewayPublicId: event.gatewayPublicId,
+      reason: event.reason,
+    },
+    meta.source,
+  ),
   { includeLocal: true },
 );
 

@@ -1,3 +1,4 @@
+import { readInstructionsFile } from "@paperclipai/adapter-utils/folder-files";
 import { asStringArray } from "@paperclipai/adapter-utils/server-utils";
 import { applyObservabilityEnvironment } from "@paperclipai/adapter-utils/agent-observability";
 import { prepareCodexObservabilityProfile, selectedCodexProfile, replaceCodexProfileArgs, disableCodexObservabilityArgs } from "@paperclipai/adapter-utils/codex-observability-profile";
@@ -209,7 +210,7 @@ function resolveCodexBillingType(env: Record<string, string>): "api" | "subscrip
 
 function resolveCodexBiller(env: Record<string, string>, billingType: "api" | "subscription"): string {
   const openAiCompatibleBiller = inferOpenAiCompatibleBiller(env, "openai");
-  if (openAiCompatibleBiller === "openrouter") return "openrouter";
+  if (openAiCompatibleBiller === "openrouter" || openAiCompatibleBiller === "boundless") return openAiCompatibleBiller;
   return billingType === "subscription" ? "chatgpt" : openAiCompatibleBiller ?? "openai";
 }
 
@@ -1245,7 +1246,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       let instructionsPrefix = "";
       if (instructionsFilePath) {
         try {
-          const instructionsContents = await fs.readFile(instructionsFilePath, "utf8");
+          const instructionsContents = await readInstructionsFile(ctx, instructionsFilePath);
           instructionsPrefix =
             `${instructionsContents}\n\n` +
             `The above agent instructions were loaded from ${instructionsFilePath}. ` +

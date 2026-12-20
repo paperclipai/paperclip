@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import type { Stats } from "node:fs";
 import { lstat, open, opendir, readdir, realpath } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { basename, join, posix } from "node:path";
+import { basename, join } from "node:path";
 import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
 import { agentTaskSessions, companySkillRepositorySnapshots, companySkillVersions, environmentLeases,
   heartbeatRuns, issues, nativeHarnessBackups, nativeRunnerCheckpoints, nativeRunFinalizations, type Db } from "@paperclipai/db";
@@ -12,10 +12,11 @@ import { adapterExecutionControls } from "../adapter-execution-control.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { hasRemoteTerminationReceipt, resolveRemoteTerminationLease } from "../remote-execution-termination.js";
 import { verifyFileManifest, type FileManifestEntry } from "../file-manifest-cache.js";
-import { skillPackageStore } from "../skill-package-store.js";
+import { skillPackageStore, skillVersionFileMap } from "../skill-package-store.js";
 import { skillPackageManifest } from "../skill-package-files.js";
-import { assertSkillSnapshotPath, skillFileBytes } from "../skill-snapshot.js";
-import { REPOSITORY_CONTENT_DIR, repositorySkillProjection } from "../skill-repository-package.js";
+import { assertSkillSnapshotPath, skillSnapshotHash } from "../skill-snapshot.js";
+import { repositoryRuntimeFiles } from "../skill-package-runtime.js";
+import { REPOSITORY_CONTENT_DIR, repositorySkillWrapper } from "../skill-repository-package.js";
 import { captureLegacyDurablePrpCheckpoint, inspectDurablePrpCheckpointHeader, parseNativeExecutionInput,
   type DurableRecoveryIdentity } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
@@ -151,7 +152,19 @@ async function databaseFacts(db: Db, input: Scope, lock: boolean, webOnly = fals
   return { anchor, execution, source, factsDigest, runs };
 }
 
+// Conversion deadlines are mutable, even at first preservation. Older v1
+// proofs omit the wrapper. The runtime digest still checks projected bytes.
+function versionDigest(version: typeof companySkillVersions.$inferSelect, previous?: string) {
+  const { repositoryWrapper, ...row } = version;
+  const stable = { ...row, migrationAt: null };
+  const original = digest(stable);
+  return repositoryWrapper == null || previous === original ? original : digest({ ...stable, repositoryWrapper });
+}
+
 async function assetBindings(db: Db, anchor: Run, sourceRunId: string) {
+  const previous = anchor.runnerProfileJson?.[KEY] as Receipt | undefined;
+  const inlineProofs = new Map<string, string>();
+  const prior = new Map(Array.isArray(previous?.versions) ? previous.versions.map(row => [row.id, row.digest]) : []);
   const preservation = readRuntimeSkillPreservation(anchor);
   const versions: Array<typeof companySkillVersions.$inferSelect> = [], packages = new Map<string, typeof companySkillRepositorySnapshots.$inferSelect>();
   const sources = [anchor];
@@ -169,11 +182,38 @@ async function assetBindings(db: Db, anchor: Run, sourceRunId: string) {
     if (skill.versionId) {
       const [version] = await db.select().from(companySkillVersions).where(and(eq(companySkillVersions.companyId, anchor.companyId), eq(companySkillVersions.id, skill.versionId)));
       if (!version) fail();
-      if (!versions.some(row => row.id === version.id)) versions.push(version);
+      if (versions.some(row => row.id === version.id)) continue;
       const id = version.repositorySnapshotId ?? version.packageSnapshotId;
-      if (!id) continue;
-      const [row] = await db.select().from(companySkillRepositorySnapshots).where(and(eq(companySkillRepositorySnapshots.companyId, anchor.companyId), eq(companySkillRepositorySnapshots.id, id)));
-      if (!row) fail(); packages.set(id, row);
+      const [row] = id ? await db.select().from(companySkillRepositorySnapshots).where(and(
+        eq(companySkillRepositorySnapshots.companyId, anchor.companyId), eq(companySkillRepositorySnapshots.id, id))) : [];
+      if (id && !row) fail();
+      // First-run versions can be converted after preservation. Bind their
+      // content and file mapping across that transition. Existing archive
+      // proofs still require the exact package receipt.
+      if (!version.repositorySnapshotId && !version.releaseId && (!row || prior.has(version.id))) {
+        const proof = versionDigest({ ...version, fileInventory: [],
+          packageSnapshotId: row?.contentHash ?? skillSnapshotHash(version.fileInventory),
+          packageFileMap: row ? version.packageFileMap : skillVersionFileMap(version.fileInventory) });
+        if (!prior.has(version.id) || prior.get(version.id) === proof) {
+          if (row && (row.storage?.provider !== "s3" || !row.storage.durable)) fail();
+          inlineProofs.set(version.id, proof);
+          versions.push(version);
+          continue;
+        }
+      }
+      // Existing release proofs bind the complete inline files. Keep that
+      // proof only if the new archive and mappings reproduce the same inputs.
+      if (prior.has(version.id) && version.releaseId && !version.repositorySnapshotId && version.fileInventory.length) {
+        const inline = { ...version, packageSnapshotId: null, packageFileMap: null, migrationAt: null };
+        if (prior.get(version.id) === versionDigest(inline)) {
+          if (row && (row.storage?.provider !== "s3" || !row.storage.durable || row.contentHash !== skillSnapshotHash(inline.fileInventory)
+            || digest(version.packageFileMap) !== digest(skillVersionFileMap(inline.fileInventory)))) fail();
+          versions.push(inline);
+          continue;
+        }
+      }
+      if (row) packages.set(row.id, row);
+      versions.push(version);
     } else {
       const asset = sourcePreservation?.assets.find(asset => asset.key === skill.key && asset.runtimeName === skill.runtimeName);
       if (!asset) fail();
@@ -185,7 +225,7 @@ async function assetBindings(db: Db, anchor: Run, sourceRunId: string) {
   }
   for (const row of packages.values()) if (row.storage?.provider !== "s3" || row.storage.durable !== true) fail();
   return { versions, packages, preservation,
-    bindings: { versions: versions.map(row => ({ id: row.id, digest: digest(row) })).sort((a, b) => a.id.localeCompare(b.id)),
+    bindings: { versions: versions.map(row => ({ id: row.id, digest: inlineProofs.get(row.id) ?? versionDigest(row, prior.get(row.id)) })).sort((a, b) => a.id.localeCompare(b.id)),
       packages: [...packages.values()].map(row => ({ id: row.id, digest: digest({ id: row.id, companyId: row.companyId,
         contentHash: row.contentHash, storage: row.storage }) })).sort((a, b) => a.id.localeCompare(b.id)) } };
 }
@@ -694,18 +734,20 @@ async function localFacts(facts: Awaited<ReturnType<typeof databaseFacts>>, asse
         let projectedFiles = manifest.files;
         if (version.repositorySnapshotId) {
           if (!version.repositorySkillPath) fail();
-          const wanted = new Set([version.repositorySkillPath, posix.join(posix.dirname(version.repositorySkillPath), "agents/openai.yaml")]);
-          const authored = [];
-          for (const file of manifest.files.filter(file => wanted.has(file.path))) {
+          let wrapper = version.repositoryWrapper;
+          if (wrapper == null) {
+            const file = manifest.files.find(file => file.path === version.repositorySkillPath);
+            if (!file) fail();
             const handle = await open(join(projected, REPOSITORY_CONTENT_DIR, file.path), constants.O_RDONLY | constants.O_NOFOLLOW);
-            try { const s = await handle.stat(); if (!s.isFile() || s.size !== file.size || s.size > 4 * 1024 * 1024) fail();
-              const bytes = await handle.readFile(); if (sha(bytes) !== file.sha256) fail();
-              authored.push({ ...file, content: bytes.toString(file.encoding) });
+            try {
+              const s = await handle.stat();
+              if (!s.isFile() || s.size !== file.size || s.size > 4 * 1024 * 1024) fail();
+              const bytes = await handle.readFile();
+              if (sha(bytes) !== file.sha256) fail();
+              wrapper = repositorySkillWrapper(file.path, { content: bytes.toString(file.encoding), encoding: file.encoding });
             } finally { await handle.close(); }
           }
-          projectedFiles = [...manifest.files.map(file => ({ ...file, path: `${REPOSITORY_CONTENT_DIR}/${file.path}` })),
-            ...repositorySkillProjection(authored, version.repositorySkillPath).filter(file => !file.path.startsWith(`${REPOSITORY_CONTENT_DIR}/`))
-              .map(file => { const bytes = skillFileBytes(file); return { ...file, size: bytes.length, sha256: sha(bytes), executable: Boolean(file.executable), encoding: file.encoding ?? "utf8" as const }; })];
+          projectedFiles = repositoryRuntimeFiles(manifest, version.repositorySkillPath, wrapper);
         } else if (version.packageFileMap) projectedFiles = version.packageFileMap.map(mapping => {
           const file = manifest.files.find(file => file.path === mapping.sourcePath); if (!file) fail(); return { ...file, path: mapping.path };
         });

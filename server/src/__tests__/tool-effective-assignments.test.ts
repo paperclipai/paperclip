@@ -6,6 +6,7 @@ import {
   agents, applyPendingMigrations, companies, createDb, heartbeatRuns, toolApplications, toolCatalogEntries,
   toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles, type Db,
 } from "@paperclipai/db";
+import type { ToolProfileEffectiveSummary, ToolProfileEffectiveSummaryView } from "@paperclipai/shared";
 import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "./helpers/full-database-response-capture.js";
 import { captureClientQueries, explainGenericPlan, explainGenericPlanTree } from "./helpers/query-plan.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -217,7 +218,7 @@ describeDatabase("effective tool assignments", () => {
       const events: Array<Record<string, unknown>> = [], now = Date.now();
       const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
       installDatabaseResponseCapture(db, { toolCatalogEntries }, capture);
-      let singleEffective: Awaited<ReturnType<typeof service.getEffectiveProfilesForAgent>>;
+      let singleEffective: ToolProfileEffectiveSummary;
       try {
         singleEffective = await service.getEffectiveProfilesForAgent(f.company.id, f.agent.id);
       } finally {
@@ -281,21 +282,22 @@ describeDatabase("effective tool assignments", () => {
     expect(summaryRes!.status).toBe(200);
     expect(JSON.stringify(events)).not.toContain(allowedMarker.slice(0, 64));
     const readTool = summaryRes!.body.allowedTools.find((tool: { id: string }) => tool.id === f.read.id);
-    expect(readTool).toMatchObject({
+    expect(readTool).toEqual({
       id: f.read.id,
-      companyId: f.company.id,
-      applicationId: f.application.id,
       connectionId: f.connection.id,
       toolName: "read_item",
       title: "Read Item Title",
       riskLevel: "read",
       isReadOnly: true,
-      description: null,
-      inputSchema: {},
-      outputSchema: null,
-      annotations: {},
-      icons: null,
+      isWrite: false,
+      isDestructive: false,
     });
+    expect("description" in readTool).toBe(false);
+    expect("inputSchema" in readTool).toBe(false);
+    expect("versionHash" in readTool).toBe(false);
+    expect("schemaHash" in readTool).toBe(false);
+    expect(summaryRes!.body.profiles[0]?.entries).toEqual([]);
+    expect(summaryRes!.body.profiles[0]?.bindings).toEqual([]);
 
     const fullRes = await request(app).get(
       `/api/companies/${f.company.id}/tools/profiles/effective/agents/${f.agent.id}`,
@@ -492,7 +494,7 @@ describeDatabase("effective tool assignments", () => {
       const events: Array<Record<string, unknown>> = [], now = Date.now();
       const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
       installDatabaseResponseCapture(db, { toolCatalogEntries, agents }, capture);
-      let emptySummary: Awaited<ReturnType<typeof service.getEffectiveProfilesForAgent>>;
+      let emptySummary: ToolProfileEffectiveSummaryView;
       try {
         emptySummary = await service.getEffectiveProfilesForAgent(f.company.id, f.agent.id, { view: "summary" });
       } finally {
@@ -549,7 +551,7 @@ describeDatabase("effective tool assignments", () => {
       const events: Array<Record<string, unknown>> = [], now = Date.now();
       const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
       installDatabaseResponseCapture(db, { toolCatalogEntries, agents }, capture);
-      let allowedSummary: Awaited<ReturnType<typeof service.getEffectiveProfilesForAgent>>;
+      let allowedSummary: ToolProfileEffectiveSummaryView;
       try {
         allowedSummary = await service.getEffectiveProfilesForAgent(f.company.id, f.agent.id, { view: "summary" });
       } finally {
@@ -848,5 +850,4 @@ describeDatabase("effective tool assignments", () => {
       `unexpected Seq Scan on latest-run index scan: ${JSON.stringify(latestRunPlan)}`,
     ).toBe(false);
   });
-
 });

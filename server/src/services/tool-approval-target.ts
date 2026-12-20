@@ -17,11 +17,17 @@ export const VOLATILE_OAUTH_TENANT_KEYS = [
 ] as const;
 
 export const VOLATILE_GITHUB_TENANT_KEYS = [
+  "accessRevision",
   "lastAccessRefreshAt",
   "bindingSync",
   "continuityRetry",
   "lastWebhookAt",
   "webhookHealth",
+] as const;
+
+export const VOLATILE_VERCEL_CONNECT_CREDENTIAL_KEYS = [
+  "expiresAt",
+  "lastVerifiedAt",
 ] as const;
 
 function omitKeys(source: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
@@ -66,11 +72,23 @@ export function approvalGrantTenantIdentity(value: unknown, connectionOAuth: unk
   return tenant;
 }
 
+export function githubGrantAccessIdentity(value: unknown): Record<string, unknown> {
+  const identity = omitKeys(record(value) ?? {}, VOLATILE_GITHUB_TENANT_KEYS);
+  for (const [key, entry] of Object.entries(identity)) {
+    if (entry === undefined) delete identity[key];
+  }
+  return identity;
+}
+
+export function githubGrantAccessUnchanged(previous: unknown, next: unknown): boolean {
+  return canonicalToolArguments(githubGrantAccessIdentity(previous))
+    === canonicalToolArguments(githubGrantAccessIdentity(next));
+}
+
 export function externalCredentialApprovalIdentity(value: unknown) {
   const fields = record(value);
   if (fields?.provider !== "vercel_connect") return value;
-  const { expiresAt, lastVerifiedAt, ...identity } = fields;
-  return identity;
+  return omitKeys(fields, VOLATILE_VERCEL_CONNECT_CREDENTIAL_KEYS);
 }
 
 function credentials(value: unknown, durable: boolean): unknown {
@@ -109,7 +127,9 @@ export function approvalSnapshotsMatch(reviewed: unknown, live: Record<string, u
   // continuity for credentials that changed before this contract was recorded.
   const durable = saved.approvalSnapshotVersion === 2;
   if (durable && live.approvalSnapshotVersion !== 2) return false;
-  return canonicalToolArguments(comparable(saved, durable)) === canonicalToolArguments(comparable(live, durable));
+  const current = comparable(live, durable);
+  if (!Object.hasOwn(saved, "projectedSchemaHash")) delete current.projectedSchemaHash;
+  return canonicalToolArguments(comparable(saved, durable)) === canonicalToolArguments(current);
 }
 
 export function approvalTargetChangeMessage(reviewed: unknown, live: Record<string, unknown> | null): string {
@@ -121,7 +141,7 @@ export function approvalTargetChangeMessage(reviewed: unknown, live: Record<stri
     if (changed(["credentialGrantId", "credentialGrantIdentityHash", "credentialGrantRefsHash",
       "credentialSecretVersions", "headerCredentialVersions"]))
       return "The connected account, credentials, or permissions changed. A new review is required.";
-    if (changed(["catalogEntryId", "catalogVersionHash", "catalogSchemaHash", "upstreamToolName", "riskLevel"]))
+    if (changed(["catalogEntryId", "catalogVersionHash", "catalogSchemaHash", "projectedSchemaHash", "upstreamToolName", "riskLevel"]))
       return "The tool definition changed. A new review is required.";
     if (changed(["connectionId", "connectionIdentityHash", "connectionConfigHash", "connectionTransportConfigHash",
       "connectionAuthorizationConfigHash", "connectionAuthorizationTransportConfigHash"]))

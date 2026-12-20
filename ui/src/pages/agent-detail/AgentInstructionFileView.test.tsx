@@ -20,16 +20,19 @@ vi.mock("@/components/MarkdownEditor", () => ({
     onChange,
     placeholder,
     formattingToolbar,
+    contentClassName,
   }: {
     value: string;
     onChange: (value: string) => void;
     placeholder?: string;
     formattingToolbar?: boolean;
+    contentClassName?: string;
   }) => (
     <div
       data-testid="mock-rich-markdown-editor"
       data-formatting-toolbar={formattingToolbar ? "true" : "false"}
       data-placeholder={placeholder ?? ""}
+      data-content-class-name={contentClassName ?? ""}
     >
       <textarea
         aria-label="Mock rich markdown editor"
@@ -216,10 +219,18 @@ describe("AgentInstructionFileView", () => {
       await act(async () => {
         await Promise.resolve();
       });
+      const wrapper = container.querySelector('[data-testid="instructions-markdown-editor"]');
+      expect(wrapper).not.toBeNull();
+      expect(wrapper?.className).toContain("agent-instruction-markdown-editor");
+      expect(wrapper?.className).toContain("px-(--agent-identity-panel-gap)");
+      expect(wrapper?.className).toContain("pb-(--agent-identity-panel-gap)");
+
       const editor = container.querySelector('[data-testid="mock-rich-markdown-editor"]');
       expect(editor).not.toBeNull();
       expect(editor?.getAttribute("data-formatting-toolbar")).toBe("true");
       expect(editor?.getAttribute("data-placeholder")).toContain("Type / to insert a skill");
+      const contentClassName = editor?.getAttribute("data-content-class-name") ?? "";
+      expect(contentClassName).not.toMatch(/\bp[xytrbl]?-/);
     } finally {
       cleanup();
     }

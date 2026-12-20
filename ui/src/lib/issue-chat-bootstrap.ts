@@ -2,10 +2,30 @@ import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS } from "@paperclipai/shared";
 import { api } from "@/api/client";
 import { issuesApi } from "@/api/issues";
+import {
+  CHAT_BACKGROUND_WARMUP_DEFER_MS,
+  createBackgroundWarmupScheduler,
+  type BackgroundBootstrapPriority,
+  type BackgroundWarmupSource,
+} from "@/lib/background-issue-chat-bootstrap";
+import {
+  awaitEarlyAgentChatBootstrap,
+  consumeGlobalEarlyAgentChatBootstrap,
+  getAdoptedEarlyAgentChatIssueAliases,
+  getInFlightEarlyAgentChatBootstrap,
+  readAdoptedEarlyAgentChatBootstrap,
+  resetEarlyAgentChatBootstrapForTest,
+  type AdoptedAgentChatBootstrapHandle,
+  type EarlyAgentChatBootstrapPayload,
+} from "@/lib/early-agent-chat-bootstrap";
+import {
+  collectKnownBootstrapAliases,
+  refKey,
+  resolveCanonicalIssueId,
+} from "@/lib/issue-alias-cache";
 import { EARLY_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
-import { whenPageSettles } from "@/lib/when-page-settles";
 import {
   hasFreshIssueChatFirstFrame,
   ISSUE_CHAT_BOOTSTRAP_FRESH_MS,
@@ -58,9 +78,7 @@ type Owner = { account: string | null | undefined; revoked: boolean };
 type Entry = { promise: Promise<ChatBootstrapItem | undefined>; owner: Owner; startedAt: number; settledAt?: number; batched: boolean };
 const entries = new Map<string, Entry>();
 
-function refKey(ref: string) {
-  return /^[0-9a-f-]{36}$/i.test(ref) ? ref.toLowerCase() : ref.toUpperCase();
-}
+export { resolveCanonicalIssueId };
 
 /** The session's user id, `null` without a user, `undefined` before the first session read. */
 function sessionAccount(queryClient: QueryClient): string | null | undefined {
@@ -188,6 +206,7 @@ function startChunk(
  * does not need to preload the same task again every 30 seconds.
  */
 export const CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS = 5 * 60_000;
+export { CHAT_BACKGROUND_WARMUP_DEFER_MS, type BackgroundBootstrapPriority };
 /**
  * When each task was last preloaded in the background, per cache and per
  * account: another account (after a sign-out) starts with an empty cache and
@@ -196,23 +215,6 @@ export const CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS = 5 * 60_000;
 let backgroundPreloadedAt = new WeakMap<QueryClient, Map<string, number>>();
 /** Serializes background bootstrap requests per cache so two warmups never overlap. */
 let backgroundChains = new WeakMap<QueryClient, Promise<void>>();
-
-export type BackgroundBootstrapPriority = "page" | "sidebar";
-
-type BackgroundWarmupSource = {
-  companyId: string;
-  priority: BackgroundBootstrapPriority;
-  getTargets: () => readonly ChatBootstrapTarget[];
-};
-
-type BackgroundWarmupState = {
-  sources: Set<BackgroundWarmupSource>;
-  cancelSettle: (() => void) | null;
-  controllers: Set<AbortController>;
-};
-
-let backgroundWarmups = new WeakMap<QueryClient, Map<string, BackgroundWarmupState>>();
-const activeBackgroundWarmupStates = new Set<BackgroundWarmupState>();
 
 function backgroundKey(queryClient: QueryClient, ref: string) {
   return `${sessionAccount(queryClient) ?? ""}:${refKey(ref)}`;
@@ -232,10 +234,20 @@ function preloadedInBackgroundRecently(queryClient: QueryClient, refs: readonly 
   });
 }
 
-function rememberBackgroundPreload(queryClient: QueryClient, refs: readonly string[], now: number) {
+function rememberBackgroundPreload(
+  queryClient: QueryClient,
+  refs: readonly string[],
+  now: number,
+  accountOverride?: string,
+) {
   const preloads = backgroundPreloads(queryClient);
   for (const [key, at] of preloads) if (now - at >= CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS) preloads.delete(key);
-  for (const ref of refs) preloads.set(backgroundKey(queryClient, ref), now);
+  for (const ref of refs) {
+    preloads.set(backgroundKey(queryClient, ref), now);
+    if (accountOverride) {
+      preloads.set(`${accountOverride}:${refKey(ref)}`, now);
+    }
+  }
 }
 
 export function rememberIssueChatBackgroundWarm(
@@ -305,12 +317,23 @@ function filterWantedTargets(
     deduped.push(entry);
     for (const ref of refs) seen.set(refKey(ref), entry);
   }
+  const earlyActiveAliases = options.background
+    ? new Set(getAdoptedEarlyAgentChatIssueAliases().map(refKey))
+    : null;
   return deduped.filter(({ refs }) => {
+    if (earlyActiveAliases && earlyActiveAliases.size > 0 && refs.some((ref) => earlyActiveAliases.has(refKey(ref)))) return false;
     if (refs.some((ref) => currentEntry(queryClient, ref, now))) return false;
     if (hasFreshIssueChatFirstFrame(queryClient, refs, now)) return false;
     if (options.background && preloadedInBackgroundRecently(queryClient, refs, now)) return false;
     return true;
   });
+}
+
+export function hasBackgroundChatBootstrapWork(
+  queryClient: QueryClient,
+  targets: readonly ChatBootstrapTarget[],
+): boolean {
+  return filterWantedTargets(queryClient, targets, { background: true }).length > 0;
 }
 
 async function executeWantedChunks(
@@ -349,7 +372,7 @@ async function executeWantedChunks(
 
 function collectCoordinatedBackgroundTargets(
   queryClient: QueryClient,
-  sources: Iterable<BackgroundWarmupSource>,
+  sources: Iterable<BackgroundWarmupSource<ChatBootstrapTarget>>,
 ): Wanted[] {
   const pageRaw: ChatBootstrapTarget[] = [];
   const sidebarRaw: ChatBootstrapTarget[] = [];
@@ -406,6 +429,17 @@ function runSerializedBackgroundBootstrap(
   });
 }
 
+const backgroundWarmupScheduler = createBackgroundWarmupScheduler<ChatBootstrapTarget>({
+  earlyWaitDeadlineMs: CHAT_BOOTSTRAP_SHARE_DEADLINE_MS,
+  runForSources: (queryClient, companyId, sources, signal) =>
+    runSerializedBackgroundBootstrap(
+      queryClient,
+      companyId,
+      () => (sources.size === 0 ? [] : collectCoordinatedBackgroundTargets(queryClient, sources)),
+      signal,
+    ),
+});
+
 /**
  * Coordinate background chat-bootstrap warmups across mounted sources (such as
  * a page task list and the sidebar's Recents) for the same company. Sources
@@ -415,45 +449,9 @@ function runSerializedBackgroundBootstrap(
  */
 export function scheduleBackgroundIssueChatBootstrap(
   queryClient: QueryClient,
-  source: BackgroundWarmupSource,
+  source: BackgroundWarmupSource<ChatBootstrapTarget>,
 ): () => void {
-  let byCompany = backgroundWarmups.get(queryClient);
-  if (!byCompany) backgroundWarmups.set(queryClient, byCompany = new Map());
-  let state = byCompany.get(source.companyId);
-  if (!state) {
-    state = { sources: new Set(), cancelSettle: null, controllers: new Set() };
-    byCompany.set(source.companyId, state);
-    activeBackgroundWarmupStates.add(state);
-  }
-  state.sources.add(source);
-  if (!state.cancelSettle) {
-    const companyId = source.companyId;
-    const currentState = state;
-    currentState.cancelSettle = whenPageSettles(queryClient, () => {
-      currentState.cancelSettle = null;
-      if (currentState.sources.size === 0) return;
-      const controller = new AbortController();
-      currentState.controllers.add(controller);
-      void runSerializedBackgroundBootstrap(
-        queryClient,
-        companyId,
-        () => (currentState.sources.size === 0 ? [] : collectCoordinatedBackgroundTargets(queryClient, currentState.sources)),
-        controller.signal,
-      ).finally(() => {
-        currentState.controllers.delete(controller);
-      });
-    });
-  }
-  return () => {
-    state!.sources.delete(source);
-    if (state!.sources.size > 0) return;
-    state!.cancelSettle?.();
-    state!.cancelSettle = null;
-    for (const controller of state!.controllers) controller.abort();
-    state!.controllers.clear();
-    activeBackgroundWarmupStates.delete(state!);
-    byCompany?.delete(source.companyId);
-  };
+  return backgroundWarmupScheduler.schedule(queryClient, source);
 }
 
 /**
@@ -490,6 +488,94 @@ export async function loadIssueChatBootstraps(
 /** Set by the inline script; `startedAt` is the request's `Date.now()`. */
 type EarlyChatBootstrap = { ref: string; startedAt?: number; promise: Promise<ChatBootstrapItem | null> };
 
+export {
+  awaitEarlyAgentChatBootstrap,
+  type AdoptedAgentChatBootstrapHandle,
+  type EarlyAgentChatBootstrapPayload,
+};
+
+function seedAndTrackEarlyIssueBootstrap(
+  queryClient: QueryClient,
+  companyId: string,
+  item: ChatBootstrapItem,
+  startedAt: number,
+  userId?: string,
+): boolean {
+  const currentAccount = sessionAccount(queryClient);
+  if (userId && currentAccount !== undefined && currentAccount !== userId) return false;
+  const owner = newOwner(queryClient);
+  if (!ownerMatches(owner, currentAccount)) return false;
+  if (!seedIssueChatBootstrap(queryClient, item, { companyId, requestedAt: startedAt })) return false;
+  const aliases = [item.ref, item.issue.id, item.issue.identifier].filter((r): r is string => !!r);
+  rememberBackgroundPreload(queryClient, aliases, Date.now(), userId);
+  track(queryClient, aliases, owner, startedAt, Promise.resolve(item));
+  return true;
+}
+
+export function getAdoptedEarlyAgentChatBootstrap(
+  queryClient: QueryClient,
+  companyPrefix: string | null | undefined,
+  agentRef: string | null | undefined,
+): AdoptedAgentChatBootstrapHandle | null {
+  return readAdoptedEarlyAgentChatBootstrap(
+    queryClient,
+    companyPrefix,
+    agentRef,
+    seedAndTrackEarlyIssueBootstrap,
+  );
+}
+
+/**
+ * Register known conversation aliases against an in-flight early agent-chat
+ * bootstrap so `TaskDetailSurface` readers (`readFromIssueChatBootstrap`)
+ * share that pending request instead of firing overlapping per-endpoint
+ * reads while it is in flight. Returns `true` when an in-flight early
+ * bootstrap is active.
+ */
+export function registerEarlyAgentChatBootstrapAliases(
+  queryClient: QueryClient,
+  aliases: readonly (string | null | undefined)[],
+  target: {
+    companyPrefix?: string | null;
+    agentRefs: readonly (string | null | undefined)[];
+  },
+): boolean {
+  const early = getInFlightEarlyAgentChatBootstrap();
+  if (!early) return false;
+  if (target.companyPrefix && early.prefix !== target.companyPrefix.toUpperCase()) return false;
+  const candidateAgentRefs = target.agentRefs.filter((ref): ref is string => Boolean(ref));
+  if (
+    candidateAgentRefs.length === 0 ||
+    !candidateAgentRefs.some((ref) => refKey(ref) === refKey(early.agentRef))
+  ) {
+    return false;
+  }
+  const validAliases = [...new Set(aliases.filter((alias): alias is string => Boolean(alias)))];
+  if (validAliases.length === 0) return true;
+  const missing = validAliases.filter((alias) => !currentEntry(queryClient, alias));
+  if (missing.length === 0) return true;
+  const existing = validAliases.map((alias) => currentEntry(queryClient, alias)).find(Boolean);
+  if (existing) {
+    for (const alias of missing) entries.set(refKey(alias), existing);
+    return true;
+  }
+  const aliasKeys = new Set(validAliases.map(refKey));
+  const owner = newOwner(queryClient);
+  track(
+    queryClient,
+    validAliases,
+    owner,
+    early.startedAt,
+    early.promise.then((payload) => {
+      const item = payload?.bootstrap;
+      if (!item?.issue) return undefined;
+      const itemRefs = [item.ref, item.issue.id, item.issue.identifier].filter((r): r is string => Boolean(r));
+      return itemRefs.some((r) => aliasKeys.has(refKey(r))) ? item : undefined;
+    }, () => undefined),
+  );
+  return true;
+}
+
 /**
  * Adopt the fetch the page's inline script started on a hard load of this task
  * (see `vite-issue-detail-preload`), so the first answer needs no new request.
@@ -525,6 +611,7 @@ function adoptEarlyChatBootstrap(queryClient: QueryClient, companyId: string | n
  */
 export function adoptHardLoadChatBootstrap(queryClient: QueryClient) {
   if (typeof window === "undefined") return;
+  consumeGlobalEarlyAgentChatBootstrap(queryClient, seedAndTrackEarlyIssueBootstrap);
   const early = (window as unknown as Record<string, EarlyChatBootstrap | undefined>)[EARLY_CHAT_BOOTSTRAP_GLOBAL];
   if (!early?.ref || currentEntry(queryClient, early.ref)) return;
   const restored = queryClient.getQueryData<{ id?: unknown; identifier?: unknown; companyId?: unknown }>([...queryKeys.issues.detail(early.ref), "core"]);
@@ -550,23 +637,6 @@ function startSingle(queryClient: QueryClient, ref: string, refs: readonly strin
     rememberBackgroundPreload(queryClient, [ref, item.issue.id, item.issue.identifier].filter((r): r is string => !!r), Date.now());
     return item;
   }, () => undefined));
-}
-
-function collectKnownBootstrapAliases(
-  queryClient: QueryClient,
-  ref: string,
-  aliases: readonly (string | null | undefined)[],
-): string[] {
-  const known = new Set<string>([ref]);
-  for (const alias of aliases) {
-    if (typeof alias === "string" && alias.trim()) known.add(alias.trim());
-  }
-  for (const key of [queryKeys.issues.detail(ref), [...queryKeys.issues.detail(ref), "core"]]) {
-    const cached = queryClient.getQueryData<{ id?: unknown; identifier?: unknown }>(key);
-    if (typeof cached?.id === "string" && cached.id) known.add(cached.id);
-    if (typeof cached?.identifier === "string" && cached.identifier) known.add(cached.identifier);
-  }
-  return [...known];
 }
 
 /**
@@ -621,6 +691,222 @@ export function startIssueChatBootstrap(
   return settled();
 }
 
+type InFlightFallback<T = unknown> = {
+  promise: Promise<T>;
+  controller: AbortController;
+  subscribers: number;
+  keys: string[];
+};
+
+let inFlightFallbacks = new WeakMap<QueryClient, Map<string, InFlightFallback>>();
+
+function createAbortError(reason?: unknown): Error {
+  if (reason instanceof Error) return reason;
+  if (typeof DOMException !== "undefined") {
+    return new DOMException("The operation was aborted.", "AbortError");
+  }
+  const error = new Error("The operation was aborted.");
+  error.name = "AbortError";
+  return error;
+}
+
+function isAbortError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "name" in error && (error as { name?: unknown }).name === "AbortError";
+}
+
+function shouldCoalesceFallbackKey(key: QueryKey): boolean {
+  return key.length >= 3 && key[0] === "issues" && (key[1] === "live-runs" || key[1] === "active-run");
+}
+
+function fallbackSliceKey(key: QueryKey, aliasKeys: ReadonlySet<string>): string {
+  const normalized = key.map((part) => (typeof part === "string" && aliasKeys.has(refKey(part)) ? "__ref__" : part));
+  return JSON.stringify(normalized);
+}
+
+function getFallbackMap(queryClient: QueryClient): Map<string, InFlightFallback> {
+  let map = inFlightFallbacks.get(queryClient);
+  if (!map) {
+    map = new Map();
+    inFlightFallbacks.set(queryClient, map);
+  }
+  return map;
+}
+
+function invokeFallbackRead<T>(
+  queryClient: QueryClient,
+  key: QueryKey,
+  ref: string,
+  read: (options?: { signal?: AbortSignal }) => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal.reason));
+  }
+  if (!shouldCoalesceFallbackKey(key)) {
+    return signal ? read({ signal }) : read();
+  }
+  return coalesceFallbackRead(queryClient, key, ref, read, signal, false);
+}
+
+function coalesceFallbackRead<T>(
+  queryClient: QueryClient,
+  key: QueryKey,
+  ref: string,
+  read: (options?: { signal?: AbortSignal }) => Promise<T>,
+  signal: AbortSignal | undefined,
+  retriedAfterPeerAbort: boolean,
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal.reason));
+  }
+  const knownRefs = collectKnownBootstrapAliases(queryClient, ref, []);
+  const aliasKeys = new Set(knownRefs.map(refKey));
+  const slice = fallbackSliceKey(key, aliasKeys);
+  const account = sessionAccount(queryClient) ?? "";
+  const lookupKeys = [...aliasKeys].map((aliasKey) => `${account}:${slice}:${aliasKey}`);
+  const map = getFallbackMap(queryClient);
+
+  let inFlight: InFlightFallback<T> | undefined;
+  for (const lookupKey of lookupKeys) {
+    const existing = map.get(lookupKey) as InFlightFallback<T> | undefined;
+    if (existing) {
+      inFlight = existing;
+      break;
+    }
+  }
+
+  const cleanupEntry = (target: InFlightFallback<T>) => {
+    for (const lookupKey of target.keys) {
+      if (map.get(lookupKey) === target) map.delete(lookupKey);
+    }
+  };
+
+  const startedByCaller = !inFlight;
+  if (!inFlight) {
+    const controller = new AbortController();
+    const created: InFlightFallback<T> = {
+      promise: Promise.resolve() as Promise<T>,
+      controller,
+      subscribers: 0,
+      keys: [...lookupKeys],
+    };
+    let rawPromise: Promise<T>;
+    try {
+      rawPromise = read({ signal: controller.signal });
+    } catch (error) {
+      rawPromise = Promise.reject(error);
+    }
+    const promise = rawPromise.finally(() => cleanupEntry(created));
+    // Prevent unhandled rejection when all subscribers abort before the underlying promise settles.
+    void promise.catch(() => undefined);
+    created.promise = promise;
+    for (const lookupKey of lookupKeys) map.set(lookupKey, created);
+    inFlight = created;
+  } else {
+    for (const lookupKey of lookupKeys) {
+      if (!map.has(lookupKey)) {
+        map.set(lookupKey, inFlight);
+        inFlight.keys.push(lookupKey);
+      }
+    }
+  }
+
+  inFlight.subscribers += 1;
+  const activeEntry = inFlight;
+
+  const recoverIfPeerAborted = (error: unknown): Promise<T> => {
+    // If a joined peer's own closure signal aborted the shared fetch while this
+    // subscriber is still active, retry once with this subscriber's own read.
+    if (!startedByCaller && !retriedAfterPeerAbort && !signal?.aborted && isAbortError(error)) {
+      cleanupEntry(activeEntry);
+      return coalesceFallbackRead(queryClient, key, ref, read, signal, true);
+    }
+    return Promise.reject(error);
+  };
+
+  if (!signal) {
+    return activeEntry.promise.catch(recoverIfPeerAborted);
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      activeEntry.subscribers = Math.max(0, activeEntry.subscribers - 1);
+      if (activeEntry.subscribers === 0) {
+        cleanupEntry(activeEntry);
+        activeEntry.controller.abort(signal.reason);
+      }
+      reject(createAbortError(signal.reason));
+    };
+
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    activeEntry.promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        recoverIfPeerAborted(error).then(resolve, reject);
+      },
+    );
+  });
+}
+
+function awaitBootstrapEntry(
+  promise: Promise<ChatBootstrapItem | undefined>,
+  signal?: AbortSignal,
+): Promise<ChatBootstrapItem | undefined | "stalled"> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal.reason));
+  }
+  return new Promise<ChatBootstrapItem | undefined | "stalled">((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(createAbortError(signal?.reason));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve("stalled");
+    }, CHAT_BOOTSTRAP_SHARE_DEADLINE_MS);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}
+
 /**
  * For a task page's first read of `key`: when this account's bootstrap for
  * the task is loading or just arrived, use its part of the answer instead of
@@ -629,32 +915,45 @@ export function startIssueChatBootstrap(
  * it always asks the server. Data restored from the saved read cache has not
  * been read yet: its first revalidation shares the bootstrap like an empty key.
  * Falls back to the normal read when there is no bootstrap, or it lacks the task.
+ * Concurrent fallback reads for `live-runs` and `active-run` (across identifier
+ * and UUID aliases) coalesce onto a single in-flight request with shared abort
+ * reference counting; receipt-sensitive slices (such as `comment-inputs` and
+ * `work-products`) always bypass coalescing.
  */
 export async function readFromIssueChatBootstrap<T>(
   queryClient: QueryClient,
   key: QueryKey,
   ref: string,
   pick: (item: ChatBootstrapItem) => T | undefined,
-  read: () => Promise<T>,
+  read: (options?: { signal?: AbortSignal }) => Promise<T>,
+  options?: { signal?: AbortSignal },
 ): Promise<T> {
-  if (queryClient.getQueryData(key) !== undefined && !isRestoredSavedRead(queryClient, key)) return read();
-  const entry = currentEntry(queryClient, ref);
+  if (options?.signal?.aborted) {
+    throw createAbortError(options.signal.reason);
+  }
+  if (queryClient.getQueryData(key) !== undefined && !isRestoredSavedRead(queryClient, key)) {
+    return invokeFallbackRead(queryClient, key, ref, read, options?.signal);
+  }
+  let entry = currentEntry(queryClient, ref);
+  if (!entry) {
+    for (const candidate of collectKnownBootstrapAliases(queryClient, ref, [])) {
+      entry = currentEntry(queryClient, candidate);
+      if (entry) break;
+    }
+  }
   // Only share an answer that is still loading or a moment old.
   if (entry && (entry.settledAt === undefined || Date.now() - entry.settledAt < SHARE_WINDOW_MS)) {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const stalled = new Promise<"stalled">((resolve) => { timer = setTimeout(() => resolve("stalled"), CHAT_BOOTSTRAP_SHARE_DEADLINE_MS); });
-    const answer = await Promise.race([entry.promise, stalled]);
-    clearTimeout(timer);
+    const answer = await awaitBootstrapEntry(entry.promise, options?.signal);
     if (answer === "stalled") {
       // Later reads (and Retry) go to the server instead of the stuck request.
       forget(entry);
-      return read();
+      return invokeFallbackRead(queryClient, key, ref, read, options?.signal);
     }
     const item = answer;
     const value = item ? pick(item) : undefined;
     if (value !== undefined) return value;
   }
-  return read();
+  return invokeFallbackRead(queryClient, key, ref, read, options?.signal);
 }
 
 /** Whether two sorted id lists are the same set. */
@@ -665,17 +964,11 @@ export function sameIds(a: readonly string[], b: readonly string[]) {
 /** Test seam. */
 export function resetIssueChatBootstrapsForTest() {
   entries.clear();
+  resetEarlyAgentChatBootstrapForTest();
+  inFlightFallbacks = new WeakMap();
   backgroundPreloadedAt = new WeakMap();
   backgroundChains = new WeakMap();
-  for (const state of activeBackgroundWarmupStates) {
-    state.cancelSettle?.();
-    state.cancelSettle = null;
-    for (const controller of state.controllers) controller.abort();
-    state.controllers.clear();
-    state.sources.clear();
-  }
-  activeBackgroundWarmupStates.clear();
-  backgroundWarmups = new WeakMap();
+  backgroundWarmupScheduler.reset();
   pendingOwners.clear();
   stopWatchingSession?.();
   stopWatchingSession = null;

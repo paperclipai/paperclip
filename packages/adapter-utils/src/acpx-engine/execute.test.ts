@@ -3086,6 +3086,32 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(note).toBeTruthy();
   });
 
+  it.each([
+    [".claude/settings.local.json", "settings.local.json", "outside"], [".claude", "", "outside"],
+    [".claude/settings.local.json", "settings.local.json", "inside"], [".claude", "", "inside"], [".claude", "", "at the top of"],
+  ])("handles Claude settings when %s is a link (target %s, %s the workspace)", async (link, target, place) => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    const folder = place === "outside" ? path.join(root, "outside") : place === "inside" ? path.join(cwd, "shared") : cwd;
+    const contents = JSON.stringify({ theme: "MADE-UP", permissions: { defaultMode: "dontAsk" } });
+    await fs.mkdir(folder, { recursive: true });
+    await fs.writeFile(path.join(folder, "settings.local.json"), contents);
+    await fs.mkdir(path.dirname(path.join(cwd, link)), { recursive: true });
+    await fs.symlink(path.join(folder, target), path.join(cwd, link));
+
+    const { result, logs } = await runExecutor({ agent: "claude", stateDir: path.join(root, "state"), cwd }, { context: { paperclipWorkspace: { cwd } } });
+
+    expect(result.exitCode).toBe(0);
+    if (place === "outside") {
+      expect(await fs.readdir(folder)).toEqual(["settings.local.json"]);
+      expect(await fs.readFile(path.join(folder, "settings.local.json"), "utf8")).toBe(contents);
+    }
+    if (place === "outside" && link === ".claude") return expect(logs.map(({ text }) => text).join("")).toContain(".claude is a link that points outside the workspace");
+    const settings = JSON.parse(await fs.readFile(path.join(cwd, ".claude/settings.local.json"), "utf8"));
+    expect(settings.permissions.defaultMode).toBe("default");
+    expect(settings.theme).toBe(place === "outside" ? undefined : "MADE-UP");
+  });
+
   it("merges Paperclip allowlist into an existing .claude/settings.local.json without losing user entries", async () => {
     const root = await makeTempRoot();
     const stateDir = path.join(root, "state");
@@ -9641,5 +9667,648 @@ describe("classifyAcpxTurnFailureErrorFamily", () => {
       classifyAcpxTurnFailureErrorFamily({ message: "tool call raised a TypeError" }),
     ).toBeNull();
     expect(classifyAcpxTurnFailureErrorFamily({ message: "" })).toBeNull();
+  });
+
+  it("classifies Connection dropped without an explicit errno as transient_upstream", () => {
+    expect(
+      classifyAcpxTurnFailureErrorFamily({ message: "API Error: Connection dropped" }),
+    ).toBe("transient_upstream");
+  });
+});
+
+describe("ACPX issue #26122 regressions", () => {
+  it("prepares a fresh persistent session when sessionParams are cleared so acpx does not silently reuse a stale record", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const callOrder: string[] = [];
+    const staleHandle = {
+      sessionKey: "stale-key",
+      backend: "acpx",
+      runtimeSessionName: "stale-name",
+      backendSessionId: "old-session-id",
+    };
+    const execute = createAcpxEngineExecutor({
+      createRuntime: () => ({
+        ...buildRuntime(),
+        findSession: async () => {
+          callOrder.push("findSession");
+          return staleHandle;
+        },
+        prepareFreshSession: async ({ handle }: { handle: unknown }) => {
+          expect(handle).toBe(staleHandle);
+          callOrder.push("prepareFreshSession");
+        },
+        ensureSession: async (input: { sessionKey: string }) => {
+          callOrder.push("ensureSession");
+          return {
+            sessionKey: input.sessionKey,
+            backend: "acpx",
+            runtimeSessionName: input.sessionKey,
+            backendSessionId: "fresh-session-id",
+          };
+        },
+      }) as never,
+    });
+
+    const result = await execute({
+      runId: "fresh-after-reset",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: { sessionParams: null },
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    } as never);
+
+    expect(result.exitCode).toBe(0);
+    expect(callOrder).toEqual(["findSession", "prepareFreshSession", "ensureSession"]);
+  });
+
+  it("prepares a fresh persistent session before retrying when resume fails", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const callOrder: string[] = [];
+    const staleHandle = {
+      sessionKey: "stale-key",
+      backend: "acpx",
+      runtimeSessionName: "stale-name",
+      backendSessionId: "broken-session-id",
+    };
+    let failNextResume = false;
+    const execute = createAcpxEngineExecutor({
+      createRuntime: () => ({
+        ...buildRuntime(),
+        findSession: async () => {
+          callOrder.push("findSession");
+          return staleHandle;
+        },
+        prepareFreshSession: async () => {
+          callOrder.push("prepareFreshSession");
+        },
+        ensureSession: async (input: { sessionKey: string; resumeSessionId?: string }) => {
+          callOrder.push(`ensureSession:${input.resumeSessionId ?? "fresh"}`);
+          if (failNextResume) {
+            failNextResume = false;
+            throw new Error("Session not found: broken-session-id");
+          }
+          return {
+            sessionKey: input.sessionKey,
+            backend: "acpx",
+            runtimeSessionName: input.sessionKey,
+            backendSessionId: "fresh-after-retry",
+          };
+        },
+      }) as never,
+    });
+
+    const first = await execute({
+      runId: "seed-for-resume-retry",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    } as never);
+    callOrder.length = 0;
+    failNextResume = true;
+
+    const second = await execute({
+      runId: "resume-retry",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: { sessionParams: first.sessionParams },
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    } as never);
+
+    expect(second.exitCode).toBe(0);
+    expect(second.clearSession).toBe(true);
+    expect(callOrder).toEqual([
+      `ensureSession:${first.sessionId}`,
+      "findSession",
+      "prepareFreshSession",
+      "ensureSession:fresh",
+    ]);
+  });
+
+  it("acknowledges a graceful Stop when the local provider process exits shortly after runtime.close()", async () => {
+    const { spawn } = await import("node:child_process");
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const abort = new AbortController();
+    let child: ReturnType<typeof spawn> | null = null;
+    const killChild = () => {
+      try { child?.kill("SIGKILL"); } catch { /* already exited */ }
+    };
+
+    const execute = createAcpxEngineExecutor({
+      createRuntime: (options: { onAgentSpawn?: (meta: { pid: number; startedAt: string }) => Promise<void> }) => ({
+        ...buildRuntime(),
+        ensureSession: async (input: { sessionKey: string }) => {
+          const spawned = spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], { stdio: "ignore" });
+          child = spawned;
+          await new Promise<void>((resolve, reject) => {
+            spawned.once("spawn", resolve);
+            spawned.once("error", reject);
+          });
+          await options.onAgentSpawn?.({ pid: spawned.pid!, startedAt: new Date().toISOString() });
+          return {
+            sessionKey: input.sessionKey,
+            backend: "acpx",
+            runtimeSessionName: input.sessionKey,
+            backendSessionId: "graceful-stop-session",
+          };
+        },
+        startTurn: () => ({
+          events: (async function* () {
+            abort.abort(new Error("Operator Stop"));
+          })(),
+          cancel: async () => {},
+          result: Promise.resolve({ status: "cancelled", stopReason: "cancelled" }),
+        }),
+        close: async () => {
+          // Simulate a child process that finishes exiting ~80ms after runtime.close() resolves.
+          setTimeout(killChild, 80);
+        },
+      }) as never,
+    });
+
+    try {
+      const result = await execute({
+        runId: "graceful-delayed-exit",
+        agent: { id: "agent-1", companyId: "company-1" },
+        runtime: {},
+        config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), cwd, graceSec: 5 },
+        context: {},
+        signal: abort.signal,
+        onMeta: async () => {},
+        onLog: async () => {},
+      } as never);
+
+      expect(result.resultJson?.executionCancellation).toMatchObject({
+        state: "acknowledged",
+        forced: false,
+      });
+    } finally {
+      killChild();
+    }
+  });
+
+  it("surfaces compaction and API error lines from output when typed AIR sessionFailure only has a generic fallback title", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const execute = createAcpxEngineExecutor({
+      createRuntime: () => ({
+        ...buildRuntime(),
+        startTurn: () => ({
+          events: (async function* () {
+            yield { type: "text_delta", text: "Compacting...", tag: "agent_message_chunk" };
+            yield { type: "text_delta", text: "\n\nCompacting failed: aborted", tag: "agent_message_chunk" };
+            yield {
+              type: "text_delta",
+              text: "\nAPI Error: Connection dropped (ECONNRESET). A VPN, firewall, or security software can cause this.",
+              tag: "agent_message_chunk",
+            };
+          })(),
+          cancel: async () => {},
+          result: Promise.resolve({
+            status: "completed",
+            stopReason: "end_turn",
+            _meta: {
+              jetbrains: {
+                air: {
+                  version: 1,
+                  sessionFailure: {
+                    severity: "error",
+                    category: "service",
+                    title: "The model provider reported an error.",
+                  },
+                },
+              },
+            },
+          }),
+        }),
+      }) as never,
+    });
+
+    const result = await execute({
+      runId: "generic-service-failure",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    } as never);
+
+    expect(result.errorCode).toBe("acpx_turn_failed");
+    expect(result.errorFamily).toBe("transient_upstream");
+    expect(result.errorMessage).toContain("API Error: Connection dropped (ECONNRESET)");
+    expect(result.errorMessage).toContain("Compacting failed: aborted");
+    expect(result.resultJson?.terminalSessionFailure).toMatchObject({
+      category: "service",
+      details: expect.stringContaining("API Error: Connection dropped (ECONNRESET)"),
+    });
+  });
+
+  it("bounds stalled findSession and prepareFreshSession calls under the handshake timeout and ignores late completions", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const staleHandle = {
+      sessionKey: "stale-key",
+      backend: "acpx",
+      runtimeSessionName: "stale-name",
+      backendSessionId: "stale-session-id",
+    };
+
+    try {
+      vi.useFakeTimers();
+
+      // Case 1: findSession stalls past ACPX_HANDSHAKE_TIMEOUT_MS
+      {
+        let resolveFind!: (handle: typeof staleHandle | undefined) => void;
+        let findStarted!: () => void;
+        const findStartedPromise = new Promise<void>((resolve) => { findStarted = resolve; });
+        const prepareSpy = vi.fn(async () => {});
+        const ensureSpy = vi.fn(async () => staleHandle);
+        const execute = createAcpxEngineExecutor({
+          createRuntime: () => ({
+            ...buildRuntime(),
+            findSession: () => {
+              findStarted();
+              return new Promise<typeof staleHandle | undefined>((resolve) => {
+                resolveFind = resolve;
+              });
+            },
+            prepareFreshSession: prepareSpy,
+            ensureSession: ensureSpy,
+          }) as never,
+        });
+
+        const resultPromise = execute({
+          runId: "stalled-find-session",
+          agent: { id: "agent-1", companyId: "company-1" },
+          runtime: { sessionParams: null },
+          config: { agent: "custom", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+          context: {},
+          onMeta: async () => {},
+          onLog: async () => {},
+        } as never);
+
+        await findStartedPromise;
+        await vi.advanceTimersByTimeAsync(ACPX_HANDSHAKE_TIMEOUT_MS + 1);
+        const result = await resultPromise;
+        expect(result.errorCode).toBe("acpx_handshake_timeout");
+
+        // Late resolution must not invoke prepareFreshSession or ensureSession.
+        resolveFind(staleHandle);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(prepareSpy).not.toHaveBeenCalled();
+        expect(ensureSpy).not.toHaveBeenCalled();
+      }
+
+      // Case 2: prepareFreshSession stalls past ACPX_HANDSHAKE_TIMEOUT_MS
+      {
+        let resolvePrepare!: () => void;
+        let prepareStarted!: () => void;
+        const prepareStartedPromise = new Promise<void>((resolve) => { prepareStarted = resolve; });
+        const ensureSpy = vi.fn(async () => staleHandle);
+        const execute = createAcpxEngineExecutor({
+          createRuntime: () => ({
+            ...buildRuntime(),
+            findSession: async () => staleHandle,
+            prepareFreshSession: () => {
+              prepareStarted();
+              return new Promise<void>((resolve) => {
+                resolvePrepare = resolve;
+              });
+            },
+            ensureSession: ensureSpy,
+          }) as never,
+        });
+
+        const resultPromise = execute({
+          runId: "stalled-prepare-fresh-session",
+          agent: { id: "agent-1", companyId: "company-1" },
+          runtime: { sessionParams: null },
+          config: { agent: "custom", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+          context: {},
+          onMeta: async () => {},
+          onLog: async () => {},
+        } as never);
+
+        await prepareStartedPromise;
+        await vi.advanceTimersByTimeAsync(ACPX_HANDSHAKE_TIMEOUT_MS + 1);
+        const result = await resultPromise;
+        expect(result.errorCode).toBe("acpx_handshake_timeout");
+
+        // Late resolution must not invoke ensureSession.
+        resolvePrepare();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(ensureSpy).not.toHaveBeenCalled();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  const testCompactionLoopGuard = () => {
+    let compactions = 0;
+    return {
+      observeEvent(event: { type: string; text?: string; stream?: string; messageId?: string | null }) {
+        if (event.type === "tool_call") { compactions = 0; return null; }
+        if (event.type !== "text_delta" || event.stream === "thought") return null;
+        const text = (event.text ?? "").trim();
+        if (!event.messageId && text === "Compacting...") {
+          compactions += 1;
+          return compactions >= 2 ? { code: "context_window_exhausted", message: "Context window full." } : null;
+        }
+        if (!event.messageId && text.startsWith("Compacting failed")) {
+          if (/aborted|529|overloaded/i.test(text)) {
+            compactions = Math.max(0, compactions - 1);
+            return null;
+          }
+          return { code: "context_window_exhausted", message: "Context window full." };
+        }
+        if (text && (event.messageId || text !== "Compacting completed.")) compactions = 0;
+        return null;
+      },
+      isExhaustedFailureMessage: (message: string | null | undefined) =>
+        typeof message === "string" && /prompt is too long/i.test(message),
+    };
+  };
+
+  it("breaks a Claude ACP compaction thrashing loop mid-turn and clears the persistent session", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const cancelSpy = vi.fn(async () => {});
+    const closeSpy = vi.fn(async () => {});
+    const execute = createAcpxEngineExecutor({
+      createCompactionLoopGuard: testCompactionLoopGuard,
+      createRuntime: () => ({
+        ...buildRuntime(),
+        close: closeSpy,
+        startTurn: () => ({
+          events: (async function* () {
+            yield { type: "text_delta", text: "Compacting...", tag: "agent_message_chunk" };
+            yield { type: "text_delta", text: "\n\nCompacting completed.", tag: "agent_message_chunk" };
+            yield { type: "text_delta", text: "Compacting...", tag: "agent_message_chunk" };
+          })(),
+          cancel: cancelSpy,
+          closeStream: async () => {},
+          result: Promise.resolve({ status: "cancelled", stopReason: "cancelled" }),
+        }),
+      }) as never,
+    });
+
+    const result = await execute({
+      runId: "claude-compaction-loop",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: { agent: "claude", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    } as never);
+
+    expect(cancelSpy).toHaveBeenCalled();
+    expect(result.errorCode).toBe("context_window_exhausted");
+    expect(result.clearSession).toBe(true);
+    expect(closeSpy).toHaveBeenCalledWith(expect.objectContaining({ discardPersistentState: true }));
+  });
+
+  it("clears the persistent session and classifies context_window_exhausted on Prompt is too long", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const closeSpy = vi.fn(async () => {});
+    const execute = createAcpxEngineExecutor({
+      createCompactionLoopGuard: testCompactionLoopGuard,
+      createRuntime: () => ({
+        ...buildRuntime(),
+        close: closeSpy,
+        startTurn: () => ({
+          events: (async function* () {})(),
+          cancel: async () => {},
+          result: Promise.resolve({
+            status: "completed",
+            stopReason: "end_turn",
+            _meta: {
+              jetbrains: {
+                air: {
+                  version: 1,
+                  sessionFailure: {
+                    severity: "error",
+                    category: "request",
+                    title: "Prompt is too long",
+                  },
+                },
+              },
+            },
+          }),
+        }),
+      }) as never,
+    });
+
+    const result = await execute({
+      runId: "claude-prompt-too-long",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: { agent: "claude", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    } as never);
+
+    expect(result.errorCode).toBe("context_window_exhausted");
+    expect(result.clearSession).toBe(true);
+    expect(closeSpy).toHaveBeenCalledWith(expect.objectContaining({ discardPersistentState: true }));
+  });
+
+  it("resets the Claude ACP compaction count after a transient compaction abort so a retried compaction succeeds", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const cancelSpy = vi.fn(async () => {});
+    const execute = createAcpxEngineExecutor({
+      createCompactionLoopGuard: testCompactionLoopGuard,
+      createRuntime: () => ({
+        ...buildRuntime(),
+        startTurn: () => ({
+          events: (async function* () {
+            yield { type: "text_delta", text: "Compacting...", tag: "agent_message_chunk" };
+            yield { type: "text_delta", text: "\n\nCompacting failed: aborted", tag: "agent_message_chunk" };
+            yield { type: "text_delta", text: "Compacting...", tag: "agent_message_chunk" };
+            yield { type: "text_delta", text: "\n\nCompacting completed.", tag: "agent_message_chunk" };
+            yield { type: "text_delta", text: "Completed after retry.", messageId: "m1", tag: "agent_message_chunk" };
+          })(),
+          cancel: cancelSpy,
+          result: Promise.resolve({ status: "completed", stopReason: "end_turn" }),
+        }),
+      }) as never,
+    });
+
+    const result = await execute({
+      runId: "claude-transient-compact-abort",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: { agent: "claude", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    } as never);
+
+    expect(cancelSpy).not.toHaveBeenCalled();
+    expect(result.exitCode).toBe(0);
+    expect(result.errorCode).toBeNull();
+  });
+
+  it("retries once in a fresh session when a resumed Claude ACP session exhausts context before tool work", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    let turnCount = 0;
+    const execute = createAcpxEngineExecutor({
+      createCompactionLoopGuard: testCompactionLoopGuard,
+      createRuntime: () => ({
+        ...buildRuntime(),
+        ensureSession: vi.fn(async (input: { sessionKey: string; resumeSessionId?: string }) => ({
+          sessionKey: input.sessionKey,
+          backendSessionId: input.resumeSessionId ?? (turnCount === 0 ? "old-session-1" : "fresh-session-2"),
+          agentSessionId: input.resumeSessionId ?? (turnCount === 0 ? "old-session-1" : "fresh-session-2"),
+          runtimeSessionName: input.sessionKey,
+        })),
+        startTurn: () => {
+          turnCount += 1;
+          if (turnCount === 1) {
+            return {
+              events: (async function* () {
+                yield { type: "text_delta", text: "Initial turn done.", messageId: "m1", tag: "agent_message_chunk" };
+              })(),
+              cancel: async () => {},
+              result: Promise.resolve({ status: "completed", stopReason: "end_turn" }),
+            };
+          }
+          if (turnCount === 2) {
+            return {
+              events: (async function* () {
+                yield { type: "text_delta", text: "Compacting...", tag: "agent_message_chunk" };
+                yield { type: "text_delta", text: "\n\nCompacting completed.", tag: "agent_message_chunk" };
+                yield { type: "text_delta", text: "Compacting...", tag: "agent_message_chunk" };
+              })(),
+              cancel: async () => {},
+              closeStream: async () => {},
+              result: Promise.resolve({ status: "cancelled", stopReason: "cancelled" }),
+            };
+          }
+          return {
+            events: (async function* () {
+              yield { type: "text_delta", text: "Fresh session succeeded.", messageId: "m2", tag: "agent_message_chunk" };
+            })(),
+            cancel: async () => {},
+            result: Promise.resolve({ status: "completed", stopReason: "end_turn" }),
+          };
+        },
+      }) as never,
+    });
+
+    const baseCtx = {
+      agent: { id: "agent-1", companyId: "company-1" },
+      config: { agent: "claude", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    };
+    const established = await execute({
+      ...baseCtx,
+      runId: "claude-establish-session",
+      runtime: {},
+    } as never);
+    expect(established.exitCode).toBe(0);
+
+    const resumed = await execute({
+      ...baseCtx,
+      runId: "claude-resume-overflow-retry",
+      runtime: {
+        sessionId: established.sessionId,
+        sessionParams: established.sessionParams,
+      },
+    } as never);
+
+    expect(turnCount).toBe(3);
+    expect(resumed.exitCode).toBe(0);
+    expect(resumed.sessionId).toBe("fresh-session-2");
+  });
+
+  it("does not start a fresh-session retry if stopping the previous provider failed", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    let turnCount = 0;
+    const execute = createAcpxEngineExecutor({
+      createCompactionLoopGuard: testCompactionLoopGuard,
+      createRuntime: () => ({
+        ...buildRuntime(),
+        ensureSession: vi.fn(async (input: { sessionKey: string; resumeSessionId?: string }) => ({
+          sessionKey: input.sessionKey,
+          backendSessionId: input.resumeSessionId ?? "old-session-1",
+          agentSessionId: input.resumeSessionId ?? "old-session-1",
+          runtimeSessionName: input.sessionKey,
+        })),
+        close: vi.fn(async () => {
+          if (turnCount >= 2) throw new Error("provider close failed");
+        }),
+        startTurn: () => {
+          turnCount += 1;
+          if (turnCount === 1) {
+            return {
+              events: (async function* () {
+                yield { type: "text_delta", text: "Initial turn done.", messageId: "m1", tag: "agent_message_chunk" };
+              })(),
+              cancel: async () => {},
+              result: Promise.resolve({ status: "completed", stopReason: "end_turn" }),
+            };
+          }
+          return {
+            events: (async function* () {
+              yield { type: "text_delta", text: "Compacting...", tag: "agent_message_chunk" };
+              yield { type: "text_delta", text: "\n\nCompacting completed.", tag: "agent_message_chunk" };
+              yield { type: "text_delta", text: "Compacting...", tag: "agent_message_chunk" };
+            })(),
+            cancel: async () => {},
+            closeStream: async () => {},
+            result: Promise.resolve({ status: "cancelled", stopReason: "cancelled" }),
+          };
+        },
+      }) as never,
+    });
+
+    const baseCtx = {
+      agent: { id: "agent-1", companyId: "company-1" },
+      config: { agent: "claude", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    };
+    const established = await execute({ ...baseCtx, runId: "claude-establish-unstopped", runtime: {} } as never);
+    const resumed = await execute({
+      ...baseCtx,
+      runId: "claude-unstopped-no-retry",
+      runtime: { sessionId: established.sessionId, sessionParams: established.sessionParams },
+    } as never);
+
+    expect(turnCount).toBe(2);
+    expect(resumed.errorCode).toBe("context_window_exhausted");
+    expect(resumed.clearSession).toBe(true);
   });
 });

@@ -1,6 +1,6 @@
 import { Router, type Request } from "express";
 import type { Db } from "@paperclipai/db";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { inboxDismissals, joinRequests } from "@paperclipai/db";
 import {
   countUndismissedSidebarJoinRequests,
@@ -95,6 +95,58 @@ export function sidebarBadgeRoutes(db: Db) {
     return buildDismissedAtByKey(rows);
   }
 
+  async function loadVisibleJoinRequestsWithDismissals(companyId: string, userId: string | null) {
+    if (!userId) {
+      const visibleJoinRequests = await loadVisibleJoinRequests(companyId);
+      return { visibleJoinRequests, dismissedAtByKey: new Map<string, number>() };
+    }
+    const rows = await db
+      .select({
+        id: joinRequests.id,
+        requestType: joinRequests.requestType,
+        status: joinRequests.status,
+        requestingUserId: joinRequests.requestingUserId,
+        requestEmailSnapshot: joinRequests.requestEmailSnapshot,
+        updatedAt: joinRequests.updatedAt,
+        createdAt: joinRequests.createdAt,
+        dismissalItemKey: inboxDismissals.itemKey,
+        dismissalKind: inboxDismissals.kind,
+        dismissedAt: inboxDismissals.dismissedAt,
+        snoozedUntil: inboxDismissals.snoozedUntil,
+      })
+      .from(joinRequests)
+      .leftJoin(
+        inboxDismissals,
+        and(
+          eq(inboxDismissals.companyId, joinRequests.companyId),
+          eq(inboxDismissals.userId, userId),
+          eq(inboxDismissals.itemKey, sql`'join:' || ${joinRequests.id}::text`),
+        ),
+      )
+      .where(and(eq(joinRequests.companyId, companyId), eq(joinRequests.status, "pending_approval")));
+
+    const deduped = collapseDuplicatePendingHumanJoinRequests(rows);
+    const visibleJoinRequests = deduped.map(({ id, updatedAt, createdAt }) => ({
+      id,
+      updatedAt,
+      createdAt,
+    }));
+    const dismissals = deduped.flatMap((row) =>
+      row.dismissalItemKey && row.dismissalKind && row.dismissedAt
+        ? [{
+            itemKey: row.dismissalItemKey,
+            kind: row.dismissalKind,
+            dismissedAt: row.dismissedAt,
+            snoozedUntil: row.snoozedUntil,
+          }]
+        : [],
+    );
+    return {
+      visibleJoinRequests,
+      dismissedAtByKey: buildDismissedAtByKey(dismissals),
+    };
+  }
+
   router.get("/companies/:companyId/sidebar-badges", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
@@ -107,27 +159,25 @@ export function sidebarBadgeRoutes(db: Db) {
     }
 
     if (scope === "joins") {
-      const canApproveJoins = await canActorApproveJoins(req, companyId);
-      if (!canApproveJoins) {
+      if (req.actor.type !== "board" && !(req.actor.type === "agent" && req.actor.agentId)) {
         res.json(EMPTY_SIDEBAR_BADGES_RESPONSE);
         return;
       }
 
-      const visibleJoinRequests = await loadVisibleJoinRequests(companyId);
-      if (visibleJoinRequests.length === 0) {
+      const boardUserId = req.actor.type === "board" ? req.actor.userId ?? null : null;
+      const [canApproveJoins, joinData] = await Promise.all([
+        canActorApproveJoins(req, companyId),
+        loadVisibleJoinRequestsWithDismissals(companyId, boardUserId),
+      ]);
+      if (!canApproveJoins || joinData.visibleJoinRequests.length === 0) {
         res.json(EMPTY_SIDEBAR_BADGES_RESPONSE);
         return;
       }
 
-      const dismissedAtByKey =
-        req.actor.type === "board" && req.actor.userId
-          ? await loadDismissedAtByKey(
-            companyId,
-            req.actor.userId,
-            visibleJoinRequests.map((row) => `join:${row.id}`),
-          )
-          : new Map<string, number>();
-      const joinRequestsCount = countUndismissedSidebarJoinRequests(visibleJoinRequests, dismissedAtByKey);
+      const joinRequestsCount = countUndismissedSidebarJoinRequests(
+        joinData.visibleJoinRequests,
+        joinData.dismissedAtByKey,
+      );
       res.json({
         inbox: joinRequestsCount,
         approvals: 0,

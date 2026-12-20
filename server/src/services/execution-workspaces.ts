@@ -1,4 +1,7 @@
+import { ifGitFails, ifGitGivesNoResult } from "@paperclipai/adapter-utils/server-git";
+import { ownTaskRepository, prepareTaskRepository } from "./task-repository-preparation.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+import { PENDING_FOLDER_NOTICE_KEY } from "./heartbeat/unused-saved-settings.js";
 import { permittedHostFolder } from "./managed-sandbox-host-floor.js";
 import { effectiveProjectWorkspacePolicy } from "./project-workspace-provider.js";
 import {
@@ -338,7 +341,7 @@ function preserveWorkspaceMetadataForPatch(
     }
   }
   const coreOwnedKeys = ["workspaceProviderFresh", "runnerTaskFreshWorkspace", "runnerTaskWorkspaceOwner", TERMINAL_WORKSPACE_RETRY_KEY,
-    TERMINAL_WORKSPACE_HOLD_KEY] as const;
+    TERMINAL_WORKSPACE_HOLD_KEY, PENDING_FOLDER_NOTICE_KEY] as const;
   if (patch.metadata !== undefined && (patch.metadata !== null || coreOwnedKeys.some(key => current.metadata?.[key] !== undefined))) {
     nextPatch.metadata = { ...(nextPatch.metadata ?? patch.metadata) };
     for (const key of coreOwnedKeys) {
@@ -371,7 +374,7 @@ export type ReopenClosedIsolatedExecutionWorkspaceResult =
   // generation, so a stale actor never clears a newer reopen's fence.
   | { ok: true; workspace: ExecutionWorkspace; reopened: true; generation: number; warning?: string }
   | { ok: true; workspace: ExecutionWorkspace; reopened: false; detached?: true; generation: number }
-  | { ok: false; code: "not_reopenable" | "rebuild_failed"; message: string; diagnostic?: WorkspaceReopenDiagnostic };
+  | { ok: false; code: "not_reopenable" | "rebuild_failed"; message: string; diagnostic?: WorkspaceReopenDiagnostic; cause?: unknown };
 
 export type WorkspaceReopenFailureStep = GitCacheRestorationStep | "managed_base" | "copy_identity" | "expiration_locks"
   | "workspace_rebuild" | "publish" | "transaction";
@@ -765,7 +768,7 @@ async function inspectExecutionWorkspaceBranchForReconcile(
     ],
   })
     .then((output) => output.stdout)
-    .catch(() => null);
+    .catch(ifGitGivesNoResult(() => null));
   const statusLines = status === null
     ? null
     : status.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
@@ -1440,6 +1443,7 @@ async function loadEffectiveRuntimeServicesByExecutionWorkspace(
   companyId: string,
   rows: ExecutionWorkspaceRow[],
 ) {
+  if (rows.length === 0) return new Map<string, Array<WorkspaceRuntimeServiceRow & { configIndex?: number | null }>>();
   const inheritedRows = rows.filter((row) => usesInheritedProjectRuntimeServices(row));
   const projectWorkspaceIds = inheritedRows
     .map((row) => row.projectWorkspaceId)
@@ -1451,11 +1455,13 @@ async function loadEffectiveRuntimeServicesByExecutionWorkspace(
       companyId,
       rows.map((row) => row.id),
     ),
-    listCurrentRuntimeServicesForProjectWorkspaces(
-      db,
-      companyId,
-      uniqueProjectWorkspaceIds,
-    ),
+    uniqueProjectWorkspaceIds.length > 0
+      ? listCurrentRuntimeServicesForProjectWorkspaces(
+          db,
+          companyId,
+          uniqueProjectWorkspaceIds,
+        )
+      : Promise.resolve(new Map<string, WorkspaceRuntimeServiceRow[]>()),
     uniqueProjectWorkspaceIds.length > 0
       ? db
           .select({
@@ -1500,18 +1506,53 @@ type WorkspaceOverviewIssueRow = WorkspaceOverviewLinkedIssue & {
   executionWorkspaceId: string;
 };
 
-async function hasPendingTaskWorkspaceRecovery(tx: DbTransaction, input: {
-  companyId: string; issueId: string; excludeRunId?: string;
-}) {
+function hasSettledBootstrapNoWorkReceipt(
+  finalization: typeof nativeRunFinalizations.$inferSelect,
+  run: typeof heartbeatRuns.$inferSelect,
+): boolean {
+  if (
+    run.runtimeMode !== "native"
+    || run.status !== "failed"
+    || run.finishedAt === null
+    || finalization.leaseOwner !== null
+    || finalization.resultId !== null
+    || run.processPid !== null
+    || run.processGroupId !== null
+    || hasWorkspaceRestoreFailure(run.resultJson)
+    || run.runnerProfileJson?.nativeWorkspaceSync != null
+    || run.runnerProfileJson?.nativeWorkspaceFinalizationOwner != null
+  ) {
+    return false;
+  }
+  const recovery = parseObject(run.resultJson?.executionRecovery);
+  if (recovery.kind === "bootstrap" && recovery.providerWorkStarted === false) return true;
+  const failureDetail = parseObject(finalization.failureDetail);
+  return failureDetail.recoveryMode === "bootstrap_retry"
+    && failureDetail.providerSessionEstablished === false
+    && failureDetail.providerEventsExist === false
+    && failureDetail.checkpointExists === false;
+}
+
+async function inspectPendingTaskWorkspaceRecovery(
+  tx: DbTransaction,
+  input: { companyId: string; issueId: string; excludeRunId?: string },
+  options?: { allowSupersededBootstrapRetry?: boolean },
+): Promise<{ blocked: boolean; retireableBootstrapRunIds: string[] }> {
   const rows = await tx.select({ finalization: nativeRunFinalizations, run: heartbeatRuns })
     .from(nativeRunFinalizations).innerJoin(heartbeatRuns, and(
       eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId), eq(heartbeatRuns.id, nativeRunFinalizations.runId),
     )).where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.issueId, input.issueId),
       input.excludeRunId ? ne(nativeRunFinalizations.runId, input.excludeRunId) : undefined));
-  if (rows.length === 0) return false;
+  if (rows.length === 0) return { blocked: false, retireableBootstrapRunIds: [] };
+  const allowSupersededBootstrapRetry = options?.allowSupersededBootstrapRetry === true;
   if (rows.some(({ finalization, run }) => finalization.leaseOwner ||
-      !["committed", "terminal_failure"].includes(finalization.phase) ||
-      !["succeeded", "interrupted", "failed", "cancelled", "timed_out"].includes(run.status))) return true;
+      !["succeeded", "interrupted", "failed", "cancelled", "timed_out"].includes(run.status) ||
+      (!["committed", "terminal_failure"].includes(finalization.phase)
+        && !(allowSupersededBootstrapRetry
+          && finalization.phase === "retryable_failure"
+          && hasSettledBootstrapNoWorkReceipt(finalization, run))))) {
+    return { blocked: true, retireableBootstrapRunIds: [] };
+  }
   const runIds = rows.map(({ run }) => run.id);
   const [pendingLease] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
     eq(environmentLeases.companyId, input.companyId), inArray(environmentLeases.heartbeatRunId, runIds),
@@ -1522,7 +1563,7 @@ async function hasPendingTaskWorkspaceRecovery(tx: DbTransaction, input: {
       eq(environmentLeases.status, "pending_cleanup"), eq(environmentLeases.cleanupStatus, "failed"),
       sql`${environmentLeases.metadata} ? 'nativeWorkspaceExportResume'`),
   )).limit(1);
-  if (pendingLease) return true;
+  if (pendingLease) return { blocked: true, retireableBootstrapRunIds: [] };
   const operations = await tx.select({ runId: workspaceOperations.heartbeatRunId, status: workspaceOperations.status })
     .from(workspaceOperations).where(and(eq(workspaceOperations.companyId, input.companyId),
       inArray(workspaceOperations.heartbeatRunId, runIds), eq(workspaceOperations.phase, "workspace_finalize")))
@@ -1533,23 +1574,30 @@ async function hasPendingTaskWorkspaceRecovery(tx: DbTransaction, input: {
     if (operation.runId && !latest.has(operation.runId)) latest.set(operation.runId, operation.status);
   }
   const bootstrapRunIds = rows.filter(({ finalization, run }) => {
-    const recovery = parseObject(run.resultJson?.executionRecovery);
-    return run.runtimeMode === "native" && run.status === "failed" && run.finishedAt !== null
-      && finalization.phase === "terminal_failure" && finalization.resultId === null
-      && run.processPid === null && run.processGroupId === null
-      && recovery.kind === "bootstrap" && recovery.providerWorkStarted === false
-      && !hasWorkspaceRestoreFailure(run.resultJson)
-      && run.runnerProfileJson?.nativeWorkspaceSync == null
-      && run.runnerProfileJson?.nativeWorkspaceFinalizationOwner == null
-      && latest.get(run.id) === "failed";
+    if (!hasSettledBootstrapNoWorkReceipt(finalization, run)) return false;
+    const status = latest.get(run.id);
+    if (finalization.phase === "terminal_failure") return status === "failed";
+    return allowSupersededBootstrapRetry && finalization.phase === "retryable_failure" && status !== "running";
   }).map(({ run }) => run.id);
   const providerEvidence = await nativeSessionProviderEvidence(tx, bootstrapRunIds);
   const noWorkFailures = new Set(bootstrapRunIds.filter(id => !providerEvidence.has(id)));
-  return rows.some(({ finalization, run }) => {
+  const blocked = rows.some(({ finalization, run }) => {
+    if (finalization.phase === "retryable_failure") return !noWorkFailures.has(run.id);
     const status = latest.get(run.id);
     if (status !== undefined) return status !== "succeeded" && !noWorkFailures.has(run.id);
     return finalization.phase === "terminal_failure" && finalization.resultId !== null;
   });
+  if (blocked) return { blocked: true, retireableBootstrapRunIds: [] };
+  const retireableBootstrapRunIds = rows
+    .filter(({ finalization, run }) => finalization.phase === "retryable_failure" && noWorkFailures.has(run.id))
+    .map(({ run }) => run.id);
+  return { blocked: false, retireableBootstrapRunIds };
+}
+
+async function hasPendingTaskWorkspaceRecovery(tx: DbTransaction, input: {
+  companyId: string; issueId: string; excludeRunId?: string;
+}) {
+  return (await inspectPendingTaskWorkspaceRecovery(tx, input)).blocked;
 }
 
 /**
@@ -1727,11 +1775,16 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   async function inspectTaskWorkspace(companyId: string, issueId: string, actor: AuthorizationActor) {
     const [task] = await db.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId), await issueReadSqlCondition(db, actor)));
     if (!task) throw notFound("Task not found");
+    return inspectReadAuthorizedTaskWorkspace(task, actor);
+  }
+
+  async function inspectReadAuthorizedTaskWorkspace(task: typeof issues.$inferSelect, actor: AuthorizationActor) {
+    const companyId = task.companyId;
     const [workspace] = task.executionWorkspaceId ? await db.select().from(executionWorkspaces)
       .where(and(eq(executionWorkspaces.id, task.executionWorkspaceId), eq(executionWorkspaces.companyId, companyId), await executionWorkspaceReadSqlCondition(db, actor))) : [];
     if (task.executionWorkspaceId && !workspace) throw notFound("Workspace is unavailable or inaccessible");
     if (workspace) await assertExecutionWorkspaceRecordAccess(db, actor, companyId, workspace.id);
-    return { issueId, bindingRevision: task.workspaceBindingRevision, selection: task.workspaceSelection,
+    return { issueId: task.id, bindingRevision: task.workspaceBindingRevision, selection: task.workspaceSelection,
       pendingSelection: task.workspacePendingSelection, workspace: workspace ? toExecutionWorkspace(workspace) : null };
   }
 
@@ -1785,8 +1838,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         excludeRunId: input.runId,
       });
       if (holder) throw conflict("Previous task run must finish persistence before changing its workspace");
-      const unsettled = await hasPendingTaskWorkspaceRecovery(tx, { ...input, excludeRunId: input.runId });
-      if (unsettled) throw conflict("Previous task run still owns workspace recovery; finish recovery before changing its workspace");
+      const recovery = await inspectPendingTaskWorkspaceRecovery(
+        tx,
+        { ...input, excludeRunId: input.runId },
+        { allowSupersededBootstrapRetry: true },
+      );
+      if (recovery.blocked) throw conflict("Previous task run still owns workspace recovery; finish recovery before changing its workspace");
       const patch = await validateStoredSelectionForRun({ ...input, selection: pending.intent.selection }, tx);
       let assigneeAdapterOverrides = task.assigneeAdapterOverrides;
       if (pending.intent.source === "recovery") {
@@ -1808,9 +1865,35 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           }
         }
       }
+      const now = new Date();
+      if (recovery.retireableBootstrapRunIds.length > 0) {
+        await tx.update(nativeRunFinalizations).set({
+          phase: "terminal_failure",
+          nextAttemptAt: null,
+          leaseExpiresAt: null,
+          controlDeadlineAt: null,
+          recoveryState: "blocked",
+          updatedAt: now,
+        }).where(and(
+          eq(nativeRunFinalizations.companyId, input.companyId),
+          eq(nativeRunFinalizations.issueId, input.issueId),
+          inArray(nativeRunFinalizations.runId, recovery.retireableBootstrapRunIds),
+          eq(nativeRunFinalizations.phase, "retryable_failure"),
+          isNull(nativeRunFinalizations.leaseOwner),
+        ));
+        await tx.update(heartbeatRuns).set({
+          nativePhase: "terminal_failure",
+          nativePhaseUpdatedAt: now,
+          updatedAt: now,
+        }).where(and(
+          eq(heartbeatRuns.companyId, input.companyId),
+          inArray(heartbeatRuns.id, recovery.retireableBootstrapRunIds),
+          eq(heartbeatRuns.status, "failed"),
+        ));
+      }
       await notifyStatusCardIssueChange(tx, task.companyId);
       await tx.update(issues).set({ ...patch, assigneeAdapterOverrides, workspaceSelection: pending.intent, workspacePendingSelection: null,
-        workspaceBindingRevision: task.workspaceBindingRevision + 1, updatedAt: new Date() }).where(eq(issues.id, task.id));
+        workspaceBindingRevision: task.workspaceBindingRevision + 1, updatedAt: now }).where(eq(issues.id, task.id));
       return true;
     });
   }
@@ -3069,7 +3152,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     assertTaskRepositoryPublicationAllowed: executionWorkspaceRepositoryService(db).assertPublicationAllowed,
     prepareConfiguredRepositoryCopy: executionWorkspaceRepositoryService(db).prepareConfiguredRepositoryCopy,
     assertTaskRepositoryRecoveryBinding: executionWorkspaceRepositoryService(db).assertRecoveryBinding,
-    resolveSourceWorkspaceStrategy, validateSelection, validateStoredSelectionForRun, inspectTaskWorkspace, selectTaskWorkspace, applyPendingTaskWorkspaceSelection, releaseAncestorWorkspaceBindingAtAdmission, reconcileProjectWorkspaceForProjectMove, reconcileStaleProjectWorkspaceAtAdmission, hasPendingTaskWorkspaceRecovery: (input: { companyId: string; issueId: string; excludeRunId?: string }, tx?: DbTransaction) => hasPendingTaskWorkspaceRecovery((tx ?? db) as DbTransaction, input), bindTaskWorkspace, prepareTaskWorkspaceUpdate, assertTaskWorkspaceUpdateAccess,
+    resolveSourceWorkspaceStrategy, validateSelection, validateStoredSelectionForRun, inspectTaskWorkspace, inspectReadAuthorizedTaskWorkspace, selectTaskWorkspace, applyPendingTaskWorkspaceSelection, releaseAncestorWorkspaceBindingAtAdmission, reconcileProjectWorkspaceForProjectMove, reconcileStaleProjectWorkspaceAtAdmission, hasPendingTaskWorkspaceRecovery: (input: { companyId: string; issueId: string; excludeRunId?: string }, tx?: DbTransaction) => hasPendingTaskWorkspaceRecovery((tx ?? db) as DbTransaction, input), bindTaskWorkspace, prepareTaskWorkspaceUpdate, assertTaskWorkspaceUpdateAccess,
     listOverview: async (
       companyId: string,
       filters: WorkspaceOverviewQuery,
@@ -3296,6 +3379,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         .from(executionWorkspaces)
         .where(and(...conditions))
         .orderBy(desc(executionWorkspaces.lastUsedAt), desc(executionWorkspaces.createdAt));
+      if (rows.length === 0) return [];
       const runtimeServicesByWorkspaceId = await loadEffectiveRuntimeServicesByExecutionWorkspace(db, companyId, rows);
       // Collection reads are deliberately DB-only. Delivery-state hydration
       // inspects git and may resolve pull requests, so doing it for every row
@@ -3457,6 +3541,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
 
       return null;
     },
+
+    fromStoredRow: (row: ExecutionWorkspaceRow) => toExecutionWorkspace(row, []),
 
     getStoredById: async (companyId: string, id: string, options?: { includeRuntimeServices: boolean }) => {
       const [row] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, id));
@@ -4756,13 +4842,10 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         });
         return row ? toExecutionWorkspace(row) : null;
       }
-      const [identity] = await measureRunPhase("workspace.identity_read", () => db.select({ companyId: executionWorkspaces.companyId }).from(executionWorkspaces)
-        .where(eq(executionWorkspaces.id, id)));
-      if (!identity) return null;
       return measureRunTransaction(db, "workspace", async tx => {
-        const [current] = await measureRunPhase("workspace.row_lock", () => tx.select().from(executionWorkspaces).where(and(
-          eq(executionWorkspaces.id, id), eq(executionWorkspaces.companyId, identity.companyId),
-        )).for("no key update"));
+        const [current] = await measureRunPhase("workspace.row_lock", () => tx.select().from(executionWorkspaces).where(
+          eq(executionWorkspaces.id, id),
+        ).for("no key update"));
         if (!current) return null;
         const nextPatch = preserveWorkspaceMetadataForPatch(current, patch);
         await measureRunPhase("workspace.notification", () => notifyTerminalWorkspaceWork(tx, `workspace:${id}`));
@@ -4781,7 +4864,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       authorizationActor: AuthorizationActor;
     }): Promise<ReopenClosedIsolatedExecutionWorkspaceResult> => {
       const { issue, actor } = input;
-      const [boundSnapshot] = await db.select({ id: issues.id }).from(issues).where(and(
+      const [boundSnapshot] = await db.select({ id: issues.id, assigneeAgentId: issues.assigneeAgentId }).from(issues).where(and(
         eq(issues.id, issue.id), eq(issues.companyId, issue.companyId),
         eq(issues.executionWorkspaceId, input.workspaceId),
         await issueReadSqlCondition(db, input.authorizationActor),
@@ -4790,6 +4873,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         eq(executionWorkspaces.id, input.workspaceId), eq(executionWorkspaces.companyId, issue.companyId),
         reopenableWorkspaceMode(),
       )).then(rows => rows[0] ?? null) : null;
+      const taskAgentId = boundSnapshot?.assigneeAgentId ?? actor.agentId;
       if (!authorizedSnapshot) return { ok: false, code: "not_reopenable", message: "Execution workspace is not reopenable" };
       await assertTaskWorkspaceExecutionAccess(db, input.authorizationActor, issue.companyId, { issueId: issue.id, workspaceId: authorizedSnapshot.id });
       const sourceIssueId = authorizedSnapshot.sourceIssueId;
@@ -4884,12 +4968,17 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         });
       }
       await assertTaskWorkspaceExecutionAccess(db, input.authorizationActor, issue.companyId, { issueId: issue.id, workspaceId: snapshot.id });
+      const folder = snapshot.providerRef ?? snapshot.cwd;
+      if (folder && await permittedHostFolder(folder, { companyId: issue.companyId, agentId: taskAgentId }) === null) {
+        return { ok: true, reopened: false, workspace: toExecutionWorkspace(snapshot),
+          generation: readExecutionWorkspaceLifecycleGeneration(snapshot.metadata) };
+      }
       let recipe: ReturnType<typeof readGitCacheRestoration> = null;
       const rebuildFailed = (step: WorkspaceReopenFailureStep, error: unknown, restoration = recipe !== null): ReopenClosedIsolatedExecutionWorkspaceResult => {
         const diagnostic = workspaceReopenDiagnostic(step, error);
         logger.warn({ event: "execution_workspace.reopen", outcome: "rebuild_failed", executionWorkspaceId: snapshot.id,
           issueId: issue.id, companyId: issue.companyId, ...diagnostic }, "execution workspace reopen rebuild failed");
-        return { ok: false, code: "rebuild_failed", diagnostic,
+        return { ok: false, code: "rebuild_failed", diagnostic, cause: error,
           message: restoration ? new GitCacheRestorationFailure().message : "Failed to rebuild the execution workspace" };
       };
       try { recipe = readGitCacheRestoration(snapshot); }
@@ -4926,6 +5015,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       try {
         if (projectWorkspace?.cwd) await retainCurrentWorkspaceSource(projectWorkspace.cwd);
         if (recipe?.sourcePath) await retainCurrentWorkspaceSource(recipe.sourcePath);
+        if (isClosedExecutionWorkspaceStatus(snapshot.status)) {
+          const repository = { companyId: snapshot.companyId, repoUrl: snapshot.repoUrl, resolveGitAuth: gitAuth };
+          const bases = snapshot.strategyType === "git_worktree" ? [recipe?.sourcePath, projectWorkspace?.cwd] : [];
+          for (const cwd of new Set(bases)) if (cwd) await prepareTaskRepository({ ...repository, cwd });
+          if (folder) await prepareTaskRepository({ ...repository, cwd: folder, own: await ownTaskRepository(snapshot, folder, [recipe?.sourcePath, projectWorkspace?.cwd], { db, executionWorkspaceId: snapshot.id }) });
+        }
         resolvedBaseCwd = recipe && isClosedExecutionWorkspaceStatus(snapshot.status)
           ? await restoreGitCacheBase(snapshot, recipe, gitAuth, undefined, { freshStart })
           : await verifiedRecordedIsolatedRemoteSource(snapshot) ?? projectWorkspace?.cwd ?? null;
@@ -5070,6 +5165,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         });
 
         let rebuildError: string | null = null;
+        let rebuildCause: unknown;
         let rebuildDiagnostic: WorkspaceReopenDiagnostic | null = null;
         let taskDirectoryWarning: string | null = null;
         const taskDirectoryState = readTaskDirectoryRetention(row);
@@ -5181,6 +5277,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             issue: row.sourceIssueId
               ? { id: row.sourceIssueId, identifier: null, title: row.name }
               : null,
+            taskAgentId,
             agent: {
               id: actor.agentId ?? null,
               name: actor.actorType === "user" ? "User" : "Agent",
@@ -5194,6 +5291,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           }
         } catch (error) {
           rebuildError = error instanceof Error ? error.message : String(error);
+          rebuildCause = error;
           rebuildDiagnostic = workspaceReopenDiagnostic("workspace_rebuild", error);
         }
 
@@ -5245,7 +5343,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
               ...rebuildDiagnostic,
             },
           });
-          return { ok: false, code: "rebuild_failed", ...(rebuildDiagnostic ? { diagnostic: rebuildDiagnostic } : {}),
+          return { ok: false, code: "rebuild_failed", cause: rebuildCause, ...(rebuildDiagnostic ? { diagnostic: rebuildDiagnostic } : {}),
             message: recipe ? new GitCacheRestorationFailure().message : "Failed to rebuild the execution workspace" };
         }
 

@@ -10,6 +10,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/macos-runner-runtime.yml
+      - .github/scripts/resolve-stale-lockfile.mjs
       - .github/workflows/docker.yml
       - .github/workflows/docker-merge-group.yml
       - Dockerfile
@@ -43,9 +44,8 @@ jobs:
         with:
           node-version: 24.21.0
           package-manager-cache: false
-      - name: Resolve the PR lockfile before hashing runtime inputs
-        if: github.event_name == 'pull_request'
-        run: pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile
+      - name: Resolve stale lockfile before hashing runtime inputs
+        run: node .github/scripts/resolve-stale-lockfile.mjs
       - name: Find an identical runtime from a successful master image build
         id: cached
         env:

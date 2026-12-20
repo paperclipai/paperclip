@@ -422,9 +422,9 @@ The shared Plan story additionally retains draft and revised task screenshots pr
 retained only after tenant setup; authentication pages are excluded. Browser state, login codes, raw
 errors, credentials, request headers, and auth screenshots are excluded. All
 Cloud evidence is private; the public history publisher rejects these bundles.
-After the product region appears, element capture has up to five seconds per
-attempt within the campaign deadline. On a capture timeout, the browser checks
-the product region again and retries once if time remains. If capture still
+After the product region appears, the first capture has up to five seconds.
+On timeout, the browser checks the product region again and retries once for
+up to 15 seconds. Both attempts respect the campaign deadline. If capture still
 times out, the journey reports `product_screenshot_timeout`.
 The private provider uses conditional S3 identity/stack leases and intent/receipt
 ownership manifests. An expired lease permits cleanup recovery, not reuse.
@@ -607,6 +607,9 @@ navigation uses the campaign deadline and reports `hire_chat_navigation_failed`
 if the browser cannot open the chat.
 After navigation, each handoff allows up to 30 seconds for the rich editor to
 become visible while chat history loads, bounded by the campaign deadline.
+For each draft text segment and mention query, the harness types the first
+character and inserts the remaining text in one browser input action. It selects
+both mentions from the composer menu.
 For each delegated task, the journey saves its creation intent after the exact
 mention chips are ready and Send is actionable. Navigation or editor failures
 before that boundary do not leave an intent for an unsubmitted request. A failed
@@ -639,6 +642,8 @@ The shared Skill Studio edit story reports a closed `skill_studio_<step>_failed`
 code when a browser or saved-file read step fails. The code identifies opening
 the card, reading its preview, opening Studio, loading or editing the file,
 saving, saved-content verification, reload, returning to the task, or reopening
-the card. Raw browser errors, URLs and skill contents are excluded. Both classic
+the card, clicking it, loading the preview, or reading the exact saved marker.
+The return checks share up to 30 seconds within the journey deadline.
+Raw browser errors, URLs and skill contents are excluded. Both classic
 and Cloud callers use this helper. These codes locate a failed step; they do
 not establish a product cause or change the failed grade.

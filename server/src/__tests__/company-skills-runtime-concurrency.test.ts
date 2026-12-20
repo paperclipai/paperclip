@@ -10,6 +10,10 @@ import { and, eq, isNotNull } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { PAPERCLIP_FEEDBACK_SKILL_KEYS, PAPERCLIP_OPERATIONAL_SKILL_KEY } from "@paperclipai/adapter-utils/server-utils";
 import { companySkillService, ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
+import { writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
+import { withSkillVersionCacheLock } from "../services/skill-version-cache.js";
+import { materializeSelectedSkills, publishSkillVersion } from "../services/native-runtime/runtime-context.js";
+import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
 import { withSkillActor } from "../services/skill-access.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -34,7 +38,7 @@ describeDatabase("concurrent runtime skill preparation", () => {
     else process.env.PAPERCLIP_HOME = previousHome;
     await db?.$client.end({ timeout: 0 });
     await database?.cleanup();
-    if (home) await fs.rm(home, { recursive: true, force: true });
+    if (home) await removeRuntimeAssetTree(home);
   });
 
   function observeTransactionStatements(observe: (query: { sql: string; params: unknown[] }) => void) {
@@ -52,9 +56,10 @@ describeDatabase("concurrent runtime skill preparation", () => {
     }, config));
   }
 
-  it("shares an in-flight inventory refresh across service instances before snapshot locking", async () => {
+  it("uses installed bundles across concurrent readers without rechecking company setup", async () => {
     const companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Concurrent skill readers", issuePrefix: `SC${companyId.slice(0, 6)}` });
+    await companySkillService(db).syncBundledSkills(companyId);
     const select = vi.spyOn(db, "select");
     try {
       const selections = await Promise.all(Array.from({ length: 6 }, () => companySkillService(db).listRuntimeSkillEntries(companyId, {
@@ -64,11 +69,11 @@ describeDatabase("concurrent runtime skill preparation", () => {
         expect(entries.map(entry => entry.key).sort()).toEqual([PAPERCLIP_OPERATIONAL_SKILL_KEY, ...PAPERCLIP_FEEDBACK_SKILL_KEYS].sort());
         expect(entries.every(entry => entry.sourceStatus === "available" && entry.versionId)).toBe(true);
       }
-      expect(select.mock.calls.filter(([fields]) => fields && Object.keys(fields).length === 1 && fields.id === companies.id)).toHaveLength(1);
+      expect(select.mock.calls.filter(([fields]) => fields && Object.keys(fields).length === 1 && fields.id === companies.id)).toHaveLength(0);
       await companySkillService(db).listRuntimeSkillEntries(companyId, {
         selectionConfig: { paperclipSkillSync: { desiredSkills: [] } }, includeLegacy: true, snapshotLatest: true,
       });
-      expect(select.mock.calls.filter(([fields]) => fields && Object.keys(fields).length === 1 && fields.id === companies.id)).toHaveLength(2);
+      expect(select.mock.calls.filter(([fields]) => fields && Object.keys(fields).length === 1 && fields.id === companies.id)).toHaveLength(0);
     } finally { select.mockRestore(); }
   }, 30_000);
 
@@ -86,7 +91,8 @@ describeDatabase("concurrent runtime skill preparation", () => {
     const skill = await companySkillService(db).createLocalSkill(companyId, { name: "Private local skill" });
     await db.update(companySkills).set({ accessSourceId: source!.id }).where(eq(companySkills.id, skill.id));
     const read = (agentId: string) => withSkillActor({ type: "agent", companyId, agentId, source: "agent_jwt" },
-      () => companySkillService(db).listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]), snapshotLatest: true }));
+      () => companySkillService(db).listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]), snapshotLatest: true,
+        versionSelections: new Map([[skill.key, skill.currentVersionId]]), publishVersion: publishSkillVersion }));
     const [allowed, denied] = await Promise.all(readers.map(reader => read(reader.id)));
     expect(allowed!.map(entry => entry.key)).toEqual([skill.key]);
     expect(allowed![0]!.sourceStatus).toBe("available");
@@ -98,19 +104,15 @@ describeDatabase("concurrent runtime skill preparation", () => {
   it.each(["commit", "rollback"] as const)("resolves first-agent skills while a competing installer will %s", async outcome => {
     const companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "First-agent skill race", issuePrefix: `ST${companyId.slice(0, 6)}` });
-    await companySkillService(db).listFull(companyId);
+    await companySkillService(db).syncBundledSkills(companyId);
     await db.delete(companySkills).where(eq(companySkills.companyId, companyId));
     const previousStorage = process.env.PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED;
     process.env.PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED = "false";
     const operation = new AsyncLocalStorage<"install" | "assign">();
-    const installing = Promise.withResolvers<void>();
-    const continueInstall = Promise.withResolvers<void>();
     const installerReady = Promise.withResolvers<void>();
     const publicationAttempt = Promise.withResolvers<void>();
     const finishTransaction = Promise.withResolvers<void>();
     const rollback = new Error("Roll back the competing installation");
-    const readFile = fs.readFile.bind(fs);
-    let paused = false;
     let publicationAttempted = false;
     const transaction = observeTransactionStatements(query => {
       if (operation.getStore() === "assign" && query.sql.includes("pg_advisory_xact_lock")
@@ -119,19 +121,8 @@ describeDatabase("concurrent runtime skill preparation", () => {
         publicationAttempt.resolve();
       }
     });
-    const read = vi.spyOn(fs, "readFile").mockImplementation(async (file, options) => {
-      if (String(file).endsWith("/first-task/SKILL.md")) {
-        if (operation.getStore() === "assign") await installerReady.promise;
-        if (operation.getStore() === "install" && !paused) {
-          paused = true;
-          installing.resolve();
-          await continueInstall.promise;
-        }
-      }
-      return readFile(file, options);
-    });
     const installation = operation.run("install", () => db.transaction(async tx => {
-      await companySkillService(tx as unknown as typeof db).listFull(companyId);
+      await companySkillService(tx as unknown as typeof db).syncBundledSkills(companyId);
       installerReady.resolve();
       await finishTransaction.promise;
       if (outcome === "rollback") throw rollback;
@@ -140,11 +131,14 @@ describeDatabase("concurrent runtime skill preparation", () => {
     });
     let assignment: Promise<unknown> | undefined;
     try {
-      await installing.promise;
+      await installerReady.promise;
       const requested = [...PAPERCLIP_CORE_SKILL_KEYS, ONBOARDING_FIRST_TASK_SKILL_KEY];
-      assignment = operation.run("assign", () => companySkillService(db).resolveRequestedSkillEntries(companyId, requested))
+      assignment = operation.run("assign", async () => {
+        const service = companySkillService(db);
+        await service.syncBundledSkills(companyId);
+        return service.resolveRequestedSkillEntries(companyId, requested);
+      })
         .then(value => ({ value }), error => ({ error }));
-      continueInstall.resolve();
       await Promise.race([assignment, publicationAttempt.promise]);
       finishTransaction.resolve();
       await installation;
@@ -155,10 +149,8 @@ describeDatabase("concurrent runtime skill preparation", () => {
       const installed = await db.select({ key: companySkills.key }).from(companySkills).where(eq(companySkills.companyId, companyId));
       for (const key of requested) expect(installed.filter(skill => skill.key === key)).toHaveLength(1);
     } finally {
-      continueInstall.resolve();
       finishTransaction.resolve();
       await Promise.allSettled([installation, assignment]);
-      read.mockRestore();
       transaction.mockRestore();
       if (previousStorage === undefined) delete process.env.PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED;
       else process.env.PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED = previousStorage;
@@ -168,6 +160,7 @@ describeDatabase("concurrent runtime skill preparation", () => {
   it.each([false, true])("rechecks a missing release after its competing installer commits (corrupt=%s)", async corrupt => {
     const companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Concurrent release setup", issuePrefix: `SR${companyId.slice(0, 6)}` });
+    await companySkillService(db).syncBundledSkills(companyId);
     const initial = await companySkillService(db).listFull(companyId);
     const skill = initial.find(entry => entry.key === PAPERCLIP_OPERATIONAL_SKILL_KEY)!;
     const [release] = await db.select().from(companySkillVersions).where(and(
@@ -178,26 +171,28 @@ describeDatabase("concurrent runtime skill preparation", () => {
     const installerReady = Promise.withResolvers<void>();
     const finishTransaction = Promise.withResolvers<void>();
     const publicationAttempt = Promise.withResolvers<void>();
-    const operation = new AsyncLocalStorage<"install" | "read">();
     let publicationAttempted = false;
-    const transaction = observeTransactionStatements(query => {
-      if (operation.getStore() === "read" && query.sql.includes("for update") && query.params.includes(skill.id)) {
-        publicationAttempted = true;
-        publicationAttempt.resolve();
-      }
-    });
-    const installation = operation.run("install", () => db.transaction(async tx => {
-      await companySkillService(tx as unknown as typeof db).listFull(companyId);
+    const debug = db.$client.options.debug;
+    const installation = db.transaction(async tx => {
+      await companySkillService(tx as unknown as typeof db).syncBundledSkills(companyId);
       if (corrupt) await tx.update(companySkillVersions).set({ fileInventory: [{
         path: "SKILL.md", kind: "skill", content: "Corrupted release snapshot",
       }] }).where(and(eq(companySkillVersions.companyId, companyId), eq(companySkillVersions.releaseId, release!.releaseId!)));
       installerReady.resolve();
       await finishTransaction.promise;
-    }));
+    });
     let reading: Promise<{ value?: typeof initial; error?: unknown }> | undefined;
     try {
       await installerReady.promise;
-      reading = operation.run("read", () => companySkillService(db).listFull(companyId))
+      // Observe the SQL at the driver so both query-builder and raw locks count.
+      db.$client.options.debug = (_connection, query, params) => {
+        if (query.includes('from "company_skills"') && query.includes("for update") && params.includes(skill.id)) {
+          publicationAttempted = true;
+          publicationAttempt.resolve();
+        }
+      };
+      reading = companySkillService(db).syncBundledSkills(companyId)
+        .then(() => companySkillService(db).listFull(companyId))
         .then(value => ({ value }), error => ({ error }));
       await Promise.race([reading, publicationAttempt.promise]);
       finishTransaction.resolve();
@@ -220,9 +215,58 @@ describeDatabase("concurrent runtime skill preparation", () => {
     } finally {
       finishTransaction.resolve();
       await Promise.allSettled([installation, reading]);
-      transaction.mockRestore();
+      db.$client.options.debug = debug;
     }
   }, 30_000);
+
+  it("reuses pinned bundles across readers while eviction holds the company lock and repairs lost content", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Pinned skill readers", issuePrefix: `PR${companyId.slice(0, 6)}` });
+    const service = companySkillService(db);
+    const skill = await service.createLocalSkill(companyId, { name: "Portable", markdown: "# Before" });
+    await service.updateFile(companyId, skill.id, "scripts/task.sh", "echo task", null, { executable: true });
+    const { versionId } = await service.updateFile(companyId, skill.id, "references/guide.md", "Guide");
+    const keys = new Set([skill.key]);
+    if (!versionId) throw new Error("Missing committed version");
+    const versionSelections = new Map([[skill.key, versionId]]);
+    const config = writePaperclipSkillSyncPreference({}, [{ key: skill.key, versionId }]);
+    const prepare = async () => {
+      const entries = await service.listRuntimeSkillEntries(companyId, { onlyKeys: keys, snapshotLatest: true,
+        versionSelections, publishVersion: publishSkillVersion });
+      const [result] = await materializeSelectedSkills(config, entries, true);
+      expect(result!.bundle.rootPath).toBe(entries[0]!.source);
+      return result!.bundle;
+    };
+    const [cold, concurrent] = await Promise.all([prepare(), prepare()]);
+    expect(cold).toEqual(concurrent);
+    expect((await fs.stat(path.join(cold.rootPath, "scripts/task.sh"))).mode & 0o777).toBe(0o555);
+    await service.updateFile(companyId, skill.id, "SKILL.md", "# After");
+    const held = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const holder = withSkillVersionCacheLock(db, companyId, async () => { held.resolve(); await release.promise; });
+    await held.promise;
+    const spies = [vi.spyOn(fs, "readdir"), vi.spyOn(fs, "open"), vi.spyOn(fs, "writeFile"), vi.spyOn(fs, "mkdir"), vi.spyOn(fs, "copyFile")];
+    let blocked = false;
+    const timeout = setTimeout(() => { blocked = true; release.resolve(); }, 3000);
+    try {
+      expect(await Promise.all([prepare(), prepare()])).toEqual([cold, cold]);
+      for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+      expect(blocked).toBe(false);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+      clearTimeout(timeout);
+      release.resolve();
+      await holder;
+    }
+    await removeRuntimeAssetTree(cold.rootPath);
+    expect(await prepare()).toEqual(cold);
+    expect(await fs.readFile(path.join(cold.rootPath, "SKILL.md"), "utf8")).toBe("# Before");
+    const guide = path.join(cold.rootPath, "references/guide.md");
+    await fs.chmod(guide, 0o644);
+    await fs.writeFile(guide, "Wrong");
+    expect(await prepare()).toEqual(cold);
+    expect(await fs.readFile(guide, "utf8")).toBe("Guide");
+  });
 
   it("materializes multiple versioned skills concurrently during runtime preparation", async () => {
     const companyId = randomUUID();
