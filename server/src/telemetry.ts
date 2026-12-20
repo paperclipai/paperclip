@@ -1,3 +1,5 @@
+import { pluginCompanySettings, pluginConfig, plugins, type Db } from "@paperclipai/db";
+import { and, eq, inArray } from "drizzle-orm";
 import { PLUGIN_RPC_ERROR_CODES, type TelemetryPluginEvent } from "@paperclipai/plugin-sdk";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
@@ -32,7 +34,8 @@ import {
   isPostHogDirectDeliveryEnabled,
   resolveCloudPostHogConfig,
 } from "./services/cloud-posthog-config.js";
-import type { PluginWorkerManager } from "./services/plugin-worker-manager.js";
+import { managedPluginEnabledCompanies } from "./services/managed-plugin-worker-env.js";
+import type { PluginWorkerHandle, PluginWorkerManager } from "./services/plugin-worker-manager.js";
 import {
   capturePostHogEventContext,
   createPostHogDirectTransport,
@@ -56,6 +59,49 @@ export interface ServerTelemetryPluginSink {
 }
 
 const PLUGIN_TELEMETRY_RPC_TIMEOUT_MS = 5_000;
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export type TelemetryPluginWorkerEligibilityPredicate = (
+  worker: PluginWorkerHandle,
+  companyId: string | null,
+  event: TelemetryPluginEvent,
+) => boolean | Promise<boolean>;
+
+export type CreatePluginWorkerTelemetrySinkOptions = {
+  timeoutMs?: number;
+} & (
+  | {
+      /**
+       * Database handle used to enforce per-company plugin enablement
+       * (`pluginCompanySettings.enabled !== false`) and company scoping
+       * (`pluginConfig` or operator-managed auto-installed plugins).
+       */
+      db: Db;
+      /**
+       * Operator-managed / auto-installed plugin keys (resolved from
+       * `PAPERCLIP_MANAGED_CONFIG` `plugins.autoInstall`). Accepts a static
+       * array or a lazy getter.
+       */
+      managedPluginKeys?: readonly string[] | (() => readonly string[]);
+      /**
+       * Optional override for resolving per-plugin managed `enabledCompanies`
+       * restrictions. Defaults to `managedPluginEnabledCompanies`.
+       */
+      getManagedEnabledCompanies?: (pluginKey: string) => readonly string[];
+      isPluginAllowed?: never;
+    }
+  | {
+      /**
+       * Explicit per-worker authorization predicate for tests exercising sink
+       * dispatch without a database. Must return `true` to permit delivery.
+       */
+      isPluginAllowed: TelemetryPluginWorkerEligibilityPredicate;
+      db?: never;
+      managedPluginKeys?: never;
+      getManagedEnabledCompanies?: never;
+    }
+);
 
 let client: TelemetryClient | null = null;
 let directTransport: PostHogDirectTransport | null = null;
@@ -115,51 +161,225 @@ function normalizePluginSinkResult(
   return "refused";
 }
 
+type TelemetryEventCompanyScope =
+  | { kind: "instance" }
+  | { kind: "company"; companyId: string }
+  | { kind: "invalid" };
+
+function extractTelemetryEventCompanyScope(
+  event: TelemetryPluginEvent,
+): TelemetryEventCompanyScope {
+  const properties = event.properties;
+  if (!properties || !Object.hasOwn(properties, "company_id")) {
+    return { kind: "instance" };
+  }
+  const raw = properties.company_id;
+  if (raw === undefined || raw === null || raw === "") {
+    return { kind: "instance" };
+  }
+  if (typeof raw !== "string") {
+    return { kind: "invalid" };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return { kind: "invalid" };
+  }
+  return { kind: "company", companyId: trimmed };
+}
+
+async function resolveDbAuthorizedTelemetryWorkers(
+  candidates: readonly PluginWorkerHandle[],
+  scope: Exclude<TelemetryEventCompanyScope, { kind: "invalid" }>,
+  options: {
+    db: Db;
+    managedPluginKeys?: readonly string[] | (() => readonly string[]);
+    getManagedEnabledCompanies?: (pluginKey: string) => readonly string[];
+  },
+): Promise<PluginWorkerHandle[]> {
+  if (scope.kind === "company" && !UUID_PATTERN.test(scope.companyId)) {
+    return [];
+  }
+  const uuidCandidates = candidates.filter((worker) => UUID_PATTERN.test(worker.pluginId));
+  if (uuidCandidates.length === 0) return [];
+
+  const candidateIds = Array.from(new Set(uuidCandidates.map((worker) => worker.pluginId)));
+
+  try {
+    const rawManagedKeys =
+      typeof options.managedPluginKeys === "function"
+        ? options.managedPluginKeys()
+        : (options.managedPluginKeys ?? []);
+    const managedKeySet = new Set(rawManagedKeys);
+    const getManagedEnabledCompanies =
+      options.getManagedEnabledCompanies ?? managedPluginEnabledCompanies;
+
+    if (scope.kind === "instance") {
+      // Instance-wide (company-less) telemetry is restricted strictly to ready,
+      // operator-managed plugins without a narrower enabledCompanies grant.
+      // Third-party plugins fail closed.
+      const rows = await options.db
+        .select({
+          id: plugins.id,
+          pluginKey: plugins.pluginKey,
+          manifestJson: plugins.manifestJson,
+        })
+        .from(plugins)
+        .where(and(inArray(plugins.id, candidateIds), eq(plugins.status, "ready")));
+
+      const allowedIds = new Set<string>();
+      for (const row of rows) {
+        if (!row.manifestJson?.capabilities?.includes("telemetry.events.subscribe")) continue;
+        if (!managedKeySet.has(row.pluginKey)) continue;
+        if (getManagedEnabledCompanies(row.pluginKey).length > 0) continue;
+        allowedIds.add(row.id);
+      }
+      return uuidCandidates.filter((worker) => allowedIds.has(worker.pluginId));
+    }
+
+    // Company-scoped telemetry:
+    // 1. Plugin must be ready and declare `telemetry.events.subscribe`.
+    // 2. Explicit `pluginCompanySettings.enabled === false` ALWAYS excludes the
+    //    plugin for this company (even if configured or operator-managed).
+    // 3. Plugin must be either configured for this company (`pluginConfig` row)
+    //    OR operator-managed for this company (instance-wide managed plugin, or
+    //    listed in `plugins.enabledCompanies` for this company).
+    const rows = await options.db
+      .select({
+        id: plugins.id,
+        pluginKey: plugins.pluginKey,
+        manifestJson: plugins.manifestJson,
+        companyEnabled: pluginCompanySettings.enabled,
+        configId: pluginConfig.id,
+      })
+      .from(plugins)
+      .leftJoin(
+        pluginCompanySettings,
+        and(
+          eq(pluginCompanySettings.pluginId, plugins.id),
+          eq(pluginCompanySettings.companyId, scope.companyId),
+        ),
+      )
+      .leftJoin(
+        pluginConfig,
+        and(
+          eq(pluginConfig.pluginId, plugins.id),
+          eq(pluginConfig.companyId, scope.companyId),
+        ),
+      )
+      .where(and(inArray(plugins.id, candidateIds), eq(plugins.status, "ready")));
+
+    const allowedIds = new Set<string>();
+    for (const row of rows) {
+      if (!row.manifestJson?.capabilities?.includes("telemetry.events.subscribe")) continue;
+      if (row.companyEnabled === false) continue;
+
+      const isConfigured = row.configId !== null;
+      const isManaged = managedKeySet.has(row.pluginKey);
+      const managedCompanies = isManaged ? getManagedEnabledCompanies(row.pluginKey) : [];
+      const isManagedForCompany =
+        isManaged && (managedCompanies.length === 0 || managedCompanies.includes(scope.companyId));
+
+      if (isConfigured || isManagedForCompany) {
+        allowedIds.add(row.id);
+      }
+    }
+    return uuidCandidates.filter((worker) => allowedIds.has(worker.pluginId));
+  } catch {
+    // Fail closed on DB or managed-config lookup errors: never leak cross-company
+    // telemetry and never throw into product flows.
+    return [];
+  }
+}
+
 /**
  * Builds a telemetry sink backed by running plugin workers that declare the
- * `telemetry.events.subscribe` capability and advertise the `emitTelemetryEvent`
- * RPC method. Distinguishes accepted delivery (`"accepted"`), ambiguous
- * post-dispatch RPC timeout (`"timed_out"`, where the worker may still complete
- * in-flight and Core must not double-send), and definite refusal/unavailable
- * failure (`"refused"`, where Core falls back to direct delivery or signals the
- * browser fallback). Never throws or blocks the caller synchronously.
+ * `telemetry.events.subscribe` capability, advertise the `emitTelemetryEvent`
+ * RPC method, and pass per-company / instance authorization.
+ *
+ * Enforces a fail-closed company boundary:
+ * - Company-scoped events (`properties.company_id` present) are never delivered
+ *   to a plugin disabled for that company (`pluginCompanySettings.enabled = false`),
+ *   and require either a `pluginConfig` row for `(pluginId, companyId)` or an
+ *   operator-managed auto-installed plugin authorized for that company.
+ * - Instance-wide events (no `company_id`) are delivered only to operator-managed
+ *   auto-installed plugins without a narrower `enabledCompanies` restriction.
+ *
+ * Distinguishes accepted delivery (`"accepted"`), ambiguous post-dispatch RPC
+ * timeout (`"timed_out"`, where the worker may still complete in-flight and Core
+ * must not double-send), and definite refusal/unavailable failure (`"refused"`,
+ * where Core falls back to direct delivery or signals the browser fallback).
+ * Never throws or blocks the caller synchronously.
  */
 export function createPluginWorkerTelemetrySink(
   workerManager: Pick<PluginWorkerManager, "listRunningWorkers" | "call">,
-  options?: { timeoutMs?: number },
+  options: CreatePluginWorkerTelemetrySinkOptions,
 ): ServerTelemetryPluginSink {
   const timeoutMs = options?.timeoutMs ?? PLUGIN_TELEMETRY_RPC_TIMEOUT_MS;
+  const hasAuthorizer = Boolean(
+    options && ("db" in options && options.db ? true : typeof options.isPluginAllowed === "function"),
+  );
+
+  const authorizeWorkers = async (
+    candidates: readonly PluginWorkerHandle[],
+    event: TelemetryPluginEvent,
+  ): Promise<PluginWorkerHandle[]> => {
+    if (!hasAuthorizer || candidates.length === 0) return [];
+    const scope = extractTelemetryEventCompanyScope(event);
+    if (scope.kind === "invalid") return [];
+    if ("db" in options && options.db) {
+      return resolveDbAuthorizedTelemetryWorkers(candidates, scope, options);
+    }
+    const predicate = options.isPluginAllowed;
+    if (typeof predicate !== "function") return [];
+    const companyId = scope.kind === "company" ? scope.companyId : null;
+    const decisions = await Promise.all(
+      candidates.map(async (worker) => {
+        try {
+          return (await predicate(worker, companyId, event)) === true;
+        } catch {
+          return false;
+        }
+      }),
+    );
+    return candidates.filter((_, index) => decisions[index]);
+  };
+
   const sink: ServerTelemetryPluginSink = (
     event: TelemetryPluginEvent,
   ): ServerTelemetryPluginDispatchOutcome | Promise<ServerTelemetryPluginDispatchOutcome> => {
-    const eligible = getEligibleTelemetryWorkers(workerManager);
-    if (eligible.length === 0) return "refused";
-    return Promise.allSettled(
-      eligible.map((worker) =>
-        workerManager.call(worker.pluginId, "emitTelemetryEvent", event, timeoutMs),
-      ),
-    ).then((results): ServerTelemetryPluginDispatchOutcome => {
-      if (
-        results.some(
-          (result) =>
-            result.status === "fulfilled"
-            && (result.value as { handled?: unknown } | null | undefined)?.handled !== false,
-        )
-      ) {
-        return "accepted";
-      }
-      if (
-        results.some(
-          (result) =>
-            result.status === "rejected" && isPluginTelemetryTimeoutError(result.reason),
-        )
-      ) {
-        return "timed_out";
-      }
-      return "refused";
+    if (!hasAuthorizer) return "refused";
+    const candidates = getEligibleTelemetryWorkers(workerManager);
+    if (candidates.length === 0) return "refused";
+    return authorizeWorkers(candidates, event).then((eligible) => {
+      if (eligible.length === 0) return "refused";
+      return Promise.allSettled(
+        eligible.map((worker) =>
+          workerManager.call(worker.pluginId, "emitTelemetryEvent", event, timeoutMs),
+        ),
+      ).then((results): ServerTelemetryPluginDispatchOutcome => {
+        if (
+          results.some(
+            (result) =>
+              result.status === "fulfilled"
+              && (result.value as { handled?: unknown } | null | undefined)?.handled !== false,
+          )
+        ) {
+          return "accepted";
+        }
+        if (
+          results.some(
+            (result) =>
+              result.status === "rejected" && isPluginTelemetryTimeoutError(result.reason),
+          )
+        ) {
+          return "timed_out";
+        }
+        return "refused";
+      });
     });
   };
-  sink.hasSubscribers = () => getEligibleTelemetryWorkers(workerManager).length > 0;
+  sink.hasSubscribers = () =>
+    hasAuthorizer && getEligibleTelemetryWorkers(workerManager).length > 0;
   return sink;
 }
 
@@ -219,11 +439,11 @@ function buildTelemetryPluginEvent(
   const distinctId =
     mergedContext?.userId ?? (stack?.stackId ? `workspace:${stack.stackId}` : "workspace:unknown");
   const normalizedProperties: Record<string, string | number | boolean | null> = {
+    ...sanitizeTelemetryPluginProperties(properties),
     ...(mergedContext?.companyId ? { company_id: mergedContext.companyId } : {}),
     ...(mergedContext?.userId ? { user_id: mergedContext.userId } : {}),
     ...(mergedContext?.taskId ? { task_id: mergedContext.taskId } : {}),
     ...(mergedContext?.runId ? { run_id: mergedContext.runId } : {}),
-    ...sanitizeTelemetryPluginProperties(properties),
     ...(mergedContext?.sessionId ? { $session_id: mergedContext.sessionId } : {}),
     ...(mergedContext?.windowId ? { $window_id: mergedContext.windowId } : {}),
   };
