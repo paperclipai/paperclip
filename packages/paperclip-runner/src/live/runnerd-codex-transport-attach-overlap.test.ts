@@ -616,6 +616,7 @@ describe("runnerd warm attach registration and prepareLaunch overlap", () => {
       let sawPrepareAndArchiveOverlap = false;
       let sawPrepareAndRegistrationOverlap = false;
       let sawQueuedRunAttachAtActivate = false;
+      let sawPrefetchBeforeCheckpointFlush = false;
       let sawPrefetchBeforeActivate = false;
       let releasePrepare!: () => void;
       const prepareGate = new Promise<void>((resolve) => { releasePrepare = resolve; });
@@ -670,12 +671,16 @@ describe("runnerd warm attach registration and prepareLaunch overlap", () => {
         prepareLaunch,
         measureOperation: async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
           if (name.startsWith("runner.resume.")) observedResumeSpans.push(name);
+          if (name === "runner.resume.checkpoint_flush") {
+            sawPrefetchBeforeCheckpointFlush = prefetchEndpoint.mock.calls.length === 1;
+          }
           return fn();
         },
       });
       await resumed.transport.request("thread/read", {});
       expect(sawPrepareAndArchiveOverlap).toBe(true);
       expect(sawPrepareAndRegistrationOverlap).toBe(true);
+      expect(sawPrefetchBeforeCheckpointFlush).toBe(true);
       expect(sawPrefetchBeforeActivate).toBe(true);
       expect(sawQueuedRunAttachAtActivate).toBe(true);
       expect(controlPlaneRegistration).toHaveBeenCalledTimes(1);
@@ -684,6 +689,7 @@ describe("runnerd warm attach registration and prepareLaunch overlap", () => {
         expect.arrayContaining([
           "runner.resume.prepare_provider",
           "runner.resume.registration",
+          "runner.resume.checkpoint_flush",
           "runner.resume.activate",
           "runner.resume.registration_ready",
           "runner.resume.attach_command",
