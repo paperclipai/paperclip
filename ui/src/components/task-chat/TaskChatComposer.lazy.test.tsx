@@ -327,10 +327,50 @@ describe("TaskChatComposer lazy MarkdownEditor shell", () => {
     expect(container.querySelector('[data-testid="lazy-markdown-editor-fallback"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="upgraded-markdown-editor"]')).toBeNull();
 
-    // Once Conversation messages paints and passes its rAF -> rAF + idle boundary, it upgrades.
+    // Once Conversation messages paints and passes its rAF -> rAF boundary, the
+    // lightweight textarea shell stays mounted through the post-paint settle
+    // window (no immediate same-tick / sub-400ms MarkdownEditor upgrade).
     await act(async () => {
       markAgentChatPainted();
-      await vi.advanceTimersByTimeAsync(500);
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    expect(mockControl.mounts).toBe(0);
+    expect(container.querySelector('[data-testid="lazy-markdown-editor-fallback"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="upgraded-markdown-editor"]')).toBeNull();
+
+    // After the clean post-paint idle delay elapses, it upgrades automatically.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(750);
+    });
+    expect(mockControl.mounts).toBe(1);
+    expect(container.querySelector('[data-testid="upgraded-markdown-editor"]')).not.toBeNull();
+  });
+
+  it("keeps the lightweight textarea shell on /chats/:agentRef frame 0 even when agent chat paint already latched earlier", async () => {
+    window.history.replaceState({}, "", "/ACME/chats/helper");
+    await act(async () => {
+      markAgentChatPainted();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+
+    await act(async () => {
+      root.render(
+        <ThemeProvider>
+          <TaskChatComposer onAdd={vi.fn()} workMode="standard" />
+        </ThemeProvider>,
+      );
+    });
+
+    // Even 250ms after mount, the textarea shell remains without eager upgrade.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    expect(mockControl.mounts).toBe(0);
+    expect(container.querySelector('[data-testid="lazy-markdown-editor-fallback"]')).not.toBeNull();
+
+    // After the post-paint idle window elapses, it upgrades cleanly.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(750);
     });
     expect(mockControl.mounts).toBe(1);
     expect(container.querySelector('[data-testid="upgraded-markdown-editor"]')).not.toBeNull();
@@ -384,4 +424,13 @@ describe("AgentChat / IssueDetail static import graph excludes @mdxeditor/editor
       expect(source).not.toMatch(forbiddenRuntimeImport);
     });
   }
+
+  it("TaskChatThread.tsx and IssueDetail.tsx have no static runtime imports of heavy non-first-frame interaction/recovery/queue modules", () => {
+    const heavyDeferredImport =
+      /^\s*import\s+(?!type\b)(?:[^;"']*?\s+from\s+)?["'][^"']*(?:TaskChatInteractionCard|IssueThreadInteractionCard|ConnectionSetupFlow|AgentConfigForm|TaskChatQueuedMessages|WorkspaceExportRecovery)["']/m;
+    for (const relPath of ["components/TaskChatThread.tsx", "pages/IssueDetail.tsx"]) {
+      const source = readFileSync(path.join(uiSrcDir, relPath), "utf8");
+      expect(source, `${relPath} should lazy-load heavy deferred modules`).not.toMatch(heavyDeferredImport);
+    }
+  });
 });

@@ -31,7 +31,19 @@ import { TaskRecordPanelContext } from "../context/TaskRecordPanelContext";
 import { TaskPanelPeekContext, type TaskPanelPeek, type TaskPanelPeekTarget } from "../context/TaskPanelPeekContext";
 import { useTaskPluginPanels, taskPluginPanelActivationKey, taskPluginPanelId } from "@/hooks/useTaskPluginPanels";
 import { useTaskBrowsers, useBrowserArrivals } from "@/hooks/useTaskBrowsers";
-import { isPreviousServerStopCause, WorkspaceExportRecovery } from "../components/WorkspaceExportRecovery";
+const LazyWorkspaceExportRecovery = lazy(() =>
+  import("../components/WorkspaceExportRecovery").then((m) => ({
+    default: m.WorkspaceExportRecovery,
+  })),
+);
+
+function isPreviousServerStopCause(cause: string | null | undefined) {
+  return (
+    cause === "native_workspace_finalization_owner_unverified" ||
+    cause === "native_controller_host_unverified" ||
+    cause === "ownership_owner_unprovable"
+  );
+}
 import { DispositionRecoveryProvider } from "../components/DispositionRecoveryNotice";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { mergeComposerRunSettings, type ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
@@ -9049,13 +9061,15 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
 
           {taskChatShellEnabled && isMobile ? null : externallyConnectedBanner}
 
-          {resolvedDetailTab === "chat" && (
-            <WorkspaceExportRecovery key={`workspace-export:${issue.activeRecoveryAction?.id ?? issue.id}`}
-              className={shellSectionClass}
-              issueId={issue.id} companyId={issue.companyId}
-              showStatus={!issue.interruption && !issue.executionBlocker?.workspaceRecovery}
-              onRecoveryControlChange={setRetainedRecoveryOwnsRetry}
-              action={issue.activeRecoveryAction ?? null} />
+          {resolvedDetailTab === "chat" && issue.activeRecoveryAction && (
+            <Suspense fallback={null}>
+              <LazyWorkspaceExportRecovery key={`workspace-export:${issue.activeRecoveryAction.id}`}
+                className={shellSectionClass}
+                issueId={issue.id} companyId={issue.companyId}
+                showStatus={!issue.interruption && !issue.executionBlocker?.workspaceRecovery}
+                onRecoveryControlChange={setRetainedRecoveryOwnsRetry}
+                action={issue.activeRecoveryAction} />
+            </Suspense>
           )}
           {resolvedDetailTab === "chat" && (
             <Suspense fallback={null}>

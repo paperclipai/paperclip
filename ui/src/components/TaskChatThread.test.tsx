@@ -14,7 +14,7 @@ import { ThemeProvider } from "@/context/ThemeContext";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ConnectivityProvider, createConnectivityStore } from "@/lib/connectivity";
-import { INITIAL_TRANSCRIPT_REVEAL_BUDGET_MS, TaskChatThread } from "./TaskChatThread";
+import { INITIAL_TRANSCRIPT_REVEAL_BUDGET_MS, loadTaskChatQueuedMessages, TaskChatThread } from "./TaskChatThread";
 import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
 import { STARTUP_LABEL_SHOW_DELAY_MS, startupLabelHoldMs } from "./task-chat/run-startup-stage";
 import { IssueChatThread } from "./IssueChatThread";
@@ -139,7 +139,7 @@ let root: Root | null = null;
 let queryClient: QueryClient;
 
 beforeAll(async () => {
-  await loadMarkdownEditor();
+  await Promise.all([loadMarkdownEditor(), loadTaskChatQueuedMessages()]);
 });
 
 beforeEach(() => {
@@ -979,7 +979,7 @@ describe.each(["legacy", "native"] as const)("%s task history readiness", (runti
   };
 
   beforeAll(async () => {
-  await loadMarkdownEditor();
+  await Promise.all([loadMarkdownEditor(), loadTaskChatQueuedMessages()]);
 });
 
 beforeEach(() => {
@@ -7703,4 +7703,54 @@ it("shows one disclosure for the two IDs of a recorded Antigravity call live and
   nativeTranscriptState.transcriptByRun.set(run.id, entries);
   reload();
   expect(container.querySelector("[data-work-disclosure]")!.textContent).toBe(liveDetails);
+});
+
+it("renders only the latest viewport tail synchronously on initial conversation paint and hydrates older messages after the next frame", async () => {
+  const comments = Array.from({ length: 24 }, (_, idx) => {
+    const num = String(idx + 1).padStart(2, "0");
+    return {
+      ...createLongThreadComments()[0],
+      id: `conv-msg-${num}`,
+      body: `Conversation message #${num}`,
+      createdAt: new Date(Date.UTC(2026, 0, 1, 0, idx)),
+    };
+  });
+  const rafCallbacks: FrameRequestCallback[] = [];
+  const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+    rafCallbacks.push(cb);
+    return rafCallbacks.length;
+  });
+
+  try {
+    render(
+      <TaskChatThread
+        issueId="long-conv"
+        conversationMode
+        preferImmediateReveal
+        comments={comments}
+        onAdd={async () => {}}
+      />,
+    );
+
+    // Frame 0: latest 16 messages render immediately; offscreen older messages are deferred.
+    expect(container.textContent).toContain("Conversation message #24");
+    expect(container.textContent).toContain("Conversation message #09");
+    expect(container.textContent).not.toContain("Conversation message #01");
+    expect(container.textContent).not.toContain("Conversation message #08");
+
+    // Flushing animation frames hydrates the remaining older messages cleanly.
+    await act(async () => {
+      while (rafCallbacks.length > 0) {
+        const next = rafCallbacks.shift()!;
+        next(performance.now());
+      }
+      await Promise.resolve();
+    });
+
+    expect(container.textContent).toContain("Conversation message #01");
+    expect(container.textContent).toContain("Conversation message #08");
+    expect(container.textContent).toContain("Conversation message #24");
+  } finally {
+    rafSpy.mockRestore();
+  }
 });

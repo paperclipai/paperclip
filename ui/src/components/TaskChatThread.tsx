@@ -37,6 +37,7 @@ import { TaskChatExpansionState } from "@/components/task-chat/expansion-state";
 import { TaskChatScrollReady, taskChatHashAnchor, useTaskChatScrollNavigation } from "@/components/task-chat/scroll-navigation";
 import {
   lazy,
+  startTransition,
   Suspense,
   useCallback,
   useEffect,
@@ -114,7 +115,11 @@ import {
   latestPendingRuntimeRequest,
   runtimeRequestReplacesComposerSkip,
 } from "@/components/task-chat/task-chat-model";
-import { TaskChatInteractionCard } from "@/components/task-chat/TaskChatInteractionCard";
+const LazyTaskChatInteractionCard = lazy(() =>
+  import("@/components/task-chat/TaskChatInteractionCard").then((m) => ({
+    default: m.TaskChatInteractionCard,
+  })),
+);
 const LazyTaskChatProtocolCard = lazy(() =>
   import("@/components/task-chat/TaskChatProtocolCard").then((m) => ({
     default: m.TaskChatProtocolCard,
@@ -148,7 +153,27 @@ import {
   RunnerGoalWidget,
   useRunnerGoalControl,
 } from "@/components/task-chat/RunnerGoalWidget";
-import { TaskChatQueuedMessages } from "@/components/task-chat/TaskChatQueuedMessages";
+type TaskChatQueuedMessagesComponent =
+  typeof import("@/components/task-chat/TaskChatQueuedMessages")["TaskChatQueuedMessages"];
+let resolvedTaskChatQueuedMessages: TaskChatQueuedMessagesComponent | null = null;
+let taskChatQueuedMessagesPromise: Promise<TaskChatQueuedMessagesComponent> | null = null;
+
+export function loadTaskChatQueuedMessages(): Promise<TaskChatQueuedMessagesComponent> {
+  if (resolvedTaskChatQueuedMessages) return Promise.resolve(resolvedTaskChatQueuedMessages);
+  if (!taskChatQueuedMessagesPromise) {
+    taskChatQueuedMessagesPromise = import("@/components/task-chat/TaskChatQueuedMessages").then(
+      (m) => {
+        resolvedTaskChatQueuedMessages = m.TaskChatQueuedMessages;
+        return m.TaskChatQueuedMessages;
+      },
+    );
+  }
+  return taskChatQueuedMessagesPromise;
+}
+
+const LazyTaskChatQueuedMessages = lazy(() =>
+  loadTaskChatQueuedMessages().then((Component) => ({ default: Component })),
+);
 import { QUEUED_MESSAGE_AUTO_STEER_DELAY_MS } from "@/components/task-chat/queued-message-auto-steer";
 import { useSidebar } from "@/context/SidebarContext";
 import { useStreamlinedUiEnabled } from "@/hooks/useStreamlinedUiEnabled";
@@ -3204,34 +3229,36 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     : null;
   const renderInteraction = useCallback(
     (item: TaskChatInteractionItem) => item.interaction.id === mobileComposerInteractionId ? null : (
-      <TaskChatInteractionCard
-        item={item}
-        onReviewRequest={reopenToolReview}
-        showUnansweredQuestion
-        showPendingRequest
-        planDocument={planDocument}
-        showPlanPreview={
-          !threadOwnsPlanPreview(
-            item.interaction,
-            planDocument,
-            planDocumentSourceRunId,
-            settledRunIds,
-            tailRunId,
-          )
-        }
-        agentMap={agentMap}
-        currentUserId={currentUserId}
-        userLabelMap={userLabelMap}
-        onAcceptInteraction={onAcceptInteraction}
-        onRejectInteraction={onRejectInteraction}
-        onSubmitInteractionAnswers={onSubmitInteractionAnswers}
-        onCancelInteraction={onCancelInteraction}
-        onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
-        onSubmitInteractionDecision={onSubmitInteractionDecision}
-        onUploadImage={imageUploadHandler}
-        mentions={mentions}
-        externalReferences={externalReferences}
-      />
+      <Suspense fallback={null}>
+        <LazyTaskChatInteractionCard
+          item={item}
+          onReviewRequest={reopenToolReview}
+          showUnansweredQuestion
+          showPendingRequest
+          planDocument={planDocument}
+          showPlanPreview={
+            !threadOwnsPlanPreview(
+              item.interaction,
+              planDocument,
+              planDocumentSourceRunId,
+              settledRunIds,
+              tailRunId,
+            )
+          }
+          agentMap={agentMap}
+          currentUserId={currentUserId}
+          userLabelMap={userLabelMap}
+          onAcceptInteraction={onAcceptInteraction}
+          onRejectInteraction={onRejectInteraction}
+          onSubmitInteractionAnswers={onSubmitInteractionAnswers}
+          onCancelInteraction={onCancelInteraction}
+          onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
+          onSubmitInteractionDecision={onSubmitInteractionDecision}
+          onUploadImage={imageUploadHandler}
+          mentions={mentions}
+          externalReferences={externalReferences}
+        />
+      </Suspense>
     ),
     [
       agentMap,
@@ -3291,28 +3318,30 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         />
       </Suspense>
     ) : (
-      <TaskChatInteractionCard
-        key={selectedPendingInput.key}
-        item={{
-          id: `interaction:${selectedPendingInput.interaction.id}`,
-          kind: "interaction",
-          interaction: selectedPendingInput.interaction,
-        }}
-        presentation="takeover"
-        draftKey={interactionDraftKey}
-        planDocument={planDocument}
-        agentMap={agentMap}
-        currentUserId={currentUserId}
-        userLabelMap={userLabelMap}
-        onAcceptInteraction={onAcceptInteraction}
-        onRejectInteraction={onRejectInteraction}
-        onSubmitInteractionAnswers={onSubmitInteractionAnswers}
-        onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
-        onSubmitInteractionDecision={onSubmitInteractionDecision}
-        onUploadImage={imageUploadHandler}
-        mentions={mentions}
-        externalReferences={externalReferences}
-      />
+      <Suspense fallback={null}>
+        <LazyTaskChatInteractionCard
+          key={selectedPendingInput.key}
+          item={{
+            id: `interaction:${selectedPendingInput.interaction.id}`,
+            kind: "interaction",
+            interaction: selectedPendingInput.interaction,
+          }}
+          presentation="takeover"
+          draftKey={interactionDraftKey}
+          planDocument={planDocument}
+          agentMap={agentMap}
+          currentUserId={currentUserId}
+          userLabelMap={userLabelMap}
+          onAcceptInteraction={onAcceptInteraction}
+          onRejectInteraction={onRejectInteraction}
+          onSubmitInteractionAnswers={onSubmitInteractionAnswers}
+          onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
+          onSubmitInteractionDecision={onSubmitInteractionDecision}
+          onUploadImage={imageUploadHandler}
+          mentions={mentions}
+          externalReferences={externalReferences}
+        />
+      </Suspense>
     )
   ) : null;
   const isQuestion = selectedPendingInput?.kind === "durable"
@@ -3564,6 +3593,50 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       markAgentChatPainted();
     }
   }, [conversationMode, historyRevealed]);
+
+  // On initial paint of a long conversation, render only the bottom viewport
+  // tail synchronously so MarkdownBody parsing for dozens of offscreen older
+  // messages never blocks frame 0; hydrate the older items after first paint
+  // in a non-urgent transition while TaskMessageScroller remains pinned.
+  const INITIAL_CONVERSATION_TAIL_ITEMS = 16;
+  const [expandedTailHistoryKey, setExpandedTailHistoryKey] = useState<string | null | undefined>(undefined);
+  const olderConversationItemsDeferred = Boolean(
+    conversationMode &&
+    !scrollNavigation.hash &&
+    displayedItems.length > INITIAL_CONVERSATION_TAIL_ITEMS &&
+    expandedTailHistoryKey !== historyKey,
+  );
+  useEffect(() => {
+    if (!olderConversationItemsDeferred || !historyRevealed) return;
+    let cancelled = false;
+    let frameId: number | null = null;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    const expand = () => {
+      if (cancelled) return;
+      startTransition(() => {
+        setExpandedTailHistoryKey(historyKey);
+      });
+    };
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      frameId = window.requestAnimationFrame(() => {
+        frameId = null;
+        expand();
+      });
+    } else {
+      timerId = setTimeout(expand, 0);
+    }
+    return () => {
+      cancelled = true;
+      if (frameId !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(frameId);
+      }
+      if (timerId !== null) clearTimeout(timerId);
+    };
+  }, [olderConversationItemsDeferred, historyRevealed, historyKey]);
+  const initialPaintItems = useMemo(
+    () => (olderConversationItemsDeferred ? displayedItems.slice(-INITIAL_CONVERSATION_TAIL_ITEMS) : displayedItems),
+    [displayedItems, olderConversationItemsDeferred],
+  );
   const retryHistory = () => {
     onRetryInitialHistory?.();
     retryLogs?.();
@@ -3571,55 +3644,71 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     void retryPlan();
   };
 
-  const queuedMessages = showComposer && !composerPause ? (
-    <TaskChatQueuedMessages
-      key={issueId}
-      presentation={conversationMode ? "conversation" : "composer"}
-      attachments={attachments}
-      queue={queuedMessageQueue ?? emptyQueuedCommentQueue}
-      currentUserId={currentUserId}
-      agentMap={agentMap}
-      userLabelMap={userLabelMap}
-      userProfileMap={userProfileMap}
-      onEdit={beginQueuedEdit}
-      editingCommentId={queuedEdit?.commentId ?? null}
-      autoSteerDelayMs={queuedMessageAutoSteerDelayMs}
-      onReorder={async (orderedCommentIds, revision) => {
-        if (!onReorderQueuedComments)
-          throw new Error("Queue reordering is unavailable.");
-        await onReorderQueuedComments(
-          orderedCommentIds,
-          revision,
-        );
-      }}
-      onSteer={async (commentId, revision) => {
-        if (!onSteerQueuedComment)
-          throw new Error("Steering is unavailable.");
-        await onSteerQueuedComment(commentId, revision);
-      }}
-      onInterrupt={
-        onInterruptQueued && queuedMessageQueue?.queueId
-          ? async () => {
-              return onInterruptQueued(
-                queuedMessageQueue.targetRunId,
-              );
-            }
-          : undefined
-      }
-      onDiscard={async (commentId, revision) => {
-        if (commentId.startsWith("optimistic-")) {
-          if (!onCancelQueued)
-            throw new Error("Discard is unavailable.");
-          onCancelQueued(commentId);
-          return;
+  const queuedMessagesScopeKey = issueId ?? "__default__";
+  const [queuedMessagesActivatedKey, setQueuedMessagesActivatedKey] = useState<string | null>(null);
+  const hasQueuedEntries = (queuedMessageQueue?.entries.length ?? 0) > 0;
+  useEffect(() => {
+    if (hasQueuedEntries && queuedMessagesActivatedKey !== queuedMessagesScopeKey) {
+      setQueuedMessagesActivatedKey(queuedMessagesScopeKey);
+    }
+  }, [hasQueuedEntries, queuedMessagesActivatedKey, queuedMessagesScopeKey]);
+  const mountQueuedMessages =
+    showComposer &&
+    !composerPause &&
+    (hasQueuedEntries || queuedMessagesActivatedKey === queuedMessagesScopeKey);
+
+  const QueuedMessagesComponent = resolvedTaskChatQueuedMessages ?? LazyTaskChatQueuedMessages;
+  const queuedMessages = mountQueuedMessages ? (
+    <Suspense fallback={null}>
+      <QueuedMessagesComponent
+        key={issueId}
+        presentation={conversationMode ? "conversation" : "composer"}
+        attachments={attachments}
+        queue={queuedMessageQueue ?? emptyQueuedCommentQueue}
+        currentUserId={currentUserId}
+        agentMap={agentMap}
+        userLabelMap={userLabelMap}
+        userProfileMap={userProfileMap}
+        onEdit={beginQueuedEdit}
+        editingCommentId={queuedEdit?.commentId ?? null}
+        autoSteerDelayMs={queuedMessageAutoSteerDelayMs}
+        onReorder={async (orderedCommentIds, revision) => {
+          if (!onReorderQueuedComments)
+            throw new Error("Queue reordering is unavailable.");
+          await onReorderQueuedComments(
+            orderedCommentIds,
+            revision,
+          );
+        }}
+        onSteer={async (commentId, revision) => {
+          if (!onSteerQueuedComment)
+            throw new Error("Steering is unavailable.");
+          await onSteerQueuedComment(commentId, revision);
+        }}
+        onInterrupt={
+          onInterruptQueued && queuedMessageQueue?.queueId
+            ? async () => {
+                return onInterruptQueued(
+                  queuedMessageQueue.targetRunId,
+                );
+              }
+            : undefined
         }
-        if (!onDiscardQueuedComment)
-          throw new Error("Discard is unavailable.");
-        await onDiscardQueuedComment(commentId, revision);
-        if (queuedEdit?.commentId === commentId)
-          setQueuedEdit(null);
-      }}
-    />
+        onDiscard={async (commentId, revision) => {
+          if (commentId.startsWith("optimistic-")) {
+            if (!onCancelQueued)
+              throw new Error("Discard is unavailable.");
+            onCancelQueued(commentId);
+            return;
+          }
+          if (!onDiscardQueuedComment)
+            throw new Error("Discard is unavailable.");
+          await onDiscardQueuedComment(commentId, revision);
+          if (queuedEdit?.commentId === commentId)
+            setQueuedEdit(null);
+        }}
+      />
+    </Suspense>
   ) : null;
 
   const noticeInDock = uiRefresh && showComposer && !composerPause && !!composerTakeover;
@@ -3723,7 +3812,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                     ) : (
                       <RunFileCardsContext.Provider value={runFileCards}>
                       <TaskChatThreadView
-                        items={displayedItems}
+                        items={initialPaintItems}
                         historyVisible={historyRevealed}
                         onboardingWelcomeAnimation={props.onboardingWelcomeAnimation}
                         scrollingHistory={scrollingHistory}
