@@ -1,17 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { NavLink, useLocation } from "@/lib/router";
 import { useQuery } from "@tanstack/react-query";
 import { FolderOpen, Lock, Loader2, LogOut, MoreHorizontal, Plus } from "lucide-react";
-import {
-  DndContext,
-  MouseSensor,
-  closestCenter,
-  type DragEndEvent,
-  useSensor,
-  useSensors,
-} from "@dnd-kit/core";
-import { SortableContext, arrayMove, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
-import { CSS } from "@dnd-kit/utilities";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
 import { useSidebar } from "../context/SidebarContext";
@@ -208,35 +198,15 @@ function ProjectItem({
   );
 }
 
-function SortableProjectItem(props: ProjectItemProps) {
-  const {
-    attributes,
-    listeners,
-    setNodeRef,
-    transform,
-    transition,
-    isDragging,
-  } = useSortable({ id: props.project.id });
-
-  return (
-    <div
-      ref={setNodeRef}
-      style={{
-        transform: CSS.Transform.toString(transform),
-        transition,
-        zIndex: isDragging ? 10 : undefined,
-      }}
-      className={cn(isDragging && "opacity-80")}
-      {...attributes}
-      {...listeners}
-    >
-      <ProjectItem {...props} isDragging={isDragging} />
-    </div>
-  );
-}
+const SortableSidebarProjectList = lazy(() =>
+  import("./SortableSidebarProjectList").then((module) => ({
+    default: module.SortableSidebarProjectList,
+  })),
+);
 
 export function SidebarProjects() {
   const [open, setOpen] = useState(true);
+  const [reorderActivated, setReorderActivated] = useState(false);
   const { selectedCompany, selectedCompanyId } = useCompany();
   const { openNewProject } = useDialogActions();
   const { isMobile, setSidebarOpen } = useSidebar();
@@ -292,12 +262,6 @@ export function SidebarProjects() {
 
   const projectMatch = location.pathname.match(/^\/(?:[^/]+\/)?projects\/([^/]+)/);
   const activeProjectRef = projectMatch?.[1] ?? null;
-  const sensors = useSensors(
-    // Project reordering is intentionally desktop-only; touch should remain tap/scroll behavior.
-    useSensor(MouseSensor, {
-      activationConstraint: { distance: 8 },
-    }),
-  );
 
   useEffect(() => {
     if (!sortModeStorageKey) {
@@ -340,22 +304,6 @@ export function SidebarProjects() {
     [sortModeStorageKey],
   );
 
-  const handleDragEnd = useCallback(
-    (event: DragEndEvent) => {
-      if (!isTopMode) return;
-      const { active, over } = event;
-      if (!over || active.id === over.id) return;
-
-      const ids = orderedProjects.map((project) => project.id);
-      const oldIndex = ids.indexOf(active.id as string);
-      const newIndex = ids.indexOf(over.id as string);
-      if (oldIndex === -1 || newIndex === -1) return;
-
-      persistOrder(arrayMove(ids, oldIndex, newIndex));
-    },
-    [isTopMode, orderedProjects, persistOrder],
-  );
-
   const leaveProject = useCallback(
     (project: Project) => membershipMutation.mutate({
       resourceType: "project",
@@ -373,7 +321,7 @@ export function SidebarProjects() {
     [membershipMutation.isPending, membershipMutation.variables],
   );
 
-  const renderProject = (project: Project) => (
+  const renderProject = (project: Project, isDragging = false) => (
     <ProjectItem
       key={project.id}
       activeProjectRef={activeProjectRef}
@@ -385,7 +333,18 @@ export function SidebarProjects() {
       setSidebarOpen={setSidebarOpen}
       onLeaveProject={leaveProject}
       leaving={projectLeaving(project)}
+      isDragging={isDragging}
     />
+  );
+
+  const staticProjectList = (
+    <div
+      className="flex flex-col gap-0.5"
+      onPointerEnter={canReorderProjects && orderedProjects.length > 1 ? () => setReorderActivated(true) : undefined}
+      onFocus={canReorderProjects && orderedProjects.length > 1 ? () => setReorderActivated(true) : undefined}
+    >
+      {(canReorderProjects ? orderedProjects : sortedProjects).map((project: Project) => renderProject(project))}
+    </div>
   );
 
   return (
@@ -409,38 +368,16 @@ export function SidebarProjects() {
         onRadioValueChange: persistSortMode,
       }}
     >
-      {canReorderProjects ? (
-        <DndContext
-          sensors={sensors}
-          collisionDetection={closestCenter}
-          onDragEnd={handleDragEnd}
-        >
-          <SortableContext
-            items={orderedProjects.map((project) => project.id)}
-            strategy={verticalListSortingStrategy}
-          >
-            <div className="flex flex-col gap-0.5">
-              {orderedProjects.map((project: Project) => (
-                <SortableProjectItem
-                  key={project.id}
-                  activeProjectRef={activeProjectRef}
-                  companyId={selectedCompanyId}
-                  companyPrefix={selectedCompany?.issuePrefix ?? null}
-                  isMobile={isMobile}
-                  project={project}
-                  projectSidebarSlots={projectSidebarSlots}
-                  setSidebarOpen={setSidebarOpen}
-                  onLeaveProject={leaveProject}
-                  leaving={projectLeaving(project)}
-                />
-              ))}
-            </div>
-          </SortableContext>
-        </DndContext>
+      {canReorderProjects && orderedProjects.length > 1 && reorderActivated ? (
+        <Suspense fallback={staticProjectList}>
+          <SortableSidebarProjectList
+            orderedProjects={orderedProjects}
+            onPersistOrder={persistOrder}
+            renderProject={renderProject}
+          />
+        </Suspense>
       ) : (
-        <div className="flex flex-col gap-0.5">
-          {sortedProjects.map((project: Project) => renderProject(project))}
-        </div>
+        staticProjectList
       )}
     </SidebarSection>
   );

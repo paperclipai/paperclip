@@ -1,4 +1,3 @@
-import { CoordinatorSidebar } from "./CoordinatorSidebar";
 import { isWaitingToStart } from "../lib/agent-queue-wait";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import {
@@ -27,7 +26,7 @@ import {
   Compass,
   Database,
 } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { lazy, Suspense, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { SidebarSection } from "./SidebarSection";
 import { SidebarNavItem } from "./SidebarNavItem";
@@ -56,9 +55,19 @@ import { PluginLauncherOutlet } from "@/plugins/launchers";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu";
 import { primarySidebarStyles } from "./primary-sidebar-styles";
 
+const CoordinatorSidebar = lazy(() =>
+  import("./CoordinatorSidebar").then((module) => ({ default: module.CoordinatorSidebar })),
+);
+
 export function Sidebar({ children }: { children?: ReactNode }) {
   const { enabled } = useCoordinatorWorkspaceEnabled();
-  return enabled ? <CoordinatorSidebar>{children}</CoordinatorSidebar> : <ClassicSidebar>{children}</ClassicSidebar>;
+  return enabled ? (
+    <Suspense fallback={null}>
+      <CoordinatorSidebar>{children}</CoordinatorSidebar>
+    </Suspense>
+  ) : (
+    <ClassicSidebar>{children}</ClassicSidebar>
+  );
 }
 
 function ClassicSidebar({ children }: { children?: ReactNode }) {
