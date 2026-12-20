@@ -628,10 +628,7 @@ export class AcpxRuntimeHost {
         void pending.catch(() => undefined);
         return pending;
       };
-      const extraStdioMcpServers = options.providerPolicy?.readOnly
-        ? []
-        : prepareStdioMcpBindings(options.environment ?? {}, sandbox.root);
-      const startBridge = () => options.semanticTools
+      const startBridge = (stdioMcpServerCount = 0) => options.semanticTools
         ? acquireAbortableAdmissionResource({
             signal: options.signal,
             acquire: () => startRunnerToolBridge({
@@ -649,7 +646,7 @@ export class AcpxRuntimeHost {
                 ? {
                     schemaPatternDialect: "re2" as const,
                     compactToolSchemas: true,
-                    toolListBudget: antigravityBridgeToolListBudget(extraStdioMcpServers.length),
+                    toolListBudget: antigravityBridgeToolListBudget(stdioMcpServerCount),
                   }
                 : {}),
             }),
@@ -830,6 +827,9 @@ export class AcpxRuntimeHost {
         );
         options.signal?.throwIfAborted();
       }
+      const extraStdioMcpServers = options.providerPolicy?.readOnly
+        ? []
+        : prepareStdioMcpBindings(options.environment ?? {}, sandbox.root);
       // Pi verifies signed command bytes at the command boundary before opening
       // any tool bridge; other agents can overlap command open with tool bridge setup.
       await measureBootstrapPhase("acpx.command_and_bridge", async () => {
@@ -837,12 +837,12 @@ export class AcpxRuntimeHost {
           admissionStage = "command";
           command = await openProviderCommand();
           admissionStage = "tool_bridge";
-          toolBridge = await startBridge();
+          toolBridge = await startBridge(extraStdioMcpServers.length);
         } else {
           admissionStage = "command";
           const commandPromise = prefetchedCommand ?? openProviderCommand();
           prefetchedCommand = null;
-          const bridgePromise = prefetchedBridge ?? startBridge();
+          const bridgePromise = prefetchedBridge ?? startBridge(extraStdioMcpServers.length);
           prefetchedBridge = null;
           const [commandResult, toolBridgeResult] = await Promise.allSettled([
             commandPromise,
