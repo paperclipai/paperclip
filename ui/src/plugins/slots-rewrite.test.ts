@@ -19,3 +19,32 @@ it("leaves the same specifier alone outside an import", () => {
   const source = 'const label="react";const kind=transform("react");';
   expect(rewrite(source)).toBe(source);
 });
+
+it("leaves import-like text inside strings alone", () => {
+  const source = `const a='import"react"';const b="from'react'";const c="say \\"from\\"";import"react";`;
+  const rewritten = rewrite(source);
+  expect(rewritten.startsWith(`const a='import"react"';const b="from'react'";const c="say \\"from\\"";import"blob:`)).toBe(true);
+});
+
+it("leaves import-like text inside template literals alone", () => {
+  const source = 'const a=`from"react"`;const b=`${f(`import"react"`)}from"react"`;import"react";';
+  const rewritten = rewrite(source);
+  expect(rewritten.startsWith('const a=`from"react"`;const b=`${f(`import"react"`)}from"react"`;import"blob:')).toBe(true);
+});
+
+it("leaves import-like text inside comments alone", () => {
+  const source = '// import"react"\n/* from"react" */import/* side effect */"react";';
+  const rewritten = rewrite(source);
+  expect(rewritten.startsWith('// import"react"\n/* from"react" */import/* side effect */"blob:')).toBe(true);
+});
+
+it("leaves import-like text inside regular expressions alone", () => {
+  const source = 'const a=/from"react"/g;const b=x.split(/[/"]import"react"/);import"react";';
+  const rewritten = rewrite(source);
+  expect(rewritten.startsWith('const a=/from"react"/g;const b=x.split(/[/"]import"react"/);import"blob:')).toBe(true);
+});
+
+it("reads a slash after a value as division, not a regular expression", () => {
+  const source = 'const a=b/c,d=e[0]/f(1)/g;i++/2;import{x}from"react";';
+  expect(rewrite(source)).toMatch(/from"blob:/);
+});
