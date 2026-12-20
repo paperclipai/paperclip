@@ -36,6 +36,9 @@ import { environmentService } from "../services/environments.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { buildExecutionWorkspaceAdapterConfig } from "../services/execution-workspace-policy.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
+import { environmentRunnerLaunchRequirementsSchema } from "@paperclipai/plugin-sdk";
+import { parseNativeRuntimeContext, runnerProviderLaunchRequirements } from "../vendor/paperclip-runner/index.js";
+import { buildNativeRuntimeContext } from "../services/native-runtime/runtime-context.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 
 function deferred<T>() {
@@ -384,9 +387,9 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     const resolvedInstanceSettings = await instanceSettingsService(db).get();
     const appendRunEvent = vi.fn();
     const environment = selectedEnvironmentForConfig ?? await environmentService(db).ensureLocalEnvironment();
-    return { run, appendRunEvent, prepare: () => prepareHeartbeatExecutionConfiguration(db, {
+    return { run, agent, appendRunEvent, prepare: () => prepareHeartbeatExecutionConfiguration(db, {
       run, agent,
-      task: { issueId: f.issueId, context: { ...snapshot, issueId: f.issueId }, responsibleUserId: null, pinnedSkillTest, adoptingLiveRunner,
+      task: { issueId: f.issueId, context: { ...snapshot, issueId: f.issueId }, responsibleUserId: aiBinding ? f.userId : null, pinnedSkillTest, adoptingLiveRunner,
         acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null,
         taskProjectContext: null, routineEnvContext: { routineId: null, env: null, responsibleUserId: null } },
       config: { sourceWorkspaceConfig: config, aiBinding },
@@ -479,6 +482,35 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     const environment = { ...await environmentService(db).ensureLocalEnvironment(), driver: "ssh", config: { useHostAuth: false } } as Environment;
     const opening = await configuration(f, { provider: "codex" }, {}, "paperclip_runner", false, "shared_workspace", environment);
     await expect(opening.prepare()).rejects.toMatchObject({ resultJson: { configurationIncomplete: { reason: "ssh_ai_connection_required" } } });
+  });
+
+  it("gives a task plugin readable pinned skill files on a cold launch", async () => {
+    const f = await seed(true);
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    const binding = aiConnectionBindingSchema.parse(agent.runtimeConfig!.aiConnection);
+    const skills = companySkillService(db);
+    const skill = await skills.createLocalSkill(f.companyId, { name: "Launch resource" });
+    const script = `#!/bin/sh\necho ${randomUUID()}\n`;
+    const pin = await skills.updateFile(f.companyId, skill.id, "scripts/run.sh", script, null, { executable: true });
+    await skills.updateFile(f.companyId, skill.id, "scripts/run.sh", "#!/bin/sh\necho newer\n");
+    const config = { provider: "codex", paperclipSkillSync: { desiredSkills: [skill.key] } };
+    const opening = await configuration(f, config, {}, "paperclip_runner", false, "shared_workspace",
+      await runnerTaskEnvironment(), { key: skill.key, versionId: pin.versionId! }, false, binding);
+    const result = await opening.prepare();
+    if (!result.prepared) throw new Error("Configuration did not finish");
+
+    const context = await buildNativeRuntimeContext({ db, agent: opening.agent, runId: opening.run.id, appTools: "disabled",
+      runtimeConfig: result.runtimeConfig, runtimeSkillEntries: result.runtimeSkillEntries });
+    const requirements = runnerProviderLaunchRequirements({ provider: "codex" }, {
+      runnerInstanceId: "runner", environmentLeaseId: "lease", runId: opening.run.id,
+      normalizedSessionId: "session", turnId: "turn", itemId: "item",
+    }, {}, context, "Core instructions");
+    const request = environmentRunnerLaunchRequirementsSchema.parse(requirements);
+    const [assigned] = parseNativeRuntimeContext(request.runtimeContext).skills;
+    expect(assigned).toMatchObject({ key: skill.key, versionId: pin.versionId });
+    const source = path.join(assigned!.bundle.rootPath, "scripts/run.sh");
+    expect(await readFile(source, "utf8")).toBe(script);
+    expect((await stat(source)).mode & 0o111).not.toBe(0);
   });
 
   it("delivers the Studio pin instead of ordinary assignments and recovers that exact native selection", async () => {

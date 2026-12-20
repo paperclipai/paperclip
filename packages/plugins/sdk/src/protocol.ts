@@ -1597,15 +1597,13 @@ export interface HostToWorkerMethods {
 /** Union of all host→worker method names. */
 export type HostToWorkerMethodName = keyof HostToWorkerMethods;
 
-/** Required methods the worker MUST implement. */
-export const HOST_TO_WORKER_REQUIRED_METHODS: readonly HostToWorkerMethodName[] = [
+const requiredWorkerMethods = [
   "initialize",
   "health",
   "shutdown",
 ] as const;
 
-/** Optional methods the worker MAY implement. */
-export const HOST_TO_WORKER_OPTIONAL_METHODS: readonly HostToWorkerMethodName[] = [
+const optionalWorkerMethods = [
   "prepareIdleSleep",
   "releaseIdleSleep",
   "validateConfig",
@@ -1658,6 +1656,19 @@ export const HOST_TO_WORKER_OPTIONAL_METHODS: readonly HostToWorkerMethodName[] 
   "duplexChannelStop",
   "duplexChannelClose",
 ] as const;
+
+// Classify every RPC exactly once while keeping the public arrays usable with any method name.
+type RequiredWorkerMethod = typeof requiredWorkerMethods[number];
+type OptionalWorkerMethod = typeof optionalWorkerMethods[number];
+type AssertNever<T extends never> = T;
+type UnclassifiedWorkerMethod = AssertNever<Exclude<HostToWorkerMethodName, RequiredWorkerMethod | OptionalWorkerMethod>>;
+type DuplicateWorkerClassification = AssertNever<RequiredWorkerMethod & OptionalWorkerMethod>;
+
+/** Required methods the worker MUST implement. */
+export const HOST_TO_WORKER_REQUIRED_METHODS: readonly HostToWorkerMethodName[] = requiredWorkerMethods;
+
+/** Optional methods the worker MAY implement. */
+export const HOST_TO_WORKER_OPTIONAL_METHODS: readonly HostToWorkerMethodName[] = optionalWorkerMethods;
 
 // ---------------------------------------------------------------------------
 // Worker → Host Method Signatures (SDK client calls)
