@@ -112,6 +112,8 @@ import type {
   PluginDuplexChannelStopParams,
   PluginDuplexChannelCloseParams,
   PluginDuplexChannelCloseResult,
+  PluginAvailabilityNotice,
+  PluginAvailabilityNotifyResult,
 } from "./protocol.js";
 
 // ---------------------------------------------------------------------------
@@ -394,6 +396,15 @@ export interface PluginDefinition {
 
   /** Best-effort revoke one active lease or all leases for a connection/grant/agent. Requires ai.providers.provide. */
   onRevokeAiProviderRuntime?(params: AiProviderRevokeRequest): Promise<void>;
+
+  /**
+   * Deliver a plugin availability notification to a subscribed recipient.
+   * Requires `plugin.availability.notify`. Return `{ accepted: true }` once
+   * delivery is accepted; return `{ accepted: false }` or throw to retry later.
+   */
+  onPluginAvailabilityNotice?(
+    notice: PluginAvailabilityNotice,
+  ): Promise<PluginAvailabilityNotifyResult>;
 
   /**
    * Called when Paperclip needs the current normalized status for one external

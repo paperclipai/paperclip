@@ -1312,6 +1312,124 @@ describe("AI connection router RPC", () => {
   });
 });
 
+describe("plugin availability notification RPC", () => {
+  it("advertises and invokes onPluginAvailabilityNotice when implemented", async () => {
+    const input = new PassThrough(), output = new PassThrough();
+    const reader = createInterface({ input: output });
+    const notice = {
+      issueId: "issue-123",
+      pluginName: "Linear",
+      email: "user@example.test",
+    };
+    let received: unknown;
+    const plugin = definePlugin({
+      async setup() {},
+      async onPluginAvailabilityNotice(params) {
+        received = params;
+        return { accepted: true };
+      },
+    });
+    const worker = startWorkerRpcHost({ plugin, stdin: input, stdout: output });
+    let sequence = 0;
+    const pending = new Map<string, (value: unknown) => void>();
+    reader.on("line", (line) => {
+      const response = parseMessage(line);
+      if (isJsonRpcResponse(response)) {
+        pending.get(String(response.id))?.(response);
+        pending.delete(String(response.id));
+      }
+    });
+    const call = (method: string, params: unknown) =>
+      new Promise<JsonRpcResponse>((resolve) => {
+        const id = String(++sequence);
+        pending.set(id, (value) => resolve(value as JsonRpcResponse));
+        input.write(serializeMessage(createRequest(method, params, id)));
+      });
+    try {
+      const initialized = await call("initialize", {
+        manifest: {
+          id: "fixture.notifier",
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: "Notifier",
+          description: "Fixture",
+          author: "Tests",
+          categories: ["automation"],
+          capabilities: ["plugin.availability.notify"],
+          entrypoints: {},
+        },
+        config: {},
+        databaseNamespace: null,
+      });
+      expect((initialized as { result: { supportedMethods: string[] } }).result.supportedMethods).toContain(
+        "notifyPluginAvailability",
+      );
+      expect((await call("notifyPluginAvailability", notice) as { result: unknown }).result).toEqual({
+        accepted: true,
+      });
+      expect(received).toEqual(notice);
+    } finally {
+      worker.stop();
+      reader.close();
+      input.destroy();
+      output.destroy();
+    }
+  });
+
+  it("omits notifyPluginAvailability and returns METHOD_NOT_IMPLEMENTED when not implemented", async () => {
+    const input = new PassThrough(), output = new PassThrough();
+    const reader = createInterface({ input: output });
+    const plugin = definePlugin({ async setup() {} });
+    const worker = startWorkerRpcHost({ plugin, stdin: input, stdout: output });
+    let sequence = 0;
+    const pending = new Map<string, (value: unknown) => void>();
+    reader.on("line", (line) => {
+      const response = parseMessage(line);
+      if (isJsonRpcResponse(response)) {
+        pending.get(String(response.id))?.(response);
+        pending.delete(String(response.id));
+      }
+    });
+    const call = (method: string, params: unknown) =>
+      new Promise<JsonRpcResponse>((resolve) => {
+        const id = String(++sequence);
+        pending.set(id, (value) => resolve(value as JsonRpcResponse));
+        input.write(serializeMessage(createRequest(method, params, id)));
+      });
+    try {
+      const initialized = await call("initialize", {
+        manifest: {
+          id: "fixture.bare",
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: "Bare",
+          description: "Fixture",
+          author: "Tests",
+          categories: ["automation"],
+          capabilities: ["ui.sidebar.register"],
+          entrypoints: {},
+        },
+        config: {},
+        databaseNamespace: null,
+      });
+      expect((initialized as { result: { supportedMethods: string[] } }).result.supportedMethods).not.toContain(
+        "notifyPluginAvailability",
+      );
+      const response = (await call("notifyPluginAvailability", {
+        issueId: "issue-123",
+        pluginName: "Linear",
+        email: "user@example.test",
+      })) as { error?: { code: number } };
+      expect(response.error?.code).toBe(PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED);
+    } finally {
+      worker.stop();
+      reader.close();
+      input.destroy();
+      output.destroy();
+    }
+  });
+});
+
 describe("plugin connector RPC", () => {
   const connectorManifest = (tools: unknown) => ({ id: "fixture.connector", apiVersion: 1, version: "1.0.0", displayName: "Connector", description: "Fixture",
     author: "Tests", categories: ["connector"], capabilities: ["connectors.provide"], entrypoints: {},

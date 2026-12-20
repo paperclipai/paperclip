@@ -511,6 +511,24 @@ export interface ListConnectorToolsResult {
   tools: import("./types.js").ConnectorToolDescriptor[];
 }
 
+/**
+ * Input for the `notifyPluginAvailability` RPC method.
+ * Delivered when a requested plugin or integration becomes available.
+ */
+export interface PluginAvailabilityNotice {
+  issueId: string;
+  pluginName: string;
+  email: string;
+}
+
+/**
+ * Result returned by the `notifyPluginAvailability` RPC method.
+ * The host marks the subscription sent only when `accepted` is `true`.
+ */
+export interface PluginAvailabilityNotifyResult {
+  accepted: boolean;
+}
+
 export interface PluginExternalObjectUrlCandidate {
   sanitizedCanonicalUrl: string;
   sanitizedDisplayUrl: string;
@@ -1479,6 +1497,10 @@ export interface HostToWorkerMethods {
   getAiProviderCatalog: [params: Record<string, never>, result: AiProviderCatalogResult];
   prepareAiProviderRuntime: [params: AiProviderRuntimeRequest, result: AiProviderRuntimeResult];
   revokeAiProviderRuntime: [params: AiProviderRevokeRequest, result: void];
+  notifyPluginAvailability: [
+    params: PluginAvailabilityNotice,
+    result: PluginAvailabilityNotifyResult,
+  ];
   resolveExternalObject: [
     params: ResolveExternalObjectParams,
     result: PluginExternalObjectResolveResult,
@@ -1625,6 +1647,7 @@ const optionalWorkerMethods = [
   "getAiProviderCatalog",
   "prepareAiProviderRuntime",
   "revokeAiProviderRuntime",
+  "notifyPluginAvailability",
   "resolveExternalObject",
   "refreshExternalObjects",
   "environmentValidateConfig",
