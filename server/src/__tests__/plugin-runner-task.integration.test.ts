@@ -477,6 +477,7 @@ databaseSuite("Core plugin Runner task lifecycle", () => {
     });
     if (!teardownSucceeds) {
       await expect(acquire).rejects.toThrow("native_plugin_recovery_termination_unconfirmed");
+      await expect(acquire).rejects.toMatchObject({ code: "native_plugin_recovery_termination_unconfirmed" });
       expect(operations).toEqual(["stop", "status"]);
       expect(operations).not.toContain("environmentAcquireLease");
       const [stillPending] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, oldLeaseId));
@@ -518,10 +519,47 @@ databaseSuite("Core plugin Runner task lifecycle", () => {
     await expect(environmentRunOrchestrator(db, { environmentRuntime: runtime }).acquireForRun({
       companyId, selectedEnvironmentId: environmentId, localEnvironmentId: randomUUID(), adapterType: "paperclip_runner", agentId,
       issueId: null, heartbeatRunId: runId, persistedExecutionWorkspace: null, executionWorkspaceSettings: null, recoverPluginTask: true,
-    })).rejects.toThrow("native_plugin_recovery_termination_unconfirmed");
+    })).rejects.toMatchObject({
+      message: "native_plugin_recovery_termination_unconfirmed",
+      code: "native_plugin_recovery_termination_unconfirmed",
+    });
     expect(operations).toEqual(["environmentReleaseLease"]);
     const [stillPending] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, oldLeaseId));
     expect(stillPending).toMatchObject({ status: "pending_cleanup", cleanupStatus: "failed", metadata: { pendingCleanupInFlight: false } });
+  });
+
+  it("refuses same-run plugin recovery with a stable code when a prior lease is not this run's runner task", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID(), oldLeaseId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Recovery mismatch", issuePrefix: `M${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Fixture", adapterType: "paperclip_runner" });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "manual", status: "running" });
+    await db.insert(environments).values({ id: environmentId, name: `Mismatch ${environmentId}`, driver: "plugin", status: "active", config: { pluginKey: pluginId, driverKey: "tasks", driverConfig: {} } });
+    await db.insert(plugins).values({ id: pluginId, pluginKey: pluginId, packageName: "fixture-recovery-mismatch", version: "1.0.0", status: "ready", manifestJson: {
+      capabilities: ["environment.drivers.register"], environmentDrivers: [{ driverKey: "tasks", supportsTasks: true }],
+    } as never });
+    await db.insert(environmentLeases).values({
+      id: oldLeaseId, companyId, environmentId, heartbeatRunId: runId, status: "active",
+      provider: `plugin:${pluginId}:tasks`, providerLeaseId: "old-task",
+      metadata: { driver: "plugin", pluginId, pluginKey: pluginId, driverKey: "tasks", agentId: randomUUID(), runnerTaskLease: true },
+    });
+    const operations: string[] = [];
+    const workers = {
+      isRunning: () => true,
+      getWorker: () => ({ supportedMethods: ["environmentTask", "environmentReleaseLease", "environmentAcquireLease"] }),
+      call: async (_id: string, method: string) => {
+        operations.push(method);
+        return undefined;
+      },
+    } as unknown as PluginWorkerManager;
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: workers });
+    await expect(environmentRunOrchestrator(db, { environmentRuntime: runtime }).acquireForRun({
+      companyId, selectedEnvironmentId: environmentId, localEnvironmentId: randomUUID(), adapterType: "paperclip_runner", agentId,
+      issueId: null, heartbeatRunId: runId, persistedExecutionWorkspace: null, executionWorkspaceSettings: null, recoverPluginTask: true,
+    })).rejects.toMatchObject({
+      message: "native_plugin_recovery_lease_mismatch",
+      code: "native_plugin_recovery_lease_mismatch",
+    });
+    expect(operations).toEqual([]);
   });
 
   it.each([true, false])("re-admits createOwnedSandbox when prior lease stops between createdSandboxStopped and getLeaseById (proven=%s)", async provenStopped => {
