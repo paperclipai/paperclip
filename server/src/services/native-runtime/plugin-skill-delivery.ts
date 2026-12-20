@@ -25,12 +25,23 @@ export async function preparePluginAssets(
   binding: { companyId: string; runId: string; agentId: string },
   taskId: string,
   operation: Prepare,
-  version: 1 | undefined,
-  signal: AbortSignal,
-  send: (request: Prepare) => Promise<unknown>,
+  { version, deadline, cancellation }: { version?: 1; deadline: number; cancellation?: AbortSignal },
+  dispatch: (request: Prepare, remainingMs: number) => Promise<unknown>,
 ) {
   if (operation.requirements.identity.runId !== binding.runId) throw new Error("Plugin asset run mismatch");
   const context = parseNativeRuntimeContext(operation.requirements.runtimeContext);
+  const remaining = () => {
+    const ms = deadline - Date.now();
+    if (ms <= 0) throw new Error("Task asset preparation timed out");
+    return ms;
+  };
+  const expiry = AbortSignal.timeout(remaining());
+  const signal = cancellation ? AbortSignal.any([cancellation, expiry]) : expiry;
+  async function send(request: Prepare) {
+    signal.throwIfAborted();
+    return parseEnvironmentTaskResult(request, taskId, await dispatch(request, remaining()));
+  }
+
   // The read scope holds a lease on each temporary archive through the final
   // worker reply, without holding a storage I/O slot while the worker runs.
   return withSkillPackageReadScope(db, async () => {
@@ -39,13 +50,12 @@ export async function preparePluginAssets(
     const packages = version === 1 ? new Map<number, AuthorizedSkillPackage>() : undefined;
     const source = await prepareRuntimeContextSource(db, binding, context, { deferUntilStaged: false, remoteLaunch: true });
     const staged = await source.forStaging(packages);
-    signal.throwIfAborted();
     if (!packages) {
       if (staged.instructions.bundle.rootPath !== context.instructions.bundle.rootPath ||
           staged.skills.some((skill, index) => skill.bundle.rootPath !== context.skills[index]!.bundle.rootPath)) {
         throw new Error("Pinned plugin asset root changed");
       }
-      return parseEnvironmentTaskResult(operation, taskId, await send(operation));
+      return send(operation);
     }
     const instructions = await directory(staged.instructions.bundle);
     const skills = await mapWithConcurrency(staged.skills, 8, async ({ bundle }, index) => {
@@ -55,9 +65,7 @@ export async function preparePluginAssets(
       return { files: item.files, package: item.reference };
     });
     const assets: PluginEnvironmentTaskAssets = { version: 1, instructions, skills };
-    signal.throwIfAborted();
-    const offer = { ...operation, assets };
-    const result = parseEnvironmentTaskResult(offer, taskId, await send(offer));
+    const result = await send({ ...operation, assets });
     if (result.kind !== "missing_skill_packages") return result;
 
     const archives: NonNullable<PluginEnvironmentTaskAssets["archives"]> = [];
@@ -69,8 +77,6 @@ export async function preparePluginAssets(
     for (const index of result.missing) {
       if (!packages.has(index)) skills[index] = await directory(staged.skills[index]!.bundle);
     }
-    signal.throwIfAborted();
-    const final = { ...operation, assets: { ...assets, archives } };
-    return parseEnvironmentTaskResult(final, taskId, await send(final));
+    return send({ ...operation, assets: { ...assets, archives } });
   }, signal);
 }

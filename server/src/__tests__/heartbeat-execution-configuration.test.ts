@@ -557,7 +557,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
       cached = true;
       throw new Error("lost reply");
     });
-    let worker = { supportedMethods: ["environmentTask"] };
+    const worker = { processToken: Symbol(), supportedMethods: ["environmentTask"] };
     const prepare = (executionContext?: NativeExecutionContext) => executeEnvironmentTask(db, {
       getWorker: () => worker,
       call,
@@ -587,9 +587,9 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     reads.mockClear();
     call.mockClear();
 
-    // A replacement worker cannot inherit an in-flight offer.
+    // Crash recovery can restart the process without changing the handle.
     call.mockImplementationOnce(async () => {
-      worker = { ...worker };
+      worker.processToken = Symbol();
       return { kind: "missing_skill_packages", taskId, missing: [slot] };
     });
     await expect(prepare()).rejects.toThrow();

@@ -397,6 +397,8 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
   const savedProjectIds = metadata.runnerTaskProjectIds ?? [];
   const validSavedProjectIds = Array.isArray(savedProjectIds) && savedProjectIds.every(id => typeof id === "string");
   const prefetchProjectIds: string[] = scopesProjects ? operation.projectIds : (retainedTask && validSavedProjectIds ? [...savedProjectIds as string[]] : []);
+  // Bind the declaration lookup and both preparation calls to one process.
+  const preparingProcess = operation.kind === "prepare" ? workers.getWorker(metadata.pluginId)?.processToken : null;
   const [plugin, issue, prefetchedWorkspaceRows, prefetchedAuthorizedProjects] = await Promise.all([
     pluginRegistryService(db).getById(metadata.pluginId),
     scopesProjects && lease.issueId
@@ -732,16 +734,13 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       if (operation.kind === "prepare" && operation.requirements.runtimeContext && run
           && (driver.runtimeSkillPackagesVersion === 1 || run.contextSnapshot?.deferredPluginSkills === true)) {
         const deadline = Date.now() + timeout;
-        const expiry = AbortSignal.timeout(timeout);
-        const signal = context ? AbortSignal.any([context.signal, expiry]) : expiry;
         const { preparePluginAssets } = await import("./native-runtime/plugin-skill-delivery.js");
         return preparePluginAssets(db, { companyId: input.companyId, runId: run.id, agentId: run.agentId },
-          taskId, operation, driver.runtimeSkillPackagesVersion, signal, request => {
+          taskId, operation, { version: driver.runtimeSkillPackagesVersion, deadline, cancellation: context?.signal },
+          (request, remaining) => {
             context?.assertOpen();
-            // Never forward an offer or its reply to a replacement worker.
-            if (workers.getWorker(plugin.id) !== worker) throw new Error("Plugin worker changed during task preparation");
-            const remaining = deadline - Date.now();
-            if (remaining <= 0) throw new Error("Task asset preparation timed out");
+            if (!preparingProcess || workers.getWorker(plugin.id)?.processToken !== preparingProcess)
+              throw new Error("Plugin worker changed during task preparation");
             return callWorker("environmentTask", { ...params, operation: request }, remaining);
           });
       }
