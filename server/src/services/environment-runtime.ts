@@ -930,42 +930,65 @@ async function buildEnvironmentSecretMetadataForLeaseFingerprint(input: {
   if (refs.length === 0) return [];
 
   const secretIds = [...new Set(refs.map((ref) => ref.secretId))];
-  const secretRows = await input.db
-    .select()
+  const joinedRows = await input.db
+    .select({
+      secret: companySecrets,
+      latestVersionRow: companySecretVersions,
+    })
     .from(companySecrets)
-    .where(inArray(companySecrets.id, secretIds));
-  const secretsById = new Map(
-    secretRows
-      .filter((secret) => secret.companyId === input.companyId)
-      .map((secret) => [secret.id, secret]),
-  );
+    .leftJoin(
+      companySecretVersions,
+      and(
+        eq(companySecretVersions.secretId, companySecrets.id),
+        eq(companySecretVersions.version, companySecrets.latestVersion),
+      ),
+    )
+    .where(
+      and(
+        eq(companySecrets.companyId, input.companyId),
+        inArray(companySecrets.id, secretIds),
+      ),
+    );
+  const secretsById = new Map<string, typeof companySecrets.$inferSelect>();
+  const versionsBySecretAndNumber = new Map<string, typeof companySecretVersions.$inferSelect>();
+  for (const row of joinedRows) {
+    secretsById.set(row.secret.id, row.secret);
+    if (row.latestVersionRow) {
+      versionsBySecretAndNumber.set(
+        `${row.latestVersionRow.secretId}:${row.latestVersionRow.version}`,
+        row.latestVersionRow,
+      );
+    }
+  }
 
-  const versionRequests = refs.flatMap((ref) => {
+  const pinnedVersionRequests = refs.flatMap((ref) => {
     const secret = secretsById.get(ref.secretId);
     if (!secret) return [];
     const resolvedVersion = ref.versionSelector === "latest" || ref.versionSelector === undefined
       ? secret.latestVersion
       : ref.versionSelector;
     return typeof resolvedVersion === "number"
+      && !versionsBySecretAndNumber.has(`${secret.id}:${resolvedVersion}`)
+      && resolvedVersion !== secret.latestVersion
       ? [{ secretId: secret.id, version: resolvedVersion }]
       : [];
   });
-  const versionSecretIds = [...new Set(versionRequests.map((request) => request.secretId))];
-  const versions = [...new Set(versionRequests.map((request) => request.version))];
-  const versionRows = versionSecretIds.length > 0 && versions.length > 0
-    ? await input.db
-        .select()
-        .from(companySecretVersions)
-        .where(
-          and(
-            inArray(companySecretVersions.secretId, versionSecretIds),
-            inArray(companySecretVersions.version, versions),
-          ),
-        )
-    : [];
-  const versionsBySecretAndNumber = new Map(
-    versionRows.map((row) => [`${row.secretId}:${row.version}`, row]),
-  );
+  if (pinnedVersionRequests.length > 0) {
+    const versionSecretIds = [...new Set(pinnedVersionRequests.map((request) => request.secretId))];
+    const versions = [...new Set(pinnedVersionRequests.map((request) => request.version))];
+    const pinnedRows = await input.db
+      .select()
+      .from(companySecretVersions)
+      .where(
+        and(
+          inArray(companySecretVersions.secretId, versionSecretIds),
+          inArray(companySecretVersions.version, versions),
+        ),
+      );
+    for (const row of pinnedRows) {
+      versionsBySecretAndNumber.set(`${row.secretId}:${row.version}`, row);
+    }
+  }
 
   const metadata: EffectiveRunConfigSecretVersionMetadata[] = [];
   for (const ref of refs) {

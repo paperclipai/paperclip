@@ -42,7 +42,12 @@ import { lockBudgetAdmissionControls } from "../../../services/budget-admission-
 import type { ActivityPublication } from "../../../services/activity-log.js";
 import { parseObject } from "../../../adapters/utils.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
-import { budgetService, budgetServiceInTransaction, recheckAdmittedRunBudgetReadOnly } from "../../../services/budgets.js";
+import {
+  budgetService,
+  budgetServiceInTransaction,
+  loadActiveHardStopBudgetPoliciesForReservation,
+  recheckAdmittedRunBudgetReadOnly,
+} from "../../../services/budgets.js";
 import { lockRunBudgetRecoveryOwnerInTransaction, recheckRunBudgetReservationInTransaction } from "../../../services/budget-reservations.js";
 import { isCompletedOnboardingHandoffWake } from "../../../services/chat-completion-delivery.js";
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
@@ -1759,15 +1764,25 @@ export function createPostgresRunDispatchAdapter(
         || claim.admittedAt !== admission.claim.admittedAt || claim.handedOffAt)
         return { dispatched: false as const, cancellation: { outcome: "lost_race" as const } };
 
-      const [scope] = await tx.select({ companyStatus: companies.status, agentStatus: agents.status,
-        lifecycleState: agents.lifecycleState, reservationId: budgetReservations.id,
-        reservationAmountCents: budgetReservations.amountCents,
-        projectId: budgetReservations.projectId, currentProjectId: projects.id, projectPausedAt: projects.pausedAt })
-        .from(companies).innerJoin(agents, and(eq(agents.companyId, companies.id), eq(agents.id, run.agentId)))
-        .leftJoin(budgetReservations, and(eq(budgetReservations.companyId, companies.id), eq(budgetReservations.runId, run.id),
-          eq(budgetReservations.id, input.reservationId), eq(budgetReservations.agentId, run.agentId), eq(budgetReservations.state, "held")))
-        .leftJoin(projects, and(eq(projects.companyId, companies.id), eq(projects.id, budgetReservations.projectId)))
-        .where(eq(companies.id, run.companyId));
+      const [[scope], preloadedPolicies] = await Promise.all([
+        tx.select({ companyStatus: companies.status, agentStatus: agents.status,
+          lifecycleState: agents.lifecycleState, reservationId: budgetReservations.id,
+          reservationAmountCents: budgetReservations.amountCents,
+          projectId: budgetReservations.projectId, currentProjectId: projects.id, projectPausedAt: projects.pausedAt })
+          .from(companies).innerJoin(agents, and(eq(agents.companyId, companies.id), eq(agents.id, run.agentId)))
+          .leftJoin(budgetReservations, and(eq(budgetReservations.companyId, companies.id), eq(budgetReservations.runId, run.id),
+            eq(budgetReservations.id, input.reservationId), eq(budgetReservations.agentId, run.agentId), eq(budgetReservations.state, "held")))
+          .leftJoin(projects, and(eq(projects.companyId, companies.id), eq(projects.id, budgetReservations.projectId)))
+          .where(eq(companies.id, run.companyId)),
+        stopRecovery
+          ? Promise.resolve(undefined)
+          : loadActiveHardStopBudgetPoliciesForReservation(tx, {
+              companyId: run.companyId,
+              agentId: run.agentId,
+              runId: run.id,
+              reservationId: input.reservationId,
+            }),
+      ]);
       if (!scope || scope.reservationId !== input.reservationId)
         return { dispatched: false as const, admissionBlockReason: "Provider dispatch no longer owns a held budget reservation" };
       if (!stopRecovery && scope.projectId && !scope.currentProjectId)
@@ -1800,6 +1815,7 @@ export function createPostgresRunDispatchAdapter(
       const budgetBlock = stopRecovery ? null : await recheckAdmittedRunBudgetReadOnly(tx, { companyId: run.companyId, agentId: run.agentId,
         runId: run.id, projectId: scope.projectId, reservationId: input.reservationId,
         reservationAmountCents: scope.reservationAmountCents ?? undefined,
+        preloadedPolicies,
         admittedRecovery: Boolean(input.recoveryLeaseOwner) });
       if (budgetBlock) return { dispatched: false as const, admissionBlockReason: budgetBlock };
       if (input.recoveryLeaseOwner) {

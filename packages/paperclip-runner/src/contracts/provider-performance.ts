@@ -8,6 +8,8 @@ export const PROVIDER_PERFORMANCE_PHASES = [
   "provider.workspace.snapshot.track", "provider.workspace.snapshot.patch", "provider.workspace.snapshot.diff",
   "provider.workspace.git.discover", "provider.workspace.git.default_branch",
   "provider.dependencies.install", "provider.plugins.initialize",
+  "opencode.prepare_state", "opencode.prepare_runtime",
+  "opencode.spawn_and_health", "opencode.mcp_and_session",
 ] as const;
 export type ProviderPerformancePhase = typeof PROVIDER_PERFORMANCE_PHASES[number];
 export interface ProviderPerformanceSpan {

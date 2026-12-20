@@ -32,7 +32,7 @@ export function BoardDialogs() {
   useEffect(() => {
     if (!queryClient) return;
     return whenPageSettles(queryClient, () => {
-      void preloadNewIssueDialog();
+      void preloadNewIssueDialog().catch(() => undefined);
     });
   }, [queryClient]);
 

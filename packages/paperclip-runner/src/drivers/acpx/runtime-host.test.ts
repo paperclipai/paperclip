@@ -29,7 +29,7 @@ import type {
   VerifiedAcpxCommandLease,
   VerifiedAcpxInstallation,
 } from "./installation-integrity.js";
-import { resolveQualifiedAcpxProfile } from "./qualified-profiles.js";
+import { acpxProfileSupportsHostParking, resolveQualifiedAcpxProfile } from "./qualified-profiles.js";
 import type { AcpxExpectedSessionIdentity } from "./sidecar-protocol.js";
 import { acpxProviderSessionIdentity } from "./recovery-identity.js";
 import {
@@ -2745,6 +2745,44 @@ describe("ACPX runtime host", () => {
           model: "gemini-4-neon-medium",
           permissionMode: "approve-all",
           environment: { PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: "not-valid-json" },
+        },
+        fixture.dependencies({
+          openRuntime,
+          verifyInstallation: async (profile) => ({
+            commandDigest: profile.commandDigest,
+            agentServerPackageJsonPath: join(fixture.root, "package.json"),
+            agentRuntimePackageJsonPath: null,
+            openCommand,
+          }),
+        }),
+      ),
+    ).rejects.toThrow();
+
+    expect(openCommand).toHaveBeenCalledOnce();
+    expect(commandClose).toHaveBeenCalledOnce();
+    expect(openRuntime).not.toHaveBeenCalled();
+  });
+
+  it("overlaps Grok openCommand with credential staging, closes fail-closed on credential error, and enables Grok host parking", async () => {
+    expect(acpxProfileSupportsHostParking("grok")).toBe(true);
+    const fixture = await hostFixture();
+    const commandClose = vi.fn(async () => undefined);
+    const openCommand = vi.fn(async () => ({
+      spawn: () => {
+        throw new Error("must not spawn");
+      },
+      close: commandClose,
+    }));
+    const openRuntime = vi.fn(async () => runtimePort());
+
+    await expect(
+      AcpxRuntimeHost.open(
+        {
+          ...fixture.options,
+          agent: "grok",
+          model: "grok-4.7",
+          permissionMode: "approve-all",
+          environment: {},
         },
         fixture.dependencies({
           openRuntime,
