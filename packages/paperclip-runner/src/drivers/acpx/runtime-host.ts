@@ -551,6 +551,7 @@ export class AcpxRuntimeHost {
     let admissionSucceeded = false;
     let command: VerifiedAcpxCommandLease | null = null;
     let prefetchedCommand: Promise<VerifiedAcpxCommandLease> | null = null;
+    let prefetchedBridge: Promise<RunnerToolBridge | null> | null = null;
     let credential: AcpxProviderLifetimeLease | null = null;
     let toolBridge: RunnerToolBridge | null = null;
     let runtime: AcpxRuntimePort | null = null;
@@ -635,9 +636,10 @@ export class AcpxRuntimeHost {
         // only read the state-directory path; start opening the verified command
         // closure in parallel with credential staging, configuration, and mkdir.
         prefetchedCommand = startPrefetchedCommand();
-      } else if (options.agent === "grok") {
-        // Grok's verified command closure does not depend on staged credentials,
-        // owned configuration, or skill materialization; overlap it with them.
+      } else if (options.agent === "grok" || options.agent === "claude") {
+        // Grok and Claude's verified command closures do not depend on staged
+        // credentials/lifetime leases, owned configuration, or skill
+        // materialization; overlap them with those admission steps.
         prefetchedCommand = startPrefetchedCommand();
       }
       if (options.agent === "codex" && !preconfigured) {
@@ -776,18 +778,6 @@ export class AcpxRuntimeHost {
           PAPERCLIP_PI_READ_ROOTS: JSON.stringify([...(options.providerPolicy?.readRoots ?? []), ...skills.readRoots]),
         });
       }
-      if (!preconfigured && !preparedHome && (options.agent === "claude" || options.agent === "grok" || options.agent === "kimi")) {
-        // The lifetime lease proves the previous provider has stopped. Refresh
-        // the assigned snapshot before every launch, including durable resume;
-        // Claude discovers user skills beneath its isolated CLAUDE_CONFIG_DIR.
-        const skillsHome = join(sandbox.agentHomeDirectory, "skills");
-        await releaseMaterializedNativeRuntimeSkills(skillsHome);
-        await materializeNativeRuntimeSkills(
-          options.runtimeContext ?? null,
-          skillsHome,
-        );
-        options.signal?.throwIfAborted();
-      }
       const extraStdioMcpServers = options.providerPolicy?.readOnly
         ? []
         : prepareStdioMcpBindings(options.environment ?? {}, sandbox.root);
@@ -819,6 +809,23 @@ export class AcpxRuntimeHost {
               dependencies.reportRetainedCleanupFailure(failure),
           })
         : Promise.resolve(null);
+      if (!preconfigured && !preparedHome && (options.agent === "claude" || options.agent === "grok" || options.agent === "kimi")) {
+        // The lifetime lease proves the previous provider has stopped. Refresh
+        // the assigned snapshot before every launch, including durable resume;
+        // Claude discovers user skills beneath its isolated CLAUDE_CONFIG_DIR.
+        // Overlap loopback tool-bridge startup with skill materialization.
+        if (options.semanticTools) {
+          prefetchedBridge = startBridge();
+          void prefetchedBridge.catch(() => undefined);
+        }
+        const skillsHome = join(sandbox.agentHomeDirectory, "skills");
+        await releaseMaterializedNativeRuntimeSkills(skillsHome);
+        await materializeNativeRuntimeSkills(
+          options.runtimeContext ?? null,
+          skillsHome,
+        );
+        options.signal?.throwIfAborted();
+      }
       // Pi verifies signed command bytes at the command boundary before opening
       // any tool bridge; other agents can overlap command open with tool bridge setup.
       await measureBootstrapPhase("acpx.command_and_bridge", async () => {
@@ -831,9 +838,11 @@ export class AcpxRuntimeHost {
           admissionStage = "command";
           const commandPromise = prefetchedCommand ?? openProviderCommand();
           prefetchedCommand = null;
+          const bridgePromise = prefetchedBridge ?? startBridge();
+          prefetchedBridge = null;
           const [commandResult, toolBridgeResult] = await Promise.allSettled([
             commandPromise,
-            startBridge(),
+            bridgePromise,
           ]);
           if (commandResult.status === "fulfilled") command = commandResult.value;
           if (toolBridgeResult.status === "fulfilled") toolBridge = toolBridgeResult.value;
@@ -1002,6 +1011,36 @@ export class AcpxRuntimeHost {
     } catch (error) {
       error = classifyAcpxProfileError(options.agent, error) ?? error;
       recordAcpxAdmissionFailure(error, admissionStage);
+      if (prefetchedBridge !== null && toolBridge === null) {
+        const pendingBridge = prefetchedBridge;
+        prefetchedBridge = null;
+        const settledBridge = await Promise.race([
+          pendingBridge.then(
+            (bridge) => ({ status: "fulfilled" as const, value: bridge }),
+            () => ({ status: "rejected" as const }),
+          ),
+          new Promise<{ status: "pending" }>((resolve) => setTimeout(() => resolve({ status: "pending" }), 0)),
+        ]);
+        if (settledBridge.status === "fulfilled") {
+          toolBridge = settledBridge.value;
+        } else if (settledBridge.status === "pending") {
+          const lateBridgeCleanup = pendingBridge.then(
+            (bridge) =>
+              bridge === null
+                ? undefined
+                : releaseRetainedAdmissionResource({
+                    resource: bridge,
+                    resourceKind: "tool_bridge",
+                    release: (lateToolBridge) => lateToolBridge.close(),
+                    reportFailure: (failure) =>
+                      dependencies.reportRetainedCleanupFailure(failure),
+                  }),
+            () => undefined,
+          );
+          retainRuntimeHostCleanup(lateBridgeCleanup);
+          dependencies.retainAdmissionCleanup?.(lateBridgeCleanup);
+        }
+      }
       if (prefetchedCommand !== null && command === null) {
         const pending = prefetchedCommand;
         prefetchedCommand = null;
