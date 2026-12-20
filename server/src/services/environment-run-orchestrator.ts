@@ -486,7 +486,9 @@ export function environmentRunOrchestrator(
       if (errors.length || (prior.length && !await remoteExecutionHasReleased(db, input.companyId, input.heartbeatRunId))) {
         throw Object.assign(
           new Error(NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED, { cause: errors[0] }),
-          { code: NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED },
+          // A plain cleanup error as the cause must not hide this refusal in
+          // run-failure reporting's uncoded catch-all group.
+          { code: NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED, groupsUncodedCause: true },
         );
       }
     }

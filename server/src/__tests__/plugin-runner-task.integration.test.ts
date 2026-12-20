@@ -522,6 +522,9 @@ databaseSuite("Core plugin Runner task lifecycle", () => {
     })).rejects.toMatchObject({
       message: "native_plugin_recovery_termination_unconfirmed",
       code: "native_plugin_recovery_termination_unconfirmed",
+      // The uncoded cleanup cause stays attached; the refusal opts in to name the failure.
+      groupsUncodedCause: true,
+      cause: { message: "Pending cleanup teardown did not return a bound termination receipt." },
     });
     expect(operations).toEqual(["environmentReleaseLease"]);
     const [stillPending] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, oldLeaseId));
