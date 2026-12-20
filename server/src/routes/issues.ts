@@ -11928,11 +11928,11 @@ export function issueRoutes(
         }
 
         if (legacyHoldOnly) {
-          // Board-only reconciliation of a legacy hold whose failed execution
-          // belongs to a previous task owner. Record verified outcomes and clear
-          // the derived execution blocker without replaying the run, changing the
-          // task, or waking a new one.
           assertBoard(req);
+          const issuePermission = await decideIssueAccess(req, lockedIssue, "issue:mutate");
+          if (!issuePermission.allowed) throw forbidden(issuePermission.explanation, authorizationDeniedDetails(issuePermission));
+          const runtimePermission = await access.decide({ actor: req.actor, action: "runtime:manage", resource: { type: "company", companyId: lockedIssue.companyId } });
+          if (!runtimePermission.allowed) throw forbidden(runtimePermission.explanation, authorizationDeniedDetails(runtimePermission));
           if (!actionId || outcome !== "restored" || sourceIssueStatus !== lockedIssue.status || workspaceBaseRef) {
             throw conflict("Legacy hold reconciliation must target the exact recovery action, keep the task unchanged, and record verified outcomes.");
           }
@@ -11943,6 +11943,26 @@ export function issueRoutes(
             .limit(1)
             .for("update");
           if (!legacyTarget) throw notFound("Active recovery action not found");
+          const legacyEvidence = legacyTarget.evidence as Record<string, unknown>;
+          const sourceRunId = legacyEvidence.runId ?? legacyEvidence.sourceRunId;
+          const automaticRecovery = legacyEvidence.automaticRecovery as { replay?: unknown } | undefined;
+          const isLegacyExecutionHold = legacyTarget.cause === "legacy_execution_requires_reconciliation"
+            && !("systemRecovery" in legacyEvidence)
+            && !("workspaceRestoreFailure" in legacyEvidence)
+            && !("workspaceRestoreRecovery" in legacyEvidence)
+            && typeof sourceRunId === "string"
+            && legacyTarget.fingerprint === `legacy-execution:${sourceRunId}`;
+          if (!isLegacyExecutionHold) {
+            throw conflict("Legacy hold reconciliation only applies to a legacy execution hold.");
+          }
+          if (legacyEvidence.executionReconciliation) {
+            return { issue: lockedIssue, recoveryAction: legacyTarget, replayed: true };
+          }
+          const activeLegacyHold = ["active", "escalated"].includes(legacyTarget.status)
+            || (legacyTarget.status === "resolved" && legacyTarget.outcome === "blocked" && automaticRecovery?.replay === "blocked");
+          if (!activeLegacyHold) {
+            throw conflict("This legacy execution hold is no longer active.");
+          }
           await requireRecoveryActionAuthority(req, lockedIssue, issueRecoveryActionReadModel(legacyTarget), { source: "recovery_action_resolution" });
           await validateExecutionReconciliation({
             db: tx as unknown as Db,
@@ -11950,9 +11970,7 @@ export function issueRoutes(
             companyId: lockedIssue.companyId,
             issueId: lockedIssue.id,
             agentId: lockedIssue.assigneeAgentId,
-            sourceRunId:
-              legacyTarget.evidence.runId ??
-              legacyTarget.evidence.sourceRunId,
+            sourceRunId,
             decision: executionReconciliation,
             legacyHoldOnly: true,
           });

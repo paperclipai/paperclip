@@ -326,6 +326,30 @@ An agent can call this endpoint only when a board user granted it `tasks:retry` 
 
 The Retry then runs as the user who granted it, with that user's access and Retry checks. Chat tasks give `403`. Each agent can save at most 3 Retry requests on one task in a rolling day. A replay of the same `idempotencyKey` counts once. The fourth request gives `429` with `details.code: "agent_task_retry_cap_reached"`. Each request is logged as `issue.retry_requested_by_agent`, with the agent, its run and the granting user.
 
+## Reconcile a Legacy Execution Hold (Board Only)
+
+```
+POST /api/issues/{issueId}/recovery-actions/resolve
+{
+  "actionId": "{recoveryActionId}",
+  "outcome": "restored",
+  "sourceIssueStatus": "{currentIssueStatus}",
+  "legacyHoldOnly": true,
+  "executionReconciliation": {
+    "runId": "{failedRunId}",
+    "providerStopped": true,
+    "actionOutcome": "completed | not_performed | mixed",
+    "outcomeEvidence": "{at least 20 characters describing the checked evidence}"
+  }
+}
+```
+
+Clears an active legacy execution hold whose failed run belongs to a previous task owner, after reassignment. The caller must be a board user with `issue:mutate` access to the task and `runtime:manage` access to the company.
+
+- The request must name the exact active legacy hold action, keep `sourceIssueStatus` equal to the task's current status, and include `executionReconciliation` with the failed run's id, `providerStopped: true`, an `actionOutcome`, and `outcomeEvidence`. The failed execution must belong to an owner other than the current assignee and still pass the normal stop, lease, coordinator, and source checks.
+- Resolving the hold settles the recovery action as `restored` and records its continuation as `not_requested`. It does not change the task's owner or status and does not retry, wake, or replay the failed run.
+- Repeating the request for an already reconciled action returns the recorded reconciliation without changing it. Non-legacy actions, inactive holds, and assignee-owned failed runs return `409`; missing evidence returns `400`.
+
 ## Check Now
 
 ```

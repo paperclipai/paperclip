@@ -767,9 +767,6 @@ export const resolveIssueRecoveryActionSchema = z
     outcome: z.enum(RESOLVE_ISSUE_RECOVERY_ACTION_OUTCOMES),
     sourceIssueStatus: z.enum(ISSUE_STATUSES),
     resolutionNote: multilineTextSchema.optional().nullable(),
-    /** Board-only reconciliation of a legacy hold whose failed execution belongs
-     * to a previous task owner. Records verified outcomes and clears the blocker
-     * without replaying the legacy run or waking a new one. */
     legacyHoldOnly: z.literal(true).optional(),
   })
   .strict()
