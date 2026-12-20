@@ -8237,7 +8237,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       void oldTransitionRegistration?.failure?.catch(() => undefined);
       void newTransitionRegistration?.failure?.catch(() => undefined);
     }
-    if (!adoptedRunner) await this.#awaitRegistrationReady(registration?.ready);
+    if (!adoptedRunner) {
+      await measureResumeStep("runner.resume.registration_ready", () => this.#awaitRegistrationReady(registration?.ready));
+    }
     this.#assertStartupOpen();
     if (adoptedRunner) {
       this.#evidence.runnerPid = adoptedRunner.pid;
@@ -8345,34 +8347,36 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       await this.#waitCommand("turn.stop", providerCleanupStopCommandId, admissionDeadline, true);
     }
     if (recoveryProbeCommandId !== null) {
-      await this.#waitCommand(sourceAttachmentTarget ? "session.open" : "runner.drain", recoveryProbeCommandId, admissionDeadline, true);
-      if (this.#checkpointProviderIdentityExpectation !== null) {
-        // A replacement runner can restore the exact provider while its fresh
-        // session.resumed event is compacted or delayed behind the completed
-        // recovery barrier. Confirm the live session directly instead of
-        // waiting only on the bounded event replay. The authenticated command
-        // result is still checked against the exact database checkpoint, so a
-        // missing or changed provider identity continues to fail closed.
-        const snapshot = await this.#commandResult("session.snapshot", {}, admissionDeadline, true);
-        this.#confirmCheckpointProviderIdentity(
-          snapshot,
-          "authenticated recovery session.snapshot",
-        );
-      }
+      await measureResumeStep("runner.resume.recovery_probe", async () => {
+        await this.#waitCommand(sourceAttachmentTarget ? "session.open" : "runner.drain", recoveryProbeCommandId!, admissionDeadline, true);
+        if (this.#checkpointProviderIdentityExpectation !== null) {
+          // A replacement runner can restore the exact provider while its fresh
+          // session.resumed event is compacted or delayed behind the completed
+          // recovery barrier. Confirm the live session directly instead of
+          // waiting only on the bounded event replay. The authenticated command
+          // result is still checked against the exact database checkpoint, so a
+          // missing or changed provider identity continues to fail closed.
+          const snapshot = await this.#commandResult("session.snapshot", {}, admissionDeadline, true);
+          this.#confirmCheckpointProviderIdentity(
+            snapshot,
+            "authenticated recovery session.snapshot",
+          );
+        }
+      });
     }
     // A relaunched executor proves its restored provider with either its fresh
     // resume identity or the authenticated snapshot above. An adopted live
     // executor keeps the already-verified provider session, so its
     // authenticated drain plus the committed identity are the corresponding
     // continuity proof.
-    await this.#waitForProviderIdentity(
+    await measureResumeStep("runner.resume.provider_identity", () => this.#waitForProviderIdentity(
       recoveryProbeCommandId !== null &&
         adoptedRunner === undefined &&
         !this.#checkpointProviderIdentityConfirmed
         ? "session.resumed"
         : undefined,
       admissionDeadline,
-    );
+    ));
     this.#startupSteps?.end();
     this.#startupComplete = true;
     if (recoveringAttachment && staged) {
