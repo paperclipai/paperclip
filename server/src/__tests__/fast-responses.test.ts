@@ -2596,6 +2596,211 @@ describe("fast response accepted turns", () => {
     }
   });
 
+  it("persists and enforces allowSponsored: false in plugin default mode", async () => {
+    const f = await fixture();
+    await db.delete(companyFastResponses).where(eq(companyFastResponses.companyId, f.companyId));
+    await instanceSettingsService(db).updateExperimental({
+      enableFastResponses: true,
+      enableCloudTrialInference: false,
+    });
+
+    const pluginId = randomUUID();
+    const pluginKey = `fixture.plugin-sponsorship-optout-${++sequence}`;
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey,
+      packageName: pluginKey,
+      version: "0.1.0",
+      status: "ready",
+      manifestJson: {
+        id: pluginKey,
+        apiVersion: 1,
+        version: "0.1.0",
+        displayName: "Plugin Sponsorship Opt-Out Fixture",
+        description: "Fixture AI provider plugin",
+        author: "Tests",
+        categories: ["connector"],
+        capabilities: ["ai.providers.provide", "http.outbound"],
+        aiProvider: {
+          name: "Plugin Opt-Out",
+          description: "Managed AI",
+          protocol: "chat",
+          harnesses: ["opencode_local"],
+        },
+        entrypoints: { worker: "worker.js" },
+      },
+    });
+    await db.insert(pluginConfig).values({
+      pluginId,
+      companyId: f.companyId,
+      configJson: {},
+    });
+
+    const mockWorkerManager = {
+      isRunning: vi.fn((id: string) => id === pluginId),
+      getWorker: vi.fn((id: string) =>
+        id === pluginId ? { supportedMethods: ["resolveFastResponseRuntime"] } : undefined,
+      ),
+      call: vi.fn(async (_id: string, method: string) => {
+        if (method === "resolveFastResponseRuntime") {
+          return {
+            baseUrl: "https://plugin-optout.example.test/v1",
+            apiKey: "optout-key",
+            model: "fast-optout",
+            expiresAt: "2099-01-01T00:00:00.000Z",
+          };
+        }
+        throw new Error(`Unexpected method: ${method}`);
+      }),
+    } as unknown as PluginWorkerManager;
+
+    try {
+      const provider = vi.fn().mockResolvedValue(structuredClone(outcome));
+      const authorizeExternal = vi.fn().mockResolvedValue({
+        agentName: "Alex",
+        message: "External sponsored message",
+        queued: false,
+      });
+      const service = fastResponseService(db, {
+        provider,
+        authorizeExternal,
+        pluginWorkerManager: mockWorkerManager,
+        env: {},
+      });
+
+      // Save plugin default with allowSponsored: false
+      const saved = await service.configure(f.companyId, "alice", {
+        enabled: true,
+        connectionId: null,
+        grantId: null,
+        model: null,
+        allowSponsored: false,
+      });
+      expect(saved).toMatchObject({
+        companyId: f.companyId,
+        enabled: true,
+        connectionId: null,
+        grantId: null,
+        provider: null,
+        model: null,
+        allowSponsored: false,
+        usingPluginDefault: true,
+      });
+
+      // Reading settings() back preserves enabled: true, usingPluginDefault: true, and allowSponsored: false
+      expect(await service.settings(f.companyId)).toMatchObject({
+        companyId: f.companyId,
+        enabled: true,
+        connectionId: null,
+        grantId: null,
+        provider: null,
+        model: null,
+        allowSponsored: false,
+        usingPluginDefault: true,
+      });
+
+      // enqueueFastResponse() rejects sponsored endpoint messages when allowSponsored: false
+      const endpointId = randomUUID();
+      const sponsoredSourceKey = `external-sponsored:${randomUUID()}`;
+      await db.transaction((tx) =>
+        enqueueFastResponse(
+          tx as unknown as typeof db,
+          {
+            ...f.source,
+            responsibleUserId: null,
+            sponsored: true,
+            endpointId,
+            sourceKey: sponsoredSourceKey,
+          },
+          { env: {}, pluginWorkerManager: mockWorkerManager },
+        ),
+      );
+      expect(
+        await db
+          .select()
+          .from(fastResponseRequests)
+          .where(eq(fastResponseRequests.sourceKey, sponsoredSourceKey)),
+      ).toHaveLength(0);
+
+      // Even if a sponsored request was already queued before opt-out, resolve()/process() rejects it
+      const [preQueuedSponsored] = await db
+        .insert(fastResponseRequests)
+        .values({
+          ...f.source,
+          responsibleUserId: null,
+          sponsored: true,
+          endpointId,
+          sourceKey: `prequeued-sponsored:${randomUUID()}`,
+          expiresAt: new Date(Date.now() + 30_000),
+        })
+        .returning();
+      const rejectedResult = await service.process(preQueuedSponsored!);
+      expect(rejectedResult).toEqual({
+        status: "unavailable",
+        reason: "connection_unavailable",
+      });
+      expect(authorizeExternal).not.toHaveBeenCalled();
+      expect(provider).not.toHaveBeenCalled();
+      expect(
+        await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId)),
+      ).toHaveLength(0);
+
+      // Non-sponsored authenticated messages are still allowed and succeed
+      await db.transaction((tx) =>
+        enqueueFastResponse(tx as unknown as typeof db, f.source, {
+          env: {},
+          pluginWorkerManager: mockWorkerManager,
+        }),
+      );
+      const [userReq] = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.sourceKey, f.source.sourceKey));
+      expect(userReq).toBeTruthy();
+
+      const userResult = await service.process(userReq!);
+      expect(userResult.status).toBe("succeeded");
+      expect(provider).toHaveBeenCalledTimes(1);
+
+      // Re-enabling allowSponsored persists true and permits sponsored endpoint messages again
+      await service.configure(f.companyId, "alice", {
+        enabled: true,
+        connectionId: null,
+        grantId: null,
+        model: null,
+        allowSponsored: true,
+      });
+      expect(await service.settings(f.companyId)).toMatchObject({
+        enabled: true,
+        allowSponsored: true,
+        usingPluginDefault: true,
+      });
+      const allowedSponsoredKey = `external-sponsored-allowed:${randomUUID()}`;
+      await db.transaction((tx) =>
+        enqueueFastResponse(
+          tx as unknown as typeof db,
+          {
+            ...f.source,
+            responsibleUserId: null,
+            sponsored: true,
+            endpointId,
+            sourceKey: allowedSponsoredKey,
+          },
+          { env: {}, pluginWorkerManager: mockWorkerManager },
+        ),
+      );
+      const [allowedSponsoredReq] = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.sourceKey, allowedSponsoredKey));
+      expect(allowedSponsoredReq).toBeTruthy();
+      expect((await service.process(allowedSponsoredReq!)).status).toBe("succeeded");
+    } finally {
+      await db.delete(pluginConfig).where(eq(pluginConfig.pluginId, pluginId));
+      await db.delete(plugins).where(eq(plugins.id, pluginId));
+    }
+  });
+
   it("queues and processes plugin-only fast responses when enqueueFastResponse receives a transaction tx from a root db with a registered worker manager", async () => {
     const f = await fixture();
     // Remove BYOK config and ensure non-cloud-managed, non-trial mode (plugin-only).

@@ -11,6 +11,8 @@ const rl = readline.createInterface({
 
 let workerConfig = {};
 let activeLookups = 0;
+let activePrepares = 0;
+const heldPrepares = [];
 
 rl.on("line", (line) => {
   if (!line.trim()) return;
@@ -26,6 +28,8 @@ rl.on("line", (line) => {
         ok: true,
         supportedMethods: [
           "resolveFastResponseRuntime",
+          "prepareAiProviderRuntime",
+          "configChanged",
           "prepareIdleSleep",
           "releaseIdleSleep",
           "health",
@@ -42,7 +46,7 @@ rl.on("line", (line) => {
       result: {
         ownerId: message.params.ownerId,
         expiresAt: message.params.expiresAt,
-        backgroundWork: activeLookups > 0 ? "present" : "none",
+        backgroundWork: activeLookups > 0 || activePrepares > 0 ? "present" : "none",
       },
     });
     return;
@@ -90,11 +94,50 @@ rl.on("line", (line) => {
     return;
   }
 
+  if (method === "prepareAiProviderRuntime") {
+    activePrepares += 1;
+    const reply = () => {
+      activePrepares = Math.max(0, activePrepares - 1);
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        result: {
+          baseUrl: "https://runtime.example.test/v1",
+          apiKey: "runtime-key",
+          model: message.params?.model ?? "runtime-model",
+          leaseId: `lease-${message.id}`,
+          expiresAt: "2099-01-01T00:00:00.000Z",
+        },
+      });
+    };
+    if (workerConfig.holdPrepare) {
+      heldPrepares.push(reply);
+      return;
+    }
+    reply();
+    return;
+  }
+
+  if (method === "configChanged") {
+    workerConfig = { ...workerConfig, ...(message.params?.config ?? {}) };
+    if (message.params?.config?.releasePrepare) {
+      while (heldPrepares.length > 0) {
+        heldPrepares.shift()();
+      }
+    }
+    send({
+      jsonrpc: "2.0",
+      id: message.id,
+      result: {},
+    });
+    return;
+  }
+
   if (method === "health") {
     send({
       jsonrpc: "2.0",
       id: message.id,
-      result: { status: "ok", details: { activeLookups } },
+      result: { status: "ok", details: { activeLookups, activePrepares } },
     });
     return;
   }

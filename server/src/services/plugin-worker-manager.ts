@@ -989,6 +989,7 @@ export function createPluginWorkerHandle(
   const unsettledInspections = new Set<() => void>();
   const unsettledFastResponseLookups = new Set<() => void>();
   const timedOutFastResponseLookups = new Set<string | number>();
+  const readyToRetireFastResponseLookups = new Set<string | number>();
   let activeHostHandlers = 0;
   let idleHold: { ownerId: string; expiresAt: number; ready: boolean } | null = null;
 
@@ -1229,10 +1230,15 @@ export function createPluginWorkerHandle(
     unsettledCalls.get(id)?.();
     unsettledCalls.delete(id);
     const pending = pendingRequests.get(id);
-    if (!pending) { log.warn({ id }, "received response for unknown request id"); return; }
+    if (!pending) {
+      log.warn({ id }, "received response for unknown request id");
+      maybeRetireAbandonedFastResponseWorker();
+      return;
+    }
     clearTimeout(pending.timer);
     pendingRequests.delete(id);
     pending.resolve(response);
+    maybeRetireAbandonedFastResponseWorker();
   }
 
   function processObservedResult(id: string | number): Promise<void> {
@@ -1702,6 +1708,8 @@ export function createPluginWorkerHandle(
           "login pseudo-terminal close not acknowledged; retiring worker",
         );
         retireWorkerProcess();
+      } else {
+        maybeRetireAbandonedFastResponseWorker();
       }
     })();
     // Report failure promptly, but retain the shared close barrier so the
@@ -2308,6 +2316,8 @@ export function createPluginWorkerHandle(
         "duplex channel close not acknowledged; retiring worker",
       );
       retireWorkerProcess();
+    } else {
+      maybeRetireAbandonedFastResponseWorker();
     }
   }
 
@@ -2790,6 +2800,7 @@ export function createPluginWorkerHandle(
           // The buffered records are gone, so the route no longer holds terminal
           // bytes for a late listener.
           terminalDuplexRoutes.delete(route);
+          maybeRetireAbandonedFastResponseWorker();
         }
       },
       write(data: Uint8Array): void {
@@ -2926,6 +2937,7 @@ export function createPluginWorkerHandle(
       if (startupId && startupHostHandlers.get(startupId)?.size === 0) startupHostHandlers.delete(startupId);
       complete(); activeHostHandlers--; done();
       if (startupId) onStartupWorkChanged?.();
+      maybeRetireAbandonedFastResponseWorker();
     }
   }
 
@@ -3427,6 +3439,8 @@ export function createPluginWorkerHandle(
     retirementPending = false;
     readOnlyRetirementPending = false;
     nonReadOnlyRetirementPending = false;
+    timedOutFastResponseLookups.clear();
+    readyToRetireFastResponseLookups.clear();
     setStatus("starting");
     stderrExcerpt = "";
 
@@ -3585,6 +3599,33 @@ export function createPluginWorkerHandle(
     });
   }
 
+  function hasOtherWorkBlockingFastResponseRetirement(): boolean {
+    if (pendingRequests.size > 0) return true;
+    for (const callId of unsettledCalls.keys()) {
+      if (!readyToRetireFastResponseLookups.has(callId)) return true;
+    }
+    return (
+      activeHostHandlers > 0 ||
+      observedResults.size > 0 ||
+      loginPtyRoutesByHostRouteId.size > 0 ||
+      liveDuplexRoutes.size > 0 ||
+      openingDuplexRoutes.size > 0 ||
+      terminalDuplexRoutes.size > 0
+    );
+  }
+
+  function maybeRetireAbandonedFastResponseWorker(): boolean {
+    if (readyToRetireFastResponseLookups.size === 0) return false;
+    if (!childProcess || intentionalStop || retirementPending) return false;
+    if (hasOtherWorkBlockingFastResponseRetirement()) return false;
+    log.warn(
+      { pluginId, abandonedLookups: readyToRetireFastResponseLookups.size },
+      "fast-response runtime lookup remained unsettled past grace period; retiring worker",
+    );
+    retireWorkerProcess({ readOnlyLookupTimeout: true });
+    return true;
+  }
+
   // Retire the current process on a fail-closed route violation. Unlike
   // `killProcess`, this is not a deliberate stop: the exit replaces the process
   // with a fresh one. A deliberate stop already in progress wins, so a plugin
@@ -3709,6 +3750,7 @@ export function createPluginWorkerHandle(
           unsettledInspections.delete(finish);
           unsettledFastResponseLookups.delete(finish);
           timedOutFastResponseLookups.delete(id);
+          readyToRetireFastResponseLookups.delete(id);
           unsettledCalls.delete(id);
           startupCalls.get(startupContextId ?? "")?.delete(finish);
           if (startupContextId && startupCalls.get(startupContextId)?.size === 0) startupCalls.delete(startupContextId);
@@ -3787,11 +3829,13 @@ export function createPluginWorkerHandle(
           abandonRetireTimer = setTimeout(() => {
             abandonRetireTimer = null;
             if (!unsettledCalls.has(id)) return;
-            log.warn(
-              { pluginId, requestId: id, timeoutMs: timeout, graceMs: abandonGraceMs },
-              "fast-response runtime lookup remained unsettled past grace period; retiring worker",
-            );
-            retireWorkerProcess({ readOnlyLookupTimeout: true });
+            readyToRetireFastResponseLookups.add(id);
+            if (!maybeRetireAbandonedFastResponseWorker()) {
+              log.warn(
+                { pluginId, requestId: id, timeoutMs: timeout, graceMs: abandonGraceMs },
+                "fast-response runtime lookup remained unsettled past grace period; deferring worker retirement until in-flight work settles",
+              );
+            }
           }, abandonGraceMs);
           abandonRetireTimer.unref?.();
         }
@@ -3838,6 +3882,7 @@ export function createPluginWorkerHandle(
             }`,
           ),
         );
+        maybeRetireAbandonedFastResponseWorker();
       }
     });
 
@@ -3865,6 +3910,7 @@ export function createPluginWorkerHandle(
       idleSleepHeld();
       if (status !== "running" || untrustedCrashes > 0) return "unknown";
       if (!supportedMethods.includes("prepareIdleSleep")) return "present";
+      if (maybeRetireAbandonedFastResponseWorker()) return "unknown";
       if (unsettledCalls.size || activeHostHandlers || loginPtyRoutesByHostRouteId.size ||
           liveDuplexRoutes.size || openingDuplexRoutes.size || terminalDuplexRoutes.size) return "present";
       if (idleHold && (idleHold.ownerId !== hold.ownerId || idleHold.expiresAt !== hold.expiresAt)) return "unknown";
@@ -3920,6 +3966,7 @@ export function createPluginWorkerHandle(
       for (const observer of observedResults.values()) {
         if (observer.contextId === contextId && observer.creationOperationId === creationOperationId && !observer.response) observer.finish();
       }
+      maybeRetireAbandonedFastResponseWorker();
     },
     async drainStartup(contextId: string) {
       revokeStartupInvocations(contextId);
@@ -3934,6 +3981,7 @@ export function createPluginWorkerHandle(
         for (const [id, observer] of observedResults) if (observer.contextId === contextId) void processObservedResult(id).catch(() => undefined);
         await waitForStartupHandlers(contextId);
         for (const finish of [...startupCalls.get(contextId) ?? []]) finish();
+        maybeRetireAbandonedFastResponseWorker();
       })();
       startupRetirements.set(contextId, retiring);
       try { await retiring; }

@@ -1,6 +1,6 @@
 {
-  "id": "6bb65e84-931a-4bff-9eaf-347fdbd80164",
-  "prevId": "2f507b34-2da4-437c-a9be-c960ee67d34a",
+  "id": "99b05703-5f3c-46af-af6d-c6c127a236ad",
+  "prevId": "3bd8feab-7242-4504-876d-21c327ce014f",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -12625,6 +12625,96 @@
           "method": "btree",
           "with": {}
         },
+        "chat_deliveries_open_endpoint_idx": {
+          "name": "chat_deliveries_open_endpoint_idx",
+          "columns": [
+            {
+              "expression": "endpoint_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"normalized_event\"->'conversation'->>'externalThreadId')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "state",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "next_attempt_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_deliveries\".\"state\" in ('received', 'retry', 'processing')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_deliveries_lifecycle_target_idx": {
+          "name": "chat_deliveries_lifecycle_target_idx",
+          "columns": [
+            {
+              "expression": "endpoint_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"normalized_event\"->'message'->>'targetProviderEventId')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_deliveries\".\"event_kind\" in ('message_updated', 'message_deleted', 'message_restored')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_deliveries_company_conversation_created_idx": {
+          "name": "chat_deliveries_company_conversation_created_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "conversation_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_deliveries\".\"conversation_id\" is not null",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "chat_deliveries_event_uq": {
           "name": "chat_deliveries_event_uq",
           "columns": [
@@ -22785,6 +22875,12 @@
         "repository_wrapper": {
           "name": "repository_wrapper",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "runtime_receipt": {
+          "name": "runtime_receipt",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         },
@@ -37405,7 +37501,7 @@
       "checkConstraints": {
         "company_fast_responses_configured": {
           "name": "company_fast_responses_configured",
-          "value": "(\"company_fast_responses\".\"connection_id\" is null) = (\"company_fast_responses\".\"grant_id\" is null) and (not \"company_fast_responses\".\"enabled\" or (\"company_fast_responses\".\"connection_id\" is not null and \"company_fast_responses\".\"model\" is not null))"
+          "value": "(\"company_fast_responses\".\"connection_id\" is null) = (\"company_fast_responses\".\"grant_id\" is null) and (not \"company_fast_responses\".\"enabled\" or (\"company_fast_responses\".\"connection_id\" is not null and \"company_fast_responses\".\"model\" is not null) or (\"company_fast_responses\".\"connection_id\" is null and \"company_fast_responses\".\"model\" is null))"
         }
       },
       "isRLSEnabled": false
@@ -42842,6 +42938,50 @@
           "concurrently": true,
           "method": "btree",
           "with": {}
+        },
+        "heartbeat_runs_company_ctx_issue_secret_redactions_idx": {
+          "name": "heartbeat_runs_company_ctx_issue_secret_redactions_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"context_snapshot\" ->> 'issueId')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "CASE WHEN jsonb_typeof(\"heartbeat_runs\".\"context_snapshot\" -> 'paperclipSecretRedactions') = 'array' THEN jsonb_array_length(\"heartbeat_runs\".\"context_snapshot\" -> 'paperclipSecretRedactions') > 0 ELSE false END",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_company_legacy_issue_secret_redactions_idx": {
+          "name": "heartbeat_runs_company_legacy_issue_secret_redactions_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"context_snapshot\" -> 'paperclipIssue' ->> 'id')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "CASE WHEN jsonb_typeof(\"heartbeat_runs\".\"context_snapshot\" -> 'paperclipSecretRedactions') = 'array' THEN jsonb_array_length(\"heartbeat_runs\".\"context_snapshot\" -> 'paperclipSecretRedactions') > 0 ELSE false END",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -47709,6 +47849,66 @@
           ],
           "isUnique": false,
           "where": "\"issue_recovery_actions\".\"status\" = 'resolved' and \"issue_recovery_actions\".\"evidence\"->>'continuationDelivery' = 'pending'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "issue_recovery_actions_pending_recovery_wake_idx": {
+          "name": "issue_recovery_actions_pending_recovery_wake_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "source_issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issue_recovery_actions\".\"status\" = 'resolved' and ((\"issue_recovery_actions\".\"evidence\"#>>'{legacyWorkspaceRehome,wake}') = 'pending' or (\"issue_recovery_actions\".\"evidence\"#>>'{releasedWorkspaceWriter,wake}') = 'pending')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "issue_recovery_actions_non_terminal_id_idx": {
+          "name": "issue_recovery_actions_non_terminal_id_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issue_recovery_actions\".\"status\" not in ('resolved', 'cancelled')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "issue_recovery_actions_ownership_active_id_idx": {
+          "name": "issue_recovery_actions_ownership_active_id_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "(\"issue_recovery_actions\".\"resolved_at\" is null and ((\"issue_recovery_actions\".\"evidence\"->'systemRecovery'->>'state') in ('scheduled', 'running', 'awaiting_evidence') or (\"issue_recovery_actions\".\"evidence\"->'workspaceOwnerRecovery'->>'state') = 'operator_required')) or (\"issue_recovery_actions\".\"evidence\"->'observedWorkspacePreservation'->>'state') = 'stop_pending'",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -65667,6 +65867,49 @@
           "isUnique": false,
           "where": "\"sandbox_creation_operations\".\"state\" = 'pending'",
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "sandbox_creation_operations_recoverable_next_attempt_idx": {
+          "name": "sandbox_creation_operations_recoverable_next_attempt_idx",
+          "columns": [
+            {
+              "expression": "next_attempt_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"sandbox_creation_operations\".\"state\" in ('pending', 'needs_reconciliation')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "sandbox_creation_operations_company_run_idx": {
+          "name": "sandbox_creation_operations_company_run_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
           "method": "btree",
           "with": {}
         },

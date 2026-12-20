@@ -131,3 +131,111 @@ it("retires hung resolveFastResponseRuntime workers after grace, prevents duplic
   }
   expect(idleWorkSnapshot().active).toBe(baseline);
 }, 15_000);
+
+it("defers abandoned resolveFastResponseRuntime retirement until concurrent prepareAiProviderRuntime completes, then retires cleanly for idle sleep", async () => {
+  const baseline = idleWorkSnapshot().active;
+  const manager = createPluginWorkerManager();
+  const pluginId = "fixture.fast-response-defer-retire";
+  const manifest: PaperclipPluginManifestV1 = {
+    id: pluginId,
+    apiVersion: 1,
+    version: "1.0.0",
+    displayName: "Fast response deferred retirement fixture",
+    description: "Fixture worker proving hung fast-response lookups do not kill concurrent runtime prep",
+    author: "Paperclip",
+    categories: ["connector"],
+    capabilities: ["ai.providers.provide"],
+    entrypoints: { worker: "worker.cjs" },
+  };
+  const entrypointPath = path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "fixtures/plugin-worker-fast-response-hang.cjs",
+  );
+  try {
+    const handle = await manager.startWorker(pluginId, {
+      entrypointPath,
+      manifest,
+      config: { mode: "hang", holdPrepare: true },
+      instanceInfo: { instanceId: "fixture-instance", hostVersion: "1.0.0" },
+      apiVersion: 1,
+      hostHandlers: {},
+      crashRecovery: { minBackoffMs: 25 },
+    });
+    const initialToken = handle.processToken;
+
+    // 1. Start a real agent-turn prepareAiProviderRuntime call and wait until it is in flight inside the worker
+    const preparePromise = manager.call(
+      pluginId,
+      "prepareAiProviderRuntime",
+      {
+        companyId: "c1",
+        connectionId: "conn-1",
+        grantId: "grant-1",
+        agentId: "agent-1",
+        model: "gpt-5",
+        protocol: "chat",
+        isProbe: false,
+      },
+      5_000,
+    );
+    await vi.waitFor(async () => {
+      expect(await manager.call(pluginId, "health", {})).toMatchObject({
+        details: { activePrepares: 1 },
+      });
+    }, { timeout: 2_000 });
+
+    // 2. Hung resolveFastResponseRuntime times out while prepareAiProviderRuntime is still in flight
+    await expect(
+      manager.call(pluginId, "resolveFastResponseRuntime", { companyId: "c1", purpose: "fast_response" }, 50),
+    ).rejects.toThrow("timed out");
+
+    // Wait past the 50ms abandon grace timer — retirement must stay deferred while prepareAiProviderRuntime runs
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    expect(handle.status).toBe("running");
+    expect(handle.processToken).toBe(initialToken);
+    expect(handle.diagnostics().totalCrashes).toBe(0);
+    // Duplicate fast-response lookups remain blocked while the timed-out lookup is unsettled
+    await expect(
+      manager.call(pluginId, "resolveFastResponseRuntime", { companyId: "c1", purpose: "fast_response" }, 50),
+    ).rejects.toThrow("unsettled timed-out fast-response lookup");
+    expect(await manager.call(pluginId, "health", {})).toMatchObject({
+      details: { activeLookups: 1, activePrepares: 1 },
+    });
+
+    // 3. Release prepareAiProviderRuntime — it must succeed cleanly without interruption
+    await manager.call(pluginId, "configChanged", {
+      companyId: "c1",
+      config: { releasePrepare: true },
+    });
+    await expect(preparePromise).resolves.toMatchObject({
+      baseUrl: "https://runtime.example.test/v1",
+      apiKey: "runtime-key",
+      model: "gpt-5",
+      expiresAt: "2099-01-01T00:00:00.000Z",
+    });
+
+    // 4. Once no other work remains, the worker retires cleanly, releases idle work, restarts, and passes inspectIdleSleep
+    await vi.waitFor(() => {
+      expect(idleWorkSnapshot().active).toBe(baseline);
+      expect(handle.status).toBe("running");
+      expect(handle.processToken).not.toBe(initialToken);
+    }, { timeout: 4_000 });
+
+    const drain = startTaskDrain({ ttlMs: 5_000, purpose: "idle" });
+    try {
+      const idle = await manager.inspectIdleSleep!({
+        ownerId: drain.ownerId!,
+        expiresAt: drain.expiresAt!.getTime(),
+      });
+      expect(idle.backgroundWork).toBe("none");
+      expect(idle.pluginIds).toContain(pluginId);
+    } finally {
+      manager.releaseIdleSleep?.();
+      stopTaskDrain();
+    }
+  } finally {
+    await manager.stopAll();
+  }
+  expect(idleWorkSnapshot().active).toBe(baseline);
+}, 15_000);
