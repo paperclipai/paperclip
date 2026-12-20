@@ -47,6 +47,7 @@ import { lockRunBudgetRecoveryOwnerInTransaction, recheckRunBudgetReservationInT
 import { isCompletedOnboardingHandoffWake } from "../../../services/chat-completion-delivery.js";
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
 import { isVerifiedDependencyInteractionResponse } from "../../../services/queued-interaction-response.js";
+import { pendingInteractionWake } from "../../../services/pending-interaction-wake.js";
 import { agentBlockingQuestionState } from "../../../services/blocked-question-answer.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-policy.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
@@ -168,6 +169,10 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+function requiresIssueCheck(context: unknown, enforceContinuationOwnership?: boolean) {
+  return enforceContinuationOwnership !== false || parseObject(context).wakeReason === "interaction_pending";
+}
+
 async function continuesNoWorkRunOnBlockedTask(dbOrTx: Db,
   input: { companyId: string; runId: string }): Promise<boolean> {
   const [run] = await dbOrTx.select({ resultJson: heartbeatRuns.resultJson, retryOfRunId: heartbeatRuns.retryOfRunId })
@@ -257,8 +262,8 @@ export function createPostgresRunDispatchAdapter(
     // immutable issue reference without a lock first, then acquire issue ->
     // run here as well. Locking the run first can deadlock with a claimant
     // that owns the issue lock and is waiting for the run.
-    const skipPreTxHint = mode === "ownership" && input.enforceContinuationOwnership === false;
     for (let attempt = 0; attempt < 3; attempt += 1) {
+      const skipPreTxHint = attempt === 0 && mode === "ownership" && input.enforceContinuationOwnership === false;
       const hint = skipPreTxHint
         ? null
         : await db
@@ -271,8 +276,8 @@ export function createPostgresRunDispatchAdapter(
       // Already-admitted ordinary work owes the budget/run gate, not another
       // continuation or chat-control issue lock. Its authority is captured on
       // the run and reservation; protected recovery retains its admission.
-      const hintedIssueId = input.enforceContinuationOwnership === false ? null
-        : readNonEmptyString(parseObject(hint!.contextSnapshot).issueId);
+      const hintedIssueId = hint && requiresIssueCheck(hint.contextSnapshot, input.enforceContinuationOwnership)
+        ? readNonEmptyString(parseObject(hint.contextSnapshot).issueId) : null;
 
       const locked = async (typedTx: Db, publications: ActivityPublication[]) => {
         let run: HeartbeatRun | null;
@@ -347,8 +352,8 @@ export function createPostgresRunDispatchAdapter(
         }
         if (!run) return { kind: "missing" as const };
 
-        const lockedIssueId = input.enforceContinuationOwnership === false ? null
-          : readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+        const lockedIssueId = requiresIssueCheck(run.contextSnapshot, input.enforceContinuationOwnership)
+          ? readNonEmptyString(parseObject(run.contextSnapshot).issueId) : null;
         if (lockedIssueId !== hintedIssueId) return { kind: "retry" as const };
         return { kind: "value" as const, value: await operation(typedTx, run, publications) };
       };
@@ -430,6 +435,7 @@ export function createPostgresRunDispatchAdapter(
       runAgentId: input.agentId,
       issueId,
       retryReasonKind,
+      retryReason,
       enforceIssueExecutionLock: retryReasonKind === "max_turn_continuation" || retryReasonKind === "ai_connection_wait",
       isNonAssigneeWorkspaceBusyRetry: isNonAssigneeWorkspaceBusyRetry(retryReason, input.contextSnapshot),
       budgetBlock: null,
@@ -502,11 +508,15 @@ export function createPostgresRunDispatchAdapter(
     facts.continuesNoWorkRunOnBlockedTask = retryReasonKind === "native_safe_replacement" && issue.status === "blocked"
       && await continuesNoWorkRunOnBlockedTask(dbOrTx as unknown as Db, { companyId: input.companyId, runId: input.runId });
     facts.issueAssigneeAgentId = issue.assigneeAgentId;
+    facts.pendingInteraction = await pendingInteractionWake(dbOrTx, {
+      companyId: input.companyId, issueId, agentId: input.agentId, context: input.contextSnapshot,
+    });
     facts.issueExecutionRunId = issue.executionRunId;
     facts.issueCheckoutRunId = issue.checkoutRunId;
     if (input.conversationContinuation || retryReason === "interrupted_preparation") {
       facts.pendingResponse = await connectionContinuationPendingResponse(dbOrTx as unknown as Db,
-        issue, input.responsibleUserId, input.runId);
+        issue, input.responsibleUserId, input.runId,
+        facts.pendingInteraction === "verified" ? String(input.contextSnapshot.interactionId) : undefined);
     }
     facts.reviewParticipant = await readNativeReviewParticipantFacts(dbOrTx, {
       companyId: input.companyId, issueId, agentId: input.agentId,
@@ -735,6 +745,9 @@ export function createPostgresRunDispatchAdapter(
     const hasResolvedInteractionEvidence =
       interactionResolvedAt !== null && !Number.isNaN(Date.parse(interactionResolvedAt));
     const isResolvedInteractionContinuation = isResolvedInteractionContinuationWakeContext(context);
+    const pendingInteraction = issue && await pendingInteractionWake(dbOrTx, {
+      companyId: input.companyId, issueId, agentId: input.agentId, context,
+    });
 
     const continuationParkApplies = Boolean(
       issue &&
@@ -813,7 +826,8 @@ export function createPostgresRunDispatchAdapter(
         unresolvedBlockerCount: readiness.unresolvedBlockerCount,
       } : null,
       pendingResponse: issue && (input.conversationContinuation || retryReason === "interrupted_preparation" || context.connectionIntentResolution === "existing_connection")
-        ? await connectionContinuationPendingResponse(dbOrTx as unknown as Db, issue, input.responsibleUserId, input.runId)
+        ? await connectionContinuationPendingResponse(dbOrTx as unknown as Db, issue, input.responsibleUserId, input.runId,
+          pendingInteraction === "verified" ? String(context.interactionId) : undefined)
         : null,
       issueFound: issue !== null,
       issueStatus: issue?.status ?? null,
@@ -833,6 +847,7 @@ export function createPostgresRunDispatchAdapter(
       isConnectionContinuation: (isResolvedInteractionContinuation && context.interactionKind === "connection_intent")
         || context.source === "connection_tools.refreshed",
       isInteractionWake,
+      pendingInteraction,
       isAuthorizedSourceScopedRecovery,
       isNonAssigneeWorkspaceBusyRetry: isNonAssigneeWorkspaceBusyRetry(retryReason, context),
       resumeIntent,
@@ -1602,7 +1617,8 @@ export function createPostgresRunDispatchAdapter(
             if (decision.stale || !facts) return { kind: "fallback" as const };
             const existingProfile = parseObject(lockedRun.runnerProfileJson);
             const nextNonAssigneeCommentWake = facts.issueAssigneeAgentId !== lockedRun.agentId;
-            if (facts.isInteractionWake && existingProfile.aiConnectionNonAssigneeCommentWake !== nextNonAssigneeCommentWake) {
+            if ((facts.isInteractionWake || facts.pendingInteraction === "verified") &&
+                existingProfile.aiConnectionNonAssigneeCommentWake !== nextNonAssigneeCommentWake) {
               return { kind: "fallback" as const };
             }
             return { kind: "not_stale" as const };
@@ -1624,7 +1640,7 @@ export function createPostgresRunDispatchAdapter(
       if (run.status !== input.expectedStatus) return { outcome: "lost_race" as const };
       const { issueId, facts, decision, executionBlocker } = await decideCurrentRunStaleness(tx, run, input.now, publications);
       if (!decision.stale || !issueId) {
-        if (input.expectedStatus === "queued" && facts?.isInteractionWake) {
+        if (input.expectedStatus === "queued" && (facts?.isInteractionWake || facts?.pendingInteraction === "verified")) {
           const existingProfile = parseObject(run.runnerProfileJson);
           const nextNonAssigneeCommentWake = facts.issueAssigneeAgentId !== run.agentId;
           if (existingProfile.aiConnectionNonAssigneeCommentWake !== nextNonAssigneeCommentWake) {
@@ -1667,15 +1683,18 @@ export function createPostgresRunDispatchAdapter(
       if (run.status !== input.expectedStatus || ((run.resultJson?.cancellation || run.resultJson?.startupCancellation) && !stopRecovery)) {
         return { dispatched: false as const, cancellation: { outcome: "lost_race" as const } };
       }
-      if (!stopRecovery && input.enforceContinuationOwnership !== false) {
+      if (!stopRecovery && requiresIssueCheck(run.contextSnapshot, input.enforceContinuationOwnership)) {
         const { issueId, decision: initialDecision } = await decideCurrentRunStaleness(
           tx,
           run,
           input.now,
           publications,
         );
+        if (!issueId && parseObject(run.contextSnapshot).wakeReason === "interaction_pending") {
+          return { dispatched: false as const, admissionBlockReason: "Pending interaction has no issue" };
+        }
         const decision =
-          !initialDecision.stale && issueId
+          input.enforceContinuationOwnership !== false && !initialDecision.stale && issueId
             ? await tx
                 .select({ executionRunId: issues.executionRunId })
                 .from(issues)
@@ -1776,9 +1795,12 @@ export function createPostgresRunDispatchAdapter(
         || ["paused", "terminated", "pending_approval"].includes(scope.agentStatus)))
         return { dispatched: false as const, admissionBlockReason: "Execution scope is paused or no longer ready for work" };
 
-      if (!stopRecovery && input.enforceContinuationOwnership !== false) {
+      if (!stopRecovery && requiresIssueCheck(run.contextSnapshot, input.enforceContinuationOwnership)) {
         const contextSnapshot = parseObject(run.contextSnapshot);
         const issueId = readNonEmptyString(contextSnapshot.issueId);
+        if (!issueId && contextSnapshot.wakeReason === "interaction_pending") {
+          return { dispatched: false as const, admissionBlockReason: "Pending interaction has no issue" };
+        }
         if (issueId) {
           // These facts read current issue authority. The reconstruction/source
           // coordinator validation remains in the accounting phase, avoiding a
@@ -1788,7 +1810,7 @@ export function createPostgresRunDispatchAdapter(
             conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
             issueId, contextSnapshot, scheduledRetryReason: run.scheduledRetryReason }, input.now, tx);
           const semantic = decideQueuedRunStaleness(facts, input.now);
-          const decision = semantic.stale || facts.issueExecutionRunId === run.id ? semantic : {
+          const decision = semantic.stale || input.enforceContinuationOwnership === false || facts.issueExecutionRunId === run.id ? semantic : {
             stale: true as const, errorCode: "issue_execution_lock_changed" as const,
             reason: "Cancelled because continuation no longer owns the issue execution lock before adapter dispatch",
             details: { issueId, expectedExecutionRunId: run.id, currentExecutionRunId: facts.issueExecutionRunId },

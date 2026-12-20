@@ -92,7 +92,6 @@ export function queuedInteractionSteeringBody(interaction: {
 
 export type QueuedInteractionResponse = NonNullable<Awaited<ReturnType<typeof readQueuedInteractionResponse>>>;
 
-/** A stored human answer can reach its assignee while dependency work stays blocked. */
 export async function isVerifiedDependencyInteractionResponse(db: Pick<Db, "select">, input: {
   companyId: string; issueId: string; agentId: string; context: unknown;
 }): Promise<boolean> {
@@ -100,14 +99,22 @@ export async function isVerifiedDependencyInteractionResponse(db: Pick<Db, "sele
   if (!id) return false;
   const context = record(input.context);
   const [interaction] = await db.select({ status: issueThreadInteractions.status, kind: issueThreadInteractions.kind,
-    resolvedByUserId: issueThreadInteractions.resolvedByUserId, resolvedAt: issueThreadInteractions.resolvedAt })
+    resolvedByUserId: issueThreadInteractions.resolvedByUserId, resolvedAt: issueThreadInteractions.resolvedAt,
+    resolvedByAgentId: issueThreadInteractions.resolvedByAgentId, resolvedByRunId: issueThreadInteractions.resolvedByRunId,
+    addresseeAgentId: issueThreadInteractions.addresseeAgentId, continuationPolicy: issueThreadInteractions.continuationPolicy,
+    dismissedAt: issueThreadInteractions.dismissedAt })
     .from(issueThreadInteractions).where(and(
       eq(issueThreadInteractions.id, id), eq(issueThreadInteractions.companyId, input.companyId),
       eq(issueThreadInteractions.issueId, input.issueId), eq(issueThreadInteractions.createdByAgentId, input.agentId),
     )).limit(1);
-  return Boolean(interaction?.resolvedByUserId && interaction.resolvedAt
-    && interaction.status === context.interactionStatus
-    && (context.interactionKind === undefined || interaction.kind === context.interactionKind));
+  if (!interaction?.resolvedAt || interaction.status !== context.interactionStatus ||
+      (context.interactionKind !== undefined && interaction.kind !== context.interactionKind)) return false;
+  if (interaction.resolvedByUserId) return true;
+  return interaction.kind === "ask_user_questions" && interaction.status === "answered"
+    && interaction.continuationPolicy === "wake_assignee" && !interaction.dismissedAt
+    && !!interaction.resolvedByRunId && !!interaction.addresseeAgentId
+    && interaction.addresseeAgentId !== input.agentId
+    && interaction.resolvedByAgentId === interaction.addresseeAgentId;
 }
 
 export async function readQueuedInteractionResponse(db: Db, companyId: string, issueId: string, payload: unknown) {

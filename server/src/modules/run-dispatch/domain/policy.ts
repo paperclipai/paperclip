@@ -49,6 +49,7 @@ export type ReviewParticipantFacts = {
 };
 
 export type ScheduledRetryGateErrorCode =
+  | "interaction_not_actionable"
   | "agent_not_invokable"
   | "heartbeat_wake_on_demand_disabled"
   | "budget_blocked"
@@ -76,10 +77,12 @@ export type GateDecision =
     };
 
 export type ScheduledRetryFacts = {
+  pendingInteraction?: "verified" | "stale" | null;
   runId: string;
   runAgentId: string;
   issueId: string | null;
   retryReasonKind: RetryReasonKind;
+  retryReason?: string | null;
   enforceIssueExecutionLock: boolean;
 
   budgetBlock: BudgetBlockFacts | null;
@@ -109,6 +112,7 @@ export type ScheduledRetryFacts = {
 };
 
 export type QueuedRunStalenessErrorCode =
+  | "interaction_not_actionable"
   | "issue_waiting_for_response"
   | "execution_reconciliation_required"
   | "issue_dependencies_blocked"
@@ -132,6 +136,7 @@ export type StalenessDecision =
     };
 
 export type QueuedRunFacts = {
+  pendingInteraction?: "verified" | "stale" | null;
   pendingResponse?: "interaction" | "approval" | null;
   continuesNoWorkRunOnBlockedTask?: boolean;
   /** Rechecked for automatic native replacements immediately before dispatch. */
@@ -232,6 +237,16 @@ type ExecutionLockFacts = {
 
 type ExecutionLockOutcome = "ok" | "lock_changed";
 
+function canContinueBlockedReplacement(facts: ScheduledRetryFacts | QueuedRunFacts): boolean {
+  return facts.continuesNoWorkRunOnBlockedTask === true ||
+    (facts.retryReason === "interrupted_preparation" && facts.pendingInteraction === "verified");
+}
+
+function requiresProviderWaitLock(facts: ScheduledRetryFacts | QueuedRunFacts): boolean {
+  return facts.retryReasonKind === "ai_connection_wait" && !facts.isNonAssigneeWorkspaceBusyRetry &&
+    !(facts.pendingInteraction === "verified" && facts.issueAssigneeAgentId !== facts.runAgentId);
+}
+
 /** Decides whether the issue's execution lock still belongs to this run. */
 function decideExecutionLock(facts: ExecutionLockFacts): ExecutionLockOutcome {
   if (facts.requiresExecutionLock && facts.issueExecutionRunId !== facts.runId) {
@@ -322,6 +337,11 @@ export function decideScheduledRetryGate(
     };
   }
 
+  if (facts.pendingInteraction === "stale") {
+    return { allowed: false, errorCode: "interaction_not_actionable", issueId: facts.issueId,
+      reason: "The agent can no longer answer this pending interaction", details: { issueId: facts.issueId } };
+  }
+
   if (facts.retryReasonKind === "disposition_repair" && facts.dispositionRepair) {
     const repair = facts.dispositionRepair;
     const superseded =
@@ -351,6 +371,7 @@ export function decideScheduledRetryGate(
     runAgentId: facts.runAgentId,
     issueAssigneeAgentId: facts.issueAssigneeAgentId,
     isNonAssigneeWorkspaceBusyRetry: facts.isNonAssigneeWorkspaceBusyRetry,
+    isInteractionWake: facts.pendingInteraction === "verified",
     isCurrentReviewParticipant:
       facts.reviewParticipant.isInReview &&
       facts.reviewParticipant.hasParticipant &&
@@ -371,7 +392,7 @@ export function decideScheduledRetryGate(
     };
   }
 
-  if (facts.retryReasonKind === "native_safe_replacement" && facts.issueStatus === "blocked" && !facts.continuesNoWorkRunOnBlockedTask) {
+  if (facts.retryReasonKind === "native_safe_replacement" && facts.issueStatus === "blocked" && !canContinueBlockedReplacement(facts)) {
     return { allowed: false, issueId: facts.issueId, errorCode: "issue_blocked",
       reason: "Scheduled replacement suppressed because the task was blocked after recovery",
       details: { issueId: facts.issueId } };
@@ -417,8 +438,7 @@ export function decideScheduledRetryGate(
 
   const lockOutcome = decideExecutionLock({
     requiresExecutionLock:
-      (requiresInProgress ||
-        (facts.retryReasonKind === "ai_connection_wait" && !facts.isNonAssigneeWorkspaceBusyRetry)) &&
+      (requiresInProgress || requiresProviderWaitLock(facts)) &&
       facts.enforceIssueExecutionLock,
     runId: facts.runId,
     issueExecutionRunId: facts.issueExecutionRunId,
@@ -441,6 +461,7 @@ export function decideScheduledRetryGate(
   const participantOutcome = decideReviewParticipant({
     ...facts.reviewParticipant,
     runAgentId: facts.runAgentId,
+    bypass: facts.pendingInteraction === "verified",
   });
   if (participantOutcome === "participant_changed") {
     return {
@@ -472,7 +493,8 @@ export function decideScheduledRetryGate(
     };
   }
 
-  if (facts.dependenciesBlocked) {
+  if (facts.dependenciesBlocked && (facts.pendingInteraction !== "verified" ||
+    (facts.retryReasonKind === "native_safe_replacement" && !canContinueBlockedReplacement(facts)))) {
     return {
       allowed: false,
       reason: "Scheduled retry suppressed because issue dependencies are still blocked",
@@ -515,6 +537,11 @@ export function decideQueuedRunStaleness(
       reason: "Cancelled because the target issue no longer exists",
       details: { issueId: facts.issueId },
     };
+  }
+
+  if (facts.pendingInteraction === "stale") {
+    return { stale: true, errorCode: "interaction_not_actionable",
+      reason: "The agent can no longer answer this pending interaction", details: { issueId: facts.issueId } };
   }
 
   if (facts.isResolvedInteractionContinuation || facts.isConnectionContinuation) {
@@ -585,7 +612,7 @@ export function decideQueuedRunStaleness(
     runAgentId: facts.runAgentId,
     issueAssigneeAgentId: facts.issueAssigneeAgentId,
     isNonAssigneeWorkspaceBusyRetry: facts.isNonAssigneeWorkspaceBusyRetry,
-    isInteractionWake: facts.isInteractionWake,
+    isInteractionWake: facts.isInteractionWake || facts.pendingInteraction === "verified",
     isCurrentReviewParticipant:
       facts.reviewParticipant.isInReview &&
       facts.reviewParticipant.participantIsAgent &&
@@ -615,7 +642,7 @@ export function decideQueuedRunStaleness(
     };
   }
 
-  if (facts.retryReasonKind === "native_safe_replacement" && facts.dependenciesBlocked && !facts.continuesNoWorkRunOnBlockedTask) {
+  if (facts.retryReasonKind === "native_safe_replacement" && facts.dependenciesBlocked && !canContinueBlockedReplacement(facts)) {
     return { stale: true, errorCode: "issue_dependencies_blocked",
       reason: "Cancelled because issue dependencies became blocked before replacement dispatch",
       details: { issueId: facts.issueId,
@@ -623,7 +650,7 @@ export function decideQueuedRunStaleness(
         unresolvedBlockerCount: facts.dependenciesBlocked.unresolvedBlockerCount } };
   }
 
-  if (facts.retryReasonKind === "native_safe_replacement" && facts.issueStatus === "blocked" && !facts.continuesNoWorkRunOnBlockedTask) {
+  if (facts.retryReasonKind === "native_safe_replacement" && facts.issueStatus === "blocked" && !canContinueBlockedReplacement(facts)) {
     return { stale: true, errorCode: "issue_blocked",
       reason: "Cancelled because the task was blocked before replacement dispatch",
       details: { issueId: facts.issueId } };
@@ -640,10 +667,10 @@ export function decideQueuedRunStaleness(
   const statusOutcome = decideIssueStatus({
     status: facts.issueStatus,
     requiresInProgress,
-    terminalBypass: facts.resumeIntent || facts.wakeCommentIdPresent || (
+    terminalBypass: !facts.pendingInteraction && (facts.resumeIntent || facts.wakeCommentIdPresent || (
       facts.isCompletedOnboardingHandoffWake === true &&
       facts.wakeReason === "issue_children_completed" && facts.issueStatus === "done"
-    ),
+    )),
   });
   if (statusOutcome === "terminal") {
     return {
@@ -668,8 +695,7 @@ export function decideQueuedRunStaleness(
 
   const lockOutcome = decideExecutionLock({
     // A server-recorded non-assignee wake never held the task execution lock.
-    requiresExecutionLock: requiresInProgress ||
-      (facts.retryReasonKind === "ai_connection_wait" && !facts.isNonAssigneeWorkspaceBusyRetry),
+    requiresExecutionLock: requiresInProgress || requiresProviderWaitLock(facts),
     runId: facts.runId,
     issueExecutionRunId: facts.issueExecutionRunId,
   });
@@ -690,7 +716,7 @@ export function decideQueuedRunStaleness(
   const participantOutcome = decideReviewParticipant({
     ...facts.reviewParticipant,
     runAgentId: facts.runAgentId,
-    bypass: facts.wakeCommentIdPresent,
+    bypass: facts.wakeCommentIdPresent || facts.pendingInteraction === "verified",
   });
   if (participantOutcome === "participant_changed") {
     return {

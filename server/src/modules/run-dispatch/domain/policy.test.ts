@@ -266,6 +266,74 @@ describe("decideScheduledRetryGate", () => {
   });
 });
 
+describe("addressed pending interactions", () => {
+  const recipient = {
+    pendingInteraction: "verified" as const,
+    issueAssigneeAgentId: "owner",
+    issueExecutionRunId: "owner-run",
+    issueStatus: "in_review",
+    reviewParticipant: { isInReview: true, hasParticipant: true, participantIsAgent: true,
+      participantAgentId: "reviewer", currentStageType: "review", currentParticipant: { type: "agent", agentId: "reviewer" } },
+  };
+
+  it("admits a verified answer without requiring the recipient to be the reviewer", () => {
+    const queued = { ...baseStalenessFacts(), ...recipient, wakeReason: "interaction_pending" };
+    expect(decideQueuedRunStaleness(queued, NOW)).toEqual({ stale: false });
+    expect(decideQueuedRunStaleness({ ...queued, pendingInteraction: null }, NOW))
+      .toMatchObject({ errorCode: "issue_assignee_changed" });
+    expect(decideQueuedRunStaleness({ ...queued, isResolvedInteractionContinuation: true }, NOW))
+      .toMatchObject({ errorCode: "issue_assignee_changed" });
+    for (const issueStatus of ["cancelled", "done"]) {
+      expect(decideQueuedRunStaleness({ ...queued, issueStatus, resumeIntent: true, wakeCommentIdPresent: true }, NOW))
+        .toMatchObject({ errorCode: "issue_terminal_status" });
+    }
+  });
+
+  it("retries interrupted preparation only for a verified pending answer without claiming the blocked task", () => {
+    const blocked = { ...recipient, issueStatus: "blocked", issueExecutionRunId: null,
+      retryReasonKind: "native_safe_replacement" as const, retryReason: "interrupted_preparation",
+      dependenciesBlocked: { unresolvedBlockerIssueIds: ["blocker"], unresolvedBlockerCount: 1 } };
+    const retry = { ...baseGateFacts(), ...blocked };
+    const queued = { ...baseStalenessFacts(), ...blocked, wakeReason: "interaction_pending" };
+    expect(decideScheduledRetryGate(retry, NOW)).toEqual({ allowed: true });
+    expect(decideQueuedRunStaleness(queued, NOW)).toEqual({ stale: false });
+    expect(decideScheduledRetryGate({ ...retry, retryReason: "native_safe_replacement" }, NOW))
+      .toMatchObject({ errorCode: "issue_blocked" });
+    expect(decideScheduledRetryGate({ ...retry, issueStatus: "in_review", retryReason: "native_safe_replacement" }, NOW))
+      .toMatchObject({ errorCode: "issue_dependencies_blocked" });
+    expect(decideQueuedRunStaleness({ ...queued, retryReason: "native_safe_replacement" }, NOW))
+      .toMatchObject({ errorCode: "issue_dependencies_blocked" });
+    expect(decideScheduledRetryGate({ ...retry, issueCheckoutRunId: "owner-run" }, NOW))
+      .toMatchObject({ errorCode: "issue_execution_lock_changed" });
+    expect(decideQueuedRunStaleness({ ...queued, issueExecutionRunId: "owner-run" }, NOW))
+      .toMatchObject({ errorCode: "issue_execution_lock_changed" });
+    expect(decideScheduledRetryGate({ ...retry, pendingInteraction: "stale" }, NOW))
+      .toMatchObject({ errorCode: "interaction_not_actionable" });
+    expect(decideQueuedRunStaleness({ ...queued, pendingResponse: "approval" }, NOW))
+      .toMatchObject({ errorCode: "issue_waiting_for_response" });
+  });
+
+  it("keeps a provider wait scoped to the current card and preserves pause and approval gates", () => {
+    const retry = { ...baseGateFacts(), ...recipient, retryReasonKind: "ai_connection_wait" as const,
+      isNonAssigneeWorkspaceBusyRetry: false, enforceIssueExecutionLock: true,
+      dependenciesBlocked: { unresolvedBlockerIssueIds: ["blocker"], unresolvedBlockerCount: 1 } };
+    expect(decideScheduledRetryGate(retry, NOW)).toEqual({ allowed: true });
+    expect(decideQueuedRunStaleness({ ...baseStalenessFacts(), ...recipient, retryReasonKind: "ai_connection_wait" }, NOW))
+      .toEqual({ stale: false });
+    expect(decideScheduledRetryGate({ ...retry, issueAssigneeAgentId: retry.runAgentId }, NOW))
+      .toMatchObject({ errorCode: "issue_execution_lock_changed" });
+    expect(decideScheduledRetryGate({ ...retry, activePauseHold: { holdId: "hold", rootIssueId: "root" } }, NOW))
+      .toMatchObject({ errorCode: "issue_paused" });
+    expect(decideScheduledRetryGate({ ...retry, pendingResponse: "approval" }, NOW))
+      .toMatchObject({ errorCode: "issue_waiting_for_response" });
+    expect(decideScheduledRetryGate({ ...retry, pendingInteraction: "stale" }, NOW))
+      .toMatchObject({ errorCode: "interaction_not_actionable" });
+    expect(decideQueuedRunStaleness({ ...baseStalenessFacts(), ...recipient,
+      isNonAssigneeWorkspaceBusyRetry: true, pendingInteraction: "stale" }, NOW))
+      .toMatchObject({ errorCode: "interaction_not_actionable" });
+  });
+});
+
 describe("decideQueuedRunStaleness", () => {
   it("continues a task its agent blocked to wait for the answered question", () => {
     const answer = { ...baseStalenessFacts(), isResolvedInteractionContinuation: true,
