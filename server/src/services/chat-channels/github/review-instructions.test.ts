@@ -24,10 +24,14 @@ const load = (rows: ReturnType<typeof delivery>[], commentIds: string[]) => reso
 });
 
 describe("admitted GitHub review configuration projection", () => {
-  it("keeps every discussion message without replaying the same instructions for every comment", async () => {
+  const guestTrust = { preset: "low_trust_review", disposition: "quarantined", sourceIssueId: "task" };
+  it.each([
+    { kind: "linked user", authorType: "user", authorId: "owner", sourceTrust: null },
+    { kind: "sponsored guest", authorType: "system", authorId: null, sourceTrust: guestTrust },
+  ])("keeps every $kind request without replaying identical guidance", async ({ authorType, authorId, sourceTrust }) => {
     const large = { ...policy, instructions: "Review checklist. ".repeat(1300) + "POLICY_END" };
     const messages = Array.from({ length: 36 }, (_, index) => ({
-      id: String(index), authorType: "user", authorId: "owner", deleted: false, sourceTrust: null,
+      id: String(index), authorType, authorId, deleted: false, sourceTrust,
       body: githubManualMessagePrompt({
         event: index % 2 ? "comment" : "mention", policy: large, repository: "example/repo",
         thread: "github:example/repo:1", sender: { id: "1", login: "author" },
@@ -59,6 +63,33 @@ describe("admitted GitHub review configuration projection", () => {
     expect(resumed).not.toContain("Request #34 ends here.");
     expect(resumed).toContain("POLICY_END");
     expect(JSON.stringify(wake)).toBe(saved);
+  });
+
+  it("only shares guest guidance within the same sender and quarantined issue", async () => {
+    const guest = (id: string, senderId: string) => ({
+      id, authorType: "system", authorId: null, deleted: false, sourceTrust: guestTrust,
+      body: githubManualMessagePrompt({
+        event: "comment", policy, repository: "example/repo", thread: "thread",
+        sender: { id: senderId, login: null }, message: `Request ${id}`,
+      }),
+    });
+    const messages = [
+      guest("first", "1"), guest("second", "2"),
+      ...["a", "b"].flatMap(id => [
+        { ...guest("system-" + id, "1"), sourceTrust: null },
+        { ...guest("other-" + id, "1"), sourceTrust: { ...guestTrust, sourceIssueId: "other" } },
+        guest("missing-" + id, ""),
+        { ...guest("malformed-" + id, "1"), body: guest(id, "1").body.replace('"sender":', '"sender":!') },
+      ]),
+      guest("third", "1"), guest("last", "2"),
+    ];
+    const rendered = renderPaperclipWakePrompt({
+      githubReviewConfigurations: await load([delivery("last", 1)], ["last"]),
+      executionContinuation: { version: 1, issueId: "task", messages },
+    });
+    expect(rendered.match(/Identical GitHub guidance in message [^\]]+/g)).toEqual([
+      "Identical GitHub guidance in message third", "Identical GitHub guidance in message last",
+    ]);
   });
 
   it("keeps distinct policy, trust and author boundaries and leaves unbound histories alone", async () => {

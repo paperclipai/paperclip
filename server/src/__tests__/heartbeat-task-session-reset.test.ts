@@ -40,10 +40,11 @@ describePostgres("task-scoped runtime session reset", () => {
   });
 
   it.each([
-    { adapterType: "codex_local", errorCode: "provider_input_too_large", bootstrap: true },
-    { adapterType: "claude_local", errorCode: "provider_input_too_large", bootstrap: false },
-    { adapterType: "gemini_local", errorCode: "request_too_large", bootstrap: false },
-  ])("delivers an oversized turn's unread request when $adapterType resumes", async ({ adapterType, errorCode, bootstrap }) => {
+    { adapterType: "codex_local", errorCode: "provider_input_too_large", bootstrap: true, missing: false },
+    { adapterType: "codex_local", errorCode: "provider_input_too_large", bootstrap: true, missing: true },
+    { adapterType: "claude_local", errorCode: "provider_input_too_large", bootstrap: false, missing: false },
+    { adapterType: "gemini_local", errorCode: "request_too_large", bootstrap: false, missing: false },
+  ])("delivers unread input after $adapterType rejects a turn (missing session $missing)", async ({ adapterType, errorCode, bootstrap, missing }) => {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const userId = randomUUID();
@@ -79,7 +80,7 @@ describePostgres("task-scoped runtime session reset", () => {
             exitCode: 1, signal: null, timedOut: false, errorCode,
             errorFamily: "configuration", errorMessage: "Input is too large",
             ...(bootstrap
-              ? { executionRecovery: { kind: "bootstrap" as const, providerWorkStarted: false as const } }
+              ? { clearSession: missing, executionRecovery: { kind: "bootstrap" as const, providerWorkStarted: false as const } }
               : { inputRejectedBeforeWork: true as const, sessionId }),
           };
         }
@@ -104,10 +105,11 @@ describePostgres("task-scoped runtime session reset", () => {
       expect(await comment("Initial review request")).toMatchObject({ status: "succeeded" });
       expect(await comment("Check the new validation")).toMatchObject({ status: "failed", errorCode: "provider_input_too_large" });
       expect(await comment("Check the latest commit")).toMatchObject({ status: "succeeded" });
-      expect(turns.map(turn => turn.resumed)).toEqual([false, true, true]);
+      expect(turns.map(turn => turn.resumed)).toEqual([false, true, !missing]);
       expect(turns[2]!.prompt).toContain("Check the new validation");
       expect(turns[2]!.prompt).toContain("Check the latest commit");
-      expect(turns[2]!.prompt).not.toContain("Initial review request");
+      if (missing) expect(turns[2]!.prompt).toContain("Initial review request");
+      else expect(turns[2]!.prompt).not.toContain("Initial review request");
     } finally {
       unregisterServerAdapter(adapterType);
     }

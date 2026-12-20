@@ -976,6 +976,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       : null;
     let paperclipBridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
     let executionError: unknown = null;
+    let resumeSessionMissing = false;
     try {
       let remoteCodexHome = executionTargetIsRemote && !useSshHostAuth
         ? preparedExecutionTargetRuntime?.assetDirs.home ??
@@ -1751,6 +1752,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           "stdout",
           `[paperclip] Codex resume session "${sessionId}" is unavailable; retrying with a fresh session.\n`,
         );
+        resumeSessionMissing = true;
         const retry = await runAttempt(null);
         const retryResult = toResult(retry, true, true);
         if (retryResult.errorMessage) {
@@ -1768,6 +1770,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       executionError = error;
       if (error instanceof ProviderInputTooLargeError) {
         return {
+          clearSession: resumeSessionMissing,
           exitCode: 1, signal: null, timedOut: false, provider: "openai", model,
           executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
           errorCode: error.errorCode, errorFamily: error.errorFamily, errorMeta: error.errorMeta,

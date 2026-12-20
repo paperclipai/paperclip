@@ -262,8 +262,9 @@ GitHub publication reconciliation stays with its dedicated receipt owner.
 ## Retry policy and historical adoption
 
 For GitHub reviews, the prompt keeps one copy of repeated instructions for
-the same author and trust level in the selected history. Each request keeps
-its own message and sender. The saved discussion stays intact.
+the same author and trust level in the selected history. For sponsored guests,
+Paperclip uses the GitHub sender ID within the quarantined issue. Each request
+keeps its own message and sender. The saved discussion stays intact.
 
 Any adapter can report `provider_input_too_large`. Paperclip also recognizes
 `request_too_large`, `input_too_large`, `prompt_too_long` and
@@ -281,7 +282,9 @@ discussion. For a resumable task session, a failed local size check or an
 adapter reporting `inputRejectedBeforeWork: true` leaves the unread request
 for the next turn. Only set that flag for a confirmed initial rejection.
 An error after output or tool use does not qualify. Explicit session resets
-still apply. A generic error alone does not establish an input limit.
+still apply. If Codex reports a missing session, Paperclip discards that
+session even when the fresh prompt exceeds the limit. A generic error alone
+does not establish an input limit.
 
 Maintenance allows an initial attempt and five retries at 30, 60, 120, 240 and
 480 seconds with persisted ±20% jitter. Scheduling stops 30 minutes after the

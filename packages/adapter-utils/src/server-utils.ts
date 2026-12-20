@@ -2734,7 +2734,7 @@ function renderPaperclipWakePromptBody(
       ? { ...requestContextBase, ...(objectiveSource ? { objectiveSource } : {}) }
       : { ...requestContextBase, objective, ...(objectiveSource ? { objectiveSource } : {}) };
     const history = normalized.githubReviewConfigurations.length
-      ? compactGitHubReviewHistory(requestContext.messages)
+      ? compactGitHubReviewHistory(requestContext.messages, continuation.issueId)
       : requestContext.messages;
     const wakeCommentsInHistory = continuation.issueId === normalized.issue?.id
       ? normalized.comments.flatMap((comment) => {
