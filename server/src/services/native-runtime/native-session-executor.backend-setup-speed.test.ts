@@ -569,4 +569,69 @@ describe("backend setup speed optimizations", () => {
       env.restore();
     }
   });
+
+  it("overlaps remote Codex runner_binary discovery concurrently with runner_env", async () => {
+    const env = await withTempStateAndWorkspace();
+    try {
+      vi.spyOn(nativeControllerRecoveryModule, "resolveNativeControllerRecovery").mockResolvedValue({
+        kind: "no_prior_execution",
+      } as never);
+      vi.spyOn(assignedMcpToolsModule, "createAssignedMcpTools").mockResolvedValue({
+        definitions: () => [],
+        has: () => false,
+        execute: async () => ({ result: null }),
+        close: async () => undefined,
+      } as never);
+
+      let arrived = 0;
+      let releaseBarrier!: () => void;
+      const overlapBarrier = new Promise<void>((resolve) => {
+        releaseBarrier = resolve;
+      });
+      const markArrival = async () => {
+        arrived += 1;
+        if (arrived === 2) releaseBarrier();
+        await Promise.race([
+          overlapBarrier,
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error("expected runner_binary and runner_env to overlap concurrently")), 1_000),
+          ),
+        ]);
+      };
+
+      const remoteRunner = {
+        execute: vi.fn(async () => {
+          await markArrival();
+          return { exitCode: 0, stdout: "linux x86_64\n", stderr: "", timedOut: false };
+        }),
+      };
+
+      const backendPromise = createRunnerdBackend({
+        db: makeFakeDb(),
+        execution: makeExecution(env.workspace, "run-runner-bin-overlap"),
+        runnerInstanceId: "runner-bin-overlap",
+        preResolvedWakeComments: { value: null },
+        runnerEnvironment: { OPENAI_API_KEY: "sk-test-not-a-real-key" },
+        prepareRunnerEnvironment: async () => {
+          await markArrival();
+          return { OPENAI_API_KEY: "sk-test-not-a-real-key" };
+        },
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          environmentId: "env-codex-bin",
+          leaseId: "lease-codex-bin",
+          remoteCwd: "/workspace/repo",
+          runner: remoteRunner,
+          sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "sandbox-codex-bin" },
+        } as never,
+      });
+
+      await backendPromise.catch(() => undefined);
+      expect(arrived).toBe(2);
+      expect(remoteRunner.execute).toHaveBeenCalledTimes(1);
+    } finally {
+      env.restore();
+    }
+  });
 });
