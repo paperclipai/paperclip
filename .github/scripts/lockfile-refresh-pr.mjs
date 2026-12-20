@@ -43,11 +43,15 @@ export function publishRefresh({ repository, headSha, bodyFile, gh = ghCommand, 
       throw new Error('The refresh pull request contains unexpected files');
     }
     git(['fetch', '--no-tags', '--depth=1', 'origin', remoteHead]);
+    let sameFiles = false;
     try {
       git(['diff', '--quiet', remoteHead, headSha, '--', ...REFRESH_FILES]);
-      reused = !migrating && (!readActions || shouldReuseRefreshHead({ repository, headSha: remoteHead, read: readActions }));
+      sameFiles = true;
     } catch (error) {
       if (error.status !== 1) throw error;
+    }
+    if (sameFiles && !migrating) {
+      reused = !readActions || shouldReuseRefreshHead({ repository, headSha: remoteHead, read: readActions });
     }
   }
 

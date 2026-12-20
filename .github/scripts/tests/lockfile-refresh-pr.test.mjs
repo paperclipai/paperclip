@@ -263,3 +263,12 @@ test('preserves a refresh PR whose latest CI run is still running, passed, or su
     assert.equal(f.calls.some((args) => args[1] === 'push'), false);
   }
 });
+
+test('propagates Actions API errors (even exit status 1) without replacing the head', () => {
+  const f = fixture({ prs: [pull()] });
+  const readActions = () => {
+    throw Object.assign(new Error('gh api failed'), { status: 1 });
+  };
+  assert.throws(() => f.run({ readActions }), /gh api failed/);
+  assert.equal(f.calls.some((args) => args[1] === 'push'), false);
+});
