@@ -2406,7 +2406,7 @@ describe("fast response accepted turns", () => {
       }),
     } as unknown as PluginWorkerManager;
 
-    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    let releaseHungPlugin: (() => void) | undefined;
     try {
       const provider = vi.fn().mockResolvedValue(structuredClone(outcome));
       const service = fastResponseService(db, {
@@ -2416,16 +2416,11 @@ describe("fast response accepted turns", () => {
         env: hostedEnv,
       });
 
-      // 1. Hung plugin (5s) times out within bounded plugin lookup budget (<1.5s), leaving time for fallback + admission
+      // 1. Hung plugin times out within bounded plugin lookup budget (<1.5s), leaving time for fallback + admission
       resolveHandler.mockImplementationOnce(
         () =>
-          new Promise((resolve) => {
-            timers.push(setTimeout(() => resolve({
-              baseUrl: "https://too-late.example.test/v1",
-              apiKey: "late-key",
-              model: "fast",
-              sponsored: true,
-            }), 5_000));
+          new Promise<null>((resolve) => {
+            releaseHungPlugin = () => resolve(null);
           }),
       );
       const hungSource = { ...f.source, acceptedAt: new Date() };
@@ -2498,7 +2493,7 @@ describe("fast response accepted turns", () => {
         model: FAST_RESPONSE_DEFAULT_MODEL,
       });
     } finally {
-      for (const timer of timers) clearTimeout(timer);
+      releaseHungPlugin?.();
       await db.delete(plugins).where(eq(plugins.id, pluginId));
     }
   });

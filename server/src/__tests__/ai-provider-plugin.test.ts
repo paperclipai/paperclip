@@ -1241,14 +1241,10 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
     } as unknown as PluginWorkerManager;
 
     const svc = aiProviderPluginService(db, multiWorkerManager);
-    const timers: Array<ReturnType<typeof setTimeout>> = [];
-    const hangFor = (ms: number) =>
-      new Promise((resolve) => {
-        timers.push(setTimeout(() => resolve({
-          baseUrl: "https://late.example.test/v1",
-          apiKey: "late",
-          model: "fast",
-        }), ms));
+    const releaseHanging: Array<() => void> = [];
+    const hangUntilCleanup = () =>
+      new Promise<null>((resolve) => {
+        releaseHanging.push(() => resolve(null));
       });
 
     try {
@@ -1275,7 +1271,7 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
       });
 
       // 2. First plugin hangs while second plugin succeeds quickly -> resolves second plugin within shared budget
-      firstHandler.mockImplementationOnce(() => hangFor(5_000));
+      firstHandler.mockImplementationOnce(() => hangUntilCleanup());
       secondHandler.mockResolvedValueOnce({
         baseUrl: "https://second.example.test/v1",
         apiKey: "second-key-fast",
@@ -1292,15 +1288,146 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
       expect(Date.now() - partialHangStart).toBeLessThan(300);
 
       // 3. Both plugins hang -> single shared deadline caps total lookup (not 2x timeout)
-      firstHandler.mockImplementationOnce(() => hangFor(5_000));
-      secondHandler.mockImplementationOnce(() => hangFor(5_000));
+      firstHandler.mockImplementationOnce(() => hangUntilCleanup());
+      secondHandler.mockImplementationOnce(() => hangUntilCleanup());
       const bothHangStart = Date.now();
       expect(await svc.resolveFastResponseRuntime(companyId, { timeoutMs: 80 })).toBeNull();
       expect(Date.now() - bothHangStart).toBeLessThan(300);
     } finally {
-      for (const timer of timers) clearTimeout(timer);
+      for (const release of releaseHanging) release();
       await db.delete(plugins).where(eq(plugins.id, firstPluginId));
       await db.delete(plugins).where(eq(plugins.id, secondPluginId));
+    }
+  });
+
+  it("rechecks expiresAt after waiting on an earlier plugin and skips credentials that expired in flight", async () => {
+    const firstPluginId = randomUUID();
+    const secondPluginId = randomUUID();
+    const thirdPluginId = randomUUID();
+    const firstKey = `aaa.fast-exp-1-${runSuffix}`;
+    const secondKey = `bbb.fast-exp-2-${runSuffix}`;
+    const thirdKey = `ccc.fast-exp-3-${runSuffix}`;
+    await db.insert(plugins).values([
+      {
+        id: firstPluginId,
+        pluginKey: firstKey,
+        packageName: firstKey,
+        version: "0.1.0",
+        status: "ready",
+        manifestJson: { ...manifest, id: firstKey },
+      },
+      {
+        id: secondPluginId,
+        pluginKey: secondKey,
+        packageName: secondKey,
+        version: "0.1.0",
+        status: "ready",
+        manifestJson: { ...manifest, id: secondKey },
+      },
+      {
+        id: thirdPluginId,
+        pluginKey: thirdKey,
+        packageName: thirdKey,
+        version: "0.1.0",
+        status: "ready",
+        manifestJson: { ...manifest, id: thirdKey },
+      },
+    ]);
+
+    const firstHandler = vi.fn();
+    const secondHandler = vi.fn();
+    const thirdHandler = vi.fn();
+    const trackedIds = new Set<string>([firstPluginId, secondPluginId, thirdPluginId]);
+    const expWorkerManager = {
+      isRunning: vi.fn((id: string) => trackedIds.has(id)),
+      getWorker: vi.fn((id: string) =>
+        trackedIds.has(id) ? { supportedMethods: ["resolveFastResponseRuntime"] } : undefined,
+      ),
+      call: vi.fn(async (id: string, method: string, params: unknown) => {
+        if (method !== "resolveFastResponseRuntime") throw new Error(`Unexpected method: ${method}`);
+        if (id === firstPluginId) return firstHandler(params);
+        if (id === secondPluginId) return secondHandler(params);
+        if (id === thirdPluginId) return thirdHandler(params);
+        throw new Error(`Unexpected plugin id: ${id}`);
+      }),
+    } as unknown as PluginWorkerManager;
+
+    const svc = aiProviderPluginService(db, expWorkerManager);
+    const releaseHanging: Array<() => void> = [];
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    const hangUntilCleanup = () =>
+      new Promise<null>((resolve) => {
+        releaseHanging.push(() => resolve(null));
+      });
+
+    try {
+      // 1. Deadline path: plugin 1 hangs past plugin 2's short expiresAt; plugin 3 stays valid -> returns plugin 3
+      firstHandler.mockImplementationOnce(() => hangUntilCleanup());
+      secondHandler.mockImplementationOnce(async () => ({
+        baseUrl: "https://second.example.test/v1",
+        apiKey: "short-lived-key-1",
+        model: "fast-2",
+        expiresAt: new Date(Date.now() + 25).toISOString(),
+      }));
+      thirdHandler.mockResolvedValueOnce({
+        baseUrl: "https://third.example.test/v1",
+        apiKey: "still-valid-key",
+        model: "fast-3",
+        expiresAt: "2099-01-01T00:00:00.000Z",
+      });
+      expect(await svc.resolveFastResponseRuntime(companyId, { timeoutMs: 100 })).toEqual({
+        pluginKey: thirdKey,
+        baseUrl: "https://third.example.test/v1",
+        apiKey: "still-valid-key",
+        model: "fast-3",
+        sponsored: false,
+        expiresAt: "2099-01-01T00:00:00.000Z",
+      });
+
+      // 2. Deadline path with no fallback: plugin 1 hangs past plugin 2's short expiresAt and plugin 3 returns null -> null
+      firstHandler.mockImplementationOnce(() => hangUntilCleanup());
+      secondHandler.mockImplementationOnce(async () => ({
+        baseUrl: "https://second.example.test/v1",
+        apiKey: "short-lived-key-2",
+        model: "fast-2",
+        expiresAt: new Date(Date.now() + 25).toISOString(),
+      }));
+      thirdHandler.mockResolvedValueOnce(null);
+      expect(await svc.resolveFastResponseRuntime(companyId, { timeoutMs: 100 })).toBeNull();
+
+      // 3. Early-resolution path: plugin 1 returns null after plugin 2 expires -> skips expired plugin 2 and returns plugin 3
+      firstHandler.mockImplementationOnce(
+        () =>
+          new Promise<null>((resolve) => {
+            timers.push(setTimeout(() => resolve(null), 65));
+          }),
+      );
+      secondHandler.mockImplementationOnce(async () => ({
+        baseUrl: "https://second.example.test/v1",
+        apiKey: "short-lived-key-3",
+        model: "fast-2",
+        expiresAt: new Date(Date.now() + 20).toISOString(),
+      }));
+      thirdHandler.mockResolvedValueOnce({
+        baseUrl: "https://third.example.test/v1",
+        apiKey: "still-valid-early-key",
+        model: "fast-3",
+        expiresAt: "2099-01-01T00:00:00.000Z",
+      });
+      expect(await svc.resolveFastResponseRuntime(companyId, { timeoutMs: 300 })).toEqual({
+        pluginKey: thirdKey,
+        baseUrl: "https://third.example.test/v1",
+        apiKey: "still-valid-early-key",
+        model: "fast-3",
+        sponsored: false,
+        expiresAt: "2099-01-01T00:00:00.000Z",
+      });
+    } finally {
+      for (const timer of timers) clearTimeout(timer);
+      for (const release of releaseHanging) release();
+      await db.delete(plugins).where(eq(plugins.id, firstPluginId));
+      await db.delete(plugins).where(eq(plugins.id, secondPluginId));
+      await db.delete(plugins).where(eq(plugins.id, thirdPluginId));
     }
   });
 });
