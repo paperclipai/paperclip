@@ -362,6 +362,9 @@ export function watchLegacyControllerLease(
   }
   let stopped = false;
   let pending = false;
+  // A last-chance renewal is in flight from a late deadline callback. The
+  // deadline must not fire a second time while it settles.
+  let deadlineRenewing = false;
   // Timing evidence for a loss: a renewal still in flight at the deadline
   // points at the database; a late deadline callback points at the event loop.
   let lastRenewedAt = Date.now();
@@ -383,7 +386,54 @@ export function watchLegacyControllerLease(
       renewalCount,
     }));
   };
-  const deadlinePassed = () => lost(renewalFailed ? "renewal_error" : "renewal_deadline", true);
+  // A deadline callback that runs late with no failed renewal is an event-loop
+  // stall, not a lost lease: the durable lease may still be ours on the
+  // database. Give it one immediate, bounded renewal before aborting, so a
+  // transient stall that still holds the DB lease does not end the run. The
+  // statement is the same conditional renewal every other path uses, so a
+  // lease that really lapsed (revoked, reaped or taken over) is still rejected.
+  const deadlinePassed = () => {
+    if (stopped || controller.signal.aborted || deadlineRenewing) return;
+    if (renewalFailed) {
+      lost("renewal_error", true);
+      return;
+    }
+    deadlineRenewing = true;
+    let settled = false;
+    const bound = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      deadlineRenewing = false;
+      lost("renewal_deadline", true);
+    }, renewalStatementTimeoutMs + LEGACY_CONTROLLER_RENEWAL_RETRY_DELAY_MS);
+    bound.unref();
+    void renewThroughBatch(db, { id: run.id, companyId: run.companyId }, renewalStatementTimeoutMs)
+      .then(({ outcome, issuedAt }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(bound);
+        deadlineRenewing = false;
+        if (stopped || controller.signal.aborted) return;
+        if (outcome !== "renewed") {
+          // A rejected renewal proves the row no longer carries this boot's
+          // lease; a busy row was locked by another writer, which is a stall.
+          lost(outcome === "rejected" ? "renewal_rejected" : "renewal_deadline", true);
+          return;
+        }
+        lastRenewedAt = Date.now();
+        renewalCount += 1;
+        renewalFailed = false;
+        armDeadline(Math.max(0, LEGACY_CONTROLLER_LEASE_MS - (Date.now() - issuedAt)));
+      })
+      .catch(() => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(bound);
+        deadlineRenewing = false;
+        renewalFailed = true;
+        lost("renewal_error", true);
+      });
+  };
   const armDeadline = (delayMs: number) => {
     clearTimeout(deadline);
     deadlineDueAt = Date.now() + delayMs;

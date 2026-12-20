@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { cancellationResultJson, canContinueCancelledRun, controllerLeaseLossCancellation, isUnexpectedRunCancellation,
   readControllerLeaseLossCause, readRunCancellation, requestedRunCancellation } from "./run-cancellation.js";
+import { currentControllerBootId } from "./controller-process-identity.js";
 
 describe("cancellation provenance", () => {
   const run = { status: "cancelled", runtimeMode: "legacy" as const, startedAt: new Date(0), finishedAt: new Date(1),
@@ -62,5 +63,21 @@ describe("cancellation provenance", () => {
     expect(isUnexpectedRunCancellation({ ...run, resultJson: {
       executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
     } })).toBe(false);
+  });
+  it("continues this boot's own controller-lease loss but holds an earlier boot's", () => {
+    const resultJson = cancellationResultJson(run, "cancelled", {
+      cancellation: controllerLeaseLossCancellation("renewal_deadline"),
+      acpToolInventoryComplete: true, acpPendingToolCount: 0 });
+    // The watchdog of this very boot aborted the run while it still held the
+    // lease, so the stop is a stalled renewal, not an ownership change.
+    expect(canContinueCancelledRun({ ...run, controllerBootId: currentControllerBootId(), resultJson })).toBe(true);
+    // A loss recorded by another boot is unprovable here: keep the hold.
+    expect(canContinueCancelledRun({ ...run, controllerBootId: "00000000-0000-4000-8000-000000000000", resultJson })).toBe(false);
+    expect(canContinueCancelledRun({ ...run, controllerBootId: null, resultJson })).toBe(false);
+    // A rejected renewal already proved another owner held the lease.
+    const rejected = cancellationResultJson(run, "cancelled", {
+      cancellation: controllerLeaseLossCancellation("renewal_rejected"),
+      acpToolInventoryComplete: true, acpPendingToolCount: 0 });
+    expect(canContinueCancelledRun({ ...run, controllerBootId: currentControllerBootId(), resultJson: rejected })).toBe(false);
   });
 });

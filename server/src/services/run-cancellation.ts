@@ -1,7 +1,8 @@
 import type { heartbeatRuns } from "@paperclipai/db";
 import { sql, type SQLWrapper } from "drizzle-orm";
+import { currentControllerBootId } from "./controller-process-identity.js";
 
-type Run = Pick<typeof heartbeatRuns.$inferSelect, "status" | "startedAt" | "finishedAt" | "runtimeMode" | "errorCode" | "error" | "resultJson">;
+type Run = Pick<typeof heartbeatRuns.$inferSelect, "status" | "startedAt" | "finishedAt" | "runtimeMode" | "errorCode" | "error" | "resultJson" | "controllerBootId">;
 const SOURCES = ["operator", "queued_message", "shutdown", "provider", "transport", "control_plane", "controller_lease", "unknown"] as const;
 export type CancellationSource = typeof SOURCES[number];
 export interface RunCancellation {
@@ -126,13 +127,35 @@ export function cancellationResultJson(run: Run, status: string, patch?: Run["re
   return { ...result, cancellation };
 }
 
+/** A lease loss this process's own watchdog caused: the run was still stamped
+ * with this boot's controller id, so the loss is a stalled renewal (an event
+ * loop or database stall), not an ownership change. A loss recorded by an
+ * earlier boot is not retryable here: this process cannot prove what that
+ * controller left behind, so the run keeps its reconciliation hold. */
+function isSameBootControllerLeaseLoss(run: Run, cancellation: RunCancellation): boolean {
+  if (cancellation.source !== "controller_lease") return false;
+  // A rejected renewal is the watcher's proof that the durable row no longer
+  // carries this boot's lease (revoked, reaped or expired), so its abort is an
+  // ownership change, not a stalled renewal. Never retry it.
+  if (readControllerLeaseLossCause(cancellation) === "renewal_rejected") return false;
+  return Boolean(run.controllerBootId) && run.controllerBootId === currentControllerBootId();
+}
+
+/** A same-boot controller-lease loss that aborted the run before provider
+ * settlement is a transport interruption, like a lost duplex channel. Only a
+ * foreign lease loss or an earlier boot's hold stays a reconciliation hold. */
+function isRetryableCancellationSource(run: Run, cancellation: RunCancellation): boolean {
+  return cancellation.source === "provider" || cancellation.source === "transport" ||
+    isSameBootControllerLeaseLoss(run, cancellation);
+}
+
 /** Eligibility only; admission still verifies process/lease shutdown and gates.
  * Historical ambiguous cancellations and outstanding tools stay held.
  */
 export function canContinueCancelledRun(run: Run): boolean {
   const cancellation = readRunCancellation(run.resultJson);
   return run.status === "cancelled" && run.runtimeMode === "legacy" && Boolean(run.startedAt && run.finishedAt) &&
-    cancellation?.expected === false && ["provider", "transport"].includes(cancellation.source) &&
+    cancellation?.expected === false && isRetryableCancellationSource(run, cancellation) &&
     run.resultJson?.acpToolInventoryComplete === true && run.resultJson?.acpPendingToolCount === 0;
 }
 
