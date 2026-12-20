@@ -43,6 +43,7 @@ export function skillVersionFileMap(files: Array<Pick<CompanySkillVersionFileInv
 type Archive = { file: Promise<string>; readers: number };
 type ReadScope = {
   db: Db;
+  cancellation?: AbortSignal;
   descriptors: Map<string, Promise<Descriptor>>;
   durable: Map<string, Promise<boolean>>;
   versions: Map<string, StoredSkillVersion>;
@@ -56,12 +57,15 @@ async function releaseArchive(archive: Archive) {
   const file = await archive.file.catch(() => null);
   if (file) await fs.rm(path.dirname(file), { recursive: true, force: true });
 }
-export async function withSkillPackageReadScope<T>(db: Db, action: () => Promise<T>): Promise<T> {
-  if (readScope.getStore()?.db === db) return action();
+export async function withSkillPackageReadScope<T>(db: Db, action: () => Promise<T>, cancellation?: AbortSignal): Promise<T> {
+  cancellation?.throwIfAborted();
+  // A cancellable preparation owns its archive downloads. A stop must not
+  // abort a different reader sharing a surrounding scope.
+  if (!cancellation && readScope.getStore()?.db === db) return action();
   // Staggered entrypoints share one download. Consumers of a temporary
   // file keep their own lease in case a sibling fails first.
   const archives = new Map<string, Archive>();
-  const context: ReadScope = { db, descriptors: new Map(), durable: new Map(), versions: new Map(), archives, smallArchives: new Map() };
+  const context: ReadScope = { db, cancellation, descriptors: new Map(), durable: new Map(), versions: new Map(), archives, smallArchives: new Map() };
   try {
     return await readScope.run(context, action);
   } finally {
@@ -597,6 +601,8 @@ export function skillPackageStore(
   }
 
   async function manifestFor(row: Descriptor, cancellation?: AbortSignal): Promise<SkillPackageManifest> {
+    const reader = readScope.getStore();
+    if (reader?.db === db) cancellation ??= reader.cancellation;
     cancellation?.throwIfAborted();
     const paths = skillPackagePaths(row.companyId, row.id);
     const key = manifestKey(row, paths);
@@ -761,6 +767,7 @@ export function skillPackageStore(
     const key = `${paths.directory}:${row.storage.archiveSha256}`;
     const context = readScope.getStore();
     const archives = context?.db === db ? context.archives : undefined;
+    const cancellation = context?.db === db ? context.cancellation : undefined;
     // Keep small installs off disk. At most eight 256 KiB compressed objects
     // per preparation can use this path, regardless of the number of skills.
     if (args.length === 2 && row.storage.archiveBytes <= SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES) {
@@ -770,10 +777,10 @@ export function skillPackageStore(
         const { provider, archiveKey, archiveBytes, archiveSha256 } = row.storage;
         if (provider !== storage().provider) throw new Error("Skill package storage provider changed");
         const bytes = existing ?? withPackageIo(signal => readBoundedObject(storage(), companyId, archiveKey,
-          archiveBytes, archiveSha256, signal), undefined, storageIo, PACKAGE_IO_DEADLINE_MS);
+          archiveBytes, archiveSha256, signal), cancellation, storageIo, PACKAGE_IO_DEADLINE_MS);
         small?.set(key, bytes);
         const file = await bytes;
-        return withPackageIo(signal => args[0](file, signal), undefined, storageIo, PACKAGE_IO_DEADLINE_MS);
+        return withPackageIo(signal => args[0](file, signal), cancellation, storageIo, PACKAGE_IO_DEADLINE_MS);
       }
     }
     let active = archives?.get(key);
@@ -789,14 +796,14 @@ export function skillPackageStore(
           await fs.rm(temp, { recursive: true, force: true });
           throw error;
         }
-      }, undefined, storageIo, PACKAGE_IO_DEADLINE_MS);
+      }, cancellation, storageIo, PACKAGE_IO_DEADLINE_MS);
       active = { file, readers: archives ? 1 : 0 };
       archives?.set(key, active);
     }
     active.readers++;
     try {
       const file = await active.file;
-      return await withPackageIo(signal => args[0](file, signal), undefined, storageIo, PACKAGE_IO_DEADLINE_MS);
+      return await withPackageIo(signal => args[0](file, signal), cancellation, storageIo, PACKAGE_IO_DEADLINE_MS);
     } finally {
       await releaseArchive(active);
     }

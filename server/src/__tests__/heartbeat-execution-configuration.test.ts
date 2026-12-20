@@ -1,5 +1,7 @@
 import { enableRunFailureReporting } from "./helpers/run-failure-reporting.js";
 import { execFileSync } from "node:child_process";
+import { Readable } from "node:stream";
+import { NativeExecutionContext } from "../services/native-runtime/native-execution-context.js";
 import { executeEnvironmentTask } from "../services/environment-task-runtime.js";
 import { environmentTaskOperationSchema, type PluginEnvironmentTaskParams } from "@paperclipai/plugin-sdk";
 import * as storageModule from "../storage/index.js";
@@ -529,7 +531,9 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
       requirementsDigest: `sha256:${"a".repeat(64)}`, provider: { kind: "codex" } } };
     let cached = false;
     let borrowed = "";
-    const call = vi.fn(async (_id: string, _method: string, params: PluginEnvironmentTaskParams) => {
+    const call = vi.fn(async (_id: string, _method: string, params: PluginEnvironmentTaskParams,
+      _timeout?: number, _options?: unknown, settled?: () => void) => {
+      settled?.();
       const operation = environmentTaskOperationSchema.parse(params.operation);
       if (operation.kind !== "prepare" || !operation.assets) throw new Error("Expected asset offer");
       expect(operation.requirements).toEqual(requirements);
@@ -553,10 +557,47 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
       cached = true;
       throw new Error("lost reply");
     });
-    const prepare = () => executeEnvironmentTask(db, { getWorker: () => ({ supportedMethods: ["environmentTask"] }), call } as never,
-      { companyId: f.companyId, leaseId: lease!.id, operation: { kind: "prepare", requirements, projectIds: [] } });
+    let worker = { supportedMethods: ["environmentTask"] };
+    const prepare = (executionContext?: NativeExecutionContext) => executeEnvironmentTask(db, {
+      getWorker: () => worker,
+      call,
+    } as never, { companyId: f.companyId, leaseId: lease!.id, executionContext,
+      operation: { kind: "prepare", requirements, projectIds: [] } });
     const downloads = () => reads.mock.calls.filter(([, key]) => key.endsWith("files.tar.gz"));
     expect(downloads()).toHaveLength(0);
+
+    // Stop after the storage slot opens. The actual download pipeline must
+    // close the pending stream and must not fall back to a directory or retry.
+    const execution = new NativeExecutionContext({ binding: {
+      companyId: f.companyId, agentId: f.agentId, runId: opening.run.id,
+    } } as never, 10_000);
+    const blocked = new Readable({ read() { execution.abort(new Error("Stopped")); } });
+    reads.mockImplementationOnce(async () => ({ stream: blocked }));
+    try {
+      await expect(prepare(execution)).rejects.toThrow();
+      expect(blocked.destroyed).toBe(true);
+      expect(downloads()).toHaveLength(1);
+      expect(downloads()[0]![2]?.signal?.aborted).toBe(true);
+      expect(call).toHaveBeenCalledTimes(1);
+      await expect(access(bundle.rootPath)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      execution.finish();
+      blocked.destroy();
+    }
+    reads.mockClear();
+    call.mockClear();
+
+    // A replacement worker cannot inherit an in-flight offer.
+    call.mockImplementationOnce(async () => {
+      worker = { ...worker };
+      return { kind: "missing_skill_packages", taskId, missing: [slot] };
+    });
+    await expect(prepare()).rejects.toThrow();
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(downloads()).toHaveLength(1);
+    reads.mockClear();
+    call.mockClear();
+
     await expect(prepare()).rejects.toThrow("reconcile the same task");
     expect(cached).toBe(true);
     await expect(access(borrowed)).rejects.toMatchObject({ code: "ENOENT" });
@@ -564,9 +605,24 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     expect(call).toHaveBeenCalledTimes(3);
     expect(downloads()).toHaveLength(1);
     await expect(access(bundle.rootPath)).rejects.toMatchObject({ code: "ENOENT" });
-    await db.update(heartbeatRuns).set({ contextSnapshot: { skillVersions: {} } }).where(eq(heartbeatRuns.id, opening.run.id));
+    // Roll the plugin back after selection. The old worker receives only
+    // readable directories, even though a newer version is now current.
+    await skills.updateFile(f.companyId, skill.id, "scripts/run.sh", "#!/bin/sh\necho newer\n");
+    const manifest = plugin!.manifestJson;
+    delete manifest.environmentDrivers![0]!.runtimeSkillPackagesVersion;
+    await db.update(plugins).set({ manifestJson: manifest }).where(eq(plugins.id, plugin!.id));
+    call.mockImplementationOnce(async (_id, _method, params) => {
+      expect(params.operation).toEqual({ kind: "prepare", requirements, projectIds: [] });
+      const scriptPath = path.join(bundle.rootPath, "scripts/run.sh");
+      expect(await readFile(scriptPath, "utf8")).toBe(script);
+      expect((await stat(scriptPath)).mode & 0o111).not.toBe(0);
+      return launch;
+    });
+    await expect(prepare()).resolves.toEqual(launch);
+    call.mockClear();
+    await db.update(heartbeatRuns).set({ contextSnapshot: { skillVersions: {}, deferredPluginSkills: true } }).where(eq(heartbeatRuns.id, opening.run.id));
     await expect(prepare()).rejects.toThrow();
-    expect(call).toHaveBeenCalledTimes(3);
+    expect(call).not.toHaveBeenCalled();
   });
 
   it("gives a task plugin readable pinned skill files on a cold launch", async () => {

@@ -440,6 +440,10 @@ directory for the same pinned version. An empty array is final too.
 Both calls share the preparation deadline. Use all paths only during the
 call. Copy any bytes needed later to storage scoped to this tenant.
 On retry, inspect the new offer even if a previous reply was lost.
+Core cancels outstanding package downloads when preparation stops. If the
+driver withdraws support between selection and dispatch, Core installs the
+pinned directories before calling the worker without an offer. If that
+installation fails, Core stops before the worker call.
 
 Verify compressed size and SHA-256 before use, including after a cache read.
 A bad cached copy is a miss. Fail preparation if delivered bytes are invalid.

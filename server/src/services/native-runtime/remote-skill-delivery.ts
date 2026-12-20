@@ -105,6 +105,7 @@ export async function stageMissingSkillPackages(
   missing: number[],
   stageBatch: (jobs: Array<() => Promise<void>>) => Promise<void>,
   stage: (sha256: string, sourcePath: string, signal?: AbortSignal) => Promise<void>,
+  cancellation?: AbortSignal,
 ) {
   const groups = new Map<string, AuthorizedSkillPackage[]>();
   for (const index of missing) {
@@ -115,6 +116,7 @@ export async function stageMissingSkillPackages(
     groups.set(hash, group);
   }
   await stageBatch([...groups].map(([archiveSha256, group]) => async () => {
+    cancellation?.throwIfAborted();
     let transferring = false;
     try {
       await group[0]!.stage(async (sourcePath, signal) => {
@@ -125,6 +127,7 @@ export async function stageMissingSkillPackages(
       // Only acquisition failures can use the pinned directory recovery path.
       if (transferring) throw error;
       for (const item of group) {
+        cancellation?.throwIfAborted();
         if (!item.recover) throw error;
         await item.recover();
         packages.delete(item.reference.index);

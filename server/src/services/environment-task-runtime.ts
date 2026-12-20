@@ -729,12 +729,17 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       : driver.sessionHandoffVersion === 1 && (ownership || operation.kind === "describe") ? 90_000
       : operation.kind === "prepare" ? 60_000 : 15_000;
     const dispatch = async () => {
-      if (operation.kind === "prepare" && operation.requirements.runtimeContext && run && driver.runtimeSkillPackagesVersion === 1) {
+      if (operation.kind === "prepare" && operation.requirements.runtimeContext && run
+          && (driver.runtimeSkillPackagesVersion === 1 || run.contextSnapshot?.deferredPluginSkills === true)) {
         const deadline = Date.now() + timeout;
+        const expiry = AbortSignal.timeout(timeout);
+        const signal = context ? AbortSignal.any([context.signal, expiry]) : expiry;
         const { preparePluginAssets } = await import("./native-runtime/plugin-skill-delivery.js");
         return preparePluginAssets(db, { companyId: input.companyId, runId: run.id, agentId: run.agentId },
-          taskId, operation, request => {
+          taskId, operation, driver.runtimeSkillPackagesVersion, signal, request => {
             context?.assertOpen();
+            // Never forward an offer or its reply to a replacement worker.
+            if (workers.getWorker(plugin.id) !== worker) throw new Error("Plugin worker changed during task preparation");
             const remaining = deadline - Date.now();
             if (remaining <= 0) throw new Error("Task asset preparation timed out");
             return callWorker("environmentTask", { ...params, operation: request }, remaining);
