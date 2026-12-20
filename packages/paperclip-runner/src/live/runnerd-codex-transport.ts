@@ -5727,6 +5727,19 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         core.store.state.stagedRunAttachment && this.options.readRunnerState
         && (registration?.connection?.mode === "listen" || registration?.connection?.mode === "external"),
       );
+      const isActivatedOnDesired = () =>
+        registration?.connection?.mode === "listen"
+        && recoveryIdentityMatches(core.store.state.identity, desired)
+        && core.store.state.warmTransition === undefined
+        && core.activeRunnerConnectionCount() > 0;
+      const startPreviousRelease = () => {
+        if (previousRelease) {
+          previousReleaseState.promise = Promise.resolve().then(() => previousRelease());
+          void previousReleaseState.promise.catch(() => undefined);
+        } else {
+          previousReleaseState.done = true;
+        }
+      };
       const runPhysicalProof = () => measureAttachStep("runner.attach.physical_proof", async () => {
         const deadline = Math.min(Date.now() + (this.options.runnerReconnectGraceMs ?? 5_000), this.#sourceAttachmentDeadline ?? Infinity);
         const artifact = this.#relaunchedRunnerArtifact ?? this.options.runnerArtifact
@@ -5735,23 +5748,30 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         const exitProbe = { nextAdoptedProbeAt: Date.now() + 250 };
         for (;;) {
           this.#assertStartupOpen();
+          if (isActivatedOnDesired()) {
+            startPreviousRelease();
+            break;
+          }
           const physical = await this.options.readRunnerState!();
+          if (isActivatedOnDesired()) {
+            startPreviousRelease();
+            break;
+          }
           const proof = inspectWarmRunTransition({ controlPlaneState: core.store.state, runnerState: physical,
             expectedNewIdentity: desired, expectedRunnerVersion: artifact.version, expectedRunnerDigest: artifact.digest });
           if (proof && recoveryIdentityMatches(proof.runnerIdentity, desired)) {
             // Runner has physically rotated to `desired` and is already listening
             // on `desired`'s route. Start closing the superseded route in parallel
             // with activating the new route; settle it before returning or failing.
-            if (previousRelease) {
-              previousReleaseState.promise = Promise.resolve().then(() => previousRelease());
-              void previousReleaseState.promise.catch(() => undefined);
-            } else {
-              previousReleaseState.done = true;
-            }
+            startPreviousRelease();
             break;
           }
           if (Date.now() >= deadline || await this.#runnerHasExitedDuringWait(exitProbe)) throw new Error("native_runner_warm_transition_activation_pending");
-          await waitPollDelay(statePoll.nextDelayMs(deadline - Date.now()));
+          if (registration?.connection?.mode === "listen") {
+            await this.#waitForStateChange(statePoll.nextDelayMs(deadline - Date.now()));
+          } else {
+            await waitPollDelay(statePoll.nextDelayMs(deadline - Date.now()));
+          }
         }
       });
       const runRegistrationActivate = () => measureAttachStep("runner.attach.registration_activate", async () => {
@@ -7255,7 +7275,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     this.#assertStartupOpen();
     const bootstrapTicket = core.issueBootstrapTicket(RUNNER_BOOTSTRAP_TICKET_TTL_MS);
-    registration?.prefetchEndpoint?.();
     await core.flushCheckpoint();
     this.#assertStartupOpen();
     this.#startupSteps?.begin("runner.process.launch");
@@ -7292,6 +7311,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (!this.options.runnerProcessLauncher) crashPoint("runner.process.after_spawn_before_identity");
     await this.#publishSpawnedProcess(handle);
     this.#assertStartupOpen();
+    registration?.prefetchEndpoint?.();
     await registration?.activate?.();
     this.#assertStartupOpen();
     if (registration?.failure) {
@@ -8292,11 +8312,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             RUNNER_BOOTSTRAP_TICKET_TTL_MS,
           )
         : core.issueBootstrapTicket(RUNNER_BOOTSTRAP_TICKET_TTL_MS);
-    let endpointPrefetched = false;
-    if (!adoptedRunner && !warmRecovery && !recoveringAttachment) {
-      registration?.prefetchEndpoint?.();
-      endpointPrefetched = true;
-    }
     if (!checkpointFlushedByClaim) {
       await measureResumeStep("runner.resume.checkpoint_flush", () => core.flushCheckpoint());
     }
@@ -8360,7 +8375,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       await this.#publishSpawnedProcess(handle);
     }
     this.#assertStartupOpen();
-    if (!adoptedRunner && !endpointPrefetched) {
+    if (!adoptedRunner) {
       registration?.prefetchEndpoint?.();
     }
     let targetRecoveryActivated = registration === newTransitionRegistration;

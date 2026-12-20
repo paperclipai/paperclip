@@ -334,6 +334,9 @@ it("overlaps physical_proof and registration_activate on listen-mode warm attach
   let sawProofAndActivateOverlap = false;
   let releaseProof!: () => void;
   const proofGate = new Promise<void>(done => { releaseProof = done; });
+  let releaseDelayedProof!: () => void;
+  const delayedProofGate = new Promise<void>(done => { releaseDelayedProof = done; });
+  let delayProofUntilActivated = false;
   let failProof = false;
   const targetReleases: Array<ReturnType<typeof vi.fn>> = [];
   const cores = new Set<DurablePrpControlPlane>();
@@ -387,13 +390,23 @@ it("overlaps physical_proof and registration_activate on listen-mode warm attach
           if (proofInFlight) sawProofAndActivateOverlap = true;
           releaseProof();
         }
-        if (identity.runId === "run-3") {
+        if (identity.runId === "run-4") {
           // Hang ready() until release() to prove physical_proof failure fails fast.
           return;
         }
         void connect();
       },
-      ready: () => identity.runId === "run-3" ? new Promise<void>(() => undefined) : ready,
+      ready: async () => {
+        if (identity.runId === "run-4") return new Promise<void>(() => undefined);
+        await ready;
+        if (identity.runId === "run-3") {
+          await vi.waitFor(() => {
+            expect(core.store.state.warmTransition).toBeUndefined();
+            expect(core.activeRunnerConnectionCount()).toBeGreaterThan(0);
+          });
+          releaseDelayedProof();
+        }
+      },
       release,
     };
   };
@@ -405,6 +418,12 @@ it("overlaps physical_proof and registration_activate on listen-mode warm attach
     stateDirectory: root,
     readRunnerState: async () => {
       if (failProof) throw new Error("physical_proof_read_failed");
+      if (delayProofUntilActivated) {
+        await delayedProofGate;
+        const physical = JSON.parse(await readFile(join(root, "runner/runner-state.json"), "utf8")) as Record<string, unknown>;
+        delete physical.warmTransition;
+        return physical;
+      }
       proofInFlight = true;
       try {
         await proofGate;
@@ -427,13 +446,22 @@ it("overlaps physical_proof and registration_activate on listen-mode warm attach
     expect(currentCore?.markStagedTargetCheckpointPublished(target)).toBe(true);
     await currentCore?.flushCheckpoint();
 
+    // Hold readRunnerState until activation completes and clears warm_transition.
+    delayProofUntilActivated = true;
+    const third = { ...source, runId: "run-3", turnId: "turn-3", itemId: "item-3" };
+    await first.transport.attachRun!({ runId: third.runId, turnId: third.turnId, itemId: third.itemId });
+    expect(currentCore?.markStagedTargetCheckpointPublished(third)).toBe(true);
+    await currentCore?.flushCheckpoint();
+
+    delayProofUntilActivated = false;
     failProof = true;
     await expect(
-      first.transport.attachRun!({ runId: "run-3", turnId: "turn-3", itemId: "item-3" }),
+      first.transport.attachRun!({ runId: "run-4", turnId: "turn-4", itemId: "item-4" }),
     ).rejects.toThrow("physical_proof_read_failed");
     expect(targetReleases.at(-1)).toHaveBeenCalledTimes(1);
   } finally {
     releaseProof();
+    releaseDelayedProof();
     await first.transport.close().catch(() => undefined);
     for (const core of cores) await core.stop().catch(() => undefined);
     await rm(root, { recursive: true, force: true });
