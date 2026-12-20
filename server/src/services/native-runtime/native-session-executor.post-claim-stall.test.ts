@@ -795,4 +795,299 @@ describe("post-claim warm retirement and span attribution", () => {
       await closeWarmNativeSessionsForEnvironment({ environmentId: envId, reason: "test cleanup" }).catch(() => undefined);
     }
   });
+
+  it("skips pre-retirement plugin_task_describe when a warm plugin-task entry is already synchronously incompatible", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "paperclip-post-claim-ws-"));
+    tempDirs.push(cwd);
+    const issueId = "00000000-0000-4000-8000-000000000106";
+    const envId = "env-plugin-describe-skip";
+    const first = makeWarmExecution(cwd, "run-pdesc-1", issueId, "gpt-5.4");
+    const next = makeWarmExecution(cwd, "run-pdesc-2", issueId, "gpt-5.4-mini");
+
+    const firstClose = vi.fn(async () => undefined);
+    const nextClose = vi.fn(async () => undefined);
+    const describeCalls: string[] = [];
+    const runnerTask = vi.fn(async (request: { kind: string }) => {
+      if (request.kind === "describe") {
+        describeCalls.push(request.kind);
+        return {
+          kind: "description",
+          taskId: "plugin-task-a",
+          runner: { version: "1.0.0", sha256: "a".repeat(64) },
+          launchPreparationVersion: 1,
+          projectAuthCheckVersion: 1,
+          executionContextVersion: 1,
+        };
+      }
+      return { kind: "status", taskId: "plugin-task-a", phase: "completed", executionStopped: true };
+    });
+
+    mockState.execute
+      .mockImplementationOnce(async (options) => {
+        await options.onSession?.({ close: firstClose });
+        return makeSuccessResult(first);
+      })
+      .mockImplementationOnce(async (options) => {
+        await options.onSession?.({ close: nextClose });
+        return makeSuccessResult(next);
+      });
+
+    try {
+      await executePaperclipNativeSession({
+        db: makeFakeDb(first),
+        execution: first,
+        runnerInstanceId: "runner-a",
+        useRunnerd: true,
+        backend: { kind: "test-backend" } as never,
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          environmentId: envId,
+          leaseId: "lease-a",
+          remoteCwd: cwd,
+          runner: { execute: vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false })) },
+          runnerTask,
+          sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "plugin-task-a" },
+        } as never,
+      });
+
+      describeCalls.length = 0;
+      const recordedSpans: string[] = [];
+      const result = await executePaperclipNativeSession({
+        db: makeFakeDb(next),
+        execution: next,
+        runnerInstanceId: "runner-a",
+        useRunnerd: true,
+        backend: { kind: "test-backend" } as never,
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          environmentId: envId,
+          leaseId: "lease-a-2",
+          remoteCwd: cwd,
+          runner: { execute: vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false })) },
+          runnerTask,
+          sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "plugin-task-a" },
+        } as never,
+        onEvent: async (event) => {
+          if (event.eventType === "run.performance.span" && typeof event.payload?.span === "string") {
+            recordedSpans.push(event.payload.span);
+          }
+        },
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(firstClose).toHaveBeenCalledTimes(1);
+      expect(recordedSpans).toContain("native.controller.retire_warm_entry");
+      expect(recordedSpans).not.toContain("native.controller.plugin_task_describe");
+      expect(describeCalls).toHaveLength(0);
+    } finally {
+      await closeWarmNativeSessionsForEnvironment({ environmentId: envId, reason: "test cleanup" }).catch(() => undefined);
+    }
+  });
+
+  it("pipelines coordinator and heartbeat_runs selects and updates inside native.coordinator.claim", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "paperclip-post-claim-ws-"));
+    tempDirs.push(cwd);
+    const issueId = "00000000-0000-4000-8000-000000000107";
+    const execution = makeWarmExecution(cwd, "run-claim-pipe-1", issueId);
+
+    const coordinatorRow = {
+      runId: execution.binding.runId,
+      companyId: execution.binding.companyId,
+      issueId: execution.binding.issueId,
+      phase: "pending",
+      attempt: 0,
+      resultId: null,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+      controllerBootId: null,
+      controllerPid: null,
+      controllerProcessStartedAt: null,
+      controllerGeneration: 0,
+      failureCode: null,
+      failureDetail: null,
+      recoveryHistory: [],
+    };
+    const boundRunRow = {
+      retryOfRunId: null,
+      scheduledRetryReason: null,
+      agentId: execution.binding.agentId,
+      companyId: execution.binding.companyId,
+      nativeIssueId: execution.binding.issueId,
+      resultJson: null,
+      runtimeMode: "native",
+      status: "running",
+      runnerProfileJson: null,
+    };
+
+    let selectArrivals = 0;
+    let releaseSelects!: () => void;
+    const selectBarrier = new Promise<void>((resolve) => { releaseSelects = resolve; });
+
+    let updateArrivals = 0;
+    let releaseUpdates!: () => void;
+    const updateBarrier = new Promise<void>((resolve) => { releaseUpdates = resolve; });
+
+    let claimTxDone = false;
+    let outsideHeartbeatRunUpdatesBeforeClaim = 0;
+    const txUpdateTables: unknown[] = [];
+
+    const makeBarrierSelectChain = (rows: unknown[], useBarrier: boolean) => {
+      const waitIfClaim = async () => {
+        if (!useBarrier) return rows;
+        selectArrivals += 1;
+        if (selectArrivals === 2) releaseSelects();
+        await Promise.race([
+          selectBarrier,
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error("expected coordinator and heartbeat_runs FOR UPDATE selects to pipeline concurrently")), 1_000),
+          ),
+        ]);
+        return rows;
+      };
+      const whereResult = () => {
+        const promise = Promise.resolve(rows) as Promise<unknown[]> & {
+          for: () => { limit: () => Promise<unknown[]> };
+          limit: () => Promise<unknown[]>;
+          orderBy: () => Promise<unknown[]> & { limit: () => Promise<unknown[]> };
+        };
+        promise.for = () => Object.assign(Promise.resolve(rows), { limit: waitIfClaim });
+        promise.limit = async () => rows;
+        promise.orderBy = () => Object.assign(Promise.resolve(rows), { limit: async () => rows });
+        return promise;
+      };
+      const joinable = {
+        innerJoin: () => joinable,
+        leftJoin: () => joinable,
+        where: whereResult,
+        limit: async () => rows,
+      };
+      return joinable;
+    };
+
+    const tx = {
+      select: (fields?: Record<string, unknown>) => ({
+        from: (table: unknown) => {
+          if (!fields && table === nativeRunFinalizations) return makeBarrierSelectChain([coordinatorRow], true);
+          if (fields && "nativeIssueId" in fields && "runtimeMode" in fields) return makeBarrierSelectChain([boundRunRow], true);
+          return makeBarrierSelectChain([], false);
+        },
+      }),
+      update: (table: unknown) => ({
+        set: () => ({
+          where: () => {
+            txUpdateTables.push(table);
+            const waitUpdates = async () => {
+              updateArrivals += 1;
+              if (updateArrivals === 2) releaseUpdates();
+              await Promise.race([
+                updateBarrier,
+                new Promise<never>((_, reject) =>
+                  setTimeout(() => reject(new Error("expected coordinator and heartbeat_runs updates to pipeline concurrently")), 1_000),
+                ),
+              ]);
+              return [{ runId: execution.binding.runId, id: execution.binding.runId }];
+            };
+            const promise = waitUpdates() as Promise<unknown[]> & { returning: () => Promise<unknown[]> };
+            promise.returning = () => promise;
+            return promise;
+          },
+        }),
+      }),
+      insert: () => ({ values: () => ({ onConflictDoNothing: async () => [] }) }),
+      delete: () => ({ where: async () => [] }),
+      execute: async () => [],
+    };
+
+    const baseDb = makeFakeDb(execution) as unknown as Record<string, unknown>;
+    const db = {
+      ...baseDb,
+      update: (table: unknown) => {
+        if (!claimTxDone && table === heartbeatRuns) outsideHeartbeatRunUpdatesBeforeClaim += 1;
+        return (baseDb.update as (t: unknown) => unknown)(table);
+      },
+      transaction: async <T>(fn: (transaction: typeof tx) => Promise<T>) => {
+        if (claimTxDone) {
+          return (baseDb.transaction as <R>(cb: (t: typeof tx) => Promise<R>) => Promise<R>)(fn);
+        }
+        const res = await fn(tx);
+        claimTxDone = true;
+        return res;
+      },
+    } as unknown as Db;
+
+    const envId = "env-claim-pipe";
+    mockState.execute.mockImplementationOnce(async (options) => {
+      await options.onSession?.({ close: vi.fn(async () => undefined) });
+      return makeSuccessResult(execution);
+    });
+
+    try {
+      const result = await executePaperclipNativeSession({
+        db,
+        execution,
+        runnerInstanceId: "runner-pipe-1",
+        useRunnerd: true,
+        backend: { kind: "test-backend" } as never,
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          environmentId: envId,
+          leaseId: "lease-pipe-1",
+          remoteCwd: cwd,
+          runner: { execute: vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false })) },
+          sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "sandbox-pipe-1" },
+        } as never,
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(selectArrivals).toBe(2);
+      expect(updateArrivals).toBe(2);
+      expect(txUpdateTables).toEqual([nativeRunFinalizations, heartbeatRuns]);
+      expect(outsideHeartbeatRunUpdatesBeforeClaim).toBe(0);
+    } finally {
+      await closeWarmNativeSessionsForEnvironment({ environmentId: envId, reason: "test cleanup" }).catch(() => undefined);
+    }
+  });
+
+  it("throws native_session_lease_lost when pipelined coordinator CAS update matches 0 rows", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "paperclip-post-claim-ws-"));
+    tempDirs.push(cwd);
+    const issueId = "00000000-0000-4000-8000-000000000108";
+    const execution = makeWarmExecution(cwd, "run-claim-cas-loss", issueId);
+
+    const baseDb = makeFakeDb(execution) as unknown as Record<string, unknown>;
+    const db = {
+      ...baseDb,
+      transaction: async <T>(fn: (transaction: Record<string, unknown>) => Promise<T>) => {
+        return (baseDb.transaction as <R>(cb: (t: Record<string, unknown>) => Promise<R>) => Promise<R>)(async (origTx) => {
+          const casFailTx = {
+            ...origTx,
+            update: (table: unknown) => ({
+              set: () => ({
+                where: () => {
+                  const rows = table === nativeRunFinalizations ? [] : [{ id: execution.binding.runId }];
+                  const promise = Promise.resolve(rows) as Promise<unknown[]> & { returning: () => Promise<unknown[]> };
+                  promise.returning = async () => rows;
+                  return promise;
+                },
+              }),
+            }),
+          };
+          return fn(casFailTx);
+        });
+      },
+    } as unknown as Db;
+
+    await expect(
+      executePaperclipNativeSession({
+        db,
+        execution,
+        runnerInstanceId: "runner-cas-loss",
+        useRunnerd: true,
+        backend: { kind: "test-backend" } as never,
+      }),
+    ).rejects.toThrow("native_session_lease_lost");
+  });
 });
