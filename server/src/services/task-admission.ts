@@ -93,9 +93,9 @@ export function isIdleTaskDrainActive(): boolean { return Boolean(readTaskDrain(
 // The generation also catches work which starts AND finishes during a scan.
 let generation = 0;
 let active = 0;
-const settledListeners = new Set<(settlingOwner?: object) => void>();
+const settledListeners = new Set<(settlingOwner?: object, settlingGeneration?: number) => void>();
 /** Called (synchronously) whenever the last tracked work finishes. */
-export function subscribeIdleWorkSettled(listener: (settlingOwner?: object) => void): () => void {
+export function subscribeIdleWorkSettled(listener: (settlingOwner?: object, settlingGeneration?: number) => void): () => void {
   settledListeners.add(listener);
   return () => { settledListeners.delete(listener); };
 }
@@ -109,7 +109,7 @@ export function beginIdleTrackedWork(owner?: object): () => void {
     active--;
     generation++;
     if (active === 0) for (const listener of settledListeners) {
-      try { listener(owner); } catch { /* a listener never blocks work accounting */ }
+      try { listener(owner, generation); } catch { /* a listener never blocks work accounting */ }
     }
   };
 }

@@ -15,7 +15,8 @@ import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordin
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "../services/environment-lease-controller.js";
 import { proveOwnerGone, type LocalOwnerStamp } from "../services/owner-proof.js";
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "../services/recovery/ownership-invariant-report.js";
-import { beginIdleTrackedWork, readTaskDrain } from "../services/task-admission.js";
+import { beginIdleTrackedWork, idleWorkSnapshot, readTaskDrain, subscribeIdleWorkSettled, trackIdleWork } from "../services/task-admission.js";
+import { createMaintenanceIdleWorkCapture } from "./helpers/maintenance/idle-work-capture.js";
 import { currentNativeControllerIdentity, evaluateNativeControllerTakeover } from "../services/native-runtime/native-restart-recovery.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -481,9 +482,71 @@ suite("controller instance lease: a replaced container's records are provable", 
     }
   });
 
+  it("clamps to a 5 s recheck when other work finishes between renew resolution and coordinator settle", async () => {
+    vi.useFakeTimers();
+    const realCoordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: err => { throw err; } });
+    let fireBeforeSettle = false;
+    let markerFired = false;
+    const wrappedCoordinator = {
+      ...realCoordinator,
+      register(queue, task) {
+        return realCoordinator.register(queue, {
+          ...task,
+          hasPending: async (allowed) => {
+            if (fireBeforeSettle) {
+              fireBeforeSettle = false;
+              markerFired = true;
+              beginIdleTrackedWork()();
+            }
+            return task.hasPending(allowed);
+          },
+        });
+      },
+    } satisfies ReturnType<typeof createDeliveryWorkCoordinator>;
+    try {
+      let holding = true;
+      const renew = vi.fn(async () => {
+        if (renew.mock.calls.length === 1) fireBeforeSettle = true;
+        return (holding ? "holding" : "idle") as "holding" | "idle";
+      });
+      registerControllerInstanceDb(db);
+      registerControllerInstanceLeaseWork(db, wrappedCoordinator, { renew });
+      await vi.advanceTimersByTimeAsync(1);
+      const tickAt = Date.now();
+      currentControllerProcessStamp();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(markerFired).toBe(true);
+      expect(renew).toHaveBeenCalledTimes(1);
+      expect(realCoordinator.nextWakeAt()).not.toBeNull();
+      expect(realCoordinator.nextWakeAt()!).toBeLessThanOrEqual(tickAt + 5_100);
+
+      holding = false;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(renew).toHaveBeenCalledTimes(2);
+      expect(realCoordinator.nextWakeAt()).toBeNull();
+    } finally {
+      await realCoordinator.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves settle owner identity through the maintenance idle-work capture wrapper", () => {
+    const capture = createMaintenanceIdleWorkCapture({ beginIdleTrackedWork, trackIdleWork, idleWorkSnapshot });
+    const owners: Array<object | undefined> = [];
+    const unsubscribe = subscribeIdleWorkSettled(owner => { owners.push(owner); });
+    const token = { id: "worker" };
+    try {
+      capture.beginIdleTrackedWork(token)();
+      expect(owners).toEqual([token]);
+    } finally {
+      unsubscribe();
+      capture.dispose();
+    }
+  });
+
   it("never loses a stamp taken while a renewal is in flight", async () => {
     const wake = vi.fn();
-    const capturing = { register: () => ({ ready: Promise.resolve(), wake, stop: async () => {} }) } as unknown as
+    const capturing = { register: () => ({ ready: Promise.resolve(), wake, reschedule: vi.fn(), stop: async () => {} }) } as unknown as
       ReturnType<typeof createDeliveryWorkCoordinator>;
     registerControllerInstanceDb(db);
     registerControllerInstanceLeaseWork(db, capturing, { renew: async () => { currentControllerProcessStamp(); return "idle" as const; } });
