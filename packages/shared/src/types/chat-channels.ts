@@ -280,6 +280,8 @@ export interface ChatEndpoint {
   botAvatarUrl?: string | null;
   photonAllocation?: "dedicated" | "shared";
   allowDirectMessages: boolean;
+  /** Discord only: linked people's direct messages continue their Paperclip chat with the assigned agent. */
+  routeDirectMessagesToChat: boolean;
   requireAtMention: boolean;
   allowGroupChats: boolean;
   allowUnlinkedPeople: boolean;
@@ -543,6 +545,7 @@ export interface UpdateChatEndpointInput {
   slackApp?: SlackAppConfiguration;
   communicationInstructions?: string;
   allowDirectMessages?: boolean;
+  routeDirectMessagesToChat?: boolean;
   requireAtMention?: boolean;
   allowGroupChats?: boolean;
   allowUnlinkedPeople?: boolean;

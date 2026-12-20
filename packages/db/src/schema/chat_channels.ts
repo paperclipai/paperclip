@@ -75,6 +75,10 @@ export const chatEndpoints = pgTable(
     allowUnlinkedPeople: boolean("allow_unlinked_people")
       .notNull()
       .default(true),
+    // Discord only: linked people's direct messages continue their chat with the assigned agent.
+    routeDirectMessagesToChat: boolean("route_direct_messages_to_chat")
+      .notNull()
+      .default(false),
     concurrencyPolicy: text("concurrency_policy")
       .$type<ChatConcurrencyPolicy>()
       .notNull()

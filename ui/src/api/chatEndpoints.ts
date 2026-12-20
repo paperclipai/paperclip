@@ -123,6 +123,7 @@ export interface ChatEndpoint {
   botExternalId?: string | null;
   photonAllocation?: "dedicated" | "shared";
   allowDirectMessages?: boolean;
+  routeDirectMessagesToChat?: boolean;
   requireAtMention?: boolean;
   allowGroupChats?: boolean;
   allowUnlinkedPeople: boolean;

@@ -1,0 +1,1 @@
+ALTER TABLE "chat_endpoints" ADD COLUMN "route_direct_messages_to_chat" boolean DEFAULT false NOT NULL;

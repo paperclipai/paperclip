@@ -964,6 +964,7 @@ const chatEndpointResponseSchema = z
     botLabel: z.string().nullable(),
     botAvatarUrl: z.string().nullable(),
     allowDirectMessages: z.boolean(),
+    routeDirectMessagesToChat: z.boolean(),
     allowGroupChats: z.boolean(),
     allowUnlinkedPeople: z.boolean(),
     replyMode: z.literal("subscribed"),

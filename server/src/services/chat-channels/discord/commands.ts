@@ -1,3 +1,4 @@
+import { directMessageChatControlText } from "./direct-message-chat.js";
 import type { EndpointRow, DbTransaction, DbOrTransaction, RuntimeContext, LifecycleRuntimeFence } from "../runtime-types.js";
 
 import { chatCredentialMutationLease, type CredentialMutationLeaseGuard } from "../../chat-credential-mutation-lease.js";
@@ -546,8 +547,9 @@ export function createDiscordCommands(db: Db, options: DiscordCommandsOptions) {
             content =
               "This command predates an already completed chat control. Send a new command for the current conversation.";
           } else {
-            const publicText =
-              invocation.command === "new"
+            const publicText = issue.conversationAgentId
+              ? directMessageChatControlText(invocation.command === "new" ? "new" : "close")
+              : invocation.command === "new"
                 ? "Send your request to start a new Paperclip task."
                 : invocation.sourceKind === "direct_message"
                   ? "This chat conversation is closed. Send another message to start a new task."

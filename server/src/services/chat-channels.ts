@@ -25,6 +25,7 @@ import { credentialFingerprint } from "./chat-channels/credential-fingerprint.js
 import { createChatSdkMessageReceiver } from "./chat-channels/runtime/sdk-messages.js";
 import { admitDiscordSdkMessage } from "./chat-channels/discord/messages.js";
 import { resolveInboundConversationBinding } from "./chat-channels/inbound/conversation-binding.js";
+import { directMessageChatControlText, directMessageChatIssueInput, directMessageChatOwnerMismatch, routesDirectMessageToChat } from "./chat-channels/discord/direct-message-chat.js";
 import { githubResponseCommentService } from "./chat-github-response-comments.js";
 import { createSpekoChannelService, authorizeSpekoPublicVoiceTask, replaceSpekoChannelRuntime, SPEKO_CONVERSATION_IS_LINEAR } from "./chat-channels/speko/runtime.js";
 import { prepareDiscordRuntimeCommand } from "./chat-channels/discord/runtime-commands.js";
@@ -2316,6 +2317,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                   ? `Stopped active work on ${existingIssue.identifier}.`
                   : `No active run to stop on ${existingIssue.identifier}.`
                 : "No task is active in this conversation."
+            : (controlCommand === "new" || controlCommand === "close") && existingConversation && existingIssue?.conversationAgentId
+              ? directMessageChatControlText(controlCommand)
             : controlCommand === "new"
               ? isTelegramForumTopic
                 ? telegramForumControlResponse("new", taskLabel, Boolean(existingIssue), Boolean(existingConversation))
@@ -2448,7 +2451,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             : 1;
           const issue = await issuesSvc.create(
             taskEndpoint.companyId,
-            {
+            routesDirectMessageToChat(taskEndpoint, thread, taskUserId)
+              ? directMessageChatIssueInput(taskEndpoint, taskUserId)
+              : {
               title: safeTitle(
                 githubInboundTaskTitle(message.text, githubAutomatic, githubIssue),
                 `${PROVIDER_LABELS[taskEndpoint.provider]} conversation`,
@@ -2517,12 +2522,27 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 .where(eq(issues.id, conversation.issueId))
                 .then((rows) => rows[0] ?? null);
         if (!issue) throw notFound("Bound task not found");
+        if (directMessageChatOwnerMismatch(issue, taskUserId)) {
+          const filteredAt = new Date();
+          await notifyChatDeliveryWork(taskTx);
+          await taskTx
+            .update(chatDeliveries)
+            .set({
+              state: "filtered",
+              nextAttemptAt: null,
+              processedAt: filteredAt,
+              updatedAt: filteredAt,
+              redactedError: "This direct message is bound to another person's Paperclip chat",
+            })
+            .where(and(eq(chatDeliveries.id, activeDelivery.id), eq(chatDeliveries.state, "processing")));
+          return null;
+        }
         const githubAgentRequiresLowTrust = taskEndpoint.provider === "github" && await githubAssignedAgentRequiresLowTrust(taskTx, taskEndpoint);
         if (!taskUserId || ((githubAutomatic || githubIssue) && !principalResolution.userId) || githubAgentRequiresLowTrust) {
           await applyChatTaskReviewContainment(taskTx, endpoint, issue);
           }
 
-        if (issue.status === "done" || issue.status === "cancelled") {
+        if (!issue.conversationAgentId && (issue.status === "done" || issue.status === "cancelled")) {
           await issuesSvc.update(
             issue.id,
             {

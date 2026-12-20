@@ -33,6 +33,7 @@ import { issueService } from "../../services/issues.js";
 import { enqueueChatRunMilestones, resolveChatRunPresentationAuthorizationReason } from "../../services/chat-run-publications.js";
 import { type TestDb, describeEmbeddedPostgres, FakeChatSdkRuntime, uniqueDiscordApplicationId, fakeDiscordFetch, makeThread, makeMessage } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
+import { directMessageChatControlText } from "../../services/chat-channels/discord/direct-message-chat.js";
 
 describeEmbeddedPostgres("chat channels: discord setup and commands", () => {
   const h = createChatChannelHarness();
@@ -1721,6 +1722,180 @@ describeEmbeddedPostgres("chat channels: discord setup and commands", () => {
       } finally {
         await f.close();
       }
+    });
+
+    describe("direct messages routed to Paperclip chat", () => {
+      async function dmFixture() {
+        const f = await commandFixture();
+        const receive = async (dmId: string, id: string, text: string) => {
+          const dmThreadId = `discord:@me:${dmId}`;
+          const thread = f.runtime.get(f.endpoint.id)!.thread(dmThreadId) as unknown as Thread;
+          await f.callbacks.onMessage({
+            endpointId: f.endpoint.id,
+            provider: "discord",
+            trigger: "direct_message",
+            thread,
+            message: { ...makeMessage({ id, text, userId: externalUserId }), threadId: dmThreadId } as Message,
+          });
+          const delivery = await db.select().from(chatDeliveries).where(and(
+            eq(chatDeliveries.endpointId, f.endpoint.id),
+            eq(chatDeliveries.providerEventId, `${dmThreadId}:${id}`),
+          )).then((rows) => rows[0]);
+          if (!delivery) throw new Error("DM fixture delivery absent");
+          await f.service.processPendingDeliveries(25, delivery.id);
+          expect(await db.select({ state: chatDeliveries.state, error: chatDeliveries.redactedError })
+            .from(chatDeliveries).where(eq(chatDeliveries.id, delivery.id)))
+            .toEqual([expect.objectContaining({ state: "processed" })]);
+          return db.select().from(chatConversations).where(and(
+            eq(chatConversations.endpointId, f.endpoint.id),
+            eq(chatConversations.externalThreadId, dmThreadId),
+          )).orderBy(asc(chatConversations.sessionGeneration));
+        };
+        const issueOf = (issueId: string) =>
+          db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]!);
+        const userComments = (issueId: string) =>
+          db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.authorUserId, "owner-user")))
+            .orderBy(asc(issueComments.createdAt));
+        return { ...f, receive, issueOf, userComments };
+      }
+
+      it("keeps direct messages as channel tasks while the setting is off", async () => {
+        const f = await dmFixture();
+        try {
+          expect((await f.service.get(f.endpoint.id)).routeDirectMessagesToChat).toBe(false);
+          const [conversation] = await f.receive("666666666666666631", "555555555555555631", "Investigate the DM task");
+          const issue = await f.issueOf(conversation!.issueId);
+          expect(issue).toMatchObject({
+            conversationAgentId: null,
+            conversationUserId: null,
+            originKind: "chat_channel",
+            assigneeAgentId: f.fixture.assignedAgentId,
+            description: expect.stringContaining("Started from Discord"),
+          });
+          expect(await issueService(db).listConversations(f.fixture.companyId, "owner-user")).toEqual([]);
+        } finally {
+          await f.close();
+        }
+      });
+
+      it("opens the linked person's chat and appends follow-up messages to it", async () => {
+        const f = await dmFixture();
+        try {
+          expect((await f.service.update(f.endpoint.id, { routeDirectMessagesToChat: true }, "owner-user")).routeDirectMessagesToChat).toBe(true);
+          const [first] = await f.receive("666666666666666632", "555555555555555632", "Plan the launch with me");
+          const issue = await f.issueOf(first!.issueId);
+          expect(issue).toMatchObject({
+            title: "Chat with Maya",
+            scope: "chat",
+            conversationAgentId: f.fixture.assignedAgentId,
+            conversationUserId: "owner-user",
+            assigneeAgentId: f.fixture.assignedAgentId,
+          });
+          expect(issue.originKind).not.toBe("chat_channel");
+          expect((await issueService(db).listConversations(f.fixture.companyId, "owner-user")).map((row) => row.id))
+            .toEqual([issue.id]);
+          const wakes = f.wakeup.mock.calls.length;
+          const followUp = await f.receive("666666666666666632", "555555555555555633", "Add a checklist too");
+          expect(followUp).toHaveLength(1);
+          expect(followUp[0]!.id).toBe(first!.id);
+          expect((await f.userComments(issue.id)).map((comment) => comment.body))
+            .toEqual(["Plan the launch with me", "Add a checklist too"]);
+          expect(f.wakeup.mock.calls.length).toBeGreaterThan(wakes);
+          expect(f.wakeup.mock.calls.at(-1)?.[0]).toBe(f.fixture.assignedAgentId);
+        } finally {
+          await f.close();
+        }
+      });
+
+      it("continues the person's existing web chat instead of creating another", async () => {
+        const f = await dmFixture();
+        try {
+          const web = await issueService(db).create(f.fixture.companyId, {
+            title: "Chat with Maya", generateConversationTitle: true, assigneeAgentId: f.fixture.assignedAgentId,
+            conversationAgentId: f.fixture.assignedAgentId, conversationUserId: "owner-user",
+            conversationState: "waiting", status: "in_review", createdByUserId: "owner-user",
+          });
+          await f.service.update(f.endpoint.id, { routeDirectMessagesToChat: true }, "owner-user");
+          const [conversation] = await f.receive("666666666666666634", "555555555555555634", "Continue from the browser");
+          expect(conversation!.issueId).toBe(web.id);
+          expect((await issueService(db).listConversations(f.fixture.companyId, "owner-user")).map((row) => row.id))
+            .toEqual([web.id]);
+        } finally {
+          await f.close();
+        }
+      });
+
+      it("keeps server channel messages as tasks while the setting is on", async () => {
+        const f = await dmFixture();
+        try {
+          await f.service.update(f.endpoint.id, { routeDirectMessagesToChat: true }, "owner-user");
+          const messageId = "555555555555555635";
+          const threadId = `discord:${guildId}:${channelId}:${messageId}`;
+          await f.callbacks.onDiscordRootMentionAdmission!({
+            endpointId: f.endpoint.id,
+            guildId,
+            channelId,
+            messageId,
+            message: {
+              ...makeMessage({ id: messageId, text: "@maya investigate the channel task", mentioned: true, userId: externalUserId }),
+              threadId,
+            } as Message,
+            threadId,
+            userId: externalUserId,
+          });
+          const delivery = await db.select().from(chatDeliveries).where(and(
+            eq(chatDeliveries.endpointId, f.endpoint.id),
+            eq(chatDeliveries.providerEventId, `${threadId}:${messageId}`),
+          )).then((rows) => rows[0]);
+          if (!delivery) throw new Error("Discord channel delivery absent");
+          await f.service.processPendingDeliveries(25, delivery.id);
+          const conversation = await db.select().from(chatConversations).where(and(
+            eq(chatConversations.endpointId, f.endpoint.id),
+            eq(chatConversations.externalThreadId, threadId),
+          )).then((rows) => rows[0]);
+          if (!conversation) throw new Error("Discord channel conversation absent");
+          expect(conversation.isDirectMessage).toBe(false);
+          expect(await f.issueOf(conversation.issueId)).toMatchObject({
+            conversationAgentId: null,
+            conversationUserId: null,
+            originKind: "chat_channel",
+          });
+          expect(await issueService(db).listConversations(f.fixture.companyId, "owner-user")).toEqual([]);
+        } finally {
+          await f.close();
+        }
+      });
+
+      it("keeps the same chat after a Discord new and says so", async () => {
+        const f = await dmFixture();
+        try {
+          await f.service.update(f.endpoint.id, { routeDirectMessagesToChat: true }, "owner-user");
+          const dmId = "666666666666666636";
+          const [old] = await f.receive(dmId, "555555555555555636", "Start the chat");
+          const next = f.interaction("new", {
+            context: 1,
+            guildId: null,
+            channelId: dmId,
+            channel: { id: dmId, type: 1 },
+            authorizingIntegrationOwners: { guildId: "0", userId: null },
+          });
+          await f.adapter.handleGatewayInteraction(next);
+          expect(next.editReply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("recorded") }));
+          expect((await f.publications())[0]?.payload).toMatchObject({ text: directMessageChatControlText("new") });
+          await f.service.processPendingPublications(100);
+          const conversations = await f.receive(
+            dmId,
+            (((BigInt(Date.now()) - 1420070400000n) << 22n) + 2000n).toString(),
+            "Next topic",
+          );
+          expect(conversations).toHaveLength(2);
+          expect(conversations[0]).toMatchObject({ id: old!.id, state: "completed" });
+          expect(conversations[1]).toMatchObject({ state: "active", sessionGeneration: 2, issueId: old!.issueId });
+          expect((await f.userComments(old!.issueId)).map((comment) => comment.body)).toEqual(["Start the chat", "Next topic"]);
+        } finally {
+          await f.close();
+        }
+      });
     });
 
     it.each(["retired runtime", "replaced lease"] as const)(

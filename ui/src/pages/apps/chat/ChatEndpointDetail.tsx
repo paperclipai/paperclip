@@ -665,6 +665,17 @@ function Settings({
               updateEndpoint.mutate({ allowDirectMessages })
             }
           />
+          {endpoint.provider === "discord" && (
+            <SettingToggle
+              label="Continue direct messages in Chat"
+              detail={`A linked person's direct messages continue their Paperclip chat with ${endpoint.assignedAgentName} instead of starting a task. Server channel messages still start tasks. People who are not linked still start tasks.`}
+              checked={endpoint.routeDirectMessagesToChat ?? false}
+              pending={updateEndpoint.isPending}
+              onChange={(routeDirectMessagesToChat) =>
+                updateEndpoint.mutate({ routeDirectMessagesToChat })
+              }
+            />
+          )}
           {endpoint.provider === "slack" && (
             <SettingToggle
               label="Require at-mention in channels"
