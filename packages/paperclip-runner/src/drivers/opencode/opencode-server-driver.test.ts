@@ -30,6 +30,10 @@ import {
   type NativeRuntimeContextSnapshot,
 } from "../../contracts/runtime-context.js";
 import { createCodexTaskEnvelope } from "../../contracts/codex.js";
+import {
+  PROVIDER_PERFORMANCE_DIAGNOSTIC,
+  parseProviderPerformanceSpans,
+} from "../../contracts/provider-performance.js";
 import { openCodeProxyCompletionFeedback } from "../../cli/opencode-proxy-input.js";
 import { PRP_BLOCKER_ALREADY_REPORTED_MESSAGE, PRP_RESULT_ALREADY_ACCEPTED_MESSAGE } from "../../contracts/completion-result.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironmentProjection } from "../../configured-environment.js";
@@ -4352,7 +4356,10 @@ describe("OpenCodeServerDriver", () => {
       const observed = await events;
       expect(observed.at(-1)?.eventType).toBe("turn.completed");
       const diagnostics = observed.filter(event => event.eventType === "harness.diagnostic");
-      expect(diagnostics.map(event => event.payload.code)).toEqual(["opencode_sse_event_compacted"]);
+      expect(diagnostics.map(event => event.payload.code)).toEqual([
+        PROVIDER_PERFORMANCE_DIAGNOSTIC,
+        "opencode_sse_event_compacted",
+      ]);
       const tool = observed.find(event => event.eventType === "tool.execution.completed" && event.payload.executionId === "prt_oversized");
       expect(tool?.payload).toMatchObject({
         name: "bash",
@@ -5314,6 +5321,100 @@ describe("OpenCodeServerDriver", () => {
       expect(turn1.turnId).not.toBe(turn2.turnId);
     } finally {
       await session.close({ reason: "test complete" });
+    }
+  });
+
+  it("emits content-free opencode startup performance spans on open and recover", async () => {
+    await chmod(fixture, 0o755);
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-startup-spans-"));
+    const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-startup-spans-ws-"));
+    roots.push(root, workspace);
+    const driver = new OpenCodeServerDriver({
+      model: "opencode/big-pickle",
+      runtimeDirectory: root,
+      command: fixture,
+      environment: { PATH: process.env.PATH },
+    });
+    const expectedPhases = [
+      "opencode.prepare_state",
+      "opencode.prepare_runtime",
+      "opencode.spawn_and_health",
+      "opencode.mcp_and_session",
+    ];
+    const readStartupDiagnostic = async (
+      events: AsyncIterable<PrpEvent>,
+    ): Promise<PrpEvent> => {
+      for await (const event of events) {
+        if (
+          event.eventType === "harness.diagnostic" &&
+          event.payload.code === PROVIDER_PERFORMANCE_DIAGNOSTIC
+        ) {
+          return event;
+        }
+      }
+      throw new Error("missing startup performance diagnostic");
+    };
+    const opened = await driver.openSession({
+      runId: "startup-spans-open",
+      normalizedSessionId: "startup-spans-session",
+      workingDirectory: workspace,
+    });
+    let snapshot;
+    try {
+      const diagnostic = await readStartupDiagnostic(opened.events());
+      const parsed = parseProviderPerformanceSpans(diagnostic.payload, Date.now());
+      expect(parsed.map((span) => span.name)).toEqual(expectedPhases);
+      for (const span of parsed) {
+        expect(span.outcome).toBe("ok");
+        expect(span.endedAtMs).toBeGreaterThanOrEqual(span.startedAtMs);
+      }
+      snapshot = await opened.snapshot();
+    } finally {
+      await opened.close({ reason: "test open complete" });
+    }
+
+    const recovered = await driver.recoverSession(snapshot);
+    expect(recovered.recovered).toBe(true);
+    const restoredSession = recovered.session!;
+    try {
+      const diagnostic = await readStartupDiagnostic(restoredSession.events());
+      const parsed = parseProviderPerformanceSpans(diagnostic.payload, Date.now());
+      expect(parsed.map((span) => span.name)).toEqual(expectedPhases);
+      for (const span of parsed) {
+        expect(span.outcome).toBe("ok");
+        expect(span.endedAtMs).toBeGreaterThanOrEqual(span.startedAtMs);
+      }
+    } finally {
+      await restoredSession.close({ reason: "test recover complete" });
+    }
+  });
+
+  it("cleans up isolated home when parallel runtime preparation fails", async () => {
+    await chmod(fixture, 0o755);
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-wave-cleanup-"));
+    const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-wave-cleanup-ws-"));
+    roots.push(root, workspace);
+    const missingSkillRoot = join(root, "does-not-exist-skill");
+    const driver = new OpenCodeServerDriver({
+      model: "openrouter/deepseek/deepseek-v4-flash-0731",
+      runtimeDirectory: root,
+      command: fixture,
+      environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "fixture-key" },
+      runtimeContext: runtimeContext(missingSkillRoot, workspace),
+    });
+    await expect(
+      driver.openSession({
+        runId: "wave-cleanup-fail",
+        normalizedSessionId: "wave-cleanup-session",
+        workingDirectory: workspace,
+      }),
+    ).rejects.toThrow();
+
+    const sessionDirs = await readdir(root);
+    for (const dir of sessionDirs) {
+      const homesDir = join(root, dir, "isolated-homes");
+      const remaining = await readdir(homesDir).catch(() => []);
+      expect(remaining).toEqual([]);
     }
   });
 });
