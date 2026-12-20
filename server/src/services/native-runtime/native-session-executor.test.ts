@@ -26908,6 +26908,12 @@ describe("runnerd provider runtime wiring", () => {
             nextAttemptAt: expectedPhase === "terminal_failure" ? null : expect.any(Date),
           });
         if (expectedPhase === "terminal_failure") {
+          expect(updates.find(update => update.table === nativeRunFinalizations && update.values.phase === expectedPhase)?.values)
+            .toMatchObject({
+              failureDetail: {
+                nextAction: expect.stringContaining("persisted lease state"),
+              },
+            });
           expect(updateIssue).toHaveBeenCalledWith(current.binding.issueId, { status: "blocked" }, expect.anything());
           expect(state.upsertRecoveryAction).toHaveBeenCalledWith(expect.objectContaining({
             cause: NATIVE_HARNESS_STATE_MISMATCH,
@@ -32531,48 +32537,46 @@ it("classifies saved-identity runner_harness_state_mismatch errors permanently w
 
 it("classifies deterministic plugin task resume authorization refusals permanently while keeping transient ones retryable", () => {
   const now = new Date("2026-12-20T00:00:00.000Z");
-  const deterministicReasons: readonly PluginTaskResumeRefusal[] = [
-    "predecessor_candidate_missing",
-    "predecessor_candidate_ambiguous",
-    "predecessor_task_missing",
-    "identity_mismatch",
-    "provider_mismatch",
-    "scope_mismatch",
-    "resume_task_mismatch",
-    "next_task_missing",
-    "same_provider_task",
-  ];
-  for (const reason of deterministicReasons) {
+  const expectedDispositionByReason: Record<PluginTaskResumeRefusal, "permanent" | "transient"> = {
+    predecessor_candidate_missing: "permanent",
+    predecessor_candidate_ambiguous: "permanent",
+    predecessor_task_missing: "permanent",
+    identity_mismatch: "permanent",
+    provider_mismatch: "permanent",
+    scope_mismatch: "permanent",
+    resume_task_mismatch: "permanent",
+    next_task_missing: "permanent",
+    same_provider_task: "permanent",
+    predecessor_run_active: "transient",
+    predecessor_not_stopped: "transient",
+    checkpoint_status_unconfirmed: "transient",
+    next_lease_inactive: "transient",
+    next_run_not_running: "transient",
+    next_lease_missing: "transient",
+  };
+  for (const [reason, kind] of Object.entries(expectedDispositionByReason) as Array<[PluginTaskResumeRefusal, "permanent" | "transient"]>) {
     const direct = pluginTaskResumeRefused(reason);
-    const wrappedMessage = new Error(`native_session_recovery_failed: Error: ${direct.message}`);
-    const wrappedCause = new Error("Plugin Runner task failed", { cause: direct });
-    for (const err of [direct, wrappedMessage, wrappedCause]) {
-      const code = nativeSessionFailureSourceCode(err);
-      expect(code, reason).toBe(NATIVE_HARNESS_STATE_MISMATCH);
+    if (kind === "permanent") {
+      const wrappedMessage = new Error(`native_session_recovery_failed: Error: ${direct.message}`);
+      const wrappedCause = new Error("Plugin Runner task failed", { cause: direct });
+      for (const err of [direct, wrappedMessage, wrappedCause]) {
+        const code = nativeSessionFailureSourceCode(err);
+        expect(code, reason).toBe(NATIVE_HARNESS_STATE_MISMATCH);
+        expect(nativeSessionFailureDisposition(1, now, code), reason).toEqual({
+          phase: "terminal_failure",
+          failureCode: NATIVE_HARNESS_STATE_MISMATCH,
+          nextAttemptAt: null,
+        });
+      }
+    } else {
+      const code = nativeSessionFailureSourceCode(direct);
+      expect(code, reason).toBe("native_session_interrupted");
       expect(nativeSessionFailureDisposition(1, now, code), reason).toEqual({
-        phase: "terminal_failure",
-        failureCode: NATIVE_HARNESS_STATE_MISMATCH,
-        nextAttemptAt: null,
+        phase: "retryable_failure",
+        failureCode: "native_session_interrupted",
+        nextAttemptAt: new Date(now.getTime() + 30_000),
       });
     }
-  }
-
-  const transientReasons: readonly PluginTaskResumeRefusal[] = [
-    "predecessor_run_active",
-    "predecessor_not_stopped",
-    "checkpoint_status_unconfirmed",
-    "next_lease_inactive",
-    "next_run_not_running",
-    "next_lease_missing",
-  ];
-  for (const reason of transientReasons) {
-    const code = nativeSessionFailureSourceCode(pluginTaskResumeRefused(reason));
-    expect(code, reason).toBe("native_session_interrupted");
-    expect(nativeSessionFailureDisposition(1, now, code), reason).toEqual({
-      phase: "retryable_failure",
-      failureCode: "native_session_interrupted",
-      nextAttemptAt: new Date(now.getTime() + 30_000),
-    });
   }
 
   expect(nativeSessionFailureSourceCode(new Error("Plugin Runner retained session is not authorized"))).toBe("native_session_interrupted");
