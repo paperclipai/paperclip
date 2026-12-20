@@ -2938,7 +2938,12 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
 
   it("classifies pre-claim staged attachment refusals in failRun as runner_harness_state_mismatch and settles the matching recovery claim", async () => {
     const f = await fixture({ runtimeMode: "native" });
-    const [issue] = await db.insert(issues).values({ companyId: f.run.companyId, title: "Staged attachment restart refusal" }).returning();
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Staged attachment restart refusal",
+      assigneeAgentId: f.agent.id,
+      status: "in_progress",
+    }).returning();
     await db.update(heartbeatRuns).set({ nativeIssueId: issue!.id, nativePhase: "observed" }).where(eq(heartbeatRuns.id, f.run.id));
     const claim = {
       kind: "reattach_remote_runner" as const,
@@ -2988,6 +2993,24 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         recoverable: false,
         stagedAttachment: { check: "restart_proof", refusedBy: ["sandbox_replaced"] },
         nextAction: expect.stringContaining("staged Runner attachment"),
+      },
+    });
+    const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issue!.id));
+    expect(actions).toHaveLength(1);
+    expect(actions[0]).toMatchObject({
+      status: "active",
+      kind: "active_run_watchdog",
+      ownerType: "board",
+      ownerAgentId: null,
+      returnOwnerAgentId: f.agent.id,
+      cause: "runner_harness_state_mismatch",
+      wakePolicy: null,
+      nextAction: expect.stringContaining("staged Runner attachment"),
+      evidence: {
+        runId: f.run.id,
+        coordinatorAttempt: claim.providerAttempt,
+        sourceFailureCode: "runner_harness_state_mismatch",
+        stagedAttachment: { check: "restart_proof", refusedBy: ["sandbox_replaced"] },
       },
     });
     expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(

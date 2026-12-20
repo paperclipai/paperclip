@@ -80,9 +80,10 @@ import { isConversation, settleConversationTurn } from "../agent-conversations.j
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import { findTemporaryRepositoryError } from "../repository-busy-error.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
+import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { notifyExecutionRunWork, writeExecutionControl } from "../execution-control-notifications.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
@@ -1469,7 +1470,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
   }
 
   async function settleStagedAttachmentRefusalCoordinator(input: {
-    run: Pick<Run, "id" | "companyId">;
+    run: Pick<Run, "id" | "companyId" | "agentId">;
     issueId: string;
     message: string;
     err: unknown;
@@ -1514,6 +1515,17 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     });
     const now = new Date();
     return db.transaction(async (tx) => {
+      const [task] = await tx
+        .select({
+          id: issues.id,
+          status: issues.status,
+          assigneeAgentId: issues.assigneeAgentId,
+          executionRunId: issues.executionRunId,
+          checkoutRunId: issues.checkoutRunId,
+        })
+        .from(issues)
+        .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.run.companyId)))
+        .for("update");
       await notifyExecutionRunWork(tx as unknown as Db, {
         companyId: input.run.companyId,
         runId: input.run.id,
@@ -1546,7 +1558,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             ownerMatch,
           ),
         )
-        .returning({ runId: nativeRunFinalizations.runId });
+        .returning({ runId: nativeRunFinalizations.runId, attempt: nativeRunFinalizations.attempt });
       if (!settled) return null;
       const [updatedRun] = await tx
         .update(heartbeatRuns)
@@ -1563,6 +1575,36 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           ),
         )
         .returning();
+      const stillOwnsTask =
+        task?.assigneeAgentId === input.run.agentId &&
+        ["in_progress", "in_review"].includes(task.status) &&
+        (!task.executionRunId || task.executionRunId === input.run.id) &&
+        (!task.checkoutRunId || task.checkoutRunId === input.run.id);
+      if (stillOwnsTask) {
+        await issueRecoveryActionService(tx as unknown as Db).upsertSourceScoped({
+          companyId: input.run.companyId,
+          sourceIssueId: input.issueId,
+          kind: "active_run_watchdog",
+          ownerType: "board",
+          ownerAgentId: null,
+          returnOwnerAgentId: input.run.agentId,
+          cause: "runner_harness_state_mismatch",
+          fingerprint: createHash("sha256")
+            .update(`${input.run.id}:runner_harness_state_mismatch`)
+            .digest("hex"),
+          evidence: {
+            runId: input.run.id,
+            coordinatorAttempt: settled.attempt,
+            sourceFailureCode: "runner_harness_state_mismatch",
+            ...(diagnostic ? { stagedAttachment: diagnostic } : {}),
+            recoveryDisposition: "runner_harness_state_mismatch",
+          },
+          nextAction: STAGED_ATTACHMENT_REFUSAL_ACTION,
+          wakePolicy: null,
+          maxAttempts: 3,
+          supersedeOnIdentityChange: true,
+        });
+      }
       return updatedRun ?? null;
     });
   }
