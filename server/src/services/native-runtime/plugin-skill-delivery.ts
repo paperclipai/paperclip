@@ -25,7 +25,7 @@ export async function preparePluginAssets(
   binding: { companyId: string; runId: string; agentId: string },
   taskId: string,
   operation: Prepare,
-  { version, deadline, cancellation }: { version?: 1; deadline: number; cancellation?: AbortSignal },
+  { version, deadline, cancellation }: { version?: 1 | 2; deadline: number; cancellation?: AbortSignal },
   dispatch: (request: Prepare, remainingMs: number) => Promise<unknown>,
 ) {
   if (operation.requirements.identity.runId !== binding.runId) throw new Error("Plugin asset run mismatch");
@@ -47,7 +47,7 @@ export async function preparePluginAssets(
   return withSkillPackageReadScope(db, async () => {
     // A rollback between selection and dispatch leaves the pinned paths empty.
     // Use the same authorized installer as a directory-only Runner before RPC.
-    const packages = version === 1 ? new Map<number, AuthorizedSkillPackage>() : undefined;
+    const packages = version === 1 || version === 2 ? new Map<number, AuthorizedSkillPackage>() : undefined;
     const source = await prepareRuntimeContextSource(db, binding, context, { deferUntilStaged: false, remoteLaunch: true });
     const staged = await source.forStaging(packages);
     if (!packages) {
@@ -58,25 +58,40 @@ export async function preparePluginAssets(
       return send(operation);
     }
     const instructions = await directory(staged.instructions.bundle);
-    const skills = await mapWithConcurrency(staged.skills, 8, async ({ bundle }, index) => {
-      const item = packages.get(index);
-      if (!item) return directory(bundle);
-      if (!item.files) throw new Error("Missing authorized skill manifest");
-      return { files: item.files, package: item.reference };
-    });
-    const assets: PluginEnvironmentTaskAssets = { version: 1, instructions, skills };
+    const offer = <T>(describe: (item: AuthorizedSkillPackage) => Promise<T>) =>
+      mapWithConcurrency(staged.skills, 8, async ({ bundle }, index) => {
+        const item = packages.get(index);
+        return item ? describe(item) : directory(bundle);
+      });
+    const assets: PluginEnvironmentTaskAssets = version === 2
+      ? { version, instructions, skills: await offer(async item => ({ package: item.reference })) }
+      : { version: 1, instructions, skills: await offer(async item => {
+        if (!item.files) throw new Error("Missing authorized skill manifest");
+        return { files: await item.files(), package: item.reference };
+      }) };
     const result = await send({ ...operation, assets });
     if (result.kind !== "missing_skill_packages") return result;
 
-    const archives: NonNullable<PluginEnvironmentTaskAssets["archives"]> = [];
+    const archives: Array<{ archiveSha256: string; path: string }> = [];
     await stageMissingSkillPackages(packages, result.missing,
       async jobs => { await mapWithConcurrency(jobs, 8, job => job()); },
       async (archiveSha256, path) => { archives.push({ archiveSha256, path }); }, signal);
     // The shared transport recovers unavailable archives from the pinned version.
     // Its recovery callback replaces the source bundle and drops the offer.
+    const requested = new Map<string, AuthorizedSkillPackage>();
     for (const index of result.missing) {
-      if (!packages.has(index)) skills[index] = await directory(staged.skills[index]!.bundle);
+      const item = packages.get(index);
+      if (item) requested.set(item.reference.archiveSha256, item);
+      else assets.skills[index] = await directory(staged.skills[index]!.bundle);
     }
-    return send({ ...operation, assets: { ...assets, archives } });
+    if (assets.version === 1) return send({ ...operation, assets: { ...assets, archives } });
+    // Read manifests after releasing the archive I/O slots. The read scope
+    // still owns the temporary files until the worker's final reply.
+    const deliveries = await mapWithConcurrency(archives, 8, async archive => {
+      const load = requested.get(archive.archiveSha256)?.archiveFiles;
+      if (!load) throw new Error("Missing authorized archive manifest");
+      return { ...archive, files: await load() };
+    });
+    return send({ ...operation, assets: { ...assets, archives: deliveries } });
   }, signal);
 }

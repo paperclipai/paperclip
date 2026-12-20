@@ -4,12 +4,14 @@ import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/com
 import type { Db } from "@paperclipai/db";
 import type { NativeRuntimeAssetReference, RuntimeSkillDelivery, RuntimeSkillPackage } from "../../vendor/paperclip-runner/index.js";
 import { skillPackageStore, type StoredSkillVersion } from "../skill-package-store.js";
+import { fullSkillArchive } from "../skill-runtime-receipt.js";
 import { repositoryPolicyPath } from "../skill-repository-package.js";
 
 type Upload = NonNullable<RuntimeSkillDelivery["uploads"]>[number];
 export type AuthorizedSkillPackage = {
   reference: RuntimeSkillPackage;
-  files?: Array<{ path: string; sha256: string; size: number; mode: number }>;
+  files?: () => Promise<Array<{ path: string; sha256: string; size: number; mode: number }>>;
+  archiveFiles?: AuthorizedSkillPackage["files"];
   recover?: () => Promise<void>;
   stage: (consume: (archive: string, signal?: AbortSignal) => Promise<void>) => Promise<void>;
 };
@@ -24,24 +26,29 @@ export async function authorizedSkillPackage(
   const store = skillPackageStore(db);
   const { storage } = await store.descriptor(version.companyId, id);
   if (!storage) return null;
+  const receipt = version.runtimeReceipt;
+  if (receipt && !receipt.archive) return null;
   const projection: Pick<RuntimeSkillPackage, "wrapper" | "policy"> = {};
   if (version.repositorySnapshotId) {
     if (version.repositoryWrapper == null || !version.repositorySkillPath) return null;
     projection.wrapper = version.repositoryWrapper;
-    const policy = repositoryPolicyPath(version.repositorySkillPath);
-    if ((await store.manifest(version.companyId, id)).files.some(file => file.path === policy)) projection.policy = policy;
-  } else if (version.packageFileMap) {
-    // A projection over a subset must never disclose its sibling files.
-    const { files } = await store.manifest(version.companyId, id);
-    const paths = new Set(version.packageFileMap.map(file => file.path));
-    if (version.packageFileMap.length !== files.length || paths.size !== files.length
-      || version.packageFileMap.some(file => file.path !== file.sourcePath)
-      || files.some(file => !paths.has(file.path))) return null;
-  }
+    if (receipt) {
+      if (receipt.policy) projection.policy = receipt.policy;
+    } else {
+      const policy = repositoryPolicyPath(version.repositorySkillPath);
+      if ((await store.manifest(version.companyId, id)).files.some(file => file.path === policy)) projection.policy = policy;
+    }
+  } else if (!receipt && version.packageFileMap &&
+      !fullSkillArchive(await store.manifest(version.companyId, id), version.packageFileMap)) return null;
   const { archiveSha256, archiveBytes } = storage;
   const { digest, fileCount, totalBytes } = bundle;
   return {
     reference: { index, versionId: version.id, digest, fileCount, totalBytes, archiveSha256, archiveBytes, ...projection },
+    // Only authorized whole archives reach this point. A v2 miss carries
+    // the shared tree once, independent of the entrypoint projections.
+    archiveFiles: async () => (await store.manifest(version.companyId, id)).files.map(file => ({
+      path: file.path, sha256: file.sha256, size: file.size, mode: file.executable ? 0o555 : 0o444,
+    })),
     stage: consume => store.withArchive(version.companyId, id, consume),
   };
 }

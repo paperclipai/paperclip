@@ -1,6 +1,6 @@
 import { pluginTaskResumeRefused, resolvePluginTaskResume } from "./plugin-task-resume.js";
 export { resolvePluginTaskResume } from "./plugin-task-resume.js";
-import { isRetryablePluginTaskCleanupReason, PluginRunnerTaskCleanupPendingError } from "./plugin-runner-task-cleanup-pending-error.js";
+import { pluginRunnerTaskCleanupError } from "./plugin-runner-task-cleanup-pending-error.js";
 import { attachSandboxCreation, environmentService } from "./environments.js";
 import { createOwnedSandbox, queueSandboxCreationCleanup, recordSandboxCreationResource } from "./sandbox-creation-operations.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
@@ -732,7 +732,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       : operation.kind === "prepare" ? 60_000 : 15_000;
     const dispatch = async () => {
       if (operation.kind === "prepare" && operation.requirements.runtimeContext && run
-          && (driver.runtimeSkillPackagesVersion === 1 || run.contextSnapshot?.deferredPluginSkills === true)) {
+          && (driver.runtimeSkillPackagesVersion || run.contextSnapshot?.deferredPluginSkills === true)) {
         const deadline = Date.now() + timeout;
         const { preparePluginAssets } = await import("./native-runtime/plugin-skill-delivery.js");
         return preparePluginAssets(db, { companyId: input.companyId, runId: run.id, agentId: run.agentId },
@@ -932,17 +932,11 @@ export async function settleDispatchedEnvironmentTask(db: Db, workers: PluginWor
       },
       "Plugin Runner task cleanup failed; retaining lease for cleanup",
     );
-    const message = "Plugin Runner termination is unconfirmed; the saved lease requires cleanup";
-    if (isRetryablePluginTaskCleanupReason(reason)) {
-      throw new PluginRunnerTaskCleanupPendingError({
-        message,
-        cleanupDiagnostic: cleanupDiagnostic as unknown as Record<string, unknown>,
-        ...(pluginTaskError ? { pluginTaskError: pluginTaskError as unknown as Record<string, unknown> } : {}),
-      });
-    }
-    throw Object.assign(new Error(message), {
-      cleanupDiagnostic,
-      ...(pluginTaskError ? { pluginTaskError } : {}),
+    throw pluginRunnerTaskCleanupError({
+      message: "Plugin Runner termination is unconfirmed; the saved lease requires cleanup",
+      reason,
+      cleanupDiagnostic: cleanupDiagnostic as unknown as Record<string, unknown>,
+      ...(pluginTaskError ? { pluginTaskError: pluginTaskError as unknown as Record<string, unknown> } : {}),
     });
   };
   if (current?.metadata?.runnerTaskDispatched !== true && !startup && !startupCleanup) {

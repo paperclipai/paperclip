@@ -38,7 +38,12 @@ it("only accepts a single request for distinct packages offered to this task", (
   expect(() => request(offer, [1], "other")).toThrow();
   expect(() => request(prepare)).toThrow();
   expect(() => request({ ...offer, assets: { ...assets, archives: [] } })).toThrow();
+  const compact = { ...assets, version: 2, skills: [directory, { package: reference }] };
+  expect(request({ ...offer, assets: compact })).toMatchObject({ missing: [1] });
+  expect(() => request({ ...offer, assets: compact }, [0])).toThrow();
   expect(() => request({ ...offer, assets: { ...assets, version: 2 } })).toThrow();
+  expect(() => request({ ...offer, assets: { ...compact, version: 1 } })).toThrow();
+  expect(() => request({ ...offer, assets: { ...compact, archives: [] } })).toThrow();
 });
 
 describe("retained source launch fields", () => {

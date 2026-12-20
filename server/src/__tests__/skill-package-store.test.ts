@@ -358,7 +358,12 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     expect((await maintenance.migrateVersions({ companyId, apply: true })).inspected).toBe(0);
     for (const [index, { version }] of skills.entries()) {
       const current = (await store.version(companyId, version.companySkillId, version.id))!;
-      expect(current).toMatchObject({ ...version, repositoryWrapper: expect.stringContaining(version.repositorySkillPath!) });
+      const original = await describeSkillVersion(db, version);
+      expect(current).toMatchObject({ ...version, repositoryWrapper: expect.stringContaining(version.repositorySkillPath!),
+        runtimeReceipt: { packageId: id, archive: true, digest: original.digest, manifestDigest: original.manifestDigest,
+          fileCount: original.fileCount, totalBytes: original.totalBytes } });
+      expect(current.runtimeReceipt?.policy).toBe(index === 0 ? "skills/one/agents/openai.yaml" : undefined);
+      expect(await describeSkillVersion(db, current)).toEqual(original);
       const prepared = await runtime.prepare(current);
       expect(prepared.files).toEqual(existing[index]!.files);
       const directory = await fs.mkdtemp(path.join(home, "installed-"));
@@ -414,7 +419,7 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     expect((await migration.migrateVersions(request)).migrated).toBe(1);
     expect((await migration.migrateVersions(request)).inspected).toBe(0);
     const [saved] = await db.select().from(companySkillVersions).where(eq(companySkillVersions.id, version!.id));
-    expect(saved).toMatchObject({ ...version, packageSnapshotId: expect.any(String), packageFileMap: expect.any(Array) });
+    expect(saved).toMatchObject({ ...version, packageSnapshotId: expect.any(String), packageFileMap: expect.any(Array), runtimeReceipt: expect.objectContaining({ archive: true }) });
     expect(await store.versionFiles(saved!)).toEqual(files);
   });
 
@@ -543,6 +548,15 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     await skillPackageWork(db, storage).tick(new AbortController().signal);
     expect((await f.store.descriptor(f.companyId, f.id)).storage).toBeNull();
     expect(await fs.stat(skillPackagePaths(f.companyId, f.id).directory).catch(() => null)).toBeNull();
+    const version = f.skills[0]!.version;
+    await db.update(companySkillVersions).set({ runtimeReceipt: null, migrationAt: new Date(0),
+      repositoryWrapper: repositorySkillWrapper(version.repositorySkillPath!, files[0]) }).where(eq(companySkillVersions.id, version.id));
+    const migration = skillPackageMaintenance(db, storage);
+    const job = { companyId: f.companyId, id: version.id, apply: true, clearLegacy: true };
+    expect((await migration.migrateVersions(job)).migrated).toBe(1);
+    expect((await migration.migrateVersions(job)).inspected).toBe(0);
+    expect((await f.store.version(f.companyId, version.companySkillId, version.id))?.runtimeReceipt?.packageId).toBe(f.id);
+    expect((await f.store.descriptor(f.companyId, f.id)).storage).toBeNull();
     const entries = recipe.manifest.files.map((file, i) => ({ path: file.path, mode: file.executable ? "100755" : "100644", type: "blob", size: file.size, sha: String(i).repeat(40) }));
     const read = Object.assign(vi.fn(async () => ({ id: 123 })), { openSnapshot: vi.fn(async () => ({ commitSha: recipe.commitSha, entries,
       readBlob: async (entry: typeof entries[number]) => skillFileBytes(files[entries.indexOf(entry)]!), release: async () => {} })) }) as unknown as GitHubRead;
@@ -672,6 +686,30 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     } finally { unlock(); db.$client.options.debug = debug; }
     const [saved] = await db.select().from(snapshots).where(eq(snapshots.id, row!.id));
     expect(saved!.upload).toEqual(renewed);
+  });
+
+  it("keeps a partial package private and ignores an obsolete runtime receipt", async () => {
+    const { companyId, id, skills } = await fixture();
+    const row = skills[0]!.version;
+    await db.update(companySkillVersions).set({ repositorySnapshotId: null, repositorySkillPath: null })
+      .where(eq(companySkillVersions.id, row.id));
+    const maintenance = skillPackageMaintenance(db, storage);
+    const reads = vi.spyOn(storage, "getObject");
+    await maintenance.migrateVersions({ companyId, id: row.id, apply: true });
+    expect(reads.mock.calls.filter(call => call[1].endsWith("files.tar.gz"))).toHaveLength(0);
+    const { runtimeSkillColumns, currentSkillPackage, currentSkillVersion } = await import("../modules/skills/index.js");
+    const select = async () => (await db.select(runtimeSkillColumns).from(companySkills)
+      .leftJoin(companySkillVersions, currentSkillVersion).leftJoin(snapshots, currentSkillPackage)
+      .where(eq(companySkills.id, row.companySkillId)))[0]!.version!;
+    const projected = await select();
+    expect(projected.runtimeReceipt).toMatchObject({ archive: false, packageId: id, fileCount: 1 });
+    expect(projected.packageFileMap).toEqual(row.packageFileMap);
+    await db.update(companySkillVersions).set({ runtimeReceipt: { ...projected.runtimeReceipt!, archive: true,
+      manifestSha256: "0".repeat(64) } }).where(eq(companySkillVersions.id, row.id));
+    const outdated = await select();
+    expect(outdated.runtimeReceipt).toBeNull();
+    expect(outdated.packageFileMap).toEqual(row.packageFileMap);
+    expect(await describeSkillVersion(db, outdated)).toEqual(await describeSkillVersion(db, projected));
   });
 
   it("installs distinct repository entrypoints directly from a shared archive and projects only mapped files", async () => {

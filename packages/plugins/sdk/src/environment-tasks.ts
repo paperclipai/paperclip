@@ -114,17 +114,25 @@ const skillPackage = z.object({
   wrapper: z.string().optional(), policy: z.string().optional(),
 }).strict();
 
+const assetDirectory = z.object({ files: assetFiles, rootPath: providerId }).strict();
+const archive = z.object({ archiveSha256: assetDigest, path: z.string().min(1) }).strict();
+
 /** Ephemeral delivery information, excluded from launch identity and persisted requirements. */
-export const environmentTaskAssetsSchema = z.object({
-  version: z.literal(1),
-  instructions: z.object({ files: assetFiles, rootPath: providerId }).strict(),
-  skills: z.array(z.union([
-    z.object({ files: assetFiles, rootPath: providerId }).strict(),
-    z.object({ files: assetFiles, package: skillPackage }).strict(),
-  ])),
-  /** Present only on the final call. Paths are readable until the worker replies. */
-  archives: z.array(z.object({ archiveSha256: assetDigest, path: z.string().min(1) }).strict()).optional(),
-}).strict();
+export const environmentTaskAssetsSchema = z.discriminatedUnion("version", [
+  z.object({
+    version: z.literal(1),
+    instructions: assetDirectory,
+    skills: z.array(z.union([assetDirectory, z.object({ files: assetFiles, package: skillPackage }).strict()])),
+    archives: z.array(archive).optional(),
+  }).strict(),
+  z.object({
+    version: z.literal(2),
+    instructions: assetDirectory,
+    skills: z.array(z.union([assetDirectory, z.object({ package: skillPackage }).strict()])),
+    // Only requested archives carry an inventory, relative to the package root.
+    archives: z.array(archive.extend({ files: assetFiles })).optional(),
+  }).strict(),
+]);
 export type PluginEnvironmentTaskAssets = z.infer<typeof environmentTaskAssetsSchema>;
 
 /** Runner owns this versioned data contract. The plugin resolves its execution-host locations. */
