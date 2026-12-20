@@ -454,7 +454,6 @@ export async function connectionContinuationPendingResponse(db: Db, task: Task, 
     ),
   ));
   for (const interaction of interactions) {
-    // The recipient is waiting to answer this exact card. All other waits still apply.
     if (interaction.id === verifiedAnswerTarget) continue;
     const retired = isRetiredSatisfiedConnectionIntent(interaction);
     if (interaction.status !== "pending" && !retired) continue;

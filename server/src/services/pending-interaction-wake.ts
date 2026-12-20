@@ -5,7 +5,6 @@ import { resolvePendingReviewInteractionRestriction } from "./issue-review-polic
 import { issueReadSqlCondition } from "./authorization.js";
 import { issueThreadInteractionAttentionAgentAllowed } from "./issue-thread-interaction-resolution.js";
 
-/** A pending card is permission to answer that card only. Re-read it at each dispatch boundary. */
 export async function pendingInteractionWake(db: Parameters<typeof issueReadSqlCondition>[0], input: {
   companyId: string;
   issueId: string;

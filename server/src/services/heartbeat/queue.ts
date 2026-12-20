@@ -5280,7 +5280,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               if (await cancelStaleScheduledRetry(legacyRun)) {
                 activeExecutionRun = null;
               } else if (legacyRun.agentId !== issue.assigneeAgentId && legacyRun.contextSnapshot?.wakeReason === "interaction_pending") {
-                // Serialize against a card answer without assigning the owner's execution lock to the recipient.
                 activeExecutionRun = legacyRun;
               } else {
                 activeExecutionRun = legacyRun;

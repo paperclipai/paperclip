@@ -169,8 +169,6 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
-// A recipient must still be allowed to answer at handoff, even though the
-// assignee keeps the execution lock. Serialize with card resolution on the issue.
 function requiresIssueCheck(context: unknown, enforceContinuationOwnership?: boolean) {
   return enforceContinuationOwnership !== false || parseObject(context).wakeReason === "interaction_pending";
 }
@@ -265,8 +263,6 @@ export function createPostgresRunDispatchAdapter(
     // run here as well. Locking the run first can deadlock with a claimant
     // that owns the issue lock and is waiting for the run.
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      // Ordinary work can skip the hint. If the locked run is an addressed card,
-      // retry with the issue hint to preserve issue-before-run lock ordering.
       const skipPreTxHint = attempt === 0 && mode === "ownership" && input.enforceContinuationOwnership === false;
       const hint = skipPreTxHint
         ? null

@@ -92,7 +92,6 @@ export function queuedInteractionSteeringBody(interaction: {
 
 export type QueuedInteractionResponse = NonNullable<Awaited<ReturnType<typeof readQueuedInteractionResponse>>>;
 
-/** A stored response can reach its author while dependency work stays blocked. */
 export async function isVerifiedDependencyInteractionResponse(db: Pick<Db, "select">, input: {
   companyId: string; issueId: string; agentId: string; context: unknown;
 }): Promise<boolean> {
@@ -111,8 +110,6 @@ export async function isVerifiedDependencyInteractionResponse(db: Pick<Db, "sele
   if (!interaction?.resolvedAt || interaction.status !== context.interactionStatus ||
       (context.interactionKind !== undefined && interaction.kind !== context.interactionKind)) return false;
   if (interaction.resolvedByUserId) return true;
-  // Only an answer from the named recipient can resume the question's author.
-  // Never treat an agent's approval or an unaddressed response as a dependency exception.
   return interaction.kind === "ask_user_questions" && interaction.status === "answered"
     && interaction.continuationPolicy === "wake_assignee" && !interaction.dismissedAt
     && !!interaction.resolvedByRunId && !!interaction.addresseeAgentId

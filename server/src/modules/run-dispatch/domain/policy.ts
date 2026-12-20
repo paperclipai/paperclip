@@ -237,8 +237,6 @@ type ExecutionLockFacts = {
 type ExecutionLockOutcome = "ok" | "lock_changed";
 
 function requiresProviderWaitLock(facts: ScheduledRetryFacts | QueuedRunFacts): boolean {
-  // A pre-provider quota wait has no workspace-busy marker. A verified recipient
-  // never acquired the owner's lock, even on the first attempt.
   return facts.retryReasonKind === "ai_connection_wait" && !facts.isNonAssigneeWorkspaceBusyRetry &&
     !(facts.pendingInteraction === "verified" && facts.issueAssigneeAgentId !== facts.runAgentId);
 }
@@ -534,7 +532,6 @@ export function decideQueuedRunStaleness(
     };
   }
 
-  // A stale card cannot fall through as an assignment, review or resource-wait retry.
   if (facts.pendingInteraction === "stale") {
     return { stale: true, errorCode: "interaction_not_actionable",
       reason: "The agent can no longer answer this pending interaction", details: { issueId: facts.issueId } };

@@ -2493,7 +2493,7 @@ export function heartbeatService(
               : Promise.resolve(null),
           shouldRefetchIssueContext: () => Boolean(issueId && context.workspaceSelectionChanged === true),
         });
-      // A verified answer on a task with open blockers is a bounded turn
+      // A verified human answer on a task with open blockers is a bounded turn
       // without checkout. A blocked task keeps that turn even if its last
       // blocker finished during preparation. An active task (for example one
       // waiting in review) checks out normally once its blockers are resolved;

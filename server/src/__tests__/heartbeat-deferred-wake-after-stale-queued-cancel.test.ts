@@ -289,7 +289,6 @@ describeEmbeddedPostgres("deferred wake promotion after a queued holder is withd
     expect(deferredRun).toBeNull();
     const [deferred] = await deferredWakesFor(assigneeAgentId);
     expect(deferred).toBeDefined();
-    // The pending answer serializes the wake without giving the recipient the owner's lock.
     expect(await issueExecutionRunId(issueId)).toBeNull();
 
     await heartbeat.resumeQueuedRunsForAgent(companyId, otherAgentId);
