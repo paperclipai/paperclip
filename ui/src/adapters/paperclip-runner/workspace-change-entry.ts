@@ -11,7 +11,7 @@ function record(value: unknown): JsonRecord {
 }
 
 function text(value: unknown, fallback = ""): string {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : fallback;
+  return typeof value === "string" ? value : fallback;
 }
 
 function number(value: unknown): number {

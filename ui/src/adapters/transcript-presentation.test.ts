@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { listUIAdapters } from "./registry";
+import { workspaceChangeEntry } from "./paperclip-runner/workspace-change-entry";
 import {
   ADAPTER_TRANSCRIPT_MAX_VISIBLE_ENTRIES,
   adapterTranscriptMaxVisibleEntries,
@@ -50,5 +51,32 @@ describe("adapterTranscriptMaxVisibleEntries", () => {
       "utf8",
     );
     expect(nativeRunEventsSrc).not.toMatch(/from\s+["']@\/adapters\/paperclip-runner["']/);
+  });
+
+  it("preserves leading and trailing spaces in workspaceChangeEntry file paths", () => {
+    const entry = workspaceChangeEntry(
+      {
+        changeSetId: "cs-1",
+        revision: 1,
+        source: "runner_verified",
+        complete: true,
+        files: [
+          {
+            path: "dir/file with trailing space.txt ",
+            previousPath: "dir/old name .txt ",
+            operation: "rename",
+            additions: 1,
+            deletions: 0,
+          },
+        ],
+        totals: { files: 1, additions: 1, deletions: 0 },
+      },
+      "2026-04-06T12:00:00.000Z",
+    );
+    expect(entry.kind).toBe("workspace_change");
+    if (entry.kind === "workspace_change") {
+      expect(entry.files[0]?.path).toBe("dir/file with trailing space.txt ");
+      expect(entry.files[0]?.previousPath).toBe("dir/old name .txt ");
+    }
   });
 });

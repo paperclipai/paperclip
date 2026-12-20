@@ -13,19 +13,36 @@ import type { RunLogChunk, TranscriptEntry } from "../../adapters";
 type AdaptersModule = typeof import("../../adapters");
 let resolvedAdaptersModule: AdaptersModule | null = null;
 let adaptersModulePromise: Promise<AdaptersModule> | null = null;
+let adaptersModuleLoader: () => Promise<AdaptersModule> = () => import("../../adapters");
 
 function loadAdaptersModule(): Promise<AdaptersModule> {
   if (resolvedAdaptersModule) return Promise.resolve(resolvedAdaptersModule);
   if (!adaptersModulePromise) {
-    adaptersModulePromise = import("../../adapters").then((mod) => {
-      resolvedAdaptersModule = mod;
-      return mod;
-    });
+    adaptersModulePromise = adaptersModuleLoader().then(
+      (mod) => {
+        resolvedAdaptersModule = mod;
+        return mod;
+      },
+      (err) => {
+        adaptersModulePromise = null;
+        throw err;
+      },
+    );
   }
   return adaptersModulePromise;
 }
 
+/** @internal Test helper to exercise cold adapter-chunk loading and error recovery. */
+export function setLiveRunTranscriptsAdaptersLoaderForTest(
+  loader: (() => Promise<AdaptersModule>) | null,
+): void {
+  resolvedAdaptersModule = null;
+  adaptersModulePromise = null;
+  adaptersModuleLoader = loader ?? (() => import("../../adapters"));
+}
+
 const EMPTY_TRANSCRIPT_ENTRIES: TranscriptEntry[] = [];
+const EMPTY_HYDRATED_RUN_IDS: ReadonlySet<string> = new Set();
 import { queryKeys } from "../../lib/queryKeys";
 import {
   mergeRunLogChunks,
@@ -230,6 +247,7 @@ export function useLiveRunTranscripts({
 
   // Tick counter to force transcript recomputation when dynamic parser loads
   const [parserTick, setParserTick] = useState(0);
+  const [adaptersLoadError, setAdaptersLoadError] = useState<Error | null>(null);
   const hasRuns = normalizedRuns.length > 0;
   useEffect(() => {
     if (!enabled || !hasRuns) return;
@@ -239,19 +257,29 @@ export function useLiveRunTranscripts({
       unsubscribe = mod.onAdapterChange(() => setParserTick((t) => t + 1));
     };
     if (resolvedAdaptersModule) {
+      setAdaptersLoadError(null);
       attach(resolvedAdaptersModule);
     } else {
-      void loadAdaptersModule().then((mod) => {
-        if (cancelled) return;
-        attach(mod);
-        setParserTick((t) => t + 1);
-      });
+      setAdaptersLoadError(null);
+      void loadAdaptersModule().then(
+        (mod) => {
+          if (cancelled) return;
+          attach(mod);
+          setParserTick((t) => t + 1);
+        },
+        (error) => {
+          if (cancelled) return;
+          setAdaptersLoadError(
+            error instanceof Error ? error : new Error("Run transcript parser could not be loaded"),
+          );
+        },
+      );
     }
     return () => {
       cancelled = true;
       unsubscribe?.();
     };
-  }, [enabled, hasRuns]);
+  }, [enabled, hasRuns, retryGeneration]);
   const { data: generalSettings } = useQuery({
     queryKey: queryKeys.instance.generalSettings,
     queryFn: () => instanceSettingsApi.getGeneral(),
@@ -716,10 +744,29 @@ export function useLiveRunTranscripts({
     return next;
   }, [chunksByRun, generalSettings?.censorUsernameInLogs, normalizedRuns, parserTick]);
 
+  const adaptersReady = Boolean(resolvedAdaptersModule);
+  const effectiveHydratedRunIds =
+    !hasRuns || adaptersReady || adaptersLoadError !== null
+      ? hydratedRunIds
+      : EMPTY_HYDRATED_RUN_IDS;
+  const effectiveErrorsByRun = useMemo(() => {
+    if (!adaptersLoadError || !hasRuns) return errorsByRun;
+    const next = new Map(errorsByRun);
+    for (const run of normalizedRuns) {
+      if (!next.has(run.id)) {
+        next.set(run.id, adaptersLoadError);
+      }
+    }
+    return next;
+  }, [adaptersLoadError, errorsByRun, hasRuns, normalizedRuns]);
+
   return {
     transcriptByRun,
-    hydratedRunIds, truncatedRunIds, errorsByRun, retry,
-    isInitialHydrating: normalizedRuns.some((run) => canReadPersistedLog(run) && !hydratedRunIds.has(run.id)),
+    hydratedRunIds: effectiveHydratedRunIds,
+    truncatedRunIds,
+    errorsByRun: effectiveErrorsByRun,
+    retry,
+    isInitialHydrating: normalizedRuns.some((run) => canReadPersistedLog(run) && !effectiveHydratedRunIds.has(run.id)),
     hasOutputForRun(runId: string) {
       return (chunksByRun.get(runId)?.length ?? 0) > 0 || runById.get(runId)?.hasStoredOutput === true;
     },
