@@ -193,23 +193,6 @@ describe("HarnessDriverBackend", () => {
     expect((await recovered.session!.capabilities()).steering).toBe(supported);
     expect(steer).not.toHaveBeenCalled();
   });
-  it("retains the accepted receipt through a serialized native checkpoint", async () => {
-    const receipt = { turnId: "turn-1", feedback: "Await review." };
-    const session = new FakeHarnessSession();
-    const snapshot = await session.snapshot();
-    const backend = new HarnessDriverBackend({ ...driver, openSession: async () => Object.assign(session, {
-      snapshot: async () => ({ ...snapshot, activeTurnId: receipt.turnId, semanticResult: { ...snapshot.semanticResult!, receipt } }),
-    }) });
-    const opened = await backend.openSession({ identity: {
-      runId: "run-1", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1",
-    } });
-    const checkpoint = JSON.parse(JSON.stringify(await opened.snapshot()));
-    const recover = vi.fn(async (_snapshot: PersistedHarnessSession) => ({ recovered: true, session }));
-    await new HarnessDriverBackend({ ...driver, recoverSession: recover })
-      .recoverSession(checkpoint, { signal: new AbortController().signal });
-    expect(recover.mock.calls[0]![0].semanticResult).toMatchObject({ receipt });
-  });
-
   it("retains Codex accounting and startup state through a serialized native checkpoint", async () => {
     const fields = { workingDirectory: "/workspace/selected", codexUsageBaseline: {
       baseline: { inputTokens: 100, outputTokens: 20 },

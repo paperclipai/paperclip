@@ -444,8 +444,6 @@ export interface HarnessThreadLineageEntry {
 }
 
 export interface PersistedHarnessSemanticResult {
-  /** Controller receipt for replay within the accepting turn, when available. */
-  receipt?: { turnId: string; feedback: string };
   result: PrpStructuredRunResult;
   fingerprint: string;
   callId?: string | null;

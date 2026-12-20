@@ -3574,6 +3574,7 @@ describe("OpenCodeServerDriver", () => {
     const snapshot = await session.snapshot();
     await session.close({ reason: "simulate reconnect" });
 
+    expect(JSON.stringify(snapshot)).not.toContain("Accepted. Await review.");
     // Recreate the interval after acceptance but before the terminal event.
     const recovery = await driver.recoverSession({
       ...snapshot, activeTurnId: snapshot.semanticResult!.turnId, terminalTurns: [],
@@ -3590,7 +3591,9 @@ describe("OpenCodeServerDriver", () => {
           params: { name: "paperclip_finish", arguments: snapshot.semanticResult!.result },
         }),
       });
-      expect(await response.json()).toMatchObject({ result: { content: calls.first.result.content } });
+      expect(await response.json()).toMatchObject({
+        result: { isError: true, content: [{ text: PRP_RESULT_ALREADY_ACCEPTED_MESSAGE }] },
+      });
       expect(completionFeedback).toHaveBeenCalledTimes(1);
     } finally {
       await restored.close({ reason: "test" });

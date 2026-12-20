@@ -721,7 +721,6 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#resultFingerprint = restored?.fingerprint ?? null;
     this.#resultCallId = restored?.callId ?? null;
     this.#resultTurnId = restored?.turnId ?? null;
-    this.#acceptedReceipt = restored?.receipt ? { ...restored.receipt } : null;
     for (const terminal of input.snapshot?.terminalTurns ?? []) {
       this.#terminalTurns.set(terminal.turnId, terminal.fingerprint);
     }
@@ -1319,7 +1318,6 @@ class OpenCodeHarnessSession implements HarnessSession {
               fingerprint: this.#resultFingerprint,
               callId: this.#resultCallId,
               turnId: this.#resultTurnId,
-              ...(this.#acceptedReceipt ? { receipt: { ...this.#acceptedReceipt } } : {}),
             }
           : null,
       terminalTurns: [...this.#terminalTurns].map(([turnId, fingerprint]) => ({
@@ -1478,7 +1476,7 @@ class OpenCodeHarnessSession implements HarnessSession {
         // Wait for the bound controller before committing or resolving the
         // provider call. A rejection remains repairable in this same turn.
         const receipt = this.#acceptedReceipt;
-        // Older snapshots can prove acceptance without retaining the controller text.
+        // Snapshots retain acceptance but never copy controller text into durable state.
         if (!receipt && this.#resultTurnId === turnId)
           throw new Error(prpSemanticResultConflictMessage(this.#result));
         const feedback = receipt?.turnId === turnId ? receipt.feedback : this.#completionFeedback
