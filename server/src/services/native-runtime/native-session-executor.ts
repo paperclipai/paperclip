@@ -70,7 +70,7 @@ import { writeExecutionControl } from "../execution-control-notifications.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { createRunUsageRecorder } from "../usage-receipts.js";
 import { syncPluginTaskCredentialHandoff, registerPluginTaskCredentialHandoff } from "../plugin-task-credential-writeback.js";
-import type { PluginTaskResumeRefusal } from "../plugin-task-resume.js";
+import { classifyPluginTaskResumeRefusal } from "../plugin-task-resume.js";
 import {
   isNonRetryablePluginTaskError,
   PLUGIN_TASK_OPERATION_FAILED_CODE,
@@ -10869,35 +10869,8 @@ const PERMANENT_HARNESS_STATE_MISMATCH_REASONS = new Set([
   "checkpoint_identity_incomplete",
   "checkpoint_directory_missing",
 ]);
-const PLUGIN_RESUME_REFUSAL_PERMANENT: Record<PluginTaskResumeRefusal, boolean> = {
-  predecessor_candidate_missing: true,
-  predecessor_candidate_ambiguous: true,
-  predecessor_task_missing: true,
-  identity_mismatch: true,
-  provider_mismatch: true,
-  scope_mismatch: true,
-  resume_task_mismatch: true,
-  next_task_missing: true,
-  same_provider_task: true,
-  predecessor_run_active: false,
-  predecessor_not_stopped: false,
-  checkpoint_status_unconfirmed: false,
-  next_lease_inactive: false,
-  next_run_not_running: false,
-  next_lease_missing: false,
-};
-
-function hasDeterministicPluginResumeRefusal(error: unknown, depth = 0): boolean {
-  if (!error || depth > 5) return false;
-  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
-  for (const match of message.matchAll(/\bPlugin Runner retained session is not authorized \(reason:\s*([a-z0-9_]+)\)/gi)) {
-    const reason = match[1]?.toLowerCase() as PluginTaskResumeRefusal | undefined;
-    if (reason && Object.hasOwn(PLUGIN_RESUME_REFUSAL_PERMANENT, reason) && PLUGIN_RESUME_REFUSAL_PERMANENT[reason]) return true;
-  }
-  if (typeof error !== "object") return false;
-  const value = error as Record<string, unknown>;
-  return hasDeterministicPluginResumeRefusal(value.cause, depth + 1)
-    || (Array.isArray(value.errors) && value.errors.slice(0, 3).some(item => hasDeterministicPluginResumeRefusal(item, depth + 1)));
+function hasDeterministicPluginResumeRefusal(error: unknown): boolean {
+  return classifyPluginTaskResumeRefusal(error) === "permanent";
 }
 const PLUGIN_RESUME_REFUSAL_ACTION =
   "The saved plugin Runner session could not be authorized against its persisted lease state, so automatic retries stopped. Retry starts a new run with a fresh provider session.";

@@ -1696,9 +1696,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const predecessorRetirementUnproven =
       nativeTerminalFailureCode === null && Boolean(findNativePredecessorRetirementUnproven(err));
     const pluginTaskResumeRefusal =
-      nativeTerminalFailureCode === null ? classifyPluginTaskResumeRefusal(err) : null;
+      run.runtimeMode === "native" && nativeTerminalFailureCode === null
+        ? classifyPluginTaskResumeRefusal(err)
+        : null;
     const portableTaskOwnershipUnverified =
-      nativeTerminalFailureCode === null && hasPortableTaskOwnershipUnverifiedError(err);
+      run.runtimeMode === "native" && nativeTerminalFailureCode === null && hasPortableTaskOwnershipUnverifiedError(err);
     const failureErrorCode =
       nonRetryablePreflightCode ??
       (workspaceValidationFailure ? resolveWorkspaceValidationErrorCode(workspaceValidationFailure) : null) ??
