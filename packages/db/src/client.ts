@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { connectPostgres as postgres } from "./postgres-connection.js";
+import { resolveProcessDatabasePoolMax } from "./pool-budget.js";
 import { installDatabaseWorkSignals } from "./work-signals.js";
 import { installDatabaseResponseCapture } from "./response-capture.js";
 import { createPreparedQueryState, installPreparedQueries, preparedQueryStats, type PreparedQueryState, type PreparedQueryStats } from "./prepared-queries.js";
@@ -246,7 +247,7 @@ export function databaseClientOptionsFromEnv(env: NodeJS.ProcessEnv = process.en
   const options: DatabaseClientOptions = {};
   const prepare = envBoolean(env, "DATABASE_PREPARED_STATEMENTS");
   if (prepare !== undefined) options.prepare = prepare;
-  const maxConnections = envPositiveInteger(env, "DATABASE_POOL_MAX");
+  const maxConnections = resolveProcessDatabasePoolMax(env);
   if (maxConnections !== undefined) options.maxConnections = maxConnections;
   // `0` is allowed here: it disables idle reaping (the driver default).
   const idleTimeoutSeconds = envNonNegativeInteger(env, "DATABASE_IDLE_TIMEOUT_SECONDS");
@@ -519,7 +520,7 @@ export async function withDedicatedDbConnection<T>(db: Db, action: (dedicated: D
     hold.active = false;
     try {
       if (dedicated && completed && !set.closed && !set.ended.has(dedicated)
-        && (set.idle.length < DEDICATED_CONNECTION_IDLE_MAX || set.idle.length + set.inUse <= set.limit)) {
+        && set.idle.length + set.inUse <= set.limit) {
         set.idle.push(dedicated);
       } else if (dedicated && !set.ended.has(dedicated)) {
         await dedicated.$client.end({ timeout: 1 });
@@ -980,8 +981,6 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0469_zippy_photon.sql",
   "0495_tiny_rage.sql",
   "0499_numerous_whizzer.sql",
-
-
   "0384_funny_adam_warlock.sql",
   "0383_tool_review_company_expiry.sql",
   "0505_nice_rawhide_kid.sql",
@@ -1007,6 +1006,26 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0540_even_stature.sql",
   "0541_equal_hitman.sql",
   "0542_lovely_omega_flight.sql",
+  "0543_flowery_nekra.sql",
+  "0544_mean_inertia.sql",
+  "0548_abnormal_namor.sql",
+  "0549_mature_corsair.sql",
+  "0550_lovely_morgan_stark.sql",
+  "0551_regular_puck.sql",
+  "0552_opposite_sabretooth.sql",
+  "0554_conscious_zaran.sql",
+  "0555_jazzy_carnage.sql",
+  "0557_tearful_star_brand.sql",
+  "0558_flat_night_thrasher.sql",
+  "0559_panoramic_gambit.sql",
+  "0560_wild_whistler.sql",
+  "0561_funny_guardsmen.sql",
+  "0563_happy_wolfsbane.sql",
+  "0564_jazzy_spacker_dave.sql",
+  "0566_low_mentallo.sql",
+  "0567_minor_nebula.sql",
+  "0568_heavy_morlun.sql",
+  "0569_thankful_roxanne_simpson.sql",
 ]);
 
 async function applyPendingMigrationsManually(

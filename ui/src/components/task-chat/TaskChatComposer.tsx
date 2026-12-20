@@ -7,6 +7,7 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ChangeEvent,
@@ -19,7 +20,7 @@ import { cn } from "@/lib/utils";
 import { taskChatComposerSurfaceClasses } from "./composer-surface";
 import { useComposerStop } from "@/hooks/useComposerStop";
 import { useComposerSubmitKey } from "@/hooks/useComposerSubmitKey";
-import { isSelectionInsideList } from "@/lib/list-editing";
+import { isSelectionInsideList } from "@/lib/list-selection";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import {
   DRAFT_DEBOUNCE_MS,
@@ -65,9 +66,9 @@ import {
 } from "@/components/ui/attachment";
 import { fileKindForName, formatFileSize, isImageAttachment } from "./task-chat-attachments";
 import {
-  MarkdownEditor,
+  LazyMarkdownEditor,
   type MarkdownEditorRef,
-} from "@/components/MarkdownEditor";
+} from "@/components/LazyMarkdownEditor";
 import { nextWorkMode } from "@/lib/work-mode-meta";
 import { trackRecentAssigneeSelection } from "@/lib/recent-assignees";
 import {
@@ -83,6 +84,7 @@ import { useAntigravitySwarmSetting } from "@/hooks/useAntigravitySwarmSetting";
 import { parseRunnerGoalCommand, parseSwarmCommand, planSubmission, swarmRunSettingsRefusal, type RunnerGoalComposerCommand } from "./composer-commands";
 import type { ActionCommandOption } from "@/context/EditorAutocompleteContext";
 import { TaskChatComposerTakeoverActionsContext } from "./TaskChatComposerTakeoverContext";
+import { useTakeoverScrollScrub } from "./useTakeoverScrollScrub";
 
 import { TaskChatPausedTakeover, type TaskComposerPause } from "./TaskChatPausedTakeover";
 import { ComposerImageAttachments, type ComposerImageAttachment } from "./ComposerImageAttachments";
@@ -420,6 +422,7 @@ export function TaskChatComposer({
   const setRunSettings = creation ? creation.onRunSettingsChange : setLocalRunSettings;
   useEffect(() => setLocalRunSettings(null), [draftKey, currentAssigneeValue]);
   const [actionError, setActionError] = useState<string | null>(null);
+  const attachmentDescriptionId = useId();
   const [attachments, setAttachmentState] = useState<ComposerAttachment[]>(
     () =>
       draftKey
@@ -638,37 +641,81 @@ export function TaskChatComposer({
   const showSwarmHint = !creation && !queuedEdit && !conversationMode && assigneeValue.startsWith("agent:") &&
     antigravitySwarmAvailable(modelAgents?.get(assigneeValue.slice(6)), swarmSetting, pendingMode) &&
     Boolean(parseSwarmCommand(body)?.request);
+  const assigneeAgentId = assigneeValue.startsWith("agent:")
+    ? assigneeValue.slice("agent:".length)
+    : null;
+  const assigneeAgentName = assigneeAgentId
+    ? (agentMap?.get(assigneeAgentId)?.name ?? modelAgents?.get(assigneeAgentId)?.name)
+    : undefined;
   const assigneeLabel =
-    reassignOptions?.find((o) => o.id === assigneeValue)?.label ?? "Unassigned";
+    reassignOptions?.find((o) => o.id === assigneeValue)?.label
+    ?? assigneeAgentName
+    ?? "Unassigned";
   const assigneeName =
     assigneeLabel === "Unassigned" ? "the agent" : assigneeLabel;
   const effectivePlaceholder = queuedEdit
     ? "Edit queued message…"
     : (placeholder ?? modePlaceholder(pendingMode, assigneeName, mobile));
-  const planCommandOption: ActionCommandOption = {
-    id: "action:plan",
-    kind: "action",
-    command: "plan",
-    name: "Plan",
-    description: "Plan before acting. Nothing changes until you accept the plan.",
-    aliases: ["plan", "planning"],
-  };
   const goalUnavailable = runnerGoalCapability?.availability !== "available";
-  const goalCommandOption: ActionCommandOption = {
-    id: "action:goal",
-    kind: "action",
-    command: "goal",
-    name: "Goal",
-    description:
-      !runnerGoalCapability || runnerGoalCapability.verified === false
-        ? "Support will be verified when the session starts."
-        : "Pursue work across turns.",
-    aliases: ["goal", "pursue", "continue"],
-    disabled: goalUnavailable && runnerGoalCapability !== null,
-    disabledReason:
-      runnerGoalCapability?.reason ??
-      "Session goals are unsupported by this agent.",
-  };
+  const hasRunnerGoalCapability = runnerGoalCapability !== null;
+  const runnerGoalVerified = runnerGoalCapability?.verified;
+  const runnerGoalReason = runnerGoalCapability?.reason;
+  const hasCreation = Boolean(creation);
+  const hasWorkModeChange = Boolean(onWorkModeChange);
+  const hasQueuedEdit = Boolean(queuedEdit);
+  const editorActionCommands = useMemo<ActionCommandOption[]>(() => {
+    if (conversationMode) {
+      return [{
+        id: "action:new",
+        kind: "action",
+        command: "new",
+        name: "New session",
+        description: "Start fresh context here, preserving conversation history.",
+        aliases: ["new"],
+        disabled,
+      }];
+    }
+    const planCommandOption: ActionCommandOption = {
+      id: "action:plan",
+      kind: "action",
+      command: "plan",
+      name: "Plan",
+      description: "Plan before acting. Nothing changes until you accept the plan.",
+      aliases: ["plan", "planning"],
+    };
+    if (hasCreation) {
+      return hasWorkModeChange ? [planCommandOption] : [];
+    }
+    const goalCommandOption: ActionCommandOption = {
+      id: "action:goal",
+      kind: "action",
+      command: "goal",
+      name: "Goal",
+      description:
+        !hasRunnerGoalCapability || runnerGoalVerified === false
+          ? "Support will be verified when the session starts."
+          : "Pursue work across turns.",
+      aliases: ["goal", "pursue", "continue"],
+      disabled: goalUnavailable && hasRunnerGoalCapability,
+      disabledReason:
+        runnerGoalReason ??
+        "Session goals are unsupported by this agent.",
+    };
+    // A queued edit keeps its exact text, so /plan cannot select Plan mode there.
+    return hasWorkModeChange && !hasQueuedEdit
+      ? [planCommandOption, goalCommandOption]
+      : [goalCommandOption];
+  }, [
+    conversationMode,
+    disabled,
+    goalUnavailable,
+    hasCreation,
+    hasQueuedEdit,
+    hasRunnerGoalCapability,
+    hasWorkModeChange,
+    runnerGoalReason,
+    runnerGoalVerified,
+  ]);
 
   function updatePendingAssignee(value: string | null) {
     setPendingAssignee(value);
@@ -878,6 +925,18 @@ export function TaskChatComposer({
     Boolean(onWelcomeChoicesRevealed), takeoverVisible,
   );
   const reducedMotion = usePrefersReducedMotion();
+  const takeoverHeaderRef = useRef<HTMLDivElement | null>(null);
+  const takeoverBodyRef = useRef<HTMLDivElement | null>(null);
+  const { scrubbedCompact, expandFromScrub } = useTakeoverScrollScrub({
+    active: takeoverVisible,
+    mobile,
+    reducedMotion,
+    manualCollapsed: takeoverCollapsed,
+    takeoverKey: takeover?.id ?? null,
+    takeoverRef: takeoverElement,
+    headerRef: takeoverHeaderRef,
+    bodyRef: takeoverBodyRef,
+  });
   useLayoutEffect(() => {
     if (revealChoices && reducedMotion) onWelcomeChoicesRevealed?.();
   }, [revealChoices, reducedMotion, onWelcomeChoicesRevealed]);
@@ -1310,7 +1369,18 @@ export function TaskChatComposer({
     </Button>
   ) : null;
 
-  const mobileSummary = mobile && takeoverCollapsed;
+  const takeoverCompact = takeoverCollapsed || scrubbedCompact;
+  const mobileSummary = mobile && takeoverCompact;
+  const toggleTakeoverExpanded = () => {
+    if (scrubbedCompact && !takeoverCollapsed) {
+      expandFromScrub();
+      return;
+    }
+    setTakeoverCollapsed((collapsed) => {
+      if (collapsed) expandFromScrub();
+      return !collapsed;
+    });
+  };
 
   if (pause && (!conversationMode || queuedEdit)) {
     return <TaskChatPausedTakeover {...pause} hasDraft={Boolean(body.trim() || attachments.length)} />;
@@ -1330,10 +1400,13 @@ export function TaskChatComposer({
         <section
           id={takeover.anchoredInteractionId ? `interaction-${takeover.anchoredInteractionId}` : undefined}
           data-interaction-id={takeover.anchoredInteractionId}
+          data-decision-card
           data-testid="task-chat-composer-takeover"
+          data-scrubbed-compact={scrubbedCompact ? "true" : undefined}
           className={cn(
             "relative rounded-xl border border-border bg-card shadow-sm",
             mobileSummary ? "px-3 py-2" : "p-(--sz-18px)",
+            scrubbedCompact && "cursor-pointer hover:border-foreground/25",
             onWelcomeChoicesRevealed && (revealChoices ? "tc-onboarding-choices" : "invisible"),
             mobile ? "flex flex-col overflow-hidden" : "overflow-y-auto scrollbar-auto-hide",
             mobile ? "max-h-(--tc-mobile-interaction-card-max-h) overscroll-y-contain" : "max-h-(--tc-interaction-card-max-h)",
@@ -1341,6 +1414,7 @@ export function TaskChatComposer({
           ref={takeoverElement}
           inert={Boolean(onWelcomeChoicesRevealed) && !revealChoices}
           data-onboarding-choices-animation={onWelcomeChoicesRevealed ? "true" : undefined}
+          onClick={scrubbedCompact ? expandFromScrub : undefined}
           onAnimationEnd={event => {
             if (revealChoices && event.target === event.currentTarget && document.visibilityState === "visible") {
               onWelcomeChoicesRevealed?.();
@@ -1349,9 +1423,10 @@ export function TaskChatComposer({
           aria-label={mobileSummary ? "Pending decision" : takeover.label}
         >
           <div
+            ref={takeoverHeaderRef}
             className={cn(
               "flex min-w-0 shrink-0 items-center gap-2",
-              takeoverCollapsed
+              takeoverCompact
                 ? null
                 : !mobile && takeover.hideLabel && takeover.pendingCount === 1
                   ? "absolute right-0 top-0 z-10"
@@ -1359,42 +1434,44 @@ export function TaskChatComposer({
             )}
             data-testid="task-chat-composer-takeover-header"
           >
-            {mobileSummary && <CircleHelp aria-hidden className="size-5 shrink-0 text-muted-foreground" />}
+            {(mobileSummary || scrubbedCompact) && <CircleHelp aria-hidden className={cn("tc-question-icon shrink-0 text-muted-foreground", mobileSummary ? "size-5" : "size-4")} />}
             <div className="min-w-0 flex-1">
               {mobileSummary && <div className="text-xs text-muted-foreground">Pending decision</div>}
               {mobileSummary ? (
                 <div className="truncate text-sm font-medium">{takeover.label}</div>
-              ) : !takeoverHeaderClaimed && (takeoverCollapsed || !takeover.hideLabel) ? (
-                <strong className="block truncate text-sm font-medium text-foreground">
-                  {takeover.label}
-                </strong>
+              ) : !takeoverHeaderClaimed || scrubbedCompact ? (
+                takeoverCompact || !takeover.hideLabel ? (
+                  <strong className="block truncate text-sm font-medium text-foreground">
+                    {takeover.label}
+                  </strong>
+                ) : null
               ) : null}
               <div
                 ref={setTakeoverHeaderSlot}
-                className={cn("flex min-w-0 items-center", mobileSummary && "hidden")}
+                className={cn("flex min-w-0 items-center", (mobileSummary || scrubbedCompact) && "hidden")}
                 data-testid="task-chat-composer-takeover-title-slot"
               />
             </div>
-            <div className="ml-auto flex shrink-0 items-center gap-1">
+            <div className="ml-auto flex shrink-0 items-center gap-1" onClick={scrubbedCompact ? (event) => event.stopPropagation() : undefined}>
               {takeover.pendingCount > 1 && !mobileSummary ? (
                 <Button type="button" size="sm" variant="ghost" className="h-7 px-2" onClick={takeover.onShowNext}>
                   {takeover.pendingCount} pending
                 </Button>
               ) : null}
-              <div ref={setTakeoverControlsSlot} className={cn("flex shrink-0 items-center", takeoverCollapsed && "hidden")} data-testid="task-chat-composer-takeover-controls-slot" />
+              <div ref={setTakeoverControlsSlot} className={cn("flex shrink-0 items-center", takeoverCompact && "hidden")} data-testid="task-chat-composer-takeover-controls-slot" />
               {mobile ? (
                 <Button type="button" size="sm" variant="outline" className="h-11 w-fit"
                   aria-controls={takeoverBodyId}
-                  aria-expanded={!takeoverCollapsed}
-                  onClick={() => setTakeoverCollapsed(collapsed => !collapsed)}>
-                  {takeoverCollapsed ? "See more" : "See less"}
+                  aria-expanded={!takeoverCompact}
+                  onClick={toggleTakeoverExpanded}>
+                  {takeoverCompact ? "See more" : "See less"}
                 </Button>
               ) : (
                 <Button type="button" size="icon-xs" variant="ghost" className="text-muted-foreground hover:text-foreground"
-                  aria-label={takeoverCollapsed ? `Expand ${takeover.label}` : `Collapse ${takeover.label}`}
-                  aria-expanded={!takeoverCollapsed}
-                  onClick={() => setTakeoverCollapsed(collapsed => !collapsed)}>
-                  {takeoverCollapsed ? <ChevronUp aria-hidden /> : <ChevronDown aria-hidden />}
+                  aria-label={takeoverCompact ? `Expand ${takeover.label}` : `Collapse ${takeover.label}`}
+                  aria-expanded={!takeoverCompact}
+                  onClick={toggleTakeoverExpanded}>
+                  {takeoverCompact ? <ChevronUp aria-hidden /> : <ChevronDown aria-hidden />}
                 </Button>
               )}
               <Button type="button" size="icon-xs" variant="ghost" className="text-muted-foreground hover:text-foreground"
@@ -1403,7 +1480,7 @@ export function TaskChatComposer({
               </Button>
             </div>
           </div>
-          <div id={takeoverBodyId} className={cn(
+          <div ref={takeoverBodyRef} id={takeoverBodyId} className={cn(
             !mobile && takeover.hideLabel && takeover.pendingCount === 1 ? "pr-8" : "pr-1",
             mobile && "min-h-0 overflow-y-auto overscroll-y-contain pb-1",
             takeoverCollapsed && "hidden",
@@ -1422,8 +1499,8 @@ export function TaskChatComposer({
               {takeover.content}
             </TaskChatComposerTakeoverActionsContext.Provider>
           </div>
-          {takeoverError && !takeoverCollapsed ? <p className="mt-2 text-sm text-destructive" role="alert">{takeoverError}</p> : null}
-          {!takeover.inlineSkip && !takeover.hideSkip && !takeoverCollapsed ? (
+          {takeoverError && !takeoverCompact ? <p className="mt-2 text-sm text-destructive" role="alert">{takeoverError}</p> : null}
+          {!takeover.inlineSkip && !takeover.hideSkip && !takeoverCompact ? (
             <div className="mt-3 flex items-center justify-end gap-2">{takeoverSkipButton}</div>
           ) : null}
         </section>
@@ -1481,7 +1558,7 @@ export function TaskChatComposer({
           onClick={pendingTakeover?.onOpen}
           data-testid="task-chat-pending-input-indicator"
         >
-          <CircleHelp className="h-4 w-4 shrink-0" aria-hidden />
+          <CircleHelp className="tc-question-icon h-4 w-4 shrink-0" aria-hidden />
           <span className="min-w-0 flex-1 truncate">
             {pendingTakeover?.label ?? takeover?.label ?? "Pending input"}
           </span>
@@ -1508,9 +1585,10 @@ export function TaskChatComposer({
               if (image) retryUpload(image);
             }}
           />
-          <div data-testid="task-chat-composer-input">
-            <MarkdownEditor
+          <div data-testid="task-chat-composer-input" className="min-h-(--sz-48px)">
+            <LazyMarkdownEditor
               ref={editorRef}
+              deferLoad="idle-or-focus"
               value={body}
               onChange={changeBody}
               placeholder={
@@ -1520,13 +1598,7 @@ export function TaskChatComposer({
               }
               readOnly={disabled || !!uncertainSubmission || Boolean(creation && (submitting || creation.readOnly))}
               mentions={mentions}
-              actionCommands={conversationMode ? [{
-                id: "action:new", kind: "action", command: "new", name: "New session",
-                description: "Start fresh context here, preserving conversation history.", aliases: ["new"],
-                disabled,
-              }] : creation ? (onWorkModeChange ? [planCommandOption] : [])
-                // A queued edit keeps its exact text, so /plan cannot select Plan mode there.
-                : onWorkModeChange && !queuedEdit ? [planCommandOption, goalCommandOption] : [goalCommandOption]}
+              actionCommands={editorActionCommands}
               onSubmit={() => void submit()}
               submitKey={submitKey}
               fileDropTarget="parent"
@@ -1569,13 +1641,15 @@ export function TaskChatComposer({
 
           {visibleAttachments.length > 0 ? (
             <AttachmentGroup
-              className="mb-1 px-1"
+              className={cn("mb-1 px-1", visibleAttachments.some((item) => item.status === "error") && "flex-wrap")}
               data-testid="task-chat-composer-attachments"
             >
-              {visibleAttachments.map((attachment) => {
+              {visibleAttachments.map((attachment, index) => {
                 const kind = fileKindForName(attachment.name);
                 const KindIcon = kind.icon;
                 const sizeLabel = formatFileSize(attachment.size);
+                const failed = attachment.status === "error";
+                const errorId = failed ? `${attachmentDescriptionId}-${index}` : undefined;
                 return (
                   <Attachment
                     key={attachment.id}
@@ -1599,10 +1673,14 @@ export function TaskChatComposer({
                       <AttachmentTitle className="max-w-48">
                         {attachment.name}
                       </AttachmentTitle>
-                      <AttachmentDescription className="max-w-48">
+                      <AttachmentDescription
+                        id={errorId}
+                        role={failed ? "alert" : undefined}
+                        className={failed ? "overflow-visible text-clip whitespace-normal wrap-anywhere" : "max-w-48"}
+                      >
                         {attachment.status === "uploading"
                           ? "Uploading…"
-                          : attachment.status === "error"
+                          : failed
                             ? (attachment.error ?? "Upload failed")
                             : [kind.label, sizeLabel]
                                 .filter(Boolean)
@@ -1610,9 +1688,10 @@ export function TaskChatComposer({
                       </AttachmentDescription>
                     </AttachmentContent>
                     <AttachmentActions>
-                      {attachment.status === "error" && attachment.file ? (
+                      {failed && attachment.file ? (
                         <AttachmentAction
                           aria-label={`Retry ${attachment.name}`}
+                          aria-describedby={errorId}
                           disabled={!!uncertainSubmission}
                           onClick={() => retryUpload(attachment)}
                         >
@@ -1621,6 +1700,7 @@ export function TaskChatComposer({
                       ) : null}
                       <AttachmentAction
                         aria-label={`Remove ${attachment.name}`}
+                        aria-describedby={errorId}
                         disabled={!!uncertainSubmission}
                         onClick={() =>
                           setAttachments((prev) =>

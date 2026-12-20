@@ -1,3 +1,4 @@
+import { withoutLeaseErrorForSupportSession } from "../services/cloud-support-session.js";
 import { Router, type Request } from "express";
 import { assertEnvironmentVariablesNotProtected } from "../services/protected-environment-keys.js";
 import type { Db } from "@paperclipai/db";
@@ -753,13 +754,11 @@ export function environmentRoutes(
 
   router.get("/companies/:companyId/environments", async (req, res) => {
     assertCanReadInstanceEnvironments(req);
-    const rows = await svc.list({
-      status: req.query.status as string | undefined,
-      driver: req.query.driver as string | undefined,
-    });
-    const visible = (await isManagedSandboxOnlyInstance())
-      ? rows.filter((row) => row.driver !== "local")
-      : rows;
+    const [rows, managedSandboxOnly] = await Promise.all([
+      svc.list({ status: req.query.status as string | undefined, driver: req.query.driver as string | undefined }),
+      isManagedSandboxOnlyInstance(),
+    ]);
+    const visible = managedSandboxOnly ? rows.filter((row) => row.driver !== "local") : rows;
     res.json(visible.map((row) => presentEnvironmentForRead(req, row)));
   });
 
@@ -775,12 +774,9 @@ export function environmentRoutes(
 
   router.get("/companies/:companyId/environments/capabilities", async (req, res) => {
     assertCanReadInstanceEnvironments(req);
-    const pluginDrivers = await listReadyPluginEnvironmentDrivers({
-      db,
-      workerManager: options.pluginWorkerManager,
-      recoverMissingWorker: options.recoverMissingPluginWorker,
-    });
-    const loginDrivers = await listReadyPluginEnvironmentDrivers({ db, workerManager: options.pluginWorkerManager, kind: "environment_driver" });
+    const readyDrivers = await listReadyPluginEnvironmentDrivers({ db, workerManager: options.pluginWorkerManager, recoverMissingWorker: options.recoverMissingPluginWorker, kind: "all" });
+    const pluginDrivers = readyDrivers.filter((driver) => driver.kind !== "environment_driver");
+    const loginDrivers = readyDrivers.filter((driver) => driver.kind === "environment_driver");
     const capabilities = getEnvironmentCapabilities(
       AGENT_ADAPTER_TYPES,
       {
@@ -1177,7 +1173,7 @@ export function environmentRoutes(
     const leases = await svc.listLeases(environment.id, {
       status: req.query.status as string | undefined,
     });
-    res.json(leases);
+    res.json(leases.map((lease) => withoutLeaseErrorForSupportSession(req.actor, lease)));
   });
 
   router.get("/environment-leases/:leaseId", async (req, res) => {
@@ -1187,7 +1183,7 @@ export function environmentRoutes(
       res.status(404).json({ error: "Environment lease not found" });
       return;
     }
-    res.json(lease);
+    res.json(withoutLeaseErrorForSupportSession(req.actor, lease));
   });
 
   router.patch("/environments/:id", validate(updateEnvironmentSchema), async (req, res) => {

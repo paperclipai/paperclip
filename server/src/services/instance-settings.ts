@@ -3,7 +3,6 @@ import { notifyLiveRunRecovery, notifyLiveResourceRecovery } from "./live-run-re
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardEvaluation } from "./status-card-notifications.js";
-import { notifySkillVersionRetentionReconstruction } from "./skill-version-retention-notifications.js";
 import { notifyNativeEnvironmentSettlement } from "./native-environment-settlement-notifications.js";
 import { notifyMuseContactVerification, notifyExternalAgentSettlement } from "../modules/external-agents/index.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
@@ -272,6 +271,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableMemoryConnectors: parsed.data.enableMemoryConnectors ?? false,
       enablePaperclipNotebook: parsed.data.enablePaperclipNotebook ?? false,
       enableGoogleWorkspaceConnector: parsed.data.enableGoogleWorkspaceConnector ?? false,
+      enableDreamdataConnector: parsed.data.enableDreamdataConnector ?? false,
       enableGoogleWorkspaceSelfManagedConnector: parsed.data.enableGoogleWorkspaceSelfManagedConnector ?? true,
       enableAgentChat: true,
       enableCombinedInboxTasks: parsed.data.enableCombinedInboxTasks ?? false,
@@ -291,6 +291,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableRecords: parsed.data.enableRecords ?? false,
       enableDecisions: parsed.data.enableDecisions ?? false,
       enableFastResponses: parsed.data.enableFastResponses ?? false,
+      enableDecisionPrioritization: parsed.data.enableDecisionPrioritization ?? false,
       enableGoalsSidebarLink: parsed.data.enableGoalsSidebarLink ?? false,
       enableServerInfoDebugView: parsed.data.enableServerInfoDebugView ?? false,
       enablePaperclipDeveloperMode: parsed.data.enablePaperclipDeveloperMode ?? false,
@@ -306,6 +307,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableAntigravitySwarm: parsed.data.enableAntigravitySwarm ?? false,
       enableRunnerPreviewIngress: parsed.data.enableRunnerPreviewIngress ?? false,
       enableWorktreeRunExecution: parsed.data.enableWorktreeRunExecution ?? false,
+      enableInteractiveDecisionViews: parsed.data.enableInteractiveDecisionViews ?? false,
+      enableCodeMode: parsed.data.enableCodeMode ?? false,
       worktreeRunExecutionActivatedAt: parsed.data.worktreeRunExecutionActivatedAt ?? null,
       worktreeRunExecutionActivationInstanceId:
         parsed.data.worktreeRunExecutionActivationInstanceId ?? null,
@@ -336,6 +339,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableMemoryConnectors: false,
     enablePaperclipNotebook: false,
     enableGoogleWorkspaceConnector: false,
+    enableDreamdataConnector: false,
     enableGoogleWorkspaceSelfManagedConnector: true,
     enableAwsConnector: true,
     enableAgentChat: true,
@@ -356,6 +360,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableRecords: false,
     enableDecisions: false,
     enableFastResponses: false,
+    enableDecisionPrioritization: false,
     enableGoalsSidebarLink: false,
     enableServerInfoDebugView: false,
     enablePaperclipDeveloperMode: false,
@@ -368,6 +373,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableOwnerInstanceAdmin: false,
     enableSandboxDuplexBridge: false,
     enableMcpTasks: false,
+    enableInteractiveDecisionViews: false,
+    enableCodeMode: false,
     enableAntigravitySwarm: false,
     enableRunnerPreviewIngress: false,
     enableWorktreeRunExecution: false,
@@ -551,8 +558,8 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       defaultEnvironmentId: row.defaultEnvironmentId ?? null,
       general: toGeneralView(row.general),
       experimental: toExperimentalView(row.experimental),
-      createdAt: row.createdAt,
-      updatedAt: row.updatedAt,
+      createdAt: new Date(row.createdAt.getTime()),
+      updatedAt: new Date(row.updatedAt.getTime()),
     } as InstanceSettings;
   }
   async function getOrCreateRow(runner: InstanceSettingsWriteDb = db) {
@@ -594,7 +601,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
   }
 
   function getCachedRow(runner: InstanceSettingsWriteDb = db) {
-    return readThroughInstanceSettings(runner, () => getOrCreateRow(runner));
+    return readThroughInstanceSettings(runner, () => getOrCreateRow(runner), { clone: false });
   }
 
   return {
@@ -638,8 +645,10 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       return toExperimentalView(row?.experimental);
     },
 
-    getExperimental: async (): Promise<InstanceExperimentalSettingsWithManaged> => {
-      const row = await getCachedRow();
+    getExperimental: async (
+      readOptions?: { db?: InstanceSettingsWriteDb },
+    ): Promise<InstanceExperimentalSettingsWithManaged> => {
+      const row = await getCachedRow(readOptions?.db);
       return toExperimentalView(row.experimental);
     },
 
@@ -720,7 +729,6 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           await notifyExternalAgentSettlement(tx);
           await notifyInstructionCommit(tx);
           await notifyDirectoryCleanup(tx);
-          await notifySkillVersionRetentionReconstruction(tx);
           await notifyInstructionCollection(tx);
           await notifyCancelledWorkspacePreservation(tx);
           await notifyExternalConversationSettlement(tx);

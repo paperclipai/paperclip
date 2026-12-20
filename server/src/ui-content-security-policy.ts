@@ -15,7 +15,8 @@ import { resolveSentryDsns } from "./sentry-dsn.js";
  * - Images may come from any https origin: avatars, connector logos and
  *   Markdown images are hosted wherever their owners put them.
  * - Network: same origin, `wss:` for the voice media transport (its server
- *   address is assigned per call), and the browser error-reporting endpoint.
+ *   address is assigned per call), and the browser error-reporting and
+ *   performance-tracing endpoints.
  * - Frames: same origin (plugin pages, sandboxed previews) and the Browser
  *   Use live viewer.
  *
@@ -50,6 +51,8 @@ export interface UiCspOptions {
   extraSources?: Readonly<Record<string, readonly string[]>>;
   /** Browser error-reporting DSN; its origin is added to connect-src. */
   sentryDsn?: string | null;
+  /** Browser performance-tracing OTLP endpoint URL; its origin is added to connect-src. */
+  browserTracesUrl?: string | null;
   /** Dev-server origins (Vite HMR websocket). */
   devConnectSources?: readonly string[];
 }
@@ -103,6 +106,41 @@ export function inlineScriptHashes(html: string): string[] {
   return [...hashes];
 }
 
+export function inlineStyleHashes(html: string): string[] {
+  const hashes = new Set<string>();
+  const stylePattern = /<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi;
+  for (const match of html.matchAll(stylePattern)) {
+    const body = match[1] ?? "";
+    if (body.length === 0) continue;
+    hashes.add(`'sha256-${createHash("sha256").update(body, "utf8").digest("base64")}'`);
+  }
+  return [...hashes];
+}
+
+export function buildStandaloneHtmlContentSecurityPolicy(
+  html: string,
+  options: {
+    allowInlineStyleAttributes?: boolean;
+    imgSources?: readonly string[];
+  } = {},
+): string {
+  const scriptHashes = inlineScriptHashes(html);
+  const styleHashes = inlineStyleHashes(html);
+  const directives = [
+    "default-src 'none'",
+    `script-src ${scriptHashes.length > 0 ? scriptHashes.join(" ") : "'none'"}`,
+    `style-src ${styleHashes.length > 0 ? styleHashes.join(" ") : "'none'"}`,
+  ];
+  if (options.allowInlineStyleAttributes) {
+    directives.push("style-src-attr 'unsafe-inline'");
+  }
+  if (options.imgSources && options.imgSources.length > 0) {
+    directives.push(`img-src ${options.imgSources.join(" ")}`);
+  }
+  directives.push("base-uri 'none'", "form-action 'none'", "frame-ancestors 'none'");
+  return directives.join("; ");
+}
+
 function originOf(url: string | null | undefined): string | undefined {
   if (!url) return undefined;
   try {
@@ -116,6 +154,7 @@ function originOf(url: string | null | undefined): string | undefined {
 export function buildUiContentSecurityPolicy(html: string, options: UiCspOptions): string {
   const extra = options.extraSources ?? {};
   const sentryOrigin = originOf(options.sentryDsn);
+  const browserTracesOrigin = originOf(options.browserTracesUrl);
   const directive = (name: string, ...sources: Array<string | undefined | false>) => {
     const values = [...new Set([...sources.filter((s): s is string => Boolean(s)), ...(extra[name] ?? [])])];
     return `${name} ${values.join(" ")}`;
@@ -129,7 +168,15 @@ export function buildUiContentSecurityPolicy(html: string, options: UiCspOptions
     directive("font-src", "'self'", "data:"),
     directive("media-src", "'self'", "data:", "blob:"),
     // registry.npmjs.org: the adapter manager reads public package versions.
-    directive("connect-src", "'self'", "wss:", "https://registry.npmjs.org", sentryOrigin, ...(options.devConnectSources ?? [])),
+    directive(
+      "connect-src",
+      "'self'",
+      "wss:",
+      "https://registry.npmjs.org",
+      sentryOrigin,
+      browserTracesOrigin,
+      ...(options.devConnectSources ?? []),
+    ),
     directive("frame-src", "'self'", BROWSER_USE_LIVE_VIEW_ORIGIN),
     directive("worker-src", "'self'", "blob:"),
     "manifest-src 'self'",

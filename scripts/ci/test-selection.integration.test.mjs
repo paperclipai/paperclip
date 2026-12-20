@@ -309,7 +309,12 @@ test("refineTestPlan applies nightly exclusions before partitioning while keepin
 
   const prRefined = refineTestPlan({ plan, head, owners, graphs, excludedSuites: new Set([nightlySuite]) });
   const prFiles = prRefined.manifest.lanes["general-server-without-chat"].shards.flatMap((s) => s["@paperclipai/server"]);
-  assert.deepEqual(prFiles, [fastSuite], "PR selection must exclude nightly-only suites before partitioning");
+  assert.deepEqual(prFiles, [fastSuite], "PR selection must exclude unrelated nightly-only suites before partitioning");
+
+  const relatedGraphs = [{ project: "@paperclipai/server", inventory: [nightlySuite, fastSuite], selected: [nightlySuite, fastSuite], related: [nightlySuite] }];
+  const relatedRefined = refineTestPlan({ plan, head, owners, graphs: relatedGraphs, excludedSuites: new Set([nightlySuite]) });
+  const relatedFiles = relatedRefined.manifest.lanes["general-server-without-chat"].shards.flatMap((s) => s["@paperclipai/server"]);
+  assert.deepEqual(relatedFiles.sort(), [fastSuite, nightlySuite].sort(), "PR selection must retain directly related nightly-only suites");
 
   const fullRefined = refineTestPlan({ plan, head, owners, graphs });
   const fullFiles = fullRefined.manifest.lanes["general-server-without-chat"].shards.flatMap((s) => s["@paperclipai/server"]);

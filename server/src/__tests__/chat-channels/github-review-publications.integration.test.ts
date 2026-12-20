@@ -29,6 +29,7 @@ import { githubAutomaticReviewEvent } from "../../services/chat-github-events.js
 import { githubResponseCommentService } from "../../services/chat-github-response-comments.js";
 import { githubBotToolsForSession } from "../../services/chat-github-tools.js";
 import { formatAssignedToolGatewayError } from "../../services/native-runtime/assigned-mcp-tools.js";
+import { nativeCompletionFeedback } from "../../services/native-runtime/native-completion-feedback.js";
 import { ToolGatewayHttpError } from "../../services/tool-gateway.js";
 import { resolveRunScopedMentionedSkillKeys } from "../../services/heartbeat/run-preparation.js";
 import { heartbeatService } from "../../services/heartbeat.js";
@@ -91,7 +92,26 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
         .then(() => null, (caught: unknown) => caught as { message: string; details?: Record<string, unknown> });
       expect(error?.message).toContain(reason);
       expect(error?.message).toContain(ending);
-      if (state === "received") expect(error?.message).not.toContain("finish the task as done");
+      if (state === "received") {
+        expect(error?.message).not.toContain("finish the task as done");
+        expect(error?.message).not.toContain("Leave artifacts empty");
+      } else {
+        expect(error?.message).toContain("cite the reviewed pull request and this response in evidence");
+        expect(error?.message).toContain("Leave artifacts empty");
+        expect(error?.message).toContain("Do not register the reviewed pull request as a work product");
+        await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: f.session.issueId })
+          .where(eq(heartbeatRuns.id, f.run.id));
+        await expect(nativeCompletionFeedback(db, f.run.id, {
+          schema: "paperclip.run_result.v1",
+          reportedWorkDisposition: "done",
+          summary: "The review request was superseded.",
+          completionClaim: { contractRevision: "test", objectiveSatisfied: true, criteria: [], remainingWork: [] },
+          evidence: [{ ref: "https://github.com/paperclipai/paperclip/pull/418" }, { ref: "github_review_superseded" }],
+          verification: [],
+          attentionRequests: [],
+          artifacts: [],
+        })).resolves.toContain("Completion report accepted");
+      }
       if (requestedHead === "f") expect(error?.message).not.toContain("older pull request head");
       expect(error?.message).not.toContain("An authorized person can request");
       expect(error?.details).toMatchObject({ reasonCode: "github_review_superseded", pullRequestClosed: state === "closed",
@@ -770,6 +790,201 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
           body: expect.objectContaining({ name: "Original Review", status: "completed", conclusion: "neutral" }),
         }),
       ]);
+    });
+
+    it("backfills read_artifacts and publish_artifact on discovery and executes both against the bound PR", async () => {
+      const f = await publicationRetryFixture();
+      // Simulate an existing bot configured before artifact tools existed.
+      await db.delete(toolCatalogEntries).where(
+        and(
+          eq(toolCatalogEntries.companyId, f.companyId),
+          sql`${toolCatalogEntries.name} IN ('github_bot:read_artifacts', 'github_bot:publish_artifact')`,
+        ),
+      );
+      const discovered = await githubBotToolsForSession(db, f.session);
+      expect(discovered.map((t) => t.upstreamToolName)).toEqual(
+        expect.arrayContaining(["read_artifacts", "publish_artifact"]),
+      );
+
+      const artifacts = new Map<
+        string,
+        { id: number; number: number; type: string; name: string; body: string; commit_oid: string }
+      >();
+      let putCount = 0;
+      let failOrderedOnce = true;
+      f.setSupplementalProviderFetch(async (input, init) => {
+        const url = new URL(String(input));
+        const method = init?.method ?? "GET";
+        if (method === "PUT" && url.pathname.endsWith("/pulls/418/artifacts/ordered-report") && failOrderedOnce) {
+          failOrderedOnce = false;
+          return Response.json({ message: "Service Unavailable" }, { status: 503, headers: { "retry-after": "60" } });
+        }
+        if (method === "PUT" && /\/pulls\/418\/artifacts\/[^/]+$/.test(url.pathname)) {
+          putCount++;
+          const name = decodeURIComponent(url.pathname.split("/").at(-1)!);
+          const payload = JSON.parse(String(init?.body)) as {
+            type: string;
+            body: string;
+            commit_oid: string;
+          };
+          const existing = artifacts.get(name);
+          const number = existing?.number ?? artifacts.size + 1;
+          const saved = {
+            id: 900 + number,
+            number,
+            type: payload.type,
+            name,
+            body: payload.body,
+            commit_oid: payload.commit_oid,
+          };
+          artifacts.set(name, saved);
+          return Response.json(saved, { status: existing ? 200 : 201 });
+        }
+        if (method === "GET" && url.pathname.endsWith("/pulls/418/artifacts")) {
+          return Response.json([...artifacts.values()]);
+        }
+        if (method === "GET" && /\/pulls\/418\/artifacts\/\d+$/.test(url.pathname)) {
+          const num = Number(url.pathname.split("/").at(-1));
+          const found = [...artifacts.values()].find((a) => a.number === num);
+          if (!found) return Response.json({ message: "Not Found" }, { status: 404 });
+          return Response.json({
+            artifact: found,
+            versions: [{ version: 1, name: found.name, body: found.body, commit_oid: found.commit_oid }],
+            has_next_page: false,
+          });
+        }
+        return f.provider(input, init);
+      });
+
+      // Stale commit must be rejected before staging.
+      await expect(
+        f.service.execute(
+          f.session,
+          "publish_artifact",
+          {
+            name: "storie-visual-diff",
+            format: "html",
+            body: "<h1>Diff</h1>",
+            reviewedCommit: "0".repeat(40),
+            idempotencyKey: "stale-artifact",
+          },
+          "inv-stale",
+        ),
+      ).rejects.toThrow(/PR head changed/);
+      expect(putCount).toBe(0);
+
+      const htmlInput = {
+        name: "storie-visual-diff",
+        format: "html" as const,
+        body: '<img src="data:image/jpeg;base64,/9j/4AAQ==" /><p>ghp_123456789012345678901234567890123456</p>',
+        reviewedCommit: f.assessment.reviewedCommit,
+        idempotencyKey: "visual-diff-v1",
+      };
+      const published = await f.service.execute(f.session, "publish_artifact", htmlInput, "inv-artifact-1");
+      expect(published).toMatchObject({
+        status: "processed",
+        receipt: {
+          id: "901",
+          number: 1,
+          name: "storie-visual-diff",
+          format: "html",
+          commitOid: f.assessment.reviewedCommit,
+          url: "https://github.com/paperclipai/paperclip/pull/418/artifacts/1",
+        },
+      });
+      expect(putCount).toBe(1);
+      expect(artifacts.get("storie-visual-diff")?.type).toBe("embedded_html");
+      expect(artifacts.get("storie-visual-diff")?.body).toContain('src="data:image/jpeg;base64,/9j/4AAQ=="');
+      expect(artifacts.get("storie-visual-diff")?.body).not.toContain("ghp_123456789012345678901234567890123456");
+
+      // Idempotent replay by invocationId returns the durable receipt without re-writing.
+      const replayed = await f.service.execute(f.session, "publish_artifact", htmlInput, "inv-artifact-1");
+      expect(replayed).toEqual(published);
+      expect(putCount).toBe(1);
+
+      // List and read single artifact.
+      const listed = await f.service.execute(f.session, "read_artifacts", { commitOid: "current" });
+      expect(listed).toMatchObject({
+        untrusted: true,
+        reviewedCommit: f.assessment.reviewedCommit,
+        items: [
+          expect.objectContaining({
+            number: 1,
+            name: "storie-visual-diff",
+            format: "html",
+            url: "https://github.com/paperclipai/paperclip/pull/418/artifacts/1",
+          }),
+        ],
+      });
+      const single = await f.service.execute(f.session, "read_artifacts", { number: 1 });
+      expect(single).toMatchObject({
+        untrusted: true,
+        artifact: expect.objectContaining({ number: 1, name: "storie-visual-diff", format: "html" }),
+        versions: [expect.objectContaining({ version: 1, name: "storie-visual-diff" })],
+      });
+
+      // Published artifact action settles cleanly in idle-history proof.
+      const [artifactAction] = await db
+        .select({ id: chatActions.id })
+        .from(chatActions)
+        .where(
+          and(
+            eq(chatActions.companyId, f.companyId),
+            eq(chatActions.kind, "github_review_publication"),
+            sql`${chatActions.payload}->>'operation' = 'publish_artifact'`,
+          ),
+        );
+      expect(artifactAction).toBeDefined();
+      expect(await chatHistoryActionBlocks(db, artifactAction!.id)).toBe(false);
+
+      // A retrying older publication for the same artifact name must not overwrite a newer report.
+      const olderAttempt = await f.service.execute(
+        f.session,
+        "publish_artifact",
+        {
+          name: "ordered-report",
+          format: "markdown",
+          body: "older body",
+          reviewedCommit: f.assessment.reviewedCommit,
+          idempotencyKey: "ordered-v1",
+        },
+        "inv-ordered-1",
+      );
+      expect(olderAttempt).toMatchObject({ status: "failed", receipt: { retryable: true } });
+
+      const newerAttempt = await f.service.execute(
+        f.session,
+        "publish_artifact",
+        {
+          name: "ordered-report",
+          format: "markdown",
+          body: "newer body",
+          reviewedCommit: f.assessment.reviewedCommit,
+          idempotencyKey: "ordered-v2",
+        },
+        "inv-ordered-2",
+      );
+      expect(newerAttempt).toMatchObject({ status: "processed" });
+
+      // Force the older failed action due now and run processPending; it must cancel instead of overwriting.
+      const [olderAction] = await db
+        .select()
+        .from(chatActions)
+        .where(
+          and(
+            eq(chatActions.companyId, f.companyId),
+            eq(chatActions.kind, "github_review_publication"),
+            sql`${chatActions.payload}->>'invocationId' = 'inv-ordered-1'`,
+          ),
+        );
+      await db
+        .update(chatActions)
+        .set({ result: { ...olderAction!.result, retryAt: new Date(0).toISOString() } })
+        .where(eq(chatActions.id, olderAction!.id));
+      await f.service.processPending();
+      const [afterRetry] = await db.select().from(chatActions).where(eq(chatActions.id, olderAction!.id));
+      expect(afterRetry?.status).toBe("cancelled");
+      expect(artifacts.get("ordered-report")?.body).toBe("newer body");
     });
   });
 });

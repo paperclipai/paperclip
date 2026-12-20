@@ -452,13 +452,12 @@ describe("project move workspace reconciliation", () => {
     },
   );
 
-  it("binds the configured project default instead of another primary source", async () => {
+  it("binds the project's primary source instead of another source", async () => {
     const f = await createPluginWorkspaceFixture(db);
+    await db.update(projectWorkspaces).set({ isPrimary: false }).where(eq(projectWorkspaces.projectId, f.input.projectId));
     const [preferred] = await db.insert(projectWorkspaces).values({ companyId: f.companyId,
       projectId: f.input.projectId, name: "Preferred source", sourceType: "git_repo",
-      repoUrl: "https://github.com/example/preferred.git" }).returning();
-    await db.update(projects).set({ executionWorkspacePolicy: { enabled: true,
-      storageProviderPluginId: f.pluginId, defaultProjectWorkspaceId: preferred.id } }).where(eq(projects.id, f.input.projectId));
+      repoUrl: "https://github.com/example/preferred.git", isPrimary: true }).returning();
     await db.update(issues).set({ projectWorkspaceId: null }).where(eq(issues.id, f.issueId));
     expect(await executionWorkspaceService(db).reconcileStaleProjectWorkspaceAtAdmission({
       companyId: f.companyId, issueId: f.issueId, runId: f.runId,
@@ -577,5 +576,155 @@ describe("project move workspace reconciliation", () => {
 
     const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect(after?.projectWorkspaceId).toBe(f.coreWorkspace.id);
+  });
+
+  it("derives a project workspace when moving an unbound task from a sourceless or null project into a workspace-backed project", async () => {
+    const f = await seedTwoProjects();
+    const svc = issueService(db);
+    const fromEmpty = await svc.create(f.companyId, {
+      title: "Created in sourceless project",
+      projectId: f.emptyProject.id,
+      assigneeAgentId: f.agentId,
+      status: "todo",
+    });
+    expect(fromEmpty.projectWorkspaceId).toBeNull();
+    expect(fromEmpty.workspaceSelection).toBeNull();
+
+    const movedFromEmpty = await svc.update(fromEmpty.id, { projectId: f.pluginProject.id });
+    expect(movedFromEmpty).toMatchObject({
+      projectId: f.pluginProject.id,
+      projectWorkspaceId: f.pluginWorkspace.id,
+      workspaceBindingRevision: fromEmpty.workspaceBindingRevision + 1,
+      workspaceSelection: {
+        version: 1,
+        source: "project",
+        selection: {
+          kind: "configured_source",
+          projectWorkspaceId: f.pluginWorkspace.id,
+          mode: "managed_isolated",
+        },
+      },
+    });
+
+    const fromNull = await svc.create(f.companyId, {
+      title: "Created without project",
+      projectId: null,
+      assigneeAgentId: f.agentId,
+      status: "todo",
+    });
+    expect(fromNull.projectWorkspaceId).toBeNull();
+    expect(fromNull.workspaceSelection).toBeNull();
+
+    const movedFromNull = await svc.update(fromNull.id, { projectId: f.pluginProject.id });
+    expect(movedFromNull).toMatchObject({
+      projectId: f.pluginProject.id,
+      projectWorkspaceId: f.pluginWorkspace.id,
+      workspaceBindingRevision: fromNull.workspaceBindingRevision + 1,
+      workspaceSelection: {
+        version: 1,
+        source: "project",
+        selection: {
+          kind: "configured_source",
+          projectWorkspaceId: f.pluginWorkspace.id,
+          mode: "managed_isolated",
+        },
+      },
+    });
+  });
+
+  it("preserves saved executionWorkspaceSettings when initializing a workspace binding on project move", async () => {
+    const f = await seedTwoProjects();
+    const svc = issueService(db);
+    const savedSettings = {
+      mode: "isolated_workspace" as const,
+      workspaceStrategy: { type: "git_worktree" as const, branchTemplate: "custom-{{issue.id}}" },
+      workspaceRuntime: { customFlag: true },
+    };
+    const created = await svc.create(f.companyId, {
+      title: "Sourceless task with saved runtime settings",
+      projectId: f.emptyProject.id,
+      assigneeAgentId: f.agentId,
+      status: "todo",
+      executionWorkspaceSettings: savedSettings,
+    });
+
+    const moved = await svc.update(created.id, { projectId: f.pluginProject.id });
+    expect(moved).toMatchObject({
+      projectId: f.pluginProject.id,
+      projectWorkspaceId: f.pluginWorkspace.id,
+      workspaceBindingRevision: created.workspaceBindingRevision + 1,
+      executionWorkspaceSettings: savedSettings,
+      workspaceSelection: {
+        version: 1,
+        source: "project",
+        selection: {
+          kind: "configured_source",
+          projectWorkspaceId: f.pluginWorkspace.id,
+          mode: "managed_isolated",
+        },
+      },
+    });
+  });
+
+  it("preserves explicit agent_default workspace settings when moving from a sourceless project", async () => {
+    const f = await seedTwoProjects();
+    const svc = issueService(db);
+    const created = await svc.create(f.companyId, {
+      title: "Agent default task in sourceless project",
+      projectId: f.emptyProject.id,
+      assigneeAgentId: f.agentId,
+      status: "todo",
+      executionWorkspaceSettings: { mode: "agent_default" },
+    });
+
+    const moved = await svc.update(created.id, { projectId: f.pluginProject.id });
+    expect(moved).toMatchObject({
+      projectId: f.pluginProject.id,
+      projectWorkspaceId: null,
+      workspaceSelection: null,
+      workspaceBindingRevision: created.workspaceBindingRevision,
+      executionWorkspaceSettings: { mode: "agent_default" },
+    });
+  });
+
+  it("treats a project whose only source is unconfigured like a sourceless project", async () => {
+    const f = await seedTwoProjects();
+    await db.insert(projectWorkspaces).values({ companyId: f.companyId, projectId: f.emptyProject.id,
+      name: "Unconfigured source", sourceType: "local_path", cwd: "  ", repoUrl: null, isPrimary: true });
+    const svc = issueService(db);
+    const created = await svc.create(f.companyId, {
+      title: "Created with an unconfigured source", projectId: f.emptyProject.id, assigneeAgentId: f.agentId, status: "todo",
+    });
+    expect(created).toMatchObject({ projectWorkspaceId: null, workspaceSelection: null });
+    const moving = await svc.create(f.companyId, {
+      title: "Moved to an unconfigured source", projectId: f.coreProject.id, assigneeAgentId: f.agentId, status: "todo",
+    });
+    expect(moving.projectWorkspaceId).toBe(f.coreWorkspace.id);
+    const moved = await svc.update(moving.id, { projectId: f.emptyProject.id });
+    expect(moved).toMatchObject({ projectId: f.emptyProject.id, projectWorkspaceId: null, workspaceSelection: null });
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+      issueId: created.id, nativeIssueId: created.id, status: "queued" }).returning();
+    expect(await executionWorkspaceService(db).reconcileStaleProjectWorkspaceAtAdmission({
+      companyId: f.companyId, issueId: created.id, runId: run!.id,
+    })).toBe(false);
+    const [after] = await db.select().from(issues).where(eq(issues.id, created.id));
+    expect(after).toMatchObject({ projectWorkspaceId: null, workspaceSelection: null });
+  });
+
+  it("binds a remote-managed source that names only a remote workspace", async () => {
+    const f = await seedTwoProjects();
+    const [remote] = await db.insert(projectWorkspaces).values({ companyId: f.companyId, projectId: f.emptyProject.id,
+      name: "Remote source", sourceType: "remote_managed", cwd: null, repoUrl: null,
+      remoteProvider: "example", remoteWorkspaceRef: "remote-workspace-1", isPrimary: true }).returning();
+    const svc = issueService(db);
+    const created = await svc.create(f.companyId, {
+      title: "Created with a remote source", projectId: f.emptyProject.id, assigneeAgentId: f.agentId, status: "todo",
+    });
+    expect(created.projectWorkspaceId).toBe(remote!.id);
+    const moving = await svc.create(f.companyId, {
+      title: "Moved to a remote source", projectId: f.coreProject.id, assigneeAgentId: f.agentId, status: "todo",
+    });
+    const moved = await svc.update(moving.id, { projectId: f.emptyProject.id });
+    expect(moved).toMatchObject({ projectId: f.emptyProject.id, projectWorkspaceId: remote!.id });
   });
 });

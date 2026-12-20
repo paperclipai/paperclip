@@ -16,4 +16,11 @@ describe("attention card excerpts", () => {
       .toBe("Plan Ship the new thing quoted old item two");
     expect(stripMarkdown("See [the doc](https://example.test) ![shot](a.png)")).toBe("See the doc");
   });
+
+  it("drops a trailing fenced code block cut off by prefix truncation instead of leaking raw code", () => {
+    const full = "## Rollout\n\n```ts\nconst secretExample = `select * from widgets`;\n" + "const line = 1;\n".repeat(120) + "```\n\nShip canary traffic first.";
+    const truncatedMidFence = full.slice(0, 300);
+    expect(stripMarkdown(truncatedMidFence)).toBe("Rollout");
+    expect(stripMarkdown(full)).toBe("Rollout Ship canary traffic first.");
+  });
 });

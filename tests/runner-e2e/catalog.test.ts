@@ -39,7 +39,7 @@ describe("runner E2E catalog", () => {
     const warm = runnerMatrix.filter(cell => warmSuites.includes(cell.suite.id));
     for (const id of warmSuites) expect(warm.some(cell => cell.suite.id === id && cell.profile.id === "runner-codex"), id).toBe(true);
     const perTurn = runnerMatrix.filter(cell => cell.suite.id === "rolling-web-deployment");
-    expect(warm.some(cell => ["runner-opencode", "runner-acpx-claude", "runner-acpx-grok"].includes(cell.profile.id))).toBe(false);
+    expect(warm.some(cell => ["runner-opencode", "runner-acpx-claude", "runner-acpx-grok", "runner-acpx-antigravity"].includes(cell.profile.id))).toBe(false);
     expect(perTurn.length).toBeGreaterThan(runnerMatrix.filter(cell => cell.suite.id === "rolling-web-deployment-warm").length);
     for (const cell of [...warm, ...perTurn]) {
       const secretRefs = Object.fromEntries([cell.profile.credential, "DAYTONA_API_KEY"].map(key => [key,

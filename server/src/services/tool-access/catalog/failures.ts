@@ -4,6 +4,7 @@ import {
 } from "@paperclipai/shared";
 import { HttpError, unprocessable } from "../../../errors.js";
 import { isUpstreamCredentialRejection } from "../../connectors/rest-transport.js";
+import { CREDENTIAL_DESTINATION_CHANGED } from "../../connection-credential-destination.js";
 import { mcpConnectionFailureReason, retainMcpConnectionFailure } from "../../mcp-connection-failure.js";
 import type { ActorInfo } from "../types.js";
 
@@ -51,6 +52,7 @@ export function healthFailureHttpStatus(failure: {
   if (failure.code === "agent_authorization_required" || failure.code === "agent_authorization_ambiguous") return 422;
   if (failure.code === "github_installation_required") return 422;
   if (failure.code === "composio_broker_retired") return 422;
+  if (failure.code === CREDENTIAL_DESTINATION_CHANGED) return 422;
   if (failure.code === "tool_connection_transport_unsupported") return 422;
   if (failure.code === "cognee_access_unverified" || failure.code === "memory_api_key_rejected") return 422;
   if (failure.code.endsWith("_endpoint_rejected")) return 422;
@@ -115,7 +117,7 @@ export function sanitizeHttpFailure(error: unknown): {
     if (code === "tool_connection_transport_unsupported") {
       return { status: "error", message: error.message, code };
     }
-    if (code === "composio_broker_retired") {
+    if (code === "composio_broker_retired" || code === CREDENTIAL_DESTINATION_CHANGED) {
       return { status: "error", message: error.message, code };
     }
     if (typeof code === "string" && code.startsWith("remote_http_")) {

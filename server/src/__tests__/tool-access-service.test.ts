@@ -14392,7 +14392,7 @@ describeEmbeddedPostgres("tool access service", () => {
           expect(new Headers(init?.headers).get("authorization")).toBe(
             "Bearer miro-access-token",
           );
-          return mcpHttpResponse(catalogResponse([{ name: "whoami", annotations: { readOnlyHint: true } }]));
+          return mcpHttpResponse(catalogResponse([{ name: "board_get_space", annotations: { readOnlyHint: true } }]));
         }
         throw new Error(`unexpected fetch ${href}`);
       });
@@ -14415,7 +14415,7 @@ describeEmbeddedPostgres("tool access service", () => {
       });
 
       expect(completed.actions.readOnly).toEqual([
-        expect.objectContaining({ toolName: "whoami", riskLevel: "read" }),
+        expect.objectContaining({ toolName: "board_get_space", riskLevel: "read" }),
       ]);
       const [connection] = await db
         .select()
@@ -21942,8 +21942,10 @@ describe("classifyRisk", () => {
   it("classifies Fireflies reads and mutations without changing action defaults", () => {
     for (const name of ["fireflies_get_transcripts", "fireflies_get_transcript", "fireflies_get_summary"])
       expect(classifyRisk({ name }, "fireflies")).toBe("read");
-    for (const name of ["fireflies_share_meeting", "fireflies_revoke_meeting_access", "fireflies_move_meeting", "fireflies_create_soundbite", "fireflies_update_meeting_title"])
+    for (const name of ["fireflies_share_meeting", "fireflies_create_soundbite"])
       expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, "fireflies")).toBe("write");
+    for (const name of ["fireflies_revoke_meeting_access", "fireflies_move_meeting", "fireflies_update_meeting_title", "fireflies_update_meeting_privacy"])
+      expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, "fireflies")).toBe("destructive");
     expect(classifyRisk({ name: "fireflies_share_meeting", annotations: { destructiveHint: true } }, "fireflies")).toBe("destructive");
   });
 

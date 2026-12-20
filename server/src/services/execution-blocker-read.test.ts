@@ -70,6 +70,15 @@ describe.skipIf(!support.supported)("execution blocker PostgreSQL read projectio
             query.execute = async (...executeArgs: Parameters<typeof execute>) => {
               const rows = await execute(...executeArgs); reads.push(rows); return rows;
             };
+            const prepare = query.prepare.bind(query);
+            query.prepare = ((...prepareArgs: Parameters<typeof prepare>) => {
+              const prepared = prepare(...prepareArgs);
+              const preparedExecute = prepared.execute.bind(prepared);
+              prepared.execute = async (...executeArgs: Parameters<typeof preparedExecute>) => {
+                const rows = await preparedExecute(...executeArgs); reads.push(rows); return rows;
+              };
+              return prepared;
+            }) as typeof query.prepare;
           }
           return query;
         }) as typeof builder.from;
@@ -537,8 +546,10 @@ describe.skipIf(!support.supported)("execution blocker PostgreSQL read projectio
       expect(captured.result.get(migratedUnrecoveredId)).toEqual(batchedAll.get(migratedUnrecoveredId));
       expect(captured.result.get(releasedHold!.id)).toBeNull();
       expect(captured.result.get(refusalIssue!.id)).toBeNull();
-      // 20 held issues (including 3 migrated legacy workspaces) evaluated in O(1) batched queries instead of ~160+ serial queries
-      expect(captured.queries.length).toBeLessThanOrEqual(17);
+      // 20 held issues (including 3 migrated legacy workspaces) evaluated in O(1) batched queries instead of ~160+ serial queries.
+      // The abandoned lost-files hold adds one batched superseded-hold check, issued once for the whole batch.
+      expect(captured.queries.length).toBeLessThanOrEqual(18);
+      expect(captured.queries.filter((entry) => entry.query.includes("continued.evidence"))).toHaveLength(1);
       // Preparation-cancelled turns without PID/PGID/restore/lease signals must be filtered out in SQL before follow-up reads
       const cancelledPrepSet = new Set<string>(cancelledPrepRunIds);
       for (const q of captured.queries.filter((entry) => entry.query.includes('from "heartbeat_run_events"'))) {

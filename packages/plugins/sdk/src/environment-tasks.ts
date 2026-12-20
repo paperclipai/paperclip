@@ -101,12 +101,39 @@ export const environmentTaskCredentialSchema = z.discriminatedUnion("type", [
 ]);
 export type PluginEnvironmentTaskCredential = z.infer<typeof environmentTaskCredentialSchema>;
 
+const assetDigest = z.string().regex(/^[a-f0-9]{64}$/);
+const assetFiles = z.array(z.object({
+  path: z.string().min(1), sha256: assetDigest, mode: z.number().int().nonnegative(), size: z.number().int().nonnegative(),
+}).strict()).max(10_000);
+// Matches the Runner's authorized RuntimeSkillPackage. The index always addresses
+// requirements.runtimeContext.skills, including when only a subset is offered.
+const skillPackage = z.object({
+  index: z.number().int().nonnegative(), versionId: providerId, digest: assetDigest,
+  fileCount: z.number().int().positive(), totalBytes: z.number().int().nonnegative(),
+  archiveSha256: assetDigest, archiveBytes: z.number().int().positive(),
+  wrapper: z.string().optional(), policy: z.string().optional(),
+}).strict();
+
+/** Ephemeral delivery information, excluded from launch identity and persisted requirements. */
+export const environmentTaskAssetsSchema = z.object({
+  version: z.literal(1),
+  instructions: z.object({ files: assetFiles, rootPath: providerId }).strict(),
+  skills: z.array(z.union([
+    z.object({ files: assetFiles, rootPath: providerId }).strict(),
+    z.object({ files: assetFiles, package: skillPackage }).strict(),
+  ])),
+  /** Present only on the final call. Paths are readable until the worker replies. */
+  archives: z.array(z.object({ archiveSha256: assetDigest, path: z.string().min(1) }).strict()).optional(),
+}).strict();
+export type PluginEnvironmentTaskAssets = z.infer<typeof environmentTaskAssetsSchema>;
+
 /** Runner owns this versioned data contract. The plugin resolves its execution-host locations. */
 export const environmentRunnerLaunchRequirementsSchema = z.object({
   schema: z.literal("paperclip.runner.launch-requirements.v1"),
   identity: durableIdentity,
   provider: z.enum(["codex", "opencode", "acpx", "claude_managed", "aws_agentcore"]),
   model: z.string().min(1).nullable(), instructions: z.string().max(1024 * 1024),
+  /** During prepare, roots are readable on the worker host except for explicitly offered package slots. */
   runtimeContext: z.record(z.string(), z.unknown()).nullable(),
   settings: z.object({ acpxAgent: identifier.optional(), acpxMode: z.string().optional(),
     acpxPermissionMode: z.enum(["approve-all", "approve-paperclip", "approve-reads", "deny-all"]).optional(),
@@ -132,6 +159,7 @@ export const environmentTaskOperationSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("describe") }).strict(),
   z.object({ kind: z.literal("copilot_metadata"), token: credentialValue, model: z.string().min(1).max(1024).optional() }).strict(),
   z.object({ kind: z.literal("prepare"), requirements: environmentRunnerLaunchRequirementsSchema,
+    assets: environmentTaskAssetsSchema.optional(),
     githubBroker: githubBroker.optional(),
     recovery: preparedLaunch.optional(), resumeFrom: providerId.optional(),
     priorIdentity: durableIdentity.optional(), accountIdentity: z.string().min(1).max(1024).optional(),
@@ -223,6 +251,8 @@ export const environmentTaskOperationSchema = z.discriminatedUnion("kind", [
 const runnerArtifact = z.object({ version: z.string().min(1), digest: z.string().regex(/^sha256:[a-f0-9]{64}$/) }).strict();
 
 export const environmentTaskResultSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("missing_skill_packages"), taskId: providerId,
+    missing: z.array(z.number().int().nonnegative()).nonempty() }).strict(),
   z.object({ kind: z.literal("accepted"), taskId: providerId }).strict(),
   z.object({ kind: z.literal("admission_rejected"), taskId: providerId,
     reason: z.enum(["session_state_unavailable", "account_binding_mismatch"]) }).strict(),
@@ -336,6 +366,17 @@ export interface PluginEnvironmentTaskParams extends Omit<PluginEnvironmentDrive
 /** An accepted stop is not proof of process termination. */
 export function parseEnvironmentTaskResult(operation: PluginEnvironmentTaskOperation, taskId: string, value: unknown): PluginEnvironmentTaskResult {
   const result = environmentTaskResultSchema.parse(value);
+  if (result.kind === "missing_skill_packages") {
+    const offer = operation.kind === "prepare" && operation.assets;
+    if (!offer || offer.archives || result.taskId !== taskId || new Set(result.missing).size !== result.missing.length
+      || result.missing.some(index => {
+        const skill = offer.skills[index];
+        return !skill || !("package" in skill) || skill.package.index !== index;
+      })) {
+      throw new Error("Invalid plugin skill package request");
+    }
+    return result;
+  }
   if (operation.kind === "ensure_ownership") {
     if (result.kind !== "ownership" || result.taskId !== taskId || result.operationId !== operation.operationId ||
         result.targetGeneration !== operation.targetGeneration) {

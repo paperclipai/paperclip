@@ -367,5 +367,71 @@ export const heartbeatRuns = pgTable(
       .on(table.agentId, table.status, table.createdAt.desc(), table.startedAt.desc())
       .where(sql`${table.status} IN ('queued', 'running')`)
       .concurrently(),
+    companyBoundIssueUpdatedIdx: index("heartbeat_runs_company_bound_issue_updated_idx")
+      .on(
+        table.companyId,
+        sql`(coalesce(${table.nativeIssueId}::text, ${table.issueId}::text, case when jsonb_typeof(${table.contextSnapshot}->'issueId') = 'string' then nullif(btrim(${table.contextSnapshot}->>'issueId'), '') end, case when jsonb_typeof(${table.contextSnapshot}->'taskId') = 'string' then nullif(btrim(${table.contextSnapshot}->>'taskId'), '') end))`,
+        table.updatedAt.desc(),
+      )
+      .where(
+        sql`coalesce(${table.nativeIssueId}::text, ${table.issueId}::text, case when jsonb_typeof(${table.contextSnapshot}->'issueId') = 'string' then nullif(btrim(${table.contextSnapshot}->>'issueId'), '') end, case when jsonb_typeof(${table.contextSnapshot}->'taskId') = 'string' then nullif(btrim(${table.contextSnapshot}->>'taskId'), '') end) is not null`,
+      )
+      .concurrently(),
+    companyCostPendingIdx: index("heartbeat_runs_company_cost_pending_idx")
+      .on(table.companyId, table.agentId)
+      .where(sql`${table.costAccountingPending} = true`)
+      .concurrently(),
+    companyLateReceiptPendingIdx: index("heartbeat_runs_company_late_receipt_pending_idx")
+      .on(table.companyId, table.agentId)
+      .where(sql`(${table.usageJson}->>'accountingLateReceiptPending') = 'true'`)
+      .concurrently(),
+    companyRetryOfActiveIdx: index("heartbeat_runs_company_retry_of_active_idx")
+      .on(table.companyId, table.retryOfRunId)
+      .where(sql`${table.status} IN ('scheduled_retry', 'queued') AND ${table.retryOfRunId} IS NOT NULL`)
+      .concurrently(),
+    companyLiveRecoveryActionIdx: index("heartbeat_runs_company_live_recovery_action_idx")
+      .on(table.companyId, sql`(${table.contextSnapshot} ->> 'recoveryActionId')`)
+      .where(sql`${table.status} IN ('queued', 'running') AND (${table.contextSnapshot} ->> 'recoveryActionId') IS NOT NULL`)
+      .concurrently(),
+    companyActiveStatusCreatedIdx: index("heartbeat_runs_company_active_status_created_idx")
+      .on(
+        table.companyId,
+        sql`(CASE WHEN ${table.status} = 'running' THEN 0 ELSE 1 END)`,
+        table.createdAt.desc().nullsFirst(),
+        table.id.desc().nullsFirst(),
+      )
+      .where(sql`${table.status} IN ('queued', 'running')`)
+      .concurrently(),
+    companyAgentCreatedIdIdx: index("heartbeat_runs_company_agent_created_id_idx")
+      .on(
+        table.companyId,
+        table.agentId,
+        table.createdAt.desc().nullsFirst(),
+        table.id.desc().nullsFirst(),
+      )
+      .concurrently(),
+    companyIdAgentResponsibleUserIdx: index("heartbeat_runs_company_id_agent_responsible_user_idx")
+      .on(
+        table.agentId,
+        table.companyId,
+        table.id,
+        table.responsibleUserId,
+      )
+      .concurrently(),
+    // Partial indexes for run-secret-redaction lookups so prepareRedactorForIssues
+    // and valuesForIssue only touch runs that actually have registered secrets,
+    // avoiding TOAST detoasts of context_snapshot on normal runs.
+    companyCtxIssueSecretRedactionsIdx: index("heartbeat_runs_company_ctx_issue_secret_redactions_idx")
+      .on(table.companyId, sql`(${table.contextSnapshot} ->> 'issueId')`)
+      .where(
+        sql`CASE WHEN jsonb_typeof(${table.contextSnapshot} -> 'paperclipSecretRedactions') = 'array' THEN jsonb_array_length(${table.contextSnapshot} -> 'paperclipSecretRedactions') > 0 ELSE false END`,
+      )
+      .concurrently(),
+    companyLegacyIssueSecretRedactionsIdx: index("heartbeat_runs_company_legacy_issue_secret_redactions_idx")
+      .on(table.companyId, sql`(${table.contextSnapshot} -> 'paperclipIssue' ->> 'id')`)
+      .where(
+        sql`CASE WHEN jsonb_typeof(${table.contextSnapshot} -> 'paperclipSecretRedactions') = 'array' THEN jsonb_array_length(${table.contextSnapshot} -> 'paperclipSecretRedactions') > 0 ELSE false END`,
+      )
+      .concurrently(),
   }),
 );

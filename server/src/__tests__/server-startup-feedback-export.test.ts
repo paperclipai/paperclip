@@ -2,7 +2,6 @@ import { statusCardEvaluationService, registerStatusCardEvaluationWork } from ".
 import { attentionRetentionService } from "../services/attention-retention.js";
 import { routineExecutionStatusService } from "../services/routine-run-status.js";
 import { nativeHarnessBackupExpirationService } from "../services/native-runtime/native-harness-backup-expiration.js";
-import { skillVersionRetentionService } from "../services/skill-version-retention.js";
 import { approvalQueueSeedingService } from "../services/approval-queue-seeding-work.js";
 import { joinRequestRetentionService } from "../services/join-request-retention.js";
 import { approvalRetentionService } from "../services/approval-retention.js";
@@ -378,7 +377,8 @@ function buildTestConfig(overrides: Record<string, unknown> = {}) {
   };
 }
 
-vi.mock("node:http", () => ({
+vi.mock("node:http", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:http")>()),
   createServer: vi.fn(() => fakeServer),
 }));
 
@@ -422,7 +422,8 @@ vi.mock("../services/skill-source-sync.js", () => ({
     reconciliationSnapshot: () => ({ revision: "startup-skills:1", reconciled: true }) }),
 }));
 
-vi.mock("../services/native-runtime/native-session-executor.js", () => ({
+vi.mock("../services/native-runtime/native-session-executor.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../services/native-runtime/native-session-executor.js")>(),
   verifyStoppedNativeSessionForReplacement: vi.fn(async () => null),
 }));
 
@@ -478,7 +479,11 @@ vi.mock("../services/routine-run-status.js", async importOriginal => ({
 }));
 
 vi.mock("../services/index.js", () => ({
+  companySkillService: () => ({ listLocalSkillSources: async () => [], refreshLocalSkills: vi.fn() }),
   tagConnectionOAuthTokenSecrets: vi.fn(async () => 0),
+  recordExistingCredentialDestinations: vi.fn(async () => ({
+    recorded: 0, alreadyRecorded: 0, skipped: 0, needAttention: 0, skippedByReason: {},
+  })),
   backfillLegacyToolOAuthTokens: vi.fn(async () => ({
     scannedConnections: 0,
     migratedConnections: 0,
@@ -665,13 +670,6 @@ vi.mock("../services/native-runtime/native-harness-backup-expiration.js", () => 
     tickCheckpoints: vi.fn(), registerCheckpointExpiration: vi.fn(),
     backupScopes: vi.fn(async () => ({ names: [], complete: true })),
     reconcileBackup: vi.fn(async () => null), expireBackup: vi.fn(),
-  })),
-}));
-
-vi.mock("../services/skill-version-retention.js", () => ({
-  skillVersionRetentionService: vi.fn(() => ({
-    listCompanies: vi.fn(async () => []), pruneCompany: vi.fn(async () => ({ checked: 0, truncated: false, nextRunAt: null })),
-    dispose: vi.fn(async () => {}), graceMs: 60 * 60_000,
   })),
 }));
 
@@ -879,26 +877,10 @@ describe("startServer feedback export wiring", () => {
     expect(deliveryWorkRegisterMock.mock.calls.filter(([queue]) => queue === DELIVERY_QUEUES.providerTraceRetention)).toHaveLength(1);
   });
 
-  it.each([false, true])("registers skill cache retention only when enabled (%s)", async enabled => {
-    loadConfigMock.mockReturnValue(buildTestConfig({ skillVersionRetentionEnabled: enabled }));
+  it("registers local skill synchronization", async () => {
     await startServer(); await settleStartupHousekeeping();
-    expect(skillVersionRetentionService).toHaveBeenCalledTimes(enabled ? 1 : 0);
-    expect(deliveryWorkRegisterMock.mock.calls.filter(([queue]) => queue === DELIVERY_QUEUES.skillVersionRetention)).toHaveLength(enabled ? 1 : 0);
-  });
-
-  it("keeps held skill-cache reconstruction tracked without delaying readiness", async () => {
-    loadConfigMock.mockReturnValue(buildTestConfig({ skillVersionRetentionEnabled: true }));
-    const pending = Promise.withResolvers<Array<{ id: string }>>();
-    const list = vi.fn(() => pending.promise);
-    vi.mocked(skillVersionRetentionService).mockReturnValueOnce({ listCompanies: list,
-      pruneCompany: vi.fn(), dispose: vi.fn(async () => {}), graceMs: 60 * 60_000 } as never);
-    try {
-      await startServer(); await settleStartupHousekeeping();
-      expect(list).toHaveBeenCalledOnce(); expect(getStartupRecoveryState().phase).toBe("ready");
-      expect(idleWorkSnapshot().active).toBe(1);
-    } finally { pending.resolve([]); await settleStartupHousekeeping(); }
-    expect(idleWorkSnapshot().active).toBe(0);
-    expect(deliveryWorkErrors.filter(error => error.queue === DELIVERY_QUEUES.skillVersionRetention)).toEqual([]);
+    expect(deliveryWorkRegisterMock.mock.calls.filter(([queue]) => queue === DELIVERY_QUEUES.localSkills)).toHaveLength(1);
+    expect(deliveryWorkErrors.filter(error => error.queue === DELIVERY_QUEUES.localSkills)).toEqual([]);
   });
 
   it.each([false, true])("registers status-card evaluation only with maintenance and creates no aggregate interval (%s)", async enabled => {

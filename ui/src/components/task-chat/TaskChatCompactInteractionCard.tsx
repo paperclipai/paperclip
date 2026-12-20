@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { ProjectGitAuthorizationRequestCard } from "@/components/ProjectGitAuthorizationRequestCard";
 import { itemVerdictHref } from "@/lib/item-verdict-links";
 import { Link } from "@/lib/router";
@@ -24,6 +25,7 @@ import {
   Plug,
   Repeat,
   LayoutList,
+  Layers,
   Search,
   Target,
   X,
@@ -32,6 +34,7 @@ import {
 import type { IssueDocument } from "@paperclipai/shared";
 import { InteractionPreparationNotice } from "@/components/InteractionPreparationNotice";
 import { IssueThreadInteractionCard } from "@/components/IssueThreadInteractionCard";
+import { DecisionViewCard } from "@/components/decision-view/DecisionViewCard";
 import { ToolActionAuditHashCopy } from "@/components/ToolActionAuditHashCopy";
 import { ConnectionIntentInteractionBody } from "@/features/connections/ConnectionIntentInteractionBody";
 import { RoutineSuggestionCard } from "@/components/RoutineSuggestionCard";
@@ -129,6 +132,11 @@ const KIND_COPY = {
     label: "Review",
     icon: MessageSquareQuote,
   },
+  request_decision_view: {
+    fallbackTitle: "Interactive review",
+    label: "Interactive review",
+    icon: Layers,
+  },
   connection_intent: {
     fallbackTitle: "Connect service",
     label: "Connection",
@@ -206,7 +214,10 @@ function InteractionShell({
   const Icon = kind.icon;
   const title = (
     <div className="flex min-w-0 items-center gap-2">
-      <Icon aria-hidden className="h-4 w-4 shrink-0 text-muted-foreground" />
+      <Icon
+        aria-hidden
+        className={cn("h-4 w-4 shrink-0 text-muted-foreground", interaction.kind === "ask_user_questions" && "tc-question-icon")}
+      />
       <strong className={cn("min-w-0 text-sm font-medium text-foreground", mobile ? "line-clamp-2 break-words" : "truncate")}>
         {interaction.title ?? kind.fallbackTitle}
       </strong>
@@ -521,6 +532,17 @@ function ReceiptDisclosure({
               {interaction.payload.detailsMarkdown}
             </MarkdownBody>
           </div>
+        ) : null}
+      </div>
+    );
+  } else if (interaction.kind === "request_decision_view") {
+    request = (
+      <div>
+        <p className="text-sm text-foreground">{interaction.payload.prompt}</p>
+        {interaction.result?.summary ? (
+          <p className="mt-1 text-sm font-medium text-foreground">
+            {interaction.result.summary}
+          </p>
         ) : null}
       </div>
     );
@@ -1778,8 +1800,8 @@ function ItemVerdictsCard({
                 "min-w-24 justify-center capitalize",
                 verdict === "approve" &&
                   (draft?.verdict === verdict
-                    ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
-                    : "border-emerald-500/35 text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300"),
+                    ? uiStyle("border-emerald-500/60 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300", "border-success/30 bg-success-surface text-success hover:bg-success/15")
+                    : uiStyle("border-emerald-500/35 text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300", "border-success/30 text-success hover:bg-success/15")),
                 verdict === "reject" &&
                   (draft?.verdict === verdict
                     ? "border-destructive/60 bg-destructive/15 text-destructive hover:bg-destructive/20"
@@ -1864,6 +1886,7 @@ export function TaskChatCompactInteractionCard({
   onSubmitInteractionAnswers,
   onCancelInteraction,
   onSubmitInteractionVerdicts,
+  onSubmitInteractionDecision,
   onUploadImage,
   externalReferences,
   presentation = "timeline",
@@ -1922,8 +1945,19 @@ export function TaskChatCompactInteractionCard({
   if (coordinatorEnabled && presentation === "timeline" && ["accepted", "answered", "rejected"].includes(interaction.status)
     && interaction.kind !== "connection_intent"
     && interaction.kind !== "request_item_verdicts"
+    && interaction.kind !== "request_decision_view"
     && !(interaction.kind === "request_confirmation" && (interaction.payload.toolAction || interaction.payload.secretProposal || interaction.payload.connectionAuthorization || interaction.payload.projectGitAuthorization))) {
     return <CoordinatorInteractionReceipt interaction={interaction} />;
+  }
+
+  if (interaction.kind === "request_decision_view") {
+    return (
+      <DecisionViewCard
+        interaction={interaction}
+        onSubmitDecision={onSubmitInteractionDecision}
+        onCancelDecision={onCancelInteraction}
+      />
+    );
   }
 
   if (interaction.kind === "suggest_routine") {

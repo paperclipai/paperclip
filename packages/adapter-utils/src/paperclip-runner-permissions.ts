@@ -8,7 +8,7 @@ export type AcpxPermissionMode = "approve-all" | "approve-paperclip" | "approve-
 export type PaperclipRunnerPermissionMode =
   CodexPermissionMode | OpenCodePermissionMode | AcpxPermissionMode;
 
-export const PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS = 300_000;
+export const PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS = 1_800_000;
 export const PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS = 86_400_000;
 export const PAPERCLIP_RUNNER_DEFAULT_MODELS = {
   codex: "gpt-6.1-sol",
@@ -191,12 +191,41 @@ export function resolvePaperclipRunnerModel(
     : PAPERCLIP_RUNNER_DEFAULT_MODELS[provider];
 }
 
-export function resolvePaperclipRunnerIdleTimeoutMs(value: unknown): number {
-  return typeof value === "number" &&
+export const PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_ENV = "PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS";
+export const PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MIN_MS = 30_000;
+export const PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MAX_MS = 1_800_000;
+
+export function resolveDefaultPaperclipRunnerIdleTimeoutMs(
+  env: Record<string, string | undefined> = typeof process !== "undefined" ? process.env : {},
+): number {
+  const raw = env[PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_ENV]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    return PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS;
+  }
+  return Math.min(
+    PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MAX_MS,
+    Math.max(PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MIN_MS, parsed),
+  );
+}
+
+export function resolvePaperclipRunnerIdleTimeoutMs(
+  value: unknown,
+  defaultMs = PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS,
+): number {
+  if (
+    typeof value === "number" &&
     Number.isSafeInteger(value) &&
     value > 0 &&
     value <= PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS
-    ? value
+  ) {
+    return value;
+  }
+  return Number.isSafeInteger(defaultMs) &&
+    defaultMs > 0 &&
+    defaultMs <= PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS
+    ? defaultMs
     : PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS;
 }
 

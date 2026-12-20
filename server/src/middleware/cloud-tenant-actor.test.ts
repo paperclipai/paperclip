@@ -15,6 +15,10 @@ import { actorMiddleware, cloudActorHeaderSourceFromHeaders, resolveCloudTenantA
 import { idleAdmissionMiddleware, trackIdleRequestHandlers } from "./idle-admission.js";
 import { idleWorkSnapshot, startTaskDrain, stopTaskDrain } from "../services/task-admission.js";
 import { readIdleSleepSafety } from "../services/idle-sleep-safety.js";
+import * as skills from "../services/company-skills.js";
+
+beforeEach(() => { vi.spyOn(skills, "initializeCompanySkills").mockResolvedValue(undefined); });
+afterEach(() => { vi.restoreAllMocks(); });
 
 // Minimal fake Drizzle Db: records every table passed to .insert() / .delete() and
 // supports the chained call shapes used by resolveCloudTenantActor (values /
@@ -215,7 +219,8 @@ describe("resolveCloudTenantActor (shared-pool hardening)", () => {
 
   it("still upserts the user, company, and membership", async () => {
     const { db, insertedTables } = createFakeDb();
-    await resolveCloudTenantActor(db, fakeReq(VALID_HEADERS));
+    const actor = await resolveCloudTenantActor(db, fakeReq(VALID_HEADERS));
+    expect(skills.initializeCompanySkills).toHaveBeenCalledWith(db, actor!.companyIds![0]);
     expect(insertedTables).toContain(authUsers);
     expect(insertedTables).toContain(companies);
     expect(insertedTables).toContain(companyMemberships);
@@ -297,7 +302,7 @@ describe("resolveCloudTenantActor (shared-pool hardening)", () => {
     expect(insertedTables.filter(table => table === companyMemberships)).toHaveLength(1);
     expect(deletedTables.filter(table => table === instanceUserRoles)).toHaveLength(20);
     expect(selectWheres.filter(entry => entry.table === instanceSettings)).toHaveLength(1);
-    expect(selectWheres.filter(entry => entry.table === companyMemberships && !entry.locked)).toHaveLength(1);
+    expect(selectWheres.filter(entry => entry.table === companyMemberships && !entry.locked)).toHaveLength(2);
     expect(selectWheres.filter(entry => entry.table === companyMemberships && entry.locked)).toHaveLength(1);
     expect(actors.every(actor => actor?.memberships?.[0]?.membershipRole === "owner")).toBe(true);
   });
@@ -598,16 +603,11 @@ describe("resolveCloudTenantActor (shared-pool hardening)", () => {
       const { db, selectWheres } = createFakeDb();
       await resolveCloudTenantActor(db, fakeReq(VALID_HEADERS));
       const membershipSelects = selectWheres.filter((entry) => entry.table === companyMemberships);
-      expect(membershipSelects).toHaveLength(2);
-      // One read locks the primary membership before its upsert; the other,
-      // which runs concurrently, loads the user's active memberships for
-      // request authorization. Rows for other users and rows in any
-      // non-active status are excluded by the query itself: the filter binds
-      // exactly this user id and the "active" status — the same condition
-      // the session path applies.
+      expect(membershipSelects).toHaveLength(3);
+      expect(membershipSelects.filter((entry) => entry.locked)).toHaveLength(1);
       const authorizationReads = membershipSelects.filter((entry) => !entry.locked);
-      expect(authorizationReads).toHaveLength(1);
-      expect(authorizationReads[0]!.condition).toEqual(
+      expect(authorizationReads).toHaveLength(2);
+      expect(authorizationReads.map((entry) => entry.condition)).toContainEqual(
         and(
           eq(companyMemberships.principalType, "user"),
           eq(companyMemberships.principalId, "user-123"),

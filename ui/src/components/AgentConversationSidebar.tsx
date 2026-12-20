@@ -1,3 +1,5 @@
+import { ToolbarSearch } from "@/components/ToolbarSearch";
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronsUpDown, MoreVertical, PanelLeftOpen, Plus, Search, Settings2, Users, X } from "lucide-react";
 import { SortablePinnedList, SortablePinnedRow } from "./PinnedNavigationList";
@@ -5,6 +7,7 @@ import { Badge } from "./ui/badge";
 import type { Agent } from "@paperclipai/shared";
 import { AgentChatPicker } from "@/components/AgentChatPicker";
 import { AgentAvatar } from "@/components/AgentAvatar";
+import { AgentCharacter } from "@/components/AgentCharacter";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -97,7 +100,7 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
         {otherUnreadCount > 0 ? (
           <Badge
             variant="ghost"
-            className="bg-primary px-1.5 py-0 text-(length:--text-nano) leading-tight font-mono tabular-nums text-primary-foreground"
+            className={uiStyle("bg-primary px-1.5 py-0 text-(length:--text-nano) leading-tight font-mono tabular-nums text-primary-foreground", "count-unread")}
           >
             {otherUnreadCount > 99 ? "99+" : otherUnreadCount}
           </Badge>
@@ -151,13 +154,17 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
   return <aside aria-labelledby={headingId} className="flex h-full min-h-0 flex-col border-r border-border bg-background">
     <h2 id={headingId} className="sr-only">Chat contacts</h2>
     <div className="flex shrink-0 items-center gap-2 px-3 pb-3 pt-5">
-      <div className="relative min-w-0 flex-1">
-        <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-        <Input ref={searchRef} aria-label="Search chats" placeholder="Search chats" value={search} onChange={event => setSearch(event.target.value)}
-          onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setSearch(""); } }}
-          className="h-9 pl-8 pr-8 text-xs md:text-xs" />
-        {search && <Button variant="ghost" size="icon-xs" aria-label="Clear search" className="absolute right-1 top-1/2 -translate-y-1/2" onClick={focusSearch}><X className="size-3" /></Button>}
-      </div>
+      {uiRefresh ? (
+        <ToolbarSearch inputRef={searchRef} query={search} onQueryChange={setSearch} label="Search chats" placeholder="Search chats" />
+      ) : (
+        <div className="relative min-w-0 flex-1">
+          <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input ref={searchRef} aria-label="Search chats" placeholder="Search chats" value={search} onChange={event => setSearch(event.target.value)}
+            onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setSearch(""); } }}
+            className="h-9 pl-8 pr-8 text-xs md:text-xs" />
+          {search && <Button variant="ghost" size="icon-xs" aria-label="Clear search" className="absolute right-1 top-1/2 -translate-y-1/2" onClick={focusSearch}><X className="size-3" /></Button>}
+        </div>
+      )}
     </div>
     <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-3 pb-3 scrollbar-auto-hide">
       <span role="status" className="sr-only">{loading ? "Loading agents" : `${visible.length} ${visible.length === 1 ? "agent" : "agents"}`}</span>
@@ -175,36 +182,39 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
       </div> : visible.length ? <nav aria-label="Agent conversations" className="flex flex-col gap-1">
         <SortablePinnedList keys={visiblePinnedIds} onReorder={onReorderPins}>
         {visible.map(agent => {
+          const selected = activeId === agent.id;
           const unreadCount = unreadMessageCounts?.get(agent.id) ?? 0;
           const canReorder = pinnedIds.has(agent.id) && !!onReorderPins;
           const menuOpen = openMenuAgentId === agent.id;
           const routeRef = encodeURIComponent(agent.status === "terminated" ? agent.id : agentRouteRef(agent));
           const configureHref = agentDetailHref(routeRef, "runtime");
           return <SortablePinnedRow key={agent.id} id={agent.id} label={agent.name} disabled={!canReorder} className={contactRowClassName}
-            data-selected={activeId === agent.id || undefined}
+            data-selected={selected || undefined}
             data-menu-open={menuOpen || undefined}
             handleClassName="static right-auto top-auto translate-y-0 size-8 pointer-coarse:size-7 opacity-100 focus-visible:outline-none" handleIconClassName="size-4">
             {handle => <>
               <div className={cn(
                 "agent-contact-row relative flex min-w-0 items-center gap-3 pointer-coarse:gap-2 rounded-md px-2.5 py-3 text-left transition-colors",
-                activeId === agent.id
-                  ? "bg-accent text-accent-foreground"
+                selected
+                  ? uiStyle("bg-accent text-accent-foreground", "bg-accent/60 text-foreground")
                   : "group-hover/agent-pin:bg-accent/60 group-focus-within/agent-pin:bg-accent/60 group-data-[menu-open=true]/agent-pin:bg-accent/60",
               )}>
                 <Link to={`/chats/${routeRef}`}
                   aria-label={`Open chat with ${agent.name}`}
-                  aria-current={activeId === agent.id ? "page" : undefined}
+                  aria-current={selected ? "page" : undefined}
                   title={`${agent.name}${agent.title ? ` · ${agent.title}` : ""}`}
                   onClick={event => { if (onSelect) { event.preventDefault(); onSelect(agent); } }}
                   className="shrink-0 after:absolute after:inset-0 after:rounded-md focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring">
-                  <AgentAvatar agent={agent} size={40} />
+                  {uiRefresh && selected && !agent.appearance?.customAvatarAssetId
+                    ? <AgentCharacter agent={agent} size={40} trackingScope="page" followCursor className="pointer-events-none align-middle [&_canvas]:scale-120" />
+                    : <AgentAvatar agent={agent} size={40} />}
                 </Link>
                 <span className="agent-pin-text pointer-events-none relative flex min-w-0 flex-1 flex-col gap-0.5">
                   <span className="truncate text-sm font-medium">{agent.name}</span>
                   <span className="truncate text-xs text-muted-foreground">{agent.status === "terminated" ? "Terminated" : agent.title ?? agent.role}</span>
                 </span>
-                {unreadCount > 0 ? <Badge variant="ghost" aria-label={`${unreadCount} unread ${unreadCount === 1 ? "message" : "messages"} from ${agent.name}`} className="shrink-0 bg-primary font-mono tabular-nums text-primary-foreground transition-opacity group-hover/agent-pin:opacity-0 group-focus-within/agent-pin:opacity-0 group-data-[menu-open=true]/agent-pin:opacity-0 pointer-coarse:pointer-events-none pointer-coarse:absolute pointer-coarse:left-9 pointer-coarse:top-1.5 pointer-coarse:z-10 pointer-coarse:h-4 pointer-coarse:min-w-4 pointer-coarse:px-1 pointer-coarse:py-0 pointer-coarse:text-(length:--text-nano) pointer-coarse:leading-none pointer-coarse:ring-2 pointer-coarse:ring-background pointer-coarse:opacity-100">{unreadCount}</Badge>
-                  : unreadIds.has(agent.id) && <span role="img" aria-label={`Unread messages from ${agent.name}`} className="size-2 shrink-0 rounded-full bg-primary transition-opacity group-hover/agent-pin:opacity-0 group-focus-within/agent-pin:opacity-0 group-data-[menu-open=true]/agent-pin:opacity-0 pointer-coarse:pointer-events-none pointer-coarse:absolute pointer-coarse:left-11 pointer-coarse:top-2.5 pointer-coarse:z-10 pointer-coarse:ring-2 pointer-coarse:ring-background pointer-coarse:opacity-100" />}
+                {unreadCount > 0 ? <Badge variant="ghost" aria-label={`${unreadCount} unread ${unreadCount === 1 ? "message" : "messages"} from ${agent.name}`} className={`shrink-0 ${uiStyle("bg-primary font-mono tabular-nums text-primary-foreground", "count-unread")} transition-opacity group-hover/agent-pin:opacity-0 group-focus-within/agent-pin:opacity-0 group-data-[menu-open=true]/agent-pin:opacity-0 pointer-coarse:pointer-events-none pointer-coarse:absolute pointer-coarse:left-9 pointer-coarse:top-1.5 pointer-coarse:z-10 pointer-coarse:h-4 pointer-coarse:min-w-4 pointer-coarse:px-1 pointer-coarse:py-0 pointer-coarse:text-(length:--text-nano) pointer-coarse:leading-none pointer-coarse:ring-2 pointer-coarse:ring-background pointer-coarse:opacity-100`}>{unreadCount}</Badge>
+                  : unreadIds.has(agent.id) && <span role="img" aria-label={`Unread messages from ${agent.name}`} className={`size-2 shrink-0 rounded-full ${uiStyle("bg-primary", "bg-interactive")} transition-opacity group-hover/agent-pin:opacity-0 group-focus-within/agent-pin:opacity-0 group-data-[menu-open=true]/agent-pin:opacity-0 pointer-coarse:pointer-events-none pointer-coarse:absolute pointer-coarse:left-11 pointer-coarse:top-2.5 pointer-coarse:z-10 pointer-coarse:ring-2 pointer-coarse:ring-background pointer-coarse:opacity-100`} />}
               </div>
               <div className="agent-contact-actions pointer-events-none absolute inset-y-1 right-2 pointer-coarse:right-1 flex items-center rounded-md opacity-0 transition-opacity group-hover/agent-pin:pointer-events-auto group-hover/agent-pin:opacity-100 group-focus-within/agent-pin:pointer-events-auto group-focus-within/agent-pin:opacity-100 group-data-[menu-open=true]/agent-pin:pointer-events-auto group-data-[menu-open=true]/agent-pin:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100">
                 <DropdownMenu

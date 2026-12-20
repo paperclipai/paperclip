@@ -56,7 +56,7 @@
     "@ai-sdk/google": "4.0.93",
     "@ai-sdk/openai": "4.0.86",
     "@ai-sdk/xai": "5.0.20",
-    "@aws-sdk/client-s3": "^3.1141.0",
+    "@aws-sdk/client-s3": "^3.1187.0",
     "@aws-sdk/client-signin": "^3.1171.0",
     "@aws-sdk/client-sts": "^3.1171.0",
     "@chat-adapter/discord": "4.39.0",
@@ -155,7 +155,7 @@
     "@types/ws": "^8.18.2",
     "cross-env": "^10.1.0",
     "protobufjs": "7.6.6",
-    "supertest": "^7.0.0",
+    "supertest": "^7.3.2",
     "typescript": "^7.0.2",
     "vite": "^8.2.4",
     "vitest": "^5.0.3"

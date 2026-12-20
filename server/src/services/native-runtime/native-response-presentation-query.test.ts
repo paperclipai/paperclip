@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { sql, eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
   authUsers,
@@ -23,6 +23,7 @@ import {
   nativeResponsePresentationPendingQuery,
   readNativeResponsePresentationCandidates,
 } from "./native-response-presentation-query.js";
+import { nativeResponsePresentationWork } from "./native-response-presentation-work.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 
@@ -498,6 +499,7 @@ describe.skipIf(!support.supported)("native response presentation query optimiza
     expect(companyPlan).not.toMatch(/Seq Scan on heartbeat_runs\s+\(/);
 
     const pendingSql = nativeResponsePresentationPendingQuery().toSQL();
+    expect(pendingSql.sql).not.toContain("chat_actions");
     const pendingPlan = await explainPlan(`SELECT EXISTS (${pendingSql.sql}) AS blocked`, pendingSql.params);
     expect(pendingPlan).toContain("heartbeat_runs_native_succeeded_unpresented_idx");
     expect(pendingPlan).not.toMatch(/Seq Scan on heartbeat_runs\s+\(/);
@@ -642,5 +644,33 @@ describe.skipIf(!support.supported)("native response presentation query optimiza
 
     expect(pageSizes).toEqual([100, 15]);
     expect(collected).toEqual(expectedIds);
+
+    await readNativeResponsePresentationCandidates(db, { companyId, runId: expectedIds[0] });
+    await readNativeResponsePresentationCandidates(db, { companyId, issueId, runId: expectedIds[0] }, undefined, { skipPrecheck: true });
+    const futureDueAt = new Date(Date.now() + 60_000);
+    await db.update(nativeRunFinalizations).set({ nextAttemptAt: futureDueAt }).where(eq(nativeRunFinalizations.runId, expectedIds[0]));
+    const work = nativeResponsePresentationWork(db);
+    const futureEntry = { id: expectedIds[0], companyId, issueId, agentId, dueAt: Date.now() };
+    await work.check(futureEntry);
+    const selectSpy = vi.spyOn(db, "select");
+    try {
+      const firstPage = await readNativeResponsePresentationCandidates(db, { companyId });
+      const secondPage = await readNativeResponsePresentationCandidates(db, { companyId }, firstPage[firstPage.length - 1]!.id);
+      const exactRun = await readNativeResponsePresentationCandidates(db, { companyId, runId: expectedIds[0] });
+      const exactSkipPrecheck = await readNativeResponsePresentationCandidates(
+        db,
+        { companyId, issueId, runId: expectedIds[0] },
+        undefined,
+        { skipPrecheck: true },
+      );
+      const checked = await work.check(futureEntry);
+      expect(firstPage.length + secondPage.length).toBe(expectedIds.length);
+      expect(exactRun.map((row) => row.id)).toEqual([expectedIds[0]]);
+      expect(exactSkipPrecheck.map((row) => row.id)).toEqual([expectedIds[0]]);
+      expect(checked?.dueAt).toBe(futureDueAt.getTime());
+      expect(selectSpy).not.toHaveBeenCalled();
+    } finally {
+      selectSpy.mockRestore();
+    }
   }, 60_000);
 });

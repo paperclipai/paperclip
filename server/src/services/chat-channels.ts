@@ -1,4 +1,5 @@
 import { registerPhotonRemovalOwner, createPhotonRemovalDelegate } from "./chat-channels/imessage-photon/company-retirement.js";
+import { preparedStatement, preparedStatements, supportsPreparedStatements } from "./prepared-statements.js";
 import { createPhotonConnectorAccess, createPhotonExternalRuntimeOwner, stagePhotonExternalConfiguration } from "./chat-channels/imessage-photon/external-runtime.js";
 import { retrySlackFormAcknowledgement } from "./chat-channels/slack/form-retry.js";
 import { emitChatChannelMessageAfterCommit } from "./chat-channels/telemetry.js";
@@ -61,7 +62,8 @@ import { sameTeamsThreadIdentity, durableExternalThreadIdentity, canonicalProvid
 import { createChatInboundAuthority } from "./chat-channels/inbound/authorization.js";
 import { createTeamsRoutes } from "./chat-channels/microsoft-teams/routes.js";
 import type { LiveInboundMessage } from "./chat-channels/runtime-types.js";
-import { DELIVERY_PROCESSING_STALE_MS, normalizedDeliveryThreadId, normalizedLifecycleEffect, deliveryReady, pendingInboundWakeupCondition, lifecycleRuntimeFence, normalizedLifecycleWithRuntimeFence } from "./chat-channels/inbound/delivery-ledger.js";
+import { DELIVERY_PROCESSING_STALE_MS, normalizedDeliveryThreadId, normalizedLifecycleEffect, deliveryReady, pendingInboundWakeupCondition, openGlobalDeliveryIds, lifecycleRuntimeFence, normalizedLifecycleWithRuntimeFence } from "./chat-channels/inbound/delivery-ledger.js";
+import { chatConversationColumnsWithoutGuidance } from "./chat-channels/conversation-columns.js";
 import { createChatMessageLifecycle } from "./chat-channels/inbound/lifecycle.js";
 import { createChatConversationDeliveryQueue } from "./chat-channels/inbound/conversation-queue.js";
 
@@ -243,7 +245,7 @@ import { projectSafeChatPublication } from "./chat-publication-projection.js";
 import {
   githubAttachmentLimitOmissions,
 } from "./chat-github-attachments.js";
-import { getExternalChannelBindingSummary } from "./chat-channel-binding.js";
+import { getExternalChannelBindingSummary, getExternalChannelBindingWithEndpointAuth } from "./chat-channel-binding.js";
 
 
 
@@ -537,6 +539,61 @@ export function matchesExpectedRuntimeContext(
   return true;
 }
 
+export const runtimeCallbackEndpointLockStatements = preparedStatements<
+  "no key update" | "share",
+  any,
+  DbTransaction
+>((tx, lockMode) =>
+  tx
+    .select()
+    .from(chatEndpoints)
+    .where(eq(chatEndpoints.id, sql.placeholder("endpointId")))
+    .for(lockMode)
+    .prepare(`chat_runtime_callback_endpoint_${lockMode === "share" ? "share" : "no_key_update"}`),
+);
+
+export const runtimeCallbackConnectionStatement = preparedStatement<any, DbTransaction>((tx) =>
+  tx
+    .select({ refs: toolConnections.credentialSecretRefs, healthStatus: toolConnections.healthStatus })
+    .from(toolConnections)
+    .where(
+      and(
+        eq(toolConnections.companyId, sql.placeholder("companyId")),
+        eq(toolConnections.id, sql.placeholder("connectionId")),
+      ),
+    )
+    .prepare("chat_runtime_callback_connection"),
+);
+
+const endpointRecordStatement = preparedStatement((db) =>
+  db
+    .select({
+      endpoint: chatEndpoints,
+      assignedAgentName: agents.name,
+      connectionName: toolConnections.name,
+      connectionHealthStatus: toolConnections.healthStatus,
+      applicationId: toolConnections.applicationId,
+      credentialSecretRefs: toolConnections.credentialSecretRefs,
+    })
+    .from(chatEndpoints)
+    .innerJoin(
+      agents,
+      and(
+        eq(agents.id, chatEndpoints.assignedAgentId),
+        eq(agents.companyId, chatEndpoints.companyId),
+      ),
+    )
+    .innerJoin(
+      toolConnections,
+      and(
+        eq(toolConnections.id, chatEndpoints.connectionId),
+        eq(toolConnections.companyId, chatEndpoints.companyId),
+      ),
+    )
+    .where(eq(chatEndpoints.id, sql.placeholder("endpointId")))
+    .prepare("chat_endpoint_record_by_id"),
+);
+
 export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const runtime = options.runtime ?? createChatRuntime();
   const githubManualMessages = new WeakMap<object, { policy: GitHubReviewPolicy; revision: number; event: "mention" | "comment" }>();
@@ -729,31 +786,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   }
 
   async function endpointRecord(endpointId: string) {
-    return db
-      .select({
-        endpoint: chatEndpoints,
-        assignedAgentName: agents.name,
-        connectionName: toolConnections.name,
-        connectionHealthStatus: toolConnections.healthStatus,
-        applicationId: toolConnections.applicationId,
-        credentialSecretRefs: toolConnections.credentialSecretRefs,
-      })
-      .from(chatEndpoints)
-      .innerJoin(
-        agents,
-        and(
-          eq(agents.id, chatEndpoints.assignedAgentId),
-          eq(agents.companyId, chatEndpoints.companyId),
-        ),
-      )
-      .innerJoin(
-        toolConnections,
-        and(
-          eq(toolConnections.id, chatEndpoints.connectionId),
-          eq(toolConnections.companyId, chatEndpoints.companyId),
-        ),
-      )
-      .where(eq(chatEndpoints.id, endpointId))
+    return endpointRecordStatement(db)
+      .execute({ endpointId })
       .then((rows) => rows[0] ?? null);
   }
 
@@ -828,33 +862,49 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     endpointId: string,
     context: LifecycleRuntimeFence,
     allowedStatuses: EndpointRow["status"][],
+    lockOptions?: { lockMode?: "share" | "no key update"; lockedEndpoint?: EndpointRow },
   ): Promise<EndpointRow | null> {
-    const endpoint = await tx
-      .select()
-      .from(chatEndpoints)
-      .where(eq(chatEndpoints.id, endpointId))
-      // Serialize endpoint mutations without taking the stronger row lock
-      // that conflicts with the Chat SDK state table's endpoint foreign-key
-      // check. FOR UPDATE can self-deadlock an SDK-state write performed by a
-      // provider callback on another pooled connection.
-      .for("no key update")
-      .then((rows) => rows[0] ?? null);
+    const usePrepared = supportsPreparedStatements(tx);
+    const lockMode = lockOptions?.lockMode ?? "no key update";
+    const endpoint =
+      lockOptions?.lockedEndpoint && lockOptions.lockedEndpoint.id === endpointId
+        ? lockOptions.lockedEndpoint
+        : usePrepared
+          ? await runtimeCallbackEndpointLockStatements(tx, lockMode)
+              .execute({ endpointId })
+              .then((rows: EndpointRow[]) => rows[0] ?? null)
+          : await tx
+              .select()
+              .from(chatEndpoints)
+              .where(eq(chatEndpoints.id, endpointId))
+              // Serialize endpoint mutations without taking the stronger row lock
+              // that conflicts with the Chat SDK state table's endpoint foreign-key
+              // check. FOR UPDATE can self-deadlock an SDK-state write performed by a
+              // provider callback on another pooled connection. Read-only callback
+              // fences can pass lockMode: "share" so concurrent webhooks/wakeups on
+              // the same endpoint do not serialize behind each other.
+              .for(lockMode)
+              .then((rows) => rows[0] ?? null);
     if (
       !endpoint ||
       !allowedStatuses.includes(endpoint.status) ||
       runtimeGeneration(endpoint.setup) !== context.generation
     )
       return null;
-    const connection = await tx
-      .select({ refs: toolConnections.credentialSecretRefs, healthStatus: toolConnections.healthStatus })
-      .from(toolConnections)
-      .where(
-        and(
-          eq(toolConnections.companyId, endpoint.companyId),
-          eq(toolConnections.id, endpoint.connectionId),
-        ),
-      )
-      .then((rows) => rows[0]);
+    const connection = usePrepared
+      ? await runtimeCallbackConnectionStatement(tx)
+          .execute({ companyId: endpoint.companyId, connectionId: endpoint.connectionId })
+          .then((rows: Array<{ refs: typeof toolConnections.$inferSelect["credentialSecretRefs"]; healthStatus: typeof toolConnections.$inferSelect["healthStatus"] }>) => rows[0])
+      : await tx
+          .select({ refs: toolConnections.credentialSecretRefs, healthStatus: toolConnections.healthStatus })
+          .from(toolConnections)
+          .where(
+            and(
+              eq(toolConnections.companyId, endpoint.companyId),
+              eq(toolConnections.id, endpoint.connectionId),
+            ),
+          )
+          .then((rows) => rows[0]);
     if (
       (isLeasedChatEndpoint(endpoint) && endpoint.status === "attention" && connection?.healthStatus === "failed") ||
       credentialFingerprint(connection?.refs ?? []) !== context.credentialFingerprint
@@ -1811,7 +1861,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         }
         const rebound = await db
           .select({
-            conversation: chatConversations,
+            conversation: chatConversationColumnsWithoutGuidance,
             issueId: chatConversations.issueId,
             resourceId: chatConversations.resourceId,
             assigneeAgentId: issues.assigneeAgentId,
@@ -2436,7 +2486,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             })
             .onConflictDoNothing();
           conversation = await taskTx
-            .select()
+            .select(chatConversationColumnsWithoutGuidance)
             .from(chatConversations)
             .where(
               and(
@@ -2608,15 +2658,25 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           })
           .where(eq(chatConversations.id, conversation!.id));
         await notifyChatConnectionHealth(taskTx, taskEndpoint);
+        const [currentConnection] = await taskTx
+          .select({
+            status: toolConnections.status,
+            enabled: toolConnections.enabled,
+            healthStatus: toolConnections.healthStatus,
+          })
+          .from(toolConnections)
+          .where(eq(toolConnections.id, taskEndpoint.connectionId))
+          .limit(1);
+        const connectionHealthNow = new Date();
         await taskTx
           .update(toolConnections)
           .set({
-            status: "active",
-            enabled: true,
-            healthStatus: "healthy",
+            ...(!currentConnection || currentConnection.status !== "active" ? { status: "active" } : {}),
+            ...(!currentConnection || currentConnection.enabled !== true ? { enabled: true } : {}),
+            ...(!currentConnection || currentConnection.healthStatus !== "healthy" ? { healthStatus: "healthy" } : {}),
             healthMessage: "Connected",
-            lastHealthAt: new Date(),
-            updatedAt: new Date(),
+            lastHealthAt: connectionHealthNow,
+            updatedAt: connectionHealthNow,
           })
           .where(eq(toolConnections.id, taskEndpoint.connectionId));
         if (endpoint.provider === "github") {
@@ -3422,8 +3482,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         .from(chatDeliveries)
         .where(
           and(
+            onlyDeliveryId ? eq(chatDeliveries.id, onlyDeliveryId) : inArray(chatDeliveries.id, openGlobalDeliveryIds()),
             sql`not exists (select 1 from chat_endpoints e where e.id = ${chatDeliveries.endpointId} and e.provider = 'agentmail')`,
-            onlyDeliveryId ? eq(chatDeliveries.id, onlyDeliveryId) : undefined,
             notInArray(chatDeliveries.eventKind, [
               "reaction_added",
               "reaction_removed",
@@ -3695,17 +3755,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     return deadlines.length ? Math.min(...deadlines) : null;
   }
 
-  async function getIssueBinding(
-    issueId: string,
-  ): Promise<ExternalChannelBindingSummary | null> {
-    const companyId = await db
-      .select({ companyId: issues.companyId })
-      .from(issues)
-      .where(eq(issues.id, issueId))
-      .then((rows) => rows[0]?.companyId ?? null);
-    return companyId
-      ? getExternalChannelBindingSummary(db, companyId, issueId)
-      : null;
+  async function getIssueBinding(issueId: string): Promise<ExternalChannelBindingSummary | null> {
+    const companyId = await db.select({ companyId: issues.companyId }).from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]?.companyId ?? null);
+    return companyId ? getExternalChannelBindingSummary(db, companyId, issueId) : null;
   }
 
   const slackCloudEnrollment = createSlackCloudEnrollment(db, { resolveCredentials, runtimeGeneration,
@@ -3963,6 +4015,7 @@ return {
     processPendingSlackSessionStops,
     processPendingSlackSessionSyncs,
     getIssueBinding,
+    getIssueBindingWithEndpointAuth: (companyId: string, issueId: string) => getExternalChannelBindingWithEndpointAuth(db, companyId, issueId),
     shutdown: async () => {
       shuttingDown = true;
       unregisterPhotonRemoval();

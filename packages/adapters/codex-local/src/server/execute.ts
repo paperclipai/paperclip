@@ -1,3 +1,4 @@
+import { readInstructionsFile } from "@paperclipai/adapter-utils/folder-files";
 import { asStringArray } from "@paperclipai/adapter-utils/server-utils";
 import { applyObservabilityEnvironment } from "@paperclipai/adapter-utils/agent-observability";
 import { prepareCodexObservabilityProfile, selectedCodexProfile, replaceCodexProfileArgs, disableCodexObservabilityArgs } from "@paperclipai/adapter-utils/codex-observability-profile";
@@ -30,6 +31,7 @@ import {
   adapterExecutionTargetSessionMatches,
   adapterExecutionTargetUsesPaperclipBridge,
   describeAdapterExecutionTarget,
+  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetRuntimeCommandInstalled,
   prepareAdapterExecutionTargetRuntime,
@@ -208,7 +210,7 @@ function resolveCodexBillingType(env: Record<string, string>): "api" | "subscrip
 
 function resolveCodexBiller(env: Record<string, string>, billingType: "api" | "subscription"): string {
   const openAiCompatibleBiller = inferOpenAiCompatibleBiller(env, "openai");
-  if (openAiCompatibleBiller === "openrouter") return "openrouter";
+  if (openAiCompatibleBiller === "openrouter" || openAiCompatibleBiller === "boundless") return openAiCompatibleBiller;
   return billingType === "subscription" ? "chatgpt" : openAiCompatibleBiller ?? "openai";
 }
 
@@ -1168,24 +1170,25 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           (entry): entry is [string, string] => typeof entry[1] === "string",
         ),
       );
+      const setupEnv = await adapterExecutionTargetSetupEnv(executionTarget, env, runtimeEnv);
       await ensureAdapterExecutionTargetRuntimeCommandInstalled({
         runId,
         target: executionTarget,
         installCommand: ctx.runtimeCommandSpec?.installCommand,
         detectCommand: ctx.runtimeCommandSpec?.detectCommand,
         cwd,
-        env: runtimeEnv,
+        env: setupEnv,
         timeoutSec,
         graceSec,
         onLog,
       });
-      await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, runtimeEnv);
+      await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, setupEnv);
       const resolvedCommand = await resolveAdapterExecutionTargetCommandForLogs(command, executionTarget, cwd, runtimeEnv);
       if (observabilityProfile) {
         let qualified = false;
         try {
           const version = await runAdapterExecutionTargetProcess(`${runId}-observability-version`, executionTarget, command, ["--version"], {
-            cwd, env: runtimeEnv, timeoutSec: 5, graceSec: 1, onLog: async () => {},
+            cwd, env: setupEnv, timeoutSec: 5, graceSec: 1, onLog: async () => {},
           });
           qualified = version.exitCode === 0 && /^codex-cli 0\.177\.4\s*$/.test(version.stdout.trim());
         } catch { /* Export qualification must not block baseline work. */ }
@@ -1242,7 +1245,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       let instructionsPrefix = "";
       if (instructionsFilePath) {
         try {
-          const instructionsContents = await fs.readFile(instructionsFilePath, "utf8");
+          const instructionsContents = await readInstructionsFile(ctx, instructionsFilePath);
           instructionsPrefix =
             `${instructionsContents}\n\n` +
             `The above agent instructions were loaded from ${instructionsFilePath}. ` +

@@ -88,8 +88,8 @@ export function TailscaleConnector() {
         : <Button variant="outline" disabled={connect.isPending} onClick={() => start(connection.id)}>Reconnect <span className={ANALYTICS_MASK_CLASS}>{connection.name}</span></Button>}
     </div>)}</div>
     <footer className="flex items-center justify-between gap-3 border-t border-border pt-4">
-      <Button variant="ghost" asChild><Link to="/apps">Back to connectors</Link></Button>
-      <Button disabled={connect.isPending || connections.isError || connections.data?.some(connection => connection.status === "authorizing")} onClick={() => start()}>{connect.isPending ? "Connecting…" : "Connect Tailscale Network"}</Button>
+      <Button className="h-auto min-h-10 min-w-0 shrink whitespace-normal text-center" variant="ghost" asChild><Link to="/apps">Back to connectors</Link></Button>
+      <Button className="h-auto min-h-10 min-w-0 shrink whitespace-normal text-center" disabled={connect.isPending || connections.isError || connections.data?.some(connection => connection.status === "authorizing")} onClick={() => start()}>{connect.isPending ? "Connecting…" : "Connect Tailscale Network"}</Button>
     </footer>
   </div>;
 }

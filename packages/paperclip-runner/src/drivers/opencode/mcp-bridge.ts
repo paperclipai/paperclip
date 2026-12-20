@@ -34,6 +34,8 @@ export interface OpenCodeMcpCall {
 
 export interface OpenCodeMcpBridgeOptions {
   tools?: readonly Readonly<Record<string, unknown>>[];
+  /** False when `tools` is the complete catalog and a missing completion tool must not be added. Defaults to true. */
+  addCompletionTools?: boolean;
   /** Runner-owned operations callable only by a trusted harness extension and never advertised to the model. */
   privateTools?: readonly Readonly<Record<string, unknown>>[];
   handler: (call: OpenCodeMcpCall) => Promise<unknown>;
@@ -92,7 +94,7 @@ export async function startOpenCodeMcpBridge(
   options: OpenCodeMcpBridgeOptions,
 ): Promise<OpenCodeMcpBridge> {
   const secret = options.secret ?? randomBytes(32).toString("base64url");
-  const tools = normalizeTools(options.tools ?? []);
+  const tools = normalizeTools(options.tools ?? [], options.addCompletionTools ?? true);
   const privateTools = normalizeTools(options.privateTools ?? [], false);
   const admittedTools = [...tools, ...privateTools.filter((candidate) => !tools.some((tool) => tool.name === candidate.name))];
   const validators = compileValidators(admittedTools);
@@ -263,7 +265,7 @@ function normalizeTools(
 
 function compileValidators(tools: readonly OpenCodeMcpToolDefinition[]): Map<string, ValidateFunction> {
   return new Map(tools.map((tool) => {
-    const admission = admitToolInputSchema(tool.inputSchema);
+    const admission = admitToolInputSchema(tool.inputSchema, { lazyCompile: true });
     if (!admission.ok) throw new Error(`OpenCode tool ${tool.name} has an invalid input schema`);
     return [tool.name, admission.validate];
   }));
