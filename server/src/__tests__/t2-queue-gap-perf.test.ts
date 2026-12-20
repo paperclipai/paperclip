@@ -641,6 +641,7 @@ describe.skipIf(!support.supported)("Round 17 T2 queue gap optimizations", () =>
 
   it("claims ordinary automation runs in a single transaction without nested savepoint or post-commit setWakeupStatus", async () => {
     const companyId = randomUUID();
+    createdCompanyIds.push(companyId);
     const agentId = randomUUID();
     const issueId = randomUUID();
     const userId = `user-${randomUUID()}`;

@@ -22569,23 +22569,13 @@ export function issueRoutes(
         // the in-hand snapshot rather than aborting this best-effort wake block.
         const inHandAssigneeId = currentIssue.assigneeAgentId;
         const [refetchedWakeIssue, prefetchedWakeHeldByWorkspace] = await Promise.all([
-          db
-            .select({
-              assigneeAgentId: issueRows.assigneeAgentId,
-              status: issueRows.status,
-              projectId: issueRows.projectId,
-            })
-            .from(issueRows)
-            .where(and(eq(issueRows.id, currentIssue.id), eq(issueRows.companyId, currentIssue.companyId)))
-            .limit(1)
-            .then((rows) => rows[0] ?? null)
-            .catch((err) => {
-              logger.warn(
-                { err, issueId: currentIssue.id },
-                "failed to re-fetch issue for comment wake decision; falling back to in-hand snapshot",
-              );
-              return null;
-            }),
+          svc.getById(currentIssue.id).catch((err) => {
+            logger.warn(
+              { err, issueId: currentIssue.id },
+              "failed to re-fetch issue for comment wake decision; falling back to in-hand snapshot",
+            );
+            return null;
+          }),
           inHandAssigneeId && !goalCommentSteered && !claudeCodeBlocksCommentWake
             ? inHandAssigneeId === inHandAssigneeIdForWake
               ? prefetchedWakeHeldByWorkspacePromise
