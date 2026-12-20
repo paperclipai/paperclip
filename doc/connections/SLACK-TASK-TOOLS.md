@@ -112,6 +112,20 @@ It respects task pause holds, unresolved blockers, and closed isolated workspace
 Restore cancelled tasks or reopen closed workspaces in the ordinary Paperclip task
 flow first. The outbox checks these guards again before dispatching queued work.
 
+### Binding a question thread to its task
+
+`slack_post_message` accepts an optional `continue_task` flag. Set it when a task asks
+a question in a channel and needs the answer in Slack. When the post succeeds, Paperclip
+links the thread of that post to the task. Replies in the thread continue the task. They
+do not start a new task. Paperclip makes the link when it stores the delivery receipt, or
+when `slack_delivery` settles an uncertain post.
+
+The tool result has a `thread` field. It is `bound`, or `not_bound` with a reason:
+`thread_owned_by_another_task`, `task_has_other_thread`, or `direct_message`. A task can
+own one Slack thread. A thread that another task owns keeps its owner. Direct messages are
+not bound. Replies in a bound thread follow the rules of other channel threads, so they do
+not need an @mention. Leave the flag off for status updates.
+
 ## Optional personal search authorization
 
 Connection managers may configure the Slack application's Client ID and Client

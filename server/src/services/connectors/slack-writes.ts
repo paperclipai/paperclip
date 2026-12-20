@@ -31,6 +31,7 @@ import {
   type SlackObject,
 } from "./slack-client.js";
 import { logActivity } from "../activity-log.js";
+import { bindSlackThread } from "./slack-thread-binding.js";
 
 const richText = (text: unknown) => [
   {
@@ -183,7 +184,12 @@ export async function executeSlackWrite(
     }
     if (args.file) await authorizeSlackDocument(db, authority, api, args, true);
     let result: SlackObject;
-    const { idempotencyKey: _key, thread_ts: _thread, ...parameters } = args;
+    const {
+      idempotencyKey: _key,
+      thread_ts: _thread,
+      continue_task: _continue,
+      ...parameters
+    } = args;
     if (name === "slack_open_dm") {
       if (!authority.endpoint.allowDirectMessages)
         throw forbidden("Direct messages are disabled");
@@ -446,12 +452,24 @@ export async function executeSlackWrite(
           }
         : {}),
     };
-    await db.transaction(async (tx) => {
+    const settled = await db.transaction(async (tx) => {
       await notifyChatPublicationWork(tx);
-      return tx
+      const stored =
+        name === "slack_post_message" && args.continue_task === true
+          ? {
+              ...receipt,
+              thread: await bindSlackThread(tx, authority, {
+                channel: receipt.channel,
+                ts: receipt.ts,
+                threadTs: args.thread_ts,
+              }),
+            }
+          : receipt;
+      await tx
         .update(chatActions)
-        .set({ status: "processed", result: receipt, updatedAt: new Date() })
+        .set({ status: "processed", result: stored, updatedAt: new Date() })
         .where(eq(chatActions.id, action.id));
+      return stored;
     });
     await logActivity(db, {
       companyId: binding.companyId,
@@ -462,9 +480,13 @@ export async function executeSlackWrite(
       action: "chat.slack_tool.executed",
       entityType: "chat_endpoint",
       entityId: authority.endpoint.id,
-      details: { actionId: action.id, tool: name },
+      details: {
+        actionId: action.id,
+        tool: name,
+        ...("thread" in settled ? { threadBinding: settled.thread.state } : {}),
+      },
     });
-    return { actionId: action.id, state: "delivered", ...receipt };
+    return { actionId: action.id, state: "delivered", ...settled };
   } catch (error) {
     const details = error instanceof HttpError ? object(error.details) : {};
     const definite =
