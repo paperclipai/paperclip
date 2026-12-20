@@ -153,7 +153,10 @@ export async function mirrorSlackBoardComment(
         eq(chatConversations.issueId, comment.issueId),
         eq(chatEndpoints.provider, "slack"),
         ...(!options.wakeAgent
-          ? [eq(chatEndpoints.publicationMode, "automatic")]
+          ? [
+              eq(chatEndpoints.publicationMode, "automatic"),
+              eq(issues.originKind, "chat_channel"),
+            ]
           : []),
         ...(options.endpointId
           ? [eq(chatEndpoints.id, options.endpointId)]

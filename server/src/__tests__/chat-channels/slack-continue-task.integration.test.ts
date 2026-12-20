@@ -12,6 +12,7 @@ import {
   issues,
 } from "@paperclipai/db";
 import { instanceSettingsService } from "../../services/instance-settings.js";
+import { issueService } from "../../services/issues.js";
 import { initializeRunIdentity } from "../../services/run-identity.js";
 import { type TestDb, describeEmbeddedPostgres, makeMessage, makeThread } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
@@ -119,6 +120,21 @@ describeEmbeddedPostgres("chat channels: slack continue_task", () => {
     expect(bodies).toContainEqual(expect.stringContaining("The Save button"));
     expect(bodies).toContainEqual(expect.stringContaining("and make it green"));
     expect(await readIssuesByCompanyId(fixture.companyId)).toHaveLength(1);
+  });
+
+  it("lets a teammate without a linked Slack account comment on a bound task and does not mirror the comment", async () => {
+    const { executeConnectorTool } = await import("../../services/connector-runtime.js");
+    const { endpoint, issue, binding } = await trackerTask();
+    await db.update(chatEndpoints).set({ publicationMode: "automatic" }).where(eq(chatEndpoints.id, endpoint.id));
+    stubSlack(args => Response.json({ ok: true, channel: args.channel, ts: "9500.1" }));
+    const ask = { channel: "CASK", text: "Which color?", continue_task: true, idempotencyKey: randomUUID() };
+    await executeConnectorTool(db, binding, "slack_post_message", ask);
+    expect(await conversationsFor(endpoint.id)).toHaveLength(1);
+
+    const comment = await issueService(db).addComment(issue.id, "Taking a look in Paperclip", { userId: "teammate-user" }, { authorType: "user", mirrorToSlack: true });
+    expect(comment.body).toBe("Taking a look in Paperclip");
+    const mirrored = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, endpoint.id), eq(chatActions.kind, "slack_board_message")));
+    expect(mirrored).toHaveLength(0);
   });
 
   it("leaves a thread owned by another task with its owner and does not bind direct messages", async () => {
