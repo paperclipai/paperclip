@@ -670,6 +670,7 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
   const slotTypesKey = useMemo(() => [...filters.slotTypes].sort().join("|"), [filters.slotTypes]);
 
   const slots = useMemo(() => {
+    if (!queryEnabled) return [];
     const allowedTypes = new Set(slotTypesKey.split("|").filter(Boolean) as PluginUiSlotType[]);
     const rows: ResolvedPluginSlot[] = [];
     for (const contribution of data ?? []) {
@@ -706,13 +707,14 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
       return a.displayName.localeCompare(b.displayName);
     });
     return rows;
-  }, [data, filters.chatEmbed, filters.entityType, filters.pluginRef, filters.taskSidePanel, slotTypesKey]);
+  }, [data, filters.chatEmbed, filters.entityType, filters.pluginRef, filters.taskSidePanel, queryEnabled, slotTypesKey]);
 
   // A replacement surface must not disappear while an unrelated plugin loads.
   const contributions = useMemo(() => {
+    if (!queryEnabled) return undefined;
     const pluginIds = new Set(slots.map(slot => slot.pluginId));
     return data?.filter(contribution => pluginIds.has(contribution.pluginId));
-  }, [data, slots]);
+  }, [data, queryEnabled, slots]);
   usePluginModuleLoader(contributions);
   const modulesLoaded = contributions ? aggregateLoadState(contributions) === "loaded" : true;
   // Plugin chrome never shows red for a transient failure, even one that
