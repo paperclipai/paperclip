@@ -67,13 +67,18 @@ import {
   routines,
 } from "@paperclipai/db";
 
-function isLateCompanyActivityForeignKey(error: unknown): boolean {
+const lateCompanyWriterForeignKeys = new Set([
+  "activity_log_company_id_companies_id_fk",
+  "company_skills_company_id_companies_id_fk",
+]);
+
+function isLateCompanyWriterForeignKey(error: unknown): boolean {
   const seen = new Set<unknown>();
   while (error && typeof error === "object" && !seen.has(error)) {
     seen.add(error);
     const failure = error as { code?: string; constraint_name?: string; constraint?: string; cause?: unknown };
     if (failure.code === "23503" &&
-      (failure.constraint_name ?? failure.constraint) === "activity_log_company_id_companies_id_fk") return true;
+      lateCompanyWriterForeignKeys.has(failure.constraint_name ?? failure.constraint ?? "")) return true;
     error = failure.cause;
   }
   return false;
@@ -206,7 +211,7 @@ export async function deleteCompany(db: Db, id: string, actorUserId?: string | n
         await agentLifecycleCompanyDeletion.deleteCompanyData(tx, id);
         await notifyToolConnectionHealth(tx, id);
         await lockCompanyAndSweepLateActivity(tx, id);
-        // An authorized activity writer can finish after the earlier audit
+        // An authorized company-scoped writer can finish after the earlier
         // cleanup: its FK KEY SHARE intentionally remains compatible with our
         // NO KEY UPDATE fence. Roll back only this final statement, not the
         // participants above (which may already have performed external cleanup).
@@ -218,11 +223,12 @@ export async function deleteCompany(db: Db, id: string, actorUserId?: string | n
         try {
           rows = await removeCompanyRow();
         } catch (error) {
-          if (!isLateCompanyActivityForeignKey(error)) throw error;
-          // The savepoint has rolled back. READ COMMITTED sees the activity
-          // that committed during deletion. Keep every FK and company boundary;
+          if (!isLateCompanyWriterForeignKey(error)) throw error;
+          // The savepoint has rolled back. READ COMMITTED sees the rows that
+          // committed during deletion. Keep every FK and company boundary;
           // if another writer wins again, propagate that second real failure.
           await tx.delete(activityLog).where(eq(activityLog.companyId, id));
+          await tx.delete(companySkills).where(eq(companySkills.companyId, id));
           rows = await removeCompanyRow();
         }
         return rows[0] ?? null;
