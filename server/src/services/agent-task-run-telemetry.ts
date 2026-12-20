@@ -3,6 +3,7 @@ import { agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import {
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
   CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
+  RESPONSIBLE_USER_DENIAL_CODES,
   agentHarnessName,
   requiresExecutionReconciliation,
 } from "@paperclipai/shared";
@@ -12,6 +13,9 @@ import {
   RESTART_CLASS_FAILURE_CODES,
   SETUP_FAILURE_CODES,
 } from "./continuation-cause.js";
+import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "./native-runtime/native-run-payload-too-large.js";
+import { NATIVE_SANDBOX_DISK_FULL } from "./native-runtime/native-sandbox-disk-full.js";
+import { WORKSPACE_GIT_SCAN_ERROR_CODES } from "./workspace-git-operation-scheduler.js";
 import { trackAgentTaskCompleted, trackAgentTaskRun } from "@paperclipai/shared/telemetry";
 import { parseObject } from "../adapters/utils.js";
 import { logger } from "../middleware/logger.js";
@@ -75,25 +79,20 @@ const PLATFORM_FAILURE_CODES = new Set<string>([
   ...SETUP_FAILURE_CODES,
   ...PERMANENT_FAILURE_CODES,
   ...DEDICATED_WAIT_RETRY_FAILURE_CODES,
+  ...Object.values(WORKSPACE_GIT_SCAN_ERROR_CODES),
+  NATIVE_SANDBOX_DISK_FULL,
+  NATIVE_RUN_PAYLOAD_TOO_LARGE,
   "workspace_validation_failed",
   "workspace_restore_failed",
   "remote_workspace_restore_failed",
   "workspace_busy",
-  "runner_revision_mismatch",
-  "storage_unavailable",
   "native_execution_ownership_unverified",
   "lease_released_before_terminal",
   "plugin_worker_unavailable",
   "plugin_runner_task_cleanup_pending",
-  "workspace_storage_pending",
-  "workspace_storage_incomplete",
-  "workspace_runtime_updating",
-  "workspace_runtime_unavailable",
   "native_workspace_sync_out_retry_exhausted",
   "queued_run_claim_rejected",
-  "sandbox_disk_full",
   "remote_workspace_sandbox_disk_full",
-  "native_run_payload_too_large",
   "runner_remote_provider_launch_unprepared",
   "runner_remote_provider_artifact_incompatible",
   "runner_remote_provider_verification_unavailable",
@@ -120,19 +119,6 @@ const PLATFORM_FAILURE_CODES = new Set<string>([
   "native_workspace_finalization_owner_unverified",
   "native_environment_blocker",
   "planning_mode_unsupported",
-  "provider_process_exited",
-  "provider_stdout_closed",
-  "provider_process_output_closed",
-  "provider_process_status_failed",
-  "provider_initialize_timeout",
-  "provider_initialize_protocol_error",
-  "provider_request_timeout",
-  "provider_request_protocol_error",
-  "provider_frame_too_large",
-  "provider_session_open_timeout",
-  "workspace_git_scan_cancelled",
-  "workspace_git_scan_failed",
-  "workspace_git_scan_output_limit",
   "workspace_worktree_requires_project",
   "workspace_verification_cleanup_pending",
   "remote_workspace_writer_pending",
@@ -142,8 +128,11 @@ const PLATFORM_FAILURE_CODES = new Set<string>([
   "queued_run_stalled",
   "reviewed_chat_execution_binding_not_ready",
   "chat_control_recovery_proof_unresolved",
-  "agent_interaction_denied",
 ]);
+
+const RESPONSIBLE_USER_DENIAL_CAUSES = Object.fromEntries(
+  RESPONSIBLE_USER_DENIAL_CODES.map((code) => [code, "missing_access" as const]),
+);
 
 const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   configuration_incomplete: "missing_access",
@@ -160,13 +149,13 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   github_auth_required: "missing_access",
   project_access_denied: "missing_access",
   permission_denied: "missing_access",
+  agent_interaction_denied: "missing_access",
   workspace_provider_failed: "missing_access",
   plugin_workspace_owner_mismatch: "missing_access",
   runner_remote_artifact_platform_mismatch: "missing_access",
   runner_remote_codex_artifact_unavailable: "missing_access",
   responsible_user_unauthorized: "missing_access",
-  RESPONSIBLE_USER_UNAUTHORIZED: "missing_access",
-  RESPONSIBLE_USER_UNAVAILABLE: "missing_access",
+  ...RESPONSIBLE_USER_DENIAL_CAUSES,
   [CLOUD_TRIAL_EXHAUSTED_ERROR_CODE]: "missing_access",
   [CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE]: "missing_access",
   runner_ingress_access_rejected: "missing_access",
@@ -189,6 +178,16 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   model_not_found: "provider_error",
   provider_tool_definition_invalid: "provider_error",
   provider_transport_failed: "provider_error",
+  provider_process_exited: "provider_error",
+  provider_stdout_closed: "provider_error",
+  provider_process_output_closed: "provider_error",
+  provider_process_status_failed: "provider_error",
+  provider_initialize_timeout: "provider_error",
+  provider_initialize_protocol_error: "provider_error",
+  provider_request_timeout: "provider_error",
+  provider_request_protocol_error: "provider_error",
+  provider_frame_too_large: "provider_error",
+  provider_session_open_timeout: "provider_error",
   environment_provider_unavailable: "provider_error",
   codex_transient_upstream: "provider_error",
   provider_failed: "provider_error",
@@ -231,7 +230,6 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   task_workspace_binding_unavailable: "task_changed",
   plugin_workspace_lifecycle_changed: "task_changed",
   remote_workspace_authority_changed: "task_changed",
-  native_current_wake_comments_unread: "task_changed",
   native_current_wake_comments_changed_after_read: "task_changed",
   native_retry_cancelled: "task_changed",
   native_retry_superseded: "task_changed",
@@ -261,6 +259,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   turn_limit_exhausted: "agent_error",
   semantic_tool_turn_receipt_limit: "agent_error",
   native_agent_blocker_continuation: "agent_error",
+  native_current_wake_comments_unread: "agent_error",
   timeout: "agent_error",
   adapter_failed: "agent_error",
 };
@@ -277,13 +276,7 @@ const FAILURE_CAUSE_BY_PROVIDER_CATEGORY: Record<string, AgentRunFailureCause> =
   unknown: "provider_error",
 };
 
-const PROVIDER_CATEGORY_CODES = new Set([
-  "adapter_failed",
-  "provider_failed",
-  "provider_session_open_rejected",
-  "native_provider_startup_rejected",
-  "paperclip_runner_provider_failed",
-]);
+const PROVIDER_CATEGORY_CODES = new Set(["adapter_failed", "provider_failed"]);
 
 export function agentRunFailureCause(input: {
   errorCode: string | null | undefined;
