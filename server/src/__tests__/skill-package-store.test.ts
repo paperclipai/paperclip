@@ -548,6 +548,15 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     await skillPackageWork(db, storage).tick(new AbortController().signal);
     expect((await f.store.descriptor(f.companyId, f.id)).storage).toBeNull();
     expect(await fs.stat(skillPackagePaths(f.companyId, f.id).directory).catch(() => null)).toBeNull();
+    const version = f.skills[0]!.version;
+    await db.update(companySkillVersions).set({ runtimeReceipt: null, migrationAt: new Date(0),
+      repositoryWrapper: repositorySkillWrapper(version.repositorySkillPath!, files[0]) }).where(eq(companySkillVersions.id, version.id));
+    const migration = skillPackageMaintenance(db, storage);
+    const job = { companyId: f.companyId, id: version.id, apply: true, clearLegacy: true };
+    expect((await migration.migrateVersions(job)).migrated).toBe(1);
+    expect((await migration.migrateVersions(job)).inspected).toBe(0);
+    expect((await f.store.version(f.companyId, version.companySkillId, version.id))?.runtimeReceipt?.packageId).toBe(f.id);
+    expect((await f.store.descriptor(f.companyId, f.id)).storage).toBeNull();
     const entries = recipe.manifest.files.map((file, i) => ({ path: file.path, mode: file.executable ? "100755" : "100644", type: "blob", size: file.size, sha: String(i).repeat(40) }));
     const read = Object.assign(vi.fn(async () => ({ id: 123 })), { openSnapshot: vi.fn(async () => ({ commitSha: recipe.commitSha, entries,
       readBlob: async (entry: typeof entries[number]) => skillFileBytes(files[entries.indexOf(entry)]!), release: async () => {} })) }) as unknown as GitHubRead;

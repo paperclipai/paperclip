@@ -7,7 +7,7 @@ import type { CompanySkillVersionFileInventoryEntry } from "@paperclipai/shared"
 import { conflict, notFound, unprocessable } from "../../../errors.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
 import { projectRuntimeReceipt } from "../../../services/skill-runtime-receipt.js";
-import { packageSha256, skillPackageManifestBytes, type SkillPackageManifest } from "../../../services/skill-package-files.js";
+import type { SkillPackageManifest } from "../../../services/skill-package-files.js";
 import { skillPackageStore, skillPackageStorageEnabled, skillVersionFileMap, skillVersionMetadataColumns, type StoredSkillVersion } from "../../../services/skill-package-store.js";
 import { assertSkillSnapshotPath, MAX_SKILL_SNAPSHOT_BYTES, MAX_SKILL_SNAPSHOT_FILES, skillFileBytes } from "../../../services/skill-snapshot.js";
 
@@ -94,8 +94,7 @@ export function publicationAdapter(db: Db, packageDb: Db, storage: StorageServic
   function project(content: PreparedSkillContent, revision?: Revision) {
     const { manifest, packageSnapshotId, packageFileMap } = content;
     return manifest && packageSnapshotId
-      ? projectRuntimeReceipt({ ...revision, packageFileMap }, packageSnapshotId,
-        packageSha256(skillPackageManifestBytes(manifest)), manifest)
+      ? projectRuntimeReceipt({ ...revision, packageFileMap }, packageSnapshotId, manifest)
       : null;
   }
 

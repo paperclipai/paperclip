@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { StoredSkillVersion } from "./skill-package-store.js";
-import { mappedSkillPackageFiles, type SkillPackageManifest } from "./skill-package-files.js";
+import { mappedSkillPackageFiles, packageSha256, skillPackageManifestBytes, type SkillPackageManifest } from "./skill-package-files.js";
 import { repositoryRuntimeFiles } from "./skill-package-runtime.js";
 import { repositoryPolicyPath } from "./skill-repository-package.js";
 
@@ -61,7 +61,7 @@ export function fullSkillArchive(manifest: SkillPackageManifest, mapping: Stored
   return paths.size === manifest.files.length && manifest.files.every(file => paths.has(file.path));
 }
 
-export function projectRuntimeReceipt(source: ProjectionSource, packageId: string, manifestSha256: string,
+export function projectRuntimeReceipt(source: ProjectionSource, packageId: string,
   manifest: SkillPackageManifest): RuntimeReceipt | null {
   const { repositorySnapshotId, repositorySkillPath, repositoryWrapper, packageFileMap } = source;
   if (repositorySnapshotId && (repositorySnapshotId !== packageId || !repositorySkillPath || repositoryWrapper == null)) return null;
@@ -70,7 +70,7 @@ export function projectRuntimeReceipt(source: ProjectionSource, packageId: strin
     : mappedSkillPackageFiles(manifest, packageFileMap ?? null);
   const policy = repositorySnapshotId ? repositoryPolicyPath(repositorySkillPath!) : undefined;
   const { identity } = runtimeAssetManifest({ files });
-  return { version: 1, packageId, manifestSha256, ...identity,
+  return { version: 1, packageId, manifestSha256: packageSha256(skillPackageManifestBytes(manifest)), ...identity,
     archive: !!repositorySnapshotId || fullSkillArchive(manifest, packageFileMap ?? null),
     ...(policy && manifest.files.some(file => file.path === policy) ? { policy } : {}) };
 }

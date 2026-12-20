@@ -92,11 +92,11 @@ export function skillPackageMaintenance(db: Db, storage?: StorageService) {
       // read the archive or rewrite release bodies to fill the runtime identity.
       async function runtimeReceipt(id: string, packageFileMap: typeof row.packageFileMap) {
         const sourceId = row.repositorySnapshotId ?? id;
-        const { storage } = await store.descriptor(companyId, sourceId);
-        if (!storage) throw new Error("Runtime receipt requires a verified package");
+        // Retired archives still have a checked restore manifest. Derive the
+        // same receipt without reactivating storage or contacting the source.
         const manifest = await store.manifest(companyId, sourceId, options.signal);
         return projectRuntimeReceipt({ ...row, repositoryWrapper, packageFileMap },
-          sourceId, storage.manifestSha256, manifest);
+          sourceId, manifest);
       }
       if (!files.length || (row.releaseId && row.packageSnapshotId && row.packageFileMap && !row.runtimeReceipt)) {
         if (!row.packageSnapshotId && !row.repositorySnapshotId) throw new Error(`Missing version content: ${row.id}`);
