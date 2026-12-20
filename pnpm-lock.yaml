@@ -222,9 +222,6 @@ importers:
       '@anthropic-ai/sdk':
         specifier: 0.129.0
         version: 0.129.0(zod@4.6.7)
-      '@mattbusel/throng-acp':
-        specifier: https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-0.6.0.tgz
-        version: https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-0.6.0.tgz
       '@paperclipai/adapter-utils':
         specifier: workspace:*
         version: link:../../adapter-utils
@@ -3359,41 +3356,6 @@ packages:
 
   '@marijn/find-cluster-break@1.0.4':
     resolution: {integrity: sha512-Wy0V7+SGUjnF9/TkiM1hKVDPj7jKXduPNboMVtHTA8dySMURWqfg/JZ9E2Sq8JgSJmkl7k7Qe9FLeMSrSraWmQ==}
-
-  '@mattbusel/throng-acp-darwin-arm64@https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-darwin-arm64-0.6.0.tgz':
-    resolution: {integrity: sha256-UQd0ZTF7RbMRCOZjVt+zE9GxsKnMyQiLUw2ZWFYq0GM=, tarball: https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-darwin-arm64-0.6.0.tgz}
-    version: 0.6.0
-    os: [darwin]
-
-  '@mattbusel/throng-acp-darwin-x64@https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-darwin-x64-0.6.0.tgz':
-    resolution: {integrity: sha256-X5PQ7cwMnerwTojZPlFqH37PBWPOHSz1aDTCT0gOda8=, tarball: https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-darwin-x64-0.6.0.tgz}
-    version: 0.6.0
-    os: [darwin]
-
-  '@mattbusel/throng-acp-linux-arm64@https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-linux-arm64-0.6.0.tgz':
-    resolution: {integrity: sha256-jYUOzbgOp+qxoQvOSXO2kSkKbiCBtGMQK7tdKY+lnNQ=, tarball: https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-linux-arm64-0.6.0.tgz}
-    version: 0.6.0
-    os: [linux]
-
-  '@mattbusel/throng-acp-linux-x64@https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-linux-x64-0.6.0.tgz':
-    resolution: {integrity: sha256-WGDH9NbSz8UD3F/fudsry2FGclz/92ChjdvN20lZdIg=, tarball: https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-linux-x64-0.6.0.tgz}
-    version: 0.6.0
-    os: [linux]
-
-  '@mattbusel/throng-acp-win32-arm64@https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-win32-arm64-0.6.0.tgz':
-    resolution: {integrity: sha256-l2iedQXs+ILVS0EXyTo9DCSGFVYvoRrJghfuGG44P9w=, tarball: https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-win32-arm64-0.6.0.tgz}
-    version: 0.6.0
-    os: [win32]
-
-  '@mattbusel/throng-acp-win32-x64@https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-win32-x64-0.6.0.tgz':
-    resolution: {integrity: sha256-HlQPZSYKgL6bShTkzBztI4VwI8wQuRtwO2ioxNkBxXY=, tarball: https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-win32-x64-0.6.0.tgz}
-    version: 0.6.0
-    os: [win32]
-
-  '@mattbusel/throng-acp@https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-0.6.0.tgz':
-    resolution: {integrity: sha256-W8jh/EM7+yU6Tf31oa7eU/ddHm1/IVUUdr8KIqM9c30=, tarball: https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-0.6.0.tgz}
-    version: 0.6.0
-    engines: {node: '>=20'}
 
   '@mdx-js/react@3.1.1':
     resolution: {integrity: sha512-f++rKLQgUVYDAtECQ6fn/is15GkEH9+nZPM3MS0RcxVqoTfawHvDlSCH7JbMhAM6uJ32v3eXLvLmLvjGu7PTQw==}
@@ -11811,33 +11773,6 @@ snapshots:
       '@bufbuild/protobuf': 1.10.0
 
   '@marijn/find-cluster-break@1.0.4': {}
-
-  '@mattbusel/throng-acp-darwin-arm64@https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-darwin-arm64-0.6.0.tgz':
-    optional: true
-
-  '@mattbusel/throng-acp-darwin-x64@https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-darwin-x64-0.6.0.tgz':
-    optional: true
-
-  '@mattbusel/throng-acp-linux-arm64@https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-linux-arm64-0.6.0.tgz':
-    optional: true
-
-  '@mattbusel/throng-acp-linux-x64@https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-linux-x64-0.6.0.tgz':
-    optional: true
-
-  '@mattbusel/throng-acp-win32-arm64@https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-win32-arm64-0.6.0.tgz':
-    optional: true
-
-  '@mattbusel/throng-acp-win32-x64@https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-win32-x64-0.6.0.tgz':
-    optional: true
-
-  '@mattbusel/throng-acp@https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-0.6.0.tgz':
-    optionalDependencies:
-      '@mattbusel/throng-acp-darwin-arm64': https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-darwin-arm64-0.6.0.tgz
-      '@mattbusel/throng-acp-darwin-x64': https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-darwin-x64-0.6.0.tgz
-      '@mattbusel/throng-acp-linux-arm64': https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-linux-arm64-0.6.0.tgz
-      '@mattbusel/throng-acp-linux-x64': https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-linux-x64-0.6.0.tgz
-      '@mattbusel/throng-acp-win32-arm64': https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-win32-arm64-0.6.0.tgz
-      '@mattbusel/throng-acp-win32-x64': https://github.com/Mattbusel/throng/releases/download/acp-npm-v0.6.0/mattbusel-throng-acp-win32-x64-0.6.0.tgz
 
   '@mdx-js/react@3.1.1(@types/react@19.2.18)(react@19.2.8)':
     dependencies:
