@@ -501,7 +501,7 @@
     "packages/shared/src/external-objects-server.ts": "f323ba3e5e0b1a2ad415bdb5e0ca99bf9d449821",
     "packages/shared/src/external-objects.test.ts": "aa55bd97d918b3bfc8ea3b47526a71684ef61cbd",
     "packages/shared/src/external-objects.ts": "a9953c4e3f77f2bad03cb7832914ffc0b1a1266a",
-    "packages/shared/src/fast-response.ts": "0de7764c4f82b109755667cb6f08db1c208ff985",
+    "packages/shared/src/fast-response.ts": "ef8c900e307dbc6a15f32dc9138833754306d69e",
     "packages/shared/src/feature-catalog.test.ts": "96c2d872df037c43f8a0781b4935c2d2db646e7b",
     "packages/shared/src/feature-catalog.ts": "e11efdd4d5c0f4293ad1584e773a2b30380155fb",
     "packages/shared/src/frontmatter-runner-contract.test.ts": "cd121330e10aaa9da36c16293bcd9760561b6b41",
