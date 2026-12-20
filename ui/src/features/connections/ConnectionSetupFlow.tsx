@@ -1016,7 +1016,11 @@ function StandardConnectionSetupFlow({
         if (!destination || destination.closed || !start.handoff) {
           throw new Error("Paperclip couldn’t preserve this sign-in while refreshing your account.");
         }
-        savePendingCloudHandoff(start.handoff.session, destination.sessionStorage);
+        const pending =
+          start.handoff.handoffPath !== undefined || start.handoff.reauthPath !== undefined
+            ? start.handoff
+            : start.handoff.session;
+        savePendingCloudHandoff(pending, destination.sessionStorage);
         clearManualOAuthContext();
         setOAuthPhase("starting");
       } else {
