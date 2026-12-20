@@ -249,4 +249,27 @@ describe.skipIf(!support.supported)("issue checkout stale-lock consolidation and
     expect(checkedOut.labelIds).toEqual([f.labelId]);
     expect(checkedOut.labels).toHaveLength(1);
   });
+
+  it("skips label reads on already-owned checkout when includeLabels is false", async () => {
+    const f = await seedIssueFixture({ withLabel: true });
+    const svc = issueService(db);
+
+    await svc.checkout(f.issueId, f.agentId, ["todo"], f.nextRunId, {
+      companyId: f.companyId,
+      includeLabels: false,
+    });
+
+    const { result, queries } = await captureClientQueries(db, () =>
+      svc.checkout(f.issueId, f.agentId, ["todo"], f.nextRunId, {
+        companyId: f.companyId,
+        includeLabels: false,
+      }),
+    );
+
+    expect(result.status).toBe("in_progress");
+    expect(result.checkoutRunId).toBe(f.nextRunId);
+    expect(result.labelIds).toEqual([]);
+    const labelReads = queries.filter((q) => q.query.includes('"issue_labels"'));
+    expect(labelReads).toHaveLength(0);
+  });
 });
