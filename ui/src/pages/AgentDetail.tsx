@@ -1,3 +1,4 @@
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { describeError } from "../api/errors";
 import { useSelectedHeartbeatRun } from "../hooks/useSelectedHeartbeatRun";
@@ -5,14 +6,24 @@ import { grokBotApi } from "@/api/grokBot";
 import { GrokBotWorkSummary } from "@/components/GrokBotWorkSummary";
 import { PrimaryAgentCrownButton } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { AiConnectionPoolRunDetails } from "@/components/ai-connections/AiConnectionPoolRunDetails";
+import { findManagedAiHarnessForAgent } from "@/components/ai-connections/managed-harness";
+import { AppLogo } from "@/pages/apps/AppLogo";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { ProviderFailureNotice } from "@/components/ProviderFailureNotice";
-import { readProviderFailure, runFailureMessage } from "@paperclipai/shared";
+import {
+  AI_PROVIDER_PLUGIN_HARNESSES,
+  agentHarnessType,
+  aiRuntimeConnectionBindingSchema,
+  readProviderFailure,
+  runFailureMessage,
+  type AiRuntimeConnectionBinding,
+} from "@paperclipai/shared";
 import { AgentConnectionInstructions } from "@/features/connections/ConnectionInstructions";
 import type { AgentInstructionCandidate, AgentInstructionsBundle } from "@paperclipai/shared";
 import { InstructionHistory } from "../components/InstructionHistory";
 import { SleepingZs } from "../components/onboarding/SleepingZs";
 import { AgentCharacter } from "../components/AgentCharacter";
-import { characterStateForAgent, HEARTBEAT_RUN_LIST_DEFAULT_LIMIT } from "@paperclipai/shared";
+import { characterStateForAgent } from "@paperclipai/shared";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { useParams, useNavigate, useLocation, Link, Navigate, useBeforeUnload, type NavigateFunction } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
@@ -23,11 +34,9 @@ import {
   type AgentPermissionUpdate,
 } from "../api/agents";
 import { builtInAgentsApi, type BuiltInManagedResourceKind } from "../api/builtInAgents";
-import { companySkillsApi } from "../api/companySkills";
 import { heartbeatsApi } from "../api/heartbeats";
 import { runCancellationLabel } from "../lib/run-cancellation-label";
 import { stopFailedNativeRun } from "../lib/native-run-stop";
-import { instanceSettingsApi } from "../api/instanceSettings";
 import { ApiError } from "../api/client";
 import { activityApi } from "../api/activity";
 import { accessApi } from "../api/access";
@@ -39,6 +48,16 @@ import { useDialogActions } from "../context/DialogContext";
 import { useToastActions } from "../context/ToastContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
+import {
+  AGENT_DETAIL_STALE_TIME_MS,
+  agentDetailQueryKey,
+  fetchAgentDetailWithAliases,
+} from "../lib/agent-detail-query";
+import {
+  consumeRunObservedLive,
+  isTerminalRunStatus,
+  markRunObservedLive,
+} from "../lib/heartbeat-run-cache";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { AgentSkillsTab } from "./agent-skills/AgentSkillsTab";
 import { AgentConfigForm } from "../components/AgentConfigForm";
@@ -138,7 +157,7 @@ import {
 import { ResponsibleUserDenialNotice } from "../components/ResponsibleUserDenialNotice";
 import { RunWorkspaceRecoverySurface } from "../components/RunWorkspaceRecoverySurface";
 import { RunnerInspector } from "../components/RunnerInspector";
-import { HoneycombRunLink } from "../components/HoneycombRunLink";
+import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
 import {
   ProviderTraceStatusBadge,
   runRequestedProviderTrace,
@@ -158,11 +177,29 @@ import { AgentReportingManager } from "./agent-detail/AgentReportingManager";
 import { AgentChip, AgentMetricTile, AgentPanel, AgentSectionHeading } from "../components/agent-detail/AgentPanels";
 import { AgentHistoryDialog } from "./agent-detail/AgentHistoryDialog";
 import {
-  OVERVIEW_RECENT_TASKS_LIMIT,
+  AGENT_DETAIL_HEARTBEATS_LIMIT, OVERVIEW_RECENT_TASKS_LIMIT,
+  agentDetailBoardAccessQueryOptions,
+  agentDetailBuiltInAgentsQueryOptions,
+  agentDetailCompanyAgentsQueryOptions,
   agentDetailHeartbeatsQueryOptions,
+  agentOverviewActivitySummaryQueryOptions,
+  agentOverviewCompanySkillsCacheQueryOptions,
+  agentOverviewCompanySkillsListCacheQueryOptions,
   agentOverviewRecentIssuesQueryOptions,
+  agentOverviewSkillsSnapshotQueryOptions,
+  resolveAgentDetailQueryGates,
   selectAgentOverviewRecentIssues,
+  selectAgentOverviewSkillNames,
 } from "./agent-detail/overview-queries";
+import { experimentalSettingsQueryOptions } from "./records/records-queries";
+import {
+  isAgentDetailReadinessGateEnabled,
+  resolveAgentDetailPageContentReady,
+  resolveInitialInstructionEntryFile,
+  resolvePromptsTabPageContentReady,
+} from "./agent-detail/agent-detail-readiness";
+import { usePageContentReady } from "../hooks/usePageContentReady";
+import { agentRuntimeStateQueryOptions } from "../lib/agent-runtime-state-query";
 import { countSince, formatWindowCount } from "./agent-detail/overview-counts";
 import { InlineEditor } from "../components/InlineEditor";
 import {
@@ -205,18 +242,18 @@ export {
   heartbeatProgressLogLineKey,
   RunInvocationCard,
 } from "../components/run-log/RunDetails";
-import { ANALYTICS_MASK_CLASS, ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_NO_CAPTURE_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 
 const AgentAdvancedTab = lazy(() => import("./AgentAdvancedTab").then(module => ({ default: module.AgentAdvancedTab })));
 
 const runStatusIcons: Record<string, { icon: typeof CheckCircle2; color: string }> = {
-  succeeded: { icon: CheckCircle2, color: "text-green-600 dark:text-green-400" },
-  failed: { icon: XCircle, color: "text-red-600 dark:text-red-400" },
-  running: { icon: Loader2, color: "text-blue-600 dark:text-blue-400" }, // Gallery feedback r1: running = status blue, not cyan.
-  queued: { icon: Clock, color: "text-yellow-600 dark:text-yellow-400" },
-  scheduled_retry: { icon: Clock, color: "text-sky-600 dark:text-sky-400" },
-  timed_out: { icon: Timer, color: "text-orange-600 dark:text-orange-400" },
-  cancelled: { icon: Slash, color: "text-neutral-500 dark:text-neutral-400" },
+  succeeded: { icon: CheckCircle2, color: uiStyle("text-green-600 dark:text-green-400", "text-success") },
+  failed: { icon: XCircle, color: uiStyle("text-red-600 dark:text-red-400", "text-destructive") },
+  running: { icon: Loader2, color: uiStyle("text-blue-600 dark:text-blue-400", "text-info") }, // Gallery feedback r1: running = status blue, not cyan.
+  queued: { icon: Clock, color: uiStyle("text-yellow-600 dark:text-yellow-400", "text-warning") },
+  scheduled_retry: { icon: Clock, color: uiStyle("text-sky-600 dark:text-sky-400", "text-info") },
+  timed_out: { icon: Timer, color: uiStyle("text-orange-600 dark:text-orange-400", "text-warning") },
+  cancelled: { icon: Slash, color: uiStyle("text-neutral-500 dark:text-neutral-400", "text-muted-foreground") },
 };
 
 function formatOrgChainHealthPath(agent: AgentDetailRecord) {
@@ -278,7 +315,7 @@ function setsEqual<T>(left: Set<T>, right: Set<T>) {
   return true;
 }
 
-function runMetrics(run: HeartbeatRun) {
+export function runMetrics(run: HeartbeatRun) {
   const usage = (run.usageJson ?? null) as Record<string, unknown> | null;
   const result = (run.resultJson ?? null) as Record<string, unknown> | null;
   const usageUnavailable = hasUnavailableProviderAccounting(result);
@@ -290,8 +327,7 @@ function runMetrics(run: HeartbeatRun) {
     "cached_input_tokens",
     "cache_read_input_tokens",
   );
-  const cost =
-    visibleRunCostUsd(usage, result);
+  const cost = visibleRunCostUsd(usage, result);
   const provider = asNonEmptyString(usage?.provider) ?? null;
   const model = asNonEmptyString(usage?.model) ?? null;
   return {
@@ -313,7 +349,6 @@ export function runDetailRefetchIntervalMs(status: HeartbeatRun["status"]): 5000
 }
 
 const UNTITLED_AGENT_VIEWS: ReadonlySet<AgentDetailView> = new Set(["overview", "instructions", "budgets"]);
-const OVERVIEW_ACTIVITY_LIMIT = 200;
 
 function agentViewDescription(view: AgentDetailView, name: string): string | null {
   switch (view) {
@@ -332,6 +367,32 @@ function agentViewDescription(view: AgentDetailView, name: string): string | nul
     default:
       return null;
   }
+}
+
+const AI_PROVIDER_PLUGIN_HARNESS_SET = new Set<string>(AI_PROVIDER_PLUGIN_HARNESSES);
+
+export function agentDetailHeaderAiAccountsQueryOptions(input: {
+  companyId: string | null | undefined;
+  agentId: string | null | undefined;
+  adapterType: string | null | undefined;
+  adapterConfig?: Record<string, unknown> | null;
+  aiBinding: AiRuntimeConnectionBinding | undefined;
+  isRedirectingToDefaultTab: boolean;
+}) {
+  const harnessType = input.adapterType ? agentHarnessType(input.adapterType, input.adapterConfig ?? undefined) : null;
+  const canMatchManagedHarness = Boolean(
+    !input.isRedirectingToDefaultTab
+    && input.companyId
+    && input.agentId
+    && harnessType
+    && AI_PROVIDER_PLUGIN_HARNESS_SET.has(harnessType)
+    && input.aiBinding
+    && (input.aiBinding.mode === "shared" || input.aiBinding.mode === "delegated")
+    && input.aiBinding.method === "api_key",
+  );
+  return aiConnectionsQueryOptions(input.companyId, {
+    enabled: canMatchManagedHarness,
+  });
 }
 
 export function AgentDetail() {
@@ -374,9 +435,11 @@ export function AgentDetail() {
             : activeView === "runtime"
               ? "configuration"
               : activeView;
-  const needsOverviewData = activeView === "overview";
-  const needsRunData = activeView === "run-detail";
-  const shouldLoadHeartbeats = needsOverviewData || needsRunData;
+  const {
+    isRedirectingToDefaultTab,
+    needsOverviewData,
+    shouldLoadHeartbeats,
+  } = resolveAgentDetailQueryGates({ urlTab, urlRunId, activeView });
   const [configDirty, setConfigDirty] = useState(false);
   const [configSaving, setConfigSaving] = useState(false);
   const [configSaveVersion, setConfigSaveVersion] = useState(0);
@@ -401,13 +464,18 @@ export function AgentDetail() {
     return confirmAgentConfigNavigation(configDirty);
   }, [activeView, configDirty, configSaving]);
   const agentQuery = useQuery<AgentDetailRecord>({
-    queryKey: [...queryKeys.agents.detail(routeAgentRef), lookupCompanyId ?? null],
-    queryFn: () => agentsApi.get(routeAgentRef, lookupCompanyId),
+    queryKey: agentDetailQueryKey(routeAgentRef, lookupCompanyId),
+    queryFn: () => fetchAgentDetailWithAliases(queryClient, routeAgentRef, lookupCompanyId),
     enabled: canFetchAgent,
+    staleTime: AGENT_DETAIL_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
   const { data: agent, isLoading, error } = agentQuery;
   const agentView = useQueryView(agentQuery);
-  const lifecycle = useAgentLifecycleStatus(agent);
+  const lifecycle = useAgentLifecycleStatus(
+    isRedirectingToDefaultTab ? undefined : agent,
+    { initialDataUpdatedAt: agentQuery.dataUpdatedAt },
+  );
   const resolvedCompanyId = agent?.companyId ?? selectedCompanyId;
   const canonicalAgentRef = agent ? agentRouteRef(agent) : routeAgentRef;
   const handleLegacyTabChange = useCallback((next: string) => {
@@ -416,30 +484,26 @@ export function AgentDetail() {
   }, [canonicalAgentRef, navigate, prepareAgentNavigation, routeAgentRef]);
   const agentLookupRef = agent?.id ?? routeAgentRef;
   const resolvedAgentId = agent?.id ?? null;
-  const { data: boardAccess } = useQuery({
-    queryKey: queryKeys.access.currentBoardAccess,
-    queryFn: () => accessApi.getCurrentBoardAccess(),
-  });
+  const { data: boardAccess } = useQuery(agentDetailBoardAccessQueryOptions({ enabled: !isRedirectingToDefaultTab }));
   const canUseProviderTrace =
     boardAccess?.source === "local_implicit" ||
     boardAccess?.isInstanceAdmin === true;
-  const membershipsQuery = useResourceMemberships(resolvedCompanyId);
+  const membershipsQuery = useResourceMemberships(isRedirectingToDefaultTab ? null : resolvedCompanyId);
   const membershipMutation = useResourceMembershipMutation(resolvedCompanyId);
   const agentMembershipState = resolvedAgentId
     ? resourceMembershipState(membershipsQuery.data, "agent", resolvedAgentId)
     : "joined";
 
-  const { data: experimentalSettings } = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-    enabled: !!resolvedCompanyId,
-  });
+  const { data: experimentalSettings } = useQuery(
+    experimentalSettingsQueryOptions({ enabled: !isRedirectingToDefaultTab && !!resolvedCompanyId }),
+  );
   const builtInAgentsEnabled = experimentalSettings?.enableBuiltInAgents === true;
-  const { data: builtInStates } = useQuery({
-    queryKey: queryKeys.builtInAgents.list(resolvedCompanyId!),
-    queryFn: () => builtInAgentsApi.list(resolvedCompanyId!),
-    enabled: !!resolvedCompanyId && builtInAgentsEnabled,
-  });
+  const { data: builtInStates } = useQuery(
+    agentDetailBuiltInAgentsQueryOptions({
+      companyId: resolvedCompanyId,
+      enabled: !isRedirectingToDefaultTab && builtInAgentsEnabled,
+    }),
+  );
   const builtInState = builtInAgentsEnabled
     ? builtInStates?.find((entry) => entry.agentId === resolvedAgentId) ?? null
     : null;
@@ -503,46 +567,88 @@ export function AgentDetail() {
           ? "disable"
           : null;
 
-  const { data: runtimeState } = useQuery({
-    queryKey: queryKeys.agents.runtimeState(resolvedAgentId ?? routeAgentRef),
-    queryFn: () => agentsApi.runtimeState(resolvedAgentId!, resolvedCompanyId ?? undefined),
-    enabled: Boolean(resolvedAgentId) && needsOverviewData,
-  });
-
-  const { data: heartbeats } = useQuery(
-    agentDetailHeartbeatsQueryOptions({
+  const { data: runtimeState } = useQuery(
+    agentRuntimeStateQueryOptions({
+      agentId: resolvedAgentId,
+      fallbackAgentRef: routeAgentRef,
       companyId: resolvedCompanyId,
-      agentId: agent?.id,
-      needsRunData,
-      enabled: shouldLoadHeartbeats,
+      enabled: needsOverviewData,
     }),
   );
 
-  const { data: allIssues } = useQuery(
+  const agentAiBinding = useMemo(
+    () => aiRuntimeConnectionBindingSchema.safeParse(asRecord(agent?.runtimeConfig)?.aiConnection).data,
+    [agent?.runtimeConfig],
+  );
+  const { data: headerAiAccounts } = useQuery(
+    agentDetailHeaderAiAccountsQueryOptions({
+      companyId: resolvedCompanyId,
+      agentId: resolvedAgentId,
+      adapterType: agent?.adapterType,
+      adapterConfig: asRecord(agent?.adapterConfig),
+      aiBinding: agentAiBinding,
+      isRedirectingToDefaultTab,
+    }),
+  );
+  const headerManagedHarness = useMemo(
+    () =>
+      agent
+        ? findManagedAiHarnessForAgent({
+            harnessType: agentHarnessType(agent.adapterType, agent.adapterConfig),
+            aiConnection: agentAiBinding,
+            connections: headerAiAccounts?.connections,
+            pluginProviders: headerAiAccounts?.pluginProviders,
+          })
+        : null,
+    [agent, agentAiBinding, headerAiAccounts?.connections, headerAiAccounts?.pluginProviders],
+  );
+
+  const heartbeatsQuery = useQuery(
+    agentDetailHeartbeatsQueryOptions({
+      companyId: resolvedCompanyId,
+      agentId: agent?.id,
+      enabled: shouldLoadHeartbeats,
+    }),
+  );
+  const { data: heartbeats } = heartbeatsQuery;
+  const heartbeatsView = useQueryView(heartbeatsQuery);
+
+  const allIssuesQuery = useQuery(
     agentOverviewRecentIssuesQueryOptions({
       companyId: resolvedCompanyId,
       agentId: resolvedAgentId,
       enabled: needsOverviewData,
     }),
   );
+  const { data: allIssues } = allIssuesQuery;
+  const allIssuesView = useQueryView(allIssuesQuery);
 
-  const { data: allAgents } = useQuery({
-    queryKey: queryKeys.agents.list(resolvedCompanyId!),
-    queryFn: () => agentsApi.list(resolvedCompanyId!),
-    enabled: !!resolvedCompanyId && needsOverviewData,
-  });
+  const { data: allAgents } = useQuery(
+    agentDetailCompanyAgentsQueryOptions({
+      companyId: resolvedCompanyId,
+      enabled: needsOverviewData,
+    }),
+  );
 
-  const { data: skillSnapshot } = useQuery({
-    queryKey: queryKeys.agents.skills(resolvedAgentId ?? "__none__"),
-    queryFn: () => agentsApi.skills(resolvedAgentId!, resolvedCompanyId ?? undefined),
-    enabled: Boolean(resolvedCompanyId && resolvedAgentId && needsOverviewData),
-  });
+  const { data: skillSnapshot } = useQuery(
+    agentOverviewSkillsSnapshotQueryOptions({
+      companyId: resolvedCompanyId,
+      agentId: resolvedAgentId,
+      enabled: needsOverviewData,
+    }),
+  );
 
-  const { data: overviewCompanySkills } = useQuery({
-    queryKey: queryKeys.companySkills.list(resolvedCompanyId ?? "__none__"),
-    queryFn: () => companySkillsApi.list(resolvedCompanyId!),
-    enabled: Boolean(resolvedCompanyId && needsOverviewData),
-  });
+  const { data: overviewCompanySkills } = useQuery(
+    agentOverviewCompanySkillsCacheQueryOptions({
+      companyId: resolvedCompanyId,
+    }),
+  );
+
+  const { data: overviewCompanySkillsList } = useQuery(
+    agentOverviewCompanySkillsListCacheQueryOptions({
+      companyId: resolvedCompanyId,
+    }),
+  );
 
   const assignedIssues = useMemo(
     () => selectAgentOverviewRecentIssues(allIssues),
@@ -576,17 +682,21 @@ export function AgentDetail() {
     }
   };
   const directReports = (allAgents ?? []).filter((a) => a.reportsTo === agent?.id && a.status !== "terminated");
-  const overviewSkillNames = useMemo(() => {
-    const namesByKey = new Map((overviewCompanySkills ?? []).map((skill) => [skill.key, skill.name]));
-    return (skillSnapshot?.desiredSkills ?? []).map((key) => namesByKey.get(key) ?? key);
-  }, [overviewCompanySkills, skillSnapshot?.desiredSkills]);
+  const overviewSkillNames = useMemo(
+    () =>
+      selectAgentOverviewSkillNames(
+        skillSnapshot,
+        overviewCompanySkillsList ?? overviewCompanySkills,
+      ),
+    [overviewCompanySkills, overviewCompanySkillsList, skillSnapshot],
+  );
   const mobileLiveRun = useMemo(
     () => (heartbeats ?? []).find((r) => r.status === "running" || r.status === "queued") ?? null,
     [heartbeats],
   );
 
   useEffect(() => {
-    if (!agent) return;
+    if (!agent || isRedirectingToDefaultTab) return;
     if (activeView === "advanced" && (configSaving || configDirty)) return;
     if (urlRunId) {
       if (routeAgentRef !== canonicalAgentRef) {
@@ -820,13 +930,35 @@ export function AgentDetail() {
     return () => window.removeEventListener("popstate", handlePopState, true);
   }, [configDirty, prepareAgentNavigation]);
 
+  usePageContentReady(
+    resolveAgentDetailPageContentReady({
+      canFetchAgent,
+      agentViewKind: agentView.kind,
+      agentLoading: isLoading,
+      hasAgent: Boolean(agent),
+      isRedirectingToDefaultTab,
+      activeView,
+      overviewIssuesViewKind: allIssuesView.kind,
+      overviewHeartbeatsViewKind: heartbeatsView.kind,
+    }),
+    null,
+    {
+      enabled: isAgentDetailReadinessGateEnabled({
+        routeAgentRef,
+        activeView,
+        agentViewKind: agentView.kind,
+        isRedirectingToDefaultTab,
+      }),
+    },
+  );
+
   if (isLoading || agentView.kind === "reconnecting") return <PageSkeleton variant="detail" />;
   if (agentView.kind === "error") {
     return <QueryErrorState size="page" error={error} action="load this agent" onRetry={agentView.retry} retrying={agentView.isFetching} />;
   }
   if (!agent) return null;
-  if (!urlRunId && !urlTab) {
-    return <Navigate to={agentDetailHref(canonicalAgentRef)} replace />;
+  if (isRedirectingToDefaultTab) {
+    return <Navigate to={`${agentDetailHref(canonicalAgentRef)}${location.search}`} replace />;
   }
   const currentAgent = lifecycle.data && (lifecycle.data.lifecycleVersion ?? 0) >= (agent.lifecycleVersion ?? 0)
     ? { ...agent, ...lifecycle.data } : agent;
@@ -858,7 +990,7 @@ export function AgentDetail() {
   return (
     <div className={cn("agent-settings-content mx-auto max-w-5xl space-y-8", `agent-settings-${activeView}`, showConfigActionBar && "agent-settings-with-save-bar")}>
       {showLeftAgentNotice ? (
-        <div className="flex flex-wrap items-center gap-3 border border-yellow-300/35 bg-yellow-300/10 px-3 py-2 text-sm text-yellow-900 dark:text-yellow-100">
+        <div className={`flex flex-wrap items-center gap-3 border ${uiStyle("border-yellow-300/35 bg-yellow-300/10 px-3 py-2 text-sm text-yellow-900 dark:text-yellow-100", "border-warning/30 bg-warning-surface px-3 py-2 text-sm text-warning")}`}>
           <p className="min-w-0 flex-1">
             You left this agent. It no longer appears in your sidebar.
           </p>
@@ -883,7 +1015,7 @@ export function AgentDetail() {
           />
           <button
             type="button"
-            className="h-6 w-6 shrink-0 text-yellow-900/70 hover:text-yellow-900 dark:text-yellow-100/70 dark:hover:text-yellow-100"
+            className={uiStyle("h-6 w-6 shrink-0 text-yellow-900/70 hover:text-yellow-900 dark:text-yellow-100/70 dark:hover:text-yellow-100", "h-6 w-6 shrink-0 text-warning hover:text-foreground")}
             aria-label="Dismiss agent membership notice"
             onClick={() => setDismissedLeftAgentIds((current) => new Set(current).add(agent.id))}
           >
@@ -892,29 +1024,29 @@ export function AgentDetail() {
         </div>
       ) : null}
       {pausedEscalationWarning ? (
-        <div className="flex items-start gap-3 border border-amber-300/35 bg-amber-300/10 px-3 py-2 text-sm text-amber-900 dark:text-amber-100">
+        <div className={`flex items-start gap-3 border ${uiStyle("border-amber-300/35 bg-amber-300/10 px-3 py-2 text-sm text-amber-900 dark:text-amber-100", "border-warning/30 bg-warning-surface px-3 py-2 text-sm text-warning")}`}>
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
           <div className="min-w-0 space-y-1">
             <p className="font-medium">Escalation path is paused</p>
-            <p className="text-amber-900/90 dark:text-amber-100/90">{pausedEscalationWarning}</p>
+            <p className={uiStyle("text-amber-900/90 dark:text-amber-100/90", "text-warning")}>{pausedEscalationWarning}</p>
           </div>
         </div>
       ) : null}
       {hasInvalidOrgChain ? (
-        <div className="flex items-start gap-3 border border-amber-300/35 bg-amber-300/10 px-3 py-2 text-sm text-amber-900 dark:text-amber-100">
+        <div className={`flex items-start gap-3 border ${uiStyle("border-amber-300/35 bg-amber-300/10 px-3 py-2 text-sm text-amber-900 dark:text-amber-100", "border-warning/30 bg-warning-surface px-3 py-2 text-sm text-warning")}`}>
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
           <div className="min-w-0 space-y-1">
             <p className="font-medium">Invalid reporting chain</p>
-            <p className="text-amber-900/90 dark:text-amber-100/90">
+            <p className={uiStyle("text-amber-900/90 dark:text-amber-100/90", "text-warning")}>
               {agent.name} cannot accept tasks or start runs until its reporting chain is repaired.
             </p>
-            <p className="break-words font-mono text-xs text-amber-900/80 dark:text-amber-100/80">
+            <p className={`break-words font-mono text-xs ${uiStyle("text-amber-900/80 dark:text-amber-100/80", "text-warning")}`}>
               {formatOrgChainHealthPath(agent)}
             </p>
             {agent.orgChainHealth?.repairGuidance ? (
-              <p className="text-amber-900/85 dark:text-amber-100/85">{agent.orgChainHealth.repairGuidance}</p>
+              <p className={uiStyle("text-amber-900/85 dark:text-amber-100/85", "text-warning")}>{agent.orgChainHealth.repairGuidance}</p>
             ) : (
-              <p className="text-amber-900/85 dark:text-amber-100/85">
+              <p className={uiStyle("text-amber-900/85 dark:text-amber-100/85", "text-warning")}>
                 Assign this agent to an active manager/root, or explicitly pause or terminate the affected agent/subtree.
               </p>
             )}
@@ -943,13 +1075,22 @@ export function AgentDetail() {
           <div className="mt-1 flex min-w-0 items-center gap-2 text-sm leading-5 text-muted-foreground">
             <Link
               to={agentDetailHref(canonicalAgentRef, "runtime")}
-              aria-label={`Open ${getAdapterDisplay(agentDisplayAdapterType(agent)).label} harness settings`}
+              aria-label={`Open ${headerManagedHarness?.label ?? getAdapterDisplay(agentDisplayAdapterType(agent)).label} harness settings`}
               className="flex shrink-0 items-center gap-1 rounded-sm no-underline transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
             >
-              {agent.adapterType === "claude_local" || agent.adapterType === "codex_local"
+              {headerManagedHarness ? (
+                <AppLogo
+                  name={headerManagedHarness.label}
+                  brandKey={headerManagedHarness.slug}
+                  logoUrl={headerManagedHarness.logoUrl}
+                  darkLogoUrl={headerManagedHarness.darkLogoUrl}
+                  size={16}
+                  compact
+                />
+              ) : agent.adapterType === "claude_local" || agent.adapterType === "codex_local"
                 ? <img src={`/brands/${agent.adapterType === "claude_local" ? "claude" : "codex"}-color.svg`} className="-ml-0.5 size-4" alt="" />
                 : null}
-              <span>{getAdapterDisplay(agentDisplayAdapterType(agent)).label}</span>
+              <span>{headerManagedHarness?.label ?? getAdapterDisplay(agentDisplayAdapterType(agent)).label}</span>
             </Link>
             <span aria-hidden="true">•</span>
             <InlineEditor
@@ -1012,13 +1153,13 @@ export function AgentDetail() {
           {mobileLiveRun && (
             <Link
               to={`/agents/${canonicalAgentRef}/runs/${mobileLiveRun.id}`}
-              className="sm:hidden flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-blue-500/10 hover:bg-blue-500/20 transition-colors no-underline"
+              className={`sm:hidden flex items-center gap-1.5 px-2 py-0.5 rounded-full ${uiStyle("bg-blue-500/10 hover:bg-blue-500/20", "bg-info-surface hover:bg-selected")} transition-colors no-underline`}
             >
               <span className="relative flex h-2 w-2">
-                <span className="animate-pulse absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75" />
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-blue-500" />
+                <span className={`animate-pulse absolute inline-flex h-full w-full rounded-full ${uiStyle("bg-blue-400", "bg-interactive")} opacity-75`} />
+                <span className={uiStyle("relative inline-flex rounded-full h-2 w-2 bg-blue-500", "relative inline-flex rounded-full h-2 w-2 bg-interactive")} />
               </span>
-              <span className="text-(length:--text-micro) font-medium text-blue-600 dark:text-blue-400">Live</span>
+              <span className={`text-(length:--text-micro) font-medium ${uiStyle("text-blue-600 dark:text-blue-400", "text-info")}`}>Live</span>
             </Link>
           )}
         </AgentActionButtons>}
@@ -1035,7 +1176,7 @@ export function AgentDetail() {
           <AlertDialogFooter className="sm:justify-between">
             <AlertDialogCancel>Keep editing</AlertDialogCancel>
             <AlertDialogAction
-              className="bg-destructive text-white hover:bg-destructive/90"
+              className={`bg-destructive ${uiStyle("text-white", "text-destructive-foreground")} hover:bg-destructive/90`}
               onClick={() => {
                 const anchor = pendingLeave;
                 setPendingLeave(null);
@@ -1130,7 +1271,7 @@ export function AgentDetail() {
         </InlineBanner>
       )}
       {isPendingApproval && (
-        <div className="flex flex-wrap items-center gap-3 rounded-md border border-amber-300/60 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-400/40 dark:bg-amber-950/30 dark:text-amber-200">
+        <div className={`flex flex-wrap items-center gap-3 rounded-md border ${uiStyle("border-amber-300/60 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-400/40 dark:bg-amber-950/30 dark:text-amber-200", "border-warning/30 bg-warning-surface px-3 py-2 text-sm text-warning")}`}>
           <span>This agent is awaiting approval. It can run once approved.</span>
           <Button
             variant="outline"
@@ -1406,7 +1547,7 @@ function LatestRunCard({
         })
       : issuesById;
   const { task, runHref, rowHref } = resolveLatestRunNavigation(run, agentId, effectiveIssuesById);
-  const statusInfo = runStatusIcons[run.status] ?? { icon: Clock, color: "text-neutral-400" };
+  const statusInfo = runStatusIcons[run.status] ?? { icon: Clock, color: uiStyle("text-neutral-400", "text-muted-foreground") };
   const StatusIcon = statusInfo.icon;
 
   return (
@@ -1419,8 +1560,8 @@ function LatestRunCard({
           <h3 className="flex items-center gap-2 text-sm font-medium transition-colors hover:text-foreground">
             {isLive && (
               <span className="relative flex h-2 w-2">
-                <span className="animate-pulse absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75" />
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-blue-500" />
+                <span className={`animate-pulse absolute inline-flex h-full w-full rounded-full ${uiStyle("bg-blue-400", "bg-interactive")} opacity-75`} />
+                <span className={uiStyle("relative inline-flex rounded-full h-2 w-2 bg-blue-500", "relative inline-flex rounded-full h-2 w-2 bg-interactive")} />
               </span>
             )}
             <span>{isLive ? "Live Run" : "Latest Run"}</span>
@@ -1435,7 +1576,7 @@ function LatestRunCard({
         to={rowHref}
         className={cn(
           "block border rounded-lg p-4 space-y-2 w-full no-underline transition-colors hover:bg-muted/50 cursor-pointer",
-          isLive ? "border-blue-500/30 shadow-(--shadow-extract-14)" : "border-border"
+          isLive ? uiStyle("border-blue-500/30 shadow-(--shadow-extract-14)", "border-info/30 shadow-(--shadow-extract-14)") : "border-border"
         )}
       >
         <div className="flex items-center gap-2">
@@ -1447,16 +1588,16 @@ function LatestRunCard({
               <span className="font-mono text-xs text-muted-foreground">
                 {task.identifier ?? task.id.slice(0, 8)}
               </span>
-              <span className="truncate text-xs">{task.title}</span>
+              <span className={cn("truncate text-xs", ANALYTICS_WORK_CONTENT_CLASS)}>{task.title}</span>
             </>
           ) : (
             <>
               <span className="font-mono text-xs text-muted-foreground">{run.id.slice(0, 8)}</span>
               <Badge variant="ghost" className={cn(
                 "px-1.5 text-(length:--text-nano)",
-                source === "timer" ? "bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300"
-                  : source === "assignment" ? "bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300"
-                  : source === "on_demand" ? "bg-cyan-100 text-cyan-700 dark:bg-cyan-900/50 dark:text-cyan-300"
+                source === "timer" ? uiStyle("bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300", "bg-info-surface text-info")
+                  : source === "assignment" ? uiStyle("bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300", "bg-review-surface text-review")
+                  : source === "on_demand" ? uiStyle("bg-cyan-100 text-cyan-700 dark:bg-cyan-900/50 dark:text-cyan-300", "bg-info-surface text-info")
                   : "bg-muted text-muted-foreground"
               )}>
                 {invocationSourceLabel(source)}
@@ -1510,16 +1651,22 @@ export function AgentOverview({
   });
   const creatorLabel = resolveAgentCreatorLabel(agent.createdByUserId, userDirectory.data?.users);
   const creatorFailed = hasHumanCreator && queryViewKind(userDirectory) === "error";
-  const activity = useQuery({
-    queryKey: [...queryKeys.activity(agent.companyId), "agent-overview", agent.id],
-    queryFn: () => activityApi.list(agent.companyId, { agentId: agent.id, limit: OVERVIEW_ACTIVITY_LIMIT }),
-  });
+  const activitySummary = useQuery(
+    agentOverviewActivitySummaryQueryOptions({
+      companyId: agent.companyId,
+      agentId: agent.id,
+      enabled: true,
+    }),
+  );
   const now = Date.now();
   const weekAgo = now - 7 * 24 * 60 * 60 * 1000;
   const twoDaysAgo = now - 2 * 24 * 60 * 60 * 1000;
-  const activityThisWeek = countSince(activity.data ?? [], weekAgo, OVERVIEW_ACTIVITY_LIMIT);
-  const runsThisWeek = countSince(runs, weekAgo, HEARTBEAT_RUN_LIST_DEFAULT_LIMIT);
-  const recentFailures = countSince(runs, twoDaysAgo, HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, (run) => run.status === "failed");
+  const activityThisWeek = {
+    count: activitySummary.data?.count ?? 0,
+    atLeast: Boolean(activitySummary.data?.capped),
+  };
+  const runsThisWeek = countSince(runs, weekAgo, AGENT_DETAIL_HEARTBEATS_LIMIT);
+  const recentFailures = countSince(runs, twoDaysAgo, AGENT_DETAIL_HEARTBEATS_LIMIT, (run) => run.status === "failed");
   const budget = agent.budgetMonthlyCents ?? 0;
   const spent = agent.spentMonthlyCents ?? 0;
   const budgetPercent = budget > 0 ? Math.round((spent / budget) * 100) : null;
@@ -1528,7 +1675,7 @@ export function AgentOverview({
       <div className="grid grid-cols-1 gap-(--agent-detail-module-gap) sm:grid-cols-2 lg:grid-cols-4">
         <AgentMetricTile
           icon={ActivityIcon}
-          value={activity.isLoading ? "–" : formatWindowCount(activityThisWeek)}
+          value={activitySummary.isLoading ? "–" : formatWindowCount(activityThisWeek)}
           label="Activity"
           description="Events this week"
           to={agentDetailHref(agentRef, "activity")}
@@ -1874,6 +2021,7 @@ export function ConfigurationTab({
               </p>
             </div>
             <ToggleSwitch
+              aria-label={uiRefresh ? "Can create new agents" : undefined}
               checked={canCreateAgents}
               onCheckedChange={() =>
                 updatePermissions.mutate({
@@ -1893,6 +2041,7 @@ export function ConfigurationTab({
               </p>
             </div>
             <ToggleSwitch
+              aria-label={uiRefresh ? "Can create/import skills" : undefined}
               checked={canCreateSkills}
               onCheckedChange={() =>
                 updatePermissions.mutate({
@@ -1912,6 +2061,7 @@ export function ConfigurationTab({
               </p>
             </div>
             <ToggleSwitch
+              aria-label={uiRefresh ? "Can assign tasks" : undefined}
               checked={canAssignTasks}
               onCheckedChange={() =>
                 updatePermissions.mutate({
@@ -1977,11 +2127,21 @@ export function PromptsTab({
   const queryClient = useQueryClient();
   const { selectedCompanyId } = useCompany();
   const { isMobile } = useSidebar();
-  const initialEntryFile = useMemo(() => {
-    const configured = (agent.adapterConfig as Record<string, unknown> | undefined)?.instructionsEntryFile;
-    return typeof configured === "string" && configured.trim().length > 0 ? configured.trim() : "AGENTS.md";
-  }, [agent.adapterConfig]);
-  const [selectedFile, setSelectedFileState] = useState<string>(initialEntryFile);
+  const initialEntryFile = useMemo(
+    () => resolveInitialInstructionEntryFile(asRecord(agent.adapterConfig)),
+    [agent.adapterConfig],
+  );
+  const [selectedFileState, setSelectedFileState] = useState<{
+    agentId: string;
+    path: string;
+    explicit: boolean;
+  }>(() => ({
+    agentId: agent.id,
+    path: initialEntryFile,
+    explicit: false,
+  }));
+  const selectedFile = selectedFileState.agentId === agent.id ? selectedFileState.path : initialEntryFile;
+  const hasExplicitFileSelection = selectedFileState.agentId === agent.id && selectedFileState.explicit;
   const [instructionMode, setInstructionMode] = useState<InstructionViewMode>("raw");
   const [showFilePanel, setShowFilePanel] = useState(false);
   const [draft, setDraft] = useState<{ path: string; content: string } | null>(null);
@@ -2030,13 +2190,17 @@ export function PromptsTab({
     editorInteractedRef.current = false;
     setInstructionMode(mode);
   }, []);
-  const setSelectedFile = useCallback((filePath: string, mode: InstructionViewMode = "raw") => {
+  const setSelectedFile = useCallback((
+    filePath: string,
+    mode: InstructionViewMode = "raw",
+    explicit = false,
+  ) => {
     changeInstructionMode(mode);
     draftBaseRevisionRef.current = undefined;
     draftBaseHashRef.current = undefined;
     setCandidateRunId(null);
-    setSelectedFileState(filePath);
-  }, [changeInstructionMode]);
+    setSelectedFileState({ agentId: agent.id, path: filePath, explicit });
+  }, [agent.id, changeInstructionMode]);
 
   const initialEntryFileRef = useRef(initialEntryFile);
   initialEntryFileRef.current = initialEntryFile;
@@ -2062,8 +2226,10 @@ export function PromptsTab({
 
   const { data: bundle, isLoading: bundleLoading, error: bundleError, refetch: refetchBundle, isFetching: bundleFetching } = useQuery({
     queryKey: queryKeys.agents.instructionsBundle(agent.id),
-    queryFn: () => agentsApi.instructionsBundle(agent.id, companyId),
+    queryFn: ({ signal }) => agentsApi.instructionsBundle(agent.id, companyId, { signal }),
     enabled: Boolean(companyId && isLocal),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
     refetchInterval: draft === null ? 30_000 : false,
   });
 
@@ -2120,18 +2286,21 @@ export function PromptsTab({
       preliminaryFileKind === "pdf");
   const optimisticInitialEntryFetch =
     !bundle &&
+    !bundleError &&
     selectedOrEntryFile === initialEntryFile &&
     !pendingFiles.includes(selectedOrEntryFile);
 
   const { data: selectedFileDetail, isLoading: fileLoading, error: fileError } = useQuery({
     queryKey: queryKeys.agents.instructionsFile(agent.id, selectedOrEntryFile),
-    queryFn: () => agentsApi.instructionsFile(agent.id, selectedOrEntryFile, companyId),
+    queryFn: ({ signal }) => agentsApi.instructionsFile(agent.id, selectedOrEntryFile, companyId, { signal }),
     enabled: Boolean(
       companyId &&
       isLocal &&
       !isDirectMediaFile &&
       (selectedFileExists || optimisticInitialEntryFetch),
     ),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
     refetchInterval: draft === null ? 30_000 : false,
     retry: (failureCount, err) => {
       if (err instanceof ApiError && err.status === 404) return false;
@@ -2139,10 +2308,26 @@ export function PromptsTab({
     },
   });
 
+  usePageContentReady(
+    resolvePromptsTabPageContentReady({
+      isLocal,
+      hasBundle: Boolean(bundle),
+      bundleLoading,
+      hasBundleError: Boolean(bundleError),
+      selectedFileExists,
+      isDirectMediaFile,
+      hasSelectedFileDetail: selectedFileDetail !== undefined,
+      fileLoading,
+      hasFileError: Boolean(fileError),
+    }),
+  );
+
   const candidates = useQuery({
     queryKey: queryKeys.agents.instructionCandidates(agent.id),
-    queryFn: () => agentsApi.instructionCandidates(agent.id, companyId),
-    enabled: Boolean(companyId && isLocal && currentMode === "managed"),
+    queryFn: ({ signal }) => agentsApi.instructionCandidates(agent.id, companyId, { signal }),
+    enabled: Boolean(companyId && isLocal && bundle && currentMode === "managed"),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   // Whole-folder failures belong to their run's diagnostics. They have no
   // preserved edits to resolve and do not describe the current saved files.
@@ -2158,7 +2343,7 @@ export function PromptsTab({
     },
     onSuccess: ({ candidate, file, agentId: requestedAgentId }) => {
       if (candidateAgentRef.current !== requestedAgentId) return;
-      setSelectedFile(candidate.entryFile, "edit");
+      setSelectedFile(candidate.entryFile, "edit", true);
       if (file) queryClient.setQueryData(queryKeys.agents.instructionsFile(agent.id, candidate.entryFile), file);
       draftBaseRevisionRef.current = file?.revision?.id ?? null;
       setCandidateRunId(candidate.runId);
@@ -2274,6 +2459,7 @@ export function PromptsTab({
 
   useEffect(() => {
     if (!bundle) return;
+    if (editingFileName || fileNameDraft !== null) return;
     if (draft && draft.path === selectedFile) return;
     if (!bundleMatchesDraft) {
       if (selectedFile !== currentEntryFile) setSelectedFile(currentEntryFile);
@@ -2285,10 +2471,16 @@ export function PromptsTab({
       if (selectedFile !== bundle.entryFile) setSelectedFile(bundle.entryFile);
       return;
     }
+    if (!hasExplicitFileSelection && bundle.entryFile && selectedFile !== bundle.entryFile) {
+      setSelectedFile(
+        availablePaths.includes(bundle.entryFile) ? bundle.entryFile : availablePaths[0]!,
+      );
+      return;
+    }
     if (!availablePaths.includes(selectedFile) && selectedFile !== currentEntryFile && !pendingFiles.includes(selectedFile)) {
       setSelectedFile(availablePaths.includes(bundle.entryFile) ? bundle.entryFile : availablePaths[0]!);
     }
-  }, [bundle, bundleMatchesDraft, currentEntryFile, draft, pendingFiles, selectedFile, setSelectedFile]);
+  }, [bundle, bundleMatchesDraft, currentEntryFile, draft, editingFileName, fileNameDraft, hasExplicitFileSelection, pendingFiles, selectedFile, setSelectedFile]);
 
   useEffect(() => {
     const nextExpanded = new Set<string>();
@@ -2464,7 +2656,7 @@ export function PromptsTab({
             setPendingFiles([]);
             setDraft(null);
             setFileNameDraft(null);
-            setSelectedFile(renamedFilePath);
+            setSelectedFile(renamedFilePath, "raw", true);
             queryClient.invalidateQueries({ queryKey: queryKeys.agents.instructionsBundle(agent.id) });
             queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.id) });
           } catch (error) {
@@ -2645,7 +2837,7 @@ export function PromptsTab({
       {(bundle?.warnings ?? []).length > 0 && (
         <div className="space-y-2">
           {(bundle?.warnings ?? []).map((warning) => (
-            <div key={warning} className="rounded-md border border-sky-500/25 bg-sky-500/10 px-3 py-2 text-xs text-sky-900 dark:text-sky-100">
+            <div key={warning} className={uiStyle("rounded-md border border-sky-500/25 bg-sky-500/10 px-3 py-2 text-xs text-sky-900 dark:text-sky-100", "rounded-md border border-info/30 bg-info-surface px-3 py-2 text-xs text-info")}>
               {warning}
             </div>
           ))}
@@ -2697,7 +2889,7 @@ export function PromptsTab({
                     let suffix = 2;
                     while (fileOptions.some(path => path.toLowerCase() === candidate.toLowerCase())) candidate = `Untitled-${suffix++}.md`;
                     setPendingFiles([candidate]);
-                    setSelectedFile(candidate, "edit");
+                    setSelectedFile(candidate, "edit", true);
                     draftBaseRevisionRef.current = null;
                     draftBaseHashRef.current = null;
                     setDraft({ path: candidate, content: "" });
@@ -2745,7 +2937,7 @@ export function PromptsTab({
               setFileNameDraft(null);
               setEditingFileName(false);
               setFileNameError(null);
-              setSelectedFile(filePath);
+              setSelectedFile(filePath, "raw", true);
               if (!fileOptions.includes(filePath)) setDraft({ path: filePath, content: "" });
               if (isMobile) setShowFilePanel(false);
             }}
@@ -2760,7 +2952,7 @@ export function PromptsTab({
                 return (
                   <Tooltip>
                     <TooltipTrigger asChild>
-                      <span className="ml-3 shrink-0 rounded border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200 px-1.5 py-0.5 text-(length:--text-nano) uppercase tracking-wide cursor-help">
+                      <span className={`ml-3 shrink-0 rounded border ${uiStyle("border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200", "border-warning/30 bg-warning-surface text-warning")} px-1.5 py-0.5 text-(length:--text-nano) uppercase tracking-wide cursor-help`}>
                         virtual file
                       </span>
                     </TooltipTrigger>
@@ -3135,7 +3327,7 @@ function RunListItem({
   const source = runInvocationSource(run);
   const statusInfo = isRecoveredAttempt
     ? { icon: RotateCcw, color: "text-muted-foreground" }
-    : (runStatusIcons[run.status] ?? { icon: Clock, color: "text-neutral-400" });
+    : (runStatusIcons[run.status] ?? { icon: Clock, color: uiStyle("text-neutral-400", "text-muted-foreground") });
   const StatusIcon = statusInfo.icon;
   const metrics = runMetrics(run);
   const summary = run.resultJson
@@ -3159,9 +3351,9 @@ function RunListItem({
         </span>
         <Badge variant="ghost" className={cn(
           "px-1.5 text-(length:--text-nano)",
-          source === "timer" ? "bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300"
-            : source === "assignment" ? "bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300"
-            : source === "on_demand" ? "bg-cyan-100 text-cyan-700 dark:bg-cyan-900/50 dark:text-cyan-300"
+          source === "timer" ? uiStyle("bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300", "bg-info-surface text-info")
+            : source === "assignment" ? uiStyle("bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300", "bg-review-surface text-review")
+            : source === "on_demand" ? uiStyle("bg-cyan-100 text-cyan-700 dark:bg-cyan-900/50 dark:text-cyan-300", "bg-info-surface text-info")
             : "bg-muted text-muted-foreground"
         )}>
           {invocationSourceLabel(source)}
@@ -3354,45 +3546,82 @@ export function RunAccountingMetrics({ run }: { run: HeartbeatRun }) {
   );
 }
 
-function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, recoveredByRunId = null }: { run: HeartbeatRun; agentRouteId: string; adapterType: string; adapterConfig: Record<string, unknown>; recoveredByRunId?: string | null }) {
+export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, recoveredByRunId = null }: { run: HeartbeatRun; agentRouteId: string; adapterType: string; adapterConfig: Record<string, unknown>; recoveredByRunId?: string | null }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const { data: hydratedRun } = useQuery({
     queryKey: queryKeys.runDetail(initialRun.id),
-    queryFn: () => heartbeatsApi.get(initialRun.id),
+    queryFn: ({ signal }) => heartbeatsApi.get(initialRun.id, { signal }),
     enabled: Boolean(initialRun.id),
+    staleTime: (query) =>
+      isTerminalRunStatus((query.state.data ?? initialRun).status) ? Infinity : 0,
+    refetchOnWindowFocus: false,
     refetchInterval: (query) => runDetailRefetchIntervalMs(
       (query.state.data ?? initialRun).status,
     ),
   });
   const run = hydratedRun ?? initialRun;
-  const { data: boardAccess } = useQuery({
-    queryKey: queryKeys.access.currentBoardAccess,
-    queryFn: () => accessApi.getCurrentBoardAccess(),
-  });
+  const isTerminalRun = isTerminalRunStatus(run.status);
+  const terminalCapturingDeadlineRef = useRef<number | null>(null);
+  useEffect(() => {
+    terminalCapturingDeadlineRef.current = null;
+  }, [run.id, isTerminalRun]);
+  useEffect(() => {
+    if (!run.id) return;
+    if (!isTerminalRun) {
+      markRunObservedLive(queryClient, "run-detail", run.id);
+      return;
+    }
+    if (consumeRunObservedLive(queryClient, "run-detail", run.id)) {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.providerTraceMetadata(run.companyId, [run.id]),
+      });
+    }
+  }, [isTerminalRun, queryClient, run.companyId, run.id]);
+  const { data: boardAccess } = useQuery(agentDetailBoardAccessQueryOptions());
   const canUseProviderTrace =
     boardAccess?.source === "local_implicit" ||
     boardAccess?.isInstanceAdmin === true;
-  const { data: experimentalSettings } = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
+  const runToolbarSlotsResult = usePluginSlots({
+    slotTypes: ["toolbarButton"],
+    entityType: "run",
+    companyId: run.companyId,
+    enabled: Boolean(run.companyId),
   });
-  const paperclipDeveloperMode =
-    experimentalSettings?.enablePaperclipDeveloperMode === true;
+  const runToolbarSlots = runToolbarSlotsResult?.errorMessage
+    ? []
+    : (runToolbarSlotsResult?.slots ?? []);
   const canRerunWithProviderTrace = canUseProviderTrace && supportsRawProviderTrace(adapterType, adapterConfig);
   const { data: providerTraceRows } = useQuery({
     queryKey: queryKeys.providerTraceMetadata(run.companyId, [run.id]),
-    queryFn: () => heartbeatsApi.providerTraceMetadata(run.companyId, [run.id]),
+    queryFn: ({ signal }) => heartbeatsApi.providerTraceMetadata(run.companyId, [run.id], { signal }),
     enabled: canUseProviderTrace,
-    refetchInterval:
-      run.status === "running" || run.status === "queued" ? 3000 : false,
+    staleTime: (query) => {
+      if (!isTerminalRun) return 0;
+      const trace = query.state.data?.[0];
+      return trace?.status === "capturing" ? 0 : Infinity;
+    },
+    refetchOnWindowFocus: false,
+    refetchInterval: (query) => {
+      if (run.status === "running" || run.status === "queued") return 3000;
+      if (isTerminalRun && query.state.data?.[0]?.status === "capturing") {
+        const now = Date.now();
+        if (terminalCapturingDeadlineRef.current === null) {
+          terminalCapturingDeadlineRef.current = now + 15_000;
+        }
+        return now < terminalCapturingDeadlineRef.current ? 3000 : false;
+      }
+      return false;
+    },
   });
   const providerTraceMetadata = providerTraceRows?.[0] ?? null;
   const metrics = runMetrics(run);
   const { data: userDirectory } = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(run.companyId),
-    queryFn: () => accessApi.listUserDirectory(run.companyId),
+    queryFn: ({ signal }) => accessApi.listUserDirectory(run.companyId, { signal }),
     enabled: Boolean(run.companyId && run.responsibleUserId),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const responsibleUserName = useMemo(() => {
     if (!run.responsibleUserId) return null;
@@ -3508,7 +3737,9 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, 
 
   const { data: touchedIssues } = useQuery({
     queryKey: queryKeys.runIssues(run.id),
-    queryFn: () => activityApi.issuesForRun(run.id),
+    queryFn: ({ signal }) => activityApi.issuesForRun(run.id, { signal }),
+    staleTime: isTerminalRun ? 60_000 : 0,
+    refetchOnWindowFocus: false,
   });
   const touchedIssueIds = useMemo(
     () => Array.from(new Set((touchedIssues ?? []).map((issue) => issue.issueId))),
@@ -3630,10 +3861,18 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, 
                 <Eye className="h-3.5 w-3.5 mr-1" />
                 Inspect run
               </Button>
-              <HoneycombRunLink
-                runId={run.id}
-                enabled={paperclipDeveloperMode && canUseProviderTrace}
-              />
+              {runToolbarSlots.map((slot) => (
+                <PluginSlotMount
+                  key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
+                  slot={slot}
+                  context={{
+                    companyId: run.companyId,
+                    entityType: "run",
+                    entityId: run.id,
+                  }}
+                  fallback={null}
+                />
+              ))}
               {canRerunWithProviderTrace && !["queued", "running"].includes(run.status) ? (
                 <Button
                   variant="ghost"
@@ -3767,7 +4006,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, 
                     Login URL:
                     <a
                       href={claudeLoginResult.loginUrl}
-                      className="text-blue-600 underline underline-offset-2 ml-1 break-all dark:text-blue-400"
+                      className={uiStyle("text-blue-600 underline underline-offset-2 ml-1 break-all dark:text-blue-400", "text-info underline underline-offset-2 ml-1 break-all")}
                       target="_blank"
                       rel="noreferrer"
                     >
@@ -3778,12 +4017,12 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, 
                 {claudeLoginResult && (
                   <>
                     {!!claudeLoginResult.stdout && (
-                      <pre className={cn("bg-neutral-100 dark:bg-neutral-950 rounded-md p-3 text-xs font-mono text-foreground overflow-x-auto whitespace-pre-wrap", ANALYTICS_MASK_CLASS)}>
+                      <pre className={cn(`${uiStyle("bg-neutral-100 dark:bg-neutral-950", "bg-muted")} rounded-md p-3 text-xs font-mono text-foreground overflow-x-auto whitespace-pre-wrap`, ANALYTICS_MASK_CLASS)}>
                         {claudeLoginResult.stdout}
                       </pre>
                     )}
                     {!!claudeLoginResult.stderr && (
-                      <pre className={cn("bg-neutral-100 dark:bg-neutral-950 rounded-md p-3 text-xs font-mono text-red-700 dark:text-red-300 overflow-x-auto whitespace-pre-wrap", ANALYTICS_MASK_CLASS)}>
+                      <pre className={cn(`${uiStyle("bg-neutral-100 dark:bg-neutral-950 rounded-md p-3 text-xs font-mono text-red-700 dark:text-red-300", "bg-muted rounded-md p-3 text-xs font-mono text-destructive")} overflow-x-auto whitespace-pre-wrap`, ANALYTICS_MASK_CLASS)}>
                         {claudeLoginResult.stderr}
                       </pre>
                     )}
@@ -3798,7 +4037,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, 
               />
             )}
             {hasNonZeroExit && (
-              <div className="text-xs text-red-600 dark:text-red-400">
+              <div className={uiStyle("text-xs text-red-600 dark:text-red-400", "text-xs text-destructive")}>
                 Exit code {run.exitCode}
                 {run.signal && <span className="text-muted-foreground ml-1">(signal: {run.signal})</span>}
               </div>
@@ -3818,7 +4057,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, 
             >
               <ChevronRight className={cn("h-3 w-3 transition-transform", sessionOpen && "rotate-90")} />
               Session
-              {sessionChanged && <span className="text-yellow-400 ml-1">(changed)</span>}
+              {sessionChanged && <span className={uiStyle("text-yellow-400 ml-1", "text-warning ml-1")}>(changed)</span>}
             </button>
             {sessionOpen && (
               <div className="px-4 pb-3 space-y-1 text-xs">
@@ -3881,7 +4120,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, 
               >
                 <div className="flex items-center gap-2 min-w-0">
                   <StatusBadge status={issue.status} />
-                  <span className="truncate">{issue.title}</span>
+                  <span className={cn("truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{issue.title}</span>
                 </div>
                 <span className="font-mono text-muted-foreground shrink-0 ml-2">{issue.identifier ?? issue.issueId.slice(0, 8)}</span>
               </Link>
@@ -3893,8 +4132,8 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, 
       {/* stderr excerpt for failed runs */}
       {run.stderrExcerpt && (
         <div className="space-y-1">
-          <span className="text-xs font-medium text-red-600 dark:text-red-400">stderr</span>
-          <pre className={cn("bg-neutral-100 dark:bg-neutral-950 rounded-md p-3 text-xs font-mono text-red-700 dark:text-red-300 overflow-x-auto whitespace-pre-wrap", ANALYTICS_MASK_CLASS)}>{run.stderrExcerpt}</pre>
+          <span className={uiStyle("text-xs font-medium text-red-600 dark:text-red-400", "text-xs font-medium text-destructive")}>stderr</span>
+          <pre className={cn(`${uiStyle("bg-neutral-100 dark:bg-neutral-950 rounded-md p-3 text-xs font-mono text-red-700 dark:text-red-300", "bg-muted rounded-md p-3 text-xs font-mono text-destructive")} overflow-x-auto whitespace-pre-wrap`, ANALYTICS_MASK_CLASS)}>{run.stderrExcerpt}</pre>
         </div>
       )}
 
@@ -3902,7 +4141,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, 
       {run.stdoutExcerpt && !run.logRef && (
         <div className="space-y-1">
           <span className="text-xs font-medium text-muted-foreground">stdout</span>
-          <pre className={cn("bg-neutral-100 dark:bg-neutral-950 rounded-md p-3 text-xs font-mono text-foreground overflow-x-auto whitespace-pre-wrap", ANALYTICS_MASK_CLASS)}>{run.stdoutExcerpt}</pre>
+          <pre className={cn(`${uiStyle("bg-neutral-100 dark:bg-neutral-950", "bg-muted")} rounded-md p-3 text-xs font-mono text-foreground overflow-x-auto whitespace-pre-wrap`, ANALYTICS_MASK_CLASS)}>{run.stdoutExcerpt}</pre>
         </div>
       )}
 
@@ -3982,12 +4221,12 @@ export function KeysTab({ agentId, companyId }: { agentId: string; companyId?: s
     <div className="space-y-6">
       {/* New token banner */}
       {newToken && (
-        <div className="border border-yellow-300 dark:border-yellow-600/40 bg-yellow-50 dark:bg-yellow-500/5 rounded-lg p-4 space-y-2">
-          <p className="text-sm font-medium text-yellow-700 dark:text-yellow-400">
+        <div className={`border ${uiStyle("border-yellow-300 dark:border-yellow-600/40 bg-yellow-50 dark:bg-yellow-500/5", "border-warning/30 bg-warning-surface")} rounded-lg p-4 space-y-2`}>
+          <p className={uiStyle("text-sm font-medium text-yellow-700 dark:text-yellow-400", "text-sm font-medium text-warning")}>
             API key created — copy it now, it will not be shown again.
           </p>
           <div className="flex items-center gap-2">
-            <code className={cn("flex-1 bg-neutral-100 dark:bg-neutral-950 rounded px-3 py-1.5 text-xs font-mono text-green-700 dark:text-green-300 truncate", ANALYTICS_NO_CAPTURE_CLASS)}>
+            <code className={cn(uiStyle("flex-1 bg-neutral-100 dark:bg-neutral-950 rounded px-3 py-1.5 text-xs font-mono text-green-700 dark:text-green-300 truncate", "flex-1 bg-muted rounded px-3 py-1.5 text-xs font-mono text-success truncate"), ANALYTICS_NO_CAPTURE_CLASS)}>
               {tokenVisible ? newToken : newToken.replace(/./g, "•")}
             </code>
             <Button
@@ -4006,7 +4245,7 @@ export function KeysTab({ agentId, companyId }: { agentId: string; companyId?: s
             >
               <Copy className="h-3.5 w-3.5" />
             </Button>
-            {copied && <span className="text-xs text-green-400">Copied!</span>}
+            {copied && <span className={uiStyle("text-xs text-green-400", "text-xs text-success")}>Copied!</span>}
           </div>
           <Button
             variant="ghost"

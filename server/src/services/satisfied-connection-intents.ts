@@ -14,6 +14,7 @@ import { getSecretProvider } from "../secrets/provider-registry.js";
 import { createToolGatewayService } from "./tool-gateway.js";
 import { isAiAuthenticationBlocked, isAiAuthenticationFailure, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
+import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { attributeBlock, blockedStatusDetailsSql } from "./interruption-block-release.js";
 import {
   hasNativeLocalProcessStop,
@@ -444,7 +445,13 @@ export async function connectionContinuationPendingResponse(db: Db, task: Task, 
   policyRunId?: string | null, verifiedAnswerTarget?: string): Promise<"interaction" | "approval" | null> {
   const interactions = await db.select().from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, task.companyId), eq(issueThreadInteractions.issueId, task.id),
-    or(eq(issueThreadInteractions.status, "pending"), and(eq(issueThreadInteractions.kind, "connection_intent"), eq(issueThreadInteractions.status, "expired"))),
+    or(
+      and(
+        eq(issueThreadInteractions.status, "pending"),
+        activeIssueInteractionCondition({ runId: policyRunId, responsibleUserId }),
+      ),
+      and(eq(issueThreadInteractions.kind, "connection_intent"), eq(issueThreadInteractions.status, "expired")),
+    ),
   ));
   for (const interaction of interactions) {
     // The recipient is waiting to answer this exact card. All other waits still apply.

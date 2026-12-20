@@ -96,6 +96,7 @@ const completionClaimSchema = {
     },
     remainingWork: {
       type: "array",
+      description: "Include completionClaim.remainingWork in every report. Use [] when no work remains. Otherwise, list the remaining work and mark each item that blocks completion.",
       items: {
         type: "object",
         additionalProperties: false,

@@ -17,6 +17,7 @@ import {
   sameOpenCodeProxyCompletionContract,
 } from "./opencode-proxy-task-envelope.js";
 import {
+  openCodeProxyDelegationNotification,
   openCodeProxyItemNotification,
   openCodeProxyToolNotification,
   openCodeProxyTerminalNotification,
@@ -139,6 +140,9 @@ async function open(
     ),
     runtimeContext,
     dynamicTools,
+    // The Runner ends the session when a provider calls a tool outside its
+    // catalog, so offer exactly that catalog. An account test's is empty.
+    addCompletionTools: !Array.isArray(params.dynamicTools),
     // Runner owns these calls until a durable result, cancellation, or lease
     // expiry. A shorter MCP deadline would leave an unknown effect pending.
     durableToolRequests: true,
@@ -216,9 +220,23 @@ function announceTurnStarted(opened: HarnessSession, turnId: string): void {
 async function pumpEvents(opened: HarnessSession): Promise<void> {
   for await (const event of opened.events()) {
     const payload = record(event.payload);
-    const toolActivity = openCodeProxyToolNotification({ eventType: event.eventType,
-      threadId: opened.ids().driverSessionId, turnId: event.turnId, payload });
-    if (toolActivity) {
+    const delegationActivity = openCodeProxyDelegationNotification({
+      eventType: event.eventType,
+      threadId: opened.ids().driverSessionId,
+      turnId: event.turnId,
+      payload,
+    });
+    const toolActivity = delegationActivity
+      ? null
+      : openCodeProxyToolNotification({
+          eventType: event.eventType,
+          threadId: opened.ids().driverSessionId,
+          turnId: event.turnId,
+          payload,
+        });
+    if (delegationActivity) {
+      send(delegationActivity);
+    } else if (toolActivity) {
       send(toolActivity);
     } else if (event.eventType === "turn.started") {
       if (typeof event.turnId === "string")

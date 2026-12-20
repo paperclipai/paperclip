@@ -31,7 +31,7 @@ import { TOOL_CALL_LOOP_REFUSAL_LIMIT, ToolCallLoopError, toolCallLoopContinuati
 import { enableReattachPhase, isReattachPhaseActive, joinReattachPhase, onReattachPhaseEnd, resetReattachPhaseForTests, type ReattachPhaseSummary } from "../heartbeat/run-admission.js";
 import { createSystemRecovery, failSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure } from "../system-recovery-state.js";
 import { registerRunStartHandover } from "../run-start-handover.js";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { SQL } from "drizzle-orm";
@@ -107,6 +107,7 @@ import { captureDirectorySnapshot, directorySnapshotSha256, serializeDirectorySn
 import { agentInstructionWorkingCopies } from "@paperclipai/db";
 import * as noLaunchProofModule from "./native-maintenance-no-launch.js";
 import { requiresExecutionReconciliation } from "@paperclipai/shared";
+import { LocalRuntimeApiListenerClosedError } from "../../runtime-api.js";
 import {
   NativeSessionCleanupQuarantinedError,
   NativeSessionCloseUnrecoverableError,
@@ -125,9 +126,15 @@ import {
   createNativeHarnessBackupStamp,
   verifyNativeHarnessBackupStamp,
 } from "./native-harness-backup-stamp.js";
+import * as liveApps from "./live-assigned-mcp-tools.js";
+import { LIVE_APP_CONTRACT } from "./app-tool-contract.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { prepareIsolatedCodexHome } from "../../vendor/paperclip-runner/testing.js";
-import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
+import {
+  LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
+  LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+  nativeToolContractFingerprintForTarget,
+} from "./native-session-resume.js";
 import { forwardRemoteMcpRequest } from "./remote-mcp-relay.js";
 import { createCapabilityRunnerdProviderEnvironment } from "@paperclipai/paperclip-runner/live";
 import * as nativeSessionResume from "./native-session-resume.js";
@@ -171,8 +178,13 @@ vi.mock("../usage-receipts.js", async (importOriginal) => ({
 const wakeAnchor = vi.hoisted(() => ({ read: vi.fn(async (_db: unknown, _runId: string): Promise<number | null> => null) }));
 vi.mock("./native-run-wake-anchor.js", () => ({ readNativeRunWakeRequestedAtMs: wakeAnchor.read }));
 
+const usageDelivery = vi.hoisted(() => ({
+  continuationCapture: vi.fn(async (_event: unknown) => undefined),
+  createContinuation: vi.fn(async (_db: unknown, _input: unknown) => ({ capture: usageDelivery.continuationCapture })),
+}));
 vi.mock("./native-usage-delivery.js", () => ({
   createNativeUsageDelivery: vi.fn(async () => ({ capture: async () => undefined })),
+  createNativeUsageContinuationDelivery: usageDelivery.createContinuation,
 }));
 
 const githubAccess = vi.hoisted(() => ({
@@ -380,8 +392,10 @@ vi.mock("@paperclipai/adapter-codex-local/server", async (importOriginal) => ({
 }));
 
 vi.mock("./paperclip-runner-tool-authority.js", () => ({
+  nativeToolTelemetryOperation: () => "other",
   PaperclipRunnerToolAuthority: class {
     close() {}
+    async prepareDirectTools() {}
     readonly binding: Record<string, unknown>;
 
     constructor(_db: unknown, binding: Record<string, unknown>) {
@@ -395,10 +409,15 @@ vi.mock("./paperclip-runner-tool-authority.js", () => ({
     async execute(call: unknown) {
       return state.toolAuthorityExecute(this.binding, call);
     }
+
+    async recover(_call: unknown) {
+      return null;
+    }
   },
 }));
 
-vi.mock("./assigned-mcp-tools.js", () => ({
+vi.mock("./assigned-mcp-tools.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./assigned-mcp-tools.js")>(),
   createAssignedMcpTools: state.createAssignedMcpTools,
   getAssignedMcpGateway: () => ({}),
 }));
@@ -484,6 +503,7 @@ import {
   nativeSessionFailureDisposition,
   nativeFailedRunRetryStateIsSafe,
   verifyStoppedNativeSessionForContinuation,
+  verifyStoppedNativeSessionForReplacement,
   nativePreProviderRetryAfterCleanupStateIsSafe,
   reconcileRetainedNativeSessionCleanup,
   retainedNativeCleanupJournalMatches,
@@ -556,6 +576,7 @@ import {
   shouldRestoreNativeHarnessBackupIntoSandbox,
   remoteProviderStateNeverOpened,
   providerSessionReplaceableAfterStateLoss,
+  NATIVE_HARNESS_STATE_MISMATCH,
   restoreRemoteSuspendedRunnerCheckpoint,
 } from "./native-session-executor.js";
 import { onNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
@@ -651,6 +672,9 @@ describe("remote controller restart adoption", () => {
     recoveryRequestId: null,
     remote: { providerLeaseId: "sandbox", remoteCwd: "/workspace" },
   };
+  const sshClaim = { ...claim, remote: {
+    providerLeaseId: "ssh://worker@worker.example.test:22/workspace", remoteCwd: "/workspace/task",
+  } };
   function fixture(overrides: Record<string, unknown> = {}) {
     const execute = vi.fn(async (request: { args: string[] }) => {
       const script = request.args[1];
@@ -669,6 +693,7 @@ describe("remote controller restart adoption", () => {
       remoteCwd: "/workspace",
       providerKey: "daytona",
       leaseId: "lease",
+      effectiveCapabilities: { runnerWebSocketIngress: true },
       sandboxLeaseAcquisition: {
         outcome: "resumed" as const,
         providerLeaseId: "sandbox",
@@ -677,6 +702,59 @@ describe("remote controller restart adoption", () => {
     };
     return { execute, target };
   }
+  function sshFixture(overrides: Record<string, unknown> = {}) {
+    const { execute } = fixture(overrides);
+    const target = {
+      kind: "remote" as const, transport: "ssh" as const, leaseId: "lease", remoteCwd: "/workspace/task",
+      sshLeaseBinding: { providerLeaseId: sshClaim.remote.providerLeaseId, host: "worker.example.test", port: 22,
+        username: "worker", remoteWorkspacePath: "/workspace" },
+      spec: { host: "worker.example.test", port: 22, username: "worker", remoteWorkspacePath: "/workspace",
+        remoteCwd: "/workspace/task", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+    };
+    const factory = vi.spyOn(nativeSshCommandRunner, "createNativeSshCommandRunner").mockReturnValue({ execute } as never);
+    onTestFinished(() => factory.mockRestore());
+    return { execute, target, claim: sshClaim };
+  }
+  it("adopts the exact live SSH process through runner identity verification", async () => {
+    const { execute, target, claim: sshClaim } = sshFixture();
+    const adopted = await verifyRemoteRunnerOrSettledExit({
+      claim: sshClaim, target, identity, runId: "run", normalizedSessionId: "session", providerAttempt: 1,
+    });
+    expect(adopted?.pid).toBe(123);
+    expect(await adopted?.isAlive()).toBe(true);
+    expect(execute.mock.calls.every(([request]) => !request.args.join(" ").match(/nohup|mkdir|rm -|mv -/))).toBe(true);
+  });
+  it.each(["/workspace/", "/workspace/./", "/workspace-link"])("adopts the original SSH lease when the configured path %s resolves to another spelling", async remoteWorkspacePath => {
+    const { target, claim: sshClaim } = sshFixture();
+    target.spec.remoteWorkspacePath = remoteWorkspacePath;
+    target.sshLeaseBinding.remoteWorkspacePath = remoteWorkspacePath;
+    const adopted = await verifyRemoteRunnerReattachment({ claim: sshClaim, target, identity, runId: "run", normalizedSessionId: "session" });
+    expect(adopted.pid).toBe(123);
+  });
+  it.each(["missing", "different"])("rejects an SSH target with a %s saved lease binding before probing", async binding => {
+    const { execute, target, claim: sshClaim } = sshFixture();
+    const next = { ...target, sshLeaseBinding: binding === "missing" ? undefined
+      : { ...target.sshLeaseBinding, providerLeaseId: "ssh://worker@worker.example.test:22/another-workspace" } };
+    await expect(verifyRemoteRunnerReattachment({ claim: sshClaim, target: next, identity, runId: "run", normalizedSessionId: "session" }))
+      .rejects.toThrow("native_remote_recovery_lease_mismatch");
+    expect(execute).not.toHaveBeenCalled();
+  });
+  it.each(["host", "username", "port", "remoteWorkspacePath"] as const)("rejects a changed SSH %s before probing the remote runner", async field => {
+    const { execute, target, claim: sshClaim } = sshFixture();
+    if (field === "port") target.spec.port = 2222;
+    else target.spec[field] = "different";
+    await expect(verifyRemoteRunnerReattachment({ claim: sshClaim, target, identity, runId: "run", normalizedSessionId: "session" }))
+      .rejects.toThrow("native_remote_recovery_lease_mismatch: stage=runner_verification field=target");
+    expect(execute).not.toHaveBeenCalled();
+  });
+  it.each(["runId", "normalizedSessionId", "runnerInstanceId", "environmentLeaseId", "turnId", "itemId"])(
+    "rejects an SSH runner with a changed durable %s", async field => {
+      const { execute, target, claim: sshClaim } = sshFixture({ [field]: "different" });
+      await expect(verifyRemoteRunnerReattachment({ claim: sshClaim, target, identity, runId: "run", normalizedSessionId: "session" }))
+        .rejects.toThrow("runner_remote_recovery_identity_mismatch");
+      expect(execute).toHaveBeenCalledTimes(1);
+    },
+  );
   it("adopts the exact live sandbox process without spawning or copying state", async () => {
     const { execute, target } = fixture();
     const adopted = await verifyRemoteRunnerReattachment({
@@ -792,18 +870,23 @@ describe("remote controller restart adoption", () => {
     ).rejects.toThrow("runner_remote_recovery_identity_mismatch");
     expect(execute).toHaveBeenCalledTimes(1);
   });
-  it.each(["execution", "stop_cleanup", "invalid_cleanup"] as const)("wires remote adoption when only controller state survived on the host (%s)", async purpose => {
+  it.each((["sandbox", "ssh"] as const).flatMap(transport =>
+    (["codex", "opencode"] as const).flatMap(provider =>
+      (["execution", "stop_cleanup", "invalid_cleanup"] as const).map(purpose => ({ transport, provider, purpose }))),
+  ))("wires remote adoption when only controller state survived on the host ($transport, $provider, $purpose)", async ({ transport, provider, purpose }) => {
     const stateBase = await mkdtemp(
       join(tmpdir(), "paperclip-remote-reattach-"),
     );
     const previous = process.env.PAPERCLIP_RUNNER_STATE_DIR;
     process.env.PAPERCLIP_RUNNER_STATE_DIR = stateBase;
-    const current = {
+    const current: NativeExecutionInput = {
       ...execution,
+      provider: { kind: provider, model: "test-model" },
       binding: { ...execution.binding, runId: "run" },
-      session: { ...execution.session, normalizedSessionId: "session" },
+      session: { ...execution.session, normalizedSessionId: "session",
+        driverKind: provider === "opencode" ? "opencode_server" : "codex_app_server" },
     };
-    const { target } = fixture();
+    const { target, claim: recoveryClaim } = transport === "ssh" ? sshFixture() : { ...fixture(), claim };
     try {
       state.createBackend.mockClear();
       state.createTransport.mockClear();
@@ -811,7 +894,7 @@ describe("remote controller restart adoption", () => {
         db: leaseDb(current),
         execution: current,
         runnerInstanceId: "runner",
-        runnerExecutionTarget: target as never,
+        runnerExecutionTarget: provider === "opencode" ? undefined : target as never,
       });
       state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
       const root = state.createTransport.mock.calls.at(-1)![0].stateDirectory!;
@@ -835,7 +918,11 @@ describe("remote controller restart adoption", () => {
         execution: current,
         runnerInstanceId: "runner",
         runnerExecutionTarget: target as never,
-        restartRecovery: claim,
+        restartRecovery: recoveryClaim,
+        runnerIngressAuthorized: true,
+        ...(provider === "opencode" ? { controllerPersistence: {
+          bootId: "replacement-controller", runnerArtifact: { version: "test", digest: `sha256:${"a".repeat(64)}` },
+        } } : {}),
         ...(purpose === "execution" ? {} : { recoveryPurpose: "stop_cleanup" as const }),
       });
       if (purpose === "invalid_cleanup") {
@@ -1150,8 +1237,8 @@ describe("remote controller restart adoption", () => {
     expect(JSON.stringify(diagnostic)).not.toContain("private");
   });
   const settledSuspension = { lifecycle: "suspended", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null };
-  const exitedRunner = (state: Record<string, unknown>, afterExit = state) => {
-    const { target, execute } = fixture(state);
+  const exitedRunner = (state: Record<string, unknown>, afterExit = state, transport: "sandbox" | "ssh" = "sandbox") => {
+    const { target, execute } = transport === "ssh" ? sshFixture(state) : fixture(state);
     const original = execute.getMockImplementation()!;
     let exited = false;
     execute.mockImplementation(async request => {
@@ -1167,6 +1254,21 @@ describe("remote controller restart adoption", () => {
     });
     return target;
   };
+  it("resumes an SSH runner only after its exit is proven settled", async () => {
+    await expect(verifyRemoteRunnerOrSettledExit({ claim: sshClaim, target: exitedRunner(settledSuspension, settledSuspension, "ssh") as never,
+      identity, runId: "run", normalizedSessionId: "session", providerAttempt: 2 })).resolves.toBeUndefined();
+  });
+  it.each([
+    ["a pending terminal delivery", { ...settledSuspension, pendingTerminalDelivery: { eventId: "event" } }],
+    ["a pending provider cleanup", { ...settledSuspension, pendingProviderCleanup: { pid: 7 } }],
+    ["a different runner", { ...settledSuspension, runnerInstanceId: "different" }],
+    ["an active turn", { ...settledSuspension, lifecycle: "turn_active" }],
+  ])("keeps an exited SSH runner fail-closed when its final state shows %s", async (_case, afterExit) => {
+    const error = await verifyRemoteRunnerOrSettledExit({ claim: sshClaim,
+      target: exitedRunner(settledSuspension, afterExit, "ssh") as never, identity,
+      runId: "run", normalizedSessionId: "session", providerAttempt: 2 }).catch(caught => caught);
+    expect(readRemoteRunnerRecoveryError(error)).toMatchObject({ stage: "process_verification", reason: "process_not_running" });
+  });
   it.each([2, 3])("resumes scheduled attempt %i whose runner exited after its previous attempt suspended it", async providerAttempt => {
     await expect(verifyRemoteRunnerOrSettledExit({ claim, target: exitedRunner(settledSuspension) as never, identity,
       runId: "run", normalizedSessionId: "session", providerAttempt })).resolves.toBeUndefined();
@@ -7335,6 +7437,7 @@ describe("retained native cleanup activation", () => {
 
   it.each([
     "settled",
+    "settled_v21_legacy",
     "provider_transport_failed",
     "canonical_source",
     "canonical_live_owner",
@@ -7394,6 +7497,7 @@ describe("retained native cleanup activation", () => {
     "conflicting_command_digest",
     "wrong_semantic_input",
     "wrong_contract",
+    "wrong_tool_contract",
     "wrong_turn",
     "missing_result_command",
     "bad_identity_hash",
@@ -7676,7 +7780,11 @@ describe("retained native cleanup activation", () => {
       runnerProfileJson: {
         nativeExecutionInput: execution,
         nativeToolContractFingerprint:
-          nativeToolContractFingerprintForTarget("local"),
+          mode === "settled_v21_legacy"
+            ? LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT
+            : mode === "wrong_tool_contract"
+              ? "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+              : nativeToolContractFingerprintForTarget("local"),
       },
     };
     const coordinator: Record<string, unknown> = {
@@ -8582,6 +8690,7 @@ describe("retained native cleanup activation", () => {
         "conflicting_command_digest",
         "wrong_semantic_input",
         "wrong_contract",
+        "wrong_tool_contract",
         "wrong_turn",
         "missing_result_command",
         "bad_identity_hash",
@@ -8603,6 +8712,7 @@ describe("retained native cleanup activation", () => {
         "provider_home",
         "legacy_copy",
         "settled",
+        "settled_v21_legacy",
         "provider_transport_failed",
         "activation_commit_stalled",
         "empty_root",
@@ -8968,6 +9078,152 @@ describe("stopped native conversation physical cleanup", () => {
       } else expect(proof).toBeNull();
     } finally {
       if (previous === undefined) delete process.env.PAPERCLIP_RUNNER_STATE_DIR; else process.env.PAPERCLIP_RUNNER_STATE_DIR = previous;
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { label: "locked v21 contract", fingerprint: LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT, expectProof: true },
+    { label: "current v22(true) contract", fingerprint: nativeToolContractFingerprintForTarget("local", "codex", { codeModeEnabled: true }), expectProof: true },
+    { label: "unknown contract", fingerprint: "sha256:0000000000000000000000000000000000000000000000000000000000000000", expectProof: false },
+  ])("verifies stopped local Codex replacement across tool contracts: $label", async ({ fingerprint, expectProof }) => {
+    const base = await mkdtemp(join(tmpdir(), "native-replacement-contract-"));
+    const previous = process.env.PAPERCLIP_RUNNER_STATE_DIR;
+    process.env.PAPERCLIP_RUNNER_STATE_DIR = base;
+    const input = parseNativeExecutionInput(execution);
+    const canonical = (value: any): string => value && typeof value === "object" && !Array.isArray(value)
+      ? `{${Object.entries(value).filter(([, v]) => v !== undefined).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(",")}}`
+      : JSON.stringify(value);
+    const hash = (value: unknown) => createHash("sha256").update(canonical(value)).digest("hex");
+    const root = join(base, hash({
+      schema: "paperclip.native-session-scope.v2",
+      companyId: input.binding.companyId,
+      agentId: input.binding.agentId,
+      workspace: { kind: "managed", executionWorkspaceId: input.binding.executionWorkspaceId },
+      provider: { driverKind: input.session.driverKind, identity: { kind: "codex" } },
+      normalizedSessionId: input.session.normalizedSessionId,
+    }));
+    const identity = {
+      runId: input.binding.runId,
+      normalizedSessionId: input.session.normalizedSessionId,
+      runnerInstanceId: "runner-crashed-replacement",
+      environmentLeaseId: "lease-replacement",
+      turnId: "turn-replacement",
+      itemId: "item-replacement",
+    };
+    const event = {
+      schema: "paperclip.prp.event.v1",
+      schemaVersion: 1,
+      sourceKind: "runner",
+      sourceSeq: 1,
+      sourceEventId: "provider-identity",
+      sourceInstanceId: identity.runnerInstanceId,
+      runId: identity.runId,
+      normalizedSessionId: identity.normalizedSessionId,
+      turnId: identity.turnId,
+      itemId: identity.itemId,
+      priority: 0,
+      emittedAt: new Date().toISOString(),
+      eventType: "session.started",
+      payload: { providerSessionId: "provider-session-v21", processId: 99_999_998 },
+    };
+    const turnAccepted = {
+      ...event,
+      sourceSeq: 2,
+      sourceEventId: "turn-accepted",
+      eventType: "turn.accepted",
+      payload: { providerTurnId: "provider-turn-v21", providerSessionId: "provider-session-v21" },
+    };
+    const normalizedEvent = { ...event, sourceEventId: `${identity.runnerInstanceId}:${identity.runId}:1` };
+    const receipt = {
+      sourceEventId: normalizedEvent.sourceEventId,
+      sourceSeq: 1,
+      sourceInstanceId: identity.runnerInstanceId,
+      eventType: normalizedEvent.eventType,
+      sourcePayloadSha256: hash(normalizedEvent),
+      payload: { prpEvent: normalizedEvent },
+    };
+    const stop = {
+      eventType: "native.local_process_stopped",
+      payload: { processPid: 99_999_999, processGroupId: 99_999_999 },
+    };
+    let queryIndex = 0;
+    const db = {
+      select() {
+        const rows = [
+          [{ provider: "local", releasedAt: new Date() }],
+          [stop],
+          [receipt],
+        ][queryIndex++] ?? [];
+        const q: any = {
+          from: () => q,
+          where: () => q,
+          orderBy: () => q,
+          limit: () => q,
+          then: Promise.resolve(rows).then.bind(Promise.resolve(rows)),
+        };
+        return q;
+      },
+    } as unknown as Db;
+    const run = {
+      id: input.binding.runId,
+      companyId: input.binding.companyId,
+      agentId: input.binding.agentId,
+      nativeIssueId: input.binding.issueId,
+      runtimeMode: "native",
+      status: "failed",
+      finishedAt: new Date(),
+      nativeSessionId: input.session.normalizedSessionId,
+      runnerInstanceId: identity.runnerInstanceId,
+      runnerProfileJson: {
+        sessionCheckpoint: { process: { codexPid: null } },
+        nativeExecutionInput: input,
+        nativeToolContractFingerprint: fingerprint,
+      },
+    } as unknown as typeof heartbeatRuns.$inferSelect;
+    try {
+      await mkdir(join(root, "runner"), { recursive: true });
+      await mkdir(join(root, "control-plane"), { recursive: true });
+      await mkdir(join(root, "codex-home", "sessions"), { recursive: true });
+      await writeFile(
+        join(root, "control-plane", "control-plane-state.json"),
+        JSON.stringify({
+          ...durableControlPlaneState(identity),
+          commands: [{ type: "turn.start", status: "completed", result: { result: { providerTurnId: "provider-turn-v21" } } }],
+          committedEvents: [event, turnAccepted].map((payload) => ({ envelope: { payload } })),
+        }),
+      );
+      await writeFile(join(root, "runner", "runner-state.json"), JSON.stringify(durableRunnerState(identity, "ready")));
+      await writeFile(
+        join(root, "runner", "codex-provider-state.json"),
+        JSON.stringify({
+          schema: "paperclip.runner.codex-provider-state.v1",
+          lifecycle: "turn_active",
+          config: { provider: "codex", cwd: input.workspace.cwd },
+          threadId: "provider-session-v21",
+          activeProviderTurnId: "provider-turn-v21",
+        }),
+      );
+      const rolloutRows = [
+        { type: "session_meta", payload: { id: "provider-session-v21", cwd: input.workspace.cwd } },
+        { type: "event_msg", payload: { type: "task_started", turn_id: "provider-turn-v21" } },
+        { type: "turn_context", payload: { turn_id: "provider-turn-v21", cwd: input.workspace.cwd } },
+        { type: "event_msg", payload: { type: "turn_aborted", turn_id: "provider-turn-v21", reason: "interrupted" } },
+      ];
+      await writeFile(
+        join(root, "codex-home", "sessions", "rollout-provider-session-v21.jsonl"),
+        `${rolloutRows.map((row) => JSON.stringify(row)).join("\n")}\n`,
+      );
+      const proof = await verifyStoppedNativeSessionForReplacement(db, run);
+      if (expectProof) {
+        expect(proof).not.toBeNull();
+        expect(proof!.retire()).toBe(true);
+      } else {
+        expect(proof).toBeNull();
+      }
+    } finally {
+      if (previous === undefined) delete process.env.PAPERCLIP_RUNNER_STATE_DIR;
+      else process.env.PAPERCLIP_RUNNER_STATE_DIR = previous;
       await rm(base, { recursive: true, force: true });
     }
   });
@@ -10684,6 +10940,30 @@ describe("native startup restart detachment", () => {
     await expect(detachNativeSessionsForRestart([restarting.binding.runId])).resolves.toMatchObject({ inactiveRunIds: [restarting.binding.runId] });
     state.execute.mockReset();
     await expect(executePaperclipNativeSession({ db: leaseDb(restarting), execution: restarting, runnerInstanceId: "runner" })).rejects.toBeInstanceOf(NativeControllerDetachedForRestartError);
+    expect(state.execute).not.toHaveBeenCalled();
+  });
+
+  it("detaches a remote sandbox run for restart when the local runtime API listener closes during shutdown", async () => {
+    const restarting = structuredClone(execution);
+    restarting.binding.runId = "restart-remote-listener-closed";
+    state.localRuntimeApiUrl.mockImplementationOnce(() => {
+      throw new LocalRuntimeApiListenerClosedError();
+    });
+    state.execute.mockReset();
+    await expect(executePaperclipNativeSession({
+      db: leaseDb(restarting),
+      execution: restarting,
+      runnerInstanceId: "runner",
+      useRunnerd: true,
+      runnerExecutionTarget: {
+        kind: "remote",
+        transport: "sandbox",
+        environmentId: "env-remote-drain",
+        leaseId: "lease-remote-drain",
+        remoteCwd: "/workspace",
+        runner: { execute: vi.fn(async () => ({ stdout: "", stderr: "", exitCode: 0, signal: null, timedOut: false, pid: 1, startedAt: new Date().toISOString() })) },
+      } as never,
+    })).rejects.toBeInstanceOf(NativeControllerDetachedForRestartError);
     expect(state.execute).not.toHaveBeenCalled();
   });
 });
@@ -14104,6 +14384,81 @@ describe("native warm session supervision", () => {
     expect(await closeIdleWarmNativeSessionsForRestart()).toEqual({ closed: 0, busy: 0, failed: 0, failures: [] });
   });
 
+  it("retries transient AgentDirectoryOperationBusyError during post-turn warm checkpoint and preserves the turn result", async () => {
+    const name = "warm-checkpoint-busy-retries";
+    const current = { ...execution,
+      binding: { ...execution.binding, runId: name, executionWorkspaceId: name },
+      session: { ...execution.session, normalizedSessionId: name, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 } },
+    } as NativeExecutionInputV1;
+    let attempts = 0;
+    const checkpointWarm = vi.fn(async () => {
+      attempts += 1;
+      if (attempts <= 2) throw new AgentDirectoryOperationBusyError();
+      return true;
+    });
+    const close = vi.fn(async () => undefined);
+    const collectStopped = vi.fn(async () => undefined);
+    state.execute.mockReset().mockImplementationOnce(async options => {
+      await options.onSession?.({ close });
+      return { result: { summary: "provider failed" }, terminal: { runTerminalState: "failed" },
+        turnId: name, normalizedSessionId: name, providerSessionId: name, driverKind: "test", driverVersion: "1",
+        nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
+    });
+    try {
+      await expect(executePaperclipNativeSession({ db: leaseDb(current), execution: current, runnerInstanceId: name,
+        instructionWorkingCopy: { runId: name, root: `/tmp/${name}`, checkpointWarm, collectStopped, hasChanges: vi.fn() },
+      })).resolves.toMatchObject({ exitCode: 1 });
+      expect(checkpointWarm).toHaveBeenCalledTimes(3);
+      expect(close).toHaveBeenCalledOnce();
+      expect(collectStopped).toHaveBeenCalledOnce();
+    } finally {
+      await closeIdleWarmNativeSessionsForRestart();
+    }
+  });
+
+  it("preserves the underlying failed turn outcome instead of throwing AgentDirectoryOperationBusyError when post-turn checkpoint stays busy", async () => {
+    const name = "warm-checkpoint-busy-exhausted";
+    const current = { ...execution,
+      binding: { ...execution.binding, runId: name, executionWorkspaceId: name },
+      session: { ...execution.session, normalizedSessionId: name, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 } },
+    } as NativeExecutionInputV1;
+    const checkpointWarm = vi.fn(async () => { throw new AgentDirectoryOperationBusyError(); });
+    const close = vi.fn(async () => undefined);
+    let collectAttempts = 0;
+    const collectStopped = vi.fn(async () => {
+      collectAttempts += 1;
+      if (collectAttempts === 1) throw new AgentDirectoryOperationBusyError();
+    });
+    state.execute.mockReset().mockImplementationOnce(async options => {
+      await options.onSession?.({ close });
+      return { result: { summary: "provider failed" }, terminal: { runTerminalState: "failed" },
+        turnId: name, normalizedSessionId: name, providerSessionId: name, driverKind: "test", driverVersion: "1",
+        nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
+    });
+    const prevWait = (await import("./native-session-executor.js")).postTurnInstructionDirectoryWait;
+    const saved = prevWait ? { ...prevWait } : null;
+    if (prevWait) {
+      prevWait.timeoutMs = 25;
+      prevWait.initialDelayMs = 5;
+      prevWait.maxDelayMs = 10;
+    }
+    try {
+      await expect(executePaperclipNativeSession({ db: leaseDb(current), execution: current, runnerInstanceId: name,
+        instructionWorkingCopy: { runId: name, root: `/tmp/${name}`, checkpointWarm, collectStopped, hasChanges: vi.fn() },
+      })).resolves.toMatchObject({ exitCode: 1 });
+      expect(checkpointWarm.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(close).toHaveBeenCalledOnce();
+      expect(collectStopped).toHaveBeenCalledOnce();
+      // The stopped session stays queued for deferred idle collection once the directory lock clears.
+      expect(readNativeSessionIdleWork()).toBe("present");
+      expect(await closeIdleWarmNativeSessionsForRestart()).toEqual({ closed: 1, busy: 0, failed: 0, failures: [] });
+      expect(collectStopped).toHaveBeenCalledTimes(2);
+    } finally {
+      if (prevWait && saved) Object.assign(prevWait, saved);
+      await closeIdleWarmNativeSessionsForRestart();
+    }
+  });
+
   it.each(["failed", "cancelled"] as const)("collects edits written during %s provider shutdown after the warm checkpoint", async (runTerminalState) => {
     const name = `warm-shutdown-edits-${runTerminalState}`;
     const current = { ...execution,
@@ -14657,6 +15012,278 @@ describe("native warm session supervision", () => {
       await executePaperclipNativeSession({ db: leaseDb(base), execution: base, runnerInstanceId: "runner", observability: observability("revision-one") });
       await executePaperclipNativeSession({ db: leaseDb(next), execution: next, runnerInstanceId: "runner", observability: observability(changed ? "revision-two" : "revision-one") });
       expect(state.execute).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([true, false])("compares live app revisions before selecting the retained process (changed=%s)", async changed => {
+      vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(isolatedHome, "sessions"));
+      onTestFinished(() => { vi.unstubAllEnvs(); });
+      const { base } = fixture("live-catalog");
+      const runtimeContext = nativeRuntimeContextFixture();
+      runtimeContext.mcp.assignmentSetId = LIVE_APP_CONTRACT;
+      runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(runtimeContext);
+      const first = {
+        ...base, schema: "paperclip.native-execution-input.v5", executionMode: "default", planningContext: null,
+        provider: { ...base.provider, approvalPolicy: "never" }, runtimeContext,
+      } as NativeExecutionInput;
+      const next = { ...first, binding: { ...first.binding, runId: "live-catalog-next" } };
+      const shared = { close: vi.fn(async () => undefined) };
+      using factory = vi.spyOn(liveApps, "liveAppsForExecution").mockImplementation(async (_db, execution) => ({
+        catalogDigest: changed ? execution.binding.runId : "stable",
+        reservedDefinitions: [], prepareDirectTools: vi.fn(), close: vi.fn(),
+        definitions: () => [], execute: vi.fn(), has: () => false,
+      }));
+      state.execute.mockReset().mockImplementationOnce(async options => {
+        state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+        const factory = state.createTransport.mock.calls.at(-1)![0];
+        const root = factory.stateDirectory!;
+        const identity = { ...factory.prpIdentity, normalizedSessionId: first.session.normalizedSessionId };
+        await mkdir(join(root, "control-plane"), { recursive: true });
+        await mkdir(join(root, "runner"), { recursive: true });
+        await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify(durableControlPlaneState(identity)));
+        await writeFile(join(root, "runner", "runner-state.json"), JSON.stringify(durableRunnerState(identity, "ready")));
+        await options.onSession?.(shared);
+        return result;
+      }).mockImplementationOnce(async options => {
+        expect(options.existingSession).toBe(changed ? undefined : shared);
+        expect(shared.close).toHaveBeenCalledTimes(changed ? 1 : 0);
+        return result;
+      });
+      const run = (execution: NativeExecutionInput, db: Db) => executePaperclipNativeSession({
+        db, execution, runnerInstanceId: "runner", useRunnerd: true, toolRefreshOnResume: true,
+      });
+      await run(first, leaseDb(first));
+      const db = leaseDb(next);
+      await run(next, { ...db, select: (columns?: Record<string, unknown>) => columns?.status && columns?.runnerProfileJson
+        ? { from: () => ({ where: () => ({ limit: () => Promise.resolve([{ status: "succeeded", runnerProfileJson: { nativeExecutionInput: first } }]) }) }) }
+        : db.select(columns as never) } as unknown as Db);
+      expect(factory).toHaveBeenCalledTimes(2);
+      expect(factory.mock.calls[1]?.[1].binding.runId).toBe(next.binding.runId);
+      expect(state.execute).toHaveBeenCalledTimes(2);
+    });
+
+    it("attributes warm_app_catalog and startup_reuse_emit and overlaps wake_binding with warm_app_catalog on warm reuse", async () => {
+      const endpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+      vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318");
+      const exporter = new InMemorySpanExporter();
+      const provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
+      trace.setGlobalTracerProvider(provider);
+      try {
+        const { base } = fixture("live-catalog-overlap");
+        const runtimeContext = nativeRuntimeContextFixture();
+        runtimeContext.mcp.assignmentSetId = LIVE_APP_CONTRACT;
+        runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(runtimeContext);
+        const first = {
+          ...base, schema: "paperclip.native-execution-input.v5", executionMode: "default", planningContext: null,
+          provider: { ...base.provider, approvalPolicy: "never" }, runtimeContext,
+        } as NativeExecutionInput;
+        const next = { ...first, binding: { ...first.binding, runId: "live-catalog-overlap-next" } };
+        const shared = { close: vi.fn(async () => undefined) };
+
+        let arrived = 0;
+        let releaseBoth!: () => void;
+        const barrier = new Promise<void>(resolve => { releaseBoth = resolve; });
+        const arrive = async () => {
+          arrived += 1;
+          if (arrived === 2) releaseBoth();
+          await Promise.race([
+            barrier,
+            new Promise<never>((_resolve, reject) =>
+              setTimeout(() => reject(new Error("expected warm_app_catalog and wake_binding to overlap concurrently")), 1_000),
+            ),
+          ]);
+        };
+
+        using factory = vi.spyOn(liveApps, "liveAppsForExecution").mockImplementation(async (_db, execution) => ({
+          catalogDigest: "stable",
+          reservedDefinitions: [],
+          prepareDirectTools: vi.fn(async () => {
+            if (execution.binding.runId === next.binding.runId) await arrive();
+          }),
+          close: vi.fn(),
+          definitions: () => [],
+          execute: vi.fn(),
+          has: () => false,
+        }));
+        state.execute.mockReset().mockImplementationOnce(async options => {
+          state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+          const transportFactory = state.createTransport.mock.calls.at(-1)![0];
+          const root = transportFactory.stateDirectory!;
+          const identity = { ...transportFactory.prpIdentity, normalizedSessionId: first.session.normalizedSessionId };
+          await mkdir(join(root, "control-plane"), { recursive: true });
+          await mkdir(join(root, "runner"), { recursive: true });
+          await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify(durableControlPlaneState(identity)));
+          await writeFile(join(root, "runner", "runner-state.json"), JSON.stringify(durableRunnerState(identity, "ready")));
+          await options.onSession?.(shared);
+          return result;
+        }).mockImplementationOnce(async options => {
+          expect(options.existingSession).toBe(shared);
+          expect(shared.close).not.toHaveBeenCalled();
+          return result;
+        });
+
+        const run = (execution: NativeExecutionInput, db: Db) => executePaperclipNativeSession({
+          db, execution, runnerInstanceId: "runner", useRunnerd: true, toolRefreshOnResume: true,
+        });
+        await run(first, leaseDb(first));
+        exporter.reset();
+
+        const db = leaseDb(next);
+        const nextDb = {
+          ...db,
+          select: (columns?: Record<string, unknown>) => columns?.status && columns?.runnerProfileJson
+            ? { from: () => ({ where: () => ({ limit: () => Promise.resolve([{ status: "succeeded", runnerProfileJson: { nativeExecutionInput: first } }]) }) }) }
+            : db.select(columns as never),
+        } as unknown as Db;
+        state.resolveCurrentWakeCommentsBinding.mockImplementationOnce(async () => {
+          await arrive();
+          return null;
+        });
+
+        await run(next, nextDb);
+        expect(arrived).toBe(2);
+        expect(factory).toHaveBeenCalledTimes(2);
+        await provider.forceFlush();
+        const spanNames = exporter.getFinishedSpans().map(span => span.name);
+        expect(spanNames).toEqual(expect.arrayContaining([
+          "native.controller.warm_app_catalog",
+          "native.controller.startup_reuse_emit",
+          "native.controller.wake_binding",
+        ]));
+      } finally {
+        vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint);
+        trace.disable();
+        await provider.shutdown();
+      }
+    });
+
+    it("skips warm_app_catalog lookup when a warm entry is already synchronously incompatible", async () => {
+      const { base } = fixture("live-catalog-sync-skip");
+      const runtimeContext = nativeRuntimeContextFixture();
+      runtimeContext.mcp.assignmentSetId = LIVE_APP_CONTRACT;
+      runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(runtimeContext);
+      const first = {
+        ...base, schema: "paperclip.native-execution-input.v5", executionMode: "default", planningContext: null,
+        provider: { ...base.provider, approvalPolicy: "never" }, runtimeContext,
+      } as NativeExecutionInput;
+      const next = {
+        ...first,
+        binding: { ...first.binding, runId: "live-catalog-sync-skip-next" },
+        provider: { ...first.provider, model: "gpt-5.4-different-model" },
+      } as NativeExecutionInput;
+      const shared = { close: vi.fn(async () => undefined) };
+      const prepareDirectTools = vi.fn();
+      using factory = vi.spyOn(liveApps, "liveAppsForExecution").mockImplementation(async () => ({
+        catalogDigest: "stable",
+        reservedDefinitions: [],
+        prepareDirectTools,
+        close: vi.fn(),
+        definitions: () => [],
+        execute: vi.fn(),
+        has: () => false,
+      }));
+      state.execute.mockReset().mockImplementationOnce(async options => {
+        state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+        const transportFactory = state.createTransport.mock.calls.at(-1)![0];
+        const root = transportFactory.stateDirectory!;
+        const identity = { ...transportFactory.prpIdentity, normalizedSessionId: first.session.normalizedSessionId };
+        await mkdir(join(root, "control-plane"), { recursive: true });
+        await mkdir(join(root, "runner"), { recursive: true });
+        await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify(durableControlPlaneState(identity)));
+        await writeFile(join(root, "runner", "runner-state.json"), JSON.stringify(durableRunnerState(identity, "ready")));
+        await options.onSession?.(shared);
+        return result;
+      }).mockImplementationOnce(async options => {
+        expect(options.existingSession).toBeUndefined();
+        expect(shared.close).toHaveBeenCalledTimes(1);
+        return result;
+      });
+      const run = (execution: NativeExecutionInput, db: Db) => executePaperclipNativeSession({
+        db, execution, runnerInstanceId: "runner", useRunnerd: true, toolRefreshOnResume: true,
+      });
+      await run(first, leaseDb(first));
+      factory.mockClear();
+      prepareDirectTools.mockClear();
+      const db = leaseDb(next);
+      const nextDb = {
+        ...db,
+        select: (columns?: Record<string, unknown>) => columns?.status && columns?.runnerProfileJson
+          ? { from: () => ({ where: () => ({ limit: () => Promise.resolve([{ status: "succeeded", runnerProfileJson: { nativeExecutionInput: first } }]) }) }) }
+          : db.select(columns as never),
+      } as unknown as Db;
+      await run(next, nextDb);
+      // Called once inside backend_setup for the fresh cold session, never during warm-entry validation
+      expect(factory).toHaveBeenCalledTimes(1);
+      expect(prepareDirectTools).not.toHaveBeenCalled();
+    });
+
+    it("closes late warm_app_catalog results when startup is cancelled while catalog preparation is paused", async () => {
+      const { base } = fixture("live-catalog-cancel");
+      const runtimeContext = nativeRuntimeContextFixture();
+      runtimeContext.mcp.assignmentSetId = LIVE_APP_CONTRACT;
+      runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(runtimeContext);
+      const first = {
+        ...base, schema: "paperclip.native-execution-input.v5", executionMode: "default", planningContext: null,
+        provider: { ...base.provider, approvalPolicy: "never" }, runtimeContext,
+      } as NativeExecutionInput;
+      const next = { ...first, binding: { ...first.binding, runId: "live-catalog-cancel-next" } };
+      const shared = { close: vi.fn(async () => undefined) };
+
+      let pausedInPrepare!: () => void;
+      const enteredPrepare = new Promise<void>(resolve => { pausedInPrepare = resolve; });
+      let releasePrepare!: () => void;
+      const prepareGate = new Promise<void>(resolve => { releasePrepare = resolve; });
+      const lateClose = vi.fn();
+
+      using factory = vi.spyOn(liveApps, "liveAppsForExecution").mockImplementation(async (_db, execution) => ({
+        catalogDigest: "stable",
+        reservedDefinitions: [],
+        prepareDirectTools: vi.fn(async () => {
+          if (execution.binding.runId === next.binding.runId) {
+            pausedInPrepare();
+            await prepareGate;
+          }
+        }),
+        close: execution.binding.runId === next.binding.runId ? lateClose : vi.fn(),
+        definitions: () => [],
+        execute: vi.fn(),
+        has: () => false,
+      }));
+      state.execute.mockReset().mockImplementationOnce(async options => {
+        state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+        const transportFactory = state.createTransport.mock.calls.at(-1)![0];
+        const root = transportFactory.stateDirectory!;
+        const identity = { ...transportFactory.prpIdentity, normalizedSessionId: first.session.normalizedSessionId };
+        await mkdir(join(root, "control-plane"), { recursive: true });
+        await mkdir(join(root, "runner"), { recursive: true });
+        await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify(durableControlPlaneState(identity)));
+        await writeFile(join(root, "runner", "runner-state.json"), JSON.stringify(durableRunnerState(identity, "ready")));
+        await options.onSession?.(shared);
+        return result;
+      });
+
+      const run = (execution: NativeExecutionInput, db: Db) => executePaperclipNativeSession({
+        db, execution, runnerInstanceId: "runner", useRunnerd: true, toolRefreshOnResume: true,
+      });
+      await run(first, leaseDb(first));
+
+      const db = leaseDb(next);
+      const nextDb = {
+        ...db,
+        select: (columns?: Record<string, unknown>) => columns?.status && columns?.runnerProfileJson
+          ? { from: () => ({ where: () => ({ limit: () => Promise.resolve([{ status: "succeeded", runnerProfileJson: { nativeExecutionInput: first } }]) }) }) }
+          : db.select(columns as never),
+      } as unknown as Db;
+
+      const pending = run(next, nextDb).catch(error => error);
+      await enteredPrepare;
+      await cancelNativeSession(next.binding.runId, "cancel during warm app catalog");
+      const outcome = await pending;
+      expect(outcome).toBeInstanceOf(NativeCancellationPendingRecoveryError);
+      expect(lateClose).not.toHaveBeenCalled();
+      releasePrepare();
+      await vi.waitFor(() => {
+        expect(lateClose).toHaveBeenCalledTimes(1);
+      });
     });
 
     it("replaces an older warm process before the first turn with cryptographic identity", async () => {
@@ -17107,7 +17734,7 @@ describe("native warm session supervision", () => {
         protocolVersion: 1 as const,
         lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 20 },
       },
-      runtimeContext: { aggregateDigest: "runtime-context" },
+      runtimeContext: nativeRuntimeContextFixture(),
     } as unknown as NativeExecutionInputV1;
     const lowered = {
       ...base,
@@ -17370,6 +17997,49 @@ describe("native session bounded recovery", () => {
     })).rejects.toThrow("native_cancellation_pending_recovery");
     expect(updates.some(update => update.table === heartbeatRuns && update.values.status === "failed")).toBe(false);
     expect(updates.some(update => update.table === nativeRunFinalizations && update.values.failureCode === "native_retry_cancelled")).toBe(true);
+    expect(state.upsertRecoveryAction).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["plugin prepare unavailable", "Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying", false],
+    ["plugin poll failure", "Plugin Runner operation failed; reconcile the saved task", true],
+  ])("preserves a governance pause Stop instead of native_session_interrupted when %s races cancellation", async (_label, errorMessage, acknowledged) => {
+    const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    const stop: Record<string, unknown> = {};
+    state.execute.mockReset().mockImplementationOnce(async () => {
+      Object.assign(stop, {
+        cancellation: {
+          reason: "Agent lifecycle stop requested",
+          source: "control_plane",
+          expected: true,
+          initiator: { type: "system" },
+          recordedAt: new Date().toISOString(),
+        },
+        pauseStop: { holds: ["company_paused"], companyPauseReason: "budget" },
+        ...(acknowledged
+          ? {
+              nativeCancellation: {
+                schema: "paperclip.native-cancellation.v1",
+                ...execution.binding,
+                scope: "run",
+                reasonCode: "cancellation_run_only",
+                dispatched: true,
+                dispatchState: "acknowledged",
+                intentAuditId: "intent",
+                acknowledgementAuditId: "ack",
+              },
+            }
+          : {}),
+      });
+      throw new Error(errorMessage);
+    });
+    state.upsertRecoveryAction.mockClear();
+    await expect(executePaperclipNativeSession({
+      db: leaseDb(execution, {}, stop, updates), execution, runnerInstanceId: "governance-stop-plugin-race",
+    })).rejects.toThrow("native_cancellation_pending_recovery");
+    expect(updates.some(update => update.table === heartbeatRuns && update.values.status === "failed")).toBe(false);
+    expect(updates.some(update => update.table === nativeRunFinalizations && update.values.failureCode === "native_retry_cancelled")).toBe(true);
+    expect(updates.some(update => update.table === nativeRunFinalizations && update.values.failureCode === "native_session_interrupted")).toBe(false);
     expect(state.upsertRecoveryAction).not.toHaveBeenCalled();
   });
 
@@ -20565,6 +21235,667 @@ describe("runnerd provider runtime wiring", () => {
     } finally { restore.mockRestore(); header.mockRestore(); verify.mockRestore(); await controller.stop(); }
   });
 
+  it.each([
+    { label: "managed workspace new sandbox remoteCwd with unchanged runtimeContext (old-saved row)", managed: true, mcpChanged: false, instructionsChanged: false, toolRefreshPersisted: false, outcome: "resumed" as const, refusedBy: null },
+    { label: "managed workspace new sandbox remoteCwd with MCP-only tool refresh", managed: true, mcpChanged: true, instructionsChanged: false, toolRefreshPersisted: true, outcome: "resumed" as const, refusedBy: null },
+    { label: "transient workspace changed cwd", managed: false, mcpChanged: false, instructionsChanged: false, toolRefreshPersisted: true, outcome: "resumed" as const, refusedBy: ["recovery_unresolved"] },
+    { label: "managed workspace MCP change without persisted nativeToolRefreshOnResume", managed: true, mcpChanged: true, instructionsChanged: false, toolRefreshPersisted: false, outcome: "resumed" as const, refusedBy: ["recovery_unresolved"] },
+    { label: "managed workspace non-MCP runtimeContext change even with nativeToolRefreshOnResume", managed: true, mcpChanged: true, instructionsChanged: true, toolRefreshPersisted: true, outcome: "resumed" as const, refusedBy: ["recovery_unresolved"] },
+    { label: "managed workspace replaced sandbox still refuses", managed: true, mcpChanged: true, instructionsChanged: false, toolRefreshPersisted: true, outcome: "replacement" as const, refusedBy: ["sandbox_replaced"] },
+  ] as const)("verifies staged attachment restart with real resolver: $label", async ({
+    managed, mcpChanged, instructionsChanged, toolRefreshPersisted, outcome, refusedBy,
+  }) => {
+    const priorContext = nativeRuntimeContextFixture();
+    const currentContext = structuredClone(priorContext);
+    if (mcpChanged) {
+      currentContext.mcp = { ...priorContext.mcp, assignmentSetId: `sha256:${"9".repeat(64)}`, digest: "9".repeat(64), bindingId: "native-mcp:staged-next" };
+    }
+    if (instructionsChanged) {
+      currentContext.instructions.bundle.digest = "8".repeat(64);
+    }
+    currentContext.aggregateDigest = canonicalNativeRuntimeContextDigest(currentContext);
+
+    const workspaceId = randomUUID();
+    const sourceRunId = randomUUID();
+    const targetRunId = randomUUID();
+    const normalizedSessionId = randomUUID();
+    const runnerInstanceId = "staged-real-resolver-runner";
+    const sourceCwd = `/home/daytona/paperclip-workspace/.paperclip-workspaces/${workspaceId}-1-${randomUUID()}`;
+    const targetCwd = `/home/daytona/paperclip-workspace/.paperclip-workspaces/${workspaceId}-1-${randomUUID()}`;
+    const base = scopedNativeExecution(`staged-real-${managed}-${mcpChanged}-${instructionsChanged}-${toolRefreshPersisted}-${outcome}`);
+    const sourceExecution: NativeExecutionInput = {
+      ...base,
+      schema: "paperclip.native-execution-input.v5",
+      binding: { ...base.binding, runId: sourceRunId, executionWorkspaceId: managed ? workspaceId : sourceRunId },
+      provider: { kind: "codex", model: "gpt-6.2-sol", approvalPolicy: "never" },
+      session: { driverKind: "codex_app_server", protocolVersion: 1, normalizedSessionId, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 } },
+      workspace: { ...base.workspace, cwd: sourceCwd },
+      executionMode: "default",
+      planningContext: null,
+      runtimeContext: priorContext,
+    };
+    const currentExecution: NativeExecutionInput = {
+      ...sourceExecution,
+      binding: { ...base.binding, runId: targetRunId, executionWorkspaceId: managed ? workspaceId : targetRunId },
+      workspace: { ...base.workspace, cwd: targetCwd },
+      runtimeContext: currentContext,
+    };
+    const root = await initializeScopedRunnerRoot(currentExecution, runnerInstanceId);
+    const sourceIdentity = {
+      runnerInstanceId, environmentLeaseId: "attachment-lease",
+      runId: sourceRunId, normalizedSessionId, turnId: "source-turn", itemId: "source-item",
+    };
+    const targetIdentity = { ...sourceIdentity, runId: targetRunId, turnId: "target-turn", itemId: "target-item" };
+    const headerDir = await mkdtemp(join(tmpdir(), "staged-real-header-"));
+    const headerController = new DurablePrpControlPlane({
+      stateDirectory: headerDir,
+      identity: sourceIdentity,
+      expectedRunnerVersion: "fixture",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+    });
+    let latestHeader = "";
+    headerController.setCheckpointPersistence(async value => { latestHeader = value.records.get("header")!; });
+    await headerController.flushCheckpoint();
+    const sourceHeader = latestHeader;
+    headerController.stageRunAttachment(targetIdentity, { provider: { kind: "codex", instructions: "prepared attachment grant" } });
+    await headerController.flushCheckpoint();
+    const stagedHeader = latestHeader;
+    await headerController.stop();
+    await rm(headerDir, { recursive: true, force: true });
+
+    const controller = new DurablePrpControlPlane({
+      stateDirectory: join(root, "control-plane"),
+      identity: sourceIdentity,
+      expectedRunnerVersion: "fixture",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+    });
+    controller.stageRunAttachment(targetIdentity, { provider: { kind: "codex", instructions: "prepared attachment grant" } });
+
+    const resultId = randomUUID();
+    const toolContract = nativeToolContractFingerprintForTarget("remote", "codex");
+    const sourceRow = {
+      run: {
+        id: sourceRunId, companyId: base.binding.companyId, agentId: base.binding.agentId,
+        nativeIssueId: base.binding.issueId, nativeSessionId: normalizedSessionId,
+        runnerInstanceId, runtimeMode: "native", status: "succeeded", finishedAt: new Date(),
+        runnerProfileJson: {
+          nativeExecutionInput: sourceExecution,
+          nativeToolContractFingerprint: toolContract,
+          sessionCheckpoint: {
+            sessionId: "provider-session-1",
+            providerSessionId: "provider-session-1",
+            identity: {
+              companyId: base.binding.companyId, agentId: base.binding.agentId,
+              issueId: base.binding.issueId, runId: sourceRunId, sessionId: normalizedSessionId,
+            },
+          },
+        },
+      },
+      coordinator: {
+        companyId: base.binding.companyId, issueId: base.binding.issueId, runId: sourceRunId,
+        phase: "committed", resultId, leaseOwner: null, leaseExpiresAt: null,
+      },
+      resultId,
+      resultStatus: "accepted",
+    };
+    const currentRunRow = {
+      id: targetRunId, companyId: base.binding.companyId, agentId: base.binding.agentId,
+      nativeIssueId: base.binding.issueId, nativeSessionId: normalizedSessionId,
+      runnerInstanceId, runtimeMode: "native", status: "running", finishedAt: null,
+      runnerProfileJson: {
+        nativeExecutionInput: currentExecution,
+        ...(toolRefreshPersisted ? { nativeToolRefreshOnResume: true } : {}),
+      },
+    };
+    const realDb = {
+      select: (fields?: unknown) => ({
+        from: () => {
+          if (fields && typeof fields === "object" && "coordinator" in fields) {
+            const limit = async () => [sourceRow];
+            const where = () => ({ limit });
+            const innerJoin2 = () => ({ where });
+            const innerJoin1 = () => ({ innerJoin: innerJoin2 });
+            return { innerJoin: innerJoin1 };
+          }
+          const rows = [currentRunRow];
+          const query = Promise.resolve(rows) as Promise<typeof rows> & { limit: () => Promise<typeof rows> };
+          query.limit = async () => rows;
+          return { where: () => query };
+        },
+      }),
+    } as unknown as Db;
+
+    const reached = new Error("verified staged restart passed real resolver");
+    state.stageNativeRunnerWakeAttachments.mockImplementationOnce(async () =>
+      ({ attachments: [{ id: "attachment-original" }], cleanup: async () => undefined }) as never);
+    state.renderNativeRunnerStagedAttachmentPrompt.mockReturnValueOnce("Materialized attachment: .paperclip-inbound/current/original");
+    const restore = vi.spyOn(runnerCheckpoint, "restoreNativeRunnerCheckpoint").mockResolvedValue(null);
+    const headerSpy = vi.spyOn(runnerCheckpoint, "loadNativeRunnerCheckpointHeader")
+      .mockImplementation(async (_db, binding) => binding.runId === targetRunId ? stagedHeader : sourceHeader);
+    const realResolver = stagedAttachmentRecovery.resolveNativeStagedAttachmentRecovery;
+    const verify = vi.spyOn(stagedAttachmentRecovery, "resolveNativeStagedAttachmentRecovery")
+      .mockImplementationOnce(args => realResolver(args))
+      .mockRejectedValueOnce(reached);
+    try {
+      const resume = executePaperclipNativeSession({
+        db: realDb,
+        execution: currentExecution,
+        useRunnerd: true,
+        toolRefreshOnResume: toolRefreshPersisted,
+        runnerInstanceId,
+        restartRecovery: {
+          kind: "reattach_remote_runner", runId: targetRunId, leaseOwner: "controller",
+          controllerGeneration: 2, providerAttempt: 1, restartKind: "hard", recoveryRequestId: null,
+          remote: { kind: "sandbox", leaseId: "attachment-lease", providerLeaseId: "sandbox", remoteCwd: targetCwd },
+        } as never,
+        runnerExecutionTarget: {
+          kind: "remote", transport: "sandbox", leaseId: "attachment-lease", remoteCwd: targetCwd,
+          runner: { execute: vi.fn() }, sandboxLeaseAcquisition: { outcome, providerLeaseId: "sandbox" },
+        } as never,
+      });
+      if (!refusedBy) {
+        await expect(resume).rejects.toBe(reached);
+        expect(verify).toHaveBeenCalledTimes(2);
+      } else {
+        await expect(resume).rejects.toMatchObject({
+          message: "native_runner_staged_attachment_recovery_unproven",
+          nativeStagedAttachment: { check: "restart_proof", refusedBy },
+        });
+      }
+    } finally {
+      restore.mockRestore();
+      headerSpy.mockRestore();
+      verify.mockRestore();
+      await controller.stop();
+    }
+  });
+
+  it("replays source-run usage on staged attachment restart across a new managed-workspace remoteCwd and authorized MCP-only refresh", async () => {
+    const priorContext = nativeRuntimeContextFixture();
+    const currentContext = structuredClone(priorContext);
+    currentContext.mcp = {
+      ...priorContext.mcp,
+      assignmentSetId: `sha256:${"7".repeat(64)}`,
+      digest: "7".repeat(64),
+      bindingId: "native-mcp:staged-usage-next",
+    };
+    currentContext.aggregateDigest = canonicalNativeRuntimeContextDigest(currentContext);
+
+    const workspaceId = randomUUID();
+    const sourceRunId = randomUUID();
+    const targetRunId = randomUUID();
+    const normalizedSessionId = randomUUID();
+    const runnerInstanceId = "staged-usage-replay-runner";
+    const sourceCwd = `/home/daytona/paperclip-workspace/.paperclip-workspaces/${workspaceId}-1-${randomUUID()}`;
+    const targetCwd = `/home/daytona/paperclip-workspace/.paperclip-workspaces/${workspaceId}-1-${randomUUID()}`;
+    const base = scopedNativeExecution("staged-usage-replay");
+    const sourceExecution: NativeExecutionInput = {
+      ...base,
+      schema: "paperclip.native-execution-input.v5",
+      binding: { ...base.binding, runId: sourceRunId, executionWorkspaceId: workspaceId },
+      provider: { kind: "codex", model: "gpt-6.2-sol", approvalPolicy: "never" },
+      session: { driverKind: "codex_app_server", protocolVersion: 1, normalizedSessionId, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 } },
+      workspace: { ...base.workspace, cwd: sourceCwd },
+      executionMode: "default",
+      planningContext: null,
+      runtimeContext: priorContext,
+    };
+    const currentExecution: NativeExecutionInput = {
+      ...sourceExecution,
+      binding: { ...base.binding, runId: targetRunId, executionWorkspaceId: workspaceId },
+      workspace: { ...base.workspace, cwd: targetCwd },
+      runtimeContext: currentContext,
+    };
+    const root = await initializeScopedRunnerRoot(currentExecution, runnerInstanceId);
+    const sourceIdentity = {
+      runnerInstanceId, environmentLeaseId: "attachment-lease",
+      runId: sourceRunId, normalizedSessionId, turnId: "source-turn", itemId: "source-item",
+    };
+    const targetIdentity = { ...sourceIdentity, runId: targetRunId, turnId: "target-turn", itemId: "target-item" };
+    const attachTemplate = {
+      provider: { kind: "codex", instructions: "prepared attachment grant", runtimeContext: currentContext },
+    };
+    const headerDir = await mkdtemp(join(tmpdir(), "staged-usage-header-"));
+    const headerController = new DurablePrpControlPlane({
+      stateDirectory: headerDir,
+      identity: sourceIdentity,
+      expectedRunnerVersion: "fixture",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+    });
+    let latestHeader = "";
+    headerController.setCheckpointPersistence(async value => { latestHeader = value.records.get("header")!; });
+    await headerController.flushCheckpoint();
+    const sourceHeader = latestHeader;
+    headerController.stageRunAttachment(targetIdentity, attachTemplate);
+    await headerController.flushCheckpoint();
+    const stagedHeader = latestHeader;
+    await headerController.stop();
+    await rm(headerDir, { recursive: true, force: true });
+
+    const controller = new DurablePrpControlPlane({
+      stateDirectory: join(root, "control-plane"),
+      identity: sourceIdentity,
+      expectedRunnerVersion: "fixture",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+    });
+    controller.stageRunAttachment(targetIdentity, attachTemplate);
+    await controller.stop();
+
+    const resultId = randomUUID();
+    const toolContract = nativeToolContractFingerprintForTarget("remote", "codex");
+    const sourceRunRecord = {
+      id: sourceRunId, companyId: base.binding.companyId, agentId: base.binding.agentId,
+      nativeIssueId: base.binding.issueId, nativeSessionId: normalizedSessionId,
+      runnerInstanceId, runtimeMode: "native", status: "succeeded", finishedAt: new Date(),
+      runnerProfileJson: {
+        nativeExecutionInput: sourceExecution,
+        nativeToolContractFingerprint: toolContract,
+        sessionCheckpoint: {
+          sessionId: "provider-session-1",
+          providerSessionId: "provider-session-1",
+          identity: {
+            companyId: base.binding.companyId, agentId: base.binding.agentId,
+            issueId: base.binding.issueId, runId: sourceRunId, sessionId: normalizedSessionId,
+          },
+        },
+      },
+    };
+    const sourceCoordinator = {
+      companyId: base.binding.companyId, issueId: base.binding.issueId, runId: sourceRunId,
+      phase: "committed", resultId, leaseOwner: null, leaseExpiresAt: null,
+    };
+    const currentRunRow = {
+      id: targetRunId, companyId: base.binding.companyId, agentId: base.binding.agentId,
+      nativeIssueId: base.binding.issueId, nativeSessionId: normalizedSessionId,
+      runnerInstanceId, runtimeMode: "native", status: "running", finishedAt: null,
+      runnerProfileJson: {
+        nativeExecutionInput: currentExecution,
+        nativeToolRefreshOnResume: true,
+      },
+    };
+    const realDb = {
+      select: (fields?: unknown) => ({
+        from: () => {
+          if (fields && typeof fields === "object" && "coordinator" in fields) {
+            const limit = async () => [{ run: sourceRunRecord, coordinator: sourceCoordinator, resultId, resultStatus: "accepted" }];
+            const where = () => ({ limit });
+            const innerJoin2 = () => ({ where });
+            const innerJoin1 = () => ({ innerJoin: innerJoin2 });
+            return { innerJoin: innerJoin1 };
+          }
+          if (fields && typeof fields === "object" && "owner" in fields) {
+            const where = async () => [{ run: sourceRunRecord, owner: sourceCoordinator }];
+            const innerJoin = () => ({ where });
+            return { innerJoin };
+          }
+          const rows = [currentRunRow];
+          const query = Promise.resolve(rows) as Promise<typeof rows> & { limit: () => Promise<typeof rows> };
+          query.limit = async () => rows;
+          return { where: () => query };
+        },
+      }),
+    } as unknown as Db;
+
+    const sourceRunnerState = {
+      ...durableRunnerState(sourceIdentity, "suspended"),
+      outbox: [],
+      pendingTerminalDelivery: null,
+      pendingProviderCleanup: null,
+    };
+    const execute = vi.fn(async (request: { args: string[] }) => {
+      const script = request.args[1] ?? "";
+      if (request.args[2] === "paperclip-runner-recovery-check" || request.args[2] === "paperclip-runner-monitor") {
+        return { exitCode: 45, timedOut: false, stderr: "", stdout: "" };
+      }
+      return {
+        exitCode: 0,
+        timedOut: false,
+        stderr: "",
+        stdout: script.includes("base64") && script.includes("runner-state.json")
+          ? Buffer.from(JSON.stringify(sourceRunnerState)).toString("base64")
+          : script.includes("cat --")
+            ? `nonce\n929\n2026-09-19T10:00:00.000Z\n${sourceIdentity.runnerInstanceId}\nlinux:abcd-1234:100\n`
+            : "",
+      };
+    });
+    const headerSpy = vi.spyOn(runnerCheckpoint, "loadNativeRunnerCheckpointHeader")
+      .mockImplementation(async (_db, binding) => binding.runId === targetRunId ? stagedHeader : sourceHeader);
+    const onAccountingEvent = vi.fn(async (_event: PrpEvent) => undefined);
+    usageDelivery.createContinuation.mockClear();
+    usageDelivery.continuationCapture.mockClear();
+    state.createBackend.mockClear();
+    state.createTransport.mockClear();
+    try {
+      await createRunnerdBackend({
+        db: realDb,
+        execution: currentExecution,
+        runnerInstanceId,
+        toolRefreshOnResume: true,
+        onAccountingEvent,
+        restartRecovery: {
+          kind: "reattach_remote_runner", runId: targetRunId, leaseOwner: "controller",
+          controllerGeneration: 2, providerAttempt: 1, restartKind: "hard", recoveryRequestId: null,
+          remote: { kind: "sandbox", leaseId: "attachment-lease", providerLeaseId: "sandbox", remoteCwd: targetCwd },
+        } as never,
+        runnerExecutionTarget: {
+          kind: "remote", transport: "sandbox", leaseId: "attachment-lease", remoteCwd: targetCwd,
+          runner: { execute }, sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox" },
+        } as never,
+      });
+      state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+      const recover = state.createTransport.mock.calls.at(-1)![0].onRecoveryAccountingEvent!;
+      const sourceUsageEvent = {
+        eventType: "usage.reported",
+        runId: sourceRunId,
+        sourceInstanceId: runnerInstanceId,
+        normalizedSessionId,
+      } as PrpEvent;
+      await expect(recover(sourceUsageEvent, sourceIdentity)).resolves.toBeUndefined();
+      expect(usageDelivery.createContinuation).toHaveBeenCalledExactlyOnceWith(
+        realDb,
+        expect.objectContaining({
+          companyId: base.binding.companyId,
+          runId: sourceRunId,
+          runnerInstanceId,
+          provider: sourceExecution.provider,
+        }),
+      );
+      expect(usageDelivery.continuationCapture).toHaveBeenCalledExactlyOnceWith(sourceUsageEvent);
+      expect(onAccountingEvent).not.toHaveBeenCalled();
+    } finally {
+      headerSpy.mockRestore();
+    }
+  });
+
+  it.each([
+    { label: "on_to_on", sourceCodeMode: true, currentCodeMode: true, expectAdmitted: true },
+    { label: "off_to_on", sourceCodeMode: false, currentCodeMode: true, expectAdmitted: false },
+    { label: "on_to_off", sourceCodeMode: true, currentCodeMode: false, expectAdmitted: false },
+    {
+      label: "v21_source_to_locked_v21_current",
+      sourceCodeMode: false,
+      currentCodeMode: false,
+      sourceFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      currentFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      expectAdmitted: true,
+    },
+    {
+      label: "v21_source_to_unlocked_current",
+      sourceCodeMode: false,
+      currentCodeMode: false,
+      sourceFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      expectAdmitted: false,
+    },
+    {
+      label: "v21_source_to_v22_current",
+      sourceCodeMode: false,
+      currentCodeMode: false,
+      sourceFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      currentFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: false }),
+      expectAdmitted: false,
+    },
+    {
+      label: "locked_v22_true_survives_mid_run_disable",
+      sourceCodeMode: true,
+      currentCodeMode: false,
+      sourceFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: true }),
+      currentFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: true }),
+      expectAdmitted: true,
+    },
+    {
+      label: "locked_v22_false_survives_mid_run_enable",
+      sourceCodeMode: false,
+      currentCodeMode: true,
+      sourceFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: false }),
+      currentFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: false }),
+      expectAdmitted: true,
+    },
+    {
+      label: "locked_v22_true_vs_locked_v22_false_rejects",
+      sourceCodeMode: true,
+      currentCodeMode: false,
+      sourceFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: true }),
+      currentFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: false }),
+      expectAdmitted: false,
+    },
+  ] as ReadonlyArray<{
+    label: string;
+    sourceCodeMode: boolean;
+    currentCodeMode: boolean;
+    sourceFingerprint?: string;
+    currentFingerprint?: string;
+    expectAdmitted: boolean;
+  }>)("gates staged attachment restart and recovery usage matching on Code Mode: $label", async ({
+    sourceCodeMode,
+    currentCodeMode,
+    sourceFingerprint,
+    currentFingerprint,
+    expectAdmitted,
+  }) => {
+    const sharedContext = nativeRuntimeContextFixture();
+    const workspaceId = randomUUID();
+    const sourceRunId = randomUUID();
+    const targetRunId = randomUUID();
+    const normalizedSessionId = randomUUID();
+    const runnerInstanceId = "staged-code-mode-runner";
+    const sourceCwd = `/home/daytona/paperclip-workspace/.paperclip-workspaces/${workspaceId}-src-${randomUUID()}`;
+    const targetCwd = `/home/daytona/paperclip-workspace/.paperclip-workspaces/${workspaceId}-dst-${randomUUID()}`;
+    const base = scopedNativeExecution("staged-code-mode");
+    const sourceExecution: NativeExecutionInput = {
+      ...base,
+      schema: "paperclip.native-execution-input.v5",
+      binding: { ...base.binding, runId: sourceRunId, executionWorkspaceId: workspaceId },
+      provider: { kind: "codex", model: "gpt-6.2-sol", approvalPolicy: "never" },
+      session: { driverKind: "codex_app_server", protocolVersion: 1, normalizedSessionId, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 } },
+      workspace: { ...base.workspace, cwd: sourceCwd },
+      executionMode: "default",
+      planningContext: null,
+      runtimeContext: sharedContext,
+    };
+    const currentExecution: NativeExecutionInput = {
+      ...sourceExecution,
+      binding: { ...base.binding, runId: targetRunId, executionWorkspaceId: workspaceId },
+      workspace: { ...base.workspace, cwd: targetCwd },
+    };
+    const root = await initializeScopedRunnerRoot(currentExecution, runnerInstanceId);
+    const sourceIdentity = {
+      runnerInstanceId,
+      environmentLeaseId: "attachment-lease",
+      runId: sourceRunId,
+      normalizedSessionId,
+      turnId: "source-turn",
+      itemId: "source-item",
+    };
+    const targetIdentity = { ...sourceIdentity, runId: targetRunId, turnId: "target-turn", itemId: "target-item" };
+    const attachTemplate = {
+      provider: { kind: "codex", instructions: "prepared attachment grant", runtimeContext: sharedContext },
+    };
+    const headerDir = await mkdtemp(join(tmpdir(), "staged-code-mode-header-"));
+    const headerController = new DurablePrpControlPlane({
+      stateDirectory: headerDir,
+      identity: sourceIdentity,
+      expectedRunnerVersion: "fixture",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+    });
+    let latestHeader = "";
+    headerController.setCheckpointPersistence(async (value) => { latestHeader = value.records.get("header")!; });
+    await headerController.flushCheckpoint();
+    const sourceHeader = latestHeader;
+    headerController.stageRunAttachment(targetIdentity, attachTemplate);
+    await headerController.flushCheckpoint();
+    const stagedHeader = latestHeader;
+    await headerController.stop();
+    await rm(headerDir, { recursive: true, force: true });
+
+    const controller = new DurablePrpControlPlane({
+      stateDirectory: join(root, "control-plane"),
+      identity: sourceIdentity,
+      expectedRunnerVersion: "fixture",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+    });
+    controller.stageRunAttachment(targetIdentity, attachTemplate);
+    await controller.stop();
+
+    const resultId = randomUUID();
+    const sourceRunRecord = {
+      id: sourceRunId,
+      companyId: base.binding.companyId,
+      agentId: base.binding.agentId,
+      nativeIssueId: base.binding.issueId,
+      nativeSessionId: normalizedSessionId,
+      runnerInstanceId,
+      runtimeMode: "native",
+      status: "succeeded",
+      finishedAt: new Date(),
+      runnerProfileJson: {
+        nativeExecutionInput: sourceExecution,
+        nativeToolContractFingerprint:
+          sourceFingerprint ??
+          nativeToolContractFingerprintForTarget("remote", "codex", {
+            codeModeEnabled: sourceCodeMode,
+          }),
+        sessionCheckpoint: {
+          sessionId: "provider-session-code-mode",
+          providerSessionId: "provider-session-code-mode",
+          identity: {
+            companyId: base.binding.companyId,
+            agentId: base.binding.agentId,
+            issueId: base.binding.issueId,
+            runId: sourceRunId,
+            sessionId: normalizedSessionId,
+          },
+        },
+      },
+    };
+    const sourceCoordinator = {
+      companyId: base.binding.companyId,
+      issueId: base.binding.issueId,
+      runId: sourceRunId,
+      phase: "committed",
+      resultId,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+    };
+    const currentRunRow = {
+      id: targetRunId,
+      companyId: base.binding.companyId,
+      agentId: base.binding.agentId,
+      nativeIssueId: base.binding.issueId,
+      nativeSessionId: normalizedSessionId,
+      runnerInstanceId,
+      runtimeMode: "native",
+      status: "running",
+      finishedAt: null,
+      contextSnapshot: { paperclipCodeModeEnabled: currentCodeMode },
+      runnerProfileJson: {
+        nativeExecutionInput: currentExecution,
+        ...(currentFingerprint ? { nativeToolContractFingerprint: currentFingerprint } : {}),
+      },
+    };
+    const realDb = {
+      select: (fields?: unknown) => ({
+        from: () => {
+          if (fields && typeof fields === "object" && "coordinator" in fields) {
+            const limit = async () => [{ run: sourceRunRecord, coordinator: sourceCoordinator, resultId, resultStatus: "accepted" }];
+            const where = () => ({ limit });
+            const innerJoin2 = () => ({ where });
+            const innerJoin1 = () => ({ innerJoin: innerJoin2 });
+            return { innerJoin: innerJoin1 };
+          }
+          if (fields && typeof fields === "object" && "owner" in fields) {
+            const where = async () => [{ run: sourceRunRecord, owner: sourceCoordinator }];
+            const innerJoin = () => ({ where });
+            return { innerJoin };
+          }
+          const rows = [currentRunRow];
+          const query = Promise.resolve(rows) as Promise<typeof rows> & { limit: () => Promise<typeof rows> };
+          query.limit = async () => rows;
+          return { where: () => query };
+        },
+      }),
+    } as unknown as Db;
+
+    const sourceRunnerState = {
+      ...durableRunnerState(sourceIdentity, "suspended"),
+      outbox: [],
+      pendingTerminalDelivery: null,
+      pendingProviderCleanup: null,
+    };
+    const execute = vi.fn(async (request: { args: string[] }) => {
+      const script = request.args[1] ?? "";
+      if (request.args[2] === "paperclip-runner-recovery-check" || request.args[2] === "paperclip-runner-monitor") {
+        return { exitCode: 45, timedOut: false, stderr: "", stdout: "" };
+      }
+      return {
+        exitCode: 0,
+        timedOut: false,
+        stderr: "",
+        stdout: script.includes("base64") && script.includes("runner-state.json")
+          ? Buffer.from(JSON.stringify(sourceRunnerState)).toString("base64")
+          : script.includes("cat --")
+            ? `nonce\n929\n2026-09-19T10:00:00.000Z\n${sourceIdentity.runnerInstanceId}\nlinux:abcd-1234:100\n`
+            : "",
+      };
+    });
+    const headerSpy = vi.spyOn(runnerCheckpoint, "loadNativeRunnerCheckpointHeader")
+      .mockImplementation(async (_db, binding) => binding.runId === targetRunId ? stagedHeader : sourceHeader);
+    usageDelivery.createContinuation.mockClear();
+    usageDelivery.continuationCapture.mockClear();
+    state.createBackend.mockClear();
+    state.createTransport.mockClear();
+    try {
+      const createBackend = () => createRunnerdBackend({
+        db: realDb,
+        execution: currentExecution,
+        codeModeEnabled: currentCodeMode,
+        runnerInstanceId,
+        onAccountingEvent: async () => undefined,
+        restartRecovery: {
+          kind: "reattach_remote_runner",
+          runId: targetRunId,
+          leaseOwner: "controller",
+          controllerGeneration: 2,
+          providerAttempt: 1,
+          restartKind: "hard",
+          recoveryRequestId: null,
+          remote: { kind: "sandbox", leaseId: "attachment-lease", providerLeaseId: "sandbox", remoteCwd: targetCwd },
+        } as never,
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          leaseId: "attachment-lease",
+          remoteCwd: targetCwd,
+          runner: { execute },
+          sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox" },
+        } as never,
+      });
+      if (expectAdmitted) {
+        await createBackend();
+        state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+        const recover = state.createTransport.mock.calls.at(-1)![0].onRecoveryAccountingEvent!;
+        const sourceUsageEvent = {
+          eventType: "usage.reported",
+          runId: sourceRunId,
+          sourceInstanceId: runnerInstanceId,
+          normalizedSessionId,
+        } as PrpEvent;
+        await expect(recover(sourceUsageEvent, sourceIdentity)).resolves.toBeUndefined();
+        expect(usageDelivery.continuationCapture).toHaveBeenCalledExactlyOnceWith(sourceUsageEvent);
+      } else {
+        await expect(createBackend()).rejects.toMatchObject({
+          message: "native_runner_staged_attachment_recovery_unproven",
+          nativeStagedAttachment: {
+            check: "restart_proof",
+            refusedBy: ["recovery_unresolved"],
+          },
+        });
+        expect(state.createBackend).not.toHaveBeenCalled();
+      }
+    } finally {
+      headerSpy.mockRestore();
+    }
+  });
+
   it("recovers retained system instructions on reattach_remote_runner after an authorized MCP-only tool refresh", async () => {
     const priorContext = nativeRuntimeContextFixture();
     const refreshedContext = structuredClone(priorContext);
@@ -23208,6 +24539,8 @@ describe("runnerd provider runtime wiring", () => {
       });
       return {
         identity,
+        previous,
+        current,
         execute,
         revalidate,
         logs,
@@ -23448,6 +24781,308 @@ describe("runnerd provider runtime wiring", () => {
           : original(request));
       await expect(fixture.invokeCreateBackend()).rejects.toThrow("runner_state_identity_mismatch: remote_warm_session_not_idle");
     });
+
+    const semanticRecoveryCall = (input: {
+      callId: string;
+      runId: string;
+      normalizedSessionId: string;
+      turnId?: string;
+      itemId?: string;
+      admission?: "earlier_controller" | "this_controller";
+    }) => ({
+      callId: input.callId,
+      operationId: "get_task_context",
+      input: {},
+      sourceEventId: `evt-${input.callId}`,
+      sourceEventType: "semantic_tool.input",
+      correlation: {
+        runId: input.runId,
+        normalizedSessionId: input.normalizedSessionId,
+        turnId: input.turnId ?? `turn-${input.runId}`,
+        itemId: input.itemId ?? `item-${input.runId}`,
+      },
+      admission: input.admission ?? ("earlier_controller" as const),
+    });
+
+    type RecoverSemanticToolInputFn = (
+      call: ReturnType<typeof semanticRecoveryCall>,
+    ) => Promise<{ readonly result: unknown; readonly isError?: boolean } | null>;
+
+    it("settles a finished prior run's orphaned semantic input as interrupted during remoteWarmRecovery without revoking the new run epoch", async () => {
+      state.createBackend.mockClear();
+      state.createTransport.mockClear();
+      const fixture = createWarmExitedFixture({
+        lifecycle: "ready",
+        outbox: [],
+        pendingTerminalDelivery: null,
+        pendingProviderCleanup: null,
+        warmTransition: null,
+      });
+      await expect(fixture.invokeCreateBackend()).resolves.toBeDefined();
+      state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+      const recoverSemanticToolInput = (
+        state.createTransport.mock.calls.at(-1)![0] as {
+          recoverSemanticToolInput?: RecoverSemanticToolInputFn;
+        }
+      ).recoverSemanticToolInput;
+      expect(recoverSemanticToolInput).toEqual(expect.any(Function));
+
+      // A finished prior run's unanswered earlier_controller input (for example
+      // a callback the provider abandoned after its own timeout) settles once as
+      // interrupted with an unknown outcome. Left pending, it fails every later
+      // close drain ("runner did not durably suspend before checkpoint") and
+      // attach. It is never executed under the new run's authority.
+      await expect(
+        recoverSemanticToolInput!(
+          semanticRecoveryCall({
+            callId: "prior-1",
+            runId: fixture.identity.runId,
+            normalizedSessionId: fixture.identity.normalizedSessionId,
+            turnId: fixture.identity.turnId,
+            itemId: fixture.identity.itemId,
+            admission: "earlier_controller",
+          }),
+        ),
+      ).resolves.toMatchObject({
+        isError: true,
+        result: { error: { code: "tool_call_interrupted_by_restart", outcome: "unknown", retryable: false } },
+      });
+
+      // A prior-run callback this process is still executing keeps its owner.
+      let finishRunningPrior!: () => void;
+      const runningPrior = dispatchToolCallback(fixture.identity.runId, "prior-running",
+        () => new Promise<void>(resolve => { finishRunningPrior = resolve; }));
+      try {
+        await expect(
+          recoverSemanticToolInput!(
+            semanticRecoveryCall({
+              callId: "prior-running",
+              runId: fixture.identity.runId,
+              normalizedSessionId: fixture.identity.normalizedSessionId,
+              turnId: fixture.identity.turnId,
+              itemId: fixture.identity.itemId,
+              admission: "earlier_controller",
+            }),
+          ),
+        ).resolves.toBeNull();
+      } finally {
+        finishRunningPrior();
+        await runningPrior;
+      }
+
+      // Prior run's identity claimed as this_controller indicates inconsistent
+      // authority and must still fail closed.
+      await expect(
+        recoverSemanticToolInput!(
+          semanticRecoveryCall({
+            callId: "prior-live-controller",
+            runId: fixture.identity.runId,
+            normalizedSessionId: fixture.identity.normalizedSessionId,
+            turnId: fixture.identity.turnId,
+            itemId: fixture.identity.itemId,
+            admission: "this_controller",
+          }),
+        ),
+      ).rejects.toThrow("native_tool_authority_epoch_revoked");
+
+      // Current run's own semantic tool recovery still delegates to the active epoch.
+      await expect(
+        recoverSemanticToolInput!(
+          semanticRecoveryCall({
+            callId: "current-1",
+            runId: fixture.current.binding.runId,
+            normalizedSessionId: fixture.identity.normalizedSessionId,
+            admission: "earlier_controller",
+          }),
+        ),
+      ).resolves.toMatchObject({
+        isError: true,
+        result: { error: { code: "tool_call_interrupted_by_restart" } },
+      });
+
+      // Unrelated runId or mismatched normalizedSessionId must still fail closed.
+      await expect(
+        recoverSemanticToolInput!(
+          semanticRecoveryCall({
+            callId: "unrelated-1",
+            runId: "run-unrelated",
+            normalizedSessionId: fixture.identity.normalizedSessionId,
+          }),
+        ),
+      ).rejects.toThrow("native_tool_authority_epoch_revoked");
+
+      await expect(
+        recoverSemanticToolInput!(
+          semanticRecoveryCall({
+            callId: "wrong-session-1",
+            runId: fixture.identity.runId,
+            normalizedSessionId: "session-other",
+            turnId: fixture.identity.turnId,
+            itemId: fixture.identity.itemId,
+          }),
+        ),
+      ).rejects.toThrow("native_tool_authority_epoch_revoked");
+
+      // Once a newer run replaces the session's authority epoch, the old transport's
+      // remoteWarmRecovery identity must no longer be accepted.
+      const stateDirectory = (
+        state.createTransport.mock.calls.at(-1)![0] as { stateDirectory?: string }
+      ).stateDirectory!;
+      await rm(stateDirectory, { recursive: true, force: true });
+      const thirdRun = {
+        ...fixture.current,
+        binding: { ...fixture.current.binding, runId: "run-warm-exited-third" },
+      };
+      await createRunnerdBackend({
+        db: leaseDb(thirdRun),
+        execution: thirdRun,
+        runnerInstanceId: "runner-third",
+      });
+
+      await expect(
+        recoverSemanticToolInput!(
+          semanticRecoveryCall({
+            callId: "prior-after-revoke",
+            runId: fixture.identity.runId,
+            normalizedSessionId: fixture.identity.normalizedSessionId,
+            turnId: fixture.identity.turnId,
+            itemId: fixture.identity.itemId,
+          }),
+        ),
+      ).rejects.toThrow("native_tool_authority_epoch_revoked");
+    });
+
+    it.each([
+      ["without release/resume", undefined],
+      ["with releaseResumeVersion=1", 1],
+    ] as const)(
+      "settles a finished prior run's orphaned semantic input on plugin-runner remoteWarmRecovery (%s) while enforcing epoch revocation",
+      async (_label, releaseResumeVersion) => {
+        state.createBackend.mockClear();
+        state.createTransport.mockClear();
+        const suffix = releaseResumeVersion === 1 ? "release-resume" : "legacy";
+        const previous = {
+          ...scopedNativeExecution(`plugin-warm-tool-authority-${suffix}`),
+          schema: "paperclip.native-execution-input.v5" as const,
+          executionMode: "default" as const,
+          planningContext: null,
+          runtimeContext: nativeRuntimeContextFixture(),
+          provider: { ...execution.provider, approvalPolicy: "never" as const },
+          session: {
+            ...execution.session,
+            normalizedSessionId: `session-plugin-warm-tool-authority-${suffix}`,
+            lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 },
+          },
+        } as unknown as NativeExecutionInput;
+        parseNativeExecutionInput(previous);
+        const current = {
+          ...previous,
+          binding: { ...previous.binding, runId: `run-plugin-warm-next-${suffix}` },
+        };
+        const identity = {
+          runnerInstanceId: `runner-plugin-warm-prior-${suffix}`,
+          environmentLeaseId: `lease-plugin-warm-prior-${suffix}`,
+          runId: previous.binding.runId,
+          normalizedSessionId: previous.session.normalizedSessionId!,
+          turnId: "turn-plugin-warm-prior",
+          itemId: "item-plugin-warm-prior",
+        };
+        const task = vi.fn(async (operation: { kind: string }) => {
+          if (operation.kind === "describe") {
+            return {
+              kind: "description" as const,
+              taskId: `plugin-task-${suffix}`,
+              launchPreparationVersion: 1,
+              projectAuthCheckVersion: 1,
+              warmTaskVersion: 1,
+              ...(releaseResumeVersion === 1 ? { releaseResumeVersion: 1 } : {}),
+              runner: { version: "0.0.1", digest: `sha256:${"a".repeat(64)}` },
+            };
+          }
+          return { kind: "accepted" as const, taskId: `plugin-task-${suffix}` };
+        });
+        const home = await mkdtemp(join(tmpdir(), "paperclip-plugin-warm-auth-"));
+        onTestFinished(async () => { await rm(home, { recursive: true, force: true }); });
+        await writeFile(join(home, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "synthetic-fixture" }), { mode: 0o600 });
+        await createRunnerdBackend({
+          db: leaseDb(current),
+          execution: current,
+          runnerInstanceId: identity.runnerInstanceId,
+          runnerIngressAuthorized: true,
+          managedAiCredentialHome: home,
+          managedAiCredentialIdentity: "revision",
+          managedAiAccountIdentity: "account",
+          controllerPersistence: { bootId: `boot-plugin-warm-${suffix}` },
+          remoteWarmRecovery: {
+            identity,
+            reuseProcess: true,
+            previousExecution: previous,
+            checkpoint: {} as never,
+            remote: { providerLeaseId: `plugin-sandbox-${suffix}`, remoteCwd: "/workspace" },
+            revalidate: async () => undefined,
+          },
+          runnerExecutionTarget: {
+            kind: "remote",
+            transport: "sandbox",
+            remoteCwd: "/workspace",
+            environmentId: "environment",
+            leaseId: identity.environmentLeaseId,
+            runnerTask: task,
+          } as never,
+        });
+        state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+        const transportOptions = state.createTransport.mock.calls.at(-1)![0] as {
+          authorityRunId?: string;
+          recoverSemanticToolInput?: RecoverSemanticToolInputFn;
+        };
+        // With releaseResumeVersion=1, authorityRunId is pinned to the new run so the
+        // transport's #retainsSourceInputs() also guards prior-run recovery before the
+        // callback; without it, authorityRunId is undefined and this callback is reached.
+        expect(transportOptions.authorityRunId).toBe(
+          releaseResumeVersion === 1 ? current.binding.runId : undefined,
+        );
+        expect(transportOptions.recoverSemanticToolInput).toEqual(expect.any(Function));
+
+        await expect(
+          transportOptions.recoverSemanticToolInput!(
+            semanticRecoveryCall({
+              callId: `plugin-prior-${suffix}`,
+              runId: identity.runId,
+              normalizedSessionId: identity.normalizedSessionId,
+              turnId: identity.turnId,
+              itemId: identity.itemId,
+              admission: "earlier_controller",
+            }),
+          ),
+        ).resolves.toMatchObject({
+          isError: true,
+          result: { error: { code: "tool_call_interrupted_by_restart", outcome: "unknown" } },
+        });
+
+        await expect(
+          transportOptions.recoverSemanticToolInput!(
+            semanticRecoveryCall({
+              callId: `plugin-prior-live-${suffix}`,
+              runId: identity.runId,
+              normalizedSessionId: identity.normalizedSessionId,
+              turnId: identity.turnId,
+              itemId: identity.itemId,
+              admission: "this_controller",
+            }),
+          ),
+        ).rejects.toThrow("native_tool_authority_epoch_revoked");
+
+        await expect(
+          transportOptions.recoverSemanticToolInput!(
+            semanticRecoveryCall({
+              callId: `plugin-unrelated-${suffix}`,
+              runId: "run-unrelated",
+              normalizedSessionId: identity.normalizedSessionId,
+            }),
+          ),
+        ).rejects.toThrow("native_tool_authority_epoch_revoked");
+      },
+    );
   });
 
   it.each(["failed", "timeout", "succeeded"] as const)("retains the local controller checkpoint until remote continuity archiving succeeds: %s", async mode => {
@@ -24945,6 +26580,8 @@ describe("runnerd provider runtime wiring", () => {
     });
     const task = vi.fn(async (operation: any) => {
       environmentTaskOperationSchema.parse(operation);
+      // A sandbox admits a new task when it is described, and refuses every earlier operation.
+      if (task.mock.calls[0]![0].kind !== "describe") throw new Error("Sandbox Launcher has not been admitted");
       if (operation.kind === "read_state") return { kind: "state", taskId: "next-task", state: {
         ...durableRunnerState(identity, "ready"), ...(mode.endsWith("wrong-state") ? { itemId: "other" } : {}),
       } };
@@ -27124,6 +28761,9 @@ describe("runnerd provider runtime wiring", () => {
     "newer provider checkpoint",
     "warm reconnect grace expired",
     "other recoverable failure",
+    "code mode enabled unchanged",
+    "code mode toggled on",
+    "code mode toggled off",
   ])(
     "automatically recovers only a proven settled local session: %s",
     async (scenario) => {
@@ -27205,6 +28845,19 @@ describe("runnerd provider runtime wiring", () => {
           pendingRuntimeRequests:
             scenario === "runtime request" ? [{ id: "pending" }] : [],
         },
+        ...(scenario === "code mode enabled unchanged" || scenario === "code mode toggled off"
+          ? {
+              nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("local", "codex", {
+                codeModeEnabled: true,
+              }),
+            }
+          : scenario === "code mode toggled on"
+            ? {
+                nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("local", "codex", {
+                  codeModeEnabled: false,
+                }),
+              }
+            : {}),
       };
       let recoveryReads = 0;
       const db = {
@@ -27237,6 +28890,9 @@ describe("runnerd provider runtime wiring", () => {
                       : 90000001,
                     contextSnapshot: {
                       paperclipEnvironment: { driver: "local" },
+                      ...(scenario === "code mode enabled unchanged" || scenario === "code mode toggled off"
+                        ? { paperclipCodeModeEnabled: true }
+                        : {}),
                     },
                   },
                 ]),
@@ -27398,11 +29054,14 @@ describe("runnerd provider runtime wiring", () => {
           "unsuspended current",
           "active goal",
           "warm reconnect grace expired",
+          "code mode enabled unchanged",
         ].includes(scenario);
+        const currentCodeMode = scenario === "code mode enabled unchanged" || scenario === "code mode toggled on";
         if (shouldRecover) {
           await createRunnerdBackend({
             db,
             execution: currentExecution,
+            codeModeEnabled: currentCodeMode,
             runnerInstanceId: "new-runner",
             onLog,
           });
@@ -27440,6 +29099,7 @@ describe("runnerd provider runtime wiring", () => {
           await createRunnerdBackend({
             db,
             execution: currentExecution,
+            codeModeEnabled: currentCodeMode,
             runnerInstanceId: "new-runner",
             onLog,
           }).catch(() => {});
@@ -28857,6 +30517,233 @@ describe("runnerd provider runtime wiring", () => {
   });
 
   it.each([
+    { left: "nothing", claimed: true, backup: "matching", restores: true },
+    { left: "staged files", claimed: true, backup: "matching", restores: true },
+    { left: "a cut-off Runner state", claimed: true, backup: "matching", restores: true },
+    { left: "only the Runner directory", claimed: true, backup: "matching", restores: true },
+    { left: "half the provider directory", claimed: true, backup: "matching", restores: true },
+    { left: "a launch marker", claimed: true, backup: "matching", restores: false },
+    { left: "a Runner state", claimed: true, backup: "matching", restores: false },
+    { left: "a linked runtime directory", claimed: true, backup: "matching", restores: false },
+    { left: "a linked sessions directory", claimed: true, backup: "matching", restores: false },
+    { left: "a sessions file", claimed: true, backup: "matching", restores: false },
+    { left: "a session file", claimed: true, backup: "matching", restores: false },
+    { left: "a started launcher", claimed: true, backup: "matching", restores: false },
+    { left: "nothing", claimed: false, backup: "matching", restores: false },
+    { left: "nothing", claimed: true, backup: "foreign", restores: false },
+    { left: "half the provider directory, before the Runner directory", claimed: true, backup: "matching", restores: true },
+    { left: "a newer session", claimed: true, backup: "matching", restores: false },
+    { left: "a newer cut-off session", claimed: true, backup: "matching", restores: false },
+    { left: "a garbled check result", claimed: true, backup: "matching", restores: false },
+    { left: "nothing", claimed: true, backup: "stored remotely", restores: true },
+    { left: "half the provider directory", claimed: true, backup: "stored remotely", restores: true },
+    { left: "nothing", claimed: true, backup: "missing", restores: false },
+    { left: "nothing", claimed: true, backup: "stalled download", restores: false },
+    { left: "a launch marker", claimed: true, backup: "stored remotely", restores: false },
+    { left: "the session of this run", claimed: true, backup: "matching", restores: false },
+    { left: "the session of this run", claimed: true, backup: "missing", restores: false },
+    { left: "the session of this run", claimed: true, backup: "stalled download", restores: false },
+    { left: "only the Runner directory", claimed: true, backup: "missing", restores: false },
+    { left: "only the Runner directory", claimed: true, backup: "stalled download", restores: false },
+    { left: "half the provider directory", claimed: true, backup: "missing", restores: false },
+    { left: "half the provider directory", claimed: true, backup: "stalled download", restores: false },
+    { left: "a linked launch marker", claimed: true, backup: "matching", restores: false },
+    { left: "a newer provider state", claimed: true, backup: "matching", restores: false },
+    { left: "a newer provider state, with the saved Runner state", claimed: true, backup: "matching", restores: false },
+    { left: "a cut-off provider state", claimed: true, backup: "matching", restores: true },
+    { left: "nothing", claimed: true, backup: "damaged", restores: true },
+  ] as const)("restores the saved session after a restart cut the same run's start (left: $left, claimed: $claimed, backup: $backup)", async ({ left, claimed, backup, restores }) => {
+    const remoteCwd = join(isolatedStateDirectory, "remote");
+    const current: NativeExecutionInputV1 = { ...execution,
+      binding: { ...execution.binding, companyId: randomUUID(), agentId: randomUUID(), issueId: randomUUID(), runId: randomUUID() },
+      session: { ...execution.session, normalizedSessionId: randomUUID(), lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
+    };
+    const runnerInstanceId = "per-turn-runner";
+    const runtimeRoot = join(remoteCwd, ".paperclip-runtime/paperclip-runner");
+    const remoteSession = join(runtimeRoot, "sessions", createHash("sha256").update(current.session.normalizedSessionId!).digest("hex"));
+    const outside = join(isolatedStateDirectory, "outside");
+    const wrongPath = { "a linked runtime directory": runtimeRoot, "a linked sessions directory": dirname(remoteSession),
+      "a sessions file": dirname(remoteSession), "a session file": remoteSession }[left as string];
+    await mkdir(left === "nothing" ? runtimeRoot : wrongPath ? dirname(wrongPath) : join(remoteSession, "runner"), { recursive: true });
+    if (wrongPath && left.startsWith("a linked")) {
+      await mkdir(outside);
+      await symlink(outside, wrongPath);
+    } else if (wrongPath) await writeFile(wrongPath, "");
+    const confined = (path: string) => {
+      const target = posix.normalize(path);
+      if (!posix.isAbsolute(target) || (target !== remoteCwd && !target.startsWith(`${remoteCwd}/`)))
+        throw new Error(`Daytona path escapes the workspace remote dir: ${path}`);
+    };
+    if (left === "staged files") await writeFile(join(remoteSession, "runtime-context.json"), "{}");
+    if (left === "a launch marker") await writeFile(join(remoteSession, "runner/runner-process.identity"), "4242");
+    if (left === "a linked launch marker") await symlink(join(isolatedStateDirectory, "elsewhere"), join(remoteSession, "runner/runner-process.identity"));
+    if (left === "a Runner state") await writeFile(join(remoteSession, "runner/runner-state.json"), "{}");
+    const remoteExecute = vi.fn(async (command: { command: string; args?: string[] }) => {
+      if (command.args?.[0] === "--build-metadata") return { exitCode: 0, timedOut: false, stderr: "", stdout: JSON.stringify({
+        schema: "paperclip-runner/runnerd-build-metadata/v1", binaryName: "paperclip-runnerd",
+        packageName: "@paperclipai/paperclip-runner", binaryContractVersion: 2,
+        durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
+      }) };
+      if (command.args?.[0] === "--version") return { exitCode: 0, timedOut: false, stdout: "codex-cli 0.177.4", stderr: "" };
+      if (command.args?.[1]?.includes("base64") || ["paperclip-runner-authority-archive", "paperclip-runner-unlaunched-bootstrap", "paperclip-runner-claim-unstarted-session",
+        "paperclip-runner-bootstrap-restart", "paperclip-runner-interrupted-restore", "paperclip-runner-missing-state"].includes(command.args?.[2] ?? "")) {
+        const label = command.args!.findIndex(argument => argument.startsWith("paperclip-runner-"));
+        if (label > 0) for (const argument of command.args!.slice(label + 1)) if (argument.startsWith("/")) confined(argument);
+        for (const [, path] of command.args![1]!.matchAll(/'(\/[^']+)'/g)) confined(path!);
+        if (left === "a garbled check result" && command.args?.[2] === "paperclip-runner-interrupted-restore")
+          return { exitCode: 0, timedOut: false, stdout: "12 not-a-digest\npresent\n", stderr: "" };
+        try { return { exitCode: 0, timedOut: false, stdout: execFileSync("sh", command.args, { encoding: "utf8", stdio: "pipe" }), stderr: "" }; }
+        catch { return { exitCode: 1, timedOut: false, stdout: "", stderr: "" }; }
+      }
+      return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+    });
+    const syncIn = vi.fn(async (operations: Array<{ files: Array<{ sourcePath: string; targetPath: string }> }>) => {
+      for (const operation of operations) for (const file of operation.files) {
+        confined(file.targetPath);
+        await mkdir(dirname(file.targetPath), { recursive: true });
+        await cp(file.sourcePath, file.targetPath, { recursive: true });
+      }
+    });
+    const onLog = vi.fn(async () => undefined);
+    const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    const db = leaseDb(current, {}, {}, updates), ordinarySelect = db.select.bind(db);
+    db.select = ((fields?: Record<string, unknown>) => ({ from: (table: unknown) => {
+      if (table !== environmentLeases) return ordinarySelect(fields as never).from(table as never);
+      const rows = [{ metadata: {}, providerLeaseId: "sandbox-own", companyId: current.binding.companyId, heartbeatRunId: current.binding.runId }];
+      const query = { then: Promise.resolve(rows).then.bind(Promise.resolve(rows)),
+        leftJoin: () => query, where: () => query, limit: () => query };
+      return query;
+    } })) as unknown as Db["select"];
+    await createRunnerdBackend({ db, execution: current, runnerInstanceId, runnerIngressAuthorized: true, onLog,
+      ...(claimed ? { restartRecovery: { kind: "bootstrap_incomplete" as const, runId: current.binding.runId, leaseOwner: "controller",
+        controllerGeneration: 3, providerAttempt: 1, restartKind: "hard" as const, recoveryRequestId: null } } : {}),
+      runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd, environmentId: "environment",
+        leaseId: "lease-own", providerKey: "daytona", reusableLeaseConfigured: false,
+        effectiveCapabilities: { runnerWebSocketIngress: true },
+        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox-own" },
+        runner: { execute: remoteExecute, syncIn },
+      } as never,
+    });
+    state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+    const options = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & { prepareExternalRunnerState: () => Promise<void>;
+      archiveExternalRunnerState: (archive: { archiveKey: string }) => Promise<Record<string, unknown>> };
+    const backupRoot = join(options.stateDirectory!, "failover-backups/current");
+    for (const directory of resolveNativeHarnessPersistenceProfile(current).directories)
+      await mkdir(join(backupRoot, directory.name), { recursive: true });
+    await mkdir(join(backupRoot, "codex-home/sessions"));
+    for (const file of ["first", "second"]) await writeFile(join(backupRoot, "codex-home/sessions", `${file}.jsonl`), file);
+    await writeFile(join(backupRoot, "runner/runner-process.identity"), "previous-nonce\n41\n");
+    const runnerState = durableRunnerState({ runId: "previous-turn-run", normalizedSessionId: current.session.normalizedSessionId,
+      runnerInstanceId, environmentLeaseId: "lease-previous" }, "suspended");
+    await writeFile(join(backupRoot, "runner/runner-state.json"), JSON.stringify(runnerState));
+    await writeFile(join(backupRoot, "runner/codex-provider-state.json"), JSON.stringify({
+      schema: "paperclip.runner.codex-provider-state.v1", lifecycle: "prepared", threadId: "retained-provider-thread",
+      providerSessionId: null, activeProviderTurnId: null, config: { provider: "codex", driver: "codex_app_server" },
+    }));
+    await writeFile(join(backupRoot, "manifest.json"), JSON.stringify(buildNativeHarnessBackupManifest({
+      backupRoot, execution: current, runnerInstanceId: backup === "foreign" ? "another-runner" : runnerInstanceId,
+      sourceProviderLeaseId: "sandbox-previous",
+      providerSessionIdentity: { providerSessionId: "retained-provider-thread", providerBackendSessionId: null, providerSessionIdentity: null },
+    })));
+    const storedBackup = join(isolatedStateDirectory, "stored-backup");
+    const durableRestore = vi.spyOn(harnessStorage, "restoreDurableNativeHarnessBackup").mockImplementation(async request => {
+      if (backup === "damaged") {
+        expect(request).toMatchObject({ replaceLocal: true });
+        await rm(join(request.backupRoot, "current"), { recursive: true });
+      }
+      if (backup === "stored remotely" || backup === "damaged") {
+        await mkdir(request.backupRoot, { recursive: true });
+        await cp(storedBackup, join(request.backupRoot, "current"), { recursive: true });
+        return true;
+      }
+      if (backup !== "stalled download") return false;
+      expect(request).toMatchObject({ signal: expect.any(AbortSignal), downloadIdleTimeoutMs: 60_000, restoreMaxMs: 13 * 60_000 });
+      throw new Error("native_harness_storage_download_stalled");
+    });
+    const storage = vi.spyOn(harnessStorage, "durableNativeHarnessStorage").mockReturnValue({ provider: "s3" } as never);
+    onTestFinished(() => { durableRestore.mockRestore(); storage.mockRestore(); });
+    const providerHome = join(remoteSession, "filesystem/codex-home"), providerState = join(remoteSession, "runner/codex-provider-state.json");
+    if (left === "a newer provider state, with the saved Runner state")
+      await writeFile(join(remoteSession, "runner/runner-state.json"), JSON.stringify(runnerState));
+    if (left.startsWith("a newer provider state")) await writeFile(providerState, JSON.stringify({ threadId: "newer-thread" }));
+    if (left === "a cut-off provider state")
+      await writeFile(providerState, (await readFile(join(backupRoot, "runner/codex-provider-state.json"), "utf8")).slice(0, 30));
+    if (left === "a cut-off Runner state") await writeFile(join(remoteSession, "runner/runner-state.json"), JSON.stringify(runnerState).slice(0, 40));
+    if (left === "only the Runner directory" || left === "half the provider directory")
+      await cp(join(backupRoot, "runner"), join(remoteSession, "runner"), { recursive: true });
+    if (left.startsWith("half the provider directory")) {
+      await mkdir(join(providerHome, "sessions"), { recursive: true });
+      await writeFile(join(providerHome, "sessions/first.jsonl"), "fi");
+    }
+    if (left === "a started launcher") await mkdir(join(remoteSession, "diagnostics"));
+    if (left === "a newer session" || left === "a newer cut-off session" || left === "the session of this run") {
+      await cp(join(backupRoot, "runner"), join(remoteSession, "runner"), { recursive: true });
+      await writeFile(join(remoteSession, "runner/runner-state.json"), JSON.stringify({ ...runnerState,
+        runId: left === "the session of this run" ? current.binding.runId : "newer-turn-run" }));
+      await mkdir(join(providerHome, "sessions"), { recursive: true });
+      await writeFile(join(providerHome, "sessions/first.jsonl"), "first and newer");
+      if (left === "a newer cut-off session") await rm(join(remoteSession, "runner/codex-provider-state.json"));
+    }
+    if (backup === "damaged") {
+      await cp(backupRoot, storedBackup, { recursive: true });
+      await rm(join(backupRoot, "codex-home/sessions/second.jsonl"));
+    }
+    if (["stored remotely", "missing", "stalled download"].includes(backup)) await rename(backupRoot, storedBackup);
+    if (restores) {
+      await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
+      expect(durableRestore).toHaveBeenCalledTimes(["stored remotely", "damaged"].includes(backup) ? 1 : 0);
+      expect(syncIn.mock.calls.flatMap(([operations]) => operations).at(-1)?.files[0]?.targetPath).toBe(join(remoteSession, "runner"));
+      expect(JSON.parse(await readFile(join(remoteSession, "runner/runner-state.json"), "utf8"))).toEqual(runnerState);
+      for (const file of ["first", "second"]) expect(await readFile(join(providerHome, "sessions", `${file}.jsonl`), "utf8")).toBe(file);
+      expect(existsSync(join(remoteSession, "runtime-context.json"))).toBe(false);
+      await expect(options.archiveExternalRunnerState({ archiveKey: "a".repeat(24) })).resolves.toEqual(runnerState);
+      expect(existsSync(join(remoteSession, "runner/runner-state.json"))).toBe(false);
+      expect(updates.filter(update => update.table === environmentLeases)).toEqual([expect.objectContaining({
+        values: expect.objectContaining({ metadata: { nativeHarnessBackup: expect.objectContaining({
+          sourceProviderLeaseId: "sandbox-previous", authorizedProviderLeaseId: "sandbox-own" }) } }) })]);
+    } else if (left === "the session of this run") {
+      await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
+      expect(syncIn).not.toHaveBeenCalled();
+      expect(durableRestore).not.toHaveBeenCalled();
+      expect(JSON.parse(await readFile(join(remoteSession, "runner/runner-state.json"), "utf8")).runId).toBe(current.binding.runId);
+      expect(await readFile(join(providerHome, "sessions/first.jsonl"), "utf8")).toBe("first and newer");
+    } else if (left === "only the Runner directory" || left === "half the provider directory") {
+      await expect(options.prepareExternalRunnerState()).rejects.toThrow("runner_harness_state_mismatch: resumed_unavailable");
+      expect(syncIn).not.toHaveBeenCalled();
+      expect(durableRestore).toHaveBeenCalledTimes(1);
+      expect(existsSync(join(remoteSession, "runner/runner-state.json"))).toBe(true);
+    } else if (left.startsWith("a newer provider state")) {
+      await expect(options.prepareExternalRunnerState()).rejects.toThrow("runner_harness_state_mismatch");
+      expect(syncIn).not.toHaveBeenCalled();
+      expect(JSON.parse(await readFile(providerState, "utf8")).threadId).toBe("newer-thread");
+      expect(onLog).toHaveBeenCalledWith("stderr", expect.stringContaining("differ from the backup; keeping them"));
+    } else if (left.startsWith("a newer")) {
+      const start = options.prepareExternalRunnerState();
+      if (left === "a newer session") await expect(start).resolves.toBeUndefined();
+      else await expect(start).rejects.toThrow("runner_harness_state_mismatch");
+      expect(syncIn).not.toHaveBeenCalled();
+      expect(JSON.parse(await readFile(join(remoteSession, "runner/runner-state.json"), "utf8")).runId).toBe("newer-turn-run");
+      expect(await readFile(join(providerHome, "sessions/first.jsonl"), "utf8")).toBe("first and newer");
+      expect(onLog).toHaveBeenCalledWith("stderr", expect.stringContaining("differ from the backup; keeping them"));
+    } else {
+      await expect(options.prepareExternalRunnerState()).rejects.toThrow(/runner_harness_state_mismatch|runner_harness_backup_unavailable/);
+      expect(syncIn).not.toHaveBeenCalled();
+      if (left === "a garbled check result" || left === "a linked launch marker") return;
+      if (backup === "stalled download") {
+        expect(durableRestore).toHaveBeenCalledTimes(1);
+        expect(onLog).toHaveBeenCalledWith("stderr", expect.stringContaining("could not be loaded in time"));
+        return;
+      }
+      if (left.startsWith("a linked")) expect(await readdir(outside)).toEqual([]);
+      const expected = wrongPath ? "missing=session_directory,runner_state,provider_state,runner_launched=false" : { nothing: "missing=session_directory,runner_state,provider_state,runner_launched=false",
+        "a launch marker": "missing=runner_state,provider_state,runner_launched=true",
+        "a Runner state": "missing=provider_state,runner_launched=false",
+        "a started launcher": "missing=runner_state,provider_state,runner_launched=false" }[left as string];
+      expect(onLog).toHaveBeenCalledWith("stderr", expect.stringContaining(`${expected},restart=${claimed ? "bootstrap_incomplete" : "none"}`));
+    }
+  });
+
+  it.each([
     ["the source sandbox was destroyed by Paperclip", "destroyed", "matching", false, true],
     ["the source sandbox was only stopped", "stopped", "matching", false, false],
     ["the source stamp names another backup", "destroyed", "foreign", false, false],
@@ -28887,11 +30774,13 @@ describe("runnerd provider runtime wiring", () => {
     // run left without any harness state. It takes the backup under the same proof.
     ["a resumed lease never held the session and the warm source is idle", "none", "matching", false, true, "resumed_idle_warm"],
     ["a resumed lease lost the state the backup came from", "none", "matching", false, false, "resumed_own_source"],
-  ] as const)("restores a warm backup into a created lease only when %s", async (_label, terminationState, stampKind, laterProviderWork, restores, hold?: "settled_hold" | "unconfirmed_hold" | "idle_warm" | "idle_warm_export_pending" | "idle_warm_run_active" | "idle_warm_claim_lost" | "warm_window_expired" | "resumed_idle_warm" | "resumed_own_source") => {
+    ["a resumed lease still holds an old Runner folder and the copy is cut off", "none", "matching", false, true, "resumed_cut_off_over_old_runner"],
+  ] as const)("restores a warm backup into a created lease only when %s", async (_label, terminationState, stampKind, laterProviderWork, restores, hold?: "settled_hold" | "unconfirmed_hold" | "idle_warm" | "idle_warm_export_pending" | "idle_warm_run_active" | "idle_warm_claim_lost" | "warm_window_expired" | "resumed_idle_warm" | "resumed_own_source" | "resumed_cut_off_over_old_runner") => {
     const restoreHold = hold === "settled_hold" || hold === "unconfirmed_hold";
     const warmWindowExpired = hold === "warm_window_expired";
     const idleWarm = !!hold && !restoreHold;
-    const resumed = hold === "resumed_idle_warm" || hold === "resumed_own_source";
+    const cutOffOverOldRunner = hold === "resumed_cut_off_over_old_runner";
+    const resumed = hold === "resumed_idle_warm" || hold === "resumed_own_source" || cutOffOverOldRunner;
     const targetProviderLeaseId = hold === "resumed_own_source" ? "prior-sandbox" : "sandbox-created";
     // Regression: a legacy follow-up retired the warm sandbox as an obsolete lease, so the
     // next reply got a created lease. The backup was the newest checkpoint, yet
@@ -28974,7 +30863,7 @@ describe("runnerd provider runtime wiring", () => {
         durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
       }) };
       if (command.args?.[0] === "--version") return { exitCode: 0, timedOut: false, stdout: "codex-cli 0.177.4", stderr: "" };
-      if (command.args?.[1]?.includes("base64")) {
+      if (command.args?.[1]?.includes("base64") || command.args?.[2] === "paperclip-runner-stale-state") {
         try { return { exitCode: 0, timedOut: false, stdout: execFileSync("sh", command.args, { encoding: "utf8" }), stderr: "" }; }
         catch { return { exitCode: 1, timedOut: false, stdout: "", stderr: "" }; }
       }
@@ -28982,6 +30871,7 @@ describe("runnerd provider runtime wiring", () => {
     });
     const syncIn = vi.fn(async (operations: Array<{ files: Array<{ sourcePath: string; targetPath: string }> }>) => {
       for (const operation of operations) for (const file of operation.files) {
+        if (cutOffOverOldRunner && file.targetPath.endsWith("/runner")) throw new Error("server stopped");
         await mkdir(dirname(file.targetPath), { recursive: true });
         await cp(file.sourcePath, file.targetPath, { recursive: true });
       }
@@ -29012,6 +30902,16 @@ describe("runnerd provider runtime wiring", () => {
       backupRoot, execution: current, runnerInstanceId, sourceProviderLeaseId: "prior-sandbox",
       providerSessionIdentity: { providerSessionId: "retained-provider-thread", providerBackendSessionId: null, providerSessionIdentity: null },
     })));
+    if (cutOffOverOldRunner) {
+      const runner = join(remoteCwd, ".paperclip-runtime/paperclip-runner/sessions",
+        createHash("sha256").update(current.session.normalizedSessionId!).digest("hex"), "runner");
+      await mkdir(runner, { recursive: true });
+      await cp(join(backupRoot, "runner"), runner, { recursive: true });
+      await expect(options.prepareExternalRunnerState()).rejects.toThrow("server stopped");
+      expect(existsSync(join(runner, "../filesystem/codex-home/sentinel.txt"))).toBe(true);
+      expect(existsSync(join(runner, "runner-state.json"))).toBe(false);
+      return;
+    }
     if (restores) {
       await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
       const remoteSession = join(remoteCwd, ".paperclip-runtime/paperclip-runner/sessions",
@@ -29150,6 +31050,158 @@ describe("runnerd provider runtime wiring", () => {
         command: "sh",
         args: expect.arrayContaining(["paperclip-runner-claim-unstarted-session"]),
       }));
+    } finally {
+      await registration.release();
+      await nextController.stop();
+    }
+  });
+
+  // Regression (Sentry PAPERCLIP-BACKEND-BM, staging run c1c5abd7): the prior
+  // per-turn run finished without a saved runner checkpoint, so its owner is
+  // retired and this run starts a new runner. A deploy then cut this run's
+  // start before its Runner launched; the same-run restart resumes its own
+  // empty sandbox. There is no session to restore, so it must claim the
+  // untouched session rather than refuse with resumed_unavailable.
+  it.each([
+    { reusableLeaseConfigured: false, storedBackup: "none" },
+    { reusableLeaseConfigured: true, storedBackup: "none" },
+    { reusableLeaseConfigured: false, storedBackup: "retired session" },
+    { reusableLeaseConfigured: true, storedBackup: "retired session" },
+  ] as const)("claims its own untouched sandbox when a restart cut the start of a run that retired its checkpointless predecessor (reusable: $reusableLeaseConfigured, stored backup: $storedBackup)", async ({ reusableLeaseConfigured, storedBackup }) => {
+    const fixture = `${reusableLeaseConfigured}-${storedBackup.replace(" ", "-")}`;
+    const first = { ...scopedNativeExecution(`restart-retired-${fixture}`),
+      schema: "paperclip.native-execution-input.v5" as const,
+      provider: { kind: "codex" as const, model: null, approvalPolicy: "never" as const },
+      executionMode: "default" as const, planningContext: null, runtimeContext: nativeRuntimeContextFixture() };
+    first.session.lifecyclePolicy = { mode: "per_turn", idleTimeoutMs: null };
+    const next = { ...first, binding: { ...first.binding, runId: `${first.binding.runId}-follow-up` } };
+    const identity = { runId: first.binding.runId, normalizedSessionId: first.session.normalizedSessionId!,
+      runnerInstanceId: "runner-prior-turn", environmentLeaseId: "lease-a", turnId: "turn-first", itemId: "item-first" };
+    const scoped = await initializeScopedRunnerRoot(first, identity.runnerInstanceId);
+    await mkdir(join(scoped, "control-plane"), { recursive: true });
+    await writeFile(join(scoped, "control-plane/control-plane-state.json"), JSON.stringify({
+      ...durableControlPlaneState(identity),
+      commands: [{ type: "turn.start", status: "completed" }],
+      committedEvents: [{ eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }],
+    }));
+    const { currentNativeControllerIdentity } = await import("./native-restart-recovery.js");
+    const controller = await currentNativeControllerIdentity();
+    const committedPrior = {
+      run: {
+        id: first.binding.runId, companyId: first.binding.companyId, agentId: first.binding.agentId,
+        nativeIssueId: first.binding.issueId, runtimeMode: "native", status: "failed",
+        resultJson: null, runnerProfileJson: { nativeExecutionInput: first },
+        processPid: null, processGroupId: null, processStartedAt: null,
+      },
+      owner: {
+        runId: first.binding.runId, companyId: first.binding.companyId, issueId: first.binding.issueId,
+        phase: "committed", resultId: "result-1", failureCode: null,
+        leaseOwner: null, recoveryState: null,
+        controllerPid: controller.pid, controllerProcessStartedAt: controller.processStartedAt,
+        controllerBootId: controller.bootId,
+      },
+    };
+    const priorEndedLease = {
+      id: "lease-a", companyId: first.binding.companyId, heartbeatRunId: first.binding.runId,
+      status: "released", releasedAt: new Date(), cleanupStatus: "success",
+      provider: "daytona", providerLeaseId: "sandbox-a",
+      metadata: { driver: "daytona" },
+    };
+    const db = leaseDb(next);
+    const ordinarySelect = db.select.bind(db);
+    db.select = ((fields?: Record<string, unknown>) => {
+      if (fields?.status === heartbeatRuns.status && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson) {
+        return priorNativeRunDb(first, "failed").select(fields as never);
+      }
+      if (fields && "run" in fields && "owner" in fields) {
+        return { from: () => ({ innerJoin: () => ({ where: () => ({ limit: async () => [committedPrior] }) }) }) };
+      }
+      if (fields && "providerLeaseId" in fields && "status" in fields) {
+        return { from: () => ({ where: async () => [priorEndedLease] }) };
+      }
+      return ordinarySelect(fields as never);
+    }) as Db["select"];
+    const remoteCwd = join(isolatedStateDirectory, `remote-restart-retired-${fixture}`);
+    const runtimeRoot = join(remoteCwd, ".paperclip-runtime/paperclip-runner");
+    const remoteSession = join(runtimeRoot, "sessions", createHash("sha256").update(next.session.normalizedSessionId!).digest("hex"));
+    await mkdir(runtimeRoot, { recursive: true });
+    const remoteExecute = vi.fn(async (command: { command: string; args?: string[] }) => {
+      if (command.args?.[0] === "--build-metadata") return { exitCode: 0, timedOut: false, stderr: "", stdout: JSON.stringify({
+        schema: "paperclip-runner/runnerd-build-metadata/v1", binaryName: "paperclip-runnerd",
+        packageName: "@paperclipai/paperclip-runner", binaryContractVersion: 2,
+        durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
+      }) };
+      if (command.args?.[0] === "--version") return { exitCode: 0, timedOut: false, stdout: "codex-cli 0.177.4", stderr: "" };
+      if (command.command === "sh" && (command.args?.[2] ?? "").startsWith("paperclip-runner-")) {
+        try { return { exitCode: 0, timedOut: false, stdout: execFileSync("sh", command.args, { encoding: "utf8", stdio: "pipe" }), stderr: "" }; }
+        catch { return { exitCode: 1, timedOut: false, stdout: "", stderr: "" }; }
+      }
+      if (command.args?.[1]?.includes("base64")) return { exitCode: 1, timedOut: false, stdout: "", stderr: "" };
+      return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+    });
+    const syncIn = vi.fn(async () => undefined);
+    // The retired session's backup stays in remote storage: an earlier runner
+    // instance of this conversation saved it, before the environment changed.
+    const retiredBackup = join(isolatedStateDirectory, `retired-backup-${fixture}`);
+    for (const directory of resolveNativeHarnessPersistenceProfile(first).directories)
+      await mkdir(join(retiredBackup, directory.name), { recursive: true });
+    await writeFile(join(retiredBackup, "runner/runner-state.json"), JSON.stringify(durableRunnerState(identity, "suspended")));
+    await writeFile(join(retiredBackup, "manifest.json"), JSON.stringify({ ...buildNativeHarnessBackupManifest({
+      backupRoot: retiredBackup, execution: first, runnerInstanceId: identity.runnerInstanceId,
+      sourceProviderLeaseId: "sandbox-a",
+      providerSessionIdentity: { providerSessionId: "retired-provider-thread", providerBackendSessionId: null, providerSessionIdentity: null },
+    }), environmentFingerprint: "environment-before-the-change" }));
+    const durableRestore = vi.spyOn(harnessStorage, "restoreDurableNativeHarnessBackup").mockImplementation(async request => {
+      if (storedBackup === "none") return false;
+      await mkdir(request.backupRoot, { recursive: true });
+      await cp(retiredBackup, join(request.backupRoot, "current"), { recursive: true });
+      return true;
+    });
+    const storage = vi.spyOn(harnessStorage, "durableNativeHarnessStorage").mockReturnValue({ provider: "s3" } as never);
+    onTestFinished(() => { durableRestore.mockRestore(); storage.mockRestore(); });
+    const onLog = vi.fn(async () => undefined);
+    state.createBackend.mockClear();
+    state.createTransport.mockClear();
+    const controllerArtifact = join(isolatedStateDirectory, `restart-retired-runnerd-${fixture}`);
+    await writeFile(controllerArtifact, "fixture bootstrap artifact");
+    const backend = await createRunnerdBackend({
+      db, execution: next, runnerInstanceId: "runner", runnerIngressAuthorized: true, onLog,
+      restartRecovery: { kind: "bootstrap_incomplete" as const, runId: next.binding.runId, leaseOwner: "controller",
+        controllerGeneration: 1, providerAttempt: 0, restartKind: "hard" as const, recoveryRequestId: null },
+      runnerRemoteBinaryPath: controllerArtifact,
+      runnerRemoteCodexPath: controllerArtifact,
+      runnerExecutionTarget: {
+        kind: "remote", transport: "sandbox", remoteCwd, environmentId: "environment",
+        leaseId: "lease-own", providerKey: "daytona", reusableLeaseConfigured,
+        effectiveCapabilities: { runnerWebSocketIngress: true },
+        getRunnerIngressEndpoint: async () => ({ kind: "authenticated_websocket", websocketUrl: "wss://sandbox.invalid/runner",
+          secretHeaders: [{ name: "Authorization", value: "fixture-ingress-secret" }], generation: "1",
+          refresh: vi.fn(), close: vi.fn(async () => undefined) }),
+        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox-own" },
+        runner: { execute: remoteExecute, syncIn },
+      } as never,
+    });
+    expect(backend).toBeDefined();
+    expect(existsSync(join(scoped, "continuity-breaks"))).toBe(true);
+    state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+    const options = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & {
+      prepareExternalRunnerState: () => Promise<void>;
+      controlPlaneRegistration: NonNullable<import("../../vendor/paperclip-runner/index.js").RunnerExecutionDriver["controlPlaneRegistration"]>;
+    };
+    const nextController = new DurablePrpControlPlane({
+      stateDirectory: join(options.stateDirectory!, "control-plane"),
+      identity: options.prpIdentity! as ConstructorParameters<typeof DurablePrpControlPlane>[0]["identity"],
+      expectedRunnerVersion: "bootstrap-fixture",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+    });
+    const registration = await options.controlPlaneRegistration(nextController);
+    try {
+      await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
+      expect(existsSync(remoteSession)).toBe(true);
+      // The retired runner's backup stays retired: nothing is restored into
+      // the claimed session, which the new runner starts fresh.
+      expect(readdirSync(remoteSession)).toEqual([]);
+      expect(onLog).not.toHaveBeenCalledWith("stderr", expect.stringContaining("no usable saved state"));
     } finally {
       await registration.release();
       await nextController.stop();
@@ -30247,6 +32299,34 @@ it("classifies a startup session.open timeout as a bounded transient startup fai
   ]) {
     expect(nativeSessionFailureSourceCode(new Error(message))).toBe("native_session_interrupted");
   }
+});
+
+it("classifies stopped sandbox container-IP 400 errors as provider_transport_failed rather than native_session_interrupted", () => {
+  const stoppedSandboxError = new Error(
+    "bad request: failed to resolve container IP after 3 attempts: no IP address found. Is the Sandbox started?",
+  );
+  expect(nativeSessionFailureSourceCode(stoppedSandboxError)).toBe("provider_transport_failed");
+  expect(nativeSessionFailureSourceCode(new Error("generic unexpected failure"))).toBe("native_session_interrupted");
+});
+
+it("classifies saved-identity runner_harness_state_mismatch errors permanently while preserving reusable-sandbox resumed retries", () => {
+  for (const message of [
+    "runner_harness_state_mismatch: backup_without_reusable_lease",
+    "native_session_recovery_failed: Error: runner_harness_state_mismatch: backup_without_reusable_lease",
+    "runner_harness_state_mismatch: provider_identity_changed",
+    "runner_harness_state_mismatch: restored_provider_identity_changed",
+  ]) {
+    const code = nativeSessionFailureSourceCode(new Error(message));
+    expect(code).toBe(NATIVE_HARNESS_STATE_MISMATCH);
+    expect(nativeSessionFailureDisposition(1, new Date(), code)).toEqual({
+      phase: "terminal_failure",
+      failureCode: NATIVE_HARNESS_STATE_MISMATCH,
+      nextAttemptAt: null,
+    });
+  }
+  expect(nativeSessionFailureSourceCode(new Error("runner_harness_state_mismatch: resumed_unavailable"))).toBe("native_session_interrupted");
+  expect(nativeSessionFailureSourceCode(new Error("runner_harness_state_mismatch: resumed_not_suspended"))).toBe("native_session_interrupted");
+  expect(nativeSessionFailureSourceCode(new Error("runner_harness_state_mismatch: provider_state_unreadable"))).toBe("native_session_interrupted");
 });
 describe("HTTP Stop during remote runner staging", () => {
   it("does not dispatch after Stop and bounded bootstrap cleanup", async () => {

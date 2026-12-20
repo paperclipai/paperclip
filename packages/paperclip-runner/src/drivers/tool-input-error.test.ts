@@ -3,13 +3,13 @@ import { expect, it } from "vitest";
 import { toolInputError } from "./tool-input-error.js";
 import { reassignTaskAction } from "../protocol-actions/reassign-task.js";
 
-it("leaves ordinary validation errors unchanged and excludes guidance from unrelated scopes", () => {
+it("uses the missing nested field's guidance without including guidance from unrelated scopes", () => {
   const validate = new Ajv2020({ allErrors: true }).compile({ type: "object", required: ["id", "child"], properties: {
     id: { type: "string", description: "Root ID guidance" },
     child: { type: "object", required: ["id"], properties: { id: { type: "string", description: "Nested guidance" } } },
   } });
   validate({ id: 9, child: {} });
-  expect(toolInputError(validate)).toBe("Invalid tool input: /id must be string; /child must have required property 'id'");
+  expect(toolInputError(validate)).toBe("Invalid tool input: /id must be string; /child must have required property 'id' Nested guidance");
   expect(toolInputError(undefined)).toBe("Invalid tool input.");
 });
 

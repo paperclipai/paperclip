@@ -2,6 +2,7 @@ import { createServer, type Server } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { expect, it } from "vitest";
 import { createOpenCodeProxyControllerRequests } from "../../cli/opencode-proxy-controller.js";
 import type { PrpEvent } from "../../protocol/replay-contract.js";
@@ -302,6 +303,7 @@ it.skipIf(!enabled)("exports a late review dispatch through installed OpenCode a
           return { content: JSON.stringify(unmarkedReceipt), data: unmarkedReceipt };
         }
         if (name === review && dispatches === 64) {
+          await delay(125);
           return { content: JSON.stringify(receipt), data: receipt, paperclipRetainToolReceipt: true };
         }
         throw new Error("Unexpected fixture invocation");
@@ -320,13 +322,17 @@ it.skipIf(!enabled)("exports a late review dispatch through installed OpenCode a
     expect(dispatches).toBe(64);
     expect(exports).toHaveLength(1);
     const [turn, ...spans]: Array<{
+      startTimeUnixNano: string;
+      endTimeUnixNano: string;
       attributes: Array<{ key: string; value: { stringValue?: string; boolValue?: boolean } }>;
     }> = exports[0].resourceSpans[0].scopeSpans[0].spans;
     expect(spans).toHaveLength(64);
     expect(turn?.attributes).toContainEqual({ key: "paperclip.observability.truncated", value: { boolValue: true } });
-    expect(spans.find(span => span.attributes.some(attribute =>
+    const retained = spans.find(span => span.attributes.some(attribute =>
       attribute.key === "braintrust.output" && attribute.value.stringValue?.includes(receipt.receipt.summaryUrl),
-    ))).toMatchObject({ name: `tool ${toolName}`, status: { code: 1 } });
+    ));
+    expect(retained).toMatchObject({ name: `tool ${toolName}`, status: { code: 1 } });
+    expect(BigInt(retained!.endTimeUnixNano) - BigInt(retained!.startTimeUnixNano)).toBeGreaterThanOrEqual(100_000_000n);
     expect(JSON.stringify(exports)).not.toContain(unmarkedReceipt.receipt.summaryUrl);
     expect(JSON.stringify(exports)).not.toContain("private-review-body");
   } finally {

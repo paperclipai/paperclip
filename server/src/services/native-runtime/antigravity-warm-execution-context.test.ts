@@ -3,7 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
-import type { NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+import {
+  QUALIFIED_ACPX_PROFILES,
+  type NativeExecutionInput,
+} from "../../vendor/paperclip-runner/index.js";
 import type { AdapterRuntimeEvent } from "../../adapters/index.js";
 import * as runtimeApi from "../../runtime-api.js";
 import * as antigravityConnectionPolicy from "./antigravity-connection-policy.js";
@@ -13,21 +16,27 @@ import * as controllerRecovery from "./native-controller-recovery.js";
 import { createNativeRunTrace, NATIVE_RUN_SPAN_EVENT_TYPE } from "./native-run-trace.js";
 import { NativeExecutionContext } from "./native-execution-context.js";
 import {
+  closeIdleWarmNativeSessionsForRestart,
   executePaperclipNativeSession,
   parseAcpxBootstrapTimingSpans,
   scopedRunnerdStateRoot,
   supportsWarmSandboxExecutionContext,
 } from "./native-session-executor.js";
 import * as pluginTaskRuntime from "./plugin-runner-task.js";
+import * as remoteWarmRecoveryRuntime from "./remote-warm-session-recovery.js";
 
 const mockBackendState = vi.hoisted(() => ({
   execute: vi.fn(),
+  createBackend: vi.fn<(...args: unknown[]) => unknown>(() => undefined),
 }));
 
 vi.mock("../../vendor/paperclip-runner/index.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../../vendor/paperclip-runner/index.js")>();
   return {
     ...actual,
+    createNativeSessionBackend: (...args: Parameters<typeof actual.createNativeSessionBackend>) =>
+      (mockBackendState.createBackend(...args) as ReturnType<typeof actual.createNativeSessionBackend> | undefined)
+      ?? actual.createNativeSessionBackend(...args),
     executeNativeSession: (...args: unknown[]) => mockBackendState.execute(...args),
   };
 });
@@ -267,7 +276,10 @@ describe("Antigravity warm sandbox NativeExecutionContext handoff consumer", () 
     const suffix = advertiseVersion ? "ag-ctx-v1" : "ag-ctx-fallback";
     const first = createAntigravityExecution(root, suffix, `run-${suffix}-1`);
     const second = createAntigravityExecution(root, suffix, `run-${suffix}-2`);
-    const warmSession = { close: vi.fn(async () => undefined) };
+    const warmSession = {
+      close: vi.fn(async () => undefined),
+      release: vi.fn(async () => undefined),
+    };
     const createOwner = pluginTaskRuntime.createPluginRunnerTaskOwner;
     const rebind = vi.fn();
     vi.spyOn(pluginTaskRuntime, "createPluginRunnerTaskOwner").mockImplementation(ownerInput => ({
@@ -337,6 +349,12 @@ describe("Antigravity warm sandbox NativeExecutionContext handoff consumer", () 
           runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
         };
       }
+      if (op.kind === "release") {
+        return { kind: "released", taskId: "antigravity-task-1" };
+      }
+      if (op.kind === "resume") {
+        return { kind: "resumed", taskId: "antigravity-task-1" };
+      }
       return { kind: "accepted", taskId: "antigravity-task-1" };
     });
 
@@ -381,6 +399,200 @@ describe("Antigravity warm sandbox NativeExecutionContext handoff consumer", () 
     expect(observedContexts[0]!.pluginSupported).toBe(advertiseVersion);
     // After executePaperclipNativeSession settles, both paths must close the startup context cleanly.
     expect(observedContexts[0]!.active).toBe(false);
+    expect(warmSession.release).toHaveBeenCalled();
     expect(rebind).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    {
+      name: "populates releasedSource during remoteWarmRecovery for qualified Antigravity when plugin advertises releaseResumeVersion=1",
+      harness: "antigravity" as const,
+      driftedDigest: false,
+      expectReleasedSource: true,
+    },
+    {
+      name: "populates releasedSource during remoteWarmRecovery for qualified Claude when plugin advertises releaseResumeVersion=1",
+      harness: "claude" as const,
+      driftedDigest: false,
+      expectReleasedSource: true,
+    },
+    {
+      name: "withholds releasedSource during remoteWarmRecovery when Claude profile commandDigest drifted",
+      harness: "claude" as const,
+      driftedDigest: true,
+      expectReleasedSource: false,
+    },
+  ])("$name", async ({ harness, driftedDigest, expectReleasedSource }) => {
+    const root = await mkdtemp(join(tmpdir(), `paperclip-remote-warm-released-${harness}-`));
+    tempDirs.push(root);
+    await mkdir(join(root, "state"), { recursive: true });
+    await mkdir(join(root, "instructions"), { recursive: true });
+    await writeFile(join(root, "instructions", "AGENTS.md"), "# instructions\n", "utf8");
+    vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(root, "state"));
+    vi.spyOn(antigravityRelease, "antigravityReleasePending").mockReturnValue(false);
+    vi.spyOn(antigravityConnectionPolicy, "antigravityConnectionRefusal").mockReturnValue(null);
+    vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" });
+    vi.spyOn(runtimeApi, "resolveLocalRuntimeApiUrl").mockReturnValue("http://127.0.0.1:3100");
+
+    const suffix = `${harness}-${driftedDigest ? "drifted" : "qualified"}`;
+    const baseFirst = createAntigravityExecution(root, suffix, `run-${suffix}-1`);
+    const baseSecond = createAntigravityExecution(root, suffix, `run-${suffix}-2`);
+    const { permissionPolicy: _permissionPolicy, ...claudeProfile } = QUALIFIED_ACPX_PROFILES.claude;
+    const providerForRun =
+      harness === "claude"
+        ? {
+            kind: "acpx" as const,
+            agent: "claude" as const,
+            model: "claude-sonnet-4-6",
+            permissionMode: "approve-all" as const,
+            profile: driftedDigest ? { ...claudeProfile, commandDigest: `sha256:${"0".repeat(64)}` } : claudeProfile,
+          }
+        : driftedDigest && baseFirst.provider.kind === "acpx" && baseFirst.provider.profile
+          ? {
+              ...baseFirst.provider,
+              profile: { ...baseFirst.provider.profile, commandDigest: `sha256:${"0".repeat(64)}` },
+            }
+          : baseFirst.provider;
+    const first = { ...baseFirst, provider: providerForRun } as NativeExecutionInput;
+    const second = { ...baseSecond, provider: providerForRun } as NativeExecutionInput;
+
+    const durableIdentity = {
+      runId: first.binding.runId,
+      normalizedSessionId: first.session.normalizedSessionId!,
+      runnerInstanceId: `runner-${suffix}`,
+      environmentLeaseId: "lease-ag-1",
+      turnId: "prior-turn",
+      itemId: "prior-item",
+    };
+    const stateRoot = scopedRunnerdStateRoot(second);
+    await mkdir(join(stateRoot, "control-plane"), { recursive: true });
+    await mkdir(join(stateRoot, "runner"), { recursive: true });
+    await writeFile(
+      join(stateRoot, "control-plane", "control-plane-state.json"),
+      JSON.stringify({
+        schema: "paperclip.runner.durable.control-plane-state.v1",
+        identity: durableIdentity,
+        commands: [{ commandId: "cmd-1", controllerSeq: 1, type: "turn.start", status: "completed" }],
+        committedEvents: [{ eventType: "run.terminal", envelope: durableIdentity }],
+      }),
+      "utf8",
+    );
+    await writeFile(
+      join(stateRoot, "runner", "runner-state.json"),
+      JSON.stringify({
+        schema: "paperclip.runner.durable.state.v1",
+        ...durableIdentity,
+        lifecycle: "ready",
+        outbox: [],
+        pendingTerminalDelivery: null,
+        pendingProviderCleanup: null,
+      }),
+      "utf8",
+    );
+
+    await closeIdleWarmNativeSessionsForRestart();
+    vi.spyOn(remoteWarmRecoveryRuntime, "inspectRemoteWarmSessionRecovery").mockResolvedValue({
+      identity: durableIdentity,
+      reuseProcess: true,
+      previousExecution: first,
+      checkpoint: {
+        driverKind: "acpx_runtime",
+        driverSessionId: "driver-session-1",
+        providerSessionId: "provider-session-1",
+        identity: {
+          companyId: first.binding.companyId,
+          agentId: first.binding.agentId,
+          issueId: first.binding.issueId,
+          runId: first.binding.runId,
+          sessionId: first.session.normalizedSessionId!,
+        },
+      } as never,
+      remote: { providerLeaseId: "antigravity-task-1", remoteCwd: "/workspace" },
+      revalidate: async () => undefined,
+    });
+
+    const recoveredSession = {
+      close: vi.fn(async () => undefined),
+      release: vi.fn(async () => durableIdentity),
+    };
+    mockBackendState.createBackend.mockImplementationOnce(() => ({
+      descriptor: () => ({ driverKind: "acpx_runtime", protocolVersion: 1 }),
+      openSession: vi.fn(),
+      recoverSession: vi.fn(async () => ({ recovered: true, session: recoveredSession })),
+    }));
+    mockBackendState.execute.mockReset().mockResolvedValue({
+      result: { summary: "done" },
+      terminal: { runTerminalState: "succeeded" },
+      turnId: `turn-${second.binding.runId}`,
+      normalizedSessionId: second.session.normalizedSessionId,
+      providerSessionId: "provider-session-1",
+      driverKind: "acpx_runtime",
+      driverVersion: "1",
+      nativeEventCount: 1,
+      highestContiguousSourceSeq: 1,
+      usage: null,
+    });
+
+    const createOwner = pluginTaskRuntime.createPluginRunnerTaskOwner;
+    const observedOwnerInputs: Array<Parameters<typeof createOwner>[0]> = [];
+    vi.spyOn(pluginTaskRuntime, "createPluginRunnerTaskOwner").mockImplementation(ownerInput => {
+      observedOwnerInputs.push(ownerInput);
+      return createOwner(ownerInput);
+    });
+
+    const runnerTask = vi.fn(async (op: { kind: string }) => {
+      if (op.kind === "describe") {
+        return {
+          kind: "description",
+          taskId: "antigravity-task-1",
+          warmTaskVersion: 1,
+          launchPreparationVersion: 1,
+          projectAuthCheckVersion: 1,
+          releaseResumeVersion: 1,
+          runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
+        };
+      }
+      if (op.kind === "release") {
+        return { kind: "released", taskId: "antigravity-task-1" };
+      }
+      if (op.kind === "release") {
+        return { kind: "released", taskId: "antigravity-task-1" };
+      }
+      if (op.kind === "resume") {
+        return { kind: "resumed", taskId: "antigravity-task-1" };
+      }
+      return { kind: "accepted", taskId: "antigravity-task-1" };
+    });
+
+    await executePaperclipNativeSession({
+      runnerInstanceId: `runner-${suffix}`,
+      useRunnerd: true,
+      runnerIngressAuthorized: true,
+      managedAiAccountIdentity: "grant-account:user-1:secret-1:0",
+      managedAiCredentialIdentity: "grant-account:user-1:gen-1",
+      runnerEnvironment:
+        harness === "claude"
+          ? { ANTHROPIC_API_KEY: "fixture-anthropic-key" }
+          : { GEMINI_API_KEY: "fixture-gemini-key" },
+      runnerExecutionTarget: {
+        kind: "remote",
+        transport: "sandbox",
+        environmentId: "env-unikraft",
+        remoteCwd: "/workspace",
+        leaseId: "lease-ag-1",
+        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "antigravity-task-1" },
+        runnerTask: runnerTask as never,
+      } as never,
+      db: createLeaseDb(second, first),
+      execution: second,
+    });
+    await closeIdleWarmNativeSessionsForRestart();
+
+    expect(observedOwnerInputs).toHaveLength(1);
+    if (expectReleasedSource) {
+      expect(observedOwnerInputs[0]!.releasedSource).toEqual(durableIdentity);
+    } else {
+      expect(observedOwnerInputs[0]!.releasedSource).toBeUndefined();
+    }
   });
 });

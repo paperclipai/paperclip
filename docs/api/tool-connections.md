@@ -13,29 +13,64 @@ GET /api/companies/{companyId}/tools/gallery
 
 The caller needs company access and `connections:read`. The `200` response returns the company's available app catalog (`apps`, `pluginApps`), setup capabilities, credential sources, and OAuth callback URLs:
 
-- `oauthCallbackUrl` (optional string) — this Paperclip instance's direct OAuth callback URL (`<origin>/api/tools/oauth/callback`), used by curated apps and direct custom MCP OAuth flows. Omitted when the request origin does not support OAuth redirects.
+- `oauthCallbackUrl` (optional string) — this Paperclip instance's direct OAuth callback URL (`<origin>/api/tools/oauth/callback`), used by curated apps and direct custom MCP OAuth flows. Omitted when the request origin does not support OAuth redirects. Tool-access OAuth callback endpoints (`GET /api/tools/oauth/callback`, `GET /api/tools/oauth/cloud-connector/callback`, `GET /api/tools/oauth/paperclip-id/callback`, and `GET /api/tools/vercel-connect/callback`) and `POST /api/tools/oauth/{connectionId}/complete-code` share a per-IP rate limit of 30 requests per 60-second window (`X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `429` with `Retry-After` when exceeded), and `start-authorization` endpoints clamp `returnTo` to the instance's trusted browser origin.
 - `mcpOAuthCallbackUrl` (optional string) — fixed Paperclip Cloud OAuth callback relay URL advertised by the configured Paperclip Cloud connector broker (for example `https://my.paperclip.app/v1/connector/oauth/mcp/callback`). Present only when the broker advertises the `mcpOAuthRelay` capability for this instance; omitted on self-hosted instances and whenever the relay is disabled or unavailable. When present, new custom remote MCP connections (DCR, CIMD, and newly registered manual OAuth clients) use this fixed callback URL while PKCE verifiers, client credentials, and token exchanges remain on the Paperclip instance. Existing manual custom OAuth clients that were already registered against `oauthCallbackUrl` (including legacy manual clients without a recorded `clientRedirectUri`) continue to use the direct callback.
 
 ## List Connections
 
 ```
 GET /api/companies/{companyId}/tools/connections
+GET /api/companies/{companyId}/tools/connections?view=permissions
 ```
 
 The caller needs company access and `connections:read`. The `200` response has
 a `connections` array containing the connections visible to the caller.
 
+Pass `view=permissions` to request the slim projection used by Agent Detail
+Overview and Permissions views. Each returned connection includes only `id`,
+`companyId`, `applicationId`, `name`, `uid`, `connectionKind`,
+`connectionPurpose`, `ownership`, `transport`, `authKind`, `credentialSource`,
+`credentialPolicy`, `status`, `enabled`, `healthStatus`, `config` and
+`transportConfig` containing only `sourceTemplateKey` when present,
+`createdByUserId`, and `installs`. It omits `agentInstructions`,
+`externalCredential`, `credentialRefs`, `credentialSecretRefs`, `healthMessage`,
+`lastError`, `lastUsedAt`, and grant-derived annotations, while preserving
+plugin availability filtering, draft-owner visibility, agent capability checks,
+and `hiddenCount` for board readers. Any unsupported `view` value returns `400`.
+
 For board users, the response also has `hiddenCount`, a nonnegative integer
 that counts company connections omitted from the array. This includes another
 user's draft connection and connections whose plugin is unavailable. A zero
 count means the response did not omit any connection at the time of the check.
-Agent responses do not include this field.
+Agent responses do not include this field. Connections belonging to AI provider
+plugins with `managedHarness.hideFromPlugins: true` are excluded from the
+Plugins surfaces (`tools/connections`, `tools/applications`, and
+`tools/apps/attention`) and do not increment `hiddenCount`; see
+[AI Connections](ai-connections.md) for managed-harness discovery.
 
 Older servers can omit `hiddenCount`. An absent count means completeness is
 unknown; callers must not treat it as zero. In particular, the session replay
 source check keeps work content masked when the count is missing or positive.
 The count and the connection list are separate queries, so concurrent changes
 can temporarily make them differ.
+
+## List Tool Policies
+
+```
+GET /api/companies/{companyId}/tools/policies
+GET /api/companies/{companyId}/tools/policies?agentId={agentId}
+```
+
+The caller needs company access and `connections:profiles`. The `200` response
+has a `policies` array of non-trust company policies visible to the caller,
+ordered by `priority` ascending and `updatedAt` descending.
+
+Pass `agentId` (a UUID) to filter the response to enabled visible policies that
+govern that agent (policies that name the agent in `selectors.agentId` or
+`selectors.agentIds`, or carry no agent/actor restriction excluding `"agent"`).
+Each returned policy includes `order`, its 1-based position in the caller's
+full visible company policy list before agent filtering. Passing a non-UUID
+`agentId` returns `400`.
 
 ## Change a Connection's Address
 
@@ -166,11 +201,13 @@ Errors: `404` when the connection does not exist or is not accessible, and `422`
 ```
 GET /api/companies/{companyId}/tools/profiles/effective/agents/{agentId}
 GET /api/companies/{companyId}/tools/profiles/effective/agents/{agentId}?view=summary
+GET /api/companies/{companyId}/tools/profiles/effective/agents/{agentId}?view=connections
 ```
 
-The caller needs company access and `connections:profiles`. Returns the effective active tool profiles, entries, bindings, `allowedTools`, `allowedToolNames`, and `installedConnections` for `agentId`.
+The caller needs company access and `connections:profiles`. Returns the effective active tool profiles, entries, bindings, `allowedTools`, `allowedToolNames`, and `installedConnections` for `agentId` (or the compact connection-only projection when `view=connections`).
 
-`view` is optional (`full` or `summary`, default `full`):
+`view` is optional (`full`, `summary`, or `connections`, default `full`):
 
 - `full` (default, or when `view` is omitted): hydrates full `ToolCatalogEntry` records for `allowedTools`, including `description`, `inputSchema`, `outputSchema`, `annotations`, and `icons`.
-- `summary` (`?view=summary`): returns scalar `ToolCatalogEntry` metadata (`id`, `companyId`, `applicationId`, `connectionId`, `entryKind`, `name`, `toolName`, `title`, `riskLevel`, `isReadOnly`, `isWrite`, `isDestructive`, `status`, `addedAt`, `version`, `versionHash`, `schemaHash`, review/quarantine fields, and timestamps) with lightweight defaults (`description: null`, `inputSchema: {}`, `outputSchema: null`, `annotations: {}`, `icons: null`) so UI callers avoid transferring large tool schemas.
+- `summary` (`?view=summary`): returns compact `ToolCatalogSummaryEntry` rows (`id`, `connectionId`, `toolName`, `title`, `riskLevel`, `isReadOnly`, `isWrite`, `isDestructive`) and stripped profile `entries`/`bindings` so Permissions UI callers avoid transferring large tool schemas.
+- `connections` (`?view=connections`): skips per-tool catalog hydration and returns only four fields — `agentId`, `profileIds` (effective active profile IDs), `allowedConnectionIds` (sorted distinct connection IDs with at least one allowed active tool under the effective profile rules and install boundaries), and `installedConnections` — for surfaces such as Agent Identity widgets that do not render individual tools.

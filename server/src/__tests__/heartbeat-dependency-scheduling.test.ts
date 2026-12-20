@@ -199,7 +199,8 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
   });
 
 
-  it.each(["blocked", "quota", "answer"])("delivers an addressed question without taking the owner's lock (%s)", async (scenario) => {
+  it.each(["blocked", "quota", "answer", "blocked answer"])("delivers an addressed question without taking the owner's lock (%s)", async (scenario) => {
+    const blocked = scenario === "blocked" || scenario === "blocked answer";
     const companyId = randomUUID();
     const owner = randomUUID();
     const recipient = randomUUID();
@@ -216,7 +217,7 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     }
     await db.insert(issues).values([
       { id: blockerId, companyId, title: "Not ready", status: "todo", responsibleUserId: "responsible-user" },
-      { id: issueId, companyId, title: "Waiting", status: scenario === "blocked" ? "blocked" : "in_review", assigneeAgentId: owner, responsibleUserId: "responsible-user" },
+      { id: issueId, companyId, title: "Waiting", status: blocked ? "blocked" : "in_review", assigneeAgentId: owner, responsibleUserId: "responsible-user" },
     ]);
     if (scenario === "quota") {
       await db.insert(heartbeatRuns).values({
@@ -227,7 +228,7 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
           phase: "startup", category: "rate_limit", httpStatus: 429, retryability: "unknown",
           message: "API error: 429 This request would exceed your account's rate limit. Please try again later" } },
       });
-    } else if (scenario === "blocked") {
+    } else if (blocked) {
       await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: issueId, type: "blocks" });
     }
     const sourceRunId = randomUUID();
@@ -239,12 +240,12 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
       payload: { version: 1, questionSet: { schema: "paperclip.question_set.v1",
         questions: [{ id: "q", prompt: "Which label?", answerMode: "text", required: true }] } },
     }, { agentId: owner, runId: sourceRunId });
-    if (scenario === "answer") {
+    if (scenario === "answer" || scenario === "blocked answer") {
       mockAdapterExecute.mockImplementationOnce(async () => {
         const [answerRun] = await db.select().from(heartbeatRuns).where(and(
           eq(heartbeatRuns.agentId, recipient), eq(heartbeatRuns.status, "running"),
         ));
-        await interactions.answerQuestions({ id: issueId, companyId, status: "in_review" }, interactionId,
+        await interactions.answerQuestions({ id: issueId, companyId, status: blocked ? "blocked" : "in_review" }, interactionId,
           { answers: [{ questionId: "q", optionIds: [], otherText: "Blue" }] },
           { agentId: recipient, runId: answerRun!.id });
         await questionResponseDeliveryService(db, { heartbeat }).deliver(interactionId);
@@ -262,7 +263,7 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     expect(wake).not.toBeNull();
     await heartbeat.drainActiveRunExecutions();
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake!.id));
-    if (scenario === "answer") {
+    if (scenario === "answer" || scenario === "blocked answer") {
       expect(run).toMatchObject({ status: "succeeded", agentId: recipient });
       const [answered] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interactionId));
       expect(answered).toMatchObject({ status: "answered", resolvedByAgentId: recipient, resolvedByRunId: wake!.id });
@@ -272,6 +273,12 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
       expect(resumed[0]).toMatchObject({ status: "succeeded", contextSnapshot: { issueId, interactionStatus: "answered" } });
       const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
       expect(task?.assigneeAgentId).toBe(owner);
+      if (blocked) {
+        expect(resumed[0]?.contextSnapshot).toMatchObject({ dependencyBlockedInteraction: true });
+        expect(task).toMatchObject({ status: "blocked", executionRunId: null, checkoutRunId: null });
+        const [blocker] = await db.select().from(issues).where(eq(issues.id, blockerId));
+        expect(blocker?.status).toBe("todo");
+      }
       return;
     }
     if (scenario === "quota") {

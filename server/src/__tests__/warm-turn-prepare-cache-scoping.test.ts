@@ -17,7 +17,11 @@ import {
   toolProfiles,
 } from "@paperclipai/db";
 import * as agentObservability from "../services/agent-observability.js";
+import * as aiConnectionRuntime from "../services/ai-connection-runtime.js";
+import * as agentInstructionsPolicy from "../services/agent-instructions-policy.js";
 import * as connectorRuntime from "../services/connector-runtime.js";
+import { bindHeartbeatRunnerHomeMode } from "../services/heartbeat/execution-configuration.js";
+import { prefetchHeartbeatWarmExecutionConfiguration } from "../services/heartbeat/warm-prepare-speculation.js";
 import { secretService } from "../services/secrets.js";
 import {
   WarmTurnPrepareCache,
@@ -504,6 +508,7 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
           repositorySelection: "all",
           installationIds: ["1"],
           installationOwnerLogins: ["octocat"],
+          repositories: [{ id: "10", fullName: "octocat/demo", installationId: "1" }],
           accessRevision: "rev-1",
           lastAccessRefreshAt: "2026-12-16T11:00:00Z",
           lastWebhookAt: "2026-12-16T11:00:00Z",
@@ -512,6 +517,14 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
           webhookHealth: { status: "ok", lastDeliveryAt: "2026-12-16T11:00:00Z" },
         } as never,
       },
+      externalCredential: {
+        provider: "vercel_connect",
+        subjectType: "project",
+        subjectId: "prj-1",
+        teamId: "team-1",
+        expiresAt: "2026-01-01T01:00:00.000Z",
+        lastVerifiedAt: "2026-01-01T00:00:00.000Z",
+      } as never,
     }).returning();
     await db.insert(connectionGrants).values({
       companyId: f.companyId,
@@ -593,7 +606,8 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
             repositorySelection: "all",
             installationIds: ["1"],
             installationOwnerLogins: ["octocat"],
-            accessRevision: "rev-1",
+            repositories: [{ id: "10", fullName: "octocat/demo", installationId: "1" }],
+            accessRevision: "rev-2-rotated",
             lastAccessRefreshAt: "2026-12-16T12:00:00Z",
             lastWebhookAt: "2026-12-16T12:00:00Z",
             bindingSync: { state: "ok", syncedAt: "2026-12-16T12:00:00Z" },
@@ -601,6 +615,14 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
             webhookHealth: { status: "degraded", lastDeliveryAt: "2026-12-16T12:00:00Z" },
           } as never,
         },
+        externalCredential: {
+          provider: "vercel_connect",
+          subjectType: "project",
+          subjectId: "prj-1",
+          teamId: "team-1",
+          expiresAt: "2026-01-01T02:00:00.000Z",
+          lastVerifiedAt: "2026-01-01T01:00:00.000Z",
+        } as never,
       })
       .where(eq(connectionGrants.id, orgGrant!.id));
     const [otherAgentGrant] = await db.insert(connectionGrants).values({
@@ -685,11 +707,15 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
             userId: "123",
             login: "octocat",
             installationCount: 1,
-            repositoryCount: 1,
+            repositoryCount: 2,
             repositorySelection: "all",
             installationIds: ["1"],
             installationOwnerLogins: ["octocat"],
-            accessRevision: "rev-1",
+            repositories: [
+              { id: "10", fullName: "octocat/demo", installationId: "1" },
+              { id: "11", fullName: "octocat/new-repo", installationId: "1" },
+            ],
+            accessRevision: "rev-2-rotated",
           } as never,
         },
       })
@@ -698,10 +724,26 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
     expect(diffFingerprints(afterConnConfigChange, afterScopeSourceChange)).toEqual(["connectionGrantsRev"]);
 
     await db.update(connectionGrants)
+      .set({
+        updatedAt: new Date(Date.now() + 13_500),
+        externalCredential: {
+          provider: "vercel_connect",
+          subjectType: "project",
+          subjectId: "prj-1",
+          teamId: "team-2",
+          expiresAt: "2026-01-01T02:00:00.000Z",
+          lastVerifiedAt: "2026-01-01T01:00:00.000Z",
+        } as never,
+      })
+      .where(eq(connectionGrants.id, orgGrant!.id));
+    const afterVercelTeamChange = await readFp();
+    expect(diffFingerprints(afterScopeSourceChange, afterVercelTeamChange)).toEqual(["connectionGrantsRev"]);
+
+    await db.update(connectionGrants)
       .set({ status: "needs_reauthorization", updatedAt: new Date(Date.now() + 14_000) })
       .where(eq(connectionGrants.id, orgGrant!.id));
     const afterGrantStatusChange = await readFp();
-    expect(diffFingerprints(afterScopeSourceChange, afterGrantStatusChange)).toEqual(["connectionGrantsRev"]);
+    expect(diffFingerprints(afterVercelTeamChange, afterGrantStatusChange)).toEqual(["connectionGrantsRev"]);
 
     await db.insert(connectionGrants).values({
       companyId: f.companyId,
@@ -712,5 +754,122 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
     });
     const afterOwnAgentGrant = await readFp();
     expect(diffFingerprints(afterGrantStatusChange, afterOwnAgentGrant)).toEqual(["connectionGrantsRev"]);
+  });
+
+  it("disposes prefetched warm AI runtime on early configuration failure and preserves ownership on successful handoff", async () => {
+    const f = await harness.seedFixture();
+    const { db } = harness;
+    const cache = new WarmTurnPrepareCache();
+    const aiBinding = { provider: "openai" as const, method: "api_key" as const, mode: "responsible_user" as const };
+
+    const turn1Cleanup = vi.fn(async () => {});
+    const aiSpy = vi.spyOn(aiConnectionRuntime, "prepareManagedAiRuntime").mockResolvedValueOnce({
+      config: { env: { OPENAI_API_KEY: "sk-turn-1" } },
+      attribution: { connectionId: "conn-1", provider: "openai", method: "api_key" },
+      accountName: "Account A",
+      identity: "acct-a",
+      sessionIdentity: "sess-a",
+      cleanup: turn1Cleanup,
+    } as never);
+
+    const turn1 = await harness.runPrepare(f, cache, { aiBinding });
+    expect(turn1.prepared.prepared).toBe(true);
+    expect(cache.size).toBe(1);
+
+    const [agentRow] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    const earlyFailCleanup = vi.fn(async () => {});
+    aiSpy.mockResolvedValueOnce({
+      config: { env: { OPENAI_API_KEY: "sk-early-fail" } },
+      attribution: { connectionId: "conn-1", provider: "openai", method: "api_key" },
+      accountName: "Account A",
+      identity: "acct-a",
+      sessionIdentity: "sess-a",
+      cleanup: earlyFailCleanup,
+    } as never);
+
+    const earlySpec = prefetchHeartbeatWarmExecutionConfiguration(db, {
+      run: turn1.run,
+      agent: agentRow!,
+      issueId: f.issueId,
+      context: { issueId: f.issueId },
+      responsibleUserId: f.userId,
+      acceptedPlanContinuationWake: false,
+      taskProjectContext: null,
+      routineEnvContext: { routineId: null, env: null },
+      sourceWorkspaceConfig: agentRow!.adapterConfig as Record<string, unknown>,
+      aiBinding,
+      policy: {
+        trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
+        useIsolatedTaskDirectory: false,
+        explicitTaskDirectory: false,
+        requestedExecutionWorkspaceMode: "agent_default",
+      },
+      environment: {
+        selectedEnvironmentId: null,
+        selectedEnvironmentForConfig: null,
+        persistedNativeExecutionInput: null,
+      },
+      warmPrepareCache: cache,
+      bindHomeMode: bindHeartbeatRunnerHomeMode,
+    });
+    expect(earlySpec).not.toBeNull();
+
+    const instructionsSpy = vi
+      .spyOn(agentInstructionsPolicy, "permittedInstructionsConfig")
+      .mockRejectedValueOnce(new Error("early_instructions_boom"));
+    await expect(
+      harness.runPrepare(f, cache, { aiBinding, prefetchedWarm: earlySpec }),
+    ).rejects.toThrow("early_instructions_boom");
+    instructionsSpy.mockRestore();
+    expect(earlyFailCleanup).toHaveBeenCalledTimes(1);
+
+    const handoffCleanup = vi.fn(async () => {});
+    const handoffRuntime = {
+      config: { env: { OPENAI_API_KEY: "sk-handoff" } },
+      attribution: { connectionId: "conn-1", provider: "openai", method: "api_key" },
+      accountName: "Account A",
+      identity: "acct-a",
+      sessionIdentity: "sess-a",
+      cleanup: handoffCleanup,
+    };
+    aiSpy.mockResolvedValueOnce(handoffRuntime as never);
+
+    const handoffSpec = prefetchHeartbeatWarmExecutionConfiguration(db, {
+      run: turn1.run,
+      agent: agentRow!,
+      issueId: f.issueId,
+      context: { issueId: f.issueId },
+      responsibleUserId: f.userId,
+      acceptedPlanContinuationWake: false,
+      taskProjectContext: null,
+      routineEnvContext: { routineId: null, env: null },
+      sourceWorkspaceConfig: agentRow!.adapterConfig as Record<string, unknown>,
+      aiBinding,
+      policy: {
+        trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
+        useIsolatedTaskDirectory: false,
+        explicitTaskDirectory: false,
+        requestedExecutionWorkspaceMode: "agent_default",
+      },
+      environment: {
+        selectedEnvironmentId: null,
+        selectedEnvironmentForConfig: null,
+        persistedNativeExecutionInput: null,
+      },
+      warmPrepareCache: cache,
+      bindHomeMode: bindHeartbeatRunnerHomeMode,
+    });
+    expect(handoffSpec).not.toBeNull();
+
+    const acquired = vi.fn();
+    const turn2 = await harness.runPrepare(f, cache, {
+      aiBinding,
+      prefetchedWarm: handoffSpec,
+      onManagedAiRuntimeAcquired: acquired,
+    });
+    expect(turn2.prepared.prepared).toBe(true);
+    expect(acquired).toHaveBeenCalledWith(handoffRuntime);
+    await handoffSpec!.dispose();
+    expect(handoffCleanup).not.toHaveBeenCalled();
   });
 });

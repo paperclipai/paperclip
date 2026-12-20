@@ -1,8 +1,9 @@
 import { useMemo, useRef } from "react";
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import type { ConversationTaskHandoff, ConversationTaskHandoffPage, IssueThreadInteraction } from "@paperclipai/shared";
 import { api, detachInflightGet } from "@/api/client";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
+import { resolveCanonicalIssueId } from "@/lib/issue-chat-bootstrap";
 import { Button } from "@/components/ui/button";
 import { CoordinatorCreatedTaskLink, CoordinatorTaskMotion } from "./CoordinatorTaskCommitment";
 
@@ -38,16 +39,20 @@ export function getViewerScopedChatProjection<T>(
 
 /** Bounded, viewer-scoped source-chat projection, shared by chat and its Tasks tab. */
 export function useCoordinatorChatTaskHandoffs(issueId: string | null, conversationMode = true) {
+  const queryClient = useQueryClient();
+  const canonicalIssueId = resolveCanonicalIssueId(queryClient, issueId);
   const { enabled, userId } = useCoordinatorWorkspaceEnabled();
+  const active = enabled && !!canonicalIssueId && !!userId && conversationMode;
   const query = useInfiniteQuery({
-    queryKey: ["issues", "chat-handoffs", issueId, userId],
-    enabled: enabled && !!issueId && !!userId && conversationMode,
+    queryKey: ["issues", "chat-handoffs", canonicalIssueId, userId],
+    enabled: active,
     staleTime: COORDINATOR_CHAT_PROJECTION_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     initialPageParam: null as string | null,
     queryFn: ({ pageParam, signal }) => {
       const params = new URLSearchParams({ limit: "100" });
       if (pageParam) params.set("cursor", pageParam);
-      const path = `/issues/${issueId}/chat-handoffs?${params}`;
+      const path = `/issues/${canonicalIssueId}/chat-handoffs?${params}`;
       return getViewerScopedChatProjection<ConversationTaskHandoffPage>(path, userId!, signal);
     },
     getNextPageParam: page => page.nextCursor,
@@ -57,7 +62,7 @@ export function useCoordinatorChatTaskHandoffs(issueId: string | null, conversat
     if (!enabled || !conversationMode || accessUnavailable) return [];
     return [...new Map((query.data?.pages ?? []).flatMap(page => page.items).map(item => [item.id, item])).values()];
   }, [enabled, conversationMode, query.data, accessUnavailable]);
-  return { ...query, handoffs, enabled: enabled && conversationMode };
+  return { ...query, handoffs, enabled: active };
 }
 
 export function standaloneChatHandoffs(handoffs: ConversationTaskHandoff[], interactions: IssueThreadInteraction[]) {

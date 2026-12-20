@@ -1,7 +1,7 @@
 import { resolveExternalTestDatabaseUrl } from "../../../__tests__/helpers/external-test-database.js";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
@@ -21,11 +21,12 @@ import {
   heartbeatRunEvents,
   heartbeatRuns,
   issueApprovals,
+  issueComments,
   issueDocuments,
   issueRelations,
   issueRecoveryActions,
-  issueTreeHolds,
   issueThreadInteractions,
+  issueTreeHolds,
   issues,
   nativeRunFinalizations,
   projects,
@@ -40,6 +41,7 @@ import { settleUnrecoverableExecutions } from "../../../services/execution-recov
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
 import { projectTaskInterruption } from "../../../services/task-interruption-presentation.js";
 import { reserveRunBudget } from "../../../services/budget-reservations.js";
+import { isVerifiedDependencyInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { budgetService, flushBudgetEvaluationWork, recheckAdmittedRunBudgetReadOnly } from "../../../services/budgets.js";
 import { costService } from "../../../services/costs.js";
 import { refreshIssueContinuationSummary } from "../../../services/issue-continuation-summary.js";
@@ -227,6 +229,64 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
         { outcome: "cancelled", errorCode: "interaction_not_actionable" });
     });
 
+    it("keeps agent approvals, unrelated resolvers and unaddressed answers behind dependencies", async () => {
+      const f = await addressedQuestion();
+      const receipt = { companyId: f.companyId, issueId: f.issueId, agentId: f.owner,
+        context: { mutation: "interaction", interactionId: f.interactionId, interactionStatus: "answered" } };
+      const answerRun = await seedRun({ companyId: f.companyId, agentId: f.recipient, status: "running" });
+      const card = eq(issueThreadInteractions.id, f.interactionId);
+      await db.update(issueThreadInteractions).set({ status: "answered", resolvedByAgentId: f.recipient,
+        resolvedByRunId: answerRun, resolvedAt: new Date() }).where(card);
+      expect(await isVerifiedDependencyInteractionResponse(db, receipt)).toBe(true);
+      expect(await isVerifiedDependencyInteractionResponse(db, { ...receipt, agentId: f.recipient })).toBe(false);
+      await db.update(issueThreadInteractions).set({ addresseeAgentId: null }).where(card);
+      expect(await isVerifiedDependencyInteractionResponse(db, receipt)).toBe(false);
+      await db.update(issueThreadInteractions).set({ addresseeAgentId: f.owner }).where(card);
+      expect(await isVerifiedDependencyInteractionResponse(db, receipt)).toBe(false);
+      await db.update(issueThreadInteractions).set({ addresseeAgentId: f.recipient, kind: "request_confirmation",
+        status: "accepted" }).where(card);
+      expect(await isVerifiedDependencyInteractionResponse(db, { ...receipt, context: {
+        ...receipt.context, interactionStatus: "accepted" } })).toBe(false);
+    });
+
+    it.each(["pending", "answered before admission", "dismissed after admission"])(
+      "checks a non-owner card at provider handoff (%s)", async scenario => {
+        const f = await addressedQuestion();
+        const runId = await seedRun({ companyId: f.companyId, agentId: f.recipient, status: "running",
+          scheduledRetryReason: "ai_connection_busy", contextSnapshot: f.contextSnapshot });
+        const reservation = await reserveRunBudget(db, f.companyId, runId, null);
+        const dispatch = vi.fn(async () => "started");
+        if (scenario === "answered before admission") {
+          await db.update(issueThreadInteractions).set({ status: "answered", resolvedAt: new Date() })
+            .where(eq(issueThreadInteractions.id, f.interactionId));
+        }
+        const transaction = db.transaction.bind(db);
+        let phase = 0;
+        const betweenPhases = vi.spyOn(db, "transaction").mockImplementation(async (callback, config) => {
+          if (++phase === 2 && scenario === "dismissed after admission") {
+            await db.update(issueThreadInteractions).set({ dismissedAt: new Date() })
+              .where(eq(issueThreadInteractions.id, f.interactionId));
+          }
+          return transaction(callback, config);
+        });
+        try {
+          const outcome = await createPostgresRunDispatchAdapter(db).dispatchResolvedInteractionIfCurrent({
+            companyId: f.companyId, runId, reservationId: reservation.id, expectedStatus: "running",
+            enforceContinuationOwnership: false, now: new Date(), dispatch,
+          });
+          if (scenario === "pending") {
+            expect(outcome.dispatched).toBe(true);
+            expect(dispatch).toHaveBeenCalledOnce();
+          } else {
+            expect(outcome).toMatchObject({ dispatched: false,
+              cancellation: { outcome: "cancelled", errorCode: "interaction_not_actionable" } });
+            expect(dispatch).not.toHaveBeenCalled();
+          }
+        } finally { betweenPhases.mockRestore(); }
+        const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+        expect(issue).toMatchObject({ assigneeAgentId: f.owner, executionRunId: null, checkoutRunId: null });
+      });
+
     it("rechecks the recipient after a provider change and before a queued retry starts", async () => {
       const f = await addressedQuestion();
       const adapter = createPostgresRunDispatchAdapter(db);
@@ -240,6 +300,9 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
       expect(await adapter.evaluateScheduledRetryGate({ ...key, retryReasonOverride: "ai_connection_busy" }))
         .toMatchObject({ allowed: true });
       expect(await adapter.cancelStaleQueuedRun({ ...key, expectedStatus: "queued" })).toMatchObject({ outcome: "not_stale" });
+      const [queued] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, runId)));
+      expect(queued?.profile).toMatchObject({ aiConnectionNonAssigneeCommentWake: true });
       await db.update(issueThreadInteractions).set({ status: "answered", resolvedAt: new Date() })
         .where(eq(issueThreadInteractions.id, f.interactionId));
       expect(await adapter.cancelStaleQueuedRun({ ...key, expectedStatus: "queued" }))
@@ -501,6 +564,143 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
       .toMatchObject({ dispatched: false, cancellation: { outcome: "cancelled" } });
     expect(dispatch).not.toHaveBeenCalled();
   });
+
+  it.each(["dismissed_question", "historical_question", "suggest_routine"] as const)(
+    "allows interrupted_preparation retry when only a %s interaction is pending",
+    async kind => {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const issueId = randomUUID();
+      await seedIssue({ companyId, issueId, assigneeAgentId: agentId, status: "in_progress" });
+      const createdAt = new Date("2026-01-01T00:00:00.000Z");
+      if (kind === "dismissed_question") {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          effectiveResolverPolicy: "anyone",
+          effectiveResolverPolicySource: "requested",
+          dismissedAt: new Date("2026-01-01T00:05:00.000Z"),
+          dismissedByUserId: "board-user",
+          payload: { version: 1, questions: [] },
+          createdAt,
+        });
+      } else if (kind === "historical_question") {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          effectiveResolverPolicy: "anyone",
+          effectiveResolverPolicySource: "requested",
+          payload: { version: 1, questions: [] },
+          createdAt,
+        });
+        await db.insert(issueComments).values({
+          companyId,
+          issueId,
+          authorUserId: "board-user",
+          authorType: "user",
+          body: "Proceed with the default option.",
+          createdAt: new Date("2026-01-01T00:05:00.000Z"),
+        });
+      } else {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId,
+          kind: "suggest_routine",
+          status: "pending",
+          effectiveResolverPolicy: "anyone",
+          effectiveResolverPolicySource: "requested",
+          payload: { version: 1, prompt: "Repeat this task weekly?" },
+          createdAt,
+        });
+      }
+
+      const retryReason = "interrupted_preparation";
+      const replacementId = await seedRun({
+        companyId,
+        agentId,
+        status: "scheduled_retry",
+        contextSnapshot: { issueId, wakeReason: retryReason, retryReason, forceFreshSession: true },
+      });
+      const adapter = createPostgresRunDispatchAdapter(db);
+      expect(await adapter.evaluateScheduledRetryGate({ companyId, runId: replacementId, retryReasonOverride: retryReason, now: new Date() }))
+        .toMatchObject({ allowed: true });
+      await db.update(heartbeatRuns).set({ status: "queued" }).where(eq(heartbeatRuns.id, replacementId));
+      const reservation = await reserveRunBudget(db, companyId, replacementId, null);
+      expect(await adapter.cancelStaleQueuedRun({ companyId, runId: replacementId, expectedStatus: "queued", now: new Date() }))
+        .toMatchObject({ outcome: "not_stale" });
+      await db.update(issues).set({ executionRunId: replacementId }).where(eq(issues.id, issueId));
+      await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, replacementId));
+      const dispatch = vi.fn(async () => undefined);
+      expect(await adapter.dispatchResolvedInteractionIfCurrent({
+        companyId,
+        runId: replacementId,
+        reservationId: reservation.id,
+        expectedStatus: "running",
+        now: new Date(),
+        dispatch,
+      })).toMatchObject({ dispatched: true });
+      expect(dispatch).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(["active_question", "dismissed_governed_confirmation"] as const)(
+    "still holds interrupted_preparation retry for %s",
+    async kind => {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const issueId = randomUUID();
+      await seedIssue({ companyId, issueId, assigneeAgentId: agentId, status: "in_progress" });
+      if (kind === "active_question") {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          effectiveResolverPolicy: "anyone",
+          effectiveResolverPolicySource: "requested",
+          payload: { version: 1, questions: [] },
+        });
+      } else {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId,
+          kind: "request_confirmation",
+          status: "pending",
+          effectiveResolverPolicy: "human_only",
+          effectiveResolverPolicySource: "requested",
+          dismissedAt: new Date("2026-01-01T00:05:00.000Z"),
+          dismissedByUserId: "board-user",
+          payload: {
+            version: 1,
+            prompt: "Approve secret binding?",
+            secretProposal: {
+              version: 1,
+              proposalId: randomUUID(),
+              sourceSecretLabel: "API_TOKEN",
+              configPath: "env.API_TOKEN",
+              targetAgentId: agentId,
+              targetAgentName: "Agent",
+              justification: "Needed for deploy",
+              expiresAt: "2099-01-01T00:00:00.000Z",
+            },
+          },
+        });
+      }
+
+      const retryReason = "interrupted_preparation";
+      const replacementId = await seedRun({
+        companyId,
+        agentId,
+        status: "scheduled_retry",
+        contextSnapshot: { issueId, wakeReason: retryReason, retryReason, forceFreshSession: true },
+      });
+      const adapter = createPostgresRunDispatchAdapter(db);
+      expect(await adapter.evaluateScheduledRetryGate({ companyId, runId: replacementId, retryReasonOverride: retryReason, now: new Date() }))
+        .toMatchObject({ allowed: false, errorCode: "issue_waiting_for_response" });
+    },
+  );
 
   it.each(["queued", "final", "resolved"] as const)("rechecks late native replacement dependencies at %s dispatch", async mode => {
     const { companyId, agentId } = await seedCompanyAndAgent();

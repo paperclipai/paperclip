@@ -79,7 +79,43 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
     expect(recent.map(run => run.runId)).toEqual([viaActivity!.id, direct2!.id]);
     expect(all.map(run => run.runId)).toEqual([viaActivity!.id, direct2!.id, direct1!.id]);
 
-    const runReads = queries.filter(({ query }) => /from "heartbeat_runs"/.test(query));
+    const selectedWithViaActivity = await activityService(db).runsForIssue(
+      companyId,
+      task!.id,
+      null,
+      undefined,
+      [viaActivity!.id, direct2!.id, direct1!.id],
+      { skipLivenessBackfill: true },
+    );
+    expect(selectedWithViaActivity.map(run => run.runId)).toEqual(all.map(run => run.runId));
+
+    const [convIssue, otherConvIssue] = await db.insert(issues).values([
+      { companyId, title: "Conversation issue", status: "in_progress", assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: "user-1", conversationState: "active" },
+      { companyId, title: "Other conversation issue", status: "in_progress", assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: "user-2", conversationState: "active" },
+    ]).returning();
+    const [convDirect, convForeignNative, convViaActivity, convForeignActivity] = await db.insert(heartbeatRuns).values([
+      { companyId, agentId, issueId: convIssue!.id, nativeIssueId: convIssue!.id, status: "succeeded", createdAt: new Date("2026-01-02T00:00:01Z") },
+      { companyId, agentId, issueId: convIssue!.id, nativeIssueId: otherConvIssue!.id, status: "succeeded", createdAt: new Date("2026-01-02T00:00:02Z") },
+      { companyId, agentId, nativeIssueId: convIssue!.id, status: "succeeded", createdAt: new Date("2026-01-02T00:00:03Z") },
+      { companyId, agentId, nativeIssueId: otherConvIssue!.id, status: "succeeded", createdAt: new Date("2026-01-02T00:00:04Z") },
+    ]).returning();
+    await db.insert(activityLog).values([
+      { companyId, actorType: "agent", actorId: agentId, action: "issue.updated", entityType: "issue", entityId: convIssue!.id, runId: convViaActivity!.id },
+      { companyId, actorType: "agent", actorId: agentId, action: "issue.updated", entityType: "issue", entityId: convIssue!.id, runId: convForeignActivity!.id },
+    ]);
+    const convAll = await activityService(db).runsForIssue(companyId, convIssue!.id, null, undefined, undefined, { skipLivenessBackfill: true });
+    const convSelected = await activityService(db).runsForIssue(
+      companyId,
+      convIssue!.id,
+      null,
+      undefined,
+      [convDirect!.id, convForeignNative!.id, convViaActivity!.id, convForeignActivity!.id],
+      { skipLivenessBackfill: true },
+    );
+    expect(convAll.map(run => run.runId)).toEqual([convViaActivity!.id, convDirect!.id]);
+    expect(convSelected.map(run => run.runId)).toEqual(convAll.map(run => run.runId));
+
+    const runReads = queries.filter(({ query }) => /from "heartbeat_runs"|from heartbeat_run_events/.test(query));
     expect(runReads.length).toBeGreaterThan(0);
     expect(recent.find(run => run.runId === direct2!.id)?.workPreview).toEqual([
       expect.objectContaining({ kind: "progress", name: "research" }),
@@ -117,7 +153,7 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
     ]).returning();
     const history = Array.from({ length: 125 }, (_, i) => ({
       id: randomUUID(), companyId: company!.id, agentId: agent!.id, issueId: i === 0 ? null : task!.id,
-      status: "succeeded", livenessState: "completed", createdAt: new Date(Date.UTC(2020, 0, 1, 0, 0, i)),
+      status: i === 124 ? "failed" : "succeeded", livenessState: "completed", createdAt: new Date(Date.UTC(2020, 0, 1, 0, 0, i)),
     }));
     await db.insert(heartbeatRuns).values(history);
     const [unrelated, foreign] = await db.insert(heartbeatRuns).values([
@@ -150,8 +186,14 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
     const selected = ids.slice(0, 97);
     expect(await read(selected, [unrelated!.id, ...selected, selected[0]!, foreign!.id])).toEqual(single);
     const full = await read(ids);
-    expect(single).toHaveLength(full.length + 1);
-    for (const table of ["heartbeat_runs", "heartbeat_run_events", "native_run_finalizations", "environment_leases"]) {
+    // `single` (with selectedRunIds) runs 3 extra `= any($::uuid[])` queries:
+    // the selected-ID filter in `matched_runs` plus the eager parallel
+    // `executionProjectionsForRuns` pre-read (`heartbeat_runs` +
+    // `native_run_finalizations`). `full` reuses the single-pass `heartbeat_runs`
+    // projection directly and skips `native_run_finalizations` for legacy runs.
+    expect(single).toHaveLength(full.length + 3);
+    expect(full.filter(({ query }) => query.includes('from "heartbeat_runs"'))).toHaveLength(0);
+    for (const table of ["heartbeat_run_events", "environment_leases"]) {
       const fromTable = ({ query }: { query: string }) => query.includes(`from "${table}"`);
       const matches = full.filter(fromTable);
       expect(matches.length, table).toBeGreaterThan(0);

@@ -132,35 +132,47 @@ export async function listIssueNavigationState(
         on ${issueComments.companyId} = ${companyId}
         and ${issueComments.authorUserId} = ${userId}
         and ${issueComments.issueId} = c.id
-    ), navigation_participants as materialized (
-      -- Scope participation checks directly to navigation_candidates instead of
-      -- scanning the viewer's full company history. Each UNION member mirrors a
-      -- branch of touchedByUserCondition / mineParticipationIssueIds as an
-      -- independent semi-join so PostgreSQL can pick indexed probes or hash
-      -- semi-joins according to candidate cardinality.
-      select id from direct_participants
-      union
-      select c.id
-      from non_direct_candidates c
-      where exists (
-        select 1 from ${activityLog}
-        where ${activityLog.entityId} = c.id::text
-          and ${userParticipationActivityCondition(companyId, userId)}
-      )
-      union
-      select issue_comments.issue_id as id
+    ), comment_participants as materialized (
+      select distinct issue_comments.issue_id as id
       from candidate_user_comments as issue_comments
       where ${directHumanCommentCondition()}
-      union
+    ), pending_request_participants as materialized (
       select issues.id
       from non_direct_candidates as issues
       where issues.status not in ('done', 'cancelled')
+        and not exists (select 1 from comment_participants cp where cp.id = issues.id)
         and ${pendingUserRequestCondition(companyId, userId)}
+    ), activity_participants as materialized (
+      -- Skip activity_log probes for candidates that already qualified via
+      -- direct ownership, direct human comments, or pending user requests.
+      select c.id
+      from non_direct_candidates c
+      where not exists (select 1 from comment_participants cp where cp.id = c.id)
+        and not exists (select 1 from pending_request_participants pp where pp.id = c.id)
+        and exists (
+          select 1 from ${activityLog}
+          where ${activityLog.entityId} = c.id::text
+            and ${userParticipationActivityCondition(companyId, userId)}
+        )
+    ), navigation_participants as materialized (
+      -- Mutually disjoint branches mirroring touchedByUserCondition /
+      -- mineParticipationIssueIds, scoped strictly to navigation_candidates.
+      select id from direct_participants
+      union all
+      select id from comment_participants
+      union all
+      select id from pending_request_participants
+      union all
+      select id from activity_participants
     ), participant_reads as materialized (
       select issues.id,
         issues.status,
         ${issueReadStates.lastReadAt} as raw_last_read_at,
         coalesce(${issueReadStates.lastReadAt}, to_timestamp(0)) as last_read_at,
+        -- Bound the withdrawal-receipt index scan by the task's creation time
+        -- when never read so a single unread task never widens the scan back
+        -- to 1970-01-01 across all historical receipts.
+        coalesce(${issueReadStates.lastReadAt}, issues.created_at - interval '1 second') as receipt_scan_after,
         greatest(
           coalesce(${issueReadStates.lastReadAt}, to_timestamp(0)),
           coalesce(case when issues.created_by_user_id = ${userId} and ${humanCreatedIssueCondition()} then issues.created_at else null end, to_timestamp(0)),
@@ -170,7 +182,7 @@ export async function listIssueNavigationState(
       join navigation_candidates as issues on issues.id = p.id
       left join ${issueReadStates} on ${issueReadStates.issueId} = p.id
         and ${issueReadStates.companyId} = ${companyId} and ${issueReadStates.userId} = ${userId}
-    ), unread_participants as materialized (
+    ), comment_unread_participants as materialized (
       -- A conservative set of participated tasks that might be unread: any
       -- unread task must have a newer external comment, pending request, or
       -- withdrawal receipt. The shared rule below still decides resolver
@@ -185,10 +197,11 @@ export async function listIssueNavigationState(
           and (${issueComments.authorUserId} is null or ${issueComments.authorUserId} <> ${userId})
           and ${issueComments.createdAt} > pr.comment_read_at
       )
-      union
+    ), request_unread_participants as materialized (
       select pr.id
       from participant_reads pr
       where pr.status not in ('done', 'cancelled')
+        and not exists (select 1 from comment_unread_participants cu where cu.id = pr.id)
         and exists (
           select 1 from ${issueThreadInteractions}
           where ${issueThreadInteractions.companyId} = ${companyId}
@@ -198,24 +211,34 @@ export async function listIssueNavigationState(
             and ${issueThreadInteractions.addresseeAgentId} is null
             and ${issueThreadInteractions.createdAt} > pr.last_read_at
         )
-      union
-      -- Scan the viewer's handled-for-user receipt index at most once above
-      -- the earliest participant read timestamp and hash-join by issue ID,
-      -- avoiding an O(candidates x receipts) nested-loop JSONB comparison.
-      select pr.id
+    ), remaining_unread_candidates as materialized (
+      select pr.id, pr.last_read_at, pr.receipt_scan_after
       from participant_reads pr
-      join (
-        select ${activityLog.details}->'receipt'->>'issueId' as issue_id,
-          max(${activityLog.createdAt}) as max_created_at
-        from ${activityLog}
-        where ${activityLog.companyId} = ${companyId}
-          and (${activityLog.details} ->> 'handledForUserId') is not null
-          and (${activityLog.details}->>'handledForUserId') = ${userId}
-          and ${activityLog.details}->'receipt'->>'outcome' = 'withdrawn'
-          and ${activityLog.details}->'receipt'->>'issueId' is not null
-          and ${activityLog.createdAt} > (select min(last_read_at) from participant_reads)
-        group by 1
-      ) w on w.issue_id = pr.id::text and w.max_created_at > pr.last_read_at
+      where not exists (select 1 from comment_unread_participants cu where cu.id = pr.id)
+        and not exists (select 1 from request_unread_participants ru where ru.id = pr.id)
+    ), withdrawn_unread_participants as materialized (
+      -- Scan the viewer's handled-for-user receipt index at most once above
+      -- the earliest remaining candidate's read/creation bound and join
+      -- directly to remaining_unread_candidates without aggregating unrelated
+      -- historical receipts.
+      select distinct pr.id
+      from remaining_unread_candidates pr
+      join ${activityLog}
+        on ${activityLog.companyId} = ${companyId}
+        and (${activityLog.details} ->> 'handledForUserId') is not null
+        and (${activityLog.details} ->> 'handledForUserId') = ${userId}
+        and ${activityLog.details}->'receipt'->>'outcome' = 'withdrawn'
+        and ${activityLog.details}->'receipt'->>'issueId' is not null
+        and ${activityLog.details}->'receipt'->>'issueId' = pr.id::text
+        and ${activityLog.createdAt} > pr.last_read_at
+        and ${activityLog.createdAt} > (select min(receipt_scan_after) from remaining_unread_candidates)
+      where exists (select 1 from remaining_unread_candidates)
+    ), unread_participants as materialized (
+      select id from comment_unread_participants
+      union all
+      select id from request_unread_participants
+      union all
+      select id from withdrawn_unread_participants
     ), navigation_comments as (
       select ${issueComments.issueId} as id,
         max(${issueComments.createdAt}) filter (where ${issueComments.authorUserId} = ${userId}

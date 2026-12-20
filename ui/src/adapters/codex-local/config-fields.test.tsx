@@ -34,7 +34,7 @@ async function renderMarkup(node: ReactNode, expand?: string, inspect?: (contain
   return html;
 }
 
-async function renderRunner(config: Record<string, unknown>, expand?: string, inspectOrDot?: ((container: HTMLElement) => void) | boolean, cloud = false): Promise<string> {
+async function renderRunner(config: Record<string, unknown>, expand?: string, inspectOrDot?: ((container: HTMLElement) => void) | boolean, cloud = false, perTurnOnly = false): Promise<string> {
   const openAiDotEnabled = inspectOrDot === true;
   const inspect = typeof inspectOrDot === "function" ? inspectOrDot : undefined;
   return renderMarkup(
@@ -52,6 +52,7 @@ async function renderRunner(config: Record<string, unknown>, expand?: string, in
         hideInstructionsFile
         availableHarnesses={cloud ? sampleHarnesses : undefined}
         openAiDotEnabled={openAiDotEnabled}
+        perTurnOnly={perTurnOnly}
       />
     </TooltipProvider>,
     expand, inspect,
@@ -242,6 +243,14 @@ describe("Paperclip Runner Codex configuration", () => {
       await selectField(container, "ACP non-interactive permissions", "deny");
       expect(saved()).toMatchObject({ engine: "acp", mode: "persistent", nonInteractivePermissions: "deny", env: account });
     });
+  });
+  it("shows the lifecycle in effect instead of a saved warm choice the environment does not use", async () => {
+    const config = { provider: "acpx", acpxAgent: "antigravity", lifecycleMode: "warm" };
+    const perTurn = await renderRunner(config, undefined, undefined, false, true);
+    expect(perTurn).toContain("Turn by turn in this environment");
+    expect(perTurn).not.toContain("Warm session");
+    expect(perTurn).not.toContain("Warm idle timeout");
+    expect(await renderRunner(config)).toContain("Warm session");
   });
   it("preserves an unknown native provider instead of presenting it as Codex", async () => {
     const html = await renderRunner({ provider: "future-provider" });

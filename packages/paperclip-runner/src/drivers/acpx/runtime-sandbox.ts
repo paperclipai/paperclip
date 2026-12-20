@@ -408,27 +408,29 @@ export async function prepareAcpxRuntimeSandbox(input: {
   }
   const preparedHome = preparedHarnessHome(input.environment, input.agent);
   const preparedIdentity = preparedHome ? preconfiguredIdentityEnvironment(input.environment) : undefined;
-  const homeDirectory = preparedHome ? preconfiguredHomeEnvironment(input.environment).HOME
-    : await ensurePrivateDirectory(join(root, "home"), root);
-  const configDirectory = await ensurePrivateDirectory(
-    join(root, "config"),
-    root,
-  );
-  const dataDirectory = await ensurePrivateDirectory(join(stateRoot, "data"), stateRoot);
-  const cacheDirectory = await ensurePrivateDirectory(
-    join(root, "cache"),
-    root,
-  );
-  const agentHomeDirectory = preparedHome ?? await ensurePrivateDirectory(
-    join(stateRoot, `${input.agent}-home`),
-    stateRoot,
-  );
-  const protectedPaths = Object.freeze([...new Set([...runtimeProtectedPaths, ...(preparedHome ? [preparedHome] : []), ...policy.protectedPaths])]);
   const workspaceRecordPath = join(root, "workspace");
-  await writePrivateFile(
-    workspaceRecordPath,
-    `${input.binding.workspacePath}\n`,
-  );
+  // Wait for every sibling directory/file operation to settle before throwing
+  // so no background mkdir or writePrivateFile outlives a failed sandbox open.
+  const sandboxResults = await Promise.allSettled([
+    preparedHome
+      ? Promise.resolve(preconfiguredHomeEnvironment(input.environment).HOME)
+      : ensurePrivateDirectory(join(root, "home"), root),
+    ensurePrivateDirectory(join(root, "config"), root),
+    ensurePrivateDirectory(join(stateRoot, "data"), stateRoot),
+    ensurePrivateDirectory(join(root, "cache"), root),
+    preparedHome
+      ? Promise.resolve(preparedHome)
+      : ensurePrivateDirectory(join(stateRoot, `${input.agent}-home`), stateRoot),
+    writePrivateFile(workspaceRecordPath, `${input.binding.workspacePath}\n`),
+  ]);
+  const failedSandboxOp = sandboxResults.find((result): result is PromiseRejectedResult => result.status === "rejected");
+  if (failedSandboxOp !== undefined) throw failedSandboxOp.reason;
+  const homeDirectory = (sandboxResults[0] as PromiseFulfilledResult<string>).value;
+  const configDirectory = (sandboxResults[1] as PromiseFulfilledResult<string>).value;
+  const dataDirectory = (sandboxResults[2] as PromiseFulfilledResult<string>).value;
+  const cacheDirectory = (sandboxResults[3] as PromiseFulfilledResult<string>).value;
+  const agentHomeDirectory = (sandboxResults[4] as PromiseFulfilledResult<string>).value;
+  const protectedPaths = Object.freeze([...new Set([...runtimeProtectedPaths, ...(preparedHome ? [preparedHome] : []), ...policy.protectedPaths])]);
   if (input.agent === "kimi") {
     await writePrivateFile(join(agentHomeDirectory, "config.toml"), kimiManagedConfiguration(input.binding.requestedModel));
   }
@@ -470,7 +472,7 @@ export async function prepareAcpxRuntimeSandbox(input: {
       "[managed_mcps]", "enabled = false", "gateway_tools_enabled = false",
       "[toolset.bash]", "login_shell_capture = false",
       "[shell_environment_policy]", 'exclude = ["XAI_API_KEY"]',
-      "[subagents]", "enabled = false",
+      "[subagents]", "enabled = true",
       "[workflows]", "enabled = false",
       "[goal]", "enabled = false", "",
     ].join("\n"));

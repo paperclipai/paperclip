@@ -34,7 +34,9 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
+import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import { RecordMediaPreviewDialog } from "./RecordMediaPreviewDialog";
 import { RecordColumnIcon, RecordHorizontalScrollArea } from "./RecordPrimitives";
 import { RecordPropertyCell } from "./RecordPropertyCell";
@@ -318,7 +320,10 @@ export function RecordTableView({
 
   const tableElement = (
     <table
-      className="table-fixed border-collapse border-t border-b border-border text-left text-sm"
+      className={cn(
+        "table-fixed border-collapse border-t border-b border-border text-left text-sm",
+        ANALYTICS_WORK_CONTENT_CLASS,
+      )}
       style={{ width: `${totalTableWidth}px`, minWidth: "100%" }}
     >
         <colgroup>
@@ -427,7 +432,7 @@ export function RecordTableView({
                             <MoreHorizontal className="size-3.5" />
                           </Button>
                         </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end">
+                        <DropdownMenuContent align="end" className={ANALYTICS_WORK_CONTENT_CLASS}>
                           {sortable && onSortColumn ? (
                             <>
                               <DropdownMenuItem onClick={() => onSortColumn(col.key, "asc")}>
@@ -660,8 +665,10 @@ export function RecordFilesCell({
                   >
                     {item.mediaKind === "image" ? (
                       <img
-                        src={item.contentPath}
+                        src={withArtifactThumbnailSize(item.contentPath, 96) ?? item.contentPath}
                         alt=""
+                        loading="lazy"
+                        decoding="async"
                         className="h-9 w-12 shrink-0 rounded border border-border/60 bg-muted/30 object-cover"
                       />
                     ) : item.mediaKind === "video" ? (
@@ -799,8 +806,10 @@ export function RecordFilesCell({
               >
                 {item.mediaKind === "image" ? (
                   <img
-                    src={item.contentPath}
+                    src={withArtifactThumbnailSize(item.contentPath, 32) ?? item.contentPath}
                     alt=""
+                    loading="lazy"
+                    decoding="async"
                     className="size-4 shrink-0 rounded-xs object-cover"
                   />
                 ) : (

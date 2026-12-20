@@ -24,6 +24,7 @@ import { secretService } from "./secrets.js";
 import { decideCodexAuthMerge, withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import { WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { runAdapterExecutionTargetProcess } from "@paperclipai/adapter-utils/execution-target";
 import { decideGrokAuthMerge } from "@paperclipai/adapter-grok-local/server";
 import { NativeEnvironmentProbeCleanupError, sanitizeAntigravityCredential } from "../vendor/paperclip-runner/index.js";
@@ -69,6 +70,8 @@ export const AI_AUTH_ENV_KEYS = [
   "OPENAI_API_KEY",
   "CODEX_API_KEY",
   "OPENROUTER_API_KEY",
+  "BOUNDLESS_API_KEY",
+  "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT",
   "XAI_API_KEY",
   "GROK_API_KEY",
   "GROQ_API_KEY",
@@ -257,6 +260,7 @@ export async function prepareManagedAiRuntime(
     allowUninstalledPersonal?: boolean;
     allowUninstalledShared?: boolean;
     allowLegacyValidation?: boolean;
+    pluginWorkerManager?: PluginWorkerManager;
     config: Record<string, unknown>;
   },
 ) {
@@ -305,11 +309,13 @@ export async function prepareManagedAiRuntime(
     input.binding.provider !== "anthropic";
   let home: string | undefined;
   let releaseCredentialHome: (() => void) | undefined;
+  let releasePluginAi: (() => Promise<void>) | undefined;
   try {
     const credentialRef = selection.grant.credentialSecretRefs.find((ref) => ref.configPath === "ai.credential");
     const routing = aiConnectionMetadataSchema.parse(selection.connection.config.ai).routing;
+    const isPluginManaged = routing?.kind === "plugin";
     const noAuth = routing?.auth === "none";
-    if (!noAuth && !credentialRef) throw unprocessable("The selected AI credential is unavailable");
+    if (!noAuth && !isPluginManaged && !credentialRef) throw unprocessable("The selected AI credential is unavailable");
     const checkResponsibleDefault = input.binding.mode === "responsible_user" && Boolean(input.responsibleUserId);
     const readFreshness = async () => {
       if (!credentialRef) return undefined;
@@ -377,7 +383,53 @@ export async function prepareManagedAiRuntime(
           .for("share")
       )[0];
     };
+    const preparedPluginAi = isPluginManaged
+      ? await (async () => {
+          if (!routing?.pluginKey || routing.protocol === "bedrock") {
+            throw unprocessable("This plugin AI connection is missing its provider configuration.");
+          }
+          const { aiProviderPluginService } = await import("./ai-provider-plugin.js");
+          return aiProviderPluginService(db, input.pluginWorkerManager).prepareRuntime(routing.pluginKey, {
+            companyId: input.companyId,
+            connectionId: selection.connection.id,
+            grantId: selection.grant.id,
+            agentId: input.agentId,
+            ...(typeof input.config.model === "string" && input.config.model.trim() ? { model: input.config.model.trim() } : {}),
+            protocol: routing.protocol,
+            isProbe: Boolean(input.allowUninstalledPersonal || input.allowUninstalledShared),
+          });
+        })()
+      : undefined;
+    releasePluginAi = preparedPluginAi?.release;
+    if (preparedPluginAi) {
+      // Re-verify live connection/grant/install authorization after the async
+      // worker mint so a revocation completed during prepareAiProviderRuntime
+      // never loses to an in-flight credential mint.
+      let recheckedSelection: Awaited<ReturnType<typeof service.select>>;
+      try {
+        recheckedSelection = await service.select({
+          ...input,
+          userId: input.responsibleUserId,
+          model: input.config.model,
+          runnerProvider: input.config.provider,
+          acpxAgent: input.config.acpxAgent,
+        });
+      } catch (recheckError) {
+        await releasePluginAi?.();
+        throw recheckError;
+      }
+      if (
+        recheckedSelection.connection.id !== selection.connection.id
+        || recheckedSelection.grant.id !== selection.grant.id
+      ) {
+        await releasePluginAi?.();
+        throw unprocessable("The selected AI connection changed during preparation; retry this execution.");
+      }
+    }
     const { value, freshness } = await (async () => {
+      if (preparedPluginAi) {
+        return { value: preparedPluginAi.apiKey, freshness: undefined };
+      }
       if (noAuth) {
         if (checkResponsibleDefault) {
           const [currentDefault] = await db
@@ -488,7 +540,12 @@ export async function prepareManagedAiRuntime(
       }), { mode: 0o600 });
       if (antigravitySubscription) await writeFile(authFile, originalCredential, { mode: 0o600 });
     }
-    const projected = routing ? managedProviderRouting(routing, harness, value, typeof input.config.model === "string" ? input.config.model : "") : undefined;
+    const effectiveRouting = preparedPluginAi && routing
+      ? { ...routing, baseUrl: preparedPluginAi.baseUrl }
+      : routing;
+    const effectiveModel = preparedPluginAi?.model
+      ?? (typeof input.config.model === "string" ? input.config.model : "");
+    const projected = effectiveRouting ? managedProviderRouting(effectiveRouting, harness, value, effectiveModel) : undefined;
     if (projected) {
       const customHeaders = env.ANTHROPIC_CUSTOM_HEADERS ?? (await serverEnvironmentForRuns()).ANTHROPIC_CUSTOM_HEADERS;
       Object.assign(env, projected.env);
@@ -518,12 +575,13 @@ export async function prepareManagedAiRuntime(
       .digest("hex")
       .slice(0, 16);
     const identity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${generation}`;
-    const sessionIdentity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${noAuth ? "no-auth" : `${credentialRef!.secretId}:${freshness!.epoch}`}`;
+    const sessionIdentity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${noAuth ? "no-auth" : isPluginManaged ? `plugin-ai:${routing!.pluginKey}:${selection.connection.id}` : `${credentialRef!.secretId}:${freshness!.epoch}`}`;
     let homeRemoved = false;
     let ownsGoogleRecovery = false;
     let removalOnly = false;
     let deferredWriteback: { cause: unknown } | undefined;
     const removeHome = async () => {
+      await releasePluginAi?.();
       if (home) await rm(home, { recursive: true, force: true });
       homeRemoved = true;
       releaseCredentialHome?.();
@@ -703,6 +761,7 @@ export async function prepareManagedAiRuntime(
       } : {}),
       config: {
         ...input.config,
+        ...(preparedPluginAi?.model ? { model: preparedPluginAi.model } : {}),
         ...projected?.config,
         ...(routing ? { managedAiRouting: routing } : {}),
         env,
@@ -718,10 +777,18 @@ export async function prepareManagedAiRuntime(
       cleanup: cleanupRuntime,
     };
   } catch (error) {
+    await releasePluginAi?.();
     if (home) await rm(home, { recursive: true, force: true });
     releaseCredentialHome?.();
     throw error;
   }
+}
+
+export const NATIVE_PROBE_CLEANUP_PENDING = "native_probe_cleanup_pending";
+
+/** A test without a managed AI connection reports the Runner's own error. */
+export function isNativeProbeCleanupPending(error: unknown): boolean {
+  return error instanceof NativeEnvironmentProbeCleanupError || error instanceof HttpError && (error.details as { code?: unknown } | undefined)?.code === NATIVE_PROBE_CLEANUP_PENDING;
 }
 
 export async function withManagedAiProbe<T>(
@@ -742,7 +809,7 @@ export async function withManagedAiProbe<T>(
       const retryCleanup = (error as { retryCleanup?: () => Promise<void> }).retryCleanup;
       retainAiCredentialCleanup({ scope: runtime.retainedCleanupScope!, home: runtime.home && path.join(runtime.home, "provider"), cleanup: runtime.cleanup, retired: error.retired,
         ...(typeof retryCleanup === "function" ? { retryRetirement: () => retryCleanup.call(error) } : {}) });
-      throw unprocessable("The native account test is still cleaning up. Retry after runtime cleanup completes.", { code: "native_probe_cleanup_pending" });
+      throw unprocessable("The native account test is still cleaning up. Retry after runtime cleanup completes.", { code: NATIVE_PROBE_CLEANUP_PENDING });
     }
     throw error;
   } finally {

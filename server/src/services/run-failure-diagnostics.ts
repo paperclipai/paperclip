@@ -65,6 +65,7 @@ export interface RunFailureReportOptions {
    * could not finish before dispatch, with the same `pending` handshake.
    */
   projectAuthCheckRetry?: "pending" | "scheduled" | "not_scheduled";
+  pluginTaskCleanupRetry?: "pending" | "scheduled" | "not_scheduled";
   /**
    * The `runner_revision_wait` decision for a typed `runner_revision_mismatch`
    * (the remote Runner host is still updating), from setup or a pre-turn native

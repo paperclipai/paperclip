@@ -11,9 +11,10 @@ import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, authUsers, companies, companyMemberships, companySkills, companySkillTestRuns, createDb, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, projects, plugins, environments } from "@paperclipai/db";
 import { companySkillService } from "../services/company-skills.js";
-import { skillVersionCachePaths, withSkillVersionCacheLock } from "../services/skill-version-cache.js";
+import { withSkillVersionCacheLock } from "../services/skill-version-cache.js";
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
 import { HttpError } from "../errors.js";
+import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { getRunStartupStage } from "../services/run-startup-stage.js";
@@ -35,6 +36,9 @@ import { environmentService } from "../services/environments.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { buildExecutionWorkspaceAdapterConfig } from "../services/execution-workspace-policy.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
+import { environmentRunnerLaunchRequirementsSchema } from "@paperclipai/plugin-sdk";
+import { parseNativeRuntimeContext, runnerProviderLaunchRequirements } from "../vendor/paperclip-runner/index.js";
+import { buildNativeRuntimeContext } from "../services/native-runtime/runtime-context.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 
 function deferred<T>() {
@@ -173,7 +177,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     await db?.$client.end({ timeout: 0 });
     await temporary?.cleanup();
     if (oldHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = oldHome;
-    if (home) await rm(home, { recursive: true, force: true });
+    if (home) await removeRuntimeAssetTree(home);
   });
 
   async function seed(managed = false) {
@@ -383,9 +387,9 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     const resolvedInstanceSettings = await instanceSettingsService(db).get();
     const appendRunEvent = vi.fn();
     const environment = selectedEnvironmentForConfig ?? await environmentService(db).ensureLocalEnvironment();
-    return { run, appendRunEvent, prepare: () => prepareHeartbeatExecutionConfiguration(db, {
+    return { run, agent, appendRunEvent, prepare: () => prepareHeartbeatExecutionConfiguration(db, {
       run, agent,
-      task: { issueId: f.issueId, context: { ...snapshot, issueId: f.issueId }, responsibleUserId: null, pinnedSkillTest, adoptingLiveRunner,
+      task: { issueId: f.issueId, context: { ...snapshot, issueId: f.issueId }, responsibleUserId: aiBinding ? f.userId : null, pinnedSkillTest, adoptingLiveRunner,
         acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null,
         taskProjectContext: null, routineEnvContext: { routineId: null, env: null, responsibleUserId: null } },
       config: { sourceWorkspaceConfig: config, aiBinding },
@@ -478,6 +482,35 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     const environment = { ...await environmentService(db).ensureLocalEnvironment(), driver: "ssh", config: { useHostAuth: false } } as Environment;
     const opening = await configuration(f, { provider: "codex" }, {}, "paperclip_runner", false, "shared_workspace", environment);
     await expect(opening.prepare()).rejects.toMatchObject({ resultJson: { configurationIncomplete: { reason: "ssh_ai_connection_required" } } });
+  });
+
+  it("gives a task plugin readable pinned skill files on a cold launch", async () => {
+    const f = await seed(true);
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    const binding = aiConnectionBindingSchema.parse(agent.runtimeConfig!.aiConnection);
+    const skills = companySkillService(db);
+    const skill = await skills.createLocalSkill(f.companyId, { name: "Launch resource" });
+    const script = `#!/bin/sh\necho ${randomUUID()}\n`;
+    const pin = await skills.updateFile(f.companyId, skill.id, "scripts/run.sh", script, null, { executable: true });
+    await skills.updateFile(f.companyId, skill.id, "scripts/run.sh", "#!/bin/sh\necho newer\n");
+    const config = { provider: "codex", paperclipSkillSync: { desiredSkills: [skill.key] } };
+    const opening = await configuration(f, config, {}, "paperclip_runner", false, "shared_workspace",
+      await runnerTaskEnvironment(), { key: skill.key, versionId: pin.versionId! }, false, binding);
+    const result = await opening.prepare();
+    if (!result.prepared) throw new Error("Configuration did not finish");
+
+    const context = await buildNativeRuntimeContext({ db, agent: opening.agent, runId: opening.run.id, appTools: "disabled",
+      runtimeConfig: result.runtimeConfig, runtimeSkillEntries: result.runtimeSkillEntries });
+    const requirements = runnerProviderLaunchRequirements({ provider: "codex" }, {
+      runnerInstanceId: "runner", environmentLeaseId: "lease", runId: opening.run.id,
+      normalizedSessionId: "session", turnId: "turn", itemId: "item",
+    }, {}, context, "Core instructions");
+    const request = environmentRunnerLaunchRequirementsSchema.parse(requirements);
+    const [assigned] = parseNativeRuntimeContext(request.runtimeContext).skills;
+    expect(assigned).toMatchObject({ key: skill.key, versionId: pin.versionId });
+    const source = path.join(assigned!.bundle.rootPath, "scripts/run.sh");
+    expect(await readFile(source, "utf8")).toBe(script);
+    expect((await stat(source)).mode & 0o111).not.toBe(0);
   });
 
   it("delivers the Studio pin instead of ordinary assignments and recovers that exact native selection", async () => {
@@ -749,9 +782,9 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     expect(prepared.mergedConfig.workspaceStrategy).toEqual({ type: "project_primary" });
   });
 
-  it.each(["fresh", "saved empty"])("prepares a %s native skill selection while another run holds the company cache lock", async kind => {
+  it.each(["fresh", "saved empty", "selected"])("prepares a %s native skill selection while another run holds the company cache lock", async kind => {
     const f = await seed();
-    const selected = kind === "saved empty" ? await companySkillService(db).createLocalSkill(f.companyId, { name: "Later assignment" }) : null;
+    const selected = kind === "fresh" ? null : await companySkillService(db).createLocalSkill(f.companyId, { name: "Test assignment" });
     const input = await configuration(f, selected ? { paperclipSkillSync: { desiredSkills: [selected.key] } } : {},
       kind === "saved empty" ? { skillVersions: {}, skillSelectionSnapshot: true } : {});
     let release!: () => void;
@@ -760,17 +793,16 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     const barrier = new Promise<void>(resolve => { release = resolve; });
     const holder = withSkillVersionCacheLock(db, f.companyId, async () => { acquired(); await barrier; });
     await ready;
-    const started = performance.now();
     const pending = input.prepare();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const result = await Promise.race([pending, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 2000); })]);
-      expect(result, "An empty native selection must not queue behind skill hydration").not.toBeNull();
-      console.info("Empty-skill preparation under a held cache lock", { kind, elapsedMs: performance.now() - started });
-      expect(result?.prepared).toBe(true);
-      if (result?.prepared) expect(result.runtimeSkillEntries).toEqual([]);
+      if (!result?.prepared) throw new Error("Native preparation did not finish while the cache was locked");
+      const expected = kind === "selected" && selected ? { [selected.key]: selected.currentVersionId } : {};
+      expect(result.runtimeSkillEntries.map(entry => entry.key)).toEqual(Object.keys(expected));
       const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.run.id));
-      expect(saved.contextSnapshot).toMatchObject({ skillVersions: {}, skillSelectionSnapshot: true });
+      expect(saved.contextSnapshot?.skillVersions).toEqual(expected);
+      expect(saved.contextSnapshot?.skillSelectionSnapshot).toBe(true);
     } finally {
       if (timer) clearTimeout(timer);
       release();
@@ -779,10 +811,10 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     }
   });
 
-  it.each(["selected native", "legacy operational"])("retains the cache exclusion for %s skills", async kind => {
+  it("retains the cache exclusion for legacy operational skills", async () => {
     const f = await seed();
-    const selected = await companySkillService(db).createLocalSkill(f.companyId, { name: "Selected lock control" });
-    const input = await configuration(f, { paperclipSkillSync: { desiredSkills: kind === "selected native" ? [selected.key] : [] } }, {}, kind === "selected native" ? "paperclip_runner" : "codex_local");
+    await companySkillService(db).syncBundledSkills(f.companyId);
+    const input = await configuration(f, { paperclipSkillSync: { desiredSkills: [] } }, {}, "codex_local");
     let release!: () => void;
     let acquired!: () => void;
     const ready = new Promise<void>(resolve => { acquired = resolve; });
@@ -797,7 +829,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     } finally { release(); await holder; }
     const result = await pending;
     expect(result.prepared).toBe(true);
-    if (result.prepared) expect(result.runtimeSkillEntries.some(entry => entry.key === (kind === "selected native" ? selected.key : "paperclipai/paperclip/paperclip"))).toBe(true);
+    if (result.prepared) expect(result.runtimeSkillEntries.some(entry => entry.key === "paperclipai/paperclip/paperclip")).toBe(true);
   });
 
   it("reconnects to a live remote Runner with its admitted skills without re-downloading them or waiting on the cache", async () => {
@@ -811,8 +843,8 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     const versionId = (saved.contextSnapshot!.skillVersions as Record<string, string>)[selected.key]!;
     expect(versionId).toBeTruthy();
     // A newly deployed server starts with an empty skill cache.
-    const cached = skillVersionCachePaths(f.companyId, selected.id, versionId).directory;
-    await rm(cached, { recursive: true, force: true });
+    const cached = first.runtimeSkillEntries[0]!.source;
+    await removeRuntimeAssetTree(cached);
     const fingerprint = (entries: typeof first.runtimeSkillEntries) => buildEffectiveRunSessionConfigMetadata({
       adapterType: "paperclip_runner", effectiveAdapterConfig: {}, agentRuntimeConfig: {}, issueOverrides: null,
       workspaceConfig: {}, environment: null, environmentEnv: null, projectEnv: null, routineEnv: null, runtimeSkills: entries,
@@ -826,8 +858,6 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     await ready;
     const adopting = await configuration(f, config, saved.contextSnapshot!, "paperclip_runner", false, "shared_workspace", null, undefined, true);
     const normal = await configuration(f, config, saved.contextSnapshot!, "paperclip_runner");
-    let normalSettled = false;
-    const normalPending = normal.prepare().finally(() => { normalSettled = true; });
     const adoptingPending = adopting.prepare();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -840,15 +870,13 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
       expect(await access(cached).then(() => true, () => false)).toBe(false);
       expect(adopting.appendRunEvent).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
         payload: { skillPreparation: "reused_admitted", skills: 1 } }));
-      // An ordinary start of the same saved selection still waits for the cache and materializes.
-      expect(normalSettled).toBe(false);
     } finally {
       if (timer) clearTimeout(timer);
       release();
       await holder;
       await adoptingPending.catch(() => undefined);
     }
-    const restored = await normalPending;
+    const restored = await normal.prepare();
     if (!restored.prepared) throw new Error("Normal preparation did not finish");
     expect(await readFile(path.join(restored.runtimeSkillEntries[0]!.source, "SKILL.md"), "utf8")).toContain("Original bytes.");
     expect(await fingerprint(restored.runtimeSkillEntries)).toBe(await fingerprint(first.runtimeSkillEntries));

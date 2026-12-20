@@ -2,7 +2,8 @@ import { useQuery } from "@tanstack/react-query";
 import { Activity } from "lucide-react";
 import { routinesApi } from "@/api/routines";
 import { EmptyState } from "@/components/EmptyState";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { RoutineActivityRow } from "@/components/RoutineActivityRow";
 import { queryKeys } from "@/lib/queryKeys";
 
@@ -27,6 +28,7 @@ export function RoutineAuditActivity({
     },
   });
   const activityView = useQueryView(activity);
+  usePageContentReady(isQueryViewSettled(activityView.kind), null, { enabled: Boolean(companyId && routineId) });
 
   // A loaded feed stays on screen through a failed refetch; an outage before
   // the first load reads as loading, and only a real failure shows copy.

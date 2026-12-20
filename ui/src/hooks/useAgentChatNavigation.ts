@@ -4,9 +4,9 @@ import type { QueryClient } from "@tanstack/react-query";
 import type { Agent, Issue } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { agentChatsApi } from "@/api/agentChats";
-import { authApi } from "@/api/auth";
+import { accountSessionQueryOptions, useAccountIdentity } from "@/api/companies-query";
 import { issuesApi } from "@/api/issues";
-import { mergeComposerRunSettings, type ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
+import type { ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
 import { useCompany } from "@/context/CompanyContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { queryKeys } from "@/lib/queryKeys";
@@ -14,19 +14,28 @@ import { startIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { useNavigate } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
 import { useAgentChatEnabled } from "./useAgentChatEnabled";
+import { useChatInitialLoadSettled } from "./useChatInitialLoadSettled";
 
 export function useAgentChatNavigation() {
   const { selectedCompanyId: companyId } = useCompany();
   const { enabled, loaded } = useAgentChatEnabled();
-  const session = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
+  const chatChromeReady = useChatInitialLoadSettled();
+  const session = useQuery(accountSessionQueryOptions);
+  const { current: sessionCurrent } = useAccountIdentity();
   const userId = session.data?.user?.id ?? session.data?.session?.userId ?? null;
   const agents = useQuery({
-    queryKey: queryKeys.agents.list(companyId!), queryFn: () => agentsApi.list(companyId!),
+    queryKey: queryKeys.agents.list(companyId!),
+    queryFn: ({ signal }) => agentsApi.list(companyId!, { signal }),
     enabled: enabled && !!companyId,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const chats = useQuery({
-    queryKey: queryKeys.agentChats.list(companyId, userId), queryFn: () => agentChatsApi.list(companyId!),
-    enabled: enabled && !!companyId && session.isSuccess,
+    queryKey: queryKeys.agentChats.list(companyId, userId),
+    queryFn: ({ signal }) => agentChatsApi.list(companyId!, { signal }),
+    enabled: enabled && !!companyId && sessionCurrent && chatChromeReady,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   return { companyId, userId, enabled, loaded, agents, chats, session };
 }
@@ -81,7 +90,10 @@ export function useStartAgentChat(companyId: string | null, userId: string | nul
     rememberChat(client, companyId, userId, agent.id, chat);
     if (runSettings) {
       // Read the complete overrides first so unrelated options survive.
-      const fresh = await issuesApi.getCore(chat.id, { cache: "no-store", fresh: true });
+      const [{ mergeComposerRunSettings }, fresh] = await Promise.all([
+        import("@/components/task-chat/composer-run-settings"),
+        issuesApi.getCore(chat.id, { cache: "no-store", fresh: true }),
+      ]);
       const updated = await issuesApi.update(chat.id, {
         assigneeAdapterOverrides: mergeComposerRunSettings(fresh.assigneeAdapterOverrides, agent.adapterType, runSettings),
       });

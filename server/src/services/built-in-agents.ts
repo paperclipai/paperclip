@@ -2153,6 +2153,7 @@ export function builtInAgentService(db: Db) {
 
 export async function reconcileBuiltInAgentsOnStartup(db: Db) {
   const svc = builtInAgentService(db);
+  const skills = companySkillService(db);
   const companyRows = await db
     .select({ id: companies.id })
     .from(companies);
@@ -2164,6 +2165,7 @@ export async function reconcileBuiltInAgentsOnStartup(db: Db) {
   let companyFailures = 0;
   for (const company of companyRows) {
     try {
+      await skills.syncBundledSkills(company.id);
       const result = await svc.autoProvisionBundledAgents(company.id);
       autoEnsured += result.autoEnsured;
       pendingApprovals += result.pendingApprovals;

@@ -11,14 +11,13 @@ import {
   type RecordColumnRow,
   type RecordDatabaseRow,
 } from "@paperclipai/db";
-import type {
-  ListCompanyRecordsQueryInput,
-  QueryCompanyRecordsInput,
-  QueryCompanyRecordsResponse,
-  RecordFilterClause,
-  RecordSelectOption,
-  RecordSortClause,
-  RecordStatusOption,
+import {
+  isRecordIdFilterField,
+  type ListCompanyRecordsQueryInput,
+  type QueryCompanyRecordsInput,
+  type QueryCompanyRecordsResponse,
+  type RecordFilterClause,
+  type RecordSortClause,
 } from "@paperclipai/shared";
 import { badRequest } from "../../errors.js";
 import { sqlPositiveIntLiteral } from "../../database-id-filter.js";
@@ -34,165 +33,18 @@ import {
 } from "./common.js";
 import { resolveDatabaseOrThrow } from "./databases.js";
 import {
+  buildTextExpressionCondition,
+  buildTimestampExpressionCondition,
+  buildUuidExpressionCondition,
+  escapeLikePattern,
+  parseBooleanValue,
+  parseNumericValue,
+  resolveOptionIdForFilter,
+} from "./record-filter-expressions.js";
+import {
   hydrateCompanyRecordsInTx,
   loadActiveColumnsForDatabase,
 } from "./records-hydrate.js";
-
-function escapeLikePattern(raw: string): string {
-  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
-}
-
-function resolveOptionIdForFilter(
-  options: ReadonlyArray<RecordSelectOption | RecordStatusOption> | undefined,
-  rawInput: unknown,
-): string {
-  const str = String(rawInput ?? "").trim();
-  if (!options || options.length === 0 || !str) return str;
-  for (const opt of options) {
-    if (opt.id === str) return opt.id;
-  }
-  const lower = str.toLowerCase();
-  for (const opt of options) {
-    if (opt.key.toLowerCase() === lower) return opt.id;
-  }
-  for (const opt of options) {
-    if (opt.label.trim().toLowerCase() === lower) return opt.id;
-  }
-  return str;
-}
-
-function parseNumericValue(raw: unknown, fieldName: string): number {
-  const num = typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() !== "" ? Number(raw) : NaN;
-  if (!Number.isFinite(num)) {
-    throw badRequest(`Filter on numeric field "${fieldName}" requires a finite number`);
-  }
-  return num;
-}
-
-function parseBooleanValue(raw: unknown, fieldName: string): boolean {
-  if (typeof raw === "boolean") return raw;
-  if (raw === "true") return true;
-  if (raw === "false") return false;
-  throw badRequest(`Filter on boolean field "${fieldName}" requires a boolean value`);
-}
-
-function parseTimestampIsoValue(raw: unknown, fieldName: string): string {
-  if (typeof raw !== "string" || raw.trim().length === 0 || Number.isNaN(Date.parse(raw.trim()))) {
-    throw badRequest(`Filter on date/timestamp field "${fieldName}" requires a valid ISO-8601 date or timestamp`);
-  }
-  return new Date(raw.trim()).toISOString();
-}
-
-function buildTextExpressionCondition(
-  expr: SQL,
-  clause: RecordFilterClause,
-  mapScalar: (v: unknown) => string = (v) => String(v ?? ""),
-): SQL {
-  const op = clause.operator;
-  switch (op) {
-    case "is_empty":
-      return sql`(${expr} IS NULL OR ${expr} = '')`;
-    case "is_not_empty":
-      return sql`(${expr} IS NOT NULL AND ${expr} <> '')`;
-    case "eq": {
-      if (clause.value === null) return sql`${expr} IS NULL`;
-      const val = mapScalar(clause.value);
-      return sql`${expr} = ${val}::text`;
-    }
-    case "neq": {
-      if (clause.value === null) return sql`${expr} IS NOT NULL`;
-      const val = mapScalar(clause.value);
-      return sql`${expr} IS DISTINCT FROM ${val}::text`;
-    }
-    case "in": {
-      const arr = Array.isArray(clause.value) ? clause.value.map(mapScalar) : [];
-      if (arr.length === 0) return sql`false`;
-      return sql`${expr} IN (${sql.join(
-        arr.map((v) => sql`${v}::text`),
-        sql`, `,
-      )})`;
-    }
-    case "not_in": {
-      const arr = Array.isArray(clause.value) ? clause.value.map(mapScalar) : [];
-      if (arr.length === 0) return sql`true`;
-      return sql`(${expr} IS NULL OR ${expr} NOT IN (${sql.join(
-        arr.map((v) => sql`${v}::text`),
-        sql`, `,
-      )}))`;
-    }
-    case "contains": {
-      const pattern = `%${escapeLikePattern(mapScalar(clause.value))}%`;
-      return sql`${expr} ILIKE ${pattern}::text ESCAPE '\\'`;
-    }
-    case "not_contains": {
-      const pattern = `%${escapeLikePattern(mapScalar(clause.value))}%`;
-      return sql`(${expr} IS NULL OR ${expr} NOT ILIKE ${pattern}::text ESCAPE '\\')`;
-    }
-    case "gt":
-      return sql`${expr} > ${mapScalar(clause.value)}::text`;
-    case "gte":
-      return sql`${expr} >= ${mapScalar(clause.value)}::text`;
-    case "lt":
-      return sql`${expr} < ${mapScalar(clause.value)}::text`;
-    case "lte":
-      return sql`${expr} <= ${mapScalar(clause.value)}::text`;
-  }
-}
-
-function buildTimestampExpressionCondition(
-  expr: SQL,
-  clause: RecordFilterClause,
-): SQL {
-  const op = clause.operator;
-  switch (op) {
-    case "is_empty":
-      return sql`${expr} IS NULL`;
-    case "is_not_empty":
-      return sql`${expr} IS NOT NULL`;
-    case "eq": {
-      if (clause.value === null) return sql`${expr} IS NULL`;
-      const iso = parseTimestampIsoValue(clause.value, clause.field);
-      return sql`${expr} = ${iso}::timestamptz`;
-    }
-    case "neq": {
-      if (clause.value === null) return sql`${expr} IS NOT NULL`;
-      const iso = parseTimestampIsoValue(clause.value, clause.field);
-      return sql`${expr} IS DISTINCT FROM ${iso}::timestamptz`;
-    }
-    case "gt":
-      return sql`${expr} > ${parseTimestampIsoValue(clause.value, clause.field)}::timestamptz`;
-    case "gte":
-      return sql`${expr} >= ${parseTimestampIsoValue(clause.value, clause.field)}::timestamptz`;
-    case "lt":
-      return sql`${expr} < ${parseTimestampIsoValue(clause.value, clause.field)}::timestamptz`;
-    case "lte":
-      return sql`${expr} <= ${parseTimestampIsoValue(clause.value, clause.field)}::timestamptz`;
-    case "in": {
-      const arr = Array.isArray(clause.value)
-        ? clause.value.map((v) => parseTimestampIsoValue(v, clause.field))
-        : [];
-      if (arr.length === 0) return sql`false`;
-      return sql`${expr} IN (${sql.join(
-        arr.map((v) => sql`${v}::timestamptz`),
-        sql`, `,
-      )})`;
-    }
-    case "not_in": {
-      const arr = Array.isArray(clause.value)
-        ? clause.value.map((v) => parseTimestampIsoValue(v, clause.field))
-        : [];
-      if (arr.length === 0) return sql`true`;
-      return sql`(${expr} IS NULL OR ${expr} NOT IN (${sql.join(
-        arr.map((v) => sql`${v}::timestamptz`),
-        sql`, `,
-      )}))`;
-    }
-    default:
-      throw badRequest(
-        `Operator "${op}" is not supported for date/timestamp field "${clause.field}"`,
-      );
-  }
-}
 
 async function resolveFilterTargetIdsInTx(
   tx: DbOrTx,
@@ -238,27 +90,46 @@ async function canActorReadTargetDatabaseInTx(
   actor?: RecordServiceActor,
 ): Promise<boolean> {
   if (!actor) return true;
-  const [targetDb] = await tx
-    .select()
-    .from(recordDatabases)
-    .where(
-      and(
-        eq(recordDatabases.companyId, companyId),
-        eq(recordDatabases.id, targetDatabaseId),
-      ),
-    )
-    .limit(1);
+  const [[targetDb], permRows] = await Promise.all([
+    tx
+      .select()
+      .from(recordDatabases)
+      .where(
+        and(
+          eq(recordDatabases.companyId, companyId),
+          eq(recordDatabases.id, targetDatabaseId),
+        ),
+      )
+      .limit(1),
+    loadDatabasePermissionRows(tx, companyId, targetDatabaseId),
+  ]);
   if (!targetDb) return false;
-  const permRows = await loadDatabasePermissionRows(tx, companyId, targetDb.id);
   return evaluateEffectivePermissions(actor, targetDb, permRows).read;
 }
+
+function getCanActorReadTargetDatabaseInTx(
+  tx: DbOrTx,
+  companyId: string,
+  targetDatabaseId: string,
+  actor: RecordServiceActor | undefined,
+  cache: Map<string, Promise<boolean>>,
+): Promise<boolean> {
+  const existing = cache.get(targetDatabaseId);
+  if (existing) return existing;
+  const pending = canActorReadTargetDatabaseInTx(tx, companyId, targetDatabaseId, actor);
+  cache.set(targetDatabaseId, pending);
+  return pending;
+}
+
+const UUID_FAST_PATH_RELATION_OPS = new Set(["eq", "in", "neq", "not_in"]);
 
 async function buildRelationFilterConditionInTx(
   tx: DbOrTx,
   companyId: string,
   col: RecordColumnRow,
   clause: RecordFilterClause,
-  actor?: RecordServiceActor,
+  actor: RecordServiceActor | undefined,
+  targetDbReadCache: Map<string, Promise<boolean>>,
 ): Promise<SQL> {
   const isForward = col.isCanonicalEdgeOwner;
   const canonicalId = isForward ? col.id : col.pairedColumnId;
@@ -289,32 +160,49 @@ async function buildRelationFilterConditionInTx(
     return anyActiveEdgeSql;
   }
 
-  const rawValues = Array.isArray(clause.value)
-    ? clause.value.map((v) => String(v ?? ""))
-    : clause.value === null || clause.value === undefined
-      ? []
-      : [String(clause.value)];
-
-  const canReadTarget =
-    col.relationTargetDatabaseId === col.databaseId
-      ? true
-      : await canActorReadTargetDatabaseInTx(tx, companyId, col.relationTargetDatabaseId, actor);
-
-  const targetIds = canReadTarget
-    ? await resolveFilterTargetIdsInTx(
-        tx,
-        companyId,
-        col.relationTargetDatabaseId,
-        rawValues,
-      )
-    : [...new Set(rawValues.map((v) => v.trim().toLowerCase()).filter((v) => isUuid(v)))];
-
   const positiveOps = new Set(["eq", "in", "contains"]);
   const negativeOps = new Set(["neq", "not_in", "not_contains"]);
 
   if (!positiveOps.has(clause.operator) && !negativeOps.has(clause.operator)) {
     throw badRequest(`Operator "${clause.operator}" is not supported on relation column "${col.key}"`);
   }
+
+  const rawValues = Array.isArray(clause.value)
+    ? clause.value.map((v) => String(v ?? ""))
+    : clause.value === null || clause.value === undefined
+      ? []
+      : [String(clause.value)];
+  const nonEmptyValues = [
+    ...new Set(rawValues.map((v) => v.trim()).filter((v) => v.length > 0)),
+  ];
+
+  const canReadTarget =
+    col.relationTargetDatabaseId === col.databaseId
+      ? true
+      : await getCanActorReadTargetDatabaseInTx(
+          tx,
+          companyId,
+          col.relationTargetDatabaseId,
+          actor,
+          targetDbReadCache,
+        );
+
+  const allTokensAreUuids =
+    nonEmptyValues.length > 0 && nonEmptyValues.every((v) => isUuid(v));
+  const useUuidFastPath =
+    canReadTarget && allTokensAreUuids && UUID_FAST_PATH_RELATION_OPS.has(clause.operator);
+
+  const targetIds =
+    nonEmptyValues.length === 0
+      ? []
+      : !canReadTarget || useUuidFastPath
+        ? [...new Set(nonEmptyValues.filter((v) => isUuid(v)).map((v) => v.toLowerCase()))]
+        : await resolveFilterTargetIdsInTx(
+            tx,
+            companyId,
+            col.relationTargetDatabaseId,
+            nonEmptyValues,
+          );
 
   if (targetIds.length === 0) {
     if (clause.value === null) {
@@ -328,22 +216,45 @@ async function buildRelationFilterConditionInTx(
     sql`, `,
   );
 
+  const buildTargetMatchSql = (edgeTargetCol: SQL): SQL => {
+    if (!useUuidFastPath) {
+      return sql`${edgeTargetCol} IN (${targetIdSqlList})`;
+    }
+    const rawTokenSqlList = sql.join(
+      nonEmptyValues.map((v) => sql`${v}::text`),
+      sql`, `,
+    );
+    const lowerTokenSqlList = sql.join(
+      targetIds.map((v) => sql`${v}::text`),
+      sql`, `,
+    );
+    return sql`(${edgeTargetCol} IN (${targetIdSqlList}) OR tr.record_key IN (${rawTokenSqlList}) OR lower(btrim(tr.title)) IN (${lowerTokenSqlList}))`;
+  };
+
   const matchingEdgeSql = isForward
     ? sql`EXISTS (
         SELECT 1 FROM ${recordRelations} rr
-        INNER JOIN ${records} tr ON tr.id = rr.to_record_id AND tr.archived_at IS NULL
+        INNER JOIN ${records} tr
+          ON tr.id = rr.to_record_id
+          AND tr.company_id = ${companyId}::uuid
+          AND tr.database_id = ${col.relationTargetDatabaseId}::uuid
+          AND tr.archived_at IS NULL
         WHERE rr.company_id = ${companyId}::uuid
           AND rr.canonical_column_id = ${canonicalId}::uuid
           AND rr.from_record_id = ${records.id}
-          AND rr.to_record_id IN (${targetIdSqlList})
+          AND ${buildTargetMatchSql(sql`rr.to_record_id`)}
       )`
     : sql`EXISTS (
         SELECT 1 FROM ${recordRelations} rr
-        INNER JOIN ${records} tr ON tr.id = rr.from_record_id AND tr.archived_at IS NULL
+        INNER JOIN ${records} tr
+          ON tr.id = rr.from_record_id
+          AND tr.company_id = ${companyId}::uuid
+          AND tr.database_id = ${col.relationTargetDatabaseId}::uuid
+          AND tr.archived_at IS NULL
         WHERE rr.company_id = ${companyId}::uuid
           AND rr.canonical_column_id = ${canonicalId}::uuid
           AND rr.to_record_id = ${records.id}
-          AND rr.from_record_id IN (${targetIdSqlList})
+          AND ${buildTargetMatchSql(sql`rr.from_record_id`)}
       )`;
 
   return positiveOps.has(clause.operator) ? matchingEdgeSql : sql`NOT (${matchingEdgeSql})`;
@@ -354,12 +265,16 @@ async function buildFilterConditionInTx(
   companyId: string,
   activeColumns: readonly RecordColumnRow[],
   clause: RecordFilterClause,
-  actor?: RecordServiceActor,
+  actor: RecordServiceActor | undefined,
+  targetDbReadCache: Map<string, Promise<boolean>>,
 ): Promise<SQL> {
   const field = clause.field.trim();
   const lowerField = field.toLowerCase();
 
   // Built-in fields
+  if (isRecordIdFilterField(field, activeColumns)) {
+    return buildUuidExpressionCondition(sql`${records.id}`, clause);
+  }
   if (lowerField === "title") {
     return buildTextExpressionCondition(sql`${records.title}`, clause);
   }
@@ -402,7 +317,7 @@ async function buildFilterConditionInTx(
   }
 
   if (col.kind === "relation") {
-    return buildRelationFilterConditionInTx(tx, companyId, col, clause, actor);
+    return buildRelationFilterConditionInTx(tx, companyId, col, clause, actor, targetDbReadCache);
   }
 
   const jsonElem = sql`(${records.values} -> ${col.id}::text)`;
@@ -701,6 +616,8 @@ function encodePaginationCursor(fingerprint: string, offset: number): string {
   return Buffer.from(JSON.stringify({ f: fingerprint, o: offset }), "utf8").toString("base64url");
 }
 
+const MAX_PAGINATION_OFFSET = 2_147_483_647;
+
 function decodePaginationCursor(cursor: string, expectedFingerprint: string): number {
   let parsed: { f?: unknown; o?: unknown };
   try {
@@ -714,8 +631,9 @@ function decodePaginationCursor(cursor: string, expectedFingerprint: string): nu
   if (
     parsed.f !== expectedFingerprint ||
     typeof parsed.o !== "number" ||
-    !Number.isInteger(parsed.o) ||
-    parsed.o < 0
+    !Number.isSafeInteger(parsed.o) ||
+    parsed.o < 0 ||
+    parsed.o > MAX_PAGINATION_OFFSET
   ) {
     throw badRequest("Pagination cursor is invalid or belongs to a different query");
   }
@@ -723,25 +641,41 @@ function decodePaginationCursor(cursor: string, expectedFingerprint: string): nu
 }
 
 const MAX_QUERY_LIMIT = 200;
+const BUILT_IN_SORT_FIELDS = new Set([
+  "position", "title", "createdat", "created_at", "updatedat", "updated_at", "recordkey", "record_key",
+]);
 
-async function executeQueryForDatabase(
+type SpeculativeRowsFetch = {
+  limit: number;
+  fingerprint: string;
+  offset: number;
+  rowsPromise: Promise<Array<{ record: typeof records.$inferSelect }>>;
+  countPromise?: Promise<Array<{ cnt: number }>>;
+  buildCountQuery: () => Promise<Array<{ cnt: number }>>;
+};
+
+function canSpeculateRowsQuery(input: QueryCompanyRecordsInput): boolean {
+  return (
+    (input.filters?.length ?? 0) === 0 &&
+    (input.sorts ?? []).every((sort) => BUILT_IN_SORT_FIELDS.has(sort.field.trim().toLowerCase()))
+  );
+}
+
+function buildRowsAndCountQueries(
   db: Db,
   companyId: string,
-  database: RecordDatabaseRow,
+  databaseId: string,
   input: QueryCompanyRecordsInput,
-  actor?: RecordServiceActor,
-): Promise<QueryCompanyRecordsResponse> {
-  const activeColumns = await loadActiveColumnsForDatabase(db, companyId, database.id);
-  const limit = Math.min(Math.max(Math.trunc(input.limit ?? 50), 1), MAX_QUERY_LIMIT);
-  const fingerprint = computeQueryCursorFingerprint(database.id, input);
-  const offset = input.cursor ? decodePaginationCursor(input.cursor, fingerprint) : 0;
-
+  extraWhereClauses: readonly SQL[],
+  orderExprs: readonly SQL[],
+  limit: number,
+  offset: number,
+) {
   const whereClauses: SQL[] = [
     eq(records.companyId, companyId),
-    eq(records.databaseId, database.id),
+    eq(records.databaseId, databaseId),
     ...(input.includeArchived ? [] : [isNull(records.archivedAt)]),
   ];
-
   const trimmedSearch = input.search?.trim() ?? "";
   const needsDocumentsJoin = trimmedSearch.length > 0;
   if (needsDocumentsJoin) {
@@ -750,56 +684,130 @@ async function executeQueryForDatabase(
       sql`(${records.title} ILIKE ${pattern}::text ESCAPE '\\' OR coalesce(${documents.latestBody}, '') ILIKE ${pattern}::text ESCAPE '\\')`,
     );
   }
+  if (extraWhereClauses.length > 0) whereClauses.push(...extraWhereClauses);
 
-  for (const filterClause of input.filters ?? []) {
-    whereClauses.push(
-      await buildFilterConditionInTx(db, companyId, activeColumns, filterClause, actor),
-    );
-  }
-
-  const orderExprs = buildOrderByExpressions(activeColumns, input.sorts ?? []);
   const combinedWhere = and(...whereClauses);
-  const boundedLimitPlusOne = sqlPositiveIntLiteral(
-    Math.min(limit + 1, MAX_QUERY_LIMIT + 1),
-  ) as unknown as number;
-
-  const rowsQueryBase = db.select({ record: records }).from(records);
-  const rowsQueryOrdered = (
-    needsDocumentsJoin
-      ? rowsQueryBase.leftJoin(documents, eq(documents.id, records.documentId))
-      : rowsQueryBase
-  )
+  const boundedLimitPlusOne = sqlPositiveIntLiteral(Math.min(limit + 1, MAX_QUERY_LIMIT + 1)) as unknown as number;
+  const rowsBase = db.select({ record: records }).from(records);
+  const rowsOrdered = (needsDocumentsJoin ? rowsBase.leftJoin(documents, eq(documents.id, records.documentId)) : rowsBase)
     .where(combinedWhere)
     .orderBy(...orderExprs)
     .limit(boundedLimitPlusOne);
-  const rowsQuery = offset > 0 ? rowsQueryOrdered.offset(offset) : rowsQueryOrdered;
+  const rowsQuery = offset > 0 ? rowsOrdered.offset(sqlPositiveIntLiteral(offset) as unknown as number) : rowsOrdered;
 
-  const countQueryBase = db.select({ cnt: sql<number>`count(*)::int` }).from(records);
-  const countQuery = (
-    needsDocumentsJoin
-      ? countQueryBase.leftJoin(documents, eq(documents.id, records.documentId))
-      : countQueryBase
-  ).where(combinedWhere);
+  const buildCountQuery = () => {
+    const countBase = db.select({ cnt: sql<number>`count(*)::int` }).from(records);
+    return (needsDocumentsJoin ? countBase.leftJoin(documents, eq(documents.id, records.documentId)) : countBase)
+      .where(combinedWhere)
+      .execute();
+  };
+  return { rowsQuery, buildCountQuery };
+}
 
-  const [fetchedRows, countRows] = await Promise.all([rowsQuery, countQuery]);
+function startSpeculativeRowsFetch(
+  db: Db,
+  companyId: string,
+  databaseId: string,
+  input: QueryCompanyRecordsInput,
+): SpeculativeRowsFetch | undefined {
+  if (!canSpeculateRowsQuery(input)) return undefined;
+  const limit = Math.min(Math.max(Math.trunc(input.limit ?? 50), 1), MAX_QUERY_LIMIT);
+  const fingerprint = computeQueryCursorFingerprint(databaseId, input);
+  let offset = 0;
+  if (input.cursor) {
+    try {
+      offset = decodePaginationCursor(input.cursor, fingerprint);
+    } catch {
+      return undefined;
+    }
+  }
+  const { rowsQuery, buildCountQuery } = buildRowsAndCountQueries(
+    db, companyId, databaseId, input, [], buildOrderByExpressions([], input.sorts ?? []), limit, offset,
+  );
+  const rowsPromise = rowsQuery.execute();
+  rowsPromise.catch(() => {});
+  const countPromise = offset > 0 ? buildCountQuery() : undefined;
+  countPromise?.catch(() => {});
+  return { limit, fingerprint, offset, rowsPromise, countPromise, buildCountQuery };
+}
+
+async function loadPermissionsAndColumnsForQuery(
+  db: Db,
+  companyId: string,
+  database: RecordDatabaseRow,
+  actor: RecordServiceActor | undefined,
+  speculativeInput?: QueryCompanyRecordsInput,
+): Promise<{ activeColumns: RecordColumnRow[]; speculative?: SpeculativeRowsFetch }> {
+  await assertDatabasePermission(db, database, actor, "read");
+  const columnsPromise = loadActiveColumnsForDatabase(db, companyId, database.id);
+  const speculative = speculativeInput ? startSpeculativeRowsFetch(db, companyId, database.id, speculativeInput) : undefined;
+  return { activeColumns: await columnsPromise, speculative };
+}
+
+async function executeQueryForDatabase(
+  db: Db,
+  companyId: string,
+  database: RecordDatabaseRow,
+  input: QueryCompanyRecordsInput,
+  actor?: RecordServiceActor,
+  preloadedActiveColumns?: RecordColumnRow[],
+  speculative?: SpeculativeRowsFetch,
+): Promise<QueryCompanyRecordsResponse> {
+  const activeColumns = preloadedActiveColumns ?? (await loadActiveColumnsForDatabase(db, companyId, database.id));
+  const limit = speculative?.limit ?? Math.min(Math.max(Math.trunc(input.limit ?? 50), 1), MAX_QUERY_LIMIT);
+  const fingerprint = speculative?.fingerprint ?? computeQueryCursorFingerprint(database.id, input);
+  const offset = speculative?.offset ?? (input.cursor ? decodePaginationCursor(input.cursor, fingerprint) : 0);
+
+  let rowsPromise: Promise<Array<{ record: typeof records.$inferSelect }>>;
+  let countPromise: Promise<Array<{ cnt: number }>> | undefined;
+  let buildCountQuery: () => Promise<Array<{ cnt: number }>>;
+
+  if (speculative) {
+    ({ rowsPromise, countPromise, buildCountQuery } = speculative);
+  } else {
+    const targetDbReadCache = new Map<string, Promise<boolean>>();
+    const filterClauses = input.filters ?? [];
+    const extraWhereClauses =
+      filterClauses.length > 0
+        ? await Promise.all(
+            filterClauses.map((clause) => buildFilterConditionInTx(db, companyId, activeColumns, clause, actor, targetDbReadCache)),
+          )
+        : [];
+    const orderExprs = buildOrderByExpressions(activeColumns, input.sorts ?? []);
+    const built = buildRowsAndCountQueries(db, companyId, database.id, input, extraWhereClauses, orderExprs, limit, offset);
+    rowsPromise = built.rowsQuery.execute();
+    buildCountQuery = built.buildCountQuery;
+  }
+
+  let fetchedRows: Array<{ record: typeof records.$inferSelect }>;
+  let totalCount: number;
+  let hydrated: QueryCompanyRecordsResponse["records"];
+
+  if (offset > 0) {
+    const [rows, countRows] = await Promise.all([rowsPromise, countPromise ?? buildCountQuery()]);
+    fetchedRows = rows;
+    totalCount = countRows[0]?.cnt ?? 0;
+    hydrated = await hydrateCompanyRecordsInTx({
+      tx: db, companyId, database, recordRows: fetchedRows.slice(0, limit).map((r) => r.record), activeColumns, includeBody: input.includeBody ?? false, actor,
+    });
+  } else {
+    fetchedRows = await rowsPromise;
+    const pageRecordRows = fetchedRows.slice(0, limit).map((r) => r.record);
+    const hydratePromise = hydrateCompanyRecordsInTx({
+      tx: db, companyId, database, recordRows: pageRecordRows, activeColumns, includeBody: input.includeBody ?? false, actor,
+    });
+    if (fetchedRows.length > limit) {
+      const [hydratedRows, countRows] = await Promise.all([hydratePromise, buildCountQuery()]);
+      hydrated = hydratedRows;
+      totalCount = countRows[0]?.cnt ?? 0;
+    } else {
+      hydrated = await hydratePromise;
+      totalCount = pageRecordRows.length;
+    }
+  }
 
   const hasMore = fetchedRows.length > limit;
-  const pageRecordRows = fetchedRows.slice(0, limit).map((r) => r.record);
-  const hydrated = await hydrateCompanyRecordsInTx({
-    tx: db,
-    companyId,
-    database,
-    recordRows: pageRecordRows,
-    activeColumns,
-    includeBody: input.includeBody ?? false,
-    actor,
-  });
-
-  return {
-    records: hydrated,
-    nextCursor: hasMore ? encodePaginationCursor(fingerprint, offset + limit) : null,
-    totalCount: countRows[0]?.cnt ?? 0,
-  };
+  return { records: hydrated, nextCursor: hasMore ? encodePaginationCursor(fingerprint, offset + limit) : null, totalCount };
 }
 
 export async function queryRecords(
@@ -810,8 +818,8 @@ export async function queryRecords(
   actor?: RecordServiceActor,
 ): Promise<QueryCompanyRecordsResponse> {
   const database = await resolveDatabaseOrThrow(db, companyId, dbRef);
-  await assertDatabasePermission(db, database, actor, "read");
-  return executeQueryForDatabase(db, companyId, database, input, actor);
+  const { activeColumns, speculative } = await loadPermissionsAndColumnsForQuery(db, companyId, database, actor, input);
+  return executeQueryForDatabase(db, companyId, database, input, actor, activeColumns, speculative);
 }
 
 export async function listRecords(
@@ -822,38 +830,25 @@ export async function listRecords(
   actor?: RecordServiceActor,
 ): Promise<QueryCompanyRecordsResponse> {
   const database = await resolveDatabaseOrThrow(db, companyId, dbRef);
-  await assertDatabasePermission(db, database, actor, "read");
-
-  const filters: RecordFilterClause[] = [];
+  const baseInput: QueryCompanyRecordsInput = {
+    search: query.search ?? query.q,
+    filters: [],
+    sorts: [],
+    includeBody: query.includeBody ?? false,
+    includeArchived: query.includeArchived ?? false,
+    limit: query.limit ?? 50,
+    cursor: query.cursor ?? null,
+  };
+  const { activeColumns, speculative } = await loadPermissionsAndColumnsForQuery(
+    db, companyId, database, actor, query.status ? undefined : baseInput,
+  );
   if (query.status) {
-    const activeColumns = await loadActiveColumnsForDatabase(db, companyId, database.id);
     const statusCol =
       activeColumns.find((c) => c.kind === "status" && c.key === "status") ??
       activeColumns.find((c) => c.kind === "status") ??
       activeColumns.find((c) => c.key === "status");
-    if (!statusCol) {
-      throw badRequest(`Database "${database.path}" has no status column to filter by`);
-    }
-    filters.push({
-      field: statusCol.key,
-      operator: "eq",
-      value: query.status,
-    });
+    if (!statusCol) throw badRequest(`Database "${database.path}" has no status column to filter by`);
+    baseInput.filters = [{ field: statusCol.key, operator: "eq", value: query.status }];
   }
-
-  return executeQueryForDatabase(
-    db,
-    companyId,
-    database,
-    {
-      search: query.search ?? query.q,
-      filters,
-      sorts: [],
-      includeBody: query.includeBody ?? false,
-      includeArchived: query.includeArchived ?? false,
-      limit: query.limit ?? 50,
-      cursor: query.cursor ?? null,
-    },
-    actor,
-  );
+  return executeQueryForDatabase(db, companyId, database, baseInput, actor, activeColumns, speculative);
 }

@@ -1,0 +1,114 @@
+{
+  "schemaVersion": 1,
+  "slug": "lovable",
+  "name": "Lovable",
+  "description": "Create, iterate on, inspect, and deploy full-stack Lovable apps and personalized web pages through Lovable's official MCP server.",
+  "categories": [
+    "developer",
+    "content"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/lovable.svg"
+  },
+  "urlPatterns": [
+    "https://mcp.lovable.dev/*",
+    "https://lovable.dev/*",
+    "https://api.lovable.dev/*"
+  ],
+  "docsUrl": "https://docs.lovable.dev/integrations/lovable-mcp-server",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "lovable-default-v1",
+    "version": 1,
+    "text": "When using Lovable, inspect existing workspaces and projects before creating new apps or remixing templates. Confirm the target workspace and summarize planned changes before spending Lovable credits or triggering production deployments, and always return clickable preview or live project URLs."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-17",
+    "sourceUrl": "https://github.com/lovablelabs/mcp/blob/main/CONNECTORS.md",
+    "read": [
+      "get_database_status",
+      "get_diff",
+      "get_me",
+      "get_message",
+      "get_project",
+      "get_project_analytics",
+      "get_project_knowledge",
+      "get_workspace",
+      "get_workspace_knowledge",
+      "list_design_systems",
+      "list_edits",
+      "list_files",
+      "list_messages",
+      "list_projects",
+      "list_workspaces",
+      "read_file",
+      "render_project_widget"
+    ],
+    "write": [
+      "create_project",
+      "deploy_project",
+      "enable_database",
+      "get_file_upload_url",
+      "import-claude-design-from-url",
+      "remix_project",
+      "respond_to_approval",
+      "send_message",
+      "set_project_knowledge",
+      "set_project_visibility",
+      "set_workspace_knowledge",
+      "stage_changes"
+    ],
+    "destructive": [
+      "delete_workspace_skill",
+      "query_database"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Lovable",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr",
+        "customer"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Use browser sign-in for Lovable's official hosted MCP server to create, iterate on, inspect, and deploy Lovable projects.",
+      "defaults": {
+        "serverUrl": "https://mcp.lovable.dev",
+        "discoveryUrl": "https://mcp.lovable.dev/.well-known/oauth-protected-resource",
+        "authorizationEndpoint": "https://lovable.dev/oauth/authorize",
+        "tokenEndpoint": "https://lovable.dev/oauth/token",
+        "scopesHint": [
+          "offline",
+          "projects:read",
+          "projects:write",
+          "workspaces:read",
+          "workspaces:write",
+          "lovable:mcp"
+        ]
+      },
+      "guidanceMd": "Sign in to Lovable and authorize access to your workspaces and projects. Local instances register automatically via OAuth DCR, and public HTTPS instances use Client ID Metadata Documents (CIMD). On hosted workspaces that enforce a pre-registered OAuth client, enter your Lovable workspace OAuth client ID and secret under Advanced.",
+      "warnings": [
+        "Creating projects, sending build messages, and deploying can spend Lovable workspace credits and publish live URLs.",
+        "Project and workspace OAuth scopes or custom hosted OAuth clients may require a Lovable Business or Enterprise plan, and Enterprise admins may need to enable third-party MCP access in workspace security settings."
+      ],
+      "consoleLinks": {
+        "docs": "https://docs.lovable.dev/integrations/lovable-mcp-server",
+        "register": "https://docs.lovable.dev/features/oauth-clients"
+      },
+      "riskTier": "S4",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "List and inspect Lovable workspaces and projects, create or remix apps, iterate on code and Lovable Cloud databases, and trigger deployments."
+      }
+    }
+  ]
+}

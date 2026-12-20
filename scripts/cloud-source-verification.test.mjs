@@ -509,6 +509,44 @@ describe("image build source monitor", () => {
     assert.ok(f.messages.some(message => message.startsWith("::warning") && message.includes("120s")));
     assert.ok(f.messages.some(message => message.includes("Release runner wait: amd64")));
   });
+
+  test("transient image job snapshot skew during job materialization recovers on the next poll without cancelling", async () => {
+    const f = fixture();
+    let time = 0;
+    const waits = [];
+    const baseApi = f.api;
+    f.api = async path => {
+      if (path.includes(`/runs/${runId}/attempts/${attempt}/jobs?`) && time < 5_000) {
+        return { total_count: 8, jobs: Array.from({ length: 6 }, (_, i) => ({ id: i + 1, status: "completed", labels: [] })) };
+      }
+      return baseApi(path);
+    };
+    const result = await watchReleaseSource({
+      ...f,
+      now: () => time,
+      sleep: async ms => { waits.push(ms); time += ms; },
+    });
+    assert.equal(result.jobId, proof.id);
+    assert.deepEqual(f.cancellations, []);
+    assert.ok(waits.includes(10_000));
+  });
+
+  test("persistent incomplete image job listing still fails after bounded poll retries", async () => {
+    const f = fixture();
+    let time = 0;
+    const baseApi = f.api;
+    f.api = async path => {
+      if (path.includes(`/runs/${runId}/attempts/${attempt}/jobs?`)) {
+        return { total_count: 8, jobs: Array.from({ length: 6 }, (_, i) => ({ id: i + 1, status: "completed", labels: [] })) };
+      }
+      return baseApi(path);
+    };
+    await assert.rejects(
+      watchReleaseSource({ ...f, now: () => time, sleep: async ms => { time += ms; } }),
+      /Incomplete image job listing/,
+    );
+    assert.deepEqual(f.cancellations, []);
+  });
 });
 
 describe("release candidate admission", () => {

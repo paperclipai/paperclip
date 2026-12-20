@@ -289,13 +289,15 @@ describeEmbeddedPostgres("deferred wake promotion after a queued holder is withd
     expect(deferredRun).toBeNull();
     const [deferred] = await deferredWakesFor(assigneeAgentId);
     expect(deferred).toBeDefined();
-    expect(await issueExecutionRunId(issueId)).toBe(holderRunId);
+    // The pending answer serializes the wake without giving the recipient the owner's lock.
+    expect(await issueExecutionRunId(issueId)).toBeNull();
 
     await heartbeat.resumeQueuedRunsForAgent(companyId, otherAgentId);
 
     const holder = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, holderRunId)).then((r) => r[0]);
     expect(holder?.status).toBe("cancelled");
     expect(holder?.startedAt).toBeNull();
+    expect(holder?.errorCode).toBe("interaction_not_actionable");
 
     const promoted = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, deferred!.id)).then((r) => r[0]);
     expect(promoted?.status).not.toBe("deferred_issue_execution");

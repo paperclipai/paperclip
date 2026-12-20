@@ -2121,6 +2121,31 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
     expect(remoteHttpRequest).not.toHaveBeenCalled();
   });
 
+  it("checks a versioned local stdio approval before accepting it and before automatic dispatch", async () => {
+    const { id: companyId } = await createCompany(db);
+    const { id: agentId } = await createAgent(db, companyId);
+    const { run, issue } = await createIssueAndRun(db, companyId, agentId);
+    const { connection, catalogEntry } = await createLocalStdioMcpTool(db, companyId);
+    const connectionId = connection.id;
+    await allowAllToolsForAgent(db, companyId, agentId);
+    await db.insert(toolConnectionInstalls).values({ companyId, connectionId, targetType: "agent", targetId: agentId });
+    await db.insert(toolPolicies).values({ companyId, name: "Ask before lookup", policyType: "require_approval", selectors: { connectionId } });
+    const gateway = createTestToolGatewayService(db);
+    const binding = { companyId, agentId, runId: run.id, issueId: issue.id };
+    const { token: sessionToken } = await gateway.createSession(binding);
+    const [tool] = await gateway.resolveRunTools({ ...binding, sessionToken, catalogEntryIds: [catalogEntry.id] });
+    await expect(gateway.executeTool({ sessionToken, runTarget: { ...binding, ref: tool!.ref }, parameters: { message: "echo" } }))
+      .rejects.toMatchObject({ reasonCode: "approval_required" });
+    const [request] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, companyId));
+    const review = { companyId, actionRequestId: request!.id, actor: { userId: "reviewer" } };
+    await db.update(toolCatalogEntries).set({ inputSchema: { type: "object" } }).where(eq(toolCatalogEntries.id, catalogEntry.id));
+    await expect(gateway.approveActionRequest(review)).rejects.toMatchObject({ reasonCode: "tool_definition_changed" });
+    await db.update(toolActionRequests).set({ status: "approved", decidedAt: new Date() }).where(eq(toolActionRequests.id, request!.id));
+    await gateway.approveActionRequest({ ...review, recoveringApprovedReview: true });
+    const [stored] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, request!.invocationId));
+    expect(stored).toMatchObject({ status: "failed", errorCode: "tool_definition_changed", startedAt: null });
+  });
+
   it("lists and executes connected local stdio MCP catalog tools through the gateway", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);
@@ -3041,7 +3066,10 @@ rl.on("line", (line) => {
       expect(catalogRead).toBeGreaterThanOrEqual(0);
       expect(recorded.statements[catalogRead]).toContain("regexp_replace");
       expect(recorded.statementParams[catalogRead]).toEqual(expect.arrayContaining([
-        connectionPrefix, "read-item", collidingName.split(":")[1],
+        `${connectionPrefix.toLowerCase()}-0000-0000-0000-000000000000`,
+        `${connectionPrefix.toLowerCase()}-ffff-ffff-ffff-ffffffffffff`,
+        "read-item",
+        collidingName.split(":")[1],
       ]));
       for (const entry of [unicode, natural]) {
         await expect(call(list.find((tool) => tool.catalogEntryId === entry.id)!.name))

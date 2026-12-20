@@ -20,7 +20,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn, formatDateTime } from "@/lib/utils";
+import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import { formatRecordByteSize } from "./record-utils";
 
 export interface RecordMediaPreviewDialogProps {
@@ -148,7 +150,10 @@ export function RecordMediaPreviewDialog({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        className="flex max-h-(--agent-detail-dialog-max-h) flex-col gap-4 overflow-y-auto sm:max-w-4xl"
+        className={cn(
+          "flex max-h-(--agent-detail-dialog-max-h) flex-col gap-4 overflow-y-auto sm:max-w-4xl",
+          ANALYTICS_WORK_CONTENT_CLASS,
+        )}
         aria-describedby={undefined}
       >
         <DialogHeader className="shrink-0 gap-1.5 pr-8 text-left">
@@ -291,7 +296,7 @@ export function RecordMediaPreviewDialog({
                   >
                     {item.mediaKind === "image" ? (
                       <img
-                        src={item.contentPath}
+                        src={withArtifactThumbnailSize(item.contentPath, 128) ?? item.contentPath}
                         alt=""
                         loading="lazy"
                         decoding="async"
