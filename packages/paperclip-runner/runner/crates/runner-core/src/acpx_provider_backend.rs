@@ -330,7 +330,7 @@ impl AcpxProviderDescriptor {
     }
 
     fn supports_host_parking(&self) -> bool {
-        matches!(self.agent.as_str(), "codex" | "claude" | "antigravity")
+        matches!(self.agent.as_str(), "codex" | "claude" | "antigravity" | "grok")
             && self.names_qualified_release()
             && crate::acpx_candidate_admission::release_profile(&self.agent)
                 .is_some_and(|profile| !profile.qualification_pending)

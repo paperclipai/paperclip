@@ -117,9 +117,92 @@ function isolatedValidator(compiled: ValidateFunction): ValidateFunction {
   return validate;
 }
 
+function inspectLazyCompilability(node: unknown, seen = new Set<unknown>()): "lazy" | "eager" | "invalid" {
+  if (!node || typeof node !== "object") return "lazy";
+  if (seen.has(node)) return "eager";
+  seen.add(node);
+  if (Array.isArray(node)) {
+    let mode: "lazy" | "eager" = "lazy";
+    for (const item of node) {
+      const sub = inspectLazyCompilability(item, seen);
+      if (sub === "invalid") return "invalid";
+      if (sub === "eager") mode = "eager";
+    }
+    return mode;
+  }
+  const obj = node as Record<string, unknown>;
+  if ("$ref" in obj || "$dynamicRef" in obj || "$recursiveRef" in obj || "$async" in obj || "$id" in obj) {
+    return "eager";
+  }
+  if (typeof obj.pattern === "string") {
+    try {
+      new RegExp(obj.pattern, "u");
+    } catch {
+      return "invalid";
+    }
+  }
+  if (obj.patternProperties && typeof obj.patternProperties === "object" && !Array.isArray(obj.patternProperties)) {
+    for (const pattern of Object.keys(obj.patternProperties as Record<string, unknown>)) {
+      try {
+        new RegExp(pattern, "u");
+      } catch {
+        return "invalid";
+      }
+    }
+  }
+  let mode: "lazy" | "eager" = "lazy";
+  for (const value of Object.values(obj)) {
+    const sub = inspectLazyCompilability(value, seen);
+    if (sub === "invalid") return "invalid";
+    if (sub === "eager") mode = "eager";
+  }
+  return mode;
+}
+
+function lazyValidator(
+  dialect: ToolInputSchemaDialect,
+  cacheKey: string,
+  canonicalBytes: number,
+  frozenSchema: Record<string, unknown>,
+): ValidateFunction {
+  let compiled: ValidateFunction | null = null;
+  const ensureCompiled = (): ValidateFunction => {
+    if (compiled !== null) return compiled;
+    const cached = getCompiledCacheEntry(cacheKey);
+    if (cached && cached.ok) {
+      compiled = cached.validate;
+      return compiled;
+    }
+    const ajv = compiler(dialect);
+    const clone = structuredClone(frozenSchema) as Record<string, unknown>;
+    try {
+      compiled = ajv.compile(clone);
+    } finally {
+      forgetCompiledSchema(ajv, clone);
+    }
+    if (!("$async" in compiled && compiled.$async)) {
+      rememberCompiledSchema(cacheKey, { ok: true, bytes: canonicalBytes, validate: compiled, frozenSchema });
+    }
+    return compiled;
+  };
+  const validate = ((data: unknown, dataCxt?: Parameters<ValidateFunction>[1]) => {
+    const target = ensureCompiled();
+    try {
+      const valid = target(data, dataCxt);
+      validate.errors = target.errors ?? null;
+      return valid;
+    } finally {
+      target.errors = null;
+    }
+  }) as ValidateFunction;
+  validate.errors = null;
+  validate.schema = frozenSchema;
+  return validate;
+}
+
 export function admitToolInputSchema(
   schema: Readonly<Record<string, unknown>>,
-  options?: { omitSchema?: boolean },
+  options?: { omitSchema?: boolean; lazyCompile?: boolean },
 ): ToolInputSchemaAdmission {
   const serialized = JSON.stringify(schema);
   if (
@@ -154,6 +237,36 @@ export function admitToolInputSchema(
   const frozenSchema = hadId
     ? deepFreeze(structuredClone(canonicalSource) as Record<string, unknown>)
     : compiled;
+  if (options?.lazyCompile) {
+    const mode = inspectLazyCompilability(compiled);
+    if (mode === "invalid") {
+      rememberCompiledSchema(cacheKey, { ok: false, bytes: 0 });
+      return { ok: false, reason: "uncompilable" };
+    }
+    if (mode === "lazy") {
+      let validMeta = false;
+      try {
+        validMeta = Boolean(ajv.validateSchema(compiled));
+      } catch {
+        validMeta = false;
+      }
+      if (!validMeta) {
+        rememberCompiledSchema(cacheKey, { ok: false, bytes: 0 });
+        return { ok: false, reason: "uncompilable" };
+      }
+      deepFreeze(compiled);
+      const returnedSchema = options.omitSchema
+        ? frozenSchema
+        : structuredClone(canonicalSource) as Record<string, unknown>;
+      return {
+        ok: true,
+        dialect,
+        schema: returnedSchema,
+        validate: lazyValidator(dialect, cacheKey, canonicalBytes, frozenSchema),
+        cacheKey,
+      };
+    }
+  }
   let validate: ValidateFunction;
   try {
     validate = ajv.compile(compiled);

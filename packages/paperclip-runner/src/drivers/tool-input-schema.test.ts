@@ -202,4 +202,42 @@ describe("tool input schema admission", () => {
     expect(secondId.schema).toBe(firstId.schema);
     expect(Object.isFrozen(firstId.schema)).toBe(true);
   });
+
+  it("defers Ajv compilation until first call in lazyCompile mode while still rejecting invalid schemas upfront", () => {
+    const compile2020 = vi.spyOn(Ajv2020.prototype, "compile");
+    try {
+      const simple = {
+        type: "object",
+        title: "lazy-compile-simple-schema",
+        properties: {
+          id: { type: "string", pattern: "^[a-z0-9_-]+$" },
+          count: { type: "integer", minimum: 1 },
+        },
+        required: ["id"],
+        additionalProperties: false,
+      };
+      const admitted = admitToolInputSchema(simple, { omitSchema: true, lazyCompile: true });
+      if (!admitted.ok) throw new Error("expected lazy simple schema to be admitted");
+      expect(compile2020).not.toHaveBeenCalled();
+
+      // First validation compiles lazily and caches the validator.
+      expect(admitted.validate({ id: "task_1", count: 2 })).toBe(true);
+      expect(compile2020).toHaveBeenCalledTimes(1);
+      expect(admitted.validate({ id: "task_1", count: 0 })).toBe(false);
+      expect(admitted.validate.errors).toHaveLength(1);
+      expect(compile2020).toHaveBeenCalledTimes(1);
+
+      // Invalid schema type and invalid regex pattern are still rejected upfront.
+      expect(admitToolInputSchema({ type: "object", title: "lazy-bad-type", properties: { a: { type: "text" } } }, { omitSchema: true, lazyCompile: true }))
+        .toEqual({ ok: false, reason: "uncompilable" });
+      expect(admitToolInputSchema({ type: "object", title: "lazy-bad-pattern", properties: { a: { type: "string", pattern: "[unclosed" } } }, { omitSchema: true, lazyCompile: true }))
+        .toEqual({ ok: false, reason: "uncompilable" });
+
+      // $ref schemas fall back to eager compilation so unresolvable refs fail upfront.
+      expect(admitToolInputSchema({ type: "object", title: "lazy-bad-ref", properties: { a: { $ref: "#/$defs/missing" } } }, { omitSchema: true, lazyCompile: true }))
+        .toEqual({ ok: false, reason: "uncompilable" });
+    } finally {
+      compile2020.mockRestore();
+    }
+  });
 });
