@@ -370,7 +370,10 @@ export function agentInstructionRevisionService(db: Db) {
           ),
         });
         if (!resolved) return null;
-        const raw = await readDurableAgentFileBytes(durableRow.agent, resolved.entry, { maxBytes: MAX_INSTRUCTION_BYTES });
+        const raw = await readDurableAgentFileBytes(durableRow.agent, resolved.entry, {
+          maxBytes: MAX_INSTRUCTION_BYTES,
+          localRoot: resolveManagedInstructionsRoot(durableRow.agent),
+        });
         const bytes = instructionBytes(raw);
         return snapshot(currentRow(target, resolved.normalizedPath, bytes));
       }

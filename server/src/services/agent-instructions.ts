@@ -1058,7 +1058,7 @@ export function agentInstructionsService(db?: Db) {
         .sort((left, right) => left.relativePath.localeCompare(right.relativePath));
       if (fileEntries.length > 0) {
         const files = Object.fromEntries(await Promise.all(fileEntries.map(async ({ relativePath, entry }) => {
-          const bytes = await readDurableAgentFileBytes(current, entry);
+          const bytes = await readDurableAgentFileBytes(current, entry, { localRoot: state.rootPath! });
           return [relativePath, bytes.toString("utf8")] as const;
         })));
         return { files, entryFile: state.entryFile, warnings: state.warnings };

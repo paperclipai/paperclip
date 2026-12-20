@@ -496,4 +496,45 @@ describe("agent file restore locking", () => {
     expect(updatedExport.files["AGENTS.md"]).toBe("# Policy v2\n");
     expect(updatedExport.files["docs/TOOLS.md"]).toBe("## Tools v1\n");
   });
+
+  it("reuses verified local files and cache for large (>512 KiB) durable instructions without S3 downloads and falls back to S3 on local mismatch", async () => {
+    const store = agentFileStore(db);
+    const largeBody = `# Large Policy\n${"x".repeat(600 * 1024)}\n`;
+    const largeRef = `## Large Reference\n${"y".repeat(1_200 * 1024)}\n`;
+    await store.write({
+      companyId,
+      agentId,
+      path: entryFile,
+      bytes: Buffer.from(largeBody),
+      baseHash: fileHash(Buffer.from("# Policy\n")),
+    }, board());
+    await store.write({
+      companyId,
+      agentId,
+      path: "docs/LARGE.md",
+      bytes: Buffer.from(largeRef),
+      baseHash: null,
+    }, board());
+    const [agentRow] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    expect(agentRow).toBeDefined();
+
+    // Warm reads of both a 600 KiB entry and a 1.2 MiB supporting file avoid S3 downloads via verified local files / cache.
+    objects.downloads.length = 0;
+    const revisions = agentInstructionRevisionService(db);
+    const instructions = agentInstructionsService(db);
+    const [current, exported] = await Promise.all([
+      revisions.readCommittedForRuntime(target()),
+      instructions.exportFiles(agentRow!, { rejectSymlinks: true }),
+    ]);
+    expect(current?.content).toBe(largeBody);
+    expect(exported.files["AGENTS.md"]).toBe(largeBody);
+    expect(exported.files["docs/LARGE.md"]).toBe(largeRef);
+    expect(objects.downloads).toEqual([]);
+
+    // Tampering with the >1 MiB local file (uncached in memory) fails closed to verified S3 bytes.
+    await fs.writeFile(path.join(root, "docs/LARGE.md"), "corrupted local bytes\n", "utf8");
+    const recovered = await instructions.exportFiles(agentRow!, { rejectSymlinks: true });
+    expect(recovered.files["docs/LARGE.md"]).toBe(largeRef);
+    expect(objects.downloads).toHaveLength(1);
+  });
 });
