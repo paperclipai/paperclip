@@ -612,42 +612,66 @@ describePostgres("environment-runtime acquireRunLease overlap and sub-spans", ()
       });
       await envSvc.releaseLease(initial.id, "retained");
 
-      const replacement = await envSvc.acquireLease({
+      const replacementInput = {
         companyId: f.companyId,
         environmentId: f.environment.id,
         executionWorkspaceId: f.executionWorkspaceId,
         heartbeatRunId: f.run2Id,
-        leasePolicy: "reuse_by_environment",
+        leasePolicy: "reuse_by_environment" as const,
         provider: f.environment.config.provider as string,
         providerLeaseId,
         metadata: { agentId: f.agentId },
         replacesReusableLeaseId: initial.id,
         assertCompanyBinding: true,
+      };
+
+      // Start both competing replacements concurrently with a two-party barrier
+      // before entering db.transaction so both genuinely race on the same retained lease.
+      let entered = 0;
+      let releaseBarrier!: () => void;
+      const barrier = new Promise<void>((resolve) => {
+        releaseBarrier = resolve;
       });
+      const origTx = db.transaction.bind(db);
+      const txSpy = vi.spyOn(db, "transaction").mockImplementation(((...args: Parameters<typeof db.transaction>) => {
+        entered += 1;
+        if (entered === 2) releaseBarrier();
+        return barrier.then(() => origTx(...args));
+      }) as typeof db.transaction);
+
+      let outcomes: PromiseSettledResult<Awaited<ReturnType<typeof envSvc.acquireLease>>>[];
+      try {
+        outcomes = await Promise.allSettled([
+          envSvc.acquireLease(replacementInput),
+          envSvc.acquireLease(replacementInput),
+        ]);
+      } finally {
+        releaseBarrier();
+        txSpy.mockRestore();
+      }
+
+      const winners = outcomes.filter(
+        (result): result is PromiseFulfilledResult<Awaited<ReturnType<typeof envSvc.acquireLease>>> =>
+          result.status === "fulfilled",
+      );
+      const losers = outcomes.filter(
+        (result): result is PromiseRejectedResult => result.status === "rejected",
+      );
+      expect(winners).toHaveLength(1);
+      expect(losers).toHaveLength(1);
+      expect(String(losers[0]!.reason)).toContain(
+        "Reusable sandbox lease ownership changed during acquisition.",
+      );
+
+      const winner = winners[0]!.value;
       const retired = await envSvc.getLeaseById(initial.id);
       expect(retired?.status).toBe("expired");
       expect(retired?.metadata?.reusableLeaseSuccessor).toMatchObject({
-        successorLeaseId: replacement.id,
+        successorLeaseId: winner.id,
       });
-      expect(replacement.metadata?.reusableLeasePredecessor).toMatchObject({
+      expect(winner.metadata?.reusableLeasePredecessor).toMatchObject({
         previousLeaseId: initial.id,
       });
-
-      // A second replacement against the already-retired lease must fail closed with conflict.
-      await expect(
-        envSvc.acquireLease({
-          companyId: f.companyId,
-          environmentId: f.environment.id,
-          executionWorkspaceId: f.executionWorkspaceId,
-          heartbeatRunId: f.run2Id,
-          leasePolicy: "reuse_by_environment",
-          provider: f.environment.config.provider as string,
-          providerLeaseId,
-          metadata: { agentId: f.agentId },
-          replacesReusableLeaseId: initial.id,
-          assertCompanyBinding: true,
-        }),
-      ).rejects.toThrow("Reusable sandbox lease ownership changed during acquisition.");
     },
     EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   );
