@@ -20342,10 +20342,25 @@ async function createRunnerdBackendWithinSessionClaim(
     && input.restartRecovery?.kind === "reattach_remote_runner"
     && input.controllerPersistence?.runnerArtifact !== undefined;
   const targetMatchedCodexArtifact = remoteTarget !== null && input.execution.provider.kind === "codex";
-  const settledRemoteCodexBinaryPromise = targetMatchedCodexArtifact && !adoptingPersistedRemoteRunner && remoteCommandRunner && !pluginTask
+  const canPrefetchRemoteCodexBinary = targetMatchedCodexArtifact
+    && !adoptingPersistedRemoteRunner
+    && Boolean(remoteCommandRunner)
+    && !pluginTask
+    && !input.executionContext?.signal.aborted
+    && !nativeRunsDetachingForRestart.has(input.execution.binding.runId)
+    && getStartupRecoveryState().phase !== "draining"
+    && (() => {
+      try {
+        resolveLocalRuntimeApiUrl();
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+  const settledRemoteCodexBinaryPromise = canPrefetchRemoteCodexBinary
     ? toSettled(timeController("runner_binary", () =>
         resolveRemotePaperclipRunnerBinary({
-          runner: remoteCommandRunner,
+          runner: remoteCommandRunner!,
           remoteCwd: remoteTarget.remoteCwd,
           configuredPath: input.runnerRemoteBinaryPath,
         })))
