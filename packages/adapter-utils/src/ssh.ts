@@ -535,13 +535,17 @@ function buildSkippedPathScanScript(dir: string): string {
   return [
     `cd -- ${shellQuote(dir)} || exit 1`,
     SSH_HARDENED_GIT_ENV_LINE,
+    "set -- -path ./.paperclip-runtime -o -path ./.git",
     // The dir is a checkout, or a folder inside one: Git decides for all of it.
+    // Its project repositories are then synced, and scanned, on their own.
+    // In a plain folder they are synced with it, so the find covers them.
     `if [ -n "$(${SSH_HARDENED_GIT} rev-parse --show-toplevel 2>/dev/null)" ]; then`,
     `  printf '\\001paperclip-inside\\000\\001paperclip-repo\\000.\\000'; ${listIgnored}`,
+    `  set -- "$@" -o -path ./${PROJECT_REPOSITORIES_DIR}`,
     "fi",
     // Nested checkouts and heavy-named dirs at any depth, never descending
     // into either.
-    `find . \\( -path ./.paperclip-runtime -o -path ./${PROJECT_REPOSITORIES_DIR} -o -path ./.git \\) -prune -o ` +
+    `find . \\( "$@" \\) -prune -o ` +
       `\\( -name .git -o -type d \\( ${names} \\) \\) -print0 -prune | xargs -0 -r sh -c ${shellQuote(classify)} sh`,
   ].join("\n");
 }
@@ -585,8 +589,10 @@ export function parseSkippedPathScan(output: string): string[] {
   for (const relative of [...ignored, ...outsideCheckouts]) {
     // Glob characters would turn the entry into a tar pattern; keep such paths.
     if (relative === "." || relative.startsWith("..") || /[*?[\\\n]/.test(relative)) continue;
-    // Paperclip's own dirs: the runtime, and project repositories (synced on their own).
-    if ([".paperclip-runtime", PROJECT_REPOSITORIES_DIR].some((own) => isRelativePathOrDescendant(relative, own))) continue;
+    // Paperclip's own dirs: the runtime, and, in a checkout, project
+    // repositories (synced on their own there).
+    const own = inside ? [".paperclip-runtime", PROJECT_REPOSITORIES_DIR] : [".paperclip-runtime"];
+    if (own.some((dir) => isRelativePathOrDescendant(relative, dir))) continue;
     found.add(relative);
   }
   const result: string[] = [];

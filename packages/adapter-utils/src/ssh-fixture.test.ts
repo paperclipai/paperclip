@@ -1117,6 +1117,51 @@ describe("ssh env-lab fixture", () => {
     await expect(stat(path.join(localRepo, "target", "new.bin"))).rejects.toThrow();
   }, SSH_FIXTURE_TEST_TIMEOUT_MS);
 
+  it("keeps build output of project repositories out of SSH sync for a plain workspace", async () => {
+    const rootDir = await createFixtureRootDir();
+    const statePath = path.join(rootDir, "state.json");
+    // A plain issue folder: no checkout at the root, so the project
+    // repositories travel with it and the root scan has to cover them.
+    const localRoot = path.join(rootDir, "issue-dir");
+    const repository = path.join(localRoot, ".paperclip-repositories", "backend-0123456789ab");
+    await mkdir(path.join(repository, "target"), { recursive: true });
+    await git(repository, ["init"]);
+    await git(repository, ["config", "user.name", "Paperclip Test"]);
+    await git(repository, ["config", "user.email", "test@paperclip.dev"]);
+    await writeFile(path.join(repository, ".gitignore"), "target/\n", "utf8");
+    await writeFile(path.join(repository, "lib.rs"), "base\n", "utf8");
+    await git(repository, ["add", "."]);
+    await git(repository, ["commit", "-m", "initial"]);
+    await writeFile(path.join(repository, "target", "old.bin"), "local build\n", "utf8");
+
+    const started = await startSshEnvLabFixtureOrSkip(statePath, "SSH plain workspace project repository build output test");
+    if (!started) return;
+    const config = await buildSshEnvLabFixtureConfig(started);
+    const spec = { ...config, remoteCwd: started.workspaceDir } as const;
+
+    const prepared = await prepareRemoteManagedRuntime({
+      spec,
+      runId: "run-plain-repository-build-output",
+      adapterKey: "test-adapter",
+      workspaceLocalDir: localRoot,
+    });
+    const remoteRepository = path.posix.join(prepared.workspaceRemoteDir, ".paperclip-repositories", "backend-0123456789ab");
+    const listing = await runSshCommand(config, `cd ${JSON.stringify(remoteRepository)} && find . -path ./.git -prune -o -type f -print | sort`);
+    expect(listing.stdout).toContain("./lib.rs");
+    expect(listing.stdout).not.toContain("target");
+
+    await runSshCommand(
+      config,
+      `cd ${JSON.stringify(remoteRepository)} && mkdir -p target && printf "remote\\n" > target/new.bin && printf "edited\\n" > lib.rs`,
+      { timeoutMs: 30_000, maxBuffer: 256 * 1024 },
+    );
+    await prepared.restoreWorkspace();
+
+    await expect(readFile(path.join(repository, "lib.rs"), "utf8")).resolves.toBe("edited\n");
+    await expect(readFile(path.join(repository, "target", "old.bin"), "utf8")).resolves.toBe("local build\n");
+    await expect(stat(path.join(repository, "target", "new.bin"))).rejects.toThrow();
+  }, SSH_FIXTURE_TEST_TIMEOUT_MS);
+
   it("does not run a core.fsmonitor program planted in a nested .git while scanning for build output", async () => {
     const rootDir = await createFixtureRootDir();
     const statePath = path.join(rootDir, "state.json");
