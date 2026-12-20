@@ -85,6 +85,10 @@ describe("routine and plugin parity commands", () => {
     await run(["plugin", "jobs", "plug"]);
     await run(["plugin", "job:runs", "plug", "job1"]);
     await run(["plugin", "job:trigger", "plug", "job1"]);
+    await run(["plugin", "job:schedule", "plug", "job1", "*/15 * * * *"]);
+    await run(["plugin", "job:pause", "plug", "job1"]);
+    await run(["plugin", "job:resume", "plug", "job1"]);
+    await run(["plugin", "job:reset", "plug", "job1"]);
     await run(["plugin", "webhook", "plug", "endpoint", "--payload-json", "{}"]);
     await run(["plugin", "dashboard", "plug"]);
     await run(["plugin", "bridge:data", "plug", "--payload-json", "{}"]);
@@ -110,6 +114,10 @@ describe("routine and plugin parity commands", () => {
       ["GET", "http://localhost:3100/api/plugins/plug/jobs"],
       ["GET", "http://localhost:3100/api/plugins/plug/jobs/job1/runs"],
       ["POST", "http://localhost:3100/api/plugins/plug/jobs/job1/trigger"],
+      ["PATCH", "http://localhost:3100/api/plugins/plug/jobs/job1"],
+      ["PATCH", "http://localhost:3100/api/plugins/plug/jobs/job1"],
+      ["PATCH", "http://localhost:3100/api/plugins/plug/jobs/job1"],
+      ["PATCH", "http://localhost:3100/api/plugins/plug/jobs/job1"],
       ["POST", "http://localhost:3100/api/plugins/plug/webhooks/endpoint"],
       ["GET", "http://localhost:3100/api/plugins/plug/dashboard"],
       ["POST", "http://localhost:3100/api/plugins/plug/bridge/data"],

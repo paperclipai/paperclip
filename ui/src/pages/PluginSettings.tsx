@@ -12,6 +12,7 @@ import { pluginsApi, type PluginLocalFolderStatus } from "@/api/plugins";
 import { queryKeys } from "@/lib/queryKeys";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { PluginJobSchedules } from "@/components/PluginJobSchedules";
 import { ChoosePathButton } from "@/components/PathInstructionsModal";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
@@ -305,6 +306,7 @@ export function PluginSettings() {
         <TabsContent value="status" className="space-y-6">
           <div className="grid gap-6 xl:grid-cols-(--gtc-39)">
             <div className="space-y-6">
+              <PluginJobSchedules pluginId={pluginId!} />
               <Card>
                 <CardHeader>
                   <CardTitle className="text-base flex items-center gap-1.5">

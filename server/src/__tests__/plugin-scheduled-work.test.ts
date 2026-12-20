@@ -762,4 +762,43 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       await db.delete(controllerInstances).where(eq(controllerInstances.bootId, deadBootId));
     }
   });
+
+  it("keeps operator overrides across manifest syncs, applies them immediately, and drops them when the job is removed", async () => {
+    const store = pluginJobStore(db);
+    const declaration = (schedule: string) => [{ jobKey: "sync", displayName: "Sync", schedule }];
+    await store.syncJobDeclarations(pluginId, declaration("0 * * * *"));
+    const row = (await store.getJobByKey(pluginId, "sync"))!;
+
+    const overridden = await store.applyOverride(row.id, { scheduleOverride: "*/15 * * * *" }, "0 * * * *");
+    expect(overridden).toMatchObject({ schedule: "*/15 * * * *", scheduleOverride: "*/15 * * * *", status: "active" });
+    expect(overridden!.nextRunAt!.toISOString()).toBe("2026-10-27T12:15:00.000Z");
+
+    await store.syncJobDeclarations(pluginId, declaration("30 * * * *"));
+    expect(await store.getJobByKey(pluginId, "sync")).toMatchObject({ schedule: "*/15 * * * *", scheduleOverride: "*/15 * * * *" });
+
+    const paused = await store.applyOverride(row.id, { paused: true }, "30 * * * *");
+    expect(paused).toMatchObject({ status: "paused", nextRunAt: null });
+    await store.syncJobDeclarations(pluginId, declaration("30 * * * *"));
+    expect(await store.getJobByKey(pluginId, "sync")).toMatchObject({ status: "paused", pausedByOperator: true });
+
+    const reset = await store.applyOverride(row.id, { scheduleOverride: null, paused: false }, "30 * * * *");
+    expect(reset).toMatchObject({ schedule: "30 * * * *", scheduleOverride: null, pausedByOperator: false, status: "active" });
+    expect(reset!.nextRunAt!.toISOString()).toBe("2026-10-27T12:30:00.000Z");
+
+    await store.applyOverride(row.id, { scheduleOverride: "*/20 * * * *", paused: true }, "30 * * * *");
+    await store.syncJobDeclarations(pluginId, []);
+    expect(await store.getJobByKey(pluginId, "sync")).toMatchObject({ status: "paused", scheduleOverride: null, pausedByOperator: false });
+    await store.syncJobDeclarations(pluginId, declaration("45 * * * *"));
+    expect(await store.getJobByKey(pluginId, "sync")).toMatchObject({ status: "active", schedule: "45 * * * *" });
+  });
+
+  it("does not dispatch an operator-paused job that is overdue", async () => {
+    await start();
+    const store = pluginJobStore(db);
+    const row = await due("paused-overdue");
+    await store.applyOverride(row.id, { paused: true }, "0 * * * *");
+    await scheduler!.tick();
+    await settled();
+    expect(rpc).not.toHaveBeenCalled();
+  });
 });
