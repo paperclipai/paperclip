@@ -111,6 +111,14 @@ export function isTaskOwnedLocalWorkspace(workspace: typeof executionWorkspaces.
     (workspace.metadata?.remoteWorkspace ?? null) === null;
 }
 
+async function suppressFreshIsolatedForBoundSharedProject(db: Db, companyId: string, issueId: string) {
+  if ((await instanceSettingsService(db).getExperimental()).enableIsolatedWorkspaces) return false;
+  const [bound] = await db.select({ workspace: executionWorkspaces }).from(issues).innerJoin(executionWorkspaces, and(
+    eq(executionWorkspaces.companyId, issues.companyId), eq(executionWorkspaces.id, issues.executionWorkspaceId),
+  )).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).limit(1);
+  return Boolean(bound?.workspace && isLocalSharedProjectWorkspace(bound.workspace));
+}
+
 export function isReusableLocalWorkspaceForRetry(workspace: typeof executionWorkspaces.$inferSelect, issueId: string,
   isolatedWorkspacesEnabled: boolean) {
   if (workspace.mode === "shared_workspace") {
@@ -386,7 +394,10 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
   // its directory. Read only when the run's context names that record.
   const freshContinuation = run.contextSnapshot?.freshContinuationIsolation
     ? await readFreshContinuationReadiness(db, run, issueId) : null;
-  if (freshContinuation) return freshContinuation;
+  if (freshContinuation) {
+    if (await suppressFreshIsolatedForBoundSharedProject(db, run.companyId, issueId)) return null;
+    return freshContinuation;
+  }
   const [action] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
     sql`${issueRecoveryActions.evidence}#>>'{explicitUserContinuation,runId}' = ${run.id}`,
@@ -503,6 +514,7 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
         return readiness;
       }
     }
+    if (await suppressFreshIsolatedForBoundSharedProject(db, run.companyId, issueId)) return null;
     const leases = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
       eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, source.id),
     ));

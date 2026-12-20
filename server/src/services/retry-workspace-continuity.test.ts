@@ -172,6 +172,23 @@ describe.skipIf(!support.supported)("Retry workspace continuity after exhausted 
       changedFilesKnown: true, changedFileCount: 2, changedFiles: expect.arrayContaining(["NOTES.md", "README.md"]) });
   }, 30_000);
 
+  it("does not commit to fresh isolated Retry on an unsafe shared project workspace when isolation is off", async () => {
+    const f = await seed("exhausted_generation");
+    await db.update(executionWorkspaces).set({ mode: "shared_workspace", strategyType: "project_primary",
+      providerType: "local_fs", providerRef: f.worktree }).where(eq(executionWorkspaces.id, f.workspace.id));
+    await db.insert(environmentLeases).values({ companyId: f.companyId, issueId: f.issueId,
+      provider: "local", status: "active", leasePolicy: "ephemeral", executionWorkspaceId: f.workspace.id });
+    const receipt = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorId: "board",
+      observedRunId: f.source.id, idempotencyKey: randomUUID() });
+    const successorRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: successorRunId, companyId: f.companyId, agentId: f.agentId,
+      nativeIssueId: f.issueId, runtimeMode: "native", status: "queued",
+      contextSnapshot: { issueId: f.issueId, taskRetryRequestId: receipt.requestId } });
+    expect(await readFreshWorkspaceReadiness(db, { id: successorRunId, companyId: f.companyId, agentId: f.agentId,
+      issueId: f.issueId, nativeIssueId: f.issueId, contextSnapshot: { issueId: f.issueId, taskRetryRequestId: receipt.requestId },
+      runtimeMode: "native" })).toBeNull();
+  }, 30_000);
+
   it("reuses a local shared project workspace on Retry when isolated workspaces are off", async () => {
     const f = await seed("exhausted_generation");
     const sharedPrimary = join(root, `${f.issueId}-shared`);
