@@ -9,7 +9,7 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { and, eq, getTableColumns, inArray, sql } from "drizzle-orm";
-import { companySkillRepositorySnapshots as snapshots, companySkillVersions, companySkillSources, withDedicatedDbConnection, type Db, type SkillPackageFileMapping, type SkillPackageStorageReceipt, type SkillPackageRestoreRecipe, type SkillPackageUpload } from "@paperclipai/db";
+import { companySkills, companySkillRepositorySnapshots as snapshots, companySkillVersions, companySkillSources, withDedicatedDbConnection, type Db, type SkillPackageFileMapping, type SkillPackageStorageReceipt, type SkillPackageRestoreRecipe, type SkillPackageUpload } from "@paperclipai/db";
 import type { CompanySkillVersionFileInventoryEntry } from "@paperclipai/shared";
 import { getStorageService, type StorageService } from "../storage/index.js";
 import { isStorageUnavailableError, recordedStorageFailureDiagnostics } from "../storage/storage-unavailable.js";
@@ -40,17 +40,35 @@ export type StoredSkillVersion = typeof companySkillVersions.$inferSelect;
 export function skillVersionFileMap(files: Array<Pick<CompanySkillVersionFileInventoryEntry, "path" | "kind" | "encoding">>): SkillPackageFileMapping[] {
   return files.map(file => ({ path: file.path, sourcePath: file.path, kind: file.kind, encoding: file.encoding ?? "utf8" as const }));
 }
-export function skillVersionUsesWholePackage(version: Pick<StoredSkillVersion, "packageFileMap">, manifest: SkillPackageManifest) {
-  if (!version.packageFileMap) return true;
-  const paths = new Set(version.packageFileMap.map(file => file.path));
-  return paths.size === manifest.files.length && version.packageFileMap.length === manifest.files.length
-    && version.packageFileMap.every(file => file.path === file.sourcePath)
-    && manifest.files.every(file => paths.has(file.path));
-}
-type ReadScope = { db: Db; descriptors: Map<string, Promise<Descriptor>>; durable: Map<string, Promise<boolean>>; versions: Map<string, StoredSkillVersion> };
+type Archive = { file: Promise<string>; readers: number };
+type ReadScope = {
+  db: Db;
+  descriptors: Map<string, Promise<Descriptor>>;
+  durable: Map<string, Promise<boolean>>;
+  versions: Map<string, StoredSkillVersion>;
+  archives?: Map<string, Archive>;
+  smallArchives: Map<string, Promise<Buffer>>;
+  catalog?: Promise<Map<string, string>>;
+};
 const readScope = new AsyncLocalStorage<ReadScope>();
-export function withSkillPackageReadScope<T>(db: Db, action: () => Promise<T>): Promise<T> {
-  return readScope.getStore()?.db === db ? action() : readScope.run({ db, descriptors: new Map(), durable: new Map(), versions: new Map() }, action);
+async function releaseArchive(archive: Archive) {
+  if (--archive.readers > 0) return;
+  const file = await archive.file.catch(() => null);
+  if (file) await fs.rm(path.dirname(file), { recursive: true, force: true });
+}
+export async function withSkillPackageReadScope<T>(db: Db, action: () => Promise<T>): Promise<T> {
+  if (readScope.getStore()?.db === db) return action();
+  // Staggered entrypoints share one download. Consumers of a temporary
+  // file keep their own lease in case a sibling fails first.
+  const archives = new Map<string, Archive>();
+  const context: ReadScope = { db, descriptors: new Map(), durable: new Map(), versions: new Map(), archives, smallArchives: new Map() };
+  try {
+    return await readScope.run(context, action);
+  } finally {
+    delete context.archives;
+    context.smallArchives.clear();
+    await Promise.all([...archives.values()].map(releaseArchive));
+  }
 }
 const flights = new WeakMap<Db, Map<string, Promise<unknown>>>();
 const flightStartedAt = new WeakMap<Promise<unknown>, number>();
@@ -267,9 +285,6 @@ export async function withPackageIo<T>(action: (signal: AbortSignal) => Promise<
   }
 }
 export const SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES = 256 * 1024;
-export const SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
-export const SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_ARCHIVE_BYTES = 4 * 1024 * 1024;
-export const SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
 const LEGACY_RESTORE_WRITE_CONCURRENCY = 24;
 export const SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 export const SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRIES = 1024;
@@ -536,13 +551,48 @@ export function skillPackageStore(
     signal.throwIfAborted();
     if (bytes.length > MAX_SKILL_MANIFEST_BYTES) throw new Error("Skill manifest exceeds its byte bound");
     const manifest = verifiedManifest(row, bytes);
-    await ensureSkillCacheDirectory(paths.parent, true);
     const temp = `${paths.manifest}.${randomUUID()}`;
     try { await fs.writeFile(temp, bytes, { flag: "wx", mode: 0o600, signal }); signal.throwIfAborted(); await fs.rename(temp, paths.manifest); }
     finally { await fs.rm(temp, { force: true }); }
     rememberManifest(key, manifest, bytes.length);
     return manifest;
   }
+  // Catalog contents are mutable. Only accept a complete reproduction of a
+  // single-file receipt, never an override of the admitted package.
+  async function installationFile(version: StoredSkillVersion) {
+    const context = readScope.getStore();
+    if (context?.db !== db) return;
+    const candidate = async (item: StoredSkillVersion) => {
+      const map = item.packageFileMap;
+      if (item.companyId !== version.companyId || item.repositorySnapshotId || !item.packageSnapshotId
+        || (map && (map.length !== 1 || map[0]!.path !== "SKILL.md" || map[0]!.sourcePath !== "SKILL.md"))) return;
+      const row = await context.descriptors.get(`${item.companyId}:${item.packageSnapshotId}`);
+      if (row?.storage?.fileCount !== 1 || row.storage.totalBytes > SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES) return;
+      const key = `${skillPackagePaths(row.companyId, row.id).manifest}:${row.storage.manifestSha256}`;
+      if (!manifests.has(key)) return { key, row, receipt: row.storage };
+    };
+    const match = await candidate(version);
+    if (!match) return;
+    context.catalog ??= (async () => {
+      const versions = [...context.versions.values()];
+      const eligible = await Promise.all(versions.map(candidate));
+      const ids = versions.filter((_, i) => eligible[i]).map(item => item.id);
+      if (!ids.length) return new Map<string, string>();
+      const rows = await db.select({ id: companySkills.currentVersionId, markdown: companySkills.markdown }).from(companySkills)
+        .where(and(eq(companySkills.companyId, version.companyId), inArray(companySkills.currentVersionId, ids),
+          sql`octet_length(${companySkills.markdown}) <= ${SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES}`)).limit(32);
+      return new Map(rows.map(row => [row.id!, row.markdown]));
+    })();
+    const markdown = (await context.catalog).get(version.id);
+    if (markdown === undefined || Buffer.byteLength(markdown) !== match.receipt.totalBytes) return;
+    const manifest = skillPackageManifest([{ path: "SKILL.md", kind: "skill", content: markdown }]);
+    const bytes = skillPackageManifestBytes(manifest);
+    if (manifest.contentHash !== match.row.contentHash || bytes.length !== match.receipt.manifestBytes
+      || packageSha256(bytes) !== match.receipt.manifestSha256) return;
+    rememberManifest(match.key, manifest, bytes.length);
+    return { ...manifest.files[0]!, generated: Buffer.from(markdown) };
+  }
+
   async function manifestFor(row: Descriptor, cancellation?: AbortSignal): Promise<SkillPackageManifest> {
     cancellation?.throwIfAborted();
     const paths = skillPackagePaths(row.companyId, row.id);
@@ -607,12 +657,7 @@ export function skillPackageStore(
     if (!row.storage && !row.restorable) legacy = await legacyFiles(row, database);
     try {
       if (row.storage) {
-        if (row.storage.provider !== storage().provider) throw new Error("Skill package storage provider changed");
-        const object = await storage().getObject(row.companyId, row.storage.archiveKey, { signal });
-        const digest = boundedHashStream(row.storage.archiveBytes);
-        await pipeline(object.stream, digest.stream, createWriteStream(archivePath, { flags: "wx", mode: 0o600 }), { signal });
-        const actual = digest.result();
-        if (actual.bytes !== row.storage.archiveBytes || actual.sha256 !== row.storage.archiveSha256) throw new Error("Skill package archive checksum mismatch");
+        await downloadArchive(row, archivePath, signal);
         await extractSkillPackageArchive(archivePath, staging, manifest, signal);
       }
     } catch (error) {
@@ -688,39 +733,72 @@ export function skillPackageStore(
     }
     if (!await verifySkillPackageDirectory(staging, manifest.files)) throw new Error("Restored skill package does not match its manifest");
   }
-  // A small, complete package can go from storage straight to the runtime
-  // publisher. Read both objects concurrently, retaining only the
-  // manifest after publication. Never use this path for partial projections.
-  async function publication(version: StoredSkillVersion, row: Descriptor) {
-    const receipt = row.storage;
-    const paths = skillPackagePaths(row.companyId, row.id);
-    const key = `${paths.manifest}:${receipt?.manifestSha256 ?? row.contentHash}`;
-    // Repository installs consume the complete tree beneath .paperclip-repository.
-    const map = version.repositorySnapshotId ? null : version.packageFileMap;
-    if (!receipt || receipt.totalBytes > SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_TOTAL_BYTES
-      || receipt.archiveBytes > SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_ARCHIVE_BYTES
-      || receipt.manifestBytes > SKILL_PACKAGE_DIRECT_PUBLICATION_MAX_MANIFEST_BYTES
-      || (map && (map.length !== receipt.fileCount || map.some(file => file.path !== file.sourcePath)))
-      || manifests.has(key)) return null;
-    // Keep installed packages usable offline. The normal reader checks the
-    // local manifest and supports recovery if the durable copy is unavailable.
-    if (await fs.lstat(paths.manifest).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-      return null;
-    })) return null;
-    if (receipt.provider !== storage().provider) return null;
-    return sharedFlight(db, `publication:${key}`, undefined, async signal => {
-      const read = (object: string, length: number, hash: string) =>
-        withPackageIo(io => readBoundedObject(storage(), row.companyId, object, length, hash, io), signal, storageIo, PACKAGE_IO_DEADLINE_MS);
-      const [index, body] = await Promise.allSettled([
-        read(receipt.manifestKey, receipt.manifestBytes, receipt.manifestSha256),
-        read(receipt.archiveKey, receipt.archiveBytes, receipt.archiveSha256),
-      ]);
-      if (index.status === "rejected" || body.status === "rejected") return null;
-      const manifest = await publishManifest(row, paths, key, index.value, signal);
-      return { manifest, archive: body.value };
-    });
+  async function downloadArchive(row: Descriptor, archivePath: string, signal: AbortSignal) {
+    if (!row.storage) throw notFound("Skill package archive is unavailable");
+    if (row.storage.provider !== storage().provider) throw new Error("Skill package storage provider changed");
+    const { archiveKey, archiveBytes, archiveSha256 } = row.storage;
+    if (!Number.isSafeInteger(archiveBytes) || archiveBytes <= 0 || archiveBytes > MAX_SKILL_PACKAGE_BYTES + MAX_SKILL_MANIFEST_BYTES) {
+      throw new Error("Invalid skill package archive size");
+    }
+    const object = await storage().getObject(row.companyId, archiveKey, { signal });
+    const digest = boundedHashStream(archiveBytes);
+    await pipeline(object.stream, digest.stream, createWriteStream(archivePath, { flags: "wx", mode: 0o600 }), { signal });
+    const actual = digest.result();
+    if (actual.bytes !== archiveBytes || actual.sha256 !== archiveSha256) throw new Error("Skill package archive checksum mismatch");
   }
+
+  async function withArchive<T>(companyId: string, id: string, consume: (archivePath: string, signal: AbortSignal) => Promise<T>): Promise<T>;
+  async function withArchive<T>(companyId: string, id: string, consume: (archive: string | Buffer, signal: AbortSignal) => Promise<T>, allowBuffer: true): Promise<T>;
+  async function withArchive<T>(companyId: string, id: string, ...args:
+    [(archivePath: string, signal: AbortSignal) => Promise<T>] | [(archive: string | Buffer, signal: AbortSignal) => Promise<T>, true]
+  ): Promise<T> {
+    const row = await descriptor(companyId, id);
+    if (!row.storage) throw notFound("Skill package archive is unavailable");
+    const paths = skillPackagePaths(companyId, id);
+    const key = `${paths.directory}:${row.storage.archiveSha256}`;
+    const context = readScope.getStore();
+    const archives = context?.db === db ? context.archives : undefined;
+    // Keep small installs off disk. At most eight 256 KiB compressed objects
+    // per preparation can use this path, regardless of the number of skills.
+    if (args.length === 2 && row.storage.archiveBytes <= SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES) {
+      const small = archives ? context!.smallArchives : undefined;
+      const existing = small?.get(key);
+      if (existing || !small || small.size < SKILL_PACKAGE_STORAGE_IO_CONCURRENCY) {
+        const { provider, archiveKey, archiveBytes, archiveSha256 } = row.storage;
+        if (provider !== storage().provider) throw new Error("Skill package storage provider changed");
+        const bytes = existing ?? withPackageIo(signal => readBoundedObject(storage(), companyId, archiveKey,
+          archiveBytes, archiveSha256, signal), undefined, storageIo, PACKAGE_IO_DEADLINE_MS);
+        small?.set(key, bytes);
+        const file = await bytes;
+        return withPackageIo(signal => args[0](file, signal), undefined, storageIo, PACKAGE_IO_DEADLINE_MS);
+      }
+    }
+    let active = archives?.get(key);
+    if (!active) {
+      const file = withPackageIo(async signal => {
+        await ensureSkillCacheDirectory(paths.parent, true);
+        const temp = await fs.mkdtemp(path.join(paths.parent, ".package-"));
+        const archive = path.join(temp, "archive.tar.gz");
+        try {
+          await downloadArchive(row, archive, signal);
+          return archive;
+        } catch (error) {
+          await fs.rm(temp, { recursive: true, force: true });
+          throw error;
+        }
+      }, undefined, storageIo, PACKAGE_IO_DEADLINE_MS);
+      active = { file, readers: archives ? 1 : 0 };
+      archives?.set(key, active);
+    }
+    active.readers++;
+    try {
+      const file = await active.file;
+      return await withPackageIo(signal => args[0](file, signal), undefined, storageIo, PACKAGE_IO_DEADLINE_MS);
+    } finally {
+      await releaseArchive(active);
+    }
+  }
+
   function scheduleCacheTrim(companyId: string, directory: string) {
     let pending = pendingCacheTrims.get(cacheOwner);
     if (!pending) {
@@ -1512,7 +1590,7 @@ export function skillPackageStore(
     if (row?.packageSnapshotId) return versionInventory(row);
     return row?.files ?? [];
   }
-  return { descriptor, remember, publication, prepare, preparePackage, bindRestore, files, version, prefetch, versionFiles, versionInventory, readVersionFile, withPackage, withIsolatedPackage, verifyDurable,
+  return { descriptor, remember, withArchive, installationFile, prepare, preparePackage, bindRestore, files, version, prefetch, versionFiles, versionInventory, readVersionFile, withPackage, withIsolatedPackage, verifyDurable,
     recoveryRecipe: async (companyId: string, id: string) => restoreRecipe(await descriptor(companyId, id)),
     manifest: async (companyId: string, id: string, cancellation?: AbortSignal) => manifestFor(await descriptor(companyId, id), cancellation) };
 }

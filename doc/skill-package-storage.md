@@ -76,20 +76,34 @@ including the wrapper and policy. Two skills from one archive therefore have
 distinct runtime identities. A repository checkpoint reuses the source
 version's file mappings. Editable forks own a standalone portable copy.
 
-The catalog Markdown can supply an entire one-file package when its path,
-mode and bytes reproduce the saved content hash. On a cold read of a small
-whole package or shared repository, Core can fetch the archive and manifest
-concurrently, check both receipts and extract straight into private runtime
-staging. Larger archives and remapped subsets still use the package reader.
-The publisher verifies the final tree in both cases. Linked local folders
-still require a change check before selecting the latest version.
+The native publisher computes this identity from the selected version and its
+verified package manifest before opening the archive. If a small, single-file
+manifest is absent from memory, installation can batch one query for selected
+current versions' catalog Markdown. Core uses it only if it reproduces the
+complete saved content hash and manifest receipt. Otherwise the archive and
+manifest remain authoritative. The catalog shortcut is independent of origin.
 
-A warm native read checks the published bundle and manifest identities. It
-does not create a version directory or update a version access record. A change
-to the files triggers full verification. A missing or damaged bundle can be
-rebuilt from the exact version. Connector and MCP skills use the same publisher
-with their current generated content. A retained remote session can skip a
-transfer when its files match the full digest for that launch.
+On a miss, Core checks the compressed size and SHA-256 before extraction.
+Entrypoints in one preparation can borrow the same archive. Up to eight small
+archives (256 KiB each) can stay in memory for that preparation. Larger
+archives stream into private temporary files removed after the scope and all
+active readers finish. Each installer
+extracts only its projected files directly into private staging under the
+digest lock, checks their hashes and modes, adds the saved wrapper and any
+policy alias, then renames the sealed tree into place and commits the manifest
+last. Inline versions, repository versions without saved wrappers and archive
+recovery use their existing verified readers.
+
+The instance runtime asset directory must be private to Core. A completed
+read-only directory and matching manifest identify an installed skill even
+after restart. Warm native preparation checks the root and manifest without
+walking, copying or hashing the tree. It does not detect changes inside a
+nested directory until the file is used. The assigned skill reader checks
+requested bytes against the admitted manifest. For a missing or damaged
+versioned file it can reauthorize the pin, reinstall once and retry. Generated
+connector and MCP assets use the same publisher with their current contents.
+A retained remote session can skip a transfer when its files match the full
+digest for that launch.
 
 Recovery checks access, saved version IDs and the reconstructed v1 asset digest.
 Active or recovering run pins block whole-skill deletion, even after the agent
@@ -218,12 +232,11 @@ pending delete/existence requests; incomplete cleanup retains the receipt for re
   serializes cross-process restoration and pinning. The archive and each extracted
   file are verified before atomic publication. Extraction rejects unexpected entries,
   path escapes, links, duplicate paths, wrong sizes, modes and digests.
-- Warm checks inspect directory entries and file identity/size/mode/mtime/ctime.
-  Unchanged files avoid content reads and hashing. Changed identities are hashed again;
-  altered runtime copies are rebuilt. No marker alone establishes integrity.
-- Native asset packaging also caches manifests and asset references, checking both
-  the selected source and delivered asset on reuse. It retains no repository bodies.
-  Source edits invalidate the reference; missing or corrupt copies rebuild from verified bytes.
+- Mutable source directories and generic runtime assets still require full
+  tree verification. Immutable skill installations use the digest lock for
+  publication, repair and cleanup. A subsequent installation or the retention
+  worker clears staging left by a crash. Completed directories retain their
+  existing access leases and active run pins.
 - Concurrent cold package I/O is limited to two operations, with a queue of at most 32.
   Cached version inventories and file previews have a separate two-reader, 32-waiter
   bound, so slow storage cannot prevent verified local reads. Both queues honor deadlines

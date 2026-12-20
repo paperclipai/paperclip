@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { materializeAsset, materializeSelectedSkills } from "./runtime-context.js";
-import { cachedSkillAsset, verifyCachedPublishedAsset } from "./skill-asset-cache.js";
+import { runtimeAssetPaths, runtimeAssetRetention, withRuntimeAssetUse } from "./runtime-asset-retention.js";
+import { cachedSkillAsset, forgetPublishedAsset, installedSkillAvailable, verifyCachedPublishedAsset } from "./skill-asset-cache.js";
 
 const temporaryRoots: string[] = [];
 let previousPaperclipHome: string | undefined;
@@ -47,6 +48,66 @@ afterEach(async () => {
 });
 
 describe("skill-asset-cache", () => {
+  it("publishes one complete installation after interruption and reopens it without inspecting its files", async () => {
+    const files = [
+      { path: "SKILL.md", content: Buffer.from("# Skill"), mode: 0o444 },
+      { path: "scripts/run", content: Buffer.from("#!/bin/sh"), mode: 0o555 },
+    ];
+    const install = () => materializeAsset(files, "skill");
+    const rename = fs.rename;
+    const publication = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+      if (String(from).endsWith("manifest.json")) throw new Error("interrupted");
+      await rename(from, to);
+    });
+    await expect(install()).rejects.toThrow("interrupted");
+    const root = String(publication.mock.calls[0]![1]);
+    const target = runtimeAssetPaths(path.basename(root));
+    await expect(fs.lstat(target.manifest)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(fs.lstat(target.staging)).rejects.toMatchObject({ code: "ENOENT" });
+    publication.mockImplementation(rename).mockClear();
+    const [bundle, peer] = await Promise.all([install(), install()]);
+    expect(bundle).toEqual(peer);
+    expect(publication).toHaveBeenCalledTimes(2);
+    expect((await fs.stat(path.join(root, "scripts/run"))).mode & 0o777).toBe(0o555);
+    forgetPublishedAsset(bundle.digest, bundle.manifestDigest);
+    const scan = vi.spyOn(fs, "readdir");
+    const open = vi.spyOn(fs, "open");
+    const stat = vi.spyOn(fs, "lstat");
+    expect(await install()).toEqual(bundle);
+    expect(scan).not.toHaveBeenCalled();
+    expect(open.mock.calls.map(([file]) => file)).toEqual([target.manifest]);
+    expect(stat.mock.calls.filter(([file]) => String(file).startsWith(root + path.sep))).toHaveLength(0);
+  });
+
+  it("sweeps abandoned staging under its publication lock and protects active installations", async () => {
+    const bundle = await materializeAsset([{ path: "SKILL.md", content: Buffer.from("kept"), mode: 0o444 }], "skill");
+    const target = runtimeAssetPaths(bundle.digest);
+    await mkdir(target.staging);
+    await writeFile(path.join(target.staging, "partial"), "partial");
+    await utimes(target.staging, new Date(0), new Date(0));
+    // Unpublished staging has no run references and needs no SQL.
+    const cleanup = runtimeAssetRetention({} as Parameters<typeof runtimeAssetRetention>[0]);
+    await withRuntimeAssetUse(bundle.digest, async () => {
+      await cleanup.tick(new AbortController().signal);
+      await expect(fs.lstat(target.staging)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await installedSkillAvailable(bundle)).toBe(true);
+    });
+    expect(await fs.readFile(path.join(target.bundle, "SKILL.md"), "utf8")).toBe("kept");
+  });
+
+  it("rejects traversal and refuses to replace symlinked skill roots", async () => {
+    const file = { path: "SKILL.md", content: Buffer.from("skill"), mode: 0o444 };
+    await expect(materializeAsset([{ ...file, path: "../escape" }], "skill")).rejects.toThrow("within its bundle root");
+    const bundle = await materializeAsset([file], "skill");
+    const outside = path.join(temporaryRoots.at(-1)!, "outside");
+    await chmod(bundle.rootPath, 0o700);
+    await fs.rename(bundle.rootPath, outside);
+    await symlink(outside, bundle.rootPath);
+    expect(await installedSkillAvailable(bundle)).toBe(false);
+    await expect(materializeAsset([file], "skill")).rejects.toThrow("not a plain directory");
+    expect(await fs.readFile(path.join(outside, file.path), "utf8")).toBe("skill");
+  });
+
   it("verifies 20 warm multi-file skill bundles without readdir, readFile, or open", async () => {
     const skillsRoot = path.join(temporaryRoots.at(-1)!, "skills");
     await mkdir(skillsRoot, { recursive: true });
