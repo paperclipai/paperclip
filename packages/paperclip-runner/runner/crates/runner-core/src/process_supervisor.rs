@@ -423,8 +423,17 @@ fn copy_verified(
     display_path: &Path,
     expected_sha256: &str,
 ) -> Result<(), LocalRunnerError> {
+    let preallocated = source
+        .metadata()
+        .ok()
+        .map(|metadata| metadata.len())
+        .filter(|len| *len > 0);
+    if let Some(len) = preallocated {
+        let _ = destination.set_len(len);
+    }
     let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    let mut copied: u64 = 0;
     loop {
         let count = source
             .read(&mut buffer)
@@ -435,6 +444,12 @@ fn copy_verified(
         digest.update(&buffer[..count]);
         destination
             .write_all(&buffer[..count])
+            .map_err(|error| snapshot_error(display_path, error))?;
+        copied = copied.saturating_add(count as u64);
+    }
+    if preallocated.is_some_and(|len| len != copied) {
+        destination
+            .set_len(copied)
             .map_err(|error| snapshot_error(display_path, error))?;
     }
     let actual = format!("sha256:{:x}", digest.finalize());

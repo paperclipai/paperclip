@@ -3147,6 +3147,12 @@ async function startRuntime(input: {
   let bridge: OpenCodeMcpBridge | undefined;
   let providerProxy: Awaited<ReturnType<typeof startOpenCodeProviderProxy>> | null = null;
   let performanceDiagnostics: Awaited<ReturnType<typeof startOpenCodePerformanceDiagnostics>> | null = null;
+  const cleanup: {
+    isolatedHome?: string;
+    bridge?: OpenCodeMcpBridge;
+    providerProxy?: Awaited<ReturnType<typeof startOpenCodeProviderProxy>> | null;
+    performanceDiagnostics?: Awaited<ReturnType<typeof startOpenCodePerformanceDiagnostics>> | null;
+  } = {};
   let child: ChildProcess | undefined;
   let launchPrepared = false;
   let prepareRuntimeRecorded = false;
@@ -3163,12 +3169,12 @@ async function startRuntime(input: {
     }
   };
   try {
-    const wave1 = await Promise.allSettled([
+    const prep = await Promise.allSettled([
       reservePort(),
-      mkdir(join(configHome, "opencode"), { recursive: true, mode: 0o700 }),
+      mkdir(join(configHome, "opencode"), { recursive: true, mode: 0o700 })
+        .then(() => markOpenCodeConfigDependenciesInstalled(join(configHome, "opencode"))),
       mkdir(dataHome, { recursive: true, mode: 0o700 }),
       mkdir(cacheHome, { recursive: true, mode: 0o700 }),
-      mkdir(homesRoot, { recursive: true, mode: 0o700 }),
       realpath(input.cwd),
       startOpenCodeMcpBridge({
         tools: input.options.dynamicTools,
@@ -3177,84 +3183,78 @@ async function startRuntime(input: {
         onRejectedCall: input.onRejectedCall,
         onDiagnostic: input.options.onDiagnostic,
         ...(input.options.durableToolRequests ? { timeoutMs: null } : {}),
+      }).then((startedBridge) => {
+        cleanup.bridge = startedBridge;
+        return startedBridge;
       }),
       input.options.environment?.[PROVIDER_PERFORMANCE_ENV] === "1"
-        ? startOpenCodePerformanceDiagnostics().catch(() => null)
+        ? startOpenCodePerformanceDiagnostics().catch(() => null).then((startedDiag) => {
+          cleanup.performanceDiagnostics = startedDiag;
+          return startedDiag;
+        })
         : Promise.resolve(null),
+      (async () => {
+        await mkdir(homesRoot, { recursive: true, mode: 0o700 });
+        const home = await mkdtemp(join(homesRoot, "home-"));
+        cleanup.isolatedHome = home;
+        await chmod(home, 0o700);
+        const [skillsResult, custodyAndProxyResult] = await Promise.allSettled([
+          materializeNativeRuntimeSkills(
+            input.options.runtimeContext ?? null,
+            join(home, ".claude", "skills"),
+          ),
+          (async () => {
+            const custody = await prepareOpenCodeOutputCustody({
+              directory: join(home, ".paperclip-output-custody"),
+              binDirectory: join(resolve(input.options.runtimeDirectory), "output-custody"),
+              environment: sanitizedEnvironment(input.options.environment, {}),
+              secrets: configuredSecretEnvironment(input.options.environment),
+            });
+            const proxy = providerRoute
+              ? await startOpenCodeProviderProxy(
+                providerRoute,
+                providerModelId,
+                providerEnvironment,
+                input.onUpstreamServed,
+                custody?.values ?? [],
+              )
+              : null;
+            cleanup.providerProxy = proxy;
+            return { custody, proxy };
+          })(),
+        ]);
+        if (skillsResult.status === "rejected") throw skillsResult.reason;
+        if (custodyAndProxyResult.status === "rejected") throw custodyAndProxyResult.reason;
+        return {
+          home,
+          custody: custodyAndProxyResult.value.custody,
+          proxy: custodyAndProxyResult.value.proxy,
+        };
+      })(),
     ]);
-    const [
-      portResult,
-      configDirResult,
-      dataDirResult,
-      cacheDirResult,
-      homesDirResult,
-      realCwdResult,
-      bridgeResult,
-      perfDiagResult,
-    ] = wave1;
-    if (bridgeResult.status === "fulfilled") bridge = bridgeResult.value;
-    if (perfDiagResult.status === "fulfilled") performanceDiagnostics = perfDiagResult.value;
-    for (const result of [
-      portResult,
-      configDirResult,
-      dataDirResult,
-      cacheDirResult,
-      homesDirResult,
-      realCwdResult,
-      bridgeResult,
-      perfDiagResult,
-    ]) {
+    for (const result of prep) {
       if (result.status === "rejected") throw result.reason;
     }
-    const port = (portResult as PromiseFulfilledResult<number>).value;
-    const realCwd = (realCwdResult as PromiseFulfilledResult<string>).value;
-    const activeBridge = bridge!;
-
-    const wave2 = await Promise.allSettled([
-      markOpenCodeConfigDependenciesInstalled(join(configHome, "opencode")),
-      (async () => {
-        const home = await mkdtemp(join(homesRoot, "home-"));
-        await chmod(home, 0o700);
-        return home;
-      })(),
-    ]);
-    const [configDepsResult, homeResult] = wave2;
-    if (homeResult.status === "fulfilled") isolatedHome = homeResult.value;
-    if (configDepsResult.status === "rejected") throw configDepsResult.reason;
-    if (homeResult.status === "rejected") throw homeResult.reason;
-    const activeHome = isolatedHome!;
-
-    const wave3 = await Promise.allSettled([
-      materializeNativeRuntimeSkills(
-        input.options.runtimeContext ?? null,
-        join(activeHome, ".claude", "skills"),
-      ),
-      (async () => {
-        const custody = await prepareOpenCodeOutputCustody({
-          directory: join(activeHome, ".paperclip-output-custody"),
-          binDirectory: join(resolve(input.options.runtimeDirectory), "output-custody"),
-          environment: sanitizedEnvironment(input.options.environment, {}),
-          secrets: configuredSecretEnvironment(input.options.environment),
-        });
-        const proxy = providerRoute
-          ? await startOpenCodeProviderProxy(
-            providerRoute,
-            providerModelId,
-            providerEnvironment,
-            input.onUpstreamServed,
-            custody?.values ?? [],
-          )
-          : null;
-        return { custody, proxy };
-      })(),
-    ]);
-    const [skillsResult, custodyAndProxyResult] = wave3;
-    if (custodyAndProxyResult.status === "fulfilled") {
-      providerProxy = custodyAndProxyResult.value.proxy;
-    }
-    if (skillsResult.status === "rejected") throw skillsResult.reason;
-    if (custodyAndProxyResult.status === "rejected") throw custodyAndProxyResult.reason;
-    const outputCustody = custodyAndProxyResult.value.custody;
+    const port = (prep[0] as PromiseFulfilledResult<number>).value;
+    const realCwd = (prep[4] as PromiseFulfilledResult<string>).value;
+    bridge = (prep[5] as PromiseFulfilledResult<OpenCodeMcpBridge>).value;
+    performanceDiagnostics = (
+      prep[6] as PromiseFulfilledResult<Awaited<ReturnType<typeof startOpenCodePerformanceDiagnostics>> | null>
+    ).value;
+    const {
+      home: activeHome,
+      custody: outputCustody,
+      proxy: startedProxy,
+    } = (
+      prep[7] as PromiseFulfilledResult<{
+        home: string;
+        custody: Awaited<ReturnType<typeof prepareOpenCodeOutputCustody>>;
+        proxy: Awaited<ReturnType<typeof startOpenCodeProviderProxy>> | null;
+      }>
+    ).value;
+    isolatedHome = activeHome;
+    providerProxy = startedProxy;
+    const activeBridge = bridge;
 
     sensitiveValues.push(
       ...[
@@ -3388,7 +3388,7 @@ async function startRuntime(input: {
     prepareRuntimeRecorded = true;
     spawnStartedAt = prepareRuntimeEndedAt;
     const isolateProcessGroup = input.options.isolateProcessGroup ?? true;
-    const stdio: Array<"ignore" | "pipe" | number> = ["ignore", "ignore", "pipe"];
+    const stdio: Array<"ignore" | "pipe" | number> = ["ignore", "pipe", "pipe"];
     if (input.options.commandFd !== undefined) {
       while (stdio.length <= input.options.commandFd) stdio.push("ignore");
       stdio[input.options.commandFd] = input.options.commandFd;
@@ -3414,6 +3414,24 @@ async function startRuntime(input: {
         throw error;
       }
     }
+    let listeningSignaled = false;
+    let wakeHealthWaiter: (() => void) | null = null;
+    const signalHealthWaiter = () => {
+      const wake = wakeHealthWaiter;
+      wakeHealthWaiter = null;
+      wake?.();
+    };
+    let stdoutTail = "";
+    child.stdout?.on("data", (chunk) => {
+      if (listeningSignaled) return;
+      stdoutTail = `${stdoutTail}${Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk)}`.slice(-512);
+      if (stdoutTail.includes("opencode server listening on")) {
+        listeningSignaled = true;
+        stdoutTail = "";
+        signalHealthWaiter();
+      }
+    });
+    child.once("exit", signalHealthWaiter);
     let diagnostics = "";
     child.stderr?.on("data", (chunk) => {
       const raw = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
@@ -3468,6 +3486,23 @@ async function startRuntime(input: {
       child,
       () => diagnostics,
       input.trace,
+      (delayMs) => {
+        if (listeningSignaled || child?.exitCode !== null || child?.signalCode !== null) {
+          return Promise.resolve();
+        }
+        return new Promise<void>((resolveDelay) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (wakeHealthWaiter === finish) wakeHealthWaiter = null;
+            resolveDelay();
+          };
+          const timer = setTimeout(finish, delayMs);
+          wakeHealthWaiter = finish;
+        });
+      },
     );
     const version = text(record(health).version);
     if (!/^\d+\.\d+\.\d+$/.test(version))
@@ -3550,16 +3585,17 @@ async function startRuntime(input: {
         outcome: "failed",
       });
     }
-    await performanceDiagnostics?.close().catch(() => {});
-    await providerProxy?.close().catch(() => {});
-    await bridge?.close().catch(() => {});
+    await (performanceDiagnostics ?? cleanup.performanceDiagnostics)?.close().catch(() => {});
+    await (providerProxy ?? cleanup.providerProxy)?.close().catch(() => {});
+    await (bridge ?? cleanup.bridge)?.close().catch(() => {});
     child?.kill("SIGKILL");
     if (child?.pid) await waitForExit(child, 2_000);
     if (!child?.pid || child.exitCode !== null || child.signalCode !== null) releaseExecutable();
     await rm(join(configHome, "opencode", "opencode.json"), {
       force: true,
     }).catch(() => undefined);
-    if (isolatedHome) await removeIsolatedHome(isolatedHome).catch(() => undefined);
+    const homeToRemove = isolatedHome ?? cleanup.isolatedHome;
+    if (homeToRemove) await removeIsolatedHome(homeToRemove).catch(() => undefined);
     throw error;
   }
 }
@@ -3842,6 +3878,7 @@ async function waitForHealth(
   process: ChildProcess,
   diagnostics: () => string,
   trace: ProviderTraceFileSink | null,
+  waitForNextProbe?: (delayMs: number) => Promise<void>,
 ): Promise<unknown> {
   const startedAt = Date.now();
   const deadline = startedAt + 10_000;
@@ -3897,7 +3934,11 @@ async function waitForHealth(
     }
     const elapsed = Date.now() - startedAt;
     const delayMs = elapsed < 500 ? 10 : elapsed < 2_000 ? 25 : 50;
-    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    if (waitForNextProbe) {
+      await waitForNextProbe(delayMs);
+    } else {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
   }
   const detail = redact(diagnostics());
   throw new Error(
