@@ -25,21 +25,23 @@ export function runtimeAssetPaths(digest: string) {
 /** Persist an hourly access lease, under the same filesystem lock as deletion.
  * Warm turns inside that lease add no I/O or database calls. The long grace also
  * protects the short interval between preparation and durable run pinning. */
-export async function withRuntimeAssetUse<T>(digest: string, consume: (locked: boolean) => Promise<T>, mutation = false): Promise<T> {
+export async function withRuntimeAssetUse<T>(
+  digest: string, consume: (locked: boolean) => Promise<T>, mode: "read" | "repair" | "exclusive" = "read",
+): Promise<T> {
   const target = runtimeAssetPaths(digest);
-  if (!mutation) {
-    if (leaseFresh(target.manifest)) return consume(false);
-    const inflight = refreshing.get(target.manifest);
-    if (inflight) {
-      await inflight.catch(() => undefined);
-      if (leaseFresh(target.manifest)) return consume(false);
-    } else {
-      const refresh = useLocked(target, consume, false);
-      refreshing.set(target.manifest, refresh);
-      try { return await refresh; } finally { if (refreshing.get(target.manifest) === refresh) refreshing.delete(target.manifest); }
-    }
+  if (mode === "exclusive") return useLocked(target, consume, leaseFresh(target.manifest));
+  if (mode === "read" && leaseFresh(target.manifest)) return consume(false);
+
+  // A missing installation needs the same single publisher as a cold lease.
+  // Waiters recheck their own required files, even when the first caller fails.
+  const inflight = refreshing.get(target.manifest);
+  if (inflight) {
+    await inflight.catch(() => undefined);
+    return withRuntimeAssetUse(digest, consume);
   }
-  return useLocked(target, consume, leaseFresh(target.manifest));
+  const refresh = useLocked(target, consume, false);
+  refreshing.set(target.manifest, refresh);
+  try { return await refresh; } finally { refreshing.delete(target.manifest); }
 }
 
 function leaseFresh(manifest: string) {

@@ -66,7 +66,7 @@ describeDatabase("concurrent runtime skill preparation", () => {
     const select = vi.spyOn(db, "select");
     try {
       const selections = await Promise.all(Array.from({ length: 6 }, () => companySkillService(db).listRuntimeSkillEntries(companyId, {
-        selectionConfig: { paperclipSkillSync: { desiredSkills: [] } }, includeLegacy: true, snapshotLatest: true,
+        selectionConfig: { paperclipSkillSync: { desiredSkills: [] } }, includeLegacy: true,
       })));
       for (const entries of selections) {
         expect(entries.map(entry => entry.key).sort()).toEqual([PAPERCLIP_OPERATIONAL_SKILL_KEY, ...PAPERCLIP_FEEDBACK_SKILL_KEYS].sort());
@@ -74,7 +74,7 @@ describeDatabase("concurrent runtime skill preparation", () => {
       }
       expect(select.mock.calls.filter(([fields]) => fields && Object.keys(fields).length === 1 && fields.id === companies.id)).toHaveLength(0);
       await companySkillService(db).listRuntimeSkillEntries(companyId, {
-        selectionConfig: { paperclipSkillSync: { desiredSkills: [] } }, includeLegacy: true, snapshotLatest: true,
+        selectionConfig: { paperclipSkillSync: { desiredSkills: [] } }, includeLegacy: true,
       });
       expect(select.mock.calls.filter(([fields]) => fields && Object.keys(fields).length === 1 && fields.id === companies.id)).toHaveLength(0);
     } finally { select.mockRestore(); }
@@ -94,7 +94,7 @@ describeDatabase("concurrent runtime skill preparation", () => {
     const skill = await companySkillService(db).createLocalSkill(companyId, { name: "Private local skill" });
     await db.update(companySkills).set({ accessSourceId: source!.id }).where(eq(companySkills.id, skill.id));
     const read = (agentId: string) => withSkillActor({ type: "agent", companyId, agentId, source: "agent_jwt" },
-      () => companySkillService(db).listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]), snapshotLatest: true,
+      () => companySkillService(db).listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]),
         versionSelections: new Map([[skill.key, skill.currentVersionId]]) }));
     const [allowed, denied] = await Promise.all(readers.map(reader => read(reader.id)));
     expect(allowed!.map(entry => entry.key)).toEqual([skill.key]);
@@ -234,7 +234,7 @@ describeDatabase("concurrent runtime skill preparation", () => {
     const versionSelections = new Map([[skill.key, versionId]]);
     const config = writePaperclipSkillSyncPreference({}, [{ key: skill.key, versionId }]);
     const prepare = async () => {
-      const entries = await service.listRuntimeSkillEntries(companyId, { onlyKeys: keys, snapshotLatest: true,
+      const entries = await service.listRuntimeSkillEntries(companyId, { onlyKeys: keys,
         versionSelections });
       const [result] = await materializeSelectedSkills(config, entries, true);
       expect(result!.bundle.rootPath).toBe(entries[0]!.source);
@@ -319,7 +319,6 @@ describeDatabase("concurrent runtime skill preparation", () => {
     try {
       const entries = await svc.listRuntimeSkillEntries(companyId, {
         onlyKeys: new Set([skillA.key, skillB.key]),
-        snapshotLatest: true,
       });
       expect(entries.map(entry => entry.key)).toEqual([skillA.key, skillB.key].sort());
       expect(entries.every(entry => entry.sourceStatus === "available")).toBe(true);

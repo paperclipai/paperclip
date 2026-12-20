@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Db } from "@paperclipai/db";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { packageSha256, type SkillPackageManifest } from "./skill-package-files.js";
+import { mappedSkillPackageFiles, skillPackageManifest, packageSha256, type SkillPackageManifest } from "./skill-package-files.js";
 
 const storeMocks = vi.hoisted(() => ({
   manifest: vi.fn(),
@@ -27,6 +27,21 @@ afterEach(async () => {
   while (tempRoots.length) {
     const dir = tempRoots.pop()!;
     await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+it("limits a historical mapping to selected paths and preserves manifest bytes and modes", () => {
+  const manifest = skillPackageManifest([
+    { path: "one", kind: "script", content: "run", executable: true },
+    { path: "two", kind: "script", content: "private" },
+  ]);
+  const map = { path: "bin/run", sourcePath: "one", kind: "script" as const, encoding: "base64" as const,
+    executable: false, size: 0, sha256: "invalid" };
+  expect(mappedSkillPackageFiles(manifest, [map])).toEqual([{
+    ...manifest.files.find(file => file.path === "one"), path: "bin/run", sourcePath: "one", encoding: "base64",
+  }]);
+  for (const override of [{ path: "../outside" }, { sourcePath: "../outside" }, { sourcePath: "missing" }]) {
+    expect(() => mappedSkillPackageFiles(manifest, [{ ...map, ...override }])).toThrow();
   }
 });
 

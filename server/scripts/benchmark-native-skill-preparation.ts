@@ -246,7 +246,7 @@ try {
     const cpuStarted = process.cpuUsage();
     const measuredStarted = performance.now();
     const resolve = () => selected.withRuntimeSkillEntries(companyId, {
-      onlyKeys: new Set(selections.keys()), versionSelections: selections, snapshotLatest: true,
+      onlyKeys: new Set(selections.keys()), versionSelections: selections,
     }, async entries => {
       if (authenticated) await benchmarkDb.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ skillVersions: Object.fromEntries(selections), skillSelectionSnapshot: true })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
       if (nativeAssets) {
