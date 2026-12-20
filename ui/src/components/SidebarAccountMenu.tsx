@@ -184,7 +184,7 @@ export function SidebarAccountMenu({
   const [internalOpen, setInternalOpen] = useState(false);
   const { isMobile, setSidebarOpen } = useSidebar();
   const open = controlledOpen ?? internalOpen;
-  const stagingCommit = useStagingCommit(open && !hasPluginHeaderMeta);
+  const stagingCommit = useStagingCommit(open && !headerMetaIsLoading && !hasPluginHeaderMeta);
   const setOpen = onOpenChange ?? setInternalOpen;
   const { data: session } = useQuery({
     queryKey: queryKeys.auth.session,
@@ -256,26 +256,30 @@ export function SidebarAccountMenu({
                   {secondaryLabel}
                 </TruncatedText>
                 {hasPluginHeaderMeta
-                  ? headerMetaSlots.map((slot, index) => (
-                    <PluginSlotMount
-                      key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
-                      slot={slot}
-                      context={{
-                        companyId: selectedCompanyId,
-                        companyPrefix: selectedCompany?.issuePrefix ?? null,
-                      }}
-                      componentProps={{
-                        sidebarAccountMenuHeaderMeta: {
-                          menuOpen: open,
-                        },
-                      }}
-                      fallback={
-                        index === 0 && !headerMetaIsLoading ? (
-                          <LegacyStagingCommitFallback menuOpen={open} />
-                        ) : null
-                      }
-                    />
-                  ))
+                  ? (
+                    <div className="pointer-events-auto">
+                      {headerMetaSlots.map((slot, index) => (
+                        <PluginSlotMount
+                          key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
+                          slot={slot}
+                          context={{
+                            companyId: selectedCompanyId,
+                            companyPrefix: selectedCompany?.issuePrefix ?? null,
+                          }}
+                          componentProps={{
+                            sidebarAccountMenuHeaderMeta: {
+                              menuOpen: open,
+                            },
+                          }}
+                          fallback={
+                            index === 0 && !headerMetaIsLoading ? (
+                              <LegacyStagingCommitFallback menuOpen={open} />
+                            ) : null
+                          }
+                        />
+                      ))}
+                    </div>
+                  )
                   : stagingCommit ? (
                     <StagingCommitLink commit={stagingCommit} />
                   ) : null}
