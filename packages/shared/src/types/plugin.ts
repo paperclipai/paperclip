@@ -197,6 +197,8 @@ export interface PluginEnvironmentDriverDeclaration {
   requiresAgent?: boolean;
   /** Provides Runner execution, resource preparation, and PRP connections via environmentTask. */
   supportsTasks?: boolean;
+  /** Accept a v1 asset offer during task preparation, with directory fallback. */
+  runtimeSkillPackagesVersion?: 1;
   defaultMaxConcurrentRuns?: number;
   supportedAdapters?: string[];
   freshWorkspaceVersion?: 1;

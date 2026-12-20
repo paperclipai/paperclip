@@ -577,14 +577,16 @@ async function prepareHeartbeatExecutionConfigurationInner(
   let pendingSkillSnapshotPatch: Record<string, unknown> | null = null;
   const reuseAdmittedSkills = input.task.adoptingLiveRunner === true && hasStoredVersions
     && persistedNativeExecutionInput != null && "runtimeContext" in persistedNativeExecutionInput;
-  // Task plugins must receive readable local paths when preparing a launch.
-  // Only transports staged by Core can defer installation to the Runner.
-  const driver = selectedEnvironmentForConfig?.driver;
-  const stageOnRunner = driver === "ssh" || driver === "sandbox";
   const prepareSkills = async () => {
-    const { config: effectiveResolvedConfig, skillKeys: environmentSkills, shadowedSkills, environmentRows } = hasStoredVersions
-      ? { config: baseSkillConfig, skillKeys: [] as string[], shadowedSkills: savedShadowedSkills }
+    const driver = selectedEnvironmentForConfig?.driver;
+    const { config: effectiveResolvedConfig, skillKeys: environmentSkills, shadowedSkills, environmentRows,
+      runtimeSkillPackagesVersion } = hasStoredVersions
+      ? { config: baseSkillConfig, skillKeys: [] as string[], shadowedSkills: savedShadowedSkills,
+          // A retry keeps the admitted selection even if the driver's skill list changed.
+          runtimeSkillPackagesVersion: !reuseAdmittedSkills && selectedEnvironmentForConfig?.driver === "plugin" && agent.adapterType === "paperclip_runner"
+            ? (await pluginEnvironmentRunnerTaskDriver(db, selectedEnvironmentForConfig))?.runtimeSkillPackagesVersion : undefined }
       : await environmentSkillConfig(db, agent.companyId, selectedEnvironmentForConfig, baseSkillConfig, false, true);
+    const stageOnRunner = driver === "ssh" || driver === "sandbox" || runtimeSkillPackagesVersion === 1;
     resolvedShadowedSkills = shadowedSkills ?? [];
     skillDeliveryConfig = effectiveResolvedConfig;
     const runtimeSkillPreference = readPaperclipSkillSyncPreference(effectiveResolvedConfig);

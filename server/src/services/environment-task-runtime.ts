@@ -216,6 +216,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
   expectedTaskId?: string;
 }): Promise<PluginEnvironmentTaskResult> {
   const operation = environmentTaskOperationSchema.parse(input.operation);
+  if (operation.kind === "prepare" && operation.assets) throw new Error("Only Core can offer task assets");
   if (operation.kind === "prepare" && (operation.preparationDigest !== undefined || operation.runDigest !== undefined)) {
     const preparationDigest = runnerLaunchPreparationDigest(operation.requirements as Parameters<typeof runnerLaunchPreparationDigest>[0]);
     if (operation.preparationDigest !== preparationDigest || operation.runDigest !== runnerLaunchRunDigest(preparationDigest, operation.requirements as Parameters<typeof runnerLaunchRunDigest>[1])) {
@@ -727,7 +728,21 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       : executionContext ? Math.max(1, context!.deadlineAtMs - Date.now())
       : driver.sessionHandoffVersion === 1 && (ownership || operation.kind === "describe") ? 90_000
       : operation.kind === "prepare" ? 60_000 : 15_000;
-    const result = await callWorker("environmentTask", params, timeout).catch(error => {
+    const dispatch = async () => {
+      if (operation.kind === "prepare" && operation.requirements.runtimeContext && run && driver.runtimeSkillPackagesVersion === 1) {
+        const deadline = Date.now() + timeout;
+        const { preparePluginAssets } = await import("./native-runtime/plugin-skill-delivery.js");
+        return preparePluginAssets(db, { companyId: input.companyId, runId: run.id, agentId: run.agentId },
+          taskId, operation, request => {
+            context?.assertOpen();
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) throw new Error("Task asset preparation timed out");
+            return callWorker("environmentTask", { ...params, operation: request }, remaining);
+          });
+      }
+      return callWorker("environmentTask", params, timeout);
+    };
+    const result = await dispatch().catch(error => {
       // The plugin may have applied the saved claim before its reply was lost.
       // Keep the same operation ID; the RPC response below still needs validation.
       if (ownership && (!(error instanceof JsonRpcCallError) ||

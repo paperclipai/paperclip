@@ -1,0 +1,62 @@
+import type { Db } from "@paperclipai/db";
+import {
+  parseEnvironmentTaskResult,
+  type PluginEnvironmentTaskAssets,
+  type PluginEnvironmentTaskOperation,
+} from "@paperclipai/plugin-sdk";
+import { mapWithConcurrency } from "../../lib/map-with-concurrency.js";
+import { parseNativeRuntimeContext, type NativeRuntimeAssetReference } from "../../vendor/paperclip-runner/index.js";
+import { withSkillPackageReadScope } from "../skill-package-store.js";
+import { prepareRuntimeContextSource } from "./runtime-context.js";
+import { readLocalManifest } from "./runtime-skill-preservation.js";
+import { stageMissingSkillPackages, type AuthorizedSkillPackage } from "./remote-skill-delivery.js";
+
+type Prepare = Extract<PluginEnvironmentTaskOperation, { kind: "prepare" }>;
+
+async function directory(bundle: NativeRuntimeAssetReference) {
+  const { entries, expected } = await readLocalManifest(bundle);
+  return { files: entries, rootPath: expected };
+}
+
+/** Called only after the host has bound the worker, lease, run and project scope.
+ * Keep the same requirements (and digest) on both calls. Only delivery changes. */
+export async function preparePluginAssets(
+  db: Db,
+  binding: { companyId: string; runId: string; agentId: string },
+  taskId: string,
+  operation: Prepare,
+  send: (request: Prepare) => Promise<unknown>,
+) {
+  if (operation.requirements.identity.runId !== binding.runId) throw new Error("Plugin asset run mismatch");
+  const context = parseNativeRuntimeContext(operation.requirements.runtimeContext);
+  // The read scope holds a lease on each temporary archive through the final
+  // worker reply, without holding a storage I/O slot while the worker runs.
+  return withSkillPackageReadScope(db, async () => {
+    const packages = new Map<number, AuthorizedSkillPackage>();
+    const source = await prepareRuntimeContextSource(db, binding, context, { deferUntilStaged: false, remoteLaunch: true });
+    const staged = await source.forStaging(packages);
+    const instructions = await directory(staged.instructions.bundle);
+    const skills = await mapWithConcurrency(staged.skills, 8, async ({ bundle }, index) => {
+      const item = packages.get(index);
+      if (!item) return directory(bundle);
+      if (!item.files) throw new Error("Missing authorized skill manifest");
+      return { files: item.files, package: item.reference };
+    });
+    const assets: PluginEnvironmentTaskAssets = { version: 1, instructions, skills };
+    const offer = { ...operation, assets };
+    const result = parseEnvironmentTaskResult(offer, taskId, await send(offer));
+    if (result.kind !== "missing_skill_packages") return result;
+
+    const archives: NonNullable<PluginEnvironmentTaskAssets["archives"]> = [];
+    await stageMissingSkillPackages(packages, result.missing,
+      async jobs => { await mapWithConcurrency(jobs, 8, job => job()); },
+      async (archiveSha256, path) => { archives.push({ archiveSha256, path }); });
+    // The shared transport recovers unavailable archives from the pinned version.
+    // Its recovery callback replaces the source bundle and drops the offer.
+    for (const index of result.missing) {
+      if (!packages.has(index)) skills[index] = await directory(staged.skills[index]!.bundle);
+    }
+    const final = { ...operation, assets: { ...assets, archives } };
+    return parseEnvironmentTaskResult(final, taskId, await send(final));
+  });
+}

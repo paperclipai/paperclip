@@ -688,6 +688,15 @@ describe("supported adapters", () => {
   });
 });
 
+it("negotiates skill archives only for task drivers implementing version one", () => {
+  const driver = { kind: "environment_driver", supportsTasks: true, runtimeSkillPackagesVersion: 1 };
+  const accepts = (overrides: Record<string, unknown>) =>
+    pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...driver, ...overrides })).success;
+  expect(accepts({})).toBe(true);
+  expect(accepts({ supportsTasks: false })).toBe(false);
+  expect(accepts({ runtimeSkillPackagesVersion: 2 })).toBe(false);
+});
+
 describe("warm adapters", () => {
   const taskDriver = { kind: "environment_driver", supportsTasks: true, warmTaskVersion: 1 };
   const accepts = (driver: Record<string, unknown>) => pluginManifestV1Schema.safeParse(buildSandboxProviderManifest(driver)).success;

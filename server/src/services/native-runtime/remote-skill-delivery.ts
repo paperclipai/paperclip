@@ -9,6 +9,7 @@ import { repositoryPolicyPath } from "../skill-repository-package.js";
 type Upload = NonNullable<RuntimeSkillDelivery["uploads"]>[number];
 export type AuthorizedSkillPackage = {
   reference: RuntimeSkillPackage;
+  files?: Array<{ path: string; sha256: string; size: number; mode: number }>;
   recover?: () => Promise<void>;
   stage: (consume: (archive: string, signal?: AbortSignal) => Promise<void>) => Promise<void>;
 };
@@ -80,35 +81,13 @@ export async function deliverSkillPackages(
 
   const missing = await exchange(request);
   if (!missing.length) return;
-  const groups = new Map<string, AuthorizedSkillPackage[]>();
-  for (const index of missing) {
-    const item = packages.get(index)!;
-    const hash = item.reference.archiveSha256;
-    const group = groups.get(hash) ?? [];
-    group.push(item);
-    groups.set(hash, group);
-  }
   const uploads: Upload[] = [];
   try {
-    await stageBatch([...groups].map(([archiveSha256, group]) => async () => {
-      let transferring = false;
-      try {
-        await group[0]!.stage(async (sourcePath, signal) => {
-          transferring = true;
-          const id = randomUUID();
-          uploads.push({ archiveSha256, id });
-          await stageFile({ sourcePath, signal, targetPath: posix.join(filesystemRoot, "context", "skill-uploads", id), mode: 0o600 });
-        });
-      } catch (error) {
-        // Only acquisition failures can use the pinned directory recovery path.
-        if (transferring) throw error;
-        for (const item of group) {
-          if (!item.recover) throw error;
-          await item.recover();
-          packages.delete(item.reference.index);
-        }
-      }
-    }));
+    await stageMissingSkillPackages(packages, missing, stageBatch, async (archiveSha256, sourcePath, signal) => {
+      const id = randomUUID();
+      uploads.push({ archiveSha256, id });
+      await stageFile({ sourcePath, signal, targetPath: posix.join(filesystemRoot, "context", "skill-uploads", id), mode: 0o600 });
+    });
     if (!uploads.length) return;
     const requested = missing.flatMap(index => packages.has(index) ? [packages.get(index)!.reference] : []);
     const outstanding = await exchange({ ...request, packages: requested, uploads });
@@ -118,4 +97,38 @@ export async function deliverSkillPackages(
     await exchange({ ...request, packages: [], discard: uploads.map(item => item.id) }).catch(() => {});
     throw error;
   }
+}
+
+/** Only the authorized selection can supply bytes or recover a missing package. */
+export async function stageMissingSkillPackages(
+  packages: Map<number, AuthorizedSkillPackage>,
+  missing: number[],
+  stageBatch: (jobs: Array<() => Promise<void>>) => Promise<void>,
+  stage: (sha256: string, sourcePath: string, signal?: AbortSignal) => Promise<void>,
+) {
+  const groups = new Map<string, AuthorizedSkillPackage[]>();
+  for (const index of missing) {
+    const item = packages.get(index)!;
+    const hash = item.reference.archiveSha256;
+    const group = groups.get(hash) ?? [];
+    group.push(item);
+    groups.set(hash, group);
+  }
+  await stageBatch([...groups].map(([archiveSha256, group]) => async () => {
+    let transferring = false;
+    try {
+      await group[0]!.stage(async (sourcePath, signal) => {
+        transferring = true;
+        await stage(archiveSha256, sourcePath, signal);
+      });
+    } catch (error) {
+      // Only acquisition failures can use the pinned directory recovery path.
+      if (transferring) throw error;
+      for (const item of group) {
+        if (!item.recover) throw error;
+        await item.recover();
+        packages.delete(item.reference.index);
+      }
+    }
+  }));
 }
