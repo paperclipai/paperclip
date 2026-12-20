@@ -3,6 +3,7 @@ import { completeSetupTokenAiConnection } from "../services/setup-token-ai-conne
 import { connectionIntentService } from "../services/connection-intents.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
 import { connectionContinuationPendingResponse, satisfiedConnectionIntentService } from "../services/satisfied-connection-intents.js";
+import { responseDrivenIssueWait } from "../services/idle-work-proof.js";
 import { materializeNativeInteractionResponses } from "../services/native-runtime/native-interaction-bridge.js";
 import { updateAgentConfigurationInTransaction } from "../services/agent-configuration-transaction.js";
 import { approvals, issueApprovals, issueComments } from "@paperclipai/db";
@@ -3528,6 +3529,61 @@ describe("AI connection recovery delivery", () => {
       const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
       expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBeNull();
       expect(wakeup).toHaveBeenCalledWith(f.id, expect.anything());
+    },
+  );
+
+  it.each(["dismissed_question", "suggest_routine"] as const)(
+    "keeps an active question waiting when a %s is also present after automatic AI repair",
+    async inactiveKind => {
+      const f = await staleRepairFixture();
+      const createdAt = new Date("2026-01-01T00:00:00.000Z");
+      await db.insert(issueThreadInteractions).values({
+        companyId,
+        issueId: f.issueId,
+        kind: "ask_user_questions",
+        status: "pending",
+        addresseeUserId: f.userId,
+        effectiveResolverPolicySource: "requested",
+        payload: { version: 1, questions: [] },
+        createdAt,
+      });
+      if (inactiveKind === "dismissed_question") {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          dismissedAt: new Date("2026-01-01T00:05:00.000Z"),
+          dismissedByUserId: f.userId,
+          payload: { version: 1, questions: [] },
+          createdAt,
+        });
+      } else {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "suggest_routine",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          payload: { version: 1, prompt: "Repeat this task weekly?" },
+          createdAt,
+        });
+      }
+      const wakeup = vi.fn();
+      await connectionIntentDeliveryService(db, { wakeup } as never).sweepPending();
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("expired");
+      const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBe("interaction");
+      expect(wakeup).not.toHaveBeenCalledWith(f.id, expect.anything());
+      const [passive] = await db.execute<{ waiting: boolean }>(sql`
+        SELECT (${sql.raw(responseDrivenIssueWait("i"))}) IS TRUE AS waiting
+        FROM issues i
+        WHERE i.id = ${f.issueId} AND i.company_id = ${companyId}
+      `);
+      expect(passive?.waiting).toBe(true);
     },
   );
 
