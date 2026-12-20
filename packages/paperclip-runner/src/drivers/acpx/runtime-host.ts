@@ -25,6 +25,7 @@ import { stageManagedAntigravityCredential } from "./antigravity-credentials.js"
 import { verifyAntigravityInstallation } from "./antigravity-installation.js";
 import { claudeNativeSkillPrompt } from "./native-skill-prompt.js";
 import { prepareStdioMcpBindings } from "../stdio-mcp.js";
+import { createAntigravityToolAliases } from "./antigravity-tool-identity.js";
 import { antigravityLocalLinkEvents } from "./antigravity-local-links.js";
 import { antigravityRouteChangeRefusal, antigravitySwarmArguments, antigravitySwarmBinding, antigravitySwarmLaunchEnvironment, type AntigravitySwarmChannel, antigravitySwarmTools, antigravitySwarmRouteRefusal, antigravitySwarmStateDirectory, isAntigravitySwarmRoute, verifyAntigravitySwarmInstallation } from "./antigravity-swarm-route.js";
 
@@ -787,6 +788,7 @@ export class AcpxRuntimeHost {
       const extraStdioMcpServers = options.providerPolicy?.readOnly
         ? []
         : prepareStdioMcpBindings(options.environment ?? {}, sandbox.root);
+      const antigravityAliases = createAntigravityToolAliases();
       const startBridge = () => options.semanticTools
         ? acquireAbortableAdmissionResource({
             signal: options.signal,
@@ -803,6 +805,7 @@ export class AcpxRuntimeHost {
               // and keep the Runner bridge within the remaining safe budget.
               ...(options.agent === "antigravity"
                 ? {
+                    advertisedToolName: antigravityAliases.advertise,
                     schemaPatternDialect: "re2" as const,
                     compactToolSchemas: true,
                     toolListBudget: antigravityBridgeToolListBudget(extraStdioMcpServers.length),
@@ -989,7 +992,7 @@ export class AcpxRuntimeHost {
         candidateAdmission: options.candidateAdmission,
         // Both Antigravity routes (registry server and swarm CLI) link the files they wrote by local path.
         ...(options.agent === "antigravity"
-          ? { shapeTurnEvents: (events: AsyncIterable<AcpRuntimeEvent>) => antigravityLocalLinkEvents(events, [options.workingDirectory, binding.workspacePath]) } : {}),
+          ? { shapeTurnEvents: (events: AsyncIterable<AcpRuntimeEvent>) => antigravityLocalLinkEvents(antigravityAliases.restore(events), [options.workingDirectory, binding.workspacePath]) } : {}),
         claudeSkillNames: options.agent === "claude"
           ? (options.runtimeContext?.skills.map((skill) => skill.runtimeName) ?? [])
           : [],
