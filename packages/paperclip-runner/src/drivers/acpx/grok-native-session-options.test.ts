@@ -158,10 +158,13 @@ it("connects Grok on open during warm restore to satisfy effort admission in one
     });
   `);
   const profile = resolveQualifiedAcpxProfile("grok", "grok-4.7");
+  const children: ReturnType<typeof spawn>[] = [];
   const makeCommand = (spawnCount: { value: number }): VerifiedAcpxCommandLease => ({
     spawn: () => {
       spawnCount.value += 1;
-      return spawn(process.execPath, [fixture], { cwd: root, env: {}, stdio: "pipe" });
+      const child = spawn(process.execPath, [fixture], { cwd: root, env: {}, stdio: "pipe" });
+      children.push(child);
+      return child;
     },
     close: async () => undefined,
   });
@@ -171,10 +174,12 @@ it("connects Grok on open during warm restore to satisfy effort admission in one
     awaitProviderOwnership: async () => undefined,
     awaitProviderExit: async () => undefined,
   };
+  let port1: Awaited<ReturnType<typeof openQualifiedAcpxRuntime>> | null = null;
+  let port2: Awaited<ReturnType<typeof openQualifiedAcpxRuntime>> | null = null;
   try {
     // Turn 1: fresh bootstrap + prompt (persists lastPromptAt in the ACPX store)
     const turn1Spawns = { value: 0 };
-    const port1 = await openQualifiedAcpxRuntime({
+    port1 = await openQualifiedAcpxRuntime({
       profile,
       providerSessionKey: "grok-warm-key",
       cwd: root,
@@ -195,6 +200,7 @@ it("connects Grok on open during warm restore to satisfy effort admission in one
     for await (const _event of turn1.events) { /* drain */ }
     expect((await turn1.result).status).toBe("completed");
     await port1.close({ reason: "turn 1 complete" });
+    port1 = null;
     expect(turn1Spawns.value).toBe(1);
 
     // Turn 2: restore with resumeIdentity — must connect on open, satisfy effort admission
@@ -203,7 +209,7 @@ it("connects Grok on open during warm restore to satisfy effort admission in one
     const turn2Spawns = { value: 0 };
     const turn2Spans: string[] = [];
     const refreshConsumedCommand = vi.fn(async () => undefined);
-    const port2 = await openQualifiedAcpxRuntime({
+    port2 = await openQualifiedAcpxRuntime({
       profile,
       providerSessionKey: "grok-warm-key",
       resumeIdentity: {
@@ -238,6 +244,7 @@ it("connects Grok on open during warm restore to satisfy effort admission in one
     expect(output.join("")).toBe("GROK_SINGLE_SPAWN_OK");
     expect(turn2Spawns.value).toBe(1);
     await port2.close({ reason: "turn 2 complete" });
+    port2 = null;
 
     const wire = (await readFile(wirePath, "utf8")).trim().split("\n").map(line => JSON.parse(line));
     expect(wire.filter(r => ["session/new", "session/load", "session/resume"].includes(r.method)).map(r => r.method))
@@ -245,6 +252,9 @@ it("connects Grok on open during warm restore to satisfy effort admission in one
     expect(wire.some(r => r.method === "_x.ai/session/info")).toBe(false);
     expect(wire.filter(r => r.method === "session/prompt")).toHaveLength(2);
   } finally {
+    if (port2) await port2.close({ reason: "test cleanup" }).catch(() => undefined);
+    if (port1) await port1.close({ reason: "test cleanup" }).catch(() => undefined);
+    for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -276,8 +286,13 @@ it("fails closed if Grok connect-on-open warm restore acknowledges a mismatched 
     });
   `);
   const profile = resolveQualifiedAcpxProfile("grok", "grok-4.7");
+  const children: ReturnType<typeof spawn>[] = [];
   const makeCommand = (): VerifiedAcpxCommandLease => ({
-    spawn: () => spawn(process.execPath, [fixture], { cwd: root, env: {}, stdio: "pipe" }),
+    spawn: () => {
+      const child = spawn(process.execPath, [fixture], { cwd: root, env: {}, stdio: "pipe" });
+      children.push(child);
+      return child;
+    },
     close: async () => undefined,
   });
   const deps = {
@@ -286,8 +301,9 @@ it("fails closed if Grok connect-on-open warm restore acknowledges a mismatched 
     awaitProviderOwnership: async () => undefined,
     awaitProviderExit: async () => undefined,
   };
+  let port1: Awaited<ReturnType<typeof openQualifiedAcpxRuntime>> | null = null;
   try {
-    const port1 = await openQualifiedAcpxRuntime({
+    port1 = await openQualifiedAcpxRuntime({
       profile,
       providerSessionKey: "grok-mismatch-key",
       cwd: root,
@@ -308,6 +324,7 @@ it("fails closed if Grok connect-on-open warm restore acknowledges a mismatched 
     for await (const _event of turn1.events) { /* drain */ }
     expect((await turn1.result).status).toBe("completed");
     await port1.close({ reason: "turn 1 complete" });
+    port1 = null;
 
     const failure = await openQualifiedAcpxRuntime({
       profile,
@@ -332,6 +349,8 @@ it("fails closed if Grok connect-on-open warm restore acknowledges a mismatched 
     }, deps).catch(error => error);
     expect(acpxSidecarErrorCode(failure)).toBe("GROK_EFFORT_MISMATCH");
   } finally {
+    if (port1) await port1.close({ reason: "test cleanup" }).catch(() => undefined);
+    for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     await rm(root, { recursive: true, force: true });
   }
 });

@@ -786,19 +786,17 @@ export async function verifyQualifiedAcpxInstallation(
       ) {
         throw new Error("ACPX claude package omitted its qualified dependencies");
       }
-      for (const expected of QUALIFIED_CLAUDE_PROVIDER_DEPENDENCIES) {
-        if (
-          (declaredDependencies as Record<string, unknown>)[
-            expected.packageName
-          ] !== expected.dependencyDeclaration
-        ) {
-          throw new Error(
-            `ACPX claude package dependency mismatch for ${expected.packageName}`,
-          );
-        }
-      }
-      return Promise.all(
+      const dependencyResults = await Promise.allSettled(
         QUALIFIED_CLAUDE_PROVIDER_DEPENDENCIES.map(async (expected) => {
+          if (
+            (declaredDependencies as Record<string, unknown>)[
+              expected.packageName
+            ] !== expected.dependencyDeclaration
+          ) {
+            throw new Error(
+              `ACPX claude package dependency mismatch for ${expected.packageName}`,
+            );
+          }
           const dependencyPackageJsonPath = await realpath(
             resolvePackageJson(expected.packageName, serverPackageJsonPath!),
           );
@@ -817,6 +815,12 @@ export async function verifyQualifiedAcpxInstallation(
           };
         }),
       );
+      const resolvedDependencies: Array<{ directory: string; format: AcpxCommandFormat }> = [];
+      for (const result of dependencyResults) {
+        if (result.status === "rejected") throw result.reason;
+        resolvedDependencies.push(result.value);
+      }
+      return resolvedDependencies;
     })(),
     inspectDependencyAncestors(commandDirectory, packageDirectory, profile.agent),
   ]);
@@ -867,11 +871,13 @@ export async function verifyQualifiedAcpxInstallation(
     }
   }
   if (explicitRoots.length > 0) {
-    const inspectedRoots = await Promise.all(
+    const inspectedRootResults = await Promise.allSettled(
       explicitRoots.map((root) => inspectExplicitDependencyRoot(root.directory, root.label)),
     );
-    for (let index = 0; index < inspectedRoots.length; index++) {
-      dependencyAncestors.push(inspectedRoots[index]!);
+    for (let index = 0; index < inspectedRootResults.length; index++) {
+      const result = inspectedRootResults[index]!;
+      if (result.status === "rejected") throw result.reason;
+      dependencyAncestors.push(result.value);
       dependencyAncestorFormats.push(explicitRoots[index]!.format);
     }
   }
