@@ -227,6 +227,22 @@ describe("tool input schema admission", () => {
       expect(admitted.validate.errors).toHaveLength(1);
       expect(compile2020).toHaveBeenCalledTimes(1);
 
+      // Literal data under default/examples/const/enum must not be scanned as schema keywords.
+      const withLiteralDefaultPattern = {
+        type: "object",
+        title: "lazy-literal-default-pattern",
+        properties: {
+          config: {
+            type: "object",
+            default: { pattern: "[", $ref: "#/$defs/not-a-ref" },
+            examples: [{ pattern: "[" }],
+          },
+        },
+      };
+      const literalAdmitted = admitToolInputSchema(withLiteralDefaultPattern, { omitSchema: true, lazyCompile: true });
+      if (!literalAdmitted.ok) throw new Error("expected literal default/examples pattern to be admitted");
+      expect(literalAdmitted.validate({ config: { pattern: "[" } })).toBe(true);
+
       // Invalid schema type and invalid regex pattern are still rejected upfront.
       expect(admitToolInputSchema({ type: "object", title: "lazy-bad-type", properties: { a: { type: "text" } } }, { omitSchema: true, lazyCompile: true }))
         .toEqual({ ok: false, reason: "uncompilable" });

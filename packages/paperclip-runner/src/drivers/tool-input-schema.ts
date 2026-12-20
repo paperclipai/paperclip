@@ -117,19 +117,35 @@ function isolatedValidator(compiled: ValidateFunction): ValidateFunction {
   return validate;
 }
 
+const SINGLE_SUBSCHEMA_KEYWORDS = [
+  "additionalProperties",
+  "items",
+  "additionalItems",
+  "contains",
+  "propertyNames",
+  "not",
+  "if",
+  "then",
+  "else",
+  "unevaluatedItems",
+  "unevaluatedProperties",
+  "contentSchema",
+] as const;
+
+const ARRAY_SUBSCHEMA_KEYWORDS = ["allOf", "anyOf", "oneOf", "prefixItems"] as const;
+
+const MAP_SUBSCHEMA_KEYWORDS = [
+  "properties",
+  "patternProperties",
+  "$defs",
+  "definitions",
+  "dependentSchemas",
+] as const;
+
 function inspectLazyCompilability(node: unknown, seen = new Set<unknown>()): "lazy" | "eager" | "invalid" {
-  if (!node || typeof node !== "object") return "lazy";
+  if (!node || typeof node !== "object" || Array.isArray(node)) return "lazy";
   if (seen.has(node)) return "eager";
   seen.add(node);
-  if (Array.isArray(node)) {
-    let mode: "lazy" | "eager" = "lazy";
-    for (const item of node) {
-      const sub = inspectLazyCompilability(item, seen);
-      if (sub === "invalid") return "invalid";
-      if (sub === "eager") mode = "eager";
-    }
-    return mode;
-  }
   const obj = node as Record<string, unknown>;
   if ("$ref" in obj || "$dynamicRef" in obj || "$recursiveRef" in obj || "$async" in obj || "$id" in obj) {
     return "eager";
@@ -151,10 +167,40 @@ function inspectLazyCompilability(node: unknown, seen = new Set<unknown>()): "la
     }
   }
   let mode: "lazy" | "eager" = "lazy";
-  for (const value of Object.values(obj)) {
-    const sub = inspectLazyCompilability(value, seen);
-    if (sub === "invalid") return "invalid";
+  const visit = (child: unknown): boolean => {
+    const sub = inspectLazyCompilability(child, seen);
+    if (sub === "invalid") return false;
     if (sub === "eager") mode = "eager";
+    return true;
+  };
+  for (const key of SINGLE_SUBSCHEMA_KEYWORDS) {
+    if (key in obj) {
+      const value = obj[key];
+      if (key === "items" && Array.isArray(value)) {
+        for (const item of value) if (!visit(item)) return "invalid";
+      } else if (!visit(value)) {
+        return "invalid";
+      }
+    }
+  }
+  for (const key of ARRAY_SUBSCHEMA_KEYWORDS) {
+    const value = obj[key];
+    if (Array.isArray(value)) {
+      for (const item of value) if (!visit(item)) return "invalid";
+    }
+  }
+  for (const key of MAP_SUBSCHEMA_KEYWORDS) {
+    const value = obj[key];
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      for (const subschema of Object.values(value as Record<string, unknown>)) {
+        if (!visit(subschema)) return "invalid";
+      }
+    }
+  }
+  if (obj.dependencies && typeof obj.dependencies === "object" && !Array.isArray(obj.dependencies)) {
+    for (const dep of Object.values(obj.dependencies as Record<string, unknown>)) {
+      if (!Array.isArray(dep) && !visit(dep)) return "invalid";
+    }
   }
   return mode;
 }
