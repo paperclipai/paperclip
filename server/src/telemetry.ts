@@ -41,55 +41,71 @@ import {
   type PostHogNodeFactory,
 } from "./services/posthog-direct/index.js";
 
-export type ServerTelemetryPluginSink = (event: TelemetryPluginEvent) => boolean;
+export interface ServerTelemetryPluginSink {
+  (event: TelemetryPluginEvent): boolean | Promise<boolean>;
+  hasSubscribers?: () => boolean;
+}
 
 const PLUGIN_TELEMETRY_RPC_TIMEOUT_MS = 5_000;
 
 let client: TelemetryClient | null = null;
 let directTransport: PostHogDirectTransport | null = null;
 let pluginSink: ServerTelemetryPluginSink | null = null;
+let telemetryOptedOut = false;
 let initializationFailed = false;
 const exposedTrialActors = new Set<string>();
+const pendingTrialActors = new Set<string>();
+
+function isTelemetryDisallowed(): boolean {
+  if (telemetryOptedOut) return true;
+  if (client) return false;
+  return !resolveTelemetryConfig().enabled;
+}
 
 /**
  * Registers or clears the server-side telemetry plugin sink. When a sink
- * returns `true` for an event, Core treats the event as claimed by an active
+ * resolves to `true` for an event, Core treats the event as claimed by an active
  * plugin and skips direct PostHog delivery to avoid double-counting.
  */
 export function setServerTelemetryPluginSink(sink: ServerTelemetryPluginSink | null): void {
   pluginSink = sink;
 }
 
+function getEligibleTelemetryWorkers(
+  workerManager: Pick<PluginWorkerManager, "listRunningWorkers">,
+) {
+  const running = workerManager.listRunningWorkers?.() ?? [];
+  return running.filter(
+    (worker) =>
+      worker.status === "running"
+      && Boolean(worker.manifest?.capabilities?.includes("telemetry.events.subscribe"))
+      && worker.supportedMethods.includes("emitTelemetryEvent"),
+  );
+}
+
 /**
  * Builds a fire-and-forget telemetry sink backed by running plugin workers
  * that declare the `telemetry.events.subscribe` capability and advertise the
- * `emitTelemetryEvent` RPC method. Never throws or blocks the caller.
+ * `emitTelemetryEvent` RPC method. Resolves to `true` only when at least one
+ * worker accepts the RPC call, so rejected/closed/sleeping workers fall back
+ * cleanly to direct delivery. Never throws or blocks the caller.
  */
 export function createPluginWorkerTelemetrySink(
   workerManager: Pick<PluginWorkerManager, "listRunningWorkers" | "call">,
   options?: { timeoutMs?: number },
 ): ServerTelemetryPluginSink {
   const timeoutMs = options?.timeoutMs ?? PLUGIN_TELEMETRY_RPC_TIMEOUT_MS;
-  return (event: TelemetryPluginEvent): boolean => {
-    const running = workerManager.listRunningWorkers?.() ?? [];
-    let accepted = false;
-    for (const worker of running) {
-      if (
-        worker.status !== "running"
-        || !worker.manifest?.capabilities?.includes("telemetry.events.subscribe")
-        || !worker.supportedMethods.includes("emitTelemetryEvent")
-      ) {
-        continue;
-      }
-      accepted = true;
-      void workerManager
-        .call(worker.pluginId, "emitTelemetryEvent", event, timeoutMs)
-        .catch(() => {
-          // Best-effort plugin telemetry must never interrupt request paths.
-        });
-    }
-    return accepted;
+  const sink: ServerTelemetryPluginSink = (event: TelemetryPluginEvent): boolean | Promise<boolean> => {
+    const eligible = getEligibleTelemetryWorkers(workerManager);
+    if (eligible.length === 0) return false;
+    return Promise.allSettled(
+      eligible.map((worker) =>
+        workerManager.call(worker.pluginId, "emitTelemetryEvent", event, timeoutMs),
+      ),
+    ).then((results) => results.some((result) => result.status === "fulfilled"));
   };
+  sink.hasSubscribers = () => getEligibleTelemetryWorkers(workerManager).length > 0;
+  return sink;
 }
 
 function sanitizeTelemetryPluginProperties(
@@ -147,11 +163,21 @@ function buildTelemetryPluginEvent(
   };
 }
 
-function dispatchTelemetryEventToPlugins(event: TelemetryPluginEvent): boolean {
+function dispatchTelemetryEventToPlugins(
+  event: TelemetryPluginEvent,
+): boolean | Promise<boolean> {
+  if (isTelemetryDisallowed()) return false;
   const sink = pluginSink;
   if (!sink) return false;
   try {
-    return sink(event) === true;
+    const result = sink(event);
+    if (result && typeof (result as Promise<boolean>).then === "function") {
+      return (result as Promise<boolean>).then(
+        (accepted) => accepted === true,
+        () => false,
+      );
+    }
+    return result === true;
   } catch {
     return false;
   }
@@ -203,7 +229,11 @@ export function initTelemetry(
   if (client || initializationFailed) return client;
 
   const config = resolveTelemetryConfig(fileConfig);
-  if (!config.enabled) return null;
+  if (!config.enabled) {
+    telemetryOptedOut = true;
+    return null;
+  }
+  telemetryOptedOut = false;
 
   let pendingClient: TelemetryClient | null = null;
   try {
@@ -240,6 +270,17 @@ export function isPostHogDirectTelemetryActive(): boolean {
   return directTransport !== null;
 }
 
+/** Whether an active server-side telemetry plugin subscriber is registered and telemetry is enabled. */
+export function hasActiveServerTelemetryPlugin(): boolean {
+  if (isTelemetryDisallowed() || !pluginSink) return false;
+  return typeof pluginSink.hasSubscribers === "function" ? pluginSink.hasSubscribers() : true;
+}
+
+/** Whether server-side onboarding/product telemetry has any active delivery sink (plugin or direct PostHog). */
+export function isServerTelemetryActive(): boolean {
+  return isPostHogDirectTelemetryActive() || hasActiveServerTelemetryPlugin();
+}
+
 /**
  * Emits a Cloud-only direct PostHog event (never sent through the self-hosted
  * collector). Fire-and-forget; never throws to callers.
@@ -257,6 +298,29 @@ export function trackCloudPostHogEvent(
     occurredAt?: string;
   },
 ): void {
+  if (isTelemetryDisallowed()) return;
+  const transport = directTransport;
+  const sendDirect = () => {
+    if (!transport) return;
+    const normalizedContext: Partial<PostHogEventContext> | undefined = contextOverride
+      ? {
+          ...(contextOverride.userId ? { userId: contextOverride.userId } : {}),
+          ...(contextOverride.companyId ? { companyId: contextOverride.companyId } : {}),
+          ...(contextOverride.sessionId ? { sessionId: contextOverride.sessionId } : {}),
+          ...(contextOverride.windowId ? { windowId: contextOverride.windowId } : {}),
+        }
+      : undefined;
+    void transport
+      .captureCloudEvent({
+        event,
+        ...(options?.occurredAt ? { occurredAt: options.occurredAt } : {}),
+        properties,
+        contextOverride: normalizedContext,
+      })
+      .catch(() => {
+        // Best-effort analytics must never break product flows.
+      });
+  };
   if (pluginSink) {
     const pluginEvent = buildTelemetryPluginEvent(
       event,
@@ -264,28 +328,16 @@ export function trackCloudPostHogEvent(
       contextOverride,
       options?.occurredAt,
     );
-    if (dispatchTelemetryEventToPlugins(pluginEvent)) return;
+    const dispatched = dispatchTelemetryEventToPlugins(pluginEvent);
+    if (dispatched === true) return;
+    if (dispatched && typeof dispatched.then === "function") {
+      void dispatched.then((accepted) => {
+        if (!accepted) sendDirect();
+      });
+      return;
+    }
   }
-  const transport = directTransport;
-  if (!transport) return;
-  const normalizedContext: Partial<PostHogEventContext> | undefined = contextOverride
-    ? {
-        ...(contextOverride.userId ? { userId: contextOverride.userId } : {}),
-        ...(contextOverride.companyId ? { companyId: contextOverride.companyId } : {}),
-        ...(contextOverride.sessionId ? { sessionId: contextOverride.sessionId } : {}),
-        ...(contextOverride.windowId ? { windowId: contextOverride.windowId } : {}),
-      }
-    : undefined;
-  void transport
-    .captureCloudEvent({
-      event,
-      ...(options?.occurredAt ? { occurredAt: options.occurredAt } : {}),
-      properties,
-      contextOverride: normalizedContext,
-    })
-    .catch(() => {
-      // Best-effort analytics must never break product flows.
-    });
+  sendDirect();
 }
 
 /**
@@ -300,10 +352,11 @@ export function trackCloudTrialExposure(input: {
   enabledOverride?: boolean;
   onboardingVariantOverride?: OnboardingVariant;
 }): void {
+  if (isTelemetryDisallowed()) return;
   const transport = directTransport;
   if (!transport && !pluginSink) return;
   const dedupeKey = `${input.userId ?? "workspace"}:${input.companyId ?? ""}`;
-  if (exposedTrialActors.has(dedupeKey)) return;
+  if (exposedTrialActors.has(dedupeKey) || pendingTrialActors.has(dedupeKey)) return;
   const onboardingVariant = input.onboardingVariantOverride
     ? normalizeOnboardingVariant(input.onboardingVariantOverride)
     : typeof input.enabledOverride === "boolean"
@@ -329,6 +382,26 @@ export function trackCloudTrialExposure(input: {
     $feature_flag_response: onboardingVariant,
     surface: input.surface,
   };
+  const sendDirect = () => {
+    if (!transport) return;
+    exposedTrialActors.add(dedupeKey);
+    void transport
+      .captureCloudEvent({
+        event: "$feature_flag_called",
+        properties: exposureProperties,
+        contextOverride: {
+          ...(input.userId ? { userId: input.userId } : {}),
+          ...(input.companyId ? { companyId: input.companyId } : {}),
+        },
+        setOncePersonProperties: {
+          initial_onboarding_variant: onboardingVariant,
+          cloud_trial_inference_cohort: cohort,
+        },
+      })
+      .catch(() => {
+        // Best-effort analytics must never break product flows.
+      });
+  };
   if (pluginSink) {
     const pluginEvent = buildTelemetryPluginEvent(
       "$feature_flag_called",
@@ -342,29 +415,25 @@ export function trackCloudTrialExposure(input: {
         ...(input.companyId ? { companyId: input.companyId } : {}),
       },
     );
-    if (dispatchTelemetryEventToPlugins(pluginEvent)) {
+    const dispatched = dispatchTelemetryEventToPlugins(pluginEvent);
+    if (dispatched === true) {
       exposedTrialActors.add(dedupeKey);
       return;
     }
+    if (dispatched && typeof dispatched.then === "function") {
+      pendingTrialActors.add(dedupeKey);
+      void dispatched.then((accepted) => {
+        pendingTrialActors.delete(dedupeKey);
+        if (accepted) {
+          exposedTrialActors.add(dedupeKey);
+        } else {
+          sendDirect();
+        }
+      });
+      return;
+    }
   }
-  if (!transport) return;
-  exposedTrialActors.add(dedupeKey);
-  void transport
-    .captureCloudEvent({
-      event: "$feature_flag_called",
-      properties: exposureProperties,
-      contextOverride: {
-        ...(input.userId ? { userId: input.userId } : {}),
-        ...(input.companyId ? { companyId: input.companyId } : {}),
-      },
-      setOncePersonProperties: {
-        initial_onboarding_variant: onboardingVariant,
-        cloud_trial_inference_cohort: cohort,
-      },
-    })
-    .catch(() => {
-      // Best-effort analytics must never break product flows.
-    });
+  sendDirect();
 }
 
 /** Stops timers, sends queued events, then closes the PostHog client if any. */
@@ -385,7 +454,9 @@ export function resetTelemetryForTests(): void {
   client = null;
   directTransport = null;
   pluginSink = null;
+  telemetryOptedOut = false;
   initializationFailed = false;
   exposedTrialActors.clear();
+  pendingTrialActors.clear();
   resetResolvedCloudTrialInferenceEnabledForTests();
 }

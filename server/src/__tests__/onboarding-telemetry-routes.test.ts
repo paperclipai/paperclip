@@ -4,10 +4,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { errorHandler } from "../middleware/index.js";
 
 const mockTrackCloudPostHogEvent = vi.hoisted(() => vi.fn());
-const mockIsPostHogDirectTelemetryActive = vi.hoisted(() => vi.fn(() => true));
+const mockIsServerTelemetryActive = vi.hoisted(() => vi.fn(() => true));
 
 vi.mock("../telemetry.js", () => ({
-  isPostHogDirectTelemetryActive: mockIsPostHogDirectTelemetryActive,
+  isServerTelemetryActive: mockIsServerTelemetryActive,
   trackCloudPostHogEvent: mockTrackCloudPostHogEvent,
 }));
 
@@ -38,8 +38,8 @@ function createTestApp(
 describe("POST /api/onboarding/telemetry", () => {
   beforeEach(() => {
     mockTrackCloudPostHogEvent.mockReset();
-    mockIsPostHogDirectTelemetryActive.mockReset();
-    mockIsPostHogDirectTelemetryActive.mockReturnValue(true);
+    mockIsServerTelemetryActive.mockReset();
+    mockIsServerTelemetryActive.mockReturnValue(true);
   });
 
   it("forwards validated onboarding events to PostHog with board user and company context", async () => {
@@ -253,7 +253,7 @@ describe("POST /api/onboarding/telemetry", () => {
   });
 
   it("signals X-Paperclip-Telemetry-Delivered: 0 when direct delivery is inactive", async () => {
-    mockIsPostHogDirectTelemetryActive.mockReturnValue(false);
+    mockIsServerTelemetryActive.mockReturnValue(false);
     const app = createTestApp({
       type: "board",
       userId: "paperclip-id:user-1",

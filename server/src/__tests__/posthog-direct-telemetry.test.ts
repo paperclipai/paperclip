@@ -951,6 +951,73 @@ describe("server telemetry sender selection", () => {
     expect(posthog.captured.find((m) => m.event === "$feature_flag_called")).toBeUndefined();
   });
 
+  it("Cloud: falls back to directTransport when a subscribed plugin worker rejects the RPC", async () => {
+    const posthog = fakePostHog();
+    initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory });
+    const callMock = vi.fn().mockRejectedValue(new Error("worker sleeping"));
+    setServerTelemetryPluginSink(
+      createPluginWorkerTelemetrySink({
+        listRunningWorkers: () => [
+          ({
+            pluginId: "analytics.plugin",
+            status: "running",
+            supportedMethods: ["emitTelemetryEvent"],
+            manifest: { capabilities: ["telemetry.events.subscribe"] },
+          }) as unknown as PluginWorkerHandle,
+        ],
+        call: callMock as unknown as Parameters<typeof createPluginWorkerTelemetrySink>[0]["call"],
+      }),
+    );
+
+    trackCloudPostHogEvent(
+      "cloud_trial.migrated",
+      { provider: "anthropic" },
+      { userId: "user-42", companyId: "co-1" },
+    );
+    trackCloudTrialExposure({
+      surface: "onboarding_wizard",
+      userId: "user-42",
+      companyId: "co-1",
+      onboardingVariantOverride: "free_inference_1",
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await shutdownTelemetry();
+
+    expect(callMock).toHaveBeenCalledTimes(2);
+    expect(posthog.captured.find((m) => m.event === "cloud_trial.migrated")).toBeDefined();
+    expect(posthog.captured.find((m) => m.event === "$feature_flag_called")).toBeDefined();
+  });
+
+  it("respects telemetry opt-out (enabled: false) and never forwards events to plugin sinks", async () => {
+    initTelemetry({ enabled: false }, { env: CLOUD_ENV });
+    const callMock = vi.fn().mockResolvedValue(null);
+    setServerTelemetryPluginSink(
+      createPluginWorkerTelemetrySink({
+        listRunningWorkers: () => [
+          ({
+            pluginId: "analytics.plugin",
+            status: "running",
+            supportedMethods: ["emitTelemetryEvent"],
+            manifest: { capabilities: ["telemetry.events.subscribe"] },
+          }) as unknown as PluginWorkerHandle,
+        ],
+        call: callMock as unknown as Parameters<typeof createPluginWorkerTelemetrySink>[0]["call"],
+      }),
+    );
+
+    trackCloudPostHogEvent("cloud_trial.started", { source: "seed" }, { userId: "user-1", companyId: "co-1" });
+    trackCloudTrialExposure({
+      surface: "onboarding_wizard",
+      userId: "user-1",
+      companyId: "co-1",
+      onboardingVariantOverride: "free_inference_1",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(callMock).not.toHaveBeenCalled();
+  });
+
   it("Cloud: falls back to directTransport when no plugin declares telemetry.events.subscribe", async () => {
     const posthog = fakePostHog();
     initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory });

@@ -5,7 +5,7 @@ import {
   type OnboardingTelemetryEventInput,
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
-import { isPostHogDirectTelemetryActive, trackCloudPostHogEvent } from "../telemetry.js";
+import { isServerTelemetryActive, trackCloudPostHogEvent } from "../telemetry.js";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
@@ -86,7 +86,7 @@ export function onboardingTelemetryRoutes(options: OnboardingTelemetryRouteOptio
         res.status(429).json({ error: "Too many onboarding telemetry events" });
         return;
       }
-      const delivered = isPostHogDirectTelemetryActive();
+      const delivered = isServerTelemetryActive();
       if (delivered) {
         const properties = onboardingTelemetryEventToPostHogProperties(body);
         const occurredAt = resolveSafeOccurredAt(body.occurredAt, now());

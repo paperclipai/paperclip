@@ -452,6 +452,7 @@ describe("browser onboarding telemetry DOM bridge", () => {
 
     const received: Array<{
       event: string;
+      companyId?: string;
       properties: Record<string, string | number | boolean>;
       occurredAt?: string;
     }> = [];
@@ -459,6 +460,7 @@ describe("browser onboarding telemetry DOM bridge", () => {
       rawEvent.preventDefault();
       const custom = rawEvent as CustomEvent<{
         event: string;
+        companyId?: string;
         properties: Record<string, string | number | boolean>;
         occurredAt?: string;
       }>;
@@ -467,12 +469,14 @@ describe("browser onboarding telemetry DOM bridge", () => {
     window.addEventListener("paperclip:onboarding-telemetry", listener);
     try {
       captureOnboardingStepCompleted("connect_model", "subscription", {
+        companyId: "11111111-1111-4111-8111-111111111111",
         provider: "Anthropic",
         adapterType: "claude_local",
       });
       expect(received).toHaveLength(1);
       expect(received[0]).toEqual({
         event: "onboarding_step_completed",
+        companyId: "11111111-1111-4111-8111-111111111111",
         properties: {
           step: "connect_model",
           outcome: "subscription",

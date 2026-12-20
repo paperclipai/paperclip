@@ -67,6 +67,7 @@ function defaultSendOnboardingTelemetry(payload: OnboardingTelemetryEventInput):
       const event = new CustomEvent("paperclip:onboarding-telemetry", {
         detail: {
           event: payload.event,
+          ...(payload.companyId ? { companyId: payload.companyId } : {}),
           properties,
           ...(payload.occurredAt ? { occurredAt: payload.occurredAt } : {}),
         },
