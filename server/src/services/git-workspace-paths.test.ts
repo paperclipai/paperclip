@@ -7,6 +7,7 @@ import { materializeIsolatedTaskDirectory } from "./isolated-task-directory.js";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { isolatedTaskSourceIdentity } from "./workspace-source-lock.js";
 import { managedClonePrefix, workspaceGitOptions } from "./git-workspace-paths.js";
+import { isHostedTaskFolder, permittedHostFolder, setManagedSandboxFloorSettings } from "./managed-sandbox-host-floor.js";
 import { materializeFreshWorkspaceSeed } from "./fresh-workspace-seed.js";
 import { findNativeChatWorkspaceScope, nativeChatWorkspaceCwd } from "./native-runtime/native-chat-workspace.js";
 
@@ -43,6 +44,26 @@ describe("repository seed directories", () => {
     await expect(isolatedTaskSourceIdentity("other-company", root)).rejects.toThrow("workspace_source_company_mismatch");
     expect(await materializeIsolatedTaskDirectory(seed)).toBe(root);
     expect(await materializeIsolatedTaskDirectory({ ...seed, attemptId: identity.attemptId.slice(0, -1) + "4" })).not.toBe(root);
+  });
+
+  it("recognizes only the matching hosted task in a compact seed", async () => {
+    const restore = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
+    try {
+      const root = await materializeIsolatedTaskDirectory({ ...identity, repositorySeed: true });
+      const folder = path.join(root, "workspace");
+      await mkdir(folder);
+      expect(await permittedHostFolder(folder, identity)).toBe(folder);
+      expect(await isHostedTaskFolder(folder, identity)).toBe(true);
+      expect(await isHostedTaskFolder(folder, { ...identity, issueId: "other" })).toBe(false);
+      expect(await isHostedTaskFolder(folder, { ...identity, companyId: "other" })).toBe(false);
+      expect(await permittedHostFolder(folder, { companyId: "other" })).toBeNull();
+      for (const invalid of [root, path.join(root, "seed.json"), path.join(path.dirname(root), "bad", "workspace")]) {
+        expect(await permittedHostFolder(invalid, identity)).toBeNull();
+        expect(await isHostedTaskFolder(invalid, identity)).toBe(false);
+      }
+    } finally {
+      restore();
+    }
   });
 
   it("keeps an existing standard directory and rejects ambiguous roots", async () => {
