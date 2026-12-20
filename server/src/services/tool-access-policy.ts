@@ -2199,17 +2199,37 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     return ids.slice().sort().join(",");
   }
 
-  async function computeEffectiveProfiles(
-    ctx: ToolAccessContext,
+  type BindingWithProfile = {
+    binding: typeof toolProfileBindings.$inferSelect;
+    profile: typeof toolProfiles.$inferSelect;
+  };
+
+  function profileBindingsScopeKey(ctx: {
+    companyId: string;
+    agentId: string | null;
+    projectId: string | null;
+    routineId: string | null;
+    issueId: string | null;
+    gatewayId: string | null;
+  }): string {
+    return `profile-bindings-with-profiles:${ctx.companyId}\0${ctx.agentId ?? "\x01"}\0${ctx.projectId ?? "\x01"}\0${ctx.routineId ?? "\x01"}\0${ctx.issueId ?? "\x01"}\0${ctx.gatewayId ?? "\x01"}`;
+  }
+
+  function loadProfileBindingsWithProfiles(
+    ctx: {
+      companyId: string;
+      agentId: string | null;
+      projectId: string | null;
+      routineId: string | null;
+      issueId: string | null;
+      gatewayId: string | null;
+    },
     cache?: ToolAccessDecisionCache,
     cacheState?: DecisionCacheState,
-  ): Promise<EffectiveProfileState> {
-    type BindingWithProfile = {
-      binding: typeof toolProfileBindings.$inferSelect;
-      profile: typeof toolProfiles.$inferSelect;
-    };
-    const bindingsKey = `profile-bindings-with-profiles:${ctx.companyId}\0${ctx.agentId ?? "\x01"}\0${ctx.projectId ?? "\x01"}\0${ctx.routineId ?? "\x01"}\0${ctx.issueId ?? "\x01"}\0${ctx.gatewayId ?? "\x01"}`;
+  ): Promise<BindingWithProfile[]> {
+    const bindingsKey = profileBindingsScopeKey(ctx);
     const cachedBindings = cacheState?.resolved.get(bindingsKey) as BindingWithProfile[] | undefined;
+    if (cachedBindings !== undefined) return Promise.resolve(cachedBindings);
     const targetConditions = [
       and(eq(toolProfileBindings.targetType, "company"), eq(toolProfileBindings.targetId, ctx.companyId)),
       ...(ctx.agentId ? [and(eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, ctx.agentId))] : []),
@@ -2218,29 +2238,47 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       ...(ctx.issueId ? [and(eq(toolProfileBindings.targetType, "issue"), eq(toolProfileBindings.targetId, ctx.issueId))] : []),
       ...(ctx.gatewayId ? [and(eq(toolProfileBindings.targetType, "gateway"), eq(toolProfileBindings.targetId, ctx.gatewayId))] : []),
     ];
+    return cachedRead(cache, cacheState, bindingsKey, async () =>
+      db
+        .select({ binding: toolProfileBindings, profile: toolProfiles })
+        .from(toolProfileBindings)
+        .innerJoin(
+          toolProfiles,
+          and(
+            eq(toolProfiles.id, toolProfileBindings.profileId),
+            eq(toolProfiles.companyId, toolProfileBindings.companyId),
+          ),
+        )
+        .where(and(
+          eq(toolProfileBindings.companyId, ctx.companyId),
+          or(...targetConditions),
+        )));
+  }
+
+  function loadEnabledPoliciesForCompany(
+    companyId: string,
+    cache?: ToolAccessDecisionCache,
+    cacheState?: DecisionCacheState,
+  ): Promise<PolicySelectorIndex<EnabledToolPolicy>> {
+    const enabledPoliciesKey = `enabled-policies:${companyId}`;
+    const cachedPolicies = cacheState?.resolved.get(enabledPoliciesKey) as PolicySelectorIndex<EnabledToolPolicy> | undefined;
+    if (cachedPolicies !== undefined) return Promise.resolve(cachedPolicies);
+    return cachedRead(cache, cacheState, enabledPoliciesKey, async () => indexEnabledToolPolicies(
+      await db.select().from(toolPolicies).where(and(eq(toolPolicies.companyId, companyId), eq(toolPolicies.enabled, true))).orderBy(asc(toolPolicies.priority), asc(toolPolicies.createdAt))));
+  }
+
+  async function computeEffectiveProfiles(
+    ctx: ToolAccessContext,
+    cache?: ToolAccessDecisionCache,
+    cacheState?: DecisionCacheState,
+  ): Promise<EffectiveProfileState> {
     const gatewayId = ctx.gatewayId;
     const gatewayKey = gatewayId ? `gateway-profile-mode:${ctx.companyId}:${gatewayId}` : null;
     const cachedGateway = gatewayKey
       ? cacheState?.resolved.get(gatewayKey) as Array<{ defaultProfileMode: string | null }> | undefined
       : undefined;
     const [bindingRows, gatewayRows] = await Promise.all([
-      cachedBindings !== undefined
-        ? Promise.resolve(cachedBindings)
-        : cachedRead(cache, cacheState, bindingsKey, async () =>
-            db
-              .select({ binding: toolProfileBindings, profile: toolProfiles })
-              .from(toolProfileBindings)
-              .innerJoin(
-                toolProfiles,
-                and(
-                  eq(toolProfiles.id, toolProfileBindings.profileId),
-                  eq(toolProfiles.companyId, toolProfileBindings.companyId),
-                ),
-              )
-              .where(and(
-                eq(toolProfileBindings.companyId, ctx.companyId),
-                or(...targetConditions),
-              ))),
+      loadProfileBindingsWithProfiles(ctx, cache, cacheState),
       !gatewayId
         ? Promise.resolve<Array<{ defaultProfileMode: string | null }>>([])
         : cachedGateway !== undefined
@@ -3814,9 +3852,65 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     }
   }
 
+  async function prefetchEvaluationContext(
+    input: {
+      companyId: string;
+      agentId: string | null;
+      projectId: string | null;
+      routineId: string | null;
+      issueId: string | null;
+      gatewayId: string | null;
+    },
+    cache: ToolAccessDecisionCache,
+  ): Promise<void> {
+    const cacheState = getDecisionCacheState(cache);
+    const loadProfilesAndEntries = async () => {
+      const bindingRows = await loadProfileBindingsWithProfiles(input, cache, cacheState);
+      if (bindingRows.length === 0 || input.gatewayId) return;
+      const matchingBindings: Array<typeof toolProfileBindings.$inferSelect> = [];
+      const profilesById = new Map<string, typeof toolProfiles.$inferSelect>();
+      for (let i = 0; i < bindingRows.length; i += 1) {
+        const row = bindingRows[i]!;
+        matchingBindings.push(row.binding);
+        if (!profilesById.has(row.profile.id)) {
+          profilesById.set(row.profile.id, row.profile);
+        }
+      }
+      const batchBindings = effectiveToolProfileBindings(
+        matchingBindings,
+        Array.from(profilesById.values()),
+        null,
+        { includeAdditiveAppProfiles: true },
+      );
+      const batchActiveProfileIds: string[] = [];
+      for (const id of profileIdsInBindingOrder(batchBindings)) {
+        const profile = profilesById.get(id);
+        if (profile && profile.status === "active") batchActiveProfileIds.push(profile.id);
+      }
+      if (batchActiveProfileIds.length === 0) return;
+      const allEntriesKey = `all-profile-entries:${input.companyId}:${sortedIdKey(batchActiveProfileIds)}`;
+      if (cacheState?.resolved.has(allEntriesKey) || cache.has(allEntriesKey)) return;
+      await cachedRead(cache, cacheState, allEntriesKey, async () => {
+        const rows = await db
+          .select()
+          .from(toolProfileEntries)
+          .where(and(
+            eq(toolProfileEntries.companyId, input.companyId),
+            inArray(toolProfileEntries.profileId, batchActiveProfileIds),
+          ));
+        return indexProfileEntriesByProfile(rows);
+      });
+    };
+    await Promise.all([
+      loadProfilesAndEntries(),
+      loadEnabledPoliciesForCompany(input.companyId, cache, cacheState),
+    ]);
+  }
+
   return {
     decide,
     prefetchForListing,
+    prefetchEvaluationContext,
     admitInvocation,
     writeAudit,
     recordInvocation,

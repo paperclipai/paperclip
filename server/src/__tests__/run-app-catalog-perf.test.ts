@@ -275,6 +275,9 @@ describe.skipIf(!support.supported)("runAppCatalog direct-tool batching and quer
         q.query.includes('from "tool_profile_bindings"') &&
         q.query.includes('inner join "tool_profiles"'),
     );
+    const enabledPolicyReads = queries.filter((q) =>
+      q.query.includes('from "tool_policies"'),
+    );
     const fullCatalogDecisionReads = queries.filter(
       (q) =>
         q.query.includes('from "tool_catalog_entries"') &&
@@ -289,6 +292,7 @@ describe.skipIf(!support.supported)("runAppCatalog direct-tool batching and quer
     expect(profileEntryReads).toHaveLength(1);
     expect(separateToolProfileReads).toHaveLength(0);
     expect(joinedProfileBindingReads).toHaveLength(1);
+    expect(enabledPolicyReads).toHaveLength(1);
     expect(fullCatalogDecisionReads).toHaveLength(0);
 
     await db.execute(sql`analyze tool_catalog_entries`);
