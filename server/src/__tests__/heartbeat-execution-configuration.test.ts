@@ -10,6 +10,7 @@ import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, authUsers, companies, companyMemberships, companySkills, companySkillTestRuns, createDb, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, projects, plugins, environments } from "@paperclipai/db";
+import { environmentSkillConfig } from "../services/environment-skills.js";
 import { companySkillService } from "../services/company-skills.js";
 import { withSkillVersionCacheLock } from "../services/skill-version-cache.js";
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
@@ -614,8 +615,11 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     const restoring = await configuration(f, config, { skillVersions: {}, skillSelectionSnapshot: true }, "paperclip_runner", false, "shared_workspace", environment as Environment);
     expect(await restoring.prepare()).toMatchObject({ prepared: true, runtimeSkillEntries: [] });
     const fresh = await configuration(f, config, {}, "paperclip_runner", false, "shared_workspace", environment as Environment);
-    const rejected = await fresh.prepare().then(() => false, error => { expect(error.message).toMatch(/pinned Git commit/); return true; });
-    expect(rejected).toBe(true);
+    await expect(fresh.prepare()).rejects.toMatchObject({
+      name: "ConfigurationIncompleteFailure", code: "configuration_incomplete",
+      resultJson: { configurationIncomplete: { reason: "skill_unavailable", actionUrl: "/skills" } },
+    });
+    await expect(environmentSkillConfig(db, f.companyId, environment, config)).rejects.toThrow(/pinned Git commit/);
   });
 
   it("reports a shadowed assignment and captures only the required plugin skill", async () => {
@@ -629,6 +633,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
         skills: [{ skillKey: "desktop", displayName: "Desktop" }] } });
     const [environment] = await db.insert(environments).values({ name: randomUUID(), driver: "plugin", config: { pluginKey, driverKey: "tasks" } }).returning();
     await db.update(issues).set({ description: `Use [company skill](skill://${existing.id}).` }).where(eq(issues.id, f.issueId));
+    await environmentSkillConfig(db, f.companyId, environment, {});
     const config = { paperclipSkillSync: { desiredSkills: [existing.key] } };
     const run = await configuration(f, config, {}, "paperclip_runner", false, "shared_workspace", environment as Environment);
     const result = await run.prepare();
@@ -1030,14 +1035,14 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     const f = await seed(true);
     const skill = await companySkillService(db).createLocalSkill(f.companyId, { name: "Referenced workflow", markdown: "# Workflow\nSaved instructions.\n" });
     await db.update(issues).set({ description: `Use [workflow](skill://${skill.id}).` }).where(eq(issues.id, f.issueId));
-    const copy = fs.copyFile.bind(fs);
-    const error = Object.assign(new Error(`Fixture version copy failed: ${f.credential}`), {
+    const createStaging = fs.mkdtemp.bind(fs);
+    const error = Object.assign(new Error(`Fixture version installation failed: ${f.credential}`), {
       name: kind === "storage" ? "ServiceUnavailable" : "AccessDenied", $metadata: { httpStatusCode: kind === "storage" ? 503 : 403 } });
     recordS3Failure(error, "get_object");
-    const failure = vi.spyOn(fs, "copyFile").mockImplementation(async (...args) => {
-      if (String(args[1]).includes(`.${skill.currentVersionId}-`)) throw error;
-      return copy(...args);
-    });
+    const failure = vi.spyOn(fs, "mkdtemp").mockImplementation((async (prefix: string, options?: Parameters<typeof fs.mkdtemp>[1]) => {
+      if (String(prefix).includes(`.${skill.currentVersionId}-`)) throw error;
+      return createStaging(prefix, options);
+    }) as typeof fs.mkdtemp);
     const { finished, input } = await execute(f);
     failure.mockRestore();
     if (kind === "storage") {
@@ -1047,9 +1052,9 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     } else {
       expect(finished).toMatchObject({ status: "failed", errorCode: "configuration_incomplete", resultJson: {
         configurationIncomplete: { reason: "skill_unavailable", skillKey: skill.key,
-          skillVersionId: skill.currentVersionId, detail: expect.stringContaining("Fixture version copy failed") },
+          skillVersionId: skill.currentVersionId, detail: expect.stringContaining("Fixture version installation failed") },
       } });
-      expect(finished.error).toContain("Fixture version copy failed");
+      expect(finished.error).toContain("Fixture version installation failed");
     }
     expect(JSON.stringify({ error: finished.error, resultJson: finished.resultJson })).not.toContain(f.credential);
     expect(finished.contextSnapshot?.skillVersions).toMatchObject({ [skill.key]: skill.currentVersionId });
