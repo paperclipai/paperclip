@@ -573,7 +573,6 @@ async function prepareHeartbeatExecutionConfigurationInner(
   let skillsPrepareEndedAtMs = skillsPrepareStartedAtMs;
   let skillDeliveryConfig: Record<string, unknown> = baseSkillConfig;
   let resolvedShadowedSkills: Array<{ key: string; shadowedBy: string }> = savedShadowedSkills;
-  let followsLocalFolder = false;
   let pendingSkillSnapshotPatch: Record<string, unknown> | null = null;
   const reuseAdmittedSkills = input.task.adoptingLiveRunner === true && hasStoredVersions
     && persistedNativeExecutionInput != null && "runtimeContext" in persistedNativeExecutionInput;
@@ -599,10 +598,6 @@ async function prepareHeartbeatExecutionConfigurationInner(
         ...(hasStoredVersions
           ? { onlyKeys: new Set(Object.keys(storedVersions)) }
           : { selectionConfig: effectiveResolvedConfig, includeLegacy: agent.adapterType !== "paperclip_runner" }),
-        onFilesLeftOut: async message => {
-          await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "warn", message,
-            payload: { code: "SKILL_FILES_LEFT_OUT" } });
-        },
         selectVersions: async entries => {
           const available = hasStoredVersions ? entries.filter(entry => Object.prototype.hasOwnProperty.call(storedVersions, entry.key)) : entries;
           const availableKeys = new Set(available.map(entry => entry.key));
@@ -624,8 +619,6 @@ async function prepareHeartbeatExecutionConfigurationInner(
               : resolveLegacyPaperclipDesiredSkillNames(effectiveResolvedConfig, available);
           const selectedKeys = new Set(desiredKeys.filter(key => availableKeys.has(key)));
           const resolved = available.filter(entry => selectedKeys.has(entry.key));
-          // A local edit can change the next selection without changing a DB revision.
-          followsLocalFolder = resolved.some(entry => entry.followsLocalFolder);
           skillDeliveryConfig = writePaperclipSkillSyncPreference(effectiveResolvedConfig,
             resolved.map(entry => ({ key: entry.key, versionId: entry.versionId ?? null })));
           if (!hasStoredVersions) {
@@ -896,7 +889,6 @@ async function prepareHeartbeatExecutionConfigurationInner(
   };
   const canStoreWarmCache = Boolean(
     warmEligible &&
-    !followsLocalFolder &&
     !hasStoredVersions &&
     warmCacheKey &&
     preAiResolvedConfig &&

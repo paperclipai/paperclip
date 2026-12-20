@@ -216,7 +216,7 @@ describe.skipIf(!support.supported)('skill source persistence', () => {
       await tx.execute(sql`SET LOCAL lock_timeout = '8s'`);
       await tx.select().from(companySkills).where(eq(companySkills.id, second.id)).for('update');
       locked(); await maySave;
-      return companySkillService(versionDb).createVersion(companyId, second.id, {}, null, { database: tx, skipInventoryRefresh: true, skill: second, fileInventory: [{ path: 'SKILL.md', kind: 'skill', content: md('manual') }] });
+      return companySkillService(versionDb).createVersion(companyId, second.id, {}, null, { database: tx, skill: second, fileInventory: [{ path: 'SKILL.md', kind: 'skill', content: md('manual') }] });
     });
     await secondLocked;
     const changed = { 'a/SKILL.md': `${md('a')}Changed A.`, 'b/SKILL.md': `${md('b')}Changed B.` };

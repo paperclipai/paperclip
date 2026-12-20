@@ -257,7 +257,7 @@ export function skillInstallationMaintenance(db: Db, storage?: StorageService) {
                 originVersionId = (await companySkillService(db).createVersion(skill.companyId, skill.id,
                   { label: "Original catalog package" }, { type: "system" }, {
                     database: tx, fileInventory: origin, packageSnapshotId: originCandidate.packageSnapshotId,
-                    packageFileMap: originCandidate.packageFileMap, updateCurrentVersion: false, skipInventoryRefresh: true,
+                    packageFileMap: originCandidate.packageFileMap, updateCurrentVersion: false,
                   })).id;
               }
             },
