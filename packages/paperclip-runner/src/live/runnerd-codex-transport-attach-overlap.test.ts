@@ -684,6 +684,7 @@ describe("runnerd warm attach registration and prepareLaunch overlap", () => {
         expect.arrayContaining([
           "runner.resume.prepare_provider",
           "runner.resume.registration",
+          "runner.resume.checkpoint_flush",
           "runner.resume.activate",
           "runner.resume.registration_ready",
           "runner.resume.attach_command",
