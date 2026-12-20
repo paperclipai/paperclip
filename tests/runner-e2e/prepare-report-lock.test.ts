@@ -246,7 +246,8 @@ it.skipIf(pendingDependabotLock).each(['valid', 'unknown-lock', 'changed-patch',
         expect(createHash('sha256').update(await readFile(lock)).digest('hex')).toBe(policy.outputSha256);
         await writeFile(lock, committed);
       }
-      if (committedHash === policy.outputSha256) {
+      const needsCorrection = policy.inputSha256 !== policy.outputSha256;
+      if (committedHash === policy.outputSha256 && needsCorrection) {
         execFileSync('git', ['apply', '--reverse', path.join(relative, 'report-lock.patch')], { cwd: root });
       }
       const input = await readFile(lock);
@@ -255,7 +256,7 @@ it.skipIf(pendingDependabotLock).each(['valid', 'unknown-lock', 'changed-patch',
       if (variant === 'changed-patch') await writeFile(path.join(relative, 'report-lock.patch'), 'changed');
       if (variant === 'wrong-output') { policy.outputSha256 = '0'.repeat(64); await writeFile(path.join(relative, 'report-lock.json'), JSON.stringify(policy)); }
       if (variant === 'valid') {
-        expect(await prepareReportLock(root)).toBe('reviewed-correction');
+        expect(await prepareReportLock(root)).toBe(needsCorrection ? 'reviewed-correction' : 'already-reviewed');
         expect(createHash('sha256').update(await readFile(lock)).digest('hex')).toBe(policy.outputSha256);
         expect(await prepareReportLock(root)).toBe('already-reviewed');
         await checkReviewedUiDependencies(path.resolve(here, '../..'), root, await readFile(lock, 'utf8'));
@@ -341,6 +342,15 @@ it('admits a verified trusted lock that already resolves without a correction', 
     expect(policy).toMatchObject({ inputSha256: hash(original), outputSha256: hash(original), patchSha256: hash('') });
     expect(await readFile(path.join(relative, 'report-lock.patch'), 'utf8')).toBe('');
     expect(await prepareReportLock(root)).toBe('already-reviewed');
+    // Tampering with the empty patch file or lockfile still fails closed.
+    await writeFile(path.join(relative, 'report-lock.patch'), 'changed');
+    await expect(prepareReportLock(root)).rejects.toThrow('patch changed');
+    await writeFile(path.join(relative, 'report-lock.patch'), '');
+    await writeFile(path.join(root, 'pnpm-lock.yaml'), 'unknown\n');
+    await expect(prepareReportLock(root)).rejects.toThrow('Reporting lock changed');
+    await writeFile(path.join(root, 'pnpm-lock.yaml'), original);
+    await writeFile(path.join(relative, 'report-lock.json'), JSON.stringify({ ...policy, outputSha256: '0'.repeat(64) }));
+    await expect(prepareReportLock(root)).rejects.toThrow();
   });
 });
 
