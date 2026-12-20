@@ -71,6 +71,9 @@ import { RepositoryCatalogUnavailableError } from "../repository-catalog-unavail
 import { ManagedProjectAuthCheckUnavailableError } from "../managed-project-auth-check-unavailable-error.js";
 import { failedPreparationOwnsBoundedRetry } from "../failed-preparation-retry.js";
 import { deliverBudgetResumeContinuations, markBudgetCancelledWorkForResume } from "../budget-resume-continuation.js";
+import { NativePredecessorRetirementUnprovenError } from "../native-runtime/predecessor-retirement.js";
+import { createUnconfirmedPluginCheckpointError } from "../environment-task-runtime.js";
+import { pluginTaskResumeRefused } from "../plugin-task-resume.js";
 
 vi.mock("../live-events.js", () => ({ publishLiveEvent: vi.fn() }));
 vi.mock("../../sentry.js", async importOriginal => {
@@ -1735,7 +1738,7 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "not_scheduled", reason: "Fixture scheduler boundary", issueId: null });
     await f.completion.failRunSetup(f.setup(error, scenario === "started"));
     const failed = await read(f.run.id);
-    const retried = scenario === "fresh" || scenario === "wrapped";
+    const retried = scenario === "fresh" || scenario === "wrapped" || scenario === "retained";
     expect(failed).toMatchObject({ status: "failed", errorCode: retried ? "runner_revision_mismatch" : "setup_failed" });
     expect(failed.resultJson).not.toHaveProperty("configurationIncomplete");
     if (retried) {
@@ -3804,5 +3807,199 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect((failedExec?.resultJson as Record<string, unknown> | null)?.workspaceValidation).toBeUndefined();
     expect(continuesAutomatically(failedExec!)).toBe(false);
     expect(agentRunFailureCause({ errorCode: failedExec!.errorCode, providerFailureCategory: null })).toBe("missing_access");
+  });
+
+  it("waits with runner_revision_wait when a restarted native run hits runner_revision_mismatch in failRunSetup", async () => {
+    const f = await fixture({
+      runtimeMode: "native",
+      nativeSessionId: randomUUID(),
+      runnerInstanceId: randomUUID(),
+    });
+    const mismatch = Object.assign(
+      new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+      {
+        data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")),
+        pluginTaskError: { operation: "describe" as const, rpcErrorCode: "worker_error" as const, errorCode: "runner_revision_mismatch" as const },
+      },
+    );
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "scheduled",
+      run: f.run,
+      dueAt: new Date("2099-01-01T00:00:00.000Z"),
+      attempt: 1,
+      maxAttempts: 10,
+      reusedExisting: false,
+    });
+    await f.completion.failRunSetup(f.setup(mismatch));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "runner_revision_mismatch",
+      resultJson: expect.objectContaining({
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        pluginTaskError: { operation: "describe", rpcErrorCode: "worker_error", errorCode: "runner_revision_mismatch" },
+      }),
+    });
+    expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id, errorCode: "runner_revision_mismatch" }),
+      f.agent,
+      RUNNER_REVISION_MISMATCH_RETRY,
+    );
+  });
+
+  it("classifies NativePredecessorRetirementUnprovenError in failRun as native_predecessor_retirement_unproven while preserving fresh-sandbox fallback", async () => {
+    const f = await fixture({ runtimeMode: "native" });
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Unretired predecessor on reused sandbox",
+      assigneeAgentId: f.agent.id,
+      status: "in_progress",
+    }).returning();
+    const predecessorRunId = randomUUID();
+    const err = new NativePredecessorRetirementUnprovenError(
+      predecessorRunId,
+      "sandbox-lease-1",
+      new Error("Controller journal drain timed out"),
+    );
+    const fallback = {
+      version: 1 as const,
+      providerWorkStarted: false as const,
+      predecessorRunId,
+      replacedProviderLeaseIds: ["sandbox-lease-1"],
+    };
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "scheduled",
+      run: f.run,
+      dueAt: new Date("2099-01-01T00:00:00.000Z"),
+      attempt: 1,
+      maxAttempts: 5,
+      reusedExisting: false,
+    });
+    await f.completion.failRun({
+      ...f.failure(err),
+      issueId: issue!.id,
+      legacyAdapterEntered: false,
+      nativeDispatchMayHaveStarted: false,
+      predecessorRetirementFallback: fallback,
+    });
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "native_predecessor_retirement_unproven",
+      resultJson: expect.objectContaining({
+        predecessorRetirementFallback: expect.objectContaining({
+          version: 1,
+          providerWorkStarted: false,
+          predecessorRunId,
+          replacedProviderLeaseIds: ["sandbox-lease-1"],
+        }),
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+      }),
+    });
+    expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id, errorCode: "native_predecessor_retirement_unproven" }),
+      f.agent,
+      { retryReason: "interrupted_preparation" },
+    );
+    expect(agentRunFailureCause({ errorCode: failed.errorCode, providerFailureCategory: null })).toBe("platform_error");
+    expect(continuesAutomatically(failed)).toBe(true);
+
+    const fMissed = await fixture({ runtimeMode: "native" }, "MIS2");
+    await fMissed.completion.failRun({
+      ...fMissed.failure(err),
+      legacyAdapterEntered: false,
+      nativeDispatchMayHaveStarted: false,
+      predecessorRetirementFallback: null,
+    });
+    const missed = await read(fMissed.run.id);
+    expect(missed).toMatchObject({
+      status: "failed",
+      errorCode: "native_predecessor_retirement_unproven",
+    });
+    expect(continuesAutomatically(missed)).toBe(false);
+    expect(agentRunFailureCause({ errorCode: missed.errorCode, providerFailureCategory: null })).toBe("platform_error");
+  });
+
+  it("classifies refused plugin task resumes in failRun out of adapter_failed while preserving exact resume diagnostics", async () => {
+    const interruption = {
+      at: "2099-01-01T00:00:00.000Z",
+      disposition: "retryable_failure",
+      reason: "native_session_interrupted",
+      providerAttempt: 1,
+      stderrTail: "Failed query during event append",
+      providerSessionEstablished: true,
+      checkpointExists: true,
+    };
+    const fTransient = await fixture({ runtimeMode: "native" }, "PT1");
+    const [issue1] = await db.insert(issues).values({ companyId: fTransient.run.companyId, title: "Unconfirmed checkpoint" }).returning();
+    await db.update(heartbeatRuns).set({ nativeIssueId: issue1!.id }).where(eq(heartbeatRuns.id, fTransient.run.id));
+    const leaseOwner = `runner:resume:${randomUUID()}`;
+    await db.insert(nativeRunFinalizations).values({
+      runId: fTransient.run.id,
+      companyId: fTransient.run.companyId,
+      issueId: issue1!.id,
+      phase: "observed",
+      attempt: 1,
+      leaseOwner,
+      leaseExpiresAt: new Date(Date.now() + 20 * 60_000),
+      recoveryHistory: [interruption],
+    });
+    const unconfirmed = createUnconfirmedPluginCheckpointError({ executionStopped: true });
+    await fTransient.completion.failRun(fTransient.failure(new Error("checkpoint read failed", { cause: unconfirmed })));
+    const failedTransient = await read(fTransient.run.id);
+    expect(failedTransient).toMatchObject({
+      status: "failed",
+      errorCode: "native_session_interrupted",
+      resultJson: expect.objectContaining({
+        nativeExactResumeRefusal: expect.objectContaining({
+          originalFailureCode: "native_session_interrupted",
+          interruptedAttempt: 1,
+          refusal: "checkpoint read failed",
+        }),
+      }),
+    });
+    expect(agentRunFailureCause({ errorCode: failedTransient.errorCode, providerFailureCategory: null })).toBe("platform_error");
+    expect(continuesAutomatically(failedTransient)).toBe(true);
+    const { settleUnstartedNativeSessionResume } = await import("../native-runtime/native-failed-run-owner-release.js");
+    await expect(settleUnstartedNativeSessionResume(db, { runId: fTransient.run.id, leaseOwner, attempt: 1 })).resolves.toBe(true);
+    const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, fTransient.run.id));
+    expect(coordinator).toMatchObject({ phase: "terminal_failure", failureCode: "native_session_interrupted" });
+
+    const fPermanent = await fixture({ runtimeMode: "native" }, "PT2");
+    await fPermanent.completion.failRun(fPermanent.failure(pluginTaskResumeRefused("predecessor_candidate_missing")));
+    const failedPermanent = await read(fPermanent.run.id);
+    expect(failedPermanent).toMatchObject({
+      status: "failed",
+      errorCode: "runner_harness_state_mismatch",
+    });
+    expect(agentRunFailureCause({ errorCode: failedPermanent.errorCode, providerFailureCategory: null })).toBe("platform_error");
+  });
+
+  it.each([
+    ["with reason", new Error("native_portable_task_ownership_unverified (reason: portable_claim_missing)")],
+    ["wrapped in cause", new Error("reattach failed", { cause: new Error("native_portable_task_ownership_unverified (reason: reused_lease_receipt_missing)") })],
+    ["bare prefix", new Error("native_portable_task_ownership_unverified")],
+  ] as const)("classifies native_portable_task_ownership_unverified (%s) in failRun and failRunSetup as permanent native_portable_task_ownership_unverified", async (_label, err) => {
+    const f = await fixture({ runtimeMode: "native" }, `PO${randomUUID().slice(0, 4)}`);
+    await f.completion.failRun({ ...f.failure(err), legacyAdapterEntered: false });
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "native_portable_task_ownership_unverified",
+    });
+    expect(agentRunFailureCause({ errorCode: failed.errorCode, providerFailureCategory: null })).toBe("platform_error");
+    expect(continuesAutomatically(failed)).toBe(false);
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+
+    const fSetup = await fixture({ runtimeMode: "legacy" }, `PS${randomUUID().slice(0, 4)}`);
+    await fSetup.completion.failRunSetup(fSetup.setup(err));
+    const failedSetup = await read(fSetup.run.id);
+    expect(failedSetup).toMatchObject({
+      status: "failed",
+      errorCode: "native_portable_task_ownership_unverified",
+    });
+    expect(agentRunFailureCause({ errorCode: failedSetup.errorCode, providerFailureCategory: null })).toBe("platform_error");
+    expect(continuesAutomatically(failedSetup)).toBe(false);
+    expect(fSetup.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
   });
 });
