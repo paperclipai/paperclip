@@ -234,5 +234,19 @@ describe("continuation-cause dedicated wait-retry classification", () => {
     expect(isSetupFailureBeforeProviderWork(retryableSetupRun)).toBe(true);
     expect(continuationCauseIsSystemOwned(retryableSetupRun)).toBe(true);
     expect(continuesAutomatically(retryableSetupRun)).toBe(true);
+
+    const predecessorRetirementFallbackRun = {
+      status: "failed",
+      errorCode: "native_predecessor_retirement_unproven",
+      error: "The previous run's session on this sandbox could not be retired",
+      retryOfRunId: null,
+      scheduledRetryReason: null,
+      contextSnapshot: { wakeReason: "issue_assigned" },
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "codex" } } },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    };
+    expect(isSetupFailureBeforeProviderWork(predecessorRetirementFallbackRun)).toBe(true);
+    expect(continuesAutomatically(predecessorRetirementFallbackRun)).toBe(true);
+    expect(continuesAutomatically({ ...predecessorRetirementFallbackRun, resultJson: null })).toBe(false);
   });
 });
