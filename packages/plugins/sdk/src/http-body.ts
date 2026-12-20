@@ -9,10 +9,6 @@ export interface HttpBodyResult extends HttpBodyWireFields {
 }
 
 export interface HttpBodyEncodeOptions {
-  /**
-   * Workers that do not send `acceptsBodyBase64` in their `http.fetch` request
-   * build their `Response` from `body` alone, so keep the lossy text copy for them.
-   */
   base64Supported?: boolean;
 }
 
