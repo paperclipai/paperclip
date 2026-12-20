@@ -79,6 +79,7 @@ function slackDraft(): ToolConnection {
 
 let host: HTMLDivElement;
 let root: Root;
+let archived = false;
 
 async function renderConnections() {
   window.history.replaceState({}, "", "/APP/apps/connections");
@@ -104,9 +105,14 @@ beforeEach(() => {
   document.body.append(host);
   root = createRoot(host);
   toastMock.mockReset();
+  archived = false;
   vi.mocked(toolsApi.listGallery).mockResolvedValue({ apps: [] } as never);
-  vi.mocked(toolsApi.listApplications).mockResolvedValue({ applications: [slackApplication()] } as never);
-  vi.mocked(toolsApi.listConnections).mockResolvedValue({ connections: [slackDraft()] } as never);
+  vi.mocked(toolsApi.listApplications).mockImplementation(async () => ({
+    applications: [{ ...slackApplication(), status: archived ? "archived" : "draft" }],
+  }) as never);
+  vi.mocked(toolsApi.listConnections).mockImplementation(async () => ({
+    connections: [{ ...slackDraft(), status: archived ? "archived" : "draft" }],
+  }) as never);
   vi.mocked(toolsApi.listProfiles).mockResolvedValue({ profiles: [] } as never);
   vi.mocked(toolsApi.getCloudConnectorEnrollment).mockResolvedValue({ configured: true } as never);
   vi.mocked(accessApi.listUserDirectory).mockResolvedValue({ users: [] } as never);
@@ -125,11 +131,14 @@ afterEach(async () => {
 describe("Connections draft visibility", () => {
   it("shows a first-sign-in OAuth draft and deletes it through archiveConnection", async () => {
     const connection = slackDraft();
-    const archiveSpy = vi.mocked(toolsApi.archiveConnection).mockResolvedValue({
-      ...connection,
-      status: "archived",
-      removal: {},
-    } as never);
+    const archiveSpy = vi.mocked(toolsApi.archiveConnection).mockImplementation(async () => {
+      archived = true;
+      return {
+        ...connection,
+        status: "archived",
+        removal: {},
+      } as never;
+    });
 
     await renderConnections();
 
@@ -155,6 +164,11 @@ describe("Connections draft visibility", () => {
     });
     await vi.waitFor(() => {
       expect(archiveSpy).toHaveBeenCalledWith(connection.id);
+    });
+    await vi.waitFor(() => {
+      expect(host.textContent).not.toContain("Setup incomplete");
+      expect(host.textContent).not.toContain("Acme Slack");
+      expect(host.textContent).toContain("No connections yet.");
     });
   });
 });

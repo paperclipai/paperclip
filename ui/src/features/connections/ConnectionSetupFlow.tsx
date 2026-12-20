@@ -90,7 +90,7 @@ import {
   isGoogleWorkspaceUnifiedSlug,
 } from "@paperclipai/shared";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
-import { useNavigate, useParams, useSearchParams } from "@/lib/router";
+import { Link, useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { ONE_CLICK_PARAM, SIGN_IN_GUIDANCE_SLUGS, availableToolConnectionMethods, canUseAutomaticOAuthFastPath, hasOneClickPopup, releaseOneClickPopup, takeOneClickPopup } from "./one-click-oauth";
 import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
@@ -2340,7 +2340,7 @@ function StandardConnectionSetupFlow({
     const storedSource = typeof storedConfig.sourceTemplateKey === "string"
       ? storedConfig.sourceTemplateKey
       : null;
-    if (storedSource && storedSource !== entry.slug) return;
+    if (storedSource && !retainedSourceMatches(entry.slug, storedSource)) return;
 
     const storedMethodKey = typeof storedConfig.connectionMethodKey === "string"
       ? storedConfig.connectionMethodKey
@@ -2549,12 +2549,8 @@ function StandardConnectionSetupFlow({
           This saved draft does not match the requested provider. The connection was not changed.
         </p>
         <div className="mt-5 flex flex-wrap gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            onClick={() => navigate(`/apps/${resumeConnection.id}/permissions`)}
-          >
-            Open saved connection
+          <Button asChild variant="outline">
+            <Link to={`/apps/${resumeConnection.id}/permissions`}>Open saved connection</Link>
           </Button>
           <Button type="button" variant="outline" onClick={() => navigate("/apps")}>
             Back to apps

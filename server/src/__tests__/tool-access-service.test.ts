@@ -2792,6 +2792,37 @@ describeEmbeddedPostgres("tool access service", () => {
     expect(coldState.requestedScopes).toEqual(["https://www.googleapis.com/auth/gmail.readonly"]);
   });
 
+  it("resumes a closed-beta Workspace draft through the unified google-workspace route", async () => {
+    const company = await createCompany(db);
+    const userId = `workspace-closed-beta-${randomUUID()}`;
+    await grantBoardUser(db, company.id, userId, [], "owner");
+    const actor = { actorType: "user" as const, actorId: userId };
+    const service = createTestToolAccessService(db);
+    const drafted = await service.connectGalleryApp(company.id, {
+      galleryKey: "google-workspace-closed-beta",
+      connectionMethodKey: "customer-workspace-oauth",
+      grantKind: "user",
+      oauthClient: { clientId: "fixture-client", clientSecret: "fixture-secret" },
+    }, actor);
+    const [draft] = await db.select().from(toolConnections).where(eq(toolConnections.id, drafted.connectionId));
+    expect(draft.status).toBe("draft");
+    expect(draft.config.sourceTemplateKey).toBe("google-workspace-closed-beta");
+    const draftClientSecret = draft.credentialSecretRefs.find((ref) => ref.configPath === "oauth.client_secret");
+    expect(draftClientSecret).toBeTruthy();
+    const resumed = await service.connectGalleryApp(company.id, {
+      galleryKey: "google-workspace",
+      connectionMethodKey: "customer-workspace-oauth",
+      grantKind: "user",
+      resumeConnectionId: drafted.connectionId,
+      oauthClient: { clientId: "fixture-client" },
+    }, actor);
+    expect(resumed.connectionId).toBe(drafted.connectionId);
+    const [retained] = await db.select().from(toolConnections).where(eq(toolConnections.id, drafted.connectionId));
+    expect(retained.config.sourceTemplateKey).toBe("google-workspace");
+    expect(retained.credentialSecretRefs.find((ref) => ref.configPath === "oauth.client_secret")?.secretId)
+      .toBe(draftClientSecret?.secretId);
+  });
+
   it.each(["bound", "first-use"] as const)("preserves the latest Workspace draft choice across overlapping %s customer starts", async (bindingMode) => {
     const company = await createCompany(db);
     const userId = `workspace-overlap-${randomUUID()}`;

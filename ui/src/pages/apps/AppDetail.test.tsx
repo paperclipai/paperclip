@@ -370,6 +370,7 @@ describe("AppDetail custom MCP draft setup and error recovery", () => {
 
     expect(archiveSpy).toHaveBeenCalledWith(connection.id);
     expect(pushToastMock).toHaveBeenCalledWith(expect.objectContaining({ title: "Disconnected" }));
+    expect(el.querySelector('[data-testid="apps-home"]')).not.toBeNull();
   });
 
   it("reports a failed draft removal without showing a success state", async () => {
