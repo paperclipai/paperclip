@@ -48,3 +48,8 @@ it("reads a slash after a value as division, not a regular expression", () => {
   const source = 'const a=b/c,d=e[0]/f(1)/g;i++/2;import{x}from"react";';
   expect(rewrite(source)).toMatch(/from"blob:/);
 });
+
+it("leaves a specifier named like an Object property alone", () => {
+  const source = 'import"constructor";import{a}from"toString";';
+  expect(rewrite(source)).toBe(source);
+});
