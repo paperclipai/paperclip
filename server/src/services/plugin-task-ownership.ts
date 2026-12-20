@@ -73,6 +73,11 @@ export type PortableTaskOwnershipRefusal =
   | "origin_identity_mismatch"
   | "portable_root_unverified"
   | "portable_claim_missing"
+  | "portable_claim_missing_same_task"
+  | "portable_claim_missing_other_task"
+  | "portable_claim_unready"
+  | "portable_checkpoint_unavailable"
+  | "reused_lease_receipt_missing"
   | "portable_lineage_mismatch";
 
 function unavailable(reason?: PortableTaskOwnershipRefusal): never {
@@ -368,6 +373,24 @@ async function assertAttachedReusableLeaseChain(db: Db, target: Lease, input: {
   return unavailable("portable_root_unverified");
 }
 
+async function missingPortableClaimReason(
+  db: Db, companyId: string, target: Lease, identity: Record<string, unknown>,
+): Promise<PortableTaskOwnershipRefusal> {
+  const metadata = target.metadata ?? {};
+  if (metadata.portableTaskPredecessor !== undefined) return "portable_checkpoint_unavailable";
+  if (metadata.portableTaskPreviousLeaseId !== undefined) return "portable_claim_unready";
+  if (metadata.runnerTaskReused === true || metadata.runnerTaskPreviousLeaseId !== undefined) return "reused_lease_receipt_missing";
+  const originLeaseId = identity.environmentLeaseId;
+  if (typeof originLeaseId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(originLeaseId)) {
+    return "portable_claim_missing";
+  }
+  const [origin] = await db.select({ provider: environmentLeases.provider, providerLeaseId: environmentLeases.providerLeaseId })
+    .from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.id, originLeaseId)));
+  if (!origin) return "portable_claim_missing";
+  return origin.provider === target.provider && origin.providerLeaseId === target.providerLeaseId
+    ? "portable_claim_missing_same_task" : "portable_claim_missing_other_task";
+}
+
 export async function assertAttachedPortableTask(db: Db, input: {
   companyId: string; leaseId: string; taskId: string; runId: string; identity: Record<string, unknown>;
 }) {
@@ -380,7 +403,7 @@ export async function assertAttachedPortableTask(db: Db, input: {
     return assertAttachedReusableLeaseChain(db, target, input);
   }
   const claim = await readPortableTaskClaimForLease(db, input.companyId, target);
-  if (!claim) return unavailable("portable_claim_missing");
+  if (!claim) return unavailable(await missingPortableClaimReason(db, input.companyId, target, input.identity));
   if (claim.target.providerLeaseId !== input.taskId) return unavailable("target_task_mismatch");
   if (!matchesAttachedPortableTaskIdentity(claim.target, input.identity, input.runId)) return unavailable("attached_identity_mismatch");
   if (!matchesPortableLineage(claim.operation.identity, input.identity)) return unavailable("portable_lineage_mismatch");
