@@ -39,7 +39,7 @@ import { registerCancelledWorkspacePreservationWork } from "./native-runtime/nat
 import { readUpgradeReadiness } from "./heartbeat/upgrade-readiness.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
-import { isLocalSharedProjectWorkspace, readFreshWorkspaceReadiness, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
+import { isLocalSharedProjectWorkspace, readFreshWorkspaceReadiness, reaffirmRetryReuseReadiness, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
 import { settleFailedNativeRecoveryPreparation } from "./native-runtime/native-recovery-preparation-failure.js";
 import { promptInjectionPreventionService } from "./prompt-injection-prevention.js";
 import { responsibilitySummaryModelGenerator } from "./responsibility-summary-generator.js";
@@ -2913,9 +2913,25 @@ export function heartbeatService(
             retryWorkspaceCandidate = retained;
         }
       }
-      if (suppressFreshIsolationForSharedProject) {
-        if (retryWorkspaceCandidate) freshWorkspace = retryWorkspaceCandidate;
-        else if (freshWorkspace?.mode === "fresh_isolated_workspace") freshWorkspace = null;
+      if (suppressFreshIsolationForSharedProject && issueId && !externalProvider) {
+        const reuseReadiness = freshWorkspace?.mode === "reuse_issue_workspace"
+          ? freshWorkspace
+          : retryWorkspaceCandidate;
+        if (reuseReadiness) {
+          const reaffirmed = await timePreparation("workspace_verification", () =>
+            reaffirmRetryReuseReadiness(db, pluginWorkerManager, run, issueId, responsibleUserId, reuseReadiness,
+              agent.adapterType === "paperclip_runner" && pluginWorkerManager
+                ? { selectCandidate: async () => true } : undefined));
+          if (reaffirmed) {
+            freshWorkspace = reaffirmed;
+            retryWorkspaceCandidate = reaffirmed;
+          } else {
+            freshWorkspace = null;
+            retryWorkspaceCandidate = undefined;
+          }
+        } else if (freshWorkspace?.mode === "fresh_isolated_workspace") {
+          freshWorkspace = null;
+        }
       }
       run = {
         ...run,

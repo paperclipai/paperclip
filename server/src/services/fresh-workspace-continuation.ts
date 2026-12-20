@@ -553,6 +553,54 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
   return readiness;
 }
 
+/** Re-check writer safety for an admitted reuse choice before heartbeat prepares it. */
+export async function reaffirmRetryReuseReadiness(
+  db: Db,
+  workers: WorkspaceWorkers | undefined,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "contextSnapshot">,
+  issueId: string,
+  responsibleUserId: string | null,
+  readiness: Extract<ContinuationReadiness, { mode: "reuse_issue_workspace" }>,
+  options?: {
+    selectCandidate?: (workspace: typeof executionWorkspaces.$inferSelect) => Promise<boolean>;
+  },
+): Promise<Extract<ContinuationReadiness, { mode: "reuse_issue_workspace" }> | null> {
+  if (run.contextSnapshot?.taskRetryRequestId !== readiness.retryIntentId) return null;
+  const [source] = await db.select().from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
+    eq(heartbeatRuns.id, readiness.sourceRunId),
+    sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issueId}`,
+  ));
+  if (!source) return null;
+  const holds = await db.select({ cause: issueRecoveryActions.cause, evidence: issueRecoveryActions.evidence })
+    .from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, run.companyId),
+      eq(issueRecoveryActions.sourceIssueId, issueId),
+      sql`${issueRecoveryActions.evidence}->>'runId' = ${source.id}`));
+  if (holds.some(hold => !recoveryGenerationSettled(hold.evidence, source.id) ||
+      sourceNeedsWorkspaceRepair(hold.cause, source.resultJson))) return null;
+  const retained = await retainedIssueWorkspaceForRetry(db, {
+    companyId: run.companyId, issueId, agentId: run.agentId, successorRunId: run.id,
+    source, cause: null, evidence: null,
+    sourceRetryIntentId: source.contextSnapshot?.taskRetryRequestId,
+    verifyProviderWorkspace: options?.selectCandidate ?? (workers ? async workspace => {
+      try {
+        return Boolean(await preparePluginWorkspace(db, workers, {
+          companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id, responsibleUserId,
+          projectId: workspace.projectId, projectWorkspaceId: workspace.projectWorkspaceId,
+          existingWorkspaceId: workspace.id, mode: workspace.mode, strategy: workspace.strategyType,
+          verifyExisting: true,
+        }));
+      } catch (error) {
+        const failure = findWorkspaceProviderFailure(error);
+        if (failure?.reason !== "binding_mismatch" && failure?.reason !== "unsupported_operation") throw error;
+        return false;
+      }
+    } : undefined),
+  });
+  if (!retained || retained.id !== readiness.workspaceId) return null;
+  return { ...readiness, cwd: retained.cwd ?? readiness.cwd };
+}
+
 /** A running retry can retain its previous checkout after verifying a committed fresh fallback. */
 export async function verifyRetryWorkspace(
   db: Db,

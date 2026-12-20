@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { and, eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   agentWakeupRequests, agents, applyPendingMigrations, companies, createDb, environmentLeases, executionWorkspaces,
   heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, projects, workspaceOperations, type Db,
@@ -13,7 +13,7 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../__tests__/helpers/external-test-database.js";
 import { admitExplicitNativeContinuation } from "./explicit-native-continuation.js";
-import { readFreshWorkspaceReadiness, verifyRetryWorkspace } from "./fresh-workspace-continuation.js";
+import { readFreshWorkspaceReadiness, reaffirmRetryReuseReadiness, verifyRetryWorkspace } from "./fresh-workspace-continuation.js";
 import { describeRetainedPriorWorkspace, parsePorcelainZ } from "./fresh-workspace-seed.js";
 import { recordNativeLocalProcessStop } from "./native-local-process-stop.js";
 import { createSystemRecovery, failSystemRecovery, readSystemRecovery, SystemRecoveryFailure } from "./system-recovery-state.js";
@@ -38,8 +38,10 @@ describe.skipIf(!support.supported)("Retry workspace continuity after exhausted 
     db = createDb(database.connectionString);
     await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: false });
   }, 90_000);
+  afterEach(async () => {
+    await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: false });
+  });
   afterAll(async () => {
-    if (db) await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: false });
     await db?.$client.end();
     await database?.cleanup();
     if (root) await rm(root, { recursive: true, force: true });
@@ -190,6 +192,21 @@ describe.skipIf(!support.supported)("Retry workspace continuity after exhausted 
       issueId: f.issueId, nativeIssueId: f.issueId, runnerProfileJson: null,
       contextSnapshot: { issueId: f.issueId, taskRetryRequestId: receipt.requestId },
       runtimeMode: "native" })).toBeNull();
+  }, 30_000);
+
+  it("reaffirms admitted shared reuse only while the workspace has no other writer", async () => {
+    const f = await seed("exhausted_generation");
+    const sharedPrimary = join(root, `${f.issueId}-shared`);
+    await cp(f.primary, sharedPrimary, { recursive: true });
+    await db.update(executionWorkspaces).set({ mode: "shared_workspace", strategyType: "project_primary",
+      cwd: sharedPrimary, providerType: "local_fs", providerRef: sharedPrimary })
+      .where(eq(executionWorkspaces.id, f.workspace.id));
+    const { successor, readiness } = await retry(f);
+    expect(readiness?.mode).toBe("reuse_issue_workspace");
+    if (readiness?.mode !== "reuse_issue_workspace") throw new Error("expected reuse_issue_workspace readiness");
+    await db.insert(environmentLeases).values({ companyId: f.companyId, issueId: f.issueId,
+      provider: "local", status: "active", leasePolicy: "ephemeral", executionWorkspaceId: f.workspace.id });
+    expect(await reaffirmRetryReuseReadiness(db, undefined, successor, f.issueId, null, readiness)).toBeNull();
   }, 30_000);
 
   it("reuses a local shared project workspace on Retry when isolated workspaces are off", async () => {
