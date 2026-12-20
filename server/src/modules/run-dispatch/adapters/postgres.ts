@@ -359,7 +359,7 @@ export function createPostgresRunDispatchAdapter(
                 // companies -> projects -> agents -> issues -> heartbeat_runs.
                 // Select the budget scope fields on these locked rows so Phase 1
                 // admission reuses them without re-querying companies/projects/agents.
-                const [companyRows, projectRows, agentRows, , runRows] = await Promise.all([
+                const [companyRows, projectRows, agentRows] = await Promise.all([
                   typedTx.select({ id: companies.id, ...companyScopeFields }).from(companies)
                     .where(eq(companies.id, input.companyId)).for("share"),
                   hint!.projectId
@@ -368,6 +368,12 @@ export function createPostgresRunDispatchAdapter(
                     : Promise.resolve(null),
                   typedTx.select({ id: agents.id, lifecycleState: agents.lifecycleState, ...agentScopeFields }).from(agents)
                     .where(and(eq(agents.id, hint!.agentId), eq(agents.companyId, input.companyId))).for("share"),
+                ]);
+                const company = companyRows[0] ?? null;
+                if (!company || company.id !== input.companyId) {
+                  return { company: null, project: null, agent: null, run: null };
+                }
+                const [, runRows] = await Promise.all([
                   hintedIssueId
                     ? typedTx
                         .select({ id: issues.id })
@@ -384,7 +390,7 @@ export function createPostgresRunDispatchAdapter(
                     .for("update"),
                 ]);
                 return {
-                  company: companyRows[0] ?? null,
+                  company,
                   project: projectRows?.[0] ?? null,
                   agent: agentRows[0] ?? null,
                   run: runRows[0] ?? null,
