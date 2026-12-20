@@ -10,7 +10,7 @@ import { AppLogo } from "@/pages/apps/AppLogo";
 import {
   buildManagedAiHarnessAdapterConfig,
   findOnboardingAutoAssignManagedHarness,
-  isHiddenManagedPluginConnection,
+  isManagedPluginConnection,
   listManagedAiHarnesses,
   managedAiHarnessBinding,
   type ManagedAiHarnessOption,
@@ -45,22 +45,24 @@ export function useOnboardingAutoAssignManagedHarness({
 }): {
   harness: ManagedAiHarnessOption | null;
   hasUserAiConnection: boolean;
+  isLoading: boolean;
 } {
   const aiConnectionsQuery = useQuery(
     aiConnectionsQueryOptions(companyId, { enabled: open }),
   );
+  const isLoading = Boolean(companyId) && open && aiConnectionsQuery.isPending;
   return useMemo(() => {
     const pluginProviders = aiConnectionsQuery.data?.pluginProviders;
     const connections = aiConnectionsQuery.data?.connections ?? [];
     const hasUserAiConnection = connections.some(
       (connection) =>
         connection.status === "connected" &&
-        !isHiddenManagedPluginConnection(connection, pluginProviders),
+        !isManagedPluginConnection(connection, pluginProviders),
     );
     const allowed = new Set(availableBaseHarnesses);
     const harness = findOnboardingAutoAssignManagedHarness(pluginProviders, allowed);
-    return { harness, hasUserAiConnection };
-  }, [aiConnectionsQuery.data?.connections, aiConnectionsQuery.data?.pluginProviders, availableBaseHarnesses]);
+    return { harness, hasUserAiConnection, isLoading };
+  }, [aiConnectionsQuery.data?.connections, aiConnectionsQuery.data?.pluginProviders, availableBaseHarnesses, isLoading]);
 }
 
 export function ManagedAiHarnessTiles({

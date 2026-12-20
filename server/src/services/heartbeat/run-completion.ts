@@ -18,7 +18,8 @@ import {
   isCloudTrialExhaustedError,
   isCloudTrialWorkRequiresModelError,
 } from "../cloud-trial-inference.js";
-import { isManagedAiBudgetExhaustedMessage } from "../managed-ai-exhaustion.js";
+import { isManagedAiAgentProviderExhausted } from "../managed-ai-exhaustion.js";
+import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { nativeTaskSessionPublicationHandled } from "../native-runtime/native-task-session-publication.js";
 import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResumeCause } from "../native-runtime/native-exact-resume-failure.js";
 import { settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
@@ -148,6 +149,7 @@ export interface HeartbeatRunCompletionDependencies extends Pick<RunState,
   traceStore: Pick<ReturnType<typeof providerTraceStore>, "finalize">;
   processRunCancellationSettlements: Pick<HeartbeatRunControlDependencies["processRunCancellationSettlements"], "get">;
   failedProcessRunCancellations: HeartbeatRunCompletionDependencies["processRunCancellationSettlements"];
+  pluginWorkerManager?: PluginWorkerManager;
 }
 
 interface RunCompletionOutput {
@@ -568,6 +570,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     traceStore,
     processRunCancellationSettlements,
     failedProcessRunCancellations,
+    pluginWorkerManager,
   } = dependencies;
 
   async function completeRun(input: CompleteHeartbeatRunInput) {
@@ -643,9 +646,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       normalizeResponsibleUserDenialCode(latestRun?.errorCode);
     const managedAiBudgetExhausted =
       outcome === "failed" &&
-      (isManagedAiBudgetExhaustedMessage(adapterResult.errorMessage) ||
-        isManagedAiBudgetExhaustedMessage(output.stderrExcerpt) ||
-        isManagedAiBudgetExhaustedMessage(output.stdoutExcerpt));
+      (!adapterResult.errorCode || adapterResult.errorCode === "adapter_failed") &&
+      (await isManagedAiAgentProviderExhausted(db, pluginWorkerManager, agent));
     const runErrorCode =
       outcome === "timed_out"
         ? "timeout"
@@ -658,18 +660,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
                   recordedResponsibleUserDenialCode ??
                   "adapter_failed"))
             : null;
-    if (managedAiBudgetExhausted) {
-      publishLiveEvent({
-        companyId: run.companyId,
-        type: "cloud_trial.status.updated",
-        payload: {
-          status: "exhausted",
-          gateReason: "exhausted",
-          llmBlocked: true,
-          heldIssueCount: 0,
-        },
-      });
-    }
     // A generic code alone does not say what failed; record a bounded cause.
     const failureCause = outcome === "failed" && runErrorCode && GENERIC_RUN_FAILURE_CODES.has(runErrorCode)
       ? failureCauseFromAdapterResult(adapterResult, { processCancellationFailed: Boolean(processCancellation?.failed) })
@@ -939,6 +929,18 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       }
     }
     if (persistedRun) {
+      if (managedAiBudgetExhausted) {
+        publishLiveEvent({
+          companyId: run.companyId,
+          type: "cloud_trial.status.updated",
+          payload: {
+            status: "exhausted",
+            gateReason: "exhausted",
+            llmBlocked: true,
+            heldIssueCount: 0,
+          },
+        });
+      }
       // Accounting recovery is independent of workspace or issue finalization.
       await measureRunPhase("completion.cost", () => accountRunCost(db, persistedRun!.id, budgetHooks)).catch((err) => {
         logger.error({ err, runId: run.id }, "Run accounting queued for recovery");

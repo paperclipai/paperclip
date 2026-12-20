@@ -75,10 +75,16 @@ export function cloudInferenceRoutes(
       }
       const actor = getActorInfo(req);
       try {
-        const result = await controller.migrateTrialAgents(db, companyId, req.body, {
-          userId: actor.actorId,
-          actor: req.actor,
-        });
+        const result = await controller.migrateTrialAgents(
+          db,
+          companyId,
+          req.body,
+          {
+            userId: actor.actorId,
+            actor: req.actor,
+          },
+          { pluginWorkerManager: options.pluginWorkerManager },
+        );
         res.setHeader("Cache-Control", "no-store");
         res.json(result);
       } catch (err) {

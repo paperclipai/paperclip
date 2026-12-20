@@ -18,9 +18,12 @@ import {
   shouldSkipEarlyOnboardingSetupDraft,
   type CloudTrialInferenceStatusCompat,
 } from "@/lib/cloud-trial-gate";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { aiProviderForAdapter } from "./ai-connections/AiConnectionField";
 import {
   buildManagedAiHarnessAdapterConfig,
+  findOnboardingAutoAssignManagedHarness,
+  isManagedPluginConnection,
   managedAiHarnessBinding,
   type ManagedAiHarnessOption,
 } from "./ai-connections/managed-harness";
@@ -1269,12 +1272,14 @@ function OnboardingWizardInner({
   const {
     harness: autoAssignManagedHarness,
     hasUserAiConnection: hasExistingUserAiConnection,
+    isLoading: isManagedAutoAssignLoading,
   } = useOnboardingAutoAssignManagedHarness({
     companyId: createdCompanyId,
-    open: effectiveOnboardingOpen && step >= 3,
+    open: effectiveOnboardingOpen && Boolean(createdCompanyId),
     availableBaseHarnesses: availableManagedBaseHarnesses,
   });
   const [step4SkippedForManagedHarness, setStep4SkippedForManagedHarness] = useState(false);
+  const [step3DiscoveringManagedHarness, setStep3DiscoveringManagedHarness] = useState(false);
   const isManagedHarnessAutoOnboarding =
     !isFreeInferenceOnboarding &&
     Boolean(autoAssignManagedHarness) &&
@@ -3367,14 +3372,14 @@ function OnboardingWizardInner({
                     step === 4
                       ? false
                       : step === 3
-                        ? (isFreeInferenceOnboarding ? startingCloudTrial : (isManagedHarnessAutoOnboarding && loading))
+                        ? (isFreeInferenceOnboarding ? startingCloudTrial : (loading || step3DiscoveringManagedHarness))
                         : loading
                   }
                   primaryDisabled={
                     step === 1
                       ? !companyName.trim() || loading
                       : step === 3
-                        ? !agentName.trim() || ((isFreeInferenceOnboarding || isManagedHarnessAutoOnboarding) && (startingCloudTrial || loading))
+                        ? !agentName.trim() || (isFreeInferenceOnboarding && startingCloudTrial) || loading || step3DiscoveringManagedHarness
                         : step === 4
                           ? true
                           : loading || launchStateIncomplete
@@ -3389,6 +3394,38 @@ function OnboardingWizardInner({
                         void handleStartWithCloudTrial({ launchToChat: true });
                       } else if (isManagedHarnessAutoOnboarding && autoAssignManagedHarness) {
                         void handleConnectManagedHarness(autoAssignManagedHarness, { skippedConnectStep: true });
+                      } else if (createdCompanyId && isManagedAutoAssignLoading) {
+                        const targetCompanyId = createdCompanyId;
+                        void (async () => {
+                          setStep3DiscoveringManagedHarness(true);
+                          let resolvedHarness: ManagedAiHarnessOption | null = null;
+                          let resolvedHasUserConnection = false;
+                          try {
+                            const discovered = await queryClient.fetchQuery(
+                              aiConnectionsQueryOptions(targetCompanyId),
+                            );
+                            const allowed = new Set(availableManagedBaseHarnesses);
+                            resolvedHarness = findOnboardingAutoAssignManagedHarness(
+                              discovered.pluginProviders,
+                              allowed,
+                            );
+                            resolvedHasUserConnection = (discovered.connections ?? []).some(
+                              (connection) =>
+                                connection.status === "connected" &&
+                                !isManagedPluginConnection(connection, discovered.pluginProviders),
+                            );
+                          } catch {
+                            // Discovery failed; fall back to manual Step 4 so onboarding stays unblocked.
+                          } finally {
+                            setStep3DiscoveringManagedHarness(false);
+                          }
+                          if (createdCompanyIdRef.current !== targetCompanyId) return;
+                          if (resolvedHarness && !resolvedHasUserConnection) {
+                            await handleConnectManagedHarness(resolvedHarness, { skippedConnectStep: true });
+                          } else {
+                            setStep(4);
+                          }
+                        })();
                       } else {
                         setStep(4);
                       }

@@ -32,6 +32,28 @@ export function isHiddenManagedPluginProvider(provider: AiProviderPluginSummary)
   return Boolean(provider.managedHarness && provider.managedHarness.hideFromPlugins !== false);
 }
 
+export function isHiddenFromProviderPicker(provider: AiProviderPluginSummary): boolean {
+  return Boolean(
+    isHiddenManagedPluginProvider(provider) ||
+      provider.managedHarness?.hideFromProviderPicker === true ||
+      provider.budgetExhausted === true,
+  );
+}
+
+export function isManagedPluginConnection(
+  connection: Pick<AiConnectionSummary, "id" | "routing">,
+  pluginProviders?: readonly AiProviderPluginSummary[],
+): boolean {
+  if (!pluginProviders?.length) return false;
+  if (connection.routing?.kind === "plugin" && connection.routing.pluginKey) {
+    const byKey = pluginProviders.find((item) => item.pluginKey === connection.routing?.pluginKey);
+    if (byKey?.managedHarness) return true;
+  }
+  return pluginProviders.some(
+    (item) => Boolean(item.managedHarness) && item.managedConnection?.connectionId === connection.id,
+  );
+}
+
 export function isHiddenManagedPluginConnection(
   connection: Pick<AiConnectionSummary, "routing">,
   pluginProviders?: readonly AiProviderPluginSummary[],

@@ -95,8 +95,9 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
       companyId: string,
       input: MigrateCloudTrialAgentsInput,
       actor: CloudTrialMigrationActor,
+      options: { pluginWorkerManager?: PluginWorkerManager } = {},
     ) => {
-      const result = await migrateCloudTrialAgents(db, companyId, input, actor, keyStore);
+      const result = await migrateCloudTrialAgents(db, companyId, input, actor, keyStore, options);
       const migratedAgentIds = result.agents.map((a) => a.agentId);
       if (migratedAgentIds.length > 0) {
         proxy.revokeAgentTokens(companyId, migratedAgentIds);

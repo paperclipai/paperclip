@@ -29,7 +29,10 @@ import {
   CloudTrialExhaustedError,
   createCloudTrialInferenceController,
 } from "../services/cloud-trial-inference.js";
-import { isManagedAiBudgetExhaustedMessage } from "../services/managed-ai-exhaustion.js";
+import {
+  isManagedAiAgentProviderExhausted,
+  isManagedAiBudgetExhaustedMessage,
+} from "../services/managed-ai-exhaustion.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -329,6 +332,7 @@ describe("managed AI provider exhaustion & migration", () => {
         resumeBlockedWork: false,
       },
       { userId },
+      { pluginWorkerManager: workerManager },
     );
     expect(migrated.migratedCount).toBe(1);
     expect(migrated.agents[0]?.agentId).toBe(agentId);
@@ -339,5 +343,124 @@ describe("managed AI provider exhaustion & migration", () => {
     });
     expect(after.llmBlocked).toBe(false);
     expect(after.gateReason).toBeNull();
+  });
+
+  it("checks authoritative live provider catalog (ignoring spoofed text) and ignores unused exhausted managed providers", async () => {
+    const unusedPluginId = randomUUID();
+    const unusedPluginKey = `fixture.unused-starter-${runSuffix}`;
+    const unusedManifest: PaperclipPluginManifestV1 = {
+      ...manifest,
+      id: unusedPluginKey,
+      displayName: "Unused Starter",
+      aiProvider: {
+        ...manifest.aiProvider!,
+        name: "Unused Starter",
+        managedHarness: {
+          ...manifest.aiProvider!.managedHarness!,
+          label: "Unused Starter",
+        },
+      },
+    };
+    await db.insert(plugins).values({
+      id: unusedPluginId,
+      pluginKey: unusedPluginKey,
+      packageName: `@fixture/${unusedPluginKey}`,
+      version: "0.1.0",
+      apiVersion: 1,
+      categories: ["connector"],
+      manifestJson: unusedManifest,
+      status: "ready",
+    });
+
+    const multiWorkerManager = {
+      isRunning: vi.fn((id: string) => id === pluginId || id === unusedPluginId),
+      getWorker: vi.fn((id: string) => (id === pluginId || id === unusedPluginId ? { id } : undefined)),
+      call: vi.fn(async (id: string, method: string) => {
+        if (method === "getAiProviderCatalog") {
+          if (id === unusedPluginId) {
+            return {
+              available: true,
+              budgetExhausted: true,
+              defaultModel: "default",
+              models: [{ id: "default", label: "Unused Default" }],
+            };
+          }
+          return catalogState;
+        }
+        throw new Error(`Unexpected RPC ${method}`);
+      }),
+    } as unknown as PluginWorkerManager;
+
+    try {
+      const providers = await aiProviderPluginService(db, multiWorkerManager).listProviders({ companyId });
+      const managed = providers.find((p) => p.pluginKey === pluginKey);
+      expect(managed?.managedConnection).toBeDefined();
+
+      const healthyRuntimeConfig = {
+        aiConnection: {
+          mode: "shared",
+          provider: managed!.managedConnection!.provider,
+          method: managed!.managedConnection!.method,
+          connectionId: managed!.managedConnection!.connectionId,
+          grantId: managed!.managedConnection!.grantId,
+        },
+      };
+      await db.insert(agents).values({
+        id: agentId,
+        companyId,
+        name: "Healthy Managed Agent",
+        role: "engineer",
+        adapterType: "opencode_local",
+        adapterConfig: { model: "paperclip/default" },
+        runtimeConfig: healthyRuntimeConfig,
+        createdByUserId: userId,
+      });
+
+      // Authoritative catalog check returns false when the agent's provider is NOT exhausted
+      // (even if another unused managed plugin is exhausted, or arbitrary output text mentions budget_exceeded).
+      catalogState = {
+        available: true,
+        budgetExhausted: false,
+        defaultModel: "default",
+        models: [{ id: "default", label: "Starter Default" }],
+      };
+      expect(
+        await isManagedAiAgentProviderExhausted(db, multiWorkerManager, {
+          companyId,
+          runtimeConfig: healthyRuntimeConfig,
+        }),
+      ).toBe(false);
+      // Non-managed agent is never treated as managed-AI exhausted.
+      expect(
+        await isManagedAiAgentProviderExhausted(db, multiWorkerManager, {
+          companyId,
+          runtimeConfig: {},
+        }),
+      ).toBe(false);
+
+      // Unused exhausted managed plugin does NOT gate healthy agents or trigger default migration.
+      const controller = createCloudTrialInferenceController({ env: {} });
+      const status = await controller.getCompanyStatus(db, companyId, {
+        pluginWorkerManager: multiWorkerManager,
+      });
+      expect(status.llmBlocked).toBe(false);
+      expect(status.trialAgentIds).toEqual([]);
+
+      // When the agent's own provider becomes exhausted, authoritative check returns true.
+      catalogState = {
+        available: true,
+        budgetExhausted: true,
+        defaultModel: "default",
+        models: [{ id: "default", label: "Starter Default" }],
+      };
+      expect(
+        await isManagedAiAgentProviderExhausted(db, multiWorkerManager, {
+          companyId,
+          runtimeConfig: healthyRuntimeConfig,
+        }),
+      ).toBe(true);
+    } finally {
+      await db.delete(plugins).where(eq(plugins.id, unusedPluginId));
+    }
   });
 });

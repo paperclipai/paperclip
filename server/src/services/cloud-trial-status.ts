@@ -764,16 +764,25 @@ export async function getCompanyCloudTrialStatus(
     managedAgentIds.length > 0 && !managedAiState.hasNonManagedAiConnection
       ? await findLatestExhaustedTrialRun(db, companyId, managedAgentIds).catch(() => null)
       : null;
+  const effectiveExhaustedPluginKeys = new Set(managedAiState.exhaustedPluginKeys);
+  if (managedBlockedRun) {
+    const blockedPluginKey = managedAiState.agentPluginKeyById.get(managedBlockedRun.agentId);
+    if (blockedPluginKey) {
+      effectiveExhaustedPluginKeys.add(blockedPluginKey);
+    }
+  }
+  const exhaustedManagedAgentRows = managedAiState.managedAgents.filter((agent) => {
+    const pluginKey = managedAiState.agentPluginKeyById.get(agent.id);
+    return Boolean(pluginKey && effectiveExhaustedPluginKeys.has(pluginKey));
+  });
   const managedAiExhausted =
-    managedAiState.managedAgents.length > 0 &&
-    !managedAiState.hasNonManagedAiConnection &&
-    (managedAiState.exhaustedPluginKeys.size > 0 || Boolean(managedBlockedRun));
+    exhaustedManagedAgentRows.length > 0 && !managedAiState.hasNonManagedAiConnection;
 
   const seenTrialIds = new Set(legacyTrialAgentRows.map((a) => a.id));
   const trialAgentRows = managedAiExhausted
     ? [
         ...legacyTrialAgentRows,
-        ...managedAiState.managedAgents.filter((a) => !seenTrialIds.has(a.id)),
+        ...exhaustedManagedAgentRows.filter((a) => !seenTrialIds.has(a.id)),
       ]
     : legacyTrialAgentRows;
   const trialAgents = trialAgentRows.map((a) => ({

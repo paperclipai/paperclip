@@ -30,7 +30,11 @@ import {
   findHeldTrialIssuesFromDb,
   findLatestExhaustedTrialRun,
 } from "./cloud-trial-status.js";
-import { findActiveManagedAiAgentIds } from "./managed-ai-exhaustion.js";
+import {
+  findActiveManagedAiAgentIds,
+  findExhaustedManagedAiAgentIds,
+} from "./managed-ai-exhaustion.js";
+import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
 export interface CloudTrialMigrationActor {
   userId: string;
@@ -54,6 +58,7 @@ export async function migrateCloudTrialAgents(
   input: MigrateCloudTrialAgentsInput,
   actorCtx: CloudTrialMigrationActor,
   keyStore: CloudTrialKeyStore,
+  options: { pluginWorkerManager?: PluginWorkerManager } = {},
 ): Promise<MigrateCloudTrialAgentsResult> {
   // 1. Verify the connection + grant belong to this company and are active.
   const [grantRow] = await db
@@ -100,8 +105,13 @@ export async function migrateCloudTrialAgents(
       ),
     );
 
-  const managedAiAgentIds = await findActiveManagedAiAgentIds(db, companyId, input.connectionId);
   const requestedIds = input.agentIds ? new Set(input.agentIds) : null;
+  const managedAiAgentIds = requestedIds
+    ? await findActiveManagedAiAgentIds(db, companyId, input.connectionId)
+    : await findExhaustedManagedAiAgentIds(db, companyId, {
+        pluginWorkerManager: options.pluginWorkerManager,
+        excludeConnectionId: input.connectionId,
+      });
   const targets = companyAgents.filter((agent) => {
     if (!isAgentUsingCloudTrialInference(agent.runtimeConfig) && !managedAiAgentIds.has(agent.id)) {
       return false;

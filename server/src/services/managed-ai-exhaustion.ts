@@ -1,10 +1,12 @@
-import { and, eq, ne } from "drizzle-orm";
-import { agents, plugins, toolConnections, type Db } from "@paperclipai/db";
+import { and, desc, eq, inArray, ne } from "drizzle-orm";
+import { agents, heartbeatRuns, plugins, toolConnections, type Db } from "@paperclipai/db";
 import {
   aiConnectionMetadataSchema,
   aiProviderPluginDescriptorSchema,
+  CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
   type AiProviderPluginSummary,
 } from "@paperclipai/shared";
+import { invalidateAiProviderCatalogCache } from "./ai-provider-catalog-cache.js";
 import { aiProviderPluginService, isManagedAiBudgetExhaustedMessage } from "./ai-provider-plugin.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
@@ -37,11 +39,15 @@ function readAgentAiConnectionId(runtimeConfig: unknown): string | null {
 export interface ManagedAiPluginCompanyState {
   /** Active agents currently bound to a managed AI provider plugin connection. */
   managedAgents: ManagedAiCompanyAgentRow[];
+  /** Subset of `managedAgents` whose bound managed AI provider currently reports `budgetExhausted === true`. */
+  exhaustedManagedAgents: ManagedAiCompanyAgentRow[];
   /** Plugin keys backing those managed agents (connectionId -> pluginKey). */
   managedConnectionPluginKeyById: Map<string, string>;
+  /** Bound managed AI plugin key per agent ID (`agentId -> pluginKey`). */
+  agentPluginKeyById: Map<string, string>;
   /** Whether the company already has any active non-managed (user-connected) AI connection. */
   hasNonManagedAiConnection: boolean;
-  /** Plugin keys whose live catalog currently reports `budgetExhausted === true`. */
+  /** Plugin keys backing active `managedAgents` whose live catalog currently reports `budgetExhausted === true`. */
   exhaustedPluginKeys: Set<string>;
 }
 
@@ -61,7 +67,9 @@ export async function inspectManagedAiPluginCompanyState(
 ): Promise<ManagedAiPluginCompanyState> {
   const empty: ManagedAiPluginCompanyState = {
     managedAgents: [],
+    exhaustedManagedAgents: [],
     managedConnectionPluginKeyById: new Map(),
+    agentPluginKeyById: new Map(),
     hasNonManagedAiConnection: false,
     exhaustedPluginKeys: new Set(),
   };
@@ -130,26 +138,36 @@ export async function inspectManagedAiPluginCompanyState(
   if (managedConnectionPluginKeyById.size === 0) {
     return {
       managedAgents: [],
+      exhaustedManagedAgents: [],
       managedConnectionPluginKeyById,
+      agentPluginKeyById: new Map(),
       hasNonManagedAiConnection,
       exhaustedPluginKeys: new Set(),
     };
   }
 
-  const managedAgents = companyAgents.filter((agent) => {
+  const managedAgents: ManagedAiCompanyAgentRow[] = [];
+  const agentPluginKeyById = new Map<string, string>();
+  const usedManagedPluginKeys = new Set<string>();
+  for (const agent of companyAgents) {
     const connectionId = readAgentAiConnectionId(agent.runtimeConfig);
-    return Boolean(connectionId && managedConnectionPluginKeyById.has(connectionId));
-  });
+    if (!connectionId) continue;
+    const pluginKey = managedConnectionPluginKeyById.get(connectionId);
+    if (!pluginKey) continue;
+    managedAgents.push(agent);
+    agentPluginKeyById.set(agent.id, pluginKey);
+    usedManagedPluginKeys.add(pluginKey);
+  }
 
   const exhaustedPluginKeys = new Set<string>();
-  if (options.checkLiveExhaustion && options.pluginWorkerManager && managedAgents.length > 0) {
+  if (options.checkLiveExhaustion && options.pluginWorkerManager && usedManagedPluginKeys.size > 0) {
     try {
       const providers: AiProviderPluginSummary[] = await aiProviderPluginService(
         db,
         options.pluginWorkerManager,
       ).listProviders({ companyId });
       for (const provider of providers) {
-        if (provider.budgetExhausted && managedPluginKeys.has(provider.pluginKey)) {
+        if (provider.budgetExhausted && usedManagedPluginKeys.has(provider.pluginKey)) {
           exhaustedPluginKeys.add(provider.pluginKey);
         }
       }
@@ -158,12 +176,83 @@ export async function inspectManagedAiPluginCompanyState(
     }
   }
 
+  const exhaustedManagedAgents = managedAgents.filter((agent) => {
+    const pluginKey = agentPluginKeyById.get(agent.id);
+    return Boolean(pluginKey && exhaustedPluginKeys.has(pluginKey));
+  });
+
   return {
     managedAgents,
+    exhaustedManagedAgents,
     managedConnectionPluginKeyById,
+    agentPluginKeyById,
     hasNonManagedAiConnection,
     exhaustedPluginKeys,
   };
+}
+
+/**
+ * Authoritatively checks whether an agent is bound to a managed AI provider
+ * plugin whose authenticated worker catalog currently reports
+ * `budgetExhausted === true`. Used on failed run completion so durable
+ * exhaustion never trusts arbitrary stdout/stderr text.
+ */
+export async function isManagedAiAgentProviderExhausted(
+  db: Db,
+  pluginWorkerManager: PluginWorkerManager | undefined,
+  agent: Pick<ManagedAiCompanyAgentRow, "companyId" | "runtimeConfig">,
+): Promise<boolean> {
+  if (!pluginWorkerManager || typeof (db as { select?: unknown }).select !== "function") {
+    return false;
+  }
+  const connectionId = readAgentAiConnectionId(agent.runtimeConfig);
+  if (!connectionId) return false;
+  try {
+    const [conn] = await db
+      .select({ config: toolConnections.config })
+      .from(toolConnections)
+      .where(
+        and(
+          eq(toolConnections.id, connectionId),
+          eq(toolConnections.companyId, agent.companyId),
+          eq(toolConnections.connectionPurpose, "ai"),
+          eq(toolConnections.enabled, true),
+          eq(toolConnections.status, "active"),
+        ),
+      )
+      .limit(1);
+    if (!conn) return false;
+    const aiMeta = aiConnectionMetadataSchema.safeParse(
+      (conn.config as Record<string, unknown> | null)?.ai,
+    );
+    const pluginKey =
+      aiMeta.success && aiMeta.data.routing?.kind === "plugin"
+        ? aiMeta.data.routing.pluginKey
+        : undefined;
+    if (!pluginKey) return false;
+    const [pluginRow] = await db
+      .select({ id: plugins.id, manifestJson: plugins.manifestJson })
+      .from(plugins)
+      .where(and(eq(plugins.pluginKey, pluginKey), eq(plugins.status, "ready")))
+      .limit(1);
+    if (!pluginRow) return false;
+    const manifest = pluginRow.manifestJson as { capabilities?: readonly string[]; aiProvider?: unknown } | null | undefined;
+    if (!manifest?.capabilities?.includes("ai.providers.provide") || !manifest.aiProvider) {
+      return false;
+    }
+    const parsed = aiProviderPluginDescriptorSchema.safeParse(manifest.aiProvider);
+    if (!parsed.success || !parsed.data.managedHarness) return false;
+
+    // Refresh the authenticated plugin worker catalog so a mid-run budget exhaustion is observed immediately.
+    invalidateAiProviderCatalogCache(pluginWorkerManager, pluginRow.id);
+    const providers = await aiProviderPluginService(db, pluginWorkerManager).listProviders({
+      companyId: agent.companyId,
+    });
+    const matched = providers.find((provider) => provider.pluginKey === pluginKey);
+    return matched?.budgetExhausted === true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -198,6 +287,79 @@ export async function findActiveManagedAiAgentIds(
     const connId = readAgentAiConnectionId(agent.runtimeConfig);
     if (excludeConnectionId && connId === excludeConnectionId) continue;
     ids.add(agent.id);
+  }
+  return ids;
+}
+
+/**
+ * Returns only active managed AI agents whose bound managed AI provider is
+ * currently exhausted (via live authenticated catalog or a recorded
+ * `cloud_trial_exhausted` run). Used when default migration omits explicit `agentIds`
+ * so healthy managed agents are never silently rewritten.
+ */
+export async function findExhaustedManagedAiAgentIds(
+  db: Db,
+  companyId: string,
+  options: {
+    pluginWorkerManager?: PluginWorkerManager;
+    excludeConnectionId?: string;
+  } = {},
+): Promise<Set<string>> {
+  const companyAgents = await db
+    .select({
+      id: agents.id,
+      companyId: agents.companyId,
+      name: agents.name,
+      role: agents.role,
+      title: agents.title,
+      runtimeConfig: agents.runtimeConfig,
+      createdByUserId: agents.createdByUserId,
+    })
+    .from(agents)
+    .where(
+      and(
+        eq(agents.companyId, companyId),
+        ne(agents.status, "terminated"),
+        ne(agents.status, "pending_approval"),
+      ),
+    );
+  const state = await inspectManagedAiPluginCompanyState(db, companyId, companyAgents, {
+    pluginWorkerManager: options.pluginWorkerManager,
+    checkLiveExhaustion: Boolean(options.pluginWorkerManager),
+  });
+  const exhaustedKeys = new Set(state.exhaustedPluginKeys);
+  const managedIds = state.managedAgents.map((agent) => agent.id);
+  if (managedIds.length > 0 && typeof (db as { select?: unknown }).select === "function") {
+    try {
+      const [latestExhausted] = await db
+        .select({ agentId: heartbeatRuns.agentId })
+        .from(heartbeatRuns)
+        .where(
+          and(
+            eq(heartbeatRuns.companyId, companyId),
+            inArray(heartbeatRuns.agentId, managedIds),
+            eq(heartbeatRuns.status, "failed"),
+            eq(heartbeatRuns.errorCode, CLOUD_TRIAL_EXHAUSTED_ERROR_CODE),
+          ),
+        )
+        .orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.createdAt))
+        .limit(1);
+      if (latestExhausted) {
+        const key = state.agentPluginKeyById.get(latestExhausted.agentId);
+        if (key) exhaustedKeys.add(key);
+      }
+    } catch {
+      // Ignore query failures in unit tests with partial DB mocks.
+    }
+  }
+  const ids = new Set<string>();
+  for (const agent of state.managedAgents) {
+    const connId = readAgentAiConnectionId(agent.runtimeConfig);
+    if (options.excludeConnectionId && connId === options.excludeConnectionId) continue;
+    const key = state.agentPluginKeyById.get(agent.id);
+    if (key && exhaustedKeys.has(key)) {
+      ids.add(agent.id);
+    }
   }
   return ids;
 }

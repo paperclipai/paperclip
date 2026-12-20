@@ -96,6 +96,7 @@ export function CloudTrialExhaustedModal({
         method: binding.method,
         ownership: binding.mode === "shared" ? "shared" : "personal",
         resumeBlockedWork: true,
+        ...(status.trialAgentIds.length > 0 ? { agentIds: status.trialAgentIds } : {}),
       }),
     onMutate: (binding) => {
       onMigrationStart?.();
