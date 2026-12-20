@@ -258,6 +258,36 @@ describe("captureRunFailure", () => {
     expect(captureException.mock.calls[0]![1]?.tags).toMatchObject({ root_error_code: "remote_workspace_writer_pending" });
   });
 
+  it("separates coded lease-acquisition setup failures from the uncoded catch-all", async () => {
+    const { sentryModule, captureException } = await importFreshSentryWithGateOpen();
+    const { EnvironmentRunError } = await import("../services/environment-run-orchestrator.js");
+    const { collectRunFailureDiagnostics } = await import("../services/run-failure-diagnostics.js");
+    const { pluginRunnerTaskCleanupError } = await import("../services/plugin-runner-task-cleanup-pending-error.js");
+    const setupFailure = (cause: Error) => {
+      const error = new EnvironmentRunError("lease_acquire_failed", `Failed to acquire lease: ${cause.message}`, { cause });
+      return baseEvent({
+        errorCode: "setup_failed", agentAdapter: "paperclip_runner", errorMessage: error.message,
+        diagnostics: collectRunFailureDiagnostics({ resultJson: null } as Parameters<typeof collectRunFailureDiagnostics>[0],
+          { error, phase: "setup" }),
+      });
+    };
+
+    sentryModule.captureRunFailure(setupFailure(pluginRunnerTaskCleanupError({
+      message: "Plugin Runner termination is unconfirmed; the saved lease requires cleanup",
+      reason: "credential_provider_mismatch", cleanupDiagnostic: { reason: "credential_provider_mismatch" },
+    })));
+    sentryModule.captureRunFailure(setupFailure(Object.assign(new Error("sandbox_snapshot_qualification_required: check failed"),
+      { code: "sandbox_snapshot_qualification_required" })));
+    sentryModule.captureRunFailure(setupFailure(new Error("an uncoded failure")));
+
+    const prefix = ["setup_failed", "paperclip_runner", "setup"];
+    expect(captureException.mock.calls.map(([, context]) => context?.fingerprint)).toEqual([
+      [...prefix, "plugin_runner_task_cleanup_failed"],
+      [...prefix, "sandbox_snapshot_qualification_required"],
+      [...prefix, "exception:Error"],
+    ]);
+  });
+
   it("separates native turn failures by their runner failure code", async () => {
     const { sentryModule, captureException } = await importFreshSentryWithGateOpen();
     const turnFailure = (provider: NonNullable<RunFailureEvent["diagnostics"]>["provider"]) => baseEvent({
