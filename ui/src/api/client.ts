@@ -89,8 +89,7 @@ function simulatedOutageResponse(outage: Extract<SimulatedOutage, { kind: "statu
 
 /**
  * `fetch` for same-origin API calls. Identical to `fetch` except that the
- * dev/QA outage simulator can intercept it, and a network failure is marked
- * as received by the app (see `lib/api-fetch-network-failure.ts`).
+ * dev/QA outage simulator can intercept it.
  */
 export async function apiFetch(input: string, init?: RequestInit): Promise<Response> {
   const outage = activeSimulatedOutage();
