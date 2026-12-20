@@ -1,3 +1,4 @@
+import { MAX_ASSET_BYTES, MAX_ASSET_FILES, runtimeAssetManifest, safeRelativePath } from "../skill-runtime-receipt.js";
 import { LIVE_APP_CONTRACT, NO_APP_CONTRACT } from "./app-tool-contract.js";
 import { mappedSkillPackageFiles, skillPackageManifest } from "../skill-package-files.js";
 import { repositoryRuntimeFiles, skillPackageRuntime } from "../skill-package-runtime.js";
@@ -65,8 +66,7 @@ import { toolAccessService } from "../tool-access.js";
 import { filterResolvedGitHubConnectionsForRun } from "../git-credentials.js";
 import { rehydratePreservedRuntimeSkill } from "./runtime-skill-preservation.js";
 
-const MAX_ASSET_FILES = 10_000;
-const MAX_ASSET_BYTES = 64 * 1024 * 1024;
+
 const MAX_ASSET_IO_CONCURRENCY = 16;
 type RuntimeAgent = { id: string; companyId: string; name: string; adapterType?: string | null; adapterConfig: unknown };
 type AssetFile = { path: string; content: Buffer; mode: number };
@@ -105,14 +105,6 @@ async function awaitAllSettledOrThrow(promises: readonly Promise<unknown>[]): Pr
 }
 
 const sha256 = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
-const safeRelativePath = (value: string, label: string) => {
-  const normalized = value.replaceAll("\\", "/");
-  if (!normalized || /^[a-z]:/i.test(normalized) || normalized.includes("\0") || normalized.startsWith("/") || normalized.split("/").some((part) => !part || part === "." || part === "..")) {
-    throw new Error(`${label} must stay within its bundle root`);
-  }
-  return normalized;
-};
-
 async function collectDirectoryFilesWithSnapshot(
   sourceRoot: string,
 ): Promise<{ files: AssetFile[]; sourceSnapshot: TreeSnapshot | null }> {
@@ -221,41 +213,20 @@ async function collectDirectoryFilesWithSnapshot(
 
 type SkillProjection = Awaited<ReturnType<ReturnType<typeof skillPackageRuntime>["prepare"]>>;
 
-function matchLegacyUmask<T extends { mode: number }>(files: T[], digest: string) {
-  const groupAndOtherBits = 0o055;
-  for (let mask = groupAndOtherBits; mask; mask = (mask - 1) & groupAndOtherBits) {
-    const candidate = files.map(file => ({ ...file, mode: file.mode & ~mask }));
-    if (sha256(JSON.stringify(candidate)) === digest) return candidate;
-  }
-  throw new Error("Recovered skill projection does not match its admitted digest");
+function runtimeBundle({ digest, manifestDigest, fileCount, totalBytes }: Pick<NativeRuntimeAssetReference,
+  "digest" | "manifestDigest" | "fileCount" | "totalBytes">): NativeRuntimeAssetReference {
+  // Historical package versions can exceed the Runner limit. Enforce it
+  // when constructing a runtime bundle, never while migrating saved content.
+  if (!fileCount || fileCount > MAX_ASSET_FILES || totalBytes > MAX_ASSET_BYTES) throw new Error("runtime context bundle is empty or exceeds its bound");
+  return { schema: NATIVE_RUNTIME_ASSET_SCHEMA, digest, manifestDigest, fileCount, totalBytes,
+    rootPath: runtimeAssetPaths(digest).bundle };
 }
 
 async function describeAsset(files: AssetFile[] | Pick<SkillProjection, "files">, admitted?: NativeRuntimeAssetReference) {
   return measureRunPhase("runtime_context.asset_manifest", () => {
-    // A package already has verified sizes, executable bits and file digests.
-    // Preserve the exact v1 field order for existing run and Runner receipts.
-    let manifestFiles = (Array.isArray(files)
-      ? files.map(file => ({ path: safeRelativePath(file.path, "runtime context path"), sha256: sha256(file.content), mode: file.mode & 0o555, size: file.content.byteLength }))
-      : files.files.map(file => ({ path: safeRelativePath(file.path, "runtime context path"), sha256: file.sha256, mode: file.executable ? 0o555 : 0o444, size: file.size }))
-    ).sort((a, b) => a.path.localeCompare(b.path));
-    if (new Set(manifestFiles.map(file => file.path)).size !== manifestFiles.length) throw new Error("Duplicate runtime context path");
-    const totalBytes = manifestFiles.reduce((sum, file) => sum + file.size, 0);
-    if (!manifestFiles.length || manifestFiles.length > MAX_ASSET_FILES || totalBytes > MAX_ASSET_BYTES) throw new Error("runtime context bundle is empty or exceeds its bound");
-    const currentDigest = sha256(JSON.stringify(manifestFiles));
-    const legacyModes = admitted !== undefined && admitted.digest !== currentDigest;
-    if (legacyModes) manifestFiles = matchLegacyUmask(manifestFiles, admitted.digest);
-    const assetDigest = admitted?.digest ?? currentDigest;
-    const expectedManifest: FileManifestEntry[] = manifestFiles.map((file) => ({ ...file, executable: Boolean(file.mode & 0o111) }));
-    const manifestText = `${JSON.stringify({ schema: "paperclip.runtime-asset-manifest.v1", digest: assetDigest, fileCount: manifestFiles.length, totalBytes, files: manifestFiles })}\n`;
-    const manifestDigest = sha256(manifestText);
-    if (admitted && (manifestDigest !== admitted.manifestDigest || manifestFiles.length !== admitted.fileCount || totalBytes !== admitted.totalBytes)) {
-      throw new Error("Recovered skill projection does not match its admitted digest");
-    }
-    const bundle: NativeRuntimeAssetReference = {
-      schema: NATIVE_RUNTIME_ASSET_SCHEMA, digest: assetDigest, manifestDigest,
-      rootPath: runtimeAssetPaths(assetDigest).bundle, fileCount: manifestFiles.length, totalBytes,
-    };
-    return { manifestFiles, expectedManifest, bundle, manifestText, legacyModes };
+    const { identity, manifestFiles, manifestText, legacyModes } = runtimeAssetManifest(files, admitted);
+    const expectedManifest = manifestFiles.map(file => ({ ...file, executable: Boolean(file.mode & 0o111) }));
+    return { manifestFiles, expectedManifest, bundle: runtimeBundle(identity), manifestText, legacyModes };
   });
 }
 
@@ -410,6 +381,9 @@ export async function cachedSkillSource(db: Db, version: StoredSkillVersion, rec
 }
 
 export async function describeSkillVersion(db: Db, version: StoredSkillVersion, admitted?: NativeRuntimeAssetReference) {
+  // Runtime selection has already joined the receipt to this package and
+  // manifest checksum. Historical pins can still need the legacy mode projection.
+  if (!admitted && version.runtimeReceipt) return runtimeBundle(version.runtimeReceipt);
   const projection = await skillPackageRuntime(db).prepare(version);
   return (await describeAsset(projection, admitted)).bundle;
 }
@@ -775,11 +749,15 @@ export async function rehydratePinnedSkillAssets(
         if (authorized) {
           // Bind the saved v1 digest to the authorized version before exposing
           // a transfer. Older mode projections still use the original installer.
-          const { bundle: canonical, manifestFiles } = await describeAsset(await skillPackageRuntime(db).prepare(version));
+          const describe = async () => describeAsset(await skillPackageRuntime(db).prepare(version), skill.bundle);
+          const legacy = version.runtimeReceipt ? undefined : await describeAsset(await skillPackageRuntime(db).prepare(version));
+          const canonical = version.runtimeReceipt ?? legacy!.bundle;
           if (canonical.digest === skill.bundle.digest && canonical.manifestDigest === skill.bundle.manifestDigest
             && canonical.fileCount === skill.bundle.fileCount && canonical.totalBytes === skill.bundle.totalBytes) {
             const selected = { ...skill };
-            packages.set(index, { ...authorized, files: manifestFiles, recover: async () => {
+            // Runner needs only the identity. A plugin can request the inventory
+            // separately without changing the admitted launch requirements.
+            packages.set(index, { ...authorized, files: async () => (legacy ?? await describe()).manifestFiles, recover: async () => {
               selected.bundle = await installSkillVersion(db, version, skill.bundle);
             } });
             return selected;

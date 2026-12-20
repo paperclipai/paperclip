@@ -1977,7 +1977,7 @@ function serializeVersionFileInventory(
 }
 
 function toCompanySkillVersion(row: CompanySkillVersionRow): CompanySkillVersion {
-  const { packageSnapshotId: _package, packageFileMap: _map, migrationAt: _migration, repositoryWrapper: _wrapper, ...publicRow } = row;
+  const { packageSnapshotId: _package, packageFileMap: _map, migrationAt: _migration, repositoryWrapper: _wrapper, runtimeReceipt: _receipt, ...publicRow } = row;
   return {
     ...publicRow,
     label: row.label ?? null,

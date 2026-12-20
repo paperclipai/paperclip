@@ -762,10 +762,14 @@ describe.skipIf(!support.supported)('skill source persistence', () => {
     const helper = installed.imported.find(skill => skill.name === 'helper')!;
     expect((await skills.getVersion(companyId, helper.id, helper.currentVersionId!))?.repositorySnapshotId).toBe(v1.repositorySnapshotId);
     expect(v1).not.toHaveProperty('repositoryWrapper');
+    expect(v1).not.toHaveProperty('runtimeReceipt');
     const published = await db.select().from(companySkillVersions)
       .where(eq(companySkillVersions.repositorySnapshotId, v1.repositorySnapshotId!));
     expect(published).toHaveLength(2);
+    expect(new Set(published.map(row => row.runtimeReceipt?.digest)).size).toBe(2);
     for (const row of published) {
+      expect(row.runtimeReceipt).toMatchObject({ version: 1, packageId: v1.repositorySnapshotId, archive: true,
+        fileCount: Object.keys(files).length + 1 });
       expect(row.repositoryWrapper).toContain(`(.paperclip-repository/${row.repositorySkillPath})`);
       expect(row.packageSnapshotId).toBe(v1.repositorySnapshotId);
     }

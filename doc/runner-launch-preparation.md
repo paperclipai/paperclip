@@ -18,6 +18,14 @@ from the existing Runner build metadata check. Version 1 enables the
 digests stay unchanged. An older Runner gets the existing directory payload.
 An older Core can continue to stage directories on a new Runner.
 
+At publication, Core records the projected bundle and manifest digests, file
+count, size, archive eligibility and optional policy path on the skill version.
+These values describe one entrypoint. Different entrypoints can share a
+package. Selection uses this receipt only when its package and manifest hash
+match the current company-scoped storage record. Older versions use the original
+projection until package maintenance fills the receipt. This metadata does
+not change the saved launch digest or the recovery proof.
+
 Core checks the admitted run, company, agent, current skill access and pinned
 versions before offering package references. The Runner replies with missing
 positions in that selection. Core transfers each missing compressed archive

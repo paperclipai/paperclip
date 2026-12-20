@@ -9,7 +9,20 @@ const skill = {
   accessSourceId: skills.accessSourceId, currentVersionId: skills.currentVersionId,
   sourceType: skills.sourceType, sourceLocator: skills.sourceLocator, metadata: skills.metadata,
 };
-export const runtimeSkillColumns = { skill, version: skillVersionMetadataColumns, receipt: descriptorColumns };
+// A verified whole-archive projection needs no per-file mapping at execution.
+// Keep mappings for subsets, legacy versions and changed package receipts.
+const currentReceipt = sql`${versions.runtimeReceipt}->>'version' = '1'
+  and ${versions.runtimeReceipt}->>'packageId' = ${packages.id}::text
+  and ${versions.runtimeReceipt}->>'manifestSha256' = ${packages.storage}->>'manifestSha256'`;
+export const runtimeSkillColumns = {
+  skill, receipt: descriptorColumns,
+  version: {
+    ...skillVersionMetadataColumns,
+    runtimeReceipt: sql<typeof versions.$inferSelect.runtimeReceipt>`case when ${currentReceipt} then ${versions.runtimeReceipt} end`,
+    packageFileMap: sql<typeof versions.$inferSelect.packageFileMap>`case when ${currentReceipt}
+      and ${versions.runtimeReceipt}->>'archive' = 'true' then null else ${versions.packageFileMap} end`,
+  },
+};
 const owner = and(eq(versions.companyId, skills.companyId), eq(versions.companySkillId, skills.id));
 export const currentSkillVersion = and(owner, eq(versions.id, skills.currentVersionId));
 export const currentSkillPackage = and(eq(packages.companyId, skills.companyId),
