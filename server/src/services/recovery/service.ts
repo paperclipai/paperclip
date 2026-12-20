@@ -5594,6 +5594,14 @@ export function recoveryService(
           result.skipped += 1;
           continue;
         }
+        // A live execution path (in-flight run, deferred wake, or pending
+        // native recovery) still owns the task's next action. Stranding the
+        // task releases the issue lock that owner can never re-acquire, so
+        // let the live path settle first.
+        if (await hasActiveExecutionPath(issue.companyId, issue.id)) {
+          result.skipped += 1;
+          continue;
+        }
         const classification = classifyContinuationFailure(latestRun);
         if (
           classification.kind === "deliberate_wait_without_target" ||
