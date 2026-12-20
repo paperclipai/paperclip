@@ -3,16 +3,16 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider, focusManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { toolsApi } from "@/api/tools";
+import { providerToolIconsApi } from "@/api/provider-tool-icons";
 import { queryKeys } from "@/lib/queryKeys";
 import { directAppToolName } from "@paperclipai/shared";
 import { providerToolIconLookup, ProviderToolIconsProvider, useProviderToolIcons } from "./ProviderToolIcon";
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
-vi.mock("@/api/tools", () => ({
-  toolsApi: {
-    listProviderToolIcons: vi.fn(),
+vi.mock("@/api/provider-tool-icons", () => ({
+  providerToolIconsApi: {
+    list: vi.fn(),
   },
 }));
 
@@ -41,7 +41,7 @@ describe("ProviderToolIconsProvider", () => {
     host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
-    vi.mocked(toolsApi.listProviderToolIcons).mockResolvedValue({
+    vi.mocked(providerToolIconsApi.list).mockResolvedValue({
       icons: [
         {
           gatewayToolName: "mcp.linear-1234abcd:list-issues",
@@ -84,7 +84,7 @@ describe("ProviderToolIconsProvider", () => {
     await vi.waitFor(() => {
       expect(host.querySelector('[data-testid="icon-src"]')?.textContent).toBe("https://cdn.example.com/linear.png");
     });
-    expect(toolsApi.listProviderToolIcons).toHaveBeenCalledTimes(1);
+    expect(providerToolIconsApi.list).toHaveBeenCalledTimes(1);
 
     // Mark the query stale and simulate a window focus event; refetchOnWindowFocus: false must suppress refetching.
     await act(async () => {
@@ -94,6 +94,6 @@ describe("ProviderToolIconsProvider", () => {
       await Promise.resolve();
     });
 
-    expect(toolsApi.listProviderToolIcons).toHaveBeenCalledTimes(1);
+    expect(providerToolIconsApi.list).toHaveBeenCalledTimes(1);
   });
 });

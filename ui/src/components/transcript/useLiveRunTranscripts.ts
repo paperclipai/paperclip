@@ -8,7 +8,24 @@ import type { LiveEvent } from "@paperclipai/shared";
 import { ApiError } from "../../api/client";
 import { instanceSettingsApi } from "../../api/instanceSettings";
 import { heartbeatsApi } from "../../api/heartbeats";
-import { buildTranscript, getUIAdapter, onAdapterChange, type RunLogChunk, type TranscriptEntry } from "../../adapters";
+import type { RunLogChunk, TranscriptEntry } from "../../adapters";
+
+type AdaptersModule = typeof import("../../adapters");
+let resolvedAdaptersModule: AdaptersModule | null = null;
+let adaptersModulePromise: Promise<AdaptersModule> | null = null;
+
+function loadAdaptersModule(): Promise<AdaptersModule> {
+  if (resolvedAdaptersModule) return Promise.resolve(resolvedAdaptersModule);
+  if (!adaptersModulePromise) {
+    adaptersModulePromise = import("../../adapters").then((mod) => {
+      resolvedAdaptersModule = mod;
+      return mod;
+    });
+  }
+  return adaptersModulePromise;
+}
+
+const EMPTY_TRANSCRIPT_ENTRIES: TranscriptEntry[] = [];
 import { queryKeys } from "../../lib/queryKeys";
 import {
   mergeRunLogChunks,
@@ -213,9 +230,28 @@ export function useLiveRunTranscripts({
 
   // Tick counter to force transcript recomputation when dynamic parser loads
   const [parserTick, setParserTick] = useState(0);
+  const hasRuns = normalizedRuns.length > 0;
   useEffect(() => {
-    return onAdapterChange(() => setParserTick((t) => t + 1));
-  }, []);
+    if (!enabled || !hasRuns) return;
+    let cancelled = false;
+    let unsubscribe: (() => void) | null = null;
+    const attach = (mod: AdaptersModule) => {
+      unsubscribe = mod.onAdapterChange(() => setParserTick((t) => t + 1));
+    };
+    if (resolvedAdaptersModule) {
+      attach(resolvedAdaptersModule);
+    } else {
+      void loadAdaptersModule().then((mod) => {
+        if (cancelled) return;
+        attach(mod);
+        setParserTick((t) => t + 1);
+      });
+    }
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
+  }, [enabled, hasRuns]);
   const { data: generalSettings } = useQuery({
     queryKey: queryKeys.instance.generalSettings,
     queryFn: () => instanceSettingsApi.getGeneral(),
@@ -654,8 +690,13 @@ export function useLiveRunTranscripts({
         continue;
       }
 
-      const adapter = getUIAdapter(run.adapterType);
-      const transcript = buildTranscript(chunks, adapter, {
+      if (chunks.length === 0 || !resolvedAdaptersModule) {
+        next.set(run.id, EMPTY_TRANSCRIPT_ENTRIES);
+        continue;
+      }
+
+      const adapter = resolvedAdaptersModule.getUIAdapter(run.adapterType);
+      const transcript = resolvedAdaptersModule.buildTranscript(chunks, adapter, {
         censorUsernameInLogs,
       });
       cache.set(run.id, {
