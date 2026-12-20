@@ -8,6 +8,7 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { executePaperclipNativeSession, closeIdleWarmNativeSessionsForRestart, nativeSessionFailureDisposition, nativeSessionFailureSourceCode } from "../native-runtime/native-session-executor.js";
+import { nativeStagedAttachmentRefusal } from "../native-runtime/native-staged-attachment-diagnostics.js";
 import { createHeartbeatRunOutput } from "./run-output.js";
 import { createHeartbeatRunControl } from "./run-control.js";
 import { callbacks as controlCallbacks } from "./__tests__/run-control-fixtures.js";
@@ -2932,6 +2933,143 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(nativeSessionFailureDisposition(1, new Date(), sourceCode)).toMatchObject({
       phase: "retryable_failure",
       failureCode: "native_session_interrupted",
+    });
+  });
+
+  it("classifies pre-claim staged attachment refusals in failRun as runner_harness_state_mismatch and settles the matching recovery claim", async () => {
+    const f = await fixture({ runtimeMode: "native" });
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Staged attachment restart refusal",
+      assigneeAgentId: f.agent.id,
+      status: "in_progress",
+    }).returning();
+    await db.update(heartbeatRuns).set({ nativeIssueId: issue!.id, nativePhase: "observed" }).where(eq(heartbeatRuns.id, f.run.id));
+    const claim = {
+      kind: "reattach_remote_runner" as const,
+      runId: f.run.id,
+      leaseOwner: `restart-recovery:${randomUUID()}`,
+      controllerGeneration: 2,
+      providerAttempt: 1,
+      restartKind: "hard" as const,
+      recoveryRequestId: null,
+      remote: { providerLeaseId: "old-sandbox-lease", remoteCwd: "/workspace" },
+    };
+    await db.insert(nativeRunFinalizations).values({
+      runId: f.run.id,
+      companyId: f.run.companyId,
+      issueId: issue!.id,
+      phase: "observed",
+      attempt: claim.providerAttempt,
+      leaseOwner: claim.leaseOwner,
+      leaseExpiresAt: new Date(Date.now() + 20 * 60_000),
+      controllerGeneration: claim.controllerGeneration,
+      recoveryState: "awaiting_runner_reattach",
+      nextAttemptAt: new Date(Date.now() + 30_000),
+      controlDeadlineAt: new Date(Date.now() + 60_000),
+    });
+    await f.completion.failRun({
+      ...f.failure(nativeStagedAttachmentRefusal({ check: "restart_proof", refusedBy: ["sandbox_replaced"] })),
+      issueId: issue!.id,
+      nativeRestartRecovery: claim,
+    });
+    expect(await read(f.run.id)).toMatchObject({
+      status: "failed",
+      errorCode: "runner_harness_state_mismatch",
+      nativePhase: "terminal_failure",
+      executionControlDeadlineAt: null,
+    });
+    const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.run.id));
+    expect(coordinator).toMatchObject({
+      phase: "terminal_failure",
+      failureCode: "runner_harness_state_mismatch",
+      recoveryState: "blocked",
+      leaseOwner: null,
+      leaseExpiresAt: null,
+      nextAttemptAt: null,
+      controlDeadlineAt: null,
+      failureDetail: {
+        originalFailureCode: "runner_harness_state_mismatch",
+        recoverable: false,
+        stagedAttachment: { check: "restart_proof", refusedBy: ["sandbox_replaced"] },
+        nextAction: expect.stringContaining("staged Runner attachment"),
+      },
+    });
+    const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issue!.id));
+    expect(actions).toHaveLength(1);
+    expect(actions[0]).toMatchObject({
+      status: "active",
+      kind: "active_run_watchdog",
+      ownerType: "board",
+      ownerAgentId: null,
+      returnOwnerAgentId: f.agent.id,
+      cause: "runner_harness_state_mismatch",
+      wakePolicy: null,
+      nextAction: expect.stringContaining("staged Runner attachment"),
+      evidence: {
+        runId: f.run.id,
+        coordinatorAttempt: claim.providerAttempt,
+        sourceFailureCode: "runner_harness_state_mismatch",
+        stagedAttachment: { check: "restart_proof", refusedBy: ["sandbox_replaced"] },
+      },
+    });
+    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id }),
+      expect.objectContaining({ suppressImmediateRecovery: true }),
+    );
+  });
+
+  it("settles an unclaimed retryable_failure coordinator on staged attachment refusal without stealing another lease", async () => {
+    const unclaimed = await fixture({ runtimeMode: "native" }, `UNC${randomUUID().slice(0, 6)}`);
+    const [unclaimedIssue] = await db.insert(issues).values({ companyId: unclaimed.run.companyId, title: "Unclaimed retryable refusal" }).returning();
+    await db.update(heartbeatRuns).set({ nativeIssueId: unclaimedIssue!.id, nativePhase: "retryable_failure" }).where(eq(heartbeatRuns.id, unclaimed.run.id));
+    await db.insert(nativeRunFinalizations).values({
+      runId: unclaimed.run.id,
+      companyId: unclaimed.run.companyId,
+      issueId: unclaimedIssue!.id,
+      phase: "retryable_failure",
+      attempt: 1,
+      leaseOwner: null,
+      nextAttemptAt: new Date(Date.now() + 30_000),
+      recoveryState: "resuming_session",
+    });
+    await unclaimed.completion.failRun({
+      ...unclaimed.failure(nativeStagedAttachmentRefusal({ check: "remote_runner_state", refusedBy: ["warm_transition_unproven"] })),
+      issueId: unclaimedIssue!.id,
+    });
+    const [settled] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, unclaimed.run.id));
+    expect(settled).toMatchObject({
+      phase: "terminal_failure",
+      failureCode: "runner_harness_state_mismatch",
+      recoveryState: "blocked",
+      leaseOwner: null,
+      nextAttemptAt: null,
+    });
+
+    const otherOwned = await fixture({ runtimeMode: "native" }, `OWN${randomUUID().slice(0, 6)}`);
+    const [ownedIssue] = await db.insert(issues).values({ companyId: otherOwned.run.companyId, title: "Other owner held" }).returning();
+    await db.update(heartbeatRuns).set({ nativeIssueId: ownedIssue!.id, nativePhase: "observed" }).where(eq(heartbeatRuns.id, otherOwned.run.id));
+    const otherLeaseOwner = `other-owner:${randomUUID()}`;
+    await db.insert(nativeRunFinalizations).values({
+      runId: otherOwned.run.id,
+      companyId: otherOwned.run.companyId,
+      issueId: ownedIssue!.id,
+      phase: "observed",
+      attempt: 1,
+      leaseOwner: otherLeaseOwner,
+      leaseExpiresAt: new Date(Date.now() + 20 * 60_000),
+      controllerGeneration: 3,
+      recoveryState: "awaiting_runner_reattach",
+    });
+    await otherOwned.completion.failRun({
+      ...otherOwned.failure(nativeStagedAttachmentRefusal({ check: "restart_proof", refusedBy: ["sandbox_replaced"] })),
+      issueId: ownedIssue!.id,
+    });
+    const [untouched] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, otherOwned.run.id));
+    expect(untouched).toMatchObject({
+      phase: "observed",
+      leaseOwner: otherLeaseOwner,
+      failureCode: null,
     });
   });
 
