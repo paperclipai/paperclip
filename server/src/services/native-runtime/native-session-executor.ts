@@ -86,7 +86,13 @@ import {
   WORKSPACE_PROVIDER_FAILED_CODE,
   type WorkspaceStorageRetryCode,
 } from "../workspace-provider-failure.js";
-import { assertAttachedPortableTask, readyPortableTaskSource, unlaunchedPortableTaskLease } from "../plugin-task-ownership.js";
+import {
+  assertAttachedPortableTask,
+  hasPortableTaskOwnershipUnverifiedError,
+  PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX,
+  readyPortableTaskSource,
+  unlaunchedPortableTaskLease,
+} from "../plugin-task-ownership.js";
 import { environmentTaskOperationSchema, environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
 import { preparePluginRunnerCredentials } from "./plugin-runner-credentials.js";
 import {
@@ -10750,7 +10756,8 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === NATIVE_SANDBOX_DISK_FULL ||
     sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE ||
     sourceFailureCode === ANTIGRAVITY_SWARM_UNAVAILABLE ||
-    sourceFailureCode === PLUGIN_TASK_OPERATION_FAILED_CODE;
+    sourceFailureCode === PLUGIN_TASK_OPERATION_FAILED_CODE ||
+    sourceFailureCode === PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX;
   const permissionDeclined = sourceFailureCode === "native_permission_declined";
   const exhausted = permanentFailure || permissionDeclined || attempt >= 3;
   return {
@@ -11067,6 +11074,7 @@ function classifyNativeSessionFailure(
   | typeof WORKSPACE_PROVIDER_FAILED_CODE
   | typeof PLUGIN_TASK_OPERATION_FAILED_CODE
   | typeof PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE
+  | typeof PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX
   | "native_session_interrupted" {
   if (findNativePredecessorRetirementUnproven(error)) return NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
   if (findNativeFailedBeforeProviderTurn(error)) return NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE;
@@ -11156,6 +11164,9 @@ function classifyNativeSessionFailure(
     || hasDeterministicStagedAttachmentRefusal(error)
   ) {
     return NATIVE_HARNESS_STATE_MISMATCH;
+  }
+  if (hasPortableTaskOwnershipUnverifiedError(error)) {
+    return PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX;
   }
   if (/classification=runtime_package_missing\)/.test(message))
     return "native_provider_runtime_missing";

@@ -2220,6 +2220,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const remoteWorkspaceGitNetworkFailure = !providerDispatchStarted && isRemoteWorkspaceGitNetworkFailedError(outerErr);
     const pluginWorkspaceLifecycleChanged = !providerDispatchStarted && isPluginWorkspaceLifecycleChangedError(outerErr);
     const remoteWorkspaceAuthorityChanged = !providerDispatchStarted && isRemoteWorkspaceAuthorityChangedError(outerErr);
+    const portableTaskOwnershipUnverified = !providerDispatchStarted && hasPortableTaskOwnershipUnverifiedError(outerErr);
     const sandboxDiskFull = !storageUnavailable
       && (isSandboxProviderDiskFullError(outerErr) || isRemoteWorkspaceSandboxDiskFullError(outerErr));
     // A lease lost while AI selection rejected the account does not make the
@@ -2258,6 +2259,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       (pluginWorkspaceLifecycleChanged ? PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE : null) ??
       (remoteWorkspaceAuthorityChanged ? REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE : null) ??
       (isRemoteRecoveryLeaseMismatchError(outerErr) ? NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH : null) ??
+      (portableTaskOwnershipUnverified ? PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX : null) ??
       pluginTaskFailureCode ??
       "setup_failed";
     const failureCause = GENERIC_RUN_FAILURE_CODES.has(setupFailureErrorCode) ? thrownFailureCause : null;
