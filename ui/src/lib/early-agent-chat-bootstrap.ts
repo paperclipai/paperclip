@@ -1,8 +1,11 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { Agent, Issue } from "@paperclipai/shared";
+import { classifyError } from "@/api/errors";
+import { hasUnverifiedSession } from "@/lib/cached-session";
 import { refKey } from "@/lib/issue-alias-cache";
 import { EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS, type IssueChatBootstrapEntry } from "@/lib/issueChatBootstrapCache";
+import { failClosedPersistedSession, isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
 
 /** Payload returned by `GET /api/companies/by-prefix/:prefix/chats/:agentRef/bootstrap`. */
@@ -157,7 +160,13 @@ export function consumeGlobalEarlyAgentChatBootstrap(
     adopted.settledAt = Date.now();
     if (Date.now() - startedAt >= ISSUE_CHAT_BOOTSTRAP_FRESH_MS) return null;
     if (!isValidEarlyAgentChatPayload(raw)) return null;
-    if (!agentChatBootstrapOwnerMatches(adopted, sessionAccount(queryClient), raw.userId)) return null;
+    const currentAccount = sessionAccount(queryClient);
+    if (!agentChatBootstrapOwnerMatches(adopted, currentAccount, raw.userId)) {
+      if (currentAccount && currentAccount !== raw.userId && hasUnverifiedSession(queryClient)) {
+        failClosedPersistedSession(queryClient);
+      }
+      return null;
+    }
     adopted.payload = raw;
     const chat = raw.chat ?? null;
     if (chat && raw.bootstrap?.issue?.id === chat.id && raw.bootstrap.issue.companyId === raw.companyId) {
@@ -165,12 +174,22 @@ export function consumeGlobalEarlyAgentChatBootstrap(
     }
     const detailKey = queryKeys.agentChats.detail(raw.companyId, raw.userId, raw.agent.id);
     const existingDetail = queryClient.getQueryState(detailKey);
-    if (!existingDetail || (existingDetail.data === undefined && !existingDetail.isInvalidated)) {
+    if (
+      !existingDetail ||
+      (isRestoredSavedRead(queryClient, detailKey) && existingDetail.fetchStatus !== "fetching") ||
+      (existingDetail.data === undefined && !existingDetail.isInvalidated)
+    ) {
       queryClient.setQueryData<Issue | null>(detailKey, chat);
     }
     return raw;
-  }, () => {
+  }, (error) => {
     adopted.settledAt = Date.now();
+    if (["auth", "forbidden"].includes(classifyError(error))) {
+      adopted.owner.revoked = true;
+      if (hasUnverifiedSession(queryClient)) {
+        failClosedPersistedSession(queryClient);
+      }
+    }
     return null;
   });
   adoptedAgentChatBootstrap = adopted;
