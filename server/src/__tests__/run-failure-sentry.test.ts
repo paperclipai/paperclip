@@ -288,6 +288,44 @@ describe("captureRunFailure", () => {
     ]);
   });
 
+  it("groups an opted-in refusal by its own code when the deepest cause has no code", async () => {
+    const { sentryModule, captureException } = await importFreshSentryWithGateOpen();
+    const { collectRunFailureDiagnostics } = await import("../services/run-failure-diagnostics.js");
+    const setupFailure = (error: Error) => baseEvent({
+      errorCode: "setup_failed", agentAdapter: "paperclip_runner", errorMessage: error.message,
+      diagnostics: collectRunFailureDiagnostics({ resultJson: null } as Parameters<typeof collectRunFailureDiagnostics>[0],
+        { error, phase: "setup" }),
+    });
+    const refusal = (cause: unknown, groupsUncodedCause = true) => Object.assign(
+      new Error("native_plugin_recovery_termination_unconfirmed", { cause }),
+      { code: "native_plugin_recovery_termination_unconfirmed", ...(groupsUncodedCause ? { groupsUncodedCause } : {}) },
+    );
+
+    // Uncoded plain and HTTP causes take the refusal's code.
+    sentryModule.captureRunFailure(setupFailure(refusal(new Error("Pending cleanup teardown did not return a bound termination receipt."))));
+    sentryModule.captureRunFailure(setupFailure(refusal(Object.assign(new Error("conflict"), { status: 409 }))));
+    // A coded cause, including a numeric code, keeps its own grouping.
+    sentryModule.captureRunFailure(setupFailure(refusal(Object.assign(new Error("cleanup"), { code: "plugin_runner_task_cleanup_failed" }))));
+    sentryModule.captureRunFailure(setupFailure(refusal(Object.assign(new Error("rpc"), { name: "JsonRpcCallError", code: -32002 }))));
+    // Without the opt-in, an uncoded cause keeps the class-name fallback.
+    sentryModule.captureRunFailure(setupFailure(refusal(new Error("plain"), false)));
+
+    const prefix = ["setup_failed", "paperclip_runner", "setup"];
+    expect(captureException.mock.calls.map(([, context]) => context?.fingerprint)).toEqual([
+      [...prefix, "native_plugin_recovery_termination_unconfirmed"],
+      [...prefix, "native_plugin_recovery_termination_unconfirmed"],
+      [...prefix, "plugin_runner_task_cleanup_failed"],
+      [...prefix, "exception:JsonRpcCallError", "code:-32002"],
+      [...prefix, "exception:Error"],
+    ]);
+    expect(captureException.mock.calls[0]![1]?.tags).toMatchObject({ root_error_code: "native_plugin_recovery_termination_unconfirmed" });
+    // The cause remains in the reported exception chain.
+    expect(captureException.mock.calls[0]![0]).toMatchObject({
+      message: "native_plugin_recovery_termination_unconfirmed",
+      cause: { message: "Pending cleanup teardown did not return a bound termination receipt." },
+    });
+  });
+
   it("separates native turn failures by their runner failure code", async () => {
     const { sentryModule, captureException } = await importFreshSentryWithGateOpen();
     const turnFailure = (provider: NonNullable<RunFailureEvent["diagnostics"]>["provider"]) => baseEvent({
