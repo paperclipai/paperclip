@@ -97,28 +97,22 @@ export async function readableOwnGitRoot(workspace: typeof executionWorkspaces.$
   }
 }
 
-/** Whether a workspace row is the task's own local directory, outside remote
- * storage authority and not closed. Shared by reuse and the prior-files hint. */
-export function isLocalSharedProjectWorkspace(workspace: typeof executionWorkspaces.$inferSelect) {
+function isLocalSharedProjectWorkspace(workspace: typeof executionWorkspaces.$inferSelect) {
   return workspace.mode === "shared_workspace" && reusableWorkspaceStatuses.includes(workspace.status) &&
     ["local_fs", "git_worktree"].includes(workspace.providerType) &&
     (workspace.metadata?.remoteWorkspace ?? null) === null;
 }
 
+/** Whether a workspace row is the task's own local directory, outside remote
+ * storage authority and not closed. Shared by reuse and the prior-files hint. */
 export function isTaskOwnedLocalWorkspace(workspace: typeof executionWorkspaces.$inferSelect, issueId: string) {
   return Boolean(workspace.cwd) && workspace.sourceIssueId === issueId && workspace.mode !== "shared_workspace" &&
     reusableWorkspaceStatuses.includes(workspace.status) && ["local_fs", "git_worktree"].includes(workspace.providerType) &&
     (workspace.metadata?.remoteWorkspace ?? null) === null;
 }
 
-async function suppressFreshIsolatedForBoundSharedProject(db: Db, companyId: string, issueId: string) {
-  if ((await instanceSettingsService(db).getExperimental()).enableIsolatedWorkspaces) return false;
-  const [bound] = await db.select({ workspace: executionWorkspaces }).from(issues).innerJoin(executionWorkspaces, and(
-    eq(executionWorkspaces.companyId, issues.companyId), eq(executionWorkspaces.id, issues.executionWorkspaceId),
-  )).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).limit(1);
-  return Boolean(bound?.workspace && isLocalSharedProjectWorkspace(bound.workspace));
-}
-
+/** With isolated workspaces off, the task's bound local shared project
+ * directory is also its own; with them on, only task-owned directories are. */
 export function isReusableLocalWorkspaceForRetry(workspace: typeof executionWorkspaces.$inferSelect, issueId: string,
   isolatedWorkspacesEnabled: boolean) {
   if (workspace.mode === "shared_workspace") {
@@ -394,10 +388,7 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
   // its directory. Read only when the run's context names that record.
   const freshContinuation = run.contextSnapshot?.freshContinuationIsolation
     ? await readFreshContinuationReadiness(db, run, issueId) : null;
-  if (freshContinuation) {
-    if (await suppressFreshIsolatedForBoundSharedProject(db, run.companyId, issueId)) return null;
-    return freshContinuation;
-  }
+  if (freshContinuation) return freshContinuation;
   const [action] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
     sql`${issueRecoveryActions.evidence}#>>'{explicitUserContinuation,runId}' = ${run.id}`,
@@ -410,11 +401,7 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
   )).limit(1);
   if (!action) {
     const carried = await readCarriedRetryReadiness(db, run, issueId);
-    if (carried) {
-      if (carried.mode === "fresh_isolated_workspace"
-        && await suppressFreshIsolatedForBoundSharedProject(db, run.companyId, issueId)) return null;
-      return carried;
-    }
+    if (carried) return carried;
     const [wake] = await db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
       eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.reason, "task_retry"),
@@ -518,7 +505,6 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
         return readiness;
       }
     }
-    if (await suppressFreshIsolatedForBoundSharedProject(db, run.companyId, issueId)) return null;
     const leases = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
       eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, source.id),
     ));
@@ -548,57 +534,7 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
   )).limit(1);
   if (!wake) throw new Error("Fresh workspace admission lost its input receipt");
-  if (readiness.mode === "fresh_isolated_workspace"
-    && await suppressFreshIsolatedForBoundSharedProject(db, run.companyId, issueId)) return null;
   return readiness;
-}
-
-/** Re-check writer safety for an admitted reuse choice before heartbeat prepares it. */
-export async function reaffirmRetryReuseReadiness(
-  db: Db,
-  workers: WorkspaceWorkers | undefined,
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "contextSnapshot">,
-  issueId: string,
-  responsibleUserId: string | null,
-  readiness: Extract<ContinuationReadiness, { mode: "reuse_issue_workspace" }>,
-  options?: {
-    selectCandidate?: (workspace: typeof executionWorkspaces.$inferSelect) => Promise<boolean>;
-  },
-): Promise<Extract<ContinuationReadiness, { mode: "reuse_issue_workspace" }> | null> {
-  if (run.contextSnapshot?.taskRetryRequestId !== readiness.retryIntentId) return null;
-  const [source] = await db.select().from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
-    eq(heartbeatRuns.id, readiness.sourceRunId),
-    sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issueId}`,
-  ));
-  if (!source) return null;
-  const holds = await db.select({ cause: issueRecoveryActions.cause, evidence: issueRecoveryActions.evidence })
-    .from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, run.companyId),
-      eq(issueRecoveryActions.sourceIssueId, issueId),
-      sql`${issueRecoveryActions.evidence}->>'runId' = ${source.id}`));
-  if (holds.some(hold => !recoveryGenerationSettled(hold.evidence, source.id) ||
-      sourceNeedsWorkspaceRepair(hold.cause, source.resultJson))) return null;
-  const retained = await retainedIssueWorkspaceForRetry(db, {
-    companyId: run.companyId, issueId, agentId: run.agentId, successorRunId: run.id,
-    source, cause: null, evidence: null,
-    sourceRetryIntentId: source.contextSnapshot?.taskRetryRequestId,
-    verifyProviderWorkspace: options?.selectCandidate ?? (workers ? async workspace => {
-      try {
-        return Boolean(await preparePluginWorkspace(db, workers, {
-          companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id, responsibleUserId,
-          projectId: workspace.projectId, projectWorkspaceId: workspace.projectWorkspaceId,
-          existingWorkspaceId: workspace.id, mode: workspace.mode, strategy: workspace.strategyType,
-          verifyExisting: true,
-        }));
-      } catch (error) {
-        const failure = findWorkspaceProviderFailure(error);
-        if (failure?.reason !== "binding_mismatch" && failure?.reason !== "unsupported_operation") throw error;
-        return false;
-      }
-    } : undefined),
-  });
-  if (!retained || retained.id !== readiness.workspaceId) return null;
-  return { ...readiness, cwd: retained.cwd ?? readiness.cwd };
 }
 
 /** A running retry can retain its previous checkout after verifying a committed fresh fallback. */
