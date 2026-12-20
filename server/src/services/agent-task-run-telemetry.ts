@@ -19,15 +19,9 @@ import {
   NATIVE_AGENT_BLOCKER_CONTINUATION_CODE,
   NATIVE_AGENT_BLOCKER_HANDOFF_CODE,
 } from "./native-runtime/native-agent-blocker.js";
-import {
-  NATIVE_ENVIRONMENT_BLOCKER_CODE,
-  NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE,
-} from "./native-runtime/native-environment-blocker.js";
 import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "./native-runtime/native-run-payload-too-large.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "./native-runtime/native-sandbox-disk-full.js";
-import { NATIVE_TOOL_RECEIPT_LIMIT_CODE } from "./native-runtime/native-tool-receipt-limit.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY } from "./reviewed-chat-binding-diagnostics.js";
-import { WORKSPACE_GIT_SCAN_ERROR_CODES } from "./workspace-git-operation-scheduler.js";
 import { trackAgentTaskCompleted, trackAgentTaskRun } from "@paperclipai/shared/telemetry";
 import { parseObject } from "../adapters/utils.js";
 import { logger } from "../middleware/logger.js";
@@ -102,14 +96,17 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   ...mapFailureCodes(SETUP_FAILURE_CODES, "platform_error"),
   ...mapFailureCodes(PERMANENT_FAILURE_CODES, "platform_error"),
   ...mapFailureCodes(DEDICATED_WAIT_RETRY_FAILURE_CODES, "platform_error"),
-  ...mapFailureCodes(Object.values(WORKSPACE_GIT_SCAN_ERROR_CODES), "platform_error"),
   [NATIVE_SANDBOX_DISK_FULL]: "platform_error",
   [NATIVE_RUN_PAYLOAD_TOO_LARGE]: "platform_error",
-  [NATIVE_ENVIRONMENT_BLOCKER_CODE]: "platform_error",
   [QUEUED_RUN_STALLED_CODE]: "platform_error",
   [REVIEWED_CHAT_BINDING_NOT_READY]: "platform_error",
-  // Kept as literals to avoid circular runtime dependencies with heavy recovery/finalization modules;
-  // agent-task-run-telemetry.test.ts verifies coverage against the exported canonical arrays.
+  // Kept as literals to avoid circular/side-effectful imports from heavy scheduler,
+  // vendor-runner, and recovery modules; agent-task-run-telemetry.test.ts verifies
+  // coverage against their canonical exports.
+  workspace_git_scan_cancelled: "platform_error",
+  workspace_git_scan_failed: "platform_error",
+  workspace_git_scan_output_limit: "platform_error",
+  native_environment_blocker: "platform_error",
   chat_control_recovery_proof_unresolved: "platform_error",
   workspace_finalization_failed: "platform_error",
   native_workspace_sync_out_failed: "platform_error",
@@ -229,7 +226,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   native_provider_approval_required: "waiting_for_person",
   native_permission_declined: "waiting_for_person",
   [NATIVE_AGENT_BLOCKER_HANDOFF_CODE]: "waiting_for_person",
-  [NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE]: "waiting_for_person",
+  native_environment_blocker_exhausted: "waiting_for_person",
   "heartbeat.daily_run_limit": "waiting_for_person",
   "heartbeat.daily_cost_limit": "waiting_for_person",
   budget_blocked: "waiting_for_person",
@@ -287,7 +284,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   prompt_injection_blocked: "agent_error",
   tool_execution_outcome_unknown: "agent_error",
   turn_limit_exhausted: "agent_error",
-  [NATIVE_TOOL_RECEIPT_LIMIT_CODE]: "agent_error",
+  semantic_tool_turn_receipt_limit: "agent_error",
   [NATIVE_AGENT_BLOCKER_CONTINUATION_CODE]: "agent_error",
   native_current_wake_comments_unread: "agent_error",
   timeout: "agent_error",
