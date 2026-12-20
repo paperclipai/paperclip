@@ -168,12 +168,26 @@ export async function findWithinFolder(root: FolderRoot, relative: string, links
   });
 }
 
-export async function readFileWithinFolder(root: FolderRoot, relative: string, links: FolderLinks = "none"): Promise<FolderFile> {
+export async function readFileHead(handle: fs.FileHandle, maxBytes: number): Promise<Buffer> {
+  const buffer = Buffer.alloc(maxBytes);
+  let length = 0;
+  while (length < maxBytes) {
+    const { bytesRead } = await handle.read(buffer, length, maxBytes - length, length);
+    if (bytesRead === 0) break;
+    length += bytesRead;
+  }
+  return buffer.subarray(0, length);
+}
+
+export async function readFileWithinFolder(
+  root: FolderRoot, relative: string, links: FolderLinks = "none", maxBytes?: number,
+): Promise<FolderFile> {
   return inParentFolder(root, relative, { links }, async (parent, name, linked) => {
     const handle = await openFile(parent, name, constants.O_RDONLY, linked);
     try {
       const stat = await handle.stat();
-      return { bytes: await handle.readFile(), mode: stat.mode, modifiedAt: stat.mtime };
+      const bytes = maxBytes === undefined ? await handle.readFile() : await readFileHead(handle, maxBytes);
+      return { bytes, mode: stat.mode, modifiedAt: stat.mtime };
     } finally {
       await handle.close();
     }

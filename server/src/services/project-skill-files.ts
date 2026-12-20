@@ -2,7 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import {
   createFolderWithinFolder, createLinkWithinFolder, findWithinFolder, followPath, isOutsideFolderError, listWithinFolder, OutsideFolderError,
-  pathSegments, readFileWithinFolder, readLinkWithinFolder, removeWithinFolder, writeFileWithinFolder, type FolderEntry, type FolderLinks, type FolderRoot,
+  pathSegments, readFileHead, readFileWithinFolder, readLinkWithinFolder, removeWithinFolder, writeFileWithinFolder, type FolderEntry, type FolderLinks, type FolderRoot,
 } from "@paperclipai/adapter-utils/folder-files";
 import { hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { unprocessable } from "../errors.js";
@@ -139,9 +139,19 @@ export async function isUsableSkillFolder(folder: SkillFolder): Promise<boolean>
   return await kindOf(folder) === "folder" && (await kindOf(folder, "SKILL.md") === "file" || await isSkillPathOutside(folder, "SKILL.md"));
 }
 
-export async function readSkillFolderFile({ directory, project }: SkillFolder, relative: string): Promise<{ bytes: Buffer; mode: number }> {
-  if (project) return readFileWithinFolder(...placeInProject(project, relative));
+export async function readSkillFolderFile(
+  { directory, project }: SkillFolder, relative: string, maxBytes?: number,
+): Promise<{ bytes: Buffer; mode: number }> {
+  if (project) return readFileWithinFolder(...placeInProject(project, relative), "none", maxBytes);
   const target = path.resolve(directory, relative);
+  if (maxBytes !== undefined) {
+    const handle = await fs.open(target, "r");
+    try {
+      return { bytes: await readFileHead(handle, maxBytes), mode: (await handle.stat()).mode };
+    } finally {
+      await handle.close();
+    }
+  }
   return { bytes: await fs.readFile(target), mode: (await fs.stat(target)).mode };
 }
 

@@ -2167,6 +2167,20 @@ function readStringList(value: unknown): string[] {
     : [];
 }
 
+const SKILL_STORE_METADATA_KEYS = ["iconUrl", "icon", "color", "tagline", "authorName", "homepageUrl", "categories", "tags"] as const;
+
+function withFileStoreMetadata(
+  metadata: Record<string, unknown> | null,
+  frontmatter: Record<string, unknown>,
+): Record<string, unknown> | null {
+  const fileMetadata = isPlainRecord(frontmatter.metadata) ? frontmatter.metadata : null;
+  if (!fileMetadata) return metadata;
+  const store = Object.fromEntries(SKILL_STORE_METADATA_KEYS
+    .filter((key) => fileMetadata[key] !== undefined)
+    .map((key) => [key, fileMetadata[key]]));
+  return Object.keys(store).length > 0 ? { ...(metadata ?? {}), ...store } : metadata;
+}
+
 function readSkillStoreMetadata(frontmatter: Record<string, unknown>, metadata: Record<string, unknown> | null) {
   const categories = normalizeCategoryList([
     ...readStringList(frontmatter.categories),
@@ -2183,6 +2197,90 @@ function readSkillStoreMetadata(frontmatter: Record<string, unknown>, metadata: 
     categories,
   };
 }
+
+const LOCAL_SOURCE_SYNC_METADATA_KEY = "localSourceSync";
+
+type LocalSkillFileSignature = { mtimeMs: number; ctimeMs: number; ino: number; sizeBytes: number };
+
+type LocalSourceSyncMarker = LocalSkillFileSignature & { sha256: string | null };
+
+const OVERSIZED_SKILL_FILE_HEAD_BYTES = 64 * 1024;
+
+function readLocalSourceSyncMarker(
+  metadata: Record<string, unknown> | null,
+): LocalSourceSyncMarker | null {
+  if (!isPlainRecord(metadata)) return null;
+  const marker = metadata[LOCAL_SOURCE_SYNC_METADATA_KEY];
+  if (!isPlainRecord(marker)) return null;
+  const {
+    skillFileMtimeMs: mtimeMs,
+    skillFileCtimeMs: ctimeMs,
+    skillFileIno: ino,
+    skillFileSizeBytes: sizeBytes,
+  } = marker;
+  if (
+    typeof mtimeMs !== "number"
+    || typeof ctimeMs !== "number"
+    || typeof ino !== "number"
+    || typeof sizeBytes !== "number"
+  ) return null;
+  return { mtimeMs, ctimeMs, ino, sizeBytes, sha256: asString(marker.skillFileSha256) };
+}
+
+function withLocalSourceSyncMarker(
+  metadata: Record<string, unknown> | null,
+  marker: LocalSkillFileSignature & { sha256: string | null; oversized?: boolean },
+) {
+  return {
+    ...(isPlainRecord(metadata) ? metadata : {}),
+    [LOCAL_SOURCE_SYNC_METADATA_KEY]: {
+      skillFileMtimeMs: marker.mtimeMs,
+      skillFileCtimeMs: marker.ctimeMs,
+      skillFileIno: marker.ino,
+      skillFileSizeBytes: marker.sizeBytes,
+      skillFileSha256: marker.sha256,
+      ...(marker.oversized ? { skillFileOversized: true, skillFileMaxBytes: MAX_CATALOG_FILE_BYTES } : {}),
+      syncedAt: new Date().toISOString(),
+    },
+  };
+}
+
+function withoutLocalSourceSyncMarker(metadata: Record<string, unknown> | null) {
+  if (!isPlainRecord(metadata) || !(LOCAL_SOURCE_SYNC_METADATA_KEY in metadata)) return metadata;
+  const next = { ...metadata };
+  delete next[LOCAL_SOURCE_SYNC_METADATA_KEY];
+  return next;
+}
+
+function carriedLocalSourceSyncMarker(metadata: Record<string, unknown> | null) {
+  if (!isPlainRecord(metadata)) return {};
+  const marker = metadata[LOCAL_SOURCE_SYNC_METADATA_KEY];
+  return isPlainRecord(marker) ? { [LOCAL_SOURCE_SYNC_METADATA_KEY]: marker } : {};
+}
+
+function localSkillFileSignaturesEqual(
+  left: LocalSkillFileSignature | null,
+  right: LocalSkillFileSignature | null,
+) {
+  return Boolean(
+    left
+    && right
+    && left.mtimeMs === right.mtimeMs
+    && left.ctimeMs === right.ctimeMs
+    && left.ino === right.ino
+    && left.sizeBytes === right.sizeBytes,
+  );
+}
+
+const DISK_OWNED_SKILL_STORE_FIELDS = [
+  "description",
+  "iconUrl",
+  "color",
+  "tagline",
+  "authorName",
+  "homepageUrl",
+  "categories",
+] as const;
 
 function serializeFileInventory(
   fileInventory: CompanySkillFileInventoryEntry[],
@@ -3606,6 +3704,85 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     );
   }
 
+  async function readLocalPathSkillSourceSync(
+    skill: {
+      id: string;
+      name: string;
+      description: string | null;
+      iconUrl: string | null;
+      color: string | null;
+      tagline: string | null;
+      authorName: string | null;
+      homepageUrl: string | null;
+      categories: string[];
+    },
+    folder: SkillFolder,
+    metadata: Record<string, unknown> | null,
+  ) {
+    if (await isSkillPathOutside(folder, "SKILL.md")) return null;
+    const skillFileStat = await statPath(path.join(folder.directory, "SKILL.md"));
+    if (!skillFileStat?.isFile()) return null;
+    const signature = {
+      mtimeMs: skillFileStat.mtimeMs,
+      ctimeMs: skillFileStat.ctimeMs,
+      ino: skillFileStat.ino,
+      sizeBytes: skillFileStat.size,
+    };
+    const previous = readLocalSourceSyncMarker(metadata);
+    if (localSkillFileSignaturesEqual(signature, previous)) return null;
+
+    const oversized = skillFileStat.size > MAX_CATALOG_FILE_BYTES;
+    const markdown = await readSkillFolderFile(
+      folder, "SKILL.md", oversized ? OVERSIZED_SKILL_FILE_HEAD_BYTES : undefined,
+    ).then(({ bytes }) => bytes.toString("utf8"), () => null);
+    if (markdown === null) return null;
+    const parsed = parseFrontmatterMarkdown(markdown);
+    metadata = withFileStoreMetadata(metadata, parsed.frontmatter);
+    const storeMetadata = readSkillStoreMetadata(parsed.frontmatter, metadata);
+    const frontmatterColumns = {
+      name: asString(parsed.frontmatter.name) ?? skill.name,
+      description: asString(parsed.frontmatter.description) ?? skill.description,
+      iconUrl: storeMetadata.iconUrl ?? skill.iconUrl,
+      color: storeMetadata.color ?? skill.color,
+      tagline: storeMetadata.tagline ?? skill.tagline,
+      authorName: storeMetadata.authorName ?? skill.authorName,
+      homepageUrl: storeMetadata.homepageUrl ?? skill.homepageUrl,
+      categories: storeMetadata.categories.length > 0 ? storeMetadata.categories : skill.categories,
+    };
+    const columns = oversized ? frontmatterColumns : { ...frontmatterColumns, markdown };
+    const metadataColumnsChanged = columns.name !== skill.name
+      || columns.description !== skill.description
+      || columns.iconUrl !== skill.iconUrl
+      || columns.color !== skill.color
+      || columns.tagline !== skill.tagline
+      || columns.authorName !== skill.authorName
+      || columns.homepageUrl !== skill.homepageUrl
+      || !stableJsonEqual(columns.categories, skill.categories);
+    if (oversized) {
+      return {
+        columns,
+        changed: metadataColumnsChanged,
+        metadata: withLocalSourceSyncMarker(metadata, { ...signature, sha256: null, oversized: true }),
+      };
+    }
+    const sha256 = sha256Buffer(markdown);
+    const previousSha256 = previous?.sha256 ?? await readStoredSkillMarkdownSha256(skill.id);
+    return {
+      columns,
+      changed: previousSha256 !== sha256 || metadataColumnsChanged,
+      metadata: withLocalSourceSyncMarker(metadata, { ...signature, sha256 }),
+    };
+  }
+
+  async function readStoredSkillMarkdownSha256(skillId: string) {
+    const row = await db
+      .select({ markdown: companySkills.markdown })
+      .from(companySkills)
+      .where(eq(companySkills.id, skillId))
+      .then((rows) => rows[0] ?? null);
+    return row ? sha256Buffer(row.markdown) : null;
+  }
+
   type ReconcileLocalPathPreloaded = {
     localRows?: Array<{
       id: string;
@@ -3616,6 +3793,15 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       trustLevel: string;
       fileInventory: unknown;
       metadata: unknown;
+      name: string;
+      description: string | null;
+      iconUrl: string | null;
+      color: string | null;
+      tagline: string | null;
+      authorName: string | null;
+      homepageUrl: string | null;
+      categories: string[];
+      updatedAt: Date;
     }>;
     usedSkillKeys?: Set<string>;
   };
@@ -3651,11 +3837,20 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         id: companySkills.id,
         key: companySkills.key,
         slug: companySkills.slug,
+        name: companySkills.name,
+        description: companySkills.description,
+        iconUrl: companySkills.iconUrl,
+        color: companySkills.color,
+        tagline: companySkills.tagline,
+        authorName: companySkills.authorName,
+        homepageUrl: companySkills.homepageUrl,
+        categories: companySkills.categories,
         sourceType: companySkills.sourceType,
         sourceLocator: companySkills.sourceLocator,
         trustLevel: companySkills.trustLevel,
         fileInventory: companySkills.fileInventory,
         metadata: companySkills.metadata,
+        updatedAt: companySkills.updatedAt,
       })
       .from(companySkills)
       .where(and(eq(companySkills.companyId, companyId), eq(companySkills.sourceType, "local_path"),
@@ -3691,7 +3886,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
 
     for (const skill of externalSkills) {
       if (!missingIds.has(skill.id)) {
-        const metadata = getMissingSourceMarker(skill.metadata)
+        let metadata = getMissingSourceMarker(skill.metadata)
           ? withoutMissingSourceMarker(skill.metadata)
           : skill.metadata;
         const folder = await skillFolder({ ...skill, companyId }, roots);
@@ -3702,17 +3897,28 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         const inventoryChanged = nextInventory ? !inventoryEntriesEqual(skill.fileInventory, nextInventory) : false;
         const metadataChanged = !stableJsonEqual(metadata ?? {}, skill.metadata ?? {});
         const realDirectory = nextInventory ? folder?.realDirectory : undefined;
-        if (inventoryChanged || metadataChanged || realDirectory || nextTrustLevel !== skill.trustLevel) {
+        const sourceSync = folder ? await readLocalPathSkillSourceSync(skill, folder, metadata) : null;
+        if (sourceSync) metadata = sourceSync.metadata;
+        const touched = inventoryChanged
+          || metadataChanged
+          || Boolean(realDirectory)
+          || nextTrustLevel !== skill.trustLevel
+          || Boolean(sourceSync?.changed);
+        if (touched || sourceSync) {
           await db
             .update(companySkills)
             .set({
               ...(realDirectory ? { sourceLocator: realDirectory } : {}),
               ...(nextInventory ? { fileInventory: serializeFileInventory(nextInventory) } : {}),
+              ...(sourceSync ? sourceSync.columns : {}),
               trustLevel: nextTrustLevel,
               metadata,
-              updatedAt: new Date(),
+              ...(touched ? { updatedAt: new Date() } : {}),
             })
-            .where(eq(companySkills.id, skill.id));
+            .where(and(
+              eq(companySkills.id, skill.id),
+              sql`date_trunc('milliseconds', ${companySkills.updatedAt}) = ${skill.updatedAt.toISOString()}::timestamptz`,
+            ));
           mutated = true;
         }
         continue;
@@ -5230,6 +5436,14 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     if (sharingScope) {
       values.sharingScope = sharingScope;
       values.publicShareToken = null;
+    }
+    if (
+      skill.sourceType === "local_path"
+      && DISK_OWNED_SKILL_STORE_FIELDS.some((field) => Object.prototype.hasOwnProperty.call(input, field))
+    ) {
+      const metadata = isPlainRecord(skill.metadata) ? skill.metadata : null;
+      const next = withoutLocalSourceSyncMarker(metadata);
+      if (next !== metadata) values.metadata = next;
     }
 
     const row = await db
@@ -7116,6 +7330,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       const metadata = {
         ...(skill.metadata ?? {}),
         skillKey: skill.key,
+        ...carriedLocalSourceSyncMarker(existing ? existingMeta : null),
       };
       const parsed = parseFrontmatterMarkdown(skill.markdown);
       const storeMetadata = readSkillStoreMetadata(parsed.frontmatter, metadata);
