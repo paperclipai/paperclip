@@ -16289,10 +16289,6 @@ async function executePaperclipNativeSessionAttempt(
         attempt, now, adoptedRunnerUnanswered,
         replacing: input.restartRecovery?.kind === "reattach_remote_runner" && input.restartRecovery.replaceUnansweredRunner === true,
       });
-      // A clean turn.completed without semantic finalization that cannot schedule
-      // same-run disposition recovery (ambiguous checkpoint or exhausted attempts)
-      // must stop as native_provider_terminal_failed rather than falling back to
-      // restart-class native_session_interrupted.
       const finalizationMissingTerminal =
         error instanceof NativeFinalizationMissingError &&
         initialSourceFailureCode === "native_session_interrupted" &&
