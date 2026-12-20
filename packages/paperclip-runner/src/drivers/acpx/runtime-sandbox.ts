@@ -409,7 +409,9 @@ export async function prepareAcpxRuntimeSandbox(input: {
   const preparedHome = preparedHarnessHome(input.environment, input.agent);
   const preparedIdentity = preparedHome ? preconfiguredIdentityEnvironment(input.environment) : undefined;
   const workspaceRecordPath = join(root, "workspace");
-  const [homeDirectory, configDirectory, dataDirectory, cacheDirectory, agentHomeDirectory] = await Promise.all([
+  // Wait for every sibling directory/file operation to settle before throwing
+  // so no background mkdir or writePrivateFile outlives a failed sandbox open.
+  const sandboxResults = await Promise.allSettled([
     preparedHome
       ? Promise.resolve(preconfiguredHomeEnvironment(input.environment).HOME)
       : ensurePrivateDirectory(join(root, "home"), root),
@@ -421,6 +423,13 @@ export async function prepareAcpxRuntimeSandbox(input: {
       : ensurePrivateDirectory(join(stateRoot, `${input.agent}-home`), stateRoot),
     writePrivateFile(workspaceRecordPath, `${input.binding.workspacePath}\n`),
   ]);
+  const failedSandboxOp = sandboxResults.find((result): result is PromiseRejectedResult => result.status === "rejected");
+  if (failedSandboxOp !== undefined) throw failedSandboxOp.reason;
+  const homeDirectory = (sandboxResults[0] as PromiseFulfilledResult<string>).value;
+  const configDirectory = (sandboxResults[1] as PromiseFulfilledResult<string>).value;
+  const dataDirectory = (sandboxResults[2] as PromiseFulfilledResult<string>).value;
+  const cacheDirectory = (sandboxResults[3] as PromiseFulfilledResult<string>).value;
+  const agentHomeDirectory = (sandboxResults[4] as PromiseFulfilledResult<string>).value;
   const protectedPaths = Object.freeze([...new Set([...runtimeProtectedPaths, ...(preparedHome ? [preparedHome] : []), ...policy.protectedPaths])]);
   if (input.agent === "kimi") {
     await writePrivateFile(join(agentHomeDirectory, "config.toml"), kimiManagedConfiguration(input.binding.requestedModel));

@@ -9,6 +9,13 @@ import { stageManagedCodexCredential, type AcpxProviderLifetimeLease } from "./c
 
 export const ANTIGRAVITY_AUTH_ENV = "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET";
 
+async function settleAllOrThrow<T>(operations: readonly Promise<T>[]): Promise<T[]> {
+  const results = await Promise.allSettled(operations);
+  const rejected = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+  if (rejected !== undefined) throw rejected.reason;
+  return results.map((result) => (result as PromiseFulfilledResult<T>).value);
+}
+
 async function ensurePrivateSubdir(path: string): Promise<void> {
   await mkdir(path, { recursive: true, mode: 0o700 });
   const metadata = await lstat(path);
@@ -38,7 +45,7 @@ export async function stageManagedAntigravityCredential(input: {
   const legacyToken = join(acpDirectory, "acp_token.json");
   const cliLog = join(input.agentHomeDirectory, "cli.log");
   const refresh = join(acpDirectory, "auth-refresh.json");
-  await Promise.all([
+  await settleAllOrThrow([
     ensurePrivateSubdir(acpDirectory),
     ensurePrivateSubdir(cliDirectory),
   ]);
@@ -50,7 +57,7 @@ export async function stageManagedAntigravityCredential(input: {
     additionalCleanupPaths: [cliToken, legacyToken, cliLog],
   });
   try {
-    await Promise.all([cliToken, legacyToken, cliLog, refresh, `${refresh}.tmp`].map(filename => rm(filename, { force: true })));
+    await settleAllOrThrow([cliToken, legacyToken, cliLog, refresh, `${refresh}.tmp`].map(filename => rm(filename, { force: true })));
     if (canonical) {
       await writeFile(cliToken, antigravityCliStoredTokenFromCanonical(canonical), { flag: "wx", mode: 0o600 });
     }
@@ -102,7 +109,7 @@ export async function stageManagedAntigravityCredential(input: {
           // reopening the token removed only after this durable handoff.
           tokenProcessed = true;
         }
-        await Promise.all([
+        await settleAllOrThrow([
           rm(cliToken, { force: true }),
           rm(legacyToken, { force: true }),
           rm(cliLog, { force: true }),

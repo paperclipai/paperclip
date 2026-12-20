@@ -2731,6 +2731,36 @@ describe("ACPX runtime host", () => {
     expect(openCommand).toHaveBeenCalledOnce();
     expect(commandClose).toHaveBeenCalledOnce();
     expect(openRuntime).not.toHaveBeenCalled();
+
+    // Also prove openCommand starts before stageManagedAntigravityCredential
+    // completes (failing inside credential staging with malformed OAuth JSON)
+    // and closes the prefetched command lease fail-closed.
+    openCommand.mockClear();
+    commandClose.mockClear();
+    await expect(
+      AcpxRuntimeHost.open(
+        {
+          ...fixture.options,
+          agent: "antigravity",
+          model: "gemini-4-neon-medium",
+          permissionMode: "approve-all",
+          environment: { PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: "not-valid-json" },
+        },
+        fixture.dependencies({
+          openRuntime,
+          verifyInstallation: async (profile) => ({
+            commandDigest: profile.commandDigest,
+            agentServerPackageJsonPath: join(fixture.root, "package.json"),
+            agentRuntimePackageJsonPath: null,
+            openCommand,
+          }),
+        }),
+      ),
+    ).rejects.toThrow();
+
+    expect(openCommand).toHaveBeenCalledOnce();
+    expect(commandClose).toHaveBeenCalledOnce();
+    expect(openRuntime).not.toHaveBeenCalled();
   });
 });
 

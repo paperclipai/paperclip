@@ -622,6 +622,11 @@ export class AcpxRuntimeHost {
         reportFailure: (failure) =>
           dependencies.reportRetainedCleanupFailure(failure),
       });
+      const startPrefetchedCommand = () => {
+        const pending = openProviderCommand();
+        void pending.catch(() => undefined);
+        return pending;
+      };
       admissionStage = "credential";
       if (options.agent === "antigravity") {
         assertAcpxProfileEnvironment(options.agent, options.environment ?? {});
@@ -629,8 +634,7 @@ export class AcpxRuntimeHost {
         // Antigravity's environment is already validated and its lazy command args
         // only read the state-directory path; start opening the verified command
         // closure in parallel with credential staging, configuration, and mkdir.
-        prefetchedCommand = openProviderCommand();
-        void prefetchedCommand.catch(() => undefined);
+        prefetchedCommand = startPrefetchedCommand();
       }
       if (options.agent === "codex" && !preconfigured) {
         credential = await acquireAbortableAdmissionResource({
@@ -708,7 +712,8 @@ export class AcpxRuntimeHost {
       admissionStage = "configuration";
       let launchEnvironment = sandbox.launchEnvironment;
       if (options.agent === "antigravity") {
-        await mkdir(antigravityStateDirectory!, { recursive: true, mode: 0o700 });
+        antigravityStateDirectory ??= antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
+        await mkdir(antigravityStateDirectory, { recursive: true, mode: 0o700 });
         if (swarmRoute) {
           launchEnvironment = Object.freeze(antigravitySwarmLaunchEnvironment(launchEnvironment, { agentHomeDirectory: sandbox.agentHomeDirectory }));
         }
@@ -717,8 +722,7 @@ export class AcpxRuntimeHost {
         // above; overlap verified command open with post-credential setup
         // (Copilot instruction refresh, Claude/Grok/Kimi skill materialization,
         // and tool bridge startup).
-        prefetchedCommand = openProviderCommand();
-        void prefetchedCommand.catch(() => undefined);
+        prefetchedCommand = startPrefetchedCommand();
       }
       // This copy is registered by the authenticated controller for its company,
       // agent and run. Environment/config values cannot widen the grant. Each
