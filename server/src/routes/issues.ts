@@ -11823,6 +11823,10 @@ export function issueRoutes(
         )
       )
         return;
+      // The legacy-hold reconciliation path is board-only by contract. Deny
+      // non-board callers up front so an agent always gets the explicit
+      // board-access refusal instead of a later agent run-context error.
+      if (req.body?.legacyHoldOnly) assertBoard(req);
       if (req.actor.type === "agent") {
         const boundaryDecision = await decideIssueAccess(
           req,
