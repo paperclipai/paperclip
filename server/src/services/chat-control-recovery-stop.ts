@@ -216,6 +216,20 @@ export async function readChatControlNativeParent(
     : { kind: "clear" };
 }
 
+export type ChatControlRecoveryPrefetch = {
+  run?: {
+    id: string;
+    companyId: string;
+    agentId: string;
+    nativeIssueId: string | null;
+    wakeupRequestId: string | null;
+    retryOfRunId: string | null;
+    createdAt: Date;
+    contextSnapshot: unknown;
+  } | null;
+  wake?: typeof agentWakeupRequests.$inferSelect | null;
+};
+
 /** Historical stop evidence, never a grant to execute. A later explicit Board
  * cause breaks the ancestry; a chat-looking context string proves nothing.
  * lockConversation is used inside the caller's claim transaction. Close receipt
@@ -225,6 +239,7 @@ export async function readChatControlRecoveryStop(
   db: Db,
   scope: ChatControlRecoveryScope,
   lockConversation = false,
+  prefetched?: ChatControlRecoveryPrefetch,
 ): Promise<ChatControlRecoveryStop> {
   if (!Object.values(scope).every(id)) return { kind: "unresolved" };
   const usePrepared = supportsPreparedStatements(db);
@@ -233,27 +248,38 @@ export async function readChatControlRecoveryStop(
   for (let depth = 0; depth < MAX_ANCESTRY; depth++) {
     if (seen.has(runId)) return { kind: "unresolved" };
     seen.add(runId);
-    const [run] = usePrepared
-      ? await recoveryRunStatement(db).execute({ runId, companyId: scope.companyId })
-      : await db
-          .select({
-            id: heartbeatRuns.id,
-            companyId: heartbeatRuns.companyId,
-            agentId: heartbeatRuns.agentId,
-            nativeIssueId: heartbeatRuns.nativeIssueId,
-            wakeupRequestId: heartbeatRuns.wakeupRequestId,
-            retryOfRunId: heartbeatRuns.retryOfRunId,
-            createdAt: heartbeatRuns.createdAt,
-            contextSnapshot: runTaskContextColumn,
-          })
-          .from(heartbeatRuns)
-          .where(
-            and(
-              eq(heartbeatRuns.id, runId),
-              eq(heartbeatRuns.companyId, scope.companyId),
-            ),
-          )
-          .limit(1);
+    const prefetchedRun =
+      depth === 0 &&
+      prefetched?.run &&
+      prefetched.run.id === runId &&
+      prefetched.run.companyId === scope.companyId
+        ? prefetched.run
+        : null;
+    const run =
+      prefetchedRun ??
+      (usePrepared
+        ? (await recoveryRunStatement(db).execute({ runId, companyId: scope.companyId }))[0]
+        : (
+            await db
+              .select({
+                id: heartbeatRuns.id,
+                companyId: heartbeatRuns.companyId,
+                agentId: heartbeatRuns.agentId,
+                nativeIssueId: heartbeatRuns.nativeIssueId,
+                wakeupRequestId: heartbeatRuns.wakeupRequestId,
+                retryOfRunId: heartbeatRuns.retryOfRunId,
+                createdAt: heartbeatRuns.createdAt,
+                contextSnapshot: runTaskContextColumn,
+              })
+              .from(heartbeatRuns)
+              .where(
+                and(
+                  eq(heartbeatRuns.id, runId),
+                  eq(heartbeatRuns.companyId, scope.companyId),
+                ),
+              )
+              .limit(1)
+          )[0]);
     if (
       !run ||
       (run.nativeIssueId !== null && run.nativeIssueId !== scope.issueId) ||
@@ -263,48 +289,36 @@ export async function readChatControlRecoveryStop(
       return { kind: "unresolved" };
     if (run.agentId !== scope.agentId)
       return { kind: depth > 0 ? "clear" : "unresolved" };
-    const [wake] = run.wakeupRequestId
-      ? usePrepared
-        ? await recoveryWakeStatement(db).execute({
-            wakeupRequestId: run.wakeupRequestId,
-            companyId: scope.companyId,
-            agentId: scope.agentId,
-          })
-        : await db
-            .select()
-            .from(agentWakeupRequests)
-            .where(
-              and(
-                eq(agentWakeupRequests.id, run.wakeupRequestId),
-                eq(agentWakeupRequests.companyId, scope.companyId),
-                eq(agentWakeupRequests.agentId, scope.agentId),
-              ),
-            )
-            .limit(1)
-      : [];
-    const [freshBoardCause] = usePrepared
-      ? await freshBoardCauseStatement(db).execute({
-          companyId: scope.companyId,
-          agentId: scope.agentId,
-          runId: run.id,
-          issueId: scope.issueId,
-        })
-      : await db
-          .select({ id: agentWakeupRequests.id })
-          .from(agentWakeupRequests)
-          .where(
-            and(
-              eq(agentWakeupRequests.companyId, scope.companyId),
-              eq(agentWakeupRequests.agentId, scope.agentId),
-              eq(agentWakeupRequests.runId, run.id),
-              eq(agentWakeupRequests.status, "coalesced"),
-              eq(agentWakeupRequests.requestedByActorType, "user"),
-              sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`,
-              sql`not exists (select 1 from chat_actions chat_cause where chat_cause.company_id = ${scope.companyId}::uuid and chat_cause.id = ${agentWakeupRequests.id})`,
-            ),
-          )
-          .limit(1);
-    if (freshBoardCause) return { kind: "clear" };
+    const prefetchedWake =
+      depth === 0 &&
+      run.wakeupRequestId &&
+      prefetched?.wake &&
+      prefetched.wake.id === run.wakeupRequestId &&
+      prefetched.wake.companyId === scope.companyId &&
+      prefetched.wake.agentId === scope.agentId
+        ? prefetched.wake
+        : null;
+    const wake = prefetchedWake
+      ? prefetchedWake
+      : run.wakeupRequestId
+        ? (usePrepared
+            ? await recoveryWakeStatement(db).execute({
+                wakeupRequestId: run.wakeupRequestId,
+                companyId: scope.companyId,
+                agentId: scope.agentId,
+              })
+            : await db
+                .select()
+                .from(agentWakeupRequests)
+                .where(
+                  and(
+                    eq(agentWakeupRequests.id, run.wakeupRequestId),
+                    eq(agentWakeupRequests.companyId, scope.companyId),
+                    eq(agentWakeupRequests.agentId, scope.agentId),
+                  ),
+                )
+                .limit(1))[0]
+        : undefined;
     const [action] = run.wakeupRequestId
       ? usePrepared
         ? await recoveryChatActionStatement(db).execute({
@@ -323,6 +337,34 @@ export async function readChatControlRecoveryStop(
             )
             .limit(1)
       : [];
+    const needsFreshBoardCauseCheck =
+      Boolean(action) ||
+      (wake?.source === "automation" && wake.requestedByActorType === "system");
+    if (needsFreshBoardCauseCheck) {
+      const [freshBoardCause] = usePrepared
+        ? await freshBoardCauseStatement(db).execute({
+            companyId: scope.companyId,
+            agentId: scope.agentId,
+            runId: run.id,
+            issueId: scope.issueId,
+          })
+        : await db
+            .select({ id: agentWakeupRequests.id })
+            .from(agentWakeupRequests)
+            .where(
+              and(
+                eq(agentWakeupRequests.companyId, scope.companyId),
+                eq(agentWakeupRequests.agentId, scope.agentId),
+                eq(agentWakeupRequests.runId, run.id),
+                eq(agentWakeupRequests.status, "coalesced"),
+                eq(agentWakeupRequests.requestedByActorType, "user"),
+                sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`,
+                sql`not exists (select 1 from chat_actions chat_cause where chat_cause.company_id = ${scope.companyId}::uuid and chat_cause.id = ${agentWakeupRequests.id})`,
+              ),
+            )
+            .limit(1);
+      if (freshBoardCause) return { kind: "clear" };
+    }
     if (!action) {
       if (
         wake?.source === "automation" &&

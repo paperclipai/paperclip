@@ -15,13 +15,25 @@ import {
   heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
+  issueRecoveryActions,
   issues,
+  externalAgentHolds,
 } from "@paperclipai/db";
 import { eq, inArray } from "drizzle-orm";
 import { withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import { withExternalAdmissionGuard } from "../modules/external-agents/index.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { recheckQueuedRunInteractions } from "../services/agent-interaction-delivery.js";
+import { readChatControlRecoveryStop } from "../services/chat-control-recovery-stop.js";
+import {
+  FRESH_CONTINUATION_LIMIT_REACHED_REASON,
+  rearmLimitReachedFreshContinuationChecks,
+} from "../services/fresh-continuation-eligibility.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
+import {
+  AgentRunSlotsFull,
+  assertNoExternalOverlapAndRunSlotFree,
+} from "../services/heartbeat/run-slot-admission.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
@@ -52,6 +64,8 @@ describe.skipIf(!support.supported)("Round 17 T2 queue gap optimizations", () =>
       await db.delete(heartbeatRunEvents).where(inArray(heartbeatRunEvents.companyId, createdCompanyIds));
       await db.delete(activityLog).where(inArray(activityLog.companyId, createdCompanyIds));
       await db.delete(issueComments).where(inArray(issueComments.companyId, createdCompanyIds));
+      await db.delete(issueRecoveryActions).where(inArray(issueRecoveryActions.companyId, createdCompanyIds));
+      await db.delete(externalAgentHolds).where(inArray(externalAgentHolds.companyId, createdCompanyIds));
       await db.delete(heartbeatRuns).where(inArray(heartbeatRuns.companyId, createdCompanyIds));
       await db.delete(agentWakeupRequests).where(inArray(agentWakeupRequests.companyId, createdCompanyIds));
       await db.delete(agentRuntimeState).where(inArray(agentRuntimeState.companyId, createdCompanyIds));
@@ -293,5 +307,216 @@ describe.skipIf(!support.supported)("Round 17 T2 queue gap optimizations", () =>
       .where(eq(heartbeatRuns.id, deletedFixture.runId));
     expect(cancelledRun?.status).toBe("cancelled");
     expect(cancelledRun?.errorCode).toBe("queued_comment_discarded");
+  });
+
+  it("uses a single lightweight READ COMMITTED transaction in cancelStaleQueuedRun when issueId is hinted and marker matches", async () => {
+    const fixture = await seedCommentWakeFixture({
+      runnerProfileJson: { aiConnectionNonAssigneeCommentWake: false },
+    });
+    const adapter = createPostgresRunDispatchAdapter(db);
+    const txIsolationLevels: Array<string | undefined> = [];
+    let companyOrAgentSelects = 0;
+    let preTxRunSelects = 0;
+    const origSelect = db.select.bind(db);
+    const selectSpy = vi.spyOn(db, "select").mockImplementation(((...args: unknown[]) => {
+      const builder = (origSelect as unknown as (...a: unknown[]) => { from: (t: unknown) => unknown })(...args);
+      const origFrom = builder.from.bind(builder);
+      builder.from = (table: unknown) => {
+        if (table === heartbeatRuns) preTxRunSelects += 1;
+        return origFrom(table);
+      };
+      return builder;
+    }) as typeof db.select);
+    const origTransaction = db.transaction.bind(db);
+    const txSpy = vi.spyOn(db, "transaction").mockImplementation(((fn: unknown, opts?: { isolationLevel?: string }) => {
+      txIsolationLevels.push(opts?.isolationLevel);
+      return (origTransaction as unknown as (cb: (tx: typeof db) => Promise<unknown>, o?: unknown) => Promise<unknown>)(
+        async (tx) => {
+          const origTxSelect = tx.select.bind(tx);
+          tx.select = ((...selectArgs: unknown[]) => {
+            const builder = (origTxSelect as unknown as (...a: unknown[]) => { from: (t: unknown) => unknown })(...selectArgs);
+            const origFrom = builder.from.bind(builder);
+            builder.from = (table: unknown) => {
+              if (table === companies || table === agents) companyOrAgentSelects += 1;
+              return origFrom(table);
+            };
+            return builder;
+          }) as typeof tx.select;
+          return (fn as (t: typeof db) => Promise<unknown>)(tx);
+        },
+        opts,
+      );
+    }) as typeof db.transaction);
+
+    try {
+      const result = await adapter.cancelStaleQueuedRun({
+        companyId: fixture.companyId,
+        runId: fixture.runId,
+        expectedStatus: "queued",
+        issueId: fixture.issueId,
+        now: new Date(),
+      });
+      expect(result.outcome).toBe("not_stale");
+      expect(preTxRunSelects).toBe(0);
+      expect(txIsolationLevels).toEqual([undefined]);
+      expect(companyOrAgentSelects).toBe(0);
+    } finally {
+      selectSpy.mockRestore();
+      txSpy.mockRestore();
+    }
+  });
+
+  it("checks external overlap and agent run slots in a single SQL statement while enforcing both gates", async () => {
+    const fixture = await seedCommentWakeFixture();
+    let executeCalls = 0;
+    await db.transaction(async (tx) => {
+      const origExecute = tx.execute.bind(tx);
+      tx.execute = ((...args: unknown[]) => {
+        executeCalls += 1;
+        return (origExecute as unknown as (...a: unknown[]) => Promise<unknown>)(...args);
+      }) as typeof tx.execute;
+      await withExternalAdmissionGuard(tx, fixture.companyId, fixture.agentId, async () => {
+        await assertNoExternalOverlapAndRunSlotFree(tx, fixture.run);
+      });
+    });
+    expect(executeCalls).toBe(2);
+
+    const competingRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: competingRunId,
+      companyId: fixture.companyId,
+      agentId: fixture.agentId,
+      issueId: fixture.issueId,
+      status: "running",
+      invocationSource: "on_demand",
+      triggerDetail: "manual",
+      responsibleUserId: fixture.userId,
+      runtimeMode: "native",
+    });
+    await expect(
+      db.transaction(async (tx) => {
+        await withExternalAdmissionGuard(tx, fixture.companyId, fixture.agentId, async () => {
+          await assertNoExternalOverlapAndRunSlotFree(tx, fixture.run);
+        });
+      }),
+    ).rejects.toBeInstanceOf(AgentRunSlotsFull);
+
+    await db.insert(externalAgentHolds).values({
+      id: randomUUID(),
+      companyId: fixture.companyId,
+      agentId: fixture.agentId,
+      provider: "openai_dot",
+      assignmentId: randomUUID(),
+      bindingId: randomUUID(),
+      bindingGeneration: 1,
+      runId: randomUUID(),
+      workerUnknown: true,
+      nativeEffectsUnknown: false,
+    });
+    await expect(
+      db.transaction(async (tx) => {
+        await withExternalAdmissionGuard(tx, fixture.companyId, fixture.agentId, async () => {
+          await assertNoExternalOverlapAndRunSlotFree(tx, fixture.run);
+        });
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+  });
+
+  it("reuses prefetched run and wake in readChatControlRecoveryStop without re-querying them", async () => {
+    const fixture = await seedCommentWakeFixture();
+    const [wake] = await db
+      .select()
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, fixture.wakeupRequestId));
+    let selectCount = 0;
+    const origSelect = db.select.bind(db);
+    const selectSpy = vi.spyOn(db, "select").mockImplementation(((...args: unknown[]) => {
+      selectCount += 1;
+      return (origSelect as unknown as (...a: unknown[]) => unknown)(...args);
+    }) as typeof db.select);
+    try {
+      const proof = await readChatControlRecoveryStop(
+        db,
+        {
+          companyId: fixture.companyId,
+          issueId: fixture.issueId,
+          agentId: fixture.agentId,
+          sourceRunId: fixture.runId,
+        },
+        false,
+        { run: fixture.run, wake: wake! },
+      );
+      expect(proof).toEqual({ kind: "clear" });
+      expect(selectCount).toBeLessThanOrEqual(1);
+    } finally {
+      selectSpy.mockRestore();
+    }
+  });
+
+  it("rearms fresh continuation checks and resolves capped actions in one UPDATE statement", async () => {
+    const fixture = await seedCommentWakeFixture();
+    const rearmId = randomUUID();
+    const cappedId = randomUUID();
+    const now = new Date("2026-12-20T01:00:00.000Z");
+    await db.insert(issueRecoveryActions).values([
+      {
+        id: rearmId,
+        companyId: fixture.companyId,
+        sourceIssueId: fixture.issueId,
+        kind: "active_run_watchdog",
+        cause: "workspace_restore_failed",
+        fingerprint: `rearm-${rearmId}`,
+        nextAction: "Wait for recovery",
+        status: "resolved",
+        evidence: {
+          freshContinuationCheck: {
+            reason: FRESH_CONTINUATION_LIMIT_REACHED_REASON,
+            nextCheckAt: null,
+          },
+        },
+      },
+      {
+        id: cappedId,
+        companyId: fixture.companyId,
+        sourceIssueId: fixture.issueId,
+        kind: "active_run_watchdog",
+        cause: FRESH_CONTINUATION_LIMIT_REACHED_REASON,
+        fingerprint: `capped-${cappedId}`,
+        nextAction: "Wait for recovery",
+        status: "active",
+        evidence: {
+          freshContinuationCheck: {
+            reason: FRESH_CONTINUATION_LIMIT_REACHED_REASON,
+            nextCheckAt: null,
+          },
+        },
+      },
+    ]);
+
+    let executeCalls = 0;
+    await db.transaction(async (tx) => {
+      const origExecute = tx.execute.bind(tx);
+      tx.execute = ((...args: unknown[]) => {
+        executeCalls += 1;
+        return (origExecute as unknown as (...a: unknown[]) => Promise<unknown>)(...args);
+      }) as typeof tx.execute;
+      await rearmLimitReachedFreshContinuationChecks(
+        tx as unknown as typeof db,
+        { companyId: fixture.companyId, issueId: fixture.issueId },
+        now,
+      );
+    });
+    expect(executeCalls).toBe(2);
+
+    const rows = await db
+      .select()
+      .from(issueRecoveryActions)
+      .where(inArray(issueRecoveryActions.id, [rearmId, cappedId]));
+    const rearmed = rows.find((r) => r.id === rearmId);
+    const resolved = rows.find((r) => r.id === cappedId);
+    expect((rearmed?.evidence as { freshContinuationCheck?: { nextCheckAt?: number } })?.freshContinuationCheck?.nextCheckAt).toBe(now.getTime());
+    expect(resolved?.status).toBe("resolved");
+    expect(resolved?.outcome).toBe("restored");
+    expect(resolved?.resolutionNote).toBe("resumed_after_human_input");
   });
 });

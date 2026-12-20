@@ -636,29 +636,44 @@ export function createPostgresRunDispatchAdapter(
     input: LoadStalenessFactsInput,
     _now: Date,
     tx?: unknown,
+    prefetchedIssue?: {
+      id: string;
+      companyId: string;
+      projectId: string | null;
+      assigneeUserId: string | null;
+      responsibleUserId: string | null;
+      status: string;
+      assigneeAgentId: string | null;
+      executionRunId: string | null;
+      checkoutRunId: string | null;
+      executionState: unknown;
+    } | null,
   ): Promise<QueuedRunFacts> {
     const dbOrTx = (tx as Db | undefined) ?? db;
     const issueId = input.issueId;
     const context = input.contextSnapshot;
 
-    const issueQuery = dbOrTx
-      .select({
-        id: issues.id,
-        companyId: issues.companyId,
-        projectId: issues.projectId,
-        assigneeUserId: issues.assigneeUserId,
-        responsibleUserId: issues.responsibleUserId,
-        status: issues.status,
-        assigneeAgentId: issues.assigneeAgentId,
-        executionRunId: issues.executionRunId,
-        checkoutRunId: issues.checkoutRunId,
-        executionState: issues.executionState,
-      })
-      .from(issues)
-      .where(and(eq(issues.id, issueId), eq(issues.companyId, input.companyId)));
-    const issue = await (tx ? issueQuery.for("update") : issueQuery).then(
-      (rows) => rows[0] ?? null,
-    );
+    const issue =
+      prefetchedIssue !== undefined
+        ? prefetchedIssue
+        : await (() => {
+            const issueQuery = dbOrTx
+              .select({
+                id: issues.id,
+                companyId: issues.companyId,
+                projectId: issues.projectId,
+                assigneeUserId: issues.assigneeUserId,
+                responsibleUserId: issues.responsibleUserId,
+                status: issues.status,
+                assigneeAgentId: issues.assigneeAgentId,
+                executionRunId: issues.executionRunId,
+                checkoutRunId: issues.checkoutRunId,
+                executionState: issues.executionState,
+              })
+              .from(issues)
+              .where(and(eq(issues.id, issueId), eq(issues.companyId, input.companyId)));
+            return tx ? issueQuery.for("update") : issueQuery;
+          })().then((rows) => rows[0] ?? null);
 
     const wakeCommentId = deriveCommentId(context);
     const isInteractionWake = allowsIssueInteractionWake(
@@ -1455,6 +1470,103 @@ export function createPostgresRunDispatchAdapter(
   async function cancelStaleQueuedRun(
     input: CancelStaleQueuedRunInput,
   ): Promise<CancelStaleQueuedRunOutcome> {
+    if (input.expectedStatus === "queued") {
+      const hintedIssueId =
+        input.issueId ??
+        (await db
+          .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+          .from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
+          .limit(1)
+          .then((rows) => {
+            const row = rows[0];
+            if (!row) {
+              throw new RunDispatchApplicationError(
+                "run_not_found",
+                `run-dispatch: run ${input.runId} disappeared during stale-run validation`,
+              );
+            }
+            return readNonEmptyString(parseObject(row.contextSnapshot).issueId);
+          }));
+      if (hintedIssueId) {
+        const fastPathOutcome = await db.transaction(async (rawTx) => {
+          const tx = rawTx as unknown as Db;
+          const [lockedIssueRows, lockedRunRows] = await Promise.all([
+            tx
+              .select({
+                id: issues.id,
+                companyId: issues.companyId,
+                projectId: issues.projectId,
+                assigneeUserId: issues.assigneeUserId,
+                responsibleUserId: issues.responsibleUserId,
+                status: issues.status,
+                assigneeAgentId: issues.assigneeAgentId,
+                executionRunId: issues.executionRunId,
+                checkoutRunId: issues.checkoutRunId,
+                executionState: issues.executionState,
+              })
+              .from(issues)
+              .where(and(eq(issues.id, hintedIssueId), eq(issues.companyId, input.companyId)))
+              .for("update"),
+            tx
+              .select()
+              .from(heartbeatRuns)
+              .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
+              .for("update"),
+          ]);
+          const lockedRun = lockedRunRows[0] ?? null;
+          if (!lockedRun) return { kind: "missing" as const };
+          if (lockedRun.status !== "queued") return { kind: "lost_race" as const };
+          const precheckContext = parseObject(lockedRun.contextSnapshot);
+          const lockedIssueId = readNonEmptyString(precheckContext.issueId);
+          if (!lockedIssueId) return { kind: "not_stale" as const };
+          if (lockedIssueId !== hintedIssueId) return { kind: "fallback" as const };
+          if (typeof precheckContext.workspaceReconstructionActionId === "string") {
+            return { kind: "fallback" as const };
+          }
+          const lockedIssue = lockedIssueRows[0] ?? null;
+          const [recovery, facts] = await Promise.all([
+            getExecutionBlocker(tx, lockedRun.companyId, lockedIssueId, {
+              conversationResetCommentId: deriveCommentId(precheckContext),
+              resumingNativeRunId: lockedRun.runtimeMode === "native" ? lockedRun.id : null,
+            }),
+            loadStalenessFacts(
+              {
+                runId: lockedRun.id,
+                companyId: lockedRun.companyId,
+                agentId: lockedRun.agentId,
+                responsibleUserId: lockedRun.responsibleUserId,
+                conversationContinuation: lockedRun.runtimeMode === "legacy" && hasConversationContinuationPolicy(lockedRun.resultJson),
+                issueId: lockedIssueId,
+                contextSnapshot: precheckContext,
+                scheduledRetryReason: lockedRun.scheduledRetryReason,
+              },
+              input.now,
+              tx,
+              lockedIssue,
+            ),
+          ]);
+          if (recovery || decideQueuedRunStaleness(facts, input.now).stale) {
+            return { kind: "fallback" as const };
+          }
+          const existingProfile = parseObject(lockedRun.runnerProfileJson);
+          const nextNonAssigneeCommentWake = facts.issueAssigneeAgentId !== lockedRun.agentId;
+          if (facts.isInteractionWake && existingProfile.aiConnectionNonAssigneeCommentWake !== nextNonAssigneeCommentWake) {
+            return { kind: "fallback" as const };
+          }
+          return { kind: "not_stale" as const };
+        });
+        if (fastPathOutcome.kind === "missing") {
+          throw new RunDispatchApplicationError(
+            "run_not_found",
+            `run-dispatch: run ${input.runId} disappeared during stale-run validation`,
+          );
+        }
+        if (fastPathOutcome.kind === "lost_race") return { outcome: "lost_race" as const };
+        if (fastPathOutcome.kind === "not_stale") return { outcome: "not_stale" as const };
+      }
+    }
+
     const cancelLockedRun = async (tx: Db, run: HeartbeatRun, publications: ActivityPublication[]) => {
       if (run.status !== input.expectedStatus) return { outcome: "lost_race" as const };
       const { issueId, facts, decision, executionBlocker } = await decideCurrentRunStaleness(tx, run, input.now, publications);

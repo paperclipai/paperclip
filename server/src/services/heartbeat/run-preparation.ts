@@ -3389,8 +3389,11 @@ export function createHeartbeatRunPreparation(db: Db) {
     companyId: string;
     contextSnapshot: Record<string, unknown>;
     issueContext: { id: string; responsibleUserId: string | null; parentId: string | null } | null;
-    routineEnvContext: Awaited<
+    routineEnvContext?: Awaited<
       ReturnType<typeof getRoutineEnvForExecutionIssue>
+    >;
+    loadRoutineEnvContext?: () => Promise<
+      Awaited<ReturnType<typeof getRoutineEnvForExecutionIssue>>
     >;
     requestedByActorType?: "user" | "agent" | "system" | null;
     requestedByActorId?: string | null;
@@ -3456,8 +3459,11 @@ export function createHeartbeatRunPreparation(db: Db) {
     if (contextResponsibleUserId) return contextResponsibleUserId;
     if (input.existingRunResponsibleUserId)
       return input.existingRunResponsibleUserId;
-    if (input.routineEnvContext.responsibleUserId)
-      return input.routineEnvContext.responsibleUserId;
+    const routineEnvContext =
+      input.routineEnvContext ??
+      (input.loadRoutineEnvContext ? await input.loadRoutineEnvContext() : null);
+    if (routineEnvContext?.responsibleUserId)
+      return routineEnvContext.responsibleUserId;
     if (isManualUserRun(input) && requestedUserId) return requestedUserId;
     if (input.issueContext?.responsibleUserId)
       return input.issueContext.responsibleUserId;
