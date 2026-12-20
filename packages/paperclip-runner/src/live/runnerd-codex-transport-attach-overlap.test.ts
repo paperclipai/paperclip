@@ -694,62 +694,6 @@ describe("runnerd warm attach registration and prepareLaunch overlap", () => {
     }
   });
 
-  it("releases overlapped control-plane registration if prepareLaunch fails on bootstrap", async () => {
-    const root = await mkdtemp(join(tmpdir(), "runnerd-bootstrap-overlap-fail-"));
-    const binary = defaultCapabilityRunnerdBinary();
-    const artifact = {
-      version: "0.3.0",
-      digest: `sha256:${createHash("sha256").update(await readFile(binary)).digest("hex")}`,
-    };
-    const release = vi.fn(async () => undefined);
-    let prepareInFlight = false;
-    let overlapped = false;
-    let releasePrepare!: () => void;
-    const prepareGate = new Promise<void>((resolve) => { releasePrepare = resolve; });
-    const transport = createCapabilityRunnerdCodexTransport({
-      provider: "codex",
-      runnerArtifact: artifact,
-      runnerProcessLauncher: localRunnerLauncher(binary),
-      stateDirectory: root,
-      prpIdentity: {
-        runnerInstanceId: "bootstrap-overlap-fail-runner",
-        environmentLeaseId: "bootstrap-overlap-fail-lease",
-        runId: "run-1",
-        normalizedSessionId: "bootstrap-overlap-fail-session",
-        turnId: "turn-1",
-        itemId: "item-1",
-      },
-      controlPlaneRegistration: async () => {
-        if (prepareInFlight) overlapped = true;
-        releasePrepare();
-        return { release, checkpoint: vi.fn() };
-      },
-      prepareLaunch: async () => {
-        prepareInFlight = true;
-        try {
-          await prepareGate;
-          throw new Error("prepare_launch_rejected");
-        } finally {
-          prepareInFlight = false;
-        }
-      },
-    });
-    try {
-      await expect(
-        transport.transport.request("thread/start", {
-          cwd: root,
-          model: "selected-model",
-          dynamicTools: [],
-        }),
-      ).rejects.toThrow("prepare_launch_rejected");
-      expect(overlapped).toBe(true);
-      expect(release).toHaveBeenCalledTimes(1);
-    } finally {
-      await transport.transport.close().catch(() => undefined);
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-
   it("releases overlapped control-plane registration if prepareLaunch fails on non-adopted resume", async () => {
     const root = await mkdtemp(join(tmpdir(), "runnerd-resume-overlap-fail-"));
     const binary = defaultCapabilityRunnerdBinary();

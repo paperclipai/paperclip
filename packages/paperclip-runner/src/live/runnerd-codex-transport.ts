@@ -7207,39 +7207,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     const unclaimedBootstrap = core.unclaimedBootstrapCheckpoint();
     this.#startupSteps?.begin("runner.runtime.stage");
-    type BootstrapRegistration = Awaited<
-      ReturnType<
-        NonNullable<
-          CapabilityRunnerdCodexTransportOptions["controlPlaneRegistration"]
-        >
-      >
-    >;
-    const prepareBootstrap = () => this.#prepareLaunch(params, identity, dynamicTools);
-    let prepared: Awaited<ReturnType<typeof prepareBootstrap>>;
-    let registration: BootstrapRegistration | null = null;
-    if (this.options.prepareLaunch && this.options.controlPlaneRegistration) {
-      const [prepareResult, registrationResult] = await Promise.allSettled([
-        prepareBootstrap(),
-        this.#registerControlPlane(core),
-      ]);
-      this.#startupSteps?.end();
-      if (prepareResult.status === "rejected") {
-        if (registrationResult.status === "fulfilled") {
-          await Promise.resolve().then(() => registrationResult.value.release()).catch(() => undefined);
-        }
-        throw prepareResult.reason;
-      }
-      if (registrationResult.status === "rejected") {
-        throw registrationResult.reason;
-      }
-      prepared = prepareResult.value;
-      registration = registrationResult.value;
-      this.#controlPlaneCheckpoint = registration.checkpoint ?? null;
-      this.#controlPlaneRelease = registration.release;
-    } else {
-      prepared = await prepareBootstrap();
-      this.#startupSteps?.end();
-    }
+    const prepared = await this.#prepareLaunch(params, identity, dynamicTools);
+    this.#startupSteps?.end();
     const { runAttachTemplate } = prepared;
     // Preserve the first generation's provider attachment seed independently
     // of bounded command history. The in-memory copy serves a live warm
@@ -7251,9 +7220,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const opening: { commandId?: string } | undefined = core.queueCommand("session.open", { reuse: "same_session" });
       this.#openingCommandId = opening?.commandId ?? null;
     }
-    if (registration === null && this.options.controlPlaneRegistration) {
-      registration = await this.#registerControlPlane(core);
-    }
+    const registration = this.options.controlPlaneRegistration
+      ? await this.#registerControlPlane(core)
+      : null;
     this.#startupFailureCode =
       registration?.startupFailureCode ?? "runner_local_connect_failed";
     if (registration === null) await core.start();
