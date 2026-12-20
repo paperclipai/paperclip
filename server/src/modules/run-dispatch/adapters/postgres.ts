@@ -354,12 +354,14 @@ export function createPostgresRunDispatchAdapter(
               db,
               input.companyId,
               async (typedTx) => {
-                // Pipeline shared admission fences + agent/issue/run locks using lazy
-                // Drizzle queries so lock acquisition order stays strictly:
-                // companies -> projects -> agents -> issues -> heartbeat_runs.
-                // Select the budget scope fields on these locked rows so Phase 1
+                // Stage 1: pipeline shared scope fences (`companies -> projects -> agents`)
+                // before acquiring exclusive row locks (`issues -> heartbeat_runs`).
+                // Keeping `companies` in an earlier await boundary prevents pipelined
+                // `heartbeat_runs FOR UPDATE` from locking the run row before a caller/hook
+                // observing the company check finishes, and avoids taking exclusive locks
+                // when the company check fails. Select scope fields here so Phase 1
                 // admission reuses them without re-querying companies/projects/agents.
-                const [companyRows, projectRows, agentRows, , runRows] = await Promise.all([
+                const [companyRows, projectRows, agentRows] = await Promise.all([
                   typedTx.select({ id: companies.id, ...companyScopeFields }).from(companies)
                     .where(eq(companies.id, input.companyId)).for("share"),
                   hint!.projectId
@@ -368,6 +370,12 @@ export function createPostgresRunDispatchAdapter(
                     : Promise.resolve(null),
                   typedTx.select({ id: agents.id, lifecycleState: agents.lifecycleState, ...agentScopeFields }).from(agents)
                     .where(and(eq(agents.id, hint!.agentId), eq(agents.companyId, input.companyId))).for("share"),
+                ]);
+                const company = companyRows[0] ?? null;
+                if (!company || company.id !== input.companyId) {
+                  return { company: null, project: null, agent: null, run: null };
+                }
+                const [, runRows] = await Promise.all([
                   hintedIssueId
                     ? typedTx
                         .select({ id: issues.id })
@@ -384,7 +392,7 @@ export function createPostgresRunDispatchAdapter(
                     .for("update"),
                 ]);
                 return {
-                  company: companyRows[0] ?? null,
+                  company,
                   project: projectRows?.[0] ?? null,
                   agent: agentRows[0] ?? null,
                   run: runRows[0] ?? null,
