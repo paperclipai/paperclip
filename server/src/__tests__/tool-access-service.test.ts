@@ -2801,7 +2801,7 @@ describeEmbeddedPostgres("tool access service", () => {
     const drafted = await service.connectGalleryApp(company.id, {
       galleryKey: "google-workspace-closed-beta",
       connectionMethodKey: "customer-workspace-oauth",
-      grantKind: "user",
+      grantKind: "organization",
       oauthClient: { clientId: "fixture-client", clientSecret: "fixture-secret" },
     }, actor);
     const [draft] = await db.select().from(toolConnections).where(eq(toolConnections.id, drafted.connectionId));
@@ -2812,7 +2812,7 @@ describeEmbeddedPostgres("tool access service", () => {
     const resumed = await service.connectGalleryApp(company.id, {
       galleryKey: "google-workspace",
       connectionMethodKey: "customer-workspace-oauth",
-      grantKind: "user",
+      grantKind: "organization",
       resumeConnectionId: drafted.connectionId,
       oauthClient: { clientId: "fixture-client" },
     }, actor);
