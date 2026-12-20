@@ -1,4 +1,4 @@
-import { isBarePromptLimit, isInputSizeFailure } from "@paperclipai/adapter-utils/prompt-limit";
+import { isInputSizeFailure } from "@paperclipai/adapter-utils/prompt-limit";
 import type { UsageSummary } from "@paperclipai/adapter-utils";
 import {
   asString,
@@ -371,12 +371,11 @@ export function isClaudeRefusalResult(parsed: Record<string, unknown> | null | u
 }
 
 export function isClaudeInputSizeFailure(parsed: Record<string, unknown>): boolean {
+  if (parsed.api_error_status === 413 || parsed.error_status === 413 || parsed.api_error_type === "request_too_large") return true;
+  if (isClaudeContextWindowExhaustedError(parsed)) return false;
   const error = parseObject(parsed.error);
-  return parsed.api_error_status === 413 || parsed.error_status === 413
-    || [parsed.terminal_reason, parsed.api_error_type, parsed.result, parsed.error,
-      error.type, error.code, error.message, ...extractClaudeErrorMessages(parsed)].some(
-        value => !isBarePromptLimit(value) && isInputSizeFailure(value),
-      );
+  return [parsed.terminal_reason, parsed.api_error_type, parsed.result, parsed.error,
+    error.type, error.code, error.message, ...extractClaudeErrorMessages(parsed)].some(isInputSizeFailure);
 }
 
 export function isClaudeUnknownSessionError(parsed: Record<string, unknown>): boolean {
@@ -417,8 +416,10 @@ export function isClaudeImageProcessingError(parsed: Record<string, unknown>): b
 const CLAUDE_CONTEXT_WINDOW_EXHAUSTED_RE =
   /(?:\bprompt is too long\b|\binput is too long\b|\bcontext[_\s-]?length[_\s-]?exceeded\b|\bmaximum context length\b|\bcontext window(?: is)? (?:full|exceeded)\b|\bcompacting failed\b[^\n]*(?:too long|context|token|limit)|\bconversation(?: is)? too long\b)/i;
 
+const SINGLE_EXCHANGE_LIMIT = /a single-exchange conversation cannot be compacted/i;
+
 export function isClaudeContextWindowExhaustedText(text: string | null | undefined): boolean {
-  return typeof text === "string" && CLAUDE_CONTEXT_WINDOW_EXHAUSTED_RE.test(text);
+  return typeof text === "string" && CLAUDE_CONTEXT_WINDOW_EXHAUSTED_RE.test(text) && !SINGLE_EXCHANGE_LIMIT.test(text);
 }
 
 export function isClaudeContextWindowExhaustedError(parsed: Record<string, unknown>): boolean {
@@ -427,7 +428,8 @@ export function isClaudeContextWindowExhaustedError(parsed: Record<string, unkno
     .map((msg) => msg.trim())
     .filter(Boolean);
 
-  return allMessages.some((msg) => isClaudeContextWindowExhaustedText(msg));
+  if (allMessages.some(msg => SINGLE_EXCHANGE_LIMIT.test(msg))) return false;
+  return parsed.terminal_reason === "prompt_too_long" || allMessages.some(isClaudeContextWindowExhaustedText);
 }
 
 export function claudeStreamHasToolUse(stdout: string): boolean {

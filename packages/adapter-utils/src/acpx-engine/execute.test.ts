@@ -3658,9 +3658,6 @@ describe("ACP activity diagnostics", () => {
   ])("handles oversized input from any ACP provider: %j", async ({ message, activity, air }) => {
     const root = await makeTempRoot();
     const execute = createAcpxEngineExecutor({
-      createCompactionLoopGuard: message.includes("tokens") ? () => ({
-        observeEvent: () => null, isExhaustedFailureMessage: text => Boolean(text?.includes("Prompt is too long")),
-      }) : undefined,
       createRuntime: () => ({ ...buildRuntime(), startTurn: () => ({
         events: (async function* () {
           if (activity) yield { type: "text_delta", stream: "assistant", text: "Started" };
@@ -10104,7 +10101,10 @@ describe("ACPX issue #26122 regressions", () => {
     expect(closeSpy).toHaveBeenCalledWith(expect.objectContaining({ discardPersistentState: true }));
   });
 
-  it("clears the persistent session and classifies context_window_exhausted on Prompt is too long", async () => {
+  it.each([
+    "Prompt is too long",
+    "prompt is too long: 202000 tokens > 200000 maximum",
+  ])("clears the persistent session and classifies context_window_exhausted on %s", async title => {
     const root = await makeTempRoot();
     const cwd = path.join(root, "worktree");
     await fs.mkdir(cwd, { recursive: true });
@@ -10127,7 +10127,7 @@ describe("ACPX issue #26122 regressions", () => {
                   sessionFailure: {
                     severity: "error",
                     category: "request",
-                    title: "Prompt is too long",
+                    title,
                   },
                 },
               },

@@ -271,8 +271,9 @@ Any adapter can report `provider_input_too_large`. Paperclip also recognizes
 Claude CLI adapter check terminal failures. Only local Codex checks the
 complete prompt before dispatch against its limit of 1,048,576 Unicode
 code points. Other providers keep their own limits.
-Claude can report a full session with just "Prompt is too long". Without
-more specific evidence, its existing context recovery still applies.
+Claude's token count includes the saved conversation. A full session keeps
+its existing context recovery unless Claude explicitly identifies a single
+exchange that cannot be compacted or rejects the request size in bytes.
 
 Paperclip stops automatic retries for these failures. Shorten the instructions
 or task context before trying again. A new task can link to the original

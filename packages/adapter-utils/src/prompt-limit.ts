@@ -40,10 +40,6 @@ function isInputSizeMessage(text: unknown): boolean {
     || /^request too large \(max \d+\s*(?:KB|MB|GB)\)/i.test(message);
 }
 
-export function isBarePromptLimit(value: unknown): boolean {
-  return typeof value === "string" && /^prompt is too long[.!]?$/i.test(value.trim());
-}
-
 /** Only inspect terminal provider errors, never the transcript, tool output or request text. */
 export function isInputSizeFailure(value: unknown): boolean {
   if (typeof value !== "string") return false;

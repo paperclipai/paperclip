@@ -2077,6 +2077,10 @@ describe("createClaudeAcpCompactionLoopGuard", () => {
       code: "context_window_exhausted",
     });
     expect(guard.isExhaustedFailureMessage?.("Prompt is too long")).toBe(true);
+    expect(guard.isExhaustedFailureMessage?.("prompt is too long: 202000 tokens > 200000 maximum")).toBe(true);
+    expect(guard.isExhaustedFailureMessage?.(
+      "Prompt is too long · the request is ~201000 tokens (limit 200000). A single-exchange conversation cannot be compacted.",
+    )).toBe(false);
     expect(guard.isExhaustedFailureMessage?.("Rate limit exceeded")).toBe(false);
   });
 });

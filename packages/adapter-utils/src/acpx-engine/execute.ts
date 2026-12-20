@@ -1,5 +1,5 @@
 import { withoutServerEnvironmentMarker } from "../remote-command-environment.js";
-import { assertPromptFits, isBarePromptLimit, isInputSizeCode, isInputSizeFailure, ProviderInputTooLargeError, type PromptLimit } from "../prompt-limit.js";
+import { assertPromptFits, isInputSizeCode, isInputSizeFailure, ProviderInputTooLargeError, type PromptLimit } from "../prompt-limit.js";
 import { managedAiSessionFingerprintConfig } from "../managed-ai-runtime-env.js";
 import { findWithinFolder, isOutsideFolderError, readFileWithinFolder, readInstructionsFile, replaceFileWithinFolder } from "../folder-files.js";
 import { assertHostProcessAllowed, hostProcessesRestricted, serverEnvironmentForRuns } from "../host-process-policy.js";
@@ -5232,8 +5232,6 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       let lastRuntimeEventAt: number | null = null;
       let observedRuntimeEvents = 0;
       let observedWork = false;
-      const isSizeRejection = (value: unknown) =>
-        !(compactionGuard?.isExhaustedFailureMessage && isBarePromptLimit(value)) && isInputSizeFailure(value);
       // Activity as of the moment the turn's stop (wall-clock timeout or
       // operator stop) fired. The cancel can make the agent emit closing
       // events (including updates that close the stalled tool), so the
@@ -5346,7 +5344,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // classifier. Redact before bounding so partial secrets cannot leak.
         activeTurnFailureHandler = (failure: AcpxTerminalSessionFailure) => {
           terminalFailureClassification = classifyToolDefinitionFailure(failure)
-            ?? ([failure.title, failure.details].some(isSizeRejection)
+            ?? ([failure.title, failure.details].some(isInputSizeFailure)
               ? { errorCode: "provider_input_too_large", errorFamily: "configuration" }
               : deps.classifyTerminalSessionFailure?.(failure, new Date(now())) ?? null);
           terminalSessionFailure = sanitizeTerminalSessionFailure(
@@ -5720,11 +5718,10 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
                 ? compactionExhausted!.message
                 : formatTerminalSessionFailure(resultErrorMessage(terminal), failureDiagnostic);
         const terminalSizeError = terminal.status === "failed" && (
-          isInputSizeCode(terminal.error.detailCode) || isInputSizeCode(terminal.error.code) || isSizeRejection(terminal.error.message)
+          isInputSizeCode(terminal.error.detailCode) || isInputSizeCode(terminal.error.code) || isInputSizeFailure(terminal.error.message)
         );
         const contextWindowExhausted = compactionLoopTripped
           || (!timedOut && !channelLost && !toolStalled && terminal.status === "failed"
-            && terminalFailureClassification?.errorCode !== "provider_input_too_large" && !terminalSizeError
             && Boolean(compactionGuard?.isExhaustedFailureMessage?.(errorMessage)));
         const contextWindowExhaustedCode = compactionExhausted?.code ?? ACPX_CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE;
         if (contextWindowExhausted) {
