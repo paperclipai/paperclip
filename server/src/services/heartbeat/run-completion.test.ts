@@ -3979,15 +3979,16 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     ["with reason", new Error("native_portable_task_ownership_unverified (reason: portable_claim_missing)")],
     ["wrapped in cause", new Error("reattach failed", { cause: new Error("native_portable_task_ownership_unverified (reason: reused_lease_receipt_missing)") })],
     ["bare prefix", new Error("native_portable_task_ownership_unverified")],
-  ] as const)("classifies native_portable_task_ownership_unverified (%s) in failRun as runner_harness_state_mismatch", async (_label, err) => {
+  ] as const)("classifies native_portable_task_ownership_unverified (%s) in failRun as permanent native_portable_task_ownership_unverified", async (_label, err) => {
     const f = await fixture({ runtimeMode: "native" }, `PO${randomUUID().slice(0, 4)}`);
     await f.completion.failRun({ ...f.failure(err), legacyAdapterEntered: false });
     const failed = await read(f.run.id);
     expect(failed).toMatchObject({
       status: "failed",
-      errorCode: "runner_harness_state_mismatch",
+      errorCode: "native_portable_task_ownership_unverified",
     });
     expect(agentRunFailureCause({ errorCode: failed.errorCode, providerFailureCategory: null })).toBe("platform_error");
+    expect(continuesAutomatically(failed)).toBe(false);
     expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
   });
 });

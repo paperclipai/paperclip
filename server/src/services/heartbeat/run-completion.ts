@@ -12,7 +12,10 @@ import {
   type PredecessorRetirementFallback,
 } from "../native-runtime/predecessor-retirement.js";
 import { classifyPluginTaskResumeRefusal } from "../plugin-task-resume.js";
-import { hasPortableTaskOwnershipUnverifiedError } from "../plugin-task-ownership.js";
+import {
+  hasPortableTaskOwnershipUnverifiedError,
+  PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX,
+} from "../plugin-task-ownership.js";
 import { releaseUnchangedFallbackWorkspace } from "./predecessor-retirement-fallback.js";
 import { hasNativeExecutionStartEvidence, type NativeRestartRecoveryClaim } from "../native-runtime/native-restart-recovery.js";
 import { isRemoteRecoveryLeaseMismatchError, NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "../native-runtime/remote-recovery-lease-mismatch.js";
@@ -1715,9 +1718,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       (predecessorRetirementUnproven ? NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE : null) ??
       (pluginTaskResumeRefusal === "permanent" ? "runner_harness_state_mismatch" : null) ??
       (pluginTaskResumeRefusal === "transient" ? "native_session_interrupted" : null) ??
-      (stagedAttachmentRefusal || portableTaskOwnershipUnverified
-        ? "runner_harness_state_mismatch"
-        : null) ??
+      (portableTaskOwnershipUnverified ? PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX : null) ??
+      (stagedAttachmentRefusal ? "runner_harness_state_mismatch" : null) ??
       "adapter_failed";
     // Only a `storage_unavailable` run gets a storage wait. Under any other code
     // (for example a native recovery hold that keeps the files without

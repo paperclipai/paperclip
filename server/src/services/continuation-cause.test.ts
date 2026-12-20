@@ -248,5 +248,18 @@ describe("continuation-cause dedicated wait-retry classification", () => {
     expect(isSetupFailureBeforeProviderWork(predecessorRetirementFallbackRun)).toBe(true);
     expect(continuesAutomatically(predecessorRetirementFallbackRun)).toBe(true);
     expect(continuesAutomatically({ ...predecessorRetirementFallbackRun, resultJson: null })).toBe(false);
+
+    const portableOwnershipRun = {
+      status: "failed",
+      errorCode: "native_portable_task_ownership_unverified",
+      error: "native_portable_task_ownership_unverified (reason: portable_claim_missing)",
+      retryOfRunId: "11111111-1111-4111-8111-111111111111",
+      scheduledRetryReason: null,
+      contextSnapshot: { wakeReason: "issue_assigned", freshContinuationIsolation: true },
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "codex" } } },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    };
+    expect(isSystemOwnedFailureCode(portableOwnershipRun.errorCode)).toBe(false);
+    expect(continuesAutomatically(portableOwnershipRun)).toBe(false);
   });
 });
