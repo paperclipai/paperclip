@@ -20237,6 +20237,7 @@ async function createRunnerdBackendWithinSessionClaim(
     input.execution.schema !== "paperclip.native-execution-input.v6" &&
     input.execution.schema !== "paperclip.native-execution-input.v8",
   );
+  const localRuntimeApiUrl = resolveLocalRuntimeApiUrl();
   const earlyPluginTaskOwner = isPluginTaskWorkspace && input.beginRetainedRunAttachment
     && input.retainedPluginTaskOwner && !input.remoteWarmRecovery && !input.restartRecovery && !input.prepareRunnerEnvironment
     ? pluginTaskOwner = preparePluginTaskOwner().then(prepared => { input.beginRetainedRunAttachment!(); return prepared; })
@@ -20338,13 +20339,6 @@ async function createRunnerdBackendWithinSessionClaim(
     pluginTaskPrefetchCancelled = true;
     await Promise.allSettled([pluginTaskDescriptionPromise, pluginTaskResumeFromPromise]);
   };
-  let localRuntimeApiUrl: string;
-  try {
-    localRuntimeApiUrl = resolveLocalRuntimeApiUrl();
-  } catch (error) {
-    await drainPluginTaskPrefetch();
-    throw error;
-  }
   const adoptingPersistedRemoteRunner = remoteTarget !== null
     && input.restartRecovery?.kind === "reattach_remote_runner"
     && input.controllerPersistence?.runnerArtifact !== undefined;
