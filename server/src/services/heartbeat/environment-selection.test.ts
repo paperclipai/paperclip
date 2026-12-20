@@ -104,6 +104,7 @@ function makeBaseInput(overrides?: {
   run?: Partial<HeartbeatEnvironmentSelectionInput["run"]>;
   agent?: Partial<HeartbeatEnvironmentSelectionInput["agent"]>;
   task?: Partial<HeartbeatEnvironmentSelectionInput["task"]>;
+  policy?: Partial<HeartbeatEnvironmentSelectionInput["policy"]>;
   services?: Partial<HeartbeatEnvironmentSelectionInput["services"]>;
 }): HeartbeatEnvironmentSelectionInput {
   const companyId = "company-1";
@@ -159,6 +160,7 @@ function makeBaseInput(overrides?: {
       isolatedWorkspacesEnabled: true,
       projectExecutionWorkspacePolicy: null,
       issueExecutionWorkspaceSettings: null,
+      ...overrides?.policy,
     },
     config: {
       config: {},
@@ -753,4 +755,123 @@ describe("selectHeartbeatEnvironment", () => {
     ).rejects.toThrow("Workspace source changed");
     expect(reopen).toHaveBeenCalledTimes(1);
   });
+
+  it.each(["review", "reassignment"] as const)(
+    "uses an isolated task directory when %s detaches another agent's plugin workspace on a repository-free project",
+    async (kind) => {
+      const db = makeFakeDb();
+      const localEnv = makeEnvironment({ id: "env-local", driver: "local" });
+      const pluginEnv = makeEnvironment({
+        id: "env-plugin",
+        driver: "plugin",
+        config: { pluginKey: "test.computer", driverKey: "tasks" },
+      });
+      const settings = makeInstanceSettings({ enableManagedSandboxOnly: false });
+      const retainedWorkspace: ExecutionWorkspace = {
+        ...makeExecutionWorkspace("ws-worker", "company-1"),
+        projectId: "project-1",
+        projectWorkspaceId: null,
+        sourceIssueId: "issue-1",
+        cwd: "/workspaces/issue-1",
+        providerType: "adapter_managed",
+        strategyType: "project_primary",
+        mode: "isolated_workspace",
+        metadata: {
+          runnerTaskWorkspaceOwner: {
+            agentId: "agent-worker",
+            environmentId: pluginEnv.id,
+            pluginKey: "test.computer",
+            driverKey: "tasks",
+          },
+        },
+      };
+      const basePolicy = {
+        projectExecutionWorkspacePolicy: {
+          enabled: true,
+          storageProviderPluginId: "plugin-storage-1",
+        },
+        issueExecutionWorkspaceSettings: { mode: "isolated_workspace" as const },
+      };
+      const runInput = makeBaseInput({
+        run: { runtimeMode: "native" },
+        agent: {
+          id: "agent-reviewer",
+          adapterType: "paperclip_runner",
+          defaultEnvironmentId: pluginEnv.id,
+        },
+        task: {
+          executionProjectId: "project-1",
+          workspaceProjectContext: { hasWorkspace: false },
+          hasSelectedWorkspaceSource: false,
+          issueRef: {
+            id: "issue-1",
+            projectWorkspaceId: null,
+            executionWorkspaceId: retainedWorkspace.id,
+            executionWorkspacePreference: "reuse_existing",
+          },
+          issueContext: {
+            assigneeAgentId: kind === "reassignment" ? "agent-reviewer" : "agent-worker",
+            executionWorkspaceSettings: { mode: "isolated_workspace" },
+          },
+          context: kind === "review"
+            ? {
+                nativeReviewAssignment: {
+                  kind: "native_completion_review",
+                  reviewerAgentId: "agent-reviewer",
+                  sourceRunId: "run-worker",
+                  requestedAt: "2026-01-01T00:00:00.000Z",
+                },
+              }
+            : {},
+        },
+        policy: basePolicy,
+        services: {
+          executionWorkspacesSvc: {
+            getStoredById: vi.fn(async () => retainedWorkspace),
+            validateStoredSelectionForRun: vi.fn(async () => ({}) as never),
+            reopenClosedIsolatedExecutionWorkspaceForIssue: vi.fn(async () => ({ ok: true, reopened: false, generation: 1 }) as never),
+            clearReopenPendingConsumptionForUnconsumedReopen: vi.fn(async () => undefined as never),
+          },
+          environmentsSvc: {
+            ensureLocalEnvironment: vi.fn(async () => localEnv),
+            findManagedSandboxEnvironment: vi.fn(async () => null),
+            findKubernetesEnvironment: vi.fn(async () => null),
+            ensureKubernetesEnvironment: vi.fn(async () => localEnv),
+            getById: vi.fn(async (id: string) => (id === pluginEnv.id ? pluginEnv : id === localEnv.id ? localEnv : null)),
+            getLeaseById: vi.fn(async () => null),
+          },
+          instanceSettings: {
+            get: vi.fn(async () => settings),
+            getExperimental: vi.fn(async () => settings.experimental as never),
+          },
+        },
+      });
+
+      const result = await selectHeartbeatEnvironment(db, runInput);
+      expect(result.detachedCrossStorageReview).toBe(false);
+      expect(result.useIsolatedTaskDirectory).toBe(true);
+
+      // Negative safety cases: explicit git_worktree or a repository-backed project still keeps useIsolatedTaskDirectory=false.
+      const explicitGit = await selectHeartbeatEnvironment(db, {
+        ...runInput,
+        policy: {
+          ...runInput.policy,
+          issueExecutionWorkspaceSettings: {
+            mode: "isolated_workspace",
+            workspaceStrategy: { type: "git_worktree" },
+          },
+        },
+      });
+      expect(explicitGit.useIsolatedTaskDirectory).toBe(false);
+
+      const repoBacked = await selectHeartbeatEnvironment(db, {
+        ...runInput,
+        task: {
+          ...runInput.task,
+          workspaceProjectContext: { hasWorkspace: true },
+        },
+      });
+      expect(repoBacked.useIsolatedTaskDirectory).toBe(false);
+    },
+  );
 });
