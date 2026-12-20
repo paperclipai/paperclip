@@ -1298,6 +1298,18 @@ export function createPluginWorkerHandle(
       return companyId ? { companyId, ...(agentId ? { agentOrigin: { agentId, runId } } : {}) } : null;
     }
 
+    if (method === "emitTelemetryEvent") {
+      const companyId = readNonEmptyString(params.companyId);
+      const propertyCompanyId = isRecord(params.properties)
+        ? readNonEmptyString(params.properties.company_id)
+        : null;
+      if (companyId && propertyCompanyId && companyId !== propertyCompanyId) {
+        return null;
+      }
+      const resolved = companyId ?? propertyCompanyId;
+      return resolved ? { companyId: resolved } : null;
+    }
+
     const directCompanyId = readNonEmptyString(params.companyId);
     if (directCompanyId) {
       if (method === "resourceLifecycle" && params.resourceType === "project" && readNonEmptyString(params.resourceId)) {

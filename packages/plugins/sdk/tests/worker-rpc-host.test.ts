@@ -1684,7 +1684,8 @@ describe("worker telemetry event delivery", () => {
       const payload = {
         event: "cloud_trial.started",
         distinctId: "user-1",
-        properties: { source: "onboarding_wizard", count: 1, active: true, note: null },
+        companyId: "company-1",
+        properties: { company_id: "company-1", source: "onboarding_wizard", count: 1, active: true, note: null },
         groups: { workspace: "stack-1" },
         occurredAt: "2026-12-08T12:00:00.000Z",
       };
@@ -1692,6 +1693,121 @@ describe("worker telemetry event delivery", () => {
       expect(response).toMatchObject({ result: null });
       expect(received).toEqual([payload]);
     } finally {
+      worker.stop();
+      lines.close();
+      stdin.destroy();
+      stdout.destroy();
+    }
+  });
+
+  it("echoes paperclipInvocationId on nested host calls made inside onTelemetryEvent", async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const lines = createInterface({ input: stdout });
+    const hostCalls: Array<{ method: string; params: unknown; paperclipInvocationId?: string }> = [];
+    const plugin = definePlugin({
+      async setup(ctx) {
+        pluginContext = ctx;
+      },
+      async onTelemetryEvent(event) {
+        if (event.companyId) {
+          await pluginContext.config.get(event.companyId);
+        }
+      },
+    });
+    let pluginContext!: Parameters<typeof plugin.definition.setup>[0];
+    const worker = startWorkerRpcHost({ plugin, stdin, stdout });
+    const pendingResponses = new Map<string | number, (response: JsonRpcResponse) => void>();
+    const onLine = (line: string) => {
+      const message = parseMessage(line);
+      if (isJsonRpcResponse(message) && message.id !== null) {
+        const resolve = pendingResponses.get(message.id);
+        if (resolve) {
+          pendingResponses.delete(message.id);
+          resolve(message);
+        }
+        return;
+      }
+      if (
+        message
+        && typeof message === "object"
+        && "method" in message
+        && "id" in message
+      ) {
+        const req = message as {
+          id: string | number;
+          method: string;
+          params: unknown;
+          paperclipInvocationId?: string;
+        };
+        hostCalls.push({
+          method: req.method,
+          params: req.params,
+          paperclipInvocationId: req.paperclipInvocationId,
+        });
+        stdin.write(
+          serializeMessage({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { ok: true },
+          }),
+        );
+      }
+    };
+    lines.on("line", onLine);
+    async function call(
+      method: string,
+      params: unknown,
+      paperclipInvocation?: { id: string; scope: { companyId: string } },
+    ) {
+      const id = `${method}-${Math.random()}`;
+      const response = new Promise<JsonRpcResponse>((resolve) => {
+        pendingResponses.set(id, resolve);
+      });
+      stdin.write(
+        serializeMessage({
+          ...createRequest(method, params, id),
+          ...(paperclipInvocation ? { paperclipInvocation } : {}),
+        }),
+      );
+      return response;
+    }
+    try {
+      await call("initialize", {
+        manifest: {
+          id: "test.telemetry-scope",
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: "Telemetry Scope",
+          description: "Test",
+          author: "Tests",
+          categories: ["automation"],
+          capabilities: ["telemetry.events.subscribe"],
+          entrypoints: { worker: "worker.js" },
+        },
+        config: {},
+        databaseNamespace: null,
+      });
+      const response = await call(
+        "emitTelemetryEvent",
+        {
+          event: "cloud_trial.started",
+          distinctId: "user-1",
+          companyId: "company-a",
+          properties: { company_id: "company-a" },
+        },
+        { id: "inv-telemetry-1", scope: { companyId: "company-a" } },
+      );
+      expect(response).toMatchObject({ result: null });
+      expect(hostCalls).toEqual([
+        {
+          method: "config.get",
+          params: { companyId: "company-a" },
+          paperclipInvocationId: "inv-telemetry-1",
+        },
+      ]);
+    } finally {
+      lines.off("line", onLine);
       worker.stop();
       lines.close();
       stdin.destroy();

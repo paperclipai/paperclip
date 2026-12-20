@@ -1,3 +1,4 @@
+import type { RequestHandler } from "express";
 import { pluginCompanySettings, pluginConfig, plugins, type Db } from "@paperclipai/db";
 import { and, eq, inArray } from "drizzle-orm";
 import { PLUGIN_RPC_ERROR_CODES, type TelemetryPluginEvent } from "@paperclipai/plugin-sdk";
@@ -39,6 +40,7 @@ import type { PluginWorkerHandle, PluginWorkerManager } from "./services/plugin-
 import {
   capturePostHogEventContext,
   createPostHogDirectTransport,
+  postHogRequestContextMiddlewareForEnv,
   type PostHogDirectTransport,
   type PostHogEventContext,
   type PostHogNodeFactory,
@@ -110,6 +112,27 @@ let telemetryOptedOut = false;
 let initializationFailed = false;
 const exposedTrialActors = new Set<string>();
 const pendingTrialActors = new Set<string>();
+const inFlightTelemetryDispatches = new Set<Promise<unknown>>();
+
+function trackInFlightDispatch(promise: Promise<unknown>): void {
+  const tracked: Promise<void> = promise
+    .then(
+      () => undefined,
+      () => undefined,
+    )
+    .finally(() => {
+      inFlightTelemetryDispatches.delete(tracked);
+    });
+  inFlightTelemetryDispatches.add(tracked);
+}
+
+async function drainInFlightTelemetryDispatches(): Promise<void> {
+  // Re-check after each batch because a pending plugin handoff that resolves
+  // to "refused" enqueues its directTransport fallback inside its `.then()`.
+  for (let pass = 0; pass < 8 && inFlightTelemetryDispatches.size > 0; pass += 1) {
+    await Promise.allSettled(Array.from(inFlightTelemetryDispatches));
+  }
+}
 
 function isTelemetryDisallowed(): boolean {
   if (telemetryOptedOut) return true;
@@ -166,16 +189,12 @@ type TelemetryEventCompanyScope =
   | { kind: "company"; companyId: string }
   | { kind: "invalid" };
 
-function extractTelemetryEventCompanyScope(
-  event: TelemetryPluginEvent,
-): TelemetryEventCompanyScope {
-  const properties = event.properties;
-  if (!properties || !Object.hasOwn(properties, "company_id")) {
-    return { kind: "instance" };
-  }
-  const raw = properties.company_id;
-  if (raw === undefined || raw === null || raw === "") {
-    return { kind: "instance" };
+function parseOptionalCompanyScopeValue(
+  present: boolean,
+  raw: unknown,
+): { kind: "absent" } | { kind: "company"; companyId: string } | { kind: "invalid" } {
+  if (!present || raw === undefined || raw === null || raw === "") {
+    return { kind: "absent" };
   }
   if (typeof raw !== "string") {
     return { kind: "invalid" };
@@ -185,6 +204,34 @@ function extractTelemetryEventCompanyScope(
     return { kind: "invalid" };
   }
   return { kind: "company", companyId: trimmed };
+}
+
+function extractTelemetryEventCompanyScope(
+  event: TelemetryPluginEvent,
+): TelemetryEventCompanyScope {
+  const topLevel = parseOptionalCompanyScopeValue(
+    Object.hasOwn(event, "companyId"),
+    event.companyId,
+  );
+  if (topLevel.kind === "invalid") return { kind: "invalid" };
+
+  const properties = event.properties;
+  const fromProps = parseOptionalCompanyScopeValue(
+    Boolean(properties && Object.hasOwn(properties, "company_id")),
+    properties?.company_id,
+  );
+  if (fromProps.kind === "invalid") return { kind: "invalid" };
+
+  if (
+    topLevel.kind === "company"
+    && fromProps.kind === "company"
+    && topLevel.companyId !== fromProps.companyId
+  ) {
+    return { kind: "invalid" };
+  }
+  if (topLevel.kind === "company") return topLevel;
+  if (fromProps.kind === "company") return fromProps;
+  return { kind: "instance" };
 }
 
 async function resolveDbAuthorizedTelemetryWorkers(
@@ -321,11 +368,10 @@ export function createPluginWorkerTelemetrySink(
 
   const authorizeWorkers = async (
     candidates: readonly PluginWorkerHandle[],
+    scope: Exclude<TelemetryEventCompanyScope, { kind: "invalid" }>,
     event: TelemetryPluginEvent,
   ): Promise<PluginWorkerHandle[]> => {
     if (!hasAuthorizer || candidates.length === 0) return [];
-    const scope = extractTelemetryEventCompanyScope(event);
-    if (scope.kind === "invalid") return [];
     if ("db" in options && options.db) {
       return resolveDbAuthorizedTelemetryWorkers(candidates, scope, options);
     }
@@ -350,11 +396,27 @@ export function createPluginWorkerTelemetrySink(
     if (!hasAuthorizer) return "refused";
     const candidates = getEligibleTelemetryWorkers(workerManager);
     if (candidates.length === 0) return "refused";
-    return authorizeWorkers(candidates, event).then((eligible) => {
+    const scope = extractTelemetryEventCompanyScope(event);
+    if (scope.kind === "invalid") return "refused";
+    // Bind the authorized companyId at the top level of the RPC payload so
+    // PluginWorkerManager.deriveInvocationScope grants company invocation scope
+    // to company-scoped callbacks and leaves instance-wide callbacks unscoped.
+    let scopedEvent: TelemetryPluginEvent;
+    if (scope.kind === "company") {
+      scopedEvent = event.companyId === scope.companyId
+        ? event
+        : { ...event, companyId: scope.companyId };
+    } else if (Object.hasOwn(event, "companyId")) {
+      const { companyId: _stripCompanyId, ...rest } = event;
+      scopedEvent = rest;
+    } else {
+      scopedEvent = event;
+    }
+    return authorizeWorkers(candidates, scope, scopedEvent).then((eligible) => {
       if (eligible.length === 0) return "refused";
       return Promise.allSettled(
         eligible.map((worker) =>
-          workerManager.call(worker.pluginId, "emitTelemetryEvent", event, timeoutMs),
+          workerManager.call(worker.pluginId, "emitTelemetryEvent", scopedEvent, timeoutMs),
         ),
       ).then((results): ServerTelemetryPluginDispatchOutcome => {
         if (
@@ -395,6 +457,18 @@ function ensureInsertId(
   };
 }
 
+function hasExplicitNullCompanyOverride(
+  contextOverride?: {
+    companyId?: string | null;
+  },
+): boolean {
+  return (
+    contextOverride !== undefined
+    && "companyId" in contextOverride
+    && contextOverride.companyId === null
+  );
+}
+
 function captureMergedEventContext(
   contextOverride?: {
     userId?: string | null;
@@ -404,6 +478,7 @@ function captureMergedEventContext(
   },
 ): PostHogEventContext | undefined {
   const reqCtx = capturePostHogEventContext();
+  const explicitNullCompany = hasExplicitNullCompanyOverride(contextOverride);
   const merged: PostHogEventContext = {
     ...(reqCtx ?? {}),
     ...(contextOverride?.userId ? { userId: contextOverride.userId } : {}),
@@ -411,6 +486,9 @@ function captureMergedEventContext(
     ...(contextOverride?.sessionId ? { sessionId: contextOverride.sessionId } : {}),
     ...(contextOverride?.windowId ? { windowId: contextOverride.windowId } : {}),
   };
+  if (explicitNullCompany) {
+    delete merged.companyId;
+  }
   return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
@@ -434,6 +512,7 @@ function buildTelemetryPluginEvent(
   properties?: Record<string, unknown>,
   mergedContext?: PostHogEventContext,
   occurredAt?: string,
+  explicitNullCompany = false,
 ): TelemetryPluginEvent {
   const stack = getCloudStackContext(process.env);
   const distinctId =
@@ -447,9 +526,13 @@ function buildTelemetryPluginEvent(
     ...(mergedContext?.sessionId ? { $session_id: mergedContext.sessionId } : {}),
     ...(mergedContext?.windowId ? { $window_id: mergedContext.windowId } : {}),
   };
+  if (explicitNullCompany) {
+    delete normalizedProperties.company_id;
+  }
   return {
     event,
     distinctId,
+    ...(mergedContext?.companyId ? { companyId: mergedContext.companyId } : {}),
     ...(Object.keys(normalizedProperties).length > 0 ? { properties: normalizedProperties } : {}),
     ...(stack?.stackId ? { groups: { workspace: stack.stackId } } : {}),
     occurredAt: occurredAt ?? new Date().toISOString(),
@@ -574,6 +657,23 @@ export function isServerTelemetryActive(): boolean {
 }
 
 /**
+ * Selects the Express request-context middleware for server telemetry.
+ *
+ * Mounts unconditionally when direct PostHog delivery is enabled, and mounts a
+ * dynamically gated wrapper when direct delivery is off (e.g.
+ * `PAPERCLIP_POSTHOG_DIRECT=0`) so plugin-only telemetry still captures request
+ * `userId`, `companyId`, and browser `sessionId` while inactive/opted-out and
+ * self-hosted installs without telemetry plugins remain zero-overhead no-ops.
+ */
+export function resolveTelemetryRequestContextMiddleware(
+  env: Record<string, string | undefined> = process.env,
+): RequestHandler | null {
+  return postHogRequestContextMiddlewareForEnv(env, {
+    isPluginActive: hasActiveServerTelemetryPlugin,
+  });
+}
+
+/**
  * Emits a Cloud-only direct PostHog event (never sent through the self-hosted
  * collector). Resolves to `true` when delivered to a server-side sender (either
  * an active telemetry plugin or direct PostHog transport) and `false` when no
@@ -600,23 +700,28 @@ export function trackCloudPostHogEvent(
   // Capture request-scoped identity synchronously before awaiting any plugin
   // RPC so delayed fallback keeps the originating user/company/session even if
   // the HTTP response finishes first.
+  const explicitNullCompany = hasExplicitNullCompanyOverride(contextOverride);
   const capturedContext = captureMergedEventContext(contextOverride);
+  const directContextOverride = explicitNullCompany
+    ? { ...(capturedContext ?? {}), companyId: null }
+    : capturedContext;
   // Generate one shared PostHog `$insert_id` before plugin dispatch so plugin
   // and direct-fallback delivery always carry the same deduplication key.
   const eventProperties = ensureInsertId(properties);
 
   const sendDirect = (): boolean => {
     if (!transport) return false;
-    void transport
+    const capturePromise = transport
       .captureCloudEvent({
         event,
         ...(options?.occurredAt ? { occurredAt: options.occurredAt } : {}),
         properties: eventProperties,
-        contextOverride: capturedContext,
+        contextOverride: directContextOverride,
       })
       .catch(() => {
         // Best-effort analytics must never break product flows.
       });
+    trackInFlightDispatch(capturePromise);
     return true;
   };
   if (sink) {
@@ -625,6 +730,7 @@ export function trackCloudPostHogEvent(
       eventProperties,
       capturedContext,
       options?.occurredAt,
+      explicitNullCompany,
     );
     const dispatched = dispatchTelemetryEventToPlugins(pluginEvent, sink);
     if (typeof dispatched === "string") {
@@ -633,10 +739,12 @@ export function trackCloudPostHogEvent(
       }
       return Promise.resolve(sendDirect());
     }
-    return dispatched.then((outcome) => {
+    const handoff = dispatched.then((outcome) => {
       if (outcome === "accepted" || outcome === "timed_out") return true;
       return sendDirect();
     });
+    trackInFlightDispatch(handoff);
+    return handoff;
   }
   return Promise.resolve(sendDirect());
 }
@@ -657,10 +765,15 @@ export function trackCloudTrialExposure(input: {
   const transport = directTransport;
   const sink = pluginSink;
   if (!transport && !sink) return;
-  const capturedContext = captureMergedEventContext({
+  const contextOverride = {
     userId: input.userId,
     companyId: input.companyId,
-  });
+  };
+  const explicitNullCompany = hasExplicitNullCompanyOverride(contextOverride);
+  const capturedContext = captureMergedEventContext(contextOverride);
+  const directContextOverride = explicitNullCompany
+    ? { ...(capturedContext ?? {}), companyId: null }
+    : capturedContext;
   const dedupeKey = `${capturedContext?.userId ?? "workspace"}:${capturedContext?.companyId ?? ""}`;
   if (exposedTrialActors.has(dedupeKey) || pendingTrialActors.has(dedupeKey)) return;
   const onboardingVariant = input.onboardingVariantOverride
@@ -691,11 +804,11 @@ export function trackCloudTrialExposure(input: {
   const sendDirect = () => {
     if (!transport) return;
     exposedTrialActors.add(dedupeKey);
-    void transport
+    const capturePromise = transport
       .captureCloudEvent({
         event: "$feature_flag_called",
         properties: exposureProperties,
-        contextOverride: capturedContext,
+        contextOverride: directContextOverride,
         setOncePersonProperties: {
           initial_onboarding_variant: onboardingVariant,
           cloud_trial_inference_cohort: cohort,
@@ -704,6 +817,7 @@ export function trackCloudTrialExposure(input: {
       .catch(() => {
         // Best-effort analytics must never break product flows.
       });
+    trackInFlightDispatch(capturePromise);
   };
   if (sink) {
     const pluginEvent = buildTelemetryPluginEvent(
@@ -714,6 +828,8 @@ export function trackCloudTrialExposure(input: {
         cloud_trial_inference_cohort: cohort,
       },
       capturedContext,
+      undefined,
+      explicitNullCompany,
     );
     const dispatched = dispatchTelemetryEventToPlugins(pluginEvent, sink);
     if (typeof dispatched === "string") {
@@ -725,7 +841,7 @@ export function trackCloudTrialExposure(input: {
       return;
     }
     pendingTrialActors.add(dedupeKey);
-    void dispatched.then((outcome) => {
+    const handoff = dispatched.then((outcome) => {
       pendingTrialActors.delete(dedupeKey);
       if (outcome === "accepted" || outcome === "timed_out") {
         exposedTrialActors.add(dedupeKey);
@@ -733,20 +849,25 @@ export function trackCloudTrialExposure(input: {
         sendDirect();
       }
     });
+    trackInFlightDispatch(handoff);
     return;
   }
   sendDirect();
 }
 
-/** Stops timers, sends queued events, then closes the PostHog client if any. */
+/** Stops timers, drains in-flight plugin/direct dispatches, sends queued events, then closes PostHog and clears the plugin sink. */
 export async function shutdownTelemetry(): Promise<void> {
   const current = client;
-  if (!current) return;
-  current.stop();
+  current?.stop();
   try {
-    await current.flush();
+    await drainInFlightTelemetryDispatches();
+    if (current) {
+      await current.flush();
+    }
+    await drainInFlightTelemetryDispatches();
   } finally {
     await directTransport?.shutdown();
+    pluginSink = null;
   }
 }
 
@@ -760,5 +881,6 @@ export function resetTelemetryForTests(): void {
   initializationFailed = false;
   exposedTrialActors.clear();
   pendingTrialActors.clear();
+  inFlightTelemetryDispatches.clear();
   resetResolvedCloudTrialInferenceEnabledForTests();
 }

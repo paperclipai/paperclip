@@ -172,6 +172,7 @@ describe("server telemetry plugin sink", () => {
       {
         event: "cloud_trial.migrated",
         distinctId: "user-42",
+        companyId: "co-1",
         properties: {
           company_id: "co-1",
           user_id: "user-42",

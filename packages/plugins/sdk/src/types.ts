@@ -1288,6 +1288,8 @@ export interface PluginTelemetryClient {
 export interface TelemetryPluginEvent {
   event: string;
   distinctId: string;
+  /** Authorized company scope for company-scoped telemetry events; omitted for instance-wide events. */
+  companyId?: string;
   properties?: Record<string, string | number | boolean | null>;
   groups?: Record<string, string>;
   occurredAt?: string;
