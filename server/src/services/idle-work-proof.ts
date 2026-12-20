@@ -1,4 +1,5 @@
 import { verifiedResourceCleanup } from "./cleanup-verification-proof.js";
+import { GOVERNED_ACTION_PAYLOAD_KEYS } from "./issue-question-context.js";
 
 /** Fixed SQL aliases only. These predicates do not accept request input. */
 export function finishedIdleRun(alias: string): string {
@@ -61,12 +62,44 @@ export function connectionDeliveryWaitingForResponse(delivery: string): string {
       AND (${responseDrivenIssueWait('waiting_issue')}))`;
 }
 
+// Dismissed deferrable requests, ordinary questions already followed by a user
+// comment, and optional suggestions do not hold a task in a waiting posture.
+function inactivePendingInteraction(alias: string): string {
+  const governedKeys = GOVERNED_ACTION_PAYLOAD_KEYS.map((key) => `'${key}'`).join(", ");
+  const governed = `(COALESCE(${alias}.payload, '{}'::jsonb) ?| array[${governedKeys}])`;
+  const deferrable = `(${alias}.kind IN ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation', 'request_item_verdicts', 'suggest_tasks')
+    AND ${alias}.effective_resolver_policy_source = 'requested'
+    AND NOT ${governed}
+    AND COALESCE(${alias}.payload->'target'->>'type', '') <> 'issue_document')`;
+  const deferred = `(${alias}.dismissed_at IS NOT NULL AND ${deferrable})`;
+  const historicalQuestion = `(${alias}.kind = 'ask_user_questions' AND NOT ${governed}
+    AND EXISTS (
+      SELECT 1 FROM issue_comments historical_comment
+      WHERE historical_comment.company_id = ${alias}.company_id
+        AND historical_comment.issue_id = ${alias}.issue_id
+        AND historical_comment.created_at > ${alias}.created_at
+        AND historical_comment.deleted_at IS NULL
+        AND historical_comment.author_user_id IS NOT NULL
+        AND historical_comment.author_agent_id IS NULL
+        AND historical_comment.created_by_run_id IS NULL
+        AND historical_comment.derived_author_agent_id IS NULL
+        AND historical_comment.derived_created_by_run_id IS NULL
+        AND historical_comment.derived_author_source IS NULL
+        AND historical_comment.source_trust IS NULL
+        AND COALESCE(historical_comment.presentation->>'kind', '') <> 'system_notice'
+        AND (historical_comment.author_type = 'user' OR historical_comment.author_type IS NULL)
+    ))`;
+  return `(${deferred} OR ${historicalQuestion}
+    OR ${alias}.kind IN ('suggest_routine', 'propose_responsibility_bar', 'propose_automation', 'propose_dashboard_changes'))`;
+}
+
 // Questions and confirmations advance on a response, not on a timer. Preserve
 // the audience and continuation policy. A producer which still owns execution
 // or accounting cannot certify a passive wait.
 function passiveResponse(alias: string, issue: string): string {
   return `${alias}.company_id = ${issue}.company_id
     AND ${alias}.status = 'pending' AND ${alias}.resolved_at IS NULL
+    AND (${inactivePendingInteraction(alias)}) IS NOT TRUE
     AND (${alias}.kind IN ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation', 'suggest_tasks')
       OR (${alias}.kind = 'connection_intent' AND ${alias}.effective_resolver_policy = 'human_only'
         AND ${alias}.addressee_user_id IS NOT NULL AND ${issue}.assignee_user_id IS NULL
@@ -97,7 +130,9 @@ export function responseDrivenIssueWait(issue: string): string {
   return `EXISTS (SELECT 1 FROM issue_thread_interactions response_wait
       WHERE response_wait.issue_id = ${issue}.id AND ${passiveResponse('response_wait', issue)})
     AND NOT EXISTS (SELECT 1 FROM issue_thread_interactions other_wait
-      WHERE other_wait.issue_id = ${issue}.id AND other_wait.status = 'pending'
+      WHERE other_wait.issue_id = ${issue}.id AND other_wait.company_id = ${issue}.company_id
+        AND other_wait.status = 'pending'
+        AND (${inactivePendingInteraction('other_wait')}) IS NOT TRUE
         AND (${passiveResponse('other_wait', issue)}) IS NOT TRUE)`;
 }
 

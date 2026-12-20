@@ -5,7 +5,7 @@ import { connectionIntentDeliveryService } from "../services/connection-intent-d
 import { connectionContinuationPendingResponse, satisfiedConnectionIntentService } from "../services/satisfied-connection-intents.js";
 import { materializeNativeInteractionResponses } from "../services/native-runtime/native-interaction-bridge.js";
 import { updateAgentConfigurationInTransaction } from "../services/agent-configuration-transaction.js";
-import { approvals, issueApprovals } from "@paperclipai/db";
+import { approvals, issueApprovals, issueComments } from "@paperclipai/db";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { localAiLoginService } from "../services/local-ai-login.js";
 import { clearMembershipReadCacheForDb } from "../services/membership-read-cache.js";
@@ -3472,6 +3472,64 @@ describe("AI connection recovery delivery", () => {
     expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBe(kind === "question" ? "interaction" : "approval");
     expect(wakeup).not.toHaveBeenCalledWith(f.id, expect.anything());
   });
+
+  it.each(["dismissed_question", "historical_question", "suggest_routine"] as const)(
+    "ignores %s when resuming after automatic AI repair",
+    async kind => {
+      const f = await staleRepairFixture();
+      const createdAt = new Date("2026-01-01T00:00:00.000Z");
+      if (kind === "dismissed_question") {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          dismissedAt: new Date("2026-01-01T00:05:00.000Z"),
+          dismissedByUserId: f.userId,
+          payload: { version: 1, questions: [] },
+          createdAt,
+        });
+      } else if (kind === "historical_question") {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          payload: { version: 1, questions: [] },
+          createdAt,
+        });
+        await db.insert(issueComments).values({
+          companyId,
+          issueId: f.issueId,
+          authorUserId: f.userId,
+          authorType: "user",
+          body: "Go ahead.",
+          createdAt: new Date("2026-01-01T00:05:00.000Z"),
+        });
+      } else {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "suggest_routine",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          payload: { version: 1, prompt: "Repeat this task weekly?" },
+          createdAt,
+        });
+      }
+      const wakeup = vi.fn();
+      await connectionIntentDeliveryService(db, { wakeup } as never).sweepPending();
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("expired");
+      const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBeNull();
+      expect(wakeup).toHaveBeenCalledWith(f.id, expect.anything());
+    },
+  );
 
   it.each(["ai_connection_unavailable", "secret_binding_missing"].flatMap(reason =>
     ["restored", "newer failure", "different blocker", "revoked again", "closed task"].map(scenario => [reason, scenario]),
