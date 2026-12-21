@@ -4371,7 +4371,7 @@ export class PaperclipRunnerToolAuthority {
       return authorizeInstructionCommit(tx, {
         type: "agent", source: "agent_jwt", companyId: this.binding.companyId,
         agentId: this.binding.agentId, runId: this.binding.runId,
-      }, target);
+      }, target, "preview");
     };
     return withInstructionCallLock(this.db, `${this.binding.companyId}:${this.binding.runId}:${key}`, async () => {
       // A filesystem rename cannot roll back with PostgreSQL. Commit proof of
@@ -4380,6 +4380,8 @@ export class PaperclipRunnerToolAuthority {
       // license to run the instruction write a second time.
       const reserved = recoveryOnly ? false : await this.db.transaction(async (tx) => {
         const context = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
+        // Prove consent exists without spending it: the commit below spends
+        // it, so a second authorization of this same call still finds it.
         const bound = await authorize(tx as unknown as Db);
         const resultJson = record(context.run.resultJson);
         if (record(resultJson.semanticToolReceipts)[key] !== undefined) return false;

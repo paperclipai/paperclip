@@ -217,6 +217,56 @@ describeEmbeddedPostgres("changeConsentGateService", () => {
     });
   });
 
+  it("lets a reservation preview consent, the write spend it once, and a replay preview it again", async () => {
+    const { companyId, coachId, sourceRunId, proposalIssueId, targetKey } = await seedGateFixture();
+    const interactionId = randomUUID();
+    await db.insert(issueThreadInteractions).values({
+      id: interactionId,
+      companyId,
+      issueId: proposalIssueId,
+      kind: "request_confirmation",
+      status: "accepted",
+      continuationPolicy: "wake_assignee_on_accept",
+      sourceRunId,
+      createdByAgentId: coachId,
+      payload: {
+        version: 1,
+        prompt: "Apply this Reflection Coach skill diff?",
+        detailsMarkdown: "```diff\n+Tighten the workflow.\n```",
+        target: { type: "custom", key: targetKey, revisionId: "proposal-v1" },
+      },
+      result: { version: 1, outcome: "accepted" },
+      resolvedByUserId: "board-user",
+      resolvedAt: new Date(),
+    });
+    const actorRunId = randomUUID();
+    const gate = changeConsentGateService(db);
+    const input = { companyId, actorAgentId: coachId, actorRunId, targetKeys: [targetKey] };
+
+    // The reservation step authorizes first and must not spend the consent,
+    // or the write it precedes finds nothing left to spend.
+    await expect(gate.assertConsented({ ...input, mode: "preview" })).resolves.toBe(true);
+    const [previewed] = await db
+      .select({ result: issueThreadInteractions.result })
+      .from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, interactionId));
+    expect(previewed?.result).not.toHaveProperty("consumedByRunId");
+
+    await expect(gate.assertConsented(input)).resolves.toBe(true);
+
+    // Replaying that write's receipt previews the consent this run spent.
+    await expect(gate.assertConsented({ ...input, mode: "preview" })).resolves.toBe(true);
+    // A second write in the same run, and any use by another run, still fail.
+    await expect(gate.assertConsented(input)).rejects.toMatchObject({
+      status: 403,
+      details: { code: "reflection_coach_mutation_gate_required" },
+    });
+    await expect(gate.assertConsented({ ...input, actorRunId: randomUUID(), mode: "preview" })).rejects.toMatchObject({
+      status: 403,
+      details: { code: "reflection_coach_mutation_gate_required" },
+    });
+  });
+
   it("allows legacy Reflection Coach target keys for durable accepted interactions", async () => {
     const { companyId, coachId, sourceRunId, proposalIssueId, skillId, targetKey } = await seedGateFixture();
     await db.insert(issueThreadInteractions).values({
