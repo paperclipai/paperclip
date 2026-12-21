@@ -23,22 +23,42 @@ export function createGrokRoutineDispatcher(db: Db, isBackgroundWorkEnabled: () 
       if (!enabled) return;
       const service = grokRoutineService(db, deliver);
       const failures: unknown[] = [];
-      for (const { dispatch, agentId } of await prepared().limit(10)) {
-        if (signal?.aborted || !isBackgroundWorkEnabled()) break;
+      const batch = await prepared().limit(10);
+      // A work wake holds a database connection through HTTP. Keep a small
+      // bound and preserve the selection order for each individual Bot.
+      const byBinding = new Map<string, typeof batch>();
+      for (const entry of batch) {
+        const queue = byBinding.get(entry.dispatch.bindingId);
+        if (queue) queue.push(entry);
+        else byBinding.set(entry.dispatch.bindingId, [entry]);
+      }
+      async function dispatchOne({ dispatch, agentId }: (typeof batch)[number]) {
         try {
           if (dispatch.expiresAt > new Date()) {
             await service.send(dispatch.companyId, agentId, dispatch.id);
-            continue;
+            return;
           }
         } catch (error) {
-          if (!(error instanceof McpOAuthError) || error.code !== "access_denied") {
-            failures.push(error);
-            continue;
-          }
+          if (!(error instanceof McpOAuthError) || error.code !== "access_denied") throw error;
         }
         await db.update(grokBotDispatches).set({ status: "cancelled", updatedAt: new Date() })
           .where(and(eq(grokBotDispatches.id, dispatch.id), eq(grokBotDispatches.companyId, dispatch.companyId), eq(grokBotDispatches.status, "prepared")));
       }
+      const queues = byBinding.values();
+      async function consume() {
+        for (const queue of queues) {
+          for (const entry of queue) {
+            if (signal?.aborted || !isBackgroundWorkEnabled()) return;
+            try {
+              await dispatchOne(entry);
+            } catch (error) {
+              failures.push(error);
+            }
+          }
+        }
+      }
+      const results = await Promise.allSettled([consume(), consume()]);
+      for (const result of results) if (result.status === "rejected") failures.push(result.reason);
       // Retry the scan through the coordinator. Only still-prepared intents
       // are eligible, including when a failed claim's commit was uncertain.
       if (failures.length) throw new AggregateError(failures, "Grok routine dispatch interrupted");

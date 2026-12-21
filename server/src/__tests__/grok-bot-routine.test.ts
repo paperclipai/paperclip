@@ -287,6 +287,85 @@ describe("durable Grok routine qualification", () => {
     await expect(verification(f)).rejects.toThrow("outstanding delivery");
   });
 
+  it("claims a work wake even when the dispatch pool has only one connection", async () => {
+    const f = await fixture();
+    const { work } = await admittedWork(f, "offered");
+    const wake = await f.service.reserve({ companyId: f.company.id, agentId: f.agent.id,
+      bindingId: f.pairing.bindingId, assignmentId: work.id, kind: "mailbox_updated", sourceEventId: randomUUID() });
+    const url = resolveExternalTestDatabaseUrl("PAPERCLIP_GROK_ROUTINE_TEST_DATABASE_URL") ?? temporary!.connectionString;
+    const single = createDb(url, { maxConnections: 1 });
+    f.delivery.mockClear();
+    try {
+      await grokRoutineService(single, f.delivery).send(f.company.id, f.agent.id, wake.id);
+      expect(f.delivery).toHaveBeenCalledExactlyOnceWith(expect.anything(), wake.payload);
+    } finally {
+      await single.$client.end({ timeout: 1 });
+    }
+  }, 10000);
+
+  it("lets an unrelated Bot acknowledge work while another company's webhook is stalled", async () => {
+    const slow = await fixture(), healthy = await fixture();
+    async function offer(f: Awaited<ReturnType<typeof fixture>>) {
+      const { work } = await admittedWork(f, "offered");
+      return f.service.reserve({ companyId: f.company.id, agentId: f.agent.id,
+        bindingId: f.pairing.bindingId, assignmentId: work.id, kind: "mailbox_updated", sourceEventId: randomUUID() });
+    }
+    const first = await offer(slow);
+    const second = await offer(healthy);
+    const gate = Promise.withResolvers<void>();
+    const dispatched: string[] = [];
+    const dispatcher = createGrokRoutineDispatcher(db, () => true, async (_secret, wake) => {
+      dispatched.push(wake.correlationId);
+      if (wake.correlationId === first.id) await gate.promise;
+      return { delivery: "accepted", httpStatus: 200 };
+    });
+    const tick = dispatcher.tick();
+    try {
+      await vi.waitFor(() => {
+        expect(dispatched).toContain(first.id);
+        expect(dispatched).toContain(second.id);
+      }, { timeout: 3000 });
+      const ack = await healthy.service.acknowledge(healthy.principal, acknowledgement(second));
+      expect(ack).toMatchObject({ status: "acknowledged", assignmentId: second.assignmentId });
+    } finally {
+      gate.resolve();
+      await tick;
+    }
+    await dispatcher.tick();
+    expect(dispatched.filter(id => id === first.id || id === second.id).sort()).toEqual([first.id, second.id].sort());
+  });
+
+  it("drains two in-flight webhooks on abort and resumes the remainder once across competing restarts", async () => {
+    const rows = [];
+    for (let i = 0; i < 5; i++) rows.push(await verification(await fixture()));
+    const pending = new Set(rows.map(row => row.id));
+    const stop = new AbortController();
+    const gate = Promise.withResolvers<void>();
+    const calls: string[] = [];
+    const deliver = async (_secret: unknown, wake: GrokRoutineWake) => {
+      if (pending.has(wake.correlationId)) {
+        calls.push(wake.correlationId);
+        await gate.promise;
+      }
+      return { delivery: "unknown" as const, httpStatus: null };
+    };
+    const controller = () => createGrokRoutineDispatcher(db, () => true, deliver);
+    const dispatcher = controller();
+    const tick = dispatcher.tick(stop.signal);
+    try {
+      await vi.waitFor(() => expect(calls).toHaveLength(2), { timeout: 3000 });
+      stop.abort();
+      expect(dispatcher.tick()).toBe(tick);
+    } finally {
+      gate.resolve();
+      await tick;
+    }
+    expect(calls).toHaveLength(2);
+    await Promise.all([controller().tick(), controller().tick()]);
+    await controller().tick();
+    expect(calls.sort()).toEqual([...pending].sort());
+  });
+
   it("reconciles a lost HTTP response with the same authenticated challenge without retrying", async () => {
     const f = await fixture(); f.delivery.mockResolvedValue({ delivery: "unknown", httpStatus: null });
     const row = await verification(f);

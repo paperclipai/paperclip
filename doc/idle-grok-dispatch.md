@@ -45,7 +45,13 @@ settlement. The worker does not interpret provider payloads or relocate policy
 into app wiring. A foreground send and background recovery share the durable
 claim; only the winner contacts the provider.
 
-Each pass processes at most ten prepared rows. The next lookup uses the same
+Each pass processes at most ten prepared rows. Two workers share the batch,
+with one worker per active binding so a slow webhook can overlap an unrelated
+Bot's delivery. Each binding keeps its selection order within the pass.
+The claim checks assignment authority on its transaction connection. The
+handoff holds a connection through the HTTP request, which is why the worker
+count stays small. Shutdown joins both workers before releasing the pass.
+The next lookup uses the same
 predicate and schedules the existing one-second cadence only while prepared work
 remains, or after a reconciliation failure. New commits wake the shared worker;
 its deadline adapter preserves requested generations through concurrent changes
