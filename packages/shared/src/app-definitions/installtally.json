@@ -92,7 +92,7 @@
           "fpmeasure:write"
         ]
       },
-      "guidanceMd": "Sign in to InstallTally and review the workspace access request. Your Paperclip instance must serve its OAuth client metadata at a public HTTPS URL. InstallTally does not offer dynamic client registration.",
+      "guidanceMd": "Sign in to InstallTally and check the workspace, scopes and return address. Public HTTPS instances can use client metadata. A private instance can register its exact callback when the server advertises dynamic registration. Use a workspace API key if browser sign-in is unavailable.",
       "warnings": [
         "Write access also permits changes to apps, store connections and imported data. Review each change before approval."
       ],
@@ -104,6 +104,41 @@
         "key": "write",
         "label": "Read and write",
         "description": "Read aggregate acquisition reports, create campaign links and manage apps, imports and store report sources."
+      }
+    },
+    {
+      "key": "mcp-api-key",
+      "label": "Use a workspace API key",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Use a dedicated workspace key for campaign reporting without browser sign-in.",
+      "defaults": {
+        "serverUrl": "https://api.installtally.com/mcp"
+      },
+      "guidanceMd": "Ask the workspace owner to create a dedicated key under API keys. Use Read only for reports and existing links. Read and change data also enables campaign link creation. A key covers one workspace. Store setup requires OAuth.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "InstallTally workspace API key",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "placeholder": "Paste the key without the Bearer prefix",
+          "helperMd": "Use Read only for reports and existing links. Read and change data also enables campaign link creation. A key covers one workspace. Store setup requires OAuth."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://installtally.com/docs/paperclip/",
+        "docs": "https://installtally.com/docs/mcp/"
       }
     }
   ]

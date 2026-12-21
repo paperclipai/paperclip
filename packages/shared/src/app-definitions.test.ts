@@ -6759,7 +6759,17 @@ it("includes Supermetrics as a hosted MCP OAuth DCR and API key connector", () =
 it("offers InstallTally personal MCP sign-in and asks before campaign changes", () => {
   const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "installtally");
   expect(app).toBeDefined();
-  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods.map((method) => method.key)).toEqual(["mcp-oauth", "mcp-api-key"]);
+  expect(app!.methods[1]).toMatchObject({
+    transport: "mcp_remote",
+    auth: "api_key",
+    ownershipModes: ["customer"],
+    defaults: { serverUrl: "https://api.installtally.com/mcp" },
+    credentialFields: [{ type: "password", required: true, secret: true }],
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+    consoleLinks: { keys: "https://installtally.com/docs/paperclip/" },
+  });
+  expect(app!.methods[0].guidanceMd).toContain("private");
   expect(app!.methods[0]).toMatchObject({
     transport: "mcp_remote",
     auth: "oauth",

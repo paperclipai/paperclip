@@ -4152,6 +4152,22 @@
     },
     {
       "app": "installtally",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Read apps, links and reports in one workspace. A write key can also create a campaign link.",
+      "evidence": [
+        "https://installtally.com/docs/paperclip/",
+        "https://installtally.com/docs/api/"
+      ],
+      "keyPermissions": "Use Read only for reports and existing links. Read and change data also enables campaign link creation. A key covers one workspace. Store setup requires OAuth.",
+      "reviewedAt": "2026-12-21",
+      "liveProof": "not-run"
+    },
+    {
+      "app": "installtally",
       "method": "mcp-oauth",
       "auth": "oauth",
       "policy": "explicit",
@@ -4168,7 +4184,7 @@
         "https://installtally.com/contracts/mcp.json"
       ],
       "reviewedAt": "2026-12-21",
-      "liveProof": "not-run (public metadata verified, interactive OAuth requires a publicly reachable HTTPS client metadata URL)"
+      "liveProof": "not-run (live discovery verified, account consent and private registration require separate qualification)"
     },
     {
       "app": "lovable",
