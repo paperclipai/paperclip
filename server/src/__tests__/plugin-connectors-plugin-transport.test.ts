@@ -81,6 +81,7 @@ const manifest = pluginManifestV1Schema.parse({
 function fakeWorkers() {
   const calls: Array<{ method: string; params: any }> = [];
   let running = true;
+  let rejectedToken: string | null = null;
   let dynamicTools = [
     { name: "search", risk: "read", parametersSchema: { type: "object" } },
     { name: "purge", risk: "destructive", parametersSchema: { type: "object" } },
@@ -92,11 +93,13 @@ function fakeWorkers() {
       calls.push({ method, params: structuredClone(params) });
       if (method === "listConnectorTools") return { tools: dynamicTools };
       if (method === "executeTool" && params.toolName === "request_access") return { error: `upstream rejected: Authorization: Bearer ${"ghp_" + "a".repeat(36)}` };
+      if (method === "executeTool" && rejectedToken && params.runContext.connection?.credential?.accessToken === rejectedToken) return { error: "401", credentialRejected: true };
       if (method === "executeTool") return { content: `ran ${params.toolName}`, data: { ok: true } };
       throw new Error(`unexpected ${method}`);
     }),
   } as unknown as PluginWorkerManager;
-  return { manager, calls, stop: () => { running = false; }, start: () => { running = true; }, setDynamic: (tools: typeof dynamicTools) => { dynamicTools = tools; } };
+  return { manager, calls, stop: () => { running = false; }, start: () => { running = true; }, setDynamic: (tools: typeof dynamicTools) => { dynamicTools = tools; },
+    rejectToken: (token: string) => { rejectedToken = token; } };
 }
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -295,6 +298,21 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(f.workers.calls.find(entry => entry.method === "listConnectorTools")!.params.connection.credential).toEqual({ kind: "oauth", accessToken: "access-2" });
       expect(f.workers.calls.find(entry => entry.method === "executeTool")!.params.runContext.connection.credential).toEqual({ kind: "oauth", accessToken: "access-2" });
 
+      // A token the provider refuses before its recorded expiry is renewed and the call retried once.
+      f.workers.rejectToken("access-2");
+      f.workers.calls.length = 0;
+      const retried = await f.gateway.executeTool({ sessionToken: f.a.token, tool: tool.name, parameters: {}, idempotencyKey: randomUUID() });
+      expect(tokenRequests[2]!.get("grant_type")).toBe("refresh_token");
+      expect(f.workers.calls.filter(entry => entry.method === "executeTool").map(entry => entry.params.runContext.connection.credential.accessToken))
+        .toEqual(["access-2", "access-3"]);
+      expect(JSON.stringify(retried)).toContain("ran ");
+
+      // A disabled plugin is reported as unavailable, not as a connection to remove.
+      await db.update(plugins).set({ status: "disabled" }).where(eq(plugins.pluginKey, PLUGIN_KEY));
+      await expect(f.service.startOAuth(f.company.id, connected.connectionId, { redirectUri, actor }))
+        .rejects.toMatchObject({ status: 422, details: { code: "connector_unavailable" } });
+      await db.update(plugins).set({ status: "ready" }).where(eq(plugins.pluginKey, PLUGIN_KEY));
+
       // An upgraded plugin that moves the method to another transport cannot bring its own endpoints to this connection.
       const moved = structuredClone(manifest);
       moved.apps![2]!.methods = [{ key: "oauth", transport: "mcp_remote", auth: "oauth", ownershipModes: ["customer"], whenToUse: "Sign in.",
@@ -302,6 +320,13 @@ const support = await getEmbeddedPostgresTestSupport();
         defaults: { serverUrl: "https://9.9.9.9/mcp", discoveryUrl: "https://9.9.9.9/.well-known/oauth-protected-resource" } }];
       await db.update(plugins).set({ version: "1.1.0", manifestJson: pluginManifestV1Schema.parse(moved) as never });
       const fetches = fetchMock.mock.calls.length;
+      await expect(f.service.startOAuth(f.company.id, connected.connectionId, { redirectUri, actor }))
+        .rejects.toMatchObject({ status: 422, details: { code: "connection_method_transport_changed" } });
+      expect(fetchMock.mock.calls.length).toBe(fetches);
+      // Nor can one that keeps the plugin transport but no longer signs in with OAuth.
+      moved.apps![2]!.methods = [{ key: "oauth", transport: "plugin", auth: "none", ownershipModes: ["customer"], whenToUse: "No sign-in.",
+        guidanceMd: "Nothing to set up.", riskTier: "S1", tools: { kind: "dynamic" } }];
+      await db.update(plugins).set({ version: "1.2.0", manifestJson: pluginManifestV1Schema.parse(moved) as never });
       await expect(f.service.startOAuth(f.company.id, connected.connectionId, { redirectUri, actor }))
         .rejects.toMatchObject({ status: 422, details: { code: "connection_method_transport_changed" } });
       expect(fetchMock.mock.calls.length).toBe(fetches);

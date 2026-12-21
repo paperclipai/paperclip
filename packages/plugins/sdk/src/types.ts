@@ -343,6 +343,12 @@ export interface ToolResult {
   data?: unknown;
   /** If present, indicates the tool call failed. */
   error?: string;
+  /**
+   * A connector tool sets this when the provider refused the connection's
+   * credential (for example HTTP 401). For an `oauth` method the host renews
+   * the access token and retries the call once.
+   */
+  credentialRejected?: boolean;
 }
 
 // ---------------------------------------------------------------------------

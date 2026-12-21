@@ -6811,35 +6811,40 @@ export function createToolGatewayService(
       const ref = grant.credentialSecretRefs.find((candidate) => candidate.configPath.startsWith("credentials."));
       if (!ref) throw new ToolGatewayHttpError(409, "Reconnect this connection to add its credential.", "grant_credential_missing");
       credential = { kind: "api_key", value: await resolveGrantSecretValue(session, connection, grant, ref) };
-    } else if (connection.authKind === "oauth") {
-      // The same refresh-then-bearer path every host-run OAuth connection uses.
-      const bearer = /^Bearer (.+)$/.exec((await resolveCredentialHeaders(session, connection, grant)).Authorization ?? "");
-      if (!bearer) throw new ToolGatewayHttpError(409, "Reconnect this connection to sign in again.", "grant_credential_missing");
-      credential = { kind: "oauth", accessToken: bearer[1]! };
     }
+    // The same refresh-then-bearer path every host-run OAuth connection uses.
+    const oauthCredential = async (forceRefresh: boolean) => {
+      const bearer = /^Bearer (.+)$/.exec((await resolveCredentialHeaders(session, connection, grant, { forceRefresh })).Authorization ?? "");
+      if (!bearer) throw new ToolGatewayHttpError(409, "Reconnect this connection to sign in again.", "grant_credential_missing");
+      return { kind: "oauth" as const, accessToken: bearer[1]! };
+    };
+    if (connection.authKind === "oauth") credential = await oauthCredential(false);
+    const call = (sent: typeof credential) => executePluginConnectionWorkerTool(db, {
+      pluginKey: identity.pluginKey,
+      appSlug: identity.appSlug,
+      toolName,
+      parameters,
+      runContext: {
+        agentId: session.agentId ?? "",
+        runId: session.runId ?? "",
+        companyId: session.companyId,
+        projectId: session.projectId ?? "",
+        connection: {
+          id: connection.id,
+          appSlug: identity.appSlug,
+          methodKey: identity.methodKey,
+          grantId: grant.id,
+          settings: identity.settings,
+          ...(sent ? { credential: sent } : {}),
+        },
+      },
+      timeoutMs: executionTimeoutMs,
+    });
     let result: Awaited<ReturnType<typeof executePluginConnectionWorkerTool>>;
     try {
-      result = await executePluginConnectionWorkerTool(db, {
-        pluginKey: identity.pluginKey,
-        appSlug: identity.appSlug,
-        toolName,
-        parameters,
-        runContext: {
-          agentId: session.agentId ?? "",
-          runId: session.runId ?? "",
-          companyId: session.companyId,
-          projectId: session.projectId ?? "",
-          connection: {
-            id: connection.id,
-            appSlug: identity.appSlug,
-            methodKey: identity.methodKey,
-            grantId: grant.id,
-            settings: identity.settings,
-            ...(credential ? { credential } : {}),
-          },
-        },
-        timeoutMs: executionTimeoutMs,
-      });
+      result = await call(credential);
+      // The provider refused the token before its recorded expiry: renew it and retry once, as the remote transports do on a 401.
+      if (result?.credentialRejected && credential?.kind === "oauth") result = await call(await oauthCredential(true));
     } catch (error) {
       const unavailable = findPluginWorkerUnavailableError(error);
       if (unavailable) {
