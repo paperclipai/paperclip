@@ -3549,7 +3549,7 @@ export function createPluginWorkerHandle(
     // CROSS_TENANT_CONFIG on a single-tenant plugin) never kills the
     // replacement worker.
     if (isRestart && supportedMethods.includes("configChanged")) {
-      const MAX_REPLAY_PASSES = 3;
+      const MAX_REPLAY_PASSES = 8;
       for (let pass = 0; pass < MAX_REPLAY_PASSES; pass += 1) {
         const versionBeforeLoad = persistedConfigVersion;
         let replayList: HostToWorkerMethods["configChanged"][0][] | null = null;
@@ -3563,6 +3563,10 @@ export function createPluginWorkerHandle(
                 .filter((id): id is string => typeof id === "string" && id.trim().length > 0),
             );
             appliedConfigs.clear();
+            for (const entry of replayList) {
+              const scopeKey = typeof entry.companyId === "string" ? entry.companyId : "";
+              appliedConfigs.set(scopeKey, { seq: ++nextConfigSequence, params: structuredClone(entry) });
+            }
           } catch (loadErr) {
             log.warn(
               { pluginId, err: loadErr instanceof Error ? loadErr.message : String(loadErr) },
@@ -3571,6 +3575,10 @@ export function createPluginWorkerHandle(
             if (preSpawnStoredConfigs) {
               replayList = preSpawnStoredConfigs.map((entry) => structuredClone(entry));
               appliedConfigs.clear();
+              for (const entry of replayList) {
+                const scopeKey = typeof entry.companyId === "string" ? entry.companyId : "";
+                appliedConfigs.set(scopeKey, { seq: ++nextConfigSequence, params: structuredClone(entry) });
+              }
             }
           }
         }
@@ -4141,7 +4149,7 @@ export function createPluginWorkerHandle(
 
     async restart() {
       await stopInternal();
-      await startInternal();
+      await startInternal(true);
     },
     hasStartupWork() { return startupCalls.size > 0 || startupHostHandlers.size > 0 || startupRetirements.size > 0; },
     recoverStartupAcquisition(contextId: string, creationOperationId: string) {
