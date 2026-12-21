@@ -1,14 +1,24 @@
 import type { ToolOAuthHandoff, ToolOAuthStartResult } from "@paperclipai/shared";
 import { resolveAuthorizationTarget } from "./authorizationUrl";
 
-const CLOUD_HANDOFF_PATH = "/cloud/connections/handoff";
-const CLOUD_REAUTH_PATH = "/cloud/connections/reauth";
+const LEGACY_CLOUD_HANDOFF_PATH = "/cloud/connections/handoff";
+const LEGACY_CLOUD_REAUTH_PATH = "/cloud/connections/reauth";
 const PENDING_HANDOFF_KEY = "paperclip.cloud-oauth-handoff.v1";
+const MAX_HANDOFF_PATH_LENGTH = 256;
 
 export type PreparedOAuthNavigation = {
   kind: "authorization" | "reauthentication";
   url: string;
   host: string;
+};
+
+type ParsedHandoff = {
+  kind: ToolOAuthHandoff["kind"];
+  session: string;
+  handoffPath: string;
+  reauthPath: string;
+  hasCustomHandoffPath: boolean;
+  hasCustomReauthPath: boolean;
 };
 
 type PendingCloudHandoff = {
@@ -34,24 +44,35 @@ export class OAuthHandoffError extends Error {
   }
 }
 
-function parseSameOriginRelativePath(value: unknown): string | undefined {
-  if (value === undefined) return undefined;
-  if (
-    typeof value !== "string"
-    || value.length === 0
-    || value.length > 512
-    || !value.startsWith("/")
-    || value.startsWith("//")
-    || value.includes("\\")
-    || value.includes("..")
-    || /[\u0000-\u0020\u007f#?]/.test(value)
-  ) {
-    throw new OAuthHandoffError("Paperclip Cloud returned an invalid sign-in handoff.", "invalid_handoff");
+function validateSameOriginPath(value: unknown): string | null {
+  if (typeof value !== "string" || value.length === 0 || value.length > MAX_HANDOFF_PATH_LENGTH) {
+    return null;
   }
-  return value;
+  if (!value.startsWith("/") || value.startsWith("//")) return null;
+  if (/[\\\u0000-\u001f\u007f\s?#]/.test(value)) return null;
+  const baseOrigin =
+    typeof window !== "undefined" && window.location?.origin && window.location.origin !== "null"
+      ? window.location.origin
+      : "https://paperclip.invalid";
+  try {
+    const resolved = new URL(value, baseOrigin);
+    if (
+      resolved.origin !== baseOrigin
+      || resolved.pathname !== value
+      || resolved.username
+      || resolved.password
+      || resolved.search
+      || resolved.hash
+    ) {
+      return null;
+    }
+    return resolved.pathname;
+  } catch {
+    return null;
+  }
 }
 
-function parseHandoff(value: unknown): ToolOAuthHandoff | null {
+function parseHandoff(value: unknown): ParsedHandoff | null {
   if (value === undefined) return null;
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new OAuthHandoffError("Paperclip Cloud returned an invalid sign-in handoff.", "invalid_handoff");
@@ -67,13 +88,31 @@ function parseHandoff(value: unknown): ToolOAuthHandoff | null {
   ) {
     throw new OAuthHandoffError("Paperclip Cloud returned an invalid sign-in handoff.", "invalid_handoff");
   }
-  const handoffPath = parseSameOriginRelativePath(handoff.handoffPath);
-  const reauthPath = parseSameOriginRelativePath(handoff.reauthPath);
+  let handoffPath = LEGACY_CLOUD_HANDOFF_PATH;
+  const hasCustomHandoffPath = handoff.handoffPath !== undefined;
+  if (hasCustomHandoffPath) {
+    const validated = validateSameOriginPath(handoff.handoffPath);
+    if (!validated) {
+      throw new OAuthHandoffError("Paperclip Cloud returned an invalid sign-in handoff.", "invalid_handoff");
+    }
+    handoffPath = validated;
+  }
+  let reauthPath = LEGACY_CLOUD_REAUTH_PATH;
+  const hasCustomReauthPath = handoff.reauthPath !== undefined;
+  if (hasCustomReauthPath) {
+    const validated = validateSameOriginPath(handoff.reauthPath);
+    if (!validated) {
+      throw new OAuthHandoffError("Paperclip Cloud returned an invalid sign-in handoff.", "invalid_handoff");
+    }
+    reauthPath = validated;
+  }
   return {
     kind,
     session: handoff.session,
-    ...(handoffPath !== undefined ? { handoffPath } : {}),
-    ...(reauthPath !== undefined ? { reauthPath } : {}),
+    handoffPath,
+    reauthPath,
+    hasCustomHandoffPath,
+    hasCustomReauthPath,
   };
 }
 
@@ -121,14 +160,14 @@ async function postCloudHandoff(
 function exactReauthenticationTarget(
   value: unknown,
   session: string,
-  expectedReauthPath: string,
+  reauthPath: string,
 ): PreparedOAuthNavigation | null {
   if (typeof value !== "string" || typeof window === "undefined") return null;
   try {
     const url = new URL(value, window.location.origin);
     if (
       url.origin !== window.location.origin
-      || url.pathname !== expectedReauthPath
+      || url.pathname !== reauthPath
       || url.username
       || url.password
       || url.hash
@@ -145,7 +184,8 @@ function exactReauthenticationTarget(
  * Resolve a start response into the next browser navigation.
  *
  * Managed Cloud and broker plugin handoffs are exchanged only through a
- * validated same-origin endpoint (defaulting to `/cloud/connections/handoff`).
+ * validated same-origin path (provided by the server or defaulting to the
+ * legacy `/cloud/connections/handoff` endpoint for backwards compatibility).
  * Legacy, self-hosted, and direct provider OAuth keep using the server-supplied
  * authorization URL after the existing URL safety gate.
  */
@@ -160,13 +200,15 @@ export async function prepareOAuthNavigation(
     return { kind: "authorization", url: target.url, host: target.host };
   }
 
-  const handoffPath = handoff.handoffPath ?? CLOUD_HANDOFF_PATH;
-  const reauthPath = handoff.reauthPath ?? CLOUD_REAUTH_PATH;
-  const response = await postCloudHandoff(handoff.session, handoffPath, options);
+  const response = await postCloudHandoff(handoff.session, handoff.handoffPath, options);
   const body = await response.json().catch(() => null) as Record<string, unknown> | null;
   if (!response.ok) {
     if (body?.error === "RECENT_LOGIN_REQUIRED") {
-      const reauthentication = exactReauthenticationTarget(body.reauthenticationUrl, handoff.session, reauthPath);
+      const reauthentication = exactReauthenticationTarget(
+        body.reauthenticationUrl,
+        handoff.session,
+        handoff.reauthPath,
+      );
       if (reauthentication) return reauthentication;
     }
     throw handoffFailure(response.status, body?.error);
@@ -184,19 +226,18 @@ export function savePendingCloudHandoff(
   sessionOrHandoff: string | ToolOAuthHandoff,
   storage: Pick<Storage, "setItem"> = window.sessionStorage,
 ): void {
-  const handoff = parseHandoff(
-    typeof sessionOrHandoff === "string"
-      ? { kind: "paperclip_cloud", session: sessionOrHandoff }
-      : sessionOrHandoff,
-  );
+  const input: ToolOAuthHandoff = typeof sessionOrHandoff === "string"
+    ? { kind: "paperclip_cloud", session: sessionOrHandoff }
+    : sessionOrHandoff;
+  const handoff = parseHandoff(input);
   if (!handoff) throw new OAuthHandoffError("Paperclip Cloud returned an invalid sign-in handoff.", "invalid_handoff");
   const pending: PendingCloudHandoff = {
     version: 1,
     ...(handoff.kind !== "paperclip_cloud" ? { kind: handoff.kind } : {}),
     session: handoff.session,
-    ...(handoff.handoffPath !== undefined ? { handoffPath: handoff.handoffPath } : {}),
-    ...(handoff.reauthPath !== undefined ? { reauthPath: handoff.reauthPath } : {}),
     savedAt: Date.now(),
+    ...(handoff.hasCustomHandoffPath ? { handoffPath: handoff.handoffPath } : {}),
+    ...(handoff.hasCustomReauthPath ? { reauthPath: handoff.reauthPath } : {}),
   };
   storage.setItem(PENDING_HANDOFF_KEY, JSON.stringify(pending));
 }
@@ -213,12 +254,19 @@ export function readPendingCloudHandoff(
       || typeof pending.savedAt !== "number"
       || Date.now() - pending.savedAt > 15 * 60_000
     ) throw new Error("expired");
-    return parseHandoff({
+    const parsed = parseHandoff({
       kind: pending.kind ?? "paperclip_cloud",
       session: pending.session,
       ...(pending.handoffPath !== undefined ? { handoffPath: pending.handoffPath } : {}),
       ...(pending.reauthPath !== undefined ? { reauthPath: pending.reauthPath } : {}),
     });
+    if (!parsed) return null;
+    return {
+      kind: parsed.kind,
+      session: parsed.session,
+      ...(parsed.hasCustomHandoffPath ? { handoffPath: parsed.handoffPath } : {}),
+      ...(parsed.hasCustomReauthPath ? { reauthPath: parsed.reauthPath } : {}),
+    };
   } catch {
     storage.removeItem(PENDING_HANDOFF_KEY);
     return null;

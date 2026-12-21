@@ -84,8 +84,8 @@ export const slackManagerAuthorizationSchema = slackInstallAuthorizationSchema.e
   handoff: z.object({
     kind: z.enum(["paperclip_cloud", "tenant_background"]),
     session: z.string().min(16).max(512),
-    handoffPath: z.string().min(1).max(512).optional(),
-    reauthPath: z.string().min(1).max(512).optional(),
+    handoffPath: z.string().min(1).max(256).optional(),
+    reauthPath: z.string().min(1).max(256).optional(),
   }).optional(),
 });
 export type SlackManagerAuthorization = z.infer<typeof slackManagerAuthorizationSchema>;
