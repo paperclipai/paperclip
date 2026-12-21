@@ -301,3 +301,58 @@ export async function executePostCheckoutPreparationWave<
     earlySshAuth: earlySshAuthRes.value,
   };
 }
+
+export interface PostCheckoutReadPrefetchScope {
+  taskProjectId: string | null;
+  executionWorkspaceId: string | null | undefined;
+  projectWorkspaceId: string | null | undefined;
+  taskEnvironmentId: string | null;
+}
+
+export interface PostCheckoutReadPrefetch<TRoutineEnv, TWorkspaceReads, TSshAuth> {
+  scope: PostCheckoutReadPrefetchScope;
+  routineEnvPromise: Promise<TRoutineEnv>;
+  workspaceReadsPromise: Promise<TWorkspaceReads>;
+  earlySshAuthPromise: Promise<TSshAuth> | undefined;
+  drain: () => Promise<unknown>;
+}
+
+/** Starts read-only post-checkout preparation queries in parallel with issue
+ * checkout. Attaches rejection handlers immediately so aborting before the wave
+ * consumes them never emits an unhandled rejection; callers must drain on error
+ * or scope mismatch. */
+export function startReadOnlyPostCheckoutPrefetch<TRoutineEnv, TWorkspaceReads, TSshAuth>(params: {
+  scope: PostCheckoutReadPrefetchScope;
+  loadRoutineEnv: () => Promise<TRoutineEnv>;
+  loadWorkspaceReads: () => Promise<TWorkspaceReads>;
+  loadEarlySshAuth?: () => Promise<TSshAuth>;
+}): PostCheckoutReadPrefetch<TRoutineEnv, TWorkspaceReads, TSshAuth> {
+  const routineEnvPromise = params.loadRoutineEnv();
+  const workspaceReadsPromise = params.loadWorkspaceReads();
+  const earlySshAuthPromise = params.loadEarlySshAuth ? params.loadEarlySshAuth() : undefined;
+  routineEnvPromise.catch(() => {});
+  workspaceReadsPromise.catch(() => {});
+  earlySshAuthPromise?.catch(() => {});
+  return {
+    scope: params.scope,
+    routineEnvPromise,
+    workspaceReadsPromise,
+    earlySshAuthPromise,
+    drain: () => Promise.allSettled([routineEnvPromise, workspaceReadsPromise, earlySshAuthPromise]),
+  };
+}
+
+export async function selectReusablePostCheckoutPrefetch<TRoutineEnv, TWorkspaceReads, TSshAuth>(
+  prefetch: PostCheckoutReadPrefetch<TRoutineEnv, TWorkspaceReads, TSshAuth> | null,
+  currentScope: PostCheckoutReadPrefetchScope,
+): Promise<PostCheckoutReadPrefetch<TRoutineEnv, TWorkspaceReads, TSshAuth> | null> {
+  if (!prefetch) return null;
+  const matches =
+    prefetch.scope.taskProjectId === currentScope.taskProjectId &&
+    prefetch.scope.executionWorkspaceId === currentScope.executionWorkspaceId &&
+    prefetch.scope.projectWorkspaceId === currentScope.projectWorkspaceId &&
+    prefetch.scope.taskEnvironmentId === currentScope.taskEnvironmentId;
+  if (matches) return prefetch;
+  await prefetch.drain();
+  return null;
+}

@@ -616,14 +616,18 @@ export function prefetchLiveAppsForRun(
   runId: string,
   db: Db,
   execution: NativeExecutionInput,
+  options?: {
+    createTools?: (db: Db, execution: NativeExecutionInput) => Promise<PrefetchedLiveAppsTools>;
+  },
 ): void {
   if (!usesLiveApps(execution)) return;
   clearPrefetchedLiveAppsForRun(runId);
   const digest = liveAppsPrefetchDigest(execution);
+  const createTools = options?.createTools ?? liveAppsForExecution;
   const promise = (async (): Promise<PrefetchedLiveAppsTools> => {
     let tools: PrefetchedLiveAppsTools;
     try {
-      tools = await liveAppsForExecution(db, execution);
+      tools = await createTools(db, execution);
       if (!tools) return undefined;
       await tools.discoverDirectTools?.();
       return tools;
@@ -14942,7 +14946,12 @@ async function executePaperclipNativeSessionAttempt(
     const checkWarmAppCatalog = () =>
       timeController("warm_app_catalog", async () => {
         const run = async () => {
-          const nextApps = await liveAppsForExecution(input.db, input.execution);
+          const prefetched = !input.restartRecovery
+            ? takePrefetchedLiveAppsForRun(input.execution.binding.runId, input.execution)
+            : undefined;
+          const nextApps =
+            (prefetched ? await prefetched : undefined) ??
+            await liveAppsForExecution(input.db, input.execution);
           return warmApps.matches(previousWarmApps, nextApps);
         };
         return executionContext ? executionContext.wait(run) : run();

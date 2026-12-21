@@ -305,7 +305,9 @@ import {
   needsChatCompletionPreparation,
   readIssueConversationIdentity,
   readWakeupActionIsFailedRunRetry,
+  selectReusablePostCheckoutPrefetch,
   settleWorkspaceAndContextWave,
+  startReadOnlyPostCheckoutPrefetch,
 } from "./heartbeat/claimed-run-prefetch.js";
 
 import {
@@ -2692,18 +2694,12 @@ export function heartbeatService(
         : null;
       const savedRouterInput = parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput);
       const routerHasPersistedInput = Object.keys(savedRouterInput).length > 0;
-      const startReadOnlyPostCheckoutPrefetch = (sourceIssueContext: typeof issueContext) => {
-        const prefetchTaskProjectId = sourceIssueContext ? sourceIssueContext.projectId : contextProjectId;
-        const prefetchExecutionWorkspaceId = sourceIssueContext?.executionWorkspaceId;
-        const prefetchProjectWorkspaceId = sourceIssueContext?.projectWorkspaceId;
-        const prefetchTaskEnvironmentId = parseIssueExecutionWorkspaceSettings(
-          sourceIssueContext?.executionWorkspaceSettings,
-          { includeEnvironmentId: true },
-        )?.environmentId ?? null;
-        const routineEnvPromise = timePreparation("routine_environment", () =>
-          getRoutineEnvForExecutionIssue(agent.companyId, sourceIssueContext),
-        );
-        const workspaceReadsPromise = Promise.all([
+      const loadPostCheckoutWorkspaceReads = (scope: {
+        taskProjectId: string | null;
+        executionWorkspaceId: string | null | undefined;
+        projectWorkspaceId: string | null | undefined;
+      }) =>
+        Promise.all([
           issueId && !externalProvider
             ? timePreparation("workspace_context", () =>
                 db
@@ -2712,45 +2708,26 @@ export function heartbeatService(
                   .where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId))),
               )
             : Promise.resolve([]),
-          !externalProvider && prefetchExecutionWorkspaceId
+          !externalProvider && scope.executionWorkspaceId
             ? timePreparation("workspace_context", () =>
-                executionWorkspacesSvc.getStoredById(agent.companyId, prefetchExecutionWorkspaceId),
+                executionWorkspacesSvc.getStoredById(agent.companyId, scope.executionWorkspaceId!),
               )
             : Promise.resolve(null),
-          !externalProvider && !prefetchExecutionWorkspaceId && prefetchProjectWorkspaceId
+          !externalProvider && !scope.executionWorkspaceId && scope.projectWorkspaceId
             ? timePreparation("workspace_context", () =>
                 db
                   .select({ projectId: projectWorkspaces.projectId })
                   .from(projectWorkspaces)
-                  .where(and(eq(projectWorkspaces.id, prefetchProjectWorkspaceId), eq(projectWorkspaces.companyId, agent.companyId))),
+                  .where(and(eq(projectWorkspaces.id, scope.projectWorkspaceId!), eq(projectWorkspaces.companyId, agent.companyId))),
               )
             : Promise.resolve([]),
-          loadProjectContext(prefetchTaskProjectId),
+          loadProjectContext(scope.taskProjectId),
         ]);
-        const earlySshAuthPromise =
-          !routerHasPersistedInput && !prefetchTaskEnvironmentId
-            ? resolveSshAuthenticationBeforeRouting({
-                agentDefaultEnvironmentId: agent.defaultEnvironmentId,
-                lowTrustIssueEnvironmentId: null,
-                environmentsSvc,
-                instanceSettings,
-              })
-            : undefined;
-        routineEnvPromise.catch(() => {});
-        workspaceReadsPromise.catch(() => {});
-        earlySshAuthPromise?.catch(() => {});
-        return {
-          taskProjectId: prefetchTaskProjectId,
-          executionWorkspaceId: prefetchExecutionWorkspaceId,
-          projectWorkspaceId: prefetchProjectWorkspaceId,
-          taskEnvironmentId: prefetchTaskEnvironmentId,
-          routineEnvPromise,
-          workspaceReadsPromise,
-          earlySshAuthPromise,
-          drain: () => Promise.allSettled([routineEnvPromise, workspaceReadsPromise, earlySshAuthPromise]),
-        };
-      };
-      let checkoutOverlappedPrefetch: ReturnType<typeof startReadOnlyPostCheckoutPrefetch> | null = null;
+      let checkoutOverlappedPrefetch: ReturnType<typeof startReadOnlyPostCheckoutPrefetch<
+        Awaited<ReturnType<typeof getRoutineEnvForExecutionIssue>>,
+        Awaited<ReturnType<typeof loadPostCheckoutWorkspaceReads>>,
+        Awaited<ReturnType<typeof resolveSshAuthenticationBeforeRouting>>
+      >> | null = null;
       if (
         issueId &&
         issueContext &&
@@ -2765,7 +2742,34 @@ export function heartbeatService(
           agentId: agent.id,
         })
       ) {
-        checkoutOverlappedPrefetch = startReadOnlyPostCheckoutPrefetch(issueContext);
+        const prefetchScope = {
+          taskProjectId: issueContext.projectId,
+          executionWorkspaceId: issueContext.executionWorkspaceId,
+          projectWorkspaceId: issueContext.projectWorkspaceId,
+          taskEnvironmentId:
+            parseIssueExecutionWorkspaceSettings(issueContext.executionWorkspaceSettings, {
+              includeEnvironmentId: true,
+            })?.environmentId ?? null,
+        };
+        const sourceIssueForPrefetch = issueContext;
+        checkoutOverlappedPrefetch = startReadOnlyPostCheckoutPrefetch({
+          scope: prefetchScope,
+          loadRoutineEnv: () =>
+            timePreparation("routine_environment", () =>
+              getRoutineEnvForExecutionIssue(agent.companyId, sourceIssueForPrefetch),
+            ),
+          loadWorkspaceReads: () => loadPostCheckoutWorkspaceReads(prefetchScope),
+          loadEarlySshAuth:
+            !routerHasPersistedInput && !prefetchScope.taskEnvironmentId
+              ? () =>
+                  resolveSshAuthenticationBeforeRouting({
+                    agentDefaultEnvironmentId: agent.defaultEnvironmentId,
+                    lowTrustIssueEnvironmentId: null,
+                    environmentsSvc,
+                    instanceSettings,
+                  })
+              : undefined,
+        });
         let checkedOutIssue: Awaited<ReturnType<typeof issuesSvc.checkout>> | null = null;
         try {
           checkedOutIssue = await timePreparation("issue_checkout", () => issuesSvc.checkout(
@@ -2850,17 +2854,12 @@ export function heartbeatService(
             readNonEmptyString(context.interactionStatus) === "accepted")
         : false;
       const taskEnvironmentId = parseIssueExecutionWorkspaceSettings(issueContext?.executionWorkspaceSettings, { includeEnvironmentId: true })?.environmentId ?? null;
-      const reusableCheckoutPrefetch =
-        checkoutOverlappedPrefetch &&
-        checkoutOverlappedPrefetch.taskProjectId === taskProjectId &&
-        checkoutOverlappedPrefetch.executionWorkspaceId === executionWorkspaceId &&
-        checkoutOverlappedPrefetch.projectWorkspaceId === projectWorkspaceId &&
-        checkoutOverlappedPrefetch.taskEnvironmentId === taskEnvironmentId
-          ? checkoutOverlappedPrefetch
-          : null;
-      if (checkoutOverlappedPrefetch && !reusableCheckoutPrefetch) {
-        await checkoutOverlappedPrefetch.drain();
-      }
+      const reusableCheckoutPrefetch = await selectReusablePostCheckoutPrefetch(checkoutOverlappedPrefetch, {
+        taskProjectId,
+        executionWorkspaceId,
+        projectWorkspaceId,
+        taskEnvironmentId,
+      });
       const applyPlanWakeDecisionToContext = (
         decision: Awaited<ReturnType<typeof resolveAcceptedPlanWakeRoutingDecision>>,
       ) => {
@@ -2957,30 +2956,11 @@ export function heartbeatService(
             taskProjectContext,
           ] = reusableCheckoutPrefetch
             ? await reusableCheckoutPrefetch.workspaceReadsPromise
-            : await Promise.all([
-                issueId && !externalProvider
-                  ? timePreparation("workspace_context", () =>
-                      db
-                        .select({ intent: issues.workspaceSelection })
-                        .from(issues)
-                        .where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId))),
-                    )
-                  : Promise.resolve([]),
-                !externalProvider && executionWorkspaceId
-                  ? timePreparation("workspace_context", () =>
-                      executionWorkspacesSvc.getStoredById(agent.companyId, executionWorkspaceId),
-                    )
-                  : Promise.resolve(null),
-                !externalProvider && !executionWorkspaceId && projectWorkspaceId
-                  ? timePreparation("workspace_context", () =>
-                      db
-                        .select({ projectId: projectWorkspaces.projectId })
-                        .from(projectWorkspaces)
-                        .where(and(eq(projectWorkspaces.id, projectWorkspaceId), eq(projectWorkspaces.companyId, agent.companyId))),
-                    )
-                  : Promise.resolve([]),
-                loadProjectContext(taskProjectId),
-              ]);
+            : await loadPostCheckoutWorkspaceReads({
+                taskProjectId,
+                executionWorkspaceId,
+                projectWorkspaceId,
+              });
           const [taskWorkspaceIntentRow] = taskWorkspaceIntentRows;
           const [selectedWorkspaceSource] =
             !externalProvider && !boundSourceWorkspace && projectWorkspaceId

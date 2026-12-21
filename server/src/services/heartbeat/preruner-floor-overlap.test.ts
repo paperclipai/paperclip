@@ -7,6 +7,7 @@ import {
   prefetchLiveAppsForRun,
   prefetchPluginTaskDescriptionForRun,
 } from "../native-runtime/native-session-executor.js";
+import { LIVE_APP_CONTRACT } from "../native-runtime/app-tool-contract.js";
 import type { PluginTaskDescription } from "../environment-task-runtime.js";
 
 function buildBaseRuntimeSelectionInput(
@@ -127,25 +128,69 @@ describe("pre-runner floor overlap contracts", () => {
     expect(events).toEqual(["barrier_ok", "db_write"]);
   });
 
-  it("handles pluginTask describe and live-apps prefetch registration and cleanup without leaking rejections", async () => {
+  it("closes active live-apps tools exactly once when cleared while discovery is in flight or when discovery fails", async () => {
     const runId = randomUUID();
     const rejectedDescribe = Promise.reject(new Error("transient describe failure"));
     prefetchPluginTaskDescriptionForRun(runId, "task-123", rejectedDescribe as Promise<PluginTaskDescription | undefined>);
     clearPrefetchedPluginTaskDescriptionForRun(runId);
 
-    // Non-live-apps execution is a safe no-op for prefetchLiveAppsForRun and clearPrefetchedLiveAppsForRun.
-    prefetchLiveAppsForRun(
-      runId,
-      {} as never,
-      {
-        schema: "paperclip.native-execution-input.v5",
-        binding: { companyId: randomUUID(), agentId: randomUUID(), issueId: randomUUID(), runId, executionWorkspaceId: randomUUID() },
-        provider: { kind: "codex" },
-        task: { workMode: "standard" },
-      } as never,
-    );
+    const liveAppsExecution = {
+      schema: "paperclip.native-execution-input.v5",
+      binding: {
+        companyId: randomUUID(),
+        agentId: randomUUID(),
+        issueId: randomUUID(),
+        runId,
+        executionWorkspaceId: randomUUID(),
+      },
+      provider: { kind: "codex" },
+      task: { workMode: "standard" },
+      runtimeContext: {
+        aggregateDigest: "digest-live-1",
+        mcp: { assignmentSetId: LIVE_APP_CONTRACT, digest: "mcp-digest-1" },
+      },
+    } as never;
+
+    let releaseDiscovery!: () => void;
+    const discoveryGate = new Promise<void>((resolve) => {
+      releaseDiscovery = resolve;
+    });
+    const closeActive = vi.fn();
+    const discoverDirectTools = vi.fn(async () => {
+      await discoveryGate;
+    });
+    prefetchLiveAppsForRun(runId, {} as never, liveAppsExecution, {
+      createTools: async () => ({
+        discoverDirectTools,
+        close: closeActive,
+      }) as never,
+    });
+
+    await vi.waitFor(() => {
+      expect(discoverDirectTools).toHaveBeenCalledTimes(1);
+    });
+    // Clear while discovery is still in flight; once discovery completes, tools must close exactly once.
     clearPrefetchedLiveAppsForRun(runId);
-    // Allow microtasks to settle cleanly with no unhandledRejection.
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(closeActive).not.toHaveBeenCalled();
+    releaseDiscovery();
+    await vi.waitFor(() => {
+      expect(closeActive).toHaveBeenCalledTimes(1);
+    });
+
+    // If discovery rejects, tools must also close exactly once without leaking an unhandled rejection.
+    const closeOnError = vi.fn();
+    prefetchLiveAppsForRun(runId, {} as never, liveAppsExecution, {
+      createTools: async () => ({
+        discoverDirectTools: async () => {
+          throw new Error("catalog_unavailable");
+        },
+        close: closeOnError,
+      }) as never,
+    });
+    await vi.waitFor(() => {
+      expect(closeOnError).toHaveBeenCalledTimes(1);
+    });
+    clearPrefetchedLiveAppsForRun(runId);
+    expect(closeOnError).toHaveBeenCalledTimes(1);
   });
 });
