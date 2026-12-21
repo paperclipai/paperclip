@@ -207,8 +207,13 @@ async function insertFromSecret(tx: Db, input: {
   now: Date;
 }): Promise<string | null> {
   const giveUpAt = new Date(input.now.getTime() + GOOGLE_REVOCATION_LIFETIME_MS);
-  const tokenMaterialSql = input.brokerId
-    ? sql`version.material || ${JSON.stringify({ brokerId: input.brokerId })}::jsonb`
+  const persistedBrokerId = isDirectGoogleRevocationProfile(input.profile)
+    ? undefined
+    : (typeof input.brokerId === "string" && input.brokerId.length > 0
+        ? input.brokerId
+        : LEGACY_OAUTH_BROKER_ID);
+  const tokenMaterialSql = persistedBrokerId
+    ? sql`version.material || ${JSON.stringify({ brokerId: persistedBrokerId })}::jsonb`
     : sql`version.material`;
   const [row] = await tx.execute<{ id: string }>(sql`
     insert into ${googlePendingRevocations} as pending

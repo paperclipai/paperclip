@@ -80,10 +80,27 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
     if (!(await instanceSettingsService(database as typeof db).getExperimental()).enableChatConnectors) throw forbidden("Chat connectors are disabled");
     if (!actor.bypassPermissionCheck && !await accessService(database as typeof db).hasPermission(companyId, "user", actor.userId, "tools:manage_connections")) throw forbidden("Missing permission: tools:manage_connections");
   }
-  // Deployment intent is stable across broker outages and preview rollbacks.
-  // A missing live profile pauses managed setup; it must not select token entry.
+  // Deployment intent is stable across broker outages and preview rollbacks on Cloud.
+  // On self-hosted instances with no legacy Cloud/dev manager, only brokers that
+  // actually advertise Slack manager support (slack.manager) opt into managed default,
+  // so unrelated Gmail-only or MCP-only brokers do not block automatic Slack setup.
+  async function hasManagedDefaultIntent(
+    companyId?: string,
+    preResolvedClient?: SlackManagerClient | null,
+  ): Promise<boolean> {
+    if (options.managed) return options.managed.enabled;
+    if (broker()) return true;
+    if (isManagedSetupDisabled(process.env.PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED)) return false;
+    const client = preResolvedClient !== undefined ? preResolvedClient : await resolveBroker(companyId);
+    if (!client) return false;
+    try {
+      return Boolean(await client.getSlackManagerAppId());
+    } catch {
+      return false;
+    }
+  }
   async function defaultMethod(companyId?: string): Promise<"managed" | "automatic"> {
-    return (await resolveBroker(companyId)) || broker() ? "managed" : "automatic";
+    return (await hasManagedDefaultIntent(companyId)) ? "managed" : "automatic";
   }
   async function available(companyId?: string) {
     const client = await resolveBroker(companyId);
@@ -110,7 +127,8 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
     const managerAppId = managedAvailable && client ? await client.getSlackManagerAppId() : null;
     const grants = managedAvailable && managerAppId ? await db.select().from(chatSlackManagerGrants).where(and(eq(chatSlackManagerGrants.companyId, companyId), eq(chatSlackManagerGrants.userId, actor.userId), eq(chatSlackManagerGrants.status, "active"), eq(chatSlackManagerGrants.managerAppId, managerAppId))) : [];
     const compatibleGrants = client?.brokerId ? grants.filter(g => grantPinnedBrokerId(g) === client.brokerId) : grants;
-    return { managedAvailable, defaultMethod: (client || broker()) ? "managed" : "automatic", workspaces: compatibleGrants.map(g => ({ grantId: g.id, workspaceId: g.workspaceId, workspaceName: g.workspaceName, userId: g.slackUserId })) };
+    const resolvedDefaultMethod = (await hasManagedDefaultIntent(companyId, client)) ? "managed" : "automatic";
+    return { managedAvailable, defaultMethod: resolvedDefaultMethod, workspaces: compatibleGrants.map(g => ({ grantId: g.id, workspaceId: g.workspaceId, workspaceName: g.workspaceName, userId: g.slackUserId })) };
   }
   const callbackUri = () => `${origin(options.publicOrigin())}/api/chat-slack/managed/oauth/callback`;
   async function authorize(endpointId: string, actor: SlackSetupActor) {

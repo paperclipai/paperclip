@@ -101,6 +101,9 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
         `${providerName} callback is missing a claim identifier`,
       );
     const pinnedBrokerId = decodeCloudConnectorBrokerId(stateRow.codeVerifier);
+    if (!pinnedBrokerId) {
+      throw badRequest("OAuth state does not belong to a valid managed connector broker");
+    }
     const cloudConnector = await currentCloudConnector(stateRow.companyId, pinnedBrokerId);
     if (!cloudConnector) {
       throw unprocessable(

@@ -850,4 +850,61 @@ describe("Slack manager OAuth broker pinning", () => {
     setEnv({ PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED: "false" });
     expect(await grants.defaultMethod(COMPANY_ID)).toBe("automatic");
   });
+
+  it("keeps Slack defaultMethod automatic on self-hosted when the company's OAuth broker only supports Gmail or MCP", async () => {
+    setEnv({
+      PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: undefined,
+      PAPERCLIP_MANAGED_CONFIG: undefined,
+      [BUNDLED_CATALOG_ROOT_ENV_VAR]: undefined,
+      PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED: undefined,
+      PAPERCLIP_CLOUD_CONNECTOR_BASE_URL: undefined,
+      PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT: undefined,
+      PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID: undefined,
+      PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: undefined,
+      PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY: undefined,
+    });
+
+    expect(isCloudManagedInstance()).toBe(false);
+    expect(getCloudRuntimeIdentity()).toBeNull();
+
+    const { fakeDb, store } = createHarness(
+      [{ id: PLUGIN_A_ID, pluginKey: PLUGIN_A_KEY, installOrder: 1 }],
+      [{ id: "cfg-gmail-only-1", pluginId: PLUGIN_A_ID, companyId: COMPANY_ID }],
+    );
+
+    const workerManager = {
+      isRunning: (id: string) => id === PLUGIN_A_ID,
+      getWorker: (id: string) =>
+        id === PLUGIN_A_ID ? { supportedMethods: ["getOAuthBrokerStatus"] } : undefined,
+      call: async (_pluginId: string, method: string) => {
+        if (method === "getOAuthBrokerStatus") {
+          return {
+            configured: true,
+            status: "active",
+            confirmed: true,
+            brokerBaseUrl: "https://gmail-only-broker.example.test",
+            capabilities: ["gmail.read"],
+            slackManagerAppId: null,
+            mcpOAuthRelay: {
+              version: 1,
+              callbackUrl: "https://gmail-only-broker.example.test/v1/connector/oauth/mcp/callback",
+              clientMetadataUrl: null,
+            },
+            instanceIdentity: { instanceId: "self-hosted-gmail-only", environment: "production" },
+          };
+        }
+        throw new Error(`Unexpected RPC ${method}`);
+      },
+    } as unknown as PluginWorkerManager;
+
+    registerDbPluginWorkerManager(fakeDb, workerManager);
+    const grants = createSlackManagerGrants(store);
+
+    expect(await grants.defaultMethod(COMPANY_ID)).toBe("automatic");
+    expect(await grants.choices(COMPANY_ID, ACTOR)).toEqual({
+      managedAvailable: false,
+      defaultMethod: "automatic",
+      workspaces: [],
+    });
+  });
 });
