@@ -19,7 +19,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { createNativeRunLogCoverageVerifier, formatNativeRunLogEvent } from "../native-runtime/native-run-log-export.js";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, agentWakeupRequests, approvals, issueApprovals, budgetIncidents, budgetPolicies, budgetReservations, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, approvals, issueApprovals, budgetIncidents, budgetPolicies, budgetReservations, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -74,6 +74,7 @@ import { deliverBudgetResumeContinuations, markBudgetCancelledWorkForResume } fr
 import { NativePredecessorRetirementUnprovenError } from "../native-runtime/predecessor-retirement.js";
 import { createUnconfirmedPluginCheckpointError } from "../environment-task-runtime.js";
 import { pluginTaskResumeRefused } from "../plugin-task-resume.js";
+import { executionWorkspaceService } from "../execution-workspaces.js";
 
 vi.mock("../live-events.js", () => ({ publishLiveEvent: vi.fn() }));
 vi.mock("../../sentry.js", async importOriginal => {
@@ -4001,5 +4002,84 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(agentRunFailureCause({ errorCode: failedSetup.errorCode, providerFailureCategory: null })).toBe("platform_error");
     expect(continuesAutomatically(failedSetup)).toBe(false);
     expect(fSetup.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: "settling pending cleanup", mode: "settling" as const, expectedCode: "pending_task_workspace_recovery_settling", retryExpected: true },
+    { label: "non-settling failed cleanup", mode: "stalled" as const, expectedCode: "pending_task_workspace_recovery_hold", retryExpected: false },
+  ])("classifies $label workspace recovery hold in failRunSetup out of setup_failed and preserves pending selection", async ({ mode, expectedCode, retryExpected }) => {
+    const f = await fixture({ runtimeMode: "legacy" }, `WH${randomUUID().slice(0, 4)}`);
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      assigneeAgentId: f.agent.id,
+      status: "todo",
+      title: "Pending selection behind recovery hold",
+    }).returning();
+    const [previousRun] = await db.insert(heartbeatRuns).values({
+      companyId: f.run.companyId,
+      agentId: f.agent.id,
+      nativeIssueId: issue.id,
+      runtimeMode: "native",
+      status: "failed",
+      finishedAt: new Date(),
+      contextSnapshot: { issueId: issue.id },
+    }).returning();
+    await db.insert(nativeRunFinalizations).values({
+      companyId: f.run.companyId,
+      issueId: issue.id,
+      runId: previousRun.id,
+      phase: mode === "settling" ? "committed" : "terminal_failure",
+    });
+    const [environment] = await db.insert(environments).values({
+      name: `recovery-setup-${randomUUID()}`,
+      driver: "sandbox",
+    }).returning();
+    await db.insert(environmentLeases).values({
+      companyId: f.run.companyId,
+      environmentId: environment.id,
+      heartbeatRunId: previousRun.id,
+      issueId: issue.id,
+      status: mode === "settling" ? "pending_cleanup" : "released",
+      leasePolicy: "ephemeral",
+      provider: "sandbox",
+      providerLeaseId: `sbx-${randomUUID()}`,
+      releasedAt: mode === "settling" ? null : new Date(),
+      cleanupStatus: "failed",
+    });
+    const workspaces = executionWorkspaceService(db);
+    await workspaces.selectTaskWorkspace({
+      companyId: f.run.companyId,
+      issueId: issue.id,
+      actor: { type: "board", userId: "board-user", companyIds: [f.run.companyId], source: "local_implicit" },
+      selection: { kind: "task_directory" },
+      expectedBindingRevision: 0,
+      requestKey: `selection-${randomUUID()}`,
+    });
+    const caughtError = await workspaces.applyPendingTaskWorkspaceSelection({
+      companyId: f.run.companyId,
+      issueId: issue.id,
+      runId: f.run.id,
+      actor: { type: "agent", agentId: f.agent.id, companyId: f.run.companyId, source: "agent_key" },
+    }).then(() => null, (err: unknown) => err);
+    expect(caughtError).toBeInstanceOf(Error);
+
+    if (retryExpected) {
+      f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "scheduled", run: { id: "retry-1" } } as never);
+    }
+    await f.completion.failRunSetup(f.setup(caughtError));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: expectedCode,
+    });
+    expect(agentRunFailureCause({ errorCode: failed.errorCode, providerFailureCategory: null })).toBe("platform_error");
+    expect(continuesAutomatically(failed)).toBe(retryExpected);
+    if (retryExpected) {
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledTimes(1);
+    } else {
+      expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+    }
+    const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, issue.id));
+    expect(updatedIssue.workspacePendingSelection).not.toBeNull();
   });
 });

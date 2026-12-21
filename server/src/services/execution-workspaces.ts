@@ -35,6 +35,17 @@ import { readGitCacheRestoration, restoreGitCacheBase, recoverGitCacheExpiration
 
 export const GIT_RESTORE_POINT_EXPIRED_WARNING = "The saved state of this workspace expired, so it was reopened as a fresh workspace on its branch. Unpushed and uncommitted work from before it was cleaned up is no longer available.";
 import { parseObject } from "../adapters/utils.js";
+import {
+  PendingTaskWorkspaceRecoveryHoldError,
+  type PendingTaskWorkspaceRecoveryHoldReason,
+} from "./execution-workspace-policy.js";
+export {
+  PendingTaskWorkspaceRecoveryHoldError,
+  PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE,
+  PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE,
+  findPendingTaskWorkspaceRecoveryHoldError,
+  type PendingTaskWorkspaceRecoveryHoldReason,
+} from "./execution-workspace-policy.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 import { CONTROLLER_PROVISION_COPY_ONLY, workspaceRequiresCopyOnlyProvisioning } from "./workspace-host-provision.js";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -1533,28 +1544,46 @@ function hasSettledBootstrapNoWorkReceipt(
     && failureDetail.checkpointExists === false;
 }
 
+type PendingTaskWorkspaceRecoveryInspection = {
+  blocked: boolean;
+  settling: boolean;
+  reason: PendingTaskWorkspaceRecoveryHoldReason | null;
+  retireableBootstrapRunIds: string[];
+};
+
 async function inspectPendingTaskWorkspaceRecovery(
-  tx: DbTransaction,
+  tx: Db | DbTransaction,
   input: { companyId: string; issueId: string; excludeRunId?: string },
   options?: { allowSupersededBootstrapRetry?: boolean },
-): Promise<{ blocked: boolean; retireableBootstrapRunIds: string[] }> {
+): Promise<PendingTaskWorkspaceRecoveryInspection> {
   const rows = await tx.select({ finalization: nativeRunFinalizations, run: heartbeatRuns })
     .from(nativeRunFinalizations).innerJoin(heartbeatRuns, and(
       eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId), eq(heartbeatRuns.id, nativeRunFinalizations.runId),
     )).where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.issueId, input.issueId),
       input.excludeRunId ? ne(nativeRunFinalizations.runId, input.excludeRunId) : undefined));
-  if (rows.length === 0) return { blocked: false, retireableBootstrapRunIds: [] };
+  if (rows.length === 0) return { blocked: false, settling: false, reason: null, retireableBootstrapRunIds: [] };
   const allowSupersededBootstrapRetry = options?.allowSupersededBootstrapRetry === true;
-  if (rows.some(({ finalization, run }) => finalization.leaseOwner ||
+  const activeRow = rows.find(({ finalization, run }) => finalization.leaseOwner ||
       !["succeeded", "interrupted", "failed", "cancelled", "timed_out"].includes(run.status) ||
       (!["committed", "terminal_failure"].includes(finalization.phase)
         && !(allowSupersededBootstrapRetry
           && finalization.phase === "retryable_failure"
-          && hasSettledBootstrapNoWorkReceipt(finalization, run))))) {
-    return { blocked: true, retireableBootstrapRunIds: [] };
+          && hasSettledBootstrapNoWorkReceipt(finalization, run))));
+  if (activeRow) {
+    const reason: PendingTaskWorkspaceRecoveryHoldReason = activeRow.finalization.leaseOwner
+      ? "recovery_lease"
+      : !["succeeded", "interrupted", "failed", "cancelled", "timed_out"].includes(activeRow.run.status)
+        ? "run_active"
+        : "finalization_pending";
+    return { blocked: true, settling: true, reason, retireableBootstrapRunIds: [] };
   }
   const runIds = rows.map(({ run }) => run.id);
-  const [pendingLease] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+  const pendingLeases = await tx.select({
+    id: environmentLeases.id,
+    status: environmentLeases.status,
+    releasedAt: environmentLeases.releasedAt,
+    metadata: environmentLeases.metadata,
+  }).from(environmentLeases).where(and(
     eq(environmentLeases.companyId, input.companyId), inArray(environmentLeases.heartbeatRunId, runIds),
     or(and(isNull(environmentLeases.releasedAt),
         sql`not coalesce(${environmentLeases.status} = 'retained'
@@ -1562,8 +1591,19 @@ async function inspectPendingTaskWorkspaceRecovery(
           and ${environmentLeases.cleanupStatus} = 'success', false)`),
       eq(environmentLeases.status, "pending_cleanup"), eq(environmentLeases.cleanupStatus, "failed"),
       sql`${environmentLeases.metadata} ? 'nativeWorkspaceExportResume'`),
-  )).limit(1);
-  if (pendingLease) return { blocked: true, retireableBootstrapRunIds: [] };
+  ));
+  if (pendingLeases.length > 0) {
+    const settling = pendingLeases.some((lease) =>
+      !lease.releasedAt ||
+      lease.status === "pending_cleanup" ||
+      Object.prototype.hasOwnProperty.call(parseObject(lease.metadata), "nativeWorkspaceExportResume"));
+    return {
+      blocked: true,
+      settling,
+      reason: settling ? "environment_lease" : "environment_cleanup_failed",
+      retireableBootstrapRunIds: [],
+    };
+  }
   const operations = await tx.select({ runId: workspaceOperations.heartbeatRunId, status: workspaceOperations.status })
     .from(workspaceOperations).where(and(eq(workspaceOperations.companyId, input.companyId),
       inArray(workspaceOperations.heartbeatRunId, runIds), eq(workspaceOperations.phase, "workspace_finalize")))
@@ -1581,17 +1621,59 @@ async function inspectPendingTaskWorkspaceRecovery(
   }).map(({ run }) => run.id);
   const providerEvidence = await nativeSessionProviderEvidence(tx, bootstrapRunIds);
   const noWorkFailures = new Set(bootstrapRunIds.filter(id => !providerEvidence.has(id)));
-  const blocked = rows.some(({ finalization, run }) => {
-    if (finalization.phase === "retryable_failure") return !noWorkFailures.has(run.id);
+  let nonSettlingHold: PendingTaskWorkspaceRecoveryHoldReason | null = null;
+  for (const { finalization, run } of rows) {
     const status = latest.get(run.id);
-    if (status !== undefined) return status !== "succeeded" && !noWorkFailures.has(run.id);
-    return finalization.phase === "terminal_failure" && finalization.resultId !== null;
-  });
-  if (blocked) return { blocked: true, retireableBootstrapRunIds: [] };
+    if (finalization.phase === "retryable_failure") {
+      if (!noWorkFailures.has(run.id)) {
+        const reason: PendingTaskWorkspaceRecoveryHoldReason =
+          status === "running" || status === "pending" ? "workspace_finalize_running" : "finalization_pending";
+        return { blocked: true, settling: true, reason, retireableBootstrapRunIds: [] };
+      }
+      continue;
+    }
+    if (status !== undefined) {
+      if (status !== "succeeded" && !noWorkFailures.has(run.id)) {
+        if (status === "running" || status === "pending") {
+          return { blocked: true, settling: true, reason: "workspace_finalize_running", retireableBootstrapRunIds: [] };
+        }
+        nonSettlingHold ??= "workspace_finalize_failed";
+      }
+      continue;
+    }
+    if (finalization.phase === "terminal_failure" && finalization.resultId !== null) {
+      nonSettlingHold ??= "accepted_result_unfinalized";
+    }
+  }
+  if (nonSettlingHold) {
+    return { blocked: true, settling: false, reason: nonSettlingHold, retireableBootstrapRunIds: [] };
+  }
   const retireableBootstrapRunIds = rows
     .filter(({ finalization, run }) => finalization.phase === "retryable_failure" && noWorkFailures.has(run.id))
     .map(({ run }) => run.id);
-  return { blocked: false, retireableBootstrapRunIds };
+  return { blocked: false, settling: false, reason: null, retireableBootstrapRunIds };
+}
+
+export async function inspectPendingTaskWorkspaceSelectionHold(
+  tx: Db | DbTransaction,
+  input: { companyId: string; issueId: string; excludeRunId?: string },
+): Promise<{
+  blocked: boolean;
+  settling: boolean;
+  reason: PendingTaskWorkspaceRecoveryHoldReason | null;
+}> {
+  const holder = await hasRunningHeartbeatRunForIssue(tx as DbTransaction, input);
+  if (holder) {
+    return { blocked: true, settling: true, reason: "running_holder" };
+  }
+  const recovery = await inspectPendingTaskWorkspaceRecovery(tx, input, {
+    allowSupersededBootstrapRetry: true,
+  });
+  return {
+    blocked: recovery.blocked,
+    settling: recovery.settling,
+    reason: recovery.reason,
+  };
 }
 
 async function hasPendingTaskWorkspaceRecovery(tx: DbTransaction, input: {
@@ -1837,13 +1919,26 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         issueId: input.issueId,
         excludeRunId: input.runId,
       });
-      if (holder) throw conflict("Previous task run must finish persistence before changing its workspace");
+      if (holder) {
+        throw new PendingTaskWorkspaceRecoveryHoldError(
+          "Previous task run must finish persistence before changing its workspace",
+          { reason: "running_holder", settling: true },
+        );
+      }
       const recovery = await inspectPendingTaskWorkspaceRecovery(
         tx,
         { ...input, excludeRunId: input.runId },
         { allowSupersededBootstrapRetry: true },
       );
-      if (recovery.blocked) throw conflict("Previous task run still owns workspace recovery; finish recovery before changing its workspace");
+      if (recovery.blocked) {
+        throw new PendingTaskWorkspaceRecoveryHoldError(
+          "Previous task run still owns workspace recovery; finish recovery before changing its workspace",
+          {
+            reason: recovery.reason ?? "finalization_pending",
+            settling: recovery.settling,
+          },
+        );
+      }
       const patch = await validateStoredSelectionForRun({ ...input, selection: pending.intent.selection }, tx);
       let assigneeAdapterOverrides = task.assigneeAdapterOverrides;
       if (pending.intent.source === "recovery") {
