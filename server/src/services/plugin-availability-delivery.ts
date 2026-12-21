@@ -174,11 +174,10 @@ export function registerPluginAvailabilityDelivery(
       let failed = false;
       for (const company of companies) {
         if (signal.aborted || !canRun()) break;
-        let activeNotifier = await findAvailabilityNotifierPlugin(db, company.id, workerManager);
-        if (!activeNotifier && !fallbackSend) {
+        const initialNotifier = await findAvailabilityNotifierPlugin(db, company.id, workerManager);
+        if (!initialNotifier && !fallbackSend) {
           continue;
         }
-        let needsRecheck = false;
         const send = async (
           notice: PluginNotice,
           tx?: PluginAvailabilityTransaction,
@@ -186,13 +185,10 @@ export function registerPluginAvailabilityDelivery(
           if (signal.aborted) {
             throw new Error("Plugin availability delivery aborted");
           }
-          if (needsRecheck && workerManager) {
-            activeNotifier = await findAvailabilityNotifierPlugin(tx ?? db, company.id, workerManager);
-            needsRecheck = false;
-          }
-          if (activeNotifier && workerManager) {
-            const notifier = activeNotifier;
-            needsRecheck = true;
+          const notifier = workerManager
+            ? await findAvailabilityNotifierPlugin(tx ?? db, company.id, workerManager)
+            : null;
+          if (notifier && workerManager) {
             const result = await workerManager.call(
               notifier.id,
               "notifyPluginAvailability",
@@ -209,7 +205,6 @@ export function registerPluginAvailabilityDelivery(
           if (!fallbackSend) {
             throw new NotifierUnavailableError();
           }
-          needsRecheck = true;
           await fallbackSend(notice, signal);
         };
         try {

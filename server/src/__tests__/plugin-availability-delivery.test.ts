@@ -986,7 +986,57 @@ describe("plugin availability delivery", () => {
 
       expect(errors).toEqual([]);
       expect(wm.callSpy).toHaveBeenCalledTimes(2);
-      expect(txSelectSpy).toHaveBeenCalledTimes(1);
+      expect(txSelectSpy).toHaveBeenCalledTimes(2);
+      await worker!.stop();
+    } finally {
+      await coordinator.stop();
+    }
+  });
+
+  it("rechecks per-company enablement inside the transaction before the first notice", async () => {
+    const pluginCompanySettings: FakePluginCompanySettingsRow[] = [];
+    const db = createFakeDb({
+      companyIds: ["company-1"],
+      plugins: [
+        {
+          id: "notifier-1",
+          pluginKey: "custom.notifier",
+          status: "ready",
+          manifestJson: { capabilities: ["plugin.availability.notify"] },
+        },
+      ],
+      pluginConfigs: [{ pluginId: "notifier-1", companyId: "company-1" }],
+      pluginCompanySettings,
+    });
+    const wm = createFakeWorkerManager({
+      running: new Set(["notifier-1"]),
+      supportedMethods: new Map([["notifier-1", ["notifyPluginAvailability"]]]),
+    });
+    const fallbackSend = vi.fn(async () => {});
+    mockDeliverAvailable.mockImplementation(async (_db, _companyId, send) => {
+      // Simulate operator disabling the plugin while waiting to acquire lockSubscription before notice 1.
+      pluginCompanySettings.push({ pluginId: "notifier-1", companyId: "company-1", enabled: false });
+      await send(sampleNotice, db);
+    });
+
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: db,
+      canRun: () => true,
+      onError: (err) => errors.push(err),
+    });
+
+    try {
+      const worker = registerPluginAvailabilityDelivery(db, coordinator, () => true, {
+        pluginWorkerManager: wm.manager,
+        fallbackSend,
+      });
+      await worker!.ready;
+
+      expect(errors).toEqual([]);
+      expect(wm.callSpy).not.toHaveBeenCalled();
+      expect(fallbackSend).toHaveBeenCalledTimes(1);
+      expect(fallbackSend).toHaveBeenCalledWith(sampleNotice, expect.any(AbortSignal));
       await worker!.stop();
     } finally {
       await coordinator.stop();
