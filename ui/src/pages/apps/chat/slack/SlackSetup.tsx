@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import type { ComponentProps } from "react";
+import { useRef, type ComponentProps } from "react";
 import type { PluginChatSetupMethodProps } from "@paperclipai/plugin-sdk/ui";
 import { chatEndpointsApi, type ChatEndpoint } from "@/api/chatEndpoints";
 import type { AvatarAgent } from "@/components/AgentAvatar";
@@ -27,6 +27,16 @@ export function SlackSetup(
     enabled: isManaged,
   });
 
+  const sessionKey = `${props.endpoint.companyId}:${props.endpoint.id}:${isManaged ? "managed" : "other"}`;
+  const latchedFlowRef = useRef<{
+    sessionKey: string;
+    mode: "legacy" | "plugin";
+    slot?: (typeof slots)[number];
+  } | null>(null);
+  if (latchedFlowRef.current && latchedFlowRef.current.sessionKey !== sessionKey) {
+    latchedFlowRef.current = null;
+  }
+
   if (!isManaged) {
     return (
       <OwnSlackAppSetup
@@ -49,14 +59,24 @@ export function SlackSetup(
     id: props.endpoint.assignedAgentId,
     name: props.endpoint.assignedAgentName,
   };
-  if (isLoading && !errorMessage && !hasDiscoveryFailure) {
-    return <SlackConnectingCard agent={resolvedAgent} label="Loading Slack" />;
+  if (!latchedFlowRef.current) {
+    if (isLoading && !errorMessage && !hasDiscoveryFailure) {
+      return <SlackConnectingCard agent={resolvedAgent} label="Loading Slack" />;
+    }
+    if (errorMessage || hasDiscoveryFailure || slots.length !== 1) {
+      latchedFlowRef.current = { sessionKey, mode: "legacy" };
+    } else {
+      latchedFlowRef.current = { sessionKey, mode: "plugin", slot: slots[0]! };
+    }
   }
 
   const legacyFallback = <ManagedSlackSetup {...props} />;
-  if (errorMessage || hasDiscoveryFailure || slots.length !== 1) {
+  if (latchedFlowRef.current.mode === "legacy") {
     return legacyFallback;
   }
+  const activeSlot =
+    slots.find((candidate) => candidate.id === latchedFlowRef.current?.slot?.id) ??
+    latchedFlowRef.current.slot!;
 
   const slotProps: Omit<PluginChatSetupMethodProps, "context"> = {
     chatSetupMethod: {
@@ -99,7 +119,7 @@ export function SlackSetup(
 
   return (
     <PluginSlotMount
-      slot={slots[0]!}
+      slot={activeSlot}
       context={{ companyId: props.endpoint.companyId, companyPrefix: null }}
       componentProps={{ ...slotProps }}
       fallback={legacyFallback}

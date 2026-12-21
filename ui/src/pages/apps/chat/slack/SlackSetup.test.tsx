@@ -33,9 +33,21 @@ vi.mock("@/api/chatEndpoints", () => ({
   },
 }));
 
-vi.mock("./ManagedSlackSetup", () => ({
-  ManagedSlackSetup: () => <div data-testid="legacy-managed-slack-setup">Legacy Managed Slack</div>,
-}));
+const mockManagedSlackMount = vi.hoisted(() => vi.fn());
+const mockManagedSlackUnmount = vi.hoisted(() => vi.fn());
+
+vi.mock("./ManagedSlackSetup", async () => {
+  const React = await import("react");
+  return {
+    ManagedSlackSetup: () => {
+      React.useEffect(() => {
+        mockManagedSlackMount();
+        return () => mockManagedSlackUnmount();
+      }, []);
+      return <div data-testid="legacy-managed-slack-setup">Legacy Managed Slack</div>;
+    },
+  };
+});
 
 vi.mock("./OwnSlackAppSetup", () => ({
   OwnSlackAppSetup: () => <div data-testid="own-slack-app-setup">Own Slack App</div>,
@@ -229,5 +241,86 @@ describe("SlackSetup chatSetupMethod plugin slot", () => {
       companyId: "8b395da5-5593-58fb-8d9d-e2726a827b53",
       enabled: false,
     });
+  });
+
+  it("keeps the mounted ManagedSlackSetup flow latched when slot discovery later retries or settles", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const endpoint = makeEndpoint("managed");
+    const renderWith = async () => {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <SlackSetup
+              endpoint={endpoint}
+              stage="credentials"
+              disabled={false}
+              autoStart
+              reconnect={false}
+              saveDetails={vi.fn(async () => {})}
+              onSaved={vi.fn()}
+              onBusy={vi.fn()}
+              onManual={vi.fn(async () => {})}
+              onContinue={vi.fn()}
+              onSaveExit={vi.fn()}
+            />
+          </QueryClientProvider>,
+        );
+      });
+    };
+
+    // 1) Initial discovery fails -> mounts legacy ManagedSlackSetup and latches.
+    mockUsePluginSlots.mockReturnValue({
+      slots: [],
+      isLoading: false,
+      hasDiscoveryFailure: true,
+      errorMessage: "Discovery failed",
+      error: new Error("boom"),
+      retry: vi.fn(),
+    });
+    await renderWith();
+    expect(container.querySelector('[data-testid="legacy-managed-slack-setup"]')).toBeTruthy();
+    expect(mockManagedSlackMount).toHaveBeenCalledTimes(1);
+    expect(mockManagedSlackUnmount).not.toHaveBeenCalled();
+
+    // 2) Discovery retries (loading again) -> must NOT unmount ManagedSlackSetup or flash loading card.
+    mockUsePluginSlots.mockReturnValue({
+      slots: [],
+      isLoading: true,
+      hasDiscoveryFailure: false,
+      errorMessage: null,
+      error: null,
+      retry: vi.fn(),
+    });
+    await renderWith();
+    expect(container.querySelector('[data-testid="legacy-managed-slack-setup"]')).toBeTruthy();
+    expect(container.textContent).not.toContain("Loading Slack");
+    expect(mockManagedSlackMount).toHaveBeenCalledTimes(1);
+    expect(mockManagedSlackUnmount).not.toHaveBeenCalled();
+
+    // 3) Discovery later settles with a plugin slot -> still keeps current session's legacy flow mounted.
+    mockUsePluginSlots.mockReturnValue({
+      slots: [
+        {
+          id: "managed-slack-setup",
+          type: "chatSetupMethod",
+          displayName: "Managed Slack Setup",
+          exportName: "ManagedSlackSetup",
+          pluginId: "plugin-cloud-connectors",
+          pluginKey: "paperclip-cloud.plugin-cloud-connectors",
+          pluginDisplayName: "Paperclip Cloud Connectors",
+          pluginVersion: "0.1.0",
+        },
+      ],
+      isLoading: false,
+      hasDiscoveryFailure: false,
+      errorMessage: null,
+      error: null,
+      retry: vi.fn(),
+    });
+    await renderWith();
+    expect(container.querySelector('[data-testid="legacy-managed-slack-setup"]')).toBeTruthy();
+    expect(mockPluginSlotMount).not.toHaveBeenCalled();
+    expect(mockManagedSlackMount).toHaveBeenCalledTimes(1);
+    expect(mockManagedSlackUnmount).not.toHaveBeenCalled();
   });
 });
