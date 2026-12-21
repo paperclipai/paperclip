@@ -9,6 +9,7 @@ import {
   listRecordDocumentRevisionsQuerySchema,
   listRecordHistoryQuerySchema,
   modifyRecordRelationsSchema,
+  promoteCompanyRecordSchema,
   putRecordDatabasePermissionsSchema,
   putRecordDocumentBodySchema,
   queryCompanyRecordsSchema,
@@ -266,6 +267,14 @@ export function registerRecordOpenApiRoutes(
     },
     {
       method: "post",
+      path: "/api/companies/{companyId}/record-databases/{dbRef}/records/{recordRef}/promote",
+      summary: "Promote a quarantined low-trust record by database and record reference",
+      description: `${RECORD_DB_DISAMBIGUATION} Promotes a quarantined record (and its backing markdown document, if quarantined) so higher-trust agents can read its full content. Requires update permission, a non-low-trust actor, and the reviewed expectedGeneration (409 record_generation_conflict on mismatch). ${DB_REF_GUIDANCE}`,
+      statuses: [200],
+      body: promoteCompanyRecordSchema,
+    },
+    {
+      method: "post",
       path: "/api/companies/{companyId}/records/batch-hydrate",
       summary: "Batch-hydrate company records and their databases",
       description: `${RECORD_DB_DISAMBIGUATION} Hydrates up to 50 record UUIDs and up to 50 database UUIDs in one company-scoped request, enforcing database read ACLs identically to single-item reads. Returns readable records and active database details alongside redactedRecordIds, missingRecordIds, redactedDatabaseIds, and missingDatabaseIds.`,
@@ -286,6 +295,14 @@ export function registerRecordOpenApiRoutes(
       description: `${RECORD_DB_DISAMBIGUATION} Partially updates record title, properties (null clears optional columns), recordKey, markdown body, externalRef, or archive state, enforcing expectedGeneration optimistic concurrency (409 record_generation_conflict on mismatch).`,
       statuses: [200],
       body: updateCompanyRecordSchema,
+    },
+    {
+      method: "post",
+      path: "/api/companies/{companyId}/records/{recordId}/promote",
+      summary: "Promote a quarantined low-trust record by record UUID",
+      description: `${RECORD_DB_DISAMBIGUATION} Promotes a quarantined record (and its backing markdown document, if quarantined) so higher-trust agents can read its full content. Requires update permission, a non-low-trust actor, and the reviewed expectedGeneration (409 record_generation_conflict on mismatch).`,
+      statuses: [200],
+      body: promoteCompanyRecordSchema,
     },
     {
       method: "put",

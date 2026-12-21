@@ -24,6 +24,7 @@ import type {
   ListRecordDocumentRevisionsQueryInput,
   ListRecordHistoryQueryInput,
   ModifyRecordRelationsInput,
+  PromoteCompanyRecordInput,
   PutRecordDatabasePermissionsInput,
   PutRecordDocumentBodyInput,
   PutRecordDocumentBodyResponse,
@@ -36,7 +37,15 @@ import type {
   UpdateRecordViewInput,
   UpsertCompanyRecordInput,
 } from "@paperclipai/shared";
-import { notFound } from "../errors.js";
+import { forbidden, notFound, unprocessable } from "../errors.js";
+import {
+  buildPromotedSourceTrust,
+  isLowTrustQuarantined,
+} from "./source-trust.js";
+import {
+  isLowTrustRecordActor,
+  resolveRecordWriteSourceTrust,
+} from "./records/trust-policy.js";
 import {
   flushCoordinationUnblocksAfterRecordTx,
   onRecordPatchedInTx,
@@ -95,6 +104,11 @@ import {
   removeAttachmentFromRecord,
 } from "./records/records-attachments.js";
 import {
+  isHigherTrustAgentForQuarantineRedaction,
+  redactQuarantinedDocumentSummary,
+  shouldRedactQuarantinedRecordForActor,
+} from "./records/trust-policy.js";
+import {
   appendRecordChangeInTx,
   getRecordDocumentRevision,
   listRecordDocumentRevisions,
@@ -116,7 +130,7 @@ async function findRecordInDatabaseByRefOrThrow(
   companyId: string,
   database: RecordDatabaseRow,
   recordRef: string,
-  opts?: { includeArchived?: boolean },
+  opts?: { includeArchived?: boolean; actor?: RecordServiceActor },
 ): Promise<CompanyRecordRow> {
   const decoded = decodeRefParam(recordRef);
   if (!decoded) {
@@ -139,6 +153,11 @@ async function findRecordInDatabaseByRefOrThrow(
     if (byId) return byId;
   }
 
+  const hideQuarantinedKeys = isHigherTrustAgentForQuarantineRedaction(opts?.actor);
+  const nonQuarantinedKeyCondition = hideQuarantinedKeys
+    ? [sql`coalesce(${records.sourceTrust}->>'disposition', '') <> 'quarantined'`]
+    : [];
+
   const [activeByKey] = await tx
     .select()
     .from(records)
@@ -148,6 +167,7 @@ async function findRecordInDatabaseByRefOrThrow(
         eq(records.databaseId, database.id),
         eq(records.recordKey, decoded),
         isNull(records.archivedAt),
+        ...nonQuarantinedKeyCondition,
       ),
     )
     .limit(1);
@@ -163,6 +183,7 @@ async function findRecordInDatabaseByRefOrThrow(
           eq(records.companyId, companyId),
           eq(records.databaseId, database.id),
           eq(records.recordKey, decoded),
+          ...nonQuarantinedKeyCondition,
         ),
       )
       .orderBy(desc(records.updatedAt))
@@ -171,6 +192,102 @@ async function findRecordInDatabaseByRefOrThrow(
   }
 
   throw notFound(`Record "${recordRef}" not found in database "${database.path}"`);
+}
+
+async function promoteRecordRowInTx(params: {
+  tx: DbOrTx;
+  companyId: string;
+  databaseRow: RecordDatabaseRow;
+  recordRow: CompanyRecordRow;
+  permissionRows: readonly RecordDatabasePermissionRow[];
+  expectedGeneration: number;
+  actor?: RecordServiceActor;
+}): Promise<CompanyRecordDetail> {
+  const { tx, companyId, databaseRow, recordRow, permissionRows, expectedGeneration, actor } = params;
+  if (recordRow.generation !== expectedGeneration) {
+    const current = await hydrateCompanyRecordDetailInTx({
+      tx,
+      companyId,
+      database: databaseRow,
+      recordRow,
+      actor,
+      permissionRows,
+    });
+    throw new RecordGenerationConflictError(current);
+  }
+  if (!isLowTrustQuarantined(recordRow.sourceTrust)) {
+    throw unprocessable("Record is not quarantined low-trust output", {
+      code: "record_not_quarantined",
+    });
+  }
+  const promotedAt = new Date();
+  const promotedTrust = buildPromotedSourceTrust({
+    sourceIssueId: recordRow.sourceTrust?.sourceIssueId ?? null,
+    sourceArtifactKind: "record",
+    sourceArtifactId: recordRow.id,
+    promotedByActorType: actor?.actorType ?? "user",
+    promotedByActorId: actor?.actorId ?? "board",
+    promotedAt,
+  });
+  const [updatedRow] = await tx
+    .update(records)
+    .set({
+      sourceTrust: promotedTrust,
+      generation: recordRow.generation + 1,
+      updatedByUserId: actor?.userId ?? null,
+      updatedByAgentId: actor?.agentId ?? null,
+      updatedAt: promotedAt,
+    })
+    .where(
+      and(
+        eq(records.companyId, companyId),
+        eq(records.id, recordRow.id),
+        eq(records.generation, expectedGeneration),
+      ),
+    )
+    .returning();
+  if (!updatedRow) {
+    const [latestRow] = await tx
+      .select()
+      .from(records)
+      .where(and(eq(records.companyId, companyId), eq(records.id, recordRow.id)))
+      .limit(1);
+    const current = await hydrateCompanyRecordDetailInTx({
+      tx,
+      companyId,
+      database: databaseRow,
+      recordRow: latestRow ?? recordRow,
+      actor,
+      permissionRows,
+    });
+    throw new RecordGenerationConflictError(current);
+  }
+  if (recordRow.documentId) {
+    const [docRow] = await tx
+      .select({ id: documents.id, sourceTrust: documents.sourceTrust })
+      .from(documents)
+      .where(and(eq(documents.companyId, companyId), eq(documents.id, recordRow.documentId)))
+      .limit(1);
+    if (docRow && isLowTrustQuarantined(docRow.sourceTrust)) {
+      await tx
+        .update(documents)
+        .set({
+          sourceTrust: promotedTrust,
+          updatedByUserId: actor?.userId ?? null,
+          updatedByAgentId: actor?.agentId ?? null,
+          updatedAt: promotedAt,
+        })
+        .where(eq(documents.id, docRow.id));
+    }
+  }
+  return hydrateCompanyRecordDetailInTx({
+    tx,
+    companyId,
+    database: databaseRow,
+    recordRow: updatedRow,
+    actor,
+    permissionRows,
+  });
 }
 
 export function recordsService(db: Db) {
@@ -328,7 +445,10 @@ export function recordsService(db: Db) {
       // first so a denied caller never learns whether the record exists.
       const [permissionResult, recordResult] = await Promise.allSettled([
         loadDatabasePermissionRows(db, companyId, databaseRow.id),
-        findRecordInDatabaseByRefOrThrow(db, companyId, databaseRow, recordRef, opts),
+        findRecordInDatabaseByRefOrThrow(db, companyId, databaseRow, recordRef, {
+          ...opts,
+          actor,
+        }),
       ]);
       if (permissionResult.status === "rejected") throw permissionResult.reason;
       const permissionRows = permissionResult.value;
@@ -441,11 +561,13 @@ export function recordsService(db: Db) {
         });
 
         const now = new Date();
+        const writeSourceTrust = resolveRecordWriteSourceTrust(actor);
         const [updatedRow] = await tx
           .update(records)
           .set({
             documentId,
             generation: recordRow.generation + 1,
+            ...(writeSourceTrust ? { sourceTrust: writeSourceTrust } : {}),
             updatedByUserId: actor?.userId ?? null,
             updatedByAgentId: actor?.agentId ?? null,
             updatedAt: now,
@@ -519,7 +641,9 @@ export function recordsService(db: Db) {
 
         return {
           record: recordDetail,
-          document,
+          document: shouldRedactQuarantinedRecordForActor(updatedRow.sourceTrust, actor)
+            ? redactQuarantinedDocumentSummary(document)!
+            : document,
         };
       });
       await flushCoordinationUnblocksAfterRecordTx({
@@ -528,6 +652,81 @@ export function recordsService(db: Db) {
         newlySatisfiedRecordRequirementIds: newlySatisfiedIds,
       });
       return res;
+    },
+
+    promoteRecord: async (
+      companyId: string,
+      dbRef: string,
+      recordRef: string,
+      input: PromoteCompanyRecordInput,
+      actor?: RecordServiceActor,
+    ): Promise<CompanyRecordDetail> => {
+      if (isLowTrustRecordActor(actor) || actor?.unverifiedRun) {
+        throw forbidden("Low-trust or unverified actors cannot promote quarantined records", {
+          code: "record_promotion_denied",
+        });
+      }
+      return db.transaction(async (rawTx) => {
+        const tx = rawTx as unknown as DbOrTx;
+        const databaseRow = await resolveDatabaseOrThrow(tx, companyId, dbRef);
+        const permissionRows = await loadDatabasePermissionRows(tx, companyId, databaseRow.id);
+        await assertDatabasePermission(tx, databaseRow, actor, "update", permissionRows);
+        const matchedRow = await findRecordInDatabaseByRefOrThrow(
+          tx,
+          companyId,
+          databaseRow,
+          recordRef,
+          { includeArchived: true, actor },
+        );
+        const { recordRow } = await findRecordWithDatabaseByIdOrThrow(
+          tx,
+          companyId,
+          matchedRow.id,
+          { includeArchived: true, forUpdate: true },
+        );
+        return promoteRecordRowInTx({
+          tx,
+          companyId,
+          databaseRow,
+          recordRow,
+          permissionRows,
+          expectedGeneration: input.expectedGeneration,
+          actor,
+        });
+      });
+    },
+
+    promoteRecordById: async (
+      companyId: string,
+      recordId: string,
+      input: PromoteCompanyRecordInput,
+      actor?: RecordServiceActor,
+    ): Promise<CompanyRecordDetail> => {
+      if (isLowTrustRecordActor(actor) || actor?.unverifiedRun) {
+        throw forbidden("Low-trust or unverified actors cannot promote quarantined records", {
+          code: "record_promotion_denied",
+        });
+      }
+      return db.transaction(async (rawTx) => {
+        const tx = rawTx as unknown as DbOrTx;
+        const { recordRow, databaseRow } = await findRecordWithDatabaseByIdOrThrow(
+          tx,
+          companyId,
+          recordId,
+          { includeArchived: true, forUpdate: true },
+        );
+        const permissionRows = await loadDatabasePermissionRows(tx, companyId, databaseRow.id);
+        await assertDatabasePermission(tx, databaseRow, actor, "update", permissionRows);
+        return promoteRecordRowInTx({
+          tx,
+          companyId,
+          databaseRow,
+          recordRow,
+          permissionRows,
+          expectedGeneration: input.expectedGeneration,
+          actor,
+        });
+      });
     },
 
     listRecordDocumentRevisions: (

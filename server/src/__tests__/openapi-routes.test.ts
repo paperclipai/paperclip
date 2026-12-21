@@ -107,6 +107,7 @@ const apiPrefixes: Record<string, string> = {
   "status-cards.ts": "/api",
   "records.ts": "/api",
   "records-history.ts": "/api",
+  "records-trust.ts": "/api",
   "coordination.ts": "/api",
   "tailscale-connections.ts": "/api",
   "responsibilities.ts": "/api",
