@@ -59,12 +59,12 @@ export function dotInvitationService(db: Db, provider: "openai_dot" | "grok_bot"
           if (completed) return describe(existing, database);
         }
         const svc = agentService(database);
-        const defaultDriver = !existing && provider === "openai_dot"
+        const defaultDriver = !existing
           ? await resolveAgentRunnerTaskDriverForCompany(database, companyId)
           : undefined;
         // A task-backed computer can serve the rest of the workspace while the
-        // invitation pins Dot to the existing managed Runner sandbox.
-        const sandbox = defaultDriver?.supportedAdapters && !defaultDriver.supportedAdapters.includes("openai_dot")
+        // invitation pins the external agent to the existing managed Runner sandbox.
+        const sandbox = defaultDriver?.supportedAdapters && !defaultDriver.supportedAdapters.includes(provider)
           ? await environmentService(database).findManagedSandboxEnvironment(companyId)
           : null;
         let created = existing ?? await createAgentLifecycle(database).requestHire(companyId, {
