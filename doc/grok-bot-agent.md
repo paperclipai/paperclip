@@ -106,6 +106,9 @@ assignment reads include these instructions, including for existing connections.
 
 ## Recovery and stop
 
+If work stalls, check the Grok Bot desktop app for pending approvals, especially
+during file uploads. Paperclip shows activity that the Bot has reported so far.
+
 Inspect a rejected delivery before using **Retry rejected delivery**. An uncertain
 outcome needs inspection and explicit recovery; it is never sent again automatically.
 Saved work remains on the task if execution fails. Reverify after clearing an
