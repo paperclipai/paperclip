@@ -462,6 +462,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   const unboundFormDraft = useRef<IssueDraft | null>(null);
   const visualViewportLayout = useVisualViewportLayout(newIssueOpen);
   const dialogBodyRef = useRef<HTMLDivElement>(null);
+  const tabPending = useRef(false);
   const { companies, selectedCompanyId: effectiveCompanyId } = useCompany();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -1510,7 +1511,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
         showCloseButton={false}
         aria-describedby={undefined}
         style={dialogViewportStyle}
-        className="flex max-h-(--new-issue-dialog-height) flex-col gap-0 overflow-hidden rounded-(--radius-task-composer) border-0 bg-transparent p-0 shadow-none sm:max-w-2xl"
+        className="flex max-h-(--new-issue-dialog-height) flex-col gap-0 border-0 bg-transparent p-0 shadow-none sm:max-w-2xl"
         onKeyDown={handleKeyDown}
         onOpenAutoFocus={(event) => {
           event.preventDefault();
@@ -1536,7 +1537,23 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
         <DialogTitle className="sr-only">{isSubIssueMode ? "New sub-task" : "New task"}</DialogTitle>
         <div
           ref={dialogBodyRef}
+          data-new-issue-body=""
           className="min-h-0 overflow-y-auto overscroll-contain"
+          onKeyDownCapture={(event) => {
+            tabPending.current = event.key === "Tab" && !event.altKey && !event.ctrlKey && !event.metaKey;
+          }}
+          onKeyUpCapture={() => { tabPending.current = false; }}
+          onFocusCapture={(event) => {
+            if (tabPending.current && event.target.matches('[contenteditable="true"]')) {
+              event.currentTarget.setAttribute("data-editor-tab-focus", "");
+            }
+            tabPending.current = false;
+          }}
+          onBlurCapture={(event) => event.currentTarget.removeAttribute("data-editor-tab-focus")}
+          onPointerDownCapture={(event) => {
+            tabPending.current = false;
+            event.currentTarget.removeAttribute("data-editor-tab-focus");
+          }}
         >
           {filesStorageError ? <p className="mb-2 text-sm text-destructive" role="alert">{filesStorageError}</p> : null}
           <TaskChatPresentationProvider mode={streamlinedUiEnabled || coordinatorEnabled ? "streamlined" : "production"}>
