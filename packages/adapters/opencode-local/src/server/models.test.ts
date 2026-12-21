@@ -1,8 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as serverUtils from "@paperclipai/adapter-utils/server-utils";
 
-// The installed OpenCode on a developer machine must not decide which CLI
-// generation these tests exercise.
 const cliVersion = vi.hoisted(() => ({ detect: vi.fn<() => Promise<1 | 2>>() }));
 vi.mock("./cli-version.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./cli-version.js")>()),
@@ -217,8 +215,6 @@ describe("openCode models", () => {
       id: "paperclip/gpt-oss:120b-cloud",
       label: "paperclip/gpt-oss:120b-cloud",
     });
-    // 2.x has no `models --refresh`; every listing starts a private server so a
-    // per-run OPENCODE_CONFIG_CONTENT is honored instead of a shared service's.
     expect(spy).toHaveBeenCalledTimes(3);
     for (const call of spy.mock.calls) {
       expect(call[2]).toEqual(["models", "--standalone"]);
