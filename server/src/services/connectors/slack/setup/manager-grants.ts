@@ -268,23 +268,28 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
   }
   async function revoke(id: string, companyId: string, actor: SlackSetupActor) {
     await access(companyId, actor);
+    const client = await resolveBroker(companyId);
     let providerRevoked = true;
-    const grant = await db.transaction(async tx => {
+    const { grant, tokens } = await db.transaction(async tx => {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`slack-manager-refresh:${id}`}, 0))`);
       const current = await readGrant(tx, id, companyId, actor);
       await tx.update(chatSlackManagerGrants).set({ status: "revoked", revision: current.revision + 1, updatedAt: new Date() }).where(eq(chatSlackManagerGrants.id, id));
       await tx.delete(toolOauthStates).where(and(eq(toolOauthStates.companyId, companyId), eq(toolOauthStates.createdByActorId, actor.userId), like(toolOauthStates.state, `${SLACK_MANAGER_STATE_PREFIX}%`)));
-      const client = await resolveBroker(companyId);
+      const revokedTokens: string[] = [];
       for (const secretId of [current.accessSecretId, current.refreshSecretId]) if (secretId) {
-        try {
-          if (!client) throw providerFailure("slack_managed_unavailable");
-          await client.revoke({ subject: actor.userId, companyId, profile: "slack.manager", token: await secret(current, secretId, tx) });
-        } catch { providerRevoked = false; }
+        try { revokedTokens.push(await secret(current, secretId, tx)); }
+        catch { providerRevoked = false; }
         await secretService(tx).remove(secretId);
       }
       await tx.update(chatSlackManagerGrants).set({ accessSecretId: null, refreshSecretId: null }).where(eq(chatSlackManagerGrants.id, id));
-      return current;
+      return { grant: current, tokens: revokedTokens };
     });
+    for (const tokenValue of tokens) {
+      try {
+        if (!client) throw providerFailure("slack_managed_unavailable");
+        await client.revoke({ subject: actor.userId, companyId, profile: "slack.manager", token: tokenValue });
+      } catch { providerRevoked = false; }
+    }
     await logActivity(db, { companyId, actorType: "user", actorId: actor.userId, action: "chat_slack.manager_revoked", entityType: "slack_manager_grant", entityId: id, details: { workspaceId: grant.workspaceId, providerRevoked } });
   }
   async function request(id: string, companyId: string, actor: SlackSetupActor, method: string, fields: Record<string, string> | FormData) {

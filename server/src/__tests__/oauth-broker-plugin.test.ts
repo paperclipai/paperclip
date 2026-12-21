@@ -1,3 +1,6 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { pluginCompanySettings, pluginConfig, plugins, type Db } from "@paperclipai/db";
 import {
@@ -5,6 +8,8 @@ import {
   PLUGIN_RPC_ERROR_CODES,
   type HostToWorkerMethodName,
 } from "@paperclipai/plugin-sdk";
+import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "../services/bundled-plugins.js";
+import { distributionBundleDigest } from "../services/distribution-plugin-catalog.js";
 import {
   LEGACY_OAUTH_BROKER_ID,
   pluginOAuthBrokerId,
@@ -492,70 +497,53 @@ describe("oauth-broker-plugin resolution and adapter", () => {
     expect(calls).toEqual([]);
   });
 
-  it("honors PAPERCLIP_MANAGED_CONFIG autoInstall and enabledCompanies and falls back when plugin reports configured=false", async () => {
+  it("honors PAPERCLIP_MANAGED_CONFIG enabledCompanies via verified distribution catalog and falls back when unconfigured", async () => {
     const db = createFakeDb({
       plugins: [{
-        id: PLUGIN_ID,
-        pluginKey: PLUGIN_KEY,
-        status: "ready",
-        installOrder: 1,
-        installedAt: new Date("2026-01-01T00:00:00.000Z"),
-        manifestJson: { capabilities: ["oauth.broker.provide"] },
+        id: PLUGIN_ID, pluginKey: PLUGIN_KEY, status: "ready", installOrder: 1,
+        installedAt: new Date("2026-01-01T00:00:00.000Z"), manifestJson: { capabilities: ["oauth.broker.provide"] },
       }],
       companySettings: [],
       configs: [],
     });
-    const managedEnv = {
-      PAPERCLIP_MANAGED_CONFIG: JSON.stringify({
-        v: 1,
-        mode: "cloud",
-        catalogVersion: "2026.720.0",
-        features: {},
-        plugins: {
-          autoInstall: [PLUGIN_KEY],
-          enabledCompanies: { [PLUGIN_KEY]: [COMPANY_A] },
-        },
-      }),
-    };
-    const { manager } = createFakeWorkerManager(PLUGIN_ID, defaultBrokerHandler);
-    const legacy = createLegacySpyConnector();
+    const root = await mkdtemp(path.join(tmpdir(), "oauth-broker-catalog-"));
+    try {
+      const dir = path.join(root, "distribution", "cloud-connectors");
+      await mkdir(path.join(dir, "dist"), { recursive: true });
+      await writeFile(path.join(dir, "package.json"), JSON.stringify({ version: "1.0.0", paperclipPlugin: { manifest: "./dist/manifest.js", worker: "./dist/worker.js" } }));
+      await writeFile(path.join(dir, "dist/manifest.js"), "export default {};");
+      await writeFile(path.join(dir, "dist/worker.js"), "export {};");
+      await writeFile(path.join(root, "distribution/catalog.json"), JSON.stringify({
+        schemaVersion: 1,
+        plugins: [{ key: "cloud-connectors", pluginKey: PLUGIN_KEY, version: "1.0.0", directory: "cloud-connectors", digest: distributionBundleDigest(dir) }],
+      }));
+      const managedEnv = {
+        [BUNDLED_CATALOG_ROOT_ENV_VAR]: root,
+        PAPERCLIP_MANAGED_CONFIG: JSON.stringify({
+          v: 1, mode: "cloud", catalogVersion: "2026.720.0", features: {},
+          plugins: { autoInstall: ["cloud-connectors"], enabledCompanies: { "cloud-connectors": [COMPANY_A] } },
+        }),
+      };
+      const { manager } = createFakeWorkerManager(PLUGIN_ID, defaultBrokerHandler);
+      const legacy = createLegacySpyConnector();
 
-    // Allowed company uses plugin
-    const capsA = await resolveOAuthBrokerCapabilities(db, {
-      companyId: COMPANY_A,
-      pluginWorkerManager: manager,
-      env: managedEnv,
-    });
-    expect(capsA).toEqual(["gmail.draft", "slack.manager"]);
-    const relayA = await resolveOAuthBrokerMcpRelayConfig(db, {
-      companyId: COMPANY_A,
-      pluginWorkerManager: manager,
-      env: managedEnv,
-    });
-    expect(relayA?.callbackUrl).toBe(`${BROKER_BASE_URL}/v1/connector/oauth/mcp/callback`);
+      // Allowed company uses plugin
+      const capsA = await resolveOAuthBrokerCapabilities(db, { companyId: COMPANY_A, pluginWorkerManager: manager, env: managedEnv });
+      expect(capsA).toEqual(["gmail.draft", "slack.manager"]);
+      const relayA = await resolveOAuthBrokerMcpRelayConfig(db, { companyId: COMPANY_A, pluginWorkerManager: manager, env: managedEnv });
+      expect(relayA?.callbackUrl).toBe(`${BROKER_BASE_URL}/v1/connector/oauth/mcp/callback`);
 
-    // Disallowed company fails closed to legacy
-    const connB = await resolveOAuthBrokerConnector(db, {
-      companyId: COMPANY_B,
-      pluginWorkerManager: manager,
-      legacyConnector: legacy.connector,
-      env: managedEnv,
-    });
-    expect(connB).toBe(legacy.connector);
+      // Disallowed company fails closed to legacy
+      const connB = await resolveOAuthBrokerConnector(db, { companyId: COMPANY_B, pluginWorkerManager: manager, legacyConnector: legacy.connector, env: managedEnv });
+      expect(connB).toBe(legacy.connector);
 
-    // Plugin returning configured=false falls back to legacy for rolling upgrades
-    const unconfiguredWorker = createFakeWorkerManager(PLUGIN_ID, async () => ({
-      configured: false,
-      status: "unconfigured",
-      capabilities: [],
-    }));
-    const rollingFallback = await resolveOAuthBrokerConnector(db, {
-      companyId: COMPANY_A,
-      pluginWorkerManager: unconfiguredWorker.manager,
-      legacyConnector: legacy.connector,
-      env: managedEnv,
-    });
-    expect(rollingFallback).toBe(legacy.connector);
+      // Plugin returning configured=false falls back to legacy for rolling upgrades
+      const unconfiguredWorker = createFakeWorkerManager(PLUGIN_ID, async () => ({ configured: false, status: "unconfigured", capabilities: [] }));
+      const rollingFallback = await resolveOAuthBrokerConnector(db, { companyId: COMPANY_A, pluginWorkerManager: unconfiguredWorker.manager, legacyConnector: legacy.connector, env: managedEnv });
+      expect(rollingFallback).toBe(legacy.connector);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("rejects malicious URLs, unsafe handoff paths, mismatched bindings, and prototype pollution from worker", async () => {

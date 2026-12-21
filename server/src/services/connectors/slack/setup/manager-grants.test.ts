@@ -1,6 +1,11 @@
 import { generateKeyPairSync } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { chatSlackManagerGrants, instanceSettings, pluginCompanySettings, pluginConfig, plugins, type Db } from "@paperclipai/db";
+import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "../../../bundled-plugins.js";
+import { distributionBundleDigest } from "../../../distribution-plugin-catalog.js";
 import { registerDbPluginWorkerManager } from "../../../plugin-worker-registry.js";
 import type { PluginWorkerManager } from "../../../plugin-worker-manager.js";
 import { createSlackManagerGrants } from "./manager-grants.js";
@@ -9,6 +14,7 @@ import type { SlackRegistrationStore } from "./registration.js";
 const ENV_KEYS = [
   "PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN",
   "PAPERCLIP_MANAGED_CONFIG",
+  BUNDLED_CATALOG_ROOT_ENV_VAR,
   "PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED",
   "PAPERCLIP_CLOUD_CONNECTOR_BASE_URL",
   "PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT",
@@ -149,103 +155,325 @@ describe("createSlackManagerGrants defaultMethod on Cloud vs self-hosted", () =>
     expect(await createSlackManagerGrants(minimalStore()).defaultMethod()).toBe("automatic");
   });
 
+  async function createDistributionCatalog(catalogKey: string, pluginKey: string): Promise<string> {
+    const root = await mkdtemp(path.join(tmpdir(), "slack-manager-grants-catalog-"));
+    const dir = path.join(root, "distribution", catalogKey);
+    await mkdir(path.join(dir, "dist"), { recursive: true });
+    await writeFile(
+      path.join(dir, "package.json"),
+      JSON.stringify({ version: "1.0.0", paperclipPlugin: { manifest: "./dist/manifest.js", worker: "./dist/worker.js" } }),
+    );
+    await writeFile(path.join(dir, "dist/manifest.js"), "export default {};");
+    await writeFile(path.join(dir, "dist/worker.js"), "export {};");
+    await writeFile(
+      path.join(root, "distribution/catalog.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        plugins: [{
+          key: catalogKey,
+          pluginKey,
+          version: "1.0.0",
+          directory: catalogKey,
+          digest: distributionBundleDigest(dir),
+        }],
+      }),
+    );
+    return root;
+  }
+
   it("accepts managed setup in both choices() and defaultMethod() on plugin-only Cloud stacks without legacy env vars", async () => {
     const companyA = "11111111-1111-4111-8111-111111111111";
     const companyB = "22222222-2222-4222-8222-222222222222";
     const pluginId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     const pluginKey = "paperclip-cloud.plugin-cloud-connectors";
+    const root = await createDistributionCatalog("cloud-connectors", pluginKey);
 
-    setEnv({
-      PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-fixture",
-      PAPERCLIP_MANAGED_CONFIG: JSON.stringify({
-        v: 1,
-        mode: "cloud",
-        catalogVersion: "2026.720.0",
-        features: {},
-        plugins: {
-          autoInstall: [pluginKey],
-          enabledCompanies: { [pluginKey]: [companyA] },
+    try {
+      setEnv({
+        PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-fixture",
+        [BUNDLED_CATALOG_ROOT_ENV_VAR]: root,
+        PAPERCLIP_MANAGED_CONFIG: JSON.stringify({
+          v: 1,
+          mode: "cloud",
+          catalogVersion: "2026.720.0",
+          features: {},
+          plugins: {
+            autoInstall: ["cloud-connectors"],
+            enabledCompanies: { "cloud-connectors": [companyA] },
+          },
+        }),
+        PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED: undefined,
+        PAPERCLIP_CLOUD_CONNECTOR_BASE_URL: undefined,
+        PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT: undefined,
+        PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID: undefined,
+        PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: undefined,
+        PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY: undefined,
+        PAPERCLIP_ID_CONNECTOR_INSTANCE_ID: undefined,
+      });
+
+      const fakeDb = {
+        select: () => ({
+          from(table: unknown) {
+            let rows: unknown[] = [];
+            if (table === plugins) {
+              rows = [{
+                id: pluginId,
+                pluginKey,
+                status: "ready",
+                installOrder: 1,
+                installedAt: new Date("2026-01-01T00:00:00.000Z"),
+                manifestJson: { capabilities: ["oauth.broker.provide"] },
+              }];
+            } else if (table === pluginCompanySettings || table === pluginConfig || table === chatSlackManagerGrants) {
+              rows = [];
+            } else if (table === instanceSettings) {
+              rows = [{
+                id: "settings-1",
+                singletonKey: "default",
+                general: {},
+                experimental: { enableChatConnectors: true },
+              }];
+            }
+            const chain = {
+              where: () => chain,
+              orderBy: () => chain,
+              limit: (n: number) => {
+                rows = rows.slice(0, n);
+                return chain;
+              },
+              then<TResult1 = unknown, TResult2 = never>(
+                onfulfilled?: ((value: unknown) => TResult1 | PromiseLike<TResult1>) | null,
+                onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+              ) {
+                return Promise.resolve(rows).then(onfulfilled, onrejected);
+              },
+            };
+            return chain;
+          },
+        }),
+      } as unknown as Db;
+
+      const fakeWorkerManager = {
+        isRunning: (id: string) => id === pluginId,
+        getWorker: (id: string) => (id === pluginId ? { supportedMethods: ["getOAuthBrokerStatus"] } : undefined),
+        call: async () => ({
+          configured: true,
+          status: "active",
+          confirmed: true,
+          capabilities: ["slack.manager"],
+          slackManagerAppId: "APLUGIN99",
+        }),
+      } as unknown as PluginWorkerManager;
+
+      registerDbPluginWorkerManager(fakeDb, fakeWorkerManager);
+      const store = { ...minimalStore(), db: fakeDb } as SlackRegistrationStore;
+      const grants = createSlackManagerGrants(store);
+
+      expect(await grants.defaultMethod(companyA)).toBe("managed");
+      expect(await grants.choices(companyA, {
+        userId: "user-1",
+        sessionId: "sess-1",
+        requester: null,
+        bypassPermissionCheck: true,
+      })).toEqual({
+        managedAvailable: true,
+        defaultMethod: "managed",
+        workspaces: [],
+      });
+      // Company without plugin access stays automatic
+      expect(await grants.defaultMethod(companyB)).toBe("automatic");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves the OAuth broker before opening the revoke transaction so a single-connection pool cannot deadlock", async () => {
+    const companyA = "11111111-1111-4111-8111-111111111111";
+    const grantId = "33333333-3333-4333-8333-333333333333";
+    const pluginId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const pluginKey = "paperclip-cloud.plugin-cloud-connectors";
+    const root = await createDistributionCatalog("cloud-connectors", pluginKey);
+
+    try {
+      setEnv({
+        PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-fixture",
+        [BUNDLED_CATALOG_ROOT_ENV_VAR]: root,
+        PAPERCLIP_MANAGED_CONFIG: JSON.stringify({
+          v: 1,
+          mode: "cloud",
+          catalogVersion: "2026.720.0",
+          features: {},
+          plugins: {
+            autoInstall: ["cloud-connectors"],
+            enabledCompanies: { "cloud-connectors": [companyA] },
+          },
+        }),
+        PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED: undefined,
+        PAPERCLIP_CLOUD_CONNECTOR_BASE_URL: undefined,
+        PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT: undefined,
+        PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID: undefined,
+        PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: undefined,
+        PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY: undefined,
+        PAPERCLIP_ID_CONNECTOR_INSTANCE_ID: undefined,
+      });
+
+      const events: string[] = [];
+      let inTransaction = false;
+
+      const makeSelect = (isTx: boolean) => () => {
+        if (!isTx && inTransaction) {
+          throw new Error("DATABASE_POOL_MAX=1 deadlock: outer db.select called while db.transaction is open");
+        }
+        return {
+          from(table: unknown) {
+            let rows: unknown[] = [];
+            if (table === plugins) {
+              rows = [{
+                id: pluginId,
+                pluginKey,
+                status: "ready",
+                installOrder: 1,
+                installedAt: new Date("2026-01-01T00:00:00.000Z"),
+                manifestJson: { capabilities: ["oauth.broker.provide"] },
+              }];
+            } else if (table === pluginCompanySettings || table === pluginConfig) {
+              rows = [];
+            } else if (table === instanceSettings) {
+              rows = [{
+                id: "settings-1",
+                singletonKey: "default",
+                general: {},
+                experimental: { enableChatConnectors: true },
+              }];
+            } else if (table === chatSlackManagerGrants) {
+              rows = [{
+                id: grantId,
+                companyId: companyA,
+                userId: "user-1",
+                slackUserId: "U12345",
+                workspaceId: "T12345",
+                workspaceName: "Acme",
+                managerAppId: "APLUGIN99",
+                accessSecretId: null,
+                refreshSecretId: null,
+                status: "active",
+                revision: 1,
+                expiresAt: null,
+                rateLimits: {},
+                createdAt: new Date("2026-01-01T00:00:00.000Z"),
+                updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+              }];
+            }
+            const chain = {
+              where: () => chain,
+              orderBy: () => chain,
+              limit: (n: number) => {
+                rows = rows.slice(0, n);
+                return chain;
+              },
+              then<TResult1 = unknown, TResult2 = never>(
+                onfulfilled?: ((value: unknown) => TResult1 | PromiseLike<TResult1>) | null,
+                onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+              ) {
+                return Promise.resolve(rows).then(onfulfilled, onrejected);
+              },
+            };
+            return chain;
+          },
+        };
+      };
+
+      const makeTx = () => ({
+        select: makeSelect(true),
+        execute: async () => [],
+        update: () => ({
+          set: () => ({
+            where: async () => [],
+          }),
+        }),
+        delete: () => ({
+          where: async () => [],
+        }),
+        insert: () => ({
+          values: () => ({
+            returning: async () => [],
+          }),
+        }),
+      });
+
+      const fakeDb = {
+        select: makeSelect(false),
+        execute: async () => {
+          if (inTransaction) throw new Error("DATABASE_POOL_MAX=1 deadlock: outer db.execute called while db.transaction is open");
+          return [];
         },
-      }),
-      PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED: undefined,
-      PAPERCLIP_CLOUD_CONNECTOR_BASE_URL: undefined,
-      PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT: undefined,
-      PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID: undefined,
-      PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: undefined,
-      PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY: undefined,
-      PAPERCLIP_ID_CONNECTOR_INSTANCE_ID: undefined,
-    });
-
-    const fakeDb = {
-      select: () => ({
-        from(table: unknown) {
-          let rows: unknown[] = [];
-          if (table === plugins) {
-            rows = [{
-              id: pluginId,
-              pluginKey,
-              status: "ready",
-              installOrder: 1,
-              installedAt: new Date("2026-01-01T00:00:00.000Z"),
-              manifestJson: { capabilities: ["oauth.broker.provide"] },
-            }];
-          } else if (table === pluginCompanySettings || table === pluginConfig || table === chatSlackManagerGrants) {
-            rows = [];
-          } else if (table === instanceSettings) {
-            rows = [{
-              id: "settings-1",
-              singletonKey: "default",
-              general: {},
-              experimental: { enableChatConnectors: true },
-            }];
-          }
-          const chain = {
-            where: () => chain,
-            orderBy: () => chain,
-            limit: (n: number) => {
-              rows = rows.slice(0, n);
-              return chain;
-            },
-            then<TResult1 = unknown, TResult2 = never>(
-              onfulfilled?: ((value: unknown) => TResult1 | PromiseLike<TResult1>) | null,
-              onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
-            ) {
-              return Promise.resolve(rows).then(onfulfilled, onrejected);
+        update: () => {
+          if (inTransaction) throw new Error("DATABASE_POOL_MAX=1 deadlock: outer db.update called while db.transaction is open");
+          return { set: () => ({ where: async () => [] }) };
+        },
+        delete: () => {
+          if (inTransaction) throw new Error("DATABASE_POOL_MAX=1 deadlock: outer db.delete called while db.transaction is open");
+          return { where: async () => [] };
+        },
+        insert: () => {
+          if (inTransaction) throw new Error("DATABASE_POOL_MAX=1 deadlock: outer db.insert called while db.transaction is open");
+          return {
+            values: () => {
+              events.push("logActivity");
+              const promise = Promise.resolve([{ id: "act-1" }]);
+              return Object.assign(promise, { returning: async () => [{ id: "act-1" }] });
             },
           };
-          return chain;
         },
-      }),
-    } as unknown as Db;
+        transaction: async <T>(fn: (tx: unknown) => Promise<T>): Promise<T> => {
+          inTransaction = true;
+          events.push("tx:start");
+          try {
+            return await fn(makeTx());
+          } finally {
+            inTransaction = false;
+            events.push("tx:end");
+          }
+        },
+      } as unknown as Db;
 
-    const fakeWorkerManager = {
-      isRunning: (id: string) => id === pluginId,
-      getWorker: (id: string) => (id === pluginId ? { supportedMethods: ["getOAuthBrokerStatus"] } : undefined),
-      call: async () => ({
-        configured: true,
-        status: "active",
-        confirmed: true,
-        capabilities: ["slack.manager"],
-        slackManagerAppId: "APLUGIN99",
-      }),
-    } as unknown as PluginWorkerManager;
+      const fakeWorkerManager = {
+        isRunning: (id: string) => id === pluginId,
+        getWorker: (id: string) => (
+          id === pluginId ? { supportedMethods: ["getOAuthBrokerStatus", "revokeBrokerToken"] } : undefined
+        ),
+        call: async (_id: string, method: string) => {
+          if (inTransaction) {
+            throw new Error(`Worker RPC "${method}" must not run while db.transaction is open`);
+          }
+          events.push(`rpc:${method}`);
+          if (method === "getOAuthBrokerStatus") {
+            return {
+              configured: true,
+              status: "active",
+              confirmed: true,
+              capabilities: ["slack.manager"],
+              slackManagerAppId: "APLUGIN99",
+            };
+          }
+          return { outcome: "revoked" };
+        },
+      } as unknown as PluginWorkerManager;
 
-    registerDbPluginWorkerManager(fakeDb, fakeWorkerManager);
-    const store = { ...minimalStore(), db: fakeDb } as SlackRegistrationStore;
-    const grants = createSlackManagerGrants(store);
+      registerDbPluginWorkerManager(fakeDb, fakeWorkerManager);
+      const store = { ...minimalStore(), db: fakeDb } as SlackRegistrationStore;
+      const grants = createSlackManagerGrants(store);
 
-    expect(await grants.defaultMethod(companyA)).toBe("managed");
-    expect(await grants.choices(companyA, {
-      userId: "user-1",
-      sessionId: "sess-1",
-      requester: null,
-      bypassPermissionCheck: true,
-    })).toEqual({
-      managedAvailable: true,
-      defaultMethod: "managed",
-      workspaces: [],
-    });
-    // Company without plugin access stays automatic
-    expect(await grants.defaultMethod(companyB)).toBe("automatic");
+      await grants.revoke(grantId, companyA, {
+        userId: "user-1",
+        sessionId: "sess-1",
+        requester: null,
+        bypassPermissionCheck: true,
+      });
+
+      expect(events).toEqual(["rpc:getOAuthBrokerStatus", "tx:start", "tx:end", "logActivity"]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

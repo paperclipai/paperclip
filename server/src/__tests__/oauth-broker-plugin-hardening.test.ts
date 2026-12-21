@@ -1,3 +1,7 @@
+import fs from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   pluginCompanySettings,
@@ -8,10 +12,14 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { HostToWorkerMethodName } from "@paperclipai/plugin-sdk";
+import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "../services/bundled-plugins.js";
+import { distributionBundleDigest } from "../services/distribution-plugin-catalog.js";
 import {
   LEGACY_OAUTH_BROKER_ID,
   pluginOAuthBrokerId,
+  resolveOAuthBrokerCapabilities,
   resolveOAuthBrokerConnector,
+  resolveOAuthBrokerMcpRelayConfig,
 } from "../services/oauth-broker-plugin.js";
 import {
   normalizeCredentialsPayload,
@@ -687,6 +695,249 @@ describe("oauth-broker-plugin hardening", () => {
           ),
         `must reject ${badUrl}`,
       ).toThrow(expect.objectContaining({ code: "CONNECTOR_BAD_RESPONSE" }));
+    }
+  });
+
+  async function createDistributionCatalog(catalogKey: string, pluginKey: string): Promise<string> {
+    const root = await mkdtemp(path.join(tmpdir(), "oauth-broker-hardening-"));
+    const dir = path.join(root, "distribution", catalogKey);
+    await mkdir(path.join(dir, "dist"), { recursive: true });
+    await writeFile(
+      path.join(dir, "package.json"),
+      JSON.stringify({ version: "1.0.0", paperclipPlugin: { manifest: "./dist/manifest.js", worker: "./dist/worker.js" } }),
+    );
+    await writeFile(path.join(dir, "dist/manifest.js"), "export default {};");
+    await writeFile(path.join(dir, "dist/worker.js"), "export {};");
+    await writeFile(
+      path.join(root, "distribution/catalog.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        plugins: [{
+          key: catalogKey,
+          pluginKey,
+          version: "1.0.0",
+          directory: catalogKey,
+          digest: distributionBundleDigest(dir),
+        }],
+      }),
+    );
+    return root;
+  }
+
+  it("never grants company access from plugins.autoInstall alone without enabledCompanies or pluginConfig", async () => {
+    const root = await createDistributionCatalog("cloud-connectors", PLUGIN_KEY);
+    try {
+      const { manager, calls } = createFakeWorkerManager(PLUGIN_ID, async (method) => {
+        if (method === "getOAuthBrokerStatus") {
+          return {
+            configured: true,
+            status: "active",
+            confirmed: true,
+            brokerBaseUrl: BROKER_BASE_URL,
+            capabilities: ["gmail.draft"],
+            mcpOAuthRelay: { version: 1, callbackUrl: RELAY_CALLBACK_URL, clientMetadataUrl: RELAY_METADATA_URL },
+            instanceIdentity: INSTANCE_IDENTITY,
+          };
+        }
+        throw new Error(`unexpected RPC ${method}`);
+      });
+
+      const autoInstallOnlyEnv = {
+        [BUNDLED_CATALOG_ROOT_ENV_VAR]: root,
+        PAPERCLIP_MANAGED_CONFIG: JSON.stringify({
+          v: 1,
+          mode: "cloud",
+          catalogVersion: "2026.720.0",
+          features: {},
+          plugins: { autoInstall: ["cloud-connectors"] },
+        }),
+      };
+
+      // 1. Listed only in plugins.autoInstall with no enabledCompanies and no pluginConfig -> denied.
+      const dbNoConfig = readyPluginDb([]);
+      expect(
+        await resolveOAuthBrokerConnector(dbNoConfig, {
+          companyId: COMPANY_A,
+          pluginWorkerManager: manager,
+          skipEnvLegacyFallback: true,
+          env: autoInstallOnlyEnv,
+        }),
+      ).toBeNull();
+      expect(
+        await resolveOAuthBrokerCapabilities(dbNoConfig, {
+          companyId: COMPANY_A,
+          pluginWorkerManager: manager,
+          env: autoInstallOnlyEnv,
+        }),
+      ).toEqual([]);
+      expect(
+        await resolveOAuthBrokerMcpRelayConfig(dbNoConfig, {
+          companyId: COMPANY_A,
+          pluginWorkerManager: manager,
+          env: autoInstallOnlyEnv,
+        }),
+      ).toBeNull();
+      expect(calls).toEqual([]);
+
+      // 2. Saved pluginConfig row grants only that company even under autoInstall-only managed config.
+      const dbWithConfigA = readyPluginDb([{ id: "cfg-a", pluginId: PLUGIN_ID, companyId: COMPANY_A }]);
+      const connA = await resolveOAuthBrokerConnector(dbWithConfigA, {
+        companyId: COMPANY_A,
+        pluginWorkerManager: manager,
+        skipEnvLegacyFallback: true,
+        env: autoInstallOnlyEnv,
+      });
+      expect(connA?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
+      expect(
+        await resolveOAuthBrokerConnector(dbWithConfigA, {
+          companyId: COMPANY_B,
+          pluginWorkerManager: manager,
+          skipEnvLegacyFallback: true,
+          env: autoInstallOnlyEnv,
+        }),
+      ).toBeNull();
+
+      // 3. Explicit enabledCompanies grants only listed companies, unless disabled in pluginCompanySettings.
+      const enabledCompaniesEnv = {
+        [BUNDLED_CATALOG_ROOT_ENV_VAR]: root,
+        PAPERCLIP_MANAGED_CONFIG: JSON.stringify({
+          v: 1,
+          mode: "cloud",
+          catalogVersion: "2026.720.0",
+          features: {},
+          plugins: {
+            autoInstall: ["cloud-connectors"],
+            enabledCompanies: { "cloud-connectors": [COMPANY_A] },
+          },
+        }),
+      };
+      const grantedA = await resolveOAuthBrokerConnector(dbNoConfig, {
+        companyId: COMPANY_A,
+        pluginWorkerManager: manager,
+        skipEnvLegacyFallback: true,
+        env: enabledCompaniesEnv,
+      });
+      expect(grantedA?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
+      expect(
+        await resolveOAuthBrokerConnector(dbNoConfig, {
+          companyId: COMPANY_B,
+          pluginWorkerManager: manager,
+          skipEnvLegacyFallback: true,
+          env: enabledCompaniesEnv,
+        }),
+      ).toBeNull();
+
+      const dbDisabledA = createFakeDb({
+        plugins: [{
+          id: PLUGIN_ID,
+          pluginKey: PLUGIN_KEY,
+          status: "ready",
+          installOrder: 1,
+          installedAt: new Date("2026-01-01T00:00:00.000Z"),
+          manifestJson: { capabilities: ["oauth.broker.provide"] },
+        }],
+        companySettings: [{ pluginId: PLUGIN_ID, companyId: COMPANY_A, enabled: false }],
+        configs: [],
+      });
+      expect(
+        await resolveOAuthBrokerConnector(dbDisabledA, {
+          companyId: COMPANY_A,
+          pluginWorkerManager: manager,
+          skipEnvLegacyFallback: true,
+          env: enabledCompaniesEnv,
+        }),
+      ).toBeNull();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reuses the verified distribution catalog mapping across repeated broker lookups without rehashing bundles", async () => {
+    const rootA = await createDistributionCatalog("cloud-connectors", PLUGIN_KEY);
+    const rootB = await createDistributionCatalog("cloud-connectors", PLUGIN_KEY);
+    try {
+      const db = readyPluginDb([]);
+      const { manager } = createFakeWorkerManager(PLUGIN_ID, async (method) => {
+        if (method === "getOAuthBrokerStatus") {
+          return {
+            configured: true,
+            status: "active",
+            confirmed: true,
+            brokerBaseUrl: BROKER_BASE_URL,
+            capabilities: ["gmail.draft"],
+            mcpOAuthRelay: { version: 1, callbackUrl: RELAY_CALLBACK_URL, clientMetadataUrl: RELAY_METADATA_URL },
+            instanceIdentity: INSTANCE_IDENTITY,
+          };
+        }
+        throw new Error(`unexpected RPC ${method}`);
+      });
+
+      const managedConfigRaw = JSON.stringify({
+        v: 1,
+        mode: "cloud",
+        catalogVersion: "2026.720.0",
+        features: {},
+        plugins: {
+          autoInstall: ["cloud-connectors"],
+          enabledCompanies: { "cloud-connectors": [COMPANY_A] },
+        },
+      });
+      const envA = {
+        [BUNDLED_CATALOG_ROOT_ENV_VAR]: rootA,
+        PAPERCLIP_MANAGED_CONFIG: managedConfigRaw,
+      };
+
+      const readFileSpy = vi.spyOn(fs, "readFileSync");
+
+      // First lookup verifies catalog + bundle digest once.
+      const first = await resolveOAuthBrokerConnector(db, {
+        companyId: COMPANY_A,
+        pluginWorkerManager: manager,
+        skipEnvLegacyFallback: true,
+        env: envA,
+      });
+      expect(first?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
+      expect(readFileSpy).toHaveBeenCalled();
+
+      // Repeated lookups with the same catalog root and managed config must reuse the cached mapping.
+      readFileSpy.mockClear();
+      for (let i = 0; i < 3; i++) {
+        const next = await resolveOAuthBrokerConnector(db, {
+          companyId: COMPANY_A,
+          pluginWorkerManager: manager,
+          skipEnvLegacyFallback: true,
+          env: { ...envA },
+        });
+        expect(next?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
+        expect(
+          await resolveOAuthBrokerCapabilities(db, {
+            companyId: COMPANY_A,
+            pluginWorkerManager: manager,
+            env: { ...envA },
+          }),
+        ).toEqual(["gmail.draft"]);
+        expect(
+          await resolveOAuthBrokerMcpRelayConfig(db, {
+            companyId: COMPANY_A,
+            pluginWorkerManager: manager,
+            env: { ...envA },
+          }),
+        ).toEqual({ version: 1, callbackUrl: RELAY_CALLBACK_URL, clientMetadataUrl: RELAY_METADATA_URL });
+      }
+      expect(readFileSpy).not.toHaveBeenCalled();
+
+      // A different catalog root invalidates the cache and verifies the new directory cleanly.
+      const switched = await resolveOAuthBrokerConnector(db, {
+        companyId: COMPANY_A,
+        pluginWorkerManager: manager,
+        skipEnvLegacyFallback: true,
+        env: { [BUNDLED_CATALOG_ROOT_ENV_VAR]: rootB, PAPERCLIP_MANAGED_CONFIG: managedConfigRaw },
+      });
+      expect(switched?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
+      expect(readFileSpy).toHaveBeenCalled();
+    } finally {
+      await rm(rootA, { recursive: true, force: true });
+      await rm(rootB, { recursive: true, force: true });
     }
   });
 });

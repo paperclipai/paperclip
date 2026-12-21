@@ -8,8 +8,8 @@ import {
   type OAuthBrokerStartAuthorizationResult,
   type OAuthBrokerStartMcpOAuthRelaySessionResult,
 } from "@paperclipai/plugin-sdk";
-import { resolveBundledCatalogRoot, resolveBundledPluginInstalls } from "./bundled-plugins.js";
-import { getManagedInstanceConfig, type ManagedConfigEnv } from "./managed-config.js";
+import { type ManagedConfigEnv } from "./managed-config.js";
+import { managedPluginEnabledCompanies } from "./managed-plugin-worker-env.js";
 import {
   isSafeRecord,
   mapWorkerRpcError,
@@ -63,54 +63,17 @@ export function parsePinnedOAuthBrokerId(
   return null;
 }
 
-function resolveManagedAutoInstallMap(env: ManagedConfigEnv): {
-  autoInstalledPluginKeys: Set<string>;
-  enabledCompaniesByPluginKey: Map<string, readonly string[]>;
-} {
-  const autoInstalledPluginKeys = new Set<string>();
-  const enabledCompaniesByPluginKey = new Map<string, readonly string[]>();
-  let managedConfig;
-  try {
-    managedConfig = getManagedInstanceConfig(env);
-  } catch {
-    return { autoInstalledPluginKeys, enabledCompaniesByPluginKey };
-  }
-  if (!managedConfig) return { autoInstalledPluginKeys, enabledCompaniesByPluginKey };
-
-  const allKeys = [
-    ...new Set([
-      ...managedConfig.plugins.autoInstall,
-      ...Object.keys(managedConfig.plugins.enabledCompanies ?? {}),
-    ]),
-  ];
-  const catalogRoot = resolveBundledCatalogRoot(env);
-  let installs: ReadonlyArray<{ key: string; pluginKey: string }> = [];
-  try {
-    installs = resolveBundledPluginInstalls(allKeys, { catalogRoot, env, enforceCatalogRoot: true });
-  } catch {
-    installs = [];
-  }
-  const pluginKeyByCatalogKey = new Map(installs.map((entry) => [entry.key, entry.pluginKey]));
-  for (const key of managedConfig.plugins.autoInstall) {
-    autoInstalledPluginKeys.add(pluginKeyByCatalogKey.get(key) ?? key);
-  }
-  for (const [key, companies] of Object.entries(managedConfig.plugins.enabledCompanies ?? {})) {
-    enabledCompaniesByPluginKey.set(pluginKeyByCatalogKey.get(key) ?? key, companies);
-  }
-  return { autoInstalledPluginKeys, enabledCompaniesByPluginKey };
-}
-
 function isAuthorizedByManagedConfig(
   pluginKey: string,
   companyId: string | undefined,
   env: ManagedConfigEnv,
 ): boolean {
-  const { autoInstalledPluginKeys, enabledCompaniesByPluginKey } = resolveManagedAutoInstallMap(env);
-  const enabledCompanies = enabledCompaniesByPluginKey.get(pluginKey);
-  if (enabledCompanies) {
-    return companyId !== undefined && enabledCompanies.includes(companyId);
+  if (!companyId) return false;
+  try {
+    return managedPluginEnabledCompanies(pluginKey, env).includes(companyId);
+  } catch {
+    return false;
   }
-  return autoInstalledPluginKeys.has(pluginKey);
 }
 
 export interface ResolveOAuthBrokerOptions {
@@ -155,25 +118,23 @@ async function isPluginAuthorizedForCompany(
 ): Promise<boolean> {
   const capabilities = plugin.manifestJson?.capabilities;
   if (!Array.isArray(capabilities) || !capabilities.includes("oauth.broker.provide")) return false;
+  if (!companyId) return false;
 
-  if (companyId) {
-    const [companySetting] = await db
-      .select({ enabled: pluginCompanySettings.enabled })
-      .from(pluginCompanySettings)
-      .where(
-        and(
-          eq(pluginCompanySettings.pluginId, plugin.id),
-          eq(pluginCompanySettings.companyId, companyId),
-        ),
-      )
-      .limit(1);
-    if (companySetting && companySetting.enabled === false) {
-      return false;
-    }
+  const [companySetting] = await db
+    .select({ enabled: pluginCompanySettings.enabled })
+    .from(pluginCompanySettings)
+    .where(
+      and(
+        eq(pluginCompanySettings.pluginId, plugin.id),
+        eq(pluginCompanySettings.companyId, companyId),
+      ),
+    )
+    .limit(1);
+  if (companySetting && companySetting.enabled === false) {
+    return false;
   }
 
   if (isAuthorizedByManagedConfig(plugin.pluginKey, companyId, env)) return true;
-  if (!companyId) return false;
   const [configRow] = await db
     .select({ id: pluginConfig.id })
     .from(pluginConfig)
