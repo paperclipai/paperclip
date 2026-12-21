@@ -41,6 +41,12 @@ export function openCodeCliGenerationFromProbe(result: VersionProbeResult): Open
   return openCodeCliGeneration(reportedOpenCodeCliVersion(result));
 }
 
+function pruneExpiredVersionCache(now: number) {
+  for (const [key, value] of versionCache.entries()) {
+    if (value.expiresAt <= now) versionCache.delete(key);
+  }
+}
+
 export async function detectLocalOpenCodeCliGeneration(input: {
   command: string;
   cwd: string;
@@ -48,8 +54,9 @@ export async function detectLocalOpenCodeCliGeneration(input: {
 }): Promise<OpenCodeCliGeneration> {
   const key = `${input.command}\n${input.cwd}\n${input.env.PATH ?? process.env.PATH ?? ""}`;
   const now = Date.now();
+  pruneExpiredVersionCache(now);
   const cached = versionCache.get(key);
-  if (cached && cached.expiresAt > now) return cached.generation;
+  if (cached) return cached.generation;
   const result = await runChildProcess(
     `opencode-version-${now}-${Math.random().toString(16).slice(2)}`,
     input.command,
@@ -90,6 +97,10 @@ export async function detectOpenCodeCliGenerationOnTarget(input: {
 
 export function resetOpenCodeCliVersionCacheForTests() {
   versionCache.clear();
+}
+
+export function openCodeCliVersionCacheSizeForTests() {
+  return versionCache.size;
 }
 
 export function openCodeModelsArgs(generation: OpenCodeCliGeneration, options: { refresh?: boolean } = {}): string[] {
