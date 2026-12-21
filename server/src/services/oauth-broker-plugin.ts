@@ -555,7 +555,14 @@ function createPluginOAuthBrokerAdapter(input: {
     githubAppsAvailable: () => requireLegacy("githubAppsAvailable").githubAppsAvailable(),
     githubApp: (values) => requireLegacy("githubApp").githubApp(values),
     claimGitHubApp: (values) => requireLegacy("claimGitHubApp").claimGitHubApp(values),
-    setWebhookBinding: (values) => requireLegacy("setWebhookBinding").setWebhookBinding(values),
+    // Never forward plugin-minted GitHub access tokens to the legacy connector's
+    // webhook-binding endpoint. Webhook broker RPCs are added in Stream D3.
+    setWebhookBinding: async () => {
+      throw new PaperclipCloudConnectorError(
+        "OAuth broker plugin does not support legacy webhook binding",
+        "CONNECTOR_UNAVAILABLE",
+      );
+    },
     leaseEvents: (values) => requireLegacy("leaseEvents").leaseEvents(values),
     acknowledgeEventsWithReceipts: (values) => requireLegacy("acknowledgeEventsWithReceipts").acknowledgeEventsWithReceipts(values),
     acknowledgeEvents: (values) => requireLegacy("acknowledgeEvents").acknowledgeEvents(values),

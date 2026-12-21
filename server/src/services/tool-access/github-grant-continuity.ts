@@ -12,6 +12,7 @@ import type { Db } from "@paperclipai/db";
 import { companies, connectionGrants, toolConnections } from "@paperclipai/db";
 import { conflict, HttpError, notFound, unprocessable } from "../../errors.js";
 import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../paperclip-cloud-connector.js";
+import { LEGACY_OAUTH_BROKER_ID } from "../oauth-broker-plugin.js";
 
 import type { createOAuthGrantRefresh } from "./oauth/grant-refresh.js";
 import type { OAuthCredentialStore } from "./oauth/credential-store.js";
@@ -42,9 +43,19 @@ export function githubBindingSyncRequired(
   return known.size !== new Set(installationIds).size || installationIds.some(id => !known.has(id));
 }
 
+function githubGrantPinnedBrokerId(
+  grant: Pick<typeof connectionGrants.$inferSelect, "providerTenant">,
+): string {
+  const raw = asRecord(grant.providerTenant?.oauth).brokerId;
+  return typeof raw === "string" && raw.length > 0 ? raw : LEGACY_OAUTH_BROKER_ID;
+}
+
 type GitHubContinuityDependencies = {
   now: () => Date;
-  currentCloudConnector: () => PaperclipCloudConnector | null;
+  currentCloudConnector: (
+    companyId?: string,
+    pinnedBrokerId?: string,
+  ) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
   refreshOAuthGrantCredentials: ReturnType<typeof createOAuthGrantRefresh>;
   resolveOAuthGrantSecret: OAuthCredentialStore["resolveOAuthGrantSecret"];
 };
@@ -202,8 +213,12 @@ export function createGitHubGrantContinuity(db: Db, { now, currentCloudConnector
       }
       // The row lock above makes this comparison authoritative: an unchanged,
       // settled installation set already has its bindings registered.
-      const syncBindings = bindingSyncPolicy === "always"
-        || githubBindingSyncRequired(previousGitHub, metadata.installationIds);
+      // Plugin-brokered grants do not support legacy webhook binding (Stream D3
+      // adds plugin webhook RPCs); never schedule legacy binding sync for them.
+      const legacyWebhookBindingSupported = githubGrantPinnedBrokerId(currentGrant) === LEGACY_OAUTH_BROKER_ID;
+      const syncBindings = legacyWebhookBindingSupported
+        && (bindingSyncPolicy === "always"
+          || githubBindingSyncRequired(previousGitHub, metadata.installationIds));
       const providerTenant = {
         ...(currentGrant.providerTenant ?? {}),
         github: {
@@ -261,12 +276,49 @@ export function createGitHubGrantContinuity(db: Db, { now, currentCloudConnector
     recordAttempt?: RecordGitHubAttempt,
   ) {
     await actor?.managementContext?.reauthorize();
-    const cloudConnector = currentCloudConnector();
     if (!initialGrant.providerTenant?.github?.bindingSync) return initialGrant;
+    const initialPinnedBrokerId = githubGrantPinnedBrokerId(initialGrant);
+    if (initialPinnedBrokerId !== LEGACY_OAUTH_BROKER_ID) {
+      // Plugin-brokered grants never forward their GitHub access tokens to the
+      // legacy Paperclip Cloud connector's setWebhookBinding endpoint. Clear
+      // stale bindingSync/continuityRetry debt cleanly until Stream D3 adds
+      // plugin webhook binding RPCs.
+      return db.transaction(async tx => {
+        const [company] = await tx.select({ status: companies.status }).from(companies)
+          .where(eq(companies.id, connection.companyId)).for("share").limit(1);
+        if (!company) return initialGrant;
+        const [current] = await tx.select().from(connectionGrants).where(and(
+          eq(connectionGrants.id, initialGrant.id), eq(connectionGrants.companyId, connection.companyId),
+          eq(connectionGrants.connectionId, connection.id),
+        )).for("update").limit(1);
+        if (!current || current.status !== "active") return current ?? initialGrant;
+        const github = current.providerTenant?.github;
+        if (!github?.bindingSync || github.bindingSync.id !== initialGrant.providerTenant?.github?.bindingSync?.id) return current;
+        if (githubGrantPinnedBrokerId(current) === LEGACY_OAUTH_BROKER_ID) return current;
+        await notifyGitHubCredentialChange(tx, connection);
+        const [settled] = await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+          tx.update(connectionGrants).set({
+            providerTenant: sql`${connectionGrants.providerTenant} #- '{github,bindingSync}' #- '{github,continuityRetry}'`,
+            updatedAt: now(),
+          }).where(and(eq(connectionGrants.id, current.id), eq(connectionGrants.companyId, connection.companyId))).returning(),
+        );
+        return settled!;
+      });
+    }
+    const cloudConnector = await currentCloudConnector(connection.companyId, initialPinnedBrokerId);
     if (!cloudConnector) throw unprocessable("GitHub webhook delivery is not configured");
+    if (cloudConnector.brokerId && cloudConnector.brokerId !== LEGACY_OAUTH_BROKER_ID) {
+      throw new PaperclipCloudConnectorError(
+        "OAuth broker plugin does not support legacy webhook binding",
+        "CONNECTOR_UNAVAILABLE",
+      );
+    }
     const grant = accessToken || initialGrant.providerTenant.github.installationIds.length === 0 ? initialGrant : await refreshOAuthGrantCredentials({
       companyId: connection.companyId, connectionId: connection.id, grantId: initialGrant.id, actor,
     });
+    if (githubGrantPinnedBrokerId(grant) !== LEGACY_OAUTH_BROKER_ID) {
+      return grant;
+    }
     const accessRef = grant.credentialSecretRefs.find(ref => ref.configPath === "oauth.access_token");
     if (!accessRef && grant.providerTenant?.github?.installationIds.length) throw unprocessable("GitHub authorization must be reconnected", { code: "oauth_reauthorization_required" });
     const token = accessToken ?? (accessRef ? (await resolveOAuthGrantSecret(connection, grant, accessRef, actor, undefined)).value : undefined);
@@ -290,6 +342,7 @@ export function createGitHubGrantContinuity(db: Db, { now, currentCloudConnector
       if (company.status !== "active") return current;
       const github = current.providerTenant?.github;
       if (!github?.bindingSync || github.bindingSync.id !== grant.providerTenant?.github?.bindingSync?.id) return current;
+      if (githubGrantPinnedBrokerId(current) !== LEGACY_OAUTH_BROKER_ID) return current;
       const subject = current.kind === "agent" && current.subjectAgentId ? `agent:${current.subjectAgentId}`
         : current.kind === "user" ? current.subjectUserId : null;
       if (!subject) throw unprocessable("GitHub webhook subject is unavailable");

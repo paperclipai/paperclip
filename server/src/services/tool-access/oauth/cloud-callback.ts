@@ -21,6 +21,7 @@ import { badRequest, forbidden, HttpError, unprocessable } from "../../../errors
 import { lockConnectionForSignIn } from "../connections/first-sign-in.js";
 import { secretService } from "../../secrets.js";
 import { isPaperclipCloudConnectorStrategy, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import { LEGACY_OAUTH_BROKER_ID } from "../../oauth-broker-plugin.js";
 
 import type { OAuthStateStore } from "./state.js";
 import { decodeCloudConnectorBrokerId } from "./relay-state.js";
@@ -313,13 +314,17 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
       ];
       await notifyGitHubCredentialChange(tx, connection);
       await notifyToolConnectionHealth(tx, connection);
+      const resolvedBrokerId = cloudConnector.brokerId
+        ?? (pinnedBrokerId !== LEGACY_OAUTH_BROKER_ID ? pinnedBrokerId : undefined);
+      const legacyWebhookBindingSupported = pinnedBrokerId === LEGACY_OAUTH_BROKER_ID
+        && (!cloudConnector.brokerId || cloudConnector.brokerId === LEGACY_OAUTH_BROKER_ID);
       const grantValues = {
         providerTenant: {
           name: githubMetadata?.login ?? providerName,
           externalId: credentials.subject,
           oauth: {
             strategy: "paperclip_cloud_connector",
-            ...(cloudConnector.brokerId ? { brokerId: cloudConnector.brokerId } : {}),
+            ...(resolvedBrokerId ? { brokerId: resolvedBrokerId } : {}),
             accessTokenExpiresAt: credentials.accessTokenExpiresAt,
             scopes: credentials.scopes,
             requestedScopes: stateRow.requestedScopes ?? undefined,
@@ -332,12 +337,20 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
               ? { refreshedAt: now().toISOString() }
               : {}),
           },
-          ...(githubMetadata ? { github: { ...githubMetadata, bindingSync: {
-            id: randomUUID(), removeInstallationIds: [...new Set([
-              ...(existingCredentialGrant?.providerTenant?.github?.bindingSync?.removeInstallationIds ?? []),
-              ...(existingCredentialGrant?.providerTenant?.github?.installationIds ?? []),
-            ])].filter(id => !githubMetadata.installationIds.includes(id)),
-          } } } : {}),
+          ...(githubMetadata ? {
+            github: {
+              ...githubMetadata,
+              ...(legacyWebhookBindingSupported ? {
+                bindingSync: {
+                  id: randomUUID(),
+                  removeInstallationIds: [...new Set([
+                    ...(existingCredentialGrant?.providerTenant?.github?.bindingSync?.removeInstallationIds ?? []),
+                    ...(existingCredentialGrant?.providerTenant?.github?.installationIds ?? []),
+                  ])].filter(id => !githubMetadata.installationIds.includes(id)),
+                },
+              } : {}),
+            },
+          } : {}),
         },
         credentialSecretRefs,
         status: "active" as const,
@@ -482,7 +495,9 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
           actor: input.actor,
         })
       : null;
-    if (githubMetadata) {
+    const legacyWebhookBindingSupported = pinnedBrokerId === LEGACY_OAUTH_BROKER_ID
+      && (!cloudConnector.brokerId || cloudConnector.brokerId === LEGACY_OAUTH_BROKER_ID);
+    if (githubMetadata && legacyWebhookBindingSupported) {
       const [grant] = await db.select().from(connectionGrants).where(and(
         eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id),
         subjectAgentId ? and(eq(connectionGrants.kind, "agent"), eq(connectionGrants.subjectAgentId, subjectAgentId))

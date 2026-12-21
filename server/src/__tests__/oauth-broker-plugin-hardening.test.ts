@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  companies,
+  connectionGrants,
   pluginCompanySettings,
   pluginConfig,
   plugins,
@@ -32,9 +34,11 @@ import {
   PaperclipCloudConnectorError,
   paperclipCloudConnectorConfigFromEnv,
   createPaperclipCloudConnector,
+  type PaperclipCloudConnector,
 } from "../services/paperclip-cloud-connector.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { toolAccessService } from "../services/tool-access.js";
+import { createGitHubGrantContinuity } from "../services/tool-access/github-grant-continuity.js";
 
 const COMPANY_A = "11111111-1111-4111-8111-111111111111";
 const COMPANY_B = "22222222-2222-4222-8222-222222222222";
@@ -939,5 +943,276 @@ describe("oauth-broker-plugin hardening", () => {
       await rm(rootA, { recursive: true, force: true });
       await rm(rootB, { recursive: true, force: true });
     }
+  });
+
+  it("refuses to forward plugin-brokered GitHub access tokens to legacy setWebhookBinding", async () => {
+    const legacySetWebhookBinding = vi.fn(async () => undefined);
+    const legacyConnector = {
+      brokerId: LEGACY_OAUTH_BROKER_ID,
+      setWebhookBinding: legacySetWebhookBinding,
+    } as unknown as PaperclipCloudConnector;
+
+    const db = readyPluginDb();
+    const { manager } = createFakeWorkerManager(PLUGIN_ID, async (method) => {
+      if (method === "getOAuthBrokerStatus") {
+        return {
+          configured: true,
+          status: "active",
+          confirmed: true,
+          brokerBaseUrl: BROKER_BASE_URL,
+          capabilities: ["github.code"],
+          instanceIdentity: INSTANCE_IDENTITY,
+        };
+      }
+      throw new Error(`unexpected RPC ${method}`);
+    });
+
+    const pluginAdapter = await resolveOAuthBrokerConnector(db, {
+      companyId: COMPANY_A,
+      pluginWorkerManager: manager,
+      legacyConnector,
+      env: {},
+    });
+    expect(pluginAdapter?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
+
+    // Direct call on plugin adapter must fail closed and never delegate to legacy.
+    await expect(
+      pluginAdapter!.setWebhookBinding({
+        subject: "user-1",
+        companyId: COMPANY_A,
+        id: "grant-1_101",
+        installationId: "101",
+        connectionId: "conn-1",
+        grantId: "grant-1",
+        active: true,
+        accessToken: "ghu_plugin_minted_secret",
+      }),
+    ).rejects.toMatchObject({ code: "CONNECTOR_UNAVAILABLE" });
+    expect(legacySetWebhookBinding).not.toHaveBeenCalled();
+
+    // Continuity helper with a fake transactional DB proving plugin-brokered GitHub
+    // grants never forward tokens to legacy while legacy grants still resolve with
+    // pinnedBrokerId === "legacy".
+    const makeGrant = (brokerId: string | undefined, withBindingSync: boolean) => ({
+      id: "grant-1",
+      companyId: COMPANY_A,
+      connectionId: "conn-1",
+      kind: "user" as const,
+      subjectUserId: "user-1",
+      subjectAgentId: null,
+      status: "active" as const,
+      credentialSecretRefs: [
+        { secretId: "sec-access", configPath: "oauth.access_token" },
+      ],
+      providerTenant: {
+        oauth: {
+          strategy: "paperclip_cloud_connector",
+          ...(brokerId ? { brokerId } : {}),
+        },
+        github: {
+          login: "octocat",
+          installationIds: ["101"],
+          installationCount: 1,
+          repositoryCount: 1,
+          repositorySelection: "selected" as const,
+          repositories: [{ id: "201", fullName: "octocat/demo", private: true }],
+          accessRevision: "rev-1",
+          lastAccessRefreshAt: "2026-01-01T00:00:00.000Z",
+          webhookHealth: "healthy" as const,
+          ...(withBindingSync
+            ? { bindingSync: { id: "sync-1", removeInstallationIds: [] } }
+            : {}),
+        },
+      },
+    }) as unknown as typeof connectionGrants.$inferSelect;
+
+    const connection = {
+      id: "conn-1",
+      companyId: COMPANY_A,
+      status: "active",
+      enabled: true,
+      config: {
+        sourceTemplateKey: "github",
+        oauth: {
+          strategy: "paperclip_cloud_connector",
+          connectorProfile: "github.code",
+        },
+      },
+    } as unknown as typeof toolConnections.$inferSelect;
+
+    function createContinuityDb(initialGrant: typeof connectionGrants.$inferSelect) {
+      let currentGrant = initialGrant;
+      let updatedCount = 0;
+      const makeTx = () => ({
+        execute: async () => [],
+        select: () => ({
+          from(table: unknown) {
+            const chain = {
+              where() { return chain; },
+              for() { return chain; },
+              limit() { return chain; },
+              then<TResult1 = unknown, TResult2 = never>(
+                onfulfilled?: ((value: unknown) => TResult1 | PromiseLike<TResult1>) | null,
+                onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+              ) {
+                if (table === companies) return Promise.resolve([{ status: "active" }]).then(onfulfilled, onrejected);
+                if (table === connectionGrants) return Promise.resolve([currentGrant]).then(onfulfilled, onrejected);
+                if (table === toolConnections) return Promise.resolve([connection]).then(onfulfilled, onrejected);
+                return Promise.resolve([]).then(onfulfilled, onrejected);
+              },
+            };
+            return chain;
+          },
+        }),
+        update: () => ({
+          set(values: Record<string, unknown>) {
+            return {
+              where: () => ({
+                returning: async () => {
+                  updatedCount += 1;
+                  if (values.providerTenant && typeof values.providerTenant === "object" && "github" in (values.providerTenant as Record<string, unknown>)) {
+                    currentGrant = {
+                      ...currentGrant,
+                      providerTenant: values.providerTenant as typeof currentGrant.providerTenant,
+                    };
+                  } else {
+                    const github = currentGrant.providerTenant?.github
+                      ? { ...currentGrant.providerTenant.github }
+                      : undefined;
+                    if (github) {
+                      delete (github as Record<string, unknown>).bindingSync;
+                      delete (github as Record<string, unknown>).continuityRetry;
+                    }
+                    currentGrant = {
+                      ...currentGrant,
+                      providerTenant: {
+                        ...(currentGrant.providerTenant ?? {}),
+                        ...(github ? { github } : {}),
+                      },
+                    };
+                  }
+                  return [currentGrant];
+                },
+              }),
+            };
+          },
+        }),
+      });
+      const tx = makeTx();
+      const fakeDb = {
+        ...tx,
+        transaction: async <T>(fn: (inner: ReturnType<typeof makeTx>) => Promise<T>) => fn(tx),
+      } as unknown as Db;
+      return {
+        db: fakeDb,
+        getGrant: () => currentGrant,
+        getUpdatedCount: () => updatedCount,
+      };
+    }
+
+    // 1. syncGitHubGrantBindings skips legacy webhook binding and clears debt for plugin-brokered grant.
+    const pluginGrantWithDebt = makeGrant(pluginOAuthBrokerId(PLUGIN_KEY), true);
+    const pluginDb = createContinuityDb(pluginGrantWithDebt);
+    const connectorSpy = vi.fn(async () => legacyConnector);
+    const secretSpy = vi.fn(async () => ({ value: "ghu_plugin_minted_secret", secretId: "sec-access", version: 1 }));
+    const pluginContinuity = createGitHubGrantContinuity(pluginDb.db, {
+      now: () => new Date("2026-01-01T12:00:00.000Z"),
+      currentCloudConnector: connectorSpy,
+      refreshOAuthGrantCredentials: vi.fn(async () => pluginDb.getGrant()) as never,
+      resolveOAuthGrantSecret: secretSpy as never,
+    });
+
+    const settledPlugin = await pluginContinuity.syncGitHubGrantBindings(
+      connection,
+      pluginGrantWithDebt,
+      undefined,
+      "ghu_plugin_minted_secret",
+    );
+    expect(settledPlugin.providerTenant?.github?.bindingSync).toBeUndefined();
+    expect(pluginDb.getUpdatedCount()).toBe(1);
+    expect(connectorSpy).not.toHaveBeenCalled();
+    expect(secretSpy).not.toHaveBeenCalled();
+    expect(legacySetWebhookBinding).not.toHaveBeenCalled();
+
+    // 2. refreshManagedGitHubGrantAccess(..., "always") on plugin-brokered grant never schedules
+    // bindingSync or forwards its token to legacy setWebhookBinding.
+    const pluginGrantClean = makeGrant(pluginOAuthBrokerId(PLUGIN_KEY), false);
+    const refreshDb = createContinuityDb(pluginGrantClean);
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const pathname = new URL(String(url)).pathname;
+      if (pathname === "/user") return Response.json({ id: 42, login: "octocat" });
+      if (pathname === "/user/installations") {
+        return Response.json({
+          installations: [{ id: 101, repository_selection: "selected", account: { login: "octocat" } }],
+        });
+      }
+      if (pathname === "/user/installations/101/repositories") {
+        return Response.json({ repositories: [{ id: 201, full_name: "octocat/demo", private: true }] });
+      }
+      throw new Error(`Unexpected fetch path: ${pathname}`);
+    });
+    const refreshContinuity = createGitHubGrantContinuity(refreshDb.db, {
+      now: () => new Date("2026-01-01T12:05:00.000Z"),
+      currentCloudConnector: connectorSpy,
+      refreshOAuthGrantCredentials: vi.fn(async () => refreshDb.getGrant()) as never,
+      resolveOAuthGrantSecret: secretSpy as never,
+    });
+    const refreshedPlugin = await refreshContinuity.refreshManagedGitHubGrantAccess(
+      connection,
+      pluginGrantClean,
+      undefined,
+      undefined,
+      "always",
+    );
+    expect(refreshedPlugin.providerTenant?.github?.bindingSync).toBeUndefined();
+    expect(connectorSpy).not.toHaveBeenCalled();
+    expect(legacySetWebhookBinding).not.toHaveBeenCalled();
+
+    // 3. Legacy grant resolves currentCloudConnector with pinnedBrokerId="legacy" and syncs bindings.
+    const legacyGrantWithDebt = makeGrant(undefined, true);
+    const legacyDb = createContinuityDb(legacyGrantWithDebt);
+    const legacyContinuity = createGitHubGrantContinuity(legacyDb.db, {
+      now: () => new Date("2026-01-01T12:10:00.000Z"),
+      currentCloudConnector: connectorSpy,
+      refreshOAuthGrantCredentials: vi.fn(async () => legacyDb.getGrant()) as never,
+      resolveOAuthGrantSecret: vi.fn(async () => ({ value: "ghu_legacy_token", secretId: "sec-access", version: 1 })) as never,
+    });
+    const settledLegacy = await legacyContinuity.syncGitHubGrantBindings(
+      connection,
+      legacyGrantWithDebt,
+      undefined,
+      "ghu_legacy_token",
+    );
+    expect(settledLegacy.providerTenant?.github?.bindingSync).toBeUndefined();
+    expect(connectorSpy).toHaveBeenCalledWith(COMPANY_A, LEGACY_OAUTH_BROKER_ID);
+    expect(legacySetWebhookBinding).toHaveBeenCalledTimes(1);
+    expect(legacySetWebhookBinding).toHaveBeenCalledWith(
+      expect.objectContaining({
+        companyId: COMPANY_A,
+        installationId: "101",
+        active: true,
+        accessToken: "ghu_legacy_token",
+      }),
+    );
+
+    // 4. Defense-in-depth: if currentCloudConnector returns a plugin adapter for a legacy grant,
+    // fail closed without calling setWebhookBinding.
+    legacySetWebhookBinding.mockClear();
+    const mismatchDb = createContinuityDb(makeGrant(undefined, true));
+    const mismatchContinuity = createGitHubGrantContinuity(mismatchDb.db, {
+      now: () => new Date("2026-01-01T12:15:00.000Z"),
+      currentCloudConnector: async () => pluginAdapter,
+      refreshOAuthGrantCredentials: vi.fn(async () => mismatchDb.getGrant()) as never,
+      resolveOAuthGrantSecret: secretSpy as never,
+    });
+    await expect(
+      mismatchContinuity.syncGitHubGrantBindings(
+        connection,
+        makeGrant(undefined, true),
+        undefined,
+        "ghu_should_not_leak",
+      ),
+    ).rejects.toMatchObject({ code: "CONNECTOR_UNAVAILABLE" });
+    expect(legacySetWebhookBinding).not.toHaveBeenCalled();
   });
 });
