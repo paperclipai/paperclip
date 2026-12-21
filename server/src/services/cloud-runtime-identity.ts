@@ -1,3 +1,4 @@
+import { activateCloudBootstrapDiagnostics, beginCloudBootstrapPhase, createCloudBootstrapIdentityQueryScope, measureCloudBootstrapPhase } from "./cloud-bootstrap-diagnostics.js";
 import { DEFAULT_JSON_BODY_LIMIT_BYTES } from "../http/body-limits.js";
 import { parseIdleCapabilities, type IdleCapabilities } from "./idle-incoming-wake-capability.js";
 import { createHash, createPublicKey, timingSafeEqual, verify, type JsonWebKey } from "node:crypto";
@@ -405,38 +406,55 @@ export async function applyCloudRuntimeIdentityAssertion(input: {
   const previousOrigin = claims.previousOrigin;
   const canonicalOrigin = claims.canonicalOrigin;
 
-  const row = await input.db.transaction(async (tx) => {
-    const existing = await readPersistedIdentity(tx);
-    if (existing) {
-      if (!assertionsEqual(existing, claims)) {
+  activateCloudBootstrapDiagnostics();
+  const opened = beginCloudBootstrapPhase("identity.transaction_open");
+  let settled = (_failed = false) => {};
+  let transactionFailed = true;
+  const queries = createCloudBootstrapIdentityQueryScope();
+  const row = await queries.run(() => input.db.transaction(async (tx) => {
+    opened();
+    try {
+      const existing = await measureCloudBootstrapPhase("identity.read", () => readPersistedIdentity(tx));
+      if (existing) {
+        if (!assertionsEqual(existing, claims)) {
+          throw new Error("Cloud runtime identity is already claimed by another assertion");
+        }
+        return existing;
+      }
+
+      const now = input.now ?? new Date();
+      await measureCloudBootstrapPhase("identity.write", () => tx
+        .insert(instanceSettings)
+        .values({
+          singletonKey: SINGLETON_KEY,
+          general: {
+            v: 1,
+            stackId: claims.sub,
+            claimId: claims.claimId,
+            previousOrigin,
+            canonicalOrigin,
+            stackSlug: claims.stackSlug,
+          },
+          experimental: {},
+          createdAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoNothing({ target: instanceSettings.singletonKey }));
+      const durable = await measureCloudBootstrapPhase("identity.read_back", () => readPersistedIdentity(tx));
+      if (!durable || !assertionsEqual(durable, claims)) {
         throw new Error("Cloud runtime identity is already claimed by another assertion");
       }
-      return existing;
+      return durable;
+    } finally {
+      queries.settling();
+      settled = beginCloudBootstrapPhase("identity.transaction_settle");
     }
-
-    const now = input.now ?? new Date();
-    await tx
-      .insert(instanceSettings)
-      .values({
-        singletonKey: SINGLETON_KEY,
-        general: {
-          v: 1,
-          stackId: claims.sub,
-          claimId: claims.claimId,
-          previousOrigin,
-          canonicalOrigin,
-          stackSlug: claims.stackSlug,
-        },
-        experimental: {},
-        createdAt: now,
-        updatedAt: now,
-      })
-      .onConflictDoNothing({ target: instanceSettings.singletonKey });
-    const durable = await readPersistedIdentity(tx);
-    if (!durable || !assertionsEqual(durable, claims)) {
-      throw new Error("Cloud runtime identity is already claimed by another assertion");
-    }
-    return durable;
+  })).then((result) => {
+    transactionFailed = false;
+    return result;
+  }).finally(() => {
+    opened(transactionFailed);
+    settled(transactionFailed);
   });
 
   const previousIdentity = currentIdentity;

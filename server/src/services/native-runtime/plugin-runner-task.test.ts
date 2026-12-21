@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import type { RunnerProviderLaunchRequirements } from "@paperclipai/paperclip-runner";
-import { runnerLaunchPreparationDigest, runnerLaunchRunDigest, type RunnerProcessLaunchSpec } from "../../vendor/paperclip-runner/index.js";
+import { QUALIFIED_ACPX_PROFILES, runnerLaunchPreparationDigest, runnerLaunchRunDigest, type RunnerProcessLaunchSpec } from "../../vendor/paperclip-runner/index.js";
 import { createPluginRunnerTaskOwner, verifyPluginRunnerTaskReattachment } from "./plugin-runner-task.js";
 import { NativeExecutionContext } from "./native-execution-context.js";
 import { RemoteRunnerRecoveryError, readRemoteRunnerRecoveryError } from "./remote-runner-recovery-diagnostics.js";
@@ -30,6 +30,20 @@ vi.mock("ws", async importOriginal => {
 });
 const ingress = vi.hoisted(() => ({ connect: vi.fn() }));
 vi.mock("../../realtime/runner-prp-outbound.js", () => ({ connectRunnerPrpIngress: ingress.connect }));
+const timerDelays = vi.hoisted(() => ({ capture: null as number[] | null }));
+vi.mock("node:timers/promises", async importOriginal => {
+  const actual = await importOriginal<typeof import("node:timers/promises")>();
+  return {
+    ...actual,
+    setTimeout: (ms?: number, value?: unknown, options?: unknown) => {
+      if (timerDelays.capture && typeof ms === "number") {
+        timerDelays.capture.push(ms);
+        return Promise.resolve(value);
+      }
+      return actual.setTimeout(ms, value as never, options as never);
+    },
+  };
+});
 
 class FakeSocket extends EventEmitter {
   readyState: number = WebSocket.CONNECTING;
@@ -1139,6 +1153,48 @@ describe("plugin task workspace file transfer", () => {
       await expect(owner.readWorkspaceFile("proof.txt",1024)).rejects.toThrow("unavailable");
     } finally {await registration.release();await registration.checkpoint("unsettled");await handle.completion;}
   });
+
+  it("writes only through a submitted task, verifies reported bytes, and rejects late responses after release", async () => {
+    const {task}=provider(); const perform=task.getMockImplementation()!;
+    const bytes=Buffer.from("cases\n"), sha256=createHash("sha256").update(bytes).digest("hex");
+    let reply:Record<string,unknown>={kind:"file_write",taskId:"task",outcome:"created",byteSize:bytes.length,sha256};
+    let afterWrite=async()=>{};
+    task.mockImplementation(async op=>{if(op.kind==="write_file"){await afterWrite();return reply;}return perform(op);});
+    const owner=createPluginRunnerTaskOwner({ taskId: "task",projectAuthCheckVersion:1,task,projectIds:[],harness:"codex",pollMs:1});
+    const file={path:"cases.json",bytes,byteSize:bytes.length,sha256,mode:"create" as const};
+    await expect(owner.writeWorkspaceFile(file)).rejects.toThrow("unavailable");
+    await prepare(owner);
+    ingress.connect.mockReturnValue({ready:Promise.resolve(),close:async()=>{}});
+    const registration=await owner.registration({} as never,"run");
+    const handle=owner.launcher(launchSpec());registration.activate();await registration.ready();
+    try {
+      await expect(owner.writeWorkspaceFile(file)).resolves.toBe("created");
+      expect(task.mock.calls.find(([op])=>op.kind==="write_file")?.[0]).toEqual({kind:"write_file",identity:requirements.identity,projectIds:[],
+        path:"cases.json",mode:"create",base64:bytes.toString("base64"),byteSize:bytes.length,sha256});
+      for(const path of ["/abs/cases.json","../escape","a/../b","a\\b"]) await expect(owner.writeWorkspaceFile({...file,path})).rejects.toThrow();
+      await expect(owner.writeWorkspaceFile({...file,sha256:"f".repeat(64)})).rejects.toThrow("integrity");
+      reply={...reply,sha256:"f".repeat(64)};
+      await expect(owner.writeWorkspaceFile(file)).rejects.toThrow("integrity");
+      reply={kind:"file_write",taskId:"task",outcome:"created",byteSize:bytes.length,sha256};
+      await expect(owner.writeWorkspaceFile({...file,mode:"verify"})).rejects.toThrow("integrity");
+      reply={kind:"file_write",taskId:"task",outcome:"conflict"};
+      await expect(owner.writeWorkspaceFile(file)).resolves.toBe("conflict");
+      // A verify never overtakes a create still in flight for the same path.
+      let publish!:()=>void; const published=new Promise<void>(resolve=>{publish=resolve;});
+      const modes:string[]=[];
+      reply={kind:"file_write",taskId:"task",outcome:"created",byteSize:bytes.length,sha256};
+      afterWrite=async()=>{const mode=task.mock.calls.at(-1)![0].mode;modes.push(`start:${mode}`);if(mode==="create")await published;modes.push(`end:${mode}`);};
+      const creating=owner.writeWorkspaceFile(file);
+      const verifying=owner.writeWorkspaceFile({...file,mode:"verify"}).catch(error=>error);
+      await new Promise(resolve=>setTimeout(resolve,10));
+      expect(modes).toEqual(["start:create"]);
+      publish(); await creating; await verifying;
+      expect(modes).toEqual(["start:create","end:create","start:verify","end:verify"]);
+      reply={kind:"file_write",taskId:"task",outcome:"conflict"};
+      afterWrite=()=>registration.release();
+      await expect(owner.writeWorkspaceFile(file)).rejects.toThrow("unavailable");
+    } finally {await registration.release();await registration.checkpoint("unsettled");await handle.completion;}
+  });
 });
 
 it.each(["codex", "claude"])("reuses a warm %s process across run authorities without idle status polling", async harness => {
@@ -1235,6 +1291,59 @@ it.each([
   await nextRegistration.release(); await nextRegistration.checkpoint("settled"); await handle.completion;
 });
 
+it("prefetchEndpoint overlaps connection RPC with physical proof and falls back cleanly on transient failure", async () => {
+  const {task} = provider();
+  ingress.connect.mockReturnValue({ready:Promise.resolve(),close:async()=>{}});
+  const input = {taskId:"task",task,projectIds:[],harness:"codex",projectAuthCheckVersion:1 as const,warmTaskVersion:1 as const,
+    accountIdentity:"account",credentialIdentity:"revision",pollMs:1};
+  const owner = createPluginRunnerTaskOwner(input);
+  await prepare(owner, launchRequirements("codex"));
+  const registration = await owner.registration({} as never,"run");
+  const spec = launchSpec(); spec.nativeRunner!.lifecyclePolicy = {mode:"warm",idleTimeoutMs:300000};
+  const handle = owner.launcher(spec); registration.activate(); await registration.ready();
+
+  // Warm attach with prefetchEndpoint: connection is fetched once before activate() and reused.
+  let connectionCalls = 0;
+  const originalTask = task.getMockImplementation()!;
+  const countedTask = vi.fn(async op => {
+    if (op.kind === "connection") connectionCalls += 1;
+    return originalTask(op);
+  });
+  owner.rebind({...input, task: countedTask});
+  const nextRegistration = await owner.registration({} as never, "next-run");
+  nextRegistration.prefetchEndpoint?.();
+  await vi.waitFor(() => expect(connectionCalls).toBe(1));
+  await registration.release();
+  nextRegistration.activate();
+  await nextRegistration.ready();
+  expect(connectionCalls).toBe(1);
+  await nextRegistration.release();
+
+  // Transient prefetch failure falls back to a fresh connection call in activate().
+  let failOnce = true;
+  let retryConnectionCalls = 0;
+  const flakyTask = vi.fn(async op => {
+    if (op.kind === "connection") {
+      retryConnectionCalls += 1;
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("transient_launcher_connection_error");
+      }
+    }
+    return originalTask(op);
+  });
+  owner.rebind({...input, task: flakyTask});
+  const thirdRegistration = await owner.registration({} as never, "third-run");
+  thirdRegistration.prefetchEndpoint?.();
+  await vi.waitFor(() => expect(retryConnectionCalls).toBe(1));
+  thirdRegistration.activate();
+  await thirdRegistration.ready();
+  expect(retryConnectionCalls).toBe(2);
+  await thirdRegistration.release();
+  await thirdRegistration.checkpoint("settled");
+  await handle.completion;
+});
+
 it.each(["codex", "claude"])("adopts a verified retained %s task without submitting a replacement", async harness => {
   const {task}=provider();
   ingress.connect.mockReturnValue({ready:Promise.resolve(),close:async()=>{}});
@@ -1264,7 +1373,7 @@ it.each(["codex", "claude"])("denies retained %s process adoption when current p
   expect(task.mock.calls.map(([op])=>op.kind)).toEqual(["check_project_auth"]);
 });
 
-it.each(["codex", "claude"])("refuses warm %s account, harness, project, or credential generation changes", async harness=>{
+it.each(["codex", "claude", "antigravity"])("refuses warm %s account, harness, project, or credential generation changes", async harness=>{
   const {task}=provider();
   const input={taskId:"task",task,projectIds:[],harness,projectAuthCheckVersion:1 as const,warmTaskVersion:1 as const,
     accountIdentity:"account",credentialIdentity:"revision",pollMs:1};
@@ -1392,6 +1501,90 @@ describe("plugin task configured environment", () => {
     }, { expectedTaskId: "task" });
     expect(owner.configuredEnvironmentDelivered()).toBeUndefined();
   });
+
+  it("exposes releaseResume only for harnesses whose native Runner supports host parking", async () => {
+    const task = vi.fn(async (_operation: any): Promise<unknown> => ({ kind: "released", taskId: "task" }));
+    for (const harness of ["codex", "claude", "antigravity", "opencode", "grok"]) {
+      const owner = createPluginRunnerTaskOwner({
+        taskId: "task",
+        projectIds: [],
+        harness,
+        task,
+        warmTaskVersion: 1,
+        releaseResumeVersion: 1,
+        accountIdentity: "selected-account",
+        adoptIdentity: requirements.identity,
+      });
+      expect(owner.driver.releaseResume, harness).toBeDefined();
+    }
+    const antigravityOwner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      projectIds: [],
+      harness: "antigravity",
+      acpxProfile: QUALIFIED_ACPX_PROFILES.antigravity,
+      task,
+      warmTaskVersion: 1,
+      releaseResumeVersion: 1,
+      accountIdentity: "selected-account",
+      adoptIdentity: requirements.identity,
+    });
+    expect(antigravityOwner.driver.releaseResume).toBeDefined();
+    await antigravityOwner.driver.releaseResume!.release(requirements.identity);
+    expect(task).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "release", identity: requirements.identity }),
+      expect.objectContaining({ expectedTaskId: "task" }),
+    );
+    task.mockClear();
+    const driftedAntigravityOwner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      projectIds: [],
+      harness: "antigravity",
+      acpxProfile: {
+        ...QUALIFIED_ACPX_PROFILES.antigravity,
+        commandDigest: `sha256:${"0".repeat(64)}`,
+      },
+      task,
+      warmTaskVersion: 1,
+      releaseResumeVersion: 1,
+      accountIdentity: "selected-account",
+      adoptIdentity: requirements.identity,
+    });
+    expect(driftedAntigravityOwner.driver.releaseResume).toBeUndefined();
+    await expect(driftedAntigravityOwner.release(requirements.identity)).rejects.toThrow("Plugin Runner release/resume unavailable");
+    const driftedClaudeProfile = {
+      ...QUALIFIED_ACPX_PROFILES.claude,
+      commandDigest: `sha256:${"0".repeat(64)}`,
+    };
+    const driftedOwner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      projectIds: [],
+      harness: "claude",
+      acpxProfile: driftedClaudeProfile,
+      task,
+      warmTaskVersion: 1,
+      releaseResumeVersion: 1,
+      accountIdentity: "selected-account",
+      adoptIdentity: requirements.identity,
+    });
+    expect(driftedOwner.driver.releaseResume).toBeUndefined();
+    await expect(driftedOwner.release(requirements.identity)).rejects.toThrow("Plugin Runner release/resume unavailable");
+    for (const harness of ["copilot", "cursor", "kimi", "pi"]) {
+      const owner = createPluginRunnerTaskOwner({
+        taskId: "task",
+        projectIds: [],
+        harness,
+        task,
+        warmTaskVersion: 1,
+        releaseResumeVersion: 1,
+        accountIdentity: "selected-account",
+        adoptIdentity: requirements.identity,
+      });
+      expect(owner.driver.releaseResume, harness).toBeUndefined();
+      await expect(owner.release(requirements.identity)).rejects.toThrow("Plugin Runner release/resume unavailable");
+      await expect(owner.resume(requirements.identity, "transient-ticket")).rejects.toThrow("Plugin Runner release/resume unavailable");
+    }
+    expect(task).not.toHaveBeenCalled();
+  });
 });
 
 describe("verifyPluginRunnerTaskReattachment", () => {
@@ -1427,6 +1620,7 @@ describe("verifyPluginRunnerTaskReattachment", () => {
       runnerSettled: true,
       runnerRecoverableFailure: "transport_reconnect_grace_exceeded",
       runnerDiagnostics: [expect.not.stringContaining("secret-token-value")],
+      runnerExitEvidence: "== plugin task status\nphase=completed\nexitCode=unreported\nsessionStateAvailable=true\ndurableState=read",
     });
     expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state"]);
   });
@@ -1444,6 +1638,24 @@ describe("verifyPluginRunnerTaskReattachment", () => {
     expect(readRemoteRunnerRecoveryError(caught)).toEqual({
       stage: "process_verification",
       reason: "process_not_running",
+      runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=unreported\nsessionStateAvailable=false\ndurableState=not_retained",
+    });
+    expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status"]);
+  });
+
+  it("records the provider's exit code when a Runner killed mid-turn left no saved state", async () => {
+    const task = vi.fn(async (operation: any): Promise<unknown> => {
+      if (operation.kind === "status") {
+        return { kind: "status", taskId: "task", phase: "failed", exitCode: 137, executionStopped: true };
+      }
+      throw new Error(`unexpected operation: ${operation.kind}`);
+    });
+
+    const caught = await verifyPluginRunnerTaskReattachment(task, requirements.identity).catch(error => error);
+    expect(readRemoteRunnerRecoveryError(caught)).toEqual({
+      stage: "process_verification",
+      reason: "process_not_running",
+      runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=137\nsessionStateAvailable=unreported\ndurableState=not_retained",
     });
     expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status"]);
   });
@@ -1460,6 +1672,7 @@ describe("verifyPluginRunnerTaskReattachment", () => {
     expect(readRemoteRunnerRecoveryError(caughtFailed)).toEqual({
       stage: "process_verification",
       reason: "process_not_running",
+      runnerExitEvidence: "== plugin task status\nphase=completed\nexitCode=unreported\nsessionStateAvailable=true\ndurableState=read_failed",
     });
 
     const mismatchedTask = vi.fn(async (operation: any): Promise<unknown> => {
@@ -1483,6 +1696,7 @@ describe("verifyPluginRunnerTaskReattachment", () => {
     expect(readRemoteRunnerRecoveryError(caughtMismatch)).toEqual({
       stage: "process_verification",
       reason: "process_not_running",
+      runnerExitEvidence: "== plugin task status\nphase=completed\nexitCode=unreported\nsessionStateAvailable=true\ndurableState=identity_mismatch",
     });
   });
 
@@ -1546,5 +1760,77 @@ describe("verifyPluginRunnerTaskReattachment", () => {
       reason: "process_not_running",
       providerTurnIssued: false,
     });
+  });
+
+  it("polls startup status with fast exponential backoff when pollMs is omitted", async () => {
+    const recordedDelays: number[] = [];
+    timerDelays.capture = recordedDelays;
+    try {
+      let statusCalls = 0;
+      const task = vi.fn(async (operation: any): Promise<unknown> => {
+        if (operation.kind === "check_project_auth") {
+          return { kind: "project_auth", taskId: "task", allowed: true, provider: operation.provider, configurationId: operation.configurationId };
+        }
+        if (operation.kind === "prepare") {
+          return { kind: "prepared", taskId: "task", launch: { configurationId: "configuration", requirementsDigest: `sha256:${"a".repeat(64)}`, provider: { kind: "codex" } } };
+        }
+        if (operation.kind === "submit") return { kind: "accepted", taskId: "task" };
+        if (operation.kind === "status") {
+          statusCalls += 1;
+          // Return starting for 6 polls to exercise the full [50, 100, 200, 350, 500] ramp and 500ms cap,
+          // then running on the 7th poll.
+          const running = statusCalls >= 7;
+          return { kind: "status", taskId: "task", phase: running ? "running" : "starting", executionStopped: false, sessionStateAvailable: false };
+        }
+        if (operation.kind === "connection") {
+          return { kind: "connection", taskId: "task", endpoint: { kind: "authenticated_websocket", websocketUrl: "wss://fixture.example.test/connect", generation: "fixture", secretHeaders: [] } };
+        }
+        return { kind: "accepted", taskId: "task" };
+      });
+      ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: vi.fn(async () => {}) });
+
+      const owner = createPluginRunnerTaskOwner({
+        taskId: "task",
+        task,
+        projectIds: [],
+        harness: "codex",
+        projectAuthCheckVersion: 1,
+      });
+      await prepare(owner);
+      const registration = await owner.registration({} as never, "run");
+      owner.launcher(launchSpec());
+      registration.activate();
+      await registration.ready();
+
+      expect(statusCalls).toBe(7);
+      expect(recordedDelays).toEqual([50, 100, 200, 350, 500, 500]);
+
+      await registration.release("detach");
+    } finally {
+      timerDelays.capture = null;
+    }
+  });
+
+  it("reports preparation cancellation when release races a failing prepare RPC", async () => {
+    let rejectPrepare!: (error: Error) => void;
+    const task = vi.fn(async (operation: any): Promise<unknown> => {
+      if (operation.kind === "prepare") {
+        return new Promise((_resolve, reject) => { rejectPrepare = reject; });
+      }
+      return { kind: "accepted", taskId: "task" };
+    });
+    const owner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      task,
+      projectIds: [],
+      harness: "codex",
+      projectAuthCheckVersion: 1,
+    });
+    const preparing = prepare(owner);
+    await vi.waitFor(() => expect(task).toHaveBeenCalledWith(expect.objectContaining({ kind: "prepare" }), expect.anything()));
+    const registration = await owner.registration({} as never, "run");
+    await registration.release();
+    rejectPrepare(new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"));
+    await expect(preparing).rejects.toThrow("Plugin Runner preparation cancelled");
   });
 });

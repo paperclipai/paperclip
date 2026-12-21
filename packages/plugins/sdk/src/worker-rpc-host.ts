@@ -3,7 +3,13 @@ import { workspaceProviderBindingSchema } from "@paperclipai/shared";
 import { pluginWorkspaceParamsSchema, pluginWorkspacePrepareParamsSchema, parseWorkspacePrepareResult, parseWorkspaceProviderResult } from "./workspace-provider.js";
 import { environmentTaskOperationSchema, parseEnvironmentTaskResult, type PluginEnvironmentTaskParams } from "./environment-tasks.js";
 import type { AgentLifecycleRequest, AgentLifecycleResult } from "@paperclipai/shared";
-import type { AiConnectionRouterRequest, AiConnectionRouterResult } from "@paperclipai/shared";
+import type {
+  AiConnectionRouterRequest,
+  AiConnectionRouterResult,
+  AiProviderFastResponseRequest,
+  AiProviderRevokeRequest,
+  AiProviderRuntimeRequest,
+} from "@paperclipai/shared";
 import { environmentCreationCleanupErrorData } from "./environment-creation-cleanup.js";
 import { environmentSyncErrorData, withEnvironmentSyncErrorCapture } from "./environment-sync-error.js";
 import { environmentRunnerIngressErrorData } from "./environment-runner-ingress-error.js";
@@ -50,7 +56,7 @@ import { createPluginIdleDrain } from "./idle-drain.js";
  * @see PLUGIN_SPEC.md §14 — SDK Surface
  */
 
-import type { ResourceLifecycleEvent, ConnectorToolRunContext, ConnectorToolListConnection, ConnectorToolDescriptor } from "./types.js";
+import type { ResourceLifecycleEvent, ConnectorToolRunContext, ConnectorToolListConnection, ConnectorToolDescriptor, TelemetryPluginEvent } from "./types.js";
 import type { ListConnectorToolsParams, ListConnectorToolsResult } from "./protocol.js";
 import fs from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -62,6 +68,7 @@ import type {
   AskUserQuestionsInteraction,
   PaperclipPluginManifestV1,
   RequestCheckboxConfirmationInteraction,
+  RequestDecisionViewInteraction,
   RequestConfirmationInteraction,
   SuggestTasksInteraction,
 } from "@paperclipai/shared";
@@ -129,6 +136,7 @@ import type {
   PluginDuplexChannelWriteParams,
   PluginDuplexChannelStopParams,
   PluginDuplexChannelCloseParams,
+  PluginAvailabilityNotice,
   PluginInvocationContext,
   WorkerToHostMethodName,
   WorkerToHostMethods,
@@ -1091,6 +1099,23 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
           }) as Promise<RequestCheckboxConfirmationInteraction>;
         },
 
+        async requestDecisionView(
+          issueId: string,
+          interaction,
+          companyId: string,
+          options?: { authorAgentId?: string },
+        ): Promise<RequestDecisionViewInteraction> {
+          return callHost("issues.createInteraction", {
+            issueId,
+            companyId,
+            interaction: {
+              ...interaction,
+              kind: "request_decision_view",
+            },
+            authorAgentId: options?.authorAgentId,
+          }) as Promise<RequestDecisionViewInteraction>;
+        },
+
         async listInteractions(issueId: string, companyId: string) {
           return callHost("issues.listInteractions", { issueId, companyId });
         },
@@ -1706,7 +1731,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
           : method === "environmentRunnerIngressEndpoint" ? environmentRunnerIngressErrorData(err)
           : method === "environmentStopLease" ? environmentStopErrorData(err)
           : method === "environmentResumeLease" ? environmentResumeErrorData(err)
-          : method === "environmentTask" ? taskError ?? environmentTaskErrorCodeData(err)
+          : method === "environmentTask" ? taskError ?? environmentTaskErrorCodeData(err) ?? workspaceOperationErrorData(err)
           : method === "workspaceOperation" || method === "workspacePrepare" ? workspaceOperationErrorData(err) : undefined));
     } finally {
       done?.();
@@ -1790,6 +1815,25 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       case "routeAiConnection":
         if (!plugin.definition.onRouteAiConnection) throw methodNotImplemented("routeAiConnection");
         return plugin.definition.onRouteAiConnection(params as AiConnectionRouterRequest);
+      case "getAiProviderCatalog":
+        if (!plugin.definition.onGetAiProviderCatalog) throw methodNotImplemented("getAiProviderCatalog");
+        return plugin.definition.onGetAiProviderCatalog();
+      case "prepareAiProviderRuntime":
+        if (!plugin.definition.onPrepareAiProviderRuntime) throw methodNotImplemented("prepareAiProviderRuntime");
+        return plugin.definition.onPrepareAiProviderRuntime(params as AiProviderRuntimeRequest);
+      case "revokeAiProviderRuntime":
+        if (!plugin.definition.onRevokeAiProviderRuntime) throw methodNotImplemented("revokeAiProviderRuntime");
+        return plugin.definition.onRevokeAiProviderRuntime(params as AiProviderRevokeRequest);
+      case "resolveFastResponseRuntime":
+        if (!plugin.definition.onResolveFastResponseRuntime) throw methodNotImplemented("resolveFastResponseRuntime");
+        return plugin.definition.onResolveFastResponseRuntime(params as AiProviderFastResponseRequest);
+      case "notifyPluginAvailability":
+        if (!plugin.definition.onPluginAvailabilityNotice) throw methodNotImplemented("notifyPluginAvailability");
+        return plugin.definition.onPluginAvailabilityNotice(params as PluginAvailabilityNotice);
+      case "emitTelemetryEvent":
+        if (!plugin.definition.onTelemetryEvent) throw methodNotImplemented("emitTelemetryEvent");
+        await plugin.definition.onTelemetryEvent(params as TelemetryPluginEvent);
+        return null;
       case "resolveExternalObject":
         return handleResolveExternalObject(params as ResolveExternalObjectParams);
       case "refreshExternalObjects":
@@ -1948,6 +1992,12 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     if (plugin.definition.onResourceLifecycle) supportedMethods.push("resourceLifecycle");
     if (plugin.definition.onAgentLifecycle) supportedMethods.push("agentLifecycle");
     if (plugin.definition.onRouteAiConnection) supportedMethods.push("routeAiConnection");
+    if (plugin.definition.onGetAiProviderCatalog) supportedMethods.push("getAiProviderCatalog");
+    if (plugin.definition.onPrepareAiProviderRuntime) supportedMethods.push("prepareAiProviderRuntime");
+    if (plugin.definition.onRevokeAiProviderRuntime) supportedMethods.push("revokeAiProviderRuntime");
+    if (plugin.definition.onResolveFastResponseRuntime) supportedMethods.push("resolveFastResponseRuntime");
+    if (plugin.definition.onPluginAvailabilityNotice) supportedMethods.push("notifyPluginAvailability");
+    if (plugin.definition.onTelemetryEvent) supportedMethods.push("emitTelemetryEvent");
     if (plugin.definition.onResolveExternalObject) supportedMethods.push("resolveExternalObject");
     if (plugin.definition.onRefreshExternalObjects) supportedMethods.push("refreshExternalObjects");
     if (plugin.definition.onEnvironmentValidateConfig) supportedMethods.push("environmentValidateConfig");

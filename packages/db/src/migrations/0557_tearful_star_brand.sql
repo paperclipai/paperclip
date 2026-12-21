@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "heartbeat_run_events_tool_execute_span_idx" ON "heartbeat_run_events" USING btree ("company_id","created_at") WHERE "heartbeat_run_events"."event_type" = 'run.performance.span' and ("heartbeat_run_events"."payload" ->> 'span') = 'tool.execute';

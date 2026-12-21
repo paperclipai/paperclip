@@ -1,8 +1,17 @@
 import type { PluginWorkspaceParams, PluginWorkspacePrepareParams, PluginWorkspacePrepareResult, PluginWorkspaceResult } from "./workspace-provider.js";
 import type { PluginEnvironmentTaskParams, PluginEnvironmentTaskResult } from "./environment-tasks.js";
-import type { PluginAgentRuntimeState, PluginAgentRuntimeIdentity } from "./types.js";
+import type { PluginAgentRuntimeState, PluginAgentRuntimeIdentity, TelemetryPluginEvent } from "./types.js";
 import type { AgentLifecycleRequest, AgentLifecycleResult, RunStartupStage } from "@paperclipai/shared";
-import type { AiConnectionRouterRequest, AiConnectionRouterResult } from "@paperclipai/shared";
+import type {
+  AiConnectionRouterRequest,
+  AiConnectionRouterResult,
+  AiProviderCatalogResult,
+  AiProviderFastResponseRequest,
+  AiProviderFastResponseResult,
+  AiProviderRevokeRequest,
+  AiProviderRuntimeRequest,
+  AiProviderRuntimeResult,
+} from "@paperclipai/shared";
 /**
  * JSON-RPC 2.0 message types and protocol helpers for the host ↔ worker IPC
  * channel.
@@ -502,6 +511,36 @@ export interface ListConnectorToolsParams {
 
 export interface ListConnectorToolsResult {
   tools: import("./types.js").ConnectorToolDescriptor[];
+}
+
+/**
+ * Input for the `notifyPluginAvailability` RPC method.
+ * Delivered when a requested plugin or integration becomes available.
+ */
+export interface PluginAvailabilityNotice {
+  /** UUID of the company that owns the availability subscription. */
+  companyId: string;
+  /**
+   * Stable delivery key identifying this availability notification (carried as
+   * `issueId` on the wire). The host may retry delivery after an RPC timeout,
+   * worker crash, or transient failure even if the plugin already sent the
+   * email before the acknowledgement reached the host. Plugin authors MUST
+   * pass `issueId` as the downstream provider's idempotency key to prevent
+   * duplicate emails.
+   */
+  issueId: string;
+  /** Display name of the plugin or integration that is now available. */
+  pluginName: string;
+  /** Verified recipient email address for the availability notification. */
+  email: string;
+}
+
+/**
+ * Result returned by the `notifyPluginAvailability` RPC method.
+ * The host marks the subscription sent only when `accepted` is `true`.
+ */
+export interface PluginAvailabilityNotifyResult {
+  accepted: boolean;
 }
 
 export interface PluginExternalObjectUrlCandidate {
@@ -1469,6 +1508,18 @@ export interface HostToWorkerMethods {
     result: DetectExternalObjectsResult,
   ];
   routeAiConnection: [params: AiConnectionRouterRequest, result: AiConnectionRouterResult];
+  getAiProviderCatalog: [params: Record<string, never>, result: AiProviderCatalogResult];
+  prepareAiProviderRuntime: [params: AiProviderRuntimeRequest, result: AiProviderRuntimeResult];
+  revokeAiProviderRuntime: [params: AiProviderRevokeRequest, result: void];
+  resolveFastResponseRuntime: [
+    params: AiProviderFastResponseRequest,
+    result: AiProviderFastResponseResult | null,
+  ];
+  notifyPluginAvailability: [
+    params: PluginAvailabilityNotice,
+    result: PluginAvailabilityNotifyResult,
+  ];
+  emitTelemetryEvent: [params: TelemetryPluginEvent, result: null];
   resolveExternalObject: [
     params: ResolveExternalObjectParams,
     result: PluginExternalObjectResolveResult,
@@ -1587,15 +1638,13 @@ export interface HostToWorkerMethods {
 /** Union of all host→worker method names. */
 export type HostToWorkerMethodName = keyof HostToWorkerMethods;
 
-/** Required methods the worker MUST implement. */
-export const HOST_TO_WORKER_REQUIRED_METHODS: readonly HostToWorkerMethodName[] = [
+const requiredWorkerMethods = [
   "initialize",
   "health",
   "shutdown",
 ] as const;
 
-/** Optional methods the worker MAY implement. */
-export const HOST_TO_WORKER_OPTIONAL_METHODS: readonly HostToWorkerMethodName[] = [
+const optionalWorkerMethods = [
   "prepareIdleSleep",
   "releaseIdleSleep",
   "validateConfig",
@@ -1614,6 +1663,12 @@ export const HOST_TO_WORKER_OPTIONAL_METHODS: readonly HostToWorkerMethodName[] 
   "listConnectorTools",
   "detectExternalObjects",
   "routeAiConnection",
+  "getAiProviderCatalog",
+  "prepareAiProviderRuntime",
+  "revokeAiProviderRuntime",
+  "resolveFastResponseRuntime",
+  "notifyPluginAvailability",
+  "emitTelemetryEvent",
   "resolveExternalObject",
   "refreshExternalObjects",
   "environmentValidateConfig",
@@ -1645,6 +1700,19 @@ export const HOST_TO_WORKER_OPTIONAL_METHODS: readonly HostToWorkerMethodName[] 
   "duplexChannelStop",
   "duplexChannelClose",
 ] as const;
+
+// Classify every RPC exactly once while keeping the public arrays usable with any method name.
+type RequiredWorkerMethod = typeof requiredWorkerMethods[number];
+type OptionalWorkerMethod = typeof optionalWorkerMethods[number];
+type AssertNever<T extends never> = T;
+type UnclassifiedWorkerMethod = AssertNever<Exclude<HostToWorkerMethodName, RequiredWorkerMethod | OptionalWorkerMethod>>;
+type DuplicateWorkerClassification = AssertNever<RequiredWorkerMethod & OptionalWorkerMethod>;
+
+/** Required methods the worker MUST implement. */
+export const HOST_TO_WORKER_REQUIRED_METHODS: readonly HostToWorkerMethodName[] = requiredWorkerMethods;
+
+/** Optional methods the worker MAY implement. */
+export const HOST_TO_WORKER_OPTIONAL_METHODS: readonly HostToWorkerMethodName[] = optionalWorkerMethods;
 
 // ---------------------------------------------------------------------------
 // Worker → Host Method Signatures (SDK client calls)

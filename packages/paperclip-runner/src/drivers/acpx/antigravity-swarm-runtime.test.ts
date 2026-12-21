@@ -357,7 +357,7 @@ describe("Antigravity CLI swarm runtime", () => {
   });
 
   it("treats a saved conversation as one a swarm cannot reopen, so the server starts a fresh one", async () => {
-    await expect(openAntigravitySwarmRuntime(setup("success", { restoringSession: true }).options))
+    await expect(openAntigravitySwarmRuntime(setup("success", { resumeIdentity: { acpxRecordId: "saved", backendSessionId: "session", agentSessionId: "session" } }).options))
       .rejects.toMatchObject({ code: "ANTIGRAVITY_SAVED_STATE_INCOMPATIBLE" });
   });
 

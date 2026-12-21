@@ -254,13 +254,13 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
   it("lets only a person choose an unauthenticated public webhook trigger", async () => {
     const f = await seedFixture();
     const webhook = { kind: "webhook", enabled: true, replayWindowSec: 300 } as const;
-    const agent = { agentId: f.agentId };
+    const agent = { requester: null, agentId: f.agentId };
     await expect(f.svc.createTrigger(f.routine.id, { ...webhook, signingMode: "none" }, agent))
       .rejects.toMatchObject({ status: 403, message: expect.stringContaining("Agents can only create authenticated webhook triggers") });
     const signed = await f.svc.createTrigger(f.routine.id, { ...webhook, signingMode: "bearer" }, agent);
     expect(signed.trigger.signingMode).toBe("bearer");
     await expect(f.svc.updateTrigger(signed.trigger.id, { signingMode: "none" }, agent)).rejects.toMatchObject({ status: 403 });
-    const open = await f.svc.createTrigger(f.routine.id, { ...webhook, signingMode: "none" }, { userId: "board-user" });
+    const open = await f.svc.createTrigger(f.routine.id, { ...webhook, signingMode: "none" }, { requester: null, userId: "board-user" });
     expect(open.trigger.signingMode).toBe("none");
     await expect(f.svc.updateTrigger(open.trigger.id, { label: "Inbound", signingMode: "none" }, agent))
       .resolves.toMatchObject({ trigger: { label: "Inbound", signingMode: "none" } });
@@ -274,7 +274,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
   it("preserves creation ancestry through regular webhooks, child tasks, and standalone follow-ups", async () => {
     vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID().repeat(2));
     const f = await seedFixture();
-    const a = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "app_webhook", replayWindowSec: 300 }, {});
+    const a = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "app_webhook", replayWindowSec: 300 }, { requester: null });
     const first = await f.svc.firePublicTrigger(a.trigger.publicId!, {
       authorizationHeader: `Bearer ${a.secretMaterial!.webhookSecret}`, payload: { event: "build.failed" },
     });
@@ -290,7 +290,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
 
     const secondRoutine = await f.svc.create(f.companyId, { title: "Independent webhook consumer", assigneeAgentId: f.agentId,
       priority: "medium", status: "active", concurrencyPolicy: "coalesce_if_active", catchUpPolicy: "skip_missed", variables: [] }, {});
-    const b = await f.svc.createTrigger(secondRoutine.id, { kind: "webhook", enabled: true, signingMode: "app_webhook", replayWindowSec: 300 }, {});
+    const b = await f.svc.createTrigger(secondRoutine.id, { kind: "webhook", enabled: true, signingMode: "app_webhook", replayWindowSec: 300 }, { requester: null });
     const legacy = await f.svc.firePublicTrigger(b.trigger.publicId!, {
       authorizationHeader: `Bearer ${b.secretMaterial!.webhookSecret}`, payload: { event: "another-provider.completed" },
     });
@@ -338,7 +338,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
 
   it("ignores sender-supplied provenance in ordinary webhook payloads", async () => {
     const f = await seedFixture();
-    const configured = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "app_webhook", replayWindowSec: 300 }, {});
+    const configured = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "app_webhook", replayWindowSec: 300 }, { requester: null });
     const claimed = randomUUID();
     const receipt = dispatchedRun(await f.svc.firePublicTrigger(configured.trigger.publicId!, {
       authorizationHeader: `Bearer ${configured.secretMaterial!.webhookSecret}`,
@@ -354,7 +354,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID().repeat(2));
     vi.stubEnv("PAPERCLIP_AGENT_JWT_TTL_SECONDS", "3600");
     const f = await seedFixture(), other = await seedFixture();
-    const configured = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "app_webhook", replayWindowSec: 300 }, {});
+    const configured = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "app_webhook", replayWindowSec: 300 }, { requester: null });
     const [foreign] = await db.insert(heartbeatRuns).values({ companyId: other.companyId, agentId: other.agentId, status: "running" }).returning();
     const [stopped] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running",
       resultJson: { executionCancellation: { state: "requested" } } }).returning();
@@ -376,7 +376,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
 
   it("keeps missing, cyclic, or foreign creation links unknown and private sources unshareable", async () => {
     const f = await seedFixture();
-    const configured = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "bearer", replayWindowSec: 300 }, {});
+    const configured = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "bearer", replayWindowSec: 300 }, { requester: null });
     const receipt = dispatchedRun(await f.svc.firePublicTrigger(configured.trigger.publicId!, { authorizationHeader: `Bearer ${configured.secretMaterial!.webhookSecret}` }));
     const rootId = receipt.linkedIssueId!;
     await db.update(projects).set({ visibility: "private" }).where(eq(projects.id, f.projectId));
@@ -428,7 +428,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
   it("preserves the original database error and permits retry after a provenance lookup outage", async () => {
     vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID().repeat(2));
     const f = await seedFixture();
-    const configured = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "app_webhook", replayWindowSec: 300 }, {});
+    const configured = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "app_webhook", replayWindowSec: 300 }, { requester: null });
     const source = await f.issueSvc.create(f.companyId, { title: "Caller source" });
     const [caller] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
       nativeIssueId: source.id, status: "running" }).returning();
@@ -449,7 +449,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
 
   it("resolves legacy creation activity and bounds excessive ancestry", async () => {
     const f = await seedFixture();
-    const configured = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "app_webhook", replayWindowSec: 300 }, {});
+    const configured = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "app_webhook", replayWindowSec: 300 }, { requester: null });
     const receipt = await f.svc.firePublicTrigger(configured.trigger.publicId!, {
       authorizationHeader: `Bearer ${configured.secretMaterial!.webhookSecret}` });
     const [root] = await db.select().from(issues).where(eq(issues.id, receipt.linkedIssueId!));
@@ -467,7 +467,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
 
   it("preserves timestamped HMAC replay protection when routine scope is requested", async () => {
     const f = await seedFixture();
-    const configured = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "hmac_sha256", replayWindowSec: 300 }, {});
+    const configured = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "hmac_sha256", replayWindowSec: 300 }, { requester: null });
     const timestampHeader = String(Date.now()), rawBody = Buffer.from('{"event":"build.failed"}');
     const signatureHeader = `sha256=${createHmac("sha256", configured.secretMaterial!.webhookSecret).update(timestampHeader + ".").update(rawBody).digest("hex")}`;
     const delivery = { timestampHeader, rawBody, signatureHeader, payload: { event: "build.failed" } };
@@ -480,8 +480,8 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
 
   it.each(["trigger", "routine"] as const)("supports explicit %s-scoped webhook idempotency", async idempotencyScope => {
     const f = await seedFixture();
-    const a = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "app_webhook", replayWindowSec: 300 }, {});
-    const b = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "app_webhook", replayWindowSec: 300 }, {});
+    const a = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "app_webhook", replayWindowSec: 300 }, { requester: null });
+    const b = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "app_webhook", replayWindowSec: 300 }, { requester: null });
     const first = dispatchedRun(await f.svc.firePublicTrigger(a.trigger.publicId!, { authorizationHeader: `Bearer ${a.secretMaterial!.webhookSecret}`,
       idempotencyScope, idempotencyKey: "occurrence-1", payload: { sender: "A" } }));
     const second = dispatchedRun(await f.svc.firePublicTrigger(b.trigger.publicId!, { authorizationHeader: `Bearer ${b.secretMaterial!.webhookSecret}`,
@@ -501,8 +501,8 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
 
   it("shares routine-scoped suppressed receipts across triggers without enqueuing work", async () => {
     const f = await seedFixture({ runtimeEnv: { PAPERCLIP_IN_WORKTREE: "yes", PAPERCLIP_INSTANCE_ID: "worktree-routines-test" } });
-    const a = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "none", replayWindowSec: 300 }, {});
-    const b = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "none", replayWindowSec: 300 }, {});
+    const a = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "none", replayWindowSec: 300 }, { requester: null });
+    const b = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "none", replayWindowSec: 300 }, { requester: null });
     const first = dispatchedRun(await f.svc.firePublicTrigger(a.trigger.publicId!, { idempotencyScope: "routine", idempotencyKey: "occurrence" }));
     const retry = dispatchedRun(await f.svc.firePublicTrigger(b.trigger.publicId!, { idempotencyScope: "routine", idempotencyKey: "occurrence" }));
     expect(first).toMatchObject({ status: "skipped", failureReason: "worktree_execution_cutoff" });
@@ -516,7 +516,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.routineSchedules, event => { events.push(event); });
     try {
       const created = await f.svc.createTrigger(f.routine.id,
-        { kind: "schedule", enabled: true, cronExpression: "0 * * * *", timezone: "UTC" }, {});
+        { kind: "schedule", enabled: true, cronExpression: "0 * * * *", timezone: "UTC" }, { requester: null });
       expect(events).toEqual(["intent", "settled"]);
       events.length = 0;
       await f.svc.updateTrigger(created.trigger.id, { cronExpression: "30 * * * *" }, {});
@@ -1203,7 +1203,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       label: "Daily",
       cronExpression: "0 10 * * *",
       timezone: "UTC",
-    }, {});
+    }, { requester: null });
 
     const detail = await svc.getDetail(routine.id);
 
@@ -1282,7 +1282,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     await expect(svc.update(routine.id, {
       responsibleUserId: userId, baseRevisionId: routine.latestRevisionId,
     }, {})).rejects.toThrow("Routine was updated by someone else");
-    const restored = await svc.restoreRevision(routine.id, routine.latestRevisionId!, {});
+    const restored = await svc.restoreRevision(routine.id, routine.latestRevisionId!, { requester: null });
     expect(restored.routine.responsibleUserId).toBe(userId);
     expect(restored.revision.snapshot.routine.responsibleUserId).toBe(userId);
   });
@@ -1497,7 +1497,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       activityGateScope: "project",
     }, {});
 
-    const restored = await svc.restoreRevision(routine.id, revision1Id, {});
+    const restored = await svc.restoreRevision(routine.id, revision1Id, { requester: null });
 
     expect(restored.restoredFromRevisionId).toBe(revision1Id);
     expect(restored.restoredFromRevisionNumber).toBe(1);
@@ -1528,7 +1528,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       activityGateScope: "project",
     }, {});
 
-    const restored = await svc.restoreRevision(routine.id, revision1Id, {});
+    const restored = await svc.restoreRevision(routine.id, revision1Id, { requester: null });
 
     expect(restored.routine.activityGatePolicy).toBe("always");
     expect(restored.routine.activityGateScope).toBe("company");
@@ -1540,7 +1540,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     const { routine, svc } = await seedFixture();
 
     await expect(
-      svc.restoreRevision(routine.id, routine.latestRevisionId!, {}),
+      svc.restoreRevision(routine.id, routine.latestRevisionId!, { requester: null }),
     ).rejects.toMatchObject({
       status: 409,
       details: {
@@ -1556,12 +1556,12 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       enabled: true,
       signingMode: "bearer",
       replayWindowSec: 300,
-    }, {});
+    }, { requester: null });
     await svc.deleteTrigger(created.trigger.id, {});
     await expect(db.select().from(companySecrets).where(eq(companySecrets.id, created.trigger.secretId!))).resolves.toHaveLength(0);
     await expect(db.select().from(companySecretBindings).where(eq(companySecretBindings.secretId, created.trigger.secretId!))).resolves.toHaveLength(0);
 
-    const restored = await svc.restoreRevision(routine.id, created.revision.id, {});
+    const restored = await svc.restoreRevision(routine.id, created.revision.id, { requester: null });
 
     expect(restored.secretMaterials).toHaveLength(1);
     expect(restored.secretMaterials[0]).toMatchObject({
@@ -1586,7 +1586,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       label: "Business hours",
       cronExpression,
       timezone: "UTC",
-    }, {});
+    }, { requester: null });
 
     expect(created.trigger.cronExpression).toBe(cronExpression);
 
@@ -1616,7 +1616,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     await svc.update(routine.id, { assigneeAgentId: otherAgentId }, {});
 
     await expect(
-      svc.restoreRevision(routine.id, revision1Id, { agentId: otherAgentId }),
+      svc.restoreRevision(routine.id, revision1Id, { requester: null, agentId: otherAgentId }),
     ).rejects.toMatchObject({
       status: 403,
       message: "Agents can only restore routine revisions assigned to themselves",
@@ -1637,7 +1637,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       .where(eq(agents.id, agentId));
 
     await expect(
-      svc.restoreRevision(routine.id, revision1Id, { userId: "board-user" }),
+      svc.restoreRevision(routine.id, revision1Id, { requester: null, userId: "board-user" }),
     ).rejects.toMatchObject({
       status: 409,
       message: "Cannot assign routines to terminated agents",
@@ -1728,14 +1728,14 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       enabled: true,
       signingMode: "bearer",
       replayWindowSec: 300,
-    }, {});
+    }, { requester: null });
     expect(created.revision.revisionNumber).toBe(2);
     expect(created.secretMaterial?.webhookSecret).toBeTruthy();
 
     const updated = await svc.updateTrigger(created.trigger.id, { label: "deploy hook" }, {});
     expect(updated?.revision.revisionNumber).toBe(3);
 
-    const rotated = await svc.rotateTriggerSecret(created.trigger.id, {});
+    const rotated = await svc.rotateTriggerSecret(created.trigger.id, { requester: null });
     expect(rotated.revision.revisionNumber).toBe(4);
     expect(rotated.secretMaterial.webhookSecret).toBeTruthy();
 
@@ -1856,7 +1856,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     const { trigger } = await svc.createTrigger(
       routine.id,
       { kind: "schedule", enabled: true, cronExpression: "0 0 * * *", timezone: "UTC" },
-      { userId: responsibleUserId },
+      { requester: null, userId: responsibleUserId },
     );
 
     await db
@@ -2280,7 +2280,6 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
         executionWorkspacePolicy: {
           enabled: true,
           defaultMode: "shared_workspace",
-          defaultProjectWorkspaceId: projectWorkspaceId,
         },
       })
       .where(eq(projects.id, projectId));
@@ -2342,7 +2341,6 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
         executionWorkspacePolicy: {
           enabled: true,
           defaultMode: "shared_workspace",
-          defaultProjectWorkspaceId: projectWorkspaceId,
         },
       })
       .where(eq(projects.id, projectId));
@@ -2512,7 +2510,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
         label: "daily",
         cronExpression: "0 10 * * *",
         timezone: "UTC",
-      }, {}),
+      }, { requester: null }),
     ).rejects.toThrow(/require defaults for required variables/i);
   });
 
@@ -2561,7 +2559,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
         label: "daily",
         cronExpression: "0 10 * * *",
         timezone: "UTC",
-      }, {}),
+      }, { requester: null }),
     ).rejects.toThrow(/require defaults for required variables/i);
   });
 
@@ -2673,7 +2671,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
         signingMode: "hmac_sha256",
         replayWindowSec: 300,
       },
-      {},
+      { requester: null },
     );
 
     expect(trigger.publicId).toBeTruthy();
@@ -2709,7 +2707,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
         signingMode: "hmac_sha256",
         replayWindowSec: 300,
       },
-      {},
+      { requester: null },
     );
 
     const payload = { event: "acceptance" };
@@ -2751,7 +2749,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
         signingMode: "hmac_sha256",
         replayWindowSec: 300,
       },
-      {},
+      { requester: null },
     );
 
     const payload = { event: "concurrent" };
@@ -2793,7 +2791,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
         signingMode: "hmac_sha256",
         replayWindowSec: 300,
       },
-      {},
+      { requester: null },
     );
 
     const payload = { event: "suppressed" };
@@ -2878,7 +2876,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
           signingMode: "hmac_sha256",
           replayWindowSec: 300,
         },
-        {},
+        { requester: null },
       );
 
       const [secret] = await db
@@ -2902,7 +2900,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     const fixture = await seedFixture();
     const created = await fixture.svc.createTrigger(fixture.routine.id, {
       kind: "webhook", enabled: true, signingMode, replayWindowSec: 300, setupPending,
-    }, {});
+    }, { requester: null });
     const delivery = (extra: Record<string, unknown> = {}, secret = created.secretMaterial!.webhookSecret) => {
       const payload = { event: "meeting.summarized", meeting_id: "meeting-1", timestamp: 1780000000000, ...extra };
       const rawBody = Buffer.from(JSON.stringify(payload, null, 2));
@@ -3032,7 +3030,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
   it("restores the Fireflies signing mode through routine revisions", async () => {
     const { svc, routine, trigger, revision, secretMaterial } = await firefliesFixture(false, "fireflies_hmac");
     await svc.updateTrigger(trigger.id, { signingMode: "bearer" }, {});
-    const restored = await svc.restoreRevision(routine.id, revision.id, {});
+    const restored = await svc.restoreRevision(routine.id, revision.id, { requester: null });
     expect(restored.revision.snapshot.triggers[0]?.signingMode).toBe("fireflies_hmac");
     expect((await svc.getTrigger(trigger.id))?.signingMode).toBe("fireflies_hmac");
     expect(JSON.stringify(restored.revision.snapshot)).not.toContain(secretMaterial!.webhookSecret);
@@ -3061,7 +3059,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     const first = await firefliesFixture();
     const second = await firefliesFixture();
     await expect(second.svc.firePublicTrigger(second.trigger.publicId!, first.delivery())).rejects.toMatchObject({ status: 401 });
-    const rotated = await first.svc.rotateTriggerSecret(first.trigger.id, {});
+    const rotated = await first.svc.rotateTriggerSecret(first.trigger.id, { requester: null });
     await expect(first.svc.firePublicTrigger(first.trigger.publicId!, first.delivery())).rejects.toMatchObject({ status: 401 });
     await expect(first.svc.firePublicTrigger(first.trigger.publicId!, first.delivery({}, rotated.secretMaterial.webhookSecret)))
       .resolves.toMatchObject({ status: "issue_created" });
@@ -3090,7 +3088,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
         signingMode: "github_hmac",
       replayWindowSec: 300,
       },
-      {},
+      { requester: null },
     );
 
     const payload = { action: "opened", pull_request: { number: 1 } };
@@ -3119,7 +3117,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
         signingMode: "github_hmac",
       replayWindowSec: 300,
       },
-      {},
+      { requester: null },
     );
 
     const rawBody = Buffer.from(JSON.stringify({ ok: true }));
@@ -3143,7 +3141,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
         signingMode: "none",
       replayWindowSec: 300,
       },
-      {},
+      { requester: null },
     );
 
     const run = await svc.firePublicTrigger(trigger.publicId!, {
@@ -3160,12 +3158,12 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     const { trigger: scheduleTrigger } = await svc.createTrigger(
       routine.id,
       { kind: "schedule", enabled: true, cronExpression: "0 0 * * *", timezone: "UTC" },
-      {},
+      { requester: null },
     );
     const { trigger: webhookTrigger } = await svc.createTrigger(
       routine.id,
       { kind: "webhook", enabled: true, signingMode: "none", replayWindowSec: 300 },
-      {},
+      { requester: null },
     );
     const pastDue = new Date("2020-01-01T00:00:00.000Z");
     await db.update(routineTriggers).set({ nextRunAt: pastDue }).where(eq(routineTriggers.id, scheduleTrigger.id));
@@ -3205,8 +3203,8 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     }, {});
     await db.update(routines).set({ createdAt: new Date("2024-12-31T23:59:59.000Z") }).where(eq(routines.id, oldRoutine.id));
     await db.update(routines).set({ createdAt: new Date("2025-01-01T00:00:01.000Z") }).where(eq(routines.id, newRoutine.id));
-    const { trigger: oldTrigger } = await svc.createTrigger(oldRoutine.id, { kind: "schedule", enabled: true, cronExpression: "0 0 * * *", timezone: "UTC" }, {});
-    const { trigger: newTrigger } = await svc.createTrigger(newRoutine.id, { kind: "schedule", enabled: true, cronExpression: "0 0 * * *", timezone: "UTC" }, {});
+    const { trigger: oldTrigger } = await svc.createTrigger(oldRoutine.id, { kind: "schedule", enabled: true, cronExpression: "0 0 * * *", timezone: "UTC" }, { requester: null });
+    const { trigger: newTrigger } = await svc.createTrigger(newRoutine.id, { kind: "schedule", enabled: true, cronExpression: "0 0 * * *", timezone: "UTC" }, { requester: null });
     await db.update(routineTriggers).set({ nextRunAt: new Date("2020-01-01T00:00:00.000Z") }).where(eq(routineTriggers.id, oldTrigger.id));
     await db.update(routineTriggers).set({ nextRunAt: new Date("2020-01-01T00:00:00.000Z") }).where(eq(routineTriggers.id, newTrigger.id));
 
@@ -3219,7 +3217,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
 
   it("excludes removed schedules from dispatch and resumes them after Undo", async () => {
     const { routine, svc, wakeups } = await seedFixture({ runtimeEnv: {} });
-    const { trigger } = await svc.createTrigger(routine.id, { kind: "schedule", enabled: true, cronExpression: "0 9 * * *", timezone: "UTC" }, {});
+    const { trigger } = await svc.createTrigger(routine.id, { kind: "schedule", enabled: true, cronExpression: "0 9 * * *", timezone: "UTC" }, { requester: null });
     await svc.updateTrigger(trigger.id, { archived: true }, {});
     const due = new Date("2026-09-19T09:00:00Z");
     await db.update(routineTriggers).set({ nextRunAt: due }).where(eq(routineTriggers.id, trigger.id));
@@ -3242,7 +3240,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       enabled: true,
       cronExpression: "*/10 * * * *",
       timezone: "UTC",
-    }, {});
+    }, { requester: null });
     await db.update(routineTriggers).set({
       nextRunAt: new Date("2026-07-16T00:00:00.000Z"),
     }).where(eq(routineTriggers.id, trigger.id));
@@ -3266,7 +3264,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       enabled: true,
       cronExpression: "0 * * * *",
       timezone: "UTC",
-    }, {});
+    }, { requester: null });
     await db.update(routineTriggers).set({
       nextRunAt: new Date("2026-07-16T00:00:00.000Z"),
     }).where(eq(routineTriggers.id, trigger.id));
@@ -3291,7 +3289,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       enabled: true,
       cronExpression: "0,30 9 * * *",
       timezone: "UTC",
-    }, {});
+    }, { requester: null });
     await db.update(routineTriggers).set({
       nextRunAt: new Date("2026-07-14T09:00:00.000Z"),
     }).where(eq(routineTriggers.id, trigger.id));
@@ -3316,7 +3314,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       enabled: true,
       cronExpression: "*/10 * * * 1-5",
       timezone: "UTC",
-    }, {});
+    }, { requester: null });
     await db.update(routineTriggers).set({
       nextRunAt: new Date("2026-07-13T00:00:00.000Z"),
     }).where(eq(routineTriggers.id, trigger.id));
@@ -3335,7 +3333,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     const { routine, svc } = await seedFixture({ runtimeEnv });
     await armWorktreeExecution(new Date("2025-01-01T00:00:00.000Z"));
     await db.update(routines).set({ createdAt: new Date("2024-12-31T23:59:59.000Z") }).where(eq(routines.id, routine.id));
-    const { trigger } = await svc.createTrigger(routine.id, { kind: "webhook", enabled: true, signingMode: "none", replayWindowSec: 300 }, {});
+    const { trigger } = await svc.createTrigger(routine.id, { kind: "webhook", enabled: true, signingMode: "none", replayWindowSec: 300 }, { requester: null });
 
     const webhookRun = await svc.firePublicTrigger(trigger.publicId!, { payload: { event: "created" } });
     expect(webhookRun).toMatchObject({ status: "skipped", failureReason: "worktree_execution_cutoff", linkedIssueId: null });
@@ -3353,7 +3351,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
         cronExpression: "0 0 * * *",
         timezone: "UTC",
       },
-      {},
+      { requester: null },
     );
 
     const pastDue = new Date("2020-01-01T00:00:00.000Z");
@@ -3438,7 +3436,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       enabled: true,
       cronExpression: "* * * * *",
       timezone: "UTC",
-    }, {});
+    }, { requester: null });
     const firstTick = new Date();
     await db.update(routineTriggers).set({ nextRunAt: new Date(firstTick.getTime() - 1_000) }).where(eq(routineTriggers.id, trigger.id));
 
@@ -3489,10 +3487,157 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
   it("bypasses the activity gate for webhook dispatches", async () => {
     const { routine, svc } = await seedFixture();
     await db.update(routines).set({ activityGatePolicy: "require_external_activity" }).where(eq(routines.id, routine.id));
-    const { trigger } = await svc.createTrigger(routine.id, { kind: "webhook", enabled: true, signingMode: "none", replayWindowSec: 300 }, {});
+    const { trigger } = await svc.createTrigger(routine.id, { kind: "webhook", enabled: true, signingMode: "none", replayWindowSec: 300 }, { requester: null });
 
     const run = await svc.firePublicTrigger(trigger.publicId!, { payload: { source: "test" } });
 
     expect(run).toMatchObject({ source: "webhook", status: "issue_created" });
+  });
+
+  async function runBeforeDeadlockTimeout<T>(operation: Promise<T>, timeoutMs = 5_000): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        void db
+          .execute(
+            sql`select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and datname = current_database() and state <> 'idle'`,
+          )
+          .catch(() => undefined);
+        reject(new Error(`Routine dispatch timed out after ${timeoutMs}ms (possible database pool deadlock)`));
+      }, timeoutMs);
+    });
+    try {
+      return await Promise.race([operation, timeout]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      await operation.catch(() => undefined);
+    }
+  }
+
+  it("dispatches a manual agent-run routine with a parent task without deadlocking", async () => {
+    const { companyId, agentId, issueSvc, projectId, svc } = await seedFixture();
+    const parent = await issueSvc.create(companyId, {
+      projectId,
+      title: "Parent task",
+      status: "todo",
+      assigneeAgentId: agentId,
+    });
+    const childRoutine = await svc.create(
+      companyId,
+      {
+        projectId,
+        goalId: null,
+        parentIssueId: parent.id,
+        title: "Child routine",
+        description: "Run under parent task",
+        assigneeAgentId: agentId,
+        priority: "medium",
+        status: "active",
+        concurrencyPolicy: "coalesce_if_active",
+        catchUpPolicy: "skip_missed",
+        variables: [],
+      },
+      { agentId },
+    );
+
+    const run = await runBeforeDeadlockTimeout(
+      svc.runRoutine(childRoutine.id, { source: "manual" }, { agentId }),
+    );
+
+    expect(run.status).toBe("issue_created");
+    expect(run.linkedIssueId).toBeTruthy();
+    const [createdIssue] = await db
+      .select({ id: issues.id, parentId: issues.parentId })
+      .from(issues)
+      .where(eq(issues.id, run.linkedIssueId!));
+    expect(createdIssue).toMatchObject({ id: run.linkedIssueId, parentId: parent.id });
+
+    await expect(
+      db.update(issues).set({ title: "Parent task updated" }).where(eq(issues.id, parent.id)),
+    ).resolves.toBeDefined();
+  });
+
+  it("dispatches a scheduled agent-authored routine with a parent task without deadlocking", async () => {
+    const { companyId, agentId, issueSvc, projectId, svc } = await seedFixture();
+    const authorAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: authorAgentId,
+      companyId,
+      name: "RoutineAuthor",
+      role: "engineer",
+      status: "active",
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const parent = await issueSvc.create(companyId, {
+      projectId,
+      title: "Scheduled parent task",
+      status: "todo",
+      assigneeAgentId: agentId,
+    });
+    const scheduledRoutine = await svc.create(
+      companyId,
+      {
+        projectId,
+        goalId: null,
+        parentIssueId: parent.id,
+        title: "Scheduled child routine",
+        description: "Scheduled run under parent task",
+        assigneeAgentId: agentId,
+        priority: "medium",
+        status: "active",
+        concurrencyPolicy: "always_enqueue",
+        catchUpPolicy: "skip_missed",
+        variables: [],
+      },
+      { agentId: authorAgentId },
+    );
+    const { trigger } = await svc.createTrigger(
+      scheduledRoutine.id,
+      {
+        kind: "schedule",
+        enabled: true,
+        cronExpression: "* * * * *",
+        timezone: "UTC",
+      },
+      { requester: null, agentId: authorAgentId },
+    );
+    const tickAt = new Date();
+    await db
+      .update(routineTriggers)
+      .set({ nextRunAt: new Date(tickAt.getTime() - 1_000) })
+      .where(eq(routineTriggers.id, trigger.id));
+
+    const result = await runBeforeDeadlockTimeout(svc.tickScheduledTriggers(tickAt));
+    expect(result).toEqual({ triggered: 1 });
+
+    const [createdRun] = await db
+      .select()
+      .from(routineRuns)
+      .where(eq(routineRuns.routineId, scheduledRoutine.id));
+    expect(createdRun).toMatchObject({ source: "schedule", status: "issue_created" });
+    expect(createdRun?.linkedIssueId).toBeTruthy();
+
+    const [createdIssue] = await db
+      .select({ id: issues.id, parentId: issues.parentId })
+      .from(issues)
+      .where(eq(issues.id, createdRun!.linkedIssueId!));
+    expect(createdIssue).toMatchObject({ id: createdRun!.linkedIssueId, parentId: parent.id });
+
+    await db
+      .update(agents)
+      .set({ permissions: { interactions: { canAssignTasksToAgents: false } } })
+      .where(eq(agents.id, authorAgentId));
+    await expect(
+      svc.runRoutine(scheduledRoutine.id, { source: "api" }, {}),
+    ).rejects.toMatchObject({
+      status: 403,
+      details: expect.objectContaining({
+        permission: "canAssignTasksToAgents",
+        actorAgentId: authorAgentId,
+      }),
+    });
   });
 });

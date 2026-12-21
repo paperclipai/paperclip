@@ -267,6 +267,13 @@ export async function askOnIssue(
       }
     }
 
+    if ((actor.principalType === "agent" || actor.agentId !== null) && input.humanOnly === true) {
+      throw unprocessable(
+        "Agents cannot set humanOnly on ask_user_questions; omit humanOnly.",
+        { code: "interaction_agent_human_only_disallowed" },
+      );
+    }
+
     if (issue.claimTokenHash !== null) {
       const epochMatches =
         input.claimEpoch === undefined || Number(issue.claimEpoch ?? 0) === input.claimEpoch;

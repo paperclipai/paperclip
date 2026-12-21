@@ -12,13 +12,15 @@ import {
   type AiManagedConnectionSummary,
 } from "@paperclipai/shared";
 import { aiConnectionsApi } from "@/api/ai-connections";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
+import { queryKeys } from "@/lib/queryKeys";
 import { describeError } from "@/api/errors";
 import { useQueryView } from "@/components/QueryView";
 import { AiConnectionSelect } from "./AiConnectionSelect";
 import { AiProviderSetup } from "./AiProviderSetup";
 import { AiConnectionCredentialStep } from "./AiConnectionCredentialStep";
 import { AiConnectionLegacyNotice } from "./AiConnectionManagement";
-import { aiConnectionDisplayLabel, isAiConnectionCompatibleForSelection } from "./model";
+import { isAiConnectionCompatibleForSelection } from "./model";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -27,7 +29,6 @@ import {
   DialogHeader,
   DialogTitle,
   DialogDescription,
-  DialogFooter,
 } from "@/components/ui/dialog";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
@@ -119,7 +120,6 @@ export function AiConnectionField({
   const returnFocus = useRef<HTMLElement | null>(null);
   const restoreFocus = (event: Event) => { event.preventDefault(); returnFocus.current?.focus(); };
   const [adopting, setAdopting] = useState(false);
-  const [pendingAdoption, setPendingAdoption] = useState<AiRuntimeConnectionBinding>();
   const [connecting, setConnecting] = useState(false);
   const [advancedSetup, setAdvancedSetup] = useState(false);
   const viewGeneration = useRef(0);
@@ -135,23 +135,15 @@ export function AiConnectionField({
   const [reconnecting, setReconnecting] = useState<AiManagedConnectionSummary>();
   const [allAgents, setAllAgents] = useState(true);
   const [savedAccount, setSavedAccount] = useState<{ connectionId: string; grantId: string; method: AiAuthMethod }>();
-  const changeBinding = (next: AiRuntimeConnectionBinding) => {
-    if (legacy && !value) { if (!connecting) returnFocus.current = document.activeElement as HTMLElement; setPendingAdoption(next); }
-    else onChange(next);
-  };
   const client = useQueryClient();
-  const accounts = useQuery({
-    queryKey: ["ai-connections", companyId, agentId],
-    queryFn: () => aiConnectionsApi.list(companyId, agentId),
-    enabled: Boolean(provider),
-  });
+  const accounts = useQuery(
+    aiConnectionsQueryOptions(companyId, {
+      agentId,
+      enabled: Boolean(provider),
+    }),
+  );
   const accountsView = useQueryView(accounts);
   const personalDefault = accounts.data?.connections.find((account) => account.provider === provider && account.isDefault && account.ownership === "personal" && account.ownerUserId === accounts.data.currentUserId);
-  const pendingAccount = pendingAdoption?.mode === "responsible_user"
-    ? personalDefault
-    : pendingAdoption && pendingAdoption.mode !== "router"
-      ? accounts.data?.connections.find(account => account.id === pendingAdoption.connectionId && account.grantId === pendingAdoption.grantId)
-      : undefined;
   const selectDefault = useMutation({
     mutationFn: async (result: NonNullable<typeof savedAccount>) => {
       // Reconnect retains the existing default and its access. A new account
@@ -160,8 +152,8 @@ export function AiConnectionField({
       return result;
     },
     onSuccess: async (result) => {
-      await client.invalidateQueries({ queryKey: ["ai-connections", companyId] });
-      changeBinding({ provider: provider!, method: result.method, mode: "responsible_user" });
+      await client.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
+      onChange({ provider: provider!, method: result.method, mode: "responsible_user" });
       closeConnection();
     },
   });
@@ -200,8 +192,8 @@ export function AiConnectionField({
       {(compatiblePools.length > 0 || value?.mode === "router") && <label className="block space-y-1 text-sm">
         AI connection
         <select className={cn("block w-full rounded-md border bg-background px-3 py-2", ANALYTICS_MASK_CLASS)} disabled={readOnly} value={value?.mode === "router" ? value.connectionId : ""} onChange={event => {
-          if (event.target.value) changeBinding({ mode: "router", connectionId: event.target.value });
-          else changeBinding({ mode: "responsible_user", provider, method });
+          if (event.target.value) onChange({ mode: "router", connectionId: event.target.value });
+          else onChange({ mode: "responsible_user", provider, method });
         }}>
           <option value="">Individual account</option>
           {compatiblePools.map(pool => <option key={pool.id} value={pool.id}>{pool.name} · Experimental pool</option>)}
@@ -215,6 +207,7 @@ export function AiConnectionField({
         onUseHarnessAuth={onUseHarnessAuth}
         requirement={{ companyId, provider }}
         connections={accounts.data?.connections ?? []}
+        pluginProviders={accounts.data?.pluginProviders}
         value={value}
         currentUserId={accounts.data?.currentUserId ?? ""}
         agentId={agentId ?? ""}
@@ -223,52 +216,12 @@ export function AiConnectionField({
         loading={accounts.isPending || accountsView.kind === "reconnecting"}
         error={accountsView.kind === "error" ? describeError(accounts.error).body : undefined}
         onChange={(binding) =>
-          changeBinding(aiConnectionBindingSchema.parse(binding))
+          onChange(aiConnectionBindingSchema.parse(binding))
         }
         onConnect={() => openConnection()}
         onReconnect={(!value || value.mode === "responsible_user") && personalDefault && personalDefault.status !== "connected" ? () => openConnection(personalDefault) : undefined}
         onRetry={accountsView.retry}
       />}
-      <Dialog
-        open={Boolean(pendingAdoption)}
-        onOpenChange={(open) => {
-          if (!open) setPendingAdoption(undefined);
-        }}
-      >
-        <DialogContent className={cn("max-h-(--sz-85vh) overflow-y-auto sm:max-w-2xl", ANALYTICS_MASK_CLASS)} onCloseAutoFocus={restoreFocus}>
-          <DialogHeader>
-            <DialogTitle className={ANALYTICS_MASK_CLASS}>{pendingAdoption?.mode === "router" ? `Use ${accounts.data?.pools?.find(pool => pool.id === pendingAdoption.connectionId)?.name ?? "this pool"}?` : `Adopt Connections for ${agentName}`}</DialogTitle>
-            <DialogDescription>
-              {pendingAdoption?.mode === "router" ? "Reset existing sessions that use an account outside this pool." : "Saving validates access to the selected connection. Existing sessions keep their account or require an explicit reset before adoption."}
-            </DialogDescription>
-          </DialogHeader>
-          {pendingAdoption?.mode !== "router" && <p className={cn("text-sm", ANALYTICS_MASK_CLASS)}>
-            {pendingAdoption?.mode === "responsible_user"
-              ? `Responsible user’s default. For you: ${pendingAccount ? aiConnectionDisplayLabel(pendingAccount) : "Not connected"}. Other users use their own default.`
-              : pendingAccount && aiConnectionDisplayLabel(pendingAccount)}
-          </p>}
-          {pendingAdoption?.mode !== "router" && <p className="text-xs text-muted-foreground">
-            After adoption, missing credentials block execution. Previous
-            authentication will not be used as a fallback.
-          </p>}
-          <DialogFooter>
-            <Button
-              variant="ghost"
-              onClick={() => setPendingAdoption(undefined)}
-            >
-              Cancel
-            </Button>
-            <Button
-              onClick={() => {
-                if (pendingAdoption) onChange(pendingAdoption);
-                setPendingAdoption(undefined);
-              }}
-            >
-              {pendingAdoption?.mode === "router" ? "Use pool" : "Use this binding when saved"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
       <Dialog open={connecting} onOpenChange={(open) => { if (!open && !selectDefault.isPending) closeConnection(); }}>
         <DialogContent className={cn("max-h-(--sz-85vh) overflow-y-auto scrollbar-none connect-account-dialog gap-6 p-6 sm:max-w-2xl sm:p-10", ANALYTICS_MASK_CLASS)} onCloseAutoFocus={restoreFocus}>
           <DialogHeader className="items-center gap-1 text-center sm:text-center">
@@ -288,9 +241,9 @@ export function AiConnectionField({
             onCancel={() => preferAdvanced ? closeConnection() : showSetup(false)}
             onComplete={binding => {
               if (generation !== viewGeneration.current) return;
-              void client.invalidateQueries({ queryKey: ["ai-connections", companyId] });
+              void client.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
               closeConnection();
-              changeBinding(binding);
+              onChange(binding);
             }}
           /> : <>
           {savedAccount ? <div className="space-y-4">

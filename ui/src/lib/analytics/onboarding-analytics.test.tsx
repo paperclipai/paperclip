@@ -94,7 +94,8 @@ async function flush() {
 
 let client: ReturnType<typeof mockClient>;
 let scheduled: (() => void) | null;
-let sentServerEvents: OnboardingTelemetryEventInput[];
+let rawServerEvents: OnboardingTelemetryEventInput[];
+let sentServerEvents: Array<Omit<OnboardingTelemetryEventInput, "occurredAt">>;
 const load = () => Promise.resolve(client as unknown as ProductAnalyticsClient);
 const schedule = (start: () => void) => {
   scheduled = start;
@@ -108,10 +109,14 @@ function capturedBrowser() {
 beforeEach(() => {
   client = mockClient();
   scheduled = null;
+  rawServerEvents = [];
   sentServerEvents = [];
   setOnboardingTelemetrySenderForTest((payload) => {
     // Every payload emitted by the UI must pass the server's strict Zod contract.
-    sentServerEvents.push(onboardingTelemetryEventSchema.parse(payload));
+    const parsed = onboardingTelemetryEventSchema.parse(payload);
+    rawServerEvents.push(parsed);
+    const { occurredAt: _occurredAt, ...withoutTimestamp } = parsed;
+    sentServerEvents.push(withoutTimestamp);
   });
 });
 
@@ -240,6 +245,32 @@ describe("server-side onboarding funnel events", () => {
       { event: "onboarding_opened", step: "create_agent" },
       { event: "onboarding_step_viewed", step: "create_agent" },
     ]);
+  });
+
+  it("stamps strictly increasing occurredAt timestamps on same-tick events to prevent funnel ordering races", () => {
+    const fixedNow = Date.parse("2026-12-08T12:00:00.000Z");
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(fixedNow);
+    try {
+      const wizard = renderWizard({ open: true, step: 3 });
+      act(() => wizard.result.current.opened(3, 3));
+      wizard.rerender({ open: true, step: 4, connectOutcome: "subscription" });
+
+      expect(rawServerEvents.map((e) => e.event)).toEqual([
+        "onboarding_opened",
+        "onboarding_step_viewed",
+        "onboarding_step_completed",
+        "onboarding_step_viewed",
+      ]);
+      const timestamps = rawServerEvents.map((e) => Date.parse(e.occurredAt!));
+      expect(timestamps).toEqual([
+        fixedNow,
+        fixedNow + 1,
+        fixedNow + 2,
+        fixedNow + 3,
+      ]);
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 
   it("captures a dismissal once and a reopen as a new session", () => {
@@ -410,5 +441,87 @@ describe("server-side onboarding funnel events", () => {
     expect(isReportableAdapterLoginFailure({ active: true, retrying: true, status: "failed", hasFailure: true })).toBe(false);
     expect(isReportableAdapterLoginFailure({ active: false, retrying: false, status: "failed", hasFailure: true })).toBe(false);
     expect(isReportableAdapterLoginFailure({ active: true, retrying: false, status: "waiting_for_user", hasFailure: false })).toBe(false);
+  });
+});
+
+describe("browser onboarding telemetry DOM bridge", () => {
+  it("dispatches cancelable paperclip:onboarding-telemetry and suppresses /api/onboarding/telemetry when claimed via preventDefault()", () => {
+    resetOnboardingTelemetryForTest();
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const received: Array<{
+      event: string;
+      companyId?: string;
+      properties: Record<string, string | number | boolean>;
+      occurredAt?: string;
+    }> = [];
+    const listener = (rawEvent: Event) => {
+      rawEvent.preventDefault();
+      const custom = rawEvent as CustomEvent<{
+        event: string;
+        companyId?: string;
+        properties: Record<string, string | number | boolean>;
+        occurredAt?: string;
+      }>;
+      received.push(custom.detail);
+    };
+    window.addEventListener("paperclip:onboarding-telemetry", listener);
+    try {
+      captureOnboardingStepCompleted("connect_model", "subscription", {
+        companyId: "11111111-1111-4111-8111-111111111111",
+        provider: "Anthropic",
+        adapterType: "claude_local",
+      });
+      expect(received).toHaveLength(1);
+      expect(received[0]).toEqual({
+        event: "onboarding_step_completed",
+        companyId: "11111111-1111-4111-8111-111111111111",
+        properties: {
+          step: "connect_model",
+          outcome: "subscription",
+          provider: "anthropic",
+          adapter_type: "claude_local",
+        },
+        occurredAt: expect.any(String),
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("paperclip:onboarding-telemetry", listener);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("falls back to POST /api/onboarding/telemetry when no listener calls preventDefault()", () => {
+    resetOnboardingTelemetryForTest();
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(null, {
+        status: 204,
+        headers: { "X-Paperclip-Telemetry-Delivered": "1" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const observed: string[] = [];
+    const passiveListener = (rawEvent: Event) => {
+      const custom = rawEvent as CustomEvent<{ event: string }>;
+      observed.push(custom.detail.event);
+    };
+    window.addEventListener("paperclip:onboarding-telemetry", passiveListener);
+    try {
+      captureOnboardingStepSubmitted({ step: "create_agent", via: "button" });
+      expect(observed).toEqual(["onboarding_step_submitted"]);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/onboarding/telemetry",
+        expect.objectContaining({
+          method: "POST",
+          credentials: "include",
+        }),
+      );
+    } finally {
+      window.removeEventListener("paperclip:onboarding-telemetry", passiveListener);
+      vi.unstubAllGlobals();
+    }
   });
 });
