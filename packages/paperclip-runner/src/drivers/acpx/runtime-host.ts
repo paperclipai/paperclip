@@ -24,7 +24,7 @@ import { supportsAcpxCredentialFile, validateCodexAuthDocument } from "./credent
 import { stageManagedAntigravityCredential } from "./antigravity-credentials.js";
 import { verifyAntigravityInstallation } from "./antigravity-installation.js";
 import { claudeNativeSkillPrompt } from "./native-skill-prompt.js";
-import { prepareStdioMcpBindings } from "../stdio-mcp.js";
+import { prepareStdioMcpBindings, stdioMcpLaunchBindings } from "../stdio-mcp.js";
 import { antigravityLocalLinkEvents } from "./antigravity-local-links.js";
 import { antigravityRouteChangeRefusal, antigravitySwarmArguments, antigravitySwarmBinding, antigravitySwarmLaunchEnvironment, type AntigravitySwarmChannel, antigravitySwarmTools, antigravitySwarmRouteRefusal, antigravitySwarmStateDirectory, isAntigravitySwarmRoute, verifyAntigravitySwarmInstallation } from "./antigravity-swarm-route.js";
 
@@ -656,20 +656,21 @@ export class AcpxRuntimeHost {
               dependencies.reportRetainedCleanupFailure(failure),
           })
         : Promise.resolve(null);
-      const extraStdioMcpServers = options.providerPolicy?.readOnly
-        ? []
-        : prepareStdioMcpBindings(options.environment ?? {}, sandbox.root);
       admissionStage = "credential";
       if (options.agent === "antigravity") {
         assertAcpxProfileEnvironment(options.agent, options.environment ?? {});
         antigravityStateDirectory = antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
         // Antigravity's environment is already validated, its lazy command args
-        // only read the state-directory path, and its stdio MCP count is known;
-        // start opening the verified command closure and loopback tool bridge
-        // in parallel with credential staging, configuration, and mkdir.
+        // only read the state-directory path, and its stdio MCP count can be
+        // read without mutating shared sandbox files; start opening the verified
+        // command closure and loopback tool bridge in parallel with credential
+        // staging, configuration, and mkdir.
+        const antigravityStdioMcpCount = options.providerPolicy?.readOnly
+          ? 0
+          : stdioMcpLaunchBindings(options.environment ?? {}).length;
         prefetchedCommand = startPrefetchedCommand();
         if (options.semanticTools) {
-          prefetchedBridge = startBridge(extraStdioMcpServers.length);
+          prefetchedBridge = startBridge(antigravityStdioMcpCount);
           void prefetchedBridge.catch(() => undefined);
         }
       } else if (options.agent === "grok" || options.agent === "claude") {
@@ -835,6 +836,9 @@ export class AcpxRuntimeHost {
         );
         options.signal?.throwIfAborted();
       }
+      const extraStdioMcpServers = options.providerPolicy?.readOnly
+        ? []
+        : prepareStdioMcpBindings(options.environment ?? {}, sandbox.root);
       // Pi verifies signed command bytes at the command boundary before opening
       // any tool bridge; other agents can overlap command open with tool bridge setup.
       await measureBootstrapPhase("acpx.command_and_bridge", async () => {

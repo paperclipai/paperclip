@@ -3939,10 +3939,9 @@ impl CodexCommandExecutor {
             .as_ref()
             .and_then(|state| state.thread_id.as_ref())
             .is_some();
-        let skips_goal_probe = self
-            .state
-            .as_ref()
-            .is_some_and(|state| matches!(state.config.provider.as_str(), "cursor_cloud" | "opencode"));
+        let skips_goal_probe = self.state.as_ref().is_some_and(|state| {
+            matches!(state.config.provider.as_str(), "cursor_cloud" | "opencode")
+        });
         let (
             thread_id,
             provider_session_id,

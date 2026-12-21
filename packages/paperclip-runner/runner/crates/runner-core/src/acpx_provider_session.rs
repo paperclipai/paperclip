@@ -649,6 +649,7 @@ impl AcpxProviderSession {
         command: GeneratedAcpxSidecarCommand,
         payload: Value,
     ) -> Result<Value, LocalRunnerError> {
+        self.initial_goal = None;
         self.ensure_open()?;
         if !matches!(
             command,
@@ -681,6 +682,7 @@ impl AcpxProviderSession {
         working_directory: &Path,
         performance: bool,
     ) -> Result<Value, LocalRunnerError> {
+        self.initial_goal = None;
         self.rejected_start_resumable = false;
         self.ensure_open()?;
         if self.runtime_retired {
@@ -1558,7 +1560,7 @@ impl AcpxProviderSession {
             &restart_config.agent,
         )?;
         replacement.bound_requests_by(deadline);
-        let (replacement_identity, _, turn_controls, initial_goal) =
+        let (replacement_identity, _, turn_controls, _initial_goal) =
             match bootstrap(&mut replacement, &restart_config) {
                 Ok(value) => value,
                 Err(error) => {
@@ -1575,7 +1577,7 @@ impl AcpxProviderSession {
         }
         self.transport = replacement;
         self.turn_controls = turn_controls;
-        self.initial_goal = initial_goal;
+        self.initial_goal = None;
         self.transport_terminated = false;
         self.generation_has_run_turn = false;
         self.quiet_turn_observed = false;
