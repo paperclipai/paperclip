@@ -417,6 +417,77 @@ describeEmbeddedPostgres("authorization service", () => {
     });
   });
 
+  describe("agents:configure_host_commands on PATCH /agents/:id", () => {
+    const patchScope = { agentPatchHostCommandGrant: true };
+
+    async function setup(label: string, input: { grantedByAdmin?: boolean; grant?: boolean; permissions?: Record<string, unknown> } = {}) {
+      const company = await createCompany(db, label);
+      const adminId = await createUser(db);
+      const memberId = await createUser(db);
+      await db.insert(instanceUserRoles).values({ userId: adminId, role: "instance_admin" });
+      const holder = await createAgent(db, company.id, { permissions: input.permissions });
+      const target = await createAgent(db, company.id);
+      await db.insert(companyMemberships).values({
+        companyId: company.id, principalType: "agent", principalId: holder.id, status: "active", membershipRole: "member",
+      });
+      if (input.grant !== false) {
+        await db.insert(principalPermissionGrants).values({
+          companyId: company.id, principalType: "agent", principalId: holder.id,
+          permissionKey: "agents:configure_host_commands", scope: null,
+          grantedByUserId: input.grantedByAdmin === false ? memberId : adminId,
+        });
+      }
+      const actor: AuthorizationActor = { type: "agent", agentId: holder.id, companyId: company.id, source: "agent_jwt" };
+      const resource = { type: "agent" as const, companyId: company.id, agentId: target.id };
+      return { company, adminId, memberId, holder, target, actor, resource };
+    }
+
+    it("lets an agent with only an admin-saved grant update another agent through PATCH", async () => {
+      const { actor, resource } = await setup("HostGrantAllow");
+      await expect(authorizationService(db).decide({ actor, action: "agent_config:update", resource, scope: patchScope }))
+        .resolves.toMatchObject({ allowed: true, reason: "allow_host_command_grant", grant: { permissionKey: "agents:configure_host_commands" } });
+    });
+
+    it("does not widen agent_config:update outside PATCH or any other action", async () => {
+      const { actor, resource } = await setup("HostGrantNarrow");
+      const authz = authorizationService(db);
+      await expect(authz.decide({ actor, action: "agent_config:update", resource })).resolves.toMatchObject({ allowed: false, reason: "deny_no_grant" });
+      await expect(authz.decide({ actor, action: "agent_instructions:update", resource, scope: patchScope })).resolves.toMatchObject({ allowed: false });
+      await expect(authz.decide({ actor, action: "skill_config:update", resource, scope: patchScope })).resolves.toMatchObject({ allowed: false });
+    });
+
+    it("refuses the grant when a non-admin saved it, and an agent with no grant", async () => {
+      const nonAdmin = await setup("HostGrantNonAdmin", { grantedByAdmin: false });
+      await expect(authorizationService(db).decide({ actor: nonAdmin.actor, action: "agent_config:update", resource: nonAdmin.resource, scope: patchScope }))
+        .resolves.toMatchObject({ allowed: false, reason: "deny_no_grant" });
+      const none = await setup("HostGrantNone", { grant: false });
+      await expect(authorizationService(db).decide({ actor: none.actor, action: "agent_config:update", resource: none.resource, scope: patchScope }))
+        .resolves.toMatchObject({ allowed: false, reason: "deny_no_grant" });
+    });
+
+    it("refuses the grant for a skill_test key and for a responsible user who is not an instance admin", async () => {
+      const { actor, resource, memberId } = await setup("HostGrantConditions");
+      const authz = authorizationService(db);
+      await expect(authz.decide({
+        actor: { ...actor, source: "agent_key", keyScope: { kind: "skill_test", issueId: randomUUID() } as AuthorizationActor["keyScope"] },
+        action: "agent_config:update", resource, scope: patchScope,
+      })).resolves.toMatchObject({ allowed: false });
+      await expect(authz.decide({ actor: { ...actor, onBehalfOfUserId: memberId }, action: "agent_config:update", resource, scope: patchScope }))
+        .resolves.toMatchObject({ allowed: false });
+    });
+
+    it("keeps a low-trust agent with the grant denied", async () => {
+      const { actor, resource } = await setup("HostGrantLowTrust", {
+        permissions: {
+          trustPreset: LOW_TRUST_REVIEW_PRESET,
+          authorizationPolicy: { trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, projectIds: [randomUUID()], rootIssueId: randomUUID() } },
+        },
+      });
+      await expect(authorizationService(db).decide({ actor, action: "agent_config:update", resource, scope: patchScope }))
+        .resolves.toMatchObject({ allowed: false, reason: "deny_low_trust_boundary" });
+    });
+  });
+
   it("enforces direct or consented suggest grants for skill configuration changes", async () => {
     const company = await createCompany(db, "SkillChangeGrant");
     const directAgent = await createAgent(db, company.id);

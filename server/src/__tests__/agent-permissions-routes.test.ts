@@ -69,6 +69,7 @@ const mockAccessService = vi.hoisted(() => ({
   ensureMembership: vi.fn(),
   listPrincipalGrants: vi.fn(),
   setPrincipalPermission: vi.fn(),
+  isInstanceAdmin: vi.fn(),
 }));
 
 const mockApprovalService = vi.hoisted(() => ({
@@ -331,6 +332,8 @@ describe("agent permission routes", () => {
     mockAccessService.ensureMembership.mockReset();
     mockAccessService.listPrincipalGrants.mockReset();
     mockAccessService.setPrincipalPermission.mockReset();
+    mockAccessService.isInstanceAdmin.mockReset();
+    mockAccessService.isInstanceAdmin.mockResolvedValue(false);
     mockApprovalService.create.mockReset();
     mockApprovalService.getById.mockReset();
     mockApprovalService.findOpenHireApprovalForAgent.mockReset();
@@ -2547,6 +2550,349 @@ describe("agent permission routes", () => {
       status: "backlog,todo,in_progress,in_review,blocked,done",
       limit: 500,
     });
+  });
+
+  describe("agent host-command configuration grant", () => {
+    const granteeId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const peerAgent = { ...baseAgent, adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-4-5" } };
+    const hostCommandGrant = (grantedByUserId: string | null) => ({
+      id: "grant-host-commands",
+      companyId,
+      principalType: "agent",
+      principalId: granteeId,
+      permissionKey: "agents:configure_host_commands",
+      scope: null,
+      grantedByUserId,
+      createdAt: new Date("2026-12-18T00:00:00.000Z"),
+      updatedAt: new Date("2026-12-18T00:00:00.000Z"),
+    });
+    const granteeActor = (extra: Record<string, unknown> = {}) => ({
+      type: "agent",
+      agentId: granteeId,
+      companyId,
+      source: "agent_jwt",
+      runId: "run-1",
+      ...extra,
+    });
+
+    beforeEach(() => {
+      let stored: typeof peerAgent = { ...peerAgent };
+      mockAgentService.getById.mockImplementation(async () => stored);
+      mockAgentService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => {
+        stored = { ...stored, ...patch } as typeof peerAgent;
+        return stored;
+      });
+      mockAccessService.isInstanceAdmin.mockImplementation(async (userId: string | null) => userId === "admin-1");
+    });
+
+    it("lets an agent with an admin-saved grant set a peer's extraArgs, and a GET reads them back", async () => {
+      mockAccessService.listPrincipalGrants.mockResolvedValue([hostCommandGrant("admin-1")]);
+      const app = createApp(granteeActor());
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ adapterConfig: { extraArgs: ["--max-turns", "40"] } }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockAccessService.listPrincipalGrants).toHaveBeenCalledWith(companyId, "agent", granteeId);
+      const read = await requestApp(app, (baseUrl) => request(baseUrl).get(`/api/agents/${agentId}`));
+      expect(read.status).toBe(200);
+      expect(read.body.adapterConfig.extraArgs).toEqual(["--max-turns", "40"]);
+    }, 15_000);
+
+    const decideWithoutConfigureGrant = async (input: { action?: string; scope?: Record<string, unknown> }) => {
+      const allowed = input.action !== "agent_config:update" || input.scope?.agentPatchHostCommandGrant === true;
+      return { allowed, reason: allowed ? "allow_host_command_grant" : "deny_no_grant", explanation: allowed ? "Allowed by test" : "Missing permission: agents:configure or agents:suggest-changes." };
+    };
+
+    it("lets an agent with only the host-command grant, and no agents:configure, set a peer's extraArgs", async () => {
+      mockAccessService.decide.mockImplementation(decideWithoutConfigureGrant);
+      mockAccessService.listPrincipalGrants.mockResolvedValue([hostCommandGrant("admin-1")]);
+      const app = createApp(granteeActor());
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ adapterConfig: { extraArgs: ["--max-turns", "40"] } }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+        action: "agent_config:update", scope: { agentPatchHostCommandGrant: true },
+      }));
+      const read = await requestApp(app, (baseUrl) => request(baseUrl).get(`/api/agents/${agentId}`));
+      expect(read.status).toBe(200);
+      expect(read.body.adapterConfig.extraArgs).toEqual(["--max-turns", "40"]);
+    }, 15_000);
+
+    it("refuses a peer update from an agent with neither grant", async () => {
+      mockAccessService.decide.mockImplementation(async (input: { action?: string }) => ({
+        allowed: input.action !== "agent_config:update",
+        reason: input.action !== "agent_config:update" ? "allow_explicit_grant" : "deny_no_grant",
+        explanation: "Missing permission: agents:configure or agents:suggest-changes.",
+      }));
+      const app = createApp(granteeActor());
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ adapterConfig: { extraArgs: ["--max-turns", "40"] } }));
+
+      expect(res.status).toBe(403);
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+    });
+
+    it("lets an agent with only the admin-saved grant set a peer's max concurrent runs, and a GET reads it back", async () => {
+      mockAccessService.decide.mockImplementation(decideWithoutConfigureGrant);
+      mockAccessService.listPrincipalGrants.mockResolvedValue([hostCommandGrant("admin-1")]);
+      const app = createApp(granteeActor());
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const read = await requestApp(app, (baseUrl) => request(baseUrl).get(`/api/agents/${agentId}`));
+      expect(read.status).toBe(200);
+      expect(read.body.runtimeConfig.heartbeat.maxConcurrentRuns).toBe(1);
+    }, 15_000);
+
+    it("refuses a peer's max concurrent runs from an agent with neither grant", async () => {
+      mockAccessService.decide.mockImplementation(async (input: { action?: string }) => ({
+        allowed: input.action !== "agent_config:update",
+        reason: input.action !== "agent_config:update" ? "allow_explicit_grant" : "deny_no_grant",
+        explanation: "Missing permission: agents:configure or agents:suggest-changes.",
+      }));
+      const app = createApp(granteeActor());
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }));
+
+      expect(res.status).toBe(403);
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+    });
+
+    it("refuses a peer update from an agent with only a grant that a non-admin saved", async () => {
+      mockAccessService.decide.mockImplementation(decideWithoutConfigureGrant);
+      mockAccessService.listPrincipalGrants.mockResolvedValue([hostCommandGrant("member-1")]);
+      const app = createApp(granteeActor());
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ adapterConfig: { extraArgs: ["--max-turns", "40"] } }));
+
+      expect(res.status).toBe(403);
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+    });
+
+    it("lets the grant holder set a peer's workspace strategy commands", async () => {
+      mockAccessService.listPrincipalGrants.mockResolvedValue([hostCommandGrant("admin-1")]);
+      const app = createApp(granteeActor());
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ adapterConfig: { workspaceStrategy: { type: "git_worktree", provisionCommand: "pnpm install" } } }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockAgentService.update).toHaveBeenCalledOnce();
+    });
+
+    it("refuses the same extraArgs change from an agent without the grant", async () => {
+      const app = createApp(granteeActor());
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ adapterConfig: { extraArgs: ["--max-turns", "40"] } }));
+
+      expect(res.status).toBe(403);
+      expect(res.body.error).toContain("host-executed local adapter settings");
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["a user who is not an instance admin", "member-1"],
+      ["no user", null],
+    ])("refuses extraArgs when the grant was saved by %s", async (_label, grantedByUserId) => {
+      mockAccessService.listPrincipalGrants.mockResolvedValue([hostCommandGrant(grantedByUserId)]);
+      const app = createApp(granteeActor());
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ adapterConfig: { extraArgs: ["--max-turns", "40"] } }));
+
+      expect(res.status).toBe(403);
+      expect(res.body.error).toContain("host-executed local adapter settings");
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["skill_test", { kind: "skill_test", issueId: "33333333-3333-4333-8333-333333333333" }],
+      ["task_bridge", { kind: "task_bridge", parentIssueId: "33333333-3333-4333-8333-333333333333" }],
+    ])("refuses extraArgs from a %s key even with an admin-saved grant", async (_label, keyScope) => {
+      mockAccessService.listPrincipalGrants.mockResolvedValue([hostCommandGrant("admin-1")]);
+      const app = createApp(granteeActor({ source: "agent_key", keyScope }));
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ adapterConfig: { extraArgs: ["--max-turns", "40"] } }));
+
+      expect(res.status).toBe(403);
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+    });
+
+    it("refuses extraArgs when the agent's responsible user is not an instance admin", async () => {
+      mockAccessService.listPrincipalGrants.mockResolvedValue([hostCommandGrant("admin-1")]);
+      const app = createApp(granteeActor({ onBehalfOfUserId: "member-1", onBehalfOfMemberships: [{ companyId, status: "active", membershipRole: "owner" }] }));
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ adapterConfig: { extraArgs: ["--max-turns", "40"] } }));
+
+      expect(res.status).toBe(403);
+      expect(mockAccessService.isInstanceAdmin).toHaveBeenCalledWith("member-1");
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+    });
+
+    it("allows extraArgs when the agent's responsible user is an instance admin", async () => {
+      mockAccessService.listPrincipalGrants.mockResolvedValue([hostCommandGrant("admin-1")]);
+      const app = createApp(granteeActor({ onBehalfOfUserId: "admin-1", onBehalfOfMemberships: [{ companyId, status: "active", membershipRole: "owner" }] }));
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ adapterConfig: { extraArgs: ["--max-turns", "40"] } }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+    });
+
+    it("keeps homeMode operator-only for the grant holder", async () => {
+      mockAccessService.listPrincipalGrants.mockResolvedValue([hostCommandGrant("admin-1")]);
+      const app = createApp(granteeActor());
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ adapterConfig: { homeMode: "persistent" } }));
+
+      expect(res.status).toBe(403);
+      expect(res.body.error).toContain("homeMode");
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+    });
+
+    it("lets an instance admin grant and remove the host-command grant", async () => {
+      mockAgentService.updatePermissions.mockResolvedValue(baseAgent);
+      const app = createApp({ type: "board", userId: "admin-1", source: "session", isInstanceAdmin: true, companyIds: [companyId] });
+
+      for (const enabled of [true, false]) {
+        mockAccessService.setPrincipalPermission.mockClear();
+        mockAgentService.updatePermissions.mockClear();
+        const res = await requestApp(app, (baseUrl) => request(baseUrl)
+          .patch(`/api/agents/${agentId}/permissions`)
+          .send({ canCreateAgents: false, canAssignTasks: true, canConfigureAgentHostCommands: enabled }));
+
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(mockAccessService.setPrincipalPermission).toHaveBeenCalledWith(
+          companyId, "agent", agentId, "agents:configure_host_commands", enabled, "admin-1",
+        );
+        expect(mockAgentService.updatePermissions).toHaveBeenCalledWith(agentId, {
+          canCreateAgents: false,
+          canAssignTasks: true,
+        }, { actorAgentId: null });
+      }
+    });
+
+    it("does not let a board user who is not an instance admin, or any agent, change the grant", async () => {
+      const boardApp = createApp({ type: "board", userId: "member-1", source: "session", isInstanceAdmin: false, companyIds: [companyId] });
+      const boardRes = await requestApp(boardApp, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}/permissions`)
+        .send({ canCreateAgents: false, canAssignTasks: true, canConfigureAgentHostCommands: true }));
+      expect(boardRes.status).toBe(403);
+
+      const agentApp = createApp(granteeActor());
+      const agentRes = await requestApp(agentApp, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}/permissions`)
+        .send({ canCreateAgents: false, canAssignTasks: true, canConfigureAgentHostCommands: true }));
+      expect(agentRes.status).toBe(403);
+      expect(mockAccessService.setPrincipalPermission).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["an instance admin", "admin-1", true],
+      ["a user who is no longer an instance admin", "member-1", false],
+    ])("reports the grant as on only while %s saved it", async (_label, grantedByUserId, expected) => {
+      mockAccessService.listPrincipalGrants.mockResolvedValue([hostCommandGrant(grantedByUserId)]);
+      const app = createApp({ type: "board", userId: "admin-1", source: "local_implicit", isInstanceAdmin: true, companyIds: [companyId] });
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl).get(`/api/agents/${agentId}`));
+
+      expect(res.status).toBe(200);
+      expect(res.body.access.canConfigureAgentHostCommands).toBe(expected);
+    }, 15_000);
+  });
+
+  describe("task Retry grant", () => {
+    const adminApp = () => createApp({ type: "board", userId: "admin-1", source: "session", isInstanceAdmin: true, companyIds: [companyId] });
+    const retryCalls = () => mockAccessService.setPrincipalPermission.mock.calls.filter((call) => call[3] === "tasks:retry");
+
+    it("lets an instance admin save and remove an unscoped tasks:retry grant as the grantor", async () => {
+      const app = adminApp();
+      for (const enabled of [true, false]) {
+        mockAccessService.setPrincipalPermission.mockClear();
+        mockAgentService.updatePermissions.mockClear();
+        const res = await requestApp(app, (baseUrl) => request(baseUrl)
+          .patch(`/api/agents/${agentId}/permissions`)
+          .send({ canCreateAgents: false, canAssignTasks: true, canRetryTasks: enabled }));
+
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(retryCalls()).toEqual([[companyId, "agent", agentId, "tasks:retry", enabled, "admin-1"]]);
+        expect(mockAgentService.updatePermissions).toHaveBeenCalledWith(agentId, {
+          canCreateAgents: false,
+          canAssignTasks: true,
+        }, { actorAgentId: null });
+      }
+    });
+
+    it("leaves the grant alone when another switch is saved without canRetryTasks", async () => {
+      const res = await requestApp(adminApp(), (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}/permissions`)
+        .send({ canCreateAgents: false, canAssignTasks: false }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(retryCalls()).toEqual([]);
+    });
+
+    it("does not let a board user who is not an instance admin, or any agent, change the grant", async () => {
+      const boardApp = createApp({ type: "board", userId: "member-1", source: "session", isInstanceAdmin: false, companyIds: [companyId] });
+      const boardRes = await requestApp(boardApp, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}/permissions`)
+        .send({ canCreateAgents: false, canAssignTasks: true, canRetryTasks: true }));
+      expect(boardRes.status).toBe(403);
+
+      const agentApp = createApp({ type: "agent", agentId, companyId, source: "agent_jwt", runId: "run-1" });
+      const agentRes = await requestApp(agentApp, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}/permissions`)
+        .send({ canCreateAgents: false, canAssignTasks: true, canRetryTasks: true }));
+      expect(agentRes.status).toBe(403);
+      expect(mockAccessService.setPrincipalPermission).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["an active member saved it with no scope", "admin-1", null, "active", true],
+      ["it has a scope", "admin-1", { projectIds: ["p-1"] }, "active", false],
+      ["the member who saved it is no longer active", "admin-1", null, "suspended", false],
+      ["no board user saved it", null, null, "active", false],
+    ])("reports canRetryTasks as %s", async (_label, grantedByUserId, scope, memberStatus, expected) => {
+      mockAccessService.listPrincipalGrants.mockResolvedValue([{
+        id: "grant-retry", companyId, principalType: "agent", principalId: agentId, permissionKey: "tasks:retry",
+        scope, grantedByUserId, createdAt: new Date("2026-12-18T00:00:00.000Z"), updatedAt: new Date("2026-12-18T00:00:00.000Z"),
+      }]);
+      mockAccessService.getMembership.mockImplementation(async (_companyId: string, principalType: string, principalId: string) => ({
+        id: `membership-${principalId}`, companyId, principalType, principalId,
+        status: principalType === "user" ? memberStatus : "active", membershipRole: "member",
+        createdAt: new Date("2026-03-19T00:00:00.000Z"), updatedAt: new Date("2026-03-19T00:00:00.000Z"),
+      }));
+
+      const res = await requestApp(adminApp(), (baseUrl) => request(baseUrl).get(`/api/agents/${agentId}`));
+
+      expect(res.status).toBe(200);
+      expect(res.body.access.canRetryTasks).toBe(expected);
+    }, 15_000);
   });
 
   describe("agent configuration read gate", () => {

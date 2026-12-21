@@ -70,6 +70,11 @@ import {
   CONNECTION_MANAGEMENT_PERMISSIONS, isConnectionManagementAction,
   type ConnectionManagementAction, type ConnectionManagementResource,
 } from "./connection-management-policy.js";
+import {
+  AGENT_HOST_COMMAND_GRANT_KEY,
+  AGENT_HOST_COMMAND_GRANT_SCOPE_FLAG,
+  agentHostCommandGrantApplies,
+} from "./agent-host-command-grant.js";
 
 export type AuthorizationActor =
   {
@@ -164,6 +169,7 @@ export type AuthorizationDecision = {
     | "allow_user_inbox_policy"
     | "allow_direct_change"
     | "allow_consented_change"
+    | "allow_host_command_grant"
     | "allow_legacy_agent_creator"
     | "allow_issue_mention_grant"
     | "allow_direct_parent_report"
@@ -1249,6 +1255,12 @@ function activeResponsibleUserCanAuthorizeAgentGrantedSkillChange(
 
 function scopeBoolean(scope: Record<string, unknown> | null | undefined, key: string) {
   return scope?.[key] === true;
+}
+
+function withoutScopeKey(scope: Record<string, unknown> | null | undefined, key: string) {
+  if (!scope) return scope;
+  const { [key]: _removed, ...rest } = scope;
+  return Object.keys(rest).length > 0 ? rest : undefined;
 }
 
 export function authorizationDeniedDetails(decision: AuthorizationDecision) {
@@ -2788,6 +2800,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       principalType: PrincipalType,
       principalId: string,
       keys: { direct: PermissionKey; suggest: PermissionKey },
+      scope: Record<string, unknown> | null | undefined = input.scope,
     ): Promise<AuthorizationDecision> {
       const directDecision = await decidePrincipalGrant({
         companyId,
@@ -2795,7 +2808,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         principalId,
         action: input.action,
         permissionKey: keys.direct,
-        scope: input.scope,
+        scope,
       });
       if (directDecision.allowed) {
         return allow({
@@ -2813,10 +2826,10 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         principalId,
         action: input.action,
         permissionKey: keys.suggest,
-        scope: input.scope,
+        scope,
       });
       if (suggestDecision.allowed) {
-        if (scopeBoolean(input.scope, "consentedChange")) {
+        if (scopeBoolean(scope, "consentedChange")) {
           return allow({
             action: input.action,
             reason: "allow_consented_change",
@@ -3563,10 +3576,32 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     }
 
     if (input.action === "agent_config:update") {
-      return decideWithProtectedChangeGrants("agent", actorAgentId, {
+      const agentPatch = scopeBoolean(input.scope, AGENT_HOST_COMMAND_GRANT_SCOPE_FLAG);
+      const changeDecision = await decideWithProtectedChangeGrants("agent", actorAgentId, {
         direct: "agents:configure",
         suggest: "agents:suggest-changes",
-      });
+      }, agentPatch ? withoutScopeKey(input.scope, AGENT_HOST_COMMAND_GRANT_SCOPE_FLAG) : input.scope);
+      if (changeDecision.allowed || changeDecision.reason === "deny_missing_membership" || !agentPatch) {
+        return changeDecision;
+      }
+      const hostCommandGrant = await findGrant(companyId, "agent", actorAgentId, AGENT_HOST_COMMAND_GRANT_KEY);
+      if (
+        input.resource.type === "agent" &&
+        await agentHostCommandGrantApplies({ actor: input.actor, grant: hostCommandGrant, isInstanceAdmin })
+      ) {
+        return allow({
+          action: input.action,
+          reason: "allow_host_command_grant",
+          explanation: `Allowed by ${AGENT_HOST_COMMAND_GRANT_KEY}, saved by an instance admin.`,
+          grant: {
+            principalType: "agent",
+            principalId: actorAgentId,
+            permissionKey: AGENT_HOST_COMMAND_GRANT_KEY,
+            scope: hostCommandGrant?.scope ?? null,
+          },
+        });
+      }
+      return changeDecision;
     }
 
     if (input.action === "skill_config:update") {
