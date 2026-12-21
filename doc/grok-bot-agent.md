@@ -11,7 +11,11 @@ On Cloud, open **Settings → Experimental** and enable **Assistant connections
 Use **Agents → New agent → Invite external agent → Grok Bot** to set up the Bot.
 The first-company dashboard model wizard does not offer external agents. Name the agent
 and select its role and manager. Follow the connection instructions in Grok Bot.
-Approve the fixed Paperclip company and agent in the browser. Copy the one-use
+Approve the fixed Paperclip company and agent in the browser. Grok Bot needs
+ongoing access for future assignments. If the preview says the connection
+lasts only 15 minutes, restart OAuth in Grok Bot with both `paperclip:agent`
+and `offline_access`. Paperclip cannot extend an existing short-lived grant.
+Copy the one-use
 pairing code with **Copy code**; enter it only on the authorization page.
 Grok plugins are account-wide, so connecting a Bot does not isolate credentials
 between Bots on that Grok account.

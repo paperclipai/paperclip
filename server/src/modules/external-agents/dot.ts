@@ -5,7 +5,7 @@ import { fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
 import { createNativeExternalBroker } from "./native-broker.js";
 import { uploadSchema, type PublicMcpTransfers } from "../../services/public-mcp/file-transfers.js";
 import { grokRoutineService, grokWakeAcknowledgementSchema, isGrokProactiveRequest, lockGrokRoutineAcceptance } from "../../services/grok-bot/routine.js";
-import { authorizeExternalBotBinding, authorizeExternalBotOperator, externalBotEnabled } from "../../services/external-bot-authority.js";
+import { authorizeExternalBotBinding, authorizeExternalBotOperator, externalBotEnabled, grokGrantAccessIsCurrent, requireGrokRefreshScope } from "../../services/external-bot-authority.js";
 import { updateAgentConfigurationInTransaction } from "../../services/agent-configuration-transaction.js";
 import type { heartbeatService } from "../../services/heartbeat.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -41,6 +41,7 @@ const dotActiveBindingStatement = preparedStatement((db) =>
       and ${mcpOauthGrants.purpose} = 'agent'
       and ${mcpOauthGrants.scopes} @> '["paperclip:agent"]'::jsonb
       and ${mcpOauthGrants.revokedAt} is null
+      and ${grokGrantAccessIsCurrent}
   ) else ${bindings.grantId} is not null end` }).from(bindings)
     .where(and(
       eq(bindings.companyId, sql.placeholder("companyId")),
@@ -248,6 +249,7 @@ function createBroker(db: Db) {
         const [agent] = await tx.select().from(agents).where(and(eq(agents.id, b.agentId), eq(agents.companyId, b.companyId))).for("update");
         const [grant] = await tx.select().from(mcpOauthGrants).where(and(eq(mcpOauthGrants.id, principal.grant.id), isNull(mcpOauthGrants.revokedAt))).for("update");
         if (!grant || grant.agentId || !agent || !canConfigureAgentConnection(agent)) throw fail("Pairing authority is unavailable.");
+        if (b.providerKind === "grok_bot") requireGrokRefreshScope(grant.scopes);
         await tx.update(bindings).set({ grantId: grant.id, status: "connected", pairingCodeHash: null, pairingExpiresAt: null, updatedAt: new Date() }).where(eq(bindings.id, b.id));
         await tx.update(mcpOauthGrants).set({ agentId: b.agentId }).where(eq(mcpOauthGrants.id, grant.id));
         await updateAgentConfigurationInTransaction(tx as unknown as Db, agent.id, { adapterConfig: { ...agent.adapterConfig, [b.providerKind === "grok_bot" ? "externalBindingId" : "dotBindingId"]: b.id } },
