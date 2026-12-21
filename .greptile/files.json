@@ -176,6 +176,24 @@
         "ui/src/**/*.test.tsx",
         "tests/e2e/**/*.spec.ts"
       ]
+    },
+    {
+      "path": "rules/ui-page-data-and-assets.mdc",
+      "description": "UI page data-fetching, cache coherence, live-reconcile alignment, lean list projections, sized media thumbnails, and bounded DOM rendering.",
+      "scope": [
+        "ui/src/**/*.tsx",
+        "ui/src/**/*.ts"
+      ]
+    },
+    {
+      "path": "rules/server-query-performance.mdc",
+      "description": "API and SQL query performance: set-based batched lookups, overlapped read waves preserving auth and mutation ordering, sargable generic-plan-safe predicates, deferred TOAST access, and statement-metered tests.",
+      "scope": [
+        "server/src/routes/**",
+        "server/src/services/**",
+        "server/src/__tests__/**",
+        "packages/db/src/**"
+      ]
     }
   ]
 }
