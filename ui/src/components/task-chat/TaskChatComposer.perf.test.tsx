@@ -112,7 +112,9 @@ describe("TaskChatComposer immediate conversation placeholder and editor prop st
     root = createRoot(container);
     await act(async () => { await loadMarkdownEditor(); });
     flushSync(() => root!.render(<TaskChatComposer workMode="standard" draftKey="perf-test" onAdd={vi.fn()} />));
+    capturedProps.render.mockClear();
     flushSync(() => capturedProps.change("hello"));
+    expect(capturedProps.render).toHaveBeenCalled();
     capturedProps.render.mockClear();
     flushSync(() => capturedProps.change("hello!"));
     expect(capturedProps.render).not.toHaveBeenCalled();
