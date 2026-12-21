@@ -45,6 +45,7 @@ export const AGENT_ADAPTER_TYPES = [
   "hermes_gateway",
   "hermes_local",
   "kimi_local",
+  "openhands_agent_server",
   "opencode_local",
   "pi_local",
   "cursor",

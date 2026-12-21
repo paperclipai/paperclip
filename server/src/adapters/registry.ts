@@ -68,6 +68,14 @@ import {
 } from "@paperclipai/adapter-cursor-cloud/server";
 import { agentConfigurationDoc as cursorCloudAgentConfigurationDoc } from "@paperclipai/adapter-cursor-cloud";
 import {
+  execute as openHandsExecute,
+  getConfigSchema as getOpenHandsConfigSchema,
+  sessionCodec as openHandsSessionCodec,
+  startsNoHostProcess as openHandsStartsNoHostProcess,
+  testEnvironment as openHandsTestEnvironment,
+} from "@paperclipai/adapter-openhands/server";
+import { agentConfigurationDoc as openHandsAgentConfigurationDoc } from "@paperclipai/adapter-openhands";
+import {
   execute as geminiExecute,
   listGeminiSkills,
   syncGeminiSkills,
@@ -872,6 +880,24 @@ const cursorCloudAdapter: ServerAdapterModule = {
   getConfigSchema: getCursorCloudConfigSchema,
 };
 
+const openHandsAdapter: ServerAdapterModule = {
+  type: "openhands_agent_server",
+  startsNoHostProcess: openHandsStartsNoHostProcess,
+  needsNoManagedSandbox: true,
+  runtimeToolDelivery: "invocation_context",
+  execute: (ctx) => openHandsExecute(ctx),
+  testEnvironment: (ctx) => openHandsTestEnvironment(ctx),
+  sessionCodec: openHandsSessionCodec,
+  sessionManagement: getAdapterSessionManagement("openhands_agent_server") ?? undefined,
+  models: [],
+  supportsLocalAgentJwt: true,
+  supportsInstructionsBundle: true,
+  instructionsPathKey: "instructionsFilePath",
+  requiresMaterializedRuntimeSkills: false,
+  agentConfigurationDoc: openHandsAgentConfigurationDoc,
+  getConfigSchema: getOpenHandsConfigSchema,
+};
+
 const geminiLocalAdapter: ServerAdapterModule = {
   type: "gemini_local",
   runtimeToolDelivery: "environment",
@@ -1073,6 +1099,7 @@ function registerBuiltInAdapters() {
     hermesGatewayAdapter,
     hermesLocalAdapter,
     openclawGatewayAdapter,
+    openHandsAdapter,
     processAdapter,
     httpAdapter,
     headlessAdapter,
