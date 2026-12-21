@@ -104,6 +104,19 @@ ID or perform dependent work first. An unknown outcome requires reconciliation. 
 the Bot reads its inbox and current task history for queued feedback. Current
 assignment reads include these instructions, including for existing connections.
 
+For a request only to create or assign a task, pass the creation goal, title, and
+intended assignee as the intake prompt. Put the work instructions and deliverable
+file names in the new task's description. Keep work the user expects during the
+current turn in the intake prompt. The current intake tool gives this guidance to
+Grok even when its routine uses earlier setup wording.
+
+Once `paperclip_finish` or `paperclip_block` returns an accepted report, end the
+assignment with `paperclip_grok_finish`. Pass the report tool’s request ID as
+`reportRequestId` and a different, stable `requestId` for the finish. Paperclip
+looks up the exact saved report on that assignment and Runner validates it.
+Older clients can still pass the exact `completionReport` as `result` instead.
+If delivery is uncertain, check the finish request ID before retrying.
+
 ## Recovery and stop
 
 If work stalls, check the Grok Bot desktop app for pending approvals, especially
