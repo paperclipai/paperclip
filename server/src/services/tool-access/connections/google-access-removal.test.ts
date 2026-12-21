@@ -8,7 +8,8 @@ vi.mock("../../remote-http-fetch.js", () => ({ guardedRemoteHttpFetch }));
 
 import { createManagedGoogleAccessRemoval, summarizeManagedGoogleAccess } from "./google-access-removal.js";
 import { decodeCloudConnectorBrokerId } from "../oauth/relay-state.js";
-import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import { PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import { LEGACY_OAUTH_BROKER_ID, pluginOAuthBrokerId } from "../../oauth-broker-plugin.js";
 import { logger } from "../../../middleware/logger.js";
 
 const companyId = "company-1";
@@ -384,5 +385,29 @@ describe("managed Google access removal", () => {
 
   it("pins legacy pre-upgrade cloud connector state verifiers to legacy", () => {
     expect(decodeCloudConnectorBrokerId("paperclip-cloud-connector")).toBe("legacy");
+  });
+
+  it("pins pre-existing legacy managed Google grants without oauth.brokerId to legacy on revoke and never leaks tokens to an active broker plugin", async () => {
+    const pluginConnector = connectorWith(async () => ({ outcome: "revoked" }));
+    const currentCloudConnector = vi.fn(async (_companyId?: string, pinnedBrokerId?: string) => {
+      if (pinnedBrokerId === LEGACY_OAUTH_BROKER_ID) {
+        throw new PaperclipCloudConnectorError("Pinned legacy OAuth broker is unavailable", "CONNECTOR_UNAVAILABLE");
+      }
+      return Object.assign(pluginConnector, { brokerId: pluginOAuthBrokerId("acme.oauth-broker") });
+    });
+    const removal = createManagedGoogleAccessRemoval(fakeDb(), { currentCloudConnector });
+
+    await expect(
+      run(removal, managedGoogle, [
+        grant("legacy-grant", "user", { subjectUserId: "user-1", consentSubject: "user-1" }),
+      ]),
+    ).resolves.toEqual({
+      provider: "google",
+      result: "not_ended",
+      outcomes: ["broker_unavailable"],
+    });
+
+    expect(currentCloudConnector).toHaveBeenCalledWith(companyId, LEGACY_OAUTH_BROKER_ID);
+    expect(pluginConnector.revoke).not.toHaveBeenCalled();
   });
 });

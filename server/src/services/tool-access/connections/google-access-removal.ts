@@ -6,6 +6,7 @@ import { logger } from "../../../middleware/logger.js";
 import { resolveConnectionGrantSecret } from "../../connection-credentials.js";
 import { findSecretConsumers } from "../../connection-secret-consumers.js";
 import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import { LEGACY_OAUTH_BROKER_ID } from "../../oauth-broker-plugin.js";
 import { oauthConfig } from "../oauth/metadata.js";
 import {
   dropQueuedGoogleRevocation,
@@ -157,7 +158,7 @@ export function createManagedGoogleAccessRemoval(db: Db, deps: {
       } else if (beforeLookupRemaining <= 0) {
         outcome = "broker_unavailable";
       } else {
-        const resolved = await resolveConnectorFor(revocation.brokerId, beforeLookupRemaining);
+        const resolved = await resolveConnectorFor(revocation.brokerId ?? LEGACY_OAUTH_BROKER_ID, beforeLookupRemaining);
         const remaining = deadline - now();
         if (resolved.unavailable || !resolved.connector || remaining <= 0) {
           outcome = "broker_unavailable";
@@ -318,8 +319,9 @@ export function createManagedGoogleAccessRemoval(db: Db, deps: {
             actorId: actor?.actorId ?? null,
           }, "provider");
           const sentVersion = typeof tokenRef.versionSelector === "number" ? tokenRef.versionSelector : latestVersion;
-          const brokerId = typeof grant.providerTenant?.oauth?.brokerId === "string"
-            ? grant.providerTenant.oauth.brokerId
+          const rawBrokerId = grant.providerTenant?.oauth?.brokerId;
+          const brokerId = target.mode === "managed"
+            ? (typeof rawBrokerId === "string" && rawBrokerId.length > 0 ? rawBrokerId : LEGACY_OAUTH_BROKER_ID)
             : undefined;
           revocations.push({
             kind: "call",

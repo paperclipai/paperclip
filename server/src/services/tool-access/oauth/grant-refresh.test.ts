@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 import type { connectionGrants, toolConnections } from "@paperclipai/db";
 import { createOAuthGrantRefresh } from "./grant-refresh.js";
+import { PaperclipCloudConnectorError } from "../../paperclip-cloud-connector.js";
+import { LEGACY_OAUTH_BROKER_ID, pluginOAuthBrokerId } from "../../oauth-broker-plugin.js";
 
 type ConnectionRow = typeof toolConnections.$inferSelect;
 type GrantRow = typeof connectionGrants.$inferSelect;
@@ -160,5 +162,94 @@ describe("createOAuthGrantRefresh managed grant rotation", () => {
     });
 
     expect(acquireOAuthGrantRefreshLease).toHaveBeenCalledTimes(1);
+  });
+
+  it("pins pre-existing legacy managed grants without oauth.brokerId to legacy and fails closed if legacy is unavailable", async () => {
+    const fixedNow = new Date("2026-12-04T12:00:00.000Z");
+    const grant = makeGrant({
+      refreshedAt: new Date(fixedNow.getTime() - 40 * 24 * 60 * 60_000).toISOString(),
+      accessTokenExpiresAt: new Date(fixedNow.getTime() + 10 * 60_000).toISOString(),
+      includeRefreshToken: true,
+    });
+    const pluginRefresh = vi.fn();
+    const resolveOAuthGrantSecret = vi.fn(async () => ({ value: "legacy-refresh-token", latestVersion: 1 }));
+    const clearOAuthGrantRefreshLease = vi.fn(async () => grant);
+    const currentCloudConnector = vi.fn(async (_companyId?: string, pinnedBrokerId?: string) => {
+      if (pinnedBrokerId === LEGACY_OAUTH_BROKER_ID) {
+        throw new PaperclipCloudConnectorError("Pinned legacy OAuth broker is unavailable", "CONNECTOR_UNAVAILABLE");
+      }
+      return { brokerId: pluginOAuthBrokerId("acme.oauth-broker"), refresh: pluginRefresh } as never;
+    });
+    const refresh = createOAuthGrantRefresh({} as Db, {
+      now: () => fixedNow,
+      getConnectionRow: vi.fn(async () => makeManagedLinkedInConnection()),
+      currentCloudConnector,
+      exchangeOAuthToken: vi.fn(),
+      store: {
+        getOAuthGrantRow: vi.fn(async () => grant),
+        resolveOAuthGrantSecret,
+        createOrRotateOAuthSecret: vi.fn(),
+        oauthClientForConnection: vi.fn(),
+        syncCredentialBindings: vi.fn(),
+      },
+      leases: {
+        acquireOAuthGrantRefreshLease: vi.fn(async () => ({ leaseId: "lease-legacy", grant })),
+        clearOAuthGrantRefreshLease,
+      },
+    });
+
+    await expect(
+      refresh({
+        companyId: "company-1",
+        connectionId: "conn-linkedin-1",
+        grantId: "grant-linkedin-1",
+      }),
+    ).rejects.toMatchObject({ code: "CONNECTOR_UNAVAILABLE" });
+
+    expect(currentCloudConnector).toHaveBeenCalledWith("company-1", LEGACY_OAUTH_BROKER_ID);
+    expect(pluginRefresh).not.toHaveBeenCalled();
+    expect(resolveOAuthGrantSecret).not.toHaveBeenCalled();
+    expect(clearOAuthGrantRefreshLease).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes an explicit plugin oauth.brokerId through to broker resolution on refresh", async () => {
+    const fixedNow = new Date("2026-12-04T12:00:00.000Z");
+    const explicitBrokerId = pluginOAuthBrokerId("acme.oauth-broker");
+    const grant = makeGrant({
+      refreshedAt: new Date(fixedNow.getTime() - 40 * 24 * 60 * 60_000).toISOString(),
+      accessTokenExpiresAt: new Date(fixedNow.getTime() + 10 * 60_000).toISOString(),
+      includeRefreshToken: true,
+    });
+    (grant.providerTenant as { oauth: Record<string, unknown> }).oauth.brokerId = explicitBrokerId;
+    const currentCloudConnector = vi.fn(async () => {
+      throw new PaperclipCloudConnectorError("Pinned plugin unavailable", "CONNECTOR_UNAVAILABLE");
+    });
+    const refresh = createOAuthGrantRefresh({} as Db, {
+      now: () => fixedNow,
+      getConnectionRow: vi.fn(async () => makeManagedLinkedInConnection()),
+      currentCloudConnector,
+      exchangeOAuthToken: vi.fn(),
+      store: {
+        getOAuthGrantRow: vi.fn(async () => grant),
+        resolveOAuthGrantSecret: vi.fn(),
+        createOrRotateOAuthSecret: vi.fn(),
+        oauthClientForConnection: vi.fn(),
+        syncCredentialBindings: vi.fn(),
+      },
+      leases: {
+        acquireOAuthGrantRefreshLease: vi.fn(async () => ({ leaseId: "lease-plugin", grant })),
+        clearOAuthGrantRefreshLease: vi.fn(async () => grant),
+      },
+    });
+
+    await expect(
+      refresh({
+        companyId: "company-1",
+        connectionId: "conn-linkedin-1",
+        grantId: "grant-linkedin-1",
+      }),
+    ).rejects.toMatchObject({ code: "CONNECTOR_UNAVAILABLE" });
+
+    expect(currentCloudConnector).toHaveBeenCalledWith("company-1", explicitBrokerId);
   });
 });

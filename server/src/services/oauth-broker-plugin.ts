@@ -26,7 +26,6 @@ import {
   createPaperclipCloudConnector,
   paperclipCloudConnectorCapabilitiesFromEnv,
   paperclipCloudConnectorConfigFromEnv,
-  paperclipCloudConnectorConsentAllowed,
   paperclipCloudMcpOAuthRelayFromEnv,
   type PaperclipCloudConnector,
   type PaperclipCloudConnectorProfileId,
@@ -438,14 +437,17 @@ function createPluginOAuthBrokerAdapter(input: {
     mcpOAuthRelay,
     async startAuthorization(values) {
       const profile = values.profile ?? "gmail.draft";
-      if (!paperclipCloudConnectorConsentAllowed(profile)) {
-        throw new PaperclipCloudConnectorError(
-          "This permission set is not offered through Paperclip's Google app",
-          "CONNECTOR_CONFIG_INVALID",
-        );
-      }
       try {
         const status = await requireStatusLoaded();
+        if (!status.capabilities.includes(profile)) {
+          throw new PaperclipCloudConnectorError(
+            `OAuth broker plugin does not advertise profile "${profile}"`,
+            "CONNECTOR_REQUEST_FAILED",
+            403,
+            undefined,
+            "PROFILE_NOT_AVAILABLE",
+          );
+        }
         const raw = (await callWorker(
           "startBrokerAuthorization",
           {

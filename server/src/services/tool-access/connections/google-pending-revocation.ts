@@ -17,6 +17,7 @@ import { createLocalEncryptedCipher } from "../../../secrets/local-encrypted-pro
 import { logActivity } from "../../activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import { LEGACY_OAUTH_BROKER_ID } from "../../oauth-broker-plugin.js";
 import * as remoteHttpFetch from "../../remote-http-fetch.js";
 import { managedConnectorConsentSubject, managedConnectorProfile } from "../oauth/client-settings.js";
 import { isSmokeLabOAuthFixture, oauthConfig } from "../oauth/metadata.js";
@@ -314,8 +315,9 @@ export async function queueCompanyGoogleRevocations(tx: Db, companyId: string, r
       const version = typeof tokenRef.versionSelector === "number" ? tokenRef.versionSelector : secret.latestVersion;
       if (seen.has(`${secretId}:${version}`)) continue;
       seen.add(`${secretId}:${version}`);
-      const brokerId = typeof grant.providerTenant?.oauth?.brokerId === "string"
-        ? grant.providerTenant.oauth.brokerId
+      const rawBrokerId = grant.providerTenant?.oauth?.brokerId;
+      const brokerId = target.mode === "managed"
+        ? (typeof rawBrokerId === "string" && rawBrokerId.length > 0 ? rawBrokerId : LEGACY_OAUTH_BROKER_ID)
         : undefined;
       const id = await insertFromSecret(tx, {
         companyId, connectionId: connection.id, grantId: grant.id, subject, profile: target.profile,
@@ -394,8 +396,9 @@ export async function queueMemberGoogleRevocations(tx: Db, input: {
     const dedupeKey = `${tokenRef.secretId}:${version}`;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
-    const brokerId = typeof grant.providerTenant?.oauth?.brokerId === "string"
-      ? grant.providerTenant.oauth.brokerId
+    const rawBrokerId = grant.providerTenant?.oauth?.brokerId;
+    const brokerId = entry.target.mode === "managed"
+      ? (typeof rawBrokerId === "string" && rawBrokerId.length > 0 ? rawBrokerId : LEGACY_OAUTH_BROKER_ID)
       : undefined;
     candidates.push({
       connectionId: entry.connection.id,
@@ -528,16 +531,18 @@ export function createGooglePendingRevocation(db: Db, deps: {
             .from(connectionGrants)
             .where(and(eq(connectionGrants.id, row.grantId), eq(connectionGrants.companyId, row.companyId)))
             .limit(1);
-          if (typeof grant?.providerTenant?.oauth?.brokerId === "string") {
+          if (typeof grant?.providerTenant?.oauth?.brokerId === "string" && grant.providerTenant.oauth.brokerId.length > 0) {
             pinnedBrokerId = grant.providerTenant.oauth.brokerId;
           }
         } catch {
-          pinnedBrokerId = undefined;
+          return reschedule(row, "unexpected_error");
         }
       }
+      // Pre-existing managed revocations without a persisted brokerId belong to the legacy broker.
+      const effectiveBrokerId = pinnedBrokerId ?? LEGACY_OAUTH_BROKER_ID;
       let connector: PaperclipCloudConnector | null = null;
       try {
-        connector = await deps.currentCloudConnector(row.companyId, pinnedBrokerId);
+        connector = await deps.currentCloudConnector(row.companyId, effectiveBrokerId);
       } catch {
         connector = null;
       }

@@ -18,6 +18,7 @@ import type { ConnectionGrantKind, ToolOAuthStartResult } from "@paperclipai/sha
 import { getConnectableAppDefinition } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound, tooManyRequests, unprocessable } from "../../../errors.js";
 import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, paperclipCloudConnectorConsentAllowed, type PaperclipCloudConnector, type PaperclipCloudMcpOAuthRelayConfig } from "../../paperclip-cloud-connector.js";
+import { PLUGIN_OAUTH_BROKER_ID_PREFIX } from "../../oauth-broker-plugin.js";
 import { deriveVercelConnectSubject, vercelConnectCallbackUrl, VercelConnectClientError, type VercelConnectClient } from "../../vercel-connect.js";
 
 import type { ConnectionSetupPolicy } from "../connections/setup-policy.js";
@@ -407,13 +408,15 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
         throw badRequest("This app has an invalid managed connector profile");
       const providerName = galleryEntry?.name ?? "Google Workspace";
       if (managedProfile.provider === "google" && !paperclipGoogleSignInAvailable()) throw googleSignInCloudOnlyError();
-      if (!paperclipCloudConnectorConsentAllowed(managedProfile.id)) {
+      const cloudConnector = await currentCloudConnector(companyId);
+      const isPluginBroker = typeof cloudConnector?.brokerId === "string"
+        && cloudConnector.brokerId.startsWith(PLUGIN_OAUTH_BROKER_ID_PREFIX);
+      if (!isPluginBroker && !paperclipCloudConnectorConsentAllowed(managedProfile.id)) {
         throw unprocessable(
           `${providerName} can no longer be connected through Paperclip with these permissions. Connect Google Workspace, or set up ${providerName} with your own Google OAuth app.`,
           { code: "paperclip_cloud_connector_scope_not_offered" },
         );
       }
-      const cloudConnector = await currentCloudConnector(companyId);
       if (!cloudConnector) {
         throw unprocessable(
           `${providerName} connections through Paperclip are not available on this instance yet`,

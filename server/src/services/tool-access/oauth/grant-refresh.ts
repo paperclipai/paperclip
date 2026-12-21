@@ -16,6 +16,7 @@ import type { ToolCredentialSecretRef } from "@paperclipai/shared";
 import { conflict, HttpError, unprocessable } from "../../../errors.js";
 import { secretService } from "../../secrets.js";
 import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import { LEGACY_OAUTH_BROKER_ID } from "../../oauth-broker-plugin.js";
 
 import { actorForSecret, type OAuthCredentialStore } from "./credential-store.js";
 import { withoutOAuthRefreshLease, type OAuthRefreshLeases } from "./refresh-leases.js";
@@ -140,9 +141,10 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
                 ? oauth.connectorProfile
                 : undefined,
             );
-            const pinnedBrokerId = typeof oauthGrantConfig(grant).brokerId === "string"
-              ? (oauthGrantConfig(grant).brokerId as string)
-              : undefined;
+            const rawBrokerId = oauthGrantConfig(grant).brokerId;
+            const pinnedBrokerId = typeof rawBrokerId === "string" && rawBrokerId.length > 0
+              ? rawBrokerId
+              : LEGACY_OAUTH_BROKER_ID;
             const cloudConnector = await currentCloudConnector(connection.companyId, pinnedBrokerId);
             const connectorSubject = managedConnectorSubject(grant, oauth);
             const accessRef = grant.credentialSecretRefs.find(

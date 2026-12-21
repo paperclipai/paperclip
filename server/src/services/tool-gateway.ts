@@ -309,7 +309,7 @@ import {
   PaperclipCloudConnectorError,
   type PaperclipCloudConnector,
 } from "./paperclip-cloud-connector.js";
-import { resolveOAuthBrokerConnector } from "./oauth-broker-plugin.js";
+import { LEGACY_OAUTH_BROKER_ID, resolveOAuthBrokerConnector } from "./oauth-broker-plugin.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import {
   createVercelConnectClient,
@@ -5933,9 +5933,10 @@ export function createToolGatewayService(
     const existingFlight = gmailRefreshFlights.get(grant.id);
     if (existingFlight) return existingFlight;
     const refresh = (async () => {
-      const pinnedBrokerId = typeof grant.providerTenant?.oauth?.brokerId === "string"
-        ? grant.providerTenant.oauth.brokerId
-        : undefined;
+      const rawBrokerId = grant.providerTenant?.oauth?.brokerId;
+      const pinnedBrokerId = typeof rawBrokerId === "string" && rawBrokerId.length > 0
+        ? rawBrokerId
+        : LEGACY_OAUTH_BROKER_ID;
       const cloudConnector = await currentCloudConnector(connection.companyId, pinnedBrokerId);
       if (!cloudConnector || !connectorSubject) {
         await db
