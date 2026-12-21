@@ -1,4 +1,4 @@
-import { idleWorkSnapshot } from "../services/task-admission.js";
+import { idleWorkSnapshot, startTaskDrain, stopTaskDrain } from "../services/task-admission.js";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { installDatabaseWorkSignals } from "../../../packages/db/src/work-signals.js";
@@ -8,6 +8,7 @@ import { registerRunDispatchWork } from "../services/heartbeat/dispatch-work.js"
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
+  stopTaskDrain();
   for (const stop of cleanup.splice(0)) await stop();
   vi.useRealTimers();
 });
@@ -44,6 +45,15 @@ function fixture(input: { due?: number; suppressed?: boolean; draining?: boolean
 }
 
 describe("run dispatch obligations", () => {
+  it("scans every company again when a drain changes which agents it exempts", async () => {
+    const f = fixture(); await f.worker.ready; await f.settle();
+    f.dispatch.mockClear();
+    startTaskDrain({ exemptAgentIds: ["0f8b6c1e-3a52-4d7e-9b1a-2c4d6e8f0a1b"] }); await f.settle();
+    expect(f.dispatch).toHaveBeenCalledWith(undefined);
+    f.dispatch.mockClear();
+    stopTaskDrain(); await f.settle();
+    expect(f.dispatch).toHaveBeenCalledWith(undefined);
+  });
   it.each([false, true])("settles empty/feature-suppressed state and stops all owner work (suppressed=%s)", async suppressed => {
     const f = fixture({ suppressed }); await f.worker.ready;
     const calls = [f.promote.mock.calls.length, f.next.mock.calls.length, f.dispatch.mock.calls.length];

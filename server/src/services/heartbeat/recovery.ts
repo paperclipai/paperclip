@@ -139,7 +139,7 @@ import { serverRestartBudgetSpent } from "../execution-recovery-attempt.js";
 import type { CancelRunOptions } from "./run-control.js";
 import { requestRestartInterruptedTurnRetry } from "./restart-interrupted-turn.js";
 import { isYieldingRunStarts, RUN_START_YIELD_RECHECK_MS } from "../run-start-handover.js";
-import { tagRunWork } from "../task-admission.js";
+import { tagAgentRunWork, tagRunWork } from "../task-admission.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type HeartbeatRetries = ReturnType<typeof createHeartbeatRetries>;
@@ -1501,6 +1501,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       const tracked = settlement.catch(() => {
         logger.warn({ runId: run.id, errorKind: "shutdown_settlement_failed" }, "Shutdown workspace settlement failed; durable cleanup protection remains in place");
       });
+      tagAgentRunWork(tracked, run.agentId);
       activeRunExecutionPromises.add(tracked);
       void tracked.finally(() => activeRunExecutionPromises.delete(tracked));
       try {

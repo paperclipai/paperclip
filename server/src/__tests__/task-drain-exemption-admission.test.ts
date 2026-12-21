@@ -61,4 +61,16 @@ describe("task drain exemptions", () => {
     }
     expect(countExemptAgentRunWork([byRun], new Date())).toBe(0);
   });
+
+  it("keeps a run's agent while another execution of the same run is still going", () => {
+    startTaskDrain({ exemptAgentIds: [agentId] });
+    const work = Promise.resolve();
+    tagRunWork(work, "run-twice");
+    noteExecutingRunAgent("run-twice", agentId);
+    noteExecutingRunAgent("run-twice", agentId);
+    forgetExecutingRunAgent("run-twice");
+    expect(countExemptAgentRunWork([work], new Date())).toBe(1);
+    forgetExecutingRunAgent("run-twice");
+    expect(countExemptAgentRunWork([work], new Date())).toBe(0);
+  });
 });

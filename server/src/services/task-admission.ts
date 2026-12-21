@@ -90,19 +90,30 @@ export function readTaskDrainExemptAgentIds(now: Date): string[] {
 // run, when only the run is known), so the drain status can leave out the work
 // of agents the drain exempts.
 const runWorkTags = new WeakMap<object, { agentId: string } | { runId: string }>();
-const executingRunAgents = new Map<string, string>();
+// Counted per run: a second execution of the same run may start and stop
+// while the first still runs.
+const executingRunAgents = new Map<string, { agentId: string; count: number }>();
 export function tagAgentRunWork(work: object, agentId: string): void { runWorkTags.set(work, { agentId }); }
 export function tagRunWork(work: object, runId: string): void { runWorkTags.set(work, { runId }); }
-/** Record the agent of a run while it executes, for work tagged with that run. */
-export function noteExecutingRunAgent(runId: string, agentId: string): void { executingRunAgents.set(runId, agentId); }
-export function forgetExecutingRunAgent(runId: string): void { executingRunAgents.delete(runId); }
+/** Record the agent of a run while it executes, for work tagged with that run.
+ * Each call needs one matching `forgetExecutingRunAgent`. */
+export function noteExecutingRunAgent(runId: string, agentId: string): void {
+  const entry = executingRunAgents.get(runId);
+  executingRunAgents.set(runId, { agentId, count: (entry?.count ?? 0) + 1 });
+}
+export function forgetExecutingRunAgent(runId: string): void {
+  const entry = executingRunAgents.get(runId);
+  if (!entry) return;
+  if (entry.count <= 1) executingRunAgents.delete(runId);
+  else entry.count--;
+}
 export function countExemptAgentRunWork(work: Iterable<object>, now: Date): number {
   const exempt = readTaskDrainExemptAgentIds(now);
   if (exempt.length === 0) return 0;
   let count = 0;
   for (const item of work) {
     const tag = runWorkTags.get(item);
-    const agentId = !tag ? undefined : "agentId" in tag ? tag.agentId : executingRunAgents.get(tag.runId);
+    const agentId = !tag ? undefined : "agentId" in tag ? tag.agentId : executingRunAgents.get(tag.runId)?.agentId;
     if (agentId && exempt.includes(agentId.toLowerCase())) count++;
   }
   return count;
