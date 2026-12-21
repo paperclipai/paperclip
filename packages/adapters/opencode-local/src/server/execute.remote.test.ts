@@ -98,6 +98,13 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async () => {
   };
 });
 
+// The installed OpenCode on a developer machine must not decide which CLI
+// generation these tests exercise.
+const cliGeneration = vi.hoisted(() => vi.fn<() => Promise<1 | 2>>());
+vi.mock("./cli-version.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./cli-version.js")>()),
+  detectOpenCodeCliGenerationOnTarget: cliGeneration,
+}));
 import { execute } from "./execute.js";
 
 describe("opencode remote execution", () => {
@@ -109,6 +116,7 @@ describe("opencode remote execution", () => {
     cleanupDirs.push(configHome);
     vi.stubEnv("XDG_CONFIG_HOME", configHome);
     delete process.env.OPENCODE_ALLOW_ALL_MODELS;
+    cliGeneration.mockReset().mockResolvedValue(1);
   });
 
   afterEach(async () => {
@@ -305,6 +313,51 @@ describe("opencode remote execution", () => {
     expect(call?.[3].remoteExecution?.remoteCwd).toBe(managedRemoteWorkspace);
     expect(startAdapterExecutionTargetPaperclipBridge).toHaveBeenCalledTimes(1);
     expect(restoreWorkspaceFromSshExecution).toHaveBeenCalledTimes(1);
+  });
+
+  it("runs OpenCode 2.x on an SSH target with a private server and the variant in the model", async () => {
+    cliGeneration.mockResolvedValue(2);
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-opencode-remote-v2-"));
+    cleanupDirs.push(rootDir);
+    const workspaceDir = path.join(rootDir, "workspace");
+    const managedRemoteWorkspace = "/remote/workspace/.paperclip-runtime/runs/run-v2/workspace";
+    await mkdir(workspaceDir, { recursive: true });
+
+    const result = await execute({
+      runId: "run-v2",
+      agent: { id: "agent-1", companyId: "company-1", name: "OpenCode Builder", adapterType: "opencode_local", adapterConfig: {} },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: { command: "opencode", model: "opencode/gpt-5-nano", variant: "high" },
+      context: { paperclipWorkspace: { cwd: workspaceDir, source: "project_primary" } },
+      executionTransport: {
+        remoteExecution: {
+          host: "127.0.0.1",
+          port: 2222,
+          username: "fixture",
+          remoteWorkspacePath: "/remote/workspace",
+          remoteCwd: "/remote/workspace",
+          privateKey: "PRIVATE KEY",
+          knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAA",
+          strictHostKeyChecking: true,
+        },
+      },
+      onLog: async () => {},
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(cliGeneration).toHaveBeenCalledWith(expect.objectContaining({
+      runId: "run-v2",
+      command: "opencode",
+      target: expect.objectContaining({ kind: "remote", transport: "ssh" }),
+    }));
+    const calls = runChildProcess.mock.calls as unknown as Array<[string, string, string[], { env: Record<string, string> }]>;
+    const modelProbeCall = calls.find((entry) => entry[2].includes("models"));
+    const runCall = calls.find((entry) => entry[2].includes("run"));
+    expect(modelProbeCall?.[2]).toEqual(["models", "--standalone"]);
+    // 2.x has no --dir or --variant; the variant rides on the model id and
+    // the workspace reaches OpenCode through the run environment's PWD.
+    expect(runCall?.[2]).toEqual(["run", "--format", "json", "--standalone", "--model", "opencode/gpt-5-nano#high"]);
+    expect(runCall?.[3].env.PWD).toBe(managedRemoteWorkspace);
   });
 
   it("fails before the remote run when the configured model is unavailable on the SSH target", async () => {

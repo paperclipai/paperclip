@@ -1,5 +1,13 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as serverUtils from "@paperclipai/adapter-utils/server-utils";
+
+// The installed OpenCode on a developer machine must not decide which CLI
+// generation these tests exercise.
+const cliVersion = vi.hoisted(() => ({ detect: vi.fn<() => Promise<1 | 2>>() }));
+vi.mock("./cli-version.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./cli-version.js")>()),
+  detectLocalOpenCodeCliGeneration: cliVersion.detect,
+}));
 import {
   discoverOpenCodeModels,
   ensureOpenCodeModelConfiguredAndAvailable,
@@ -9,6 +17,10 @@ import {
 } from "./models.js";
 
 describe("openCode models", () => {
+  beforeEach(() => {
+    cliVersion.detect.mockReset().mockResolvedValue(1);
+  });
+
   afterEach(() => {
     delete process.env.PAPERCLIP_OPENCODE_COMMAND;
     delete process.env.OPENCODE_ALLOW_ALL_MODELS;
@@ -180,6 +192,37 @@ describe("openCode models", () => {
     expect(spy.mock.calls[0]?.[2]).toEqual(["models"]);
     expect(spy.mock.calls[1]?.[2]).toEqual(["models", "--refresh"]);
     expect(spy.mock.calls[2]?.[2]).toEqual(["models"]);
+  });
+
+  it("lists and refreshes models with a private server on OpenCode 2.x", async () => {
+    cliVersion.detect.mockResolvedValue(2);
+    const result = (stdout: string) => ({
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      stdout,
+      stderr: "",
+      pid: 1,
+      startedAt: new Date().toISOString(),
+    });
+    const spy = vi
+      .spyOn(serverUtils, "runChildProcess")
+      .mockResolvedValueOnce(result("ollama/qwen3:8b\n"))
+      .mockResolvedValueOnce(result("ollama/qwen3:8b\npaperclip/gpt-oss:120b-cloud\n"))
+      .mockResolvedValueOnce(result("ollama/qwen3:8b\npaperclip/gpt-oss:120b-cloud\n"));
+
+    await expect(
+      ensureOpenCodeModelConfiguredAndAvailable({ model: "paperclip/gpt-oss:120b-cloud" }),
+    ).resolves.toContainEqual({
+      id: "paperclip/gpt-oss:120b-cloud",
+      label: "paperclip/gpt-oss:120b-cloud",
+    });
+    // 2.x has no `models --refresh`; every listing starts a private server so a
+    // per-run OPENCODE_CONFIG_CONTENT is honored instead of a shared service's.
+    expect(spy).toHaveBeenCalledTimes(3);
+    for (const call of spy.mock.calls) {
+      expect(call[2]).toEqual(["models", "--standalone"]);
+    }
   });
 
   it("still rejects when a refreshed non-empty catalog omits the configured model", async () => {

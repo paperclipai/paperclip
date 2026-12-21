@@ -291,6 +291,60 @@ describe("OpenCode local skill injection", () => {
   });
 });
 
+describe("OpenCode CLI generations on the host", () => {
+  let root: string;
+
+  beforeEach(async () => {
+    root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-opencode-generation-"));
+    vi.stubEnv("XDG_CONFIG_HOME", root);
+  });
+
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it.each([
+    ["opencode v2.6.6", 2],
+    ["1.19.6", 1],
+  ] as const)("builds run arguments for the installed CLI (%s)", async (versionLine, generation) => {
+    // A real executable answers `--version`; only the long-running turn is mocked.
+    const commandPath = path.join(root, `fake-opencode-v${generation}`);
+    await fs.writeFile(
+      commandPath,
+      `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${versionLine}"; fi\nexit 0\n`,
+      { mode: 0o755 },
+    );
+    const workspace = path.join(root, "workspace");
+    await fs.mkdir(workspace);
+    runProcessMock.mockReset();
+    runProcessMock.mockResolvedValue(probeResult({
+      stdout: JSON.stringify({ type: "step_finish", sessionID: "generation-session", part: { reason: "stop" } }),
+    }));
+
+    const result = await execute({
+      runId: `generation-${generation}`,
+      agent: { id: "agent-1", companyId: "company-1", name: "OpenCode", adapterType: "opencode_local", adapterConfig: {} },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: { command: commandPath, cwd: workspace, model: "openai/gpt-5", variant: "high",
+        env: { OPENCODE_ALLOW_ALL_MODELS: "1" } },
+      context: {},
+      onLog: async () => {},
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(runProcessMock).toHaveBeenCalledTimes(1);
+    const [, , command, args, options] = runProcessMock.mock.calls[0]!;
+    expect(command).toBe(commandPath);
+    if (generation === 2) {
+      expect(args).toEqual(["run", "--format", "json", "--standalone", "--model", "openai/gpt-5#high"]);
+      expect(options.env.PWD).toBe(options.cwd);
+    } else {
+      expect(args).toEqual(["run", "--format", "json", "--model", "openai/gpt-5", "--variant", "high", "--dir", options.cwd]);
+    }
+  });
+});
+
 describe("ensureRemoteOpenCodeModelConfiguredAndAvailable", () => {
   afterEach(() => {
     delete process.env.OPENCODE_ALLOW_ALL_MODELS;
