@@ -386,14 +386,14 @@ impl ProviderToolBridge {
 
     pub(crate) fn update_retained_results(
         &mut self,
-        mut update: impl FnMut(&mut ToolResult),
+        mut update: impl FnMut(&mut ToolResult) -> Result<(), ProviderBridgeError>,
     ) -> Result<(), ProviderBridgeError> {
         for call in self
             .completed
             .values_mut()
             .chain(self.settled_results.values_mut())
         {
-            update(&mut call.result);
+            update(&mut call.result)?;
         }
         self.retained_result_bytes =
             retained_result_bytes(self.settled_results.iter().chain(self.completed.iter()))?;

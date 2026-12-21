@@ -15,7 +15,7 @@ use crate::durable::{
     CommandExecutor, DurableRunnerConfig, DurableRunnerError, EventPriority, PolledEvent,
 };
 use crate::provider_bridge::{
-    semantic_value_digest, AuthorizedToolSet, ProviderToolBridge, ToolResult,
+    semantic_value_digest, AuthorizedToolSet, ProviderBridgeError, ProviderToolBridge, ToolResult,
 };
 
 pub const DOT_PROVIDER_STATE_FILE: &str = "dot-provider-state.json";
@@ -168,30 +168,39 @@ fn invalid(message: impl Into<String>) -> DurableRunnerError {
     DurableRunnerError::invalid(message)
 }
 
-fn redact_api_search_documents(result: &mut Value) {
-    if let Some(entries) = result.get_mut("results").and_then(Value::as_array_mut) {
-        for entry in entries {
-            for key in ["parameters", "requestBody", "responses"] {
-                if let Some(document) = entry.get_mut(key) {
-                    *document = crate::durable::sanitize_value(document);
-                }
-            }
-        }
-    }
+fn catalog_operation_ids(result: &Value) -> impl Iterator<Item = Option<&Value>> {
+    result["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.get("operationId"))
 }
 
-fn redact_api_search_result(result: &mut ToolResult) {
+fn redact_api_search_body(result: &mut Value) -> Result<(), ProviderBridgeError> {
+    let redacted = crate::durable::sanitize_value(result);
+    if catalog_operation_ids(result).ne(catalog_operation_ids(&redacted)) {
+        return Err(ProviderBridgeError::invalid(
+            "API search operation identity would change during redaction",
+        ));
+    }
+    *result = redacted;
+    Ok(())
+}
+
+fn redact_api_search_result(result: &mut ToolResult) -> Result<(), ProviderBridgeError> {
     if result.operation_id == "search_api" && !result.is_error {
-        redact_api_search_documents(&mut result.result);
+        redact_api_search_body(&mut result.result)?;
     }
+    Ok(())
 }
 
-fn redact_api_search_outcome(outcome: &mut Value) {
+fn redact_api_search_outcome(outcome: &mut Value) -> Result<(), ProviderBridgeError> {
     if outcome["status"] == "completed" && outcome["isError"] == false {
         if let Some(result) = outcome.get_mut("result") {
-            redact_api_search_documents(result);
+            redact_api_search_body(result)?;
         }
     }
+    Ok(())
 }
 
 fn bounded_id(value: &str) -> bool {
@@ -444,13 +453,12 @@ impl State {
         )
     }
 
-    fn redact_restored_api_searches(&mut self) -> Result<(), DurableRunnerError> {
+    fn redact_restored_api_searches(&mut self) -> Result<(), ProviderBridgeError> {
         self.tools
-            .update_retained_results(redact_api_search_result)
-            .map_err(|e| invalid(e.to_string()))?;
+            .update_retained_results(redact_api_search_result)?;
         for receipt in self.operations.values_mut() {
             if receipt.is_api_search() {
-                redact_api_search_outcome(&mut receipt.outcome);
+                redact_api_search_outcome(&mut receipt.outcome)?;
             }
         }
         for event in &mut self.events {
@@ -461,7 +469,7 @@ impl State {
                     .is_some_and(Receipt::is_api_search)
             {
                 if let Some(outcome) = event.payload.get_mut("outcome") {
-                    redact_api_search_outcome(outcome);
+                    redact_api_search_outcome(outcome)?;
                 }
             }
         }
@@ -535,7 +543,9 @@ impl ExternalCommandExecutor {
             {
                 return Err(invalid("external checkpoint provider mismatch"));
             }
-            state.redact_restored_api_searches()?;
+            state
+                .redact_restored_api_searches()
+                .map_err(|e| invalid(e.to_string()))?;
             self.codec = saved_codec;
             self.state = Some(state);
         }
@@ -811,7 +821,7 @@ impl ExternalCommandExecutor {
     fn apply_tool_result(&mut self, payload: &Value) -> Result<Value, DurableRunnerError> {
         let mut result: ToolResult = serde_json::from_value(payload.clone())
             .map_err(|_| invalid("Dot semantic result is invalid"))?;
-        redact_api_search_result(&mut result);
+        redact_api_search_result(&mut result).map_err(|e| invalid(e.to_string()))?;
         let state = self
             .state
             .as_mut()
@@ -1288,10 +1298,14 @@ mod tests {
             "callId":"search-1","operationId":"search_api","isError":false,
             "result":{"results":[{
                 "operationId":"POST /api/issues/{id}/interactions",
+                "authorization":{"actor":"agent"},
+                "parameters":[{"name":"issueId","in":"path","required":true,"schema":{"type":"string"}}],
                 "requestBody":{"content":{"application/json":{"schema":{"properties":{
                     "projectGitAuthorization":{"type":"object","example":"private-example"},
                     "label":{"type":"string"}
-                }}}}}
+                }}}}},
+                "responses":{"200":{"description":"Success"}},
+                "skillReference":{"examples":[{"body":{"accessToken":"synthetic-example"}}]}
             }]}
         })
     }
@@ -1308,6 +1322,14 @@ mod tests {
         );
         call(&mut executor, "external_provider.operation", search.clone());
         let result = catalog_search_result();
+        let mut changed_identity = result.clone();
+        changed_identity["result"]["results"][0]["operationId"] = json!("Bearer fixture-secret");
+        let error = executor
+            .execute(&command("semantic_tool.result", changed_identity))
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("API search operation identity would change during redaction"));
         call(&mut executor, "semantic_tool.result", result.clone());
         call(&mut executor, "semantic_tool.result", result);
         let events = executor.poll_events().unwrap();
@@ -1329,7 +1351,15 @@ mod tests {
             .unwrap();
         let replay = call(&mut executor, "external_provider.operation", search);
         let entry = &replay["result"]["results"][0];
+        assert_eq!(replay, event.payload["outcome"]);
         assert_eq!(entry["operationId"], "POST /api/issues/{id}/interactions");
+        assert_eq!(entry["authorization"], "[REDACTED]");
+        assert_eq!(entry["parameters"][0]["name"], "issueId");
+        assert_eq!(entry["responses"]["200"]["description"], "Success");
+        assert_eq!(
+            entry["skillReference"]["examples"][0]["body"]["accessToken"],
+            "[REDACTED]"
+        );
         let properties =
             &entry["requestBody"]["content"]["application/json"]["schema"]["properties"];
         assert_eq!(properties["label"]["type"], "string");
