@@ -330,7 +330,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             r.controller_boot_id as "controllerBootId", r.controller_lease_expires_at as "controllerLeaseExpiresAt",
             r.controller_process as "controllerProcess",
             jsonb_build_object('cancelledByActorType', r.result_json->'cancelledByActorType',
-              'executionRecovery', r.result_json->'executionRecovery') as "resultJson"
+              'executionRecovery', r.result_json->'executionRecovery',
+              'providerFailure', r.result_json->'providerFailure',
+              'workspaceProviderFailure', r.result_json->'workspaceProviderFailure',
+              'connectionFailure', r.result_json->'connectionFailure') as "resultJson"
           from heartbeat_runs r
           where r.company_id = ${companyId} and (r.context_snapshot->>'issueId') = requested.id
           order by r.created_at desc, r.id desc limit 1
@@ -458,7 +461,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson,
       executionRecovery: sql<StrandedHoldRun["executionRecovery"]>`${heartbeatRuns.resultJson}->'executionRecovery'`,
       providerFailure: sql<unknown>`${heartbeatRuns.resultJson}->'providerFailure'`,
-      configurationIncomplete: sql<unknown>`${heartbeatRuns.resultJson}->'configurationIncomplete'` })
+      configurationIncomplete: sql<unknown>`${heartbeatRuns.resultJson}->'configurationIncomplete'`,
+      workspaceProviderFailure: sql<unknown>`${heartbeatRuns.resultJson}->'workspaceProviderFailure'`,
+      connectionFailure: sql<unknown>`${heartbeatRuns.resultJson}->'connectionFailure'` })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, strandedRunIds))) : [])
       .map(({ id, ...run }) => [id, run]));
     const writerPending = (run: { errorCode: string | null; error: string | null } | null | undefined) =>

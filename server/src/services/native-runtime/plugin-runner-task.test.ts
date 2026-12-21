@@ -1504,7 +1504,7 @@ describe("plugin task configured environment", () => {
 
   it("exposes releaseResume only for harnesses whose native Runner supports host parking", async () => {
     const task = vi.fn(async (_operation: any): Promise<unknown> => ({ kind: "released", taskId: "task" }));
-    for (const harness of ["codex", "claude", "antigravity", "opencode"]) {
+    for (const harness of ["codex", "claude", "antigravity", "opencode", "grok"]) {
       const owner = createPluginRunnerTaskOwner({
         taskId: "task",
         projectIds: [],
@@ -1568,7 +1568,7 @@ describe("plugin task configured environment", () => {
     });
     expect(driftedOwner.driver.releaseResume).toBeUndefined();
     await expect(driftedOwner.release(requirements.identity)).rejects.toThrow("Plugin Runner release/resume unavailable");
-    for (const harness of ["copilot", "grok", "cursor", "kimi", "pi"]) {
+    for (const harness of ["copilot", "cursor", "kimi", "pi"]) {
       const owner = createPluginRunnerTaskOwner({
         taskId: "task",
         projectIds: [],

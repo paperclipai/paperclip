@@ -117,6 +117,22 @@ export const aiProviderRevokeRequestSchema = z.object({
 }).strict();
 export type AiProviderRevokeRequest = z.infer<typeof aiProviderRevokeRequestSchema>;
 
+export const aiProviderFastResponseRequestSchema = z.object({
+  companyId: z.string().min(1),
+  purpose: z.literal("fast_response").optional(),
+}).strict();
+export type AiProviderFastResponseRequest = z.infer<typeof aiProviderFastResponseRequestSchema>;
+
+export const aiProviderFastResponseResultSchema = z.object({
+  baseUrl: z.string().trim().min(1).max(2048),
+  apiKey: z.string().trim().min(1).max(32768),
+  model: z.string().trim().min(1).max(256),
+  sponsored: z.boolean().optional(),
+  headers: z.record(z.string().trim().min(1).max(128), z.string().max(4096)).optional(),
+  expiresAt: z.string().trim().min(1).max(128).optional(),
+}).strict();
+export type AiProviderFastResponseResult = z.infer<typeof aiProviderFastResponseResultSchema>;
+
 export interface AiProviderPluginManagedConnection {
   connectionId: string;
   grantId: string;

@@ -21,6 +21,7 @@ import {
   ensureNavigationSummaryInvalidationSync,
   fetchRecentTaskSummariesWithDelta,
 } from "./recentTasksSummaryCache";
+import { useChatInitialLoadSettled } from "./useChatInitialLoadSettled";
 import { useLiveSidebarTasks } from "./useLiveSidebarTasks";
 
 type RecentTasksUpdatedDetail = {
@@ -56,6 +57,7 @@ export function useRecentTasks({
     [companyId, userId],
   );
   const queryClient = useQueryClient();
+  const chatChromeReady = useChatInitialLoadSettled();
   ensureNavigationSummaryInvalidationSync(queryClient);
   const [snapshot, setSnapshot] = useState(() => ({
     storageKey,
@@ -90,7 +92,7 @@ export function useRecentTasks({
       const list = imported ?? await recentTasksApi.list(companyId!, { signal });
       return { ...list, fetchToken };
     },
-    enabled: Boolean(companyId),
+    enabled: Boolean(companyId) && chatChromeReady,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
@@ -174,7 +176,7 @@ export function useRecentTasks({
       concurrency: RECENT_TASK_SUMMARY_CONCURRENCY,
       signal,
     }),
-    enabled: Boolean(companyId && queryIds.length && initialListSettled),
+    enabled: Boolean(companyId && queryIds.length && initialListSettled && chatChromeReady),
     staleTime: RECENT_TASK_SUMMARY_STALE_TIME_MS,
     refetchOnWindowFocus: false,
     // Membership changes can keep already verified personal rows visible while

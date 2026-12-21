@@ -24,7 +24,7 @@ export default defineConfig({
     outDir: resolve(packageRoot, "dist-sdk"),
     emptyOutDir: true,
     target: "esnext",
-    rollupOptions: {
+    rolldownOptions: {
       input: {
         reference: resolve(packageRoot, "examples/reference-console/index.html"),
         mini: resolve(packageRoot, "examples/mini-consumer/index.html"),
