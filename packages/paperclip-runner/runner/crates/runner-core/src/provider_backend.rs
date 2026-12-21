@@ -3939,10 +3939,10 @@ impl CodexCommandExecutor {
             .as_ref()
             .and_then(|state| state.thread_id.as_ref())
             .is_some();
-        let cloud_proxy = self
+        let skips_goal_probe = self
             .state
             .as_ref()
-            .is_some_and(|state| state.config.provider == "cursor_cloud");
+            .is_some_and(|state| matches!(state.config.provider.as_str(), "cursor_cloud" | "opencode"));
         let (
             thread_id,
             provider_session_id,
@@ -3957,7 +3957,7 @@ impl CodexCommandExecutor {
                 provider.provider_session_id().map(str::to_owned),
                 provider.process_id(),
                 provider.active_provider_turn_id().map(str::to_owned),
-                if cloud_proxy {
+                if skips_goal_probe {
                     None
                 } else {
                     Some(provider.get_goal())

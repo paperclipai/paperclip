@@ -656,14 +656,22 @@ export class AcpxRuntimeHost {
               dependencies.reportRetainedCleanupFailure(failure),
           })
         : Promise.resolve(null);
+      const extraStdioMcpServers = options.providerPolicy?.readOnly
+        ? []
+        : prepareStdioMcpBindings(options.environment ?? {}, sandbox.root);
       admissionStage = "credential";
       if (options.agent === "antigravity") {
         assertAcpxProfileEnvironment(options.agent, options.environment ?? {});
         antigravityStateDirectory = antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
-        // Antigravity's environment is already validated and its lazy command args
-        // only read the state-directory path; start opening the verified command
-        // closure in parallel with credential staging, configuration, and mkdir.
+        // Antigravity's environment is already validated, its lazy command args
+        // only read the state-directory path, and its stdio MCP count is known;
+        // start opening the verified command closure and loopback tool bridge
+        // in parallel with credential staging, configuration, and mkdir.
         prefetchedCommand = startPrefetchedCommand();
+        if (options.semanticTools) {
+          prefetchedBridge = startBridge(extraStdioMcpServers.length);
+          void prefetchedBridge.catch(() => undefined);
+        }
       } else if (options.agent === "grok" || options.agent === "claude") {
         // Grok and Claude's verified command closures and loopback tool bridge do
         // not depend on staged credentials/lifetime leases, owned configuration,
@@ -827,9 +835,6 @@ export class AcpxRuntimeHost {
         );
         options.signal?.throwIfAborted();
       }
-      const extraStdioMcpServers = options.providerPolicy?.readOnly
-        ? []
-        : prepareStdioMcpBindings(options.environment ?? {}, sandbox.root);
       // Pi verifies signed command bytes at the command boundary before opening
       // any tool bridge; other agents can overlap command open with tool bridge setup.
       await measureBootstrapPhase("acpx.command_and_bridge", async () => {
