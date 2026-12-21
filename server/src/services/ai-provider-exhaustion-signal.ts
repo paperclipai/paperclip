@@ -2,8 +2,6 @@ import {
   aiProviderCatalogResultSchema,
   type AiProviderCatalogResult,
 } from "@paperclipai/shared";
-import { unprocessable } from "../errors.js";
-import { isLoopbackHost } from "../url-utils.js";
 import { invalidateAiProviderCatalogCache } from "./ai-provider-catalog-cache.js";
 import { CloudTrialExhaustedError } from "./cloud-trial-key-store.js";
 import { publishLiveEvent } from "./live-events.js";
@@ -55,24 +53,6 @@ export function withRpcTimeout<T>(promise: Promise<T>, timeoutMs: number, messag
   ]).finally(() => {
     if (timer) clearTimeout(timer);
   });
-}
-
-export function validatePluginAiBaseUrl(rawUrl: string): string {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw unprocessable("The AI provider plugin returned an invalid endpoint URL.");
-  }
-  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
-    throw unprocessable("The AI provider plugin endpoint URL must not contain credentials, query parameters, or fragments.");
-  }
-  const isHttps = parsed.protocol === "https:";
-  const isLoopbackHttp = parsed.protocol === "http:" && isLoopbackHost(parsed.hostname);
-  if (!isHttps && !isLoopbackHttp) {
-    throw unprocessable("The AI provider plugin endpoint URL must use HTTPS (or loopback HTTP for local development).");
-  }
-  return parsed.toString().replace(/\/+$/, "");
 }
 
 export async function readSingleAiProviderPluginCatalog(

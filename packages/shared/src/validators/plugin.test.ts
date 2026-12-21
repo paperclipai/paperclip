@@ -40,6 +40,22 @@ describe("plugin capability constants", () => {
   it("exposes each capability once", () => {
     expect(new Set(PLUGIN_CAPABILITIES).size).toBe(PLUGIN_CAPABILITIES.length);
   });
+
+  it("includes telemetry.events.subscribe and validates manifests declaring it", () => {
+    expect(PLUGIN_CAPABILITIES).toContain("telemetry.events.subscribe");
+    const parsed = pluginManifestV1Schema.parse({
+      id: "example.telemetry-sink",
+      apiVersion: 1,
+      version: "0.1.0",
+      displayName: "Telemetry Sink",
+      description: "Receives host telemetry events.",
+      author: "Tests",
+      categories: ["automation"],
+      capabilities: ["telemetry.events.subscribe"],
+      entrypoints: { worker: "./dist/worker.js" },
+    });
+    expect(parsed.capabilities).toEqual(["telemetry.events.subscribe"]);
+  });
 });
 
 describe("plugin manifest validators", () => {
@@ -686,6 +702,16 @@ describe("supported adapters", () => {
     expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...taskDriver, supportsTasks: false, supportedAdapters: ["copilot_runtime"] })).success).toBe(false);
     expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...taskDriver, supportedAdapters: ["claude_local", "claude_local"] })).success).toBe(false);
   });
+});
+
+it("negotiates skill archives only for task drivers implementing version one", () => {
+  const driver = { kind: "environment_driver", supportsTasks: true, runtimeSkillPackagesVersion: 1 };
+  const accepts = (overrides: Record<string, unknown>) =>
+    pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...driver, ...overrides })).success;
+  expect(accepts({})).toBe(true);
+  expect(accepts({ supportsTasks: false })).toBe(false);
+  expect(accepts({ runtimeSkillPackagesVersion: 2 })).toBe(true);
+  expect(accepts({ runtimeSkillPackagesVersion: 3 })).toBe(false);
 });
 
 describe("warm adapters", () => {

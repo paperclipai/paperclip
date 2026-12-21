@@ -12,13 +12,21 @@ import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
  * other code, including codes that do not exist yet, gets the fallback.
  */
 import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
-import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_RUNTIME_UPDATING_CODE } from "./workspace-provider-failure.js";
+import {
+  WORKSPACE_PROVIDER_FAILED_CODE,
+  WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
+  WORKSPACE_RUNTIME_UPDATING_CODE,
+  WORKSPACE_STORAGE_INCOMPLETE_CODE,
+  WORKSPACE_STORAGE_PENDING_CODE,
+} from "./workspace-provider-failure.js";
 import { PLUGIN_TASK_OPERATION_FAILED_CODE, PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE } from "./plugin-task-error-codes.js";
 import { PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE } from "./plugin-workspace-lifecycle-error.js";
 import { REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE } from "./remote-workspace-authority-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
 import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "./native-runtime/remote-recovery-lease-mismatch.js";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
+import { PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX } from "./plugin-task-ownership.js";
 import { isProviderAccessActionRequired, providerAccessFailureSql } from "./ai-auth-failure.js";
 
 export const PERSON_OWNED_FAILURE_CODES = [
@@ -61,21 +69,31 @@ export const PERMANENT_FAILURE_CODES = [
   "runner_remote_artifact_verification_failed",
   WORKSPACE_PROVIDER_FAILED_CODE,
   PLUGIN_TASK_OPERATION_FAILED_CODE,
+  PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX,
   ...TRUST_PRESET_DENY_REASONS,
 ] as const;
 
 /**
- * Infrastructure wait codes that own their own dedicated bounded retry lane
- * (`runner_revision_wait`, `runtime_update_wait`, `storage_unavailable_wait`).
- * Once that bounded wait exhausts, generic fresh-continuation must not override
- * the exhaustion, force a fresh session, or reset the retry counter into an
- * unbounded loop.
+ * Infrastructure wait and bounded workspace-preparation codes that own their
+ * own bounded retry lane (`runner_revision_wait`, `runtime_update_wait`,
+ * `storage_unavailable_wait`, or bounded `transient_failure` preparation
+ * retries for `workspace_storage_pending`, `workspace_storage_incomplete`, and
+ * `workspace_runtime_unavailable`). Once that bounded retry exhausts, generic
+ * fresh-continuation must not override the exhaustion, force a fresh session,
+ * or reset the retry counter into an unbounded loop.
  */
 export const DEDICATED_WAIT_RETRY_FAILURE_CODES = [
   RUNNER_REVISION_MISMATCH_CODE,
   WORKSPACE_RUNTIME_UPDATING_CODE,
   STORAGE_UNAVAILABLE_CODE,
+  WORKSPACE_STORAGE_PENDING_CODE,
+  WORKSPACE_STORAGE_INCOMPLETE_CODE,
+  WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
 ] as const;
+
+export function isWaitRetryFailureCode(code: string | null | undefined): boolean {
+  return typeof code === "string" && (DEDICATED_WAIT_RETRY_FAILURE_CODES as readonly string[]).includes(code);
+}
 
 export const RESTART_CLASS_FAILURE_CODES = [
   "native_restart_recovery_blocked", "native_continuation_requires_reconciliation", "native_session_interrupted",
@@ -118,7 +136,7 @@ const TRANSIENT_SETUP_FAILURE_CODES = [
   "workspace_git_scan_timeout", "workspace_git_scan_saturated", "repository_catalog_unavailable",
   "managed_project_auth_check_unavailable", "workspace_repository_busy", "workspace_repository_not_writable",
   PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE, "provider_transport_failed", PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE,
-  REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE,
+  REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE,
 ] as const;
 
 export const SETUP_FAILURE_CODES = ["setup_failed", ...TRANSIENT_SETUP_FAILURE_CODES] as const;
@@ -129,7 +147,7 @@ const object = (value: unknown): Record<string, unknown> =>
 export function isSystemOwnedFailureCode(code: string | null | undefined): boolean {
   return typeof code === "string" && code.length > 0 && !isPersonOwnedFailureCode(code)
     && !(PERMANENT_FAILURE_CODES as readonly string[]).includes(code)
-    && !(DEDICATED_WAIT_RETRY_FAILURE_CODES as readonly string[]).includes(code);
+    && !isWaitRetryFailureCode(code);
 }
 
 function isGitAuthenticationFailure(resultJson: unknown): boolean {

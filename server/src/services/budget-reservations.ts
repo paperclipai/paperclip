@@ -5,7 +5,7 @@ import { conflict, notFound } from "../errors.js";
 import { withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
 import { lockBudgetAdmissionControls } from "./budget-admission-controls.js";
-import { budgetServiceInTransaction } from "./budgets.js";
+import { budgetServiceInTransaction, type RetainedBudgetScopeRows } from "./budgets.js";
 import { withBudgetSpan } from "./budget-tracing.js";
 import type { ActivityPublication } from "./activity-log.js";
 import { readClaimedNativeStopRecovery } from "./native-runtime/native-cancellation-request.js";
@@ -35,17 +35,37 @@ export async function recheckRunBudgetReservationInTransaction(
   run: typeof heartbeatRuns.$inferSelect,
   reservationId: string,
   recoveryLeaseOwner?: string,
+  retainedScopeRows?: RetainedBudgetScopeRows,
 ): Promise<string | null> {
   const stopRecovery = await readClaimedNativeStopRecovery(tx, run, recoveryLeaseOwner);
   if ((run.resultJson?.cancellation || run.resultJson?.startupCancellation) && !stopRecovery)
     return "Run cancellation already requested";
   if (run.costAccountedAt || !["queued", "running"].includes(run.status))
     return "Run can no longer start provider work";
-  const [reservation] = await tx.select().from(budgetReservations).where(and(
-    eq(budgetReservations.id, reservationId), eq(budgetReservations.companyId, run.companyId),
-    eq(budgetReservations.runId, run.id), eq(budgetReservations.agentId, run.agentId),
-    eq(budgetReservations.state, "held"),
-  )).for("update");
+  const retainedAgent = retainedScopeRows?.agent
+    && retainedScopeRows.agent.id === run.agentId
+    && retainedScopeRows.agent.companyId === run.companyId
+    && retainedScopeRows.agent.lifecycleState !== undefined
+    ? { status: retainedScopeRows.agent.status, lifecycleState: retainedScopeRows.agent.lifecycleState }
+    : null;
+  // Pipeline reservation lock + read-only agent status check on the same
+  // transaction connection; keep both queries lazy so reservation FOR UPDATE
+  // dispatches strictly first. When the caller already locked and read the
+  // agent row in this transaction, reuse it directly.
+  const [[reservation], [queriedAgent]] = await Promise.all([
+    tx.select().from(budgetReservations).where(and(
+      eq(budgetReservations.id, reservationId), eq(budgetReservations.companyId, run.companyId),
+      eq(budgetReservations.runId, run.id), eq(budgetReservations.agentId, run.agentId),
+      eq(budgetReservations.state, "held"),
+    )).for("update"),
+    retainedAgent
+      ? Promise.resolve([retainedAgent])
+      : tx
+          .select({ status: agents.status, lifecycleState: agents.lifecycleState })
+          .from(agents)
+          .where(and(eq(agents.companyId, run.companyId), eq(agents.id, run.agentId))),
+  ]);
+  const agent = queriedAgent;
   if (!reservation) return "Provider dispatch no longer owns a held budget reservation";
   if (recoveryLeaseOwner && (run.runtimeMode !== "native" || await readOwnNativeRecoveryClaimLease(tx,
     { companyId: run.companyId, runId: run.id, leaseOwner: recoveryLeaseOwner }) === "lost"))
@@ -54,17 +74,16 @@ export async function recheckRunBudgetReservationInTransaction(
     { companyId: run.companyId, runId: run.id, leaseOwner: recoveryLeaseOwner })
     ? null : "Native recovery no longer owns provider dispatch";
   if (stopRecovery) return keepRecoveryClaim();
-  const [{ block, policies, observations }, [agent]] = await Promise.all([
-    budgetServiceInTransaction(tx, publications).evaluateAdmission(run.companyId, run.agentId, {
+  const { block, policies, observations } = await budgetServiceInTransaction(tx, publications).evaluateAdmission(
+    run.companyId,
+    run.agentId,
+    {
       projectId: reservation.projectId,
       runId: run.id,
       admittedRecovery: Boolean(recoveryLeaseOwner),
-    }),
-    tx
-      .select({ status: agents.status, lifecycleState: agents.lifecycleState })
-      .from(agents)
-      .where(and(eq(agents.companyId, run.companyId), eq(agents.id, run.agentId))),
-  ]);
+      ...(retainedScopeRows ? { retainedScopeRows } : {}),
+    },
+  );
   if (block) return block.reason;
   if (!agent || agent.lifecycleState !== "ready" || ["paused", "terminated", "pending_approval"].includes(agent.status))
     return "Agent is paused or its lifecycle is not ready for new work";

@@ -5,33 +5,50 @@ import {
   continuesAutomatically,
   isSetupFailureBeforeProviderWork,
   isSystemOwnedFailureCode,
+  isWaitRetryFailureCode,
 } from "./continuation-cause.js";
 import { STRANDED_KIND, strandedHoldContinuesAutomatically, strandedRunCauseIsTemporary } from "./recovery/stranded-hold-continuation.js";
 import { RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_WAIT_RETRY_REASON } from "./runner-revision-mismatch.js";
-import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY } from "./workspace-provider-failure.js";
+import {
+  WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
+  WORKSPACE_RUNTIME_UPDATING_CODE,
+  WORKSPACE_RUNTIME_UPDATING_RETRY,
+  WORKSPACE_STORAGE_INCOMPLETE_CODE,
+  WORKSPACE_STORAGE_PENDING_CODE,
+} from "./workspace-provider-failure.js";
 import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavailable.js";
 
 describe("continuation-cause dedicated wait-retry classification", () => {
   it.each([
-    { code: RUNNER_REVISION_MISMATCH_CODE, retryReason: RUNNER_REVISION_WAIT_RETRY_REASON },
-    { code: WORKSPACE_RUNTIME_UPDATING_CODE, retryReason: WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason },
-    { code: STORAGE_UNAVAILABLE_CODE, retryReason: STORAGE_UNAVAILABLE_WAIT_RETRY_REASON },
-  ])("excludes exhausted $code runs from generic automatic continuation", ({ code, retryReason }) => {
+    { code: RUNNER_REVISION_MISMATCH_CODE, retryReason: RUNNER_REVISION_WAIT_RETRY_REASON, wakeReason: "runner_revision_retry", attempt: 10 },
+    { code: WORKSPACE_RUNTIME_UPDATING_CODE, retryReason: WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason, wakeReason: "runtime_update_retry", attempt: 30 },
+    { code: STORAGE_UNAVAILABLE_CODE, retryReason: STORAGE_UNAVAILABLE_WAIT_RETRY_REASON, wakeReason: "storage_unavailable_retry", attempt: 10 },
+    { code: WORKSPACE_STORAGE_PENDING_CODE, retryReason: "transient_failure", wakeReason: "transient_failure_retry", attempt: 2 },
+    { code: WORKSPACE_STORAGE_INCOMPLETE_CODE, retryReason: "transient_failure", wakeReason: "transient_failure_retry", attempt: 2 },
+    { code: WORKSPACE_RUNTIME_UNAVAILABLE_CODE, retryReason: "transient_failure", wakeReason: "transient_failure_retry", attempt: 2 },
+  ])("excludes exhausted $code runs from generic automatic continuation", ({ code, retryReason, wakeReason, attempt }) => {
     const exhaustedRetryRun = {
       status: "failed",
       errorCode: code,
-      error: "Dedicated bounded wait exhausted",
+      error: "Bounded workspace/wait retry exhausted",
       retryOfRunId: "11111111-1111-4111-8111-111111111111",
       scheduledRetryReason: retryReason,
-      contextSnapshot: { wakeReason: "runner_revision_retry", retryReason },
+      scheduledRetryAttempt: attempt,
+      contextSnapshot: {
+        wakeReason,
+        retryReason,
+        executionRetryAccounting: { version: 1, failureRetries: retryReason === "transient_failure" ? attempt : 0, maxTurnContinuations: 0 },
+      },
       runnerProfileJson: { nativeExecutionInput: { provider: { kind: "acpx" } } },
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
     };
 
+    expect(isWaitRetryFailureCode(code)).toBe(true);
     expect(isSystemOwnedFailureCode(code)).toBe(false);
     expect(continuationCauseIsSystemOwned(exhaustedRetryRun)).toBe(false);
     expect(canContinueRecoveryRunAutomatically(exhaustedRetryRun)).toBe(false);
     expect(continuesAutomatically(exhaustedRetryRun)).toBe(false);
+    expect(continuesAutomatically({ ...exhaustedRetryRun, retryOfRunId: null, scheduledRetryReason: null, contextSnapshot: { wakeReason: "issue_assigned" } })).toBe(false);
   });
 
   it("continues a first run that a previous release ended with a refused saved session", () => {
@@ -217,5 +234,32 @@ describe("continuation-cause dedicated wait-retry classification", () => {
     expect(isSetupFailureBeforeProviderWork(retryableSetupRun)).toBe(true);
     expect(continuationCauseIsSystemOwned(retryableSetupRun)).toBe(true);
     expect(continuesAutomatically(retryableSetupRun)).toBe(true);
+
+    const predecessorRetirementFallbackRun = {
+      status: "failed",
+      errorCode: "native_predecessor_retirement_unproven",
+      error: "The previous run's session on this sandbox could not be retired",
+      retryOfRunId: null,
+      scheduledRetryReason: null,
+      contextSnapshot: { wakeReason: "issue_assigned" },
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "codex" } } },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    };
+    expect(isSetupFailureBeforeProviderWork(predecessorRetirementFallbackRun)).toBe(true);
+    expect(continuesAutomatically(predecessorRetirementFallbackRun)).toBe(true);
+    expect(continuesAutomatically({ ...predecessorRetirementFallbackRun, resultJson: null })).toBe(false);
+
+    const portableOwnershipRun = {
+      status: "failed",
+      errorCode: "native_portable_task_ownership_unverified",
+      error: "native_portable_task_ownership_unverified (reason: portable_claim_missing)",
+      retryOfRunId: "11111111-1111-4111-8111-111111111111",
+      scheduledRetryReason: null,
+      contextSnapshot: { wakeReason: "issue_assigned", freshContinuationIsolation: true },
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "codex" } } },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    };
+    expect(isSystemOwnedFailureCode(portableOwnershipRun.errorCode)).toBe(false);
+    expect(continuesAutomatically(portableOwnershipRun)).toBe(false);
   });
 });

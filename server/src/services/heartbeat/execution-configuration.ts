@@ -8,8 +8,7 @@ import type { AuthorizationActor } from "../authorization.js";
 import { eq, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db, type agents, type projects } from "@paperclipai/db";
 import type { AiConnectionBinding } from "@paperclipai/shared";
-import { readPaperclipSkillSyncPreference, resolvePaperclipDesiredSkillNames, resolveLegacyPaperclipDesiredSkillNames,
-  writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
+import { readPaperclipSkillSyncPreference, writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { parseObject } from "../../adapters/utils.js";
 import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_BUSY_RETRY_REASON, isNonAssigneeWorkspaceBusyRetry } from "../../modules/run-dispatch/index.js";
@@ -24,6 +23,7 @@ import { assertCompanyAiBillingPolicyAllowsConnection } from "../ai-billing-poli
 import { getDefaultCloudTrialInferenceController } from "../cloud-trial-inference.js";
 import { isAgentUsingCloudTrialInference } from "@paperclipai/shared";
 import { managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
+import { preparedSkillBundle } from "../native-runtime/skill-asset-cache.js";
 import type { companySkillService } from "../company-skills.js";
 import { connectionIntentService } from "../connection-intents.js";
 import {
@@ -33,7 +33,8 @@ import {
   requiresPluginRunnerAiConnection,
 } from "../plugin-runner-ai-connection.js";
 import { prepareConnectionInstructionDelivery } from "../connection-instructions.js";
-import { publishSkillVersion } from "../native-runtime/runtime-context.js";
+import { describeSkillVersion } from "../native-runtime/runtime-context.js";
+import { preparedSkillSource } from "../native-runtime/skill-asset-cache.js";
 import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments, withConnectorResources } from "../connector-runtime.js";
 import { withSlackPreparationScope } from "../connectors/slack-authority.js";
 import { withToolDiscoveryScope } from "../tool-gateway.js";
@@ -444,7 +445,11 @@ async function prepareHeartbeatExecutionConfigurationInner(
         identityRedactor.values.push(...observabilitySecretValues(observability));
         identityRedactor.values.sort((a, b) => b.length - a.length);
       }
-      const skillSnapshotPatchToApply = hasStoredVersions ? null : cached.skillSnapshotPatch;
+      // A cached preparation can supply deferred bundles to an already pinned run.
+      // Keep its delivery hint without replacing any of that run's pins.
+      const skillSnapshotPatchToApply = !hasStoredVersions ? cached.skillSnapshotPatch
+        : cached.skillSnapshotPatch?.deferredPluginSkills && !run.contextSnapshot?.deferredPluginSkills
+          ? { deferredPluginSkills: true } : null;
       if (skillSnapshotPatchToApply) {
         Object.assign(context, skillSnapshotPatchToApply);
       }
@@ -573,14 +578,19 @@ async function prepareHeartbeatExecutionConfigurationInner(
   let skillsPrepareEndedAtMs = skillsPrepareStartedAtMs;
   let skillDeliveryConfig: Record<string, unknown> = baseSkillConfig;
   let resolvedShadowedSkills: Array<{ key: string; shadowedBy: string }> = savedShadowedSkills;
-  let followsLocalFolder = false;
   let pendingSkillSnapshotPatch: Record<string, unknown> | null = null;
   const reuseAdmittedSkills = input.task.adoptingLiveRunner === true && hasStoredVersions
     && persistedNativeExecutionInput != null && "runtimeContext" in persistedNativeExecutionInput;
   const prepareSkills = async () => {
-    const { config: effectiveResolvedConfig, skillKeys: environmentSkills, shadowedSkills, environmentRows } = hasStoredVersions
-      ? { config: baseSkillConfig, skillKeys: [] as string[], shadowedSkills: savedShadowedSkills }
-      : await environmentSkillConfig(db, agent.companyId, selectedEnvironmentForConfig, baseSkillConfig, true, agent.adapterType === "paperclip_runner");
+    const driver = selectedEnvironmentForConfig?.driver;
+    const { config: effectiveResolvedConfig, skillKeys: environmentSkills, shadowedSkills, environmentRows,
+      runtimeSkillPackagesVersion } = hasStoredVersions
+      ? { config: baseSkillConfig, skillKeys: [] as string[], shadowedSkills: savedShadowedSkills,
+          // A retry keeps its original selection. Only the live driver declaration
+          // at dispatch can authorize sending an offer.
+          runtimeSkillPackagesVersion: driver === "plugin" && run.contextSnapshot?.deferredPluginSkills === true ? 1 : undefined }
+      : await environmentSkillConfig(db, agent.companyId, selectedEnvironmentForConfig, baseSkillConfig, false, true);
+    const stageOnRunner = driver === "ssh" || driver === "sandbox" || runtimeSkillPackagesVersion !== undefined;
     resolvedShadowedSkills = shadowedSkills ?? [];
     skillDeliveryConfig = effectiveResolvedConfig;
     const runtimeSkillPreference = readPaperclipSkillSyncPreference(effectiveResolvedConfig);
@@ -594,18 +604,15 @@ async function prepareHeartbeatExecutionConfigurationInner(
       if (!hasStoredVersions && pinnedSkillTest) versionSelections.set(pinnedSkillTest.key, pinnedSkillTest.versionId);
       return await withSkillActor(skillActor, () => companySkills.withRuntimeSkillEntries(agent.companyId, {
         environmentRows,
-        publishVersion: agent.adapterType === "paperclip_runner" ? publishSkillVersion : undefined,
-        versionSelections, ...(reuseAdmittedSkills ? { admittedVersionsOnly: true } : { snapshotLatest: true }),
+        publishVersion: agent.adapterType === "paperclip_runner" && stageOnRunner
+          ? async (database, version) => preparedSkillSource(await describeSkillVersion(database, version), "runner")
+          : undefined,
+        versionSelections, admittedVersionsOnly: reuseAdmittedSkills,
         ...(hasStoredVersions
           ? { onlyKeys: new Set(Object.keys(storedVersions)) }
           : { selectionConfig: effectiveResolvedConfig, includeLegacy: agent.adapterType !== "paperclip_runner" }),
-        onFilesLeftOut: async message => {
-          await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "warn", message,
-            payload: { code: "SKILL_FILES_LEFT_OUT" } });
-        },
-        selectVersions: async entries => {
-          const available = hasStoredVersions ? entries.filter(entry => Object.prototype.hasOwnProperty.call(storedVersions, entry.key)) : entries;
-          const availableKeys = new Set(available.map(entry => entry.key));
+        selectVersions: async resolved => {
+          const availableKeys = new Set(resolved.map(entry => entry.key));
           if (!hasStoredVersions && pinnedSkillTest && (!availableKeys.has(pinnedSkillTest.key)
             || shadowedSkills?.some(skill => skill.key === pinnedSkillTest.key))) {
             throw new ConfigurationIncompleteFailure("The skill test's pinned skill is unavailable or no longer permitted.", {
@@ -617,24 +624,26 @@ async function prepareHeartbeatExecutionConfigurationInner(
               configurationIncomplete: { reason: "skill_unavailable", actionUrl: "/skills" },
             });
           }
-          const desiredKeys = hasStoredVersions
-            ? Object.keys(storedVersions)
-            : agent.adapterType === "paperclip_runner"
-              ? resolvePaperclipDesiredSkillNames(effectiveResolvedConfig, available)
-              : resolveLegacyPaperclipDesiredSkillNames(effectiveResolvedConfig, available);
-          const selectedKeys = new Set(desiredKeys.filter(key => availableKeys.has(key)));
-          const resolved = available.filter(entry => selectedKeys.has(entry.key));
-          // A local edit can change the next selection without changing a DB revision.
-          followsLocalFolder = resolved.some(entry => entry.followsLocalFolder);
           skillDeliveryConfig = writePaperclipSkillSyncPreference(effectiveResolvedConfig,
             resolved.map(entry => ({ key: entry.key, versionId: entry.versionId ?? null })));
           if (!hasStoredVersions) {
             const skillVersions = Object.fromEntries(resolved.map(entry => [entry.key, entry.versionId ?? entry.currentVersionId ?? null]));
-            pendingSkillSnapshotPatch = { skillVersions, skillSelectionSnapshot: true, ...(shadowedSkills?.length ? { shadowedSkills } : {}) };
+            pendingSkillSnapshotPatch = {
+              skillVersions, skillSelectionSnapshot: true,
+              ...(shadowedSkills?.length ? { shadowedSkills } : {}),
+              ...(runtimeSkillPackagesVersion !== undefined && agent.adapterType === "paperclip_runner" && resolved.length
+                ? { deferredPluginSkills: true } : {}),
+            };
           }
-          return selectedKeys;
+          return availableKeys;
         },
       }, async entries => {
+        // Native execution inputs already pin their bundles. A directory adapter
+        // can keep using its source past the asset lease, including after restart.
+        if (agent.adapterType !== "paperclip_runner" && entries.length) {
+          const digests = entries.flatMap(entry => preparedSkillBundle(entry)?.digest ?? []);
+          if (digests.length) pendingSkillSnapshotPatch = { ...pendingSkillSnapshotPatch, skillAssetDigests: digests };
+        }
         for (const key of [...runScopedMentionedSkillKeys.filter(key => !shadowedSkills?.some(skill => skill.key === key)), ...(hasStoredVersions ? [] : environmentSkills)]) {
           const entry = entries.find(candidate => candidate.key === key);
           if (!entry || entry.sourceStatus === "missing") {
@@ -896,7 +905,6 @@ async function prepareHeartbeatExecutionConfigurationInner(
   };
   const canStoreWarmCache = Boolean(
     warmEligible &&
-    !followsLocalFolder &&
     !hasStoredVersions &&
     warmCacheKey &&
     preAiResolvedConfig &&

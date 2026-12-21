@@ -12,7 +12,6 @@ import {
 import {
   aiConnectionMetadataSchema,
   aiProviderPluginAppDefinition,
-  aiProviderPluginDescriptorSchema,
   aiProviderPluginSlug,
   aiProviderRoutingSchema,
   aiProviderRuntimeResultSchema,
@@ -30,7 +29,6 @@ import { logActivity, publishActivity, type ActivityPublication } from "./activi
 import {
   isManagedAiBudgetExhaustedMessage,
   throwManagedAiBudgetExhausted,
-  validatePluginAiBaseUrl,
   withRpcTimeout as withTimeout,
 } from "./ai-provider-exhaustion-signal.js";
 import {
@@ -44,14 +42,28 @@ import {
   verifyCachedManagedConnection,
   type AiProviderCatalogCacheOptions,
 } from "./ai-provider-catalog-cache.js";
+import {
+  createAiProviderFastResponseResolver,
+  isFastResponseExpiresAtValid,
+  parseAiProviderManifestDescriptor as parseManifestDescriptor,
+  validateFastResponseHeaders,
+  validatePluginAiBaseUrl,
+  type ResolveFastResponseRuntimeOptions,
+  type ResolvedPluginFastResponseRuntime,
+} from "./ai-provider-plugin-fast-response.js";
+import type { ManagedConfigEnv } from "./managed-config.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
-
-export { isManagedAiBudgetExhaustedMessage, validatePluginAiBaseUrl };
 
 export {
   invalidateAiProviderCatalogCache,
   invalidateManagedConnectionCache,
+  isFastResponseExpiresAtValid,
+  isManagedAiBudgetExhaustedMessage,
   resetAiProviderPluginCachesForTest,
+  validateFastResponseHeaders,
+  validatePluginAiBaseUrl,
+  type ResolveFastResponseRuntimeOptions,
+  type ResolvedPluginFastResponseRuntime,
 };
 
 const PREPARE_RPC_TIMEOUT_MS = 15_000;
@@ -66,27 +78,23 @@ function managedProviderForProtocol(protocol: AiProviderPluginDescriptor["protoc
   return protocol === "messages" ? "anthropic" : "openai";
 }
 
-function parseManifestDescriptor(manifest: {
-  capabilities?: readonly string[];
-  aiProvider?: unknown;
-} | null | undefined): AiProviderPluginDescriptor | null {
-  if (!manifest?.capabilities?.includes("ai.providers.provide") || !manifest.aiProvider) {
-    return null;
-  }
-  const parsed = aiProviderPluginDescriptorSchema.safeParse(manifest.aiProvider);
-  return parsed.success ? parsed.data : null;
-}
-
 export function aiProviderPluginService(
   db: Db,
   workerManager?: PluginWorkerManager,
   options?: {
     prepareTimeoutMs?: number;
+    fastResponseTimeoutMs?: number;
     catalogCache?: AiProviderCatalogCacheOptions;
+    env?: ManagedConfigEnv;
   },
 ) {
   const prepareTimeoutMs = options?.prepareTimeoutMs ?? PREPARE_RPC_TIMEOUT_MS;
   const fetchCatalog = createAiProviderCatalogReader(workerManager, options?.catalogCache);
+  const { hasFastResponseRuntimeProvider, resolveFastResponseRuntime } =
+    createAiProviderFastResponseResolver(db, workerManager, {
+      fastResponseTimeoutMs: options?.fastResponseTimeoutMs,
+      env: options?.env,
+    });
   async function requireReadyPlugin(pluginKey: string) {
     const [plugin] = await db.select().from(plugins).where(eq(plugins.pluginKey, pluginKey));
     const descriptor = parseManifestDescriptor(plugin?.manifestJson);
@@ -973,5 +981,7 @@ export function aiProviderPluginService(
     revokeAllForPlugin,
     readConnectionPluginKey,
     isPluginReady,
+    hasFastResponseRuntimeProvider,
+    resolveFastResponseRuntime,
   };
 }

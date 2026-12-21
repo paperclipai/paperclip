@@ -80,9 +80,46 @@ export function runAppCatalog(db: Db, gateway: ToolGatewayService, binding: RunT
               .map(c => c.catalogEntryId)
               .filter(id => !resolvedEntries.has(id));
             if (missingIds.length > 0) {
-              const resolved = await gateway.resolveRunTools({
-                ...await authenticate(), catalogEntryIds: missingIds,
-              });
+              let resolved: Action[];
+              if (
+                !closed &&
+                (!session || Date.now() >= renewAt) &&
+                typeof gateway.createSessionAndResolveRunTools === "function"
+              ) {
+                if (session && Date.now() >= renewAt) {
+                  retire(session);
+                  session = undefined;
+                }
+                let resolveSession!: (value: Awaited<Session>) => void;
+                let rejectSession!: (reason?: unknown) => void;
+                const pendingSession = new Promise<Awaited<Session>>((resolve, reject) => {
+                  resolveSession = resolve;
+                  rejectSession = reject;
+                });
+                pendingSession.catch(() => {});
+                renewAt = Infinity;
+                session = pendingSession;
+                let combined: Awaited<ReturnType<NonNullable<ToolGatewayService["createSessionAndResolveRunTools"]>>>;
+                try {
+                  combined = await gateway.createSessionAndResolveRunTools({
+                    ...scope,
+                    ttlMs: 60 * 60_000,
+                    catalogEntryIds: missingIds,
+                  });
+                } catch (error) {
+                  if (session === pendingSession) session = undefined;
+                  rejectSession(error);
+                  throw error;
+                }
+                resolveSession(combined.session);
+                if (closed) throw new Error("run_tool_session_closed");
+                renewAt = combined.session.expiresAt.getTime() - 30_000;
+                resolved = combined.tools;
+              } else {
+                resolved = await gateway.resolveRunTools({
+                  ...await authenticate(), catalogEntryIds: missingIds,
+                });
+              }
               const entries = new Map(resolved.map(action => [action.catalogEntryId, action]));
               for (const id of missingIds) {
                 if (!closed) resolvedEntries.set(id, entries.get(id) ?? null);
