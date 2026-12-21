@@ -1840,7 +1840,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     deps.releaseIssueExecutionAndPromote.mockImplementation(control.releaseIssueExecutionAndPromote);
     await createHeartbeatQueue(db, deps).resumeQueuedRuns();
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, pending.id));
-    expect(wake).toMatchObject({ status: "queued" });
+    expect(wake).toMatchObject({ status: "claimed" });
     expect(wake.runId).not.toBeNull();
     const [promoted] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake.runId!));
     expect(promoted).toMatchObject({ agentId: agent.id });
