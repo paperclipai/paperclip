@@ -1372,6 +1372,17 @@ describe("native workspace finalization recovery", () => {
       expectedCause: "remote_workspace_target_unavailable",
     },
     {
+      label: "target lookup throws without leaking credentials",
+      setup: async () => {
+        const { runId } = await seedNativeWorkspaceSyncRun({ title: "Target lookup error" });
+        const targetSpy = vi.spyOn(environmentExecutionTarget, "resolveEnvironmentExecutionTarget").mockRejectedValue(
+          Object.assign(new Error("403 forbidden reading secret://tenant/sandbox-key"), { status: 403 }),
+        );
+        return { runId, environmentRuntime: {} as never, restore: () => targetSpy.mockRestore() };
+      },
+      expectedCause: "remote_workspace_target_failed: transport=provider_access_denied status=403",
+    },
+    {
       label: "generic transport rejection without leaking private path",
       setup: async () => {
         const { runId } = await seedNativeWorkspaceSyncRun({ title: "Generic transport rejection" });
@@ -1421,6 +1432,7 @@ describe("native workspace finalization recovery", () => {
         resultJson: expect.objectContaining({ failureCause: expectedCause }),
       });
       expect(run?.error).not.toContain("/private/secret/sandbox");
+      expect(run?.error).not.toContain("secret://tenant/sandbox-key");
     } finally {
       ctx.restore?.();
     }
@@ -1483,15 +1495,15 @@ describe("native workspace finalization recovery", () => {
     }
   });
 
-  it("records redacted failureCause on remoteAuthority save failures when remoteWorkspaceFailureCause is null", async () => {
+  it.each(["save_rejected", "target_rejected"] as const)("records redacted failureCause on remoteAuthority failures (%s)", async mode => {
     const [environment] = await db.insert(environments).values({
-      name: "Remote authority env",
+      name: `Remote authority env ${mode}`,
       driver: "sandbox",
       status: "active",
       config: { provider: "daytona" },
     }).returning();
     const workspaceId = randomUUID();
-    const seeded = await seedRun({ executionWorkspaceId: workspaceId, title: "Remote authority fallback cause" });
+    const seeded = await seedRun({ executionWorkspaceId: workspaceId, title: `Remote authority fallback cause (${mode})` });
     const leaseId = randomUUID();
     const providerLeaseId = `sbx-${randomUUID().slice(0, 8)}`;
     await db.insert(executionWorkspaces).values({
@@ -1533,15 +1545,23 @@ describe("native workspace finalization recovery", () => {
       leasePolicy: "ephemeral",
       metadata: { remoteCwd: "/workspace" },
     });
-    const targetSpy = vi.spyOn(environmentExecutionTarget, "resolveEnvironmentExecutionTarget").mockResolvedValue({
-      kind: "remote", transport: "sandbox", remoteCwd: "/workspace", runner: { execute: vi.fn() },
-    } as never);
-    const saveSpy = vi.spyOn(remoteWorkspaces, "saveRemoteWorkspace").mockRejectedValue(
-      Object.assign(new Error("upload to s3://private-bucket/tenant-key failed"), { status: 503 }),
-    );
+    const targetSpy = mode === "target_rejected"
+      ? vi.spyOn(environmentExecutionTarget, "resolveEnvironmentExecutionTarget").mockRejectedValue(
+          Object.assign(new Error("403 forbidden reading secret://tenant/sandbox-key"), { status: 403 }),
+        )
+      : vi.spyOn(environmentExecutionTarget, "resolveEnvironmentExecutionTarget").mockResolvedValue({
+          kind: "remote", transport: "sandbox", remoteCwd: "/workspace", runner: { execute: vi.fn() },
+        } as never);
+    const saveSpy = mode === "save_rejected"
+      ? vi.spyOn(remoteWorkspaces, "saveRemoteWorkspace").mockRejectedValue(
+          Object.assign(new Error("upload to s3://private-bucket/tenant-key failed"), { status: 503 }),
+        )
+      : null;
     try {
       await exhaustWorkspaceFinalization(seeded.runId, { environmentRuntime: {} as never });
-      const expectedCause = "remote_workspace_save_failed: transport=provider_error status=503";
+      const expectedCause = mode === "target_rejected"
+        ? "remote_workspace_target_failed: transport=provider_access_denied status=403"
+        : "remote_workspace_save_failed: transport=provider_error status=503";
       const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, seeded.runId));
       expect(coordinator).toMatchObject({
         phase: "terminal_failure",
@@ -1556,8 +1576,9 @@ describe("native workspace finalization recovery", () => {
         resultJson: expect.objectContaining({ failureCause: expectedCause }),
       });
       expect(run?.error).not.toContain("private-bucket");
+      expect(run?.error).not.toContain("secret://tenant/sandbox-key");
     } finally {
-      saveSpy.mockRestore();
+      saveSpy?.mockRestore();
       targetSpy.mockRestore();
     }
   });

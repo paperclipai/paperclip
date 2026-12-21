@@ -62,7 +62,7 @@ const SAFE_RECOVERY_LEASE_MISMATCH_RE = /^native_remote_recovery_lease_mismatch(
 
 function boundedRemoteWorkspaceCause(
   error: unknown,
-  fallbackPrefix: "remote_workspace_save_failed" | "native_workspace_sync_failed",
+  fallbackPrefix: "remote_workspace_save_failed" | "native_workspace_sync_failed" | "remote_workspace_target_failed",
 ): string {
   const remoteCause = remoteWorkspaceFailureCause(error);
   if (remoteCause) return remoteCause;
@@ -98,6 +98,39 @@ function pluginWorkspaceFailureCause(
   }
   const { label, code: errCode, status } = sandboxProviderFailureLabel(error);
   return `${code}: transport=${label}${errCode ? ` code=${errCode}` : ""}${status !== null ? ` status=${status}` : ""}`;
+}
+
+async function resolveFinalizationExecutionTarget(input: {
+  db: Db;
+  companyId: string;
+  environment: NonNullable<Awaited<ReturnType<ReturnType<typeof environmentService>["getById"]>>>;
+  lease: NonNullable<Awaited<ReturnType<ReturnType<typeof environmentService>["getLeaseById"]>>>;
+  environmentRuntime: EnvironmentRuntimeService;
+  assertHeld: () => Promise<void>;
+}) {
+  try {
+    const target = await resolveEnvironmentExecutionTarget({
+      db: input.db,
+      companyId: input.companyId,
+      adapterType: "paperclip_runner",
+      environment: input.environment,
+      leaseId: input.lease.id,
+      leaseMetadata: input.lease.metadata,
+      lease: input.lease,
+      environmentRuntime: input.environmentRuntime,
+    });
+    await input.assertHeld();
+    return { ok: true as const, target };
+  } catch (error) {
+    await input.assertHeld();
+    const code = classifyNativeWorkspaceFailure(error).code === "workspace_sync_out_unrecoverable"
+      ? "workspace_sync_out_unrecoverable" as const
+      : "workspace_sync_out_failed" as const;
+    return {
+      ok: false as const,
+      failure: workspaceSyncFailure(code, boundedRemoteWorkspaceCause(error, "remote_workspace_target_failed")),
+    };
+  }
 }
 
 /**
@@ -291,11 +324,16 @@ export async function attemptNativeWorkspaceFinalization(input: {
         if (["expired", "failed", "pending_cleanup"].includes(lease.status)) {
           return workspaceSyncFailure("workspace_sync_out_unrecoverable", `remote_workspace_lease_inactive: status=${lease.status}`);
         }
-        const target = await resolveEnvironmentExecutionTarget({
-          db: input.db, companyId: bound.companyId, adapterType: "paperclip_runner",
-          environment, leaseId: lease.id, leaseMetadata: lease.metadata, lease,
+        const resolvedTarget = await resolveFinalizationExecutionTarget({
+          db: input.db,
+          companyId: bound.companyId,
+          environment,
+          lease,
           environmentRuntime: input.environmentRuntime,
+          assertHeld: ownership.assertHeld,
         });
+        if (!resolvedTarget.ok) return resolvedTarget.failure;
+        const target = resolvedTarget.target;
         if (!target) return workspaceSyncFailure("workspace_sync_out_unrecoverable", "remote_workspace_target_unavailable");
         try {
           const saved = await saveRemoteWorkspace({
@@ -348,16 +386,16 @@ export async function attemptNativeWorkspaceFinalization(input: {
         ) {
           return workspaceSyncFailure("workspace_sync_out_unrecoverable", `remote_workspace_lease_inactive: status=${lease.status}`);
         }
-        const target = await resolveEnvironmentExecutionTarget({
+        const resolvedTarget = await resolveFinalizationExecutionTarget({
           db: input.db,
           companyId: bound.companyId,
-          adapterType: "paperclip_runner",
           environment,
-          leaseId: lease.id,
-          leaseMetadata: lease.metadata,
           lease,
           environmentRuntime: input.environmentRuntime,
+          assertHeld: ownership.assertHeld,
         });
+        if (!resolvedTarget.ok) return resolvedTarget.failure;
+        const target = resolvedTarget.target;
         if (!target) {
           return workspaceSyncFailure("workspace_sync_out_failed", "remote_workspace_target_unavailable");
         }
