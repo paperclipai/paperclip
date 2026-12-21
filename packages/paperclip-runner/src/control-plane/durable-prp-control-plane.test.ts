@@ -3206,6 +3206,95 @@ it("persists the initial warm attachment seed idempotently and rejects replaceme
   }
 });
 
+it("replaces an unclaimed bootstrap template and run.prepare payload while failing closed once claimed or ticketed", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-unclaimed-replace-"));
+  const initialTemplate = {
+    provider: { kind: "codex", command: "codex-attempt-1" },
+    authorizedTools: {},
+  };
+  const updatedTemplate = {
+    provider: { kind: "codex", command: "codex-attempt-2" },
+    authorizedTools: {},
+  };
+  const checkpoints: DurablePrpCheckpoint[] = [];
+  const core = new DurablePrpControlPlane({
+    stateDirectory: root,
+    identity,
+    expectedRunnerVersion,
+    expectedRunnerDigest,
+  });
+  core.setCheckpointPersistence(async (snapshot) => {
+    checkpoints.push(snapshot);
+  });
+  try {
+    core.persistRunAttachTemplate(initialTemplate);
+    core.persistPreparedLaunchConfiguration(identity, "config-1");
+    const prepareCmd = core.queueCommand("run.prepare", initialTemplate);
+    const openCmd = core.queueCommand("session.open", { reuse: "same_session" });
+    await core.flushCheckpoint();
+    const initialProof = core.unclaimedBootstrapCheckpoint();
+    expect(initialProof).not.toBeNull();
+
+    expect(() => core.persistRunAttachTemplate(updatedTemplate)).toThrow("Durable PRP run attachment template conflicts.");
+    expect(() =>
+      core.replaceUnclaimedBootstrapAttachTemplate({
+        provider: { kind: "codex", command: "codex-oversized" },
+        authorizedTools: {
+          schema: "paperclip.runner.authorized-tools.v1",
+          schemaVersion: 1,
+          catalogDigest: "sha256:oversized",
+          operations: [{ padding: "x".repeat(600_000) }],
+        },
+      }, { identity, configurationId: "config-oversized" }),
+    ).toThrow("command_payload_too_large");
+    expect(core.preparedLaunchConfigurationId(identity)).toBe("config-1");
+
+    core.replaceUnclaimedBootstrapAttachTemplate(updatedTemplate, { identity, configurationId: "config-2" });
+    expect(core.preparedLaunchConfigurationId(identity)).toBe("config-2");
+
+    await core.flushCheckpoint();
+    expect(core.store.state.runAttachTemplate).toEqual(updatedTemplate);
+    expect(core.store.state.commands[0]).toMatchObject({
+      commandId: prepareCmd.commandId,
+      type: "run.prepare",
+      payload: updatedTemplate,
+    });
+    expect(core.store.state.commands[1]?.commandId).toBe(openCmd.commandId);
+    const delta = checkpoints.at(-1)!;
+    expect(delta.changedRecords.has("run-attach-template")).toBe(true);
+    expect(delta.changedRecords.has("command:1")).toBe(true);
+    expect(JSON.parse(delta.records.get("run-attach-template")!)).toEqual(updatedTemplate);
+    expect(JSON.parse(delta.records.get("command:1")!).payload).toEqual(updatedTemplate);
+    const updatedProof = core.unclaimedBootstrapCheckpoint();
+    expect(updatedProof).not.toBeNull();
+    expect(updatedProof!.fingerprint).not.toBe(initialProof!.fingerprint);
+    expect(inspectUnclaimedBootstrapCheckpoint(delta.records, identity)).toEqual(updatedProof);
+
+    const ticket = core.issueBootstrapTicket(60_000);
+    expect(core.unclaimedBootstrapCheckpoint()).toBeNull();
+    expect(() => core.replaceUnclaimedBootstrapAttachTemplate(initialTemplate, { identity, configurationId: "config-3" })).toThrow(
+      "Durable PRP run attachment template conflicts.",
+    );
+    expect(() => core.persistPreparedLaunchConfiguration(identity, "config-3")).toThrow(
+      "runner_prepared_launch_configuration_changed",
+    );
+    expect(core.preparedLaunchConfigurationId(identity)).toBe("config-2");
+
+    await core.start();
+    const client = (await authenticate(core, ticket))!;
+    try {
+      expect(() => core.replaceUnclaimedBootstrapAttachTemplate(initialTemplate)).toThrow(
+        "Durable PRP run attachment template conflicts.",
+      );
+    } finally {
+      client.socket.destroy();
+    }
+  } finally {
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("persists a connection-free warm attachment seed when rotating run identity", () => {
   const root = mkdtempSync(resolve(tmpdir(), "runner-attachment-seed-test-"));
   const nextIdentity: DurableRecoveryIdentity = {
