@@ -524,6 +524,20 @@ describe("managed AI provider exhaustion & migration", () => {
     const exhaustedWithoutLive = await findExhaustedManagedAiAgentIds(db, companyId);
     expect([...exhaustedWithoutLive]).toEqual([agentId]);
 
+    // An available catalog that omits budgetExhausted must NOT clear recorded exhaustion.
+    resetAiProviderPluginCachesForTest();
+    catalogState = {
+      available: true,
+      defaultModel: "default",
+      models: [{ id: "default", label: "Starter Default" }],
+    };
+    const stillExhaustedWhenOmitted = await findExhaustedManagedAiAgentIds(db, companyId, {
+      pluginWorkerManager: workerManager,
+    });
+    expect([...stillExhaustedWhenOmitted]).toEqual([agentId]);
+
+    // An explicit budgetExhausted: false clears recorded exhaustion.
+    resetAiProviderPluginCachesForTest();
     catalogState = {
       available: true,
       budgetExhausted: false,

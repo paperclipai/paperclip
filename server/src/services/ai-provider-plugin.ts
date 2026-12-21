@@ -554,7 +554,9 @@ export function aiProviderPluginService(
             available: catalogState.available,
             ...(catalogState.reason ? { reason: catalogState.reason } : {}),
             ...(catalogState.defaultModel ? { defaultModel: catalogState.defaultModel } : {}),
-            ...(catalogState.budgetExhausted ? { budgetExhausted: true } : {}),
+            ...(typeof catalogState.budgetExhausted === "boolean"
+              ? { budgetExhausted: catalogState.budgetExhausted }
+              : {}),
             models: catalogState.models,
           } as AiProviderPluginSummary,
           catalogState,

@@ -176,9 +176,9 @@ export async function inspectManagedAiPluginCompanyState(
       ).listProviders({ companyId });
       for (const provider of providers) {
         if (!usedManagedPluginKeys.has(provider.pluginKey)) continue;
-        if (provider.budgetExhausted) {
+        if (provider.budgetExhausted === true) {
           exhaustedPluginKeys.add(provider.pluginKey);
-        } else if (provider.available) {
+        } else if (provider.available && provider.budgetExhausted === false) {
           liveHealthyPluginKeys.add(provider.pluginKey);
         }
       }
