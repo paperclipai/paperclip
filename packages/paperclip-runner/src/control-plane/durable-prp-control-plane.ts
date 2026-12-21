@@ -2708,6 +2708,16 @@ class DurableCoreStore {
         this.onChange?.();
         return true;
       }
+      if (!checkpointRequired) {
+        if (pending.committed || !isCurrentOwner() || this.#writeRevision !== revision) return false;
+        this.#state = built.state;
+        this.#syncCommittedEventIndex(built.state.committedEvents, built.delta);
+        ++this.#writeRevision;
+        pending.committed = true;
+        this.#recordEventDelta(built.delta);
+        this.onChange?.();
+        return true;
+      }
       await withStagedPrivateWrite(this.path, `${JSON.stringify(built.state)}\n`, (temporary) => {
         this.assertWritable();
         if (pending.committed || !isCurrentOwner() || this.#writeRevision !== revision) return;

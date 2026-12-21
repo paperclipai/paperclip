@@ -1293,6 +1293,52 @@ it("streams output without checkpoint writes and recovers its authenticated curs
   }
 });
 
+it("does not rewrite the state file for non-checkpoint streamed events", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-streamed-commit-cost-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  try {
+    await core.start();
+    const journal = core.store as unknown as {
+      commitEvent: (
+        build: (state: { committedEvents: unknown[] }) => { state: { committedEvents: unknown[] }; delta: unknown } | null,
+        isCurrentOwner: () => boolean,
+        checkpointRequired: boolean,
+      ) => Promise<boolean>;
+    };
+    const statePath = resolve(root, "control-plane-state.json");
+    const existedAtStart = nodeFs.existsSync(statePath);
+    const before = existedAtStart ? nodeFs.statSync(statePath).mtimeMs : 0;
+    const deltaEvent = storedTurnEvent(1, "item.delta", { text: "streamed" }, 2);
+    expect(await journal.commitEvent(
+      (state) => ({
+        state: { ...state, committedEvents: [...state.committedEvents, deltaEvent] },
+        delta: { kind: "append", added: deltaEvent },
+      }),
+      () => true,
+      false,
+    )).toBe(true);
+    expect(core.store.state.committedEvents).toHaveLength(1);
+    if (existedAtStart) expect(nodeFs.statSync(statePath).mtimeMs).toBe(before);
+    else expect(nodeFs.existsSync(statePath)).toBe(false);
+    const checkpointEvent = storedTurnEvent(2, "turn.completed", { ok: true });
+    expect(await journal.commitEvent(
+      (state) => ({
+        state: { ...state, committedEvents: [...state.committedEvents, checkpointEvent] },
+        delta: { kind: "append", added: checkpointEvent },
+      }),
+      () => true,
+      true,
+    )).toBe(true);
+    if (existedAtStart) expect(nodeFs.statSync(statePath).mtimeMs).toBeGreaterThan(before);
+    else expect(nodeFs.existsSync(statePath)).toBe(true);
+    const persisted = JSON.parse(nodeFs.readFileSync(statePath, "utf8")) as { committedEvents: unknown[] };
+    expect(persisted.committedEvents).toHaveLength(2);
+  } finally {
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("excludes streamed output from checkpoints even when the live window is full", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "runner-checkpoint-window-"));
   const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
@@ -2079,6 +2125,34 @@ it.each(["event", "progress", "lifecycle", "lifecycle_priority_one", "usage", "c
         release();
         await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(1));
         await vi.waitFor(() => expect(core.store.state.commands.some(command => command.type === "semantic_tool.result")).toBe(true));
+        return;
+      }
+      if (payload.priority !== 0 && (payload.eventType === "item.delta" || payload.eventType === "usage.reported")) {
+        // Streaming events commit in memory without a staged write: no fsync
+        // barrier is held and readers see the event immediately. The state
+        // file only carries them after the next durable write.
+        expect(staged).toBe(false);
+        expect(core.store.state.ackedSourceSeq).toBe(1);
+        expect(core.store.state.committedEvents).toHaveLength(1);
+        expect(JSON.parse(readFileSync(core.store.path, "utf8")).ackedSourceSeq).toBe(0);
+        const address = http.address() as { port: number };
+        expect(await (await fetch(`http://127.0.0.1:${address.port}`)).text()).toBe("responsive");
+        expect(await receiveSecure(client)).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: 1 } });
+        release();
+        if (mode === "command_failure") {
+          const originalSync = nodeFs.fsyncSync;
+          const failDirectorySync = vi.spyOn(nodeFs, "fsyncSync").mockImplementation(fd => {
+            if (nodeFs.fstatSync(fd).isDirectory()) throw new Error("controlled directory sync failure");
+            originalSync(fd);
+          });
+          syncBuiltinESMExports();
+          restoreCommandSync = () => { failDirectorySync.mockRestore(); syncBuiltinESMExports(); };
+          expect(() => core.queueCommand("session.snapshot", {}, "command_after_stream")).toThrow("controlled directory sync failure");
+          expect(() => core.queueCommand("session.snapshot")).toThrow("indeterminate");
+        } else {
+          core.queueCommand("session.snapshot", {}, "command_after_stream");
+          expect(JSON.parse(readFileSync(core.store.path, "utf8")).ackedSourceSeq).toBe(1);
+        }
         return;
       }
       if (mode === "lifecycle" || mode === "lifecycle_priority_one" || mode === "credentials") {
@@ -4469,15 +4543,16 @@ it.each(["committed", "rejected"] as const)(
       releases[1]!();
       await retirement;
       expect(retired).toHaveBeenCalledOnce();
+      // Non-checkpoint streaming events commit in memory only; the file still
+      // holds the state from the last durable write.
+      expect(core.store.state.ackedSourceSeq).toBe(
+        suffixOutcome === "committed" ? 2 : 1,
+      );
       const stored = JSON.parse(
         readFileSync(resolve(root, "control-plane-state.json"), "utf8"),
       );
-      expect(stored.ackedSourceSeq).toBe(suffixOutcome === "committed" ? 2 : 1);
-      expect(
-        stored.committedEvents.map(
-          (event: { sourceSeq: number }) => event.sourceSeq,
-        ),
-      ).toEqual(suffixOutcome === "committed" ? [1, 2] : [1]);
+      expect(stored.ackedSourceSeq).toBe(0);
+      expect(stored.committedEvents).toEqual([]);
       expect(stored.commands).toEqual([]);
     } finally {
       releases.forEach((release) => release());
