@@ -61,7 +61,13 @@ vi.mock("../services/heartbeat-run-events.js", async (importOriginal) => {
   return { ...actual, appendHeartbeatRunEvent: vi.fn(actual.appendHeartbeatRunEvent) };
 });
 
+vi.mock("../services/run-dispatch-notifications.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/run-dispatch-notifications.js")>();
+  return { ...actual, notifyScheduledRetryDispatch: vi.fn(actual.notifyScheduledRetryDispatch) };
+});
+
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
+import { notifyScheduledRetryDispatch } from "../services/run-dispatch-notifications.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import {
   BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS,
@@ -655,8 +661,38 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     if (stillWaiting) {
       expect(after).toMatchObject({ status: "scheduled_retry", scheduledRetryAt: retry!.scheduledRetryAt });
     } else {
-      expect(after!.status).not.toBe("scheduled_retry");
+      expect(["scheduled_retry", "cancelled"]).not.toContain(after!.status);
+      expect(after!.contextSnapshot).toMatchObject({
+        wakeCommentId: comment!.id,
+        retryNowRequestedByActorType: "user",
+        retryNowRequestedByActorId: actorId,
+      });
     }
+  });
+
+  it("Retry now keeps a comment that joins the retry while it promotes it", async () => {
+    const { issueId, runId } = await seedMaxTurnFixture();
+    await heartbeat.scheduleBoundedRetry(runId, { now: new Date(), random: () => 0 });
+    const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId));
+    const lateCommentId = randomUUID();
+    const actual = await vi.importActual<typeof import("../services/run-dispatch-notifications.js")>(
+      "../services/run-dispatch-notifications.js");
+    vi.mocked(notifyScheduledRetryDispatch).mockImplementationOnce(async (...args) => {
+      await db.update(heartbeatRuns).set({
+        contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({
+          wakeCommentId: lateCommentId, wakeCommentIds: [lateCommentId] })}::jsonb`,
+      }).where(eq(heartbeatRuns.id, retry!.id));
+      return actual.notifyScheduledRetryDispatch(...args);
+    });
+    const result = await heartbeat.retryScheduledRetryNow({
+      issueId, actor: { actorType: "user", actorId: "responsible-user" } });
+    expect(result.outcome).not.toBe("no_scheduled_retry");
+    const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, retry!.id));
+    expect(after!.contextSnapshot).toMatchObject({
+      wakeCommentId: lateCommentId,
+      wakeCommentIds: [lateCommentId],
+      retryNowRequestedByActorType: "user",
+    });
   });
 
   it("bounds interrupted conversations across restarts and concurrent scheduling", async () => {
