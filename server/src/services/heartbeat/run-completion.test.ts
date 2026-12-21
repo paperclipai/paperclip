@@ -3976,7 +3976,7 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(coordinator).toMatchObject({ phase: "terminal_failure", failureCode: "native_session_interrupted" });
 
     const fPermanent = await fixture({ runtimeMode: "native" }, "PT2");
-    await fPermanent.completion.failRun(fPermanent.failure(pluginTaskResumeRefused("predecessor_candidate_missing")));
+    await fPermanent.completion.failRun(fPermanent.failure(pluginTaskResumeRefused("predecessor_candidate_missing_session_not_retained")));
     const failedPermanent = await read(fPermanent.run.id);
     expect(failedPermanent).toMatchObject({
       status: "failed",
