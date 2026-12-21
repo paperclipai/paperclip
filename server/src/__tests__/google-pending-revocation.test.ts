@@ -15,7 +15,7 @@ import {
   toolConnections,
   userSecretDefinitions,
 } from "@paperclipai/db";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import {
   connectManagedGmail as connectManagedGmailFixture,
@@ -733,5 +733,61 @@ describeEmbeddedPostgres("retrying an unconfirmed Google access removal", () => 
       id: queuedId,
       lastOutcome: "broker_unavailable",
     });
+  });
+
+  it("keeps pre-existing queued revocations without tokenMaterial.brokerId pinned to legacy even after the grant is reauthorized under a plugin broker", async () => {
+    const fixture = await connectManagedGmail();
+    const refreshSecretId = fixture.grant.credentialSecretRefs.find((ref) => ref.configPath === "oauth.refresh_token")!.secretId;
+
+    const queuedId = await queueGoogleRevocationFromSecret(db, {
+      companyId: fixture.company.id,
+      connectionId: fixture.connectionId,
+      grantId: fixture.grant.id,
+      subject: fixture.userId,
+      profile: "gmail.draft",
+      secretId: refreshSecretId,
+      version: 1,
+      reason: "grant_revoked",
+      now: new Date(Date.now() - 10 * 60_000),
+    });
+    expect(queuedId).toBeTruthy();
+
+    // Simulate a pre-upgrade queued row lacking tokenMaterial.brokerId.
+    await db
+      .update(googlePendingRevocations)
+      .set({ tokenMaterial: sql`${googlePendingRevocations.tokenMaterial} - 'brokerId'` })
+      .where(eq(googlePendingRevocations.id, queuedId!));
+
+    // Simulate the same grant being reauthorized under a new plugin broker and retiring the old refresh secret.
+    await db
+      .update(connectionGrants)
+      .set({
+        status: "revoked",
+        providerTenant: {
+          externalId: fixture.userId,
+          oauth: { brokerId: pluginOAuthBrokerId("acme.oauth-broker") },
+        },
+      })
+      .where(eq(connectionGrants.id, fixture.grant.id));
+
+    const pluginRevoke = vi.fn(async () => ({ outcome: "revoked" as const }));
+    const currentCloudConnector = vi.fn(async (_companyId?: string, pinnedBrokerId?: string) => {
+      if (pinnedBrokerId === LEGACY_OAUTH_BROKER_ID) {
+        throw new PaperclipCloudConnectorError("Pinned legacy OAuth broker is unavailable", "CONNECTOR_UNAVAILABLE");
+      }
+      return {
+        brokerId: pluginOAuthBrokerId("acme.oauth-broker"),
+        revoke: pluginRevoke,
+      } as unknown as PaperclipCloudConnector;
+    });
+
+    const retryWorker = createGooglePendingRevocation(db, {
+      currentCloudConnector,
+      now: () => Date.now(),
+    });
+    await retryWorker.drain(new AbortController().signal);
+
+    expect(currentCloudConnector).toHaveBeenCalledWith(fixture.company.id, LEGACY_OAUTH_BROKER_ID);
+    expect(pluginRevoke).not.toHaveBeenCalled();
   });
 });

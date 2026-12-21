@@ -226,7 +226,6 @@ async function insertFromSecret(tx: Db, input: {
     where secret.id = ${input.secretId}::uuid and secret.company_id = ${input.companyId}::uuid
       and secret.provider = 'local_encrypted' and secret.deleted_at is null
     on conflict (company_id, token_sha256) do update set updated_at = excluded.updated_at,
-      token_material = case when excluded.token_material ? 'brokerId' and not (pending.token_material ? 'brokerId') then excluded.token_material else pending.token_material end,
       reason = case when excluded.reason = 'instance_removed' then excluded.reason else pending.reason end
     returning id`);
   return row?.id ?? null;
@@ -526,25 +525,14 @@ export function createGooglePendingRevocation(db: Db, deps: {
     if (isDirectGoogleRevocationProfile(row.profile)) {
       outcome = await revokeDirectGoogleToken(token, timeoutMs);
     } else {
-      let pinnedBrokerId: string | undefined = typeof row.tokenMaterial?.brokerId === "string" && row.tokenMaterial.brokerId.length > 0
-        ? row.tokenMaterial.brokerId
-        : undefined;
-      if (!pinnedBrokerId && row.grantId) {
-        try {
-          const [grant] = await db
-            .select({ providerTenant: connectionGrants.providerTenant })
-            .from(connectionGrants)
-            .where(and(eq(connectionGrants.id, row.grantId), eq(connectionGrants.companyId, row.companyId)))
-            .limit(1);
-          if (typeof grant?.providerTenant?.oauth?.brokerId === "string" && grant.providerTenant.oauth.brokerId.length > 0) {
-            pinnedBrokerId = grant.providerTenant.oauth.brokerId;
-          }
-        } catch {
-          return reschedule(row, "unexpected_error");
-        }
-      }
-      // Pre-existing managed revocations without a persisted brokerId belong to the legacy broker.
-      const effectiveBrokerId = pinnedBrokerId ?? LEGACY_OAUTH_BROKER_ID;
+      // Pre-existing managed revocations without a persisted brokerId belong to
+      // the legacy broker. Never consult the mutable `connection_grants` row
+      // here: reauthorizing that grant under a different broker would otherwise
+      // route an older queued revocation to the new broker.
+      const effectiveBrokerId =
+        typeof row.tokenMaterial?.brokerId === "string" && row.tokenMaterial.brokerId.length > 0
+          ? row.tokenMaterial.brokerId
+          : LEGACY_OAUTH_BROKER_ID;
       let connector: PaperclipCloudConnector | null = null;
       try {
         connector = await deps.currentCloudConnector(row.companyId, effectiveBrokerId);
