@@ -230,10 +230,23 @@ databaseSuite("environment task lease authority", () => {
     const priorIdentity = { runnerInstanceId: "runner", normalizedSessionId: "session", environmentLeaseId: oldLeaseId, runId: oldRunId };
     const authorize = () => resolvePluginTaskResume(db, { companyId, leaseId: nextLeaseId, priorIdentity });
     await expect(authorize()).resolves.toBe("old-task");
-    for (const field of ["runnerInstanceId", "environmentLeaseId", "normalizedSessionId", "runId"]) {
+    for (const field of ["runnerInstanceId", "environmentLeaseId", "normalizedSessionId"]) {
       await expect(resolvePluginTaskResume(db, { companyId, leaseId: nextLeaseId,
-        priorIdentity: { ...priorIdentity, [field]: randomUUID() } })).rejects.toThrow(refused("predecessor_candidate_missing"));
+        priorIdentity: { ...priorIdentity, [field]: randomUUID() } })).rejects.toThrow(refused("predecessor_candidate_missing_identity_mismatch"));
     }
+    await expect(resolvePluginTaskResume(db, { companyId, leaseId: nextLeaseId,
+      priorIdentity: { ...priorIdentity, runId: randomUUID() } })).rejects.toThrow(refused("predecessor_candidate_missing_no_prior_lease"));
+    // A saved identity that names the asking run, with no other lease of that run, has nothing to hand over.
+    await expect(resolvePluginTaskResume(db, { companyId, leaseId: nextLeaseId,
+      priorIdentity: { ...priorIdentity, runId: nextRunId } })).rejects.toThrow(refused("predecessor_candidate_missing_prior_run_is_next"));
+    // Another lease of the prior run that already resumed from its task consumes the handover.
+    const resumingLeaseId = randomUUID();
+    await db.insert(environmentLeases).values({ id: resumingLeaseId, companyId, environmentId, heartbeatRunId: oldRunId,
+      provider: prior.provider, providerLeaseId: "resuming-task", status: "released", leasePolicy: "ephemeral",
+      metadata: { ...pin, runnerTaskResumeFrom: "old-task" } });
+    await expect(authorize()).rejects.toThrow(refused("predecessor_candidate_missing_resumed_by_successor"));
+    await db.delete(environmentLeases).where(eq(environmentLeases.id, resumingLeaseId));
+    await expect(authorize()).resolves.toBe("old-task");
     await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, oldRunId));
     await expect(authorize()).rejects.toThrow(refused("predecessor_run_active"));
     await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, oldRunId));
@@ -279,8 +292,8 @@ databaseSuite("environment task lease authority", () => {
       operation: { kind: "ensure_ownership", operationId: portableTargetLeaseId, sourceTaskId: "old-task",
         sourceGeneration: "source-generation", targetGeneration: "target-generation", policy: "ordinary", identity: checkpointIdentity },
     } } }).where(eq(environmentLeases.id, oldLeaseId));
-    await expect(authorize()).rejects.toThrow(refused("predecessor_candidate_missing"));
-    await expect(resolvePluginTaskResume(db, { companyId, leaseId: nextLeaseId, priorIdentity, inspectCheckpoint: true })).rejects.toThrow(refused("predecessor_candidate_missing"));
+    await expect(authorize()).rejects.toThrow(refused("predecessor_candidate_missing_portable_successor"));
+    await expect(resolvePluginTaskResume(db, { companyId, leaseId: nextLeaseId, priorIdentity, inspectCheckpoint: true })).rejects.toThrow(refused("predecessor_candidate_missing_portable_successor"));
     await expect(runtime.task({ companyId, leaseId: nextLeaseId, operation: {
       kind: "read_state", identity: checkpointIdentity, resumeFrom: "old-task",
     } })).rejects.toThrow("not authorized");
@@ -289,7 +302,7 @@ databaseSuite("environment task lease authority", () => {
     } })).rejects.toThrow("not authorized");
     expect(call).not.toHaveBeenCalled();
     await db.update(environmentLeases).set({ metadata: { ...source.metadata, runnerTaskSessionRetained: false } }).where(eq(environmentLeases.id, oldLeaseId));
-    await expect(authorize()).rejects.toThrow(refused("predecessor_candidate_missing"));
+    await expect(authorize()).rejects.toThrow(refused("predecessor_candidate_missing_session_not_retained"));
     await expect(resolvePluginTaskResume(db, { companyId, leaseId: nextLeaseId, priorIdentity, inspectCheckpoint: true })).resolves.toBe("old-task");
     const inspect = () => runtime.task({ companyId, leaseId: nextLeaseId, operation: {
       kind: "read_state", identity: checkpointIdentity, resumeFrom: "old-task",
@@ -306,7 +319,7 @@ databaseSuite("environment task lease authority", () => {
     expect(unknownAvailability.pluginTaskCheckpointStatus).toEqual({ executionStopped: true });
     expect(isConfirmedStoppedUnavailablePluginCheckpoint(unknownAvailability)).toBe(false);
     sessionStateAvailable = false;
-    await expect(authorize()).rejects.toThrow(refused("predecessor_candidate_missing"));
+    await expect(authorize()).rejects.toThrow(refused("predecessor_candidate_missing_session_not_retained"));
     // Discovery cannot launch, and cannot bypass the original termination receipt.
     await expect(runtime.task({ companyId, leaseId: nextLeaseId, operation: {
       kind: "submit", preparedLaunchId: "fixture", projectIds: [], bootstrapTicket: "fixture", runner, resumeFrom: "old-task",

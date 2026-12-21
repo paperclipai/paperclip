@@ -32892,6 +32892,12 @@ it("classifies deterministic plugin task resume authorization refusals permanent
   const now = new Date("2026-12-20T00:00:00.000Z");
   const expectedDispositionByReason: Record<PluginTaskResumeRefusal, "permanent" | "transient"> = {
     predecessor_candidate_missing: "permanent",
+    predecessor_candidate_missing_prior_run_is_next: "permanent",
+    predecessor_candidate_missing_no_prior_lease: "permanent",
+    predecessor_candidate_missing_identity_mismatch: "permanent",
+    predecessor_candidate_missing_portable_successor: "permanent",
+    predecessor_candidate_missing_session_not_retained: "permanent",
+    predecessor_candidate_missing_resumed_by_successor: "permanent",
     predecessor_candidate_ambiguous: "permanent",
     predecessor_task_missing: "permanent",
     identity_mismatch: "permanent",
