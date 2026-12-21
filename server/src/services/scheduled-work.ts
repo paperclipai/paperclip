@@ -1,4 +1,4 @@
-import { readTaskDrain } from "./task-admission.js";
+import { isTaskDrainHoldingEveryAgent } from "./task-admission.js";
 import { registerDeadlineWork } from "./deadline-work.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
@@ -38,7 +38,7 @@ export function registerScheduledWork(
   const monitors = registerDeadlineWork(coordinator, DELIVERY_QUEUES.issueMonitors, {
     run: options.tickIssueMonitors,
     next: options.nextIssueMonitorAt,
-    canRun: () => options.canRun() && readTaskDrain(new Date()) === null,
+    canRun: () => options.canRun() && !isTaskDrainHoldingEveryAgent(new Date()),
     retryMs: options.retryMs,
     notificationCoalesceMs: options.retryMs,
   });
@@ -55,7 +55,7 @@ export function registerScheduledWork(
   const timers = registerDeadlineWork(coordinator, DELIVERY_QUEUES.agentTimers, {
     run: options.tickAgentTimers,
     next: options.nextAgentTimerAt,
-    canRun: () => options.canRun() && readTaskDrain(new Date()) === null,
+    canRun: () => options.canRun() && !isTaskDrainHoldingEveryAgent(new Date()),
     retryMs: options.retryMs,
     notificationCoalesceMs: options.retryMs,
     minimumSpacingMs: options.retryMs,
