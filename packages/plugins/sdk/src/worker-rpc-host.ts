@@ -139,6 +139,7 @@ import type {
   PluginWebhookBrokerLeaseEventsParams,
   PluginWebhookBrokerAckEventsParams,
   PluginChannelBrokerOperationParams,
+  PluginAvailabilityNotice,
   PluginInvocationContext,
   WorkerToHostMethodName,
   WorkerToHostMethods,
@@ -1867,6 +1868,9 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       case "revokeAiProviderRuntime":
         if (!plugin.definition.onRevokeAiProviderRuntime) throw methodNotImplemented("revokeAiProviderRuntime");
         return plugin.definition.onRevokeAiProviderRuntime(params as AiProviderRevokeRequest);
+      case "notifyPluginAvailability":
+        if (!plugin.definition.onPluginAvailabilityNotice) throw methodNotImplemented("notifyPluginAvailability");
+        return plugin.definition.onPluginAvailabilityNotice(params as PluginAvailabilityNotice);
       case "emitTelemetryEvent":
         if (!plugin.definition.onTelemetryEvent) throw methodNotImplemented("emitTelemetryEvent");
         await plugin.definition.onTelemetryEvent(params as TelemetryPluginEvent);
@@ -2048,6 +2052,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     if (plugin.definition.onGetAiProviderCatalog) supportedMethods.push("getAiProviderCatalog");
     if (plugin.definition.onPrepareAiProviderRuntime) supportedMethods.push("prepareAiProviderRuntime");
     if (plugin.definition.onRevokeAiProviderRuntime) supportedMethods.push("revokeAiProviderRuntime");
+    if (plugin.definition.onPluginAvailabilityNotice) supportedMethods.push("notifyPluginAvailability");
     if (plugin.definition.onTelemetryEvent) supportedMethods.push("emitTelemetryEvent");
     if (plugin.definition.onResolveExternalObject) supportedMethods.push("resolveExternalObject");
     if (plugin.definition.onRefreshExternalObjects) supportedMethods.push("refreshExternalObjects");
