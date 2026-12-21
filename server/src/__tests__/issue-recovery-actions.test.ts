@@ -3876,6 +3876,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       status: "resolved",
       outcome: "blocked",
       ownerType: "board",
+      returnOwnerAgentId: managerId,
       cause: "legacy_execution_requires_reconciliation",
       fingerprint: `legacy-execution:${runId}`,
       nextAction: "Inspect the stopped run before continuing.",
@@ -3898,7 +3899,17 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       .expect(200);
     expect(res.body.issue.status).toBe("todo");
     const [recorded] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action!.id));
+    expect(recorded!.returnOwnerAgentId).toBe(coderId);
     expect(recorded!.evidence).not.toHaveProperty("automaticRecovery");
     expect(recorded!.evidence).toMatchObject({ executionReconciliation: { runId }, continuationDelivery: "pending" });
+    const wake = vi.fn(async (targetAgentId: string) => ({ id: randomUUID(), agentId: targetAgentId, status: "queued" }));
+    await deliverReconciledExecutions(db, wake as unknown as Parameters<typeof deliverReconciledExecutions>[1]);
+    expect(wake).toHaveBeenCalledWith(
+      coderId,
+      expect.objectContaining({
+        reason: "issue_recovery_action_restored",
+        payload: expect.objectContaining({ issueId: sourceIssueId, recoveryActionId: action!.id }),
+      }),
+    );
   });
 });

@@ -184,8 +184,6 @@ async function validateExecutionReconciliationInScope(
   const repairOnly = input.workspaceRepairOnly === true && retainedWorkspace;
   const terminalRepairSource = ["failed", "interrupted", "timed_out", "cancelled"].includes(run?.status ?? "") ||
     (repairOnly && run?.runtimeMode === "legacy" && run.status === "succeeded");
-  // Allow explicit board reconciliation of a previous assignee's stopped legacy
-  // run after reassignment, while keeping every stop, lease, and process check below.
   const stoppedLegacyFromPreviousOwner =
     !input.controllerContainment &&
     run?.runtimeMode === "legacy" &&
@@ -297,7 +295,7 @@ export async function markExecutionReconciliation(
   decision: ExecutionReconciliation,
   actorId: string,
   deliveryOwner?: { kind: "chat_failed_run_retry"; actionId: string },
-  options?: { workspaceRepairOnly?: boolean; controllerContainmentOnly?: boolean },
+  options?: { workspaceRepairOnly?: boolean; controllerContainmentOnly?: boolean; returnOwnerAgentId?: string | null },
 ) {
   if (options?.controllerContainmentOnly && (!decision.controllerStopped || !decision.controllerAuthorityDigest || deliveryOwner))
     throw conflict("Controller containment records no automatic continuation.");
@@ -344,6 +342,7 @@ export async function markExecutionReconciliation(
     const [source] = await tx
       .update(issueRecoveryActions)
       .set({
+        ...(options?.returnOwnerAgentId ? { returnOwnerAgentId: options.returnOwnerAgentId } : {}),
         evidence: {
           ...action.evidence,
           automaticRecovery: undefined,
