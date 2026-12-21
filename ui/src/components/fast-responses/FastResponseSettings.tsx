@@ -176,6 +176,19 @@ export function FastResponseSettingsView({
               }))
             }
           />
+          <div className="space-y-2">
+            <ToggleField
+              label="Allow company-sponsored fast responses"
+              checked={draft.allowSponsored}
+              onChange={(allowSponsored) =>
+                setDraft((d) => ({ ...d, allowSponsored }))
+              }
+            />
+            <p className="text-xs text-muted-foreground">
+              Covers accepted external messages from people without a linked
+              Paperclip account.
+            </p>
+          </div>
         </fieldset>
       )}
       {settings.usingCloudTrialDefault && !draft.connectionId && (

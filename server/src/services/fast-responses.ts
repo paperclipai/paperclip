@@ -61,6 +61,7 @@ import {
 } from "./cloud-fast-response-key-store.js";
 import {
   aiProviderPluginService,
+  isFastResponseExpiresAtValid,
   type ResolvedPluginFastResponseRuntime,
 } from "./ai-provider-plugin.js";
 import { isManagedAutoInstalledPlugin } from "./managed-plugin-worker-env.js";
@@ -88,6 +89,17 @@ function isPluginFastResponseProvider(provider: string | null | undefined): bool
     (provider.startsWith(PLUGIN_SPONSORED_FAST_RESPONSE_PROVIDER_PREFIX) ||
       provider.startsWith(PLUGIN_FAST_RESPONSE_PROVIDER_PREFIX))
   );
+}
+
+function pluginKeyFromFastResponseProvider(provider: string | null | undefined): string | null {
+  if (typeof provider !== "string") return null;
+  if (provider.startsWith(PLUGIN_SPONSORED_FAST_RESPONSE_PROVIDER_PREFIX)) {
+    return provider.slice(PLUGIN_SPONSORED_FAST_RESPONSE_PROVIDER_PREFIX.length) || null;
+  }
+  if (provider.startsWith(PLUGIN_FAST_RESPONSE_PROVIDER_PREFIX)) {
+    return provider.slice(PLUGIN_FAST_RESPONSE_PROVIDER_PREFIX.length) || null;
+  }
+  return null;
 }
 
 async function getCloudTrialController() {
@@ -633,10 +645,15 @@ export function fastResponseService(
     options.cloudFastResponseKeyStore ?? getDefaultCloudFastResponseKeyStore();
   const pluginWorkerManager =
     options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
-  async function hasPluginFastResponseProvider(tx: Db, companyId: string): Promise<boolean> {
+  async function hasPluginFastResponseProvider(
+    tx: Db,
+    companyId: string,
+    pluginKey?: string,
+  ): Promise<boolean> {
     if (!pluginWorkerManager) return false;
     return aiProviderPluginService(tx, pluginWorkerManager, { env }).hasFastResponseRuntimeProvider(
       companyId,
+      pluginKey,
     );
   }
   async function settings(companyId: string): Promise<FastResponseSettings> {
@@ -832,12 +849,19 @@ export function fastResponseService(
     let usingPluginRuntime = false;
     let usingCloudTrial = false;
     let cloudTrialModel: string | null = null;
+    const requestedPluginKey = pluginKeyFromFastResponseProvider(request.provider);
     if (usingCloudSponsored) {
       if (request.connectionId || request.grantId) {
         throw forbidden("configuration_changed");
       }
       if (request.sponsored && (request.responsibleUserId || !request.endpointId)) {
         throw forbidden("sponsorship_disabled");
+      }
+      if (
+        requestedPluginKey !== null &&
+        !(await hasPluginFastResponseProvider(tx, request.companyId, requestedPluginKey))
+      ) {
+        throw forbidden("configuration_changed");
       }
     } else {
       if (!experimentalEnabled && (isCloudSponsoredProvider(request.provider) || isPluginFastResponseProvider(request.provider))) {
@@ -853,13 +877,13 @@ export function fastResponseService(
       [config] = await (lockConfiguration ? configQuery.for("share") : configQuery);
       const allowPluginRuntime =
         !resolveOptions.skipPluginRuntime &&
-        (!request.provider || isPluginFastResponseProvider(request.provider));
+        (!request.provider || requestedPluginKey !== null);
       const isPluginDefaultConfig = Boolean(config && !config.connectionId);
       if (
         (!config || (isPluginDefaultConfig && config.enabled)) &&
         experimentalEnabled &&
         allowPluginRuntime &&
-        (await hasPluginFastResponseProvider(tx, request.companyId))
+        (await hasPluginFastResponseProvider(tx, request.companyId, requestedPluginKey ?? undefined))
       ) {
         usingPluginRuntime = true;
         if (request.connectionId || request.grantId) {
@@ -873,6 +897,9 @@ export function fastResponseService(
           throw forbidden("sponsorship_disabled");
         }
       } else {
+        if (requestedPluginKey !== null) {
+          throw forbidden("configuration_changed");
+        }
         usingCloudTrial = !config || (isPluginDefaultConfig && config.enabled);
         if (usingCloudTrial) {
           if (request.connectionId || request.grantId) {
@@ -1488,6 +1515,8 @@ export function fastResponseService(
       const runAdmission = async (tx: Db): Promise<Request | null> => {
         if (request.expiresAt.getTime() <= Date.now() || signal?.aborted)
           return null;
+        if (pluginRuntime && !isFastResponseExpiresAtValid(pluginRuntime.expiresAt))
+          return null;
         const [company] = await tx.select({ status: companies.status }).from(companies)
           .where(eq(companies.id, request.companyId)).for("share");
         if (!company || company.status !== "active") return null;
@@ -1531,8 +1560,18 @@ export function fastResponseService(
           }
         } else if (selected.mode === "cloud_sponsored") {
           if (current.mode !== "cloud_sponsored") return null;
+          if (
+            pluginRuntime &&
+            !(await hasPluginFastResponseProvider(tx, request.companyId, pluginRuntime.pluginKey))
+          )
+            return null;
         } else if (selected.mode === "plugin_runtime") {
-          if (current.mode !== "plugin_runtime") return null;
+          if (
+            current.mode !== "plugin_runtime" ||
+            !pluginRuntime ||
+            !(await hasPluginFastResponseProvider(tx, request.companyId, pluginRuntime.pluginKey))
+          )
+            return null;
         } else if (
           current.mode !== "cloud_trial" ||
           current.model !== cloudTrial?.model

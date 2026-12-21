@@ -65,11 +65,21 @@ describe("FastResponseSettingsView plugin default controls", () => {
     );
   }
 
-  function findEnableSwitch(): HTMLButtonElement | undefined {
+  function findSwitch(label: string): HTMLButtonElement | undefined {
     return (
-      container.querySelector<HTMLButtonElement>('button[role="switch"]') ??
+      Array.from(
+        container.querySelectorAll<HTMLButtonElement>('button[role="switch"]'),
+      ).find((button) => button.getAttribute("aria-label") === label) ??
       undefined
     );
+  }
+
+  function findEnableSwitch(): HTMLButtonElement | undefined {
+    return findSwitch("Enable fast responses");
+  }
+
+  function findSponsoredSwitch(): HTMLButtonElement | undefined {
+    return findSwitch("Allow company-sponsored fast responses");
   }
 
   it("enables Test response and exposes the enable/disable switch for plugin-backed default settings", () => {
@@ -153,6 +163,47 @@ describe("FastResponseSettingsView plugin default controls", () => {
         grantId: null,
         model: null,
         allowSponsored: true,
+      });
+    } finally {
+      unmount();
+    }
+  });
+
+  it("exposes and saves the company-sponsored switch in plugin-default mode", () => {
+    const { onSave, unmount } = renderView({
+      companyId: "company-1",
+      enabled: true,
+      connectionId: null,
+      grantId: null,
+      provider: null,
+      model: null,
+      allowSponsored: true,
+      usingPluginDefault: true,
+    });
+    try {
+      const sponsoredToggle = findSponsoredSwitch();
+      expect(sponsoredToggle).toBeDefined();
+      expect(sponsoredToggle!.getAttribute("aria-checked")).toBe("true");
+      expect(container.textContent).toContain(
+        "Covers accepted external messages from people without a linked Paperclip account.",
+      );
+      act(() => {
+        sponsoredToggle!.click();
+      });
+      expect(sponsoredToggle!.getAttribute("aria-checked")).toBe("false");
+
+      const saveButton = findButton("Save fast response");
+      expect(saveButton).toBeDefined();
+      expect(saveButton!.disabled).toBe(false);
+      act(() => {
+        saveButton!.click();
+      });
+      expect(onSave).toHaveBeenCalledWith({
+        enabled: true,
+        connectionId: null,
+        grantId: null,
+        model: null,
+        allowSponsored: false,
       });
     } finally {
       unmount();

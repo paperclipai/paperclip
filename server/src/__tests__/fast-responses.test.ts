@@ -23,6 +23,7 @@ import {
   heartbeatRuns,
   issues,
   issueComments,
+  pluginCompanySettings,
   pluginConfig,
   plugins,
 } from "@paperclipai/db";
@@ -3246,6 +3247,164 @@ describe("fast response accepted turns", () => {
       await instanceSettingsService(db).updateExperimental({
         enableCloudTrialInference: false,
       });
+    }
+  });
+
+  it("rejects admission when the supplying plugin is disabled after returning credentials even if another plugin remains enabled", async () => {
+    await instanceSettingsService(db).updateExperimental({
+      enableFastResponses: true,
+      enableCloudTrialInference: false,
+    });
+
+    const pluginAId = randomUUID();
+    const pluginBId = randomUUID();
+    const pluginAKey = `fixture.a-disabled-midflight-${++sequence}`;
+    const pluginBKey = `fixture.b-still-enabled-${++sequence}`;
+
+    const makeManifest = (
+      id: string,
+      name: string,
+    ): typeof plugins.$inferInsert["manifestJson"] => ({
+      id,
+      apiVersion: 1,
+      version: "0.1.0",
+      displayName: name,
+      description: "Fixture AI provider plugin",
+      author: "Tests",
+      categories: ["connector"],
+      capabilities: ["ai.providers.provide", "http.outbound"],
+      aiProvider: {
+        name,
+        description: "Managed AI",
+        protocol: "chat",
+        harnesses: ["opencode_local"],
+      },
+      entrypoints: { worker: "worker.js" },
+    });
+
+    await db.insert(plugins).values([
+      {
+        id: pluginAId,
+        pluginKey: pluginAKey,
+        packageName: pluginAKey,
+        version: "0.1.0",
+        status: "ready",
+        manifestJson: makeManifest(pluginAKey, "Plugin A"),
+      },
+      {
+        id: pluginBId,
+        pluginKey: pluginBKey,
+        packageName: pluginBKey,
+        version: "0.1.0",
+        status: "ready",
+        manifestJson: makeManifest(pluginBKey, "Plugin B"),
+      },
+    ]);
+
+    const runScenario = async (mode: "plugin_runtime" | "cloud_sponsored") => {
+      const f = await fixture();
+      await db.delete(companyFastResponses).where(eq(companyFastResponses.companyId, f.companyId));
+      await db.insert(pluginConfig).values([
+        { pluginId: pluginAId, companyId: f.companyId, configJson: {} },
+        { pluginId: pluginBId, companyId: f.companyId, configJson: {} },
+      ]);
+
+      const env =
+        mode === "cloud_sponsored"
+          ? {
+              PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-midflight-disable",
+              PAPERCLIP_CLOUD_STACK_ID: "stack-midflight-1",
+              PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
+              PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: Buffer.alloc(32, 5).toString("base64url"),
+            }
+          : {};
+
+      const mockWorkerManager = {
+        isRunning: vi.fn((id: string) => id === pluginAId || id === pluginBId),
+        getWorker: vi.fn((id: string) =>
+          id === pluginAId || id === pluginBId
+            ? { supportedMethods: ["resolveFastResponseRuntime"] }
+            : undefined,
+        ),
+        call: vi.fn(async (id: string, method: string) => {
+          if (method !== "resolveFastResponseRuntime") {
+            throw new Error(`Unexpected method: ${method}`);
+          }
+          if (id === pluginAId) {
+            // Simulate Plugin A being disabled for this company right after returning credentials
+            // (before runAdmission executes), while Plugin B remains enabled.
+            await db.insert(pluginCompanySettings).values({
+              pluginId: pluginAId,
+              companyId: f.companyId,
+              enabled: false,
+            });
+            return {
+              baseUrl: "https://disabled-plugin-a.example.test/v1",
+              apiKey: "plugin-a-secret",
+              model: "fast-plugin-a",
+              sponsored: mode === "cloud_sponsored",
+              expiresAt: "2099-01-01T00:00:00.000Z",
+            };
+          }
+          if (id === pluginBId) {
+            return {
+              baseUrl: "https://enabled-plugin-b.example.test/v1",
+              apiKey: "plugin-b-secret",
+              model: "fast-plugin-b",
+              sponsored: mode === "cloud_sponsored",
+              expiresAt: "2099-01-01T00:00:00.000Z",
+            };
+          }
+          return null;
+        }),
+      } as unknown as PluginWorkerManager;
+
+      const provider = vi.fn().mockResolvedValue(structuredClone(outcome));
+      const service = fastResponseService(db, {
+        provider,
+        pluginWorkerManager: mockWorkerManager,
+        env,
+      });
+
+      await db.transaction((tx) =>
+        enqueueFastResponse(tx as unknown as typeof db, f.source, {
+          env,
+          pluginWorkerManager: mockWorkerManager,
+        }),
+      );
+      const [req] = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.sourceKey, f.source.sourceKey));
+      expect(req).toBeTruthy();
+
+      const result = await service.process(req!);
+      expect(result).toEqual({
+        status: "unavailable",
+        reason: "not_admitted",
+      });
+      expect(provider).not.toHaveBeenCalled();
+
+      const [updated] = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.id, req!.id));
+      expect(updated).toMatchObject({
+        status: "skipped",
+        errorCode: "not_admitted",
+      });
+    };
+
+    try {
+      await runScenario("plugin_runtime");
+      await runScenario("cloud_sponsored");
+    } finally {
+      await db.delete(pluginCompanySettings).where(eq(pluginCompanySettings.pluginId, pluginAId));
+      await db.delete(pluginCompanySettings).where(eq(pluginCompanySettings.pluginId, pluginBId));
+      await db.delete(pluginConfig).where(eq(pluginConfig.pluginId, pluginAId));
+      await db.delete(pluginConfig).where(eq(pluginConfig.pluginId, pluginBId));
+      await db.delete(plugins).where(eq(plugins.id, pluginAId));
+      await db.delete(plugins).where(eq(plugins.id, pluginBId));
     }
   });
 });

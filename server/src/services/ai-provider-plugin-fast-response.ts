@@ -118,8 +118,14 @@ export function createAiProviderFastResponseResolver(
 
   async function listAuthorizedFastResponsePlugins(
     companyId: string,
+    pluginKey?: string,
   ): Promise<Array<typeof plugins.$inferSelect>> {
     if (!workerManager || !companyId) return [];
+    if (pluginKey !== undefined && !pluginKey) return [];
+    const whereClause =
+      pluginKey !== undefined
+        ? and(eq(plugins.status, "ready"), eq(plugins.pluginKey, pluginKey))
+        : eq(plugins.status, "ready");
     const rows = await db
       .select({
         plugin: plugins,
@@ -138,7 +144,7 @@ export function createAiProviderFastResponseResolver(
           eq(pluginCompanySettings.companyId, companyId),
         ),
       )
-      .where(eq(plugins.status, "ready"))
+      .where(whereClause)
       .orderBy(asc(plugins.pluginKey));
 
     return rows
@@ -154,10 +160,13 @@ export function createAiProviderFastResponseResolver(
       .map(({ plugin }) => plugin);
   }
 
-  async function hasFastResponseRuntimeProvider(companyId: string): Promise<boolean> {
+  async function hasFastResponseRuntimeProvider(
+    companyId: string,
+    pluginKey?: string,
+  ): Promise<boolean> {
     if (!workerManager || !companyId) return false;
     try {
-      const authorized = await listAuthorizedFastResponsePlugins(companyId);
+      const authorized = await listAuthorizedFastResponsePlugins(companyId, pluginKey);
       return authorized.length > 0;
     } catch {
       return false;
