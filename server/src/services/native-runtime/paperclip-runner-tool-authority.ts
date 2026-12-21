@@ -894,6 +894,19 @@ export class PaperclipRunnerToolAuthority {
     return this.#execute(call);
   }
 
+  async #grokAttachmentResult<T>(
+    operation: () => Promise<T>,
+  ): Promise<T | ReturnType<typeof grokAttachmentDenied>> {
+    try {
+      return await operation();
+    } catch (error) {
+      if (this.binding.firstPartyOnly && isChatAttachmentPreDispatchDenial(error)) {
+        return grokAttachmentDenied();
+      }
+      throw error;
+    }
+  }
+
   async #execute(
     call: { tool: string; callId: string; arguments: unknown },
     options?: { forceScriptReadOnly?: boolean },
@@ -1096,13 +1109,10 @@ export class PaperclipRunnerToolAuthority {
       if (Object.keys(input).some((key) => key !== "sourceCommentId" && key !== "attachmentId")) {
         throw new Error("paperclip_runner_chat_attachment_read_arguments_invalid");
       }
-      return scope.read({
+      return this.#grokAttachmentResult(() => scope.read({
         sourceCommentId: requiredUuid(input.sourceCommentId),
         attachmentId: requiredUuid(input.attachmentId),
-      }).catch((error: unknown) => {
-        if (this.binding.firstPartyOnly && isChatAttachmentPreDispatchDenial(error)) return grokAttachmentDenied();
-        throw error;
-      });
+      }));
     }
     if (call.tool === READ_CURRENT_WAKE_COMMENTS_TOOL_NAME) {
       if (!this.binding.currentWakeComments) {
@@ -1122,7 +1132,7 @@ export class PaperclipRunnerToolAuthority {
       );
     }
     if (call.tool === LIST_CHAT_ATTACHMENTS_TOOL_NAME) {
-      return listAuthorizedChatAttachments({
+      return this.#grokAttachmentResult(() => listAuthorizedChatAttachments({
         db: this.db,
         binding: this.binding,
         sourceCommentId:
@@ -1134,16 +1144,10 @@ export class PaperclipRunnerToolAuthority {
           input.cursor === null || input.cursor === undefined
             ? null
             : requiredString(input.cursor),
-      }).catch((error: unknown) => {
-        if (this.binding.firstPartyOnly && isChatAttachmentPreDispatchDenial(error)) return grokAttachmentDenied();
-        throw error;
-      });
+      }));
     }
     if (call.tool === REUSE_CHAT_ATTACHMENT_TOOL_NAME) {
-      return this.#reuseChatAttachment(input).catch((error: unknown) => {
-        if (this.binding.firstPartyOnly && isChatAttachmentPreDispatchDenial(error)) return grokAttachmentDenied();
-        throw error;
-      });
+      return this.#grokAttachmentResult(() => this.#reuseChatAttachment(input));
     }
     const descriptor = CAPABILITY_SEMANTIC_TOOL_CATALOG.find(
       (candidate) => candidate.operationId === call.tool,

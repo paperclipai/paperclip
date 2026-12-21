@@ -125,7 +125,16 @@ describe("PaperclipRunnerToolAuthority", () => {
 
   it("settles missing external chat attachment sources before read or reuse side effects", async () => {
     const f = await seedBoundChatAuthorization(db, { issuePrefix: "RNTX" });
-    const contextSnapshot = { ...f.context, issueId: f.issueId };
+    const contextSnapshot = {
+      ...f.context,
+      issueId: f.issueId,
+      paperclipWake: {
+        checkedOutByHarness: true,
+        externalChatProvider: "slack",
+        issue: { id: f.issueId, workMode: "standard" },
+        commentIds: [f.commentId],
+      },
+    };
     await db.insert(heartbeatRuns).values({
       id: f.runId,
       companyId: f.companyId,
