@@ -1785,6 +1785,9 @@ describe("durable Dot Runner integration", () => {
         { name: "call_api", arguments: { operationId: "GET /api/attachments/{attachmentId}/content", pathParams: { attachmentId: randomUUID() } } },
         { name: "list_chat_attachments", arguments: {} },
         { name: "read_chat_attachment", arguments: { sourceCommentId: randomUUID(), attachmentId: randomUUID() } },
+        { name: "reuse_chat_attachment", arguments: {
+          idempotencyKey: randomUUID(), sourceCommentId: randomUUID(), attachmentId: randomUUID(), title: "Unavailable source",
+        } },
       ]) {
         const requestId = randomUUID();
         await call("paperclip_grok_tool", { assignmentId, requestId, ...tool });

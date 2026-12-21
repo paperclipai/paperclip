@@ -52,6 +52,7 @@ import { resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
 import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 import { runPaperclipScriptSchema, scriptInputDigest } from "./run-paperclip-script.js";
 import { CHILD_TASK_READ_EVENT } from "./native-child-completion-delivery.js";
+import { seedBoundChatAuthorization } from "../../__tests__/helpers/bound-chat-authorization.js";
 
 describe("PaperclipRunnerToolAuthority", () => {
   const credentialDocumentBody = "Use a secret manager for credential handling.\nAuthorization: Bearer intentional-document-credential";
@@ -121,6 +122,50 @@ describe("PaperclipRunnerToolAuthority", () => {
     await temporary?.cleanup();
   });
 
+
+  it("settles missing external chat attachment sources before read or reuse side effects", async () => {
+    const f = await seedBoundChatAuthorization(db, { issuePrefix: "RNTX" });
+    const contextSnapshot = { ...f.context, issueId: f.issueId };
+    await db.insert(heartbeatRuns).values({
+      id: f.runId,
+      companyId: f.companyId,
+      agentId: f.agentId,
+      status: "running",
+      runtimeMode: "native",
+      nativeIssueId: f.issueId,
+      invocationSource: "assignment",
+      triggerDetail: "system",
+      contextSnapshot,
+    });
+    await db.update(issues).set({ executionRunId: f.runId }).where(eq(issues.id, f.issueId));
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      ...f.binding,
+      firstPartyOnly: true,
+      chatAttachmentReadScope: new NativeChatAttachmentReadScope({
+        db, binding: f.binding, workspaceRoot: "/workspace", executionTargetKind: "local",
+      }),
+    });
+    const missingAttachmentId = randomUUID();
+    await expect(authority.execute({
+      tool: READ_CHAT_ATTACHMENT_TOOL_NAME,
+      callId: randomUUID(),
+      arguments: { sourceCommentId: f.commentId, attachmentId: missingAttachmentId },
+    })).resolves.toMatchObject({
+      outcome: "failed", code: "grok_attachment_scope_unavailable",
+    });
+    await expect(authority.execute({
+      tool: "reuse_chat_attachment",
+      callId: randomUUID(),
+      arguments: {
+        idempotencyKey: randomUUID(), sourceCommentId: f.commentId,
+        attachmentId: missingAttachmentId, title: "Missing file",
+      },
+    })).resolves.toMatchObject({
+      outcome: "failed", code: "grok_attachment_scope_unavailable",
+    });
+    expect(await db.select({ id: issueComments.id }).from(issueComments).where(eq(issueComments.issueId, f.issueId)))
+      .toHaveLength(1);
+  });
 
   it("keeps script discovery without a preview when the attach budget is exhausted", () => {
     const authority = new PaperclipRunnerToolAuthority(db, {

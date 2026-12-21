@@ -176,6 +176,7 @@ import {
   LIST_CHAT_ATTACHMENTS_TOOL_DEFINITION,
   LIST_CHAT_ATTACHMENTS_TOOL_NAME,
   listAuthorizedChatAttachments,
+  isChatAttachmentPreDispatchDenial,
   prepareReusedChatAttachment,
   REUSE_CHAT_ATTACHMENT_TOOL_DEFINITION,
   REUSE_CHAT_ATTACHMENT_TOOL_NAME,
@@ -450,24 +451,15 @@ function requiresGrokFileGrant(path: string, input: { files?: RunnerApiFile[] })
   return Boolean(input.files?.length) || /\/(?:attachments|assets)\/[^/]+\/content$/.test(path) || /\/file-resources\/content$/.test(path);
 }
 
-const GROK_ATTACHMENT_SCOPE_DENIALS = new Set([
-  "paperclip_runner_chat_attachment_binding_denied",
-  "paperclip_runner_chat_attachment_destination_denied",
-  "paperclip_runner_chat_attachment_principal_denied",
-  "paperclip_runner_chat_attachment_read_not_authorized",
-]);
-
-// These known attachment denials happen before a content read. Return a failed tool result so the external operation gets a terminal receipt and the Grok assignment can still finish.
+// These known attachment denials happen before a content read or file reuse
+// side effect. Return a failed tool result so the external operation gets a
+// terminal receipt and the Grok assignment can still finish.
 function grokAttachmentDenied() {
   return {
     outcome: "failed",
     code: "grok_attachment_scope_unavailable",
     message: "This file source is unavailable. Use paperclip_grok_get_download_url or paperclip_grok_get_upload_url for the current task only.",
   };
-}
-
-function isGrokAttachmentScopeDenied(error: unknown) {
-  return error instanceof Error && GROK_ATTACHMENT_SCOPE_DENIALS.has(error.message);
 }
 
 const TASK_API_PATHS: Readonly<Record<string, readonly [string, string]>> = {
@@ -1108,7 +1100,7 @@ export class PaperclipRunnerToolAuthority {
         sourceCommentId: requiredUuid(input.sourceCommentId),
         attachmentId: requiredUuid(input.attachmentId),
       }).catch((error: unknown) => {
-        if (this.binding.firstPartyOnly && isGrokAttachmentScopeDenied(error)) return grokAttachmentDenied();
+        if (this.binding.firstPartyOnly && isChatAttachmentPreDispatchDenial(error)) return grokAttachmentDenied();
         throw error;
       });
     }
@@ -1143,12 +1135,15 @@ export class PaperclipRunnerToolAuthority {
             ? null
             : requiredString(input.cursor),
       }).catch((error: unknown) => {
-        if (this.binding.firstPartyOnly && isGrokAttachmentScopeDenied(error)) return grokAttachmentDenied();
+        if (this.binding.firstPartyOnly && isChatAttachmentPreDispatchDenial(error)) return grokAttachmentDenied();
         throw error;
       });
     }
     if (call.tool === REUSE_CHAT_ATTACHMENT_TOOL_NAME) {
-      return this.#reuseChatAttachment(input);
+      return this.#reuseChatAttachment(input).catch((error: unknown) => {
+        if (this.binding.firstPartyOnly && isChatAttachmentPreDispatchDenial(error)) return grokAttachmentDenied();
+        throw error;
+      });
     }
     const descriptor = CAPABILITY_SEMANTIC_TOOL_CATALOG.find(
       (candidate) => candidate.operationId === call.tool,
