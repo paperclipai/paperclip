@@ -987,4 +987,143 @@ describe("AgentConfigForm session replay masking", () => {
       }),
     );
   });
+
+  it("updates Dot workspace access visibility immediately when the draft environment changes", async () => {
+    mockInstanceSettingsApi.getExperimental.mockResolvedValue({
+      enableEnvironments: true,
+      enableNativeRunner: true,
+      enableOpenAiDot: true,
+      enableManagedSandboxOnly: false,
+    });
+    mockInstanceSettingsApi.get.mockResolvedValue({ defaultEnvironmentId: null });
+    mockInstanceSettingsApi.getGeneral.mockResolvedValue({ executionMode: "local" });
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    // Direction 1: Create mode with local instance default -> selecting sandbox hides toggle before save.
+    const createValues = {
+      adapterType: "paperclip_runner",
+      name: "Dot",
+      role: "engineer",
+      title: "",
+      reportsTo: "",
+      capabilities: "",
+      model: "",
+      thinkingEffort: "",
+      chrome: false,
+      dangerouslySkipPermissions: false,
+      dangerouslyBypassSandbox: false,
+      search: false,
+      fastMode: false,
+      instructionsFilePath: "",
+      cwd: "",
+      command: "",
+      args: "",
+      extraArgs: "",
+      envVars: "",
+      promptTemplate: "",
+      bootstrapPrompt: "",
+      webhookUrl: "",
+      heartbeatEnabled: false,
+      intervalSec: 300,
+      maxTurnsPerRun: 25,
+      defaultEnvironmentId: "",
+      adapterSchemaValues: {
+        provider: "openai_dot",
+        lifecycleMode: "per_turn",
+        allowUnmeteredProvider: true,
+        dotWorkspaceAccess: false,
+      },
+    } as never;
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <ToastProvider>
+              <AgentConfigForm
+                mode="create"
+                values={createValues}
+                onChange={vi.fn()}
+                adapterModels={[]}
+              />
+            </ToastProvider>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    expect(container.textContent).toContain("Workspace files and commands");
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <ToastProvider>
+              <AgentConfigForm
+                mode="create"
+                values={{ ...(createValues as Record<string, unknown>), defaultEnvironmentId: "sandbox-1" } as never}
+                onChange={vi.fn()}
+                adapterModels={[]}
+              />
+            </ToastProvider>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    expect(container.textContent).not.toContain("Workspace files and commands");
+
+    // Direction 2: Edit mode on saved sandbox agent -> switching draft environment to local reveals toggle before save.
+    const savedSandboxDot = makeAgent({
+      id: "agent-dot-1",
+      adapterType: "paperclip_runner",
+      adapterConfig: {
+        provider: "openai_dot",
+        lifecycleMode: "per_turn",
+        allowUnmeteredProvider: true,
+        dotWorkspaceAccess: false,
+      },
+      defaultEnvironmentId: "sandbox-1",
+      runtimeConfig: {},
+    });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <ToastProvider>
+              <AgentConfigForm
+                mode="edit"
+                agent={savedSandboxDot}
+                adapterModels={[]}
+                onSave={vi.fn()}
+              />
+            </ToastProvider>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    expect(container.textContent).not.toContain("Workspace files and commands");
+
+    const envPicker = container.querySelector<HTMLButtonElement>('[aria-label="Environment override"]');
+    expect(envPicker).not.toBeNull();
+    await act(async () => {
+      envPicker!.click();
+    });
+    await flushReact();
+    const localOption = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(
+      (option) => option.textContent?.includes("Local"),
+    );
+    expect(localOption).toBeDefined();
+    await act(async () => {
+      localOption!.click();
+    });
+    await flushReact();
+    expect(container.textContent).toContain("Workspace files and commands");
+  });
 });

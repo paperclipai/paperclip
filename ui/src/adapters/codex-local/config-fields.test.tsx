@@ -443,6 +443,7 @@ describe("Paperclip Runner Codex configuration", () => {
     const renderWithClient = async (
       config: Record<string, unknown>,
       seed: (client: QueryClient) => void,
+      defaultEnvironmentId?: string | null,
     ) => {
       const container = document.createElement("div");
       document.body.appendChild(container);
@@ -466,6 +467,7 @@ describe("Paperclip Runner Codex configuration", () => {
               models={[]}
               hideInstructionsFile
               managedSandboxOnly
+              defaultEnvironmentId={defaultEnvironmentId}
             />
           </TooltipProvider>
         </QueryClientProvider>,
@@ -507,6 +509,39 @@ describe("Paperclip Runner Codex configuration", () => {
       },
     );
     expect(sandboxOffHtml).not.toContain("Workspace files and commands");
+
+    // Draft environment override wins over saved agent defaultEnvironmentId in both directions.
+    const draftSandboxOverridesLocalHtml = await renderWithClient(
+      { provider: "openai_dot", dotWorkspaceAccess: false },
+      client => {
+        client.setQueryData(queryKeys.instance.experimentalSettings, { enableManagedSandboxOnly: false });
+        client.setQueryData(queryKeys.instance.generalSettings, { executionMode: "local" });
+        client.setQueryData(queryKeys.instance.settings, { defaultEnvironmentId: null });
+        client.setQueryData(agentDetailQueryKey("agent-1", "company-1"), { id: "agent-1", defaultEnvironmentId: "env-local" });
+        client.setQueryData(queryKeys.environments.list("company-1"), [
+          { id: "env-local", driver: "local" },
+          { id: "env-sandbox", driver: "sandbox" },
+        ]);
+      },
+      "env-sandbox",
+    );
+    expect(draftSandboxOverridesLocalHtml).not.toContain("Workspace files and commands");
+
+    const draftLocalOverridesSandboxHtml = await renderWithClient(
+      { provider: "openai_dot", dotWorkspaceAccess: false },
+      client => {
+        client.setQueryData(queryKeys.instance.experimentalSettings, { enableManagedSandboxOnly: false });
+        client.setQueryData(queryKeys.instance.generalSettings, { executionMode: "local" });
+        client.setQueryData(queryKeys.instance.settings, { defaultEnvironmentId: null });
+        client.setQueryData(agentDetailQueryKey("agent-1", "company-1"), { id: "agent-1", defaultEnvironmentId: "env-sandbox" });
+        client.setQueryData(queryKeys.environments.list("company-1"), [
+          { id: "env-local", driver: "local" },
+          { id: "env-sandbox", driver: "sandbox" },
+        ]);
+      },
+      "env-local",
+    );
+    expect(draftLocalOverridesSandboxHtml).toContain("Workspace files and commands");
 
     const managedAlreadyOnHtml = await renderWithClient(
       { provider: "openai_dot", dotWorkspaceAccess: true },

@@ -4,11 +4,14 @@ import { AdapterMark } from "../../components/AdapterMark";
 import { createCloudHarnessPolicy } from "@/lib/cloud-harness-policy";
 import { useContext, useMemo } from "react";
 import { QueryClient, QueryClientContext, useQuery } from "@tanstack/react-query";
-import { agentsApi } from "../../api/agents";
-import { environmentsApi } from "../../api/environments";
 import { healthApi } from "../../api/health";
 import { instanceSettingsApi } from "../../api/instanceSettings";
-import { agentDetailQueryKey } from "../../lib/agent-detail-query";
+import {
+  AGENT_DETAIL_STALE_TIME_MS,
+  agentDetailQueryKey,
+  fetchAgentDetailWithAliases,
+} from "../../lib/agent-detail-query";
+import { companyEnvironmentsQuery } from "../../lib/company-environments-query";
 import { queryKeys } from "../../lib/queryKeys";
 import { MuseRunnerConnection } from "../../components/MuseRunnerConnection";
 import { GrokBotConnection } from "../../components/GrokBotConnection";
@@ -97,6 +100,7 @@ export function CodexLocalConfigFields({
   availableHarnesses,
   perTurnOnly = false,
   hideRunnerHarness,
+  defaultEnvironmentId,
 }: AdapterConfigFieldsProps) {
   const harnessPolicy = useMemo(() => createCloudHarnessPolicy(availableHarnesses), [availableHarnesses]);
   const allowedAcpxProfiles = PAPERCLIP_RUNNER_ACPX_PROFILES.filter(profile => profile.qualified && harnessPolicy.isCloudRunnerProviderAllowed("acpx", profile.value));
@@ -159,21 +163,23 @@ export function CodexLocalConfigFields({
   const { data: agent } = useQuery(
     {
       queryKey: agentId ? agentDetailQueryKey(agentId, companyId) : ["agents", "detail", "none"],
-      queryFn: () => agentsApi.get(agentId!, companyId),
-      enabled: dotEnvironmentCheckEnabled && Boolean(agentId),
+      queryFn: () => fetchAgentDetailWithAliases(dotQueryClient, agentId!, companyId),
+      enabled: dotEnvironmentCheckEnabled && defaultEnvironmentId === undefined && Boolean(agentId),
+      staleTime: AGENT_DETAIL_STALE_TIME_MS,
+      refetchOnWindowFocus: false,
     },
     dotQueryClient,
   );
   const { data: environments = [] } = useQuery(
-    {
-      queryKey: companyId ? queryKeys.environments.list(companyId) : ["environments", "none"],
-      queryFn: () => environmentsApi.list(companyId!),
+    companyEnvironmentsQuery(companyId, {
       enabled: dotEnvironmentCheckEnabled && Boolean(companyId),
-    },
+    }),
     dotQueryClient,
   );
   const effectiveDotEnvironmentId =
-    agent?.defaultEnvironmentId ?? instanceSettings?.defaultEnvironmentId ?? null;
+    defaultEnvironmentId !== undefined
+      ? (defaultEnvironmentId ?? instanceSettings?.defaultEnvironmentId ?? null)
+      : (agent?.defaultEnvironmentId ?? instanceSettings?.defaultEnvironmentId ?? null);
   const effectiveDotEnvironment = effectiveDotEnvironmentId
     ? environments.find((environment) => environment.id === effectiveDotEnvironmentId) ?? null
     : null;

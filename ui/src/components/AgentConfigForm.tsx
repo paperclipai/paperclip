@@ -1390,6 +1390,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     availableHarnesses: cloud ? harnessPolicy.availableHarnesses : undefined,
     openAiDotEnabled: experimentalSettings?.enableOpenAiDot === true,
     museEnabled: experimentalSettings?.enableMuse === true && experimentalSettings?.enableNativeRunner === true,
+    defaultEnvironmentId: rawCurrentDefaultEnvironmentId || null,
   };
 
   // Section toggle state — advanced always starts collapsed

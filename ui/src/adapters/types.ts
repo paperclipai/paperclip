@@ -61,6 +61,8 @@ export interface AdapterConfigFieldsProps {
   museEnabled?: boolean;
   /** The parent Harness control determines the profile; hide runner and ACP agent selectors. */
   hideRunnerHarness?: boolean;
+  /** Draft-selected default environment ID from the form, if present. */
+  defaultEnvironmentId?: string | null;
 }
 
 export interface UIAdapterModule extends TranscriptParserSource {
