@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { compactToolDescription, compactToolInputSchema, re2PortableSchema } from "./re2-schema-patterns.js";
-import { readGeneratedAcpxToolResultImages } from "./acpx/generated-sidecar-contract.js";
-import { appendSemanticToolReceipt, semanticCanonicalJson as canonicalJson, semanticInputSha256, type SemanticToolReceipt, type SemanticToolResult } from "./semantic-tool-receipt.js";
+import { readGeneratedAcpxToolResultImages, type GeneratedAcpxToolResultImage } from "./acpx/generated-sidecar-contract.js";
+import { appendSemanticToolReceipt, semanticCanonicalJson as canonicalJson, semanticInputSha256, type SemanticToolReceipt } from "./semantic-tool-receipt.js";
 import {
   createServer,
   type IncomingMessage,
@@ -115,7 +115,15 @@ interface AdmittedCall {
   promise: Promise<RunnerToolCallResult>;
 }
 
-type RunnerToolCallResult = SemanticToolResult;
+interface RunnerToolTextContent {
+  type: "text";
+  text: string;
+}
+
+interface RunnerToolCallResult {
+  isError?: boolean;
+  content: Array<RunnerToolTextContent | ({ type: "image" } & GeneratedAcpxToolResultImage)>;
+}
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_PRIVATE_TOOL_TIMEOUT_MS = 24 * 60 * 60 * 1_000;
