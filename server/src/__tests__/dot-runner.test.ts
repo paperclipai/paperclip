@@ -1801,6 +1801,69 @@ describe("durable Dot Runner integration", () => {
     }
   }, 30_000);
 
+  it("finishes Grok intake after creating an assigned Todo with its file instructions", async () => {
+    const title = "Audit sample";
+    const description = "Generate and attach sample-A412.csv to this task.";
+    const prompt = `Create one Todo titled ${title} and assign it to the bound agent.`;
+    const { f, heartbeat, assignment, assignmentId, call, status, work, close } = await startGrokChatAssignment(prompt, "grok");
+    let childId: string | undefined;
+    try {
+      const requestId = randomUUID();
+      await call("paperclip_grok_tool", { assignmentId, requestId, name: "create_task", arguments: {
+        idempotencyKey: requestId, title, description, assigneeActorId: f.agent.id, status: "todo",
+      } });
+      const created = await vi.waitFor(async () => {
+        const result = await status(requestId);
+        expect(result).toMatchObject({ status: "completed", isError: false, result: {
+          task: { id: expect.any(String), status: "todo", assigneeActorId: f.agent.id },
+        } });
+        return result;
+      });
+      childId = created.result.task.id;
+      const children = await db.select().from(issues).where(and(eq(issues.companyId, f.company.id), eq(issues.title, title)));
+      expect(children).toMatchObject([{ id: childId, description, status: "todo", assigneeAgentId: f.agent.id }]);
+
+      const reportId = randomUUID();
+      await call("paperclip_grok_tool", { assignmentId, requestId: reportId, name: "paperclip_finish", arguments: {
+        reportedWorkDisposition: "completed", summary: "Created the assigned Todo.",
+        completionClaim: {
+          contractRevision: work.completionContract.revision, objectiveSatisfied: true,
+          criteria: work.completionContract.criterionIds.map((criterionId: string) => ({ criterionId, status: "passed", evidenceRefs: [] })),
+          remainingWork: [],
+        },
+        evidence: [], verification: [],
+      } });
+      const receipt = await vi.waitFor(async () => {
+        const result = await status(reportId);
+        expect(result).toMatchObject({ status: "completed", isError: false, result: {
+          completionReport: { reportedWorkDisposition: "done", evidence: [] },
+        } });
+        return result;
+      });
+      const finishId = randomUUID();
+      await call("paperclip_grok_finish", { assignmentId, requestId: finishId, result: receipt.result.completionReport });
+      await vi.waitFor(async () => {
+        expect(await status(finishId)).toMatchObject({ status: "completed" });
+        const [settled] = await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, assignmentId));
+        expect(settled?.status).toBe("settled");
+        expect(await heartbeat.getRun(assignment.runId)).toMatchObject({ status: "succeeded" });
+      });
+      await heartbeat.waitForRunExecutionDrain(assignment.runId);
+    } finally {
+      try {
+        if (childId) {
+          const childRuns = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+            .where(and(eq(heartbeatRuns.companyId, f.company.id), inArray(heartbeatRuns.status, ["queued", "running"]),
+              sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${childId}`));
+          for (const childRun of childRuns) {
+            await f.broker.stopGrokWork(f.company.id, f.agent.id, f.userId, childRun.id);
+            await heartbeat.waitForRunExecutionDrain(childRun.id);
+          }
+        }
+      } finally { await close(); }
+    }
+  }, 30_000);
+
   it("settles a blocked Grok assignment after file evidence is missing", async () => {
     const prompt = "Generate and attach sample-A412.csv to this task.";
     expect(explicitlyRequestsFileOutput(prompt)).toBe(true);
