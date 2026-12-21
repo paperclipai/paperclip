@@ -173,7 +173,7 @@ export function isOperatorStoppedRunRow(row: Pick<HeartbeatRunRow, "status" | "e
   if (isGovernancePauseStop(row)) return true;
   if (row.errorCode && OPERATOR_STOP_ERROR_CODES.has(row.errorCode)) return true;
   const actorType = parseObject(row.resultJson).cancelledByActorType;
-  return actorType === "user" || actorType === "board";
+  return actorType === "user" || actorType === "board" || actorType === "agent";
 }
 
 function toIssueSnapshot(row: IssueRow): IssueSnapshot {

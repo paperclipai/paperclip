@@ -2850,7 +2850,170 @@ describe("agent permission routes", () => {
     expect(res.body.error).toBe("Heartbeat run not found");
     expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
   });
+
+  describe("heartbeat cancellation by agents", () => {
+    const targetRunId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaab";
+    const otherAgentId = "55555555-5555-4555-8555-555555555555";
+    const callerRunId = "66666666-6666-4666-8666-666666666666";
+    const issueId = "77777777-7777-4777-8777-777777777777";
+    const targetRun = {
+      id: targetRunId, companyId, agentId: otherAgentId, status: "running", scopeKind: "company",
+      issueId, nativeIssueId: null, contextSnapshot: { issueId }, startedAt: new Date(),
+    };
+    const agentActor = { type: "agent" as const, agentId, companyId, runId: callerRunId, source: "agent_jwt" as const };
+
+    beforeEach(() => {
+      mockReturnStoppedWaitingTaskToTodo.mockClear();
+      mockHeartbeatService.getRun.mockResolvedValue(targetRun);
+      mockHeartbeatService.cancelRun.mockResolvedValue({ ...targetRun, status: "cancelled" });
+    });
+
+    it("lets a board user cancel as before", async () => {
+      const app = await createApp({ type: "board", userId: "board-user", source: "session", isInstanceAdmin: false, companyIds: [companyId] });
+      const res = await requestApp(app, (baseUrl) => request(baseUrl).post(`/api/heartbeat-runs/${targetRunId}/cancel`).send({}));
+      expect(res.status).toBe(200);
+      expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(targetRunId, "Cancelled by a user", expect.objectContaining({
+        resultJson: { cancelledByActorType: "user", cancelledByUserId: "board-user" },
+      }));
+      expect(mockAccessService.decide).not.toHaveBeenCalledWith(expect.objectContaining({ action: "tasks:manage_active_checkouts" }));
+    });
+
+    it("lets an agent with tasks:manage_active_checkouts cancel another agent's run", async () => {
+      const app = await createApp(agentActor);
+      const res = await requestApp(app, (baseUrl) => request(baseUrl).post(`/api/heartbeat-runs/${targetRunId}/cancel`).send({}));
+      expect(res.status).toBe(200);
+      expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+        action: "tasks:manage_active_checkouts",
+        resource: expect.objectContaining({ type: "issue", companyId, issueId, assigneeAgentId: otherAgentId }),
+      }));
+      expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(targetRunId, "Cancelled by agent Builder", expect.objectContaining({
+        resultJson: { cancelledByActorType: "agent", cancelledByAgentId: agentId },
+      }));
+      expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+        actorType: "agent", actorId: agentId, agentId, runId: callerRunId, action: "heartbeat.cancelled", entityId: targetRunId,
+      }));
+    });
+
+    it("denies an agent without the grant", async () => {
+      mockAccessService.decide.mockImplementation(async (input: { action?: string }) => ({
+        allowed: input.action !== "tasks:manage_active_checkouts",
+        reason: input.action !== "tasks:manage_active_checkouts" ? "allow_explicit_grant" : "deny_missing_grant",
+        explanation: "test",
+      }));
+      const app = await createApp(agentActor);
+      const res = await requestApp(app, (baseUrl) => request(baseUrl).post(`/api/heartbeat-runs/${targetRunId}/cancel`).send({}));
+      expect(res.status).toBe(403);
+      expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
+    });
+
+    const cancelAs = async (actor: Record<string, unknown>, runId = targetRunId, body: Record<string, unknown> = {}) => {
+      const app = await createApp(actor);
+      return requestApp(app, (baseUrl) => request(baseUrl).post(`/api/heartbeat-runs/${runId}/cancel`).send(body));
+    };
+
+    it("answers an agent 403 and a board user 400 for a malformed run ID", async () => {
+      const agentRes = await cancelAs(agentActor, "not-a-run-id");
+      expect(agentRes.status).toBe(403);
+      expect(agentRes.body.error).toBe("You do not have permission to stop this agent's runs.");
+      const boardRes = await cancelAs({ type: "board", userId: "board-user", source: "session", isInstanceAdmin: false, companyIds: [companyId] }, "not-a-run-id");
+      expect(boardRes.status).toBe(400);
+      expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
+    });
+
+    it("rejects a malformed cancellationRequestId from an agent before it cancels", async () => {
+      const res = await cancelAs(agentActor, targetRunId, { cancellationRequestId: 42 });
+      expect(res.status).toBe(400);
+      expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
+    });
+
+    it("ignores a valid cancellationRequestId from an agent", async () => {
+      const res = await cancelAs(agentActor, targetRunId, { cancellationRequestId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" });
+      expect(res.status).toBe(200);
+      const options = mockHeartbeatService.cancelRun.mock.calls[0]?.[2];
+      expect(options).not.toHaveProperty("cancellationRequestId");
+      expect(options).not.toHaveProperty("cancellationRequestedByUserId");
+    });
+
+    it("requires an agent id on an agent actor", async () => {
+      const res = await cancelAs({ ...agentActor, agentId: undefined });
+      expect(res.status).toBe(403);
+      expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
+    });
+
+    it("lets an agent actor without a run id cancel", async () => {
+      const res = await cancelAs({ ...agentActor, runId: undefined });
+      expect(res.status).toBe(200);
+      expect(mockHeartbeatService.cancelRun).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["the native issue", { issueId: null, nativeIssueId: "88888888-8888-4888-8888-888888888888", contextSnapshot: { issueId } }, "88888888-8888-4888-8888-888888888888"],
+      ["the context issue", { issueId: null, nativeIssueId: null, contextSnapshot: { issueId } }, issueId],
+      ["no issue for a non-string context issue", { issueId: null, nativeIssueId: null, contextSnapshot: { issueId: 7 } }, null],
+      ["no issue without a context", { issueId: null, nativeIssueId: null, contextSnapshot: null }, null],
+    ])("checks the grant against %s", async (_label, runFields, expectedIssueId) => {
+      mockHeartbeatService.getRun.mockResolvedValue({ ...targetRun, ...runFields });
+      const res = await cancelAs(agentActor);
+      expect(res.status).toBe(200);
+      expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+        actor: expect.objectContaining({ type: "agent", agentId }),
+        action: "tasks:manage_active_checkouts",
+        resource: { type: "issue", companyId, issueId: expectedIssueId, assigneeAgentId: otherAgentId },
+      }));
+    });
+
+    it("names an unknown acting agent generically", async () => {
+      mockAgentService.getById.mockResolvedValue(null);
+      const res = await cancelAs(agentActor);
+      expect(res.status).toBe(200);
+      expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(targetRunId, "Cancelled by agent an agent", expect.anything());
+    });
+
+    it("returns a queued run's task to todo after an agent cancel", async () => {
+      mockHeartbeatService.getRun.mockResolvedValue({ ...targetRun, status: "queued" });
+      const res = await cancelAs(agentActor);
+      expect(res.status).toBe(200);
+      expect(mockReturnStoppedWaitingTaskToTodo).toHaveBeenCalledWith(expect.anything(),
+        expect.objectContaining({ id: targetRunId, status: "cancelled" }), { userId: null });
+    });
+
+    it("leaves a running run's task alone after an agent cancel", async () => {
+      const res = await cancelAs(agentActor);
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual(expect.objectContaining({ id: targetRunId, status: "cancelled" }));
+      expect(mockReturnStoppedWaitingTaskToTodo).not.toHaveBeenCalled();
+    });
+
+    it("answers null and logs nothing when the run was already gone", async () => {
+      mockHeartbeatService.cancelRun.mockResolvedValue(null);
+      const res = await cancelAs(agentActor);
+      expect(res.status).toBe(200);
+      expect(res.body).toBeNull();
+      expect(mockLogActivity).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ action: "heartbeat.cancelled" }));
+    });
+
+    it("gives the deny reason to an agent without the grant", async () => {
+      mockAccessService.decide.mockResolvedValue({ allowed: false, reason: "deny_missing_grant", explanation: "test" });
+      const res = await cancelAs(agentActor);
+      expect(res.status).toBe(403);
+      expect(res.body).toEqual({ error: "You do not have permission to stop this agent's runs.", reason: "deny_missing_grant" });
+    });
+
+    it("does not let an agent cancel its own current run", async () => {
+      mockHeartbeatService.getRun.mockResolvedValue({ ...targetRun, id: callerRunId, agentId });
+      const app = await createApp(agentActor);
+      const res = await requestApp(app, (baseUrl) => request(baseUrl).post(`/api/heartbeat-runs/${callerRunId}/cancel`).send({}));
+      expect(res.status).toBe(409);
+      expect(res.body.error).toBe("An agent cannot cancel its own current run. Finish the run instead.");
+      expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
+    });
+  });
 });
+
+const mockReturnStoppedWaitingTaskToTodo = vi.hoisted(() => vi.fn(async () => null));
+vi.mock("../services/heartbeat/stopped-waiting-task.js", () => ({
+  returnStoppedWaitingTaskToTodo: mockReturnStoppedWaitingTaskToTodo,
+}));
 
 vi.mock("../services/agent-lifecycle.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/agent-lifecycle.js")>();
