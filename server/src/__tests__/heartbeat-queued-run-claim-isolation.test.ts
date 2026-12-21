@@ -208,13 +208,15 @@ describeEmbeddedPostgres("heartbeat queued-run claim isolation", () => {
     expect(await runStatus(runId)).toMatchObject({ status: "cancelled" });
   });
 
-  it("keeps the AI connection and router values that run preparation saves while a wake merges into the run", async () => {
+  it("keeps the AI connection, router values and redaction history that the run saves while a wake merges into it", async () => {
     const { companyId, agentId } = await insertAgent();
     const { runId } = await insertUnresolvableOwnerRun(companyId, agentId);
     const prepared = {
       aiConnection: { connectionId: "connection-1", grantId: "grant-1", identity: "identity-1" },
       aiRouterTaskKey: "router-task-1",
       aiRouterSelection: { poolId: "pool-1", memberId: "member-1" },
+      paperclipSecretRedactions: [{ fingerprintSha256: "a".repeat(64), material: { scheme: "synthetic" } }],
+      paperclipOutputSecretRedactions: [{ fingerprintSha256: "b".repeat(64), material: { scheme: "synthetic" } }],
     };
     const update = db.update.bind(db);
     let saved = false;
