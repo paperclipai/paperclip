@@ -1,5 +1,5 @@
 ---
-description: Fill in every PR template section, check the scope of shared UI updates, keep failures visible in verification claims, do not request UI screenshots, and give a reason when a source file grows past 1,000 lines.
+description: Fill in every PR template section, keep failures visible in verification claims, do not request UI screenshots, and give a reason when a source file grows past 1,000 lines.
 alwaysApply: true
 ---
 
@@ -11,13 +11,6 @@ This rule applies when reviewing pull requests throughout this repository.
   `.github/PULL_REQUEST_TEMPLATE.md`. Request missing thinking paths and missing
   explanations of what changed, why it matters, the benefits, verification, or
   risks.
-- For changes to shared layout, styling, or update behavior, check **Shared UI
-  updates** under **Verification** against the diff. Request missing triggers,
-  frequency, affected regions, or justification for work that grows with
-  unrelated content. If the scope is unclear, request a
-  [local comparison](ui-style-cost.mdc#evidence-for-review). A theme switch
-  can affect the whole page. Rotating sidebar icons should leave the thread
-  alone. Skip this prompt for unrelated changes.
 - For verification claims, read and apply
   [Preserve failures through acceptance](../.agents/skills/verify-paperclip/SKILL.md#preserve-failures-through-acceptance).
   Check that material failures remain accounted for after a successful retry.

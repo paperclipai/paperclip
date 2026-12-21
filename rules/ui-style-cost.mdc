@@ -1,5 +1,5 @@
 ---
-description: Justify styling across component boundaries and check locally that frequent updates do not restyle a growing unrelated subtree.
+description: Flag frequent updates that make style or layout work grow with unrelated content and request a local comparison when the impact is unclear.
 globs: "ui/src/**/*.css,ui/src/**/*.tsx,ui/src/**/*.ts"
 alwaysApply: false
 ---
@@ -20,6 +20,30 @@ A theme switch can legitimately restyle the page. A button may depend on its
 children. A sidebar icon swap should cost about the same beside ten comments
 as beside a thousand. Selector syntax, specificity and match counts alone
 cannot establish the cost. Generated rules can interact with authored rules.
+
+## Review the changed lines
+
+Trace a frequent mutation to the elements it can affect, even when only one
+end of the dependency changed. For example, when a new timer replaces sidebar
+icons, check existing shell styles. When a new shell rule depends on descendants,
+check existing timers and streaming rows. Include generated utilities, inherited
+custom properties and JavaScript that reads layout after a write.
+
+Raise a finding on the changed line when you can identify all three parts:
+
+1. A recurring trigger, such as an icon rotation or a keystroke.
+2. A dependency that can carry the update across a component boundary.
+3. An unrelated region whose size can increase the work, such as a long thread.
+
+Name the trigger, dependency and region in the comment. If unnecessary growth
+is established, request a narrower update that preserves the behavior. For
+example, set a shell flag when the active view changes instead of deriving it
+from every descendant mutation. If growth is plausible but unverified, explain
+the uncertainty and request the smallest local comparison that can resolve it.
+Do not claim a measured slowdown from the diff alone.
+
+Skip changes with no such path, including bounded controls and intentional
+page-wide transitions. Do not ask for a routine performance statement.
 
 ## Evidence for review
 

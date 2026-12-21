@@ -55,10 +55,6 @@ PRs that follow this path are **much** more likely to be accepted, even when the
 
 Every pull request **must** follow the PR template at [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md). If you create a PR via the GitHub API or other tooling that bypasses the template, copy its contents into your PR description manually. The template includes required sections: Thinking Path, What Changed, Verification, Risks, Model Used, and a Checklist.
 
-For changes to shared layout, styling, or update behavior, answer **Shared UI updates** under **Verification**. Name the trigger, its frequency, and the regions that need to change. Explain why adding unrelated content leaves the work roughly constant or why the feature needs broader work. If the scope is uncertain, include a [local comparison](rules/ui-style-cost.mdc#evidence-for-review).
-
-For example, “The sidebar rotates three icons every few seconds. With 10 and 1,250 unrelated paragraphs in the mobile thread, Chromium recalculated styles for at most six elements in both cases.”
-
 ### Link Issues or Describe Them In-PR
 
 We do not gate PRs on a pre-existing issue. Two acceptable paths:
