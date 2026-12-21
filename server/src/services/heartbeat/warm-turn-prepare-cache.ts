@@ -328,6 +328,17 @@ export class WarmTurnPrepareCache {
     return false;
   }
 
+  hasAgentSnapshot(agentKey: WarmTurnAgentSnapshotKey): boolean {
+    const formatted = formatWarmTurnAgentSnapshotKey(agentKey);
+    const entry = this.agentEntries.get(formatted);
+    if (!entry) return false;
+    if (this.now() - entry.cachedAtMs > this.ttlMs) {
+      this.agentEntries.delete(formatted);
+      return false;
+    }
+    return true;
+  }
+
   peekCandidate(
     key: WarmTurnPrepareCacheKey,
     inputDigest: string,
@@ -361,26 +372,29 @@ export class WarmTurnPrepareCache {
       agentKey?: WarmTurnAgentSnapshotKey;
       agentSnapshotEligible?: boolean;
       agentScopedIssueConfigRev?: string;
+      agentOnly?: boolean;
     },
   ): void {
-    const formatted = formatWarmTurnPrepareCacheKey(key);
-    this.entries.delete(formatted);
-    if (this.entries.size >= this.maxEntries) {
-      const oldestKey = this.entries.keys().next().value;
-      if (oldestKey !== undefined) this.entries.delete(oldestKey);
-    }
-    const clonedSnapshot = cloneWarmTurnExecutionConfigurationSnapshot(snapshot);
     const cachedAtMs = this.now();
-    this.nextEntryVersion += 1;
-    this.entries.set(formatted, {
-      key: formatted,
-      entryVersion: this.nextEntryVersion,
-      inputDigest,
-      fingerprint: { ...fingerprint },
-      ...(watermarks ? { watermarks: { ...watermarks } } : {}),
-      snapshot: clonedSnapshot,
-      cachedAtMs,
-    });
+    if (!options?.agentOnly) {
+      const formatted = formatWarmTurnPrepareCacheKey(key);
+      this.entries.delete(formatted);
+      if (this.entries.size >= this.maxEntries) {
+        const oldestKey = this.entries.keys().next().value;
+        if (oldestKey !== undefined) this.entries.delete(oldestKey);
+      }
+      const clonedSnapshot = cloneWarmTurnExecutionConfigurationSnapshot(snapshot);
+      this.nextEntryVersion += 1;
+      this.entries.set(formatted, {
+        key: formatted,
+        entryVersion: this.nextEntryVersion,
+        inputDigest,
+        fingerprint: { ...fingerprint },
+        ...(watermarks ? { watermarks: { ...watermarks } } : {}),
+        snapshot: clonedSnapshot,
+        cachedAtMs,
+      });
+    }
     if (
       options?.agentKey &&
       options.agentSnapshotEligible &&

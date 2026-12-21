@@ -8099,7 +8099,27 @@ export function createToolGatewayService(
   }
 
   /** A run-bound session for an agent, as connection instructions use. */
-  async function agentRunSession(binding: { companyId: string; agentId: string; runId: string }) {
+  async function agentRunSession(binding: {
+    companyId: string;
+    agentId: string;
+    runId: string;
+    prewarmContext?: { responsibleUserId: string | null };
+  }) {
+    if (binding.prewarmContext) {
+      await assertAgentInCompany(binding.companyId, binding.agentId, binding.runId);
+      return captureSessionIdentity({
+        companyId: binding.companyId,
+        agentId: binding.agentId,
+        runId: binding.runId,
+        issueId: null,
+        projectId: null,
+        responsibleUserId: binding.prewarmContext.responsibleUserId,
+        id: randomUUID(),
+        token: "",
+        createdAt: new Date(),
+        expiresAt: new Date(Date.now() + 60_000),
+      });
+    }
     const [runContextResult, agentCheckResult] = await Promise.allSettled([
       resolveRunContext(binding),
       assertAgentInCompany(binding.companyId, binding.agentId, binding.runId),
@@ -14189,7 +14209,12 @@ export function createToolGatewayService(
     },
 
     /** Standing instructions use exactly the same authorization as tool discovery. */
-    async resolveConnectionInstructionsForRun(binding: { companyId: string; agentId: string; runId: string }) {
+    async resolveConnectionInstructionsForRun(binding: {
+      companyId: string;
+      agentId: string;
+      runId: string;
+      prewarmContext?: { responsibleUserId: string | null };
+    }) {
       const candidates = await db.select().from(toolConnections).where(and(
         eq(toolConnections.companyId, binding.companyId), eq(toolConnections.enabled, true),
         eq(toolConnections.status, "active"), sql`${toolConnections.agentInstructions}->>'enabled' = 'true'`,
@@ -14206,7 +14231,15 @@ export function createToolGatewayService(
      * with a reason; it never blocks the run. Runs in a company without an
      * approved MCP skill cost one indexed read.
      */
-    async resolveConnectionSkillsForRun(binding: { companyId: string; agentId: string; runId: string }, options: { budgetMs?: number } = {}) {
+    async resolveConnectionSkillsForRun(
+      binding: {
+        companyId: string;
+        agentId: string;
+        runId: string;
+        prewarmContext?: { responsibleUserId: string | null };
+      },
+      options: { budgetMs?: number } = {},
+    ) {
       const loaded: Array<{ skill: McpSkillRow; appName: string; markdown: string }> = [];
       const skipped: Array<{ skillName: string; appName: string; reason: string }> = [];
       if (!(await mcpSkills.hasApproved(binding.companyId))) return { loaded, skipped };
