@@ -758,8 +758,6 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         .select({ id: companies.id })
         .from(companies)
         .then((rows) => rows.map((row) => row.id));
-      // A read-only list, so a dropped pooled connection is safe to replay.
-      // A transaction handle cannot recover its lost connection.
       return isDatabaseTransaction(db) ? read() : retryIdempotentDatabaseOperation(read);
     },
   };

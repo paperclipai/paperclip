@@ -2,8 +2,6 @@ import { describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 import { instanceSettingsService } from "../services/instance-settings.js";
 
-// Production failure shape: Drizzle wraps the postgres.js error, whose code
-// says the pooled socket was closed before the query could be written.
 function droppedConnectionError(code = "CONNECTION_CLOSED") {
   const cause = Object.assign(new Error(`write ${code} pooled-db-host:5432`), { code });
   return new Error('Failed query: select "id" from "companies"\nparams: ', { cause });
