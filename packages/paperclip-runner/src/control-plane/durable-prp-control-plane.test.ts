@@ -3235,12 +3235,21 @@ it("replaces an unclaimed bootstrap template and run.prepare payload while faili
     const initialProof = core.unclaimedBootstrapCheckpoint();
     expect(initialProof).not.toBeNull();
 
-    // Direct persistRunAttachTemplate remains strictly fail-closed even on an unclaimed bootstrap.
     expect(() => core.persistRunAttachTemplate(updatedTemplate)).toThrow("Durable PRP run attachment template conflicts.");
+    expect(() =>
+      core.replaceUnclaimedBootstrapAttachTemplate({
+        provider: { kind: "codex", command: "codex-oversized" },
+        authorizedTools: {
+          schema: "paperclip.runner.authorized-tools.v1",
+          schemaVersion: 1,
+          catalogDigest: "sha256:oversized",
+          operations: [{ padding: "x".repeat(600_000) }],
+        },
+      }, { identity, configurationId: "config-oversized" }),
+    ).toThrow("command_payload_too_large");
+    expect(core.preparedLaunchConfigurationId(identity)).toBe("config-1");
 
-    // Replacing the unclaimed bootstrap template updates both runAttachTemplate and commands[0].payload.
-    core.replaceUnclaimedBootstrapAttachTemplate(updatedTemplate);
-    core.persistPreparedLaunchConfiguration(identity, "config-2", { replaceUnclaimedBootstrap: true });
+    core.replaceUnclaimedBootstrapAttachTemplate(updatedTemplate, { identity, configurationId: "config-2" });
     expect(core.preparedLaunchConfigurationId(identity)).toBe("config-2");
 
     await core.flushCheckpoint();
@@ -3261,17 +3270,16 @@ it("replaces an unclaimed bootstrap template and run.prepare payload while faili
     expect(updatedProof!.fingerprint).not.toBe(initialProof!.fingerprint);
     expect(inspectUnclaimedBootstrapCheckpoint(delta.records, identity)).toEqual(updatedProof);
 
-    // Once a bootstrap ticket is issued, replacement must fail closed.
     const ticket = core.issueBootstrapTicket(60_000);
     expect(core.unclaimedBootstrapCheckpoint()).toBeNull();
-    expect(() => core.replaceUnclaimedBootstrapAttachTemplate(initialTemplate)).toThrow(
+    expect(() => core.replaceUnclaimedBootstrapAttachTemplate(initialTemplate, { identity, configurationId: "config-3" })).toThrow(
       "Durable PRP run attachment template conflicts.",
     );
-    expect(() => core.persistPreparedLaunchConfiguration(identity, "config-3", { replaceUnclaimedBootstrap: true })).toThrow(
+    expect(() => core.persistPreparedLaunchConfiguration(identity, "config-3")).toThrow(
       "runner_prepared_launch_configuration_changed",
     );
+    expect(core.preparedLaunchConfigurationId(identity)).toBe("config-2");
 
-    // Authenticate a runner using the ticket and confirm replacement stays fail-closed.
     await core.start();
     const client = (await authenticate(core, ticket))!;
     try {

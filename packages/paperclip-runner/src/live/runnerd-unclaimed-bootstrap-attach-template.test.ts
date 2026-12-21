@@ -87,15 +87,12 @@ it("replaces an unclaimed bootstrap runAttachTemplate and run.prepare payload on
       return coreRef;
     };
 
-    // Attempt 1 fails before any bootstrap ticket is issued or runner connects.
     await failAtRegistration(stateFile1);
     expect(checkpoints).toHaveLength(1);
     const proof1 = inspectUnclaimedBootstrapCheckpoint(checkpoints[0]!.records, identity);
     expect(proof1).not.toBeNull();
     checkpoints[0]!.restoreSessionDirectory(stateDir);
 
-    // Attempt 2 retries as an unclaimed bootstrap with a changed runAttachTemplate (different codexArgs)
-    // and also fails at ingress acquisition; the unclaimed checkpoint must update atomically.
     await failAtRegistration(stateFile2);
     expect(checkpoints).toHaveLength(2);
     const proof2 = inspectUnclaimedBootstrapCheckpoint(checkpoints[1]!.records, identity);
@@ -105,7 +102,6 @@ it("replaces an unclaimed bootstrap runAttachTemplate and run.prepare payload on
     expect(JSON.parse(checkpoints[1]!.records.get("command:1")!).payload.provider.args).toContain(stateFile2);
     checkpoints[1]!.restoreSessionDirectory(stateDir);
 
-    // Attempt 3 retries again with a third runAttachTemplate and succeeds.
     const registered = new WeakSet<object>();
     const bundle3 = createCapabilityRunnerdCodexTransport({
       provider: "codex",
@@ -134,7 +130,6 @@ it("replaces an unclaimed bootstrap runAttachTemplate and run.prepare payload on
       const prepareCommand = JSON.parse(latestCheckpoint.records.get("command:1")!);
       expect(prepareCommand.payload.provider.args).toContain(stateFile3);
       expect(prepareCommand.status).toBe("completed");
-      // Runner actually received Attempt 3's run.prepare args (stateFile3), not Attempt 1's (stateFile1).
       expect(JSON.parse(await readFile(stateFile3, "utf8"))).toBeTruthy();
     } finally {
       await bundle3.transport.close().catch(() => undefined);
@@ -247,7 +242,6 @@ it("fails closed with attachment template conflict once a bootstrap ticket was i
   const identity = makeIdentity("claimed");
 
   try {
-    // Attempt 1 starts, issues a bootstrap ticket (launcher sees ticket), and fails before runner connects.
     const registered = new WeakSet<object>();
     const bundle1 = createCapabilityRunnerdCodexTransport({
       provider: "codex",
@@ -279,7 +273,6 @@ it("fails closed with attachment template conflict once a bootstrap ticket was i
       await bundle1.transport.close().catch(() => undefined);
     }
 
-    // Attempt 2 tries to replace the template after a ticket was already issued -> MUST fail closed.
     const bundle2 = createCapabilityRunnerdCodexTransport({
       provider: "codex",
       homeMode: "preconfigured",
@@ -306,7 +299,6 @@ it("fails closed with attachment template conflict once a bootstrap ticket was i
       await bundle2.transport.close().catch(() => undefined);
     }
 
-    // Ensure state file on disk was not overwritten with codex-2.json.
     const saved = await readFile(join(stateDir, "control-plane", "control-plane-state.json"), "utf8");
     expect(saved).toContain("codex-1.json");
     expect(saved).not.toContain("codex-2.json");

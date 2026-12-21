@@ -4080,10 +4080,51 @@ export class DurablePrpControlPlane {
     this.#store.save();
   }
 
-  replaceUnclaimedBootstrapAttachTemplate(runAttachTemplate: Record<string, unknown>): void {
+  #assertCommandWithinJournalLimit(command: DurableRecoveryCoreCommand): void {
+    const commandBytes = Buffer.byteLength(JSON.stringify(command));
+    if (commandBytes <= maxCommandBytes) return;
+    const error = new CommandJournalLimitError("command_payload_too_large");
+    const catalog = command.payload.authorizedTools;
+    if (
+      command.controllerSeq === 1 &&
+      command.type === "run.prepare" &&
+      isRecord(catalog) &&
+      typeof catalog.catalogDigest === "string"
+    ) {
+      const { runId, runnerInstanceId, normalizedSessionId } = this.#identity;
+      initialCatalogRejections.set(error, {
+        runId,
+        runnerInstanceId,
+        normalizedSessionId,
+        commandId: command.commandId,
+        catalogDigest: catalog.catalogDigest,
+        requiredReduction: commandBytes - maxCommandBytes,
+      });
+    }
+    throw error;
+  }
+
+  replaceUnclaimedBootstrapAttachTemplate(
+    runAttachTemplate: Record<string, unknown>,
+    preparedLaunchConfiguration?: { identity: DurableRecoveryIdentity; configurationId: string },
+  ): void {
     this.#store.assertWritable();
     if (!isRecord(runAttachTemplate.provider)) {
       throw new Error("Durable PRP run attachment template is invalid.");
+    }
+    if (preparedLaunchConfiguration !== undefined) {
+      const { identity, configurationId } = preparedLaunchConfiguration;
+      if (
+        !exactIdentity(identity) ||
+        typeof configurationId !== "string" ||
+        !configurationId.trim() ||
+        configurationId.length > 1024
+      ) {
+        throw new Error("runner_prepared_launch_configuration_invalid");
+      }
+      if (canonicalJson(identity) !== canonicalJson(this.#identity)) {
+        throw new Error("runner_prepared_launch_configuration_changed");
+      }
     }
     if (
       this.activeRunnerConnectionCount() !== 0 ||
@@ -4091,13 +4132,20 @@ export class DurablePrpControlPlane {
     ) {
       throw new Error("Durable PRP run attachment template conflicts.");
     }
-    const prepareCommand = this.#store.state.commands[0]!;
+    const prepareCommand = this.#store.state.commands[0];
+    if (prepareCommand?.type !== "run.prepare") {
+      throw new Error("Durable PRP run attachment template conflicts.");
+    }
     const existing = this.#store.state.runAttachTemplate;
+    const configurationUnchanged =
+      preparedLaunchConfiguration === undefined ||
+      this.preparedLaunchConfigurationId(preparedLaunchConfiguration.identity) === preparedLaunchConfiguration.configurationId;
     if (
       existing !== undefined &&
       existing !== null &&
       controllerJson(existing) === controllerJson(runAttachTemplate) &&
-      controllerJson(prepareCommand.payload) === controllerJson(runAttachTemplate)
+      controllerJson(prepareCommand.payload) === controllerJson(runAttachTemplate) &&
+      configurationUnchanged
     ) {
       return;
     }
@@ -4106,25 +4154,17 @@ export class DurablePrpControlPlane {
       ...prepareCommand,
       payload: structuredClone(nextTemplate),
     };
-    const commandBytes = Buffer.byteLength(JSON.stringify(nextCommand));
-    if (commandBytes > maxCommandBytes) {
-      const error = new CommandJournalLimitError("command_payload_too_large");
-      const catalog = nextCommand.payload.authorizedTools;
-      if (nextCommand.controllerSeq === 1 && isRecord(catalog) && typeof catalog.catalogDigest === "string") {
-        const { runId, runnerInstanceId, normalizedSessionId } = this.#identity;
-        initialCatalogRejections.set(error, {
-          runId,
-          runnerInstanceId,
-          normalizedSessionId,
-          commandId: nextCommand.commandId,
-          catalogDigest: catalog.catalogDigest,
-          requiredReduction: commandBytes - maxCommandBytes,
-        });
-      }
-      throw error;
-    }
+    this.#assertCommandWithinJournalLimit(nextCommand);
     this.#store.state.runAttachTemplate = nextTemplate;
     this.#store.state.commands[0] = nextCommand;
+    if (preparedLaunchConfiguration !== undefined) {
+      this.#store.state.preparedLaunchConfigurations = [
+        {
+          identity: structuredClone(preparedLaunchConfiguration.identity),
+          configurationId: preparedLaunchConfiguration.configurationId,
+        },
+      ];
+    }
     this.#store.save({ eventsUnchanged: true });
   }
 
@@ -4134,11 +4174,7 @@ export class DurablePrpControlPlane {
   }
 
   /** Called only after the environment has validated a prepared launch. */
-  persistPreparedLaunchConfiguration(
-    identity: DurableRecoveryIdentity,
-    configurationId: string,
-    options?: { replaceUnclaimedBootstrap?: boolean },
-  ): void {
+  persistPreparedLaunchConfiguration(identity: DurableRecoveryIdentity, configurationId: string): void {
     this.#store.assertWritable();
     if (!exactIdentity(identity) || typeof configurationId !== "string" || !configurationId.trim() || configurationId.length > 1024) {
       throw new Error("runner_prepared_launch_configuration_invalid");
@@ -4146,19 +4182,6 @@ export class DurablePrpControlPlane {
     const existing = this.preparedLaunchConfigurationId(identity);
     if (existing !== undefined) {
       if (existing === configurationId) return;
-      if (
-        options?.replaceUnclaimedBootstrap === true &&
-        this.activeRunnerConnectionCount() === 0 &&
-        isUnclaimedBootstrapState(this.#store.state, this.#identity) &&
-        canonicalJson(identity) === canonicalJson(this.#identity)
-      ) {
-        const current = this.#store.state.preparedLaunchConfigurations?.filter(binding =>
-          canonicalJson(binding.identity) === canonicalJson(this.#identity) &&
-          canonicalJson(binding.identity) !== canonicalJson(identity)) ?? [];
-        this.#store.state.preparedLaunchConfigurations = [...current, { identity: structuredClone(identity), configurationId }];
-        this.#store.save({ eventsUnchanged: true, commandsUnchanged: true });
-        return;
-      }
       throw new Error("runner_prepared_launch_configuration_changed");
     }
     const current = this.#store.state.preparedLaunchConfigurations?.filter(binding =>
@@ -4505,17 +4528,7 @@ export class DurablePrpControlPlane {
       status: "pending",
       result: null,
     };
-    const commandBytes = Buffer.byteLength(JSON.stringify(command));
-    if (commandBytes > maxCommandBytes) {
-      const error = new CommandJournalLimitError("command_payload_too_large");
-      const catalog = command.payload.authorizedTools;
-      if (controllerSeq === 1 && type === "run.prepare" && isRecord(catalog) && typeof catalog.catalogDigest === "string") {
-        const { runId, runnerInstanceId, normalizedSessionId } = this.#identity;
-        initialCatalogRejections.set(error, { runId, runnerInstanceId, normalizedSessionId,
-          commandId: command.commandId, catalogDigest: catalog.catalogDigest, requiredReduction: commandBytes - maxCommandBytes });
-      }
-      throw error;
-    }
+    this.#assertCommandWithinJournalLimit(command);
     const journalLength = this.#store.state.commands.length;
     const isTerminalToolResult =
       type === "semantic_tool.result"

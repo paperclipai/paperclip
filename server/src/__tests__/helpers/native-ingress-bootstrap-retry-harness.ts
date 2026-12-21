@@ -88,12 +88,13 @@ export function registerNativeIngressBootstrapRetrySuite(provider: "codex" | "op
         workspace: nativeSessionWorkspaceScope(execution), provider: { driverKind: execution.session.driverKind,
           identity: { kind: provider } }, normalizedSessionId: native.normalizedSessionId }));
       const digest = (file: string) => `sha256:${createHash("sha256").update(readFileSync(file)).digest("hex")}`;
-      const opencode = join(runtimeRoot, "fake-opencode-ingress");
+      const opencode = join(runtimeRoot, `fake-opencode-ingress-${scenario.suffix}`);
       const providerNode = provider === "opencode" && process.platform === "linux"
-        ? join(runtimeRoot, "node") : process.execPath;
+        ? join(runtimeRoot, `node-${scenario.suffix}`) : process.execPath;
       const providerCalls = join(sandbox, "provider-calls.log");
       if (provider === "opencode") {
         if (process.platform === "linux") {
+          await chmod(providerNode, 0o700).catch(() => undefined);
           await copyFile(process.execPath, providerNode);
           await chmod(providerNode, 0o500);
         }
