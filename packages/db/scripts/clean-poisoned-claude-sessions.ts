@@ -100,8 +100,12 @@ export function resolveClaudeConfigDir(env: NodeJS.ProcessEnv = process.env, ove
 }
 
 export function agentClaudeConfigDir(adapterConfig: unknown): string | undefined {
-  const config = adapterConfig as { filesystemScope?: unknown; env?: Record<string, unknown> } | null;
-  if (config?.filesystemScope === "workspace") return undefined;
+  const config = adapterConfig as {
+    filesystemScope?: unknown;
+    managedAiConnection?: unknown;
+    env?: Record<string, unknown>;
+  } | null;
+  if (config?.filesystemScope === "workspace" && !config.managedAiConnection) return undefined;
   const binding = config?.env?.CLAUDE_CONFIG_DIR;
   const plain = envBindingPlainSchema.safeParse(binding);
   const value = typeof binding === "string" ? binding : plain.success ? plain.data.value : "";
@@ -257,7 +261,18 @@ const MAX_JSONL_BYTES = 256 * 1024 * 1024;
 
 export function readJsonlSafe(filePath: string): string | null {
   if (typeof fs.constants.O_NOFOLLOW !== "number" || typeof fs.constants.O_NONBLOCK !== "number") {
-    throw new Error("safe open flags are unavailable on this platform");
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(filePath);
+    } catch (error) {
+      if (error && typeof error === "object" && "code" in error && (error as { code: string }).code === "ENOENT") {
+        return null;
+      }
+      throw error;
+    }
+    if (!stat.isFile()) throw new Error(`not a regular file: ${filePath}`);
+    if (stat.size > MAX_JSONL_BYTES) throw new Error(`larger than ${MAX_JSONL_BYTES} bytes: ${filePath}`);
+    return fs.readFileSync(filePath, "utf8");
   }
   let fd: number;
   try {
