@@ -384,8 +384,12 @@ const terminalRunSettlingUntilStatement = preparedStatement((db: Db) =>
     .prepare("recovery_terminal_run_settling_until"),
 );
 
-const hasActiveExecutionPathStatements = preparedStatements((db: Db, shape: "any" | "agent") => {
-  const withAgent = shape === "agent";
+type ActiveExecutionPathShape = `${"any" | "agent"}:${0 | 1}`;
+
+const hasActiveExecutionPathStatements = preparedStatements((db: Db, shape: ActiveExecutionPathShape) => {
+  const [agentShape, parkedFlag] = shape.split(":");
+  const withAgent = agentShape === "agent";
+  const countParkedRetry = parkedFlag === "1";
   const companyId = sql.placeholder("companyId");
   const issueId = sql.placeholder("issueId");
   const agentId = sql.placeholder("agentId");
@@ -427,13 +431,13 @@ const hasActiveExecutionPathStatements = preparedStatements((db: Db, shape: "any
             )
             and (
               f.recovery_state in ('awaiting_evidence', 'awaiting_runner_reattach', 'resuming_session', 'bootstrap_incomplete')
-              or f.phase = 'retryable_failure'
+              ${countParkedRetry ? sql`or f.phase = 'retryable_failure'` : sql``}
             )
         )
       )`,
     })
     .from(sql`(select 1) as _once`)
-    .prepare(`recovery_has_active_execution_path_${shape}`);
+    .prepare(`recovery_has_active_execution_path_${shape.replace(":", "_")}`);
 });
 
 type StaleLockCandidateShape = `${0 | 1}:${0 | 1}`;
@@ -1635,9 +1639,14 @@ export function recoveryService(
     companyId: string,
     issueId: string,
     agentId?: string | null,
+    options?: { countParkedRetryableFinalization?: boolean },
   ) {
+    const countParkedRetry = options?.countParkedRetryableFinalization !== false;
     if (supportsPreparedStatements(db)) {
-      const [row] = await hasActiveExecutionPathStatements(db, agentId ? "agent" : "any").execute(
+      const [row] = await hasActiveExecutionPathStatements(
+        db,
+        `${agentId ? "agent" : "any"}:${countParkedRetry ? 1 : 0}`,
+      ).execute(
         agentId ? { companyId, issueId, agentId } : { companyId, issueId },
       );
       return Boolean(row?.active);
@@ -1703,7 +1712,9 @@ export function recoveryService(
                 "resuming_session",
                 "bootstrap_incomplete",
               ]),
-              eq(nativeRunFinalizations.phase, "retryable_failure"),
+              countParkedRetry
+                ? eq(nativeRunFinalizations.phase, "retryable_failure")
+                : undefined,
             ),
           ),
         )
@@ -5594,11 +5605,15 @@ export function recoveryService(
           result.skipped += 1;
           continue;
         }
-        // A live execution path (in-flight run, deferred wake, or pending
+        // A live execution path (in-flight run, deferred wake, or claimed
         // native recovery) still owns the task's next action. Stranding the
         // task releases the issue lock that owner can never re-acquire, so
-        // let the live path settle first.
-        if (await hasActiveExecutionPath(issue.companyId, issue.id)) {
+        // let the live path settle first. An unclaimed parked retryable
+        // failure is not live: it cannot dispatch while the agent is
+        // non-invokable, and parking it must not keep the task in_progress.
+        if (await hasActiveExecutionPath(issue.companyId, issue.id, null, {
+          countParkedRetryableFinalization: false,
+        })) {
           result.skipped += 1;
           continue;
         }
