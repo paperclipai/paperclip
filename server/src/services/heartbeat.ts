@@ -302,9 +302,11 @@ import {
   createClaimedRunPrefetchCache,
   executePostCheckoutPreparationWave,
   loadInitialRunAttempt,
+  loadPostCheckoutWorkspaceReads,
   needsChatCompletionPreparation,
   readIssueConversationIdentity,
   readWakeupActionIsFailedRunRetry,
+  runTaskWorkspaceSelectionAtAdmission,
   selectReusablePostCheckoutPrefetch,
   settleWorkspaceAndContextWave,
   startReadOnlyPostCheckoutPrefetch,
@@ -2381,75 +2383,45 @@ export function heartbeatService(
         settleWorkspaceAndContextWave({
           loadWorkspaceSelection: () =>
             timePreparation("workspace_selection", async () => {
-              const canApplyWorkspaceSelection = Boolean(
-                issueId &&
-                canApplyTaskWorkspaceSelectionAtAdmission({
-                  admittedInput: parseObject(run.runnerProfileJson).nativeExecutionInput,
-                  restarting: Boolean(runOptions.nativeRestartRecovery),
-                  hasLeaseOwner: Boolean(runOptions.nativeLeaseOwner),
-                  nativeReview: Boolean(readNativeReviewAssignmentContext(context)),
-                }),
-              );
-              const [readiness, issueWorkspaceProbe] = await Promise.all([
-                readFreshWorkspaceReadiness(db, run),
-                canApplyWorkspaceSelection
-                  ? db
-                      .select({
-                        projectId: issues.projectId,
-                        executionWorkspaceId: issues.executionWorkspaceId,
-                        projectWorkspaceId: issues.projectWorkspaceId,
-                        workspaceSelection: issues.workspaceSelection,
-                        workspacePendingSelection: issues.workspacePendingSelection,
-                      })
-                      .from(issues)
-                      .where(and(eq(issues.id, issueId!), eq(issues.companyId, agent.companyId)))
-                      .limit(1)
-                      .then((rows) => rows[0] ?? null)
-                  : Promise.resolve(null),
-              ]);
-              if (canApplyWorkspaceSelection && issueId) {
-                const changed =
-                  issueWorkspaceProbe?.workspacePendingSelection != null
-                    ? await executionWorkspacesSvc.applyPendingTaskWorkspaceSelection({
-                        companyId: agent.companyId,
-                        issueId,
-                        runId: run.id,
-                        actor: { type: "agent", agentId: agent.id, companyId: agent.companyId, source: "agent_key" },
-                      })
-                    : false;
-                const needsAncestorReleaseCheck =
-                  run.processLossRetryCount === 0 &&
-                  !(readiness && readiness.mode !== "fresh_isolated_workspace") &&
-                  (changed || issueWorkspaceProbe?.executionWorkspaceId != null);
-                const released = needsAncestorReleaseCheck
-                  ? await executionWorkspacesSvc.releaseAncestorWorkspaceBindingAtAdmission({
-                      companyId: agent.companyId,
-                      issueId,
-                      runId: run.id,
-                    })
-                  : false;
-                const probeNeedsProjectReconcile =
-                  issueWorkspaceProbe != null &&
-                  issueWorkspaceProbe.executionWorkspaceId == null &&
-                  issueWorkspaceProbe.workspacePendingSelection == null &&
-                  ((issueWorkspaceProbe.projectId != null &&
-                    issueWorkspaceProbe.projectWorkspaceId == null &&
-                    issueWorkspaceProbe.workspaceSelection == null) ||
-                    (issueWorkspaceProbe.workspaceSelection?.source === "project" &&
-                      issueWorkspaceProbe.workspaceSelection.selection.kind === "configured_source"));
-                const reconciledProjectWorkspace =
-                  run.processLossRetryCount === 0 && (changed || released || probeNeedsProjectReconcile)
-                    ? await executionWorkspacesSvc.reconcileStaleProjectWorkspaceAtAdmission({
-                        companyId: agent.companyId,
-                        issueId,
-                        runId: run.id,
-                      })
-                    : false;
-                if (changed || released || reconciledProjectWorkspace) {
-                  delete context.resumeSessionParams;
-                  delete context.resumeSessionDisplayId;
-                  context.workspaceSelectionChanged = true;
-                }
+              const { readiness, selectionChanged } = await runTaskWorkspaceSelectionAtAdmission({
+                db,
+                companyId: agent.companyId,
+                issueId,
+                processLossRetryCount: run.processLossRetryCount,
+                canApplyWorkspaceSelection: Boolean(
+                  issueId &&
+                  canApplyTaskWorkspaceSelectionAtAdmission({
+                    admittedInput: parseObject(run.runnerProfileJson).nativeExecutionInput,
+                    restarting: Boolean(runOptions.nativeRestartRecovery),
+                    hasLeaseOwner: Boolean(runOptions.nativeLeaseOwner),
+                    nativeReview: Boolean(readNativeReviewAssignmentContext(context)),
+                  }),
+                ),
+                readReadiness: () => readFreshWorkspaceReadiness(db, run),
+                applyPendingSelection: () =>
+                  executionWorkspacesSvc.applyPendingTaskWorkspaceSelection({
+                    companyId: agent.companyId,
+                    issueId: issueId!,
+                    runId: run.id,
+                    actor: { type: "agent", agentId: agent.id, companyId: agent.companyId, source: "agent_key" },
+                  }),
+                releaseAncestorBinding: () =>
+                  executionWorkspacesSvc.releaseAncestorWorkspaceBindingAtAdmission({
+                    companyId: agent.companyId,
+                    issueId: issueId!,
+                    runId: run.id,
+                  }),
+                reconcileStaleProjectWorkspace: () =>
+                  executionWorkspacesSvc.reconcileStaleProjectWorkspaceAtAdmission({
+                    companyId: agent.companyId,
+                    issueId: issueId!,
+                    runId: run.id,
+                  }),
+              });
+              if (selectionChanged) {
+                delete context.resumeSessionParams;
+                delete context.resumeSessionDisplayId;
+                context.workspaceSelectionChanged = true;
               }
               return readiness;
             }),
@@ -2694,38 +2666,24 @@ export function heartbeatService(
         : null;
       const savedRouterInput = parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput);
       const routerHasPersistedInput = Object.keys(savedRouterInput).length > 0;
-      const loadPostCheckoutWorkspaceReads = (scope: {
+      const readPostCheckoutWorkspaceScope = (scope: {
         taskProjectId: string | null;
         executionWorkspaceId: string | null | undefined;
         projectWorkspaceId: string | null | undefined;
       }) =>
-        Promise.all([
-          issueId && !externalProvider
-            ? timePreparation("workspace_context", () =>
-                db
-                  .select({ intent: issues.workspaceSelection })
-                  .from(issues)
-                  .where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId))),
-              )
-            : Promise.resolve([]),
-          !externalProvider && scope.executionWorkspaceId
-            ? timePreparation("workspace_context", () =>
-                executionWorkspacesSvc.getStoredById(agent.companyId, scope.executionWorkspaceId!),
-              )
-            : Promise.resolve(null),
-          !externalProvider && !scope.executionWorkspaceId && scope.projectWorkspaceId
-            ? timePreparation("workspace_context", () =>
-                db
-                  .select({ projectId: projectWorkspaces.projectId })
-                  .from(projectWorkspaces)
-                  .where(and(eq(projectWorkspaces.id, scope.projectWorkspaceId!), eq(projectWorkspaces.companyId, agent.companyId))),
-              )
-            : Promise.resolve([]),
-          loadProjectContext(scope.taskProjectId),
-        ]);
+        loadPostCheckoutWorkspaceReads({
+          db,
+          companyId: agent.companyId,
+          issueId,
+          externalProvider,
+          scope,
+          timeWorkspaceContext: (work) => timePreparation("workspace_context", work),
+          getStoredExecutionWorkspace: (companyId, id) => executionWorkspacesSvc.getStoredById(companyId, id),
+          loadProjectContext,
+        });
       let checkoutOverlappedPrefetch: ReturnType<typeof startReadOnlyPostCheckoutPrefetch<
         Awaited<ReturnType<typeof getRoutineEnvForExecutionIssue>>,
-        Awaited<ReturnType<typeof loadPostCheckoutWorkspaceReads>>,
+        Awaited<ReturnType<typeof readPostCheckoutWorkspaceScope>>,
         Awaited<ReturnType<typeof resolveSshAuthenticationBeforeRouting>>
       >> | null = null;
       if (
@@ -2758,7 +2716,7 @@ export function heartbeatService(
             timePreparation("routine_environment", () =>
               getRoutineEnvForExecutionIssue(agent.companyId, sourceIssueForPrefetch),
             ),
-          loadWorkspaceReads: () => loadPostCheckoutWorkspaceReads(prefetchScope),
+          loadWorkspaceReads: () => readPostCheckoutWorkspaceScope(prefetchScope),
           loadEarlySshAuth:
             !routerHasPersistedInput && !prefetchScope.taskEnvironmentId
               ? () =>
@@ -2956,7 +2914,7 @@ export function heartbeatService(
             taskProjectContext,
           ] = reusableCheckoutPrefetch
             ? await reusableCheckoutPrefetch.workspaceReadsPromise
-            : await loadPostCheckoutWorkspaceReads({
+            : await readPostCheckoutWorkspaceScope({
                 taskProjectId,
                 executionWorkspaceId,
                 projectWorkspaceId,

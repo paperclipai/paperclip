@@ -1,5 +1,20 @@
 import { randomUUID } from "node:crypto";
-import { describe, expect, it, vi } from "vitest";
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  applyPendingMigrations,
+  companies,
+  createDb,
+  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  issues,
+} from "@paperclipai/db";
+import {
+  executePostCheckoutPreparationWave,
+  loadPostCheckoutWorkspaceReads,
+  runTaskWorkspaceSelectionAtAdmission,
+  selectReusablePostCheckoutPrefetch,
+  startReadOnlyPostCheckoutPrefetch,
+} from "./claimed-run-prefetch.js";
 import { prepareAndSelectHeartbeatRuntime, type HeartbeatRuntimeSelectionInput } from "./runtime-selection.js";
 import {
   clearPrefetchedLiveAppsForRun,
@@ -9,6 +24,9 @@ import {
 } from "../native-runtime/native-session-executor.js";
 import { LIVE_APP_CONTRACT } from "../native-runtime/app-tool-contract.js";
 import type { PluginTaskDescription } from "../environment-task-runtime.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
+import { meterDatabaseStatements } from "../../__tests__/helpers/database-statement-meter.js";
 
 function buildBaseRuntimeSelectionInput(
   overrides?: Partial<HeartbeatRuntimeSelectionInput>,
@@ -192,5 +210,140 @@ describe("pre-runner floor overlap contracts", () => {
     });
     clearPrefetchedLiveAppsForRun(runId);
     expect(closeOnError).toHaveBeenCalledTimes(1);
+  });
+});
+
+const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_INGRESS_QUEUE_DB_TEST_DATABASE_URL");
+const pgSupport = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
+
+describe.skipIf(!pgSupport.supported)("pre-runner floor database statement & wait metering", () => {
+  let db: ReturnType<typeof createDb>;
+  let meter: ReturnType<typeof meterDatabaseStatements>;
+  let cleanupDb: (() => Promise<void>) | undefined;
+  const createdCompanyIds: string[] = [];
+
+  beforeAll(async () => {
+    const connectionString = externalDatabaseUrl
+      ? (await applyPendingMigrations(externalDatabaseUrl), externalDatabaseUrl)
+      : await (async () => {
+          const started = await startEmbeddedPostgresTestDatabase("paperclip-preruner-floor-");
+          cleanupDb = started.cleanup;
+          return started.connectionString;
+        })();
+    db = createDb(connectionString);
+    meter = meterDatabaseStatements(db, connectionString);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  afterAll(async () => {
+    for (const companyId of createdCompanyIds) {
+      await db.delete(companies).where(eq(companies.id, companyId)).catch(() => {});
+    }
+    meter?.uninstall();
+    await db?.$client.end();
+    await cleanupDb?.();
+  });
+
+  it("collapses no-op workspace_selection admission into 1 database wait and 0 transactions", async () => {
+    const companyId = randomUUID();
+    const issueId = randomUUID();
+    createdCompanyIds.push(companyId);
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Preruner Floor Co",
+      issuePrefix: `PF${companyId.slice(0, 4).toUpperCase()}`,
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Brand new task",
+      status: "todo",
+      priority: "medium",
+    });
+
+    const applyPendingSelection = vi.fn(async () => false);
+    const releaseAncestorBinding = vi.fn(async () => false);
+    const reconcileStaleProjectWorkspace = vi.fn(async () => false);
+
+    const before = meter.read();
+    const result = await runTaskWorkspaceSelectionAtAdmission({
+      db,
+      companyId,
+      issueId,
+      processLossRetryCount: 0,
+      canApplyWorkspaceSelection: true,
+      readReadiness: async () => null,
+      applyPendingSelection,
+      releaseAncestorBinding,
+      reconcileStaleProjectWorkspace,
+    });
+    const after = meter.read();
+
+    expect(result).toEqual({ readiness: null, selectionChanged: false });
+    expect(applyPendingSelection).not.toHaveBeenCalled();
+    expect(releaseAncestorBinding).not.toHaveBeenCalled();
+    expect(reconcileStaleProjectWorkspace).not.toHaveBeenCalled();
+    expect(after.transactions - before.transactions).toBe(0);
+    expect(after.statements - before.statements).toBe(1);
+    expect(after.waits - before.waits).toBe(1);
+  });
+
+  it("overlaps read-only post-checkout workspace reads with issue checkout in 1 database wait", async () => {
+    const companyId = randomUUID();
+    const issueId = randomUUID();
+    createdCompanyIds.push(companyId);
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Preruner Overlap Co",
+      issuePrefix: `PO${companyId.slice(0, 4).toUpperCase()}`,
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Checkout overlap task",
+      status: "todo",
+      priority: "medium",
+    });
+
+    const scope = {
+      taskProjectId: null,
+      executionWorkspaceId: null,
+      projectWorkspaceId: null,
+      taskEnvironmentId: null,
+    };
+
+    const before = meter.read();
+    const prefetch = startReadOnlyPostCheckoutPrefetch({
+      scope,
+      loadRoutineEnv: async () => ({ routineId: null, env: null }),
+      loadWorkspaceReads: () =>
+        loadPostCheckoutWorkspaceReads({
+          db,
+          companyId,
+          issueId,
+          externalProvider: null,
+          scope,
+          timeWorkspaceContext: (work) => work(),
+          getStoredExecutionWorkspace: async () => null,
+          loadProjectContext: async () => null,
+        }),
+    });
+    // Checkout runs concurrently with the read-only workspace probe above.
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
+    const reusable = await selectReusablePostCheckoutPrefetch(prefetch, scope);
+    expect(reusable).toBe(prefetch);
+
+    const wave = await executePostCheckoutPreparationWave({
+      loadRoutineEnv: () => reusable!.routineEnvPromise,
+      loadPlanWake: async () => null,
+      applyPlanWakeBeforeIdentity: () => {},
+      waitForPlanWakeBeforeIdentity: false,
+      loadIdentity: async () => ({ id: "ctx-1", responsibleUserId: null }),
+      loadWorkspaceAndTrust: async () => await reusable!.workspaceReadsPromise,
+    });
+    const after = meter.read();
+
+    expect(wave.workspaceAndTrust[0]).toHaveLength(1);
+    expect(after.statements - before.statements).toBe(2);
+    expect(after.waits - before.waits).toBe(1);
   });
 });
