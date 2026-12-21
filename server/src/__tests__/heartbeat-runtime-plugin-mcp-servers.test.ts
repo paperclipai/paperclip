@@ -252,6 +252,35 @@ describeEmbeddedPostgres("heartbeat runtime plugin MCP servers", () => {
     expect(f.calls()).toBe(1);
   });
 
+  it.each(["active", "stopped", "revoked"] as const)("rechecks the originating run on live plugin approval: %s", async state => {
+    const f = await pluginRun();
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id, name: "Review plugin", policyType: "require_approval", selectors: { toolNames: [f.name] },
+    });
+    const binding = { companyId: f.company.id, agentId: f.agent.id, runId: f.run.id, issueId: f.issue.id };
+    const session = await f.gateway.createSession(binding);
+    const [entry] = (await f.gateway.searchRunTools({ ...binding, sessionToken: session.token, query: f.name })).tools;
+    expect(entry?.description).toContain("Requires human approval");
+    await expect(f.gateway.executeTool({
+      sessionToken: session.token, runTarget: { ...binding, ref: entry!.ref }, parameters: {},
+    })).rejects.toMatchObject({ reasonCode: "approval_required" });
+    expect(f.calls()).toBe(0);
+    const [action] = await approvePluginActions();
+    if (state === "stopped") await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.run.id));
+    if (state === "revoked") await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.companyId, f.company.id));
+    await f.gateway.approveActionRequest({
+      companyId: f.company.id, actionRequestId: action!.id, actor: { userId: "board-user" }, recoveringApprovedReview: true,
+    });
+    const [invocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, action!.invocationId));
+    if (state !== "active") {
+      expect(invocation).toMatchObject({ status: "failed", errorCode: state === "stopped" ? "run_inactive" : "run_tool_unavailable" });
+      expect(f.calls()).toBe(0);
+    } else {
+      expect(invocation).toMatchObject({ status: "succeeded", errorCode: null });
+      expect(f.calls()).toBe(1);
+    }
+  });
+
   it("reuses the plugin invocation's consumed rate slot after approval", async () => {
     const f = await pluginRun();
     await db.insert(toolPolicies).values([

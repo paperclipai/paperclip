@@ -1,5 +1,6 @@
 import type { ConnectionManagementContext } from "./connection-management.js";
 import { createHash } from "node:crypto";
+import { githubGuestBotConnectionForSession } from "./chat-github-tools.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import type { ToolApprovalClaim } from "./tool-approval-execution.js";
 import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
@@ -1587,7 +1588,7 @@ export type DecidedToolAccessContext = {
   readonly loaded: unknown;
 };
 
-export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "update" | "delete" | "transaction">, options: { toolActionSigningSecret?: string } = {}) {
+export function toolAccessPolicyService(db: Pick<Db, "select" | "execute" | "insert" | "update" | "delete" | "transaction">, options: { toolActionSigningSecret?: string } = {}) {
   ensureToolAccessReadCacheHooks(db);
   async function decidedOrLoadedContext(input: ToolAccessDecisionInput, decided?: DecidedToolAccessContext) {
     if (decided?.input === input) return decided.loaded as Awaited<ReturnType<typeof loadContext>>;
@@ -1905,7 +1906,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
 
     if (issueId) {
       const contextIssueId = issueId;
-      const issueKey = input.request.providerType === "paperclip_plugin" ? `plugin-issue:${contextIssueId}` : `issue:${contextIssueId}`;
+      const needsWorkMode = input.request.providerType === "paperclip_plugin";
+      const issueKey = needsWorkMode ? `plugin-issue:${contextIssueId}` : `issue:${contextIssueId}`;
       let issueRows: Array<{ companyId: string; projectId: string | null; workMode?: string | null }>;
       if (cacheState && cacheState.lastIssueKey === issueKey && cacheState.lastIssueRows !== undefined) {
         issueRows = cacheState.lastIssueRows;
@@ -1914,7 +1916,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         issueRows = cachedIssue !== undefined
           ? cachedIssue
           : await cachedRead(cache, cacheState, issueKey, async () =>
-              db.select({ companyId: issues.companyId, projectId: issues.projectId, workMode: issues.workMode }).from(issues).where(eq(issues.id, contextIssueId)));
+              db.select({
+                companyId: issues.companyId,
+                projectId: issues.projectId,
+                ...(needsWorkMode ? { workMode: issues.workMode } : {}),
+              }).from(issues).where(eq(issues.id, contextIssueId)));
         if (cacheState) {
           cacheState.lastIssueKey = issueKey;
           cacheState.lastIssueRows = issueRows;
@@ -2808,8 +2814,20 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     if (!cache) options.captureContext?.({ input, loaded });
     if (!loaded.ok) return loaded.decision;
     const { ctx, redaction } = loaded;
-    if (ctx.providerType === "paperclip_plugin" && (ctx.issueWorkMode ?? "standard") !== "standard") {
-      return decision("deny", "deny_policy_block", "Plugin tools require standard work mode.", [], [], { redactionPlan: redaction.redactionPlan });
+    if (ctx.providerType === "paperclip_plugin") {
+      if ((ctx.issueWorkMode ?? "standard") !== "standard") {
+        return decision("deny", "deny_policy_block", "Plugin tools require standard work mode.", [], [], { redactionPlan: redaction.redactionPlan });
+      }
+      if (ctx.heartbeatRunId && ctx.issueId && ctx.agentId) {
+        const guestConnection = await cachedRead(cache, cacheState,
+          `plugin-guest:${ctx.companyId}:${ctx.agentId}:${ctx.heartbeatRunId}:${ctx.issueId}`,
+          () => githubGuestBotConnectionForSession(db, {
+            companyId: ctx.companyId, agentId: ctx.agentId, runId: ctx.heartbeatRunId, issueId: ctx.issueId,
+          }));
+        if (guestConnection) {
+          return decision("deny", "deny_policy_block", "Sponsored GitHub runs cannot use plugin tools.", [], [], { redactionPlan: redaction.redactionPlan });
+        }
+      }
     }
     const admittedRates = options.admittedInvocationId
       ? await admittedRateLimitAdmissions(ctx, options.admittedInvocationId, input.consumeRateLimit === true ? undefined : options.admittedPreviewHash) : [];

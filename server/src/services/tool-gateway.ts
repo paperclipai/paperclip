@@ -4160,7 +4160,8 @@ export function createToolGatewayService(
       );
     }
     const guestBotConnection = await githubGuestBotConnectionForSession(db, session);
-    if (guestBotConnection && tool.connectionId && (tool.connectionId !== guestBotConnection || tool.providerType !== "paperclip_github_chat"))
+    if (guestBotConnection && (tool.providerType === "paperclip_plugin" ||
+      (tool.connectionId && (tool.connectionId !== guestBotConnection || tool.providerType !== "paperclip_github_chat"))))
       throw new ToolGatewayHttpError(403, "Sponsored GitHub runs can only use their bot's governed connection; sponsorship does not grant personal credentials", "guest_connection_denied");
     if (session.identityContextId && session.agentId && tool.connectionId) {
       const [connection] = await db
@@ -12472,10 +12473,17 @@ export function createToolGatewayService(
     const digest = invocation.policyExplanation?.runOperationDigest;
     if (digest === undefined) return findToolForSession(session, invocation.toolName);
     const { companyId, agentId, runId, issueId, catalogEntryId } = invocation;
-    if (!agentId || !runId || !catalogEntryId) {
+    if (!agentId || !runId) {
       throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
     }
-    const [candidate] = await resolveRunCandidates(session, { companyId, agentId, runId, issueId }, [catalogEntryId], "invocation");
+    const binding = { companyId, agentId, runId, issueId };
+    let candidate: ToolGatewayDescriptor | undefined;
+    if (invocation.providerType === "paperclip_plugin") {
+      const verified = await verifyRunToolBinding(session, binding);
+      [candidate] = await runPluginTools(session, verified, undefined, invocation.toolName);
+    } else if (catalogEntryId) {
+      [candidate] = await resolveRunCandidates(session, binding, [catalogEntryId], "invocation");
+    }
     if (!candidate) throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
     const tool = await findToolForSession(session, invocation.toolName, candidate);
     if (candidate.requiredInstructions && hashToolValue(candidate.requiredInstructions) !== invocation.policyExplanation?.runGuidanceDigest) {
@@ -12726,6 +12734,18 @@ export function createToolGatewayService(
     }
     const { session, tool, parameters, argumentsSummary } = prepared;
 
+    async function dispatchApprovedPlugin(timeout: number) {
+      if (!session.runId || !session.agentId || !pluginToolDispatcher ||
+          invocation.providerType !== "paperclip_plugin" || invocation.policyExplanation?.runOperationDigest !== operationDigest(tool)) {
+        throw new ToolGatewayHttpError(409, "Plugin actions require their originating run", "approved_execution_unsupported");
+      }
+      const { companyId, agentId, runId, issueId, projectId } = session;
+      await resolveRunContext({ companyId, agentId, runId, issueId, projectId });
+      return runWithTimeout(pluginToolDispatcher.executeTool(tool.name, parameters, {
+        companyId, agentId, runId, projectId: projectId ?? "",
+      }), timeout);
+    }
+
     const startedAt = Date.now();
     // Keep dispatch and outcome persistence outside the preparation retry
     // boundary. Only the still-current claim may record the provider start.
@@ -12768,13 +12788,7 @@ export function createToolGatewayService(
               executeBuiltinTool(session, tool, parameters, invocation.id),
               executionTimeoutMs,
             )
-          : (() => {
-              throw new ToolGatewayHttpError(
-                409,
-                "Plugin actions cannot execute outside their originating run",
-                "approved_execution_unsupported",
-              );
-            })();
+          : await dispatchApprovedPlugin(executionTimeoutMs);
       const resultValidation = await validateToolContent({
         value: result,
         direction: "result",

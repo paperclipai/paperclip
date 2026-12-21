@@ -201,7 +201,7 @@ function decodeRecursiveOriginRow(row: RecursiveOriginRow): ChatRunSourceMessage
 }
 
 export async function chatRunSourceMessageId(
-  db: Db,
+  db: Pick<Db, "execute">,
   run: Run,
   options: Options & { context?: Context | null } = {},
 ): Promise<string | null> {
@@ -275,7 +275,7 @@ export async function chatRunSourceMessageId(
   return result.messageId;
 }
 
-export async function chatRunSourceMessageIds(db: Db, runs: Run[], options: Options = {}): Promise<ChatRunSourceMessage[]> {
+export async function chatRunSourceMessageIds(db: Pick<Db, "execute">, runs: Run[], options: Options = {}): Promise<ChatRunSourceMessage[]> {
   if (runs.length === 0) return [];
   const allowLegacy = Boolean(options.allowLegacyWakeComment);
   const provider = options.provider ?? null;
