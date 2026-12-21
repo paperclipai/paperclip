@@ -601,6 +601,7 @@ export interface AssignedMcpTools {
   readonly catalogDigest?: string;
   readonly reservedDefinitions?: readonly ToolDefinition[];
   deferDirectTools?(): void;
+  discoverDirectTools?(): Promise<void>;
   prepareDirectTools?(reserved: readonly ToolDefinition[]): Promise<void>;
   isReadOnlyCall?(call: { tool: string; arguments: unknown }): Promise<boolean>;
   readonly cacheMeta?: {
