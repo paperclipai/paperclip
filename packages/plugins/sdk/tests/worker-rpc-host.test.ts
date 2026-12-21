@@ -1634,3 +1634,213 @@ describe("worker invocation stamp lifetime", () => {
     }
   });
 });
+
+describe("worker webhook broker RPC handlers", () => {
+  it("advertises and dispatches setWebhookBinding, leaseBrokerEvents, acknowledgeBrokerEvents, and runChannelBrokerOperation", async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const lines = createInterface({ input: stdout });
+    const receivedBindings: unknown[] = [];
+    const plugin = definePlugin({
+      async setup() {},
+      async onSetWebhookBinding(params) {
+        receivedBindings.push(params);
+      },
+      async onLeaseBrokerEvents(params) {
+        return {
+          leaseId: `lease:${params.companyId}`,
+          eventWakeVersion: params.eventWakeVersion === 0 ? null : 1,
+          events: [
+            {
+              id: "evt_1",
+              provider: "github",
+              event: "pull_request",
+              action: "closed",
+              installationId: "42",
+              repositoryId: "99",
+              payload: { number: 7 },
+              createdAt: "2026-01-01T00:00:00.000Z",
+              bindingIds: ["bind_1"],
+            },
+          ],
+        };
+      },
+      async onAcknowledgeBrokerEvents(params) {
+        return {
+          acknowledged: params.deliveryIds.length,
+          ...(params.includeFormReceipts
+            ? { formReceipts: params.deliveryIds.map((deliveryId) => ({ deliveryId, receiptJws: "a.b.c" })) }
+            : {}),
+        };
+      },
+      async onRunChannelBrokerOperation(params) {
+        return { channel: params.channel, echoedKind: params.operation.kind };
+      },
+    });
+    const worker = startWorkerRpcHost({ plugin, stdin, stdout });
+    let nextId = 1;
+    function call(method: string, params: unknown) {
+      const id = `wb-${nextId++}`;
+      const response = new Promise<JsonRpcResponse>((resolve) => {
+        const handler = (line: string) => {
+          const message = parseMessage(line);
+          if (isJsonRpcResponse(message) && message.id === id) {
+            lines.off("line", handler);
+            resolve(message);
+          }
+        };
+        lines.on("line", handler);
+      });
+      stdin.write(serializeMessage(createRequest(method, params, id)));
+      return response;
+    }
+
+    try {
+      const init = await call("initialize", {
+        manifest: {
+          id: "test.webhook-broker",
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: "Webhook Broker",
+          description: "Test broker",
+          author: "Tests",
+          categories: ["connector"],
+          capabilities: ["webhooks.broker.provide"],
+          entrypoints: { worker: "worker.js" },
+        },
+        config: {},
+        instanceInfo: { instanceId: "inst-1", hostVersion: "1.0.0" },
+        apiVersion: 1,
+        databaseNamespace: null,
+      });
+      expect(init).toMatchObject({
+        result: {
+          ok: true,
+          supportedMethods: expect.arrayContaining([
+            "setWebhookBinding",
+            "leaseBrokerEvents",
+            "acknowledgeBrokerEvents",
+            "runChannelBrokerOperation",
+          ]),
+        },
+      });
+
+      const bindResp = await call("setWebhookBinding", {
+        subject: "user-1",
+        companyId: "company-1",
+        id: "bind_1",
+        installationId: "42",
+        connectionId: "conn-1",
+        grantId: "grant-1",
+        active: true,
+        accessToken: "tok_test",
+      });
+      expect(bindResp).toMatchObject({ result: null });
+      expect(receivedBindings).toEqual([
+        expect.objectContaining({ id: "bind_1", installationId: "42", active: true }),
+      ]);
+
+      const leaseResp = await call("leaseBrokerEvents", {
+        subject: "user-1",
+        companyId: "company-1",
+        eventWakeVersion: 1,
+      });
+      expect(leaseResp).toMatchObject({
+        result: {
+          leaseId: "lease:company-1",
+          eventWakeVersion: 1,
+          events: [expect.objectContaining({ id: "evt_1", provider: "github" })],
+        },
+      });
+
+      const ackResp = await call("acknowledgeBrokerEvents", {
+        subject: "user-1",
+        companyId: "company-1",
+        leaseId: "lease:company-1",
+        deliveryIds: ["evt_1"],
+        includeFormReceipts: true,
+      });
+      expect(ackResp).toMatchObject({
+        result: {
+          acknowledged: 1,
+          formReceipts: [{ deliveryId: "evt_1", receiptJws: "a.b.c" }],
+        },
+      });
+
+      const channelResp = await call("runChannelBrokerOperation", {
+        channel: "slack-events",
+        subject: "user-1",
+        companyId: "company-1",
+        operation: { kind: "availability" },
+      });
+      expect(channelResp).toMatchObject({
+        result: { channel: "slack-events", echoedKind: "availability" },
+      });
+    } finally {
+      worker.stop();
+      lines.close();
+      stdin.destroy();
+      stdout.destroy();
+    }
+  });
+
+  it("returns METHOD_NOT_IMPLEMENTED when webhook broker handlers are omitted", async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const lines = createInterface({ input: stdout });
+    const plugin = definePlugin({ async setup() {} });
+    const worker = startWorkerRpcHost({ plugin, stdin, stdout });
+    let nextId = 1;
+    function call(method: string, params: unknown) {
+      const id = `wb-missing-${nextId++}`;
+      const response = new Promise<JsonRpcResponse>((resolve) => {
+        const handler = (line: string) => {
+          const message = parseMessage(line);
+          if (isJsonRpcResponse(message) && message.id === id) {
+            lines.off("line", handler);
+            resolve(message);
+          }
+        };
+        lines.on("line", handler);
+      });
+      stdin.write(serializeMessage(createRequest(method, params, id)));
+      return response;
+    }
+
+    try {
+      await call("initialize", {
+        manifest: {
+          id: "test.empty-broker",
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: "Empty",
+          description: "Empty",
+          author: "Tests",
+          categories: ["connector"],
+          capabilities: ["webhooks.broker.provide"],
+          entrypoints: { worker: "worker.js" },
+        },
+        config: {},
+        instanceInfo: { instanceId: "inst-1", hostVersion: "1.0.0" },
+        apiVersion: 1,
+        databaseNamespace: null,
+      });
+      for (const method of [
+        "setWebhookBinding",
+        "leaseBrokerEvents",
+        "acknowledgeBrokerEvents",
+        "runChannelBrokerOperation",
+      ] as const) {
+        const resp = await call(method, {});
+        expect(resp).toMatchObject({
+          error: { code: PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED },
+        });
+      }
+    } finally {
+      worker.stop();
+      lines.close();
+      stdin.destroy();
+      stdout.destroy();
+    }
+  });
+});

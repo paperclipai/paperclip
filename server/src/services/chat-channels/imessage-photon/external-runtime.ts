@@ -1,4 +1,10 @@
 import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv } from "../../paperclip-cloud-connector.js";
+import {
+  hasRegisteredWebhookBrokerManager,
+  resolveCompanyWebhookBrokerConnector,
+  resolveInstanceWebhookBrokerConnector,
+  type WebhookBrokerIdentity,
+} from "../../webhook-broker-plugin.js";
 import { joinConnectionEventWakeEnrollment } from "../../connection-event-wake.js";
 import { isDeepStrictEqual } from "node:util";
 import type { ConnectionManagementContext } from "../../connection-management.js";
@@ -22,12 +28,13 @@ import { randomUUID, createHash } from "node:crypto";
 
 /** Resolve normal online enrollment only when this owner has admitted work.
  * Keep the same connector while its full normal configuration is unchanged. */
-export function createPhotonConnectorAccess() {
+export function createPhotonConnectorAccess(db?: Db) {
   let configured: {
     config: NonNullable<ReturnType<typeof paperclipCloudConnectorConfigFromEnv>>;
     connector: ReturnType<typeof createPaperclipCloudConnector>;
   } | undefined;
-  return () => {
+  let cachedPluginIdentity: WebhookBrokerIdentity | null = null;
+  function legacyConnector() {
     let config: ReturnType<typeof paperclipCloudConnectorConfigFromEnv>;
     try { config = paperclipCloudConnectorConfigFromEnv(); }
     catch (error) { configured = undefined; throw error; }
@@ -35,6 +42,40 @@ export function createPhotonConnectorAccess() {
     if (!configured || !isDeepStrictEqual(configured.config, config))
       configured = { config, connector: createPaperclipCloudConnector({ config }) };
     return configured.connector;
+  }
+  return (): PhotonExternalBroker | undefined => {
+    const legacy = legacyConnector();
+    if (!db || !hasRegisteredWebhookBrokerManager(db)) return legacy;
+    if (!legacy && !cachedPluginIdentity) return undefined;
+    return {
+      instanceIdentity() {
+        return cachedPluginIdentity ?? legacy!.instanceIdentity();
+      },
+      async photonReceiverAvailable(): Promise<boolean> {
+        const pluginBroker = await resolveInstanceWebhookBrokerConnector(db, {
+          channel: "photon-receiver",
+          method: "runChannelBrokerOperation",
+        });
+        if (pluginBroker) {
+          try { cachedPluginIdentity = pluginBroker.instanceIdentity(); } catch { /* identity optional here */ }
+          return pluginBroker.photonReceiverAvailable();
+        }
+        if (!legacy) return false;
+        return legacy.photonReceiverAvailable();
+      },
+      async photonReceiverOperation(input: { subject: string; companyId: string; operation: Record<string, unknown> }): Promise<unknown> {
+        const pluginBroker = await resolveCompanyWebhookBrokerConnector(db, input.companyId, {
+          channel: "photon-receiver",
+          method: "runChannelBrokerOperation",
+        });
+        if (pluginBroker) {
+          try { cachedPluginIdentity = pluginBroker.instanceIdentity(); } catch { /* identity optional here */ }
+          return pluginBroker.photonReceiverOperation(input);
+        }
+        if (!legacy) throw new Error("Photon Cloud receiver connector is unavailable");
+        return legacy.photonReceiverOperation(input);
+      },
+    };
   };
 }
 

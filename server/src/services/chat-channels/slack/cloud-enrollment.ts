@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, or, sql } from "drizzle-orm";
 import { chatEndpoints, chatSlackRegistrations, toolConnections, type Db } from "@paperclipai/db";
 import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv, PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import { resolveCompanyWebhookBrokerConnector } from "../../webhook-broker-plugin.js";
 import type { CredentialMutationLeaseGuard } from "../../chat-credential-mutation-lease.js";
 import type { createChatCredentials } from "../credentials.js";
 import type { InternalSetupState } from "../runtime-types.js";
@@ -158,8 +159,22 @@ export function createSlackCloudEnrollment(db: Db, options: {
       .where(eq(chatEndpoints.id, endpointId)).limit(1);
     if (!current || current.endpoint.provider !== "slack") return;
     const endpoint = current.endpoint, setup = endpoint.setup as InternalSetupState, intent = setup.slackCloudIntent;
+    if (!intent) return;
+    const pluginBroker = options.connector
+      ? null
+      : await resolveCompanyWebhookBrokerConnector(db, intent.companyId, {
+          channel: "slack-events",
+          method: "runChannelBrokerOperation",
+        });
     const config = paperclipCloudConnectorConfigFromEnv();
-    if (!config || !intent) return;
+    const connectorIdentity = (() => {
+      try {
+        return pluginBroker?.instanceIdentity();
+      } catch {
+        return null;
+      }
+    })() ?? (config ? { instanceId: config.instanceId, environment: config.environment } : null);
+    if (!connectorIdentity) return;
     const identity = { companyId: intent.companyId, endpointId: intent.endpointId, publicId: intent.publicId,
       connectionId: intent.connectionId, runtimeGeneration: intent.runtimeGeneration };
     const active = slackCloudEnrollmentIsActive(endpoint, current.connection);
@@ -179,7 +194,8 @@ export function createSlackCloudEnrollment(db: Db, options: {
       logger.warn({ endpointId, reason: "intent_authority_changed" }, "Slack enrollment responsibility retained");
       return;
     }
-    const connector = options.connector ?? createPaperclipCloudConnector({ config });
+    const connector = options.connector ?? pluginBroker ?? (config ? createPaperclipCloudConnector({ config }) : null);
+    if (!connector) return;
     const commit = async (change: { receipt?: Record<string, unknown>; failure?: string; attention?: boolean; retryAt?: number }) => db.transaction(async tx => {
       await lease.assertOwned(tx);
       const next = change.failure ? { ...intent, attempts: Math.min(intent.attempts + 1, 1_000_000), failureCode: change.failure,
@@ -199,13 +215,13 @@ export function createSlackCloudEnrollment(db: Db, options: {
           sql`${chatEndpoints.setup}->'slackCloudIntent'->>'id'=${intent.id}`,
           sql`coalesce((${chatEndpoints.setup}->>'runtimeGeneration')::integer,0)=${intent.runtimeGeneration}`)).returning({ id: chatEndpoints.id });
       if (updated.length !== 1) throw new Error("Slack configuration changed before event enrollment committed");
-      if (change.receipt) await options.onCommitted?.(tx, { endpointId, active: intent.active, subject: intent.subject, instanceId: intent.instanceId, environment: config.environment });
+      if (change.receipt) await options.onCommitted?.(tx, { endpointId, active: intent.active, subject: intent.subject, instanceId: intent.instanceId, environment: connectorIdentity.environment });
       if (wakePublications) await clearWaitingSlackFormPublicationDeadlines(tx, { companyId: endpoint.companyId, id: endpointId });
       await lease.assertOwned(tx);
     });
     try {
       await lease.assertOwned();
-      if (config.instanceId !== intent.instanceId) { await commit({ failure: "instance_authority_changed", attention: true }); return; }
+      if (connectorIdentity.instanceId !== intent.instanceId) { await commit({ failure: "instance_authority_changed", attention: true }); return; }
       if (!await connector.slackEventsAvailable()) { await commit({ failure: "unsupported_capability" }); return; }
       const signingSecret = intent.active ? await resolveSlackCloudSigningSecret(options.resolveCredentials, endpoint, db, ["signingSecret"]) : undefined;
       const receipt = await connector.slackEventEnrollment({ subject: intent.subject, companyId: intent.companyId,

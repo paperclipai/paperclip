@@ -135,6 +135,10 @@ import type {
   PluginDuplexChannelWriteParams,
   PluginDuplexChannelStopParams,
   PluginDuplexChannelCloseParams,
+  PluginWebhookBrokerSetBindingParams,
+  PluginWebhookBrokerLeaseEventsParams,
+  PluginWebhookBrokerAckEventsParams,
+  PluginChannelBrokerOperationParams,
   PluginInvocationContext,
   WorkerToHostMethodName,
   WorkerToHostMethods,
@@ -1920,6 +1924,22 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       case "duplexChannelClose":
         return handleDuplexChannelClose(params as PluginDuplexChannelCloseParams);
 
+      case "setWebhookBinding":
+        if (!plugin.definition.onSetWebhookBinding) throw methodNotImplemented("setWebhookBinding");
+        return plugin.definition.onSetWebhookBinding(params as PluginWebhookBrokerSetBindingParams);
+
+      case "leaseBrokerEvents":
+        if (!plugin.definition.onLeaseBrokerEvents) throw methodNotImplemented("leaseBrokerEvents");
+        return plugin.definition.onLeaseBrokerEvents(params as PluginWebhookBrokerLeaseEventsParams);
+
+      case "acknowledgeBrokerEvents":
+        if (!plugin.definition.onAcknowledgeBrokerEvents) throw methodNotImplemented("acknowledgeBrokerEvents");
+        return plugin.definition.onAcknowledgeBrokerEvents(params as PluginWebhookBrokerAckEventsParams);
+
+      case "runChannelBrokerOperation":
+        if (!plugin.definition.onRunChannelBrokerOperation) throw methodNotImplemented("runChannelBrokerOperation");
+        return plugin.definition.onRunChannelBrokerOperation(params as PluginChannelBrokerOperationParams);
+
       default:
         throw Object.assign(
           new Error(`Unknown method: ${method}`),
@@ -2015,6 +2035,10 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     if (plugin.definition.onDuplexChannelWrite) supportedMethods.push("duplexChannelWrite");
     if (plugin.definition.onDuplexChannelStop) supportedMethods.push("duplexChannelStop");
     if (plugin.definition.onDuplexChannelClose) supportedMethods.push("duplexChannelClose");
+    if (plugin.definition.onSetWebhookBinding) supportedMethods.push("setWebhookBinding");
+    if (plugin.definition.onLeaseBrokerEvents) supportedMethods.push("leaseBrokerEvents");
+    if (plugin.definition.onAcknowledgeBrokerEvents) supportedMethods.push("acknowledgeBrokerEvents");
+    if (plugin.definition.onRunChannelBrokerOperation) supportedMethods.push("runChannelBrokerOperation");
 
     return { ok: true, supportedMethods };
   }

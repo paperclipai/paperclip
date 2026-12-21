@@ -5,7 +5,12 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "../services/bundled-plugins.js";
 import { distributionBundleDigest } from "../services/distribution-plugin-catalog.js";
 import { MANAGED_CONFIG_ENV_KEY } from "../services/managed-config.js";
-import { managedPluginEnabledCompanies, managedPluginWorkerEnvGrant } from "../services/managed-plugin-worker-env.js";
+import {
+  hasManagedPluginEnabledCompaniesScope,
+  isManagedAutoInstalledPlugin,
+  managedPluginEnabledCompanies,
+  managedPluginWorkerEnvGrant,
+} from "../services/managed-plugin-worker-env.js";
 
 describe("managed plugin grants", () => {
   const pluginKey = "paperclip.daytona-sandbox-provider";
@@ -62,5 +67,19 @@ describe("managed plugin grants", () => {
     const enabled = env({ autoInstall: ["constructor"], workerEnv: {}, enabledCompanies: { constructor: [companyId] } });
     expect(managedPluginEnabledCompanies("example.extension", enabled)).toEqual([companyId]);
     expect(managedPluginWorkerEnvGrant("example.extension", enabled)).toEqual([]);
+  });
+
+  it("identifies operator-managed autoInstall plugins and enabledCompanies scopes", async () => {
+    await distributionPlugin("example-broker", "example.broker");
+    const globalManaged = env({ autoInstall: ["example-broker"] });
+    expect(isManagedAutoInstalledPlugin("example.broker", globalManaged)).toBe(true);
+    expect(hasManagedPluginEnabledCompaniesScope("example.broker", globalManaged)).toBe(false);
+    expect(isManagedAutoInstalledPlugin("example.other", globalManaged)).toBe(false);
+    expect(isManagedAutoInstalledPlugin("example.broker", { [BUNDLED_CATALOG_ROOT_ENV_VAR]: root })).toBe(false);
+
+    const scopedManaged = env({ autoInstall: ["example-broker"], enabledCompanies: { "example-broker": [companyId] } });
+    expect(isManagedAutoInstalledPlugin("example.broker", scopedManaged)).toBe(true);
+    expect(hasManagedPluginEnabledCompaniesScope("example.broker", scopedManaged)).toBe(true);
+    expect(managedPluginEnabledCompanies("example.broker", scopedManaged)).toEqual([companyId]);
   });
 });

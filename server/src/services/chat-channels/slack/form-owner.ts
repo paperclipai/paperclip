@@ -4,6 +4,7 @@ import { acceptSlackFormRetirementLocally, transferSlackFormRetirement } from ".
 import { reconcileSlackFormNormalAck } from "./form-ack-work.js";
 import { HttpError } from "../../../errors.js";
 import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv, PaperclipCloudConnectorError } from "../../paperclip-cloud-connector.js";
+import { resolveCompanyWebhookBrokerConnector, type WebhookBrokerIdentity } from "../../webhook-broker-plugin.js";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { chatActions, chatEndpoints, chatPublications, issueThreadInteractions, toolConnections, type Db } from "@paperclipai/db";
@@ -288,17 +289,50 @@ export async function stageSlackFormPublication(tx: Tx, publicationId: string, i
 }
 
 
-export function createSlackFormConnectorAccess() {
+export function createSlackFormConnectorAccess(db?: Db) {
   let cached: { config: NonNullable<ReturnType<typeof paperclipCloudConnectorConfigFromEnv>>; connector: ReturnType<typeof createPaperclipCloudConnector> } | undefined;
-  const connector = () => {
+  let cachedPluginIdentity: WebhookBrokerIdentity | null = null;
+  const legacyConnector = () => {
     let config: ReturnType<typeof paperclipCloudConnectorConfigFromEnv>;
     try { config = paperclipCloudConnectorConfigFromEnv(); } catch { return null; }
     if (!config) { cached = undefined; return null; }
     if (!cached || !isDeepStrictEqual(cached.config, config)) cached = { config, connector: createPaperclipCloudConnector({ config }) };
     return cached.connector;
   };
+  const connector = () => {
+    const legacy = legacyConnector();
+    if (!db) return legacy;
+    if (!legacy && !cachedPluginIdentity) return null;
+    return {
+      instanceIdentity: () => cachedPluginIdentity ?? legacy!.instanceIdentity(),
+      async acknowledgeEventsWithReceipts(values: { subject: string; companyId: string; leaseId: string; deliveryIds: string[] }) {
+        const pluginBroker = await resolveCompanyWebhookBrokerConnector(db, values.companyId, {
+          method: "acknowledgeBrokerEvents",
+        });
+        if (pluginBroker) {
+          try { cachedPluginIdentity = pluginBroker.instanceIdentity(); } catch { /* identity optional here */ }
+          return pluginBroker.acknowledgeEventsWithReceipts(values);
+        }
+        if (!legacy) return attention("form_connector_unavailable");
+        return legacy.acknowledgeEventsWithReceipts(values);
+      },
+      async slackFormOperation(input: { subject: string; companyId: string; operation: Record<string, unknown> }) {
+        return protocol(input);
+      },
+    };
+  };
   const protocol: SlackFormProtocol = async input => {
-    const current = connector(), identity = slackFormConnectorIdentity(current);
+    if (db) {
+      const pluginBroker = await resolveCompanyWebhookBrokerConnector(db, input.companyId, {
+        channel: "slack-forms",
+        method: "runChannelBrokerOperation",
+      });
+      if (pluginBroker) {
+        try { cachedPluginIdentity = pluginBroker.instanceIdentity(); } catch { /* identity optional here */ }
+        return pluginBroker.slackFormOperation(input);
+      }
+    }
+    const current = legacyConnector(), identity = slackFormConnectorIdentity(current);
     if (!current || !identity) return attention("form_connector_unavailable");
     const operation = Reflect.get(current, "slackFormOperation");
     if (typeof operation !== "function") return attention("form_connector_unsupported");

@@ -108,6 +108,7 @@ export type {
   PluginStatus,
   PluginCategory,
   PluginCapability,
+  WebhookBrokerChannel,
   PluginUiSlotType,
   PluginUiSlotEntityType,
   PluginLauncherPlacementZone,

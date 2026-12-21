@@ -112,6 +112,12 @@ import type {
   PluginDuplexChannelStopParams,
   PluginDuplexChannelCloseParams,
   PluginDuplexChannelCloseResult,
+  PluginWebhookBrokerSetBindingParams,
+  PluginWebhookBrokerLeaseEventsParams,
+  PluginWebhookBrokerLeaseEventsResult,
+  PluginWebhookBrokerAckEventsParams,
+  PluginWebhookBrokerAckEventsResult,
+  PluginChannelBrokerOperationParams,
 } from "./protocol.js";
 
 // ---------------------------------------------------------------------------
@@ -585,6 +591,44 @@ export interface PluginDefinition {
   onDuplexChannelClose?(
     params: PluginDuplexChannelCloseParams,
   ): Promise<PluginDuplexChannelCloseResult>;
+
+  /**
+   * Register or deactivate a webhook binding through a `webhooks.broker.provide`
+   * plugin. The plugin acts strictly as an untrusted transport/crypto broker:
+   * Core always performs canonical provider byte/signature verification, DB
+   * delivery idempotency, and DB-only idle-wake checks.
+   */
+  onSetWebhookBinding?(
+    params: PluginWebhookBrokerSetBindingParams,
+  ): Promise<void>;
+
+  /**
+   * Lease a batch of pending webhook events through an operator-managed
+   * `webhooks.broker.provide` plugin. Core treats every leased event as
+   * untrusted input and independently verifies provider signatures, bindings,
+   * and DB delivery idempotency.
+   */
+  onLeaseBrokerEvents?(
+    params: PluginWebhookBrokerLeaseEventsParams,
+  ): Promise<PluginWebhookBrokerLeaseEventsResult | null>;
+
+  /**
+   * Acknowledge processed delivery IDs for a leased webhook batch (optionally
+   * returning signed form receipts). Requires `webhooks.broker.provide`.
+   */
+  onAcknowledgeBrokerEvents?(
+    params: PluginWebhookBrokerAckEventsParams,
+  ): Promise<PluginWebhookBrokerAckEventsResult>;
+
+  /**
+   * Execute a generic opaque channel broker transport operation for
+   * `"slack-events" | "slack-forms" | "github-app" | "photon-receiver"`.
+   * The plugin is an untrusted transport/crypto broker; Core validates all
+   * returned receipts, signatures, and identity bindings against local state.
+   */
+  onRunChannelBrokerOperation?(
+    params: PluginChannelBrokerOperationParams,
+  ): Promise<unknown>;
 }
 
 // ---------------------------------------------------------------------------

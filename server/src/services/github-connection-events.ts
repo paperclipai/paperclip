@@ -35,6 +35,12 @@ import {
   type PaperclipCloudConnector,
   type SealedConnectorEvents,
 } from "./paperclip-cloud-connector.js";
+import type { PluginWorkerManager } from "./plugin-worker-manager.js";
+import {
+  resolveAuthorizedWebhookBrokerPlugin,
+  resolveInstanceWebhookBrokerConnector,
+  type WebhookBrokerConnector,
+} from "./webhook-broker-plugin.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { logger } from "../middleware/logger.js";
 
@@ -240,10 +246,16 @@ export function connectionEventLeaseBackoffMs(failures: number, retryAfterMs: nu
   return Math.max(jittered, Math.min(retryAfterMs ?? 0, LEASE_FAILURE_BACKOFF_MAX_MS * 5));
 }
 
+type EventBrokerConnector = Pick<
+  PaperclipCloudConnector,
+  "leaseEvents" | "acknowledgeEvents" | "acknowledgeEventsWithReceipts" | "eventWakeVersion" | "instanceIdentity"
+>;
+
 export function githubConnectionEventService(
   db: Db,
   options: {
     connector?: PaperclipCloudConnector;
+    pluginWorkerManager?: PluginWorkerManager;
     env?: NodeJS.ProcessEnv;
     now?: () => Date;
     random?: () => number;
@@ -255,12 +267,17 @@ export function githubConnectionEventService(
   let nextEnrollmentAt: number | null = null;
   let nextEnrollmentDiagnosticAt = 0;
   const slackDiagnostics = new Map<string, number>();
+  let activePluginConnector: {
+    pluginId: string;
+    processToken: symbol | null;
+    workerManager: PluginWorkerManager;
+    connector: WebhookBrokerConnector;
+  } | undefined;
   let configuredConnector: {
     config: NonNullable<ReturnType<typeof paperclipCloudConnectorConfigFromEnv>>;
     connector: PaperclipCloudConnector;
   } | undefined;
-  function currentConnector() {
-    if (options.connector) return options.connector;
+  function currentLegacyConnector(): PaperclipCloudConnector | null {
     // Enrollment and identity replacement can happen after this owner starts.
     // Read only on an admitted pass; preserve negotiated delivery while unchanged.
     const config = paperclipCloudConnectorConfigFromEnv(options.env);
@@ -270,6 +287,49 @@ export function githubConnectionEventService(
     }
     return configuredConnector.connector;
   }
+  function currentConnector(): EventBrokerConnector | null {
+    if (options.connector) return options.connector;
+    if (activePluginConnector && activePluginConnector.workerManager.isRunning(activePluginConnector.pluginId)) {
+      return activePluginConnector.connector;
+    }
+    return currentLegacyConnector();
+  }
+  async function resolveCurrentConnector(): Promise<EventBrokerConnector | null> {
+    if (options.connector) return options.connector;
+    const plugin = await resolveAuthorizedWebhookBrokerPlugin(db, {
+      companyId: null,
+      method: "leaseBrokerEvents",
+      workerManager: options.pluginWorkerManager,
+      env: options.env,
+    });
+    if (plugin) {
+      if (
+        !activePluginConnector
+        || activePluginConnector.pluginId !== plugin.pluginId
+        || activePluginConnector.processToken !== plugin.processToken
+      ) {
+        const connector = await resolveInstanceWebhookBrokerConnector(db, {
+          method: "leaseBrokerEvents",
+          workerManager: plugin.workerManager,
+          env: options.env,
+        });
+        if (connector) {
+          activePluginConnector = {
+            pluginId: plugin.pluginId,
+            processToken: plugin.processToken,
+            workerManager: plugin.workerManager,
+            connector,
+          };
+        } else {
+          activePluginConnector = undefined;
+        }
+      }
+      if (activePluginConnector) return activePluginConnector.connector;
+    } else {
+      activePluginConnector = undefined;
+    }
+    return currentLegacyConnector();
+  }
   const forcePolling = (options.env ?? process.env).PAPERCLIP_GITHUB_EVENT_POLLING === "1";
   let emptyPolls = 0;
   let leaseFailures = 0;
@@ -278,7 +338,7 @@ export function githubConnectionEventService(
   let inFlight: Promise<GitHubConnectionEventPollResult> | null = null;
 
   type NegotiationPass = { id: number; leasePending: boolean; negotiated: boolean };
-  type Negotiation = { connector: PaperclipCloudConnector; pass: number; promise: Promise<void>;
+  type Negotiation = { connector: EventBrokerConnector; pass: number; promise: Promise<void>;
     resolve(): void; reject(error: unknown): void; detach(): void };
   let passSequence = 0, activeNegotiationPass: NegotiationPass | null = null;
   // At most the active lease and its next pass; waiting endpoints share promises.
@@ -289,8 +349,8 @@ export function githubConnectionEventService(
     value.detach();
     if (error !== undefined) value.reject(error); else value.resolve();
   }
-  function settleNegotiation(pass: NegotiationPass, connector: PaperclipCloudConnector | null, error?: unknown) {
-    let current: PaperclipCloudConnector | null;
+  function settleNegotiation(pass: NegotiationPass, connector: EventBrokerConnector | null, error?: unknown) {
+    let current: EventBrokerConnector | null;
     try { current = currentConnector(); }
     catch (cause) {
       for (const value of [...negotiations.values()]) if (value.pass <= pass.id) finishNegotiation(value, cause);
@@ -600,8 +660,8 @@ export function githubConnectionEventService(
   async function runPoll(): Promise<GitHubConnectionEventPollResult> {
     const pass: NegotiationPass = { id: ++passSequence, leasePending: false, negotiated: false };
     activeNegotiationPass = pass;
-    let connector: PaperclipCloudConnector | null;
-    try { connector = currentConnector(); }
+    let connector: EventBrokerConnector | null;
+    try { connector = await resolveCurrentConnector(); }
     catch (error) {
       settleNegotiation(pass, null, error);
       if (activeNegotiationPass === pass) activeNegotiationPass = null;
@@ -642,7 +702,7 @@ export function githubConnectionEventService(
     }
   }
 
-  async function drainConnectorEvents(connector: PaperclipCloudConnector, pass: NegotiationPass): Promise<GitHubConnectionEventPollResult> {
+  async function drainConnectorEvents(connector: EventBrokerConnector, pass: NegotiationPass): Promise<GitHubConnectionEventPollResult> {
     const bindings = await activeBindings();
     const githubBots = await db.select().from(chatEndpoints).where(and(eq(chatEndpoints.provider, "github"), sql`${chatEndpoints.setup}->'github'->>'cloudRegistrationId' is not null`, sql`${chatEndpoints.status} not in ('archived', 'disabled')`, sql`exists (select 1 from companies where id = ${chatEndpoints.companyId} and status <> 'archived')`));
     const slackBots = await db.select().from(chatEndpoints).where(and(eq(chatEndpoints.provider, "slack"), sql`${chatEndpoints.setup}->'slackCloudEvents' is not null`, sql`${chatEndpoints.status} in ('active','verifying','attention')`, sql`exists (select 1 from companies where id = ${chatEndpoints.companyId} and status <> 'archived')`));

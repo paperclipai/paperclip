@@ -12,6 +12,7 @@ import type { Db } from "@paperclipai/db";
 import { companies, connectionGrants, toolConnections } from "@paperclipai/db";
 import { conflict, HttpError, notFound, unprocessable } from "../../errors.js";
 import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../paperclip-cloud-connector.js";
+import { resolveCompanyWebhookBrokerConnector } from "../webhook-broker-plugin.js";
 
 import type { createOAuthGrantRefresh } from "./oauth/grant-refresh.js";
 import type { OAuthCredentialStore } from "./oauth/credential-store.js";
@@ -261,8 +262,10 @@ export function createGitHubGrantContinuity(db: Db, { now, currentCloudConnector
     recordAttempt?: RecordGitHubAttempt,
   ) {
     await actor?.managementContext?.reauthorize();
-    const cloudConnector = currentCloudConnector();
     if (!initialGrant.providerTenant?.github?.bindingSync) return initialGrant;
+    const cloudConnector = (await resolveCompanyWebhookBrokerConnector(db, connection.companyId, {
+      method: "setWebhookBinding",
+    })) ?? currentCloudConnector();
     if (!cloudConnector) throw unprocessable("GitHub webhook delivery is not configured");
     const grant = accessToken || initialGrant.providerTenant.github.installationIds.length === 0 ? initialGrant : await refreshOAuthGrantCredentials({
       companyId: connection.companyId, connectionId: connection.id, grantId: initialGrant.id, actor,
