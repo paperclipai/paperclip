@@ -7,6 +7,7 @@ vi.mock("../../connection-credentials.js", () => ({ resolveConnectionGrantSecret
 vi.mock("../../remote-http-fetch.js", () => ({ guardedRemoteHttpFetch }));
 
 import { createManagedGoogleAccessRemoval, summarizeManagedGoogleAccess } from "./google-access-removal.js";
+import { decodeCloudConnectorBrokerId } from "../oauth/relay-state.js";
 import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
 import { logger } from "../../../middleware/logger.js";
 
@@ -379,5 +380,9 @@ describe("managed Google access removal", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("pins legacy pre-upgrade cloud connector state verifiers to legacy", () => {
+    expect(decodeCloudConnectorBrokerId("paperclip-cloud-connector")).toBe("legacy");
   });
 });

@@ -34,6 +34,7 @@ export function encodeCloudConnectorCodeVerifier(brokerId?: string): string {
 }
 
 export function decodeCloudConnectorBrokerId(raw: string): string | undefined {
+  if (raw === CLOUD_CONNECTOR_CODE_VERIFIER_LEGACY) return "legacy";
   if (!raw.startsWith(CLOUD_CONNECTOR_CODE_VERIFIER_PREFIX)) return undefined;
   try {
     const parsed = cloudConnectorCodeVerifierPayloadSchema.safeParse(

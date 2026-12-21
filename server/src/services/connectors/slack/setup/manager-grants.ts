@@ -5,8 +5,8 @@ import { SLACK_MANAGER_SCOPES, type SlackSetupOptions as SetupChoices } from "@p
 import { conflict, forbidden } from "../../../../errors.js";
 import { isCloudManagedInstance } from "../../../cloud-instance.js";
 import { getCloudRuntimeIdentity } from "../../../cloud-runtime-identity.js";
-import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv, type SealedConnectorCredentials } from "../../../paperclip-cloud-connector.js";
-import { resolveOAuthBrokerConnector } from "../../../oauth-broker-plugin.js";
+import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv, PaperclipCloudConnectorError, type SealedConnectorCredentials } from "../../../paperclip-cloud-connector.js";
+import { LEGACY_OAUTH_BROKER_ID, resolveOAuthBrokerConnector } from "../../../oauth-broker-plugin.js";
 import { instanceSettingsService } from "../../../instance-settings.js";
 import { accessService } from "../../../access.js";
 import { secretService } from "../../../secrets.js";
@@ -16,9 +16,18 @@ import { object, providerFailure, type SlackRegistrationStore, type SlackSetupAc
 import { developmentSlackManager, type SlackManagerClient } from "./development-manager.js";
 
 export const SLACK_MANAGER_STATE_PREFIX = "slack-manager.";
+export const SLACK_MANAGER_BROKER_ID_METADATA_KEY = "_paperclip_oauth_broker_id";
 function isManagedSetupDisabled(value: string | undefined): boolean {
   const normalized = value?.trim().toLowerCase();
   return normalized === "false" || normalized === "0" || normalized === "no" || normalized === "off";
+}
+function grantPinnedBrokerId(grant: Pick<typeof chatSlackManagerGrants.$inferSelect, "rateLimits">): string {
+  const saved = grant.rateLimits?.[SLACK_MANAGER_BROKER_ID_METADATA_KEY];
+  return typeof saved === "string" && saved.length > 0 ? saved : LEGACY_OAUTH_BROKER_ID;
+}
+function statePinnedBrokerId(binding: Record<string, unknown>): string | undefined {
+  if (typeof binding.brokerId === "string" && binding.brokerId.length > 0) return binding.brokerId;
+  return binding.authorizationMode === "code" ? undefined : LEGACY_OAUTH_BROKER_ID;
 }
 export function createSlackManagerGrants(store: SlackRegistrationStore) {
   const { db, options, endpoint, origin, api } = store;
@@ -43,7 +52,13 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
     }
   }
   async function resolveBroker(companyId?: string, pinnedBrokerId?: string): Promise<SlackManagerClient | null> {
-    if (options.managed) return options.managed.enabled ? options.managed.broker : null;
+    if (options.managed) {
+      if (!options.managed.enabled) return null;
+      if (pinnedBrokerId && options.managed.broker.brokerId && options.managed.broker.brokerId !== pinnedBrokerId) {
+        throw new PaperclipCloudConnectorError("Pinned Slack manager OAuth broker is unavailable", "CONNECTOR_UNAVAILABLE");
+      }
+      return options.managed.broker;
+    }
     const isCloud = Boolean(getCloudRuntimeIdentity()) || isCloudManagedInstance();
     if (!isCloud) {
       const development = developmentSlackManager(() => origin(options.publicOrigin()));
@@ -94,7 +109,8 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
     const managedAvailable = await available(companyId);
     const managerAppId = managedAvailable && client ? await client.getSlackManagerAppId() : null;
     const grants = managedAvailable && managerAppId ? await db.select().from(chatSlackManagerGrants).where(and(eq(chatSlackManagerGrants.companyId, companyId), eq(chatSlackManagerGrants.userId, actor.userId), eq(chatSlackManagerGrants.status, "active"), eq(chatSlackManagerGrants.managerAppId, managerAppId))) : [];
-    return { managedAvailable, defaultMethod: (client || broker()) ? "managed" : "automatic", workspaces: grants.map(g => ({ grantId: g.id, workspaceId: g.workspaceId, workspaceName: g.workspaceName, userId: g.slackUserId })) };
+    const compatibleGrants = client?.brokerId ? grants.filter(g => grantPinnedBrokerId(g) === client.brokerId) : grants;
+    return { managedAvailable, defaultMethod: (client || broker()) ? "managed" : "automatic", workspaces: compatibleGrants.map(g => ({ grantId: g.id, workspaceId: g.workspaceId, workspaceName: g.workspaceName, userId: g.slackUserId })) };
   }
   const callbackUri = () => `${origin(options.publicOrigin())}/api/chat-slack/managed/oauth/callback`;
   async function authorize(endpointId: string, actor: SlackSetupActor) {
@@ -122,12 +138,12 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
     const binding = object(JSON.parse(attempt.codeVerifier));
     const current = await endpoint(String(binding.endpointId), actor);
     const row = await store.registration(current.endpoint.id);
-    const pinnedBrokerId = typeof binding.brokerId === "string" ? binding.brokerId : undefined;
+    const pinnedBrokerId = statePinnedBrokerId(binding);
     let currentAuthorizationMode: string = "claim";
     try {
       currentAuthorizationMode = (await resolveBroker(current.endpoint.companyId, pinnedBrokerId))?.authorizationMode ?? "claim";
     } catch {
-      currentAuthorizationMode = broker()?.authorizationMode ?? "claim";
+      currentAuthorizationMode = pinnedBrokerId ? "claim" : (broker()?.authorizationMode ?? "claim");
     }
     if (current.endpoint.setup.slackSetupMethod !== "managed" || current.connection.id !== attempt.connectionId || current.endpoint.companyId !== attempt.companyId
       || ["paused", "revoked"].includes(current.endpoint.status) || row?.status === "removed"
@@ -149,7 +165,7 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
   }
   async function complete(state: string, claimId: string | null, error: string | null, actor: SlackSetupActor, authorizationCode: string | null = null) {
     const before = await pending(state, actor);
-    const pinnedBrokerId = typeof before.binding.brokerId === "string" ? before.binding.brokerId : undefined;
+    const pinnedBrokerId = statePinnedBrokerId(before.binding);
     const client = await requiredBroker(before.current.endpoint.companyId, pinnedBrokerId);
     claimId = client.authorizationMode === "code" ? authorizationCode : claimId;
     return options.withLock(before.current.endpoint.id, async lease => {
@@ -192,7 +208,7 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
         // A reauthorization must never change which Slack person this grant represents.
         if (saved.slackUserId !== identity.userId) throw conflict("Reconnect using the original Slack account");
         await access(current.endpoint.companyId, actor, tx);
-        await save(tx, saved, grant, actor);
+        await save(tx, saved, grant, actor, client.brokerId);
         if (row?.managerGrantId === saved.id) {
           await tx.update(chatSlackRegistrations).set({ errorCode: null, updatedAt: new Date() })
             .where(and(eq(chatSlackRegistrations.endpointId, current.endpoint.id), eq(chatSlackRegistrations.managerGrantId, saved.id), eq(chatSlackRegistrations.errorCode, "slack_manager_reauthorize")));
@@ -214,12 +230,20 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
     if (!grant) throw forbidden("This Slack workspace authorization belongs to another account");
     return grant;
   }
-  async function save(tx: Parameters<Parameters<typeof db.transaction>[0]>[0], row: Grant, credentials: SealedConnectorCredentials, actor: SlackSetupActor) {
+  async function save(tx: Parameters<Parameters<typeof db.transaction>[0]>[0], row: Grant, credentials: SealedConnectorCredentials, actor: SlackSetupActor, brokerId?: string) {
     if (credentials.tokenType !== "user" || !credentials.accessToken || !credentials.refreshToken || !credentials.accessTokenExpiresAt || !Number.isFinite(Date.parse(credentials.accessTokenExpiresAt)) || Date.parse(credentials.accessTokenExpiresAt) <= Date.now() || credentials.provider !== "slack" || credentials.profile !== "slack.manager" || credentials.subject !== row.userId || credentials.companyId !== row.companyId || SLACK_MANAGER_SCOPES.some(scope => !credentials.scopes.includes(scope))) throw providerFailure("slack_manager_reauthorize");
     const write = (key: string, value: string, secretId: string | null) => writeConnectionCredential(tx, { companyId: row.companyId, ownerUserId: row.userId, actor: { userId: actor.userId }, connectionName: "Slack workspace management", configPath: `slack_manager.${key}`, definitionKey: `slack_manager.${row.id}.${key}`, label: key, value, ...(secretId ? { existingRef: { secretId, configPath: `slack_manager.${key}` } } : {}) });
     const accessToken = await write("access_token", credentials.accessToken, row.accessSecretId);
     const refreshToken = credentials.refreshToken ? await write("refresh_token", credentials.refreshToken, row.refreshSecretId) : null;
-    await tx.update(chatSlackManagerGrants).set({ accessSecretId: accessToken.secret.id, refreshSecretId: refreshToken?.secret.id ?? row.refreshSecretId, expiresAt: credentials.accessTokenExpiresAt ? new Date(credentials.accessTokenExpiresAt) : null, status: "active", revision: row.revision + 1, updatedAt: new Date() }).where(eq(chatSlackManagerGrants.id, row.id));
+    await tx.update(chatSlackManagerGrants).set({
+      accessSecretId: accessToken.secret.id,
+      refreshSecretId: refreshToken?.secret.id ?? row.refreshSecretId,
+      expiresAt: credentials.accessTokenExpiresAt ? new Date(credentials.accessTokenExpiresAt) : null,
+      ...(brokerId ? { rateLimits: sql`${chatSlackManagerGrants.rateLimits} || ${JSON.stringify({ [SLACK_MANAGER_BROKER_ID_METADATA_KEY]: brokerId })}::jsonb` } : {}),
+      status: "active",
+      revision: row.revision + 1,
+      updatedAt: new Date(),
+    }).where(eq(chatSlackManagerGrants.id, row.id));
   }
   async function secret(row: Grant, id: string | null, database: Database = db) {
     if (!id) throw providerFailure("slack_manager_reauthorize");
@@ -233,7 +257,9 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
   const tokenRequests = new Map<string, Promise<{ grant: Grant; token: string }>>();
   async function token(id: string, companyId: string, actor: SlackSetupActor) {
     await access(companyId, actor);
-    const client = await requiredBroker(companyId);
+    const initialGrant = await readGrant(db, id, companyId, actor);
+    const pinnedBrokerId = grantPinnedBrokerId(initialGrant);
+    const client = await requiredBroker(companyId, pinnedBrokerId);
     const managerAppId = await client.getSlackManagerAppId();
     const key = `${companyId}:${actor.userId}:${id}`;
     const running = tokenRequests.get(key);
@@ -244,7 +270,7 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
       const prepared = await db.transaction(async tx => {
         await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`slack-manager-refresh:${id}`}, 0))`);
         const grant = await readGrant(tx, id, companyId, actor);
-        if (grant.managerAppId !== managerAppId || grant.status !== "active") throw providerFailure("slack_manager_reauthorize");
+        if (grantPinnedBrokerId(grant) !== pinnedBrokerId || grant.managerAppId !== managerAppId || grant.status !== "active") throw providerFailure("slack_manager_reauthorize");
         if (!grant.expiresAt || grant.expiresAt.getTime() > Date.now() + 60_000) return { grant, token: await secret(grant, grant.accessSecretId, tx) };
         const refreshToken = await secret(grant, grant.refreshSecretId, tx);
         const [claimed] = await tx.update(chatSlackManagerGrants).set({ status: "reauthorize", revision: grant.revision + 1, updatedAt: new Date() }).where(eq(chatSlackManagerGrants.id, id)).returning();
@@ -257,8 +283,8 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
         return await db.transaction(async tx => {
           await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`slack-manager-refresh:${id}`}, 0))`);
           const current = await readGrant(tx, id, companyId, actor);
-          if (current.status !== "reauthorize" || current.revision !== prepared.grant.revision) throw providerFailure("slack_manager_reauthorize");
-          await save(tx, current, refreshed, actor);
+          if (current.status !== "reauthorize" || current.revision !== prepared.grant.revision || grantPinnedBrokerId(current) !== pinnedBrokerId) throw providerFailure("slack_manager_reauthorize");
+          await save(tx, current, refreshed, actor, client.brokerId);
           return { grant: await readGrant(tx, id, companyId, actor), token: refreshed.accessToken };
         });
       } catch { throw providerFailure("slack_manager_reauthorize"); }
@@ -268,11 +294,19 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
   }
   async function revoke(id: string, companyId: string, actor: SlackSetupActor) {
     await access(companyId, actor);
-    const client = await resolveBroker(companyId);
+    const initialGrant = await readGrant(db, id, companyId, actor);
+    const pinnedBrokerId = grantPinnedBrokerId(initialGrant);
+    let client: SlackManagerClient | null = null;
+    try {
+      client = await resolveBroker(companyId, pinnedBrokerId);
+    } catch {
+      client = null;
+    }
     let providerRevoked = true;
-    const { grant, tokens } = await db.transaction(async tx => {
+    const { grant, tokens, brokerChanged } = await db.transaction(async tx => {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`slack-manager-refresh:${id}`}, 0))`);
       const current = await readGrant(tx, id, companyId, actor);
+      const changed = grantPinnedBrokerId(current) !== pinnedBrokerId;
       await tx.update(chatSlackManagerGrants).set({ status: "revoked", revision: current.revision + 1, updatedAt: new Date() }).where(eq(chatSlackManagerGrants.id, id));
       await tx.delete(toolOauthStates).where(and(eq(toolOauthStates.companyId, companyId), eq(toolOauthStates.createdByActorId, actor.userId), like(toolOauthStates.state, `${SLACK_MANAGER_STATE_PREFIX}%`)));
       const revokedTokens: string[] = [];
@@ -282,12 +316,15 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
         await secretService(tx).remove(secretId);
       }
       await tx.update(chatSlackManagerGrants).set({ accessSecretId: null, refreshSecretId: null }).where(eq(chatSlackManagerGrants.id, id));
-      return { grant: current, tokens: revokedTokens };
+      return { grant: current, tokens: revokedTokens, brokerChanged: changed };
     });
+    const revokeClient = brokerChanged
+      ? await resolveBroker(companyId, grantPinnedBrokerId(grant)).catch(() => null)
+      : client;
     for (const tokenValue of tokens) {
       try {
-        if (!client) throw providerFailure("slack_managed_unavailable");
-        await client.revoke({ subject: actor.userId, companyId, profile: "slack.manager", token: tokenValue });
+        if (!revokeClient) throw providerFailure("slack_managed_unavailable");
+        await revokeClient.revoke({ subject: actor.userId, companyId, profile: "slack.manager", token: tokenValue });
       } catch { providerRevoked = false; }
     }
     await logActivity(db, { companyId, actorType: "user", actorId: actor.userId, action: "chat_slack.manager_revoked", entityType: "slack_manager_grant", entityId: id, details: { workspaceId: grant.workspaceId, providerRevoked } });

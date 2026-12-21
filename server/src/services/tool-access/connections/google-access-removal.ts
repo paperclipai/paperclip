@@ -142,6 +142,7 @@ export function createManagedGoogleAccessRemoval(db: Db, deps: {
         pendingId = await queueGoogleRevocationFromSecret(db, {
           companyId: connection.companyId, connectionId: connection.id, grantId: revocation.grantId,
           subject: revocation.subject, profile: target.profile, secretId: revocation.secretId, version: revocation.version, reason,
+          ...(revocation.brokerId ? { brokerId: revocation.brokerId } : {}),
         });
       } catch (error) {
         logger.warn(

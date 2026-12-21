@@ -1,9 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
-import { and, eq, gt, isNull } from "drizzle-orm";
+import { and, eq, gt, isNull, like, or } from "drizzle-orm";
 import { tailscaleConnections, type Db } from "@paperclipai/db";
 import { badRequest, notFound, unprocessable } from "../../../errors.js";
-import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
-import { resolveOAuthBrokerConnector } from "../../oauth-broker-plugin.js";
+import { PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import { LEGACY_OAUTH_BROKER_ID, parsePinnedOAuthBrokerId, resolveOAuthBrokerConnector } from "../../oauth-broker-plugin.js";
 import type { PluginWorkerManager } from "../../plugin-worker-manager.js";
 import { secretService } from "../../secrets.js";
 import { getConfiguredSecretProvider } from "../../../secrets/configured-provider.js";
@@ -14,8 +14,26 @@ import { createTailscalePairing } from "./pairing.js";
 const hash = (state: string) => createHash("sha256").update(state).digest("hex");
 const projection = (row: typeof tailscaleConnections.$inferSelect) => ({ id: row.id, name: row.name, status: row.status, companyId: row.companyId });
 
+function encodeTailscaleOAuthStateHash(stateHash: string, brokerId?: string): string {
+  if (!brokerId) return stateHash;
+  if (!parsePinnedOAuthBrokerId(brokerId)) {
+    throw new PaperclipCloudConnectorError("OAuth broker binding is invalid", "CONNECTOR_BINDING_MISMATCH");
+  }
+  return `${stateHash}:${brokerId}`;
+}
+
+function decodeTailscaleOAuthStateBrokerId(storedStateHash: string, expectedStateHash: string): string {
+  if (storedStateHash === expectedStateHash) return LEGACY_OAUTH_BROKER_ID;
+  const prefix = `${expectedStateHash}:`;
+  if (storedStateHash.startsWith(prefix)) {
+    const brokerId = storedStateHash.slice(prefix.length);
+    if (parsePinnedOAuthBrokerId(brokerId)) return brokerId;
+  }
+  throw badRequest("Tailscale authorization expired. Connect again.");
+}
+
 export function tailscaleConnectionService(db: Db, dependencies: {
-  connector?: (companyId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
+  connector?: (companyId?: string, pinnedBrokerId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
   pluginWorkerManager?: PluginWorkerManager;
   now?: () => Date;
   secrets?: Pick<ReturnType<typeof secretService>, "create" | "createSystemSecret" | "resolveSystemSecretValue" | "rotate" | "remove">;
@@ -24,14 +42,18 @@ export function tailscaleConnectionService(db: Db, dependencies: {
   const secrets = dependencies.secrets ?? secretService(db);
   const networks = dependencies.networks ?? tailscaleNetworks;
   const now = dependencies.now ?? (() => new Date());
-  const connector = async (companyId?: string) => {
+  const connector = async (companyId?: string, pinnedBrokerId?: string) => {
     const result = dependencies.connector
-      ? await dependencies.connector(companyId)
+      ? await dependencies.connector(companyId, pinnedBrokerId)
       : await resolveOAuthBrokerConnector(db, {
           companyId,
+          pinnedBrokerId,
           pluginWorkerManager: dependencies.pluginWorkerManager,
         });
     if (!result) throw unprocessable("Connect this Paperclip instance to Paperclip Cloud before connecting Tailscale.", { code: "tailscale_oauth_unavailable" });
+    if (pinnedBrokerId && result.brokerId && result.brokerId !== pinnedBrokerId) {
+      throw new PaperclipCloudConnectorError("Pinned Tailscale OAuth broker is unavailable", "CONNECTOR_UNAVAILABLE");
+    }
     return result;
   };
 
@@ -109,7 +131,7 @@ export function tailscaleConnectionService(db: Db, dependencies: {
       const expires = new Date(now().getTime() + 10 * 60_000);
       const row = input.connectionId ? await get(input.companyId, input.connectionId)
         : (await db.insert(tailscaleConnections).values({ companyId: input.companyId, name: input.name, createdByUserId: input.userId }).returning())[0]!;
-      const [started] = await db.update(tailscaleConnections).set({ oauthStateHash: hash(state), oauthExpiresAt: expires, createdByUserId: input.userId,
+      const [started] = await db.update(tailscaleConnections).set({ oauthStateHash: encodeTailscaleOAuthStateHash(hash(state), client.brokerId), oauthExpiresAt: expires, createdByUserId: input.userId,
         status: row.status === "connected" ? "connected" : "pending", updatedAt: now() }).where(and(eq(tailscaleConnections.id, row.id), eq(tailscaleConnections.companyId, input.companyId),
           row.oauthStateHash === null ? isNull(tailscaleConnections.oauthStateHash) : eq(tailscaleConnections.oauthStateHash, row.oauthStateHash))).returning();
       if (!started) throw cancelled();
@@ -121,16 +143,19 @@ export function tailscaleConnectionService(db: Db, dependencies: {
       if (!/^[A-Za-z0-9_-]{43}$/.test(input.state)) throw badRequest("Tailscale authorization expired. Connect again.");
       const stateHash = hash(input.state);
       const [row] = await db.update(tailscaleConnections).set({ oauthExpiresAt: null, updatedAt: now() }).where(and(
-        eq(tailscaleConnections.oauthStateHash, stateHash), eq(tailscaleConnections.createdByUserId, input.userId), gt(tailscaleConnections.oauthExpiresAt, now()),
+        or(eq(tailscaleConnections.oauthStateHash, stateHash), like(tailscaleConnections.oauthStateHash, `${stateHash}:%`)),
+        eq(tailscaleConnections.createdByUserId, input.userId), gt(tailscaleConnections.oauthExpiresAt, now()),
       )).returning();
-      if (!row) throw badRequest("Tailscale authorization expired. Connect again.");
+      if (!row || !row.oauthStateHash) throw badRequest("Tailscale authorization expired. Connect again.");
+      const storedStateHash = row.oauthStateHash;
+      const pinnedBrokerId = decodeTailscaleOAuthStateBrokerId(storedStateHash, stateHash);
       const owned = and(eq(tailscaleConnections.id, row.id), eq(tailscaleConnections.companyId, row.companyId),
-        eq(tailscaleConnections.oauthStateHash, stateHash), isNull(tailscaleConnections.oauthExpiresAt));
+        eq(tailscaleConnections.oauthStateHash, storedStateHash), isNull(tailscaleConnections.oauthExpiresAt));
       let secretId: string | null = null;
       try {
         input.authorizeCompany(row.companyId, row.id);
         if (input.error || !input.claimId) throw badRequest("Tailscale authorization did not complete. Connect again.");
-        const grant = await (await connector(row.companyId)).claim({ subject: input.userId, companyId: row.companyId, profile: "tailscale.tailnet", claimId: input.claimId, redemptionId: input.state });
+        const grant = await (await connector(row.companyId, pinnedBrokerId)).claim({ subject: input.userId, companyId: row.companyId, profile: "tailscale.tailnet", claimId: input.claimId, redemptionId: input.state });
         const expires = grant.accessTokenExpiresAt ? Date.parse(grant.accessTokenExpiresAt) : NaN;
         if (grant.refreshToken || !Number.isFinite(expires) || expires <= now().getTime()) throw unprocessable("Tailscale authorization expired. Connect again.");
         const [active] = await db.select({ id: tailscaleConnections.id }).from(tailscaleConnections).where(owned);
@@ -141,7 +166,7 @@ export function tailscaleConnectionService(db: Db, dependencies: {
         const [installed] = await db.update(tailscaleConnections).set({ secretId, credentialVersion: secret.latestVersion, credentialHash: hash(grant.accessToken), status: "connecting", updatedAt: now() }).where(owned).returning();
         if (!installed) throw cancelled();
         if (row.secretId && row.secretId !== secretId) await networks.disconnect(`${row.companyId}:${row.secretId}`);
-        await open(row.companyId, row.id, { secretId, stateHash });
+        await open(row.companyId, row.id, { secretId, stateHash: storedStateHash });
         const [ready] = await db.update(tailscaleConnections).set({ status: "connected", updatedAt: now() })
           .where(and(owned, eq(tailscaleConnections.secretId, secretId), eq(tailscaleConnections.status, "connecting"))).returning();
         if (!ready) throw cancelled();

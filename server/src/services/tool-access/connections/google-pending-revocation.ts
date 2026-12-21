@@ -103,7 +103,7 @@ export function resolveGoogleGrantRevocationSubject(
     kind: string;
     subjectUserId: string | null;
     subjectAgentId: string | null;
-    providerTenant?: { externalId?: unknown } | null;
+    providerTenant?: { externalId?: unknown; oauth?: { brokerId?: unknown } | null } | null;
   },
   oauth: Record<string, unknown>,
   companyId: string,
@@ -201,21 +201,26 @@ async function insertFromSecret(tx: Db, input: {
   secretId: string;
   version: number;
   reason: GoogleRevocationReason;
+  brokerId?: string;
   nextAttemptAt: Date;
   now: Date;
 }): Promise<string | null> {
   const giveUpAt = new Date(input.now.getTime() + GOOGLE_REVOCATION_LIFETIME_MS);
+  const tokenMaterialSql = input.brokerId
+    ? sql`version.material || ${JSON.stringify({ brokerId: input.brokerId })}::jsonb`
+    : sql`version.material`;
   const [row] = await tx.execute<{ id: string }>(sql`
     insert into ${googlePendingRevocations} as pending
       (company_id, connection_id, grant_id, source_secret_id, subject, profile, token_material, token_sha256, reason, next_attempt_at, give_up_at, created_at, updated_at)
     select secret.company_id, ${input.connectionId}::uuid, ${input.grantId}::uuid, secret.id, ${input.subject}::text, ${input.profile}::text,
-      version.material, version.value_sha256, ${input.reason}::text, ${input.nextAttemptAt.toISOString()}::timestamptz,
+      ${tokenMaterialSql}, version.value_sha256, ${input.reason}::text, ${input.nextAttemptAt.toISOString()}::timestamptz,
       ${giveUpAt.toISOString()}::timestamptz, ${input.now.toISOString()}::timestamptz, ${input.now.toISOString()}::timestamptz
     from ${companySecrets} secret
     join ${companySecretVersions} version on version.secret_id = secret.id and version.version = ${input.version}::integer
     where secret.id = ${input.secretId}::uuid and secret.company_id = ${input.companyId}::uuid
       and secret.provider = 'local_encrypted' and secret.deleted_at is null
     on conflict (company_id, token_sha256) do update set updated_at = excluded.updated_at,
+      token_material = case when excluded.token_material ? 'brokerId' and not (pending.token_material ? 'brokerId') then excluded.token_material else pending.token_material end,
       reason = case when excluded.reason = 'instance_removed' then excluded.reason else pending.reason end
     returning id`);
   return row?.id ?? null;
@@ -230,6 +235,7 @@ export async function queueGoogleRevocationFromSecret(db: Db, input: {
   secretId: string;
   version: number;
   reason: GoogleRevocationReason;
+  brokerId?: string;
   now?: Date;
 }): Promise<string | null> {
   const now = input.now ?? new Date();
@@ -308,9 +314,12 @@ export async function queueCompanyGoogleRevocations(tx: Db, companyId: string, r
       const version = typeof tokenRef.versionSelector === "number" ? tokenRef.versionSelector : secret.latestVersion;
       if (seen.has(`${secretId}:${version}`)) continue;
       seen.add(`${secretId}:${version}`);
+      const brokerId = typeof grant.providerTenant?.oauth?.brokerId === "string"
+        ? grant.providerTenant.oauth.brokerId
+        : undefined;
       const id = await insertFromSecret(tx, {
         companyId, connectionId: connection.id, grantId: grant.id, subject, profile: target.profile,
-        secretId, version, reason, nextAttemptAt: now, now,
+        secretId, version, reason, ...(brokerId ? { brokerId } : {}), nextAttemptAt: now, now,
       });
       if (id && !queued.some((entry) => entry.secretId === secretId)) queued.push({ secretId, version: secret.latestVersion });
     }
@@ -327,7 +336,7 @@ export async function queueMemberGoogleRevocations(tx: Db, input: {
     status: string;
     subjectUserId: string | null;
     subjectAgentId: string | null;
-    providerTenant?: { externalId?: unknown } | null;
+    providerTenant?: { externalId?: unknown; oauth?: { brokerId?: unknown } | null } | null;
     credentialSecretRefs: Array<{ secretId: string; configPath: string; versionSelector?: unknown }>;
   }>;
   deletableSecretIds: ReadonlySet<string>;
@@ -363,6 +372,7 @@ export async function queueMemberGoogleRevocations(tx: Db, input: {
     profile: string;
     secretId: string;
     version: number;
+    brokerId?: string;
   }> = [];
   const seen = new Set<string>();
   for (const grant of input.grants) {
@@ -384,6 +394,9 @@ export async function queueMemberGoogleRevocations(tx: Db, input: {
     const dedupeKey = `${tokenRef.secretId}:${version}`;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
+    const brokerId = typeof grant.providerTenant?.oauth?.brokerId === "string"
+      ? grant.providerTenant.oauth.brokerId
+      : undefined;
     candidates.push({
       connectionId: entry.connection.id,
       grantId: grant.id,
@@ -391,6 +404,7 @@ export async function queueMemberGoogleRevocations(tx: Db, input: {
       profile: entry.target.profile,
       secretId: tokenRef.secretId,
       version,
+      ...(brokerId ? { brokerId } : {}),
     });
   }
   if (candidates.length === 0) return 0;
@@ -407,6 +421,7 @@ export async function queueMemberGoogleRevocations(tx: Db, input: {
       secretId: candidate.secretId,
       version: candidate.version,
       reason: "grant_revoked",
+      ...(candidate.brokerId ? { brokerId: candidate.brokerId } : {}),
       nextAttemptAt: now,
       now,
     });
@@ -503,8 +518,10 @@ export function createGooglePendingRevocation(db: Db, deps: {
     if (isDirectGoogleRevocationProfile(row.profile)) {
       outcome = await revokeDirectGoogleToken(token, timeoutMs);
     } else {
-      let pinnedBrokerId: string | undefined;
-      if (row.grantId) {
+      let pinnedBrokerId: string | undefined = typeof row.tokenMaterial?.brokerId === "string" && row.tokenMaterial.brokerId.length > 0
+        ? row.tokenMaterial.brokerId
+        : undefined;
+      if (!pinnedBrokerId && row.grantId) {
         try {
           const [grant] = await db
             .select({ providerTenant: connectionGrants.providerTenant })

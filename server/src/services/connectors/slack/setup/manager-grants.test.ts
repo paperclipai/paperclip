@@ -6,9 +6,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { chatSlackManagerGrants, instanceSettings, pluginCompanySettings, pluginConfig, plugins, type Db } from "@paperclipai/db";
 import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "../../../bundled-plugins.js";
 import { distributionBundleDigest } from "../../../distribution-plugin-catalog.js";
+import { pluginOAuthBrokerId } from "../../../oauth-broker-plugin.js";
 import { registerDbPluginWorkerManager } from "../../../plugin-worker-registry.js";
 import type { PluginWorkerManager } from "../../../plugin-worker-manager.js";
-import { createSlackManagerGrants } from "./manager-grants.js";
+import { createSlackManagerGrants, SLACK_MANAGER_BROKER_ID_METADATA_KEY } from "./manager-grants.js";
 import type { SlackRegistrationStore } from "./registration.js";
 
 const ENV_KEYS = [
@@ -359,7 +360,7 @@ describe("createSlackManagerGrants defaultMethod on Cloud vs self-hosted", () =>
                 status: "active",
                 revision: 1,
                 expiresAt: null,
-                rateLimits: {},
+                rateLimits: { [SLACK_MANAGER_BROKER_ID_METADATA_KEY]: pluginOAuthBrokerId(pluginKey) },
                 createdAt: new Date("2026-01-01T00:00:00.000Z"),
                 updatedAt: new Date("2026-01-01T00:00:00.000Z"),
               }];
