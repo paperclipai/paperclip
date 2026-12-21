@@ -1210,7 +1210,7 @@ export async function restoreRecordDocumentRevision(
       ? buildLowTrustSourceTrust({
           issueId: recordRow.sourceTrust?.sourceIssueId ?? null,
           runId: recordRow.sourceTrust?.sourceRunId ?? null,
-          agentId: recordRow.sourceTrust?.originAgentId ?? null,
+          agentId: recordRow.sourceTrust?.sourceAgentId ?? null,
         })
       : null;
     const writeSourceTrust = resolveRecordWriteSourceTrust(actor) ?? restoredPrePromotionTrust;
