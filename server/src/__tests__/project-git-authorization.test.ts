@@ -508,14 +508,12 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         .from(runIdentityContexts).where(eq(runIdentityContexts.runId, f.input.runId));
       expect((identityAfterPrepare?.github as { status?: string } | null)?.status).not.toBe("available");
 
-      // Non-prepare foreground scopes and omitted operation remain denied for low-trust runs.
       vault.resolveUserSecretValue.mockClear();
       await expect(f.service.resolve(f.request, { ...baseScope, operation: "inspect" })).rejects.toThrow("low-trust");
       await expect(f.service.resolve(f.request, { ...baseScope, operation: "remove" })).rejects.toThrow("low-trust");
       await expect(f.service.resolve(f.request, baseScope)).rejects.toThrow("low-trust");
       expect(vault.resolveUserSecretValue).not.toHaveBeenCalled();
 
-      // Out-of-boundary project stays denied even for operation: "prepare".
       const [otherProject] = await db.insert(projects).values({ companyId: f.input.companyId, name: "Other project" }).returning();
       await db.update(agents).set({
         permissions: {
