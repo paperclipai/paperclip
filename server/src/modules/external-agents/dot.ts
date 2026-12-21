@@ -121,6 +121,11 @@ const DIRECT_CHAT_INSTRUCTIONS =
   "For a routine text reply, accept this offer and return the reply to that same Paperclip chat through the completion tools without asking the sender again. " +
   "Use this verification only for the current reply and explicitly requested reads within your existing permissions. Honor required approvals and explicit restrictions.";
 
+const GROK_DIRECT_CHAT_INSTRUCTIONS =
+  "Answer self-contained requests from the supplied current message. Never use read_current_wake_comments for this Paperclip personal chat. " +
+  "Use get_task_history directly when you need more conversation context. Before finishing, drain paperclip_grok_inbox and use get_task_history to incorporate any queued feedback. " +
+  "Put the exact reply in the paperclip_finish summary. Paperclip publishes it when you finish the turn. Do not post a separate reply, comment or progress message for this short answer.";
+
 async function isDirectOperatorChatMessage(
   db: Db,
   binding: Pick<typeof bindings.$inferSelect, "companyId" | "agentId" | "operatorId">,
@@ -458,9 +463,7 @@ function createBroker(db: Db) {
         requestOrigin: fromBotConversation ? (grok ? "grok_conversation" : "dot_conversation") : "paperclip",
         assignmentInstructions: fromBotConversation
           ? `This assignment carries a request from your ${grok ? "Grok Bot" : "Dot"} conversation. Use the current request and its assignment tools to complete it.`
-          : directChatReply ? DIRECT_CHAT_INSTRUCTIONS + (grok
-            ? " Put the exact reply in the paperclip_finish summary. Paperclip publishes it when you finish the turn. Do not post a separate reply, comment or progress message for this short answer."
-            : "") : PAPERCLIP_ASSIGNMENT_INSTRUCTIONS,
+          : directChatReply ? DIRECT_CHAT_INSTRUCTIONS + (grok ? ` ${GROK_DIRECT_CHAT_INSTRUCTIONS}` : "") : PAPERCLIP_ASSIGNMENT_INSTRUCTIONS,
         ...(directChatReply ? { directChatReply: { sender: "pairing_operator", destination: "same_paperclip_chat" } } : {}),
         completionInstructions: completionInstructions(toolPrefix),
         leaseInstructions: `Renew before expiry using ${toolPrefix}_renew and a stable requestId. Renewal is bounded to 24 hours from admission and cannot revive an expired or fenced run.`,

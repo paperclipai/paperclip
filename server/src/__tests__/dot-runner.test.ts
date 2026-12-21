@@ -274,14 +274,21 @@ describe("durable Dot Runner integration", () => {
     });
     try {
       const read = () => f.broker.read(f.principal, assignment.id);
-      expect(await read()).toMatchObject({
+      const direct = await read();
+      expect(direct).toMatchObject({
         requestOrigin: "paperclip",
         directChatReply: { sender: "pairing_operator", destination: "same_paperclip_chat" },
         assignmentInstructions: expect.stringContaining("without asking the sender again"),
       });
-      if (provider === "grok_bot") expect((await read()).assignmentInstructions).toContain("Do not post a separate reply");
+      if (provider === "grok_bot") {
+        expect(direct.assignmentInstructions).toContain("Do not post a separate reply");
+      } else {
+        expect(direct.assignmentInstructions).not.toMatch(/read_current_wake_comments|get_task_history/);
+      }
       await db.update(issueComments).set({ authorUserId: randomUUID() }).where(eq(issueComments.id, message!.id));
-      expect(await read()).not.toHaveProperty("directChatReply");
+      const otherSender = await read();
+      expect(otherSender).not.toHaveProperty("directChatReply");
+      expect(otherSender.assignmentInstructions).not.toMatch(/read_current_wake_comments|get_task_history/);
       await db.update(issueComments).set({ authorUserId: f.userId, deletedAt: new Date() }).where(eq(issueComments.id, message!.id));
       expect(await read()).not.toHaveProperty("directChatReply");
       await db.update(issueComments).set({
@@ -1714,6 +1721,10 @@ describe("durable Dot Runner integration", () => {
     const answer = "Seventeen plus twenty-five is forty-two.";
     const { f, heartbeat, issueId, assignment, assignmentId, call, status, work, close } = await startGrokChatAssignment(prompt);
     try {
+      expect(work.assignmentInstructions).toMatch(/supplied current message/i);
+      expect(work.assignmentInstructions).toMatch(/never use read_current_wake_comments/i);
+      expect(work.assignmentInstructions).toMatch(/get_task_history directly/i);
+      expect(work.assignmentInstructions).toMatch(/before finishing, drain paperclip_grok_inbox.*queued feedback/i);
       const report = {
         reportedWorkDisposition: "completed", summary: answer,
         completionClaim: {
