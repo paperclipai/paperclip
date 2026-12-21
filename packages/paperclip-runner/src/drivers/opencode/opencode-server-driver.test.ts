@@ -5472,6 +5472,7 @@ describe("OpenCodeServerDriver", () => {
         "OPENCODE_DISABLE_TERMINAL_TITLE",
         "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT",
         "OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER",
+        "OPENCODE_PURE",
       ]));
       for (const disallowed of [
         "OPENCODE_DISABLE_CLAUDE_CODE",
@@ -5482,6 +5483,32 @@ describe("OpenCodeServerDriver", () => {
       }
     } finally {
       await session.close({ reason: "test complete" });
+    }
+
+    const custodyDriver = new OpenCodeServerDriver({
+      model: "opencode/big-pickle",
+      runtimeDirectory: root,
+      command: fixture,
+      environment: {
+        PATH: process.env.PATH,
+        ...configuredEnvironmentProjection(
+          { CUSTODY_SECRET: "secret-value-for-output-custody" },
+          ["CUSTODY_SECRET"],
+        ),
+      },
+    });
+    const custodySession = await custodyDriver.openSession({
+      runId: "headless-flags-custody",
+      normalizedSessionId: "headless-flags-custody-session",
+      workingDirectory: workspace,
+    });
+    try {
+      const custodyEnv = JSON.parse(
+        await readFile(join(root, "headless-flags-custody-session", "data", "fake-environment.json"), "utf8"),
+      ) as { keys: string[] };
+      expect(custodyEnv.keys).not.toContain("OPENCODE_PURE");
+    } finally {
+      await custodySession.close({ reason: "test custody complete" });
     }
   });
 
@@ -5579,5 +5606,94 @@ describe("OpenCodeServerDriver", () => {
     }
     childDuring.stdout.end();
     await drained;
+  });
+
+  it("aborts a wedged pre-banner health probe on stdout listening banner or child exit", async () => {
+    const { PassThrough } = await import("node:stream");
+    const makeFakeChild = () => {
+      const emitter = new EventEmitter();
+      const stdout = new PassThrough();
+      return Object.assign(emitter, {
+        stdout,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+      });
+    };
+
+    const childBanner = makeFakeChild();
+    const wakeBanner = openCodeServerDriverInternals.createOpenCodeListeningWake(childBanner);
+    let attempts = 0;
+    let firstAborted = false;
+    let secondSignalAborted: boolean | null = null;
+    const bannerFetcher: typeof globalThis.fetch = async (_input, init) => {
+      attempts += 1;
+      if (attempts === 1) {
+        return await new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          const onAbort = () => {
+            firstAborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          };
+          if (signal?.aborted) {
+            onAbort();
+            return;
+          }
+          signal?.addEventListener("abort", onAbort, { once: true });
+          setTimeout(() => {
+            childBanner.stdout.write("opencode server listening on http://127.0.0.1:4323\n");
+          }, 20);
+        });
+      }
+      secondSignalAborted = init?.signal?.aborted ?? false;
+      return new Response(JSON.stringify({ healthy: true, version: "1.18.34" }), { status: 200 });
+    };
+
+    const t0 = Date.now();
+    const health = await openCodeServerDriverInternals.waitForHealth(
+      "http://127.0.0.1:4323",
+      "Basic test",
+      bannerFetcher,
+      childBanner,
+      () => "",
+      null,
+      wakeBanner,
+    );
+    expect(Date.now() - t0).toBeLessThan(300);
+    expect(firstAborted).toBe(true);
+    expect(attempts).toBe(2);
+    expect(secondSignalAborted).toBe(false);
+    expect(health).toEqual({ healthy: true, version: "1.18.34" });
+
+    const childExit = makeFakeChild();
+    const wakeExit = openCodeServerDriverInternals.createOpenCodeListeningWake(childExit);
+    let exitAborted = false;
+    const exitFetcher: typeof globalThis.fetch = async (_input, init) =>
+      await new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        const onAbort = () => {
+          exitAborted = true;
+          reject(new DOMException("Aborted", "AbortError"));
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        setTimeout(() => {
+          childExit.exitCode = 1;
+          childExit.emit("exit");
+        }, 20);
+      });
+
+    const t1 = Date.now();
+    await expect(
+      openCodeServerDriverInternals.waitForHealth(
+        "http://127.0.0.1:4324",
+        "Basic test",
+        exitFetcher,
+        childExit,
+        () => "boom",
+        null,
+        wakeExit,
+      ),
+    ).rejects.toThrow("provider_process_exited");
+    expect(Date.now() - t1).toBeLessThan(300);
+    expect(exitAborted).toBe(true);
   });
 });

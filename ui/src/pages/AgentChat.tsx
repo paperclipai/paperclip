@@ -6,6 +6,7 @@ import { accountSessionQueryOptions } from "@/api/companies-query";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useCompany } from "@/context/CompanyContext";
 import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
+import { useAgentPrewarm } from "@/hooks/useAgentPrewarm";
 import { recordAgentChatVisit } from "@/lib/recent-agent-chats";
 import {
   awaitEarlyAgentChatBootstrap,
@@ -341,6 +342,12 @@ export function AgentChat() {
     });
     return () => { cancelled = true; cancelPaint(); };
   }, [enabled, agent?.id, selectedCompanyId, userId, session.isSuccess, readyIssueId, chat.data?.id, chat.data?.originKind, greetingAttempt, client]);
+  useAgentPrewarm({
+    agentId: effectiveAgent?.id,
+    companyId: effectiveCompanyId,
+    source: "composer",
+    enabled: enabled && Boolean(effectiveAgent?.id),
+  });
   useEffect(() => {
     creating.current = null;
   }, [effectiveCompanyId, effectiveUserId, effectiveAgent?.id]);

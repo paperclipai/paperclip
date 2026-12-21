@@ -3371,6 +3371,7 @@ async function startRuntime(input: {
         OPENCODE_DISABLE_TERMINAL_TITLE: "true",
         OPENCODE_DISABLE_CLAUDE_CODE_PROMPT: "true",
         OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER: "true",
+        ...(outputCustody ? {} : { OPENCODE_PURE: "1" }),
         ...outputCustody?.environment,
         OPENCODE_SERVER_USERNAME: username,
         OPENCODE_SERVER_PASSWORD: password,
@@ -3842,10 +3843,10 @@ async function waitForHealth(
   baseUrl: string,
   authHeader: string,
   fetcher: typeof globalThis.fetch,
-  process: ChildProcess,
+  process: Pick<ChildProcess, "exitCode" | "signalCode">,
   diagnostics: () => string,
   trace: ProviderTraceFileSink | null,
-  waitForNextProbe?: (delayMs: number) => Promise<void>,
+  waitForNextProbe?: OpenCodeListeningWake,
 ): Promise<unknown> {
   const startedAt = Date.now();
   const deadline = startedAt + 10_000;
@@ -3856,6 +3857,14 @@ async function waitForHealth(
         `provider_process_exited: provider=opencode stage=health exitCode=${process.exitCode ?? "null"} signal=${process.signalCode ?? "null"}${detail ? ` stderrTail=${detail}` : ""}`,
       );
     }
+    const sawBannerBeforeProbe = waitForNextProbe?.hasListeningBanner() ?? true;
+    const probeSignal =
+      !sawBannerBeforeProbe && waitForNextProbe
+        ? AbortSignal.any([
+            AbortSignal.timeout(1_000),
+            waitForNextProbe.preBannerSignal,
+          ])
+        : AbortSignal.timeout(1_000);
     try {
       const requestFrameId = trace?.frame({
         direction: "client_to_provider",
@@ -3874,7 +3883,7 @@ async function waitForHealth(
       }
       const response = await fetcher(`${baseUrl}/global/health`, {
         headers: { Authorization: authHeader },
-        signal: AbortSignal.timeout(1_000),
+        signal: probeSignal,
       });
       const raw = await response.text();
       const responseFrameId = trace?.frame({
@@ -3897,10 +3906,25 @@ async function waitForHealth(
         return parsed;
       }
     } catch {
-      /* server is still starting */
+      if (
+        process.exitCode !== null ||
+        process.signalCode !== null ||
+        (!sawBannerBeforeProbe && waitForNextProbe?.hasListeningBanner())
+      ) {
+        continue;
+      }
     }
     const elapsed = Date.now() - startedAt;
-    const delayMs = elapsed < 500 ? 10 : elapsed < 2_000 ? 25 : 50;
+    const delayMs =
+      waitForNextProbe && !waitForNextProbe.hasListeningBanner()
+        ? elapsed < 50
+          ? 15
+          : 50
+        : elapsed < 500
+          ? 10
+          : elapsed < 2_000
+            ? 25
+            : 50;
     if (waitForNextProbe) {
       await waitForNextProbe(delayMs);
     } else {
@@ -4194,15 +4218,29 @@ async function openCodeEventStreamFailure(
   return { kind: "stream_error" };
 }
 
+type OpenCodeListeningWake = ((delayMs: number) => Promise<void>) & {
+  hasListeningBanner(): boolean;
+  preBannerSignal: AbortSignal;
+};
+
 function createOpenCodeListeningWake(child: {
   stdout: NodeJS.ReadableStream | null;
   once(event: "exit", listener: () => void): unknown;
   exitCode: number | null;
   signalCode: NodeJS.Signals | null;
-}): (delayMs: number) => Promise<void> {
+}): OpenCodeListeningWake {
   let listeningSignaled = false;
   let listeningWakePending = false;
   let wakeHealthWaiter: (() => void) | null = null;
+  const preBannerAbort = new AbortController();
+  const abortPreBanner = () => {
+    if (!preBannerAbort.signal.aborted) {
+      preBannerAbort.abort();
+    }
+  };
+  if (child.exitCode !== null || child.signalCode !== null) {
+    abortPreBanner();
+  }
   const signalHealthWaiter = () => {
     const wake = wakeHealthWaiter;
     wakeHealthWaiter = null;
@@ -4219,11 +4257,15 @@ function createOpenCodeListeningWake(child: {
     if (stdoutTail.includes("opencode server listening on")) {
       listeningSignaled = true;
       stdoutTail = "";
+      abortPreBanner();
       signalHealthWaiter();
     }
   });
-  child.once("exit", signalHealthWaiter);
-  return (delayMs: number) => {
+  child.once("exit", () => {
+    abortPreBanner();
+    signalHealthWaiter();
+  });
+  const wait = (delayMs: number) => {
     if (child.exitCode !== null || child.signalCode !== null) {
       return Promise.resolve();
     }
@@ -4244,6 +4286,10 @@ function createOpenCodeListeningWake(child: {
       wakeHealthWaiter = finish;
     });
   };
+  return Object.assign(wait, {
+    hasListeningBanner: () => listeningSignaled,
+    preBannerSignal: preBannerAbort.signal,
+  });
 }
 
 export const openCodeServerDriverInternals = {
@@ -4251,6 +4297,7 @@ export const openCodeServerDriverInternals = {
   openCodeEventStreamFailure,
   startOpenCodeProviderProxy,
   createOpenCodeListeningWake,
+  waitForHealth,
 };
 
 class AsyncQueue<T> implements AsyncIterable<T> {

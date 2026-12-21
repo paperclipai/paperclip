@@ -1,11 +1,13 @@
 import type { PluginWorkspaceParams, PluginWorkspacePrepareParams, PluginWorkspacePrepareResult, PluginWorkspaceResult } from "./workspace-provider.js";
 import type { PluginEnvironmentTaskParams, PluginEnvironmentTaskResult } from "./environment-tasks.js";
-import type { PluginAgentRuntimeState, PluginAgentRuntimeIdentity } from "./types.js";
+import type { PluginAgentRuntimeState, PluginAgentRuntimeIdentity, TelemetryPluginEvent } from "./types.js";
 import type { AgentLifecycleRequest, AgentLifecycleResult, RunStartupStage } from "@paperclipai/shared";
 import type {
   AiConnectionRouterRequest,
   AiConnectionRouterResult,
   AiProviderCatalogResult,
+  AiProviderFastResponseRequest,
+  AiProviderFastResponseResult,
   AiProviderRevokeRequest,
   AiProviderRuntimeRequest,
   AiProviderRuntimeResult,
@@ -509,6 +511,36 @@ export interface ListConnectorToolsParams {
 
 export interface ListConnectorToolsResult {
   tools: import("./types.js").ConnectorToolDescriptor[];
+}
+
+/**
+ * Input for the `notifyPluginAvailability` RPC method.
+ * Delivered when a requested plugin or integration becomes available.
+ */
+export interface PluginAvailabilityNotice {
+  /** UUID of the company that owns the availability subscription. */
+  companyId: string;
+  /**
+   * Stable delivery key identifying this availability notification (carried as
+   * `issueId` on the wire). The host may retry delivery after an RPC timeout,
+   * worker crash, or transient failure even if the plugin already sent the
+   * email before the acknowledgement reached the host. Plugin authors MUST
+   * pass `issueId` as the downstream provider's idempotency key to prevent
+   * duplicate emails.
+   */
+  issueId: string;
+  /** Display name of the plugin or integration that is now available. */
+  pluginName: string;
+  /** Verified recipient email address for the availability notification. */
+  email: string;
+}
+
+/**
+ * Result returned by the `notifyPluginAvailability` RPC method.
+ * The host marks the subscription sent only when `accepted` is `true`.
+ */
+export interface PluginAvailabilityNotifyResult {
+  accepted: boolean;
 }
 
 export interface PluginExternalObjectUrlCandidate {
@@ -1479,6 +1511,15 @@ export interface HostToWorkerMethods {
   getAiProviderCatalog: [params: Record<string, never>, result: AiProviderCatalogResult];
   prepareAiProviderRuntime: [params: AiProviderRuntimeRequest, result: AiProviderRuntimeResult];
   revokeAiProviderRuntime: [params: AiProviderRevokeRequest, result: void];
+  resolveFastResponseRuntime: [
+    params: AiProviderFastResponseRequest,
+    result: AiProviderFastResponseResult | null,
+  ];
+  notifyPluginAvailability: [
+    params: PluginAvailabilityNotice,
+    result: PluginAvailabilityNotifyResult,
+  ];
+  emitTelemetryEvent: [params: TelemetryPluginEvent, result: null];
   resolveExternalObject: [
     params: ResolveExternalObjectParams,
     result: PluginExternalObjectResolveResult,
@@ -1625,6 +1666,9 @@ const optionalWorkerMethods = [
   "getAiProviderCatalog",
   "prepareAiProviderRuntime",
   "revokeAiProviderRuntime",
+  "resolveFastResponseRuntime",
+  "notifyPluginAvailability",
+  "emitTelemetryEvent",
   "resolveExternalObject",
   "refreshExternalObjects",
   "environmentValidateConfig",

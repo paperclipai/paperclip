@@ -43,6 +43,14 @@ it("rejects changed requirements or prepared configurations for the same identit
       provider: { ...prepared.provider, instructions: "Changed instructions" } }, requirements.identity))
       .toThrow("runner_prepared_launch_recovery_changed");
     expect(store.load(requirements.identity)).toEqual({ requirements, prepared });
+    const replacement = {
+      ...prepared,
+      configurationId: "replaced",
+      provider: { ...prepared.provider, cwd: "/guest/work-2" },
+    };
+    store.save(requirements, replacement, requirements.identity, { replaceExisting: true });
+    expect(store.load(requirements.identity)).toEqual({ requirements, prepared: replacement });
+    expect(JSON.parse(readFileSync(join(root, "launch-preparation.json"), "utf8")).entries).toHaveLength(1);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
