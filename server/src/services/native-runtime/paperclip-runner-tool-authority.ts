@@ -446,6 +446,30 @@ function apiToolResult(value: unknown) {
   return { ...response, apiOperationId: operationId };
 }
 
+function requiresGrokFileGrant(path: string, input: { files?: RunnerApiFile[] }) {
+  return Boolean(input.files?.length) || /\/(?:attachments|assets)\/[^/]+\/content$/.test(path) || /\/file-resources\/content$/.test(path);
+}
+
+const GROK_ATTACHMENT_SCOPE_DENIALS = new Set([
+  "paperclip_runner_chat_attachment_binding_denied",
+  "paperclip_runner_chat_attachment_destination_denied",
+  "paperclip_runner_chat_attachment_principal_denied",
+  "paperclip_runner_chat_attachment_read_not_authorized",
+]);
+
+// These known attachment denials happen before a content read. Return a failed tool result so the external operation gets a terminal receipt and the Grok assignment can still finish.
+function grokAttachmentDenied() {
+  return {
+    outcome: "failed",
+    code: "grok_attachment_scope_unavailable",
+    message: "This file source is unavailable. Use paperclip_grok_get_download_url or paperclip_grok_get_upload_url for the current task only.",
+  };
+}
+
+function isGrokAttachmentScopeDenied(error: unknown) {
+  return error instanceof Error && GROK_ATTACHMENT_SCOPE_DENIALS.has(error.message);
+}
+
 const TASK_API_PATHS: Readonly<Record<string, readonly [string, string]>> = {
   get_task: ["GET", "/api/issues/{id}"],
   comment_on_task: ["POST", "/api/issues/{id}/comments"],
@@ -1074,6 +1098,7 @@ export class PaperclipRunnerToolAuthority {
       const scope = this.binding.chatAttachmentReadScope;
       const identityKeys = ["companyId", "issueId", "runId", "agentId"] as const;
       if (!scope || identityKeys.some((key) => scope.options.binding[key] !== this.binding[key])) {
+        if (this.binding.firstPartyOnly) return grokAttachmentDenied();
         throw new Error("paperclip_runner_chat_attachment_read_scope_unavailable");
       }
       if (Object.keys(input).some((key) => key !== "sourceCommentId" && key !== "attachmentId")) {
@@ -1082,6 +1107,9 @@ export class PaperclipRunnerToolAuthority {
       return scope.read({
         sourceCommentId: requiredUuid(input.sourceCommentId),
         attachmentId: requiredUuid(input.attachmentId),
+      }).catch((error: unknown) => {
+        if (this.binding.firstPartyOnly && isGrokAttachmentScopeDenied(error)) return grokAttachmentDenied();
+        throw error;
       });
     }
     if (call.tool === READ_CURRENT_WAKE_COMMENTS_TOOL_NAME) {
@@ -1114,6 +1142,9 @@ export class PaperclipRunnerToolAuthority {
           input.cursor === null || input.cursor === undefined
             ? null
             : requiredString(input.cursor),
+      }).catch((error: unknown) => {
+        if (this.binding.firstPartyOnly && isGrokAttachmentScopeDenied(error)) return grokAttachmentDenied();
+        throw error;
       });
     }
     if (call.tool === REUSE_CHAT_ATTACHMENT_TOOL_NAME) {
@@ -1645,6 +1676,7 @@ export class PaperclipRunnerToolAuthority {
     };
     if (this.binding.firstPartyOnly && /\/(?:workspaces|workspace-runtime|repositories|tool-gateway|tool-connections|tool-profiles|tools|connection-intents|connections|plugins)(?:\/|$)/.test(operation.path)) throw forbidden("Third-party tools through Paperclip are unavailable for this Grok Bot connection.");
     const sensitiveResponse = runnerApiSensitiveResponse(operation.method, operation.path);
+    if (this.binding.firstPartyOnly && requiresGrokFileGrant(operation.path, input)) return grokAttachmentDenied();
     await this.#assertDotApiFileAccess(operation.path, input);
     const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
     if (!apiUrl) throw new Error("Paperclip API origin is unavailable");
@@ -2398,7 +2430,7 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #assertDotApiFileAccess(path: string, input: { pathParams?: Record<string, string>; files?: RunnerApiFile[] }) {
-    if (this.binding.firstPartyOnly && (input.files?.length || /\/(?:attachments|assets)\/[^/]+\/content$/.test(path) || /\/file-resources\/content$/.test(path))) {
+    if (this.binding.firstPartyOnly && requiresGrokFileGrant(path, input)) {
       throw forbidden("Use this Grok work session's bounded upload or download grant; direct file API access is unavailable.");
     }
     if (!this.binding.dotRuntime) return;
