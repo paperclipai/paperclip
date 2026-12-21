@@ -4506,6 +4506,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #sessionId: string | null = null;
   #providerIdentity: Record<string, unknown> | null = null;
   #openingCommandId: string | null = null;
+  #deferredRecoveryProbeUnqueued = false;
   #turnControls: NativeTurnControlCapabilities = { steering: false, queuedFollowUp: false };
 
   #attachmentDownloadSupport?: Promise<boolean>;
@@ -4872,7 +4873,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   }
 
   #openingCommandUnanswered(): boolean {
-    return this.#openingCommandId !== null && this.#core?.getCommand(this.#openingCommandId)?.status === "pending";
+    return this.#openingCommandId !== null && (this.#deferredRecoveryProbeUnqueued || this.#core?.getCommand(this.#openingCommandId)?.status === "pending");
   }
 
   async request(
@@ -8154,13 +8155,25 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       sourceAttachmentTarget !== null && candidateRunnerState?.pendingProviderCleanup != null
         ? core.prepareTurnStopForProviderCleanup(candidateRunnerState)
         : null;
+    // Defer queuing runner.drain for released/cross-run adopted warm runners until
+    // after the adopted connection authenticates, so a failed connection attempt does
+    // not leave an unsettled runner.drain persisted in the predecessor's journal.
+    const deferRecoveryProbeUntilAdoptedConnection =
+      this.options.adoptExistingRunner !== undefined &&
+      !sourceAttachmentTarget &&
+      (this.options.releaseResume?.releasedSource !== undefined ||
+        (this.#authorityRunId() !== undefined &&
+          this.#authorityRunId() !== desiredIdentity.runId));
     const recoveryProbeCommandId =
       warmRecovery === null && exactAuthority && runAttachment === null
         ? `command_resume_probe_${randomUUID().replaceAll("-", "")}`
         : null;
     if (recoveryProbeCommandId !== null) {
-      core.queueCommand(sourceAttachmentTarget ? "session.open" : "runner.drain", {}, recoveryProbeCommandId);
       this.#openingCommandId = recoveryProbeCommandId;
+      this.#deferredRecoveryProbeUnqueued = deferRecoveryProbeUntilAdoptedConnection;
+      if (!deferRecoveryProbeUntilAdoptedConnection) {
+        core.queueCommand(sourceAttachmentTarget ? "session.open" : "runner.drain", {}, recoveryProbeCommandId);
+      }
     }
     // A controller retry can open the exact authority after run.attach has
     // already reached a durable outcome. Re-observe that command instead of
@@ -8537,6 +8550,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         adoptedRunner,
         newTransitionRegistration?.ready ?? registration?.ready,
       ));
+      if (deferRecoveryProbeUntilAdoptedConnection && recoveryProbeCommandId !== null) {
+        core.queueCommand("runner.drain", {}, recoveryProbeCommandId, true);
+        this.#deferredRecoveryProbeUnqueued = false;
+      }
     }
     // Only a replacement executor can be restoring a cold Pi process. Share
     // one deadline across every recovery barrier; live adoption stays at 30 s.
