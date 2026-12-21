@@ -33,7 +33,7 @@ This rule applies to Vitest and Playwright test files across `packages/db`, `ser
    - Never demote suites covering company isolation, board/agent authz, atomic checkout, single-assignee rules, approval gates, budget hard-stops, mutation activity logging, secrets/CSRF/redaction/privacy, or telemetry/Sentry contracts into `scripts/ci/nightly-only-suites.json`.
 
 6. **Exercise the real mechanism, prove absence assertions are non-vacuous, and isolate session state.**
-   - Configure caching, query-plan, and concurrency tests with production defaults and real drivers rather than bare defaults, bespoke ORM proxies, or planner GUC overrides (such as disabling sequential scans) that mask regressions.
+   - Configure caching, query-plan, and concurrency tests with production defaults and real drivers rather than bare defaults or bespoke ORM proxies. Reserve planner GUC overrides (such as `disableSeqScan` in `server/src/__tests__/helpers/query-plan.ts`) for `EXPLAIN` index-eligibility or small-fixture plan-shape assertions on an isolated single-connection client; do not use unverified planner overrides in behavioral tests to hide cost-model regressions.
    - When asserting the absence of work (zero extra refetches, statements, or storage reads), use realistic data shapes (such as incompressible payloads when testing wide-row or external storage behavior) and verify that the underlying counter or spy is active (for example via the initial read, an invalidation, or an unguarded control) so the zero assertion cannot pass vacuously.
    - Isolate mutable session, connection, or global state (such as connection-level database settings, fake timers, or module caches) per test and clean up in `finally` or `afterEach` so parallel CI workers cannot contaminate each other.
 
@@ -45,4 +45,4 @@ Run `node scripts/check-test-budget.mjs` (or `--base <ref>` / `--files <paths...
 
 - Flag new PR test files with unannotated sleeps `> 1000ms`, historical SQL migration replay files, static prose-grep guidance tests, or tiny `<= 80` LOC embedded-Postgres files that belong in an existing owner suite.
 - Flag any edit to `scripts/ci/nightly-only-suites.json` that adds missing/duplicate paths or demotes a core control-plane or security/privacy invariant suite.
-- Flag tests that force query plans with artificial `enable_*` overrides, assert "zero work" vacuously without realistic data or proof that the counter/spy is active, or mutate shared connection/session state without per-test isolation and cleanup.
+- Flag tests that use planner GUC overrides outside `EXPLAIN` index-eligibility or plan-shape checks (or on shared multi-connection pools), assert "zero work" vacuously without realistic data or proof that the counter/spy is active, or mutate shared connection/session state without per-test isolation and cleanup.
