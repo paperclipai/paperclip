@@ -1,6 +1,6 @@
 {
-  "inputSha256": "d2efc0c19879942fb4739413b9b154d34f5a4a06c24aac745128019c8e2fc374",
-  "outputSha256": "d2efc0c19879942fb4739413b9b154d34f5a4a06c24aac745128019c8e2fc374",
+  "inputSha256": "cf38693a8f02c8c6e1b36c707dae544588882a18d5c6c498f07c90a6225ea642",
+  "outputSha256": "cf38693a8f02c8c6e1b36c707dae544588882a18d5c6c498f07c90a6225ea642",
   "patchSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "basis": "Admitted by the trusted master lockfile refresh after a verified Dependabot lockfile merged. No correction is needed."
 }
