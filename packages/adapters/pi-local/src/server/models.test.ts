@@ -92,6 +92,32 @@ describe("pi models", () => {
     }
   });
 
+  it("falls back to the stderr model list when stdout only has warnings", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "paperclip-pi-models-"));
+    const command = join(directory, "pi");
+    await writeFile(
+      command,
+      [
+        "#!/bin/sh",
+        `printf 'Warning:  no  models  configured\n'`,
+        `printf 'provider  model\n' >&2`,
+        `printf 'xai  grok-4\n' >&2`,
+        `printf 'anthropic  claude-opus-5-5\n' >&2`,
+        "",
+      ].join("\n"),
+    );
+    await chmod(command, 0o755);
+    try {
+      const models = await discoverPiModels({ command });
+      expect(models.map((entry) => entry.id)).toEqual([
+        "anthropic/claude-opus-5-5",
+        "xai/grok-4",
+      ]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("ignores warning lines that would otherwise parse as a model", async () => {
     const directory = await mkdtemp(join(tmpdir(), "paperclip-pi-models-"));
     const command = join(directory, "pi");
