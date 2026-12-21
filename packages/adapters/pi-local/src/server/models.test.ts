@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  discoverPiModels,
   ensurePiModelConfiguredAndAvailable,
   listPiModels,
   resetPiModelsCacheForTests,
@@ -59,6 +60,78 @@ describe("pi models", () => {
         message:
           "Configured Pi model is unavailable: provider/missing. 13 models are available; list them with `pi --list-models`.",
       });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+  it("prefers the stdout model list over stderr warnings", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "paperclip-pi-models-"));
+    const command = join(directory, "pi");
+    await writeFile(
+      command,
+      [
+        "#!/bin/sh",
+        `printf 'Warning: No models match pattern "openai/*"\\n' >&2`,
+        `printf 'Warning: No models match pattern "anthropic/*"\\n' >&2`,
+        `printf 'provider       model\\n'`,
+        `printf 'anthropic      claude-opus-5-5\\n'`,
+        `printf 'deepseek       deepseek-v4-pro\\n'`,
+        "",
+      ].join("\n"),
+    );
+    await chmod(command, 0o755);
+
+    try {
+      const models = await discoverPiModels({ command });
+      expect(models.map((entry) => entry.id)).toEqual([
+        "anthropic/claude-opus-5-5",
+        "deepseek/deepseek-v4-pro",
+      ]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores warning lines that would otherwise parse as a model", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "paperclip-pi-models-"));
+    const command = join(directory, "pi");
+    await writeFile(
+      command,
+      [
+        "#!/bin/sh",
+        `printf 'Warning:  provider  model\\n' >&2`,
+        `printf 'Warning:  openai  gpt-5\\n' >&2`,
+        "",
+      ].join("\n"),
+    );
+    await chmod(command, 0o755);
+
+    try {
+      await expect(discoverPiModels({ command })).resolves.toEqual([]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores warning lines in stdout while keeping the model list", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "paperclip-pi-models-"));
+    const command = join(directory, "pi");
+    await writeFile(
+      command,
+      [
+        "#!/bin/sh",
+        `printf 'Warning:  no  models  configured\\n'`,
+        `printf 'Warning:  openai  gpt-5\\n'`,
+        `printf 'provider  model\\n'`,
+        `printf 'xai  grok-4\\n'`,
+        "",
+      ].join("\n"),
+    );
+    await chmod(command, 0o755);
+
+    try {
+      const models = await discoverPiModels({ command });
+      expect(models.map((entry) => entry.id)).toEqual(["xai/grok-4"]);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
