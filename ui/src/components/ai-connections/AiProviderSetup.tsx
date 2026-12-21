@@ -84,6 +84,7 @@ type ProviderChoice = (typeof providers)[number]["id"] | "github";
 export function AiProviderSetup({
   companyId,
   agentId,
+  initialAgentIds,
   environmentId,
   initialProvider,
   initialProtocol,
@@ -100,6 +101,7 @@ export function AiProviderSetup({
 }: {
   companyId: string;
   agentId?: string;
+  initialAgentIds?: string[];
   environmentId?: string;
   initialProvider?: ProviderChoice;
   initialProtocol?: AiProviderRouting["protocol"];
@@ -136,7 +138,9 @@ export function AiProviderSetup({
   );
   const [ownershipChoice, setOwnership] = useState<"personal" | "shared">();
   const [allAgentsChoice, setAllAgents] = useState<boolean>();
-  const [agentIds, setAgentIds] = useState(new Set(agentId ? [agentId] : []));
+  const [agentIds, setAgentIds] = useState(
+    new Set(initialAgentIds?.length ? initialAgentIds : agentId ? [agentId] : []),
+  );
   const [protocol, setProtocol] = useState<AiProviderRouting["protocol"]>(
     reconnect?.routing?.protocol ?? initialProtocol ?? "responses",
   );

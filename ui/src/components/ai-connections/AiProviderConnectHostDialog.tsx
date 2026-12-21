@@ -1,0 +1,249 @@
+import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { CheckCircle2, Loader2, RotateCcw, Sparkles } from "lucide-react";
+import type { AiConnectionBinding } from "@paperclipai/shared";
+import { describeError } from "@/api/errors";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { queryKeys } from "@/lib/queryKeys";
+import { AiProviderSetup } from "./AiProviderSetup";
+
+export const AI_PROVIDER_CONNECT_EVENT = "paperclip:connect-ai-provider" as const;
+
+export type ConnectableAiBinding = Exclude<AiConnectionBinding, { mode: "responsible_user" }>;
+
+export interface ConnectAiProviderCompletionResult {
+  title?: string;
+  description?: string;
+}
+
+export interface ConnectAiProviderEventDetail {
+  companyId: string;
+  title?: string;
+  description?: string;
+  submitLabel?: string;
+  agentIds?: string[];
+  onConnected?: (
+    binding: ConnectableAiBinding,
+  ) =>
+    | Promise<ConnectAiProviderCompletionResult | void>
+    | ConnectAiProviderCompletionResult
+    | void;
+  onClose?: () => void;
+}
+
+type DialogPhase = "connect" | "applying" | "done" | "error";
+
+/**
+ * Generic app-shell host dialog that lets any host surface or plugin UI slot
+ * open Paperclip's native AI provider setup flow via a DOM CustomEvent
+ * (`paperclip:connect-ai-provider`) without embedding provider-specific logic
+ * in Core.
+ */
+export function AiProviderConnectHostDialog() {
+  const queryClient = useQueryClient();
+  const [request, setRequest] = useState<ConnectAiProviderEventDetail | null>(null);
+  const [phase, setPhase] = useState<DialogPhase>("connect");
+  const [completion, setCompletion] = useState<ConnectAiProviderCompletionResult | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [lastBinding, setLastBinding] = useState<ConnectableAiBinding | null>(null);
+  const requestIdRef = useRef(0);
+
+  useEffect(() => {
+    const handleOpen = (event: Event) => {
+      const detail = (event as CustomEvent<ConnectAiProviderEventDetail | undefined>).detail;
+      if (!detail || typeof detail.companyId !== "string" || !detail.companyId.trim()) {
+        return;
+      }
+      requestIdRef.current += 1;
+      setRequest(detail);
+      setPhase("connect");
+      setCompletion(null);
+      setErrorMessage(null);
+      setLastBinding(null);
+    };
+    window.addEventListener(AI_PROVIDER_CONNECT_EVENT, handleOpen);
+    return () => {
+      window.removeEventListener(AI_PROVIDER_CONNECT_EVENT, handleOpen);
+    };
+  }, []);
+
+  if (!request) return null;
+
+  const closeDialog = () => {
+    const activeRequest = request;
+    requestIdRef.current += 1;
+    setRequest(null);
+    setPhase("connect");
+    setCompletion(null);
+    setErrorMessage(null);
+    setLastBinding(null);
+    activeRequest.onClose?.();
+  };
+
+  const runOnConnected = async (binding: ConnectableAiBinding) => {
+    const activeId = requestIdRef.current;
+    const companyId = request.companyId;
+    setLastBinding(binding);
+    void queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
+
+    if (!request.onConnected) {
+      closeDialog();
+      return;
+    }
+
+    setPhase("applying");
+    setErrorMessage(null);
+    try {
+      const result = await request.onConnected(binding);
+      if (requestIdRef.current !== activeId) return;
+      void queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
+      if (result && (result.title || result.description)) {
+        setCompletion(result);
+        setPhase("done");
+      } else {
+        closeDialog();
+      }
+    } catch (err) {
+      if (requestIdRef.current !== activeId) return;
+      const described = describeError(err);
+      setErrorMessage(
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : described.body || described.title,
+      );
+      setPhase("error");
+    }
+  };
+
+  const title = request.title?.trim() || "Connect a model provider";
+  const description = request.description?.trim();
+
+  return (
+    <Dialog
+      open
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && phase !== "applying") {
+          closeDialog();
+        }
+      }}
+    >
+      <DialogContent
+        className="max-h-[90dvh] overflow-y-auto p-6 sm:max-w-xl"
+        showCloseButton={phase !== "applying"}
+        onEscapeKeyDown={(event) => {
+          if (phase === "applying") event.preventDefault();
+        }}
+        onPointerDownOutside={(event) => {
+          if (phase === "applying") event.preventDefault();
+        }}
+      >
+        {phase === "connect" && (
+          <>
+            <DialogHeader className="space-y-2 text-left">
+              <div className="flex items-center gap-2">
+                <div className="flex size-8 items-center justify-center rounded-lg border border-border bg-muted/60 text-foreground">
+                  <Sparkles className="size-4" aria-hidden="true" />
+                </div>
+                <DialogTitle className="text-lg font-semibold tracking-tight">
+                  {title}
+                </DialogTitle>
+              </div>
+              {description && (
+                <DialogDescription className="text-sm leading-relaxed text-muted-foreground">
+                  {description}
+                </DialogDescription>
+              )}
+            </DialogHeader>
+            <div className="pt-2">
+              <AiProviderSetup
+                companyId={request.companyId}
+                initialAgentIds={request.agentIds}
+                providerGrid
+                hideCancel
+                hideProviderHeading
+                submitLabel={request.submitLabel}
+                onCancel={closeDialog}
+                onComplete={(binding) => {
+                  void runOnConnected(binding);
+                }}
+              />
+            </div>
+          </>
+        )}
+
+        {phase === "applying" && (
+          <div className="flex flex-col items-center justify-center gap-3 py-10 text-center">
+            <Loader2 className="size-7 animate-spin text-muted-foreground" aria-hidden="true" />
+            <div className="space-y-1">
+              <p className="text-base font-medium text-foreground">Updating your agents…</p>
+              <p className="text-sm text-muted-foreground">
+                Switching your agents onto the newly connected model provider.
+              </p>
+            </div>
+          </div>
+        )}
+
+        {phase === "done" && (
+          <div className="space-y-5 py-2">
+            <div className="flex items-start gap-3">
+              <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/60 text-foreground">
+                <CheckCircle2 className="size-4" aria-hidden="true" />
+              </div>
+              <div className="space-y-1">
+                <h2 className="text-base font-semibold text-foreground">
+                  {completion?.title || "Model provider connected"}
+                </h2>
+                {completion?.description && (
+                  <p className="text-sm text-muted-foreground">{completion.description}</p>
+                )}
+              </div>
+            </div>
+            <div className="flex justify-end">
+              <Button type="button" onClick={closeDialog}>
+                Done
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {phase === "error" && (
+          <div className="space-y-5 py-2">
+            <div className="space-y-1">
+              <h2 className="text-base font-semibold text-foreground">
+                Could not finish updating agents
+              </h2>
+              <p className="text-sm text-muted-foreground">
+                {errorMessage || "Something went wrong while applying your new model provider."}
+              </p>
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="ghost" onClick={closeDialog}>
+                Close
+              </Button>
+              {lastBinding && (
+                <Button
+                  type="button"
+                  onClick={() => {
+                    void runOnConnected(lastBinding);
+                  }}
+                >
+                  <RotateCcw className="mr-1.5 size-3.5" aria-hidden="true" />
+                  Try again
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}

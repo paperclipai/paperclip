@@ -1,0 +1,279 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE,
+  aiProviderCatalogResultSchema,
+  aiProviderPluginManagedHarnessSchema,
+} from "@paperclipai/shared";
+import {
+  AiProviderBudgetExhaustedError,
+  findExhaustedBoundAiProviderPluginKey,
+  isAiProviderBudgetExhaustedError,
+  isAiProviderBudgetExhaustedMessage,
+} from "../services/ai-provider-exhaustion-signal.js";
+import {
+  aiProviderPluginService,
+  resetAiProviderPluginCachesForTest,
+} from "../services/ai-provider-plugin.js";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
+
+function createQueryChain<T>(rows: T[]) {
+  const chain: Record<string, unknown> = {};
+  chain.from = vi.fn(() => chain);
+  chain.where = vi.fn(() => chain);
+  chain.orderBy = vi.fn(() => chain);
+  chain.limit = vi.fn(() => Promise.resolve(rows));
+  chain.then = (resolve: (value: T[]) => unknown, reject?: (err: unknown) => unknown) =>
+    Promise.resolve(rows).then(resolve, reject);
+  return chain;
+}
+
+describe("ai-provider plugin generic budget exhaustion & onboarding contracts", () => {
+  beforeEach(() => {
+    resetAiProviderPluginCachesForTest();
+  });
+
+  it("accepts hideFromProviderPicker, onboardingAutoAssign, and budgetExhausted in shared schemas", () => {
+    const managedHarness = aiProviderPluginManagedHarnessSchema.parse({
+      baseHarness: "opencode_local",
+      label: "Managed Provider",
+      hideFromPlugins: true,
+      hideModelSelector: true,
+      autoEnable: true,
+      hideFromProviderPicker: true,
+      onboardingAutoAssign: true,
+    });
+    expect(managedHarness.hideFromProviderPicker).toBe(true);
+    expect(managedHarness.onboardingAutoAssign).toBe(true);
+
+    const catalog = aiProviderCatalogResultSchema.parse({
+      available: false,
+      reason: "Provider budget exhausted.",
+      budgetExhausted: true,
+      models: [],
+    });
+    expect(catalog.budgetExhausted).toBe(true);
+  });
+
+  it("matches generic budget-exhausted runtime error messages", () => {
+    expect(isAiProviderBudgetExhaustedMessage("ai_provider_budget_exhausted")).toBe(true);
+    expect(isAiProviderBudgetExhaustedMessage("budget_exceeded: spending limit reached")).toBe(true);
+    expect(isAiProviderBudgetExhaustedMessage("Temporary upstream 503 error")).toBe(false);
+    expect(isAiProviderBudgetExhaustedMessage(null)).toBe(false);
+  });
+
+  it("throws AiProviderBudgetExhaustedError and publishes ai_provider.budget_exhausted when catalog reports budgetExhausted", async () => {
+    const pluginRow = {
+      id: "plugin-row-1",
+      pluginKey: "example.plugin-managed-ai",
+      status: "ready",
+      manifestJson: {
+        capabilities: ["ai.providers.provide"],
+        aiProvider: {
+          name: "Managed Provider",
+          description: "Hosted inference",
+          protocol: "chat",
+          harnesses: ["opencode_local"],
+        },
+      },
+    };
+    const db = {
+      select: vi.fn(() => createQueryChain([pluginRow])),
+    } as never;
+
+    const workerManager = {
+      isRunning: vi.fn(() => true),
+      call: vi.fn(async (_pluginId: string, method: string) => {
+        if (method === "getAiProviderCatalog") {
+          return {
+            available: false,
+            budgetExhausted: true,
+            reason: "Credit limit reached.",
+            models: [],
+          };
+        }
+        throw new Error(`Unexpected method ${method}`);
+      }),
+    } as never;
+
+    const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const unsubscribe = subscribeCompanyLiveEvents("company-1", (event) => {
+      events.push({ type: event.type, payload: event.payload });
+    });
+
+    try {
+      let caught: unknown;
+      try {
+        await aiProviderPluginService(db, workerManager).prepareRuntime(
+          "example.plugin-managed-ai",
+          {
+            companyId: "company-1",
+            connectionId: "conn-1",
+            grantId: "grant-1",
+            agentId: "agent-1",
+            protocol: "chat",
+            isProbe: false,
+          },
+        );
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeInstanceOf(AiProviderBudgetExhaustedError);
+      expect(isAiProviderBudgetExhaustedError(caught)).toBe(true);
+      expect((caught as AiProviderBudgetExhaustedError).code).toBe(
+        AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE,
+      );
+      expect((caught as AiProviderBudgetExhaustedError).pluginKey).toBe(
+        "example.plugin-managed-ai",
+      );
+      expect(events).toContainEqual({
+        type: "ai_provider.budget_exhausted",
+        payload: {
+          pluginKey: "example.plugin-managed-ai",
+          agentId: "agent-1",
+        },
+      });
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("throws AiProviderBudgetExhaustedError when prepareAiProviderRuntime rejects with a budget error", async () => {
+    const pluginRow = {
+      id: "plugin-row-2",
+      pluginKey: "example.plugin-managed-ai",
+      status: "ready",
+      manifestJson: {
+        capabilities: ["ai.providers.provide"],
+        aiProvider: {
+          name: "Managed Provider",
+          description: "Hosted inference",
+          protocol: "chat",
+          harnesses: ["opencode_local"],
+        },
+      },
+    };
+    const db = {
+      select: vi.fn(() => createQueryChain([pluginRow])),
+    } as never;
+
+    const workerManager = {
+      isRunning: vi.fn(() => true),
+      call: vi.fn(async (_pluginId: string, method: string) => {
+        if (method === "getAiProviderCatalog") {
+          return {
+            available: true,
+            budgetExhausted: false,
+            models: [{ id: "openai/gpt-5", label: "GPT-5" }],
+          };
+        }
+        if (method === "prepareAiProviderRuntime") {
+          throw new Error("budget_exceeded: spending limit reached");
+        }
+        throw new Error(`Unexpected method ${method}`);
+      }),
+    } as never;
+
+    await expect(
+      aiProviderPluginService(db, workerManager).prepareRuntime(
+        "example.plugin-managed-ai",
+        {
+          companyId: "company-1",
+          connectionId: "conn-1",
+          grantId: "grant-1",
+          agentId: "agent-1",
+          protocol: "chat",
+          isProbe: false,
+        },
+      ),
+    ).rejects.toBeInstanceOf(AiProviderBudgetExhaustedError);
+  });
+
+  it("queries only the agent's bound AI provider plugin in findExhaustedBoundAiProviderPluginKey", async () => {
+    const selectQueue: unknown[][] = [
+      [
+        {
+          config: {
+            ai: {
+              provider: "openai",
+              method: "api_key",
+              routing: {
+                kind: "plugin",
+                pluginKey: "example.plugin-managed-ai",
+                protocol: "chat",
+                models: [],
+              },
+            },
+          },
+        },
+      ],
+      [
+        {
+          id: "plugin-row-bound",
+          manifestJson: {
+            capabilities: ["ai.providers.provide"],
+            aiProvider: {
+              name: "Managed Provider",
+              description: "Hosted inference",
+              protocol: "chat",
+              harnesses: ["opencode_local"],
+            },
+          },
+        },
+      ],
+    ];
+    const db = {
+      select: vi.fn(() => createQueryChain(selectQueue.shift() ?? [])),
+    } as never;
+
+    const call = vi.fn(async (pluginId: string, method: string) => {
+      if (pluginId === "plugin-row-bound" && method === "getAiProviderCatalog") {
+        return {
+          available: false,
+          budgetExhausted: true,
+          models: [],
+        };
+      }
+      throw new Error(`Unexpected worker call to ${pluginId}:${method}`);
+    });
+    const workerManager = {
+      isRunning: vi.fn((pluginId: string) => pluginId === "plugin-row-bound"),
+      call,
+    } as never;
+
+    const exhaustedPluginKey = await findExhaustedBoundAiProviderPluginKey(db, workerManager, {
+      companyId: "company-1",
+      runtimeConfig: {
+        aiConnection: {
+          connectionId: "conn-managed",
+          grantId: "grant-managed",
+          provider: "openai",
+          method: "api_key",
+          mode: "shared",
+        },
+      },
+    });
+
+    expect(exhaustedPluginKey).toBe("example.plugin-managed-ai");
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(call).toHaveBeenCalledWith("plugin-row-bound", "getAiProviderCatalog", {});
+  });
+
+  it("returns null when the agent is not bound to an exhausted AI provider plugin", async () => {
+    const db = {
+      select: vi.fn(() => createQueryChain([])),
+    } as never;
+    const call = vi.fn();
+    const workerManager = {
+      isRunning: vi.fn(() => true),
+      call,
+    } as never;
+
+    const result = await findExhaustedBoundAiProviderPluginKey(db, workerManager, {
+      companyId: "company-1",
+      runtimeConfig: {},
+    });
+    expect(result).toBeNull();
+    expect(call).not.toHaveBeenCalled();
+  });
+});

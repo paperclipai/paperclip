@@ -10,7 +10,6 @@ import {
   getDefaultCloudTrialInferenceController,
   type CloudTrialInferenceController,
 } from "../services/cloud-trial-inference.js";
-import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { trackCloudPostHogEvent, trackCloudTrialExposure } from "../telemetry.js";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 
@@ -41,7 +40,6 @@ export function cloudInferenceInternalProxyRoutes(
 export function cloudInferenceRoutes(
   db: Db,
   controller: CloudTrialInferenceController = getDefaultCloudTrialInferenceController(),
-  options: { pluginWorkerManager?: PluginWorkerManager } = {},
 ) {
   const router = Router();
 
@@ -55,7 +53,6 @@ export function cloudInferenceRoutes(
       await controller.getCompanyStatus(db, companyId, {
         refreshUsage,
         actor: req.actor,
-        pluginWorkerManager: options.pluginWorkerManager,
       }),
     );
   });
@@ -75,16 +72,10 @@ export function cloudInferenceRoutes(
       }
       const actor = getActorInfo(req);
       try {
-        const result = await controller.migrateTrialAgents(
-          db,
-          companyId,
-          req.body,
-          {
-            userId: actor.actorId,
-            actor: req.actor,
-          },
-          { pluginWorkerManager: options.pluginWorkerManager },
-        );
+        const result = await controller.migrateTrialAgents(db, companyId, req.body, {
+          userId: actor.actorId,
+          actor: req.actor,
+        });
         res.setHeader("Cache-Control", "no-store");
         res.json(result);
       } catch (err) {

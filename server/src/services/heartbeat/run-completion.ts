@@ -26,6 +26,7 @@ import {
   STAGED_ATTACHMENT_REFUSAL_ACTION,
 } from "../native-runtime/native-staged-attachment-diagnostics.js";
 import {
+  AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE,
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
   CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
   withoutSqlStatementText,
@@ -34,7 +35,11 @@ import {
   isCloudTrialExhaustedError,
   isCloudTrialWorkRequiresModelError,
 } from "../cloud-trial-inference.js";
-import { isManagedAiAgentProviderExhausted } from "../managed-ai-exhaustion.js";
+import {
+  findExhaustedBoundAiProviderPluginKey,
+  isAiProviderBudgetExhaustedError,
+  publishAiProviderBudgetExhaustedEvent,
+} from "../ai-provider-exhaustion-signal.js";
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { nativeTaskSessionPublicationHandled } from "../native-runtime/native-task-session-publication.js";
 import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResumeCause } from "../native-runtime/native-exact-resume-failure.js";
@@ -665,18 +670,19 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             );
     const recordedResponsibleUserDenialCode =
       normalizeResponsibleUserDenialCode(latestRun?.errorCode);
-    const managedAiBudgetExhausted =
+    const exhaustedAiProviderPluginKey =
       outcome === "failed" &&
-      (!adapterResult.errorCode || adapterResult.errorCode === "adapter_failed") &&
-      (await isManagedAiAgentProviderExhausted(db, pluginWorkerManager, agent));
+      (!adapterResult.errorCode || adapterResult.errorCode === "adapter_failed")
+        ? await findExhaustedBoundAiProviderPluginKey(db, pluginWorkerManager, agent)
+        : null;
     const runErrorCode =
       outcome === "timed_out"
         ? "timeout"
         : outcome === "cancelled"
           ? (latestRun?.errorCode ?? "cancelled")
           : outcome === "failed"
-            ? (managedAiBudgetExhausted
-                ? CLOUD_TRIAL_EXHAUSTED_ERROR_CODE
+            ? (exhaustedAiProviderPluginKey
+                ? AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE
                 : (adapterResult.errorCode ??
                   recordedResponsibleUserDenialCode ??
                   "adapter_failed"))
@@ -950,16 +956,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       }
     }
     if (persistedRun) {
-      if (managedAiBudgetExhausted) {
-        publishLiveEvent({
+      if (exhaustedAiProviderPluginKey) {
+        publishAiProviderBudgetExhaustedEvent({
           companyId: run.companyId,
-          type: "cloud_trial.status.updated",
-          payload: {
-            status: "exhausted",
-            gateReason: "exhausted",
-            llmBlocked: true,
-            heldIssueCount: 0,
-          },
+          pluginKey: exhaustedAiProviderPluginKey,
+          agentId: run.agentId,
         });
       }
       // Accounting recovery is independent of workspace or issue finalization.
@@ -2250,6 +2251,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const ownedAiSelectionRejection = isOwnedAiConnectionSelectionRejection(
       configurationIncompleteSetupFailure?.resultJson.configurationIncomplete);
     const setupFailureErrorCode =
+      (isAiProviderBudgetExhaustedError(outerErr) ? AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE : null) ??
       (isCloudTrialExhaustedError(outerErr) ? CLOUD_TRIAL_EXHAUSTED_ERROR_CODE : null) ??
       (isCloudTrialWorkRequiresModelError(outerErr) ? CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE : null) ??
       (controllerLeaseLost && !ownedAiSelectionRejection ? CONTROLLER_LEASE_LOST_FAILURE_CODE : null) ??

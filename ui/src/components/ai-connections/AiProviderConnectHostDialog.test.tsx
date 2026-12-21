@@ -1,0 +1,186 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AiConnectionBinding } from "@paperclipai/shared";
+import {
+  AI_PROVIDER_CONNECT_EVENT,
+  AiProviderConnectHostDialog,
+  type ConnectAiProviderEventDetail,
+} from "./AiProviderConnectHostDialog";
+
+let capturedSetupProps: {
+  companyId?: string;
+  initialAgentIds?: string[];
+  submitLabel?: string;
+  onComplete?: (binding: Exclude<AiConnectionBinding, { mode: "responsible_user" }>) => void;
+  onCancel?: () => void;
+} = {};
+
+vi.mock("./AiProviderSetup", () => ({
+  AiProviderSetup: (props: typeof capturedSetupProps) => {
+    capturedSetupProps = props;
+    return (
+      <div data-testid="mock-ai-provider-setup">
+        <button
+          type="button"
+          onClick={() =>
+            props.onComplete?.({
+              provider: "anthropic",
+              method: "subscription",
+              mode: "shared",
+              connectionId: "conn-new-1",
+              grantId: "grant-new-1",
+            })
+          }
+        >
+          Complete Setup
+        </button>
+      </div>
+    );
+  },
+}));
+
+describe("AiProviderConnectHostDialog", () => {
+  let container: HTMLDivElement;
+  let root: ReturnType<typeof createRoot>;
+  let queryClient: QueryClient;
+
+  beforeEach(() => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    capturedSetupProps = {};
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    queryClient.clear();
+  });
+
+  function renderDialog() {
+    return act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AiProviderConnectHostDialog />
+        </QueryClientProvider>,
+      );
+    });
+  }
+
+  it("opens on paperclip:connect-ai-provider, runs onConnected, and shows completion summary", async () => {
+    await renderDialog();
+    expect(document.body.querySelector("[data-testid='mock-ai-provider-setup']")).toBeNull();
+
+    const onConnected = vi.fn(async () => ({
+      title: "Agents updated",
+      description: "2 agents switched to Anthropic.",
+    }));
+    const onClose = vi.fn();
+
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent<ConnectAiProviderEventDetail>(AI_PROVIDER_CONNECT_EVENT, {
+          detail: {
+            companyId: "company-1",
+            title: "Connect a model to keep going",
+            description: "Your starter credit has been used up.",
+            submitLabel: "Connect & update",
+            agentIds: ["agent-1", "agent-2"],
+            onConnected,
+            onClose,
+          },
+        }),
+      );
+    });
+
+    expect(document.body.textContent).toContain("Connect a model to keep going");
+    expect(capturedSetupProps.companyId).toBe("company-1");
+    expect(capturedSetupProps.initialAgentIds).toEqual(["agent-1", "agent-2"]);
+    expect(capturedSetupProps.submitLabel).toBe("Connect & update");
+
+    const completeBtn = document.body.querySelector("button") as HTMLButtonElement | null;
+    const setupComplete = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Complete Setup"),
+    );
+    expect(completeBtn).not.toBeNull();
+    expect(setupComplete).toBeDefined();
+
+    await act(async () => {
+      setupComplete!.click();
+    });
+
+    expect(onConnected).toHaveBeenCalledWith({
+      provider: "anthropic",
+      method: "subscription",
+      mode: "shared",
+      connectionId: "conn-new-1",
+      grantId: "grant-new-1",
+    });
+    expect(document.body.textContent).toContain("Agents updated");
+    expect(document.body.textContent).toContain("2 agents switched to Anthropic.");
+
+    const doneBtn = Array.from(document.body.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Done",
+    );
+    expect(doneBtn).toBeDefined();
+    await act(async () => {
+      doneBtn!.click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(document.body.querySelector("[data-testid='mock-ai-provider-setup']")).toBeNull();
+  });
+
+  it("shows retry state when onConnected throws and succeeds on retry", async () => {
+    await renderDialog();
+
+    let attempts = 0;
+    const onConnected = vi.fn(async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error("Temporary network error");
+      }
+      return { title: "Recovered" };
+    });
+
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent<ConnectAiProviderEventDetail>(AI_PROVIDER_CONNECT_EVENT, {
+          detail: {
+            companyId: "company-1",
+            onConnected,
+          },
+        }),
+      );
+    });
+
+    const setupComplete = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Complete Setup"),
+    );
+    await act(async () => {
+      setupComplete!.click();
+    });
+
+    expect(document.body.textContent).toContain("Could not finish updating agents");
+    expect(document.body.textContent).toContain("Temporary network error");
+
+    const retryBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Try again"),
+    );
+    expect(retryBtn).toBeDefined();
+    await act(async () => {
+      retryBtn!.click();
+    });
+
+    expect(onConnected).toHaveBeenCalledTimes(2);
+    expect(document.body.textContent).toContain("Recovered");
+  });
+});

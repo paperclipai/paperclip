@@ -27,8 +27,8 @@ import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import {
-  isManagedAiBudgetExhaustedMessage,
-  throwManagedAiBudgetExhausted,
+  isAiProviderBudgetExhaustedMessage,
+  throwAiProviderBudgetExhausted,
   withRpcTimeout as withTimeout,
 } from "./ai-provider-exhaustion-signal.js";
 import {
@@ -58,7 +58,7 @@ export {
   invalidateAiProviderCatalogCache,
   invalidateManagedConnectionCache,
   isFastResponseExpiresAtValid,
-  isManagedAiBudgetExhaustedMessage,
+  isAiProviderBudgetExhaustedMessage,
   resetAiProviderPluginCachesForTest,
   validateFastResponseHeaders,
   validatePluginAiBaseUrl,
@@ -762,11 +762,12 @@ export function aiProviderPluginService(
     const { plugin, descriptor } = await requireReadyPlugin(pluginKey);
     const currentCatalog = await fetchCatalog(plugin.id, { forceRefresh: true });
     if (currentCatalog.budgetExhausted) {
-      throwManagedAiBudgetExhausted({
+      throwAiProviderBudgetExhausted({
         companyId: request.companyId,
         agentId: request.agentId,
+        pluginKey,
         message:
-          currentCatalog.reason || "Your starter credit has been used up. Connect a model provider to continue.",
+          currentCatalog.reason || `${descriptor.name} budget has been exhausted. Connect another model provider to continue.`,
       });
     }
     if (!currentCatalog.available) {
@@ -813,11 +814,12 @@ export function aiProviderPluginService(
     } catch (error) {
       abandoned = true;
       const message = error instanceof Error && error.message ? error.message : `${descriptor.name} could not prepare runtime credentials.`;
-      if (isManagedAiBudgetExhaustedMessage(message)) {
+      if (isAiProviderBudgetExhaustedMessage(message)) {
         invalidateAiProviderCatalogCache(workerManager, plugin.id);
-        throwManagedAiBudgetExhausted({
+        throwAiProviderBudgetExhausted({
           companyId: request.companyId,
           agentId: request.agentId,
+          pluginKey,
           message,
         });
       }

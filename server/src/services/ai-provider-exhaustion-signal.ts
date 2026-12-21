@@ -1,40 +1,87 @@
+import { and, eq } from "drizzle-orm";
+import { plugins, toolConnections, type Db } from "@paperclipai/db";
 import {
+  AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE,
+  aiConnectionMetadataSchema,
   aiProviderCatalogResultSchema,
+  aiProviderPluginDescriptorSchema,
   type AiProviderCatalogResult,
 } from "@paperclipai/shared";
 import { invalidateAiProviderCatalogCache } from "./ai-provider-catalog-cache.js";
-import { CloudTrialExhaustedError } from "./cloud-trial-key-store.js";
 import { publishLiveEvent } from "./live-events.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
-const MANAGED_AI_BUDGET_EXHAUSTED_PATTERN =
-  /managed_ai_budget_exhausted|budget_exceeded|budget_exhausted|starter credit has been used up/i;
+const AI_PROVIDER_BUDGET_EXHAUSTED_PATTERN =
+  /ai_provider_budget_exhausted|managed_ai_budget_exhausted|budget_exceeded|budget_exhausted|starter credit has been used up/i;
 
 const SINGLE_CATALOG_TIMEOUT_MS = 5_000;
 
-export function isManagedAiBudgetExhaustedMessage(message: string | null | undefined): boolean {
-  return typeof message === "string" && MANAGED_AI_BUDGET_EXHAUSTED_PATTERN.test(message);
+export class AiProviderBudgetExhaustedError extends Error {
+  readonly status = 402;
+  readonly code = AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE;
+  readonly companyId: string;
+  readonly agentId: string;
+  readonly pluginKey: string;
+
+  constructor(
+    message: string,
+    context: { companyId: string; agentId: string; pluginKey: string },
+  ) {
+    super(message);
+    this.name = "AiProviderBudgetExhaustedError";
+    this.companyId = context.companyId;
+    this.agentId = context.agentId;
+    this.pluginKey = context.pluginKey;
+  }
 }
 
-export function throwManagedAiBudgetExhausted(input: {
+export function isAiProviderBudgetExhaustedError(
+  err: unknown,
+): err is AiProviderBudgetExhaustedError {
+  return (
+    err instanceof AiProviderBudgetExhaustedError ||
+    (typeof err === "object" &&
+      err !== null &&
+      (err as { code?: unknown }).code === AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE)
+  );
+}
+
+export function isAiProviderBudgetExhaustedMessage(
+  message: string | null | undefined,
+): boolean {
+  return typeof message === "string" && AI_PROVIDER_BUDGET_EXHAUSTED_PATTERN.test(message);
+}
+
+export function publishAiProviderBudgetExhaustedEvent(input: {
   companyId: string;
-  agentId: string;
-  message: string;
-}): never {
+  pluginKey: string;
+  agentId?: string;
+}): void {
   publishLiveEvent({
     companyId: input.companyId,
-    type: "cloud_trial.status.updated",
+    type: "ai_provider.budget_exhausted",
     payload: {
-      status: "exhausted",
-      gateReason: "exhausted",
-      llmBlocked: true,
-      heldIssueCount: 0,
+      pluginKey: input.pluginKey,
+      ...(input.agentId ? { agentId: input.agentId } : {}),
     },
   });
-  throw new CloudTrialExhaustedError(input.message, {
+}
+
+export function throwAiProviderBudgetExhausted(input: {
+  companyId: string;
+  agentId: string;
+  pluginKey: string;
+  message: string;
+}): never {
+  publishAiProviderBudgetExhaustedEvent({
+    companyId: input.companyId,
+    pluginKey: input.pluginKey,
+    agentId: input.agentId,
+  });
+  throw new AiProviderBudgetExhaustedError(input.message, {
     companyId: input.companyId,
     agentId: input.agentId,
-    gateReason: "exhausted",
+    pluginKey: input.pluginKey,
   });
 }
 
@@ -42,7 +89,11 @@ export function throwManagedAiBudgetExhausted(input: {
  * Fetches the authenticated live catalog for a single AI provider plugin worker
  * without touching any other installed plugin or creating managed connections.
  */
-export function withRpcTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+export function withRpcTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  message: string,
+): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
     promise,
@@ -70,6 +121,79 @@ export async function readSingleAiProviderPluginCatalog(
     );
     const parsed = aiProviderCatalogResultSchema.safeParse(raw);
     return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+function readAgentAiConnectionId(runtimeConfig: unknown): string | null {
+  if (!runtimeConfig || typeof runtimeConfig !== "object" || Array.isArray(runtimeConfig)) {
+    return null;
+  }
+  const aiConnection = (runtimeConfig as Record<string, unknown>).aiConnection;
+  if (!aiConnection || typeof aiConnection !== "object" || Array.isArray(aiConnection)) {
+    return null;
+  }
+  const connectionId = (aiConnection as Record<string, unknown>).connectionId;
+  return typeof connectionId === "string" && connectionId.trim() ? connectionId.trim() : null;
+}
+
+/**
+ * Authoritatively checks whether an agent is bound to an AI provider plugin
+ * whose authenticated worker catalog currently reports `budgetExhausted === true`.
+ * Queries only the bound plugin's worker so unrelated plugins cannot slow down
+ * run completion, and never trusts arbitrary run stdout/stderr text.
+ */
+export async function findExhaustedBoundAiProviderPluginKey(
+  db: Db,
+  pluginWorkerManager: PluginWorkerManager | undefined,
+  agent: { companyId: string; runtimeConfig: unknown },
+): Promise<string | null> {
+  if (!pluginWorkerManager || typeof (db as { select?: unknown }).select !== "function") {
+    return null;
+  }
+  const connectionId = readAgentAiConnectionId(agent.runtimeConfig);
+  if (!connectionId) return null;
+  try {
+    const [conn] = await db
+      .select({ config: toolConnections.config })
+      .from(toolConnections)
+      .where(
+        and(
+          eq(toolConnections.id, connectionId),
+          eq(toolConnections.companyId, agent.companyId),
+          eq(toolConnections.connectionPurpose, "ai"),
+          eq(toolConnections.enabled, true),
+          eq(toolConnections.status, "active"),
+        ),
+      )
+      .limit(1);
+    if (!conn) return null;
+    const aiMeta = aiConnectionMetadataSchema.safeParse(
+      (conn.config as Record<string, unknown> | null)?.ai,
+    );
+    const pluginKey =
+      aiMeta.success && aiMeta.data.routing?.kind === "plugin"
+        ? aiMeta.data.routing.pluginKey
+        : undefined;
+    if (!pluginKey) return null;
+    const [pluginRow] = await db
+      .select({ id: plugins.id, manifestJson: plugins.manifestJson })
+      .from(plugins)
+      .where(and(eq(plugins.pluginKey, pluginKey), eq(plugins.status, "ready")))
+      .limit(1);
+    if (!pluginRow) return null;
+    const manifest = pluginRow.manifestJson as
+      | { capabilities?: readonly string[]; aiProvider?: unknown }
+      | null
+      | undefined;
+    if (!manifest?.capabilities?.includes("ai.providers.provide") || !manifest.aiProvider) {
+      return null;
+    }
+    const parsed = aiProviderPluginDescriptorSchema.safeParse(manifest.aiProvider);
+    if (!parsed.success) return null;
+    const catalog = await readSingleAiProviderPluginCatalog(pluginWorkerManager, pluginRow.id);
+    return catalog?.budgetExhausted === true ? pluginKey : null;
   } catch {
     return null;
   }

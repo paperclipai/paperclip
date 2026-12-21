@@ -42,8 +42,6 @@ import {
   CloudTrialWorkRequiresModelError,
   type CloudTrialKeyStore,
 } from "./cloud-trial-key-store.js";
-import { inspectManagedAiPluginCompanyState } from "./managed-ai-exhaustion.js";
-import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
 const EXHAUSTION_ERROR_CODES = new Set([
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
@@ -720,11 +718,7 @@ export async function getCompanyCloudTrialStatus(
   db: Db,
   companyId: string,
   keyStore: CloudTrialKeyStore,
-  options: {
-    refreshUsage?: boolean;
-    actor?: AuthorizationActor;
-    pluginWorkerManager?: PluginWorkerManager;
-  } = {},
+  options: { refreshUsage?: boolean; actor?: AuthorizationActor } = {},
 ): Promise<CloudTrialInferenceStatus> {
   const [effective, companyAgents] = await Promise.all([
     resolveEffectiveOnboardingConfig(db, keyStore, {
@@ -754,37 +748,7 @@ export async function getCompanyCloudTrialStatus(
   const enabled = effective.trialInferenceEnabled;
   const onboardingVariant = effective.onboardingVariant;
 
-  const legacyTrialAgentRows = companyAgents.filter((a) => isAgentUsingCloudTrialInference(a.runtimeConfig));
-  const managedAiState = await inspectManagedAiPluginCompanyState(db, companyId, companyAgents, {
-    pluginWorkerManager: options.pluginWorkerManager,
-    checkLiveExhaustion: true,
-  });
-  const managedAgentIds = managedAiState.managedAgents.map((a) => a.id);
-  const managedBlockedRun =
-    managedAgentIds.length > 0 && !managedAiState.hasNonManagedAiConnection
-      ? await findLatestExhaustedTrialRun(db, companyId, managedAgentIds).catch(() => null)
-      : null;
-  const effectiveExhaustedPluginKeys = new Set(managedAiState.exhaustedPluginKeys);
-  if (managedBlockedRun) {
-    const blockedPluginKey = managedAiState.agentPluginKeyById.get(managedBlockedRun.agentId);
-    if (blockedPluginKey && !managedAiState.liveHealthyPluginKeys.has(blockedPluginKey)) {
-      effectiveExhaustedPluginKeys.add(blockedPluginKey);
-    }
-  }
-  const exhaustedManagedAgentRows = managedAiState.managedAgents.filter((agent) => {
-    const pluginKey = managedAiState.agentPluginKeyById.get(agent.id);
-    return Boolean(pluginKey && effectiveExhaustedPluginKeys.has(pluginKey));
-  });
-  const managedAiExhausted =
-    exhaustedManagedAgentRows.length > 0 && !managedAiState.hasNonManagedAiConnection;
-
-  const seenTrialIds = new Set(legacyTrialAgentRows.map((a) => a.id));
-  const trialAgentRows = managedAiExhausted
-    ? [
-        ...legacyTrialAgentRows,
-        ...exhaustedManagedAgentRows.filter((a) => !seenTrialIds.has(a.id)),
-      ]
-    : legacyTrialAgentRows;
+  const trialAgentRows = companyAgents.filter((a) => isAgentUsingCloudTrialInference(a.runtimeConfig));
   const trialAgents = trialAgentRows.map((a) => ({
     id: a.id,
     name: a.name,
@@ -816,7 +780,7 @@ export async function getCompanyCloudTrialStatus(
   })();
 
   const heldIssuesPromise =
-    legacyTrialAgentRows.length > 0
+    trialAgentIds.length > 0
       ? (async () => {
           const allHeldIssues = await resolveHeldTrialIssues(db, companyId, keyStore, true);
           if (!enabled) {
@@ -868,27 +832,6 @@ export async function getCompanyCloudTrialStatus(
   const heldIssueIds = heldIssues.map((h) => h.id);
 
   if (!enabled || !keyState) {
-    if (managedAiExhausted) {
-      return {
-        enabled: true,
-        onboardingVariant,
-        provider: "openrouter",
-        status: "exhausted",
-        reason: "managed_ai_budget_exhausted",
-        gateReason: "exhausted",
-        llmBlocked: true,
-        heldIssueIds: [],
-        heldIssues: [],
-        limitUsdCents: 0,
-        spentUsdCents: 0,
-        remainingUsdCents: 0,
-        defaultModel: keyStore.configuredDefaultModel(),
-        canMigrate,
-        trialAgentIds,
-        trialAgents,
-        blockedRun: blockedRun ?? managedBlockedRun,
-      };
-    }
     return {
       enabled: false,
       onboardingVariant,
@@ -914,13 +857,11 @@ export async function getCompanyCloudTrialStatus(
 
   // If the user already migrated every trial agent to their own subscription, report migrated.
   const effectiveStatus: CloudTrialInferenceState =
-    managedAiExhausted
-      ? "exhausted"
-      : state.status === "exhausted" && trialAgentIds.length === 0 && companyAgents.length > 0
-        ? "migrated"
-        : blockedRun && state.status === "active"
-          ? "exhausted"
-          : state.status;
+    state.status === "exhausted" && trialAgentIds.length === 0 && companyAgents.length > 0
+      ? "migrated"
+      : blockedRun && state.status === "active"
+        ? "exhausted"
+        : state.status;
 
   const gateReason: CloudTrialGateReason | null =
     trialAgentIds.length === 0

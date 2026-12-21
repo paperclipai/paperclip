@@ -843,7 +843,7 @@ export async function createApp(
   api.use(boardMutationGuard());
   api.use("/health", health);
   api.use(openApiRoutes({ deploymentMode: opts.deploymentMode }));
-  api.use(cloudInferenceRoutes(db, cloudTrialInferenceController, { pluginWorkerManager: workerManager }));
+  api.use(cloudInferenceRoutes(db, cloudTrialInferenceController));
   api.use(onboardingTelemetryRoutes());
   const headlessHeartbeat = heartbeatService(db, { pluginWorkerManager: workerManager });
   api.use(headlessIdentityRoutes(db, { deploymentMode: opts.deploymentMode }));

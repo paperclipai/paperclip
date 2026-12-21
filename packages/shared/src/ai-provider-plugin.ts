@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+export const AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE = "ai_provider_budget_exhausted" as const;
+
 export const AI_PROVIDER_PLUGIN_PROTOCOLS = ["chat", "responses", "messages"] as const;
 export type AiProviderPluginProtocol = (typeof AI_PROVIDER_PLUGIN_PROTOCOLS)[number];
 
