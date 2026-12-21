@@ -80,8 +80,23 @@ export type PortableTaskOwnershipRefusal =
   | "reused_lease_receipt_missing"
   | "portable_lineage_mismatch";
 
+export const PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX = "native_portable_task_ownership_unverified";
+
+const PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PATTERN = /\bnative_portable_task_ownership_unverified\b/;
+
+/** Returns true when `error` or its cause/aggregate chain carries a portable task ownership refusal. */
+export function hasPortableTaskOwnershipUnverifiedError(error: unknown, depth = 0): boolean {
+  if (!error || depth > 5) return false;
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  if (PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PATTERN.test(message)) return true;
+  if (typeof error !== "object") return false;
+  const value = error as Record<string, unknown>;
+  return hasPortableTaskOwnershipUnverifiedError(value.cause, depth + 1)
+    || (Array.isArray(value.errors) && value.errors.slice(0, 3).some(item => hasPortableTaskOwnershipUnverifiedError(item, depth + 1)));
+}
+
 function unavailable(reason?: PortableTaskOwnershipRefusal): never {
-  throw new Error(reason ? `native_portable_task_ownership_unverified (reason: ${reason})` : "native_portable_task_ownership_unverified");
+  throw new Error(reason ? `${PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX} (reason: ${reason})` : PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX);
 }
 
 const PORTABLE_TASK_METADATA_KEYS = [

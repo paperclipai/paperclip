@@ -163,6 +163,221 @@ const support = await getEmbeddedPostgresTestSupport();
     }
   });
 
+  it.each(["retired", "unconfirmed"] as const)("handles plugin-task sandbox run.prepare catalog rejection (%s)", async outcome => {
+    const home = await mkdtemp(join(tmpdir(), "catalog-plugin-task-"));
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    vi.stubEnv("PAPERCLIP_RUNNER_BINARY", process.execPath);
+    try {
+      const { runId, input, profile } = await fixture();
+      const { execution, runnerInstanceId, normalizedSessionId, reserved, direct, claim } = input;
+      const { companyId, issueId, agentId } = execution.binding;
+      const leaseId = randomUUID();
+      const root = scopedRunnerdStateRoot(execution);
+      const identity = {
+        runId, runnerInstanceId, normalizedSessionId, environmentLeaseId: leaseId,
+        turnId: `turn-${runId}`, itemId: `item-${runId}`,
+      };
+      const assignments = { prepareDirectTools: vi.fn(), directToolNames: direct.map(tool => tool.name), deferDirectTools: vi.fn(), close: vi.fn() };
+      vi.spyOn(runtimeApi, "resolveLocalRuntimeApiUrl").mockReturnValue("http://localhost");
+      vi.spyOn(live, "liveAppsForExecution").mockResolvedValue(assignments as never);
+      vi.spyOn(PaperclipRunnerToolAuthority.prototype, "definitions").mockReturnValue([...reserved, ...direct]);
+
+      let activeTaskId = "task-1";
+      let stopped = false;
+      const taskOperations: Array<{ taskId: string; kind: string }> = [];
+      const runnerTask = vi.fn(async (operation: unknown) => {
+        const op = operation as { kind: string; configurationId?: string; provider?: string };
+        taskOperations.push({ taskId: activeTaskId, kind: op.kind });
+        switch (op.kind) {
+          case "describe":
+            if (stopped && activeTaskId === "task-1") {
+              activeTaskId = "task-2";
+              stopped = false;
+            }
+            return {
+              kind: "description",
+              taskId: activeTaskId,
+              launchPreparationVersion: 1,
+              projectAuthCheckVersion: 1,
+              workspaceFileReadVersion: 1,
+              workspaceFileWriteVersion: 1,
+              runner: { version: "0.3.0", digest: `sha256:${"a".repeat(64)}` },
+            };
+          case "prepare":
+            return {
+              kind: "prepared",
+              taskId: activeTaskId,
+              launch: {
+                configurationId: `cfg-${activeTaskId}`,
+                requirementsDigest: `sha256:${"b".repeat(64)}`,
+                provider: { kind: "codex", workingDirectory: "/workspace" },
+              },
+            };
+          case "check_project_auth":
+            return {
+              kind: "project_auth",
+              taskId: activeTaskId,
+              provider: op.provider,
+              configurationId: op.configurationId,
+              allowed: true,
+            };
+          case "submit":
+            stopped = false;
+            return { kind: "accepted", taskId: activeTaskId };
+          case "connection":
+            return {
+              kind: "connection",
+              taskId: activeTaskId,
+              endpoint: {
+                kind: "authenticated_websocket",
+                websocketUrl: "wss://127.0.0.1:1/prp",
+                generation: activeTaskId,
+                secretHeaders: [],
+              },
+            };
+          case "stop":
+            stopped = true;
+            return { kind: "accepted", taskId: activeTaskId };
+          case "status":
+            return {
+              kind: "status",
+              taskId: activeTaskId,
+              phase: stopped ? "completed" : "running",
+              executionStopped: stopped,
+              sessionStateAvailable: false,
+            };
+          case "complete":
+            return { kind: "accepted", taskId: activeTaskId };
+          default:
+            throw new Error(`Unexpected plugin task op: ${op.kind}`);
+        }
+      });
+
+      const accepted = vi.fn();
+      let capturedTransportOptions: Parameters<typeof runner.createRunnerdCodexTransport>[0] | undefined;
+      vi.spyOn(runner, "createRunnerdCodexTransport").mockImplementation(transportOptions => {
+        capturedTransportOptions = transportOptions;
+        return { transport: {} as never } as never;
+      });
+      const builds = vi.spyOn(runner, "createNativeSessionBackend").mockImplementation((_execution, options) => {
+        options!.codexTransportFactory?.();
+        const transportOptions = capturedTransportOptions!;
+        return {
+          descriptor: async () => ({ kind: "codex", displayName: "Codex", version: "0.3.0", protocolVersion: "1" }),
+          openSession: async (session: unknown) => {
+            const core = new runner.DurablePrpControlPlane({
+              identity, stateDirectory: join(root, "control-plane"),
+              expectedRunnerVersion: "0.3.0", expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+            });
+            try {
+              const registration = await transportOptions.controlPlaneRegistration!(core, identity);
+              const launch = await transportOptions.prepareLaunch!({
+                schema: "paperclip.runner.launch-requirements.v1",
+                identity,
+                provider: "codex",
+                model: "gpt-5",
+                instructions: "You are a Paperclip agent.",
+                runtimeContext: null,
+                settings: {},
+                approvalPolicy: "never",
+                readOnly: false,
+                preparedConversation: false,
+                includeCollaborationModeInstructions: true,
+              } as never);
+              const authorizedTools = authorizedToolSetForProvider("codex", [...options!.dynamicTools!, ...codexSemanticToolSpecs()]);
+              const payload = { provider: launch.provider, authorizedTools };
+              core.persistRunAttachTemplate(payload);
+              const command = core.queueCommand("run.prepare", payload);
+              const result = {
+                commandId: command.commandId, commandType: command.type, controllerSeq: command.controllerSeq,
+                status: "failed", result: { code: "command_execution_failed", classification: "initial_tool_catalog_capacity" },
+              };
+              const rejected = { ...command, status: "failed", result };
+              if (options!.dynamicTools!.length > reserved.length) {
+                Object.assign(core.store.state.commands[0]!, rejected);
+              }
+              core.queueCommand("session.open", { reuse: "same_session" });
+              const handle = transportOptions.runnerProcessLauncher!({
+                command: process.execPath,
+                args: [],
+                cwd: "/workspace",
+                environment: {},
+                nativeRunner: {
+                  identity,
+                  ticket: "ticket-1",
+                  connection: { mode: "external" },
+                  stateDirectory: "/remote/runner",
+                  runnerVersion: "0.3.0",
+                  runnerDigest: `sha256:${"a".repeat(64)}`,
+                  maxOutboxBytes: 1024,
+                  p0ReserveBytes: 256,
+                  lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
+                },
+              });
+              await vi.waitFor(() => expect(runnerTask).toHaveBeenCalledWith(expect.objectContaining({ kind: "submit" }), expect.anything()));
+              if (options!.dynamicTools!.length > reserved.length) {
+                await registration.release();
+                await registration.checkpoint?.("unsettled");
+                await handle.completion;
+                const error = await waitForRunnerCommand({
+                  type: command.type, identity, deadline: Date.now() + 1000, abortOnClose: true,
+                  isClosed: () => false, throwIfFailed: () => {}, runnerHasExited: async () => false,
+                  failureCode: () => "startup_failed", command: () => rejected,
+                }).catch((cause: unknown) => cause);
+                throw Object.assign(error, { runnerExitConfirmed: outcome !== "unconfirmed" });
+              }
+              accepted({ session, launch });
+              return { close: async () => {} };
+            } finally {
+              await core.stop();
+            }
+          },
+        } as never;
+      });
+
+      const backend = await createRunnerdBackend({
+        db,
+        execution,
+        runnerInstanceId,
+        runnerIngressAuthorized: true,
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          environmentId: randomUUID(),
+          leaseId,
+          remoteCwd: "/workspace",
+          runnerTask,
+          sandboxLeaseAcquisition: { outcome: "acquired", providerLeaseId: "task-1" },
+        } as never,
+        toolCatalogStartup: { mode: "initial", claim },
+      });
+      const session = { identity: { companyId, issueId, agentId, runId, sessionId: normalizedSessionId } };
+      if (outcome === "unconfirmed") {
+        await expect(backend.openSession(session)).rejects.toThrow("initial_tool_catalog_capacity");
+        expect(accepted).not.toHaveBeenCalled();
+        expect(assignments.deferDirectTools).not.toHaveBeenCalled();
+        expect(nativeToolCatalogFallbackMode(await profile(), runId)).toBe("initial");
+        return;
+      }
+
+      const opened = await backend.openSession(session);
+      await opened.close({ reason: "done" });
+      expect(accepted).toHaveBeenCalledOnce();
+      expect(builds.mock.calls.map(([, options]) => options!.dynamicTools)).toEqual([[...reserved, ...direct], reserved]);
+      expect(assignments.deferDirectTools).toHaveBeenCalledOnce();
+      expect(nativeToolCatalogFallbackMode(await profile(), runId)).toBe("deferred");
+      expect(taskOperations).toContainEqual({ taskId: "task-1", kind: "stop" });
+      expect(taskOperations).toContainEqual({ taskId: "task-1", kind: "complete" });
+      expect(taskOperations).toContainEqual({ taskId: "task-2", kind: "prepare" });
+      expect(taskOperations).toContainEqual({ taskId: "task-2", kind: "submit" });
+      expect((backend as { warmAttachState?: { pluginTaskId?: string } }).warmAttachState?.pluginTaskId).toBe("task-2");
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
   it("retains the exact task and all mandatory definitions and only starts the fallback once across races and restarts", async () => {
     const { runId, input, profile } = await fixture();
     expect(nativeToolCatalogFallbackMode(await profile(), runId)).toBe("initial");

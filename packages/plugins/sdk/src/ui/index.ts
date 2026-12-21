@@ -156,6 +156,7 @@ export type {
   PluginCompanyMembersHeaderActionProps,
   PluginSidebarFooterActionProps,
   PluginSidebarAccountMenuActionProps,
+  PluginSidebarAccountMenuHeaderMetaProps,
   PluginChatSetupMethodProps,
   PluginSlotComponentPropsMap,
   PluginRouteSidebarProps,

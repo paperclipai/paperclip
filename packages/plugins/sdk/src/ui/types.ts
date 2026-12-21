@@ -330,6 +330,20 @@ export interface PluginSidebarAccountMenuActionProps {
 }
 
 /**
+ * Props passed to a plugin metadata element rendered inside the sidebar
+ * account popover header beneath the user's name and email (e.g., a build
+ * or deployment badge).
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginSidebarAccountMenuHeaderMetaProps {
+  context: PluginHostContext;
+  sidebarAccountMenuHeaderMeta: {
+    menuOpen: boolean;
+  };
+}
+
+/**
  * Props passed to a plugin component that provides a chat channel setup flow
  * inside the chat endpoint setup wizard.
  *
@@ -398,6 +412,7 @@ export interface PluginSlotComponentPropsMap {
   companyMembersHeaderAction: PluginCompanyMembersHeaderActionProps;
   sidebarFooterAction: PluginSidebarFooterActionProps;
   sidebarAccountMenuAction: PluginSidebarAccountMenuActionProps;
+  sidebarAccountMenuHeaderMeta: PluginSidebarAccountMenuHeaderMetaProps;
   chatSetupMethod: PluginChatSetupMethodProps;
   commentAnnotation: PluginCommentAnnotationProps;
   commentContextMenuItem: PluginCommentContextMenuItemProps;
