@@ -323,4 +323,79 @@ describe("SlackSetup chatSetupMethod plugin slot", () => {
     expect(mockManagedSlackMount).toHaveBeenCalledTimes(1);
     expect(mockManagedSlackUnmount).not.toHaveBeenCalled();
   });
+
+  it("matches both pluginId and slot id when refreshing a latched plugin slot", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const endpoint = makeEndpoint("managed");
+    const originalSlot = {
+      id: "managed-slack-setup",
+      type: "chatSetupMethod" as const,
+      displayName: "Original Plugin Slack Setup",
+      exportName: "ManagedSlackSetup",
+      pluginId: "plugin-a",
+      pluginKey: "paperclip-cloud.plugin-a",
+      pluginDisplayName: "Plugin A",
+      pluginVersion: "0.1.0",
+    };
+    const otherPluginSameSlotId = {
+      id: "managed-slack-setup",
+      type: "chatSetupMethod" as const,
+      displayName: "Other Plugin Slack Setup",
+      exportName: "ManagedSlackSetup",
+      pluginId: "plugin-b",
+      pluginKey: "paperclip-cloud.plugin-b",
+      pluginDisplayName: "Plugin B",
+      pluginVersion: "0.1.0",
+    };
+    const renderWith = async () => {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <SlackSetup
+              endpoint={endpoint}
+              stage="credentials"
+              disabled={false}
+              autoStart
+              reconnect={false}
+              saveDetails={vi.fn(async () => {})}
+              onSaved={vi.fn()}
+              onBusy={vi.fn()}
+              onManual={vi.fn(async () => {})}
+              onContinue={vi.fn()}
+              onSaveExit={vi.fn()}
+            />
+          </QueryClientProvider>,
+        );
+      });
+    };
+
+    mockUsePluginSlots.mockReturnValue({
+      slots: [originalSlot],
+      isLoading: false,
+      hasDiscoveryFailure: false,
+      errorMessage: null,
+      error: null,
+      retry: vi.fn(),
+    });
+    await renderWith();
+    expect(mockPluginSlotMount).toHaveBeenLastCalledWith(
+      expect.objectContaining({ slot: expect.objectContaining({ pluginId: "plugin-a" }) }),
+    );
+
+    // Refresh returns plugin-b first with the same slot id, plus updated plugin-a second.
+    mockUsePluginSlots.mockReturnValue({
+      slots: [otherPluginSameSlotId, { ...originalSlot, pluginVersion: "0.1.1" }],
+      isLoading: false,
+      hasDiscoveryFailure: false,
+      errorMessage: null,
+      error: null,
+      retry: vi.fn(),
+    });
+    await renderWith();
+    expect(mockPluginSlotMount).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        slot: expect.objectContaining({ pluginId: "plugin-a", pluginVersion: "0.1.1" }),
+      }),
+    );
+  });
 });

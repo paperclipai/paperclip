@@ -75,8 +75,11 @@ export function SlackSetup(
     return legacyFallback;
   }
   const activeSlot =
-    slots.find((candidate) => candidate.id === latchedFlowRef.current?.slot?.id) ??
-    latchedFlowRef.current.slot!;
+    slots.find(
+      (candidate) =>
+        candidate.pluginId === latchedFlowRef.current?.slot?.pluginId &&
+        candidate.id === latchedFlowRef.current?.slot?.id,
+    ) ?? latchedFlowRef.current.slot!;
 
   const slotProps: Omit<PluginChatSetupMethodProps, "context"> = {
     chatSetupMethod: {
