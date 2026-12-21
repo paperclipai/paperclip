@@ -10902,6 +10902,18 @@ export function coldAdmissionTimeoutMs(provider: string | undefined, agent: stri
   return (provider === "acpx" && (agent === "pi" || agent === "claude" || agent === "antigravity")) || provider === "opencode" ? 60_000 : 30_000;
 }
 
+/**
+ * Total startup admission window when resuming a released warm sandbox Runner
+ * across remote registration (`RUNNER_BOOTSTRAP_TICKET_TTL_MS`) and post-registration
+ * provider recovery (`coldAdmissionTimeoutMs`).
+ */
+export function releasedResumeAdmissionTimeoutMs(
+  provider: string | undefined,
+  agent: string | undefined,
+): number {
+  return RUNNER_BOOTSTRAP_TICKET_TTL_MS + coldAdmissionTimeoutMs(provider, agent, true);
+}
+
 export interface RunnerCommandFailure extends Error {
   /** Private diagnostic value copied from the authenticated command result. */
   readonly runnerCommandResult: unknown;

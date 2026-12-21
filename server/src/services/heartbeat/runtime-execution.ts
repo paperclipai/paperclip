@@ -3,7 +3,7 @@ import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-comm
 import type { NativeTaskSessionPublicationContext } from "../native-runtime/native-task-session-publication.js";
 import { readClaimedNativeStopRecovery } from "../native-runtime/native-cancellation-request.js";
 import { readContextCompactionRequest } from "../context-compaction.js";
-import { remoteWorkspaceFailureCause } from "../remote-workspace-transport.js";
+import { workspaceFinalizationFailureCause } from "../native-runtime/native-workspace-failure.js";
 import { readNativePostResultFailureDiagnostic } from "../native-runtime/native-post-result-failure.js";
 import { acceptedNativeAdapterResult } from "../native-runtime/native-accepted-result-settlement.js";
 import { NativeStartupCleanupPendingError } from "../native-runtime/native-startup-cleanup.js";
@@ -1447,7 +1447,15 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           permanent: unrecoverable,
           failureCause: postResultFailure
             ? `native_post_result_failure: category=${postResultFailure.category}`
-            : remoteWorkspaceFailureCause(adapterErr),
+            : workspaceFinalizationFailureCause(adapterErr, {
+                usesPluginWorkspaceFinalization,
+                remoteWorkspaceAuthority: Boolean(remoteWorkspaceAuthority),
+                pluginFailureCode:
+                  workspaceFailureMessage === "plugin_workspace_branch_mismatch" ||
+                  workspaceFailureMessage === "plugin_workspace_owner_mismatch"
+                    ? workspaceFailureMessage
+                    : undefined,
+              }),
         });
         input.effects.onNativeWorkspaceFinalizeScheduled();
         throw new NativeWorkspaceFinalizeScheduledError(
