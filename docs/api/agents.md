@@ -223,12 +223,16 @@ Asynchronously warms the caller's agent-scoped runtime snapshot (`WarmTurnPrepar
 ```json
 {
   "source": "composer",
-  "previousAgentId": "00000000-0000-4000-8000-000000000001"
+  "previousAgentId": "00000000-0000-4000-8000-000000000001",
+  "projectId": "00000000-0000-4000-8000-000000000002",
+  "mentionedSkillKeys": ["company/deploy-checklist"]
 }
 ```
 
 - `source` (`"composer" | "onboarding"`, optional, default `"composer"`): Selects the matching default new-issue snapshot scope (`manual` vs `onboarding_first_task`).
 - `previousAgentId` (UUID, optional): Cancels any in-flight pre-warm for the previously selected agent for the same `(companyId, userId)` immediately, even when the new target agent is skipped as non-invokable.
+- `projectId` (UUID or `null`, optional): Scopes the pre-warmed runtime snapshot and plugin task describe cache to the specified project. Returns `404` if the project does not exist in the agent's company.
+- `mentionedSkillKeys` (string array, optional, max 20 keys, max 160 chars each): Pre-materializes the referenced company skill bundles into the server skill asset cache (strictly read-only on DB issue/run state). Changing `projectId` or the sorted set of `mentionedSkillKeys` cancels any stale in-flight pre-warm for the same agent and triggers a new pre-warm for the updated scope.
 - Unknown properties or invalid values return `400`.
 
 **Response (`202 Accepted`):**

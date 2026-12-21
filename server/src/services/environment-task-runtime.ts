@@ -31,6 +31,7 @@ import { pluginRegistryService } from "./plugin-registry.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { NativeExecutionContext } from "./native-runtime/native-execution-context.js";
+import { defaultPluginTaskDescribeCache } from "./native-runtime/plugin-task-describe-cache.js";
 import { runnerStateRequestsFreshBootstrap } from "./native-runtime/remote-runner-recovery-diagnostics.js";
 import { pluginAgentRuntimeIdentity } from "./plugin-agent-runtime-state.js";
 import { runnerLaunchPreparationDigest, runnerLaunchRunDigest } from "../vendor/paperclip-runner/index.js";
@@ -643,6 +644,35 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
         return snapshot.credential;
       });
     }
+    if (operation.kind !== "describe") {
+      defaultPluginTaskDescribeCache.invalidateByLease(input.companyId, taskId);
+    }
+    const describeCacheAgentId =
+      run?.agentId ?? (typeof metadata.agentId === "string" && metadata.agentId.length > 0 ? metadata.agentId : null);
+    const describeCacheKey =
+      operation.kind === "describe" &&
+      !freshWorkspace &&
+      metadata.portableTaskPredecessor === undefined &&
+      metadata.portableTaskPreviousLeaseId === undefined &&
+      metadata.portableTaskSuccessor === undefined &&
+      projectIds.length <= 1 &&
+      describeCacheAgentId &&
+      environment?.id
+        ? {
+            companyId: input.companyId,
+            agentId: describeCacheAgentId,
+            environmentId: environment.id,
+            projectId: projectIds.length === 1 ? projectIds[0]! : null,
+            providerLeaseId: taskId,
+            workerProcessToken: workers.getWorker(plugin.id)?.processToken ?? null,
+          }
+        : null;
+    if (describeCacheKey) {
+      const cachedDescribe = defaultPluginTaskDescribeCache.get(describeCacheKey);
+      if (cachedDescribe) {
+        return cachedDescribe;
+      }
+    }
     const executionContext = context?.pluginSupported && ["describe", "prepare", "check_project_auth", "connection"].includes(operation.kind) ? await context.projection({ pluginId: plugin.id,
       leaseId: lease.id, taskId, environmentId: environment!.id }, async () => {
       try {
@@ -685,6 +715,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       return callWorker("environmentTask", params, timeout);
     };
     const result = await dispatch().catch(error => {
+      defaultPluginTaskDescribeCache.invalidateByLease(input.companyId, taskId);
       // The plugin may have applied the saved claim before its reply was lost.
       // Keep the same operation ID; the RPC response below still needs validation.
       if (ownership && (!(error instanceof JsonRpcCallError) ||
@@ -693,6 +724,9 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     });
     if (executionContext) context!.assertOpen();
     const parsed = parseEnvironmentTaskResult(operation, taskId, result);
+    if (describeCacheKey && parsed.kind === "description") {
+      defaultPluginTaskDescribeCache.set(describeCacheKey, parsed);
+    }
     if (operation.kind === "submit" && parsed.kind === "admission_rejected") {
       const recorded = await db.update(environmentLeases).set({
         metadata: sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'runnerTaskIdentity' - 'runnerTaskResumeFrom') || ${JSON.stringify({
