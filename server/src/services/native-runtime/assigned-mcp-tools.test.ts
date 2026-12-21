@@ -1,3 +1,4 @@
+import { createLiveAssignedMcpTools } from "./live-assigned-mcp-tools.js";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { context, trace } from "@opentelemetry/api";
@@ -887,6 +888,32 @@ describe("assigned MCP runner tools", () => {
         await expect(assigned.execute(call)).rejects.toMatchObject({ reasonCode: "tool_error", status: errorStatus, message });
       }
     });
+  });
+
+  it("preserves redacted failures only for the plugin connection resolved by the live gateway", async () => {
+    const gateway = {
+      createSession: async () => ({ id: "session", token: "test", expiresAt: new Date(Date.now() + 60_000) }),
+      revokeSession: async () => {},
+      executeTool: async ({ runTarget }: { runTarget: { ref: string; onResolved: (tool: ToolGatewayDescriptor) => void } }) => {
+        runTarget.onResolved({
+          ...descriptor("sync"), providerType: runTarget.ref === "plugin" ? "paperclip_plugin_connection" : "mcp_remote_http",
+        });
+        throw gatewayToolError("resource_denied: Select a workspace\nAuthorization: Bearer private-token-value");
+      },
+    } as unknown as ToolGatewayService;
+    const tools = createLiveAssignedMcpTools({
+      db: {} as Db, gateway, budget: { toolCatalog: undefined },
+      binding: { companyId: "company", agentId: "agent", runId: "run", issueId: null },
+    });
+    try {
+      const invoke = (ref: string) => tools.execute({ tool: callName, arguments: { name: "sync", ref, arguments: {} } });
+      const failure = await invoke("plugin").catch((error: Error) => error);
+      expect(failure).toMatchObject({ message: expect.stringMatching(/^resource_denied: Select a workspace/) });
+      expect((failure as Error).message).not.toContain("private-token-value");
+      await expect(invoke("remote")).rejects.toMatchObject({ message: "resource_denied: The connected tool reported an error." });
+    } finally {
+      tools.close?.();
+    }
   });
 
   it("rejects error payloads and incomplete outcomes, and accepts successful replay", async () => {

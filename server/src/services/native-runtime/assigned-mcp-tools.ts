@@ -843,7 +843,9 @@ export async function createAssignedMcpTools(input: {
             tool: descriptor.name,
             parameters,
           }),
-          input.delivery === "on_demand", () => reviewPublicationTools.has(descriptor.name), descriptor.providerType === "paperclip_plugin");
+          input.delivery === "on_demand",
+          () => reviewPublicationTools.has(descriptor.name),
+          () => descriptor.providerType === "paperclip_plugin" || descriptor.providerType === "paperclip_plugin_connection");
       },
       async rebindForRun(next: {
         gatewayPublicId: string;
@@ -893,7 +895,7 @@ export async function executeAssignedAction(
   execute: () => ReturnType<ToolGatewayService["executeTool"]>,
   onDemand: boolean,
   retainReceipt: () => boolean,
-  pluginTool = false,
+  isPluginTool: () => boolean,
 ) {
   let result: Awaited<ReturnType<ToolGatewayService["executeTool"]>>;
   try {
@@ -904,6 +906,7 @@ export async function executeAssignedAction(
         toolCode: typeof error.details.toolCode === "string" ? error.details.toolCode : undefined,
         retryable: error.details.retryable === true,
         paperclipRefusal: typeof error.details.paperclipRefusal === "string" ? error.details.paperclipRefusal : undefined,
+        pluginError: isPluginTool() ? error.message : undefined,
       });
     }
     throw error;
@@ -919,7 +922,7 @@ export async function executeAssignedAction(
     ("error" in toolResult && typeof toolResult.error === "string")
   )) {
     const details = toolResultErrorDetails(toolResult as Record<string, unknown>);
-    if (pluginTool && "error" in toolResult && typeof toolResult.error === "string") {
+    if (isPluginTool() && "error" in toolResult && typeof toolResult.error === "string") {
       throw toolReportedError({ ...details, pluginError: toolResult.error });
     }
     throw toolReportedError(details);

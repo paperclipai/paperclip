@@ -167,15 +167,17 @@ export function createLiveAssignedMcpTools(input: {
       if (!ref) throw new Error("assigned_mcp_tool_unknown");
       const { sessionToken } = await catalog.authenticate();
       let review = false;
+      let pluginConnection = false;
       return executeAssignedAction(() => gateway.executeTool({
         sessionToken, tool: direct?.name ?? wrapped?.name, parameters: wrapped?.arguments ?? call.arguments,
         runTarget: {
           ...binding, ref, deliveredInstructions,
           onResolved(tool) {
+            pluginConnection = tool.providerType === "paperclip_plugin_connection";
             review = tool.providerType === "paperclip_github_chat" && tool.upstreamToolName === "submit_review";
           },
         },
-      }), onDemand, () => review);
+      }), onDemand, () => review, () => pluginConnection);
     },
     close: catalog.close,
   };
