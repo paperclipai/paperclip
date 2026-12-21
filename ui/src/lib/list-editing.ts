@@ -182,14 +182,17 @@ function liftTopLevelListItemToParagraph(
 
   const prevSiblings = item.getPreviousSiblings();
   const nextSiblings = item.getNextSiblings();
-  item.remove();
 
   if (prevSiblings.length === 0 && nextSiblings.length === 0) {
+    // Replace the list while it is still attached. Removing its only item
+    // first makes Lexical drop the now-empty list, leaving nothing to replace.
     listNode.replace(paragraph);
   } else if (prevSiblings.length === 0) {
+    item.remove();
     listNode.insertBefore(paragraph);
     unwrapLeadingNestedLists(listNode);
   } else {
+    item.remove();
     listNode.insertAfter(paragraph);
     if (nextSiblings.length > 0) {
       const trailingList = $copyNode(listNode);
