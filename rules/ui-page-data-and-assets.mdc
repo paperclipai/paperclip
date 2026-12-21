@@ -18,19 +18,27 @@ large collections.
      and mount refetches for every observer of that key.
    - When two or more components or hooks read the same `queryKey` (for example
      a page, sidebar rail, picker, and dialog), share one `queryOptions(...)`
-     helper in `ui/src/lib/` (never add extra named exports to `ui/src/api/*.ts`).
+     helper in `ui/src/lib/*-query.ts`. Keep plain API client modules
+     (`ui/src/api/<resource>.ts`) free of query-option exports (existing
+     dedicated `ui/src/api/*-query.ts` modules such as `companies-query.ts`,
+     `board-access-query.ts`, and `bootstrap-query.ts` are grandfathered).
    - Canonicalize slug or identifier and UUID aliases so navigating by slug or
      task identifier does not fetch the same resource twice under two keys.
 
 2. **Match cache freshness and tab-return behavior to live-event coverage.**
    - Check the production `QueryClient` defaults in `ui/src/main.tsx`
-     (`staleTime: 30_000`, `refetchOnWindowFocus: true`) and
-     `LiveUpdatesProvider` (`ui/src/lib/live-reconcile.ts`) before tuning
-     per-query flags; do not add redundant no-op overrides.
-   - Do not set `refetchOnWindowFocus: false` on a resource that has no
-     WebSocket live-event invalidation unless stale tab returns still refresh
-     it; otherwise edits made in other tabs or background runs remain stale
-     indefinitely.
+     (`staleTime: 30_000`, `refetchOnWindowFocus: true`), the live socket and
+     tab-return (`wasHidden`) reconciliation in
+     `ui/src/context/LiveUpdatesProvider.tsx`, and the event-free query-key
+     helpers in `ui/src/lib/live-reconcile.ts` (`LIVE_EVENT_FREE_QUERY_KEYS`)
+     before tuning per-query flags; do not add redundant no-op overrides.
+   - `LiveUpdatesProvider` already reconciles active non-excluded queries on
+     `hidden -> visible` tab return, socket reconnect, and disconnected poll
+     recovery, so `refetchOnWindowFocus: false` is safe on live-reconciled
+     queries. Never exclude a resource from *both* `refetchOnWindowFocus` and
+     `LiveUpdatesProvider` tab-return/reconnect reconciliation unless it only
+     changes through local mutations (`LIVE_EVENT_FREE_QUERY_KEYS`) or skips
+     visibility invalidation strictly while fresh (`!query.isStale()`).
    - Do not add `staleTime` to destructive confirmation pre-checks (such as
      assigned-work counts before removing a member) unless every mutating path
      invalidates that key.
@@ -48,8 +56,9 @@ large collections.
      not fetched on initial page mount.
    - Scope background preload and warmup hooks strictly to routes that consume
      them.
-   - Forward TanStack Query's `{ signal }` to `api.*` readers so rapid route or
-     search changes abort superseded requests.
+   - Forward TanStack Query's `{ signal }` to `api.*` readers that accept
+     `RequestOptions` (and add `RequestOptions` when extending a reader on a
+     rapidly switched route or search input) so superseded requests abort.
 
 4. **Use narrow projections and progressive rendering for collections.**
    - List, table, sidebar, picker, and autocomplete views must request lean
@@ -79,10 +88,12 @@ large collections.
 
 ## Examples
 
-- **Shared query factory:** `ui/src/lib/company-agents-query.ts` and
-  `ui/src/lib/company-projects-query.ts` define `queryKey`, `{ signal }`
-  forwarding, `staleTime`, and `refetchOnWindowFocus: false` once because
-  `LiveUpdatesProvider` invalidates those keys on live events.
+- **Shared query factory:** `ui/src/lib/company-agents-query.ts` defines
+  `queryKey`, `{ signal }` forwarding, `staleTime`, and
+  `refetchOnWindowFocus: false` once because `LiveUpdatesProvider` invalidates
+  that key on live agent events (while `ui/src/lib/company-projects-query.ts`
+  shares one `includeArchived: true` cache key across active and full project
+  consumers via `select`).
 - **Lean list projection & sized thumbnails:** Requesting
   `issues?view=index` or `routines?view=autocomplete` instead of full markdown
   bodies for pickers, and rendering `?size=48` / `?size=512` thumbnails instead
@@ -99,10 +110,12 @@ large collections.
 ## Review criteria
 
 - Flag duplicate inline `useQuery` definitions sharing a `queryKey` with
-  divergent `staleTime` or `refetchOnWindowFocus` options, or extra exports
-  added to `ui/src/api/*.ts`.
-- Flag `refetchOnWindowFocus: false` or live-reconcile exclusions that leave
-  non-WebSocket resources permanently stale across tab returns or outages.
+  divergent `staleTime` or `refetchOnWindowFocus` options, or new query-option
+  exports added to plain `ui/src/api/<resource>.ts` client modules instead of
+  `ui/src/lib/*-query.ts`.
+- Flag combinations of `refetchOnWindowFocus: false` and unconditional
+  `live-reconcile.ts` exclusions that leave company resources permanently stale
+  across tab returns, WebSocket reconnects, or disconnected polling.
 - Flag serial client query waterfalls, eager queries for closed dialogs or
   inactive tabs, full-detail list fetches where a summary/index projection
   exists, unsized raw image/avatar URLs in lists, eager `<video>` preloads, and
