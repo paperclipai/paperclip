@@ -16,15 +16,19 @@ it("tracks mobile and keyboard changes across overlapping task mounts without wa
   const releaseChat = bindTaskViewport(chat);
   const releaseClassic = bindTaskViewport(classic);
   expect(fixed()).toBe(false);
+  expect(shell.hasAttribute("data-layout-chat")).toBe(true);
+  expect(shell.hasAttribute("data-layout-classic")).toBe(true);
   shell.dataset.mobile = "true";
   await Promise.resolve();
   expect(fixed()).toBe(true);
   classic.dataset.taskChatShell = "";
   await Promise.resolve();
   releaseChat?.();
+  expect(shell.hasAttribute("data-layout-chat")).toBe(true);
   expect(fixed()).toBe(true);
   delete classic.dataset.taskChatShell;
   await Promise.resolve();
+  expect(shell.hasAttribute("data-layout-chat")).toBe(false);
   expect(fixed()).toBe(false);
   shell.dataset.keyboardOpen = "true";
   await Promise.resolve();
@@ -36,6 +40,7 @@ it("tracks mobile and keyboard changes across overlapping task mounts without wa
   await Promise.resolve();
   expect(fixed()).toBe(true);
   releaseClassic?.();
+  expect(shell.hasAttribute("data-layout-classic")).toBe(false);
   expect(fixed()).toBe(false);
   shell.remove();
 });

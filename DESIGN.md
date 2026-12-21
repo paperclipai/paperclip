@@ -137,6 +137,10 @@ Agents and humans modifying `ui/` treat this file as the source of truth for des
 
 Paperclip is an operational control plane: org charts, tasks, heartbeat runs, budgets, approvals, audit logs. The user is an operator scanning state and making decisions. Every screen should answer, in order: *what is happening, does it need me, what do I do about it.* Density in service of scanning beats whitespace in service of aesthetics — but density comes from information, never from chrome.
 
+## Style scope
+
+Keep frequent changes close to the elements that need them. For example, rotating sidebar icons should leave an unrelated task thread alone regardless of its length. When layout must cross component boundaries, identify who owns the state and why each region depends on it. Use the [style cost review guide](rules/ui-style-cost.mdc) to check uncertain cases locally with the built stylesheet.
+
 ## The token layer (where visual values live)
 
 The single token source is **`ui/src/index.css`** (Tailwind v4; there is no tailwind config file — tokens are CSS custom properties consumed via `@theme`). Do NOT create a parallel token source such as `ui/src/tokens/` — that would produce two sources of truth. If index.css grows unwieldy, extracted values may live in a `tokens.css` **imported by index.css** so the pipeline still has one root.
