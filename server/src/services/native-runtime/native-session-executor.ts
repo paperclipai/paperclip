@@ -20260,6 +20260,20 @@ async function createRunnerdBackendWithinSessionClaim(
     input.execution.schema !== "paperclip.native-execution-input.v6" &&
     input.execution.schema !== "paperclip.native-execution-input.v8",
   );
+  function pluginTaskTransitionAllowSame() {
+    return remoteTarget?.transport === "sandbox" && remoteTarget.sandboxLeaseAcquisition?.outcome === "resumed";
+  }
+  function lookupPluginTaskTransition(
+    priorIdentity: { runnerInstanceId: string; environmentLeaseId: string; runId: string; normalizedSessionId: string },
+    allowSameProviderTask: boolean,
+  ) {
+    return resolvePluginTaskResume(input.db, {
+      companyId: input.execution.binding.companyId,
+      leaseId: remoteTarget!.leaseId!,
+      priorIdentity,
+      ...(allowSameProviderTask ? { allowSameProviderTask: true } : {}),
+    });
+  }
   const localRuntimeApiUrl = resolveLocalRuntimeApiUrl();
   const earlyPluginTaskOwner = isPluginTaskWorkspace && input.beginRetainedRunAttachment
     && input.retainedPluginTaskOwner && !input.remoteWarmRecovery && !input.restartRecovery && !input.prepareRunnerEnvironment
@@ -20290,18 +20304,6 @@ async function createRunnerdBackendWithinSessionClaim(
   const prefetchedPluginPrior = prefetchedDurableForPlugin?.durableBinding
     ? prefetchedDurableForPlugin.durableIdentity as RunnerdDurableIdentity
     : undefined;
-  const pluginTaskTransitionAllowSame = () =>
-    remoteTarget?.transport === "sandbox" && remoteTarget.sandboxLeaseAcquisition?.outcome === "resumed";
-  const lookupPluginTaskTransition = (
-    priorIdentity: { runnerInstanceId: string; environmentLeaseId: string; runId: string; normalizedSessionId: string },
-    allowSameProviderTask: boolean,
-  ) =>
-    resolvePluginTaskResume(input.db, {
-      companyId: input.execution.binding.companyId,
-      leaseId: remoteTarget!.leaseId!,
-      priorIdentity,
-      ...(allowSameProviderTask ? { allowSameProviderTask: true } : {}),
-    });
   const allowSameAtPrefetch = pluginTaskTransitionAllowSame();
   const canPrefetchPluginResume = Boolean(
     canPrefetchPluginTaskReads &&
