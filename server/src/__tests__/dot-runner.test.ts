@@ -1779,7 +1779,7 @@ describe("durable Dot Runner integration", () => {
   }, 30_000);
 
   it("settles denied Grok attachment reads so the same assignment can finish", async () => {
-    const { assignment, heartbeat, assignmentId, call, status, work, close } = await startGrokPersonalChat("Check the available file sources.");
+    const { assignment, heartbeat, assignmentId, call, status, work, close } = await startGrokChatAssignment("Check the available file sources.");
     try {
       for (const tool of [
         { name: "call_api", arguments: { operationId: "GET /api/attachments/{attachmentId}/content", pathParams: { attachmentId: randomUUID() } } },
