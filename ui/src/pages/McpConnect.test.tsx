@@ -326,6 +326,41 @@ it.each([
 });
 
 
+it.each(["grok_bot", "openai_dot"] as const)("handles a short-lived %s pairing request before consent", async providerKind => {
+  Object.assign(route, { agentConnection: true, requiresSignIn: true });
+  vi.mocked(api.get).mockResolvedValueOnce({
+    id: route.id, clientName: "Test client", redirectOrigin: "https://assistant.example.test", agentConnection: true,
+    requiresSignIn: true, companies: [], offlineAccess: false, requestedWrite: false, requestedCompanyId: null, setupUrl: null,
+  } as never);
+  vi.mocked(api.post).mockResolvedValueOnce({
+    providerKind, authorizingPerson: "Test Operator", company: { id: "company-one", name: "Test Company" },
+    agent: { id: "agent-one", name: "Test Agent" }, permissions: "Assigned work only", accessDuration: "15 minutes",
+    pairingExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+  } as never);
+  const page = setup(false, true);
+  try {
+    await vi.waitFor(() => expect(page.container.querySelector("#dot-pairing-code")).not.toBeNull());
+    const input = page.container.querySelector<HTMLInputElement>("#dot-pairing-code")!;
+    flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "x".repeat(32));
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await vi.waitFor(() => expect(page.container.textContent).toContain("15 minutes"));
+    const allow = [...page.container.querySelectorAll("button")].find(button => button.textContent === "Allow agent connection")!;
+    expect(allow.disabled).toBe(providerKind === "grok_bot");
+    if (providerKind === "grok_bot") {
+      expect(page.container.querySelector('[role="alert"]')?.textContent).toContain("offline_access");
+    }
+    flushSync(() => input.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    if (providerKind === "grok_bot") {
+      expect(page.client.isMutating()).toBe(0);
+      expect(api.post).toHaveBeenCalledTimes(1);
+    } else {
+      await vi.waitFor(() => expect(api.post).toHaveBeenCalledTimes(2));
+    }
+  } finally { page.cleanup(); }
+});
+
 it("shows the fixed Grok agent and authorizing person before granting a Cursor client access", async () => {
   Object.assign(route, { agentConnection: true, requiresSignIn: true, clientName: "Cursor", clientOrigin: "https://www.cursor.com" });
   vi.mocked(api.post).mockImplementationOnce(async () => ({ providerKind: "grok_bot", authorizingPerson: "Test Operator",
