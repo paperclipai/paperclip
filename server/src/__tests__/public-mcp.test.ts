@@ -816,6 +816,33 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     } finally { await f.cleanup(); }
   });
 
+  it.each(["agent", "user"] as const)("rejects assigning a saved review policy's %s reviewer to the task", async type => {
+    const f = await expandedFixture(true);
+    try {
+      const [reviewer] = await db.insert(agents).values({ companyId: f.company.id, name: "Reviewer" }).returning();
+      const [worker] = await db.insert(agents).values({ companyId: f.company.id, name: "Worker" }).returning();
+      const participant = type === "agent"
+        ? { type, agentId: reviewer!.id }
+        : { type, userId: f.actor.userId! };
+      const executionPolicy = { stages: [{ type: "review", participants: [participant] }] };
+      const created = await f.call("paperclip_create_task", {
+        requestId: randomUUID(), title: "Independent review", description: "", status: "backlog", executionPolicy,
+      });
+      const taskId = (created.task as { id: string }).id;
+      const assignment = type === "agent" ? { assigneeAgentId: reviewer!.id } : { assigneeUserId: f.actor.userId! };
+      for (const changes of [{ ...assignment, status: "todo" }, assignment]) {
+        expect(await f.call("paperclip_update_task", { taskId, requestId: randomUUID(), changes })).toMatchObject({ outcome: "rejected", status: 422 });
+        expect(await f.call("paperclip_read_task", { taskId })).toMatchObject({
+          task: { status: "backlog", assigneeAgentId: null, assigneeUserId: null, executionPolicy },
+        });
+      }
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.company.id))).toHaveLength(0);
+      expect(await f.call("paperclip_update_task", {
+        taskId, requestId: randomUUID(), changes: { assigneeAgentId: worker!.id },
+      })).toMatchObject({ task: { assigneeAgentId: worker!.id, executionPolicy } });
+    } finally { await f.cleanup(); }
+  });
+
   it("requires configuration consent and rejects unsafe execution policy shapes", async () => {
     const f = await expandedFixture();
     try {

@@ -15955,16 +15955,28 @@ export function issueRoutes(
     }
   }
 
+  function assertMcpPolicyAssigneeIndependent(
+    policy: NormalizedExecutionPolicy | null,
+    assignee: Pick<TaskAssignmentAuthorizationScope, "assigneeAgentId" | "assigneeUserId">,
+  ) {
+    for (const stage of policy?.stages ?? []) {
+      for (const participant of stage.participants) {
+        const subjectId = participant.type === "agent" ? participant.agentId : participant.userId;
+        if (subjectId && (participant.type === "agent" ? subjectId === assignee.assigneeAgentId : subjectId === assignee.assigneeUserId)) {
+          throw unprocessable("Review participant must be independent of the assignee");
+        }
+      }
+    }
+  }
+
   async function assertMcpPolicyParticipants(req: Request, companyId: string, policy: NormalizedExecutionPolicy | null, scope: TaskAssignmentAuthorizationScope) {
+    assertMcpPolicyAssigneeIndependent(policy, scope);
     for (const stage of policy?.stages ?? []) {
       for (const participant of stage.participants) {
         const subjectId = participant.type === "agent" ? participant.agentId : participant.userId;
         if (!subjectId) throw unprocessable("Review participant is required");
         await assertIssueGrantSubjectExists(companyId, participant.type, subjectId);
         if (participant.type === "agent") await normalizeIssueAssigneeAgentReference(companyId, subjectId);
-        if (participant.type === "agent" ? subjectId === scope.assigneeAgentId : subjectId === scope.assigneeUserId) {
-          throw unprocessable("Review participant must be independent of the assignee");
-        }
         await assertCanAssignTasks(req, companyId, {
           ...scope,
           assigneeAgentId: participant.type === "agent" ? subjectId : null,
@@ -16177,6 +16189,8 @@ export function issueRoutes(
       assertActorMayWriteIssueScope(req, req.body.scope, existing.scope);
       // MCP task changes cannot stop a run or implicitly decide a pending review.
       const mcpPolicyChange = req.actor.type === "board" && req.actor.source === "mcp_oauth" && req.body.executionPolicy !== undefined;
+      const mcpAssignmentChange = req.actor.source === "mcp_oauth" &&
+        (req.body.assigneeAgentId !== undefined || req.body.assigneeUserId !== undefined);
       const mcpParticipationChange = req.actor.source === "mcp_oauth" &&
         (mcpPolicyChange || ["status", "assigneeAgentId", "assigneeUserId", "blockedByIssueIds", "parentId", "projectId"].some(key => req.body[key] !== undefined));
       if (mcpParticipationChange) await assertMcpTaskParticipation(db, existing);
@@ -16809,6 +16823,15 @@ export function issueRoutes(
           issueId: existing.id, projectId: existing.projectId, parentIssueId: existing.parentId,
           assigneeAgentId: existing.assigneeAgentId, assigneeUserId: existing.assigneeUserId,
         });
+      }
+      // Assignment-only edits must preserve the independence of the saved
+      // review policy without requiring configuration consent again.
+      const requestedMcpAssignee = {
+        assigneeAgentId: normalizedAssigneeAgentId,
+        assigneeUserId: req.body.assigneeUserId as string | null | undefined,
+      };
+      if (mcpAssignmentChange) {
+        assertMcpPolicyAssigneeIndependent(nextExecutionPolicy, requestedMcpAssignee);
       }
       const monitorChanged =
         monitorPoliciesEqual(previousExecutionPolicy, nextExecutionPolicy) ===
@@ -17564,6 +17587,16 @@ export function issueRoutes(
             lockedExisting.projectId !== existing.projectId || lockedExisting.parentId !== existing.parentId) {
             throw conflict("Task policy or placement changed. Read the task again.");
           }
+        }
+        if (mcpAssignmentChange) {
+          // The transition was computed before locking the issue. Do not apply
+          // it against a different policy or assignment.
+          if (!isDeepStrictEqual(lockedExisting.executionPolicy, existing.executionPolicy) ||
+            lockedExisting.assigneeAgentId !== existing.assigneeAgentId ||
+            lockedExisting.assigneeUserId !== existing.assigneeUserId) {
+            throw conflict("Task policy or assignment changed. Read the task again.");
+          }
+          assertMcpPolicyAssigneeIndependent(normalizeIssueExecutionPolicy(lockedExisting.executionPolicy), requestedMcpAssignee);
         }
         const lockedPolicyChangeRequested =
           req.body.reviewPolicy !== undefined &&
