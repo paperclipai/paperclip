@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
@@ -188,17 +188,22 @@ describeEmbeddedPostgres("task drain with exempt agents", () => {
     startTaskDrain({ exemptAgentIds: [exempt.agentId] });
     const heartbeat = heartbeatService(db);
 
-    await commentAndWake(heartbeat, exempt);
-    await expect.poll(async () => (await runsFor(exempt.agentId))[0]?.status, { timeout: 10_000 }).toBe("running");
+    try {
+      await commentAndWake(heartbeat, exempt);
+      await expect.poll(async () => (await runsFor(exempt.agentId))[0]?.status, { timeout: 10_000 }).toBe("running");
 
-    expect(heartbeat.getTaskDrainStatus()).toMatchObject({
-      draining: true,
-      exemptAgentIds: [exempt.agentId],
-      activeRuns: 0,
-      exemptActiveRuns: 1,
-    });
-    writeFileSync(releaseFile, "");
-    await heartbeat.drainActiveRunExecutions();
+      expect(heartbeat.getTaskDrainStatus()).toMatchObject({
+        draining: true,
+        exemptAgentIds: [exempt.agentId],
+        activeRuns: 0,
+        exemptActiveRuns: 1,
+      });
+    } finally {
+      // Release the child even when an assertion fails, so teardown never waits on it.
+      writeFileSync(releaseFile, "");
+      await heartbeat.drainActiveRunExecutions();
+      rmSync(releaseFile, { force: true });
+    }
     expect(heartbeat.getTaskDrainStatus()).toMatchObject({ activeRuns: 0, exemptActiveRuns: 0 });
   }, 30_000);
 
