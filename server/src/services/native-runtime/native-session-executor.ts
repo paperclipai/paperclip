@@ -13893,6 +13893,15 @@ async function executePaperclipNativeSessionAttempt(
         otherSandboxTarget: input.runnerExecutionTarget,
         timeController,
       });
+      if (
+        retirementOutcome === "retired" &&
+        !entry.controllerDetachedForRestart &&
+        entry.pluginTaskId &&
+        pluginTaskDescription?.taskId === entry.pluginTaskId &&
+        pluginTaskSessionOwners.has(entry.session)
+      ) {
+        pluginTaskDescription = undefined;
+      }
       forgetWarmNativeSession(scope, entry);
     } finally { entry.busy = false; }
     if (preparedCopy) throw new Error("native_instruction_preparation_configuration_changed");
@@ -20254,6 +20263,8 @@ async function createRunnerdBackendWithinSessionClaim(
   const canPrefetchPluginResume = Boolean(
     canPrefetchPluginTaskReads &&
     hasMatchingPriorDescription &&
+    remoteTarget?.transport === "sandbox" &&
+    remoteTarget.sandboxLeaseAcquisition?.outcome !== "resumed" &&
     !input.retainedPluginTaskOwner &&
     !input.remoteWarmRecovery &&
     !input.relaunchReleased &&
@@ -20765,10 +20776,18 @@ async function createRunnerdBackendWithinSessionClaim(
       turnId: input.remoteWarmRecovery.identity.turnId, itemId: input.remoteWarmRecovery.identity.itemId,
     } : undefined;
 
-    const settledResumeFrom = !retainedOwner && !adopting && !input.relaunchReleased && prior && prior.environmentLeaseId !== remoteTarget.leaseId && prefetched?.resumeFrom
+    const needsPluginTaskResume = Boolean(
+      !retainedOwner &&
+      !adopting &&
+      !input.relaunchReleased &&
+      remoteTarget.sandboxLeaseAcquisition?.outcome !== "resumed" &&
+      prior &&
+      prior.environmentLeaseId !== remoteTarget.leaseId,
+    );
+    const settledResumeFrom = needsPluginTaskResume && prefetched?.resumeFrom
       ? await prefetched.resumeFrom
       : undefined;
-    const resumeFrom = !retainedOwner && !adopting && !input.relaunchReleased && prior && prior.environmentLeaseId !== remoteTarget.leaseId
+    const resumeFrom = needsPluginTaskResume
       ? (settledResumeFrom
         ? (settledResumeFrom.status === "fulfilled"
           ? settledResumeFrom.value
@@ -20776,7 +20795,7 @@ async function createRunnerdBackendWithinSessionClaim(
         : await timeController("plugin_task_resume_lookup", () => resolvePluginTaskResume(input.db, {
             companyId: input.execution.binding.companyId,
             leaseId: remoteTarget.leaseId!,
-            priorIdentity: prior,
+            priorIdentity: prior!,
           })))
       : undefined;
     if (provider.kind === "acpx" && provider.agent === "antigravity") {

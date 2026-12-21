@@ -20327,6 +20327,7 @@ describe("runnerd provider runtime wiring", () => {
         await writeFile(join(root, "runner/runner-state.json"), JSON.stringify(durableRunnerState(identity, "suspended")));
         return;
       }
+      if (scenario === "plugin-environment-upgrade") replacementPending = true;
       await writeRunnerAuthority(root, identity, "suspended");
     }) };
     let launchedJournal: string[] | undefined;
@@ -33073,4 +33074,677 @@ describe("closeWarmNativeSessionsForEnvironment lease scoping", () => {
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "test cleanup" });
     }
   });
+});
+
+describe("reused plugin task lease rotation without same_provider_task", () => {
+  it("retires an incompatible warm plugin task on a rotated reuse_by_environment lease and resumes on the replacement task without same_provider_task", async () => {
+    const dbModule = await import("@paperclipai/db");
+    const { eq } = await import("drizzle-orm");
+    const { resolveExternalTestDatabaseUrl } = await import("../../__tests__/helpers/external-test-database.js");
+    const { environmentService } = await import("../environments.js");
+    const { environmentRuntimeService } = await import("../environment-runtime.js");
+    const { resolveEnvironmentExecutionTarget } = await import("../environment-execution-target.js");
+    const initRoot = async (current: NativeExecutionInput, runnerInstanceId: string) => {
+      state.createBackend.mockClear();
+      state.createTransport.mockClear();
+      await createRunnerdBackend({ db: leaseDb(current), execution: current, runnerInstanceId });
+      state.createBackend.mock.calls[0]![1].codexTransportFactory!();
+      return state.createTransport.mock.calls[0]![0].stateDirectory!;
+    };
+    const writeAuthority = async (root: string, identity: Record<string, unknown>, lifecycle: string) => {
+      await mkdir(join(root, "control-plane"), { recursive: true });
+      await mkdir(join(root, "runner"), { recursive: true });
+      await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify(durableControlPlaneState(identity)));
+      await writeFile(join(root, "runner", "runner-state.json"), JSON.stringify(durableRunnerState(identity, lifecycle)));
+    };
+    const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_TEST_DATABASE_URL");
+    const temporary = externalUrl
+      ? { connectionString: externalUrl, cleanup: () => dbModule.closeRegisteredClients(externalUrl) }
+      : await (await import("../../__tests__/helpers/embedded-postgres.js")).startEmbeddedPostgresTestDatabase("plugin-reused-retire-");
+    const pgDb = dbModule.createDb(temporary.connectionString);
+    const prevStateDir = process.env.PAPERCLIP_RUNNER_STATE_DIR;
+    const stateDir = await mkdtemp(join(tmpdir(), "plugin-reused-retire-state-"));
+    process.env.PAPERCLIP_RUNNER_STATE_DIR = stateDir;
+
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const workspaceId = randomUUID();
+    const pluginId = randomUUID();
+    const environmentId = randomUUID();
+    const run1Id = randomUUID();
+    const run2Id = randomUUID();
+    const normalizedSessionId = randomUUID();
+    const credHome = join(stateDir, "cred-home");
+    await mkdir(credHome, { recursive: true });
+    await writeFile(join(credHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "synthetic-fixture" }), { mode: 0o600 });
+
+    const first = {
+      ...execution,
+      schema: "paperclip.native-execution-input.v5" as const,
+      executionMode: "default" as const,
+      planningContext: null,
+      runtimeContext: nativeRuntimeContextFixture(),
+      binding: { ...execution.binding, companyId, agentId, issueId, runId: run1Id, executionWorkspaceId: workspaceId },
+      provider: { kind: "codex" as const, model: null, approvalPolicy: "never" as const },
+      session: {
+        ...execution.session,
+        driverKind: "codex_app_server" as const,
+        normalizedSessionId,
+        lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 },
+      },
+    } as NativeExecutionInput;
+    parseNativeExecutionInput(first);
+    const next = { ...first, binding: { ...first.binding, runId: run2Id } };
+
+    const identity1 = {
+      runId: run1Id,
+      normalizedSessionId,
+      runnerInstanceId: randomUUID(),
+      environmentLeaseId: "pending",
+      turnId: "turn-1",
+      itemId: "item-1",
+    };
+
+    const resumeSpy = vi.spyOn(environmentTaskRuntime, "resolvePluginTaskResume");
+    const ownerSpy = vi.spyOn(pluginTaskRuntime, "createPluginRunnerTaskOwner");
+
+    try {
+      await pgDb.insert(dbModule.companies).values({
+        id: companyId,
+        name: "Reusable Plugin Task Retire",
+        issuePrefix: `R${companyId.slice(0, 7).replace(/-/g, "").toUpperCase()}`,
+      });
+      await pgDb.insert(dbModule.agents).values({
+        id: agentId,
+        companyId,
+        name: "Codex Fixture",
+        adapterType: "paperclip_runner",
+      });
+      await pgDb.insert(dbModule.issues).values({
+        id: issueId,
+        companyId,
+        title: "Reusable warm plugin task retirement",
+        status: "in_progress",
+        assigneeAgentId: agentId,
+      });
+      await pgDb.insert(dbModule.plugins).values({
+        id: pluginId,
+        pluginKey: `fixture-reusable-${pluginId.slice(0, 8)}`,
+        packageName: "fixture-reusable",
+        version: "1.0.0",
+        status: "ready",
+        manifestJson: {
+          capabilities: ["environment.drivers.register"],
+          environmentDrivers: [{ driverKey: "tasks", supportsTasks: true }],
+        } as never,
+      });
+      await pgDb.insert(dbModule.environments).values({
+        id: environmentId,
+        name: `Reusable Plugin ${environmentId}`,
+        driver: "plugin",
+        status: "active",
+        config: { pluginKey: `fixture-reusable-${pluginId.slice(0, 8)}`, driverKey: "tasks", driverConfig: {} },
+      });
+      await pgDb.insert(dbModule.heartbeatRuns).values([
+        { id: run1Id, companyId, agentId, issueId, nativeIssueId: issueId, nativeSessionId: normalizedSessionId, scopeKind: "issue", invocationSource: "manual", status: "running", runtimeMode: "native", runnerProfileJson: { nativeExecutionInput: first } },
+        { id: run2Id, companyId, agentId, issueId, nativeIssueId: issueId, nativeSessionId: normalizedSessionId, scopeKind: "issue", invocationSource: "manual", status: "running", runtimeMode: "native" },
+      ]);
+      await pgDb.update(dbModule.issues).set({ executionRunId: run1Id }).where(eq(dbModule.issues.id, issueId));
+      await pgDb.insert(dbModule.nativeRunFinalizations).values([
+        { runId: run1Id, companyId, issueId, phase: "pending", attempt: 0 },
+        { runId: run2Id, companyId, issueId, phase: "pending", attempt: 0 },
+      ]);
+
+      const envSvc = environmentService(pgDb);
+      const pin = {
+        driver: "plugin",
+        pluginId,
+        pluginKey: `fixture-reusable-${pluginId.slice(0, 8)}`,
+        driverKey: "tasks",
+        runnerTaskLease: true,
+        runnerTaskLifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
+      };
+      const lease1 = await envSvc.acquireLease({
+        companyId,
+        environmentId,
+        issueId,
+        heartbeatRunId: run1Id,
+        leasePolicy: "reuse_by_environment",
+        provider: `plugin:${pin.pluginKey}:tasks`,
+        providerLeaseId: "task-1",
+        metadata: { ...pin, agentId },
+      });
+      identity1.environmentLeaseId = lease1.id;
+
+      let task1Stopped = false;
+      let advertiseConfiguredEnv = false;
+      const workerCall = vi.fn(async (_id: string, method: string, params: any) => {
+        if (method === "environmentAcquireLease") {
+          return { providerLeaseId: "task-2", metadata: { creationOperationId: params.creationOperationId } };
+        }
+        if (method !== "environmentTask") return undefined;
+        switch (params.operation.kind) {
+          case "status":
+            return {
+              kind: "status",
+              taskId: params.taskId,
+              phase: task1Stopped ? "completed" : "running",
+              executionStopped: task1Stopped,
+              sessionStateAvailable: true,
+            };
+          case "stop":
+            if (params.taskId === "task-1") task1Stopped = true;
+            return { kind: "accepted", taskId: params.taskId };
+          case "complete":
+            return { kind: "accepted", taskId: params.taskId };
+          case "describe":
+            return {
+              kind: "description",
+              taskId: params.taskId,
+              launchPreparationVersion: 1,
+              projectAuthCheckVersion: 1,
+              warmTaskVersion: 1,
+              ...(advertiseConfiguredEnv ? { configuredEnvironmentVersion: 1 } : {}),
+              runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
+            };
+          case "read_state":
+            return {
+              kind: "state",
+              taskId: params.taskId,
+              state: { ...durableRunnerState(identity1, "suspended"), ...params.operation.identity },
+            };
+          default:
+            return { kind: "accepted", taskId: params.taskId };
+        }
+      });
+      const workers = {
+        isRunning: () => true,
+        getWorker: () => ({ supportedMethods: ["environmentTask", "environmentAcquireLease"] }),
+        call: workerCall,
+      } as unknown as import("../plugin-worker-manager.js").PluginWorkerManager;
+      const runtime = environmentRuntimeService(pgDb, { pluginWorkerManager: workers });
+      const envRow = (await pgDb.select().from(dbModule.environments).where(eq(dbModule.environments.id, environmentId)))[0]!;
+
+      const target1 = await resolveEnvironmentExecutionTarget({
+        db: pgDb,
+        companyId,
+        environment: envRow as never,
+        leaseId: lease1.id,
+        leaseMetadata: (lease1.metadata as Record<string, unknown> | null) ?? null,
+        lease: lease1 as never,
+        adapterType: "paperclip_runner",
+        environmentRuntime: runtime,
+        supportsTasks: true,
+      });
+
+      const validated = validatePrpStructuredRunResult({
+        schema: "paperclip.run_result.v1",
+        reportedWorkDisposition: "done",
+        summary: "done",
+        completionClaim: { contractRevision: first.completionContract.contract.revision, objectiveSatisfied: true, criteria: [], remainingWork: [] },
+        evidence: [],
+        verification: [],
+        artifacts: [],
+        attentionRequests: [],
+      });
+      if (!validated.ok) throw new Error("Invalid completion fixture");
+
+      let scopedRoot = "";
+      const firstSession = {
+        close: vi.fn(async () => {
+          await runtime.task({ companyId, leaseId: lease1.id, operation: { kind: "stop" } });
+          await runtime.task({ companyId, leaseId: lease1.id, operation: { kind: "status" } });
+          await runtime.task({ companyId, leaseId: lease1.id, operation: { kind: "complete" } });
+          await writeAuthority(scopedRoot, identity1, "suspended");
+        }),
+      };
+
+      state.execute.mockReset()
+        .mockImplementationOnce(async options => {
+          state.createTransport.mockClear();
+          state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+          scopedRoot = state.createTransport.mock.calls.at(-1)![0].stateDirectory!;
+          await writeAuthority(scopedRoot, identity1, "ready");
+          await options.onSession?.(firstSession);
+          return {
+            result: validated.result,
+            terminal: { runTerminalState: "succeeded" },
+            turnId: identity1.turnId,
+            normalizedSessionId,
+            providerSessionId: "provider-1",
+            driverKind: "codex_app_server",
+            driverVersion: "1",
+            nativeEventCount: 1,
+            highestContiguousSourceSeq: 1,
+            usage: null,
+          };
+        })
+        .mockImplementationOnce(async options => {
+          await options.onSession?.({ close: vi.fn(async () => undefined) });
+          return {
+            result: validated.result,
+            terminal: { runTerminalState: "succeeded" },
+            turnId: "turn-2",
+            normalizedSessionId,
+            providerSessionId: "provider-1",
+            driverKind: "codex_app_server",
+            driverVersion: "1",
+            nativeEventCount: 1,
+            highestContiguousSourceSeq: 1,
+            usage: null,
+          };
+        });
+
+      const configuredEnv = {
+        PAPERCLIP_CONFIGURED_ENV_KEYS: '["FEATURE_FLAG"]',
+        FEATURE_FLAG: "on",
+      };
+      await expect(executePaperclipNativeSession({
+        db: pgDb,
+        execution: first,
+        runnerInstanceId: identity1.runnerInstanceId,
+        useRunnerd: true,
+        runnerIngressAuthorized: true,
+        managedAiCredentialHome: credHome,
+        managedAiCredentialIdentity: "rev-1",
+        managedAiAccountIdentity: "acct-1",
+        runnerEnvironment: configuredEnv,
+        runnerExecutionTarget: target1,
+      })).resolves.toMatchObject({ exitCode: 0 });
+
+      // Mark run1 succeeded and retain lease1, then rotate lease2 onto the same task-1
+      await pgDb.update(dbModule.heartbeatRuns).set({ status: "succeeded" }).where(eq(dbModule.heartbeatRuns.id, run1Id));
+      const [lease1Latest] = await pgDb.select().from(environmentLeases).where(eq(environmentLeases.id, lease1.id));
+      await pgDb.update(environmentLeases).set({
+        status: "retained",
+        metadata: {
+          ...lease1Latest!.metadata,
+          runnerTaskDispatched: true,
+          runnerTaskExecutionStopped: false,
+          runnerTaskIdentity: {
+            runnerId: identity1.runnerInstanceId,
+            leaseId: lease1.id,
+            runId: run1Id,
+            sessionId: normalizedSessionId,
+            turnId: identity1.turnId,
+            itemId: identity1.itemId,
+          },
+        },
+      }).where(eq(environmentLeases.id, lease1.id));
+
+      const [lease1Retained] = await pgDb.select().from(environmentLeases).where(eq(environmentLeases.id, lease1.id));
+      const lease2 = await envSvc.acquireLease({
+        companyId,
+        environmentId,
+        issueId,
+        heartbeatRunId: run2Id,
+        leasePolicy: "reuse_by_environment",
+        replacesReusableLeaseId: lease1.id,
+        provider: `plugin:${pin.pluginKey}:tasks`,
+        providerLeaseId: "task-1",
+        metadata: {
+          ...lease1Retained!.metadata,
+          agentId,
+          runnerTaskReused: true,
+          runnerTaskPreviousLeaseId: lease1.id,
+        },
+      });
+      await pgDb.update(dbModule.issues).set({ executionRunId: run2Id }).where(eq(dbModule.issues.id, issueId));
+
+      const target2 = await resolveEnvironmentExecutionTarget({
+        db: pgDb,
+        companyId,
+        environment: envRow as never,
+        leaseId: lease2.id,
+        leaseMetadata: (lease2.metadata as Record<string, unknown> | null) ?? null,
+        lease: lease2 as never,
+        adapterType: "paperclip_runner",
+        environmentRuntime: runtime,
+        supportsTasks: true,
+      });
+
+      advertiseConfiguredEnv = true;
+      await expect(executePaperclipNativeSession({
+        db: pgDb,
+        execution: next,
+        runnerInstanceId: randomUUID(),
+        useRunnerd: true,
+        runnerIngressAuthorized: true,
+        managedAiCredentialHome: credHome,
+        managedAiCredentialIdentity: "rev-1",
+        managedAiAccountIdentity: "acct-1",
+        runnerEnvironment: {
+          PAPERCLIP_CONFIGURED_ENV_KEYS: '["FEATURE_FLAG"]',
+          FEATURE_FLAG: "on",
+        },
+        runnerExecutionTarget: target2,
+      })).resolves.toMatchObject({ exitCode: 0 });
+
+      expect(firstSession.close).toHaveBeenCalledOnce();
+      expect(ownerSpy.mock.calls.at(-1)?.[0]).toMatchObject({
+        taskId: "task-2",
+        resumeFrom: "task-1",
+      });
+      expect(resumeSpy).toHaveBeenCalled();
+    } finally {
+      resumeSpy.mockRestore();
+      ownerSpy.mockRestore();
+      await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "test cleanup" }).catch(() => undefined);
+      await pgDb.$client.end({ timeout: 1 }).catch(() => undefined);
+      await temporary.cleanup().catch(() => undefined);
+      if (prevStateDir === undefined) delete process.env.PAPERCLIP_RUNNER_STATE_DIR;
+      else process.env.PAPERCLIP_RUNNER_STATE_DIR = prevStateDir;
+      await rm(stateDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("skips resolvePluginTaskResume in preparePluginTaskOwner when sandboxLeaseAcquisition.outcome is resumed across rotated lease rows", async () => {
+    const dbModule = await import("@paperclipai/db");
+    const { eq } = await import("drizzle-orm");
+    const { resolveExternalTestDatabaseUrl } = await import("../../__tests__/helpers/external-test-database.js");
+    const { environmentService } = await import("../environments.js");
+    const { environmentRuntimeService } = await import("../environment-runtime.js");
+    const { remoteTerminationReceipt } = await import("../remote-execution-termination.js");
+    const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_TEST_DATABASE_URL");
+    const temporary = externalUrl
+      ? { connectionString: externalUrl, cleanup: () => dbModule.closeRegisteredClients(externalUrl) }
+      : await (await import("../../__tests__/helpers/embedded-postgres.js")).startEmbeddedPostgresTestDatabase("plugin-resumed-skip-");
+    const pgDb = dbModule.createDb(temporary.connectionString);
+    const prevStateDir = process.env.PAPERCLIP_RUNNER_STATE_DIR;
+    const stateDir = await mkdtemp(join(tmpdir(), "plugin-resumed-skip-state-"));
+    process.env.PAPERCLIP_RUNNER_STATE_DIR = stateDir;
+
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const workspaceId = randomUUID();
+    const pluginId = randomUUID();
+    const environmentId = randomUUID();
+    const run1Id = randomUUID();
+    const run2Id = randomUUID();
+    const normalizedSessionId = randomUUID();
+    const credHome = join(stateDir, "cred-home");
+    await mkdir(credHome, { recursive: true });
+    await writeFile(join(credHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "synthetic-fixture" }), { mode: 0o600 });
+
+    const first = {
+      ...execution,
+      schema: "paperclip.native-execution-input.v5" as const,
+      executionMode: "default" as const,
+      planningContext: null,
+      runtimeContext: nativeRuntimeContextFixture(),
+      binding: { ...execution.binding, companyId, agentId, issueId, runId: run1Id, executionWorkspaceId: workspaceId },
+      provider: { kind: "codex" as const, model: null, approvalPolicy: "never" as const },
+      session: {
+        ...execution.session,
+        driverKind: "codex_app_server" as const,
+        normalizedSessionId,
+        lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 },
+      },
+    } as NativeExecutionInput;
+    parseNativeExecutionInput(first);
+    const next = { ...first, binding: { ...first.binding, runId: run2Id } };
+
+    const resumeSpy = vi.spyOn(environmentTaskRuntime, "resolvePluginTaskResume");
+    const ownerSpy = vi.spyOn(pluginTaskRuntime, "createPluginRunnerTaskOwner");
+
+    try {
+      await pgDb.insert(dbModule.companies).values({
+        id: companyId,
+        name: "Resumed Plugin Skip",
+        issuePrefix: `S${companyId.slice(0, 7).replace(/-/g, "").toUpperCase()}`,
+      });
+      await pgDb.insert(dbModule.agents).values({
+        id: agentId,
+        companyId,
+        name: "Codex Fixture",
+        adapterType: "paperclip_runner",
+      });
+      await pgDb.insert(dbModule.issues).values({
+        id: issueId,
+        companyId,
+        title: "Resumed plugin task skip",
+        status: "in_progress",
+        assigneeAgentId: agentId,
+      });
+      const pluginKey = `fixture-resumed-skip-${pluginId.slice(0, 8)}`;
+      await pgDb.insert(dbModule.plugins).values({
+        id: pluginId,
+        pluginKey,
+        packageName: "fixture-resumed-skip",
+        version: "1.0.0",
+        status: "ready",
+        manifestJson: {
+          capabilities: ["environment.drivers.register"],
+          environmentDrivers: [{ driverKey: "tasks", supportsTasks: true }],
+        } as never,
+      });
+      await pgDb.insert(dbModule.environments).values({
+        id: environmentId,
+        name: `Resumed Skip ${environmentId}`,
+        driver: "plugin",
+        status: "active",
+        config: { pluginKey, driverKey: "tasks", driverConfig: {} },
+      });
+      const { currentNativeControllerIdentity } = await import("./native-restart-recovery.js");
+      const controller = await currentNativeControllerIdentity();
+      await pgDb.insert(dbModule.heartbeatRuns).values([
+        { id: run1Id, companyId, agentId, issueId, nativeIssueId: issueId, nativeSessionId: normalizedSessionId, scopeKind: "issue", invocationSource: "manual", status: "succeeded", runtimeMode: "native", runnerProfileJson: { nativeExecutionInput: first } },
+        { id: run2Id, companyId, agentId, issueId, nativeIssueId: issueId, nativeSessionId: normalizedSessionId, scopeKind: "issue", invocationSource: "manual", status: "running", runtimeMode: "native" },
+      ]);
+      const [contract] = await pgDb.insert(dbModule.completionContracts).values({
+        companyId, issueId, revision: 1, schemaVersion: "paperclip.completion-contract/v1", policyVersion: "v1",
+        risk: "low", completionAuthority: "agent", incompleteCriteriaPolicy: "block", contractJson: {},
+        canonicalSha256: "a".repeat(64), createdByActorType: "system", createdByActorId: "test",
+      }).returning();
+      await pgDb.update(dbModule.heartbeatRuns).set({ completionContractId: contract!.id }).where(eq(dbModule.heartbeatRuns.id, run1Id));
+      const [run1Result] = await pgDb.insert(dbModule.nativeRunResults).values({
+        companyId, issueId, runId: run1Id, completionContractId: contract!.id, serverFingerprint: `fp-${run1Id}`,
+        schemaStatus: "accepted", resultJson: { terminalState: "succeeded" }, canonicalSha256: "b".repeat(64),
+      }).returning();
+      await pgDb.insert(dbModule.nativeRunFinalizations).values({
+        runId: run1Id, companyId, issueId, phase: "committed", resultId: run1Result!.id,
+        controllerPid: controller.pid, controllerProcessStartedAt: controller.processStartedAt, controllerBootId: controller.bootId,
+      });
+      await pgDb.update(dbModule.issues).set({ executionRunId: run2Id }).where(eq(dbModule.issues.id, issueId));
+
+      const envSvc = environmentService(pgDb);
+      const pin = {
+        driver: "plugin",
+        pluginId,
+        pluginKey,
+        driverKey: "tasks",
+        runnerTaskLease: true,
+        runnerTaskLifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
+      };
+      const provider = `plugin:${pluginKey}:tasks`;
+      const lease1 = await envSvc.acquireLease({
+        companyId,
+        environmentId,
+        issueId,
+        heartbeatRunId: run1Id,
+        leasePolicy: "reuse_by_environment",
+        provider,
+        providerLeaseId: "shared-task-1",
+        metadata: { ...pin, agentId },
+      });
+      const identity1 = {
+        runId: run1Id,
+        normalizedSessionId,
+        runnerInstanceId: "plugin-runner-1",
+        environmentLeaseId: lease1.id,
+        turnId: "turn-1",
+        itemId: "item-1",
+      };
+      await pgDb.update(environmentLeases).set({
+        status: "retained",
+        metadata: {
+          ...lease1.metadata,
+          runnerTaskDispatched: true,
+          runnerTaskExecutionStopped: false,
+          runnerTaskSessionRetained: true,
+          runnerTaskIdentity: {
+            runnerId: identity1.runnerInstanceId,
+            leaseId: lease1.id,
+            runId: run1Id,
+            sessionId: normalizedSessionId,
+            turnId: identity1.turnId,
+            itemId: identity1.itemId,
+          },
+          remoteExecutionTermination: remoteTerminationReceipt(
+            { id: lease1.id, companyId, heartbeatRunId: run1Id, provider, providerLeaseId: "shared-task-1" },
+            { providerLeaseId: "shared-task-1", state: "stopped" },
+          ),
+        },
+      }).where(eq(environmentLeases.id, lease1.id));
+
+      const [lease1Retained] = await pgDb.select().from(environmentLeases).where(eq(environmentLeases.id, lease1.id));
+      const lease2 = await envSvc.acquireLease({
+        companyId,
+        environmentId,
+        issueId,
+        heartbeatRunId: run2Id,
+        leasePolicy: "reuse_by_environment",
+        replacesReusableLeaseId: lease1.id,
+        provider,
+        providerLeaseId: "shared-task-1",
+        metadata: {
+          ...lease1Retained!.metadata,
+          agentId,
+          runnerTaskReused: true,
+          runnerTaskPreviousLeaseId: lease1.id,
+        },
+      });
+
+      state.createBackend.mockClear();
+      state.createTransport.mockClear();
+      await createRunnerdBackend({ db: leaseDb(first), execution: first, runnerInstanceId: identity1.runnerInstanceId });
+      state.createBackend.mock.calls[0]![1].codexTransportFactory!();
+      const scopedRoot = state.createTransport.mock.calls[0]![0].stateDirectory!;
+      await mkdir(join(scopedRoot, "control-plane"), { recursive: true });
+      await mkdir(join(scopedRoot, "runner"), { recursive: true });
+      await writeFile(join(scopedRoot, "control-plane", "control-plane-state.json"), JSON.stringify({
+        ...durableControlPlaneState(identity1),
+        commands: [{ type: "turn.start", status: "completed" }],
+        committedEvents: [{ eventType: "run.terminal", envelope: { ...identity1, payload: { reportedWorkDisposition: "done" } } }],
+      }));
+      await writeFile(join(scopedRoot, "runner", "runner-state.json"), JSON.stringify(durableRunnerState(identity1, "suspended")));
+
+      const workers = {
+        isRunning: () => true,
+        getWorker: () => ({ supportedMethods: ["environmentTask"] }),
+        call: vi.fn(async (_id: string, _method: string, params: any) => {
+          if (params.operation.kind === "status") {
+            return { kind: "status", taskId: params.taskId, phase: "running", executionStopped: false, sessionStateAvailable: true };
+          }
+          if (params.operation.kind === "describe") {
+            return {
+              kind: "description",
+              taskId: params.taskId,
+              launchPreparationVersion: 1,
+              projectAuthCheckVersion: 1,
+              warmTaskVersion: 1,
+              runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
+            };
+          }
+          if (params.operation.kind === "read_state") {
+            return { kind: "state", taskId: params.taskId, state: durableRunnerState(identity1, "suspended") };
+          }
+          return { kind: "accepted", taskId: params.taskId };
+        }),
+      } as unknown as import("../plugin-worker-manager.js").PluginWorkerManager;
+      const runtime = environmentRuntimeService(pgDb, { pluginWorkerManager: workers });
+      const description = {
+        kind: "description" as const,
+        taskId: "shared-task-1",
+        launchPreparationVersion: 1 as const,
+        projectAuthCheckVersion: 1 as const,
+        warmTaskVersion: 1 as const,
+        runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
+      };
+
+      state.createBackend.mockClear();
+      await expect(createRunnerdBackend({
+        db: pgDb,
+        execution: next,
+        runnerInstanceId: "plugin-runner-2",
+        runnerIngressAuthorized: true,
+        managedAiCredentialHome: credHome,
+        managedAiCredentialIdentity: "rev-1",
+        managedAiAccountIdentity: "acct-1",
+        runnerEnvironment: {},
+        pluginTaskDescription: description,
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          environmentId,
+          leaseId: lease2.id,
+          remoteCwd: ".",
+          sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "shared-task-1" },
+          runnerTask: (operation, context) => runtime.task({
+            companyId,
+            leaseId: lease2.id,
+            operation: environmentTaskOperationSchema.parse(operation),
+            ...(context?.expectedTaskId !== undefined ? { expectedTaskId: context.expectedTaskId } : {}),
+          }),
+        },
+      })).resolves.toBeDefined();
+
+      expect(resumeSpy).not.toHaveBeenCalled();
+      expect(ownerSpy).toHaveBeenCalledWith(expect.objectContaining({
+        taskId: "shared-task-1",
+        resumeFrom: undefined,
+        priorIdentity: identity1,
+      }));
+      const ownerInput = ownerSpy.mock.calls.at(-1)![0];
+      await expect(ownerInput.task({ kind: "read_state", identity: identity1 })).resolves.toMatchObject({
+        kind: "state",
+        taskId: "shared-task-1",
+      });
+
+      // Negative/safety check: on a replacement outcome, resolvePluginTaskResume is still enforced and refuses unstopped predecessors.
+      await pgDb.update(environmentLeases).set({
+        providerLeaseId: "replacement-task-2",
+        metadata: { ...lease2.metadata, runnerTaskReused: false },
+      }).where(eq(environmentLeases.id, lease2.id));
+      await pgDb.update(environmentLeases).set({
+        metadata: { ...lease1Retained!.metadata, remoteExecutionTermination: undefined },
+      }).where(eq(environmentLeases.id, lease1.id));
+      await expect(createRunnerdBackend({
+        db: pgDb,
+        execution: next,
+        runnerInstanceId: "plugin-runner-2",
+        runnerIngressAuthorized: true,
+        managedAiCredentialHome: credHome,
+        managedAiCredentialIdentity: "rev-1",
+        managedAiAccountIdentity: "acct-1",
+        runnerEnvironment: {},
+        pluginTaskDescription: { ...description, taskId: "replacement-task-2" },
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          environmentId,
+          leaseId: lease2.id,
+          remoteCwd: ".",
+          sandboxLeaseAcquisition: { outcome: "replacement", providerLeaseId: "replacement-task-2" },
+          runnerTask: (operation, context) => runtime.task({
+            companyId,
+            leaseId: lease2.id,
+            operation: environmentTaskOperationSchema.parse(operation),
+            ...(context?.expectedTaskId !== undefined ? { expectedTaskId: context.expectedTaskId } : {}),
+          }),
+        },
+      })).rejects.toThrow("Plugin Runner retained session is not authorized (reason: predecessor_not_stopped)");
+      expect(resumeSpy).toHaveBeenCalledOnce();
+    } finally {
+      resumeSpy.mockRestore();
+      ownerSpy.mockRestore();
+      await pgDb.$client.end({ timeout: 1 }).catch(() => undefined);
+      await temporary.cleanup().catch(() => undefined);
+      if (prevStateDir === undefined) delete process.env.PAPERCLIP_RUNNER_STATE_DIR;
+      else process.env.PAPERCLIP_RUNNER_STATE_DIR = prevStateDir;
+      await rm(stateDir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
