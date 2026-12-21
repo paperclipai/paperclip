@@ -345,6 +345,7 @@ export function AgentChat() {
   useAgentPrewarm({
     agentId: effectiveAgent?.id,
     companyId: effectiveCompanyId,
+    projectId: effectiveChat?.projectId ?? null,
     source: "composer",
     enabled: enabled && Boolean(effectiveAgent?.id),
   });
