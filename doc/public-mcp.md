@@ -251,10 +251,20 @@ OAuth credential bodies and redirect locations are redacted from HTTP logs.
 `assigneeUserId`, the same fields as the REST issues API; passing both is a
 validation error. An agent assignee is submitted to normal scheduling and may
 start a run that spends the company's budget. A person (a `userId` from
-`paperclip_list_people`) or no assignee creates a `todo` task without waking any
+`paperclip_list_people`) or no assignee creates a task without waking any
 agent, so a connection from another Paperclip instance can file work without
 spending the receiving company's budget. A person outside the company is
 rejected by the normal REST assignment check, identically to an unknown user ID.
+
+The optional `status` on creation accepts `backlog` or `todo` (the default).
+Backlog tasks do not request agent execution. Create, update and detail-read responses include the saved
+`executionPolicy`. With both write and configuration consent, a connection can
+set a normal execution policy with nonempty review or approval stages on
+creation, or edit it in a separate `paperclip_update_task` call on an unassigned
+backlog task without execution state or active execution. Monitor, trust,
+advanced review preset and required quality review policies cannot be changed
+through this tool. Review decisions remain in Paperclip.
+
 
 Every company-scoped call requires its explicit authorized company ID. The
 server emits bounded projections without upstream credentials. Direct connections

@@ -14650,6 +14650,9 @@ export function issueRoutes(
         createBody.assigneeAgentId ?? null,
         Boolean(executionPolicy?.monitor),
       );
+      if (req.actor.type === "board" && req.actor.source === "mcp_oauth" && createBody.executionPolicy !== undefined) {
+        await assertMcpPolicyParticipants(req, companyId, executionPolicy, createAssignmentScope);
+      }
       const issueId = randomUUID();
       const sourceTrust = await sourceTrustForActorWrite(
         {
@@ -15942,6 +15945,35 @@ export function issueRoutes(
     res.json(result);
   });
 
+  function assertMcpDraftPolicyChange(issue: Pick<typeof issueRows.$inferSelect, "status" | "assigneeAgentId" | "assigneeUserId" | "executionState" | "executionPolicy" | "executionRunId" | "checkoutRunId" | "startedAt">) {
+    if (issue.status !== "backlog" || issue.assigneeAgentId || issue.assigneeUserId || issue.executionState || issue.executionRunId || issue.checkoutRunId || issue.startedAt) {
+      throw conflict("Edit execution policy on an unassigned backlog task before execution.");
+    }
+    const policy = normalizeIssueExecutionPolicy(issue.executionPolicy);
+    if (policy?.monitor || policy?.authorizationPolicy || policy?.reviewPreset || policy?.requiredQualityReview || policy?.mode === "auto") {
+      throw forbidden("Manage advanced execution policy in Paperclip.");
+    }
+  }
+
+  async function assertMcpPolicyParticipants(req: Request, companyId: string, policy: NormalizedExecutionPolicy | null, scope: TaskAssignmentAuthorizationScope) {
+    for (const stage of policy?.stages ?? []) {
+      for (const participant of stage.participants) {
+        const subjectId = participant.type === "agent" ? participant.agentId : participant.userId;
+        if (!subjectId) throw unprocessable("Review participant is required");
+        await assertIssueGrantSubjectExists(companyId, participant.type, subjectId);
+        if (participant.type === "agent") await normalizeIssueAssigneeAgentReference(companyId, subjectId);
+        if (participant.type === "agent" ? subjectId === scope.assigneeAgentId : subjectId === scope.assigneeUserId) {
+          throw unprocessable("Review participant must be independent of the assignee");
+        }
+        await assertCanAssignTasks(req, companyId, {
+          ...scope,
+          assigneeAgentId: participant.type === "agent" ? subjectId : null,
+          assigneeUserId: participant.type === "user" ? subjectId : null,
+        });
+      }
+    }
+  }
+
   async function assertMcpTaskParticipation(query: IssueQueueDb, issue: { id: string; companyId: string; checkoutRunId?: string | null; executionRunId?: string | null; status: string; executionState?: { status?: string } | null }) {
     if (issue.status === "in_review" || issue.executionState?.status === "pending") {
       throw forbidden("Review decisions must be made in Paperclip", { code: "MCP_REVIEW_REQUIRED" });
@@ -16144,9 +16176,14 @@ export function issueRoutes(
         && !(await resolveManagedIssueForPrivacy(req, res, existing))) return;
       assertActorMayWriteIssueScope(req, req.body.scope, existing.scope);
       // MCP task changes cannot stop a run or implicitly decide a pending review.
+      const mcpPolicyChange = req.actor.type === "board" && req.actor.source === "mcp_oauth" && req.body.executionPolicy !== undefined;
       const mcpParticipationChange = req.actor.source === "mcp_oauth" &&
-        ["status", "assigneeAgentId", "assigneeUserId", "blockedByIssueIds", "parentId", "projectId"].some(key => req.body[key] !== undefined);
+        (mcpPolicyChange || ["status", "assigneeAgentId", "assigneeUserId", "blockedByIssueIds", "parentId", "projectId"].some(key => req.body[key] !== undefined));
       if (mcpParticipationChange) await assertMcpTaskParticipation(db, existing);
+      if (mcpPolicyChange) {
+        if (Object.keys(req.body).some(key => key !== "executionPolicy")) throw unprocessable("Change execution policy separately from other task fields.");
+        assertMcpDraftPolicyChange(existing);
+      }
 
       assertNoAgentHostWorkspaceCommandMutation(
         req,
@@ -16766,6 +16803,12 @@ export function issueRoutes(
       }
       if (normalizedAssigneeAgentId !== undefined) {
         updateFields.assigneeAgentId = normalizedAssigneeAgentId;
+      }
+      if (mcpPolicyChange) {
+        await assertMcpPolicyParticipants(req, existing.companyId, nextExecutionPolicy, {
+          issueId: existing.id, projectId: existing.projectId, parentIssueId: existing.parentId,
+          assigneeAgentId: existing.assigneeAgentId, assigneeUserId: existing.assigneeUserId,
+        });
       }
       const monitorChanged =
         monitorPoliciesEqual(previousExecutionPolicy, nextExecutionPolicy) ===
@@ -17515,6 +17558,13 @@ export function issueRoutes(
         const lockedExisting = await svc.getByIdForUpdate(id, tx);
         if (!lockedExisting) return false;
         if (mcpReviewSensitiveMutation) await assertMcpTaskParticipation(tx ?? db, lockedExisting);
+        if (mcpPolicyChange) {
+          assertMcpDraftPolicyChange(lockedExisting);
+          if (!isDeepStrictEqual(lockedExisting.executionPolicy, existing.executionPolicy) ||
+            lockedExisting.projectId !== existing.projectId || lockedExisting.parentId !== existing.parentId) {
+            throw conflict("Task policy or placement changed. Read the task again.");
+          }
+        }
         const lockedPolicyChangeRequested =
           req.body.reviewPolicy !== undefined &&
           req.body.reviewPolicy !== lockedExisting.reviewPolicy;

@@ -48,6 +48,20 @@ const redirectUri = "https://client.example/callback";
 const verifier = randomBytes(32).toString("base64url");
 const challenge = createHash("sha256").update(verifier).digest("base64url");
 
+describe("public MCP task policy schemas", () => {
+  it("accepts draft status and explicit review policy, but refuses mixed or advanced policy edits", () => {
+    const create = publicMcpCapabilities.find(c => c.name === "paperclip_create_task")!.schema;
+    const update = publicMcpCapabilities.find(c => c.name === "paperclip_update_task")!.schema;
+    const base = { companyId: randomUUID(), requestId: randomUUID() };
+    const executionPolicy = { stages: [{ type: "review", participants: [{ type: "agent", agentId: randomUUID() }] }], maxReviewRounds: 3 };
+    expect(create.parse({ ...base, title: "Draft", description: "", status: "backlog", executionPolicy })).toMatchObject({ status: "backlog", executionPolicy });
+    expect(update.parse({ ...base, taskId: randomUUID(), changes: { executionPolicy } })).toMatchObject({ changes: { executionPolicy } });
+    expect(update.safeParse({ ...base, taskId: randomUUID(), changes: { executionPolicy, status: "done" } }).success).toBe(false);
+    expect(create.safeParse({ ...base, title: "Draft", description: "", status: "done" }).success).toBe(false);
+    expect(create.safeParse({ ...base, title: "Draft", description: "", executionPolicy: { ...executionPolicy, monitor: {} } }).success).toBe(false);
+  });
+});
+
 describe("public MCP configuration", () => {
   it("uses the configured origin independently of the retired environment gate", () => {
     expect(publicMcpConfig({})).toBeNull();
@@ -768,6 +782,51 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       expect((await request(app).put(pendingUrl.pathname + pendingUrl.search).set("Content-Type", args.contentType).send(bytes)).status).toBe(403);
       expect((await db.select().from(mcpAttachmentUploads).where(eq(mcpAttachmentUploads.id, pending.uploadId as string)))[0]?.attachmentId).toBeNull();
       await expect(f.call("paperclip_get_download_url", { attachmentId: uploaded.body.attachment.id })).rejects.toThrow();
+    } finally { await f.cleanup(); }
+  });
+
+  it("creates backlog tasks with a review policy and permits policy-only edits before execution", async () => {
+    const f = await expandedFixture(true);
+    try {
+      const [reviewer] = await db.insert(agents).values({ companyId: f.company.id, name: "Reviewer" }).returning();
+      const executionPolicy = {
+        mode: "normal", commentRequired: true, maxReviewRounds: 3,
+        stages: [{ type: "review", approvalsNeeded: 1, participants: [{ type: "agent", agentId: reviewer!.id }] }],
+      };
+      const args = { requestId: randomUUID(), title: "Draft with review", description: "Prepare report", status: "backlog", executionPolicy };
+      const created = await f.call("paperclip_create_task", args);
+      expect(created).toMatchObject({ task: { status: "backlog", assigneeAgentId: null, executionPolicy } });
+      expect(await f.call("paperclip_create_task", args)).toEqual(created);
+      const taskId = (created.task as { id: string }).id;
+      expect(await f.call("paperclip_read_task", { taskId })).toMatchObject({ task: { executionPolicy } });
+      const changes = { executionPolicy: { ...executionPolicy, maxReviewRounds: 2 } };
+      expect(await f.call("paperclip_update_task", { taskId, requestId: randomUUID(), changes })).toMatchObject({ task: changes });
+      expect(await f.call("paperclip_read_task", { taskId })).toMatchObject({ task: changes });
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.company.id))).toHaveLength(0);
+      await expect(f.call("paperclip_update_task", { taskId, requestId: randomUUID(), changes: { ...changes, status: "done" } })).rejects.toThrow();
+      const foreign = await fixture();
+      const [foreignReviewer] = await db.insert(agents).values({ companyId: foreign.company.id, name: "Foreign reviewer" }).returning();
+      const foreignPolicy = { stages: [{ type: "review", participants: [{ type: "agent", agentId: foreignReviewer!.id }] }] };
+      expect(await f.call("paperclip_update_task", { taskId, requestId: randomUUID(), changes: { executionPolicy: foreignPolicy } })).toMatchObject({ outcome: "rejected" });
+      await db.update(issues).set({ status: "todo" }).where(eq(issues.id, taskId));
+      expect(await f.call("paperclip_update_task", { taskId, requestId: randomUUID(), changes })).toMatchObject({ outcome: "rejected", status: 409 });
+      await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, taskId));
+      expect(await f.call("paperclip_update_task", { taskId, requestId: randomUUID(), changes })).toMatchObject({ outcome: "rejected", status: 403, code: "MCP_REVIEW_REQUIRED" });
+      expect(await f.call("paperclip_read_task", { taskId })).toMatchObject({ task: { status: "in_review", ...changes } });
+    } finally { await f.cleanup(); }
+  });
+
+  it("requires configuration consent and rejects unsafe execution policy shapes", async () => {
+    const f = await expandedFixture();
+    try {
+      const executionPolicy = { stages: [{ type: "review", participants: [{ type: "user", userId: f.actor.userId }] }] };
+      const args = { requestId: randomUUID(), title: "Draft", description: "", executionPolicy };
+      await expect(f.call("paperclip_create_task", args)).rejects.toThrow("paperclip:configure");
+      await expect(f.call("paperclip_update_task", { taskId: f.issue.id, requestId: randomUUID(), changes: { executionPolicy } })).rejects.toThrow("paperclip:configure");
+      for (const policy of [null, { stages: [] }, { ...executionPolicy, monitor: {} }, { ...executionPolicy, authorizationPolicy: {} }, { ...executionPolicy, mode: "auto" }]) {
+        await expect(f.call("paperclip_create_task", { ...args, executionPolicy: policy })).rejects.toThrow();
+      }
+      await expect(f.call("paperclip_create_task", { ...args, executionPolicy: undefined, status: "done" })).rejects.toThrow();
     } finally { await f.cleanup(); }
   });
 

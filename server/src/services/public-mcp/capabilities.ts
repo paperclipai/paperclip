@@ -16,7 +16,7 @@ import { hashMcpSecret, type McpPrincipal, type PublicMcpOAuth } from "./oauth.j
 
 export { McpApiError, McpCapabilityError } from "./contracts.js";
 export type { ApiDispatch } from "./contracts.js";
-import { McpApiError, McpCapabilityError, type ApiDispatch, type Capability, company, task, requestId, boundedLimit, object, pick, rows, taskFields, commentFields, documentFields, pathId, stable } from "./contracts.js";
+import { McpApiError, McpCapabilityError, type ApiDispatch, type Capability, company, task, requestId, mcpTaskExecutionPolicy, boundedLimit, object, pick, rows, taskFields, taskDetailFields, commentFields, documentFields, pathId, stable } from "./contracts.js";
 import { fileTransferCapabilities, type PublicMcpTransfers } from "./file-transfers.js";
 import { expandedMcpCapabilities } from "./expanded-capabilities.js";
 
@@ -113,18 +113,20 @@ export const publicMcpCapabilities: Capability[] = [
       const issue = await api(p, "GET", base);
       const comments = await api(p, "GET", base + "/comments?limit=30");
       const activity = await api(p, "GET", base + "/activity?limit=30");
-      return { task: pick(issue, taskFields), url: origin + "/" + pathId(p.company.issuePrefix) + "/issues/" + pathId(object(issue).identifier ?? a.taskId),
+      return { task: pick(issue, taskDetailFields), url: origin + "/" + pathId(p.company.issuePrefix) + "/issues/" + pathId(object(issue).identifier ?? a.taskId),
         comments: rows(comments).map((v) => pick(v, commentFields)),
         history: rows(activity).slice(0, 30).map((v) => pick(v, ["id", "action", "actorType", "actorId", "createdAt"])) };
     },
   },
   {
     name: "paperclip_create_task", write: true,
-    description: "Create one durable task. Assign it to a Paperclip agent (assigneeAgentId from paperclip_list_agents), to a person (assigneeUserId from paperclip_list_people), or to no one by omitting both. An agent assignee may start work and consume the company's configured model budget; a person or no assignee does not start an agent run. Normal permissions, approval gates and agent availability apply. Returns immediately; retrieve progress later. Never retry with a new requestId after an uncertain result.",
+    description: "Create one durable task in todo (default) or backlog. Explicit review/approval policy requires configuration consent. Assign it to a Paperclip agent (assigneeAgentId from paperclip_list_agents), to a person (assigneeUserId from paperclip_list_people), or to no one by omitting both. An agent assignee may start work and consume the company's configured model budget; a person or no assignee does not start an agent run. Normal permissions, approval gates and agent availability apply. Returns immediately; retrieve progress later. Never retry with a new requestId after an uncertain result.",
     schema: z.object({ ...company, requestId, title: z.string().trim().min(1).max(200), description: z.string().max(50000),
       assigneeAgentId: z.uuid().optional().describe("Agent to assign. May start an agent run that consumes budget. Omit when assigning a person or no one."),
       assigneeUserId: z.string().trim().min(1).max(200).optional().describe("Person to assign, as the userId from paperclip_list_people. Does not start an agent run. Omit when assigning an agent or no one."),
       projectId: z.uuid().optional(),
+      status: z.enum(["backlog", "todo"]).optional().describe("Initial task status. Defaults to todo."),
+      executionPolicy: mcpTaskExecutionPolicy,
       channel: updateIssueSchema.shape.channel,
       kvLabels: addIssueCommentSchema.shape.kvLabels,
       resultSchemaRef: updateIssueSchema.shape.resultSchemaRef,
@@ -140,11 +142,12 @@ export const publicMcpCapabilities: Capability[] = [
         ...(a.kvLabels !== undefined ? { kvLabels: a.kvLabels } : {}),
         ...(a.resultSchemaRef !== undefined ? { resultSchemaRef: a.resultSchemaRef } : {}),
         ...(a.schemaBlocks !== undefined ? { schemaBlocks: a.schemaBlocks } : {}),
-        status: "todo",
+        status: a.status ?? "todo",
+        ...(a.executionPolicy !== undefined ? { executionPolicy: a.executionPolicy } : {}),
         idempotencyKey: `mcp:${hashMcpSecret(p.grant.companyId + ":" + p.grant.userId)}:${a.requestId}`,
       });
-      return { task: pick(result, taskFields), url: origin + "/" + pathId(p.company.issuePrefix) + "/issues/" + pathId(object(result).identifier ?? object(result).id),
-        scheduling: a.assigneeAgentId ? "Submitted to normal Paperclip scheduling. Creation does not guarantee execution has started."
+      return { task: pick(result, taskDetailFields), url: origin + "/" + pathId(p.company.issuePrefix) + "/issues/" + pathId(object(result).identifier ?? object(result).id),
+        scheduling: a.status === "backlog" ? "Kept in backlog. No agent run was requested." : a.assigneeAgentId ? "Submitted to normal Paperclip scheduling. Creation does not guarantee execution has started."
           : a.assigneeUserId ? "Assigned to a person. No agent run was started." : "Left unassigned. No agent run was started." };
     },
   },
@@ -219,6 +222,9 @@ export function createPublicMcpExecutor(db: Db, oauth: PublicMcpOAuth, api: ApiD
     if (!capability.write && !capability.configure) return capability.run(principal, args, api, oauth.config.origin, transfers);
     const scope = capability.configure ? "paperclip:configure" : "paperclip:write";
     if (!principal.grant.scopes.includes(scope) || principal.actor.memberships?.[0]?.membershipRole === "viewer") throw new McpCapabilityError(`${scope} permission is required. Reconnect and approve this permission.`);
+    if ((name === "paperclip_create_task" && args.executionPolicy !== undefined ||
+      name === "paperclip_update_task" && object(args.changes).executionPolicy !== undefined) &&
+      !principal.grant.scopes.includes("paperclip:configure")) throw new McpCapabilityError("paperclip:configure permission is required for execution policy changes.");
     if (capability.ephemeral) return capability.run(principal, args, api, oauth.config.origin, transfers);
 
     const key = { grantId: principal.grant.id, userId: principal.grant.userId, operation: name, requestId: String(args.requestId) };
