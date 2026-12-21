@@ -438,7 +438,7 @@ describe("kosa8 sandbox provider plugin", () => {
     const reuse = { ...config, reuseLease: true };
     const lease = await acquire({ reuseLease: true });
     const id = lease.providerLeaseId!;
-    expect(await hooks.onEnvironmentReleaseLease!({ ...base, config: reuse, providerLeaseId: id })).toBeUndefined();
+    expect(await hooks.onEnvironmentReleaseLease!({ ...base, config: reuse, providerLeaseId: id })).toEqual({ providerLeaseId: id, state: "stopped" });
     expect(fake.sandboxes.get(id)!.state).toBe("sleeping");
     expect(await hooks.onEnvironmentInspectLease!({ ...base, config: reuse, providerLeaseId: id })).toEqual({ providerLeaseId: id, state: "stopped" });
     const resumed = await hooks.onEnvironmentResumeLease!({ ...base, config: reuse, providerLeaseId: id, leaseMetadata: lease.metadata });
@@ -522,7 +522,7 @@ describe("kosa8 sandbox provider plugin", () => {
     await expect(execute(lease, { args: ["-c", "sleep 30"] })).rejects.toThrow(/host_failed/);
     failStatus = false;
     const receipt = await hooks.onEnvironmentReleaseLease!({ ...base, config: reuse, providerLeaseId: id });
-    expect(receipt).toBeUndefined();
+    expect(receipt).toEqual({ providerLeaseId: id, state: "stopped" });
     expect(calls("POST", /\/exec\/bg_[0-9a-f]+\/stop$/)).toHaveLength(1);
     expect([...fake.execs.values()][0]!.state).toBe("exited");
   });
