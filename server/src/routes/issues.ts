@@ -12095,7 +12095,7 @@ export function issueRoutes(
             throw conflict("Legacy hold reconciliation only applies to a legacy execution hold.");
           }
           if (legacyEvidence.executionReconciliation) {
-            return { issue: lockedIssue, recoveryAction: legacyTarget, replayed: true };
+            return { issue: lockedIssue, recoveryAction: legacyTarget, replayed: true, legacyHoldOnly: true };
           }
           const activeLegacyHold = ["active", "escalated"].includes(legacyTarget.status)
             || (legacyTarget.status === "resolved"
@@ -12121,7 +12121,7 @@ export function issueRoutes(
             .set({ status: "resolved", outcome: "restored", resolutionNote: resolutionNote ?? null, resolvedAt: new Date(), updatedAt: new Date() })
             .where(eq(issueRecoveryActions.id, legacyTarget.id))
             .returning();
-          return { issue: lockedIssue, recoveryAction: resolvedLegacy, chatRetry: null };
+          return { issue: lockedIssue, recoveryAction: resolvedLegacy, chatRetry: null, legacyHoldOnly: true };
         }
 
         let activeRecoveryAction = await recoveryActionsSvc.getActiveForIssue(
@@ -12610,7 +12610,7 @@ export function issueRoutes(
       });
       if (result.replayed) {
         res.json({
-          issue: "workspaceRepairOnly" in result
+          issue: "workspaceRepairOnly" in result || "legacyHoldOnly" in result
             ? { ...result.issue, activeRecoveryAction: await recoveryActionsSvc.getActiveForIssue(result.issue.companyId, result.issue.id) }
             : result.issue,
           recoveryAction: result.recoveryAction,
@@ -12722,7 +12722,7 @@ export function issueRoutes(
       res.json({
         issue: {
           ...result.issue,
-          activeRecoveryAction: "workspaceRepairOnly" in result
+          activeRecoveryAction: "workspaceRepairOnly" in result || "legacyHoldOnly" in result
             ? await recoveryActionsSvc.getActiveForIssue(result.issue.companyId, result.issue.id)
             : null,
         },

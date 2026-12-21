@@ -114,6 +114,32 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await assertUnchanged(f);
   });
 
+  it("surfaces a newer active recovery action when clearing an older legacy hold", async () => {
+    const f = await seed({ actionStatus: "resolved", actionOutcome: "blocked" });
+    await db.update(issueRecoveryActions)
+      .set({ evidence: { runId: f.sourceRunId, automaticRecovery: { replay: "blocked", actionOutcome: "unknown" } } })
+      .where(eq(issueRecoveryActions.id, f.actionId));
+    const newerActionId = randomUUID();
+    await db.insert(issueRecoveryActions).values({
+      id: newerActionId, companyId: f.companyId, sourceIssueId: f.issueId,
+      kind: "active_run_watchdog", cause: "runtime_stalled", ownerType: "board",
+      returnOwnerAgentId: f.currentAgentId,
+      fingerprint: `newer-active:${newerActionId}`,
+      status: "active", outcome: null,
+      nextAction: "Address the newer active recovery action before continuing.",
+      evidence: { runId: randomUUID() },
+      updatedAt: new Date(Date.now() + 60_000),
+    });
+    const { app } = appFor();
+    const response = await request(app)
+      .post(`/api/issues/${f.issueId}/recovery-actions/resolve`).send(f.body).expect(200);
+    expect(response.body.issue.activeRecoveryAction).toMatchObject({ id: newerActionId, status: "active" });
+    const [cleared] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
+    expect(cleared.status).toBe("resolved");
+    expect(cleared.outcome).toBe("restored");
+    await assertUnchanged(f);
+  });
+
   it("rejects a non-legacy recovery action without changing its pending continuation", async () => {
     const f = await seed({ actionCause: "configuration_incomplete",
       actionStatus: "resolved", actionOutcome: "restored" });
