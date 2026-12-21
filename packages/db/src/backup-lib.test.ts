@@ -657,7 +657,7 @@ describeEmbeddedPostgres("pg_dump total timeout kill", () => {
       fs.writeFileSync(fakePgDump, [
         "#!/bin/sh",
         "# Sleep 120s to exceed any reasonable deadline",
-        "sleep 120",
+        "exec sleep 120",
       ].join("\n"));
       fs.chmodSync(fakePgDump, 0o755);
 
