@@ -509,6 +509,7 @@ import {
 import {
   executionWorkspaceService,
 } from "./execution-workspaces.js";
+import { readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
 import {
   workspaceOperationService,
 } from "./workspace-operations.js";
@@ -2362,7 +2363,7 @@ export function heartbeatService(
           loadWorkspaceSelection: () =>
             timePreparation("workspace_selection", async () => {
               const readiness = await readFreshWorkspaceReadiness(db, run);
-              if (issueId && canApplyTaskWorkspaceSelectionAtAdmission({ admittedInput: parseObject(run.runnerProfileJson).nativeExecutionInput, restarting: Boolean(runOptions.nativeRestartRecovery), hasLeaseOwner: Boolean(runOptions.nativeLeaseOwner) })) {
+              if (issueId && canApplyTaskWorkspaceSelectionAtAdmission({ admittedInput: parseObject(run.runnerProfileJson).nativeExecutionInput, restarting: Boolean(runOptions.nativeRestartRecovery), hasLeaseOwner: Boolean(runOptions.nativeLeaseOwner), nativeReview: Boolean(readNativeReviewAssignmentContext(context)) })) {
                 const changed = await executionWorkspacesSvc.applyPendingTaskWorkspaceSelection({ companyId: agent.companyId,
                   issueId, runId: run.id, actor: { type: "agent", agentId: agent.id, companyId: agent.companyId, source: "agent_key" } });
                 const released = run.processLossRetryCount > 0 || (readiness && readiness.mode !== "fresh_isolated_workspace") ? false
