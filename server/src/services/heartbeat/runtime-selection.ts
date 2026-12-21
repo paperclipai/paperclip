@@ -729,6 +729,10 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       preparedInstructions = input.config.preparedInstructionsPromise
         ? await input.config.preparedInstructionsPromise
         : { runtimeConfig, instructionCopy };
+      // Await the run-start barrier (run_output, run started event, workspace
+      // validation) before any runtime-selection DB write (completion contract,
+      // Antigravity swarm state, skill staging, or heartbeat_runs update).
+      await awaitRuntimeSelectionCommitBarrier();
     } catch (error) {
       await Promise.allSettled([resumeStatePromise, readOnlyInputsPromise]);
       throw error;
