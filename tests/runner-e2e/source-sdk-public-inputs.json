@@ -24,7 +24,7 @@
     "packages/plugins/sdk/src/protocol.duplex-channel.test.ts": "18255eb3d63038dc459240c111cbcb29fcba25cc",
     "packages/plugins/sdk/src/protocol.ts": "54993fc8ff0381f91977f53b6e336b13ccacc902",
     "packages/plugins/sdk/src/testing.ts": "23ccccab5fbbe3bd8cc06c02060b7fe6ff54e399",
-    "packages/plugins/sdk/src/types.ts": "18d42f94984018672a0a5e94c4b1fdb23b2e6d09",
+    "packages/plugins/sdk/src/types.ts": "a441886a82362de9bc32ea67b4a642e226ebd005",
     "packages/plugins/sdk/src/ui/clipboard.ts": "1f42069c97d731e636a6ad5481dad22d20c0ed63",
     "packages/plugins/sdk/src/ui/components.ts": "3f0594408a1bb5ac3a8d00e709f91877dd260359",
     "packages/plugins/sdk/src/ui/hooks.ts": "686d02cf4b35f1cddb79a83a4c4d81fd52f0100e",
