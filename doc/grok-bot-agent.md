@@ -87,7 +87,11 @@ that requires a file output.
 
 An assignment wake requests a Grok routine. The authenticated
 `paperclip_grok_ack_wake` receipt supplies `assignmentId` for a current offer.
-Read it with `paperclip_grok_read` and accept only an offered assignment.
+For a mailbox wake, set `includeAssignment` to true when the tool supports it.
+The authenticated response then includes the same authorized `assignment` as
+`paperclip_grok_read`, saving one tool call. The webhook carries only references.
+If only the ID is returned, use `paperclip_grok_read`. Accept offered work
+separately with `paperclip_grok_accept`.
 When `offerAvailable` is false, stop handling that wake. Older clients can still
 read the mailbox. Once the Bot accepts that work,
 Paperclip keeps new comments and asynchronous operation receipts durable without

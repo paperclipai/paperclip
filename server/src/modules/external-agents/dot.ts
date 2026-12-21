@@ -5,6 +5,7 @@ import { fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
 import { createNativeExternalBroker } from "./native-broker.js";
 import { uploadSchema, type PublicMcpTransfers } from "../../services/public-mcp/file-transfers.js";
 import { grokRoutineService, grokWakeAcknowledgementSchema, isGrokProactiveRequest, lockGrokRoutineAcceptance } from "../../services/grok-bot/routine.js";
+import { maybeIncludeGrokWakeOffer } from "./grok-wake-offer.js";
 import { authorizeExternalBotBinding, authorizeExternalBotOperator, externalBotEnabled, grokGrantAccessIsCurrent, requireGrokRefreshScope } from "../../services/external-bot-authority.js";
 import { updateAgentConfigurationInTransaction } from "../../services/agent-configuration-transaction.js";
 import type { heartbeatService } from "../../services/heartbeat.js";
@@ -793,7 +794,8 @@ export function createDotRunnerMcpTools(db: Db, heartbeat?: DotHeartbeat, transf
     name: d.name.replace("paperclip_dot_", "paperclip_grok_"),
     description: d.description.replaceAll("Dot", "Grok Bot").replaceAll("event", "routine wake"),
   }));
-  grokDefinitions.push({ name: "paperclip_grok_ack_wake", description: "Acknowledge an exact routine wake through this fixed agent connection. Echo its correlationId, bindingId and generation; for verification also echo its challenge. For a current offer, read the returned assignmentId with paperclip_grok_read before accepting. This records contact only. Never repeat accepted, settled or fenced work.", schema: grokWakeAcknowledgementSchema });
+  const grokAck = grokWakeAcknowledgementSchema.extend({ includeAssignment: z.boolean().optional() });
+  grokDefinitions.push({ name: "paperclip_grok_ack_wake", description: "Acknowledge an exact routine wake through this fixed agent connection. Echo correlationId, bindingId and bindingGeneration. For verification also echo the challenge. For mailbox_updated set includeAssignment to true to read the current offer in this response. If only assignmentId is returned, use paperclip_grok_read. This records contact only. Accept offered work separately. Never repeat accepted, settled or fenced work.", schema: grokAck });
   if (transfers) grokDefinitions.push(
     { name: "paperclip_grok_get_upload_url", description: "Get a bounded ten-minute grant to attach exact file bytes to this accepted work session's task. Use your own HTTP/file tools, not a Paperclip filesystem. Compute SHA-256 and size, PUT those bytes, and cite the returned publication.evidenceRef in your completion report. Keep requestId stable after a lost response. Revocation, pause, expiry and reassignment invalidate the grant.", schema: uploadSchema.omit({ companyId: true }).extend({ assignmentId: z.uuid() }) },
     { name: "paperclip_grok_get_download_url", description: "Get a ten-minute download grant for one attachment of this accepted work session's task. Current session authority is rechecked on download; the grant is not a general file credential.", schema: z.object({ assignmentId: z.uuid(), attachmentId: z.uuid() }).strict() },
@@ -808,7 +810,15 @@ export function createDotRunnerMcpTools(db: Db, heartbeat?: DotHeartbeat, transf
       const available = provider === "grok_bot" ? grokDefinitions : definitions;
       const definition = available.find(d => d.name === name); if (!provider || !definition) throw fail("Unknown or unavailable external-agent tool.");
       // The wake receipt verifies the binding and records contact atomically.
-      if (name === "paperclip_grok_ack_wake") return { outcome: "completed", result: await grokRoutineService(db).acknowledge(principal, grokWakeAcknowledgementSchema.parse(raw)) };
+      if (name === "paperclip_grok_ack_wake") {
+        const { includeAssignment, ...wake } = grokAck.parse(raw);
+        const receipt = await grokRoutineService(db).acknowledge(principal, wake);
+        return { outcome: "completed", result: await maybeIncludeGrokWakeOffer(
+          receipt,
+          includeAssignment ?? false,
+          (assignmentId) => broker.read(principal, assignmentId),
+        ) };
+      }
       if (provider === "grok_bot") {
         const binding = await authorizeExternalBotBinding(db, principal, { provider, requireReady: false, allowPaused: true });
         await db.update(grokBotRoutines).set({ lastContactAt: new Date() }).where(and(eq(grokBotRoutines.bindingId, binding.id), eq(grokBotRoutines.companyId, binding.companyId)));
