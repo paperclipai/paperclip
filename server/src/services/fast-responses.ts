@@ -51,6 +51,7 @@ import {
   type FastResponseTestResult,
 } from "@paperclipai/shared";
 import { aiConnectionService } from "./ai-connections.js";
+import { assertCompanyAiBillingPolicyAllowsConnection } from "./ai-billing-policy.js";
 import type { PreparedCloudTrialFastResponse } from "./cloud-trial-proxy.js";
 import { isCloudManagedInstance, type CloudInstanceEnv } from "./cloud-instance.js";
 import {
@@ -1577,6 +1578,18 @@ export function fastResponseService(
           current.model !== cloudTrial?.model
         ) {
           return null;
+        }
+        if (pluginRuntime && !bypassCustomerBudget) {
+          await assertCompanyAiBillingPolicyAllowsConnection(
+            tx,
+            request.companyId,
+            {
+              method: metadata.method,
+              provider: metadata.provider,
+              routing: metadata.routing,
+            },
+            { forRunAdmission: true },
+          );
         }
         if (
           request.issueId &&

@@ -3407,4 +3407,103 @@ describe("fast response accepted turns", () => {
       await db.delete(plugins).where(eq(plugins.id, pluginBId));
     }
   });
+
+  it("blocks non-sponsored plugin fast responses when a self-hosted company enforces subscription_only billing policy", async () => {
+    await instanceSettingsService(db).updateExperimental({
+      enableFastResponses: true,
+      enableCloudTrialInference: false,
+    });
+    const f = await fixture();
+    await db.delete(companyFastResponses).where(eq(companyFastResponses.companyId, f.companyId));
+    await db
+      .update(companies)
+      .set({ aiBillingPolicy: "subscription_only" })
+      .where(eq(companies.id, f.companyId));
+
+    const pluginId = randomUUID();
+    const pluginKey = `paid-plugin-billing-policy-${++sequence}`;
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey,
+      packageName: pluginKey,
+      version: "0.1.0",
+      status: "ready",
+      manifestJson: {
+        id: pluginKey,
+        apiVersion: 1,
+        version: "0.1.0",
+        displayName: "Paid Plugin",
+        description: "Test paid fast response plugin",
+        author: "Tests",
+        categories: ["connector"],
+        capabilities: ["ai.providers.provide", "http.outbound"],
+        aiProvider: {
+          name: "Paid Plugin",
+          description: "Managed AI",
+          protocol: "chat",
+          harnesses: ["opencode_local"],
+        },
+        entrypoints: { worker: "worker.js" },
+      },
+    });
+    await db.insert(pluginConfig).values({
+      pluginId,
+      companyId: f.companyId,
+      configJson: {},
+    });
+
+    const mockWorkerManager = {
+      isRunning: vi.fn((id: string) => id === pluginId),
+      getWorker: vi.fn((id: string) =>
+        id === pluginId ? { supportedMethods: ["resolveFastResponseRuntime"] } : undefined,
+      ),
+      call: vi.fn(async () => ({
+        baseUrl: "https://paid-plugin.example.test/v1",
+        apiKey: "paid-plugin-secret",
+        model: "paid-fast-model",
+        sponsored: false,
+        expiresAt: "2099-01-01T00:00:00.000Z",
+      })),
+    } as unknown as PluginWorkerManager;
+
+    const provider = vi.fn().mockResolvedValue(structuredClone(outcome));
+    const service = fastResponseService(db, {
+      provider,
+      pluginWorkerManager: mockWorkerManager,
+      env: {},
+    });
+
+    try {
+      await db.transaction((tx) =>
+        enqueueFastResponse(tx as unknown as typeof db, f.source, {
+          env: {},
+          pluginWorkerManager: mockWorkerManager,
+        }),
+      );
+      const [req] = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.sourceKey, f.source.sourceKey));
+      expect(req).toBeTruthy();
+
+      const result = await service.process(req!);
+      expect(result).toEqual({
+        status: "unavailable",
+        reason: "not_admitted",
+      });
+      expect(provider).not.toHaveBeenCalled();
+
+      const [updated] = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.id, req!.id));
+      expect(updated).toMatchObject({
+        status: "skipped",
+        errorCode: "not_admitted",
+      });
+    } finally {
+      await db.delete(pluginConfig).where(eq(pluginConfig.pluginId, pluginId));
+      await db.delete(plugins).where(eq(plugins.id, pluginId));
+    }
+  });
 });
