@@ -642,9 +642,10 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
   });
 
   it.each([
-    { label: "a person's comment starts it now", actorType: "user" as const, stillWaiting: false },
-    { label: "an agent's wake leaves it waiting", actorType: "agent" as const, stillWaiting: true },
-  ])("a wake that joins a scheduled retry: $label", async ({ actorType, stillWaiting }) => {
+    { label: "a person's comment starts it now", actorType: "user" as const, runNow: true, stillWaiting: false },
+    { label: "a person without Retry now access leaves it waiting", actorType: "user" as const, runNow: false, stillWaiting: true },
+    { label: "an agent's wake leaves it waiting", actorType: "agent" as const, runNow: true, stillWaiting: true },
+  ])("a wake that joins a scheduled retry: $label", async ({ actorType, runNow, stillWaiting }) => {
     const { companyId, agentId, issueId, runId } = await seedMaxTurnFixture();
     const scheduled = await heartbeat.scheduleBoundedRetry(runId, { now: new Date(), random: () => 0 });
     expect(scheduled.outcome).toBe("scheduled");
@@ -656,6 +657,7 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
       ...(actorType === "user" ? { authorType: "user", authorUserId: actorId } : { authorType: "agent", authorAgentId: agentId }) }).returning();
     await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
       payload: { issueId, commentId: comment!.id }, requestedByActorType: actorType, requestedByActorId: actorId,
+      ...(runNow ? { scheduledRetryRunNow: true } : {}),
       contextSnapshot: { issueId, taskId: issueId, source: "issue.comment", wakeCommentId: comment!.id, wakeCommentIds: [comment!.id] } });
     const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, retry!.id));
     if (stillWaiting) {

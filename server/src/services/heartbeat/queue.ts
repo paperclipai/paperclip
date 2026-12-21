@@ -4711,7 +4711,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
      * again, without provider work, while the same account is still limited.
      */
     const pullScheduledRetryForwardOnReply = async <Run extends { id: string; status: string; scheduledRetryReason: string | null; issueId?: string | null }>(run: Run | null) => {
-      if (!run || run.status !== "scheduled_retry" || opts.requestedByActorType !== "user" || !run.issueId || !retryScheduledRetryNow) return run;
+      if (!run || run.status !== "scheduled_retry" || opts.requestedByActorType !== "user" || opts.scheduledRetryRunNow !== true ||
+        !run.issueId || !retryScheduledRetryNow) return run;
       if (run.scheduledRetryReason === PROVIDER_LIMIT_WAIT_RETRY_REASON || run.scheduledRetryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON) return run;
       await retryScheduledRetryNow({
         issueId: run.issueId,

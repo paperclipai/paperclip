@@ -828,6 +828,7 @@ export interface WakeupOptions {
   payload?: Record<string, unknown> | null;
   idempotencyKey?: string | null;
   requestedByActorType?: "user" | "agent" | "system";
+  scheduledRetryRunNow?: boolean;
   requestedByActorId?: string | null;
   requestedByActorCompanyId?: string;
   contextSnapshot?: Record<string, unknown>;
