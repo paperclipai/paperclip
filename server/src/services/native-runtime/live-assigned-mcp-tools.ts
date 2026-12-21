@@ -100,6 +100,9 @@ export function createLiveAssignedMcpTools(input: {
 
   return {
     hasCustomByteBudget: budget.toolCatalog?.maxBytes != null || budget.toolCatalog?.bridge != null,
+    async discoverDirectTools() {
+      if (!deferred) await catalog.discover(budget);
+    },
     async prepareDirectTools(reserved) {
       if (deferred) return;
       const normalizedReserved = directRefs.size > 0

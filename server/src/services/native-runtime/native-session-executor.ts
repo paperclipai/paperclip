@@ -20524,20 +20524,28 @@ async function createRunnerdBackendWithinSessionClaim(
       ? measureRunnerOperation(name, run, attributes)
       : run();
   };
-  const prepareToolCatalog = async () => {
+  const prepareTools = async <T>(phase: "tool_authority" | "tool_selection", work: () => Promise<T>) => {
     try {
-      const tools = await timeController("tool_authority", async () => {
-        if (assignedMcpTools?.prepareDirectTools) await authority.prepareDirectTools();
-        return authorityEpoch.definitions();
-      });
+      const result = await timeController(phase, work);
       input.executionContext?.signal.throwIfAborted();
-      return tools;
+      return result;
     } catch (error) {
       authorityEpoch.revoke();
       throw await resolveIndependentPrecedenceError(error, true);
     }
   };
-  let dynamicTools = await prepareToolCatalog();
+  const selectTools = async () => {
+    if (assignedMcpTools?.prepareDirectTools) await authority.prepareDirectTools();
+    return authorityEpoch.definitions();
+  };
+  // A plugin's workspace tools are unknown until describe finishes. Overlap only
+  // candidate discovery with setup and select once the workspace bindings exist.
+  let dynamicTools: Awaited<ReturnType<typeof selectTools>> = [];
+  if (isPluginTaskWorkspace) {
+    await prepareTools("tool_authority", async () => assignedMcpTools?.discoverDirectTools?.());
+  } else {
+    dynamicTools = await prepareTools("tool_authority", selectTools);
+  }
   const [preparedEnvironment, preparedPluginTaskOwner] = await Promise.all([
     settledRunnerEnvPromise,
     settledPluginTaskOwnerPromise,
@@ -20935,10 +20943,7 @@ async function createRunnerdBackendWithinSessionClaim(
       Object.assign(authority.binding, pluginWorkspaceBindings);
     };
     applyPluginTaskWorkspaceBindings(pluginTaskState);
-    if (pluginTaskState.description.workspaceFileReadVersion === 1 || pluginTaskState.description.workspaceFileWriteVersion === 1) {
-      // Workspace tools consume slots and bytes. Reuse this run's cached candidates with the final reservations.
-      dynamicTools = await prepareToolCatalog();
-    }
+    dynamicTools = await prepareTools("tool_selection", selectTools);
     const executeTool = (call: Parameters<SessionAuthorityEpoch["execute"]>[0]) => {
       const current = sessionToolAuthorityEpochs.get(sessionScopeId);
       if (!current) throw new Error("native_session_tool_authority_unavailable");

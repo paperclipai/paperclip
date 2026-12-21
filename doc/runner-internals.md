@@ -270,9 +270,11 @@ changes. A new grant with mandatory instructions can require a continuation.
 The live contract uses a distinct checkpoint fingerprint. Legacy runs keep
 their original names and offsets. See the [Runner guide](../packages/paperclip-runner/README.md).
 
-When a plugin describes its workspace capabilities, Core reserves space for
-the resulting tools and recalculates which direct app actions fit. If the
-Runner still rejects the initial catalog for capacity before a turn starts,
+While a plugin describes its workspace, Core can fetch and authorize one
+batch of assigned app actions. This work runs during `tool_authority`.
+After the plugin reports its capabilities, `tool_selection` fits direct
+actions into the remaining count and byte limits in one pass. If the
+Runner rejects the initial catalog for capacity before a turn starts,
 Core can retry once with search and call after it confirms that the first
 attempt has stopped. The retry uses the replacement task's workspace tools.
 App permissions stay the same.

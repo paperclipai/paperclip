@@ -552,7 +552,7 @@ export class PaperclipRunnerToolAuthority {
     }); } catch (error) { if (!(await delivered()).length) throw error; }
   }
 
-  /** Reserve the exact first-party and discovery definitions before any catalog reads. */
+  /** Reserve the final first-party and discovery definitions before selecting app tools. */
   async prepareDirectTools() {
     if (this.binding.firstPartyOnly || this.binding.museRuntime || this.binding.nativeReview || this.binding.workMode === "skill_test") return;
     const existingDirect = new Set(this.binding.assignedMcpTools?.directToolNames ?? []);

@@ -5,6 +5,8 @@ import { join } from "node:path";
 import * as runtimeApi from "../../runtime-api.js";
 import * as runner from "../../vendor/paperclip-runner/index.js";
 import * as live from "./live-assigned-mcp-tools.js";
+import * as directCandidates from "../tool-access/profiles/direct-candidates.js";
+import type { ToolGatewayService } from "../tool-gateway.js";
 import { LIVE_APP_CONTRACT } from "./app-tool-contract.js";
 import { createRunnerdBackend, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
@@ -170,7 +172,7 @@ const support = await getEmbeddedPostgresTestSupport();
     vi.stubEnv("PAPERCLIP_RUNNER_BINARY", process.execPath);
     try {
       const { runId, input, profile } = await fixture();
-      const { execution, runnerInstanceId, normalizedSessionId, reserved, claim } = input;
+      const { execution, runnerInstanceId, normalizedSessionId, claim } = input;
       const { companyId, issueId, agentId } = execution.binding;
       const leaseId = randomUUID();
       const root = scopedRunnerdStateRoot(execution);
@@ -180,24 +182,27 @@ const support = await getEmbeddedPostgresTestSupport();
       };
       vi.stubEnv("PAPERCLIP_RUNNER_API_TOOLS_ENABLED", "true");
       vi.stubEnv("PAPERCLIP_RUNNER_API_TOOLS_COMPANY_IDS", companyId);
+      const connectionId = randomUUID();
       const candidates = Array.from({ length: 256 }, (_, i) => ({
-        name: `app_${i}`, description: "Lookup", inputSchema: { type: "object" },
+        connectionId, catalogEntryId: randomUUID(), toolName: `app_${i}`,
       }));
-      const discovery = reserved.filter(tool => tool.name !== "get_identity");
-      let selected: typeof candidates = [];
-      const assignments = {
-        async prepareDirectTools(required: Record<string, unknown>[]) {
-          selected = await runner.selectRunnerDirectTools({
-            toolCatalog: undefined, reserved: required, authorizedCandidates: () => candidates,
-          });
-        },
-        get directToolNames() { return selected.map(tool => tool.name); },
-        definitions: () => [...discovery, ...selected],
-        deferDirectTools: vi.fn(() => { selected = []; }),
-        close: vi.fn(),
-      };
+      const read = vi.spyOn(directCandidates, "readDirectToolCandidates")
+        .mockImplementation(async (_db, { limit }) => candidates.slice(0, limit));
+      const discover = vi.fn(async ({ catalogEntryIds }: { catalogEntryIds: string[] }) => ({
+        session: { id: randomUUID(), token: randomUUID(), expiresAt: new Date(Date.now() + 60_000) },
+        tools: catalogEntryIds.map((catalogEntryId, i) => ({
+          connectionId, catalogEntryId, name: `app_${i}`, displayName: "Lookup", description: "Lookup",
+          operationDigest: String(i), ref: `ref-${i}`, risk: "read",
+        })),
+      }));
+      const assignments = live.createLiveAssignedMcpTools({
+        db, binding: { companyId, agentId, issueId, runId }, budget: { toolCatalog: undefined },
+        gateway: { createSessionAndResolveRunTools: discover, revokeSession: vi.fn() } as unknown as ToolGatewayService,
+      });
+      const select = vi.spyOn(runner, "selectRunnerDirectTools");
+      const defer = vi.spyOn(assignments, "deferDirectTools");
       vi.spyOn(runtimeApi, "resolveLocalRuntimeApiUrl").mockReturnValue("http://localhost");
-      vi.spyOn(live, "liveAppsForExecution").mockResolvedValue(assignments as never);
+      vi.spyOn(live, "liveAppsForExecution").mockResolvedValue(assignments);
 
       let activeTaskId = "task-1";
       let stopped = false;
@@ -207,6 +212,11 @@ const support = await getEmbeddedPostgresTestSupport();
         taskOperations.push({ taskId: activeTaskId, kind: op.kind });
         switch (op.kind) {
           case "describe":
+            if (!stopped) {
+              // Discovery must proceed even when the plugin has not yet returned its capabilities.
+              await vi.waitFor(() => expect(discover).toHaveBeenCalledOnce());
+              expect(select).not.toHaveBeenCalled();
+            }
             if (stopped && activeTaskId === "task-1") {
               activeTaskId = "task-2";
               stopped = false;
@@ -370,14 +380,19 @@ const support = await getEmbeddedPostgresTestSupport();
       });
       const session = { identity: { companyId, issueId, agentId, runId, sessionId: normalizedSessionId } };
       const workspaceTools = ["register_deliverable", "download_artifact", "propose_pull_request"];
+      expect(read).toHaveBeenCalledOnce();
+      expect(discover).toHaveBeenCalledOnce();
+      expect(select).toHaveBeenCalledOnce();
+      const direct = assignments.directToolNames!;
+      expect(direct.length).toBeGreaterThan(0);
       const initial = builds.mock.calls[0]![1]!.dynamicTools!;
-      expect(initial.map(tool => tool.name)).toEqual(expect.arrayContaining([...workspaceTools, "app_0"]));
+      expect(initial.map(tool => tool.name)).toEqual(expect.arrayContaining([...workspaceTools, direct[0]]));
       expect(initial.length + codexSemanticToolSpecs().length).toBe(256);
-      expect(initial.find(tool => tool.name === "run_paperclip_script")?.description).toContain("app_0");
+      expect(initial.find(tool => tool.name === "run_paperclip_script")?.description).toContain(direct[0]);
       if (outcome === "unconfirmed") {
         await expect(backend.openSession(session)).rejects.toThrow("initial_tool_catalog_capacity");
         expect(accepted).not.toHaveBeenCalled();
-        expect(assignments.deferDirectTools).not.toHaveBeenCalled();
+        expect(defer).not.toHaveBeenCalled();
         expect(nativeToolCatalogFallbackMode(await profile(), runId)).toBe("initial");
         return;
       }
@@ -386,11 +401,12 @@ const support = await getEmbeddedPostgresTestSupport();
       await opened.close({ reason: "done" });
       expect(accepted).toHaveBeenCalledOnce();
       expect(builds).toHaveBeenCalledTimes(2);
+      expect(select).toHaveBeenCalledOnce();
       const retry = builds.mock.calls[1]![1]!.dynamicTools!;
       expect(retry.map(tool => tool.name)).toEqual(initial.map(tool => tool.name)
-        .filter(name => !String(name).startsWith("app_") && !workspaceTools.includes(String(name))));
-      expect(retry.find(tool => tool.name === "run_paperclip_script")?.description).not.toContain("app_0");
-      expect(assignments.deferDirectTools).toHaveBeenCalledOnce();
+        .filter(name => !direct.includes(String(name)) && !workspaceTools.includes(String(name))));
+      expect(retry.find(tool => tool.name === "run_paperclip_script")?.description).not.toContain(direct[0]);
+      expect(defer).toHaveBeenCalledOnce();
       expect(nativeToolCatalogFallbackMode(await profile(), runId)).toBe("deferred");
       expect(taskOperations).toContainEqual({ taskId: "task-1", kind: "stop" });
       expect(taskOperations).toContainEqual({ taskId: "task-1", kind: "complete" });
