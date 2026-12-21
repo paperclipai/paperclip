@@ -5637,7 +5637,7 @@ export function issueRoutes(
       originId?: string | null;
       responsibleUserId?: string | null;
     },
-    action: "issue:comment" | "issue:read" | "issue:mutate",
+    action: "issue:comment" | "issue:read" | "issue_document:read" | "issue:mutate",
   ) {
     return access.decide({
       actor: req.actor,
@@ -5722,6 +5722,17 @@ export function issueRoutes(
         },
       });
     });
+  }
+
+  async function assertIssueDocumentReadAllowed(
+    req: Request,
+    res: Response,
+    issue: Parameters<typeof decideIssueAccess>[1] & { identifier?: string | null },
+  ) {
+    const decision = await decideIssueAccess(req, issue, "issue_document:read");
+    if (decision.allowed) return true;
+    res.status(404).json({ error: "Issue not found" });
+    return false;
   }
 
   async function assertIssueReadAllowed(
@@ -12453,7 +12464,7 @@ export function issueRoutes(
 
   router.get("/issues/:id/documents", async (req, res) => {
     const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
-    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    if (!issue || !(await assertIssueDocumentReadAllowed(req, res, issue))) return;
     const docs = await documentsSvc.listIssueDocuments(issue.id, {
       companyId: issue.companyId,
       includeSystem: req.query.includeSystem === "true",
@@ -12464,7 +12475,7 @@ export function issueRoutes(
 
   router.get("/issues/:id/documents/:key", async (req, res) => {
     const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
-    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    if (!issue || !(await assertIssueDocumentReadAllowed(req, res, issue))) return;
     const keyParsed = issueDocumentKeySchema.safeParse(String(req.params.key ?? "").trim().toLowerCase());
     if (!keyParsed.success) {
       res.status(400).json({ error: "Invalid document key", details: keyParsed.error.issues });

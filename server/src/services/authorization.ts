@@ -5,7 +5,7 @@ import {
   readCachedInstanceAdmin,
   readCachedPermissionGrant,
 } from "./membership-read-cache.js";
-import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { preparedStatement, preparedStatements } from "./prepared-statements.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionOperation } from "./agent-interaction-policy.js";
@@ -29,6 +29,7 @@ import {
   instanceUserRoles,
   issueComments,
   issueAccessGrants,
+  issueRelations,
   issues,
   principalPermissionGrants,
   projectAccessMembers,
@@ -122,6 +123,7 @@ export type AuthorizationAction =
   | "issue:comment"
   | "issue:mutate"
   | "issue:read"
+  | "issue_document:read"
   | "project:read"
   | "project:write_workspace"
   | "runtime:manage"
@@ -212,6 +214,7 @@ function plainAuthorizationActionPhrase(action: AuthorizationAction): string {
     case "issue:mutate": return "change this task";
     case "issue:comment": return "comment on this task";
     case "issue:read": return "view this task";
+    case "issue_document:read": return "read documents on this task";
     case "agent_config:read": return "view this agent's settings";
     case "agent_config:update": return "change this agent's settings";
     case "agent_instructions:update": return "change this agent's instructions";
@@ -271,6 +274,7 @@ function permissionForAction(action: AuthorizationAction): PermissionKey | null 
     action === "decision_queue:read" ||
     action === "decision_triage:manage" ||
     action === "issue:read" ||
+    action === "issue_document:read" ||
     action === "project:read" ||
     action === "runtime:manage" ||
     action === "runtime:confirm_owner_stop" ||
@@ -2380,6 +2384,68 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     return originKind === "task_bridge" && originId === input.keyId;
   }
 
+  async function issueMatchesTaskBridgeLinkedDocumentReadBoundary(input: {
+    actorAgentId: string;
+    keyId: string;
+    scope: TaskBridgeAgentKeyScope;
+    resource: Extract<AuthorizationResource, { type: "issue" }>;
+  }) {
+    // Allow read-only document lookups one hop away from an actor's own
+    // non-cancelled issue (direct blocker, direct sibling, or direct parent)
+    // so reviewers can inspect evidence documents without widening write,
+    // comment, or metadata access beyond issueMatchesTaskBridgeWriteBoundary.
+    if (!input.resource.issueId) return false;
+    const target = await loadIssue(input.resource.issueId);
+    if (!target || target.companyId !== input.resource.companyId) return false;
+
+    const allowedProjectIds = taskBridgeScopeIds(input.scope, "projectId", "projectIds");
+    if (allowedProjectIds.length > 0 && (!target.projectId || !allowedProjectIds.includes(target.projectId))) {
+      return false;
+    }
+    const allowedParentIssueIds = taskBridgeScopeIds(input.scope, "parentIssueId", "parentIssueIds");
+    if (
+      allowedParentIssueIds.length > 0 &&
+      !(await parentIssueMatchesTaskBridgeBoundary(target.id, target.companyId, allowedParentIssueIds))
+    ) {
+      return false;
+    }
+
+    const ownIssuePredicate = and(
+      eq(issues.companyId, target.companyId),
+      ne(issues.status, "cancelled"),
+      or(
+        eq(issues.assigneeAgentId, input.actorAgentId),
+        and(eq(issues.originKind, "task_bridge"), eq(issues.originId, input.keyId)),
+      ),
+    );
+    const parentOrSiblingPredicate = target.parentId
+      ? or(eq(issues.parentId, target.id), eq(issues.parentId, target.parentId))
+      : eq(issues.parentId, target.id);
+    const directParentOrSibling = await db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(and(ownIssuePredicate, parentOrSiblingPredicate))
+      .limit(1)
+      .then((rows) => rows.length > 0);
+    if (directParentOrSibling) return true;
+
+    const directBlocker = await db
+      .select({ id: issues.id })
+      .from(issueRelations)
+      .innerJoin(issues, eq(issues.id, issueRelations.relatedIssueId))
+      .where(
+        and(
+          eq(issueRelations.companyId, target.companyId),
+          eq(issueRelations.type, "blocks"),
+          eq(issueRelations.issueId, target.id),
+          ownIssuePredicate,
+        ),
+      )
+      .limit(1)
+      .then((rows) => rows.length > 0);
+    return directBlocker;
+  }
+
   async function decideTaskBridgeAccess(input: {
     actorAgentId: string;
     action: AuthorizationAction;
@@ -2448,6 +2514,25 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       })
         ? allowBridge("Allowed for bridge-created or assigned issue.")
         : denyBridge("Task bridge key can only access assigned or bridge-created issues.");
+    }
+
+    if (input.action === "issue_document:read") {
+      if (input.resource.type !== "issue") {
+        return denyBridge("Task bridge document read requires an issue resource.");
+      }
+      return (await issueMatchesTaskBridgeWriteBoundary({
+        actorAgentId: input.actorAgentId,
+        keyId: input.keyId,
+        resource: input.resource,
+      })) ||
+        (await issueMatchesTaskBridgeLinkedDocumentReadBoundary({
+          actorAgentId: input.actorAgentId,
+          keyId: input.keyId,
+          scope: input.scope,
+          resource: input.resource,
+        }))
+        ? allowBridge("Allowed read-only document access for assigned, bridge-created, or directly linked issue.")
+        : denyBridge("Task bridge key can only read documents on assigned, bridge-created, or directly linked blocker/sibling/parent issues.");
     }
 
     return denyBridge("Task bridge key cannot use this API action.");
@@ -3680,6 +3765,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     const userDecision = snapshot.userExists && snapshot.activeMembership
       ? await decideBase({
           ...input,
+          action: input.action === "issue_document:read" ? "issue:read" : input.action,
           actor: {
             type: "board",
             userId: responsibleUserId,
@@ -3752,6 +3838,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     const userDecision = snapshot.userExists && snapshot.activeMembership
       ? await decideBase({
           ...input,
+          action: input.action === "issue_document:read" ? "issue:read" : input.action,
           actor: { type: "board", userId: authorizingUserId, ignoreInstanceAdmin: true, source: "session" },
         })
       : deny({
@@ -3775,9 +3862,13 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     resource: AuthorizationResource;
     scope?: Record<string, unknown> | null;
   }, options?: { interactionPolicy: "defer_to_mutation" }): Promise<AuthorizationDecision> {
-    const agentDecision = await measureWorkspaceAuthorization("authorization.base", () => decideBase(input));
-    const responsibleDecision = await measureWorkspaceAuthorization("authorization.responsible_user", () => applyResponsibleUserIntersection(input, agentDecision));
-    const intersectedDecision = await measureWorkspaceAuthorization("authorization.authorizing_user", () => applyAuthorizingUserIntersection(input, responsibleDecision));
+    const effectiveInput =
+      input.action === "issue_document:read" && input.actor.keyScope?.kind !== "task_bridge"
+        ? { ...input, action: "issue:read" as const }
+        : input;
+    const agentDecision = await measureWorkspaceAuthorization("authorization.base", () => decideBase(effectiveInput));
+    const responsibleDecision = await measureWorkspaceAuthorization("authorization.responsible_user", () => applyResponsibleUserIntersection(effectiveInput, agentDecision));
+    const intersectedDecision = await measureWorkspaceAuthorization("authorization.authorizing_user", () => applyAuthorizingUserIntersection(effectiveInput, responsibleDecision));
     const interactionActorId = currentPluginInteractionOrigin()?.agentId
       ?? (input.actor.type === "agent" ? input.actor.agentId : undefined);
     if (intersectedDecision.allowed && interactionActorId && options?.interactionPolicy !== "defer_to_mutation") {
@@ -3847,9 +3938,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       if (privacyDecision) return privacyDecision;
     }
     if (
-      input.action !== "issue:read"
-      || input.resource.type !== "issue"
-      || !input.resource.issueId
+      (effectiveInput.action !== "issue:read" && effectiveInput.action !== "issue_document:read")
+      || effectiveInput.resource.type !== "issue"
+      || !effectiveInput.resource.issueId
       || !intersectedDecision.allowed
     ) return intersectedDecision;
 
