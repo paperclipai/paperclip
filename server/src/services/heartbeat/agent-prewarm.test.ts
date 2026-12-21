@@ -631,6 +631,52 @@ const pgSupport = await getEmbeddedPostgresTestSupport();
       );
       expect(firstTurnHit).toMatchObject({ hit: true, scope: "agent" });
 
+      // Prewarming with a company-scoped projectId hits scope: "agent" on a brand-new issue created in that project
+      const companyProjectId = randomUUID();
+      await db.insert(projects).values({ id: companyProjectId, companyId: companyA, name: "Prewarm Project A" });
+      const projectPrewarmRes = await request(app)
+        .post(`/api/agents/${activeAgent1}/prewarm`)
+        .send({ source: "composer", projectId: companyProjectId });
+      expect(projectPrewarmRes.status).toBe(202);
+      expect(projectPrewarmRes.body).toMatchObject({ status: "started", agentId: activeAgent1 });
+      await coordinator.getPendingPromise(companyA, userId, activeAgent1);
+
+      const projectIssueId = randomUUID();
+      await db.insert(issues).values({
+        id: projectIssueId,
+        companyId: companyA,
+        projectId: companyProjectId,
+        title: "First message inside project",
+        status: "todo",
+        assigneeAgentId: activeAgent1,
+        workMode: "standard",
+        originKind: "manual",
+      });
+      const projectTurnHit = await warmCache.getValidatedDetailed(
+        db,
+        { companyId: companyA, agentId: activeAgent1, issueId: projectIssueId },
+        firstTurnInputDigest,
+        {
+          selectedEnvironmentId: selectedEnvId,
+          agentKey: {
+            companyId: companyA,
+            agentId: activeAgent1,
+            actingUserId: userId,
+            adapterType: "process",
+            workspacePolicyScope: computeWarmTurnWorkspacePolicyScope({
+              projectId: companyProjectId,
+              selectedEnvironmentId: selectedEnvId,
+              trustPreset,
+              requestedExecutionWorkspaceMode: "shared_workspace",
+              useIsolatedTaskDirectory: false,
+              explicitTaskDirectory: false,
+              routineId: null,
+            }),
+          },
+        },
+      );
+      expect(projectTurnHit).toMatchObject({ hit: true, scope: "agent" });
+
       // Debounced within 60s
       const debouncedRes = await request(app).post(`/api/agents/${activeAgent1}/prewarm`).send({ source: "composer" });
       expect(debouncedRes.status).toBe(202);
