@@ -871,7 +871,7 @@ fallback. Cloud cutover must settle any observed legacy credential files first.
 
 ## Advanced provider routing (2026-10-02)
 
-Use the regular rows on **Connectors** to add OpenRouter, Boundless, Amazon Bedrock,
+Use the regular rows on **Connectors** to add OpenRouter, Boundless, You.com Inference Router, Amazon Bedrock,
 Google Gemini, a Responses API, Messages API, Chat Completions API, or local
 endpoint connection. Each row has its own Connect action and saved accounts.
 The catalog tags these entries `model-provider`; no category UI is shown.
@@ -892,11 +892,11 @@ credentials belong to the connection; the model belongs to the agent.
 
 | Harness | Implemented managed routes |
 | --- | --- |
-| Codex legacy and Codex New Runner (app-server) | OpenRouter; Boundless; custom/local OpenAI Responses endpoints |
-| Claude legacy and Claude New Runner (ACPX) | OpenRouter; Boundless; custom/local Anthropic Messages; Bedrock API key |
-| OpenCode legacy and New Runner | OpenRouter; Boundless; custom/local Chat Completions |
+| Codex legacy and Codex New Runner (app-server) | OpenRouter, Boundless, You.com, custom/local OpenAI Responses endpoints |
+| Claude legacy and Claude New Runner (ACPX) | OpenRouter, Boundless, You.com, custom/local Anthropic Messages; Bedrock API key |
+| OpenCode legacy and New Runner | OpenRouter, Boundless, You.com, custom/local Chat Completions |
 | Pi legacy and New Runner | OpenRouter; native OpenAI, Anthropic, and Google API keys with a matching `provider/model` |
-| Hermes local | OpenRouter; Boundless; custom/local Chat Completions |
+| Hermes local | OpenRouter, Boundless, You.com, custom/local Chat Completions |
 | Gemini CLI, Grok | Their native API connections; custom routes are not advertised |
 
 Migration `0306` adds Google to both account-default provider constraints. Local
@@ -908,6 +908,15 @@ and legacy `acpx_local` are excluded: external agents retain their own model
 configuration, and `acpx_local` is retired. Cursor/Copilot custom routing, Pi custom gateways and Bedrock,
 Vertex, ambient AWS identity, arbitrary authentication headers, and automatic
 catalog discovery for custom gateways are not part of this implementation.
+
+For [You.com Inference Router](https://you.com/docs/guides/inference-router/quickstart),
+select **You.com Inference Router** and enter a [You.com API key](https://you.com/platform).
+Paperclip verifies the key with `GET https://api.you.com/v1/models` and saves up to
+200 model IDs and display names with that connection. Reconnect to refresh the
+list if the account's access changes. Select a model on the agent and test it
+in the execution environment. Codex uses Responses, Claude uses Messages, and
+OpenCode and Hermes use Chat Completions. The separate **You.com** MCP connector
+provides web tools and does not grant inference access.
 
 OpenRouter connections without an explicit model list automatically load its public
 [model catalog](https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties),

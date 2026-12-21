@@ -41,12 +41,14 @@ export function boundlessApiOrigin(region?: string | null): string {
     : "https://api.inference.boundless.network";
 }
 
+export const YOUCOM_API_ORIGIN = "https://api.you.com";
+
 const AWS_REGION_PATTERN = /^[a-z]{2}(?:-[a-z]+)+-\d$/;
 
 /** Value-free routing stored on the connection, never supplied by an agent binding. */
 export const aiProviderRoutingSchema = z
   .object({
-    kind: z.enum(["openrouter", "bedrock", "boundless", "gateway", "local", "plugin"]),
+    kind: z.enum(["openrouter", "bedrock", "boundless", "youcom-inference", "gateway", "local", "plugin"]),
     protocol: z.enum(["responses", "messages", "chat", "bedrock"]),
     baseUrl: z.string().trim().max(2048).optional(),
     auth: z
@@ -92,6 +94,10 @@ export const aiProviderRoutingSchema = z
       (route.region && route.kind !== "boundless")
     )
       invalid("AWS settings require Bedrock.");
+    if (route.kind === "youcom-inference" &&
+        (route.baseUrl !== undefined || route.auth !== "bearer" || route.protocol !== "chat")) {
+      invalid("You.com uses its official inference endpoint and a bearer API key.");
+    }
     if (route.kind === "boundless") {
       if (
         route.baseUrl ||
@@ -178,7 +184,7 @@ export function isAiRoutingCompatible(
       "pi_local",
       "hermes_local",
     ].includes(harness);
-  if (route.kind === "boundless")
+  if (route.kind === "boundless" || route.kind === "youcom-inference")
     return [
       "claude_local",
       "codex_local",
@@ -206,6 +212,9 @@ export function aiRoutingBaseUrl(
   }
   if (route.kind === "boundless") {
     return `${boundlessApiOrigin(route.region)}${harness === "claude_local" ? "" : "/v1"}`;
+  }
+  if (route.kind === "youcom-inference") {
+    return harness === "claude_local" ? YOUCOM_API_ORIGIN : `${YOUCOM_API_ORIGIN}/v1`;
   }
   return (route.baseUrl ?? "").replace(/\/+$/, "");
 }
@@ -236,7 +245,7 @@ export function aiConnectionCatalogSlug(provider: string, routing?: Pick<AiProvi
 
 /** Direct catalog setup presets; legacy gateway links still open their existing setup. */
 export function aiProviderSetupPreset(source: string | null): {
-  provider: "openrouter" | "bedrock" | "boundless" | "gateway" | "local" | "google";
+  provider: "openrouter" | "bedrock" | "boundless" | "youcom-inference" | "gateway" | "local" | "google";
   protocol?: AiProviderRouting["protocol"];
   label?: string;
 } | undefined {
@@ -248,7 +257,7 @@ export function aiProviderSetupPreset(source: string | null): {
     case "google":
     case "google-ai":
       return { provider: "google", label: "Antigravity" };
-    case "openrouter": case "bedrock": case "boundless": case "gateway": case "local": return { provider: source };
+    case "openrouter": case "bedrock": case "boundless": case "youcom-inference": case "gateway": case "local": return { provider: source };
     default: return undefined;
   }
 }
