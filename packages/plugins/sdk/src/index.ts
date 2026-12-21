@@ -520,6 +520,8 @@ export type {
   AiConnectionRouterSelection,
   AiProviderCatalogModel,
   AiProviderCatalogResult,
+  AiProviderFastResponseRequest,
+  AiProviderFastResponseResult,
   AiProviderPluginDescriptor,
   AiProviderPluginHarness,
   AiProviderPluginProtocol,

@@ -6,6 +6,8 @@ import type {
   AiConnectionRouterRequest,
   AiConnectionRouterResult,
   AiProviderCatalogResult,
+  AiProviderFastResponseRequest,
+  AiProviderFastResponseResult,
   AiProviderRevokeRequest,
   AiProviderRuntimeRequest,
   AiProviderRuntimeResult,
@@ -1654,6 +1656,10 @@ export interface HostToWorkerMethods {
   getAiProviderCatalog: [params: Record<string, never>, result: AiProviderCatalogResult];
   prepareAiProviderRuntime: [params: AiProviderRuntimeRequest, result: AiProviderRuntimeResult];
   revokeAiProviderRuntime: [params: AiProviderRevokeRequest, result: void];
+  resolveFastResponseRuntime: [
+    params: AiProviderFastResponseRequest,
+    result: AiProviderFastResponseResult | null,
+  ];
   notifyPluginAvailability: [
     params: PluginAvailabilityNotice,
     result: PluginAvailabilityNotifyResult,
@@ -1825,6 +1831,7 @@ const optionalWorkerMethods = [
   "getAiProviderCatalog",
   "prepareAiProviderRuntime",
   "revokeAiProviderRuntime",
+  "resolveFastResponseRuntime",
   "notifyPluginAvailability",
   "emitTelemetryEvent",
   "resolveExternalObject",

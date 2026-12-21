@@ -1,4 +1,4 @@
-import type { Db } from "@paperclipai/db";
+import { databaseWorkScopeKey, type Db } from "@paperclipai/db";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
 const dbPluginWorkerManagers = new WeakMap<object, PluginWorkerManager>();
@@ -21,10 +21,16 @@ function bindTransactionWorkerManager(target: object): void {
       return originalTransaction.call(
         this,
         (tx: unknown) => {
-          const current = dbPluginWorkerManagers.get(target);
+          const targetKey = databaseWorkScopeKey(target);
+          const current = dbPluginWorkerManagers.get(targetKey);
           if (current && tx && typeof tx === "object") {
-            dbPluginWorkerManagers.set(tx, current);
-            bindTransactionWorkerManager(tx);
+            const txKey = databaseWorkScopeKey(tx);
+            if (txKey !== targetKey) {
+              dbPluginWorkerManagers.set(txKey, current);
+              if (txKey === tx) {
+                bindTransactionWorkerManager(tx);
+              }
+            }
           }
           return callback(tx);
         },
@@ -38,22 +44,30 @@ function bindTransactionWorkerManager(target: object): void {
 }
 
 /**
- * Binds a process's PluginWorkerManager to a Db handle so call sites that
- * construct `heartbeatService(db)` or `environmentRuntimeService(db)` without
- * explicitly threading `pluginWorkerManager` still register the `"plugin"`
- * environment driver. Transaction handles spawned via `db.transaction(...)`
- * inherit the same registered worker manager automatically.
+ * Binds a process's PluginWorkerManager to a Db handle (and its transaction
+ * and child-pool handles via `databaseWorkScopeKey`, plus fallback transaction
+ * wrapping for custom/test db handles without work-signal scopes) so call sites
+ * that pass a transaction `tx` or construct `heartbeatService(db)` /
+ * `environmentRuntimeService(db)` without explicitly threading
+ * `pluginWorkerManager` still resolve the registered worker manager.
  */
 export function registerDbPluginWorkerManager(
   db: Db,
   workerManager: PluginWorkerManager,
 ): void {
-  dbPluginWorkerManagers.set(db as object, workerManager);
-  bindTransactionWorkerManager(db as object);
+  const scopeKey = databaseWorkScopeKey(db as object);
+  dbPluginWorkerManagers.set(scopeKey, workerManager);
+  if (scopeKey === (db as object)) {
+    bindTransactionWorkerManager(db as object);
+  }
+}
+
+export function unregisterDbPluginWorkerManager(db: Db): void {
+  dbPluginWorkerManagers.delete(databaseWorkScopeKey(db as object));
 }
 
 export function getRegisteredPluginWorkerManager(
   db: Db,
 ): PluginWorkerManager | undefined {
-  return dbPluginWorkerManagers.get(db as object);
+  return dbPluginWorkerManagers.get(databaseWorkScopeKey(db as object));
 }

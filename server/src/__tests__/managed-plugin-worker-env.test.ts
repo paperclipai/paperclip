@@ -84,6 +84,29 @@ describe("managed plugin grants", () => {
     expect(managedPluginEnabledCompanies("example.broker", scopedManaged)).toEqual([companyId]);
   });
 
+  it("identifies auto-installed managed plugins and scopes company authorization to enabledCompanies when narrowed", async () => {
+    const otherCompanyId = "11111111-2222-4333-8444-555555555555";
+    await distributionPlugin("paperclip-ai", "paperclip-cloud.plugin-paperclip-ai");
+
+    const instanceWide = env({ autoInstall: ["paperclip-ai"] });
+    expect(isManagedAutoInstalledPlugin("paperclip-cloud.plugin-paperclip-ai", instanceWide)).toBe(true);
+    expect(isManagedAutoInstalledPlugin("thirdparty.untrusted", instanceWide)).toBe(false);
+    expect(isManagedPluginEnabledForCompany("paperclip-cloud.plugin-paperclip-ai", companyId, instanceWide)).toBe(true);
+    expect(isManagedPluginEnabledForCompany("paperclip-cloud.plugin-paperclip-ai", otherCompanyId, instanceWide)).toBe(true);
+    expect(isManagedPluginEnabledForCompany("thirdparty.untrusted", companyId, instanceWide)).toBe(false);
+
+    const narrowed = env({
+      autoInstall: ["paperclip-ai"],
+      enabledCompanies: { "paperclip-ai": [companyId] },
+    });
+    expect(isManagedAutoInstalledPlugin("paperclip-cloud.plugin-paperclip-ai", narrowed)).toBe(true);
+    expect(isManagedPluginEnabledForCompany("paperclip-cloud.plugin-paperclip-ai", companyId, narrowed)).toBe(true);
+    expect(isManagedPluginEnabledForCompany("paperclip-cloud.plugin-paperclip-ai", otherCompanyId, narrowed)).toBe(false);
+
+    expect(isManagedAutoInstalledPlugin("paperclip-cloud.plugin-paperclip-ai", { [BUNDLED_CATALOG_ROOT_ENV_VAR]: root })).toBe(false);
+    expect(isManagedPluginEnabledForCompany("paperclip-cloud.plugin-paperclip-ai", companyId, { [BUNDLED_CATALOG_ROOT_ENV_VAR]: root })).toBe(false);
+  });
+
   it("allows autoInstall plugins without enabledCompanies and restricts when enabledCompanies is set", async () => {
     const otherCompanyId = "11111111-1111-4111-8111-111111111111";
     await distributionPlugin("account", "paperclip-cloud.plugin-account");
