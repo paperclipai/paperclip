@@ -270,20 +270,20 @@ export function normalizeStatusResult(raw: unknown): NormalizedBrokerStatus {
       : null;
 
   let instanceIdentity: Readonly<{ instanceId: string; environment: PaperclipCloudConnectorEnvironment }> | null = null;
-  if (isSafeRecord(raw.instanceIdentity)) {
-    const id = raw.instanceIdentity.instanceId;
-    const env = raw.instanceIdentity.environment;
+  if (raw.instanceIdentity !== undefined && raw.instanceIdentity !== null) {
     if (
-      typeof id === "string"
-      && id.length > 0
-      && typeof env === "string"
-      && VALID_ENVIRONMENTS.has(env as PaperclipCloudConnectorEnvironment)
+      !isSafeRecord(raw.instanceIdentity)
+      || typeof raw.instanceIdentity.instanceId !== "string"
+      || raw.instanceIdentity.instanceId.length === 0
+      || typeof raw.instanceIdentity.environment !== "string"
+      || !VALID_ENVIRONMENTS.has(raw.instanceIdentity.environment as PaperclipCloudConnectorEnvironment)
     ) {
-      instanceIdentity = Object.freeze({
-        instanceId: id,
-        environment: env as PaperclipCloudConnectorEnvironment,
-      });
+      throw new PaperclipCloudConnectorError("OAuth broker plugin returned an invalid instance identity", "CONNECTOR_BAD_RESPONSE");
     }
+    instanceIdentity = Object.freeze({
+      instanceId: raw.instanceIdentity.instanceId,
+      environment: raw.instanceIdentity.environment as PaperclipCloudConnectorEnvironment,
+    });
   }
 
   return {
@@ -300,11 +300,29 @@ export function normalizeStatusResult(raw: unknown): NormalizedBrokerStatus {
   };
 }
 
+function matchesDeclaredBrokerConfirmationUrl(
+  authUrl: URL,
+  brokerOrigin: string | null,
+  brokerBaseUrl: string | null,
+): boolean {
+  if (!brokerOrigin || authUrl.origin !== brokerOrigin) return false;
+  if (!authUrl.pathname.startsWith("/") || authUrl.pathname.length <= 1) return false;
+  if (brokerBaseUrl) {
+    const basePath = new URL(brokerBaseUrl).pathname.replace(/\/+$/, "");
+    if (basePath.length > 0 && authUrl.pathname !== basePath && !authUrl.pathname.startsWith(`${basePath}/`)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function normalizeStartAuthorizationResult(
   raw: unknown,
   profile: PaperclipCloudConnectorProfileId,
-  brokerOrigin: string | null,
+  broker: string | null | { brokerOrigin: string | null; brokerBaseUrl?: string | null },
 ): { authorizationUrl: string; expiresAt: string; handoff?: ToolOAuthHandoff } {
+  const brokerOrigin = typeof broker === "string" || broker === null ? broker : broker.brokerOrigin;
+  const brokerBaseUrl = typeof broker === "string" || broker === null ? null : (broker.brokerBaseUrl ?? null);
   if (!isSafeRecord(raw) || typeof raw.authorizationUrl !== "string" || typeof raw.expiresAt !== "string") {
     throw new PaperclipCloudConnectorError("OAuth broker plugin returned an invalid authorization session", "CONNECTOR_BAD_RESPONSE");
   }
@@ -312,7 +330,7 @@ export function normalizeStartAuthorizationResult(
     throw new PaperclipCloudConnectorError("OAuth broker plugin returned an invalid session expiry", "CONNECTOR_BAD_RESPONSE");
   }
   const authUrl = validateCleanHttpsUrl(raw.authorizationUrl, brokerOrigin);
-  const matchesBrokerConfirm = Boolean(brokerOrigin && authUrl.origin === brokerOrigin && authUrl.pathname === "/connections/confirm");
+  const matchesBrokerConfirm = matchesDeclaredBrokerConfirmationUrl(authUrl, brokerOrigin, brokerBaseUrl);
   const matchesProvider = authUrl.protocol === "https:" && isExpectedProviderAuthorizationUrl(profile, authUrl);
   if (!matchesBrokerConfirm && !matchesProvider) {
     throw new PaperclipCloudConnectorError("OAuth broker plugin returned an invalid authorization URL", "CONNECTOR_BAD_RESPONSE");
@@ -394,6 +412,7 @@ export function normalizeCredentialsPayload(
     subject: string;
     companyId: string;
     profile: PaperclipCloudConnectorProfileId;
+    instanceIdentity?: Readonly<{ instanceId: string; environment: PaperclipCloudConnectorEnvironment }> | null;
   },
 ): SealedConnectorCredentials {
   if (!isSafeRecord(raw)) {
@@ -420,6 +439,15 @@ export function normalizeCredentialsPayload(
     || !(candidate.appSlug === undefined || (typeof candidate.appSlug === "string" && /^[a-z0-9-]{1,100}$/.test(candidate.appSlug)))
   ) {
     throw new PaperclipCloudConnectorError("OAuth broker plugin returned invalid credentials", "CONNECTOR_BAD_RESPONSE");
+  }
+  if (
+    expected.instanceIdentity
+    && (
+      candidate.instanceId !== expected.instanceIdentity.instanceId
+      || candidate.environment !== expected.instanceIdentity.environment
+    )
+  ) {
+    throw new PaperclipCloudConnectorError("OAuth broker credential instance identity did not match", "CONNECTOR_BAD_RESPONSE");
   }
   if (
     candidate.subject !== expected.subject
@@ -485,6 +513,7 @@ export function normalizeMcpRelayCallbackPayload(
     companyId: string;
     brokerOrigin: string | null;
     expectedCallbackUrl?: string | null;
+    instanceIdentity?: Readonly<{ instanceId: string; environment: PaperclipCloudConnectorEnvironment }> | null;
   },
 ): SealedMcpOAuthRelayCallback {
   if (!isSafeRecord(raw)) {
@@ -504,6 +533,10 @@ export function normalizeMcpRelayCallbackPayload(
     redirectUrl.search
     || (expected.expectedCallbackUrl && redirectUrl.toString() !== expected.expectedCallbackUrl)
     || (expected.brokerOrigin && redirectUrl.origin !== expected.brokerOrigin)
+    || (expected.instanceIdentity && (
+      candidate.instanceId !== expected.instanceIdentity.instanceId
+      || candidate.environment !== expected.instanceIdentity.environment
+    ))
     || candidate.v !== 1
     || candidate.kind !== "mcp_oauth_callback"
     || candidate.subject !== expected.subject

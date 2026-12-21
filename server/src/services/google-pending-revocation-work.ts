@@ -29,7 +29,7 @@ export function registerGooglePendingRevocationWork(
       companyId,
       pinnedBrokerId,
       pluginWorkerManager: options.pluginWorkerManager,
-      legacyConnector: legacyCloudConnector(),
+      getLegacyConnector: legacyCloudConnector,
     })
   );
   const revocations = createGooglePendingRevocation(db, { currentCloudConnector });

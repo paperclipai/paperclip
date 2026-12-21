@@ -318,4 +318,66 @@ describe("managed Google access removal", () => {
     expect(connector.revoke).not.toHaveBeenCalled();
     expect(removeSecret).not.toHaveBeenCalled();
   });
+
+  it("recalculates remaining revocation budget after an async broker lookup", async () => {
+    let clock = 1_000;
+    const connector = connectorWith(async () => ({ outcome: "revoked" }));
+    const removal = createManagedGoogleAccessRemoval(fakeDb(), {
+      currentCloudConnector: async () => {
+        clock += 2_000;
+        return connector;
+      },
+      timeoutMs: 5_000,
+      now: () => clock,
+    });
+    await expect(run(removal, managedGoogle, [
+      grant("a", "user", { consentSubject: "user-1" }),
+    ])).resolves.toEqual({ provider: "google", result: "ended", outcomes: ["revoked"] });
+    expect(connector.revoke).toHaveBeenCalledTimes(1);
+    expect(connector.revoke).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 3_000 }));
+  });
+
+  it("skips broker revocation when the async broker lookup consumes the entire removal deadline", async () => {
+    let clock = 1_000;
+    const connector = connectorWith(async () => ({ outcome: "revoked" }));
+    const removal = createManagedGoogleAccessRemoval(fakeDb(), {
+      currentCloudConnector: async () => {
+        clock += 6_000;
+        return connector;
+      },
+      timeoutMs: 5_000,
+      now: () => clock,
+    });
+    await expect(run(removal, managedGoogle, [
+      grant("a", "user", { consentSubject: "user-1" }),
+    ])).resolves.toEqual({ provider: "google", result: "not_ended", outcomes: ["broker_unavailable"] });
+    expect(connector.revoke).not.toHaveBeenCalled();
+  });
+
+  it("bounds a hanging async broker lookup by the shared removal timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const connector = connectorWith(async () => ({ outcome: "revoked" }));
+      const removal = createManagedGoogleAccessRemoval(fakeDb(), {
+        currentCloudConnector: () => new Promise(() => undefined),
+        timeoutMs: 5_000,
+      });
+      const prepared = await removal.prepare(
+        connection(managedGoogle),
+        [grant("a", "user", { consentSubject: "user-1" })],
+        undefined,
+        scope(),
+      );
+      const pending = prepared!.send();
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expect(pending).resolves.toEqual({
+        provider: "google",
+        result: "not_ended",
+        outcomes: ["broker_unavailable"],
+      });
+      expect(connector.revoke).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

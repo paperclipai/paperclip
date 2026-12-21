@@ -79,12 +79,49 @@ export function createManagedGoogleAccessRemoval(db: Db, deps: {
     const outcomes: ManagedGoogleRevocationOutcome[] = [];
     const retrying: Array<{ id: string; secretId: string }> = [];
     const connectorsByBroker = new Map<string, { connector: PaperclipCloudConnector | null; unavailable: boolean }>();
-    async function resolveConnectorFor(brokerId: string | undefined) {
+    async function resolveConnectorFor(brokerId: string | undefined, budgetMs: number) {
       const key = brokerId ?? "";
       const cached = connectorsByBroker.get(key);
       if (cached) return cached;
+      if (budgetMs <= 0) {
+        return { connector: null, unavailable: true };
+      }
       try {
-        const connector = await deps.currentCloudConnector(connection.companyId, brokerId);
+        const result = deps.currentCloudConnector(connection.companyId, brokerId);
+        let connector: PaperclipCloudConnector | null;
+        if (result && typeof (result as PromiseLike<PaperclipCloudConnector | null>).then === "function") {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          let timedOut = false;
+          const lookupPromise = Promise.resolve(result).then(
+            (resolved) => ({ timedOut: false as const, connector: resolved }),
+            () => ({ timedOut: false as const, connector: null, unavailable: true as const }),
+          );
+          const timeoutPromise = new Promise<{ timedOut: true }>((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              resolve({ timedOut: true });
+            }, Math.max(1, budgetMs));
+          });
+          let raced:
+            | { timedOut: true }
+            | { timedOut: false; connector: PaperclipCloudConnector | null; unavailable?: true };
+          try {
+            raced = await Promise.race([lookupPromise, timeoutPromise]);
+          } finally {
+            if (timer !== undefined) clearTimeout(timer);
+          }
+          if (raced.timedOut || timedOut) {
+            return { connector: null, unavailable: true };
+          }
+          if (raced.unavailable) {
+            const entry = { connector: null, unavailable: true };
+            connectorsByBroker.set(key, entry);
+            return entry;
+          }
+          connector = raced.connector;
+        } else {
+          connector = result as PaperclipCloudConnector | null;
+        }
         const entry = { connector, unavailable: false };
         connectorsByBroker.set(key, entry);
         return entry;
@@ -112,12 +149,15 @@ export function createManagedGoogleAccessRemoval(db: Db, deps: {
           "Could not keep a Google refresh token for a retry",
         );
       }
-      const remaining = deadline - now();
+      const beforeLookupRemaining = deadline - now();
       let outcome: ManagedGoogleRevocationOutcome;
       if (target.mode === "direct") {
-        outcome = await revokeDirectGoogleToken(revocation.token, remaining);
+        outcome = await revokeDirectGoogleToken(revocation.token, beforeLookupRemaining);
+      } else if (beforeLookupRemaining <= 0) {
+        outcome = "broker_unavailable";
       } else {
-        const resolved = await resolveConnectorFor(revocation.brokerId);
+        const resolved = await resolveConnectorFor(revocation.brokerId, beforeLookupRemaining);
+        const remaining = deadline - now();
         if (resolved.unavailable || !resolved.connector || remaining <= 0) {
           outcome = "broker_unavailable";
         } else {

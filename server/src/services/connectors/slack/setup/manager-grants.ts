@@ -54,7 +54,7 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
       return await resolveOAuthBrokerConnector(db, {
         companyId,
         pinnedBrokerId,
-        legacyConnector: broker() as ReturnType<typeof createPaperclipCloudConnector> | null,
+        getLegacyConnector: () => broker() as ReturnType<typeof createPaperclipCloudConnector> | null,
       });
     } catch (error) {
       if (pinnedBrokerId) throw error;

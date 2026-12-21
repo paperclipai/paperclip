@@ -34,7 +34,7 @@ type Dependencies = {
   setupPolicy: ConnectionSetupPolicy;
   fixedPersonalIdentityForReconnect: ReturnType<typeof createPersonalConnectionIdentity>;
   currentCloudConnector: (companyId?: string, pinnedBrokerId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
-  currentMcpOAuthRelay?: (companyId?: string) => Promise<PaperclipCloudMcpOAuthRelayConfig | null>;
+  currentMcpOAuthRelay?: (companyId: string) => Promise<PaperclipCloudMcpOAuthRelayConfig | null>;
   vercelConnect: VercelConnectClient | null;
   ensureOAuthClient: ReturnType<typeof createOAuthClientRegistration>;
   oauthEndpointsForConnection: ReturnType<typeof createOAuthDiscovery>["oauthEndpointsForConnection"];

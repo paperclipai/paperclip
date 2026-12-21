@@ -1001,7 +1001,7 @@ export function toolAccessService(
       companyId,
       pinnedBrokerId,
       pluginWorkerManager: options.pluginWorkerManager,
-      legacyConnector: legacyCloudConnector(),
+      getLegacyConnector: legacyCloudConnector,
       now: () => now().getTime(),
     });
   };
@@ -1016,7 +1016,7 @@ export function toolAccessService(
     });
     return appWithPaperclipCloudConnectorAvailability(app, profiles, paperclipGoogleSignInAvailable());
   }
-  async function currentMcpOAuthRelay(companyId?: string): Promise<PaperclipCloudMcpOAuthRelayConfig | null> {
+  async function currentMcpOAuthRelay(companyId: string): Promise<PaperclipCloudMcpOAuthRelayConfig | null> {
     return await resolveOAuthBrokerMcpRelayConfig(db, {
       companyId,
       pluginWorkerManager: options.pluginWorkerManager,
@@ -2771,7 +2771,7 @@ export function toolAccessService(
           manualClientRedirectUri = retainedOAuth!.clientRedirectUri;
         }
       } else if (!galleryEntry) {
-        const relay = await currentMcpOAuthRelay();
+        const relay = await currentMcpOAuthRelay(companyId);
         if (relay) {
           manualClientRedirectUri = relay.callbackUrl;
         }

@@ -2062,7 +2062,7 @@ export function createToolGatewayService(
       companyId,
       pinnedBrokerId,
       pluginWorkerManager: options.pluginWorkerManager,
-      legacyConnector: legacyCloudConnector(),
+      getLegacyConnector: legacyCloudConnector,
       now: options.now,
     });
   };

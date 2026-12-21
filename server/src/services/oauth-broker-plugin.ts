@@ -124,6 +124,13 @@ export interface ResolveOAuthBrokerOptions {
   pinnedBrokerId?: string | null;
   pluginWorkerManager?: PluginWorkerManager;
   legacyConnector?: PaperclipCloudConnector | null;
+  /**
+   * Lazy loader for the legacy HTTP connector. Invoked only when no OAuth
+   * broker plugin is selected, when pinned to `"legacy"`, or when a non-OAuth
+   * legacy method is called on a plugin adapter, so broken/incomplete legacy
+   * env settings never block a healthy plugin.
+   */
+  getLegacyConnector?: () => PaperclipCloudConnector | null;
   /** When true, do not fall back to reading env vars for legacy connector. */
   skipEnvLegacyFallback?: boolean;
   env?: ManagedConfigEnv;
@@ -305,9 +312,10 @@ function createPluginOAuthBrokerAdapter(input: {
   companyId?: string;
   workerManager: PluginWorkerManager;
   initialStatus: NormalizedBrokerStatus | null;
-  legacyConnector: PaperclipCloudConnector | null;
+  getLegacyConnector: () => PaperclipCloudConnector | null;
+  explicitLegacyConnector?: PaperclipCloudConnector | null;
 }): PaperclipCloudConnector {
-  const { pluginId, pluginKey, companyId, workerManager, legacyConnector } = input;
+  const { pluginId, pluginKey, companyId, workerManager, getLegacyConnector, explicitLegacyConnector } = input;
   let lastStatus: NormalizedBrokerStatus | null = input.initialStatus;
 
   async function callWorker<M extends Parameters<PluginWorkerManager["call"]>[1]>(
@@ -336,23 +344,31 @@ function createPluginOAuthBrokerAdapter(input: {
     }
   }
 
-  async function ensureStatusLoaded(): Promise<NormalizedBrokerStatus | null> {
-    if (lastStatus) return lastStatus;
+  async function requireStatusLoaded(): Promise<NormalizedBrokerStatus> {
+    const status = lastStatus ?? (await readLiveStatus());
+    if (!status.configured) {
+      throw new PaperclipCloudConnectorError("OAuth broker plugin is not configured", "CONNECTOR_UNAVAILABLE");
+    }
+    return status;
+  }
+
+  function getSafeLegacyConnector(): PaperclipCloudConnector | null {
     try {
-      return await readLiveStatus();
+      return getLegacyConnector();
     } catch {
-      return lastStatus;
+      return null;
     }
   }
 
   function requireLegacy(methodName: string): PaperclipCloudConnector {
-    if (!legacyConnector) {
+    const legacy = getSafeLegacyConnector();
+    if (!legacy) {
       throw new PaperclipCloudConnectorError(
         `Paperclip Cloud connector operation "${methodName}" is not configured`,
         "CONNECTOR_UNAVAILABLE",
       );
     }
-    return legacyConnector;
+    return legacy;
   }
 
   const mcpOAuthRelay: PaperclipCloudMcpOAuthRelayClient = {
@@ -365,7 +381,7 @@ function createPluginOAuthBrokerAdapter(input: {
     },
     async startSession(values): Promise<PaperclipCloudMcpOAuthRelaySession> {
       try {
-        const status = await ensureStatusLoaded();
+        const status = await requireStatusLoaded();
         const raw = (await callWorker(
           "startMcpOAuthRelaySession",
           {
@@ -377,8 +393,8 @@ function createPluginOAuthBrokerAdapter(input: {
           DEFAULT_BROKER_RPC_TIMEOUT_MS,
         )) as OAuthBrokerStartMcpOAuthRelaySessionResult;
         return normalizeMcpRelaySessionResult(raw, {
-          brokerOrigin: status?.brokerOrigin ?? null,
-          expectedCallbackUrl: status?.mcpOAuthRelay?.callbackUrl ?? null,
+          brokerOrigin: status.brokerOrigin,
+          expectedCallbackUrl: status.mcpOAuthRelay?.callbackUrl ?? null,
         });
       } catch (error) {
         throw mapWorkerRpcError(error);
@@ -386,7 +402,7 @@ function createPluginOAuthBrokerAdapter(input: {
     },
     async claim(values): Promise<SealedMcpOAuthRelayCallback> {
       try {
-        const status = await ensureStatusLoaded();
+        const status = await requireStatusLoaded();
         const raw = (await callWorker(
           "claimBrokerCredentials",
           {
@@ -401,8 +417,9 @@ function createPluginOAuthBrokerAdapter(input: {
         return normalizeMcpRelayCallbackPayload(raw, {
           subject: values.subject,
           companyId: values.companyId,
-          brokerOrigin: status?.brokerOrigin ?? null,
-          expectedCallbackUrl: status?.mcpOAuthRelay?.callbackUrl ?? null,
+          brokerOrigin: status.brokerOrigin,
+          expectedCallbackUrl: status.mcpOAuthRelay?.callbackUrl ?? null,
+          instanceIdentity: status.instanceIdentity,
         });
       } catch (error) {
         throw mapWorkerRpcError(error);
@@ -414,8 +431,8 @@ function createPluginOAuthBrokerAdapter(input: {
     brokerId: pluginOAuthBrokerId(pluginKey),
     ...(lastStatus?.instanceIdentity
       ? { instanceIdentity: () => lastStatus!.instanceIdentity! }
-      : legacyConnector?.instanceIdentity
-        ? { instanceIdentity: () => legacyConnector.instanceIdentity!() }
+      : explicitLegacyConnector?.instanceIdentity
+        ? { instanceIdentity: () => explicitLegacyConnector.instanceIdentity!() }
         : {}),
     async readCapabilities(): Promise<{ profiles: PaperclipCloudConnectorProfileId[]; confirmed: boolean }> {
       try {
@@ -467,7 +484,7 @@ function createPluginOAuthBrokerAdapter(input: {
         );
       }
       try {
-        const status = await ensureStatusLoaded();
+        const status = await requireStatusLoaded();
         const raw = (await callWorker(
           "startBrokerAuthorization",
           {
@@ -480,7 +497,10 @@ function createPluginOAuthBrokerAdapter(input: {
           },
           DEFAULT_BROKER_RPC_TIMEOUT_MS,
         )) as OAuthBrokerStartAuthorizationResult;
-        return normalizeStartAuthorizationResult(raw, profile, status?.brokerOrigin ?? null);
+        return normalizeStartAuthorizationResult(raw, profile, {
+          brokerOrigin: status.brokerOrigin,
+          brokerBaseUrl: status.brokerBaseUrl,
+        });
       } catch (error) {
         throw mapWorkerRpcError(error);
       }
@@ -488,6 +508,7 @@ function createPluginOAuthBrokerAdapter(input: {
     async claim(values): Promise<SealedConnectorCredentials> {
       const profile = values.profile ?? "gmail.draft";
       try {
+        const status = await requireStatusLoaded();
         const raw = (await callWorker(
           "claimBrokerCredentials",
           {
@@ -504,6 +525,7 @@ function createPluginOAuthBrokerAdapter(input: {
           subject: values.subject,
           companyId: values.companyId,
           profile,
+          instanceIdentity: status.instanceIdentity,
         });
       } catch (error) {
         throw mapWorkerRpcError(error);
@@ -512,6 +534,7 @@ function createPluginOAuthBrokerAdapter(input: {
     async refresh(values): Promise<SealedConnectorCredentials> {
       const profile = values.profile ?? "gmail.draft";
       try {
+        const status = await requireStatusLoaded();
         const raw = (await callWorker(
           "refreshBrokerCredentials",
           {
@@ -526,6 +549,7 @@ function createPluginOAuthBrokerAdapter(input: {
           subject: values.subject,
           companyId: values.companyId,
           profile,
+          instanceIdentity: status.instanceIdentity,
         });
       } catch (error) {
         throw mapWorkerRpcError(error);
@@ -561,7 +585,7 @@ function createPluginOAuthBrokerAdapter(input: {
     syncMcpClientMirror: (serialized) => requireLegacy("syncMcpClientMirror").syncMcpClientMirror(serialized),
     syncMcpRevocationIndex: (values) => requireLegacy("syncMcpRevocationIndex").syncMcpRevocationIndex(values),
     dotSubscriptionAuthority: (values) => requireLegacy("dotSubscriptionAuthority").dotSubscriptionAuthority(values),
-    eventWakeVersion: () => legacyConnector?.eventWakeVersion() ?? null,
+    eventWakeVersion: () => getSafeLegacyConnector()?.eventWakeVersion() ?? null,
     slackEventsAvailable: () => requireLegacy("slackEventsAvailable").slackEventsAvailable(),
     slackEventEnrollment: (values) => requireLegacy("slackEventEnrollment").slackEventEnrollment(values),
     githubAppsAvailable: () => requireLegacy("githubAppsAvailable").githubAppsAvailable(),
@@ -576,9 +600,21 @@ function createPluginOAuthBrokerAdapter(input: {
 
 function legacyConnectorFromEnv(options: ResolveOAuthBrokerOptions): PaperclipCloudConnector | null {
   if (options.legacyConnector !== undefined) return options.legacyConnector;
+  if (options.getLegacyConnector) return options.getLegacyConnector();
   if (options.skipEnvLegacyFallback) return null;
   const config = paperclipCloudConnectorConfigFromEnv(options.env as NodeJS.ProcessEnv | undefined);
   return config ? createPaperclipCloudConnector({ config, now: options.now }) : null;
+}
+
+function createLazyLegacyConnectorGetter(options: ResolveOAuthBrokerOptions): () => PaperclipCloudConnector | null {
+  let resolved = false;
+  let cached: PaperclipCloudConnector | null = null;
+  return () => {
+    if (resolved) return cached;
+    cached = legacyConnectorFromEnv(options);
+    resolved = true;
+    return cached;
+  };
 }
 
 /**
@@ -595,6 +631,7 @@ export async function resolveOAuthBrokerConnector(
 ): Promise<PaperclipCloudConnector | null> {
   const env = options.env ?? process.env;
   const workerManager = options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
+  const getLegacyConnector = createLazyLegacyConnectorGetter(options);
 
   if (options.pinnedBrokerId) {
     const pinned = parsePinnedOAuthBrokerId(options.pinnedBrokerId);
@@ -602,7 +639,7 @@ export async function resolveOAuthBrokerConnector(
       throw new PaperclipCloudConnectorError("OAuth broker binding is invalid", "CONNECTOR_BINDING_MISMATCH");
     }
     if (pinned.kind === "legacy") {
-      const legacy = legacyConnectorFromEnv(options);
+      const legacy = getLegacyConnector();
       if (!legacy) {
         throw new PaperclipCloudConnectorError("Pinned legacy OAuth broker is unavailable", "CONNECTOR_UNAVAILABLE");
       }
@@ -615,42 +652,32 @@ export async function resolveOAuthBrokerConnector(
       options.companyId,
       env,
     );
-    let legacy: PaperclipCloudConnector | null = null;
-    try {
-      legacy = legacyConnectorFromEnv(options);
-    } catch {
-      legacy = null;
-    }
     return createPluginOAuthBrokerAdapter({
       pluginId: authorized.id,
       pluginKey: authorized.pluginKey,
       companyId: options.companyId,
       workerManager: workerManager!,
       initialStatus: authorized.initialStatus,
-      legacyConnector: legacy,
+      getLegacyConnector,
+      explicitLegacyConnector: options.legacyConnector,
     });
   }
 
   if (workerManager) {
     const authorized = await findAuthorizedOAuthBrokerPlugin(db, workerManager, options.companyId, env);
     if (authorized) {
-      let legacy: PaperclipCloudConnector | null = null;
-      try {
-        legacy = legacyConnectorFromEnv(options);
-      } catch {
-        legacy = null;
-      }
       return createPluginOAuthBrokerAdapter({
         pluginId: authorized.id,
         pluginKey: authorized.pluginKey,
         companyId: options.companyId,
         workerManager,
         initialStatus: authorized.initialStatus,
-        legacyConnector: legacy,
+        getLegacyConnector,
+        explicitLegacyConnector: options.legacyConnector,
       });
     }
   }
-  return legacyConnectorFromEnv(options);
+  return getLegacyConnector();
 }
 
 /**
@@ -660,7 +687,7 @@ export async function resolveOAuthBrokerConnector(
  */
 export async function resolveOAuthBrokerCapabilities(
   db: Db,
-  options: Omit<ResolveOAuthBrokerOptions, "legacyConnector"> & {
+  options: Omit<ResolveOAuthBrokerOptions, "legacyConnector" | "getLegacyConnector"> & {
     explicitConnector?: PaperclipCloudConnector | null;
   } = {},
 ): Promise<PaperclipCloudConnectorProfileId[]> {
@@ -685,7 +712,7 @@ export async function resolveOAuthBrokerCapabilities(
  */
 export async function resolveOAuthBrokerMcpRelayConfig(
   db: Db,
-  options: Omit<ResolveOAuthBrokerOptions, "legacyConnector"> & {
+  options: Omit<ResolveOAuthBrokerOptions, "legacyConnector" | "getLegacyConnector"> & {
     explicitConnector?: PaperclipCloudConnector | null;
   } = {},
 ): Promise<PaperclipCloudMcpOAuthRelayConfig | null> {
