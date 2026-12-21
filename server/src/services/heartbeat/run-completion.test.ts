@@ -198,7 +198,15 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     }
     await db.execute(sql`set client_min_messages = warning`);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); vi.restoreAllMocks(); });
+  afterAll(async () => {
+    try {
+      await db?.$client.end({ timeout: 1 });
+    } finally {
+      vi.restoreAllMocks();
+      // Removing the Postgres data directory after this suite can outlast the default hook timeout.
+      await database?.cleanup();
+    }
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   beforeEach(async () => { await db.execute(sql`truncate table companies restart identity cascade`); });
 
   async function fixture(patch: Partial<typeof heartbeatRuns.$inferInsert> = {}, issuePrefix = "CMP") {
