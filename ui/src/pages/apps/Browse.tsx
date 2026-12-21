@@ -396,19 +396,6 @@ function upstreamAccountState(connection: ToolConnection, snapshot: UpstreamAppS
     : { kind: "attention", label: "Needs sign-in", message: "Sign in again to restore access." };
 }
 
-export function pendingFirstSignInOnlyApplicationIds(
-  connections: readonly Pick<ToolConnection, "applicationId" | "status" | "firstSignInPending">[],
-): Set<string> {
-  const pending = new Set<string>();
-  const listed = new Set<string>();
-  for (const connection of connections) {
-    if (connection.firstSignInPending) pending.add(connection.applicationId);
-    else if (connection.status !== "archived") listed.add(connection.applicationId);
-  }
-  for (const applicationId of listed) pending.delete(applicationId);
-  return pending;
-}
-
 function connectionRank(connection: ToolConnection): number {
   return connection.status === "draft" ? 0 : 1;
 }
@@ -510,17 +497,13 @@ function accountActionHref(
   row: ConnectorRowModel,
   connection: ToolConnection,
 ): string {
-  if (connection.status === "draft" && row.entry) {
-    return appSourceResumeHref(row.slug, connection.id);
-  }
-  // Hidden curated definitions are not included in the gallery, but their
-  // already-saved drafts still need the same exact-provider resume flow.
-  // Keep fresh setup hidden by only using this fallback for an existing draft
-  // whose company row and saved connection identify the same known provider.
   if (connection.status === "draft") {
     const sourceSlug = appConnectionSourceSlug(connection);
-    if (sourceSlug && sourceSlug === row.slug && getConnectableAppDefinition(sourceSlug)) {
+    if (sourceSlug && getConnectableAppDefinition(sourceSlug)) {
       return appSourceResumeHref(sourceSlug, connection.id);
+    }
+    if (row.entry) {
+      return appSourceResumeHref(row.slug, connection.id);
     }
   }
   return `/apps/${connection.id}/permissions`;
@@ -785,16 +768,13 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     const activeConnections = (connectionsQuery.data?.connections ?? []).filter(
       (connection) =>
         connection.status !== "archived" &&
-        !connection.firstSignInPending &&
         connection.connectionPurpose !== "channel",
     );
-    const pendingOnlyApplicationIds = pendingFirstSignInOnlyApplicationIds(connectionsQuery.data?.connections ?? []);
     const activeApplications = (
       applicationsQuery.data?.applications ?? []
     ).filter(
       (application) =>
         application.status !== "archived" &&
-        !pendingOnlyApplicationIds.has(application.id) &&
         application.type !== "chat" &&
         application.metadata?.purpose !== "channel",
     );

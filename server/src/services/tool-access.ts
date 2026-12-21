@@ -2029,6 +2029,9 @@ export function toolAccessService(
       throw notFound("Tool app gallery entry not found");
 
     const galleryEntry = definition ? await appForConnectionSetup(definition) : null;
+    const gallerySourceMatches = (source: unknown, slug: string) =>
+      typeof source === "string"
+      && (source === slug || (isGoogleWorkspaceUnifiedSlug(source) && isGoogleWorkspaceUnifiedSlug(slug)));
 
     let existingApplication: typeof toolApplications.$inferSelect | null = null;
     let requestedResumeConnection: typeof toolConnections.$inferSelect | null =
@@ -2075,7 +2078,7 @@ export function toolAccessService(
         asRecord(application.metadata).source;
       if (
         input.reconnectConnectionId &&
-        ((galleryEntry && source !== galleryEntry.slug) ||
+        ((galleryEntry && !gallerySourceMatches(source, galleryEntry.slug)) ||
           (!galleryEntry &&
             typeof source === "string" &&
             getConnectableAppDefinition(source)))
@@ -2143,7 +2146,7 @@ export function toolAccessService(
       if (
         recoverableApplication &&
         requestedSource &&
-        recoverableSource === requestedSource &&
+        gallerySourceMatches(recoverableSource, requestedSource) &&
         (requestedSource !== "link" || await sameLinkEndpoint(recoverableApplication.id))
       ) {
         existingApplication = recoverableApplication;
@@ -2189,7 +2192,7 @@ export function toolAccessService(
     const remoteMcpConnector = isRemoteMcpConnectorMethod(galleryEntry?.slug, method?.key);
     await assertExperimentalConnectorSetupEnabled(galleryEntry?.slug, Boolean(
       input.reconnectConnectionId && requestedResumeConnection?.status !== "draft"
-      && requestedResumeConnection?.config.sourceTemplateKey === galleryEntry?.slug,
+      && gallerySourceMatches(requestedResumeConnection?.config.sourceTemplateKey, galleryEntry?.slug ?? ""),
     ));
     if (galleryEntry && input.link && paperclipPeerFromMcpUrl(input.link)) {
       // Another Paperclip needs its own name, instructions and tool prefix,
@@ -2224,8 +2227,8 @@ export function toolAccessService(
         existingApplication?.metadata?.sourceTemplateKey ??
         existingApplication?.metadata?.galleryKey;
       if (
-        storedConnectionSource !== galleryEntry.slug &&
-        storedApplicationSource !== galleryEntry.slug
+        !gallerySourceMatches(storedConnectionSource, galleryEntry.slug) &&
+        !gallerySourceMatches(storedApplicationSource, galleryEntry.slug)
       ) {
         throw badRequest(
           "The selected provider does not match this incomplete connection",
@@ -2836,7 +2839,7 @@ export function toolAccessService(
       retainedConnection &&
       previousGrantKind === requestedGrantKind &&
       galleryEntry &&
-      retainedSource === galleryEntry.slug &&
+      gallerySourceMatches(retainedSource, galleryEntry.slug) &&
       retainedMethodKey === method?.key &&
       (!remoteMcpConnector || (baseConfig.url === retainedConfig.url && genericAuthKind === retainedConnection.authKind)),
     );

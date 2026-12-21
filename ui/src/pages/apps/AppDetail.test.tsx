@@ -180,6 +180,7 @@ async function renderAppDetail(initialEntry: string) {
       <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={[initialEntry]}>
           <Routes>
+            <Route path="/apps" element={<div data-testid="apps-home" />} />
             <Route path="/apps/app/:applicationId/:tab" element={<AppNotConnected />} />
             <Route path="/apps/:connectionId/:tab" element={<AppDetail />} />
           </Routes>
@@ -334,6 +335,67 @@ describe("AppDetail custom MCP draft setup and error recovery", () => {
       /Remove/i.test(button.textContent ?? ""),
     );
     expect(removeButton).toBeTruthy();
+  });
+
+  it("removes a draft from the setup card through archiveConnection", async () => {
+    const connection = makeCustomMcpConnection();
+    setupDefaultMocks(connection);
+    const archiveSpy = vi.spyOn(toolsApi, "archiveConnection").mockResolvedValue({
+      ...connection,
+      status: "archived",
+      enabled: false,
+      removal: {},
+    } as never);
+
+    const el = await renderAppDetail(`/apps/${connection.id}/permissions`);
+    const removeButton = Array.from(el.querySelectorAll("button")).find((button) =>
+      /^Remove$/i.test((button.textContent ?? "").trim()),
+    );
+    expect(removeButton).toBeTruthy();
+
+    await act(async () => {
+      removeButton!.click();
+    });
+    await flush();
+
+    const confirmButton = Array.from(el.querySelectorAll("button")).find((button) =>
+      /Yes, remove it/i.test(button.textContent ?? ""),
+    );
+    expect(confirmButton).toBeTruthy();
+
+    await act(async () => {
+      confirmButton!.click();
+    });
+    await flush();
+
+    expect(archiveSpy).toHaveBeenCalledWith(connection.id);
+    expect(pushToastMock).toHaveBeenCalledWith(expect.objectContaining({ title: "Disconnected" }));
+    expect(el.querySelector('[data-testid="apps-home"]')).not.toBeNull();
+  });
+
+  it("reports a failed draft removal without showing a success state", async () => {
+    const connection = makeCustomMcpConnection();
+    setupDefaultMocks(connection);
+    vi.spyOn(toolsApi, "archiveConnection").mockRejectedValue(new Error("removal failed"));
+
+    const el = await renderAppDetail(`/apps/${connection.id}/permissions`);
+    const removeButton = Array.from(el.querySelectorAll("button")).find((button) =>
+      /^Remove$/i.test((button.textContent ?? "").trim()),
+    );
+    await act(async () => {
+      removeButton!.click();
+    });
+    await flush();
+    const confirmButton = Array.from(el.querySelectorAll("button")).find((button) =>
+      /Yes, remove it/i.test(button.textContent ?? ""),
+    );
+    await act(async () => {
+      confirmButton!.click();
+    });
+    await flush();
+
+    expect(pushToastMock).toHaveBeenCalledWith(expect.objectContaining({ title: "Couldn't disconnect" }));
+    expect(el.textContent).toContain("Finish connecting SpreadJam");
   });
 
   it("starts personal OAuth when signing in to a personal custom MCP OAuth draft", async () => {
