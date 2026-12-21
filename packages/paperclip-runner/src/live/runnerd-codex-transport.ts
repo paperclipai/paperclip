@@ -6916,14 +6916,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       validatePreparedRunnerLaunch(requirements, prepared);
       this.#recordPreparedWorkingDirectory(prepared);
       this.#assertStartupOpen();
-      new RunnerLaunchPreparationStore(this.#root).save(requirements, prepared, this.#core!.store.state.identity);
-      this.#core!.persistPreparedLaunchConfiguration(identity, prepared.configurationId);
       const completionContract = record(params.completionContract);
       return {
         runAttachTemplate: { observeCredentials: this.options.observeCredentials !== false,
           authorizedTools: this.#authorizedTools,
           ...(completionContract.revision && Array.isArray(completionContract.criterionIds) ? { completionContract } : {}),
           provider: prepared.provider },
+        preparedLaunch: { requirements, prepared },
         runnerAcpxLaunchProfile: undefined, runnerOpenCodeLaunchProfile: undefined,
         environment: {},
       };
@@ -7100,6 +7099,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         }),
         this.options.environment,
       ),
+      preparedLaunch: undefined,
     };
 
     }
@@ -7247,13 +7247,37 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#startupSteps?.begin("runner.runtime.stage");
     const prepared = await this.#prepareLaunch(params, identity, dynamicTools);
     this.#startupSteps?.end();
-    const { runAttachTemplate } = prepared;
-    // Preserve the first generation's provider attachment seed independently
-    // of bounded command history. The in-memory copy serves a live warm
-    // continuation; the control-plane copy serves a controller/runner resume.
+    const { runAttachTemplate, preparedLaunch } = prepared;
     this.#runAttachTemplate = structuredClone(runAttachTemplate);
-    core.persistRunAttachTemplate(runAttachTemplate);
-    if (!unclaimedBootstrap) {
+    if (unclaimedBootstrap) {
+      core.replaceUnclaimedBootstrapAttachTemplate(
+        runAttachTemplate,
+        preparedLaunch
+          ? { identity, configurationId: preparedLaunch.prepared.configurationId }
+          : undefined,
+      );
+      if (preparedLaunch) {
+        new RunnerLaunchPreparationStore(this.#root).save(
+          preparedLaunch.requirements,
+          preparedLaunch.prepared,
+          core.store.state.identity,
+          { replaceExisting: true },
+        );
+      }
+      this.#openingCommandId = core.store.state.commands[1]?.commandId ?? null;
+    } else {
+      if (preparedLaunch) {
+        new RunnerLaunchPreparationStore(this.#root).save(
+          preparedLaunch.requirements,
+          preparedLaunch.prepared,
+          core.store.state.identity,
+        );
+        core.persistPreparedLaunchConfiguration(
+          identity,
+          preparedLaunch.prepared.configurationId,
+        );
+      }
+      core.persistRunAttachTemplate(runAttachTemplate);
       core.queueCommand("run.prepare", runAttachTemplate);
       const opening: { commandId?: string } | undefined = core.queueCommand("session.open", { reuse: "same_session" });
       this.#openingCommandId = opening?.commandId ?? null;
@@ -7275,54 +7299,73 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     this.#assertStartupOpen();
     const bootstrapTicket = core.issueBootstrapTicket(RUNNER_BOOTSTRAP_TICKET_TTL_MS);
-    await core.flushCheckpoint();
-    this.#assertStartupOpen();
-    this.#startupSteps?.begin("runner.process.launch");
-    const handle = spawnRunner({
-      connection: registration?.connection ?? {
-        mode: "connect",
-        connectUrl: registration?.connectUrl ?? core.connectUrl,
-      },
-      stateDirectory:
-        this.options.runnerStateDirectory ?? resolve(this.#root, "runner"),
-      identity,
-      ticket: bootstrapTicket,
-      maxOutboxBytes: RUNNERD_MAX_OUTBOX_BYTES,
-      p0ReserveBytes: RUNNERD_P0_RESERVE_BYTES,
-      maxRuntimeMs: 0,
-      ...(this.options.acpxCandidateAdmission ? { maxLifetimeMs: Math.max(1, this.options.acpxCandidateAdmission.expiresAt - Date.now()) } : {}),
-      reconnectGraceMs: runnerProcessReconnectGraceMs(this.options),
-      lifecyclePolicy: this.options.lifecyclePolicy,
-      runnerBinaryPath,
-      runnerVersion: runnerArtifact.version,
-      runnerDigest: runnerArtifact.digest,
-      acpxLaunchProfile: prepared.runnerAcpxLaunchProfile,
-      opencodeLaunchProfile: prepared.runnerOpenCodeLaunchProfile,
-      cursorCloudLaunchProfile: prepared.runnerCursorCloudLaunchProfile,
-      environment: prepared.environment,
-      diagnosticsDirectory: resolve(this.#root, "diagnostics"),
-      processLauncher: this.options.runnerProcessLauncher,
-      isRunnerConnected: () => core.activeRunnerConnectionCount() > 0,
-      refreshBootstrapTicket: () => this.#refreshBootstrapTicket(core),
-    });
-    this.#handle = handle;
-    this.#watchRunner(handle);
-    // A remote launcher returns before runnerd exists; only a local spawn reaches this gap.
-    if (!this.options.runnerProcessLauncher) crashPoint("runner.process.after_spawn_before_identity");
-    await this.#publishSpawnedProcess(handle);
-    this.#assertStartupOpen();
-    registration?.prefetchEndpoint?.();
-    await registration?.activate?.();
-    this.#assertStartupOpen();
-    if (registration?.failure) {
-      void registration.failure.catch((error: unknown) => {
-        this.#failTransport(
-          error instanceof Error ? error : new Error(String(error)),
-        );
-      });
+    const overlapBootstrapCheckpointFlush = Boolean(this.options.runnerProcessLauncher);
+    const pendingBootstrapCheckpointFlush = overlapBootstrapCheckpointFlush
+      ? core.flushCheckpoint().then(
+          (): PromiseSettledResult<void> => ({ status: "fulfilled", value: undefined }),
+          (reason): PromiseSettledResult<void> => ({ status: "rejected", reason }),
+        )
+      : null;
+    if (!overlapBootstrapCheckpointFlush) {
+      await core.flushCheckpoint();
     }
-    await this.#awaitRegistrationReady(registration?.ready);
-    this.#assertStartupOpen();
+    let handle!: RunnerProcessHandle;
+    try {
+      this.#assertStartupOpen();
+      this.#startupSteps?.begin("runner.process.launch");
+      handle = spawnRunner({
+        connection: registration?.connection ?? {
+          mode: "connect",
+          connectUrl: registration?.connectUrl ?? core.connectUrl,
+        },
+        stateDirectory:
+          this.options.runnerStateDirectory ?? resolve(this.#root, "runner"),
+        identity,
+        ticket: bootstrapTicket,
+        maxOutboxBytes: RUNNERD_MAX_OUTBOX_BYTES,
+        p0ReserveBytes: RUNNERD_P0_RESERVE_BYTES,
+        maxRuntimeMs: 0,
+        ...(this.options.acpxCandidateAdmission ? { maxLifetimeMs: Math.max(1, this.options.acpxCandidateAdmission.expiresAt - Date.now()) } : {}),
+        reconnectGraceMs: runnerProcessReconnectGraceMs(this.options),
+        lifecyclePolicy: this.options.lifecyclePolicy,
+        runnerBinaryPath,
+        runnerVersion: runnerArtifact.version,
+        runnerDigest: runnerArtifact.digest,
+        acpxLaunchProfile: prepared.runnerAcpxLaunchProfile,
+        opencodeLaunchProfile: prepared.runnerOpenCodeLaunchProfile,
+        cursorCloudLaunchProfile: prepared.runnerCursorCloudLaunchProfile,
+        environment: prepared.environment,
+        diagnosticsDirectory: resolve(this.#root, "diagnostics"),
+        processLauncher: this.options.runnerProcessLauncher,
+        isRunnerConnected: () => core.activeRunnerConnectionCount() > 0,
+        refreshBootstrapTicket: () => this.#refreshBootstrapTicket(core),
+      });
+      this.#handle = handle;
+      this.#watchRunner(handle);
+      if (!this.options.runnerProcessLauncher) crashPoint("runner.process.after_spawn_before_identity");
+      await this.#publishSpawnedProcess(handle);
+      this.#assertStartupOpen();
+      registration?.prefetchEndpoint?.();
+      await registration?.activate?.();
+      this.#assertStartupOpen();
+      if (registration?.failure) {
+        void registration.failure.catch((error: unknown) => {
+          this.#failTransport(
+            error instanceof Error ? error : new Error(String(error)),
+          );
+        });
+      }
+      await this.#awaitRegistrationReady(registration?.ready);
+      if (pendingBootstrapCheckpointFlush !== null) {
+        const flushResult = await pendingBootstrapCheckpointFlush;
+        if (flushResult.status === "rejected") throw flushResult.reason;
+      }
+      this.#assertStartupOpen();
+    } finally {
+      if (pendingBootstrapCheckpointFlush !== null) {
+        await pendingBootstrapCheckpointFlush;
+      }
+    }
     this.#evidence.runnerPid = handle.child.pid ?? null;
     this.#evidence.runnerProcessGroupId = handle.processGroupId ?? null;
     this.#publish();
@@ -8312,105 +8355,115 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             RUNNER_BOOTSTRAP_TICKET_TTL_MS,
           )
         : core.issueBootstrapTicket(RUNNER_BOOTSTRAP_TICKET_TTL_MS);
-    if (!checkpointFlushedByClaim) {
+    const overlapResumeCheckpointFlush = Boolean(this.options.runnerProcessLauncher)
+      && !checkpointFlushedByClaim
+      && !adoptedRunner
+      && !warmRecovery;
+    const pendingResumeCheckpointFlush = overlapResumeCheckpointFlush
+      ? measureResumeStep("runner.resume.checkpoint_flush", () => core.flushCheckpoint()).then(
+          (): PromiseSettledResult<void> => ({ status: "fulfilled", value: undefined }),
+          (reason): PromiseSettledResult<void> => ({ status: "rejected", reason }),
+        )
+      : null;
+    if (!checkpointFlushedByClaim && !overlapResumeCheckpointFlush) {
       await measureResumeStep("runner.resume.checkpoint_flush", () => core.flushCheckpoint());
     }
-    if (warmRecovery) {
-      await this.options.authorizeWarmTransitionRecovery?.("before_spawn");
-    }
-    // A replacement executor restores its cold provider before acknowledging recovery.
-    this.#assertStartupOpen();
-    // An adopted runner is already live: no launch step (a launch span means a fresh process).
-    if (adoptedRunner) this.#startupSteps?.end();
-    else this.#startupSteps?.begin("runner.process.launch");
-    const handle = adoptedRunner
-      ? null
-      : spawnRunner({
-          connection: registration?.connection ?? {
-            mode: "connect",
-            connectUrl: registration?.connectUrl ?? core.connectUrl,
-          },
-          stateDirectory:
-            this.options.runnerStateDirectory ?? resolve(this.#root, "runner"),
-          identity: warmRecovery?.runnerIdentity ?? identity,
-          ticket: bootstrapTicket!,
-          maxOutboxBytes: RUNNERD_MAX_OUTBOX_BYTES,
-          p0ReserveBytes: RUNNERD_P0_RESERVE_BYTES,
-          maxRuntimeMs: 0,
-          reconnectGraceMs: runnerProcessReconnectGraceMs(this.options),
-          lifecyclePolicy: this.options.lifecyclePolicy,
-          runnerBinaryPath,
-          runnerVersion: runnerArtifact.version,
-          runnerDigest: runnerArtifact.digest,
-          acpxLaunchProfile: runnerAcpxLaunchProfile,
-          opencodeLaunchProfile: runnerOpenCodeLaunchProfile,
-          cursorCloudLaunchProfile: runnerCursorCloudLaunchProfile,
-          environment: this.options.prepareLaunch ? {} : withRunnerdProviderTrace(
-            createCapabilityRunnerdProviderEnvironment({
-              provider,
-              options: {
-                ...this.options,
-                stateDirectory: this.#root,
-              },
-              identity,
-              codexHome,
-              runtimeContextPath,
-              hasRuntimeContext: runtimeContext !== null,
-              acpxSidecarPath,
-            }),
-            this.options.environment,
-          ),
-          diagnosticsDirectory: resolve(this.#root, "diagnostics"),
-          processLauncher: this.options.runnerProcessLauncher,
-          isRunnerConnected: () => core.activeRunnerConnectionCount() > 0,
-          refreshBootstrapTicket: () => warmRecovery
-            ? this.#refreshWarmTransitionBootstrapTicket(core, warmRecovery)
-            : this.#refreshBootstrapTicket(core),
-        });
-    if (handle) {
-      this.#handle = handle;
-      this.#watchRunner(handle);
-      // A remote launcher returns before runnerd exists; only a local spawn reaches this gap.
-      if (!this.options.runnerProcessLauncher) crashPoint("runner.process.after_spawn_before_identity");
-      await this.#publishSpawnedProcess(handle);
-    }
-    this.#assertStartupOpen();
-    if (!adoptedRunner) {
-      registration?.prefetchEndpoint?.();
-    }
+    let handle: RunnerProcessHandle | null = null;
     let targetRecoveryActivated = registration === newTransitionRegistration;
-    if (oldTransitionRegistration && newTransitionRegistration) {
-      const targetTransitionRegistration = newTransitionRegistration;
-      await measureResumeStep("runner.resume.activate", async () => {
-        // Guest listeners and hosted external ingress serve only their physical
-        // run. Open that route first so its receipt ACK can activate the target.
-        await registration?.activate?.();
-        this.#assertStartupOpen();
-        if (registration === oldTransitionRegistration) {
-          // Source authentication can consume its receipt and disappear before
-          // a sampled count sees it. The durable/physical proof loop below owns
-          // that progress; only target authentication completes recovery.
-          if (expectedRecoveryConnection?.mode !== "listen"
-            && !(expectedRecoveryConnection?.mode === "external" && this.options.readRunnerState)) {
-            await targetTransitionRegistration.activate?.(); targetRecoveryActivated = true;
+    try {
+      if (warmRecovery) {
+        await this.options.authorizeWarmTransitionRecovery?.("before_spawn");
+      }
+      this.#assertStartupOpen();
+      if (adoptedRunner) this.#startupSteps?.end();
+      else this.#startupSteps?.begin("runner.process.launch");
+      handle = adoptedRunner
+        ? null
+        : spawnRunner({
+            connection: registration?.connection ?? {
+              mode: "connect",
+              connectUrl: registration?.connectUrl ?? core.connectUrl,
+            },
+            stateDirectory:
+              this.options.runnerStateDirectory ?? resolve(this.#root, "runner"),
+            identity: warmRecovery?.runnerIdentity ?? identity,
+            ticket: bootstrapTicket!,
+            maxOutboxBytes: RUNNERD_MAX_OUTBOX_BYTES,
+            p0ReserveBytes: RUNNERD_P0_RESERVE_BYTES,
+            maxRuntimeMs: 0,
+            reconnectGraceMs: runnerProcessReconnectGraceMs(this.options),
+            lifecyclePolicy: this.options.lifecyclePolicy,
+            runnerBinaryPath,
+            runnerVersion: runnerArtifact.version,
+            runnerDigest: runnerArtifact.digest,
+            acpxLaunchProfile: runnerAcpxLaunchProfile,
+            opencodeLaunchProfile: runnerOpenCodeLaunchProfile,
+            cursorCloudLaunchProfile: runnerCursorCloudLaunchProfile,
+            environment: this.options.prepareLaunch ? {} : withRunnerdProviderTrace(
+              createCapabilityRunnerdProviderEnvironment({
+                provider,
+                options: {
+                  ...this.options,
+                  stateDirectory: this.#root,
+                },
+                identity,
+                codexHome,
+                runtimeContextPath,
+                hasRuntimeContext: runtimeContext !== null,
+                acpxSidecarPath,
+              }),
+              this.options.environment,
+            ),
+            diagnosticsDirectory: resolve(this.#root, "diagnostics"),
+            processLauncher: this.options.runnerProcessLauncher,
+            isRunnerConnected: () => core.activeRunnerConnectionCount() > 0,
+            refreshBootstrapTicket: () => warmRecovery
+              ? this.#refreshWarmTransitionBootstrapTicket(core, warmRecovery)
+              : this.#refreshBootstrapTicket(core),
+          });
+      if (handle) {
+        this.#handle = handle;
+        this.#watchRunner(handle);
+        if (!this.options.runnerProcessLauncher) crashPoint("runner.process.after_spawn_before_identity");
+        await this.#publishSpawnedProcess(handle);
+      }
+      this.#assertStartupOpen();
+      if (!adoptedRunner) {
+        registration?.prefetchEndpoint?.();
+      }
+      if (oldTransitionRegistration && newTransitionRegistration) {
+        const targetTransitionRegistration = newTransitionRegistration;
+        await measureResumeStep("runner.resume.activate", async () => {
+          await registration?.activate?.();
+          this.#assertStartupOpen();
+          if (registration === oldTransitionRegistration) {
+            if (expectedRecoveryConnection?.mode !== "listen"
+              && !(expectedRecoveryConnection?.mode === "external" && this.options.readRunnerState)) {
+              await targetTransitionRegistration.activate?.(); targetRecoveryActivated = true;
+            }
           }
-        }
-      });
-    } else await measureResumeStep("runner.resume.activate", async () => { await registration?.activate?.(); });
-    this.#assertStartupOpen();
-    if (registration?.failure && !recoveringAttachment) {
-      void registration.failure.catch((error: unknown) => this.#failTransport(error instanceof Error ? error : new Error(String(error))));
-    } else if (recoveringAttachment) {
-      // The old listener can retire normally during recovery. Authentication
-      // and the shared deadline, rather than its stale readiness promise, own
-      // the transition. Only the target remains live after activation.
-      void oldTransitionRegistration?.failure?.catch(() => undefined);
-      void newTransitionRegistration?.failure?.catch(() => undefined);
+        });
+      } else await measureResumeStep("runner.resume.activate", async () => { await registration?.activate?.(); });
+      this.#assertStartupOpen();
+      if (registration?.failure && !recoveringAttachment) {
+        void registration.failure.catch((error: unknown) => this.#failTransport(error instanceof Error ? error : new Error(String(error))));
+      } else if (recoveringAttachment) {
+        void oldTransitionRegistration?.failure?.catch(() => undefined);
+        void newTransitionRegistration?.failure?.catch(() => undefined);
+      }
+      if (!adoptedRunner) {
+        await measureResumeStep("runner.resume.registration_ready", () => this.#awaitRegistrationReady(registration?.ready));
+      }
+      if (pendingResumeCheckpointFlush !== null) {
+        const flushResult = await pendingResumeCheckpointFlush;
+        if (flushResult.status === "rejected") throw flushResult.reason;
+      }
+      this.#assertStartupOpen();
+    } finally {
+      if (pendingResumeCheckpointFlush !== null) {
+        await pendingResumeCheckpointFlush;
+      }
     }
-    if (!adoptedRunner) {
-      await measureResumeStep("runner.resume.registration_ready", () => this.#awaitRegistrationReady(registration?.ready));
-    }
-    this.#assertStartupOpen();
     if (adoptedRunner) {
       this.#evidence.runnerPid = adoptedRunner.pid;
       this.#evidence.runnerProcessGroupId = adoptedRunner.processGroupId;
@@ -10900,6 +10953,18 @@ export function resolveRunnerdCodexSkillInputs(
 export function coldAdmissionTimeoutMs(provider: string | undefined, agent: string | undefined, coldProcess: boolean): number {
   if (!coldProcess) return 30_000;
   return (provider === "acpx" && (agent === "pi" || agent === "claude" || agent === "antigravity")) || provider === "opencode" ? 60_000 : 30_000;
+}
+
+/**
+ * Total startup admission window when resuming a released warm sandbox Runner
+ * across remote registration (`RUNNER_BOOTSTRAP_TICKET_TTL_MS`) and post-registration
+ * provider recovery (`coldAdmissionTimeoutMs`).
+ */
+export function releasedResumeAdmissionTimeoutMs(
+  provider: string | undefined,
+  agent: string | undefined,
+): number {
+  return RUNNER_BOOTSTRAP_TICKET_TTL_MS + coldAdmissionTimeoutMs(provider, agent, true);
 }
 
 export interface RunnerCommandFailure extends Error {

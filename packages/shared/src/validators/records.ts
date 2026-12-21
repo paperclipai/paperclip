@@ -628,6 +628,12 @@ export const restoreRecordDocumentRevisionSchema = z
   })
   .strict();
 
+export const promoteCompanyRecordSchema = z
+  .object({
+    expectedGeneration: z.number().int().min(1),
+  })
+  .strict();
+
 export const listRecordHistoryQuerySchema = z.object({
   kind: recordChangeEventKindSchema.optional(),
   columnId: z.string().uuid().optional(),
@@ -665,5 +671,6 @@ export type ModifyRecordRelationsInput = z.infer<typeof modifyRecordRelationsSch
 export type LinkRecordIssueInput = z.infer<typeof linkRecordIssueSchema>;
 export type ListRecordDocumentRevisionsQueryInput = z.infer<typeof listRecordDocumentRevisionsQuerySchema>;
 export type RestoreRecordDocumentRevisionInput = z.infer<typeof restoreRecordDocumentRevisionSchema>;
+export type PromoteCompanyRecordInput = z.infer<typeof promoteCompanyRecordSchema>;
 export type ListRecordHistoryQueryInput = z.infer<typeof listRecordHistoryQuerySchema>;
 export type BatchHydrateCompanyRecordsInput = z.infer<typeof batchHydrateCompanyRecordsSchema>;

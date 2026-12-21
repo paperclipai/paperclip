@@ -18,6 +18,15 @@ import { environmentResumeErrorData } from "./environment-resume-error.js";
 import { environmentAcquireErrorData } from "./environment-acquire-error.js";
 import { environmentTaskErrorCodeData, environmentTaskErrorData } from "./environment-task-error.js";
 import { workspaceOperationErrorData } from "./workspace-operation-error.js";
+import {
+  oauthBrokerErrorData,
+  type OAuthBrokerStatusParams,
+  type OAuthBrokerStartAuthorizationParams,
+  type OAuthBrokerStartMcpOAuthRelaySessionParams,
+  type OAuthBrokerClaimCredentialsParams,
+  type OAuthBrokerRefreshCredentialsParams,
+  type OAuthBrokerRevokeTokenParams,
+} from "./oauth-broker.js";
 import { createInvocationTracer } from "./invocation-tracer.js";
 import { createPluginIdleDrain } from "./idle-drain.js";
 /**
@@ -1756,19 +1765,31 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       const input = params as Partial<PluginEnvironmentTaskParams> | undefined;
       const taskError = method === "environmentTask" && input?.operation?.kind === "submit" && input.operation.resumeFrom
         ? environmentTaskErrorData(err) : undefined;
-      const errorMessage = taskError ? "Plugin Runner source state unavailable" : err instanceof Error ? err.message : String(err);
-      // Propagate specific error codes from handler errors (e.g.
-      // METHOD_NOT_FOUND, METHOD_NOT_IMPLEMENTED) — fall back to
-      // WORKER_ERROR for untyped exceptions.
+      const isOAuthBrokerMethod =
+        method === "getOAuthBrokerStatus"
+        || method === "startBrokerAuthorization"
+        || method === "startMcpOAuthRelaySession"
+        || method === "claimBrokerCredentials"
+        || method === "refreshBrokerCredentials"
+        || method === "revokeBrokerToken";
+      const brokerError = isOAuthBrokerMethod ? oauthBrokerErrorData(err) : undefined;
       const errorCode =
         typeof (err as any)?.code === "number"
           ? (err as any).code
           : PLUGIN_RPC_ERROR_CODES.WORKER_ERROR;
+      const errorMessage = taskError
+        ? "Plugin Runner source state unavailable"
+        : isOAuthBrokerMethod && errorCode !== PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED
+          ? (brokerError ? `OAuth broker error (${brokerError.brokerErrorCode})` : "OAuth broker operation failed")
+          : err instanceof Error
+            ? err.message
+            : String(err);
 
       sendMessage(createErrorResponse(id, errorCode, errorMessage,
         // An interactive setup creates a sandbox the same way an acquisition does,
         // so a failed create keeps the same ownership envelope and create status.
-        method === "environmentAcquireLease" || method === "environmentStartInteractiveSetup" ? environmentAcquireErrorData(err)
+        isOAuthBrokerMethod ? brokerError
+          : method === "environmentAcquireLease" || method === "environmentStartInteractiveSetup" ? environmentAcquireErrorData(err)
           : method === "environmentDestroyLease" ? environmentCreationCleanupErrorData(err)
           : method === "environmentSyncOut" ? environmentSyncErrorData(err)
           : method === "environmentRunnerIngressEndpoint" ? environmentRunnerIngressErrorData(err)
@@ -1869,6 +1890,24 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       case "revokeAiProviderRuntime":
         if (!plugin.definition.onRevokeAiProviderRuntime) throw methodNotImplemented("revokeAiProviderRuntime");
         return plugin.definition.onRevokeAiProviderRuntime(params as AiProviderRevokeRequest);
+      case "getOAuthBrokerStatus":
+        if (!plugin.definition.onGetOAuthBrokerStatus) throw methodNotImplemented("getOAuthBrokerStatus");
+        return plugin.definition.onGetOAuthBrokerStatus((params ?? {}) as OAuthBrokerStatusParams);
+      case "startBrokerAuthorization":
+        if (!plugin.definition.onStartBrokerAuthorization) throw methodNotImplemented("startBrokerAuthorization");
+        return plugin.definition.onStartBrokerAuthorization(params as OAuthBrokerStartAuthorizationParams);
+      case "startMcpOAuthRelaySession":
+        if (!plugin.definition.onStartMcpOAuthRelaySession) throw methodNotImplemented("startMcpOAuthRelaySession");
+        return plugin.definition.onStartMcpOAuthRelaySession(params as OAuthBrokerStartMcpOAuthRelaySessionParams);
+      case "claimBrokerCredentials":
+        if (!plugin.definition.onClaimBrokerCredentials) throw methodNotImplemented("claimBrokerCredentials");
+        return plugin.definition.onClaimBrokerCredentials(params as OAuthBrokerClaimCredentialsParams);
+      case "refreshBrokerCredentials":
+        if (!plugin.definition.onRefreshBrokerCredentials) throw methodNotImplemented("refreshBrokerCredentials");
+        return plugin.definition.onRefreshBrokerCredentials(params as OAuthBrokerRefreshCredentialsParams);
+      case "revokeBrokerToken":
+        if (!plugin.definition.onRevokeBrokerToken) throw methodNotImplemented("revokeBrokerToken");
+        return plugin.definition.onRevokeBrokerToken(params as OAuthBrokerRevokeTokenParams);
       case "resolveFastResponseRuntime":
         if (!plugin.definition.onResolveFastResponseRuntime) throw methodNotImplemented("resolveFastResponseRuntime");
         return plugin.definition.onResolveFastResponseRuntime(params as AiProviderFastResponseRequest);
@@ -2056,6 +2095,12 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     if (plugin.definition.onGetAiProviderCatalog) supportedMethods.push("getAiProviderCatalog");
     if (plugin.definition.onPrepareAiProviderRuntime) supportedMethods.push("prepareAiProviderRuntime");
     if (plugin.definition.onRevokeAiProviderRuntime) supportedMethods.push("revokeAiProviderRuntime");
+    if (plugin.definition.onGetOAuthBrokerStatus) supportedMethods.push("getOAuthBrokerStatus");
+    if (plugin.definition.onStartBrokerAuthorization) supportedMethods.push("startBrokerAuthorization");
+    if (plugin.definition.onStartMcpOAuthRelaySession) supportedMethods.push("startMcpOAuthRelaySession");
+    if (plugin.definition.onClaimBrokerCredentials) supportedMethods.push("claimBrokerCredentials");
+    if (plugin.definition.onRefreshBrokerCredentials) supportedMethods.push("refreshBrokerCredentials");
+    if (plugin.definition.onRevokeBrokerToken) supportedMethods.push("revokeBrokerToken");
     if (plugin.definition.onResolveFastResponseRuntime) supportedMethods.push("resolveFastResponseRuntime");
     if (plugin.definition.onPluginAvailabilityNotice) supportedMethods.push("notifyPluginAvailability");
     if (plugin.definition.onTelemetryEvent) supportedMethods.push("emitTelemetryEvent");

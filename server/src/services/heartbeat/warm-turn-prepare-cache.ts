@@ -21,6 +21,7 @@ import {
   readWarmTurnPrepareRevisionFingerprintDetailed,
   type WarmTurnFingerprintReadResult,
   type WarmTurnHeavyTableWatermarks,
+  type WarmTurnIssueSnapshotOverrides,
   type WarmTurnPrepareRevisionFingerprint,
 } from "./warm-turn-prepare-fingerprint.js";
 
@@ -32,6 +33,7 @@ export {
   readWarmTurnPrepareRevisionFingerprintDetailed,
   type WarmTurnFingerprintReadResult,
   type WarmTurnHeavyTableWatermarks,
+  type WarmTurnIssueSnapshotOverrides,
   type WarmTurnPrepareRevisionFingerprint,
 };
 
@@ -49,6 +51,14 @@ export interface WarmTurnPrepareCacheKey {
   companyId: string;
   agentId: string;
   issueId: string;
+}
+
+export interface WarmTurnAgentSnapshotKey {
+  companyId: string;
+  agentId: string;
+  actingUserId: string | null;
+  adapterType: string;
+  workspacePolicyScope: string;
 }
 
 export type WarmTurnObservabilityCacheMode = "disabled" | "enabled" | "unavailable_deterministic";
@@ -96,8 +106,44 @@ interface CacheEntry {
   cachedAtMs: number;
 }
 
+interface AgentSnapshotCacheEntry extends CacheEntry {
+  companyId: string;
+  agentId: string;
+  agentScopedIssueConfigRev: string;
+}
+
 export function formatWarmTurnPrepareCacheKey(key: WarmTurnPrepareCacheKey): string {
   return `${key.companyId}:${key.agentId}:${key.issueId}`;
+}
+
+export function formatWarmTurnAgentSnapshotKey(key: WarmTurnAgentSnapshotKey): string {
+  return JSON.stringify([
+    key.companyId,
+    key.agentId,
+    key.actingUserId ?? null,
+    key.adapterType,
+    key.workspacePolicyScope,
+  ]);
+}
+
+export function computeWarmTurnWorkspacePolicyScope(input: {
+  projectId: string | null;
+  selectedEnvironmentId: string | null;
+  trustPreset: unknown;
+  requestedExecutionWorkspaceMode: string;
+  useIsolatedTaskDirectory: boolean;
+  explicitTaskDirectory: boolean;
+  routineId?: string | null;
+}): string {
+  return createHash("sha256").update(JSON.stringify({
+    projectId: input.projectId ?? null,
+    selectedEnvironmentId: input.selectedEnvironmentId ?? null,
+    trustPreset: input.trustPreset ?? null,
+    requestedExecutionWorkspaceMode: input.requestedExecutionWorkspaceMode,
+    useIsolatedTaskDirectory: input.useIsolatedTaskDirectory,
+    explicitTaskDirectory: input.explicitTaskDirectory,
+    routineId: input.routineId ?? null,
+  })).digest("hex");
 }
 
 function normalizeEnvironmentForDigest(env: unknown): unknown {
@@ -200,7 +246,7 @@ export function cloneWarmTurnExecutionConfigurationSnapshot(
 }
 
 export type WarmTurnPrepareCacheLookupResult =
-  | { hit: true; snapshot: WarmTurnExecutionConfigurationSnapshot; entryVersion: number }
+  | { hit: true; snapshot: WarmTurnExecutionConfigurationSnapshot; entryVersion: number; scope?: "issue" | "agent" }
   | {
       hit: false;
       reason:
@@ -210,6 +256,7 @@ export type WarmTurnPrepareCacheLookupResult =
         | "skill_versions_changed"
         | "fingerprint_read_failed"
         | "wake_comment_skill_mentions"
+        | "agent_snapshot_issue_override"
         | "fingerprint_changed";
       changedFields?: string[];
       detail?: string;
@@ -217,6 +264,7 @@ export type WarmTurnPrepareCacheLookupResult =
 
 export class WarmTurnPrepareCache {
   private readonly entries = new Map<string, CacheEntry>();
+  private readonly agentEntries = new Map<string, AgentSnapshotCacheEntry>();
   private readonly ttlMs: number;
   private readonly maxEntries: number;
   private readonly now: () => number;
@@ -232,8 +280,63 @@ export class WarmTurnPrepareCache {
     return this.entries.size;
   }
 
-  has(key: WarmTurnPrepareCacheKey): boolean {
-    return this.entries.has(formatWarmTurnPrepareCacheKey(key));
+  get agentSnapshotSize(): number {
+    return this.agentEntries.size;
+  }
+
+  private isMatchingAgentKey(
+    key: WarmTurnPrepareCacheKey,
+    agentKey?: WarmTurnAgentSnapshotKey,
+  ): agentKey is WarmTurnAgentSnapshotKey {
+    return Boolean(agentKey && agentKey.companyId === key.companyId && agentKey.agentId === key.agentId);
+  }
+
+  private checkEntryPreconditions(
+    entry: CacheEntry,
+    inputDigest: string,
+    options?: {
+      storedSkillVersions?: Record<string, string | null> | null;
+      savedShadowedSkills?: ReadonlyArray<{ key: string; shadowedBy: string }>;
+    },
+  ): "ttl_expired" | "input_digest_changed" | "skill_versions_changed" | null {
+    if (this.now() - entry.cachedAtMs > this.ttlMs) return "ttl_expired";
+    if (entry.inputDigest !== inputDigest) return "input_digest_changed";
+    if (options?.storedSkillVersions) {
+      const cachedVersions = entry.snapshot.resolvedSkillVersions;
+      if (
+        !cachedVersions ||
+        canonicalSkillVersionsKey(options.storedSkillVersions) !== canonicalSkillVersionsKey(cachedVersions) ||
+        canonicalShadowedSkillsKey(options.savedShadowedSkills) !== canonicalShadowedSkillsKey(entry.snapshot.shadowedSkills)
+      ) {
+        return "skill_versions_changed";
+      }
+    }
+    return null;
+  }
+
+  has(key: WarmTurnPrepareCacheKey, options?: { agentKey?: WarmTurnAgentSnapshotKey }): boolean {
+    if (this.entries.has(formatWarmTurnPrepareCacheKey(key))) return true;
+    return this.isMatchingAgentKey(key, options?.agentKey)
+      ? this.agentEntries.has(formatWarmTurnAgentSnapshotKey(options.agentKey))
+      : false;
+  }
+
+  hasAgent(companyId: string, agentId: string): boolean {
+    for (const entry of this.agentEntries.values()) {
+      if (entry.companyId === companyId && entry.agentId === agentId) return true;
+    }
+    return false;
+  }
+
+  hasAgentSnapshot(agentKey: WarmTurnAgentSnapshotKey): boolean {
+    const formatted = formatWarmTurnAgentSnapshotKey(agentKey);
+    const entry = this.agentEntries.get(formatted);
+    if (!entry) return false;
+    if (this.now() - entry.cachedAtMs > this.ttlMs) {
+      this.agentEntries.delete(formatted);
+      return false;
+    }
+    return true;
   }
 
   peekCandidate(
@@ -242,22 +345,16 @@ export class WarmTurnPrepareCache {
     options?: {
       storedSkillVersions?: Record<string, string | null> | null;
       savedShadowedSkills?: ReadonlyArray<{ key: string; shadowedBy: string }>;
+      agentKey?: WarmTurnAgentSnapshotKey;
     },
   ): { entryVersion: number; resolvedConfig: Record<string, unknown>; observabilityCache: WarmTurnObservabilityCacheState } | null {
-    const entry = this.entries.get(formatWarmTurnPrepareCacheKey(key));
+    const entry =
+      this.entries.get(formatWarmTurnPrepareCacheKey(key)) ??
+      (this.isMatchingAgentKey(key, options?.agentKey)
+        ? this.agentEntries.get(formatWarmTurnAgentSnapshotKey(options.agentKey))
+        : undefined);
     if (!entry) return null;
-    if (this.now() - entry.cachedAtMs > this.ttlMs) return null;
-    if (entry.inputDigest !== inputDigest) return null;
-    if (options?.storedSkillVersions) {
-      const cachedVersions = entry.snapshot.resolvedSkillVersions;
-      if (
-        !cachedVersions ||
-        canonicalSkillVersionsKey(options.storedSkillVersions) !== canonicalSkillVersionsKey(cachedVersions) ||
-        canonicalShadowedSkillsKey(options.savedShadowedSkills) !== canonicalShadowedSkillsKey(entry.snapshot.shadowedSkills)
-      ) {
-        return null;
-      }
-    }
+    if (this.checkEntryPreconditions(entry, inputDigest, options) !== null) return null;
     return {
       entryVersion: entry.entryVersion,
       resolvedConfig: structuredClone(entry.snapshot.resolvedConfig),
@@ -271,23 +368,60 @@ export class WarmTurnPrepareCache {
     fingerprint: WarmTurnPrepareRevisionFingerprint,
     snapshot: WarmTurnExecutionConfigurationSnapshot,
     watermarks?: WarmTurnHeavyTableWatermarks,
+    options?: {
+      agentKey?: WarmTurnAgentSnapshotKey;
+      agentSnapshotEligible?: boolean;
+      agentScopedIssueConfigRev?: string;
+      agentOnly?: boolean;
+    },
   ): void {
-    const formatted = formatWarmTurnPrepareCacheKey(key);
-    this.entries.delete(formatted);
-    if (this.entries.size >= this.maxEntries) {
-      const oldestKey = this.entries.keys().next().value;
-      if (oldestKey !== undefined) this.entries.delete(oldestKey);
+    const cachedAtMs = this.now();
+    if (!options?.agentOnly) {
+      const formatted = formatWarmTurnPrepareCacheKey(key);
+      this.entries.delete(formatted);
+      if (this.entries.size >= this.maxEntries) {
+        const oldestKey = this.entries.keys().next().value;
+        if (oldestKey !== undefined) this.entries.delete(oldestKey);
+      }
+      const clonedSnapshot = cloneWarmTurnExecutionConfigurationSnapshot(snapshot);
+      this.nextEntryVersion += 1;
+      this.entries.set(formatted, {
+        key: formatted,
+        entryVersion: this.nextEntryVersion,
+        inputDigest,
+        fingerprint: { ...fingerprint },
+        ...(watermarks ? { watermarks: { ...watermarks } } : {}),
+        snapshot: clonedSnapshot,
+        cachedAtMs,
+      });
     }
-    this.nextEntryVersion += 1;
-    this.entries.set(formatted, {
-      key: formatted,
-      entryVersion: this.nextEntryVersion,
-      inputDigest,
-      fingerprint: { ...fingerprint },
-      ...(watermarks ? { watermarks: { ...watermarks } } : {}),
-      snapshot: cloneWarmTurnExecutionConfigurationSnapshot(snapshot),
-      cachedAtMs: this.now(),
-    });
+    if (
+      options?.agentKey &&
+      options.agentSnapshotEligible &&
+      options.agentScopedIssueConfigRev &&
+      snapshot.runScopedMentionedSkillKeys.length === 0 &&
+      fingerprint.mcpAppViewsRev === "0:"
+    ) {
+      const formattedAgentKey = formatWarmTurnAgentSnapshotKey(options.agentKey);
+      this.agentEntries.delete(formattedAgentKey);
+      if (this.agentEntries.size >= this.maxEntries) {
+        const oldestAgentKey = this.agentEntries.keys().next().value;
+        if (oldestAgentKey !== undefined) this.agentEntries.delete(oldestAgentKey);
+      }
+      this.nextEntryVersion += 1;
+      this.agentEntries.set(formattedAgentKey, {
+        key: formattedAgentKey,
+        companyId: options.agentKey.companyId,
+        agentId: options.agentKey.agentId,
+        agentScopedIssueConfigRev: options.agentScopedIssueConfigRev,
+        entryVersion: this.nextEntryVersion,
+        inputDigest,
+        fingerprint: { ...fingerprint },
+        ...(watermarks ? { watermarks: { ...watermarks } } : {}),
+        snapshot: cloneWarmTurnExecutionConfigurationSnapshot(snapshot),
+        cachedAtMs,
+      });
+    }
   }
 
   async getValidatedDetailed(
@@ -299,29 +433,19 @@ export class WarmTurnPrepareCache {
       selectedEnvironmentId?: string | null;
       storedSkillVersions?: Record<string, string | null> | null;
       savedShadowedSkills?: ReadonlyArray<{ key: string; shadowedBy: string }>;
+      agentKey?: WarmTurnAgentSnapshotKey;
     },
   ): Promise<WarmTurnPrepareCacheLookupResult> {
     const formatted = formatWarmTurnPrepareCacheKey(key);
     const entry = this.entries.get(formatted);
-    if (!entry) return { hit: false, reason: "no_entry" };
-    if (this.now() - entry.cachedAtMs > this.ttlMs) {
-      this.entries.delete(formatted);
-      return { hit: false, reason: "ttl_expired" };
+    if (!entry) {
+      if (!options?.agentKey) return { hit: false, reason: "no_entry" };
+      return this.getValidatedAgentSnapshotDetailed(db, key, options.agentKey, inputDigest, options);
     }
-    if (entry.inputDigest !== inputDigest) {
+    const preconditionMiss = this.checkEntryPreconditions(entry, inputDigest, options);
+    if (preconditionMiss !== null) {
       this.entries.delete(formatted);
-      return { hit: false, reason: "input_digest_changed" };
-    }
-    if (options?.storedSkillVersions) {
-      const cachedVersions = entry.snapshot.resolvedSkillVersions;
-      if (
-        !cachedVersions ||
-        canonicalSkillVersionsKey(options.storedSkillVersions) !== canonicalSkillVersionsKey(cachedVersions) ||
-        canonicalShadowedSkillsKey(options.savedShadowedSkills) !== canonicalShadowedSkillsKey(entry.snapshot.shadowedSkills)
-      ) {
-        this.entries.delete(formatted);
-        return { hit: false, reason: "skill_versions_changed" };
-      }
+      return { hit: false, reason: preconditionMiss };
     }
     const validation = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
       ...key,
@@ -366,7 +490,118 @@ export class WarmTurnPrepareCache {
     entry.watermarks = { ...validation.watermarks };
     this.entries.delete(formatted);
     this.entries.set(formatted, entry);
-    return { hit: true, snapshot: cloneWarmTurnExecutionConfigurationSnapshot(entry.snapshot), entryVersion: entry.entryVersion };
+    return { hit: true, snapshot: cloneWarmTurnExecutionConfigurationSnapshot(entry.snapshot), entryVersion: entry.entryVersion, scope: "issue" };
+  }
+
+  private async getValidatedAgentSnapshotDetailed(
+    db: Db,
+    key: WarmTurnPrepareCacheKey,
+    agentKey: WarmTurnAgentSnapshotKey,
+    inputDigest: string,
+    options?: {
+      wakeCommentIds?: readonly string[];
+      selectedEnvironmentId?: string | null;
+      storedSkillVersions?: Record<string, string | null> | null;
+      savedShadowedSkills?: ReadonlyArray<{ key: string; shadowedBy: string }>;
+    },
+  ): Promise<WarmTurnPrepareCacheLookupResult> {
+    if (!this.isMatchingAgentKey(key, agentKey)) {
+      return { hit: false, reason: "no_entry" };
+    }
+    const formattedAgentKey = formatWarmTurnAgentSnapshotKey(agentKey);
+    const agentEntry = this.agentEntries.get(formattedAgentKey);
+    if (!agentEntry) return { hit: false, reason: "no_entry" };
+    const preconditionMiss = this.checkEntryPreconditions(agentEntry, inputDigest, options);
+    if (preconditionMiss !== null) {
+      if (preconditionMiss === "ttl_expired") {
+        this.agentEntries.delete(formattedAgentKey);
+      }
+      return { hit: false, reason: preconditionMiss };
+    }
+    const validation = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
+      ...key,
+      selectedEnvironmentId: options?.selectedEnvironmentId,
+      wakeCommentIds: options?.wakeCommentIds,
+      prior: agentEntry.watermarks
+        ? { fingerprint: agentEntry.fingerprint, watermarks: agentEntry.watermarks }
+        : undefined,
+    });
+    if (!validation.ok) {
+      return {
+        hit: false,
+        reason: "fingerprint_read_failed",
+        detail: validation.errorCode ? `${validation.reason}:${validation.errorCode}` : validation.reason,
+      };
+    }
+    if (validation.wakeCommentSkillMentions > 0) {
+      return { hit: false, reason: "wake_comment_skill_mentions" };
+    }
+    const overrides = validation.issueSnapshotOverrides;
+    if (overrides.issueHasSkillMentions) {
+      return { hit: false, reason: "agent_snapshot_issue_override", detail: "issue_skill_mentions" };
+    }
+    if (overrides.hasIssueProfileBindings) {
+      return { hit: false, reason: "agent_snapshot_issue_override", detail: "issue_profile_bindings" };
+    }
+    if (overrides.hasIssueMcpGateways) {
+      return { hit: false, reason: "agent_snapshot_issue_override", detail: "issue_mcp_gateways" };
+    }
+    if (overrides.hasIssueChatConversation) {
+      return { hit: false, reason: "agent_snapshot_issue_override", detail: "issue_chat_conversation" };
+    }
+    if (overrides.hasIssueScopedToolPolicies) {
+      return { hit: false, reason: "agent_snapshot_issue_override", detail: "issue_scoped_tool_policies" };
+    }
+    if (validation.fingerprint.mcpAppViewsRev !== "0:") {
+      return { hit: false, reason: "agent_snapshot_issue_override", detail: "issue_mcp_app_views" };
+    }
+    const nonIssueChangedFields = diffFingerprints(agentEntry.fingerprint, validation.fingerprint).filter(
+      (field) => field !== "issueConfigRev",
+    );
+    if (nonIssueChangedFields.length > 0) {
+      this.agentEntries.delete(formattedAgentKey);
+      const subParts = nonIssueChangedFields.includes("toolAuthPoliciesRev")
+        ? diffToolAuthPoliciesSubParts(agentEntry.fingerprint.toolAuthPoliciesRev, validation.fingerprint.toolAuthPoliciesRev)
+        : [];
+      return {
+        hit: false,
+        reason: "fingerprint_changed",
+        changedFields: nonIssueChangedFields,
+        ...(subParts.length > 0 ? { detail: `toolAuthPoliciesRev:${subParts.join(",")}` } : {}),
+      };
+    }
+    if (agentEntry.agentScopedIssueConfigRev !== overrides.agentScopedIssueConfigRev) {
+      return { hit: false, reason: "agent_snapshot_issue_override", detail: "issue_scope_mismatch" };
+    }
+    const available = await Promise.all(agentEntry.snapshot.runtimeSkillEntries.map(preparedSkillAvailable));
+    if (available.includes(false)) {
+      this.agentEntries.delete(formattedAgentKey);
+      return { hit: false, reason: "skill_versions_changed" };
+    }
+    agentEntry.watermarks = { ...validation.watermarks };
+    this.agentEntries.delete(formattedAgentKey);
+    this.agentEntries.set(formattedAgentKey, agentEntry);
+    const formattedIssueKey = formatWarmTurnPrepareCacheKey(key);
+    this.entries.delete(formattedIssueKey);
+    if (this.entries.size >= this.maxEntries) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey !== undefined) this.entries.delete(oldestKey);
+    }
+    this.entries.set(formattedIssueKey, {
+      key: formattedIssueKey,
+      entryVersion: agentEntry.entryVersion,
+      inputDigest,
+      fingerprint: { ...validation.fingerprint },
+      watermarks: { ...validation.watermarks },
+      snapshot: cloneWarmTurnExecutionConfigurationSnapshot(agentEntry.snapshot),
+      cachedAtMs: this.now(),
+    });
+    return {
+      hit: true,
+      snapshot: cloneWarmTurnExecutionConfigurationSnapshot(agentEntry.snapshot),
+      entryVersion: agentEntry.entryVersion,
+      scope: "agent",
+    };
   }
 
   async getValidated(
@@ -377,12 +612,14 @@ export class WarmTurnPrepareCache {
     selectedEnvironmentId?: string | null,
     storedSkillVersions?: Record<string, string | null> | null,
     savedShadowedSkills?: ReadonlyArray<{ key: string; shadowedBy: string }>,
+    agentKey?: WarmTurnAgentSnapshotKey,
   ): Promise<WarmTurnExecutionConfigurationSnapshot | null> {
     const result = await this.getValidatedDetailed(db, key, inputDigest, {
       wakeCommentIds,
       selectedEnvironmentId,
       storedSkillVersions,
       savedShadowedSkills,
+      agentKey,
     });
     return result.hit ? result.snapshot : null;
   }
@@ -391,10 +628,17 @@ export class WarmTurnPrepareCache {
     this.entries.delete(formatWarmTurnPrepareCacheKey(key));
   }
 
+  invalidateAgentSnapshot(agentKey: WarmTurnAgentSnapshotKey): void {
+    this.agentEntries.delete(formatWarmTurnAgentSnapshotKey(agentKey));
+  }
+
   invalidateCompany(companyId: string): void {
     const prefix = `${companyId}:`;
     for (const k of this.entries.keys()) {
       if (k.startsWith(prefix)) this.entries.delete(k);
+    }
+    for (const [k, entry] of this.agentEntries.entries()) {
+      if (entry.companyId === companyId) this.agentEntries.delete(k);
     }
   }
 
@@ -403,10 +647,14 @@ export class WarmTurnPrepareCache {
     for (const k of this.entries.keys()) {
       if (k.startsWith(prefix)) this.entries.delete(k);
     }
+    for (const [k, entry] of this.agentEntries.entries()) {
+      if (entry.companyId === companyId && entry.agentId === agentId) this.agentEntries.delete(k);
+    }
   }
 
   clear(): void {
     this.entries.clear();
+    this.agentEntries.clear();
   }
 }
 

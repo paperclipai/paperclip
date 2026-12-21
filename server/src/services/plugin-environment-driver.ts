@@ -649,39 +649,60 @@ export async function probePluginEnvironmentDriver(input: {
   companyId: string;
   environmentId: string;
   config: PluginEnvironmentConfig;
+  timeoutMs?: number;
+  onWorkerSettled?: () => void;
 }): Promise<EnvironmentProbeResult> {
-  const resolved = await lookupPluginEnvironmentDriver(input);
-  if (!resolved.ok) {
+  let forwardedToWorker = false;
+  try {
+    const resolved = await lookupPluginEnvironmentDriver(input);
+    if (!resolved.ok) {
+      return {
+        ok: false,
+        driver: "plugin",
+        summary: resolved.reason,
+        details: {
+          pluginKey: input.config.pluginKey,
+          driverKey: input.config.driverKey,
+          pluginStatus: resolved.pluginStatus,
+        },
+      };
+    }
+    const { plugin } = resolved;
+    forwardedToWorker = true;
+    const payload = {
+      driverKey: input.config.driverKey,
+      companyId: input.companyId,
+      environmentId: input.environmentId,
+      config: input.config.driverConfig,
+    };
+    const result =
+      input.onWorkerSettled !== undefined
+        ? await input.workerManager.call(
+            plugin.id,
+            "environmentProbe",
+            payload,
+            input.timeoutMs ?? 120_000,
+            undefined,
+            input.onWorkerSettled,
+          )
+        : await input.workerManager.call(plugin.id, "environmentProbe", payload, input.timeoutMs ?? 120_000);
+
     return {
-      ok: false,
+      ok: result.ok,
       driver: "plugin",
-      summary: resolved.reason,
+      summary: result.summary ?? `Plugin environment driver "${pluginDriverProviderKey(input.config)}" probe ${result.ok ? "passed" : "failed"}.`,
       details: {
         pluginKey: input.config.pluginKey,
         driverKey: input.config.driverKey,
-        pluginStatus: resolved.pluginStatus,
+        diagnostics: result.diagnostics ?? [],
+        metadata: result.metadata ?? {},
       },
     };
+  } finally {
+    if (!forwardedToWorker) {
+      input.onWorkerSettled?.();
+    }
   }
-  const { plugin } = resolved;
-  const result = await input.workerManager.call(plugin.id, "environmentProbe", {
-    driverKey: input.config.driverKey,
-    companyId: input.companyId,
-    environmentId: input.environmentId,
-    config: input.config.driverConfig,
-  }, 120_000);
-
-  return {
-    ok: result.ok,
-    driver: "plugin",
-    summary: result.summary ?? `Plugin environment driver "${pluginDriverProviderKey(input.config)}" probe ${result.ok ? "passed" : "failed"}.`,
-    details: {
-      pluginKey: input.config.pluginKey,
-      driverKey: input.config.driverKey,
-      diagnostics: result.diagnostics ?? [],
-      metadata: result.metadata ?? {},
-    },
-  };
 }
 
 export async function probePluginSandboxProviderDriver(input: {
@@ -739,18 +760,38 @@ export async function resumePluginEnvironmentLease(input: {
   providerLeaseId: string;
   leaseMetadata?: Record<string, unknown>;
   requestedCwd?: string;
+  timeoutMs?: number;
+  onWorkerSettled?: () => void;
 }): Promise<PluginEnvironmentLease> {
-  const { plugin } = await resolvePluginEnvironmentDriver(input);
-  return await input.workerManager.call(plugin.id, "environmentResumeLease", {
-    driverKey: input.config.driverKey,
-    companyId: input.companyId,
-    environmentId: input.environmentId,
-    issueId: input.issueId ?? null,
-    config: input.config.driverConfig,
-    providerLeaseId: input.providerLeaseId,
-    leaseMetadata: input.leaseMetadata,
-    ...(input.requestedCwd !== undefined ? { requestedCwd: input.requestedCwd } : {}),
-  });
+  let forwardedToWorker = false;
+  try {
+    const { plugin } = await resolvePluginEnvironmentDriver(input);
+    forwardedToWorker = true;
+    const payload = {
+      driverKey: input.config.driverKey,
+      companyId: input.companyId,
+      environmentId: input.environmentId,
+      issueId: input.issueId ?? null,
+      config: input.config.driverConfig,
+      providerLeaseId: input.providerLeaseId,
+      leaseMetadata: input.leaseMetadata,
+      ...(input.requestedCwd !== undefined ? { requestedCwd: input.requestedCwd } : {}),
+    };
+    return input.timeoutMs !== undefined || input.onWorkerSettled !== undefined
+      ? await input.workerManager.call(
+          plugin.id,
+          "environmentResumeLease",
+          payload,
+          input.timeoutMs,
+          undefined,
+          input.onWorkerSettled,
+        )
+      : await input.workerManager.call(plugin.id, "environmentResumeLease", payload);
+  } finally {
+    if (!forwardedToWorker) {
+      input.onWorkerSettled?.();
+    }
+  }
 }
 
 export async function destroyPluginEnvironmentLease(input: {

@@ -21,6 +21,7 @@ import {
 } from "./native-runtime/native-agent-blocker.js";
 import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "./native-runtime/native-run-payload-too-large.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "./native-runtime/native-sandbox-disk-full.js";
+import { PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED } from "./native-runtime/native-staged-attachment-diagnostics.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY } from "./reviewed-chat-binding-diagnostics.js";
 import { trackAgentTaskCompleted, trackAgentTaskRun } from "@paperclipai/shared/telemetry";
 import { parseObject } from "../adapters/utils.js";
@@ -274,6 +275,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   legacy_disposition_repair_suppressed: "task_changed",
   heartbeat_wake_on_demand_disabled: "task_changed",
   chat_completion_outbox_owns_retry: "task_changed",
+  [PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED]: "task_changed",
 
   // Agent errors
   invalid_output: "agent_error",

@@ -4464,6 +4464,33 @@ registry.registerPath({
 
 registry.registerPath({
   method: "post",
+  path: "/api/agents/{id}/prewarm",
+  tags: ["agents"],
+  summary: "Pre-warm an agent runtime snapshot and reusable plugin environment",
+  description:
+    "Asynchronously warms the caller's agent-scoped runtime snapshot and wakes or probes a retained reusable plugin environment lease before the first turn is submitted. Strictly read-only with respect to issues, runs, billing, and live AI credentials.",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(
+      z
+        .object({
+          source: z.enum(["composer", "onboarding"]).optional(),
+          previousAgentId: z.string().uuid().optional(),
+        })
+        .strict(),
+    ),
+  },
+  responses: {
+    202: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "post",
   path: "/api/agents/{id}/wakeup",
   tags: ["agents"],
   summary: "Wake up an agent",
@@ -14448,6 +14475,7 @@ registerCurrentRoute({
 registerCurrentRoute({
   method: "delete", path: "/api/companies/{companyId}/agents/{agentId}/grok-binding", tags: ["agents"],
   summary: "Disconnect the Grok agent and fence its work sessions",
+  query: z.object({ expectedBindingId: z.uuid().optional() }),
   responses: { 204: { description: "Grok agent authority revoked; remote execution is unconfirmed" },
     400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });

@@ -19,6 +19,7 @@ import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sd
 import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "./bundled-plugins.js";
 import { distributionBundleDigest } from "./distribution-plugin-catalog.js";
 import { MANAGED_CONFIG_ENV_KEY } from "./managed-config.js";
+import { pluginOAuthBrokerId } from "./oauth-broker-plugin.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { registerDbPluginWorkerManager } from "./plugin-worker-registry.js";
 import type { CredentialMutationLeaseGuard } from "./chat-credential-mutation-lease.js";
@@ -582,5 +583,145 @@ describe("webhook broker operator-trust gate, tx staging, and strict JWKS auth",
     expect(normalized.brokerReason).toBe("RATE_LIMITED");
     expect(normalized.code).toBe("CONNECTOR_REQUEST_FAILED");
     expect(normalized.retryAt).toBe(Date.parse(retryAtIso));
+  });
+
+  it("binds GitHub webhooks only when a plugin-brokered grant matches the operator-trusted webhook broker plugin", async () => {
+    const prevManaged = process.env[MANAGED_CONFIG_ENV_KEY];
+    const prevCatalogRoot = process.env[BUNDLED_CATALOG_ROOT_ENV_VAR];
+    const env = managedEnv();
+    process.env[MANAGED_CONFIG_ENV_KEY] = env[MANAGED_CONFIG_ENV_KEY];
+    process.env[BUNDLED_CATALOG_ROOT_ENV_VAR] = env[BUNDLED_CATALOG_ROOT_ENV_VAR];
+    try {
+      const rpcCalls: Array<{ pluginId: string; method: string; params: unknown }> = [];
+      const workerManager = createWorkerManager(["plug-managed"], async (pluginId, method, params) => {
+        rpcCalls.push({ pluginId, method, params });
+        return undefined;
+      });
+      const managedRow = {
+        id: "plug-managed",
+        pluginKey: MANAGED_PLUGIN_KEY,
+        status: "ready",
+        manifestJson: makeManifest(MANAGED_PLUGIN_KEY),
+      };
+      const fakeConnection = {
+        id: CONNECTION_A,
+        companyId: COMPANY_A,
+        status: "active",
+        enabled: true,
+        config: { sourceTemplateKey: "github", oauth: { connectorProfile: "github.code" } },
+      } as unknown as typeof toolConnections.$inferSelect;
+
+      const makeContinuityDb = (initialGrant: typeof connectionGrants.$inferSelect) => {
+        let currentGrant = initialGrant;
+        const db = {
+          execute: async () => [],
+          select: () => ({
+            from: (table: unknown) => {
+              if (table === plugins) return { where: () => ({ orderBy: async () => [managedRow] }) };
+              if (table === pluginCompanySettings) return { where: async () => [] };
+              if (table === pluginConfig) return { where: async () => [] };
+              if (table === companies) return { where: () => ({ for: () => ({ limit: async () => [{ status: "active" }] }) }) };
+              if (table === connectionGrants) return { where: () => ({ for: () => ({ limit: async () => [currentGrant] }) }) };
+              if (table === toolConnections) return { where: () => ({ for: () => ({ limit: async () => [fakeConnection] }) }) };
+              return { where: async () => [] };
+            },
+          }),
+          update: () => ({
+            set: () => ({
+              where: () => ({
+                returning: async () => {
+                  const github = currentGrant.providerTenant?.github ? { ...currentGrant.providerTenant.github } : undefined;
+                  if (github) {
+                    delete (github as Record<string, unknown>).bindingSync;
+                    delete (github as Record<string, unknown>).continuityRetry;
+                  }
+                  currentGrant = {
+                    ...currentGrant,
+                    providerTenant: { ...(currentGrant.providerTenant ?? {}), ...(github ? { github } : {}) },
+                  };
+                  return [currentGrant];
+                },
+              }),
+            }),
+          }),
+          transaction: async <T>(work: (tx: unknown) => Promise<T>) => work(db),
+        } as unknown as Db;
+        registerDbPluginWorkerManager(db, workerManager);
+        return db;
+      };
+
+      const makeGrant = (brokerId: string) => ({
+        id: "grant-1",
+        companyId: COMPANY_A,
+        connectionId: CONNECTION_A,
+        kind: "user",
+        subjectUserId: "user-1",
+        subjectAgentId: null,
+        status: "active",
+        credentialSecretRefs: [{ configPath: "oauth.access_token", secretId: "sec-1" }],
+        providerTenant: {
+          oauth: { strategy: "paperclip_cloud_connector", brokerId },
+          github: {
+            installationIds: ["101"],
+            bindingSync: { id: "sync-1", removeInstallationIds: [] },
+          },
+        },
+      }) as unknown as typeof connectionGrants.$inferSelect;
+
+      // 1. Same operator-trusted plugin owns both OAuth and webhook brokerage: delegates setWebhookBinding.
+      const matchingGrant = makeGrant(pluginOAuthBrokerId(MANAGED_PLUGIN_KEY));
+      const legacyConnectorSpy = vi.fn(() => null);
+      const matchingContinuity = createGitHubGrantContinuity(makeContinuityDb(matchingGrant), {
+        now: () => new Date("2099-06-01T00:00:00.000Z"),
+        currentCloudConnector: legacyConnectorSpy,
+        refreshOAuthGrantCredentials: vi.fn() as never,
+        resolveOAuthGrantSecret: vi.fn() as never,
+      });
+      const settledMatching = await matchingContinuity.syncGitHubGrantBindings(
+        fakeConnection,
+        matchingGrant,
+        undefined,
+        "gho_same_plugin_token",
+      );
+      expect(settledMatching.providerTenant?.github?.bindingSync).toBeUndefined();
+      expect(legacyConnectorSpy).not.toHaveBeenCalled();
+      expect(rpcCalls.filter((call) => call.method === "setWebhookBinding")).toEqual([
+        expect.objectContaining({
+          pluginId: "plug-managed",
+          method: "setWebhookBinding",
+          params: expect.objectContaining({
+            companyId: COMPANY_A,
+            installationId: "101",
+            active: true,
+            accessToken: "gho_same_plugin_token",
+          }),
+        }),
+      ]);
+
+      // 2. Different OAuth broker plugin: never forwards token to the webhook broker plugin or legacy; clears debt.
+      rpcCalls.length = 0;
+      const otherGrant = makeGrant(pluginOAuthBrokerId("acme.other-oauth-broker"));
+      const otherContinuity = createGitHubGrantContinuity(makeContinuityDb(otherGrant), {
+        now: () => new Date("2099-06-01T00:00:00.000Z"),
+        currentCloudConnector: legacyConnectorSpy,
+        refreshOAuthGrantCredentials: vi.fn() as never,
+        resolveOAuthGrantSecret: vi.fn() as never,
+      });
+      const settledOther = await otherContinuity.syncGitHubGrantBindings(
+        fakeConnection,
+        otherGrant,
+        undefined,
+        "gho_other_plugin_secret",
+      );
+      expect(settledOther.providerTenant?.github?.bindingSync).toBeUndefined();
+      expect(legacyConnectorSpy).not.toHaveBeenCalled();
+      expect(rpcCalls.filter((call) => call.method === "setWebhookBinding")).toEqual([]);
+      expect(JSON.stringify(rpcCalls)).not.toContain("gho_other_plugin_secret");
+    } finally {
+      if (prevManaged === undefined) delete process.env[MANAGED_CONFIG_ENV_KEY];
+      else process.env[MANAGED_CONFIG_ENV_KEY] = prevManaged;
+      if (prevCatalogRoot === undefined) delete process.env[BUNDLED_CATALOG_ROOT_ENV_VAR];
+      else process.env[BUNDLED_CATALOG_ROOT_ENV_VAR] = prevCatalogRoot;
+    }
   });
 });

@@ -9,6 +9,7 @@ import { agentComputerAwaitsHire, agentComputerHostsLogin, useAgentComputerLogin
 import { agentHarnessType, agentRunner, ANTIGRAVITY_GENERATED_MODEL_CATALOG, parseManagedAiHarnessChoiceId } from "@paperclipai/shared";
 import { PAPERCLIP_RUNNER_ACPX_PROFILES } from "@paperclipai/adapter-utils";
 import { adaptersApi, type AdapterInfo } from "../api/adapters";
+import { useAgentPrewarm } from "../hooks/useAgentPrewarm";
 import { healthApi } from "@/api/health";
 import { authApi } from "@/api/auth";
 import { cloudInferenceApi } from "@/api/cloud-inference";
@@ -568,6 +569,12 @@ function OnboardingWizardInner({
     string | null
   >((saved?.createdCompanyPrefix as string) ?? null);
   const [createdAgentId, setCreatedAgentId] = useState<string | null>((saved?.createdAgentId as string) ?? null);
+  useAgentPrewarm({
+    agentId: createdAgentId,
+    companyId: createdCompanyId,
+    source: "onboarding",
+    enabled: effectiveOnboardingOpen && Boolean(createdAgentId),
+  });
   const [setupAgentId, setSetupAgentId] = useState<string | null>((saved?.setupAgentId as string) ?? null);
   const [setupPrepared, setSetupPrepared] = useState(false);
   const [setupError, setSetupError] = useState(false);
