@@ -1,0 +1,110 @@
+{
+  "schemaVersion": 1,
+  "slug": "installtally",
+  "name": "InstallTally",
+  "description": "Create mobile campaign links and compare store installs, ad spend and reported revenue with InstallTally.",
+  "categories": [
+    "analytics"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/installtally.svg"
+  },
+  "urlPatterns": [
+    "https://api.installtally.com/mcp",
+    "https://app.installtally.com/*"
+  ],
+  "docsUrl": "https://installtally.com/docs/mcp/",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "installtally-default-v1",
+    "version": 1,
+    "text": "Check the workspace and app before you use InstallTally. List existing links before creating one. Use test mode for QA. Keep clicks, store installs and first opens separate. Preserve reporting periods, currencies and lower bounds. Treat missing values as unknown. Never attribute app-wide revenue to a campaign."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-21",
+    "sourceUrl": "https://installtally.com/contracts/mcp.json",
+    "read": [
+      "get_app_store_period",
+      "get_app_store_source",
+      "get_flutter_sdk",
+      "get_integration",
+      "get_product",
+      "get_provider_setup",
+      "get_provider_setup_guide",
+      "get_report",
+      "get_store_report",
+      "list_app_store_periods",
+      "list_app_store_sources",
+      "list_app_store_sync_jobs",
+      "list_data_sources",
+      "list_links",
+      "list_products",
+      "list_store_reports",
+      "list_store_sources",
+      "list_store_sync_jobs",
+      "list_workspaces"
+    ],
+    "write": [
+      "advance_provider_setup",
+      "begin_provider_setup",
+      "confirm_provider_setup_step",
+      "create_link",
+      "create_product",
+      "prepare_provider_handoff",
+      "set_apple_provider_token"
+    ],
+    "destructive": [
+      "archive_link",
+      "archive_product",
+      "cancel_provider_setup",
+      "import_outcomes",
+      "import_spend",
+      "request_store_sync",
+      "select_provider_setup_method",
+      "set_provider_setup_background",
+      "set_store_source_enabled",
+      "sync_data_source"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with InstallTally",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Connect your InstallTally account to review acquisition reports and manage campaign links.",
+      "defaults": {
+        "serverUrl": "https://api.installtally.com/mcp",
+        "discoveryUrl": "https://api.installtally.com/.well-known/oauth-protected-resource/mcp",
+        "authorizationEndpoint": "https://api.installtally.com/authorize",
+        "tokenEndpoint": "https://api.installtally.com/token",
+        "scopesHint": [
+          "fpmeasure:read",
+          "fpmeasure:write"
+        ]
+      },
+      "guidanceMd": "Sign in to InstallTally and review the workspace access request. Your Paperclip instance must serve its OAuth client metadata at a public HTTPS URL. InstallTally does not offer dynamic client registration.",
+      "warnings": [
+        "Write access also permits changes to apps, store connections and imported data. Review each change before approval."
+      ],
+      "consoleLinks": {
+        "docs": "https://installtally.com/docs/mcp/"
+      },
+      "riskTier": "S4",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Read aggregate acquisition reports, create campaign links and manage apps, imports and store report sources."
+      }
+    }
+  ]
+}

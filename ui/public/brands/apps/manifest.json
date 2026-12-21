@@ -1180,6 +1180,12 @@
       "localAsset": "/brands/apps/loops.png"
     },
     {
+      "slug": "installtally",
+      "provider": "InstallTally",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/installtally.svg"
+    },
+    {
       "slug": "lovable",
       "provider": "Lovable",
       "catalogVisible": true,

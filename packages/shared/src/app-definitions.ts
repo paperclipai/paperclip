@@ -266,6 +266,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "crossref",
   "opencage",
   "marketstack",
+  "installtally",
   "lovable",
   "greptile",
   "gamma",
@@ -597,6 +598,7 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
     app.slug === "spreadjam" ||
     app.slug === "okara" ||
     app.slug === "kitful" ||
+    app.slug === "installtally" ||
     app.slug === "lovable" ||
     app.slug === "greptile"
   ) {

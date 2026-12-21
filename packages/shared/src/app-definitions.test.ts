@@ -889,6 +889,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "spreadjam" ||
           app.slug === "okara" ||
           app.slug === "kitful" ||
+          app.slug === "installtally" ||
           app.slug === "lovable" ||
           app.slug === "greptile" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
@@ -994,7 +995,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(332);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(333);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -6753,4 +6754,26 @@ it("includes Supermetrics as a hosted MCP OAuth DCR and API key connector", () =
   expect(app!.reviewedTools?.read).toHaveLength(18);
   expect(app!.reviewedTools?.write).toHaveLength(12);
   expect(app!.agentInstructions?.id).toBe("supermetrics-default-v1");
+});
+
+it("offers InstallTally personal MCP sign-in and asks before campaign changes", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "installtally");
+  expect(app).toBeDefined();
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr"],
+    grantKinds: ["user"],
+    defaults: {
+      serverUrl: "https://api.installtally.com/mcp",
+      discoveryUrl: "https://api.installtally.com/.well-known/oauth-protected-resource/mcp",
+      scopesHint: ["fpmeasure:read", "fpmeasure:write"],
+    },
+  });
+  expect(app!.reviewedTools?.read).toEqual(expect.arrayContaining(["list_products", "list_links", "get_report"]));
+  expect(app!.reviewedTools?.write).toContain("create_link");
+  expect(app!.reviewedTools?.destructive).toEqual(expect.arrayContaining(["archive_product", "archive_link"]));
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(recommendedDefaultsForApp(app!).askFirstRiskLevels).toEqual(["write", "destructive"]);
 });
