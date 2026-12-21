@@ -87,7 +87,10 @@ export function registerRunDispatchWork(
     },
   });
   const refresh = () => {
-    if (canRun() && !queue.reconciliationSnapshot().reconciled) queue.wake();
+    if (!canRun()) return;
+    // A drain change can change which agents' retries may be promoted.
+    retries.wake();
+    if (!queue.reconciliationSnapshot().reconciled) queue.wake();
   };
   const unsubscribe = [subscribeTaskDrainChanges(refresh), subscribeTaskDrainExpiry(refresh)];
   unsubscribeRefresh = () => { for (const stop of unsubscribe) stop(); };

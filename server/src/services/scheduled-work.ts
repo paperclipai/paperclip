@@ -1,4 +1,4 @@
-import { isTaskDrainHoldingEveryAgent } from "./task-admission.js";
+import { isTaskDrainHoldingEveryAgent, subscribeTaskDrainChanges, subscribeTaskDrainExpiry } from "./task-admission.js";
 import { registerDeadlineWork } from "./deadline-work.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
@@ -33,12 +33,17 @@ export function registerScheduledWork(
           retryMs: options.retryMs,
         })
       : null;
+  // Which agents a task drain exempts decides which timers and monitors are
+  // due, so a drain change makes both workers work out their deadlines again.
+  const drainSubscriptions: Array<() => void> = [];
+  const stopDrainSubscriptions = () => { for (const stop of drainSubscriptions.splice(0)) stop(); };
   const monitors = registerDeadlineWork(coordinator, DELIVERY_QUEUES.issueMonitors, {
     run: options.tickIssueMonitors,
     next: options.nextIssueMonitorAt,
     canRun: () => options.canRun() && !isTaskDrainHoldingEveryAgent(new Date()),
     retryMs: options.retryMs,
     notificationCoalesceMs: options.retryMs,
+    onStop: stopDrainSubscriptions,
   });
   const timers = registerDeadlineWork(coordinator, DELIVERY_QUEUES.agentTimers, {
     run: options.tickAgentTimers,
@@ -47,6 +52,13 @@ export function registerScheduledWork(
     retryMs: options.retryMs,
     notificationCoalesceMs: options.retryMs,
     minimumSpacingMs: options.retryMs,
+    onStop: stopDrainSubscriptions,
   });
+  const wakeOnDrainChange = () => {
+    if (!options.canRun() || isTaskDrainHoldingEveryAgent(new Date())) return;
+    monitors.wake();
+    timers.wake();
+  };
+  drainSubscriptions.push(subscribeTaskDrainChanges(wakeOnDrainChange), subscribeTaskDrainExpiry(wakeOnDrainChange));
   return { routines, monitors, timers, coordination };
 }
