@@ -46,6 +46,8 @@ describe("normalizeRepositoryIdentity", () => {
     "/home/me/repo",
     "./repo",
     "C:\\work\\repo",
+    "C:/work/repo",
+    "c:/work/repo.git",
     "file:///srv/abc/def.git",
     "http://github.com/abc/def",
     "https://github.com/abc",

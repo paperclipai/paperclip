@@ -54,6 +54,8 @@ export function normalizeRepositoryIdentity(
   if (!raw) return null;
   let host: string;
   let rawPath: string;
+  // A Windows drive path (`C:/repo`, `C:\\repo`) is local, not `host:path`.
+  if (/^[A-Za-z]:(?:[\\/]|$)/.test(raw)) return null;
   const scp = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(raw) ? null : SCP_LIKE.exec(raw);
   if (scp) {
     host = scp[1]!.toLowerCase();
