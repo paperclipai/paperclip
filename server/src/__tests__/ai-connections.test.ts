@@ -2797,10 +2797,18 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
 
     const usedCodes = new Set<string>();
     const expectedState = "hosted_google_state_0123456789";
+    let redirectPortHolder = createServer();
+    redirectPortHolder.listen(0, "127.0.0.1"); await once(redirectPortHolder, "listening");
+    while ((redirectPortHolder.address() as { port: number }).port < 10_000) {
+      redirectPortHolder.close();
+      redirectPortHolder = createServer();
+      redirectPortHolder.listen(0, "127.0.0.1"); await once(redirectPortHolder, "listening");
+    }
+    const redirectHost = `127.0.0.1:${(redirectPortHolder.address() as { port: number }).port}`;
     let googleState: { authorizationUrl?: string; outcome?: "success" | "failure"; error?: string; submitRedirect?: (raw: string) => Promise<void>; abort: () => void };
     browserLoginMock.startLocalBrowserLogin.mockImplementationOnce(() => {
       googleState = {
-        authorizationUrl: `https://accounts.google.com/o/oauth2/v2/auth?state=${expectedState}&redirect_uri=${encodeURIComponent("http://127.0.0.1:41999/")}`,
+        authorizationUrl: `https://accounts.google.com/o/oauth2/v2/auth?state=${expectedState}&redirect_uri=${encodeURIComponent(`http://${redirectHost}/`)}`,
         submitRedirect: async (raw: string) => {
           const parsed = new URL(raw);
           if (parsed.searchParams.get("state") !== expectedState) {
@@ -2834,8 +2842,8 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     const base = `/api/companies/${companyId}/ai-connections/local`;
     const intent = { provider: "google" as const, method: "subscription" as const, ownership: "personal" as const, name: "Hosted Google Antigravity", allAgents: false, agentIds: [] };
     const secretCode = `4/0hosted-google-code-canary-${"z".repeat(550)}`;
-    const validRedirect = `http://127.0.0.1:41999/?state=${expectedState}&code=${secretCode}`;
-    const wrongStateRedirect = `http://127.0.0.1:41999/?state=wrong-state-canary&code=wrong-code-canary`;
+    const validRedirect = `http://${redirectHost}/?state=${expectedState}&code=${secretCode}`;
+    const wrongStateRedirect = `http://${redirectHost}/?state=wrong-state-canary&code=wrong-code-canary`;
 
     try {
       // 1. Start hosted Google attempt.
@@ -2927,8 +2935,10 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       expect(serializedHttpLogs).not.toContain("hosted-google-code-canary");
       expect(serializedHttpLogs).not.toContain("wrong-state-canary");
       expect(serializedHttpLogs).not.toContain("wrong-code-canary");
-      expect(serializedHttpLogs).not.toContain("127.0.0.1:41999");
+      expect(serializedHttpLogs).not.toContain(expectedState);
+      expect(serializedHttpLogs).not.toContain(redirectHost);
     } finally {
+      await new Promise<void>(resolve => redirectPortHolder.close(() => resolve()));
       reader.mockRestore();
       browserLoginMock.startLocalBrowserLogin.mockImplementation(() => ({ authorizationUrl: "https://auth.openai.com/codex/device", code: "ABCD-EFGHJ", abort: () => {} }));
     }
