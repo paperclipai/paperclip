@@ -135,6 +135,19 @@ async function* photonExternalRows(db: Db, scope?: PhotonReceiverScope) {
     after = rows[rows.length - 1].id;
   }
 }
+export async function hasPhotonRetainedConsumerCandidate(
+  db: Db,
+  options?: { companyId?: string; isCompanyAllowed?: (companyId: string) => boolean },
+): Promise<boolean> {
+  const scope = options?.companyId ? { kind: "company" as const, id: options.companyId } : undefined;
+  for await (const row of photonExternalRows(db, scope)) {
+    if (options?.companyId && row.companyId !== options.companyId) continue;
+    if (options?.isCompanyAllowed && !options.isCompanyAllowed(row.companyId)) continue;
+    const retained = readPhotonExternalState(row.value);
+    if (!retained || retained.phase !== "retired") return true;
+  }
+  return false;
+}
 export async function readPhotonRetainedConsumer(
   db: Db,
   identity: { instanceId: string; environment: string },

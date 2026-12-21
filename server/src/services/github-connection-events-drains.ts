@@ -7,8 +7,14 @@ import {
   toolConnections,
   type Db,
 } from "@paperclipai/db";
-import { readPhotonRetainedConsumer } from "./chat-channels/imessage-photon/external-runtime.js";
-import { readSlackFormRetainedConsumer } from "./chat-channels/slack/cloud-consumer.js";
+import {
+  hasPhotonRetainedConsumerCandidate,
+  readPhotonRetainedConsumer,
+} from "./chat-channels/imessage-photon/external-runtime.js";
+import {
+  hasSlackFormRetainedConsumerCandidate,
+  readSlackFormRetainedConsumer,
+} from "./chat-channels/slack/cloud-consumer.js";
 import {
   hasManagedPluginEnabledCompaniesScope,
   managedPluginEnabledCompanies,
@@ -284,6 +290,27 @@ export function scopeFilterOptions(scope: CompanyScopeFilter): {
 
 export function createDrainRetryState(): DrainRetryState {
   return { failures: 0, backoffUntil: 0, nextPollAt: 0, emptyPolls: 0 };
+}
+
+export function effectiveDrainDeadline(state: DrainRetryState): number {
+  return Math.max(state.nextPollAt, state.backoffUntil);
+}
+
+export function syncDrainRetryState(drain: DrainTarget, state: DrainRetryState): void {
+  const nextScopeKey = scopeFilterKey(drain.scope);
+  if (state.connector !== drain.connector) {
+    state.connector = drain.connector;
+    state.scopeKey = nextScopeKey;
+    state.backoffUntil = 0;
+    state.nextPollAt = 0;
+    state.failures = 0;
+    state.emptyPolls = 0;
+    return;
+  }
+  if (state.scopeKey !== nextScopeKey) {
+    state.scopeKey = nextScopeKey;
+    state.nextPollAt = Math.max(0, state.backoffUntil);
+  }
 }
 
 export function recordDrainLeaseFailure(
@@ -578,55 +605,77 @@ export async function resolveDrainConsumerIdentity(
   }
 
   if (!identity) {
-    // Only probe plugin identity lazily when a drain actually needs retained
-    // Slack-form or Photon consumer discovery (never during plan discovery or backoff).
-    if (connector.ensureIdentityStatus) {
-      const resolution = await connector.ensureIdentityStatus();
-      if (!resolution.identity && resolution.transientFailure) {
-        identityLookupFailed = true;
-        identityRetryAtMs = resolution.retryAtMs;
-        identityFailureError = resolution.error;
-      }
-    } else if (connector.ensureIdentity) {
-      try {
-        await connector.ensureIdentity();
-      } catch (error) {
-        identityLookupFailed = true;
-        identityFailureError = error;
-      }
-    }
+    // Establish from saved DB state BEFORE probing the broker whether any
+    // retained Slack-form or Photon work exists in this drain's scope so an
+    // empty instance never loops on transient identity probe failures.
+    let hasSlackCandidate = false;
     try {
-      const retained = await readSlackFormRetainedConsumer(db, connector, filterOpts);
-      identity = retained.owner;
-      hasConsumer ||= retained.owner !== null;
-      if (retained.attention.length && diagnostics.nowMs >= diagnostics.getNextDiagnosticAt()) {
-        diagnostics.setNextDiagnosticAt(diagnostics.nowMs + 300_000);
-        logger.warn(
-          { reason: "form_retained_owner_invalid", count: retained.attention.length },
-          "Slack form custody requires attention",
-        );
-      }
+      hasSlackCandidate = await hasSlackFormRetainedConsumerCandidate(db, filterOpts);
     } catch {
       if (diagnostics.nowMs >= diagnostics.getNextDiagnosticAt()) {
         diagnostics.setNextDiagnosticAt(diagnostics.nowMs + 300_000);
         logger.warn({ reason: "form_retained_owner_unavailable" }, "Slack form custody requires attention");
       }
     }
-  }
-
-  if (!identity && connector.instanceIdentity) {
-    try {
-      const retained = await readPhotonRetainedConsumer(db, connector.instanceIdentity(), filterOpts);
-      identity = retained.owner;
-      hasConsumer ||= retained.owner !== null;
-      if (retained.attention.length) {
-        logger.warn(
-          { reason: "photon_retained_owner_invalid", count: retained.attention.length },
-          "Photon custody requires attention",
-        );
+    let hasPhotonCandidate = false;
+    if (connector.instanceIdentity) {
+      try {
+        hasPhotonCandidate = await hasPhotonRetainedConsumerCandidate(db, filterOpts);
+      } catch {
+        logger.warn({ reason: "photon_retained_owner_unavailable" }, "Photon custody requires attention");
       }
-    } catch {
-      logger.warn({ reason: "photon_retained_owner_unavailable" }, "Photon custody requires attention");
+    }
+
+    if (hasSlackCandidate || hasPhotonCandidate) {
+      if (connector.ensureIdentityStatus) {
+        const resolution = await connector.ensureIdentityStatus();
+        if (!resolution.identity && resolution.transientFailure) {
+          identityLookupFailed = true;
+          identityRetryAtMs = resolution.retryAtMs;
+          identityFailureError = resolution.error;
+        }
+      } else if (connector.ensureIdentity) {
+        try {
+          await connector.ensureIdentity();
+        } catch (error) {
+          identityLookupFailed = true;
+          identityFailureError = error;
+        }
+      }
+      if (hasSlackCandidate) {
+        try {
+          const retained = await readSlackFormRetainedConsumer(db, connector, filterOpts);
+          identity = retained.owner;
+          hasConsumer ||= retained.owner !== null;
+          if (retained.attention.length && diagnostics.nowMs >= diagnostics.getNextDiagnosticAt()) {
+            diagnostics.setNextDiagnosticAt(diagnostics.nowMs + 300_000);
+            logger.warn(
+              { reason: "form_retained_owner_invalid", count: retained.attention.length },
+              "Slack form custody requires attention",
+            );
+          }
+        } catch {
+          if (diagnostics.nowMs >= diagnostics.getNextDiagnosticAt()) {
+            diagnostics.setNextDiagnosticAt(diagnostics.nowMs + 300_000);
+            logger.warn({ reason: "form_retained_owner_unavailable" }, "Slack form custody requires attention");
+          }
+        }
+      }
+      if (!identity && hasPhotonCandidate && connector.instanceIdentity) {
+        try {
+          const retained = await readPhotonRetainedConsumer(db, connector.instanceIdentity(), filterOpts);
+          identity = retained.owner;
+          hasConsumer ||= retained.owner !== null;
+          if (retained.attention.length) {
+            logger.warn(
+              { reason: "photon_retained_owner_invalid", count: retained.attention.length },
+              "Photon custody requires attention",
+            );
+          }
+        } catch {
+          logger.warn({ reason: "photon_retained_owner_unavailable" }, "Photon custody requires attention");
+        }
+      }
     }
   }
 

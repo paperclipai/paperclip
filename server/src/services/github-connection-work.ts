@@ -37,6 +37,7 @@ export function registerGitHubConnectionEventWork(
   };
   let pendingDeliveryWake = false;
   let pendingPlanRefresh = false;
+  let pendingConfigRefresh = false;
   const worker = registerDeadlineWork(coordinator, DELIVERY_QUEUES.connectionEvents, {
     retryMs: 5_000, minimumSpacingMs: 5_000, notificationCoalesceMs: 1_000, canRun,
     onBlocked: () => service.declineEventWakeEnrollment(),
@@ -45,15 +46,15 @@ export function registerGitHubConnectionEventWork(
     run: () => {
       const forDelivery = pendingDeliveryWake;
       const forPlanRefresh = pendingPlanRefresh;
+      const forConfigRefresh = pendingConfigRefresh;
       pendingDeliveryWake = false;
       pendingPlanRefresh = false;
-      return service.pollOnce(
-        forDelivery
-          ? { forDelivery: true }
-          : forPlanRefresh
-            ? { forPlanRefresh: true }
-            : {},
-      );
+      pendingConfigRefresh = false;
+      return service.pollOnce({
+        ...(forDelivery ? { forDelivery: true } : {}),
+        ...(forPlanRefresh ? { forPlanRefresh: true } : {}),
+        ...(forConfigRefresh ? { forConfigRefresh: true } : {}),
+      });
     },
     next: async () => service.nextPollAt(),
   });
@@ -63,6 +64,10 @@ export function registerGitHubConnectionEventWork(
   };
   const wakeForPlanRefresh = () => {
     pendingPlanRefresh = true;
+    worker.wake();
+  };
+  const wakeForConfigRefresh = () => {
+    pendingConfigRefresh = true;
     worker.wake();
   };
   stops.push(registerConnectionEventWake(db, wakeForDelivery, { canRun, join: (signal, joinOptions) => {
@@ -83,7 +88,7 @@ export function registerGitHubConnectionEventWork(
   }
   if (typeof workerManager?.onConfigApplied === "function") {
     stops.push(workerManager.onConfigApplied(() => {
-      wakeForPlanRefresh();
+      wakeForConfigRefresh();
     }));
   }
   return {

@@ -594,11 +594,12 @@ export function createWebhookBrokerConnectorFromPlugin(
         cachedIdentity = probed.identity;
         return { identity: cachedIdentity, transientFailure: false };
       }
-      const effective = cachedIdentity ?? readFallbackIdentity(env);
-      if (effective) {
-        return { identity: effective, transientFailure: false };
+      if (!probed.transientFailure) {
+        cachedIdentity = readFallbackIdentity(env);
+        return { identity: cachedIdentity, transientFailure: false };
       }
-      return probed;
+      const effective = cachedIdentity ?? readFallbackIdentity(env);
+      return effective ? { identity: effective, transientFailure: false } : probed;
     },
     async ensureIdentity(): Promise<WebhookBrokerIdentity | null> {
       const resolution = await this.ensureIdentityStatus!();

@@ -873,6 +873,19 @@ describe("webhook broker multi-company leasing, Slack work reconciliation, and s
               }),
             };
           }
+          if (table === chatActions) {
+            const retainedRow = { id: "act_slow_a", companyId: COMPANY_A, kind: "slack_form_owner", payload: { binding: { instanceId: "inst_slow_a" } }, result: {} };
+            return {
+              where: (cond: unknown) => {
+                const vals = extractStrings(cond);
+                const rows = vals.includes(COMPANY_A) ? [retainedRow] : [];
+                return Object.assign(Promise.resolve(rows), {
+                  limit: async () => rows,
+                  orderBy: () => Object.assign(Promise.resolve(rows), { limit: async () => rows }),
+                });
+              },
+            };
+          }
           return { where: () => Object.assign(Promise.resolve([]), { limit: async () => [], orderBy: () => Object.assign(Promise.resolve([]), { limit: async () => [] }) }) };
         },
       }),

@@ -51,6 +51,34 @@ function isPermanentIdentityUnsupportedError(error: unknown): boolean {
 const identityCache = new WeakMap<PluginWorkerManager, Map<string, CachedIdentityEntry>>();
 const inFlightIdentityProbes = new WeakMap<PluginWorkerManager, Map<string, InFlightIdentityProbe>>();
 
+/**
+ * Invalidate cached and in-flight plugin broker identity entries so that
+ * subsequent probes fetch fresh identity after plugin config is applied.
+ */
+export function invalidatePluginBrokerIdentityCache(
+  workerManager: PluginWorkerManager,
+  pluginId?: string,
+): void {
+  if (!pluginId) {
+    identityCache.delete(workerManager);
+    inFlightIdentityProbes.delete(workerManager);
+    return;
+  }
+  const prefix = `${pluginId}:`;
+  const cached = identityCache.get(workerManager);
+  if (cached) {
+    for (const key of cached.keys()) {
+      if (key.startsWith(prefix)) cached.delete(key);
+    }
+  }
+  const inFlight = inFlightIdentityProbes.get(workerManager);
+  if (inFlight) {
+    for (const key of inFlight.keys()) {
+      if (key.startsWith(prefix)) inFlight.delete(key);
+    }
+  }
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
@@ -212,8 +240,9 @@ export async function resolvePluginBrokerIdentityDetailed(
   })().then(({ parsed, transientFailure, error }): WebhookBrokerIdentityResolution => {
     const finishedMs = Math.max(nowMs, now().getTime());
     const expiresAt = finishedMs + (parsed ? IDENTITY_CACHE_TTL_MS : IDENTITY_FAILURE_TTL_MS);
+    const stillCurrentInFlight = inFlightIdentityProbes.get(plugin.workerManager)?.get(cacheKey)?.promise === probePromise;
     const currentToken = plugin.workerManager.getWorker?.(plugin.pluginId)?.processToken ?? null;
-    if (currentToken === plugin.processToken) {
+    if (stillCurrentInFlight && currentToken === plugin.processToken) {
       getCacheMap(identityCache, plugin.workerManager).set(cacheKey, {
         processToken: plugin.processToken,
         identity: parsed,
@@ -228,8 +257,9 @@ export async function resolvePluginBrokerIdentityDetailed(
       ...(transientFailure ? { retryAtMs: expiresAt, error } : {}),
     };
   }).finally(() => {
-    if (inFlightMap.get(cacheKey)?.promise === probePromise) {
-      inFlightMap.delete(cacheKey);
+    const currentInFlight = inFlightIdentityProbes.get(plugin.workerManager);
+    if (currentInFlight?.get(cacheKey)?.promise === probePromise) {
+      currentInFlight.delete(cacheKey);
     }
   });
 

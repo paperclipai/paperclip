@@ -42,11 +42,13 @@ import {
   listManagedWebhookBrokerPlugins,
   type WebhookBrokerConnector,
 } from "./webhook-broker-plugin.js";
+import { invalidatePluginBrokerIdentityCache } from "./webhook-broker-identity.js";
 import {
   companyAllowedInScope,
   connectionEventLeaseBackoffMs,
   createDrainRetryState,
   createEventWakeNegotiator,
+  effectiveDrainDeadline,
   extractScopedEventCompanyId,
   githubConnectionEventBindings,
   githubSnapshotUpdate,
@@ -55,8 +57,8 @@ import {
   recordDrainLeaseSuccess,
   resolveDrainConsumerIdentity,
   resolveManagedPluginsScopes,
-  scopeFilterKey,
   singleScopedCompanyId,
+  syncDrainRetryState,
   type DrainConsumerSnapshot,
   type DrainRetryState,
   type DrainTarget,
@@ -208,7 +210,7 @@ export function githubConnectionEventService(
   async function resolveDrainPlan(): Promise<{ primary: DrainTarget | null; secondary: DrainTarget[] }> {
     if (options.connector) {
       return {
-        primary: { key: "global", connector: options.connector, scope: { mode: "all" }, isPrimary: true },
+        primary: { key: "explicit", connector: options.connector, scope: { mode: "all" }, isPrimary: true },
         secondary: [],
       };
     }
@@ -249,7 +251,7 @@ export function githubConnectionEventService(
       }
       if (legacy && legacyFallbackScope) {
         secondary.unshift({
-          key: "legacy-fallback",
+          key: "legacy",
           connector: legacy,
           scope: legacyFallbackScope,
           isPrimary: false,
@@ -257,7 +259,7 @@ export function githubConnectionEventService(
       }
       return {
         primary: {
-          key: "global",
+          key: `managed:${primaryManaged!.pluginId}`,
           connector: primaryManaged!.connector,
           scope: scopeByPluginId.get(primaryManaged!.pluginId) ?? { mode: "all" },
           isPrimary: true,
@@ -269,7 +271,7 @@ export function githubConnectionEventService(
     if (legacy) {
       return {
         primary: {
-          key: "global",
+          key: "legacy",
           connector: legacy,
           scope: thirdPartyCompanyIds.size > 0
             ? { mode: "exclude", companyIds: thirdPartyCompanyIds }
@@ -283,24 +285,23 @@ export function githubConnectionEventService(
   }
 
   const forcePolling = (options.env ?? process.env).PAPERCLIP_GITHUB_EVENT_POLLING === "1";
-  const primaryRetryState = createDrainRetryState();
-  const secondaryRetryStates = new Map<string, DrainRetryState>();
+  const drainRetryStates = new Map<string, DrainRetryState>();
+  let planRetryAt = 0;
   let nextSetupPollAt = 0;
   let inFlight: Promise<GitHubConnectionEventPollResult> | null = null;
 
   function retryStateFor(drain: DrainTarget): DrainRetryState {
-    if (drain.isPrimary) return primaryRetryState;
-    let state = secondaryRetryStates.get(drain.key);
+    let state = drainRetryStates.get(drain.key);
     if (!state) {
       state = createDrainRetryState();
-      secondaryRetryStates.set(drain.key, state);
+      drainRetryStates.set(drain.key, state);
     }
     return state;
   }
   function earliestDrainPollAt(): number {
-    let earliest = primaryRetryState.nextPollAt;
-    for (const state of secondaryRetryStates.values()) {
-      earliest = Math.min(earliest, state.nextPollAt);
+    let earliest = planRetryAt;
+    for (const state of drainRetryStates.values()) {
+      earliest = Math.min(earliest, effectiveDrainDeadline(state));
     }
     return earliest;
   }
@@ -591,51 +592,41 @@ export function githubConnectionEventService(
     total.ignored += part.ignored; total.failed += part.failed;
   };
 
-  function syncDrainRetryState(drain: DrainTarget, state: DrainRetryState): void {
-    const nextScopeKey = scopeFilterKey(drain.scope);
-    if (state.connector !== drain.connector) {
-      state.connector = drain.connector;
-      state.scopeKey = nextScopeKey;
-      state.nextPollAt = 0;
-      state.backoffUntil = 0;
-      state.failures = 0;
-      state.emptyPolls = 0;
-      return;
-    }
-    if (state.scopeKey !== nextScopeKey) {
-      state.scopeKey = nextScopeKey;
-      state.nextPollAt = 0;
-    }
-  }
-
-  async function runPoll(pollInput: { forSetup?: boolean; forDelivery?: boolean; forPlanRefresh?: boolean }): Promise<GitHubConnectionEventPollResult> {
+  async function runPoll(pollInput: {
+    forSetup?: boolean;
+    forDelivery?: boolean;
+    forPlanRefresh?: boolean;
+    forConfigRefresh?: boolean;
+  }): Promise<GitHubConnectionEventPollResult> {
     const pass = negotiator.beginPass();
+    if (pollInput.forConfigRefresh) {
+      const workerManager = options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
+      if (workerManager) invalidatePluginBrokerIdentityCache(workerManager);
+    }
     let plan: { primary: DrainTarget | null; secondary: DrainTarget[] };
     try {
       plan = await resolveDrainPlan();
     } catch (error) {
-      primaryRetryState.nextPollAt = Math.max(primaryRetryState.nextPollAt, now().getTime() + 5_000);
+      const prev = Number.isFinite(planRetryAt) ? planRetryAt : 0;
+      planRetryAt = Math.max(prev, now().getTime() + 5_000);
       negotiator.settlePass(pass.id, error);
       negotiator.endPass(pass);
       throw error;
     }
-    const activeSecondaryKeys = new Set(plan.secondary.map((drain) => drain.key));
-    for (const key of secondaryRetryStates.keys()) {
-      if (!activeSecondaryKeys.has(key)) secondaryRetryStates.delete(key);
+    planRetryAt = Number.POSITIVE_INFINITY;
+    const allDrains = [...(plan.primary ? [plan.primary] : []), ...plan.secondary];
+    const activeDrainKeys = new Set(allDrains.map((drain) => drain.key));
+    for (const key of drainRetryStates.keys()) {
+      if (!activeDrainKeys.has(key)) drainRetryStates.delete(key);
     }
-    if (!plan.primary) {
-      primaryRetryState.connector = undefined;
-      primaryRetryState.scopeKey = undefined;
-      primaryRetryState.nextPollAt = Number.POSITIVE_INFINITY;
-      primaryRetryState.backoffUntil = 0;
-      primaryRetryState.failures = 0;
-    } else {
-      syncDrainRetryState(plan.primary, primaryRetryState);
+    for (const drain of allDrains) {
+      const state = retryStateFor(drain);
+      syncDrainRetryState(drain, state);
+      if (pollInput.forConfigRefresh && drain.pluginId && state.nextPollAt === Number.POSITIVE_INFINITY) {
+        state.nextPollAt = Math.max(0, state.backoffUntil);
+      }
     }
-    for (const drain of plan.secondary) {
-      syncDrainRetryState(drain, retryStateFor(drain));
-    }
-    if (!plan.primary && plan.secondary.length === 0) {
+    if (allDrains.length === 0) {
       // No broker connector is currently running (e.g. unconfigured or restarting).
       // Keeping `nextPollAt = Infinity` avoids idle SQL polling while down;
       // `registerGitHubConnectionEventWork` wakes this owner via
@@ -682,23 +673,26 @@ export function githubConnectionEventService(
       let hasGlobalError = false;
 
       const drainTasks: Promise<void>[] = [];
-      if (plan.primary && shouldRunDrain(plan.primary, primaryRetryState)) {
+      if (plan.primary) {
         const primaryDrain = plan.primary;
-        drainTasks.push((async () => {
-          try {
-            mergePollResult(total, await drainConnectorEvents(primaryDrain, pass, primaryRetryState, loadSnapshot));
-          } catch (error) {
-            hasGlobalError = true;
-            globalError = error;
-            negotiator.settleForDrain(pass, primaryDrain, error);
-            if (plan.secondary.length > 0) {
-              logger.warn(
-                { drainKey: primaryDrain.key, pluginId: primaryDrain.pluginId, err: error },
-                "Global webhook broker drain failed; continuing company-scoped drains",
-              );
+        const primaryState = retryStateFor(primaryDrain);
+        if (shouldRunDrain(primaryDrain, primaryState)) {
+          drainTasks.push((async () => {
+            try {
+              mergePollResult(total, await drainConnectorEvents(primaryDrain, pass, primaryState, loadSnapshot));
+            } catch (error) {
+              hasGlobalError = true;
+              globalError = error;
+              negotiator.settleForDrain(pass, primaryDrain, error);
+              if (plan.secondary.length > 0) {
+                logger.warn(
+                  { drainKey: primaryDrain.key, pluginId: primaryDrain.pluginId, err: error },
+                  "Global webhook broker drain failed; continuing company-scoped drains",
+                );
+              }
             }
-          }
-        })());
+          })());
+        }
       }
 
       for (const drain of plan.secondary) {
@@ -969,7 +963,12 @@ export function githubConnectionEventService(
       );
       return Number.isFinite(next) ? next : null;
     },
-    pollOnce(input: { forSetup?: boolean; forDelivery?: boolean; forPlanRefresh?: boolean } = {}): Promise<GitHubConnectionEventPollResult> {
+    pollOnce(input: {
+      forSetup?: boolean;
+      forDelivery?: boolean;
+      forPlanRefresh?: boolean;
+      forConfigRefresh?: boolean;
+    } = {}): Promise<GitHubConnectionEventPollResult> {
       // A manager actively awaiting a dedicated App's signed ping must not
       // inherit a personal connection's old empty-queue backoff. This is a
       // bounded readiness probe, not an additional background polling loop.
@@ -982,7 +981,7 @@ export function githubConnectionEventService(
             earliestDrainPollAt(),
             nextEnrollmentAt ?? Number.POSITIVE_INFINITY,
           );
-      if (!input.forDelivery && !input.forPlanRefresh && time < dueAt) {
+      if (!input.forDelivery && !input.forPlanRefresh && !input.forConfigRefresh && time < dueAt) {
         return Promise.resolve({ leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 });
       }
       nextSetupPollAt = time + 5_000;
