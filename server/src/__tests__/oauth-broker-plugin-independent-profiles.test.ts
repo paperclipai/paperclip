@@ -10,12 +10,20 @@ vi.mock("../services/connection-credentials.js", () => ({
   connectionSecretsUsedByOtherConsumers: async () => new Set<string>(),
 }));
 
+import { APP_DEFINITIONS } from "@paperclipai/shared";
 import {
   LEGACY_OAUTH_BROKER_ID,
   pluginOAuthBrokerId,
+  resolveOAuthBrokerAvailability,
   resolveOAuthBrokerConnector,
 } from "../services/oauth-broker-plugin.js";
+import { credentialDestinations } from "../services/connection-credential-destination.js";
+import { isCloudManagedInstance } from "../services/cloud-instance.js";
+import { getCloudRuntimeIdentity } from "../services/cloud-runtime-identity.js";
+import { paperclipGoogleSignInAvailable } from "../services/google-sign-in-availability.js";
+import { appWithPaperclipCloudConnectorAvailability } from "../services/paperclip-cloud-connector.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
+import { createOAuthAuthorizationStart } from "../services/tool-access/oauth/authorization-start.js";
 import { createOAuthGrantRefresh } from "../services/tool-access/oauth/grant-refresh.js";
 import { createManagedGoogleAccessRemoval } from "../services/tool-access/connections/google-access-removal.js";
 
@@ -259,9 +267,14 @@ describe("independent OAuth broker Google profiles and legacy grant pinning", ()
       insert: vi.fn(() => ({ values: vi.fn(async () => undefined) })),
       update: vi.fn(() => ({ set: () => ({ where: async () => undefined }) })),
       execute: vi.fn(async () => []),
-      select: vi.fn(() => ({
+      select: vi.fn((columns?: Record<string, unknown>) => ({
         from: () => ({
-          where: () => Object.assign(Promise.resolve([]), { for: () => Promise.resolve([]) }),
+          where: () => {
+            const rows = columns && "providerTenant" in columns
+              ? [{ providerTenant: legacyGrant.providerTenant, credentialSecretRefs: legacyGrant.credentialSecretRefs }]
+              : [];
+            return Object.assign(Promise.resolve(rows), { for: () => Promise.resolve(rows) });
+          },
         }),
       })),
     };
@@ -288,5 +301,223 @@ describe("independent OAuth broker Google profiles and legacy grant pinning", ()
         (entry) => entry.method === "refreshBrokerCredentials" || entry.method === "revokeBrokerToken",
       ),
     ).toEqual([]);
+  });
+
+  it("allows self-hosted companies with an authorized oauth.broker.provide plugin to expose and start Google OAuth while keeping self-hosted companies without a plugin Cloud-only", async () => {
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "");
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_STACK_TOKEN", "");
+    vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", undefined);
+    try {
+      expect(isCloudManagedInstance()).toBe(false);
+      expect(getCloudRuntimeIdentity()).toBeNull();
+      expect(paperclipGoogleSignInAvailable()).toBe(false);
+
+      const pluginDb = readyPluginDb();
+      const { manager, calls } = createWorkerManager(async (method, params) => {
+        if (method === "getOAuthBrokerStatus") {
+          return {
+            configured: true,
+            status: "active",
+            confirmed: true,
+            brokerBaseUrl: BROKER_BASE_URL,
+            capabilities: ["workspace.all", "gmail.draft", "people.read"],
+          };
+        }
+        if (method === "startBrokerAuthorization") {
+          const record = params as { profile: string; returnState: string };
+          return {
+            authorizationUrl: `https://accounts.google.com/o/oauth2/v2/auth?client_id=self-hosted-plugin&profile=${encodeURIComponent(record.profile)}&state=${encodeURIComponent(record.returnState)}`,
+            expiresAt: "2099-01-01T00:10:00.000Z",
+          };
+        }
+        throw new Error(`Unexpected RPC ${method}`);
+      });
+
+      // 1. Authorized plugin broker availability on self-hosted exposes advertised Google methods.
+      const availability = await resolveOAuthBrokerAvailability(pluginDb, {
+        companyId: COMPANY_A,
+        pluginWorkerManager: manager,
+        env: {},
+      });
+      expect(availability).toEqual({
+        source: "plugin",
+        profiles: ["workspace.all", "gmail.draft", "people.read"],
+      });
+
+      const googleWorkspaceApp = APP_DEFINITIONS.find((app) => app.slug === "google-workspace")!;
+      const gmailApp = APP_DEFINITIONS.find((app) => app.slug === "gmail")!;
+      const contactsApp = APP_DEFINITIONS.find((app) => app.slug === "google-people")!;
+      const chatApp = APP_DEFINITIONS.find((app) => app.slug === "google-chat")!;
+      const isPluginBroker = availability.source === "plugin";
+
+      const workspaceForPlugin = appWithPaperclipCloudConnectorAvailability(
+        googleWorkspaceApp,
+        availability.profiles,
+        isPluginBroker || paperclipGoogleSignInAvailable(),
+        { brokerManagedProfiles: isPluginBroker },
+      );
+      expect(workspaceForPlugin.methods.map((method) => method.key)).toContain("paperclip-workspace");
+      expect(workspaceForPlugin.ownershipAvailability?.platform_shared).toBe(true);
+
+      const gmailForPlugin = appWithPaperclipCloudConnectorAvailability(
+        gmailApp,
+        availability.profiles,
+        isPluginBroker || paperclipGoogleSignInAvailable(),
+        { brokerManagedProfiles: isPluginBroker },
+      );
+      expect(gmailForPlugin.methods.map((method) => method.key)).toContain("paperclip-draft");
+      expect(gmailForPlugin.ownershipAvailability?.platform_shared).toBe(true);
+
+      const contactsForPlugin = appWithPaperclipCloudConnectorAvailability(
+        contactsApp,
+        availability.profiles,
+        isPluginBroker || paperclipGoogleSignInAvailable(),
+        { brokerManagedProfiles: isPluginBroker },
+      );
+      expect(contactsForPlugin.methods.some((method) => method.connectorProfile === "people.read")).toBe(true);
+      expect(contactsForPlugin.ownershipAvailability?.platform_shared).toBe(true);
+
+      // Unadvertised Google profiles stay hidden even with a plugin broker.
+      const chatForPlugin = appWithPaperclipCloudConnectorAvailability(
+        chatApp,
+        availability.profiles,
+        isPluginBroker || paperclipGoogleSignInAvailable(),
+        { brokerManagedProfiles: isPluginBroker },
+      );
+      expect(chatForPlugin.ownershipAvailability?.platform_shared).toBe(false);
+
+      // 2. Starting Google authorization on self-hosted with the authorized plugin succeeds without hitting google_sign_in_cloud_only.
+      const oauthStateInsertValues = vi.fn(async () => undefined);
+      const startDb = {
+        delete: vi.fn(() => ({ where: vi.fn(async () => undefined) })),
+        insert: vi.fn(() => ({ values: oauthStateInsertValues })),
+        select: vi.fn(() => ({
+          from: () => ({
+            where: () => ({
+              limit: async () => [],
+            }),
+          }),
+        })),
+      } as unknown as Db;
+      const gmailConfig = {
+        sourceTemplateKey: "gmail",
+        connectionMethodKey: "paperclip-draft",
+        url: "https://gmailmcp.googleapis.com/mcp/v1",
+        oauth: {
+          strategy: "paperclip_cloud_connector",
+          provider: "google",
+          connectorProfile: "gmail.draft",
+        },
+      };
+      const gmailConnection = {
+        id: "conn-self-hosted-gmail",
+        companyId: COMPANY_A,
+        name: "Self-Hosted Gmail",
+        status: "active",
+        authKind: "oauth",
+        credentialSource: "paperclip_vault",
+        credentialPolicy: "per_user",
+        transport: "mcp_remote",
+        config: gmailConfig,
+        transportConfig: {
+          sourceTemplateKey: "gmail",
+          connectionMethodKey: "paperclip-draft",
+        },
+        credentialDestinations: credentialDestinations(gmailConfig),
+      } as unknown as typeof toolConnections.$inferSelect;
+
+      const startWithPlugin = createOAuthAuthorizationStart(startDb, {
+        now: () => new Date("2026-12-04T12:00:00.000Z"),
+        getConnectionRow: vi.fn(async () => gmailConnection),
+        setupPolicy: {
+          assertConnectorConnectionSetupEnabled: vi.fn(async () => undefined),
+          assertExperimentalConnectorSetupEnabled: vi.fn(async () => undefined),
+        } as never,
+        fixedPersonalIdentityForReconnect: vi.fn(async () => null) as never,
+        currentCloudConnector: (companyId?: string, pinnedBrokerId?: string) =>
+          resolveOAuthBrokerConnector(pluginDb, {
+            companyId,
+            pinnedBrokerId,
+            pluginWorkerManager: manager,
+            skipEnvLegacyFallback: true,
+            env: {},
+          }),
+        vercelConnect: null,
+        ensureOAuthClient: vi.fn() as never,
+        oauthEndpointsForConnection: vi.fn() as never,
+        assertOAuthEndpointUrl: vi.fn((_kind, url) => url),
+      });
+
+      const started = await startWithPlugin(COMPANY_A, gmailConnection.id, {
+        redirectUri: "https://selfhosted.example/api/tools/oauth/callback",
+        actor: { actorType: "user", actorId: "user-1" },
+      });
+      expect(started.provider).toBe("google");
+      expect(started.authorizationUrl).toContain("client_id=self-hosted-plugin");
+      expect(started.authorizationUrl).toContain("profile=gmail.draft");
+      expect(calls.some((entry) => entry.method === "startBrokerAuthorization")).toBe(true);
+      expect(oauthStateInsertValues).toHaveBeenCalledTimes(1);
+
+      // 3. A self-hosted company WITHOUT an authorized plugin keeps Google Cloud-only.
+      const noPluginDb = {
+        select: vi.fn(() => ({
+          from: () => ({
+            where: () => ({
+              orderBy: async () => [],
+              limit: async () => [],
+            }),
+          }),
+        })),
+      } as unknown as Db;
+      const noPluginAvailability = await resolveOAuthBrokerAvailability(noPluginDb, {
+        companyId: "99999999-9999-4999-8999-999999999999",
+        pluginWorkerManager: manager,
+        env: {},
+      });
+      expect(noPluginAvailability).toEqual({ source: "none", profiles: [] });
+
+      const workspaceWithoutPlugin = appWithPaperclipCloudConnectorAvailability(
+        googleWorkspaceApp,
+        ["workspace.all", "gmail.draft"],
+        paperclipGoogleSignInAvailable(),
+        { brokerManagedProfiles: false },
+      );
+      expect(workspaceWithoutPlugin.methods.map((method) => method.key)).toEqual(["customer-workspace-oauth"]);
+      expect(workspaceWithoutPlugin.ownershipAvailability?.platform_shared).toBe(false);
+
+      const startWithoutPlugin = createOAuthAuthorizationStart(startDb, {
+        now: () => new Date("2026-12-04T12:00:00.000Z"),
+        getConnectionRow: vi.fn(async () => gmailConnection),
+        setupPolicy: {
+          assertConnectorConnectionSetupEnabled: vi.fn(async () => undefined),
+          assertExperimentalConnectorSetupEnabled: vi.fn(async () => undefined),
+        } as never,
+        fixedPersonalIdentityForReconnect: vi.fn(async () => null) as never,
+        currentCloudConnector: (companyId?: string, pinnedBrokerId?: string) =>
+          resolveOAuthBrokerConnector(noPluginDb, {
+            companyId,
+            pinnedBrokerId,
+            pluginWorkerManager: manager,
+            skipEnvLegacyFallback: true,
+            env: {},
+          }),
+        vercelConnect: null,
+        ensureOAuthClient: vi.fn() as never,
+        oauthEndpointsForConnection: vi.fn() as never,
+        assertOAuthEndpointUrl: vi.fn((_kind, url) => url),
+      });
+
+      await expect(
+        startWithoutPlugin("99999999-9999-4999-8999-999999999999", gmailConnection.id, {
+          redirectUri: "https://selfhosted.example/api/tools/oauth/callback",
+          actor: { actorType: "user", actorId: "user-1" },
+        }),
+      ).rejects.toMatchObject({
+        status: 422,
+        details: { code: "google_sign_in_cloud_only" },
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

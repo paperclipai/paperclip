@@ -51,6 +51,10 @@ export function pluginOAuthBrokerId(pluginKey: string): string {
   return `${PLUGIN_OAUTH_BROKER_ID_PREFIX}${pluginKey}`;
 }
 
+export function isPluginOAuthBrokerId(brokerId: string | null | undefined): boolean {
+  return typeof brokerId === "string" && brokerId.startsWith(PLUGIN_OAUTH_BROKER_ID_PREFIX);
+}
+
 export function parsePinnedOAuthBrokerId(
   brokerId: string,
 ): { kind: "legacy" } | { kind: "plugin"; pluginKey: string } | null {
@@ -651,6 +655,50 @@ export async function resolveOAuthBrokerConnector(
   return getLegacyConnector();
 }
 
+export interface ResolvedOAuthBrokerAvailability {
+  profiles: PaperclipCloudConnectorProfileId[];
+  source: "plugin" | "legacy" | "none";
+}
+
+/**
+ * Resolves advertised OAuth broker profiles and their broker source for a
+ * company: uses an authorized `oauth.broker.provide` plugin when active,
+ * falling back to the legacy env capability reader otherwise.
+ */
+export async function resolveOAuthBrokerAvailability(
+  db: Db,
+  options: Omit<ResolveOAuthBrokerOptions, "legacyConnector" | "getLegacyConnector"> & {
+    explicitConnector?: PaperclipCloudConnector | null;
+  } = {},
+): Promise<ResolvedOAuthBrokerAvailability> {
+  if (options.explicitConnector !== undefined) {
+    if (!options.explicitConnector) {
+      return { profiles: [], source: "none" };
+    }
+    const profiles = await options.explicitConnector.getCapabilities();
+    return {
+      profiles,
+      source: isPluginOAuthBrokerId(options.explicitConnector.brokerId) ? "plugin" : "legacy",
+    };
+  }
+  const env = options.env ?? process.env;
+  const workerManager = options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
+  if (workerManager) {
+    const authorized = await findAuthorizedOAuthBrokerPlugin(db, workerManager, options.companyId, env);
+    if (authorized) {
+      return {
+        profiles: authorized.initialStatus?.capabilities ?? [],
+        source: "plugin",
+      };
+    }
+  }
+  const profiles = await paperclipCloudConnectorCapabilitiesFromEnv(env as NodeJS.ProcessEnv);
+  return {
+    profiles,
+    source: profiles.length > 0 ? "legacy" : "none",
+  };
+}
+
 /**
  * Resolves advertised OAuth broker profiles for a company: uses an authorized
  * `oauth.broker.provide` plugin when active, falling back to the legacy env
@@ -662,18 +710,7 @@ export async function resolveOAuthBrokerCapabilities(
     explicitConnector?: PaperclipCloudConnector | null;
   } = {},
 ): Promise<PaperclipCloudConnectorProfileId[]> {
-  if (options.explicitConnector !== undefined) {
-    return (await options.explicitConnector?.getCapabilities()) ?? [];
-  }
-  const env = options.env ?? process.env;
-  const workerManager = options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
-  if (workerManager) {
-    const authorized = await findAuthorizedOAuthBrokerPlugin(db, workerManager, options.companyId, env);
-    if (authorized) {
-      return authorized.initialStatus?.capabilities ?? [];
-    }
-  }
-  return paperclipCloudConnectorCapabilitiesFromEnv(env as NodeJS.ProcessEnv);
+  return (await resolveOAuthBrokerAvailability(db, options)).profiles;
 }
 
 /**

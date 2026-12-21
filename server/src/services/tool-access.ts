@@ -173,7 +173,7 @@ import { createToolRuntimeSupervisor } from "./tool-runtime-supervisor.js";
 
 import { paperclipGoogleSignInAvailable } from "./google-sign-in-availability.js";
 import { appWithPaperclipCloudConnectorAvailability, createPaperclipCloudConnector, isPaperclipCloudConnectorStrategy, paperclipCloudConnectorConfigFromEnv, PaperclipCloudConnectorError, type PaperclipCloudConnector, type PaperclipCloudMcpOAuthRelayConfig } from "./paperclip-cloud-connector.js";
-import { resolveOAuthBrokerCapabilities, resolveOAuthBrokerConnector, resolveOAuthBrokerMcpRelayConfig } from "./oauth-broker-plugin.js";
+import { resolveOAuthBrokerAvailability, resolveOAuthBrokerConnector, resolveOAuthBrokerMcpRelayConfig } from "./oauth-broker-plugin.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { createVercelConnectClient, deriveVercelConnectSubject, vercelConnectIntegrationStatus, type VercelConnectClient } from "./vercel-connect.js";
 
@@ -1009,12 +1009,18 @@ export function toolAccessService(
     if (!app.methods.some((method) => isPaperclipCloudConnectorStrategy(method.oauthStrategy))) {
       return app;
     }
-    const profiles = await resolveOAuthBrokerCapabilities(db, {
+    const availability = await resolveOAuthBrokerAvailability(db, {
       companyId,
       pluginWorkerManager: options.pluginWorkerManager,
       ...(connectorWasProvided ? { explicitConnector: cachedCloudConnector } : {}),
     });
-    return appWithPaperclipCloudConnectorAvailability(app, profiles, paperclipGoogleSignInAvailable());
+    const isPluginBroker = availability.source === "plugin";
+    return appWithPaperclipCloudConnectorAvailability(
+      app,
+      availability.profiles,
+      isPluginBroker || paperclipGoogleSignInAvailable(),
+      { brokerManagedProfiles: isPluginBroker },
+    );
   }
   async function currentMcpOAuthRelay(companyId: string): Promise<PaperclipCloudMcpOAuthRelayConfig | null> {
     return await resolveOAuthBrokerMcpRelayConfig(db, {

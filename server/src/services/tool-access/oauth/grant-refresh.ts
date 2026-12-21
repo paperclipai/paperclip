@@ -31,6 +31,15 @@ function asRecord(value: unknown): Record<string, unknown> {
   return {};
 }
 
+function grantPinnedBrokerId(
+  grant: Pick<typeof connectionGrants.$inferSelect, "providerTenant">,
+): string {
+  const rawBrokerId = asRecord(asRecord(grant.providerTenant).oauth).brokerId;
+  return typeof rawBrokerId === "string" && rawBrokerId.length > 0
+    ? rawBrokerId
+    : LEGACY_OAUTH_BROKER_ID;
+}
+
 type GrantRefreshDependencies = {
   now: () => Date;
   store: Pick<OAuthCredentialStore, "getOAuthGrantRow" | "resolveOAuthGrantSecret" | "createOrRotateOAuthSecret" | "oauthClientForConnection" | "syncCredentialBindings">;
@@ -141,10 +150,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
                 ? oauth.connectorProfile
                 : undefined,
             );
-            const rawBrokerId = oauthGrantConfig(grant).brokerId;
-            const pinnedBrokerId = typeof rawBrokerId === "string" && rawBrokerId.length > 0
-              ? rawBrokerId
-              : LEGACY_OAUTH_BROKER_ID;
+            const pinnedBrokerId = grantPinnedBrokerId(grant);
             const cloudConnector = await currentCloudConnector(connection.companyId, pinnedBrokerId);
             const connectorSubject = managedConnectorSubject(grant, oauth);
             const accessRef = grant.credentialSecretRefs.find(
@@ -166,13 +172,60 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
                 reconnectUrl: connectionReconnectUrl(connection),
               });
             }
-            const refreshSecret = await resolveOAuthGrantSecret(
-              connection,
-              grant,
-              refreshRef,
-              input.actor,
-              input,
-            );
+            if (cloudConnector.brokerId && cloudConnector.brokerId !== pinnedBrokerId) {
+              throw conflict("OAuth credentials changed while refresh was in progress", {
+                code: "oauth_refresh_superseded",
+                retryable: true,
+              });
+            }
+            // Hold a FOR SHARE lock on the grant row while resolving its
+            // "latest" refresh secret so a concurrent reauthorization (which
+            // takes FOR UPDATE before rotating the secret and replacing
+            // providerTenant.oauth.brokerId) can never swap a new broker's
+            // refresh token into this refresh call for the old broker.
+            const refreshSecret = await db.transaction(async (tx) => {
+              const [currentGrant] = await tx
+                .select()
+                .from(connectionGrants)
+                .where(
+                  and(
+                    eq(connectionGrants.id, grant.id),
+                    eq(connectionGrants.companyId, grant.companyId),
+                    eq(connectionGrants.connectionId, grant.connectionId),
+                  ),
+                )
+                .limit(1)
+                .for("share");
+              const currentAccessRef = currentGrant?.credentialSecretRefs.find(
+                (ref) => ref.configPath === "oauth.access_token",
+              );
+              const currentRefreshRef = currentGrant?.credentialSecretRefs.find(
+                (ref) => ref.configPath === "oauth.refresh_token",
+              );
+              if (
+                !currentGrant ||
+                currentGrant.status !== "active" ||
+                asRecord(oauthGrantConfig(currentGrant).refreshLease).id !== lease.leaseId ||
+                grantPinnedBrokerId(currentGrant) !== pinnedBrokerId ||
+                !currentAccessRef ||
+                currentAccessRef.secretId !== accessRef.secretId ||
+                !currentRefreshRef ||
+                currentRefreshRef.secretId !== refreshRef.secretId
+              ) {
+                throw conflict("OAuth credentials changed while refresh was in progress", {
+                  code: "oauth_refresh_superseded",
+                  retryable: true,
+                });
+              }
+              return resolveOAuthGrantSecret(
+                connection,
+                currentGrant,
+                currentRefreshRef,
+                input.actor,
+                input,
+                tx as unknown as DbTransaction,
+              );
+            });
             let credentials;
             try {
               credentials = await cloudConnector.refresh({
@@ -244,12 +297,17 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
             };
             const updated = await db.transaction(async (tx) => {
               await notifyGitHubCredentialChange(tx, connection);
-              const [current] = await tx.select({ id: connectionGrants.id }).from(connectionGrants)
+              const [current] = await tx
+                .select({
+                  id: connectionGrants.id,
+                  providerTenant: connectionGrants.providerTenant,
+                })
+                .from(connectionGrants)
                 .where(and(eq(connectionGrants.id, grant.id), eq(connectionGrants.companyId, grant.companyId),
                   eq(connectionGrants.status, "active"),
                   sql`${connectionGrants.providerTenant} -> 'oauth' -> 'refreshLease' ->> 'id' = ${lease.leaseId}`))
                 .for("update");
-              if (!current) throw conflict("OAuth credentials changed while refresh was in progress", {
+              if (!current || grantPinnedBrokerId(current) !== pinnedBrokerId) throw conflict("OAuth credentials changed while refresh was in progress", {
                 code: "oauth_refresh_superseded", retryable: true,
               });
               const txSecrets = secretService(tx);

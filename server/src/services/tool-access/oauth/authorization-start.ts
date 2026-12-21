@@ -18,7 +18,7 @@ import type { ConnectionGrantKind, ToolOAuthStartResult } from "@paperclipai/sha
 import { getConnectableAppDefinition } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound, tooManyRequests, unprocessable } from "../../../errors.js";
 import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, paperclipCloudConnectorConsentAllowed, type PaperclipCloudConnector, type PaperclipCloudMcpOAuthRelayConfig } from "../../paperclip-cloud-connector.js";
-import { PLUGIN_OAUTH_BROKER_ID_PREFIX } from "../../oauth-broker-plugin.js";
+import { isPluginOAuthBrokerId } from "../../oauth-broker-plugin.js";
 import { deriveVercelConnectSubject, vercelConnectCallbackUrl, VercelConnectClientError, type VercelConnectClient } from "../../vercel-connect.js";
 
 import type { ConnectionSetupPolicy } from "../connections/setup-policy.js";
@@ -407,10 +407,26 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
       if (!managedProfile)
         throw badRequest("This app has an invalid managed connector profile");
       const providerName = galleryEntry?.name ?? "Google Workspace";
-      if (managedProfile.provider === "google" && !paperclipGoogleSignInAvailable()) throw googleSignInCloudOnlyError();
-      const cloudConnector = await currentCloudConnector(companyId);
-      const isPluginBroker = typeof cloudConnector?.brokerId === "string"
-        && cloudConnector.brokerId.startsWith(PLUGIN_OAUTH_BROKER_ID_PREFIX);
+      let cloudConnector: PaperclipCloudConnector | null;
+      try {
+        cloudConnector = await currentCloudConnector(companyId);
+      } catch (error) {
+        if (
+          managedProfile.provider === "google"
+          && !paperclipGoogleSignInAvailable()
+          && error instanceof PaperclipCloudConnectorError
+          && (error.code === "CONNECTOR_MIGRATION_REQUIRED"
+            || error.code === "CONNECTOR_CONFIG_INCOMPLETE"
+            || error.code === "CONNECTOR_CONFIG_INVALID")
+        ) {
+          throw googleSignInCloudOnlyError();
+        }
+        throw error;
+      }
+      const isPluginBroker = isPluginOAuthBrokerId(cloudConnector?.brokerId);
+      if (!isPluginBroker && managedProfile.provider === "google" && !paperclipGoogleSignInAvailable()) {
+        throw googleSignInCloudOnlyError();
+      }
       if (!isPluginBroker && !paperclipCloudConnectorConsentAllowed(managedProfile.id)) {
         throw unprocessable(
           `${providerName} can no longer be connected through Paperclip with these permissions. Connect Google Workspace, or set up ${providerName} with your own Google OAuth app.`,

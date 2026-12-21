@@ -312,27 +312,70 @@ export function createManagedGoogleAccessRemoval(db: Db, deps: {
           continue;
         }
         try {
-          const { value, latestVersion } = await resolveConnectionGrantSecret(db, connection, grant, tokenRef, {
-            consumerType: "tool_connection",
-            consumerId: connection.id,
-            actorType: actor?.actorType ?? "system",
-            actorId: actor?.actorId ?? null,
-          }, "provider");
-          const sentVersion = typeof tokenRef.versionSelector === "number" ? tokenRef.versionSelector : latestVersion;
-          const rawBrokerId = grant.providerTenant?.oauth?.brokerId;
+          const resolved = await db.transaction(async (tx) => {
+            const [currentGrant] = await tx
+              .select({
+                providerTenant: connectionGrants.providerTenant,
+                credentialSecretRefs: connectionGrants.credentialSecretRefs,
+              })
+              .from(connectionGrants)
+              .where(
+                and(
+                  eq(connectionGrants.id, grant.id),
+                  eq(connectionGrants.companyId, connection.companyId),
+                  eq(connectionGrants.connectionId, connection.id),
+                ),
+              )
+              .for("share");
+            if (!currentGrant) return null;
+            const effectiveGrant: RemovedGrant = {
+              ...grant,
+              providerTenant: currentGrant.providerTenant,
+              credentialSecretRefs: currentGrant.credentialSecretRefs,
+            };
+            const effectiveTokenRef = selectGoogleGrantRevocationSecretRef(effectiveGrant, target.mode);
+            if (!effectiveTokenRef || effectiveTokenRef.secretId !== secretId) return null;
+            const effectiveSubject = resolveGoogleGrantRevocationSubject(
+              effectiveGrant,
+              oauth,
+              connection.companyId,
+              target.mode,
+            );
+            if (!effectiveSubject) return null;
+            const secret = await resolveConnectionGrantSecret(tx, connection, effectiveGrant, effectiveTokenRef, {
+              consumerType: "tool_connection",
+              consumerId: connection.id,
+              actorType: actor?.actorType ?? "system",
+              actorId: actor?.actorId ?? null,
+            }, "provider");
+            return {
+              ...secret,
+              subject: effectiveSubject,
+              tokenRef: effectiveTokenRef,
+              providerTenant: effectiveGrant.providerTenant,
+            };
+          });
+          if (!resolved) {
+            revocations.push({ kind: "skip", outcome: "credential_unavailable" });
+            continue;
+          }
+          const sentVersion = typeof resolved.tokenRef.versionSelector === "number"
+            ? resolved.tokenRef.versionSelector
+            : resolved.latestVersion;
+          const rawBrokerId = resolved.providerTenant?.oauth?.brokerId;
           const brokerId = target.mode === "managed"
             ? (typeof rawBrokerId === "string" && rawBrokerId.length > 0 ? rawBrokerId : LEGACY_OAUTH_BROKER_ID)
             : undefined;
           revocations.push({
             kind: "call",
-            subject,
-            token: value,
+            subject: resolved.subject,
+            token: resolved.value,
             grantId: grant.id,
             secretId,
             version: sentVersion,
             ...(brokerId ? { brokerId } : {}),
           });
-          sentSecrets.push({ secretId, version: latestVersion });
+          sentSecrets.push({ secretId, version: resolved.latestVersion });
         } catch {
           revocations.push({ kind: "skip", outcome: "credential_unavailable" });
         }

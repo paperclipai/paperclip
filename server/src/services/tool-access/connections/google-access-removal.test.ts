@@ -14,11 +14,24 @@ import { logger } from "../../../middleware/logger.js";
 
 const companyId = "company-1";
 
-function fakeDb(rows: { grants?: unknown[]; connections?: unknown[] } = {}) {
-  const answer = (columns: Record<string, unknown>) => ("secretRefs" in columns ? rows.connections ?? []
-    : "refs" in columns ? rows.grants ?? []
-      : "latestVersion" in columns ? [{ latestVersion: 1 }]
-        : "status" in columns ? [{ status: "revoked" }] : []);
+let createdGrants: Array<{ providerTenant: unknown; credentialSecretRefs: unknown }> = [];
+
+function fakeDb(rows: {
+  grants?: unknown[];
+  connections?: unknown[];
+  lockedGrants?: Array<{ providerTenant: unknown; credentialSecretRefs: unknown }>;
+} = {}) {
+  const lockedQueue = rows.lockedGrants ? [...rows.lockedGrants] : null;
+  let createdCursor = 0;
+  const answer = (columns: Record<string, unknown>) => ("providerTenant" in columns
+    ? (() => {
+        const next = lockedQueue ? lockedQueue.shift() : createdGrants[createdCursor++];
+        return next ? [next] : [];
+      })()
+    : "secretRefs" in columns ? rows.connections ?? []
+      : "refs" in columns ? rows.grants ?? []
+        : "latestVersion" in columns ? [{ latestVersion: 1 }]
+          : "status" in columns ? [{ status: "revoked" }] : []);
   const db: Record<string, unknown> = {
     insert: vi.fn(() => ({ values: vi.fn(async () => undefined) })),
     update: vi.fn(() => ({ set: () => ({ where: async () => undefined }) })),
@@ -49,7 +62,7 @@ function grant(
   subject: { subjectUserId?: string; subjectAgentId?: string; consentSubject?: string },
   refreshSecretId = `${id}-refresh`,
 ) {
-  return {
+  const row = {
     id, companyId, connectionId: "connection-1", kind,
     subjectUserId: subject.subjectUserId ?? null,
     subjectAgentId: subject.subjectAgentId ?? null,
@@ -58,7 +71,12 @@ function grant(
       { configPath: "oauth.access_token", secretId: `${id}-access` },
       { configPath: "oauth.refresh_token", secretId: refreshSecretId },
     ],
-  } as never;
+  };
+  createdGrants.push({
+    providerTenant: row.providerTenant,
+    credentialSecretRefs: row.credentialSecretRefs,
+  });
+  return row as never;
 }
 
 type RevokeValues = Parameters<PaperclipCloudConnector["revoke"]>[0];
@@ -80,6 +98,7 @@ async function run(
 describe("managed Google access removal", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    createdGrants = [];
     resolveConnectionGrantSecret.mockReset();
     resolveConnectionGrantSecret.mockImplementation(async (_db, _connection, _grant, ref: { secretId: string }) => ({ value: `token-for-${ref.secretId}`, latestVersion: 1 }));
     guardedRemoteHttpFetch.mockReset();
@@ -196,7 +215,6 @@ describe("managed Google access removal", () => {
 
   it("falls back to revoking the access token when a customer-owned Google OAuth grant has no refresh token", async () => {
     const directOauth = { strategy: "direct_oauth", tokenUrl: "https://oauth2.googleapis.com/token" };
-    const removal = createManagedGoogleAccessRemoval(fakeDb(), { currentCloudConnector: () => null });
     const accessOnlyGrant = {
       id: "access-only",
       companyId,
@@ -206,8 +224,17 @@ describe("managed Google access removal", () => {
       subjectAgentId: null,
       providerTenant: null,
       credentialSecretRefs: [{ configPath: "oauth.access_token", secretId: "access-only-secret" }],
-    } as never;
-    await expect(run(removal, directOauth, [accessOnlyGrant]))
+    };
+    const removal = createManagedGoogleAccessRemoval(
+      fakeDb({
+        lockedGrants: [{
+          providerTenant: accessOnlyGrant.providerTenant,
+          credentialSecretRefs: accessOnlyGrant.credentialSecretRefs,
+        }],
+      }),
+      { currentCloudConnector: () => null },
+    );
+    await expect(run(removal, directOauth, [accessOnlyGrant as never]))
       .resolves.toEqual({ provider: "google", result: "ended", outcomes: ["revoked"] });
     expect(guardedRemoteHttpFetch).toHaveBeenCalledWith(
       "https://oauth2.googleapis.com/revoke",
@@ -409,5 +436,39 @@ describe("managed Google access removal", () => {
 
     expect(currentCloudConnector).toHaveBeenCalledWith(companyId, LEGACY_OAUTH_BROKER_ID);
     expect(pluginConnector.revoke).not.toHaveBeenCalled();
+  });
+
+  it("pairs the resolved refresh token with the locked grant row's brokerId when concurrent reauthorization switches brokers", async () => {
+    const pluginBrokerId = pluginOAuthBrokerId("acme.oauth-broker");
+    const legacyConnector = connectorWith(async () => ({ outcome: "revoked" }));
+    const pluginConnector = connectorWith(async () => ({ outcome: "revoked" }));
+    const currentCloudConnector = vi.fn(async (_companyId?: string, pinnedBrokerId?: string) => {
+      if (pinnedBrokerId === pluginBrokerId) return Object.assign(pluginConnector, { brokerId: pluginBrokerId });
+      return Object.assign(legacyConnector, { brokerId: LEGACY_OAUTH_BROKER_ID });
+    });
+    const staleGrant = grant("reauth-grant", "user", { subjectUserId: "user-1", consentSubject: "user-1" });
+    resolveConnectionGrantSecret.mockResolvedValueOnce({ value: "new-plugin-refresh-token", latestVersion: 2 });
+    const db = fakeDb({
+      lockedGrants: [{
+        providerTenant: { externalId: "user-1", oauth: { brokerId: pluginBrokerId } },
+        credentialSecretRefs: [
+          { configPath: "oauth.access_token", secretId: "reauth-grant-access" },
+          { configPath: "oauth.refresh_token", secretId: "reauth-grant-refresh" },
+        ],
+      }],
+    });
+    const removal = createManagedGoogleAccessRemoval(db, { currentCloudConnector });
+
+    await expect(run(removal, managedGoogle, [staleGrant])).resolves.toEqual({
+      provider: "google",
+      result: "ended",
+      outcomes: ["revoked"],
+    });
+
+    expect(currentCloudConnector).toHaveBeenCalledWith(companyId, pluginBrokerId);
+    expect(legacyConnector.revoke).not.toHaveBeenCalled();
+    expect(pluginConnector.revoke).toHaveBeenCalledWith(
+      expect.objectContaining({ token: "new-plugin-refresh-token", subject: "user-1" }),
+    );
   });
 });

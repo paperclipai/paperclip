@@ -1106,12 +1106,14 @@ export function appWithPaperclipCloudConnectorAvailability(
   app: AppDefinition,
   profiles: readonly string[],
   cloudHosted: boolean,
+  options?: { brokerManagedProfiles?: boolean },
 ): AppDefinition {
   const enabledProfiles = new Set(profiles);
-  const methods = appDefinitionForDeployment(app, { cloudHosted }).methods.filter((method) =>
+  const allowBrokerProfiles = options?.brokerManagedProfiles === true;
+  const methods = appDefinitionForDeployment(app, { cloudHosted: cloudHosted || allowBrokerProfiles }).methods.filter((method) =>
     !isPaperclipCloudConnectorStrategy(method.oauthStrategy)
     || Boolean(method.connectorProfile && enabledProfiles.has(method.connectorProfile)
-      && paperclipCloudConnectorConsentAllowed(method.connectorProfile))
+      && (allowBrokerProfiles || paperclipCloudConnectorConsentAllowed(method.connectorProfile)))
   );
   return {
     ...app,

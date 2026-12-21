@@ -113,7 +113,7 @@ import {
   type PaperclipCloudConnector,
 } from "../services/paperclip-cloud-connector.js";
 import {
-  resolveOAuthBrokerCapabilities,
+  resolveOAuthBrokerAvailability,
   resolveOAuthBrokerMcpRelayConfig,
 } from "../services/oauth-broker-plugin.js";
 import { paperclipGoogleSignInAvailable } from "../services/google-sign-in-availability.js";
@@ -1105,7 +1105,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       if (details?.code !== "oauth_redirect_origin_unsupported") throw error;
     }
     const [
-      advertisedProfiles,
+      brokerAvailability,
       mcpOAuthRelay,
       settings,
       pluginCatalog,
@@ -1113,7 +1113,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       aiRouterCatalog,
       aiProviderCatalog,
     ] = await Promise.all([
-      resolveOAuthBrokerCapabilities(db, {
+      resolveOAuthBrokerAvailability(db, {
         companyId,
         pluginWorkerManager: options.pluginWorkerManager,
         ...(options.paperclipCloudConnector !== undefined ? { explicitConnector: options.paperclipCloudConnector } : {}),
@@ -1127,7 +1127,8 @@ function connectorEnrollmentPrincipal(req: Request): string {
     ]);
     const vercelConnect = vercelConnectIntegrationStatus();
     const pluginApps = pluginCatalog.definitions.map(omitGalleryServerOnlyFields);
-    const cloudHosted = paperclipGoogleSignInAvailable();
+    const isPluginBroker = brokerAvailability.source === "plugin";
+    const googleSignInAvailable = isPluginBroker || paperclipGoogleSignInAvailable();
     res.json({
       ...(oauthCallbackUrl ? { oauthCallbackUrl } : {}),
       ...(mcpOAuthRelay ? { mcpOAuthCallbackUrl: mcpOAuthRelay.callbackUrl } : {}),
@@ -1151,9 +1152,19 @@ function connectorEnrollmentPrincipal(req: Request): string {
       },
       apps: [...APP_STORE_DEFINITIONS.filter((app) => (settings.enableMemoryConnectors || !isMemoryConnectorId(app.slug))
         && isConnectorFeatureEnabled(app, settings)).map((app) =>
-        omitGalleryServerOnlyFields(appWithPaperclipCloudConnectorAvailability(app, advertisedProfiles, cloudHosted))
+        omitGalleryServerOnlyFields(appWithPaperclipCloudConnectorAvailability(
+          app,
+          brokerAvailability.profiles,
+          googleSignInAvailable,
+          { brokerManagedProfiles: isPluginBroker },
+        ))
       ), ...pluginCatalog.definitions.map((app) =>
-        omitGalleryServerOnlyFields(appWithPaperclipCloudConnectorAvailability(app, advertisedProfiles, cloudHosted))
+        omitGalleryServerOnlyFields(appWithPaperclipCloudConnectorAvailability(
+          app,
+          brokerAvailability.profiles,
+          googleSignInAvailable,
+          { brokerManagedProfiles: isPluginBroker },
+        ))
       ), ...aiRouterCatalog.map(omitGalleryServerOnlyFields), ...aiProviderCatalog.map(omitGalleryServerOnlyFields)],
     });
   });

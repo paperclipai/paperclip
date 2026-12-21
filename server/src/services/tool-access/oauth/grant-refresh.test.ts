@@ -252,4 +252,172 @@ describe("createOAuthGrantRefresh managed grant rotation", () => {
 
     expect(currentCloudConnector).toHaveBeenCalledWith("company-1", explicitBrokerId);
   });
+
+  it("aborts before resolving the secret or calling refresh when the grant's brokerId changes during broker lookup", async () => {
+    const fixedNow = new Date("2026-12-04T12:00:00.000Z");
+    const leasedGrant = {
+      ...makeGrant({
+        refreshedAt: new Date(fixedNow.getTime() - 40 * 24 * 60 * 60_000).toISOString(),
+        accessTokenExpiresAt: new Date(fixedNow.getTime() + 10 * 60_000).toISOString(),
+        includeRefreshToken: true,
+      }),
+      kind: "user",
+      subjectUserId: "user-1",
+      subjectAgentId: null,
+    } as unknown as GrantRow;
+    (leasedGrant.providerTenant as { oauth: Record<string, unknown> }).oauth.refreshLease = {
+      id: "lease-race-1",
+      expiresAt: new Date(fixedNow.getTime() + 120_000).toISOString(),
+    };
+
+    let lockedGrantRow: GrantRow = leasedGrant;
+    let latestRefreshTokenValue = "legacy-refresh-token";
+    const forSpy = vi.fn(async () => [lockedGrantRow]);
+    const tx = {
+      select: vi.fn(() => ({
+        from: () => ({
+          where: () => ({
+            limit: () => ({
+              for: forSpy,
+            }),
+          }),
+        }),
+      })),
+    };
+    const db = {
+      transaction: vi.fn(async (run: (innerTx: unknown) => Promise<unknown>) => run(tx)),
+    } as unknown as Db;
+
+    const oldBrokerRefresh = vi.fn();
+    const resolveOAuthGrantSecret = vi.fn(async () => ({ value: latestRefreshTokenValue, latestVersion: 2 }));
+    const clearOAuthGrantRefreshLease = vi.fn(async () => leasedGrant);
+    const currentCloudConnector = vi.fn(async (_companyId?: string, pinnedBrokerId?: string) => {
+      expect(pinnedBrokerId).toBe(LEGACY_OAUTH_BROKER_ID);
+      // Simulate concurrent reauthorization rotating the same refresh secret and
+      // replacing providerTenant.oauth.brokerId while broker lookup was in flight.
+      latestRefreshTokenValue = "new-plugin-broker-refresh-token";
+      lockedGrantRow = {
+        ...leasedGrant,
+        providerTenant: {
+          ...leasedGrant.providerTenant,
+          oauth: {
+            ...(leasedGrant.providerTenant as { oauth: Record<string, unknown> }).oauth,
+            brokerId: pluginOAuthBrokerId("acme.oauth-broker"),
+          },
+        },
+      } as unknown as GrantRow;
+      return { brokerId: LEGACY_OAUTH_BROKER_ID, refresh: oldBrokerRefresh } as never;
+    });
+
+    const refresh = createOAuthGrantRefresh(db, {
+      now: () => fixedNow,
+      getConnectionRow: vi.fn(async () => makeManagedLinkedInConnection()),
+      currentCloudConnector,
+      exchangeOAuthToken: vi.fn(),
+      store: {
+        getOAuthGrantRow: vi.fn(async () => leasedGrant),
+        resolveOAuthGrantSecret,
+        createOrRotateOAuthSecret: vi.fn(),
+        oauthClientForConnection: vi.fn(),
+        syncCredentialBindings: vi.fn(),
+      },
+      leases: {
+        acquireOAuthGrantRefreshLease: vi.fn(async () => ({ leaseId: "lease-race-1", grant: leasedGrant })),
+        clearOAuthGrantRefreshLease,
+      },
+    });
+
+    await expect(
+      refresh({
+        companyId: "company-1",
+        connectionId: "conn-linkedin-1",
+        grantId: "grant-linkedin-1",
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      details: { code: "oauth_refresh_superseded", retryable: true },
+    });
+
+    expect(forSpy).toHaveBeenCalledWith("share");
+    expect(resolveOAuthGrantSecret).not.toHaveBeenCalled();
+    expect(oldBrokerRefresh).not.toHaveBeenCalled();
+    expect(clearOAuthGrantRefreshLease).toHaveBeenCalledTimes(1);
+  });
+
+  it("locks the grant row FOR SHARE and passes that transaction when resolving the refresh secret", async () => {
+    const fixedNow = new Date("2026-12-04T12:00:00.000Z");
+    const leasedGrant = {
+      ...makeGrant({
+        refreshedAt: new Date(fixedNow.getTime() - 40 * 24 * 60 * 60_000).toISOString(),
+        accessTokenExpiresAt: new Date(fixedNow.getTime() + 10 * 60_000).toISOString(),
+        includeRefreshToken: true,
+      }),
+      kind: "user",
+      subjectUserId: "user-1",
+      subjectAgentId: null,
+    } as unknown as GrantRow;
+    (leasedGrant.providerTenant as { oauth: Record<string, unknown> }).oauth.refreshLease = {
+      id: "lease-atomic-1",
+      expiresAt: new Date(fixedNow.getTime() + 120_000).toISOString(),
+    };
+
+    const forSpy = vi.fn(async () => [leasedGrant]);
+    const tx = {
+      select: vi.fn(() => ({
+        from: () => ({
+          where: () => ({
+            limit: () => ({
+              for: forSpy,
+            }),
+          }),
+        }),
+      })),
+    };
+    const db = {
+      transaction: vi.fn(async (run: (innerTx: unknown) => Promise<unknown>) => run(tx)),
+    } as unknown as Db;
+
+    const brokerRefresh = vi.fn(async () => {
+      throw new Error("stop after verifying atomic read");
+    });
+    const resolveOAuthGrantSecret = vi.fn(async () => ({ value: "legacy-refresh-token", latestVersion: 1 }));
+    const refresh = createOAuthGrantRefresh(db, {
+      now: () => fixedNow,
+      getConnectionRow: vi.fn(async () => makeManagedLinkedInConnection()),
+      currentCloudConnector: vi.fn(async () => ({ brokerId: LEGACY_OAUTH_BROKER_ID, refresh: brokerRefresh }) as never),
+      exchangeOAuthToken: vi.fn(),
+      store: {
+        getOAuthGrantRow: vi.fn(async () => leasedGrant),
+        resolveOAuthGrantSecret,
+        createOrRotateOAuthSecret: vi.fn(),
+        oauthClientForConnection: vi.fn(),
+        syncCredentialBindings: vi.fn(),
+      },
+      leases: {
+        acquireOAuthGrantRefreshLease: vi.fn(async () => ({ leaseId: "lease-atomic-1", grant: leasedGrant })),
+        clearOAuthGrantRefreshLease: vi.fn(async () => leasedGrant),
+      },
+    });
+
+    await expect(
+      refresh({
+        companyId: "company-1",
+        connectionId: "conn-linkedin-1",
+        grantId: "grant-linkedin-1",
+      }),
+    ).rejects.toThrow("stop after verifying atomic read");
+
+    expect(forSpy).toHaveBeenCalledWith("share");
+    expect(resolveOAuthGrantSecret).toHaveBeenCalledWith(
+      expect.anything(),
+      leasedGrant,
+      expect.objectContaining({ configPath: "oauth.refresh_token", secretId: "sec-refresh-1" }),
+      undefined,
+      expect.anything(),
+      tx,
+    );
+    expect(brokerRefresh).toHaveBeenCalledWith(
+      expect.objectContaining({ refreshToken: "legacy-refresh-token" }),
+    );
+  });
 });
