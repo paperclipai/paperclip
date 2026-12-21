@@ -46,6 +46,7 @@ export interface WarmTurnIssueSnapshotOverrides {
   hasIssueProfileBindings: boolean;
   hasIssueMcpGateways: boolean;
   hasIssueChatConversation: boolean;
+  hasIssueScopedToolPolicies: boolean;
   hasAny: boolean;
 }
 
@@ -261,7 +262,17 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
             project_id,
             coalesce(project_id::text, '') || ':' || coalesce(work_mode, '') || ':' || coalesce(assignee_agent_id::text, '') || ':' || coalesce(md5(coalesce(description, '')), '') || ':' || coalesce(md5(coalesce(assignee_adapter_overrides::text, '')), '') AS issue_config_rev,
             coalesce(project_id::text, '') || ':' || coalesce(work_mode, '') || ':' || coalesce(assignee_agent_id::text, '') || ':' || coalesce(origin_kind, '') || ':' || coalesce(md5(coalesce(assignee_adapter_overrides::text, '')), '') AS agent_scoped_issue_config_rev,
-            (coalesce(description, '') LIKE '%skill://%') AS issue_has_skill_mentions
+            (
+              coalesce(title, '') LIKE '%skill://%'
+              OR coalesce(description, '') LIKE '%skill://%'
+              OR EXISTS (
+                SELECT 1 FROM issue_comments
+                WHERE company_id = ${params.companyId}::uuid
+                  AND issue_id = ${params.issueId}::uuid
+                  AND deleted_at IS NULL
+                  AND body LIKE '%skill://%'
+              )
+            ) AS issue_has_skill_mentions
           FROM issues
           WHERE id = ${params.issueId}::uuid AND company_id = ${params.companyId}::uuid
         ),
@@ -373,7 +384,9 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
           WHERE ${heavy.connectionGrantsWhere}
         ),
         tool_policies_wm AS MATERIALIZED (
-          SELECT ${buildRowWatermarkExpr()} AS wm
+          SELECT
+            ${buildRowWatermarkExpr()} AS wm,
+            coalesce(bool_or(enabled = true AND jsonb_typeof(selectors) = 'object' AND (selectors ? 'issueId' OR selectors ? 'issueIds')), false) AS has_issue_scoped
           FROM tool_policies
           WHERE company_id = ${params.companyId}::uuid
         ),
@@ -433,6 +446,7 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
         EXISTS (SELECT 1 FROM all_profile_bindings WHERE target_type = 'issue' AND target_id = ${params.issueId}::text) AS has_issue_profile_bindings,
         EXISTS (SELECT 1 FROM relevant_mcp_gateways WHERE issue_id = ${params.issueId}::uuid) AS has_issue_mcp_gateways,
         EXISTS (SELECT 1 FROM chat_conversations WHERE company_id = ${params.companyId}::uuid AND issue_id = ${params.issueId}::uuid) AS has_issue_chat_conversation,
+        (SELECT has_issue_scoped FROM tool_policies_wm) AS has_issue_scoped_tool_policies,
         (SELECT coalesce(revision::text, '') || ':' || coalesce(enabled::text, '') || ':' || coalesce(updated_at::text, '') FROM company_observability WHERE company_id = ${params.companyId}::uuid) AS observability_rev,
         (SELECT count(*)::text || ':' || coalesce(max(model_context_updated_at)::text, '') FROM tool_mcp_app_views WHERE company_id = ${params.companyId}::uuid AND issue_id = ${params.issueId}::uuid) AS mcp_app_views_rev,
         ${environmentExpr} AS environment_rev,
@@ -486,17 +500,20 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
     const hasIssueProfileBindings = asBooleanFailClosed(row.has_issue_profile_bindings);
     const hasIssueMcpGateways = asBooleanFailClosed(row.has_issue_mcp_gateways);
     const hasIssueChatConversation = asBooleanFailClosed(row.has_issue_chat_conversation);
+    const hasIssueScopedToolPolicies = asBooleanFailClosed(row.has_issue_scoped_tool_policies);
     const issueSnapshotOverrides: WarmTurnIssueSnapshotOverrides = {
       agentScopedIssueConfigRev: asString(row.agent_scoped_issue_config_rev),
       issueHasSkillMentions,
       hasIssueProfileBindings,
       hasIssueMcpGateways,
       hasIssueChatConversation,
+      hasIssueScopedToolPolicies,
       hasAny:
         issueHasSkillMentions ||
         hasIssueProfileBindings ||
         hasIssueMcpGateways ||
-        hasIssueChatConversation,
+        hasIssueChatConversation ||
+        hasIssueScopedToolPolicies,
     };
     return {
       ok: true,

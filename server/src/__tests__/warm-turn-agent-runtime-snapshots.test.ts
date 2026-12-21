@@ -8,10 +8,12 @@ import {
   chatEndpoints,
   companyMemberships,
   heartbeatRuns,
+  issueComments,
   issues,
   projects,
   toolApplications,
   toolConnections,
+  toolPolicies,
   toolProfileBindings,
   toolProfiles,
 } from "@paperclipai/db";
@@ -44,6 +46,7 @@ describeEmbedded("Agent-scoped pre-compiled runtime snapshots on brand-new tasks
     f: WarmTurnPrepareFixture,
     issueNumber: number,
     overrides?: {
+      title?: string;
       description?: string;
       projectId?: string;
       assigneeAgentId?: string;
@@ -58,7 +61,7 @@ describeEmbedded("Agent-scoped pre-compiled runtime snapshots on brand-new tasks
       id: issueId,
       companyId: f.companyId,
       projectId,
-      title: `Brand-new task #${issueNumber}`,
+      title: overrides?.title ?? `Brand-new task #${issueNumber}`,
       description: overrides?.description ?? `Independent task body #${issueNumber}`,
       status: "todo",
       assigneeAgentId: agentId,
@@ -361,6 +364,80 @@ describeEmbedded("Agent-scoped pre-compiled runtime snapshots on brand-new tasks
     if (r3.prepared.prepared) {
       const span = r3.prepared.nativeRunnerPreparationSpans.find((s) => s.name === "warm_prepare_cache");
       expect(span?.attributes).toMatchObject({ outcome: "miss", reason: "fingerprint_changed" });
+    }
+  });
+
+  it("fails closed when a skill mention appears only in issue title or a non-wake comment, or when an enabled issue-scoped tool policy exists", async () => {
+    const task1 = await harness.seedFixture();
+    const titleSkillTask = await insertNewIssue(task1, 2, {
+      title: "Use [skill](skill://00000000-0000-0000-0000-000000000002) for this",
+      description: "Plain description",
+    });
+    const commentSkillTask = await insertNewIssue(task1, 3, {
+      title: "Plain title",
+      description: "Plain description",
+    });
+    await harness.db.insert(issueComments).values({
+      companyId: task1.companyId,
+      issueId: commentSkillTask.issueId,
+      authorUserId: task1.userId,
+      body: "Earlier comment mentioning [skill](skill://00000000-0000-0000-0000-000000000003)",
+    });
+    const policyTask = await insertNewIssue(task1, 4);
+
+    const cache = new WarmTurnPrepareCache();
+    const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
+
+    await harness.runPrepare(task1, cache);
+    expect(cache.agentSnapshotSize).toBe(1);
+    connectorSpy.mockClear();
+
+    const rTitle = await harness.runPrepare(titleSkillTask, cache);
+    expect(rTitle.prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    if (rTitle.prepared.prepared) {
+      const span = rTitle.prepared.nativeRunnerPreparationSpans.find((s) => s.name === "warm_prepare_cache");
+      expect(span?.attributes).toMatchObject({
+        outcome: "miss",
+        reason: "agent_snapshot_issue_override",
+        detail: "issue_skill_mentions",
+      });
+    }
+    connectorSpy.mockClear();
+
+    const rComment = await harness.runPrepare(commentSkillTask, cache);
+    expect(rComment.prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    if (rComment.prepared.prepared) {
+      const span = rComment.prepared.nativeRunnerPreparationSpans.find((s) => s.name === "warm_prepare_cache");
+      expect(span?.attributes).toMatchObject({
+        outcome: "miss",
+        reason: "agent_snapshot_issue_override",
+        detail: "issue_skill_mentions",
+      });
+    }
+    connectorSpy.mockClear();
+
+    await harness.db.insert(toolPolicies).values({
+      companyId: task1.companyId,
+      policyType: "require_approval",
+      name: "Issue-scoped approval",
+      priority: 100,
+      enabled: true,
+      selectors: { issueId: policyTask.issueId },
+      config: {},
+    });
+
+    const rPolicy = await harness.runPrepare(policyTask, cache);
+    expect(rPolicy.prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    if (rPolicy.prepared.prepared) {
+      const span = rPolicy.prepared.nativeRunnerPreparationSpans.find((s) => s.name === "warm_prepare_cache");
+      expect(span?.attributes).toMatchObject({
+        outcome: "miss",
+        reason: "agent_snapshot_issue_override",
+        detail: "issue_scoped_tool_policies",
+      });
     }
   });
 });

@@ -284,9 +284,39 @@ export class WarmTurnPrepareCache {
     return this.agentEntries.size;
   }
 
+  private isMatchingAgentKey(
+    key: WarmTurnPrepareCacheKey,
+    agentKey?: WarmTurnAgentSnapshotKey,
+  ): agentKey is WarmTurnAgentSnapshotKey {
+    return Boolean(agentKey && agentKey.companyId === key.companyId && agentKey.agentId === key.agentId);
+  }
+
+  private checkEntryPreconditions(
+    entry: CacheEntry,
+    inputDigest: string,
+    options?: {
+      storedSkillVersions?: Record<string, string | null> | null;
+      savedShadowedSkills?: ReadonlyArray<{ key: string; shadowedBy: string }>;
+    },
+  ): "ttl_expired" | "input_digest_changed" | "skill_versions_changed" | null {
+    if (this.now() - entry.cachedAtMs > this.ttlMs) return "ttl_expired";
+    if (entry.inputDigest !== inputDigest) return "input_digest_changed";
+    if (options?.storedSkillVersions) {
+      const cachedVersions = entry.snapshot.resolvedSkillVersions;
+      if (
+        !cachedVersions ||
+        canonicalSkillVersionsKey(options.storedSkillVersions) !== canonicalSkillVersionsKey(cachedVersions) ||
+        canonicalShadowedSkillsKey(options.savedShadowedSkills) !== canonicalShadowedSkillsKey(entry.snapshot.shadowedSkills)
+      ) {
+        return "skill_versions_changed";
+      }
+    }
+    return null;
+  }
+
   has(key: WarmTurnPrepareCacheKey, options?: { agentKey?: WarmTurnAgentSnapshotKey }): boolean {
     if (this.entries.has(formatWarmTurnPrepareCacheKey(key))) return true;
-    return options?.agentKey && options.agentKey.companyId === key.companyId && options.agentKey.agentId === key.agentId
+    return this.isMatchingAgentKey(key, options?.agentKey)
       ? this.agentEntries.has(formatWarmTurnAgentSnapshotKey(options.agentKey))
       : false;
   }
@@ -309,22 +339,11 @@ export class WarmTurnPrepareCache {
   ): { entryVersion: number; resolvedConfig: Record<string, unknown>; observabilityCache: WarmTurnObservabilityCacheState } | null {
     const entry =
       this.entries.get(formatWarmTurnPrepareCacheKey(key)) ??
-      (options?.agentKey && options.agentKey.companyId === key.companyId && options.agentKey.agentId === key.agentId
+      (this.isMatchingAgentKey(key, options?.agentKey)
         ? this.agentEntries.get(formatWarmTurnAgentSnapshotKey(options.agentKey))
         : undefined);
     if (!entry) return null;
-    if (this.now() - entry.cachedAtMs > this.ttlMs) return null;
-    if (entry.inputDigest !== inputDigest) return null;
-    if (options?.storedSkillVersions) {
-      const cachedVersions = entry.snapshot.resolvedSkillVersions;
-      if (
-        !cachedVersions ||
-        canonicalSkillVersionsKey(options.storedSkillVersions) !== canonicalSkillVersionsKey(cachedVersions) ||
-        canonicalShadowedSkillsKey(options.savedShadowedSkills) !== canonicalShadowedSkillsKey(entry.snapshot.shadowedSkills)
-      ) {
-        return null;
-      }
-    }
+    if (this.checkEntryPreconditions(entry, inputDigest, options) !== null) return null;
     return {
       entryVersion: entry.entryVersion,
       resolvedConfig: structuredClone(entry.snapshot.resolvedConfig),
@@ -409,24 +428,10 @@ export class WarmTurnPrepareCache {
       if (!options?.agentKey) return { hit: false, reason: "no_entry" };
       return this.getValidatedAgentSnapshotDetailed(db, key, options.agentKey, inputDigest, options);
     }
-    if (this.now() - entry.cachedAtMs > this.ttlMs) {
+    const preconditionMiss = this.checkEntryPreconditions(entry, inputDigest, options);
+    if (preconditionMiss !== null) {
       this.entries.delete(formatted);
-      return { hit: false, reason: "ttl_expired" };
-    }
-    if (entry.inputDigest !== inputDigest) {
-      this.entries.delete(formatted);
-      return { hit: false, reason: "input_digest_changed" };
-    }
-    if (options?.storedSkillVersions) {
-      const cachedVersions = entry.snapshot.resolvedSkillVersions;
-      if (
-        !cachedVersions ||
-        canonicalSkillVersionsKey(options.storedSkillVersions) !== canonicalSkillVersionsKey(cachedVersions) ||
-        canonicalShadowedSkillsKey(options.savedShadowedSkills) !== canonicalShadowedSkillsKey(entry.snapshot.shadowedSkills)
-      ) {
-        this.entries.delete(formatted);
-        return { hit: false, reason: "skill_versions_changed" };
-      }
+      return { hit: false, reason: preconditionMiss };
     }
     const validation = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
       ...key,
@@ -486,28 +491,18 @@ export class WarmTurnPrepareCache {
       savedShadowedSkills?: ReadonlyArray<{ key: string; shadowedBy: string }>;
     },
   ): Promise<WarmTurnPrepareCacheLookupResult> {
-    if (agentKey.companyId !== key.companyId || agentKey.agentId !== key.agentId) {
+    if (!this.isMatchingAgentKey(key, agentKey)) {
       return { hit: false, reason: "no_entry" };
     }
     const formattedAgentKey = formatWarmTurnAgentSnapshotKey(agentKey);
     const agentEntry = this.agentEntries.get(formattedAgentKey);
     if (!agentEntry) return { hit: false, reason: "no_entry" };
-    if (this.now() - agentEntry.cachedAtMs > this.ttlMs) {
-      this.agentEntries.delete(formattedAgentKey);
-      return { hit: false, reason: "ttl_expired" };
-    }
-    if (agentEntry.inputDigest !== inputDigest) {
-      return { hit: false, reason: "input_digest_changed" };
-    }
-    if (options?.storedSkillVersions) {
-      const cachedVersions = agentEntry.snapshot.resolvedSkillVersions;
-      if (
-        !cachedVersions ||
-        canonicalSkillVersionsKey(options.storedSkillVersions) !== canonicalSkillVersionsKey(cachedVersions) ||
-        canonicalShadowedSkillsKey(options.savedShadowedSkills) !== canonicalShadowedSkillsKey(agentEntry.snapshot.shadowedSkills)
-      ) {
-        return { hit: false, reason: "skill_versions_changed" };
+    const preconditionMiss = this.checkEntryPreconditions(agentEntry, inputDigest, options);
+    if (preconditionMiss !== null) {
+      if (preconditionMiss === "ttl_expired") {
+        this.agentEntries.delete(formattedAgentKey);
       }
+      return { hit: false, reason: preconditionMiss };
     }
     const validation = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
       ...key,
@@ -539,6 +534,9 @@ export class WarmTurnPrepareCache {
     }
     if (overrides.hasIssueChatConversation) {
       return { hit: false, reason: "agent_snapshot_issue_override", detail: "issue_chat_conversation" };
+    }
+    if (overrides.hasIssueScopedToolPolicies) {
+      return { hit: false, reason: "agent_snapshot_issue_override", detail: "issue_scoped_tool_policies" };
     }
     if (validation.fingerprint.mcpAppViewsRev !== "0:") {
       return { hit: false, reason: "agent_snapshot_issue_override", detail: "issue_mcp_app_views" };
