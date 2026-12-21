@@ -192,21 +192,38 @@ describe("durable Grok routine qualification", () => {
     expect(names).toContain("paperclip_grok_ack_wake");
     expect(names).not.toContain("paperclip_dot_confirm_event");
     expect(names).not.toContain("paperclip_call_api");
-    const reply = await invoke("tools/call", { name: "paperclip_grok_ack_wake", arguments: acknowledgement(row) });
+    const reply = await invoke("tools/call", { name: "paperclip_grok_ack_wake", arguments: { ...acknowledgement(row), includeAssignment: true } });
     expect(reply.status).toBe(200);
     expect(reply.body.result.structuredContent).toMatchObject({ outcome: "completed", result: { status: "acknowledged" } });
     expect(reply.body.result.structuredContent.result).not.toHaveProperty("assignmentId");
+    expect(reply.body.result.structuredContent.result).not.toHaveProperty("assignment");
     expect(await f.service.state(f.company.id, f.agent.id, row.bindingId)).toMatchObject({ verified: true });
 
     const { work } = await admittedWork(f, "offered");
     const wake = await f.service.reserve({ companyId: f.company.id, agentId: f.agent.id, bindingId: f.pairing.bindingId,
       assignmentId: work.id, kind: "mailbox_updated", sourceEventId: randomUUID() });
     await f.service.send(f.company.id, f.agent.id, wake.id);
-    const offered = await invoke("tools/call", { name: "paperclip_grok_ack_wake", arguments: {
-      correlationId: wake.id, bindingId: wake.bindingId, bindingGeneration: wake.bindingGeneration,
-    } });
+    const ack = { correlationId: wake.id, bindingId: wake.bindingId, bindingGeneration: wake.bindingGeneration };
+    const offered = await invoke("tools/call", { name: "paperclip_grok_ack_wake", arguments: ack });
     expect(offered.status).toBe(200);
     expect(offered.body.result.structuredContent).toMatchObject({ outcome: "completed", result: { status: "acknowledged", assignmentId: work.id } });
+    expect(offered.body.result.structuredContent.result).not.toHaveProperty("assignment");
+
+    const pickup = async () => (await invoke("tools/call", {
+      name: "paperclip_grok_ack_wake", arguments: { ...ack, includeAssignment: true },
+    })).body.result.structuredContent.result;
+    const read = await invoke("tools/call", { name: "paperclip_grok_read", arguments: { assignmentId: work.id } });
+    const assignment = read.body.result.structuredContent.result;
+    expect(assignment).toMatchObject({ status: "offered", assignmentId: work.id });
+    const firstPickup = await pickup();
+    const repeatedPickup = await pickup();
+    expect(firstPickup.assignment).toEqual(assignment);
+    expect(repeatedPickup).toMatchObject({ status: "acknowledged", assignmentId: work.id });
+    await db.update(dotRunnerAssignments).set({ status: "accepted", acceptedAt: new Date() }).where(eq(dotRunnerAssignments.id, work.id));
+    const late = await pickup();
+    expect(late.offerAvailable).toBe(false);
+    expect(late).not.toHaveProperty("assignment");
+    expect(late).not.toHaveProperty("assignmentId");
   });
 
   it("rejects acknowledgement after the authorizing person loses permission to manage the agent", async () => {
