@@ -20,6 +20,7 @@ import {
   type FileHandle,
 } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { constants as osConstants } from "node:os";
 import { fileURLToPath } from "node:url";
 import {
   basename,
@@ -562,7 +563,8 @@ export interface VerifiedAcpxCommandLease {
 
 export interface VerifiedAcpxSandboxLaunch {
   command: string;
-  runtime(executable: string): string;
+  /** The runtime to start inside the sandbox; sourceFd is set when the verified runtime is a descriptor. */
+  runtime(executable: string, sourceFd: number | null): string;
   args(fdCount: number, readablePaths: readonly string[], runtimeExecutable: string): string[];
 }
 
@@ -1580,11 +1582,6 @@ function commandLease(
   privateSnapshot: AcpxPrivateSnapshot | null,
 ): VerifiedAcpxCommandLease {
   let consumed = false;
-  const verifiedLaunchPaths = (): string[] => [
-    ...(privateSnapshot?.roots ?? []),
-    ...[commandDirectory, ...dependencyAncestors, ...(providerRuntimeExecutable ? [providerRuntimeExecutable] : [])]
-      .map((handle) => readlinkSync(`/proc/self/fd/${handle.fd}`)),
-  ];
   let directoriesRelease: Promise<void> | undefined;
   let spawnedChild: ChildProcess | null = null;
   let childExit: Promise<void> | null = null;
@@ -1774,13 +1771,22 @@ function commandLease(
                     ? []
                     : [runtimeHandoff.sourceFd]),
                 ];
-        const sandboxRuntime = sandbox?.runtime(runtimeHandoff.sourceFd === null
-          ? runtimeHandoff.executable : `/proc/self/fd/${runtimeHandoff.sourceFd}`);
+        let launchCommand = runtimeHandoff.executable;
+        let launchArgv = launchArgs;
+        if (sandbox !== undefined) {
+          const sandboxRuntime = sandbox.runtime(runtimeHandoff.executable, runtimeHandoff.sourceFd);
+          const verifiedLaunchPaths = [
+            ...(privateSnapshot?.roots ?? []),
+            ...[commandDirectory, ...dependencyAncestors, ...(providerRuntimeExecutable ? [providerRuntimeExecutable] : [])]
+              .map((handle) => readlinkSync(`/proc/self/fd/${handle.fd}`)),
+          ];
+          launchCommand = sandbox.command;
+          launchArgv = [...sandbox.args(stdio.length, verifiedLaunchPaths, sandboxRuntime), sandboxRuntime, ...launchArgs];
+          if (environment[VERIFIED_RUNTIME_EXECUTABLE_ENV] !== undefined) environment[VERIFIED_RUNTIME_EXECUTABLE_ENV] = sandboxRuntime;
+        }
         child = spawnedChild = spawnChildProcess(
-          sandbox === undefined ? runtimeHandoff.executable : sandbox.command,
-          sandbox === undefined
-            ? launchArgs
-            : [...sandbox.args(stdio.length, verifiedLaunchPaths(), sandboxRuntime!), sandboxRuntime!, ...launchArgs],
+          launchCommand,
+          launchArgv,
           {
             ...options,
             // In production this process is a persistent sentinel and group
@@ -1788,13 +1794,13 @@ function commandLease(
             // both credential quorum listeners inherited, and pins the PGID
             // until its single whole-group reap.
             detached: process.platform !== "win32",
-            env: sandbox === undefined || environment[VERIFIED_RUNTIME_EXECUTABLE_ENV] === undefined ? environment
-              : { ...environment, [VERIFIED_RUNTIME_EXECUTABLE_ENV]: sandboxRuntime! },
+            env: environment,
             shell: false,
             stdio,
           },
         );
         spawnedChild = child;
+        if (sandbox !== undefined) child.kill = sandboxedKill(child);
         if (privateSnapshot !== null) {
           childExit = new Promise<void>((resolve) => {
             child.once("exit", () => resolve());
@@ -1818,7 +1824,7 @@ function commandLease(
               "ACPX provider lifetime guardian omitted its owner pipe",
             );
           }
-          protectProviderGroupKill(child, guardianOwnerPipe, sandbox !== undefined);
+          protectProviderGroupKill(child, guardianOwnerPipe);
           const exitProof = providerExitHandshake(child, providerExitFd);
           void exitProof.catch(() => undefined);
           providerExitProof.set(child, exitProof);
@@ -1879,22 +1885,52 @@ export function processDescendants(pid: number): number[] {
   return found;
 }
 
-function protectProviderGroupKill(
-  child: ChildProcess,
-  guardianOwnerPipe: Writable,
-  sandboxed: boolean,
-): void {
+/** The sandbox bridge: the first process below bubblewrap that bubblewrap did not start for itself. */
+function sandboxBridgePid(pid: number): number | null {
+  for (const descendant of processDescendants(pid)) {
+    try {
+      if (readFileSync(`/proc/${descendant}/comm`, "utf8").trim() !== "bwrap") return descendant;
+    } catch { /* Already exited. */ }
+  }
+  return null;
+}
+
+const { SIGCONT, SIGHUP, SIGINT, SIGTERM } = osConstants.signals;
+const SANDBOX_FORWARDED_SIGNALS = new Set<number>([SIGTERM, SIGINT, SIGHUP]);
+
+/**
+ * Bubblewrap forwards no signals. Stop signals go to the sandbox bridge, which
+ * passes them to the guardian, and SIGCONT resumes every process inside.
+ */
+function sandboxedKill(child: ChildProcess): ChildProcess["kill"] {
   const kill = child.kill.bind(child);
-  // Bubblewrap forwards no signals, so a sandboxed guardian is resumed directly.
-  const signalGuardian = (signal: NodeJS.Signals | number | undefined): boolean => {
+  return (signal?: NodeJS.Signals | number): boolean => {
+    const pid = child.pid;
+    const requested = typeof signal === "number" ? signal : osConstants.signals[signal ?? "SIGTERM"];
+    if (pid !== undefined && SANDBOX_FORWARDED_SIGNALS.has(requested)) {
+      const bridge = sandboxBridgePid(pid);
+      if (bridge !== null) {
+        try {
+          process.kill(bridge, requested);
+          return true;
+        } catch { /* The bridge exited: signal bubblewrap instead. */ }
+      }
+    }
     const sent = kill(signal);
-    if (sandboxed && signal === "SIGCONT" && child.pid !== undefined) {
-      for (const pid of processDescendants(child.pid)) {
-        try { process.kill(pid, "SIGCONT"); } catch { /* Already exited. */ }
+    if (requested === SIGCONT && pid !== undefined) {
+      for (const descendant of processDescendants(pid)) {
+        try { process.kill(descendant, "SIGCONT"); } catch { /* Already exited. */ }
       }
     }
     return sent;
   };
+}
+
+function protectProviderGroupKill(
+  child: ChildProcess,
+  guardianOwnerPipe: Writable,
+): void {
+  const signalGuardian = child.kill.bind(child);
   let groupReaped = false;
   let revocationStarted = false;
   child.once("exit", () => {

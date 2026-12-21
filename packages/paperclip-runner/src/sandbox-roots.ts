@@ -2,6 +2,12 @@ import { isAbsolute, join, resolve } from "node:path";
 
 /** Host folders that every provider sandbox on the Runner opens, whichever harness runs. */
 
+/** Absolute paths other than the filesystem root, normalized. */
+export function absoluteRoots(paths: readonly unknown[]): string[] {
+  return paths.filter((path): path is string => typeof path === "string" && isAbsolute(path) && resolve(path) !== "/")
+    .map((path) => resolve(path));
+}
+
 export function usesExternalRunnerSandbox(source: NodeJS.ProcessEnv): boolean {
   return source.PAPERCLIP_RUNNER_EXTERNAL_SANDBOX === "1";
 }
@@ -11,17 +17,13 @@ export function gitFilesystemRoots(source: NodeJS.ProcessEnv): { read: string[];
   const write: string[] = [];
   try {
     const roots: unknown = JSON.parse(source.PAPERCLIP_GIT_METADATA_ROOTS ?? "[]");
-    if (Array.isArray(roots)) for (const root of roots) {
-      if (typeof root === "string" && isAbsolute(root) && resolve(root) !== "/") write.push(resolve(root));
-    }
+    if (Array.isArray(roots)) write.push(...absoluteRoots(roots));
   } catch { /* Older controllers do not project Git metadata roots. */ }
   if (source.PAPERCLIP_GITHUB_AUTH_MODE === "host" && source.PAPERCLIP_GITHUB_HOST_HOME) {
     for (const relative of [".gitconfig", ".git-credentials", ".config/git", ".config/gh", ".ssh"]) {
       read.push(join(source.PAPERCLIP_GITHUB_HOST_HOME, relative));
     }
-    for (const root of [source.GH_CONFIG_DIR, source.GIT_CONFIG_GLOBAL, source.GIT_CONFIG_SYSTEM, source.SSH_AUTH_SOCK]) {
-      if (root && isAbsolute(root) && resolve(root) !== "/") read.push(resolve(root));
-    }
+    read.push(...absoluteRoots([source.GH_CONFIG_DIR, source.GIT_CONFIG_GLOBAL, source.GIT_CONFIG_SYSTEM, source.SSH_AUTH_SOCK]));
   }
   return { read: [...new Set(read)], write: [...new Set(write)] };
 }

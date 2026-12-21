@@ -1,9 +1,10 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { spawnSync, type ChildProcess } from "node:child_process";
+import { chmodSync, constants, copyFileSync, existsSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { CERTIFICATE_ENVIRONMENT_KEYS } from "../../configured-environment.js";
-import { gitFilesystemRoots, usesExternalRunnerSandbox } from "../../sandbox-roots.js";
+import { absoluteRoots, gitFilesystemRoots, usesExternalRunnerSandbox } from "../../sandbox-roots.js";
 import { stdioMcpLaunchBindings } from "../stdio-mcp.js";
 import type { VerifiedAcpxCommandLease, VerifiedAcpxSandboxLaunch } from "./installation-integrity.js";
 
@@ -12,6 +13,8 @@ const SYSTEM_READ_PATHS = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/ssl"
   "/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/localtime",
   // Claude shares the host network, so name resolution happens inside the sandbox.
   "/etc/resolv.conf", "/etc/hosts", "/etc/host.conf", "/etc/gai.conf", "/run/systemd/resolve"];
+const SANDBOX_FLAGS = ["--die-with-parent", "--new-session", "--unshare-all", "--share-net",
+  "--unshare-user", "--disable-userns", "--cap-drop", "ALL"];
 
 /**
  * Claude through ACPX runs inside bubblewrap on Linux, as Codex runs its commands
@@ -39,9 +42,18 @@ const reopened = hostDirectories.map((fd) => {
   stdio[fd] = inside;
   return inside;
 });
-const child = spawn(executable, args, { stdio, env: process.env });
+// The guardian leads its own process group, as it does outside the sandbox.
+const child = spawn(executable, args, { stdio, env: process.env, detached: true });
 for (const fd of reopened) fs.closeSync(fd);
+// Keep no copy of the guardian's pipes and fences: their EOF is the guardian's proof.
+for (let fd = 3; fd < stdio.length; fd++) {
+  if (!hostDirectories.includes(fd)) { try { fs.closeSync(fd); } catch {} }
+}
+// Bubblewrap forwards no signals, so the Runner signals this bridge, which passes them on.
+const forwarded = ["SIGTERM", "SIGINT", "SIGHUP"];
+for (const signal of forwarded) process.on(signal, () => { try { child.kill(signal); } catch {} });
 child.on("exit", (code, signal) => {
+  for (const name of forwarded) process.removeAllListeners(name);
   if (signal) process.kill(process.pid, signal); else process.exit(code ?? 1);
 });`;
 
@@ -49,9 +61,17 @@ function bindArgs(flag: "--ro-bind" | "--bind", paths: readonly string[]): strin
   return [...new Set(paths)].filter((path) => existsSync(path)).flatMap((path) => [flag, path, path]);
 }
 
-function absolute(paths: ReadonlyArray<string | undefined>): string[] {
-  return paths.filter((path): path is string => typeof path === "string" && isAbsolute(path) && resolve(path) !== "/")
-    .map((path) => resolve(path));
+/**
+ * Binds parents before children, so each folder keeps its own mode whatever its
+ * parent's is. A folder listed both ways is writable.
+ */
+function nestedBindArgs(read: readonly string[], write: readonly string[]): string[] {
+  const modes = new Map<string, "--ro-bind" | "--bind">();
+  for (const path of read) modes.set(path, "--ro-bind");
+  for (const path of write) modes.set(path, "--bind");
+  return [...modes].filter(([path]) => existsSync(path))
+    .sort(([a], [b]) => a.split("/").length - b.split("/").length)
+    .flatMap(([path, flag]) => [flag, path, path]);
 }
 
 function withTargets(paths: readonly string[]): string[] {
@@ -61,75 +81,127 @@ function withTargets(paths: readonly string[]): string[] {
 }
 
 /** The folders a sandboxed Claude may read and write, beyond the run's own directories. */
-export function claudeSandboxEnvironmentRoots(environment: NodeJS.ProcessEnv): { read: string[]; write: string[] } {
+function claudeSandboxEnvironmentRoots(environment: NodeJS.ProcessEnv, readOnly: boolean): { read: string[]; write: string[] } {
   const git = gitFilesystemRoots(environment);
-  const mcp = stdioMcpLaunchBindings(environment);
+  // A read-only task starts no stdio MCP servers, and reads Git metadata without changing it.
+  const mcp = readOnly ? [] : stdioMcpLaunchBindings(environment);
   return {
-    read: withTargets(absolute([
-      ...git.read, environment.PAPERCLIP_GITHUB_LAUNCHER_DIR,
+    read: withTargets(absoluteRoots([
+      ...git.read, ...(readOnly ? git.write : []), environment.PAPERCLIP_GITHUB_LAUNCHER_DIR,
       ...CERTIFICATE_ENVIRONMENT_KEYS.map((key) => environment[key]),
       environment.PAPERCLIP_NATIVE_MCP_PROXY ? dirname(environment.PAPERCLIP_NATIVE_MCP_PROXY) : undefined,
       // Claude starts the assigned stdio MCP servers through the proxy, inside the sandbox.
       ...mcp.map((binding) => dirname(binding.command)),
     ])),
-    write: absolute([
-      ...git.write,
-      ...(environment.PAPERCLIP_GITHUB_BROKER_TOKEN ? [environment.GH_CONFIG_DIR] : []),
+    write: absoluteRoots([
+      ...(readOnly ? [] : git.write),
+      environment.PAPERCLIP_GITHUB_BROKER_TOKEN ? environment.GH_CONFIG_DIR : undefined,
       // The proxy locks each MCP server's socket with a file beside it.
       ...mcp.map((binding) => dirname(binding.serialResource)),
     ]),
   };
 }
 
+let sandboxProbed = false;
+
+/** Why bubblewrap cannot start this sandbox here, or null once it has. */
+function sandboxUnavailableReason(): string | null {
+  if (sandboxProbed) return null;
+  if (!existsSync(BWRAP_PATH)) return "Claude on the Paperclip Runner requires bubblewrap (/usr/bin/bwrap) on Linux";
+  const probe = spawnSync(BWRAP_PATH, [...SANDBOX_FLAGS, ...bindArgs("--ro-bind", SYSTEM_READ_PATHS), "--", "/usr/bin/true"],
+    { encoding: "utf8", timeout: 10_000 });
+  if (probe.status === 0) {
+    sandboxProbed = true;
+    return null;
+  }
+  return `bubblewrap cannot start the Claude sandbox here: ${(probe.stderr || probe.error?.message || `exit ${probe.status}`).trim()}`;
+}
+
+export function claudeSandboxAvailable(): boolean {
+  return sandboxUnavailableReason() === null;
+}
+
+/** One launch inside the sandbox; `release` removes its runtime copy once its process has exited. */
+type ClaudeSandboxLaunch = VerifiedAcpxSandboxLaunch & { release(child: ChildProcess | null): void };
+
+type ClaudeSandbox = Omit<VerifiedAcpxSandboxLaunch, "runtime"> & {
+  launch(): ClaudeSandboxLaunch;
+  close(): Promise<void>;
+};
+
 export async function openClaudeSandbox(input: {
   environment: NodeJS.ProcessEnv;
+  /** Writable unless the task is read-only. */
+  workspacePath?: string;
   writablePaths: readonly string[];
   readablePaths?: readonly string[];
-}): Promise<VerifiedAcpxSandboxLaunch & { close(): Promise<void> }> {
-  if (!existsSync(BWRAP_PATH)) {
-    throw new Error("claude_sandbox_unavailable: Claude on the Paperclip Runner requires bubblewrap (/usr/bin/bwrap) on Linux");
-  }
-  const roots = claudeSandboxEnvironmentRoots(input.environment);
-  const directory = await mkdtemp(join(os.tmpdir(), "paperclip-claude-sandbox-"));
-  const runtimeDirectory = join(directory, "runtime");
-  const args = [
-    "--die-with-parent", "--new-session", "--unshare-all", "--share-net",
-    "--unshare-user", "--disable-userns", "--cap-drop", "ALL",
+  /** Whether the task may only read its workspace and Git metadata. */
+  readOnly?: boolean;
+}): Promise<ClaudeSandbox> {
+  const unavailable = sandboxUnavailableReason();
+  if (unavailable !== null) throw new Error(`claude_sandbox_unavailable: ${unavailable}`);
+  const readOnly = input.readOnly ?? false;
+  const roots = claudeSandboxEnvironmentRoots(input.environment, readOnly);
+  const workspace = input.workspacePath === undefined ? [] : [input.workspacePath];
+  const read = [...roots.read, ...(input.readablePaths ?? []), ...(readOnly ? workspace : [])];
+  const write = [...input.writablePaths, ...roots.write, ...(readOnly ? [] : workspace)];
+  const baseArgs = [
+    ...SANDBOX_FLAGS,
     ...bindArgs("--ro-bind", SYSTEM_READ_PATHS),
     "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-    ...bindArgs("--ro-bind", [...roots.read, ...(input.readablePaths ?? [])]),
-    ...bindArgs("--bind", [...input.writablePaths, ...roots.write]),
-    ...bindArgs("--ro-bind", [directory]),
+  ];
+  const directory = await mkdtemp(join(os.tmpdir(), "paperclip-claude-sandbox-"));
+  const runtimeDirectory = join(directory, "runtime");
+  let launches = 0;
+  const args = (fdCount: number, readablePaths: readonly string[], runtimeExecutable: string) => [
+    ...baseArgs, ...nestedBindArgs([...read, ...readablePaths, dirname(runtimeExecutable)], write),
+    "--", runtimeExecutable, "-e", BRIDGE_SOURCE, String(fdCount),
   ];
   return {
     command: BWRAP_PATH,
-    runtime(executable: string): string {
-      if (!/^\/proc\/self\/fd\/[0-9]+$/.test(executable)) return realpathSync(executable);
-      // The verified runtime is a sealed memfd, which bubblewrap cannot execute on Ubuntu.
-      const copy = join(runtimeDirectory, "node");
-      if (!existsSync(copy)) {
-        mkdirSync(runtimeDirectory, { mode: 0o700 });
-        writeFileSync(copy, readFileSync(executable), { mode: 0o500 });
-        chmodSync(copy, 0o500);
-      }
-      return copy;
+    args,
+    launch() {
+      let copy: string | undefined;
+      return {
+        command: BWRAP_PATH,
+        args,
+        runtime(executable, sourceFd) {
+          if (sourceFd === null) return realpathSync(executable);
+          // The verified runtime is a sealed memfd, which bubblewrap cannot execute on Ubuntu,
+          // so each launch gets its own fresh copy of the verified bytes.
+          copy = join(runtimeDirectory, `node-${++launches}`);
+          mkdirSync(runtimeDirectory, { recursive: true, mode: 0o700 });
+          copyFileSync(`/proc/self/fd/${sourceFd}`, copy, constants.COPYFILE_EXCL);
+          chmodSync(copy, 0o500);
+          return copy;
+        },
+        release(child) {
+          if (copy === undefined) return;
+          const path = copy;
+          const remove = () => { try { rmSync(path, { force: true }); } catch { /* Removed with the sandbox at close. */ } };
+          if (child === null) remove(); else child.once("exit", remove);
+        },
+      };
     },
-    args: (fdCount: number, readablePaths: readonly string[], runtimeExecutable: string) => [
-      ...args, ...bindArgs("--ro-bind", [...readablePaths, dirname(runtimeExecutable)]),
-      "--", runtimeExecutable, "-e", BRIDGE_SOURCE, String(fdCount),
-    ],
-    async close() {
-      await rm(directory, { recursive: true, force: true });
-    },
+    close: () => rm(directory, { recursive: true, force: true }),
   };
 }
 
 export function withClaudeSandbox(
   command: VerifiedAcpxCommandLease,
-  sandbox: VerifiedAcpxSandboxLaunch & { close(): Promise<void> },
+  sandbox: ClaudeSandbox,
 ): VerifiedAcpxCommandLease {
   return {
-    spawn: (args, options, lifetime) => command.spawn(args, options, lifetime, sandbox),
+    spawn: (args, options, lifetime) => {
+      const launch = sandbox.launch();
+      let child: ChildProcess | null = null;
+      try {
+        child = command.spawn(args, options, lifetime, launch);
+        return child;
+      } finally {
+        launch.release(child);
+      }
+    },
     async close() {
       try {
         await command.close();

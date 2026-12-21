@@ -1,5 +1,5 @@
 import { usesPreconfiguredHome } from "../preconfigured-home.js";
-import { gitFilesystemRoots, usesExternalRunnerSandbox } from "../../sandbox-roots.js";
+import { absoluteRoots, gitFilesystemRoots, usesExternalRunnerSandbox } from "../../sandbox-roots.js";
 import { CERTIFICATE_ENVIRONMENT_KEYS, configuredEnvironmentKeys } from "../../configured-environment.js";
 import { resolve, isAbsolute, join, dirname, delimiter, relative, sep } from "node:path";
 import { closeSync, constants, existsSync, fstatSync, openSync, realpathSync, readFileSync, statSync } from "node:fs";
@@ -17,9 +17,7 @@ export function codexNetworkReadOnlyRoots(source: NodeJS.ProcessEnv): string[] {
   if (source.PAPERCLIP_RUNNER_NETWORK_ROOTS !== undefined) {
     try {
       const projected: unknown = JSON.parse(source.PAPERCLIP_RUNNER_NETWORK_ROOTS);
-      if (Array.isArray(projected)) for (const root of projected) {
-        if (typeof root === "string" && isAbsolute(root) && resolve(root) !== "/") roots.add(resolve(root));
-      }
+      if (Array.isArray(projected)) for (const root of absoluteRoots(projected)) roots.add(root);
     } catch { /* A malformed controller projection must not expand access. */ }
   } else {
     for (const file of ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/ssl/certs", "/etc/ssl/cert.pem"]) {

@@ -884,8 +884,10 @@ export class AcpxRuntimeHost {
         const runtimeContext = options.runtimeContext ?? null;
         command = withClaudeSandbox(command, await openClaudeSandbox({
           environment,
+          readOnly: options.providerPolicy?.readOnly === true,
+          workspacePath: binding.workspacePath,
           writablePaths: [
-            binding.workspacePath, sandbox.root, sandbox.stateDirectory, sandbox.homeDirectory,
+            sandbox.root, sandbox.stateDirectory, sandbox.homeDirectory,
             sandbox.configDirectory, sandbox.dataDirectory, sandbox.cacheDirectory, sandbox.agentHomeDirectory,
             ...(sandbox.harnessStateRoot ? [sandbox.harnessStateRoot] : []),
             // As Codex does, a host or prepared home stays writable for the provider.

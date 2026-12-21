@@ -23,6 +23,7 @@ import {
 } from "../../contracts/runtime-context.js";
 import { releaseMaterializedNativeRuntimeSkills } from "../runtime-context-materializer.js";
 import { openQualifiedAcpxRuntime } from "./acpx-runtime-adapter.js";
+import { claudeSandboxAvailable, claudeSandboxRequired } from "./claude-sandbox.js";
 import { acpxSidecarErrorCode } from "../../cli/acpx-sidecar-input.js";
 import { stageManagedCodexCredential } from "./codex-credentials.js";
 import type {
@@ -1101,7 +1102,8 @@ describe("ACPX runtime host", () => {
           : { PAPERCLIP_ACPX_CODEX_AUTH_JSON_SECRET: "{}" }),
       ...(externalSandbox ? { PAPERCLIP_RUNNER_EXTERNAL_SANDBOX: "1" } : {}),
     };
-    const host = await AcpxRuntimeHost.open({
+    const sandboxed = claudeSandboxRequired(agent, environment);
+    const open = () => AcpxRuntimeHost.open({
       ...fixture.options, agent, model, permissionMode: "deny-all", environment,
       semanticTools: { tools: [{ name: "set_task_title", inputSchema: { type: "object", properties: {} } }], handler: async () => ({}) },
     }, fixture.dependencies({ openRuntime: async options => {
@@ -1109,10 +1111,14 @@ describe("ACPX runtime host", () => {
       expect(() => options.command.spawn()).toThrow("test command is not spawnable");
       return runtimePort({ getStatus: async () => ({ models: { currentModelId: model, availableModelIds: [model] } }) });
     } }));
+    if (sandboxed && !claudeSandboxAvailable()) {
+      await expect(open()).rejects.toThrow("claude_sandbox_unavailable");
+      return;
+    }
+    const host = await open();
     try {
       // Only Claude starts inside bubblewrap, and not when the Runner is already inside an external sandbox.
-      expect(fixture.commandSpawn.mock.calls[0]![3]?.command)
-        .toBe(agent === "claude" && !externalSandbox && process.platform === "linux" ? "/usr/bin/bwrap" : undefined);
+      expect(fixture.commandSpawn.mock.calls[0]![3]?.command).toBe(sandboxed ? "/usr/bin/bwrap" : undefined);
       const response = await fetch(bridge!.url, {
         method: "POST", headers: { Authorization: `Bearer ${bridge!.bearerToken}`, "Content-Type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),

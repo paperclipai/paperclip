@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, existsSync, openSync, realpathSync } from "node:fs";
+import { closeSync, constants, openSync, realpathSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { fork, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
@@ -23,7 +23,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { resolveQualifiedAcpxProfile } from "./qualified-profiles.js";
-import { openClaudeSandbox, withClaudeSandbox } from "./claude-sandbox.js";
+import { claudeSandboxAvailable, openClaudeSandbox, withClaudeSandbox } from "./claude-sandbox.js";
 import {
   verifyProvisionedGrokExecutable,
   builtinGrokLauncherPath,
@@ -944,7 +944,7 @@ describe("ACPX installation integrity", () => {
     await expectPinnedOutput(lease.spawn(), "verified");
   });
 
-  it.runIf(process.platform === "linux" && existsSync("/usr/bin/bwrap"))(
+  it.runIf(process.platform === "linux" && claudeSandboxAvailable())(
     "launches verified and guarded bytes inside the Claude sandbox, which hides host files but opens assigned MCP and CA paths",
     async () => {
       const fixture = await installationFixture();
