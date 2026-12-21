@@ -6495,8 +6495,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
       });
       return;
     }
-    // Ready agents stuck in `error` (for example after a transient provider 429/402/502)
-    // cannot transition via lifecycle `resume`, which is a no-op when already `ready`.
     const clearingReadyError =
       existing.lifecycleState === "ready" && existing.status === "error";
     const agent = clearingReadyError

@@ -3259,6 +3259,57 @@ describe("issue comment reopen routes", () => {
     );
   });
 
+  it("cancels queued follow-up runs before cancelling the active run and skips cancelled activity when already finished", async () => {
+    const issue = {
+      ...makeIssue("in_progress"),
+      executionRunId: "active-run-1",
+    };
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.update.mockImplementation(
+      async (_id: string, patch: Record<string, unknown>) => ({
+        ...issue,
+        ...patch,
+      }),
+    );
+    mockHeartbeatService.getRun.mockResolvedValue({
+      id: "active-run-1",
+      companyId: "company-1",
+      agentId: "22222222-2222-4222-8222-222222222222",
+      status: "running",
+    });
+    mockDbSelectWhere.mockReturnValueOnce({
+      orderBy: mockDbSelectOrderBy,
+      for: async () => [{ id: "comment-1" }],
+      then: (
+        onFulfilled: (rows: unknown[]) => unknown,
+        onRejected?: (reason: unknown) => unknown,
+      ) => Promise.resolve([{ id: "queued-followup-1" }, { id: "queued-finished-1" }]).then(onFulfilled, onRejected),
+    });
+    const order: string[] = [];
+    mockHeartbeatService.cancelRun.mockImplementation(async (runId: string) => {
+      order.push(runId);
+      return {
+        id: runId,
+        companyId: "company-1",
+        agentId: "22222222-2222-4222-8222-222222222222",
+        status: runId === "queued-finished-1" ? "succeeded" : "cancelled",
+      };
+    });
+
+    const res = await request(await installActor(createApp()))
+      .patch("/api/issues/11111111-1111-4111-8111-111111111111")
+      .send({ status: "cancelled" });
+
+    expect(res.status).toBe(200);
+    expect(order).toEqual(["queued-followup-1", "queued-finished-1", "active-run-1"]);
+    const cancelledActivityIds = mockLogActivity.mock.calls
+      .filter((call) => call[1]?.action === "heartbeat.cancelled")
+      .map((call) => call[1]?.entityId);
+    expect(cancelledActivityIds).toContain("queued-followup-1");
+    expect(cancelledActivityIds).toContain("active-run-1");
+    expect(cancelledActivityIds).not.toContain("queued-finished-1");
+  });
+
   it("does not cancel active runs when an issue is marked done", async () => {
     const issue = {
       ...makeIssue("in_progress"),
