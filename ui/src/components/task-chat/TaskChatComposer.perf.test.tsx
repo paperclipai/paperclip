@@ -8,18 +8,29 @@ import type { ActionCommandOption } from "@/context/EditorAutocompleteContext";
 import { TaskChatComposer } from "./TaskChatComposer";
 
 const capturedProps = vi.hoisted(() => ({
+  render: vi.fn(),
+  change: (_value: string) => {},
   placeholders: [] as Array<string | undefined>,
   actionCommands: [] as Array<ActionCommandOption[] | undefined>,
+}));
+
+vi.mock("@/hooks/useComposerSubmitKey", () => ({
+  useComposerSubmitKey: () => {
+    capturedProps.render();
+    return "enter";
+  },
 }));
 
 vi.mock("@/components/MarkdownEditor", () => ({
   MarkdownEditor: forwardRef(function MockMarkdownEditor(
     props: {
+      onChange: (value: string) => void;
       placeholder?: string;
       actionCommands?: ActionCommandOption[];
     },
     _ref,
   ) {
+    capturedProps.change = props.onChange;
     capturedProps.placeholders.push(props.placeholder);
     capturedProps.actionCommands.push(props.actionCommands);
     return (
@@ -93,5 +104,21 @@ describe("TaskChatComposer immediate conversation placeholder and editor prop st
     renderComposer();
     expect(capturedProps.actionCommands.length).toBeGreaterThanOrEqual(2);
     expect(capturedProps.actionCommands[1]).toBe(capturedProps.actionCommands[0]);
+  });
+
+  it("keeps ordinary edits local while saving the last letter on unmount", async () => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => { await loadMarkdownEditor(); });
+    flushSync(() => root!.render(<TaskChatComposer workMode="standard" draftKey="perf-test" onAdd={vi.fn()} />));
+    flushSync(() => capturedProps.change("hello"));
+    capturedProps.render.mockClear();
+    flushSync(() => capturedProps.change("hello!"));
+    expect(capturedProps.render).not.toHaveBeenCalled();
+    flushSync(() => root!.unmount());
+    root = null;
+    expect(localStorage.getItem("perf-test")).toBe("hello!");
+    localStorage.removeItem("perf-test");
   });
 });
