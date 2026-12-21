@@ -168,8 +168,9 @@ export function AiProviderSetup({
   const accounts = useQuery(aiConnectionsQueryOptions(companyId, { agentId }));
   const accountsView = useQueryView(accounts);
   const canManageConnections = accounts.data?.canManageConnections ?? false;
+  const hasPreselectedAgents = Boolean(agentId || initialAgentIds?.length);
   const ownership = reconnect?.ownership ?? ownershipChoice ?? (!agentId && canManageConnections ? "shared" : "personal");
-  const allAgents = allAgentsChoice ?? (!agentId && canManageConnections);
+  const allAgents = allAgentsChoice ?? (!hasPreselectedAgents && canManageConnections);
   const agents = useQuery({
     queryKey: ["agents", companyId, "provider-access"],
     queryFn: () => agentsApi.list(companyId),

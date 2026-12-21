@@ -227,4 +227,51 @@ describe("AiProviderConnectHostDialog", () => {
     expect(capturedSetupProps.companyId).toBe("company-2");
     expect(capturedSetupProps.initialAgentIds).toEqual(["agent-2"]);
   });
+
+  it("ignores stale onComplete callbacks from an unmounted or replaced request", async () => {
+    await renderDialog();
+
+    const firstOnConnected = vi.fn(async () => ({ title: "Stale completion" }));
+    const secondOnConnected = vi.fn(async () => ({ title: "Fresh completion" }));
+
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent<ConnectAiProviderEventDetail>(AI_PROVIDER_CONNECT_EVENT, {
+          detail: {
+            companyId: "company-1",
+            title: "First request",
+            onConnected: firstOnConnected,
+          },
+        }),
+      );
+    });
+    const staleOnComplete = capturedSetupProps.onComplete;
+
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent<ConnectAiProviderEventDetail>(AI_PROVIDER_CONNECT_EVENT, {
+          detail: {
+            companyId: "company-2",
+            title: "Second request",
+            onConnected: secondOnConnected,
+          },
+        }),
+      );
+    });
+
+    // Late save from the unmounted first form must be ignored and must not alter the second dialog.
+    await act(async () => {
+      staleOnComplete?.({
+        provider: "openai",
+        method: "api_key",
+        mode: "shared",
+        connectionId: "conn-stale",
+        grantId: "grant-stale",
+      });
+    });
+
+    expect(firstOnConnected).not.toHaveBeenCalled();
+    expect(secondOnConnected).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain("Second request");
+  });
 });

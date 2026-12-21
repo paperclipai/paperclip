@@ -168,11 +168,15 @@ export async function findExhaustedBoundAiProviderPluginKey(
   db: Db,
   pluginWorkerManager: PluginWorkerManager | undefined,
   agent: { companyId: string; runtimeConfig: unknown },
+  resolvedConnectionId?: string | null,
 ): Promise<string | null> {
   if (!pluginWorkerManager || typeof (db as { select?: unknown }).select !== "function") {
     return null;
   }
-  const connectionId = readAgentAiConnectionId(agent.runtimeConfig);
+  const connectionId =
+    (typeof resolvedConnectionId === "string" && resolvedConnectionId.trim()
+      ? resolvedConnectionId.trim()
+      : null) ?? readAgentAiConnectionId(agent.runtimeConfig);
   if (!connectionId) return null;
   try {
     const [conn] = await db

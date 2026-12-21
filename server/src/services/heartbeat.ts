@@ -4410,7 +4410,11 @@ export function heartbeatService(
           configFreshnessResultMetadata, runLedgerScope, currentUserRedactionOptions,
           providerTraceCapture: providerTraceCapture !== null,
           onProviderTraceFinalized: () => { providerTraceFinalized = true; },
-          issueContext, onLog,
+          issueContext,
+          resolvedAiConnectionId:
+            managedAiRuntime?.attribution?.connectionId ??
+            (aiBinding && "connectionId" in aiBinding ? aiBinding.connectionId : undefined),
+          onLog,
         }));
       } catch (err) {
         await persistUsageCaptureFailure?.();

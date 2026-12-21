@@ -220,6 +220,7 @@ export interface CompleteHeartbeatRunInput extends RunCompletionInput {
   // Update the executor immediately: a later completion step can still throw.
   onProviderTraceFinalized: () => void;
   issueContext: IssueContext;
+  resolvedAiConnectionId?: string | null;
   onLog: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
 }
 
@@ -676,7 +677,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       normalizeResponsibleUserDenialCode(latestRun?.errorCode);
     const exhaustedAiProviderPluginKey =
       outcome === "failed" && shouldCheckAiProviderBudgetExhaustion(adapterResult.errorCode)
-        ? await findExhaustedBoundAiProviderPluginKey(db, pluginWorkerManager, agent)
+        ? await findExhaustedBoundAiProviderPluginKey(
+            db,
+            pluginWorkerManager,
+            agent,
+            input.resolvedAiConnectionId,
+          )
         : null;
     const runErrorCode =
       outcome === "timed_out"

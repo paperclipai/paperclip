@@ -103,14 +103,18 @@ export function AiProviderConnectHostDialog() {
     activeRequest.onClose?.();
   };
 
-  const runOnConnected = async (binding: ConnectableAiBinding) => {
-    const activeId = requestIdRef.current;
-    const companyId = request.companyId;
+  const runOnConnected = async (
+    expectedRequestId: number,
+    activeRequest: ConnectAiProviderEventDetail,
+    binding: ConnectableAiBinding,
+  ) => {
+    if (requestIdRef.current !== expectedRequestId) return;
+    const companyId = activeRequest.companyId;
     setLastBinding(binding);
     void queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
     void queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
 
-    if (!request.onConnected) {
+    if (!activeRequest.onConnected) {
       closeDialog();
       return;
     }
@@ -118,8 +122,8 @@ export function AiProviderConnectHostDialog() {
     setPhase("applying");
     setErrorMessage(null);
     try {
-      const result = await request.onConnected(binding);
-      if (requestIdRef.current !== activeId) return;
+      const result = await activeRequest.onConnected(binding);
+      if (requestIdRef.current !== expectedRequestId) return;
       void queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
       if (result && (result.title || result.description)) {
@@ -129,7 +133,7 @@ export function AiProviderConnectHostDialog() {
         closeDialog();
       }
     } catch (err) {
-      if (requestIdRef.current !== activeId) return;
+      if (requestIdRef.current !== expectedRequestId) return;
       const described = describeError(err);
       setErrorMessage(
         err instanceof Error && err.message.trim()
@@ -190,7 +194,7 @@ export function AiProviderConnectHostDialog() {
                 submitLabel={request.submitLabel}
                 onCancel={closeDialog}
                 onComplete={(binding) => {
-                  void runOnConnected(binding);
+                  void runOnConnected(requestState.id, request, binding);
                 }}
               />
             </div>
@@ -250,7 +254,7 @@ export function AiProviderConnectHostDialog() {
                 <Button
                   type="button"
                   onClick={() => {
-                    void runOnConnected(lastBinding);
+                    void runOnConnected(requestState.id, request, lastBinding);
                   }}
                 >
                   <RotateCcw className="mr-1.5 size-3.5" aria-hidden="true" />

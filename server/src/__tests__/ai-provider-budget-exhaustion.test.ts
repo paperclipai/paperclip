@@ -286,4 +286,70 @@ describe("ai-provider plugin generic budget exhaustion & onboarding contracts", 
     expect(result).toBeNull();
     expect(call).not.toHaveBeenCalled();
   });
+
+  it("uses resolvedConnectionId for pooled runs instead of the router pool id", async () => {
+    const selectQueue: unknown[][] = [
+      [
+        {
+          config: {
+            ai: {
+              provider: "openai",
+              method: "api_key",
+              routing: {
+                kind: "plugin",
+                pluginKey: "example.plugin-pooled-ai",
+                protocol: "chat",
+                models: [],
+              },
+            },
+          },
+        },
+      ],
+      [
+        {
+          id: "plugin-row-pooled",
+          manifestJson: {
+            capabilities: ["ai.providers.provide"],
+            aiProvider: {
+              name: "Pooled Provider",
+              description: "Pooled hosted inference",
+              protocol: "chat",
+              harnesses: ["opencode_local"],
+            },
+          },
+        },
+      ],
+    ];
+    const db = {
+      select: vi.fn(() => createQueryChain(selectQueue.shift() ?? [])),
+    } as never;
+    const call = vi.fn(async () => ({
+      available: false,
+      budgetExhausted: true,
+      models: [],
+    }));
+    const workerManager = {
+      isRunning: vi.fn((pluginId: string) => pluginId === "plugin-row-pooled"),
+      call,
+    } as never;
+
+    const exhaustedPluginKey = await findExhaustedBoundAiProviderPluginKey(
+      db,
+      workerManager,
+      {
+        companyId: "company-1",
+        runtimeConfig: {
+          aiConnection: {
+            mode: "router",
+            routerConnectionId: "pool-1",
+          },
+        },
+      },
+      "conn-pool-member-1",
+    );
+
+    expect(exhaustedPluginKey).toBe("example.plugin-pooled-ai");
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(call).toHaveBeenCalledWith("plugin-row-pooled", "getAiProviderCatalog", {});
+  });
 });
