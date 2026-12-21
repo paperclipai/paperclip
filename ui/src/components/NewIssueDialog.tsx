@@ -1511,7 +1511,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
         showCloseButton={false}
         aria-describedby={undefined}
         style={dialogViewportStyle}
-        className="flex max-h-(--new-issue-dialog-height) flex-col gap-0 border-0 bg-transparent p-0 shadow-none sm:max-w-2xl"
+        className={`flex max-h-(--new-issue-dialog-height) flex-col gap-0 ${uiStyle("overflow-hidden rounded-(--radius-task-composer)", "")} border-0 bg-transparent p-0 shadow-none sm:max-w-2xl`}
         onKeyDown={handleKeyDown}
         onOpenAutoFocus={(event) => {
           event.preventDefault();
