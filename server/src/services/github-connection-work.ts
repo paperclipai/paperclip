@@ -6,23 +6,64 @@ import { registerDeadlineWork } from "./deadline-work.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { registerConnectionEventWake } from "./connection-event-wake.js";
 import type { githubConnectionEventService } from "./github-connection-events.js";
+import type { PluginWorkerManager } from "./plugin-worker-manager.js";
+import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import type { createGitHubGrantContinuity } from "./tool-access/github-grant-continuity.js";
 
 type Coordinator = ReturnType<typeof createDeliveryWorkCoordinator>;
-export function registerGitHubConnectionEventWork(db: Db, coordinator: Coordinator,
-  service: ReturnType<typeof githubConnectionEventService>, canRun: () => boolean) {
+
+function isWebhookBrokerWorker(workerManager: PluginWorkerManager, pluginId: string): boolean {
+  const worker = workerManager.getWorker?.(pluginId) as
+    | { supportedMethods?: readonly string[] }
+    | undefined;
+  if (!worker) return false;
+  if (!Array.isArray(worker.supportedMethods)) return true;
+  return (
+    worker.supportedMethods.includes("leaseBrokerEvents")
+    || worker.supportedMethods.includes("runChannelBrokerOperation")
+  );
+}
+
+export function registerGitHubConnectionEventWork(
+  db: Db,
+  coordinator: Coordinator,
+  service: ReturnType<typeof githubConnectionEventService>,
+  canRun: () => boolean,
+  options?: { pluginWorkerManager?: PluginWorkerManager },
+) {
+  const stops: Array<() => void> = [];
+  const cleanup = () => {
+    for (const stop of stops.splice(0)) stop();
+  };
   const worker = registerDeadlineWork(coordinator, DELIVERY_QUEUES.connectionEvents, {
     retryMs: 5_000, minimumSpacingMs: 5_000, notificationCoalesceMs: 1_000, canRun,
     onBlocked: () => service.declineEventWakeEnrollment(),
+    onStop: cleanup,
     run: () => service.pollOnce({ forDelivery: true }),
     next: async () => service.nextPollAt(),
   });
-  const stops = [registerConnectionEventWake(db, worker.wake, { canRun, join: (signal, options) => {
-    const joined = service.joinEventWakeEnrollment(signal, options);
+  stops.push(registerConnectionEventWake(db, worker.wake, { canRun, join: (signal, joinOptions) => {
+    const joined = service.joinEventWakeEnrollment(signal, joinOptions);
     worker.wake();
     return joined;
-  } })];
-  return { ...worker, stop: async () => { for (const stop of stops) stop(); await worker.stop(); } };
+  } }));
+  const workerManager =
+    options?.pluginWorkerManager
+    ?? service.pluginWorkerManager
+    ?? getRegisteredPluginWorkerManager(db);
+  if (typeof workerManager?.onWorkerReady === "function") {
+    stops.push(workerManager.onWorkerReady((pluginId) => {
+      if (isWebhookBrokerWorker(workerManager, pluginId)) {
+        worker.wake();
+      }
+    }));
+  }
+  if (typeof workerManager?.onConfigApplied === "function") {
+    stops.push(workerManager.onConfigApplied(() => {
+      worker.wake();
+    }));
+  }
+  return { ...worker, stop: async () => { cleanup(); await worker.stop(); } };
 }
 export function registerGitHubConnectionContinuityWork(db: Db, coordinator: Coordinator,
   service: Pick<ReturnType<typeof createGitHubGrantContinuity>, "sweepGitHubConnectionContinuity" | "nextGitHubConnectionContinuityAt" | "githubConnectionContinuitySchedule">,

@@ -583,6 +583,10 @@ export function githubConnectionEventService(
       primaryRetryState.failures = 0;
     }
     if (!plan.primary && plan.secondary.length === 0) {
+      // No broker connector is currently running (e.g. unconfigured or restarting).
+      // Keeping `nextPollAt = Infinity` avoids idle SQL polling while down;
+      // `registerGitHubConnectionEventWork` wakes this owner via
+      // `workerManager.onWorkerReady` / `onConfigApplied` when a broker recovers.
       negotiator.settlePass(pass.id, new Error("Connection event connector is unavailable"));
       negotiator.endPass(pass);
       return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
@@ -822,21 +826,20 @@ export function githubConnectionEventService(
           }
           continue;
         }
-        if (
-          scope.mode !== "all"
-          && snapshot.allBindings.some(
-            (binding) => !companyAllowedInScope(scope, binding.companyId) && event.bindingIds.includes(binding.id),
-          )
-        ) {
-          logger.warn(
-            { drainKey: drain.key, deliveryId: event.id.slice(0, 200), provider: event.provider },
-            "Rejected cross-company webhook event from scoped broker drain",
-          );
-          result.failed += 1;
-          continue;
-        }
         const matched = bindings.filter((binding) => event.bindingIds.includes(binding.id));
         if (matched.length === 0) {
+          const hasOutOfScopeBinding = scope.mode !== "all"
+            && snapshot.allBindings.some(
+              (binding) => !companyAllowedInScope(scope, binding.companyId) && event.bindingIds.includes(binding.id),
+            );
+          if (hasOutOfScopeBinding) {
+            logger.warn(
+              { drainKey: drain.key, deliveryId: event.id.slice(0, 200), provider: event.provider },
+              "Rejected cross-company webhook event from scoped broker drain",
+            );
+            result.failed += 1;
+            continue;
+          }
           result.ignored += 1;
           acknowledge.push(event.id);
           continue;
@@ -845,7 +848,10 @@ export function githubConnectionEventService(
           const companies = new Map<string, GitHubBinding[]>();
           for (const binding of matched) companies.set(binding.companyId, [...(companies.get(binding.companyId) ?? []), binding]);
           for (const [companyId, companyBindings] of companies) {
-            const status = await processForCompany(companyId, companyBindings, event);
+            const scopedEvent = scope.mode === "all"
+              ? event
+              : { ...event, bindingIds: companyBindings.map((binding) => binding.id) };
+            const status = await processForCompany(companyId, companyBindings, scopedEvent);
             result[status] += 1;
           }
           acknowledge.push(event.id);
@@ -875,6 +881,7 @@ export function githubConnectionEventService(
   }
 
   return {
+    pluginWorkerManager: options.pluginWorkerManager,
     joinEventWakeEnrollment: negotiator.join,
     declineEventWakeEnrollment: negotiator.declineAll,
     nextPollAt: () => {
