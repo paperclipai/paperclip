@@ -248,6 +248,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
     warmEligible,
     wakeCommentIds,
     warmInputDigest,
+    agentSnapshotKey,
   } = resolveWarmPrepareInputState({
     run,
     agent,
@@ -267,6 +268,14 @@ async function prepareHeartbeatExecutionConfigurationInner(
   });
   if (!warmEligible && warmCacheKey) {
     warmCache.invalidate(warmCacheKey);
+    if (
+      warmIneligibilityReason === "force_fresh_session" ||
+      warmIneligibilityReason === "refresh_tools" ||
+      warmIneligibilityReason === "agent_status:paused" ||
+      warmIneligibilityReason === "agent_status:terminated"
+    ) {
+      warmCache.invalidateAgent(agent.companyId, agent.id);
+    }
   }
   const reusablePrefetch =
     warmEligible && warmCacheKey && input.prefetchedWarm && input.prefetchedWarm.inputDigest === warmInputDigest
@@ -300,6 +309,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
       db,
       warmCache,
       key: warmCacheKey,
+      agentKey: agentSnapshotKey ?? undefined,
       inputDigest: warmInputDigest,
       wakeCommentIds,
       selectedEnvironmentId,
@@ -328,7 +338,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
       runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
       startedAtMs: lookupStartedAtMs, endedAtMs: lookupEndedAtMs,
       outcome: lookup.hit ? "hit" : "miss",
-      reason: lookup.hit ? "hit" : lookup.reason,
+      reason: lookup.hit ? (lookup.scope === "agent" ? "hit_agent_snapshot" : "hit") : lookup.reason,
       changedFields: lookup.hit ? undefined : lookup.changedFields,
       detail: lookup.hit ? undefined : lookup.detail,
     }));
@@ -368,6 +378,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
             return { prepared: false as const };
           }
           warmCache.invalidate(warmCacheKey);
+          if (agentSnapshotKey) warmCache.invalidateAgentSnapshot(agentSnapshotKey);
           if (responsibleUserId && issueId) {
             await connectionIntentService(db).request({ sub: agent.id, company_id: agent.companyId, run_id: run.id, responsible_user_id: responsibleUserId }, aiBinding.provider, { purpose: "ai" }).catch(() => {
               logger.warn({ runId: run.id, agentId: agent.id }, "Could not attach AI connection request; runtime configuration action remains available");
@@ -388,6 +399,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
           managedAiRuntime.identity,
         )) {
           warmCache.invalidate(warmCacheKey);
+          if (agentSnapshotKey) warmCache.invalidateAgentSnapshot(agentSnapshotKey);
           throw new ConfigurationIncompleteFailure(
             "The AI account changed while this native run was suspended. Start a new execution.",
             { configurationIncomplete: { reason: "ai_connection_changed", actionUrl: `/agents/${agent.id}/runtime` } },
@@ -994,6 +1006,12 @@ async function prepareHeartbeatExecutionConfigurationInner(
       const resolvedSkillVersions = patchSkillVersions ?? normalizedStoredSkillVersions ?? Object.fromEntries(
         runtimeSkillEntries.map(entry => [entry.key, entry.versionId ?? entry.currentVersionId ?? null]),
       );
+      const agentSnapshotEligible = Boolean(
+        agentSnapshotKey &&
+        runScopedMentionedSkillKeys.length === 0 &&
+        !fp.issueSnapshotOverrides.hasAny &&
+        fp.fingerprint.mcpAppViewsRev === "0:",
+      );
       warmCache.set(warmCacheKey, warmInputDigest, fp.fingerprint, {
         mergedConfig,
         configSnapshot,
@@ -1016,7 +1034,11 @@ async function prepareHeartbeatExecutionConfigurationInner(
         shadowedSkills: resolvedShadowedSkills,
         identityRedactorValues: cachedRedactorValues,
         hasAiBinding: Boolean(aiBinding),
-      }, fp.watermarks);
+      }, fp.watermarks, {
+        agentKey: agentSnapshotKey ?? undefined,
+        agentSnapshotEligible,
+        agentScopedIssueConfigRev: fp.issueSnapshotOverrides.agentScopedIssueConfigRev,
+      });
       nativeRunnerPreparationSpans.push(recordWarmPrepareCacheStoreTelemetry({
         runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
         startedAtMs: storeStartedAtMs, endedAtMs: Date.now(),

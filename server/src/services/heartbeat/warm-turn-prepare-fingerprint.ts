@@ -40,12 +40,22 @@ export interface WarmTurnHeavyTableWatermarks {
   toolCatalogEntries?: string;
 }
 
+export interface WarmTurnIssueSnapshotOverrides {
+  agentScopedIssueConfigRev: string;
+  issueHasSkillMentions: boolean;
+  hasIssueProfileBindings: boolean;
+  hasIssueMcpGateways: boolean;
+  hasIssueChatConversation: boolean;
+  hasAny: boolean;
+}
+
 export type WarmTurnFingerprintReadResult =
   | {
       ok: true;
       fingerprint: WarmTurnPrepareRevisionFingerprint;
       watermarks: WarmTurnHeavyTableWatermarks;
       wakeCommentSkillMentions: number;
+      issueSnapshotOverrides: WarmTurnIssueSnapshotOverrides;
     }
   | { ok: false; reason: "empty_row" | "agent_inactive" | "missing_agent_or_issue" | "sql_error"; errorMessage?: string; errorCode?: string };
 
@@ -97,6 +107,13 @@ const VOLATILE_TRUST_RULE_KEYS = [
 
 function asString(value: unknown): string {
   return typeof value === "string" ? value : value == null ? "" : String(value);
+}
+
+function asBooleanFailClosed(value: unknown): boolean {
+  if (typeof value === "boolean") return value;
+  if (value === "t" || value === "true" || value === 1) return true;
+  if (value === "f" || value === "false" || value === 0) return false;
+  return true;
 }
 
 export function diffFingerprints(
@@ -242,7 +259,9 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
         issue_row AS MATERIALIZED (
           SELECT
             project_id,
-            coalesce(project_id::text, '') || ':' || coalesce(work_mode, '') || ':' || coalesce(assignee_agent_id::text, '') || ':' || coalesce(md5(coalesce(description, '')), '') || ':' || coalesce(md5(coalesce(assignee_adapter_overrides::text, '')), '') AS issue_config_rev
+            coalesce(project_id::text, '') || ':' || coalesce(work_mode, '') || ':' || coalesce(assignee_agent_id::text, '') || ':' || coalesce(md5(coalesce(description, '')), '') || ':' || coalesce(md5(coalesce(assignee_adapter_overrides::text, '')), '') AS issue_config_rev,
+            coalesce(project_id::text, '') || ':' || coalesce(work_mode, '') || ':' || coalesce(assignee_agent_id::text, '') || ':' || coalesce(origin_kind, '') || ':' || coalesce(md5(coalesce(assignee_adapter_overrides::text, '')), '') AS agent_scoped_issue_config_rev,
+            (coalesce(description, '') LIKE '%skill://%') AS issue_has_skill_mentions
           FROM issues
           WHERE id = ${params.issueId}::uuid AND company_id = ${params.companyId}::uuid
         ),
@@ -409,6 +428,11 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
         (SELECT coalesce(max(updated_at)::text, '') || ':' || coalesce(max(revision_id::text), '') || ':' || count(*)::text FROM agent_instruction_heads WHERE agent_id = ${params.agentId}::uuid AND company_id = ${params.companyId}::uuid) AS instruction_head_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM instance_settings) AS instance_settings_rev,
         (SELECT issue_config_rev FROM issue_row) AS issue_config_rev,
+        (SELECT agent_scoped_issue_config_rev FROM issue_row) AS agent_scoped_issue_config_rev,
+        (SELECT issue_has_skill_mentions FROM issue_row) AS issue_has_skill_mentions,
+        EXISTS (SELECT 1 FROM all_profile_bindings WHERE target_type = 'issue' AND target_id = ${params.issueId}::text) AS has_issue_profile_bindings,
+        EXISTS (SELECT 1 FROM relevant_mcp_gateways WHERE issue_id = ${params.issueId}::uuid) AS has_issue_mcp_gateways,
+        EXISTS (SELECT 1 FROM chat_conversations WHERE company_id = ${params.companyId}::uuid AND issue_id = ${params.issueId}::uuid) AS has_issue_chat_conversation,
         (SELECT coalesce(revision::text, '') || ':' || coalesce(enabled::text, '') || ':' || coalesce(updated_at::text, '') FROM company_observability WHERE company_id = ${params.companyId}::uuid) AS observability_rev,
         (SELECT count(*)::text || ':' || coalesce(max(model_context_updated_at)::text, '') FROM tool_mcp_app_views WHERE company_id = ${params.companyId}::uuid AND issue_id = ${params.issueId}::uuid) AS mcp_app_views_rev,
         ${environmentExpr} AS environment_rev,
@@ -458,11 +482,28 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
       pluginSettingsRev: asString(row.plugin_settings_rev),
     };
     const wakeCommentSkillMentions = Number(row.wake_comment_skill_mentions ?? 0);
+    const issueHasSkillMentions = asBooleanFailClosed(row.issue_has_skill_mentions);
+    const hasIssueProfileBindings = asBooleanFailClosed(row.has_issue_profile_bindings);
+    const hasIssueMcpGateways = asBooleanFailClosed(row.has_issue_mcp_gateways);
+    const hasIssueChatConversation = asBooleanFailClosed(row.has_issue_chat_conversation);
+    const issueSnapshotOverrides: WarmTurnIssueSnapshotOverrides = {
+      agentScopedIssueConfigRev: asString(row.agent_scoped_issue_config_rev),
+      issueHasSkillMentions,
+      hasIssueProfileBindings,
+      hasIssueMcpGateways,
+      hasIssueChatConversation,
+      hasAny:
+        issueHasSkillMentions ||
+        hasIssueProfileBindings ||
+        hasIssueMcpGateways ||
+        hasIssueChatConversation,
+    };
     return {
       ok: true,
       fingerprint,
       watermarks,
       wakeCommentSkillMentions: Number.isFinite(wakeCommentSkillMentions) ? wakeCommentSkillMentions : 1,
+      issueSnapshotOverrides,
     };
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
