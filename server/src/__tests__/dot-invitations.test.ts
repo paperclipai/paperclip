@@ -108,7 +108,8 @@ it.each(["openai_dot", "grok_bot"] as const)("pairs %s with a single pooled conn
   const clientId = randomUUID();
   await db.insert(mcpOauthClients).values({ id: clientId, name: "External agent", redirectUris: ["https://example.test/callback"] });
   const [grant] = await db.insert(mcpOauthGrants).values({ companyId: f.companyId, userId: f.userId, clientId,
-    resource: "https://example.test/mcp/runner", purpose: "agent", scopes: ["paperclip:agent"] }).returning();
+    resource: "https://example.test/mcp/runner", purpose: "agent",
+    scopes: provider === "grok_bot" ? ["paperclip:agent", "offline_access"] : ["paperclip:agent"] }).returning();
   const pairing = await dotRunnerBroker(db).createPairing({ companyId: f.companyId, agentId: agent!.id, operatorId: f.userId, provider });
   const single = createDb(temporary.connectionString, { maxConnections: 1 });
   let deadline: ReturnType<typeof setTimeout> | undefined;
