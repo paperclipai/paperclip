@@ -452,6 +452,7 @@ describe("MarkdownEditor", () => {
       input.dispatchEvent(new InputEvent("input", { bubbles: true }));
     });
     await type("hello!");
+    await flush();
     expect(first).toHaveBeenCalledWith("hello!");
     const renderCount = mdxEditorMockState.markdownValues.length;
     await act(async () => root.render(<MarkdownEditor value="hello!" onChange={latest} />));
