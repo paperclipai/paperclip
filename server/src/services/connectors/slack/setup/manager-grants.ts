@@ -80,10 +80,10 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
     if (!(await instanceSettingsService(database as typeof db).getExperimental()).enableChatConnectors) throw forbidden("Chat connectors are disabled");
     if (!actor.bypassPermissionCheck && !await accessService(database as typeof db).hasPermission(companyId, "user", actor.userId, "tools:manage_connections")) throw forbidden("Missing permission: tools:manage_connections");
   }
-  // Deployment intent is stable across broker outages and preview rollbacks on Cloud.
-  // On self-hosted instances with no legacy Cloud/dev manager, only brokers that
-  // actually advertise Slack manager support (slack.manager) opt into managed default,
-  // so unrelated Gmail-only or MCP-only brokers do not block automatic Slack setup.
+  // Deployment intent is stable across broker outages and preview rollbacks on
+  // both Cloud and plugin-broker deployments. Choose "automatic" only when no
+  // broker is configured or a healthy broker confirms it does not advertise
+  // "slack.manager" (e.g. a Gmail-only or MCP-only broker).
   async function hasManagedDefaultIntent(
     companyId?: string,
     preResolvedClient?: SlackManagerClient | null,
@@ -93,11 +93,18 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
     if (isManagedSetupDisabled(process.env.PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED)) return false;
     const client = preResolvedClient !== undefined ? preResolvedClient : await resolveBroker(companyId);
     if (!client) return false;
-    try {
-      return Boolean(await client.getSlackManagerAppId());
-    } catch {
-      return false;
+    if ("readCapabilities" in client && typeof client.readCapabilities === "function") {
+      try {
+        const caps = await client.readCapabilities();
+        if (caps.confirmed) {
+          return caps.profiles.includes("slack.manager");
+        }
+        return true;
+      } catch {
+        return true;
+      }
     }
+    return true;
   }
   async function defaultMethod(companyId?: string): Promise<"managed" | "automatic"> {
     return (await hasManagedDefaultIntent(companyId)) ? "managed" : "automatic";

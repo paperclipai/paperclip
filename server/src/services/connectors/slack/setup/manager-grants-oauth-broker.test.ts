@@ -907,4 +907,56 @@ describe("Slack manager OAuth broker pinning", () => {
       workspaces: [],
     });
   });
+
+  it("keeps Slack defaultMethod managed during temporary broker status outages or worker restarts", async () => {
+    setEnv({
+      PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: undefined,
+      PAPERCLIP_MANAGED_CONFIG: undefined,
+      [BUNDLED_CATALOG_ROOT_ENV_VAR]: undefined,
+      PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED: undefined,
+      PAPERCLIP_CLOUD_CONNECTOR_BASE_URL: undefined,
+      PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT: undefined,
+      PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID: undefined,
+      PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: undefined,
+      PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY: undefined,
+    });
+
+    const { fakeDb, store } = createHarness(
+      [{ id: PLUGIN_A_ID, pluginKey: PLUGIN_A_KEY, installOrder: 1 }],
+      [{ id: "cfg-outage-1", pluginId: PLUGIN_A_ID, companyId: COMPANY_ID }],
+    );
+
+    let running = true;
+    const workerManager = {
+      isRunning: (id: string) => running && id === PLUGIN_A_ID,
+      getWorker: (id: string) =>
+        id === PLUGIN_A_ID ? { supportedMethods: ["getOAuthBrokerStatus"] } : undefined,
+      call: async (_pluginId: string, method: string) => {
+        if (method === "getOAuthBrokerStatus") {
+          throw new Error("temporary broker timeout");
+        }
+        throw new Error(`Unexpected RPC ${method}`);
+      },
+    } as unknown as PluginWorkerManager;
+
+    registerDbPluginWorkerManager(fakeDb, workerManager);
+    const grants = createSlackManagerGrants(store);
+
+    // 1. Live status RPC failure: defaultMethod stays "managed", managedAvailable is false.
+    expect(await grants.defaultMethod(COMPANY_ID)).toBe("managed");
+    expect(await grants.choices(COMPANY_ID, ACTOR)).toEqual({
+      managedAvailable: false,
+      defaultMethod: "managed",
+      workspaces: [],
+    });
+
+    // 2. Worker restarting/stopped: defaultMethod still stays "managed", managedAvailable is false.
+    running = false;
+    expect(await grants.defaultMethod(COMPANY_ID)).toBe("managed");
+    expect(await grants.choices(COMPANY_ID, ACTOR)).toEqual({
+      managedAvailable: false,
+      defaultMethod: "managed",
+      workspaces: [],
+    });
+  });
 });
