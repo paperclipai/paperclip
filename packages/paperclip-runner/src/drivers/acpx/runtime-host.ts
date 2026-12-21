@@ -25,6 +25,8 @@ import { stageManagedAntigravityCredential } from "./antigravity-credentials.js"
 import { verifyAntigravityInstallation } from "./antigravity-installation.js";
 import { claudeNativeSkillPrompt } from "./native-skill-prompt.js";
 import { prepareStdioMcpBindings } from "../stdio-mcp.js";
+import { claudeSandboxRequired, openClaudeSandbox, withClaudeSandbox } from "./claude-sandbox.js";
+import { trustedRuntimeReadOnlyRoots } from "../../sandbox-roots.js";
 import { antigravityLocalLinkEvents } from "./antigravity-local-links.js";
 import { antigravityRouteChangeRefusal, antigravitySwarmArguments, antigravitySwarmBinding, antigravitySwarmLaunchEnvironment, type AntigravitySwarmChannel, antigravitySwarmTools, antigravitySwarmRouteRefusal, antigravitySwarmStateDirectory, isAntigravitySwarmRoute, verifyAntigravitySwarmInstallation } from "./antigravity-swarm-route.js";
 
@@ -865,6 +867,29 @@ export class AcpxRuntimeHost {
         signal => installation.openCommand({ signal }),
       );
       command = commandOwner.command;
+      if (claudeSandboxRequired(options.agent, options.environment)) {
+        admissionStage = "sandbox";
+        const environment = options.environment ?? process.env;
+        const hostHome = usesPreconfiguredHome(environment) ? environment.HOME : undefined;
+        const preparedHome = preparedHarnessHome(environment, options.agent);
+        const runtimeContext = options.runtimeContext ?? null;
+        command = withClaudeSandbox(command, await openClaudeSandbox({
+          environment,
+          writablePaths: [
+            binding.workspacePath, sandbox.root, sandbox.stateDirectory, sandbox.homeDirectory,
+            sandbox.configDirectory, sandbox.dataDirectory, sandbox.cacheDirectory, sandbox.agentHomeDirectory,
+            ...(sandbox.harnessStateRoot ? [sandbox.harnessStateRoot] : []),
+            // As Codex does, a host or prepared home stays writable for the provider.
+            ...(hostHome ? [hostHome] : []), ...(preparedHome ? [preparedHome] : []),
+            ...(runtimeContext?.instructions?.workingCopy ? [runtimeContext.instructions.workingCopy.rootPath] : []),
+          ],
+          readablePaths: [
+            ...trustedRuntimeReadOnlyRoots(environment),
+            ...(runtimeContext?.instructions?.bundle ? [runtimeContext.instructions.bundle.rootPath] : []),
+            ...(runtimeContext?.skills ?? []).map((skill) => skill.bundle.rootPath),
+          ],
+        }));
+      }
       const admittedLifetime = credential;
       if (admittedLifetime === null) {
         throw new Error("ACPX provider lifetime lease is unavailable");

@@ -1,3 +1,4 @@
+import { usesExternalRunnerSandbox } from "../../sandbox-roots.js";
 import { usesPreconfiguredHome } from "../preconfigured-home.js";
 import { codexProviderFailure } from "./provider-failure.js";
 import { writeManagedCodexObservability, redactObservabilityDiagnostic } from "../agent-observability.js";
@@ -45,7 +46,6 @@ import {
   codexCommandEnvironment,
   createIsolatedCodexAppServerArgs,
   codexNetworkAccess,
-  usesExternalRunnerSandbox,
   createSecuredCodexThreadParams,
   createSkilllessCodexThreadConfig,
 } from "./codex-security-config.js";

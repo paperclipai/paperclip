@@ -1091,21 +1091,28 @@ describe("ACPX runtime host", () => {
     expect(fixture.commandClose).toHaveBeenCalledOnce();
   });
 
-  it.each(["claude", "codex", "copilot"] as const)("preloads essential task tools only for Claude through the host (%s)", async agent => {
+  it.each([["claude", false], ["claude", true], ["codex", false], ["copilot", false]] as const)("preloads essential task tools only for Claude through the host (%s, external sandbox: %s)", async (agent, externalSandbox) => {
     const fixture = await hostFixture();
     const model = agent === "claude" ? "claude-opus-5-5" : "gpt-5.6-sol";
     let bridge: Extract<AcpxRuntimePortOpenOptions["mcpServers"][number], { url: string }> | undefined;
-    const environment = agent === "claude" ? { ANTHROPIC_API_KEY: "fixture-not-a-real-credential" }
-      : agent === "copilot" ? { COPILOT_GITHUB_TOKEN: "fixture-not-a-real-credential" }
-        : { PAPERCLIP_ACPX_CODEX_AUTH_JSON_SECRET: "{}" };
+    const environment = {
+      ...(agent === "claude" ? { ANTHROPIC_API_KEY: "fixture-not-a-real-credential" }
+        : agent === "copilot" ? { COPILOT_GITHUB_TOKEN: "fixture-not-a-real-credential" }
+          : { PAPERCLIP_ACPX_CODEX_AUTH_JSON_SECRET: "{}" }),
+      ...(externalSandbox ? { PAPERCLIP_RUNNER_EXTERNAL_SANDBOX: "1" } : {}),
+    };
     const host = await AcpxRuntimeHost.open({
       ...fixture.options, agent, model, permissionMode: "deny-all", environment,
       semanticTools: { tools: [{ name: "set_task_title", inputSchema: { type: "object", properties: {} } }], handler: async () => ({}) },
     }, fixture.dependencies({ openRuntime: async options => {
       bridge = options.mcpServers.find((server): server is NonNullable<typeof bridge> => "url" in server && server.runnerOwned);
+      expect(() => options.command.spawn()).toThrow("test command is not spawnable");
       return runtimePort({ getStatus: async () => ({ models: { currentModelId: model, availableModelIds: [model] } }) });
     } }));
     try {
+      // Only Claude starts inside bubblewrap, and not when the Runner is already inside an external sandbox.
+      expect(fixture.commandSpawn.mock.calls[0]![3]?.command)
+        .toBe(agent === "claude" && !externalSandbox && process.platform === "linux" ? "/usr/bin/bwrap" : undefined);
       const response = await fetch(bridge!.url, {
         method: "POST", headers: { Authorization: `Bearer ${bridge!.bearerToken}`, "Content-Type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
@@ -2875,15 +2882,17 @@ async function hostFixture() {
   const workingDirectory = join(root, "workspace");
   await Promise.all([mkdir(runtimeDirectory), mkdir(workingDirectory)]);
   const commandClose = vi.fn(async () => undefined);
+  const commandSpawn = vi.fn((..._args: Parameters<VerifiedAcpxCommandLease["spawn"]>): never => {
+    throw new Error("test command is not spawnable");
+  });
   const command: VerifiedAcpxCommandLease = {
-    spawn: () => {
-      throw new Error("test command is not spawnable");
-    },
+    spawn: commandSpawn,
     close: commandClose,
   };
   return {
     root,
     commandClose,
+    commandSpawn,
     options: {
       runtimeDirectory,
       normalizedSessionId: "normalized-session-1",
