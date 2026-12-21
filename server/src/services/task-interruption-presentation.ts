@@ -26,6 +26,7 @@ import { logger } from "../middleware/logger.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { chatActionDeadline } from "./chat-action-work.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
 import {
   NATIVE_RUN_PAYLOAD_TOO_LARGE,
   describeNativeRunConfigurationLimit,
@@ -81,7 +82,7 @@ const QUEUED_INPUT_DISPATCH_GRACE_MS = 2 * 60_000;
 const AUTOMATIC_DISPOSITION_GRACE_MS = 2 * 60_000;
 const WAITING_CONTINUATION_MOVE_FORWARD_MS = 15 * 60_000;
 const NO_WORK_CONTINUATION_HANDOFF_GRACE_MS = 30_000;
-const NO_WORK_CONTINUATION_CAUSES = new Set(["native_predecessor_retirement_unproven", "native_failed_before_provider_turn"]);
+const NO_WORK_CONTINUATION_CAUSES = new Set([NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, "native_failed_before_provider_turn"]);
 
 function awaitsExactRemoteResume(issue: Pick<typeof issues.$inferSelect, "status" | "executionRunId">,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "processPid" | "processGroupId">,
@@ -385,7 +386,9 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (!aiAuthRepaired && input.automaticDispositionAt !== undefined && ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)
       && now - Math.max(input.automaticDispositionAt, run.finishedAt?.getTime() ?? 0) < AUTOMATIC_DISPOSITION_GRACE_MS)
     return { ...base, state: "working", canRetry: false };
-  if (run.status === "failed" && NO_WORK_CONTINUATION_CAUSES.has(String(run.resultJson?.failureCause))
+  if (run.status === "failed"
+      && (run.errorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE
+        || NO_WORK_CONTINUATION_CAUSES.has(String(run.resultJson?.failureCause)))
       && run.resultJson?.continuationScheduling !== "refused" && run.finishedAt
       && now - run.finishedAt.getTime() < NO_WORK_CONTINUATION_HANDOFF_GRACE_MS)
     return { ...base, state: "working", canRetry: false };

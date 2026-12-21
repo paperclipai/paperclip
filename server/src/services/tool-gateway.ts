@@ -4501,7 +4501,7 @@ export function createToolGatewayService(
             ? (session.responsibleUserId ?? null)
             : (preloadedRun?.responsibleUserId ?? session.responsibleUserId ?? null)))
           : null;
-        const [guestBotConnection, catalogResult, preloadedGrantRows, preloadedMembershipRows] = await Promise.all([
+        const [guestBotConnection, catalogResult, preloadedGrantRows, preloadedOrgMemberRows, preloadedMembershipRows] = await Promise.all([
           preloadedGuestBotConnection ?? measureRunPhase("connectors.discovery.github", () =>
             cachedInToolDiscoveryScope(
               scope,
@@ -4524,6 +4524,29 @@ export function createToolGatewayService(
                 inArray(connectionGrants.connectionId, runCandidateConnectionIds),
                 inArray(connectionGrants.status, ["active", "needs_reauthorization"]),
               ))
+            : Promise.resolve(null),
+          runCandidateConnectionIds && runCandidateConnectionIds.length > 0
+            ? db
+                .select({
+                  grantId: connectionGrantMembers.grantId,
+                  subjectId: connectionGrantMembers.subjectId,
+                })
+                .from(connectionGrantMembers)
+                .innerJoin(
+                  connectionGrants,
+                  and(
+                    eq(connectionGrants.id, connectionGrantMembers.grantId),
+                    eq(connectionGrants.companyId, connectionGrantMembers.companyId),
+                  ),
+                )
+                .where(and(
+                  eq(connectionGrantMembers.companyId, session.companyId),
+                  eq(connectionGrantMembers.subjectType, "user"),
+                  inArray(connectionGrants.connectionId, runCandidateConnectionIds),
+                  eq(connectionGrants.kind, "organization"),
+                  eq(connectionGrants.isDefault, true),
+                  eq(connectionGrants.status, "active"),
+                ))
             : Promise.resolve(null),
           preloadedActingUserId
             ? db
@@ -4620,6 +4643,7 @@ export function createToolGatewayService(
           const googleWorkspaceConnections = connections.filter((item) => isGoogleWorkspaceUnifiedSlug(item.config.sourceTemplateKey));
           const needsGrantResolution = Boolean(runCandidates || googleWorkspaceConnections.length);
           let batchContext: BatchGrantResolutionContext | undefined;
+          let preloadedEligibleRunConnections: typeof connections | undefined;
           if (needsGrantResolution) {
             const runRow = preloadedRun !== undefined
               ? preloadedRun
@@ -4649,7 +4673,8 @@ export function createToolGatewayService(
                 }
               }
             }
-            const [pluginCatalog, membershipRows, orgMemberRows, delegatedRows] = await Promise.all([
+            const defaultOrgGrantIdSet = new Set(defaultOrgGrantIds);
+            const [pluginCatalog, membershipRows, orgMemberRows, delegatedRows, eligibleRunConnections] = await Promise.all([
               catalogResult.pluginApps && allPreloaded
                 ? Promise.resolve(catalogResult.pluginApps)
                 : pluginAppCatalogFor(db, connections),
@@ -4668,17 +4693,19 @@ export function createToolGatewayService(
                         .limit(1))
                 : Promise.resolve([]),
               defaultOrgGrantIds.length > 0
-                ? db
-                    .select({
-                      grantId: connectionGrantMembers.grantId,
-                      subjectId: connectionGrantMembers.subjectId,
-                    })
-                    .from(connectionGrantMembers)
-                    .where(and(
-                      eq(connectionGrantMembers.companyId, session.companyId),
-                      inArray(connectionGrantMembers.grantId, defaultOrgGrantIds),
-                      eq(connectionGrantMembers.subjectType, "user"),
-                    ))
+                ? (allGrantsPreloaded && preloadedOrgMemberRows !== null
+                    ? Promise.resolve(preloadedOrgMemberRows.filter((row) => defaultOrgGrantIdSet.has(row.grantId)))
+                    : db
+                        .select({
+                          grantId: connectionGrantMembers.grantId,
+                          subjectId: connectionGrantMembers.subjectId,
+                        })
+                        .from(connectionGrantMembers)
+                        .where(and(
+                          eq(connectionGrantMembers.companyId, session.companyId),
+                          inArray(connectionGrantMembers.grantId, defaultOrgGrantIds),
+                          eq(connectionGrantMembers.subjectType, "user"),
+                        )))
                 : Promise.resolve([]),
               !actingUserId && autonomous && session.agentId
                 ? db
@@ -4699,7 +4726,19 @@ export function createToolGatewayService(
                       eq(connectionGrants.status, "active"),
                     ))
                 : Promise.resolve(undefined),
+              runCandidates
+                ? (session.identityContextId
+                    ? Promise.resolve(connections)
+                    : filterResolvedGitHubConnectionsForRun({
+                        db,
+                        companyId: session.companyId,
+                        agentId: session.agentId!,
+                        responsibleUserId: session.responsibleUserId,
+                        connections,
+                      }))
+                : Promise.resolve(undefined),
             ]);
+            preloadedEligibleRunConnections = eligibleRunConnections;
             const orgGrantMembersByGrantId = new Map<string, string[]>();
             for (const row of orgMemberRows) {
               const list = orgGrantMembersByGrantId.get(row.grantId);
@@ -4761,9 +4800,9 @@ export function createToolGatewayService(
           }
           const resolvedGrants = new Map<string, Awaited<ReturnType<typeof resolveConnectionGrant>>>();
           if (runCandidates) {
-            const eligible = session.identityContextId ? connections : await filterResolvedGitHubConnectionsForRun({
+            const eligible = preloadedEligibleRunConnections ?? (session.identityContextId ? connections : await filterResolvedGitHubConnectionsForRun({
               db, companyId: session.companyId, agentId: session.agentId!, responsibleUserId: session.responsibleUserId, connections,
-            });
+            }));
             const authorized = new Map<string, string | null>();
             await Promise.all(eligible.map(async (connection) => {
               try {
@@ -4952,6 +4991,7 @@ export function createToolGatewayService(
               issueId: binding.issueId ?? null,
               gatewayId: session.gatewayId ?? null,
               boundaryConnectionIds: allRowConnectionIds,
+              channelConnectionIds: [...channelIds],
             },
             prewarmedDecisionCache,
           ),
