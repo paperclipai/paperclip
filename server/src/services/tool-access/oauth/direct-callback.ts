@@ -52,7 +52,7 @@ type Dependencies = {
   ensureDefaultOrganizationGrant: ReturnType<typeof createOrganizationGrantStore>;
   oauthEndpointsForConnection: ReturnType<typeof createOAuthDiscovery>["oauthEndpointsForConnection"];
   exchangeOAuthToken: ReturnType<typeof createOAuthClientProtocol>["exchangeOAuthToken"];
-  currentCloudConnector?: () => PaperclipCloudConnector | null;
+  currentCloudConnector?: (companyId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
 };
 
 export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
@@ -97,7 +97,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
       if (!input.relayClaimId) {
         throw badRequest("OAuth callback is missing a relay claim identifier", { code: "oauth_relay_claim_missing" });
       }
-      const relayClient = currentCloudConnector?.()?.mcpOAuthRelay ?? null;
+      const relayClient = (await currentCloudConnector?.(validatedState.companyId))?.mcpOAuthRelay ?? null;
       if (!relayClient) {
         throw unprocessable(
           "Paperclip Cloud OAuth callback relay is not available on this instance yet",

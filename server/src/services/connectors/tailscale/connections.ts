@@ -2,7 +2,9 @@ import { createHash, randomBytes } from "node:crypto";
 import { and, eq, gt, isNull } from "drizzle-orm";
 import { tailscaleConnections, type Db } from "@paperclipai/db";
 import { badRequest, notFound, unprocessable } from "../../../errors.js";
-import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import { resolveOAuthBrokerConnector } from "../../oauth-broker-plugin.js";
+import type { PluginWorkerManager } from "../../plugin-worker-manager.js";
 import { secretService } from "../../secrets.js";
 import { getConfiguredSecretProvider } from "../../../secrets/configured-provider.js";
 import { tailscaleNetworks } from "./network.js";
@@ -13,7 +15,8 @@ const hash = (state: string) => createHash("sha256").update(state).digest("hex")
 const projection = (row: typeof tailscaleConnections.$inferSelect) => ({ id: row.id, name: row.name, status: row.status, companyId: row.companyId });
 
 export function tailscaleConnectionService(db: Db, dependencies: {
-  connector?: () => PaperclipCloudConnector | null;
+  connector?: (companyId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
+  pluginWorkerManager?: PluginWorkerManager;
   now?: () => Date;
   secrets?: Pick<ReturnType<typeof secretService>, "create" | "createSystemSecret" | "resolveSystemSecretValue" | "rotate" | "remove">;
   networks?: Pick<typeof tailscaleNetworks, "connect" | "disconnect">;
@@ -21,9 +24,13 @@ export function tailscaleConnectionService(db: Db, dependencies: {
   const secrets = dependencies.secrets ?? secretService(db);
   const networks = dependencies.networks ?? tailscaleNetworks;
   const now = dependencies.now ?? (() => new Date());
-  const connector = () => {
-    const config = dependencies.connector ? null : paperclipCloudConnectorConfigFromEnv();
-    const result = dependencies.connector?.() ?? (config ? createPaperclipCloudConnector({ config }) : null);
+  const connector = async (companyId?: string) => {
+    const result = dependencies.connector
+      ? await dependencies.connector(companyId)
+      : await resolveOAuthBrokerConnector(db, {
+          companyId,
+          pluginWorkerManager: dependencies.pluginWorkerManager,
+        });
     if (!result) throw unprocessable("Connect this Paperclip instance to Paperclip Cloud before connecting Tailscale.", { code: "tailscale_oauth_unavailable" });
     return result;
   };
@@ -97,7 +104,7 @@ export function tailscaleConnectionService(db: Db, dependencies: {
       return (await db.select().from(tailscaleConnections).where(eq(tailscaleConnections.companyId, companyId))).map(projection);
     },
     async start(input: { companyId: string; userId: string; name: string; returnUri: string; connectionId?: string }) {
-      const client = connector();
+      const client = await connector(input.companyId);
       const state = randomBytes(32).toString("base64url");
       const expires = new Date(now().getTime() + 10 * 60_000);
       const row = input.connectionId ? await get(input.companyId, input.connectionId)
@@ -123,7 +130,7 @@ export function tailscaleConnectionService(db: Db, dependencies: {
       try {
         input.authorizeCompany(row.companyId, row.id);
         if (input.error || !input.claimId) throw badRequest("Tailscale authorization did not complete. Connect again.");
-        const grant = await connector().claim({ subject: input.userId, companyId: row.companyId, profile: "tailscale.tailnet", claimId: input.claimId, redemptionId: input.state });
+        const grant = await (await connector(row.companyId)).claim({ subject: input.userId, companyId: row.companyId, profile: "tailscale.tailnet", claimId: input.claimId, redemptionId: input.state });
         const expires = grant.accessTokenExpiresAt ? Date.parse(grant.accessTokenExpiresAt) : NaN;
         if (grant.refreshToken || !Number.isFinite(expires) || expires <= now().getTime()) throw unprocessable("Tailscale authorization expired. Connect again.");
         const [active] = await db.select({ id: tailscaleConnections.id }).from(tailscaleConnections).where(owned);

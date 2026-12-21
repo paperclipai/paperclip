@@ -309,6 +309,8 @@ import {
   PaperclipCloudConnectorError,
   type PaperclipCloudConnector,
 } from "./paperclip-cloud-connector.js";
+import { resolveOAuthBrokerConnector } from "./oauth-broker-plugin.js";
+import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import {
   createVercelConnectClient,
   vercelGrantReference,
@@ -1737,6 +1739,8 @@ export function createToolGatewayService(
     remoteHttpRequest?: (url: string, init: RequestInit) => Promise<Response>;
     /** Test seam for refreshing personal Gmail grants. */
     paperclipCloudConnector?: PaperclipCloudConnector | null;
+    /** Plugin worker manager used to resolve authorized `oauth.broker.provide` plugins. */
+    pluginWorkerManager?: PluginWorkerManager;
     /** Refreshes customer-owned/DCR OAuth grants before remote MCP execution. */
     oauthGrantRefresher?: (input: {
       companyId: string;
@@ -2035,7 +2039,7 @@ export function createToolGatewayService(
   >();
   const connectorWasProvided = options.paperclipCloudConnector !== undefined;
   let cachedCloudConnector = options.paperclipCloudConnector ?? null;
-  const currentCloudConnector = (): PaperclipCloudConnector | null => {
+  const legacyCloudConnector = (): PaperclipCloudConnector | null => {
     if (cachedCloudConnector || connectorWasProvided)
       return cachedCloudConnector;
     const config = paperclipCloudConnectorConfigFromEnv();
@@ -2043,6 +2047,15 @@ export function createToolGatewayService(
       ? createPaperclipCloudConnector({ config, now: options.now })
       : null;
     return cachedCloudConnector;
+  };
+  const currentCloudConnector = (companyId?: string): PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null> => {
+    if (connectorWasProvided) return cachedCloudConnector;
+    return resolveOAuthBrokerConnector(db, {
+      companyId,
+      pluginWorkerManager: options.pluginWorkerManager,
+      legacyConnector: legacyCloudConnector(),
+      now: options.now,
+    });
   };
   const gmailRefreshFlights = new Map<
     string,
@@ -5911,7 +5924,7 @@ export function createToolGatewayService(
     const existingFlight = gmailRefreshFlights.get(grant.id);
     if (existingFlight) return existingFlight;
     const refresh = (async () => {
-      const cloudConnector = currentCloudConnector();
+      const cloudConnector = await currentCloudConnector(connection.companyId);
       if (!cloudConnector || !connectorSubject) {
         await db
           .update(connectionGrants)

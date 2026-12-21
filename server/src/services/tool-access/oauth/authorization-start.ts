@@ -33,8 +33,8 @@ type Dependencies = {
   getConnectionRow(idOrUid: string, companyId?: string): Promise<typeof toolConnections.$inferSelect>;
   setupPolicy: ConnectionSetupPolicy;
   fixedPersonalIdentityForReconnect: ReturnType<typeof createPersonalConnectionIdentity>;
-  currentCloudConnector: () => PaperclipCloudConnector | null;
-  currentMcpOAuthRelay?: () => Promise<PaperclipCloudMcpOAuthRelayConfig | null>;
+  currentCloudConnector: (companyId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
+  currentMcpOAuthRelay?: (companyId?: string) => Promise<PaperclipCloudMcpOAuthRelayConfig | null>;
   vercelConnect: VercelConnectClient | null;
   ensureOAuthClient: ReturnType<typeof createOAuthClientRegistration>;
   oauthEndpointsForConnection: ReturnType<typeof createOAuthDiscovery>["oauthEndpointsForConnection"];
@@ -413,7 +413,7 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
           { code: "paperclip_cloud_connector_scope_not_offered" },
         );
       }
-      const cloudConnector = currentCloudConnector();
+      const cloudConnector = await currentCloudConnector(companyId);
       if (!cloudConnector) {
         throw unprocessable(
           `${providerName} connections through Paperclip are not available on this instance yet`,
@@ -524,8 +524,8 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
     if (!galleryEntry && !isSmokeLabOAuthFixture(connection) && manualEligibleForRelay) {
       try {
         advertisedRelay = currentMcpOAuthRelay
-          ? await currentMcpOAuthRelay()
-          : ((await currentCloudConnector()?.mcpOAuthRelay?.getConfig()) ?? null);
+          ? await currentMcpOAuthRelay(companyId)
+          : ((await (await currentCloudConnector(companyId))?.mcpOAuthRelay?.getConfig()) ?? null);
       } catch (error) {
         if (!(error instanceof PaperclipCloudConnectorError)) throw error;
         advertisedRelay = null;
@@ -533,9 +533,9 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
     }
     const relayClient =
       advertisedRelay && (!manualClient || storedOAuth.clientRedirectUri === advertisedRelay.callbackUrl)
-        ? (() => {
+        ? await (async () => {
             try {
-              return currentCloudConnector()?.mcpOAuthRelay ?? null;
+              return (await currentCloudConnector(companyId))?.mcpOAuthRelay ?? null;
             } catch (error) {
               if (error instanceof PaperclipCloudConnectorError) return null;
               throw error;

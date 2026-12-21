@@ -63,7 +63,7 @@ export function summarizeManagedGoogleAccess(outcomes: ManagedGoogleRevocationOu
 }
 
 export function createManagedGoogleAccessRemoval(db: Db, deps: {
-  currentCloudConnector: () => PaperclipCloudConnector | null;
+  currentCloudConnector: (companyId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
   timeoutMs?: number;
   now?: () => number;
 }) {
@@ -82,7 +82,7 @@ export function createManagedGoogleAccessRemoval(db: Db, deps: {
     let connectorUnavailable = false;
     if (target.mode === "managed") {
       try {
-        connector = deps.currentCloudConnector();
+        connector = await deps.currentCloudConnector(connection.companyId);
       } catch {
         connectorUnavailable = true;
       }

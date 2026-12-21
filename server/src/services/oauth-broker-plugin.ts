@@ -1,0 +1,537 @@
+import { and, asc, eq } from "drizzle-orm";
+import { pluginCompanySettings, pluginConfig, plugins, type Db } from "@paperclipai/db";
+import {
+  JsonRpcCallError,
+  PLUGIN_RPC_ERROR_CODES,
+  type OAuthBrokerClaimCredentialsResult,
+  type OAuthBrokerCredentialsPayload,
+  type OAuthBrokerStartAuthorizationResult,
+  type OAuthBrokerStartMcpOAuthRelaySessionResult,
+} from "@paperclipai/plugin-sdk";
+import { resolveBundledCatalogRoot, resolveBundledPluginInstalls } from "./bundled-plugins.js";
+import { getManagedInstanceConfig, type ManagedConfigEnv } from "./managed-config.js";
+import {
+  isSafeRecord,
+  mapWorkerRpcError,
+  normalizeCredentialsPayload,
+  normalizeMcpRelayCallbackPayload,
+  normalizeMcpRelaySessionResult,
+  normalizeStartAuthorizationResult,
+  normalizeStatusResult,
+  type NormalizedBrokerStatus,
+} from "./oauth-broker-plugin-validation.js";
+import {
+  PAPERCLIP_CLOUD_GRANT_REVOCATION_OUTCOMES,
+  PaperclipCloudConnectorError,
+  createPaperclipCloudConnector,
+  paperclipCloudConnectorCapabilitiesFromEnv,
+  paperclipCloudConnectorConfigFromEnv,
+  paperclipCloudConnectorConsentAllowed,
+  paperclipCloudMcpOAuthRelayFromEnv,
+  type PaperclipCloudConnector,
+  type PaperclipCloudConnectorProfileId,
+  type PaperclipCloudGrantRevocationOutcome,
+  type SealedConnectorCredentials,
+} from "./paperclip-cloud-connector.js";
+import type {
+  PaperclipCloudMcpOAuthRelayClient,
+  PaperclipCloudMcpOAuthRelayConfig,
+  PaperclipCloudMcpOAuthRelaySession,
+  SealedMcpOAuthRelayCallback,
+} from "./paperclip-cloud-mcp-oauth-relay.js";
+import type { PluginWorkerManager } from "./plugin-worker-manager.js";
+import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
+
+const DEFAULT_BROKER_RPC_TIMEOUT_MS = 15_000;
+const STATUS_RPC_TIMEOUT_MS = 10_000;
+
+function resolveManagedAutoInstallMap(env: ManagedConfigEnv): {
+  autoInstalledPluginKeys: Set<string>;
+  enabledCompaniesByPluginKey: Map<string, readonly string[]>;
+} {
+  const autoInstalledPluginKeys = new Set<string>();
+  const enabledCompaniesByPluginKey = new Map<string, readonly string[]>();
+  let managedConfig;
+  try {
+    managedConfig = getManagedInstanceConfig(env);
+  } catch {
+    return { autoInstalledPluginKeys, enabledCompaniesByPluginKey };
+  }
+  if (!managedConfig) return { autoInstalledPluginKeys, enabledCompaniesByPluginKey };
+
+  const allKeys = [
+    ...new Set([
+      ...managedConfig.plugins.autoInstall,
+      ...Object.keys(managedConfig.plugins.enabledCompanies ?? {}),
+    ]),
+  ];
+  const catalogRoot = resolveBundledCatalogRoot(env);
+  let installs: ReadonlyArray<{ key: string; pluginKey: string }> = [];
+  try {
+    installs = resolveBundledPluginInstalls(allKeys, { catalogRoot, env, enforceCatalogRoot: true });
+  } catch {
+    installs = [];
+  }
+  const pluginKeyByCatalogKey = new Map(installs.map((entry) => [entry.key, entry.pluginKey]));
+  for (const key of managedConfig.plugins.autoInstall) {
+    autoInstalledPluginKeys.add(pluginKeyByCatalogKey.get(key) ?? key);
+  }
+  for (const [key, companies] of Object.entries(managedConfig.plugins.enabledCompanies ?? {})) {
+    enabledCompaniesByPluginKey.set(pluginKeyByCatalogKey.get(key) ?? key, companies);
+  }
+  return { autoInstalledPluginKeys, enabledCompaniesByPluginKey };
+}
+
+function isAuthorizedByManagedConfig(
+  pluginKey: string,
+  companyId: string | undefined,
+  env: ManagedConfigEnv,
+): boolean {
+  const { autoInstalledPluginKeys, enabledCompaniesByPluginKey } = resolveManagedAutoInstallMap(env);
+  const enabledCompanies = enabledCompaniesByPluginKey.get(pluginKey);
+  if (enabledCompanies) {
+    return companyId !== undefined && enabledCompanies.includes(companyId);
+  }
+  return autoInstalledPluginKeys.has(pluginKey);
+}
+
+export interface ResolveOAuthBrokerOptions {
+  companyId?: string;
+  pluginWorkerManager?: PluginWorkerManager;
+  legacyConnector?: PaperclipCloudConnector | null;
+  /** When true, do not fall back to reading env vars for legacy connector. */
+  skipEnvLegacyFallback?: boolean;
+  env?: ManagedConfigEnv;
+  now?: () => number;
+}
+
+interface AuthorizedBrokerPlugin {
+  id: string;
+  pluginKey: string;
+  initialStatus: NormalizedBrokerStatus | null;
+}
+
+async function findAuthorizedOAuthBrokerPlugin(
+  db: Db,
+  workerManager: PluginWorkerManager,
+  companyId: string | undefined,
+  env: ManagedConfigEnv,
+): Promise<AuthorizedBrokerPlugin | null> {
+  const readyPlugins = await db
+    .select({
+      id: plugins.id,
+      pluginKey: plugins.pluginKey,
+      manifestJson: plugins.manifestJson,
+    })
+    .from(plugins)
+    .where(eq(plugins.status, "ready"))
+    .orderBy(asc(plugins.installOrder), asc(plugins.installedAt), asc(plugins.id));
+
+  for (const plugin of readyPlugins) {
+    const capabilities = plugin.manifestJson?.capabilities;
+    if (!Array.isArray(capabilities) || !capabilities.includes("oauth.broker.provide")) continue;
+    if (!workerManager.isRunning(plugin.id)) continue;
+    const handle = workerManager.getWorker(plugin.id);
+    if (
+      handle
+      && Array.isArray(handle.supportedMethods)
+      && handle.supportedMethods.length > 0
+      && !handle.supportedMethods.includes("getOAuthBrokerStatus")
+    ) {
+      continue;
+    }
+
+    if (companyId) {
+      const [companySetting] = await db
+        .select({ enabled: pluginCompanySettings.enabled })
+        .from(pluginCompanySettings)
+        .where(
+          and(
+            eq(pluginCompanySettings.pluginId, plugin.id),
+            eq(pluginCompanySettings.companyId, companyId),
+          ),
+        )
+        .limit(1);
+      if (companySetting && companySetting.enabled === false) {
+        continue;
+      }
+    }
+
+    let authorized = isAuthorizedByManagedConfig(plugin.pluginKey, companyId, env);
+    if (!authorized && companyId) {
+      const [configRow] = await db
+        .select({ id: pluginConfig.id })
+        .from(pluginConfig)
+        .where(and(eq(pluginConfig.pluginId, plugin.id), eq(pluginConfig.companyId, companyId)))
+        .limit(1);
+      authorized = Boolean(configRow);
+    }
+    if (!authorized) continue;
+
+    // Probe broker status so a bundled plugin that has not yet been provisioned
+    // with worker env credentials falls back cleanly to the legacy connector.
+    try {
+      const rawStatus = await workerManager.call(
+        plugin.id,
+        "getOAuthBrokerStatus",
+        companyId ? { companyId } : {},
+        STATUS_RPC_TIMEOUT_MS,
+      );
+      const status = normalizeStatusResult(rawStatus);
+      if (!status.configured) continue;
+      return { id: plugin.id, pluginKey: plugin.pluginKey, initialStatus: status };
+    } catch (error) {
+      if (error instanceof JsonRpcCallError && error.code === PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED) {
+        continue;
+      }
+      // Configured/authorized plugin failed transiently at runtime; surface its
+      // availability through the adapter rather than silently switching brokers.
+      return { id: plugin.id, pluginKey: plugin.pluginKey, initialStatus: null };
+    }
+  }
+
+  return null;
+}
+
+function createPluginOAuthBrokerAdapter(input: {
+  pluginId: string;
+  companyId?: string;
+  workerManager: PluginWorkerManager;
+  initialStatus: NormalizedBrokerStatus | null;
+  legacyConnector: PaperclipCloudConnector | null;
+}): PaperclipCloudConnector {
+  const { pluginId, companyId, workerManager, legacyConnector } = input;
+  let lastStatus: NormalizedBrokerStatus | null = input.initialStatus;
+
+  async function readLiveStatus(targetCompanyId?: string): Promise<NormalizedBrokerStatus> {
+    try {
+      const raw = await workerManager.call(
+        pluginId,
+        "getOAuthBrokerStatus",
+        (targetCompanyId ?? companyId) ? { companyId: targetCompanyId ?? companyId } : {},
+        STATUS_RPC_TIMEOUT_MS,
+      );
+      const normalized = normalizeStatusResult(raw);
+      lastStatus = normalized;
+      return normalized;
+    } catch (error) {
+      throw mapWorkerRpcError(error);
+    }
+  }
+
+  function requireLegacy(methodName: string): PaperclipCloudConnector {
+    if (!legacyConnector) {
+      throw new PaperclipCloudConnectorError(
+        `Paperclip Cloud connector operation "${methodName}" is not configured`,
+        "CONNECTOR_UNAVAILABLE",
+      );
+    }
+    return legacyConnector;
+  }
+
+  const mcpOAuthRelay: PaperclipCloudMcpOAuthRelayClient = {
+    async getConfig(): Promise<PaperclipCloudMcpOAuthRelayConfig | null> {
+      try {
+        return (await readLiveStatus()).mcpOAuthRelay;
+      } catch {
+        return lastStatus?.mcpOAuthRelay ?? null;
+      }
+    },
+    async startSession(values): Promise<PaperclipCloudMcpOAuthRelaySession> {
+      try {
+        const raw: OAuthBrokerStartMcpOAuthRelaySessionResult = await workerManager.call(
+          pluginId,
+          "startMcpOAuthRelaySession",
+          {
+            subject: values.subject,
+            companyId: values.companyId,
+            returnUri: values.returnUri,
+            returnState: values.returnState,
+          },
+          DEFAULT_BROKER_RPC_TIMEOUT_MS,
+        );
+        return normalizeMcpRelaySessionResult(raw, lastStatus?.brokerOrigin ?? null);
+      } catch (error) {
+        throw mapWorkerRpcError(error);
+      }
+    },
+    async claim(values): Promise<SealedMcpOAuthRelayCallback> {
+      try {
+        const raw: OAuthBrokerClaimCredentialsResult = await workerManager.call(
+          pluginId,
+          "claimBrokerCredentials",
+          {
+            subject: values.subject,
+            companyId: values.companyId,
+            profile: "mcp.oauth_relay",
+            claimId: values.claimId,
+            redemptionId: values.redemptionId,
+          },
+          DEFAULT_BROKER_RPC_TIMEOUT_MS,
+        );
+        return normalizeMcpRelayCallbackPayload(raw, {
+          subject: values.subject,
+          companyId: values.companyId,
+          brokerOrigin: lastStatus?.brokerOrigin ?? null,
+        });
+      } catch (error) {
+        throw mapWorkerRpcError(error);
+      }
+    },
+  };
+
+  return {
+    ...(lastStatus?.instanceIdentity
+      ? { instanceIdentity: () => lastStatus!.instanceIdentity! }
+      : legacyConnector?.instanceIdentity
+        ? { instanceIdentity: () => legacyConnector.instanceIdentity!() }
+        : {}),
+    async readCapabilities(): Promise<{ profiles: PaperclipCloudConnectorProfileId[]; confirmed: boolean }> {
+      try {
+        const status = await readLiveStatus();
+        return { profiles: status.capabilities, confirmed: status.confirmed };
+      } catch {
+        return { profiles: lastStatus?.capabilities ?? [], confirmed: false };
+      }
+    },
+    async getCapabilities(): Promise<PaperclipCloudConnectorProfileId[]> {
+      try {
+        return (await readLiveStatus()).capabilities;
+      } catch {
+        return lastStatus?.capabilities ?? [];
+      }
+    },
+    async getInstanceStatus(): Promise<"active" | "suspended" | "removed"> {
+      const status = await readLiveStatus();
+      if (status.status === "active" || status.status === "suspended" || status.status === "removed") {
+        return status.status;
+      }
+      throw new PaperclipCloudConnectorError("OAuth broker is unavailable", "CONNECTOR_UNAVAILABLE");
+    },
+    async getConfirmedInstanceStatus(): Promise<"active" | "suspended" | "removed" | "unknown_instance"> {
+      const status = await readLiveStatus();
+      if (status.status === "removed" && !status.confirmed) return "unknown_instance";
+      if (status.status === "active" || status.status === "suspended" || status.status === "removed") {
+        return status.status;
+      }
+      throw new PaperclipCloudConnectorError("OAuth broker is unavailable", "CONNECTOR_UNAVAILABLE");
+    },
+    async getSlackManagerAppId(): Promise<string | null> {
+      try {
+        const status = await readLiveStatus();
+        return status.status === "active" && status.capabilities.includes("slack.manager")
+          ? status.slackManagerAppId
+          : null;
+      } catch {
+        return null;
+      }
+    },
+    mcpOAuthRelay,
+    async startAuthorization(values) {
+      const profile = values.profile ?? "gmail.draft";
+      if (!paperclipCloudConnectorConsentAllowed(profile)) {
+        throw new PaperclipCloudConnectorError(
+          "This permission set is not offered through Paperclip's Google app",
+          "CONNECTOR_CONFIG_INVALID",
+        );
+      }
+      try {
+        const raw: OAuthBrokerStartAuthorizationResult = await workerManager.call(
+          pluginId,
+          "startBrokerAuthorization",
+          {
+            subject: values.subject,
+            companyId: values.companyId,
+            profile,
+            ...(values.scopes ? { scopes: values.scopes } : {}),
+            returnUri: values.returnUri,
+            returnState: values.returnState,
+          },
+          DEFAULT_BROKER_RPC_TIMEOUT_MS,
+        );
+        return normalizeStartAuthorizationResult(raw, profile, lastStatus?.brokerOrigin ?? null);
+      } catch (error) {
+        throw mapWorkerRpcError(error);
+      }
+    },
+    async claim(values): Promise<SealedConnectorCredentials> {
+      const profile = values.profile ?? "gmail.draft";
+      try {
+        const raw: OAuthBrokerClaimCredentialsResult = await workerManager.call(
+          pluginId,
+          "claimBrokerCredentials",
+          {
+            subject: values.subject,
+            companyId: values.companyId,
+            profile,
+            ...(values.scopes ? { scopes: values.scopes } : {}),
+            claimId: values.claimId,
+            redemptionId: values.redemptionId,
+          },
+          DEFAULT_BROKER_RPC_TIMEOUT_MS,
+        );
+        return normalizeCredentialsPayload(raw, {
+          subject: values.subject,
+          companyId: values.companyId,
+          profile,
+        });
+      } catch (error) {
+        throw mapWorkerRpcError(error);
+      }
+    },
+    async refresh(values): Promise<SealedConnectorCredentials> {
+      const profile = values.profile ?? "gmail.draft";
+      try {
+        const raw: OAuthBrokerCredentialsPayload = await workerManager.call(
+          pluginId,
+          "refreshBrokerCredentials",
+          {
+            subject: values.subject,
+            companyId: values.companyId,
+            profile,
+            refreshToken: values.refreshToken,
+          },
+          DEFAULT_BROKER_RPC_TIMEOUT_MS,
+        );
+        return normalizeCredentialsPayload(raw, {
+          subject: values.subject,
+          companyId: values.companyId,
+          profile,
+        });
+      } catch (error) {
+        throw mapWorkerRpcError(error);
+      }
+    },
+    async revoke(values): Promise<{ outcome?: PaperclipCloudGrantRevocationOutcome }> {
+      const profile = values.profile ?? "gmail.draft";
+      const rpcTimeoutMs = values.timeoutMs !== undefined && values.timeoutMs > 0
+        ? Math.max(values.timeoutMs + 1_000, 1_000)
+        : DEFAULT_BROKER_RPC_TIMEOUT_MS;
+      try {
+        const raw = await workerManager.call(
+          pluginId,
+          "revokeBrokerToken",
+          {
+            subject: values.subject,
+            companyId: values.companyId,
+            profile,
+            token: values.token,
+            ...(values.timeoutMs !== undefined ? { timeoutMs: values.timeoutMs } : {}),
+          },
+          rpcTimeoutMs,
+        );
+        const outcome = isSafeRecord(raw) ? raw.outcome : undefined;
+        return typeof outcome === "string"
+          && (PAPERCLIP_CLOUD_GRANT_REVOCATION_OUTCOMES as readonly string[]).includes(outcome)
+          ? { outcome: outcome as PaperclipCloudGrantRevocationOutcome }
+          : {};
+      } catch (error) {
+        throw mapWorkerRpcError(error);
+      }
+    },
+    // Non-OAuth methods delegate to the legacy connector until Streams D3/D4 migrate them.
+    syncMcpClientMirror: (serialized) => requireLegacy("syncMcpClientMirror").syncMcpClientMirror(serialized),
+    syncMcpRevocationIndex: (values) => requireLegacy("syncMcpRevocationIndex").syncMcpRevocationIndex(values),
+    dotSubscriptionAuthority: (values) => requireLegacy("dotSubscriptionAuthority").dotSubscriptionAuthority(values),
+    eventWakeVersion: () => legacyConnector?.eventWakeVersion() ?? null,
+    slackEventsAvailable: () => requireLegacy("slackEventsAvailable").slackEventsAvailable(),
+    slackEventEnrollment: (values) => requireLegacy("slackEventEnrollment").slackEventEnrollment(values),
+    githubAppsAvailable: () => requireLegacy("githubAppsAvailable").githubAppsAvailable(),
+    githubApp: (values) => requireLegacy("githubApp").githubApp(values),
+    claimGitHubApp: (values) => requireLegacy("claimGitHubApp").claimGitHubApp(values),
+    setWebhookBinding: (values) => requireLegacy("setWebhookBinding").setWebhookBinding(values),
+    leaseEvents: (values) => requireLegacy("leaseEvents").leaseEvents(values),
+    acknowledgeEventsWithReceipts: (values) => requireLegacy("acknowledgeEventsWithReceipts").acknowledgeEventsWithReceipts(values),
+    acknowledgeEvents: (values) => requireLegacy("acknowledgeEvents").acknowledgeEvents(values),
+  };
+}
+
+function legacyConnectorFromEnv(options: ResolveOAuthBrokerOptions): PaperclipCloudConnector | null {
+  if (options.legacyConnector !== undefined) return options.legacyConnector;
+  if (options.skipEnvLegacyFallback) return null;
+  const config = paperclipCloudConnectorConfigFromEnv(options.env as NodeJS.ProcessEnv | undefined);
+  return config ? createPaperclipCloudConnector({ config, now: options.now }) : null;
+}
+
+/**
+ * Resolves the active OAuth broker connector for a company: prefers an
+ * authorized, running `oauth.broker.provide` plugin and falls back to the
+ * legacy `paperclip-cloud-connector` HTTP client when no authorized plugin is
+ * active or configured.
+ */
+export async function resolveOAuthBrokerConnector(
+  db: Db,
+  options: ResolveOAuthBrokerOptions = {},
+): Promise<PaperclipCloudConnector | null> {
+  const env = options.env ?? process.env;
+  const workerManager = options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
+  if (workerManager) {
+    const authorized = await findAuthorizedOAuthBrokerPlugin(db, workerManager, options.companyId, env);
+    if (authorized) {
+      let legacy: PaperclipCloudConnector | null = null;
+      try {
+        legacy = legacyConnectorFromEnv(options);
+      } catch {
+        legacy = null;
+      }
+      return createPluginOAuthBrokerAdapter({
+        pluginId: authorized.id,
+        companyId: options.companyId,
+        workerManager,
+        initialStatus: authorized.initialStatus,
+        legacyConnector: legacy,
+      });
+    }
+  }
+  return legacyConnectorFromEnv(options);
+}
+
+/**
+ * Resolves advertised OAuth broker profiles for a company: uses an authorized
+ * `oauth.broker.provide` plugin when active, falling back to the legacy env
+ * capability reader otherwise.
+ */
+export async function resolveOAuthBrokerCapabilities(
+  db: Db,
+  options: Omit<ResolveOAuthBrokerOptions, "legacyConnector"> & {
+    explicitConnector?: PaperclipCloudConnector | null;
+  } = {},
+): Promise<PaperclipCloudConnectorProfileId[]> {
+  if (options.explicitConnector !== undefined) {
+    return (await options.explicitConnector?.getCapabilities()) ?? [];
+  }
+  const env = options.env ?? process.env;
+  const workerManager = options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
+  if (workerManager) {
+    const authorized = await findAuthorizedOAuthBrokerPlugin(db, workerManager, options.companyId, env);
+    if (authorized) {
+      return authorized.initialStatus?.capabilities ?? [];
+    }
+  }
+  return paperclipCloudConnectorCapabilitiesFromEnv(env as NodeJS.ProcessEnv);
+}
+
+/**
+ * Resolves MCP OAuth callback relay configuration for a company: uses an
+ * authorized `oauth.broker.provide` plugin when active, falling back to the
+ * legacy env relay reader otherwise.
+ */
+export async function resolveOAuthBrokerMcpRelayConfig(
+  db: Db,
+  options: Omit<ResolveOAuthBrokerOptions, "legacyConnector"> & {
+    explicitConnector?: PaperclipCloudConnector | null;
+  } = {},
+): Promise<PaperclipCloudMcpOAuthRelayConfig | null> {
+  if (options.explicitConnector !== undefined) {
+    return (await options.explicitConnector?.mcpOAuthRelay?.getConfig()) ?? null;
+  }
+  const env = options.env ?? process.env;
+  const workerManager = options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
+  if (workerManager) {
+    const authorized = await findAuthorizedOAuthBrokerPlugin(db, workerManager, options.companyId, env);
+    if (authorized) {
+      return authorized.initialStatus?.mcpOAuthRelay ?? null;
+    }
+  }
+  return paperclipCloudMcpOAuthRelayFromEnv(env as NodeJS.ProcessEnv);
+}

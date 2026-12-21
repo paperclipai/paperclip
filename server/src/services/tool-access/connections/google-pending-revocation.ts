@@ -416,7 +416,7 @@ export async function queueMemberGoogleRevocations(tx: Db, input: {
 }
 
 export function createGooglePendingRevocation(db: Db, deps: {
-  currentCloudConnector: () => PaperclipCloudConnector | null;
+  currentCloudConnector: (companyId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
   now?: () => number;
   timeoutMs?: number;
 }) {
@@ -505,7 +505,7 @@ export function createGooglePendingRevocation(db: Db, deps: {
     } else {
       let connector: PaperclipCloudConnector | null = null;
       try {
-        connector = deps.currentCloudConnector();
+        connector = await deps.currentCloudConnector(row.companyId);
       } catch {
         connector = null;
       }

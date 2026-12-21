@@ -37,7 +37,7 @@ type Dependencies = {
   refreshCatalog: RefreshConnectionCatalog;
   finishOAuthCatalogWithRecommendedDefaults: OAuthCatalogCompletion;
   store: Pick<OAuthCredentialStore, "createOrRotateOAuthSecret" | "syncCredentialBindings">;
-  currentCloudConnector: () => PaperclipCloudConnector | null;
+  currentCloudConnector: (companyId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
   syncGitHubGrantBindings: ReturnType<typeof createGitHubGrantContinuity>["syncGitHubGrantBindings"];
 };
 
@@ -99,7 +99,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
       throw badRequest(
         `${providerName} callback is missing a claim identifier`,
       );
-    const cloudConnector = currentCloudConnector();
+    const cloudConnector = await currentCloudConnector(stateRow.companyId);
     if (!cloudConnector) {
       throw unprocessable(
         `${providerName} connections through Paperclip are not available on this instance yet`,

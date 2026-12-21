@@ -1658,6 +1658,7 @@ export const PLUGIN_CAPABILITIES = [
   "agent.tools.register",
   // Connectors
   "connectors.provide",
+  "oauth.broker.provide",
   // UI
   "instance.settings.register",
   "ui.sidebar.register",

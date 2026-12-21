@@ -10,6 +10,40 @@ import type {
   AiProviderRuntimeRequest,
   AiProviderRuntimeResult,
 } from "@paperclipai/shared";
+import type {
+  OAuthBrokerStatusParams,
+  OAuthBrokerStatusResult,
+  OAuthBrokerStartAuthorizationParams,
+  OAuthBrokerStartAuthorizationResult,
+  OAuthBrokerStartMcpOAuthRelaySessionParams,
+  OAuthBrokerStartMcpOAuthRelaySessionResult,
+  OAuthBrokerClaimCredentialsParams,
+  OAuthBrokerClaimCredentialsResult,
+  OAuthBrokerRefreshCredentialsParams,
+  OAuthBrokerCredentialsPayload,
+  OAuthBrokerRevokeTokenParams,
+  OAuthBrokerRevokeTokenResult,
+} from "./oauth-broker.js";
+export type {
+  OAuthBrokerMcpRelayConfig,
+  OAuthBrokerInstanceIdentity,
+  OAuthBrokerStatusParams,
+  OAuthBrokerStatusResult,
+  OAuthBrokerStartAuthorizationParams,
+  OAuthBrokerAuthorizationHandoff,
+  OAuthBrokerStartAuthorizationResult,
+  OAuthBrokerStartMcpOAuthRelaySessionParams,
+  OAuthBrokerStartMcpOAuthRelaySessionResult,
+  OAuthBrokerClaimCredentialsParams,
+  OAuthBrokerCredentialsPayload,
+  OAuthBrokerMcpRelayCallbackPayload,
+  OAuthBrokerClaimCredentialsResult,
+  OAuthBrokerRefreshCredentialsParams,
+  OAuthBrokerRevokeTokenParams,
+  OAuthBrokerRevokeTokenResult,
+  OAuthBrokerErrorData,
+} from "./oauth-broker.js";
+export { oauthBrokerErrorData } from "./oauth-broker.js";
 /**
  * JSON-RPC 2.0 message types and protocol helpers for the host ↔ worker IPC
  * channel.
@@ -1479,6 +1513,33 @@ export interface HostToWorkerMethods {
   getAiProviderCatalog: [params: Record<string, never>, result: AiProviderCatalogResult];
   prepareAiProviderRuntime: [params: AiProviderRuntimeRequest, result: AiProviderRuntimeResult];
   revokeAiProviderRuntime: [params: AiProviderRevokeRequest, result: void];
+  /** Read OAuth broker availability, advertised profiles, and MCP OAuth relay endpoints. */
+  getOAuthBrokerStatus: [params: OAuthBrokerStatusParams, result: OAuthBrokerStatusResult];
+  /** Start a brokered OAuth authorization session. Sensitive: never log params or handoff tokens. */
+  startBrokerAuthorization: [
+    params: OAuthBrokerStartAuthorizationParams,
+    result: OAuthBrokerStartAuthorizationResult,
+  ];
+  /** Start a brokered MCP OAuth callback relay session. Sensitive: never log state values. */
+  startMcpOAuthRelaySession: [
+    params: OAuthBrokerStartMcpOAuthRelaySessionParams,
+    result: OAuthBrokerStartMcpOAuthRelaySessionResult,
+  ];
+  /** Redeem an authorization claim for plaintext credentials or MCP relay callback data. Sensitive: never log. */
+  claimBrokerCredentials: [
+    params: OAuthBrokerClaimCredentialsParams,
+    result: OAuthBrokerClaimCredentialsResult,
+  ];
+  /** Refresh an OAuth grant via the broker. Sensitive: never log refreshToken or credentials. */
+  refreshBrokerCredentials: [
+    params: OAuthBrokerRefreshCredentialsParams,
+    result: OAuthBrokerCredentialsPayload,
+  ];
+  /** Revoke an upstream OAuth token via the broker. Sensitive: never log token. */
+  revokeBrokerToken: [
+    params: OAuthBrokerRevokeTokenParams,
+    result: OAuthBrokerRevokeTokenResult,
+  ];
   resolveExternalObject: [
     params: ResolveExternalObjectParams,
     result: PluginExternalObjectResolveResult,
@@ -1625,6 +1686,12 @@ const optionalWorkerMethods = [
   "getAiProviderCatalog",
   "prepareAiProviderRuntime",
   "revokeAiProviderRuntime",
+  "getOAuthBrokerStatus",
+  "startBrokerAuthorization",
+  "startMcpOAuthRelaySession",
+  "claimBrokerCredentials",
+  "refreshBrokerCredentials",
+  "revokeBrokerToken",
   "resolveExternalObject",
   "refreshExternalObjects",
   "environmentValidateConfig",

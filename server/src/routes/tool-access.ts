@@ -111,9 +111,11 @@ import {
   isPaperclipCloudConnectorStrategy,
   invalidatePaperclipCloudConnectorCapabilities,
   type PaperclipCloudConnector,
-  paperclipCloudConnectorCapabilitiesFromEnv,
-  paperclipCloudMcpOAuthRelayFromEnv,
 } from "../services/paperclip-cloud-connector.js";
+import {
+  resolveOAuthBrokerCapabilities,
+  resolveOAuthBrokerMcpRelayConfig,
+} from "../services/oauth-broker-plugin.js";
 import { paperclipGoogleSignInAvailable } from "../services/google-sign-in-availability.js";
 import { runtimeCanonicalOrigin } from "../services/cloud-runtime-identity.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -1070,13 +1072,12 @@ function connectorEnrollmentPrincipal(req: Request): string {
     activeToolMembership(req, companyId);
   }
 
-  function currentMcpOAuthRelay() {
-    if (options.paperclipCloudConnector === undefined) {
-      return paperclipCloudMcpOAuthRelayFromEnv();
-    }
-    return options.paperclipCloudConnector?.mcpOAuthRelay
-      ? options.paperclipCloudConnector.mcpOAuthRelay.getConfig()
-      : Promise.resolve(null);
+  function currentMcpOAuthRelay(companyId: string) {
+    return resolveOAuthBrokerMcpRelayConfig(db, {
+      companyId,
+      pluginWorkerManager: options.pluginWorkerManager,
+      ...(options.paperclipCloudConnector !== undefined ? { explicitConnector: options.paperclipCloudConnector } : {}),
+    });
   }
 
   function omitGalleryServerOnlyFields<T extends { reviewedTools?: unknown }>(app: T): Omit<T, "reviewedTools"> {
@@ -1112,12 +1113,12 @@ function connectorEnrollmentPrincipal(req: Request): string {
       aiRouterCatalog,
       aiProviderCatalog,
     ] = await Promise.all([
-      options.paperclipCloudConnector === undefined
-        ? paperclipCloudConnectorCapabilitiesFromEnv()
-        : options.paperclipCloudConnector
-          ? options.paperclipCloudConnector.getCapabilities()
-          : Promise.resolve([]),
-      currentMcpOAuthRelay(),
+      resolveOAuthBrokerCapabilities(db, {
+        companyId,
+        pluginWorkerManager: options.pluginWorkerManager,
+        ...(options.paperclipCloudConnector !== undefined ? { explicitConnector: options.paperclipCloudConnector } : {}),
+      }),
+      currentMcpOAuthRelay(companyId),
       instanceSettingsService(db).getExperimental(),
       loadPluginAppCatalog(db),
       describeConnectionCreateCapabilities(req, companyId),
@@ -1294,7 +1295,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       const companyId = req.params.companyId as string;
       assertToolAppMutationAccess(req, companyId);
       assertNotThisPaperclip(req, req.body.link);
-      const mcpOAuthRelay = await currentMcpOAuthRelay();
+      const mcpOAuthRelay = await currentMcpOAuthRelay(companyId);
       let redirectUri: string | null = mcpOAuthRelay?.callbackUrl ?? null;
       if (!redirectUri) {
         try {
