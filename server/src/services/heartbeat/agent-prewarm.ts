@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, heartbeatRuns } from "@paperclipai/db";
+import { agents, heartbeatRuns, projects } from "@paperclipai/db";
 import {
   aiRuntimeConnectionBindingSchema,
   type PluginEnvironmentConfig,
@@ -12,6 +12,7 @@ import { companySkillService } from "../company-skills.js";
 import { environmentService } from "../environments.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import {
+  describePluginEnvironmentTaskForPrewarm,
   probePluginEnvironmentDriver,
   resumePluginEnvironmentLease,
 } from "../plugin-environment-driver.js";
@@ -20,6 +21,11 @@ import { abandonedWorkspaceFilesParked } from "../remote-workspace-abandoned-fil
 import { secretService } from "../secrets.js";
 import { isIdleTaskDrainActive, trackIdleWork } from "../task-admission.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
+import {
+  defaultPluginTaskDescribeCache,
+  type PluginTaskDescribeCache,
+} from "../native-runtime/plugin-task-describe-cache.js";
+import { materializeSkillAsset } from "../native-runtime/runtime-context.js";
 import { prepareHeartbeatExecutionConfiguration } from "./execution-configuration.js";
 import {
   computeWarmTurnWorkspacePolicyScope,
@@ -36,6 +42,29 @@ export const PREWARM_SYNTHETIC_ISSUE_ID = "00000000-0000-4000-8000-000000000000"
 
 const NON_INVOKABLE_AGENT_STATUSES = new Set(["paused", "terminated", "pending_approval"]);
 
+export const PREWARM_MAX_MENTIONED_SKILL_KEYS = 20;
+export const PREWARM_MAX_SKILL_KEY_LENGTH = 160;
+
+export function normalizeMentionedSkillKeys(keys?: readonly string[] | null): string[] {
+  if (!keys || keys.length === 0) return [];
+  const normalized = new Set<string>();
+  for (const raw of keys) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > PREWARM_MAX_SKILL_KEY_LENGTH) continue;
+    normalized.add(trimmed);
+    if (normalized.size >= PREWARM_MAX_MENTIONED_SKILL_KEYS) break;
+  }
+  return [...normalized].sort();
+}
+
+export function formatPrewarmScopeSignature(
+  projectId: string | null,
+  mentionedSkillKeys: readonly string[],
+): string {
+  return `${projectId ?? ""}\0${mentionedSkillKeys.join("\u001f")}`;
+}
+
 export type AgentPrewarmSource = "composer" | "onboarding";
 export type AgentPrewarmStatus = "started" | "debounced" | "skipped";
 
@@ -45,6 +74,8 @@ export interface AgentPrewarmRequest {
   agentId: string;
   source?: AgentPrewarmSource;
   previousAgentId?: string | null;
+  projectId?: string | null;
+  mentionedSkillKeys?: string[];
 }
 
 export interface AgentPrewarmResult {
@@ -60,6 +91,8 @@ export interface AgentPrewarmRunnerInput {
   userId: string;
   agentId: string;
   source: AgentPrewarmSource;
+  projectId: string | null;
+  mentionedSkillKeys: string[];
   signal: AbortSignal;
 }
 
@@ -76,6 +109,7 @@ export interface AgentPrewarmCoordinatorOptions {
 
 interface ActivePrewarmEntry {
   agentId: string;
+  scopeSignature: string;
   startedAtMs: number;
   expiresAtMs: number;
   controller: AbortController;
@@ -86,11 +120,15 @@ interface ActivePrewarmEntry {
 interface InFlightPrewarmEntry {
   done: Promise<void>;
   controller: AbortController;
+  scopeSignature: string;
   pendingRestart: {
     companyId: string;
     userId: string;
     agentId: string;
     source: AgentPrewarmSource;
+    projectId: string | null;
+    mentionedSkillKeys: string[];
+    scopeSignature: string;
   } | null;
 }
 
@@ -107,7 +145,7 @@ export class AgentPrewarmCoordinator {
   private readonly idleTtlMs: number;
   private readonly activeByUser = new Map<string, Map<string, ActivePrewarmEntry>>();
   private readonly inFlightByUser = new Map<string, Map<string, InFlightPrewarmEntry>>();
-  private readonly lastTriggeredAt = new Map<string, number>();
+  private readonly lastTriggeredAt = new Map<string, { ts: number; scopeSignature: string }>();
   private readonly lastRestartedAt = new Map<string, number>();
   private readonly recentStartsByUser = new Map<string, number[]>();
   private disposed = false;
@@ -146,8 +184,8 @@ export class AgentPrewarmCoordinator {
 
   private pruneStaleDebounce(nowMs: number): void {
     if (this.lastTriggeredAt.size >= 256) {
-      for (const [key, ts] of this.lastTriggeredAt.entries()) {
-        if (nowMs - ts >= this.debounceMs) {
+      for (const [key, entry] of this.lastTriggeredAt.entries()) {
+        if (nowMs - entry.ts >= this.debounceMs) {
           this.lastTriggeredAt.delete(key);
         }
       }
@@ -216,6 +254,9 @@ export class AgentPrewarmCoordinator {
     userId: string;
     agentId: string;
     source: AgentPrewarmSource;
+    projectId: string | null;
+    mentionedSkillKeys: string[];
+    scopeSignature: string;
     nowMs: number;
     cancelledPreviousAgentId: string | null;
   }): AgentPrewarmResult {
@@ -288,7 +329,10 @@ export class AgentPrewarmCoordinator {
     }, this.idleTtlMs);
     idleTimer.unref?.();
 
-    this.lastTriggeredAt.set(this.debounceKey(input.companyId, input.userId, input.agentId), input.nowMs);
+    this.lastTriggeredAt.set(
+      this.debounceKey(input.companyId, input.userId, input.agentId),
+      { ts: input.nowMs, scopeSignature: input.scopeSignature },
+    );
     this.recordStart(userKey, input.nowMs);
 
     let runPromise: Promise<void>;
@@ -299,6 +343,8 @@ export class AgentPrewarmCoordinator {
           userId: input.userId,
           agentId: input.agentId,
           source: input.source,
+          projectId: input.projectId,
+          mentionedSkillKeys: input.mentionedSkillKeys,
           signal: controller.signal,
         }),
       );
@@ -315,6 +361,7 @@ export class AgentPrewarmCoordinator {
     const inFlightEntry: InFlightPrewarmEntry = {
       done: Promise.resolve(),
       controller,
+      scopeSignature: input.scopeSignature,
       pendingRestart: null,
     };
 
@@ -353,6 +400,7 @@ export class AgentPrewarmCoordinator {
 
     userMap.set(input.agentId, {
       agentId: input.agentId,
+      scopeSignature: input.scopeSignature,
       startedAtMs: input.nowMs,
       expiresAtMs: input.nowMs + this.idleTtlMs,
       controller,
@@ -372,6 +420,9 @@ export class AgentPrewarmCoordinator {
     const nowMs = this.now();
     const userKey = this.userScopeKey(input.companyId, input.userId);
     const source: AgentPrewarmSource = input.source ?? "composer";
+    const projectId = input.projectId ?? null;
+    const mentionedSkillKeys = normalizeMentionedSkillKeys(input.mentionedSkillKeys);
+    const scopeSignature = formatPrewarmScopeSignature(projectId, mentionedSkillKeys);
 
     this.pruneExpired(userKey, nowMs);
     this.pruneStaleDebounce(nowMs);
@@ -395,22 +446,49 @@ export class AgentPrewarmCoordinator {
     const dKey = this.debounceKey(input.companyId, input.userId, input.agentId);
     const inFlightEntry = this.inFlightByUser.get(userKey)?.get(input.agentId);
     if (inFlightEntry) {
-      const lastRestartTs = this.lastRestartedAt.get(dKey);
-      const restartAllowed = lastRestartTs === undefined || nowMs - lastRestartTs >= this.debounceMs;
-      if (inFlightEntry.controller.signal.aborted && restartAllowed && !this.isRateLimited(userKey, nowMs)) {
-        this.lastRestartedAt.set(dKey, nowMs);
-        inFlightEntry.pendingRestart = {
-          companyId: input.companyId,
-          userId: input.userId,
-          agentId: input.agentId,
-          source,
-        };
-        return {
-          status: "started",
-          agentId: input.agentId,
-          reason: "restarting_after_cancel",
-          cancelledPreviousAgentId,
-        };
+      if (inFlightEntry.scopeSignature !== scopeSignature && !inFlightEntry.controller.signal.aborted) {
+        this.cancel(input.companyId, input.userId, input.agentId);
+      }
+      if (inFlightEntry.controller.signal.aborted) {
+        // If a restart is already queued while settling, update it in-place to the
+        // latest requested scope without charging another restart slot.
+        if (inFlightEntry.pendingRestart !== null) {
+          inFlightEntry.pendingRestart = {
+            companyId: input.companyId,
+            userId: input.userId,
+            agentId: input.agentId,
+            source,
+            projectId,
+            mentionedSkillKeys,
+            scopeSignature,
+          };
+          return {
+            status: "started",
+            agentId: input.agentId,
+            reason: "restarting_after_cancel",
+            cancelledPreviousAgentId,
+          };
+        }
+        const lastRestartTs = this.lastRestartedAt.get(dKey);
+        const restartAllowed = lastRestartTs === undefined || nowMs - lastRestartTs >= this.debounceMs;
+        if (restartAllowed && !this.isRateLimited(userKey, nowMs)) {
+          this.lastRestartedAt.set(dKey, nowMs);
+          inFlightEntry.pendingRestart = {
+            companyId: input.companyId,
+            userId: input.userId,
+            agentId: input.agentId,
+            source,
+            projectId,
+            mentionedSkillKeys,
+            scopeSignature,
+          };
+          return {
+            status: "started",
+            agentId: input.agentId,
+            reason: "restarting_after_cancel",
+            cancelledPreviousAgentId,
+          };
+        }
       }
       return {
         status: "debounced",
@@ -420,14 +498,22 @@ export class AgentPrewarmCoordinator {
       };
     }
 
-    const previousTs = this.lastTriggeredAt.get(dKey);
-    if (previousTs !== undefined && nowMs - previousTs < this.debounceMs) {
-      return {
-        status: "debounced",
-        agentId: input.agentId,
-        reason: "debounced",
-        cancelledPreviousAgentId,
-      };
+    const previousEntry = this.lastTriggeredAt.get(dKey);
+    if (previousEntry !== undefined && nowMs - previousEntry.ts < this.debounceMs) {
+      const lastRestartTs = this.lastRestartedAt.get(dKey);
+      const scopeRestartAllowed =
+        previousEntry.scopeSignature !== scopeSignature &&
+        (lastRestartTs === undefined || nowMs - lastRestartTs >= this.debounceMs) &&
+        !this.isRateLimited(userKey, nowMs);
+      if (!scopeRestartAllowed) {
+        return {
+          status: "debounced",
+          agentId: input.agentId,
+          reason: "debounced",
+          cancelledPreviousAgentId,
+        };
+      }
+      this.lastRestartedAt.set(dKey, nowMs);
     }
 
     return this.startPrewarmEntry({
@@ -435,6 +521,9 @@ export class AgentPrewarmCoordinator {
       userId: input.userId,
       agentId: input.agentId,
       source,
+      projectId,
+      mentionedSkillKeys,
+      scopeSignature,
       nowMs,
       cancelledPreviousAgentId,
     });
@@ -495,9 +584,12 @@ export class AgentPrewarmCoordinator {
 export interface AgentPrewarmRuntimeDeps {
   pluginWorkerManager?: PluginWorkerManager;
   warmPrepareCache?: WarmTurnPrepareCache;
+  pluginTaskDescribeCache?: PluginTaskDescribeCache;
   envWakeTimeoutMs?: number;
   resumePluginEnvironmentLease?: typeof resumePluginEnvironmentLease;
   probePluginEnvironmentDriver?: typeof probePluginEnvironmentDriver;
+  describePluginEnvironmentTaskForPrewarm?: typeof describePluginEnvironmentTaskForPrewarm;
+  materializeSkillAsset?: typeof materializeSkillAsset;
 }
 
 export async function runAgentPrewarmWork(
@@ -514,6 +606,22 @@ export async function runAgentPrewarmWork(
     .then((rows) => rows[0] ?? null);
 
   if (!agent || !isAgentPrewarmEligibleStatus(agent.status)) return;
+  if (input.signal.aborted) return;
+
+  const resolvedProject = input.projectId
+    ? await db
+        .select({
+          id: projects.id,
+          companyId: projects.companyId,
+          env: projects.env,
+          executionWorkspacePolicy: projects.executionWorkspacePolicy,
+        })
+        .from(projects)
+        .where(and(eq(projects.id, input.projectId), eq(projects.companyId, agent.companyId)))
+        .then((rows) => rows[0] ?? null)
+    : null;
+  // Fail closed if caller supplied a projectId outside agent's company
+  if (input.projectId && !resolvedProject) return;
   if (input.signal.aborted) return;
 
   const warmCache = deps.warmPrepareCache ?? defaultWarmTurnPrepareCache;
@@ -547,6 +655,14 @@ export async function runAgentPrewarmWork(
       companyId: agent.companyId,
       permissions: agent.permissions,
     },
+    ...(resolvedProject
+      ? {
+          project: {
+            companyId: resolvedProject.companyId,
+            executionWorkspacePolicy: resolvedProject.executionWorkspacePolicy,
+          },
+        }
+      : {}),
   });
   const agentSnapshotKey = {
     companyId: agent.companyId,
@@ -554,7 +670,7 @@ export async function runAgentPrewarmWork(
     actingUserId: input.userId,
     adapterType: agent.adapterType,
     workspacePolicyScope: computeWarmTurnWorkspacePolicyScope({
-      projectId: null,
+      projectId: resolvedProject?.id ?? null,
       selectedEnvironmentId,
       trustPreset,
       requestedExecutionWorkspaceMode: "shared_workspace",
@@ -565,6 +681,30 @@ export async function runAgentPrewarmWork(
   };
 
   const tasks: Array<Promise<unknown>> = [];
+
+  if (input.mentionedSkillKeys.length > 0 && trustPreset.kind === "standard") {
+    const skillKeys = normalizeMentionedSkillKeys(input.mentionedSkillKeys);
+    if (skillKeys.length > 0) {
+      const materializeAsset = deps.materializeSkillAsset ?? materializeSkillAsset;
+      tasks.push(
+        (async () => {
+          if (input.signal.aborted) return;
+          const scopedSkills = companySkillService(db, {
+            actor: { type: "agent", agentId: agent.id, companyId: agent.companyId },
+          });
+          const entries = await scopedSkills.listRuntimeSkillEntries(agent.companyId, {
+            onlyKeys: new Set(skillKeys),
+            materializeMissing: true,
+          });
+          for (const entry of entries) {
+            if (input.signal.aborted) return;
+            if (!entry.source) continue;
+            await materializeAsset(entry.source).catch(() => undefined);
+          }
+        })(),
+      );
+    }
+  }
 
   if (trustPreset.kind === "standard" && !warmCache.hasAgentSnapshot(agentSnapshotKey)) {
     tasks.push(
@@ -628,7 +768,9 @@ export async function runAgentPrewarmWork(
               responsibleUserId: input.userId,
               acceptedPlanContinuationWake: false,
               acceptedPlanWakeRoutingDecision: null,
-              taskProjectContext: null,
+              taskProjectContext: resolvedProject
+                ? { id: resolvedProject.id, env: resolvedProject.env }
+                : null,
               routineEnvContext: {
                 routineId: null,
                 env: null,
@@ -718,7 +860,7 @@ export async function runAgentPrewarmWork(
                 resolveWorkerSettled = resolve;
               })
             : Promise.resolve();
-          await Promise.allSettled([
+          const resumeSettled = await Promise.allSettled([
             resumeLease({
               db,
               workerManager,
@@ -732,6 +874,42 @@ export async function runAgentPrewarmWork(
             }),
             workerSettled,
           ]);
+          const resumedLease =
+            resumeSettled[0]?.status === "fulfilled" ? resumeSettled[0].value : null;
+          const activeProviderLeaseId =
+            resumedLease?.providerLeaseId ?? reusableLease.providerLeaseId;
+          const activeLeaseMetadata = parseObject(
+            resumedLease?.metadata ?? reusableLease.metadata,
+          );
+          if (!input.signal.aborted && activeProviderLeaseId) {
+            const useRealDescribe = !deps.describePluginEnvironmentTaskForPrewarm;
+            const describeTask =
+              deps.describePluginEnvironmentTaskForPrewarm ??
+              describePluginEnvironmentTaskForPrewarm;
+            let resolveDescribeSettled: (() => void) | undefined;
+            const describeSettled = useRealDescribe
+              ? new Promise<void>((resolve) => {
+                  resolveDescribeSettled = resolve;
+                })
+              : Promise.resolve();
+            await Promise.allSettled([
+              describeTask({
+                db,
+                workerManager,
+                companyId: agent.companyId,
+                agentId: agent.id,
+                environmentId: envId,
+                projectId: resolvedProject?.id ?? null,
+                config: envConfig,
+                providerLeaseId: activeProviderLeaseId,
+                leaseMetadata: activeLeaseMetadata,
+                timeoutMs,
+                onWorkerSettled: resolveDescribeSettled,
+                describeCache: deps.pluginTaskDescribeCache ?? defaultPluginTaskDescribeCache,
+              }),
+              describeSettled,
+            ]);
+          }
         } else {
           const useRealDriver = !deps.probePluginEnvironmentDriver;
           const probeDriver = deps.probePluginEnvironmentDriver ?? probePluginEnvironmentDriver;

@@ -25,6 +25,8 @@ import { assertRunnerTaskEnvironmentSupportsHarness, resolveNewAgentRunnerForCom
 import { PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, pluginEnvironmentRunnerTaskDriver, pluginRunnerAiConnectionRequiredMessage, pluginRunnerAiConnectionRequiredTestResult } from "../services/plugin-runner-ai-connection.js";
 import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
 import {
+  PREWARM_MAX_MENTIONED_SKILL_KEYS,
+  PREWARM_MAX_SKILL_KEY_LENGTH,
   isAgentPrewarmEligibleStatus,
   type AgentPrewarmCoordinator,
 } from "../services/heartbeat/agent-prewarm.js";
@@ -7049,6 +7051,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
   const prewarmAgentSchema = z.object({
     source: z.enum(["composer", "onboarding"]).optional(),
     previousAgentId: z.string().uuid().optional(),
+    projectId: z.string().uuid().nullable().optional(),
+    mentionedSkillKeys: z
+      .array(z.string().trim().min(1).max(PREWARM_MAX_SKILL_KEY_LENGTH).regex(/^[^\x00-\x1f\x7f]+$/))
+      .max(PREWARM_MAX_MENTIONED_SKILL_KEYS)
+      .optional(),
   }).strict();
 
   router.post("/agents/:id/prewarm", async (req, res) => {
@@ -7069,6 +7076,19 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!userId) {
       res.status(401).json({ error: "Authentication required" });
       return;
+    }
+
+    const requestedProjectId = parsedBody.data.projectId ?? null;
+    if (requestedProjectId) {
+      const [project] = await db
+        .select({ id: projectsTable.id })
+        .from(projectsTable)
+        .where(and(eq(projectsTable.id, requestedProjectId), eq(projectsTable.companyId, agent.companyId)))
+        .limit(1);
+      if (!project) {
+        res.status(404).json({ error: "Project not found" });
+        return;
+      }
     }
 
     if (!isAgentPrewarmEligibleStatus(agent.status)) {
@@ -7094,6 +7114,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
       agentId: agent.id,
       source: parsedBody.data.source,
       previousAgentId: parsedBody.data.previousAgentId,
+      projectId: requestedProjectId,
+      mentionedSkillKeys: parsedBody.data.mentionedSkillKeys,
     });
     res.status(202).json(result);
   });

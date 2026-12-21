@@ -4476,6 +4476,11 @@ registry.registerPath({
         .object({
           source: z.enum(["composer", "onboarding"]).optional(),
           previousAgentId: z.string().uuid().optional(),
+          projectId: z.string().uuid().nullable().optional(),
+          mentionedSkillKeys: z
+            .array(z.string().trim().min(1).max(160).regex(/^[^\x00-\x1f\x7f]+$/))
+            .max(20)
+            .optional(),
         })
         .strict(),
     ),
@@ -14475,6 +14480,7 @@ registerCurrentRoute({
 registerCurrentRoute({
   method: "delete", path: "/api/companies/{companyId}/agents/{agentId}/grok-binding", tags: ["agents"],
   summary: "Disconnect the Grok agent and fence its work sessions",
+  query: z.object({ expectedBindingId: z.uuid().optional() }),
   responses: { 204: { description: "Grok agent authority revoked; remote execution is unconfirmed" },
     400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });

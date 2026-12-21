@@ -1,3 +1,4 @@
+import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import { textAsUuid } from "../database-id-filter.js";
 import { runInstallFilter, searchRunPage, type RunSearchInput } from "./run-tool-search.js";
 import { discoveryCodec, operationDigest, readRunToolReference, runToolReference, schemaChunk } from "./run-tool-reference.js";
@@ -309,6 +310,8 @@ import {
   PaperclipCloudConnectorError,
   type PaperclipCloudConnector,
 } from "./paperclip-cloud-connector.js";
+import { LEGACY_OAUTH_BROKER_ID, resolveOAuthBrokerConnector } from "./oauth-broker-plugin.js";
+import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import {
   createVercelConnectClient,
   vercelGrantReference,
@@ -1737,6 +1740,8 @@ export function createToolGatewayService(
     remoteHttpRequest?: (url: string, init: RequestInit) => Promise<Response>;
     /** Test seam for refreshing personal Gmail grants. */
     paperclipCloudConnector?: PaperclipCloudConnector | null;
+    /** Plugin worker manager used to resolve authorized `oauth.broker.provide` plugins. */
+    pluginWorkerManager?: PluginWorkerManager;
     /** Refreshes customer-owned/DCR OAuth grants before remote MCP execution. */
     oauthGrantRefresher?: (input: {
       companyId: string;
@@ -2035,7 +2040,7 @@ export function createToolGatewayService(
   >();
   const connectorWasProvided = options.paperclipCloudConnector !== undefined;
   let cachedCloudConnector = options.paperclipCloudConnector ?? null;
-  const currentCloudConnector = (): PaperclipCloudConnector | null => {
+  const legacyCloudConnector = (): PaperclipCloudConnector | null => {
     if (cachedCloudConnector || connectorWasProvided)
       return cachedCloudConnector;
     const config = paperclipCloudConnectorConfigFromEnv();
@@ -2043,6 +2048,24 @@ export function createToolGatewayService(
       ? createPaperclipCloudConnector({ config, now: options.now })
       : null;
     return cachedCloudConnector;
+  };
+  const currentCloudConnector = (
+    companyId?: string,
+    pinnedBrokerId?: string,
+  ): PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null> => {
+    if (connectorWasProvided) {
+      if (pinnedBrokerId && cachedCloudConnector?.brokerId && cachedCloudConnector.brokerId !== pinnedBrokerId) {
+        throw new PaperclipCloudConnectorError("Pinned OAuth broker is unavailable", "CONNECTOR_UNAVAILABLE");
+      }
+      return cachedCloudConnector;
+    }
+    return resolveOAuthBrokerConnector(db, {
+      companyId,
+      pinnedBrokerId,
+      pluginWorkerManager: options.pluginWorkerManager,
+      getLegacyConnector: legacyCloudConnector,
+      now: options.now,
+    });
   };
   const gmailRefreshFlights = new Map<
     string,
@@ -5806,9 +5829,10 @@ export function createToolGatewayService(
     connection: typeof toolConnections.$inferSelect,
     grant: typeof connectionGrants.$inferSelect,
     ref: ToolCredentialSecretRef,
+    dbClient: Parameters<typeof secretService>[0] = db,
   ): Promise<string> {
     try {
-      return (await resolveConnectionGrantSecret(db, connection, grant, ref, {
+      return (await resolveConnectionGrantSecret(dbClient, connection, grant, ref, {
         consumerType: "tool_connection", consumerId: connection.id,
         actorType: "system", actorId: session.originatingAgentId ?? session.agentId,
         responsibleUserId: grant.subjectUserId, issueId: session.issueId, heartbeatRunId: session.runId,
@@ -5911,7 +5935,12 @@ export function createToolGatewayService(
     const existingFlight = gmailRefreshFlights.get(grant.id);
     if (existingFlight) return existingFlight;
     const refresh = (async () => {
-      const cloudConnector = currentCloudConnector();
+      const pinnedBrokerForGrant = (row: Pick<typeof connectionGrants.$inferSelect, "providerTenant">) => {
+        const raw = row.providerTenant?.oauth?.brokerId;
+        return typeof raw === "string" && raw.length > 0 ? raw : LEGACY_OAUTH_BROKER_ID;
+      };
+      const pinnedBrokerId = pinnedBrokerForGrant(grant);
+      const cloudConnector = await currentCloudConnector(connection.companyId, pinnedBrokerId);
       if (!cloudConnector || !connectorSubject) {
         await db
           .update(connectionGrants)
@@ -5927,6 +5956,18 @@ export function createToolGatewayService(
           {
             connectionId: connection.id,
             grantId: grant.id,
+          },
+        );
+      }
+      if (cloudConnector.brokerId && cloudConnector.brokerId !== pinnedBrokerId) {
+        throw new ToolGatewayHttpError(
+          409,
+          "OAuth credentials changed while refresh was in progress",
+          "oauth_refresh_superseded",
+          {
+            connectionId: connection.id,
+            grantId: grant.id,
+            retryable: true,
           },
         );
       }
@@ -5954,12 +5995,53 @@ export function createToolGatewayService(
           },
         );
       }
-      const refreshToken = await resolveGrantSecretValue(
-        session,
-        connection,
-        grant,
-        refreshRef,
-      );
+      const refreshToken = await db.transaction(async (tx) => {
+        const [currentGrant] = await tx
+          .select()
+          .from(connectionGrants)
+          .where(
+            and(
+              eq(connectionGrants.id, grant.id),
+              eq(connectionGrants.companyId, grant.companyId),
+              eq(connectionGrants.connectionId, grant.connectionId),
+            ),
+          )
+          .limit(1)
+          .for("share");
+        const currentAccessRef = currentGrant?.credentialSecretRefs.find(
+          (ref) => ref.configPath === "oauth.access_token",
+        );
+        const currentRefreshRef = currentGrant?.credentialSecretRefs.find(
+          (ref) => ref.configPath === "oauth.refresh_token",
+        );
+        if (
+          !currentGrant ||
+          currentGrant.status !== "active" ||
+          pinnedBrokerForGrant(currentGrant) !== pinnedBrokerId ||
+          !currentAccessRef ||
+          currentAccessRef.secretId !== accessRef.secretId ||
+          !currentRefreshRef ||
+          currentRefreshRef.secretId !== refreshRef.secretId
+        ) {
+          throw new ToolGatewayHttpError(
+            409,
+            "OAuth credentials changed while refresh was in progress",
+            "oauth_refresh_superseded",
+            {
+              connectionId: connection.id,
+              grantId: grant.id,
+              retryable: true,
+            },
+          );
+        }
+        return resolveGrantSecretValue(
+          session,
+          connection,
+          currentGrant,
+          currentRefreshRef,
+          tx,
+        );
+      });
       try {
         const credentials = await cloudConnector.refresh({
           subject: connectorSubject,
@@ -5967,42 +6049,86 @@ export function createToolGatewayService(
           profile: connectorProfile,
           refreshToken,
         });
-        await secrets.rotate(accessRef.secretId, {
-          value: credentials.accessToken,
-        });
-        if (credentials.refreshToken) {
-          await secrets.rotate(refreshRef.secretId, {
-            value: credentials.refreshToken,
-          });
-        }
-        const providerTenant = {
-          ...(grant.providerTenant ?? {}),
-          oauth: {
-            ...(grant.providerTenant?.oauth ?? {}),
-            strategy: "paperclip_cloud_connector",
-            accessTokenExpiresAt: credentials.accessTokenExpiresAt,
-            scopes: credentials.scopes,
-            tokenType: credentials.tokenType,
-            refreshedAt: new Date(options.now?.() ?? Date.now()).toISOString(),
-            ...(credentials.refreshTokenExpiresAt
-              ? { refreshTokenExpiresAt: credentials.refreshTokenExpiresAt }
-              : {}),
-          },
-        };
-        const [updated] = await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
-          db
-            .update(connectionGrants)
-            .set({
-              providerTenant,
-              updatedAt: new Date(options.now?.() ?? Date.now()),
-            })
+        const updated = await withAccountHomeSecretMutationLock(undefined, connection.companyId, () =>
+          db.transaction(async (tx) => {
+          const [currentGrant] = await tx
+            .select()
+            .from(connectionGrants)
             .where(
               and(
                 eq(connectionGrants.id, grant.id),
+                eq(connectionGrants.companyId, grant.companyId),
+                eq(connectionGrants.connectionId, grant.connectionId),
                 eq(connectionGrants.status, "active"),
               ),
             )
-            .returning(),
+            .limit(1)
+            .for("update");
+          const currentAccessRef = currentGrant?.credentialSecretRefs.find(
+            (ref) => ref.configPath === "oauth.access_token",
+          );
+          const currentRefreshRef = currentGrant?.credentialSecretRefs.find(
+            (ref) => ref.configPath === "oauth.refresh_token",
+          );
+          if (
+            !currentGrant ||
+            pinnedBrokerForGrant(currentGrant) !== pinnedBrokerId ||
+            !currentAccessRef ||
+            currentAccessRef.secretId !== accessRef.secretId ||
+            !currentRefreshRef ||
+            currentRefreshRef.secretId !== refreshRef.secretId
+          ) {
+            throw new ToolGatewayHttpError(
+              409,
+              "OAuth credentials changed while refresh was in progress",
+              "oauth_refresh_superseded",
+              {
+                connectionId: connection.id,
+                grantId: grant.id,
+                retryable: true,
+              },
+            );
+          }
+          const txSecrets = secretService(tx);
+          await txSecrets.rotate(accessRef.secretId, {
+            value: credentials.accessToken,
+          });
+          if (credentials.refreshToken) {
+            await txSecrets.rotate(refreshRef.secretId, {
+              value: credentials.refreshToken,
+            });
+          }
+          const providerTenant = {
+            ...(currentGrant.providerTenant ?? {}),
+            oauth: {
+              ...(currentGrant.providerTenant?.oauth ?? {}),
+              strategy: "paperclip_cloud_connector",
+              accessTokenExpiresAt: credentials.accessTokenExpiresAt,
+              scopes: credentials.scopes,
+              tokenType: credentials.tokenType,
+              refreshedAt: new Date(options.now?.() ?? Date.now()).toISOString(),
+              ...(credentials.refreshTokenExpiresAt
+                ? { refreshTokenExpiresAt: credentials.refreshTokenExpiresAt }
+                : {}),
+            },
+          };
+          const [committed] = await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+            tx
+              .update(connectionGrants)
+              .set({
+                providerTenant,
+                updatedAt: new Date(options.now?.() ?? Date.now()),
+              })
+              .where(
+                and(
+                  eq(connectionGrants.id, grant.id),
+                  eq(connectionGrants.status, "active"),
+                ),
+              )
+              .returning(),
+          );
+          return committed;
+        }),
         );
         if (!updated) {
           throw new ToolGatewayHttpError(
@@ -6022,13 +6148,31 @@ export function createToolGatewayService(
           error instanceof PaperclipCloudConnectorError &&
           error.code === "REAUTHORIZATION_REQUIRED"
         ) {
-          await db
-            .update(connectionGrants)
-            .set({
-              status: "needs_reauthorization",
-              updatedAt: new Date(options.now?.() ?? Date.now()),
-            })
-            .where(eq(connectionGrants.id, grant.id));
+          await db.transaction(async (tx) => {
+            const [currentGrant] = await tx
+              .select({
+                id: connectionGrants.id,
+                providerTenant: connectionGrants.providerTenant,
+              })
+              .from(connectionGrants)
+              .where(
+                and(
+                  eq(connectionGrants.id, grant.id),
+                  eq(connectionGrants.companyId, grant.companyId),
+                  eq(connectionGrants.status, "active"),
+                ),
+              )
+              .limit(1)
+              .for("update");
+            if (!currentGrant || pinnedBrokerForGrant(currentGrant) !== pinnedBrokerId) return;
+            await tx
+              .update(connectionGrants)
+              .set({
+                status: "needs_reauthorization",
+                updatedAt: new Date(options.now?.() ?? Date.now()),
+              })
+              .where(eq(connectionGrants.id, grant.id));
+          });
           throw new ToolGatewayHttpError(
             409,
             "Managed authorization must be reconnected",
