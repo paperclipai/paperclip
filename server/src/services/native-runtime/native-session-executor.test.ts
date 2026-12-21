@@ -26994,6 +26994,60 @@ describe("runnerd provider runtime wiring", () => {
     },
   );
 
+  it.each([
+    ["paperclip_runner_attachment_staging_not_authorized", "no longer active or authorized"],
+    ["paperclip_runner_attachment_staging_count_denied", "staging limit"],
+  ] as const)(
+    "records %s in executePaperclipNativeSession as terminal_failure instead of retryable native_session_interrupted",
+    async (refusalCode, expectedActionFragment) => {
+      const current = scopedNativeExecution(`attachment-staging-refusal-${refusalCode}`);
+      const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+      state.execute.mockReset().mockRejectedValueOnce(new Error(refusalCode));
+      state.upsertRecoveryAction.mockReset().mockResolvedValue({});
+      const updateIssue = vi.fn(async () => ({ status: "blocked", statusVersion: 1 }));
+      const service = vi.spyOn(issueServiceModule, "issueService").mockReturnValue(
+        { update: updateIssue } as unknown as ReturnType<typeof issueServiceModule.issueService>,
+      );
+      const backend = {
+        descriptor: async () => ({
+          kind: "mock" as const,
+          name: "attachment-staging-refusal",
+          version: "1",
+          capabilities: { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true },
+          runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" },
+        }),
+        openSession: vi.fn(),
+      };
+      try {
+        await expect(executePaperclipNativeSession({
+          db: leaseDb(current, {}, {}, updates, { sessionCheckpoint: { providerSessionId: "provider-existing" } }),
+          execution: current,
+          runnerInstanceId: "attachment-staging-runner",
+          backend: backend as never,
+        })).rejects.toThrow(refusalCode);
+        expect(updates.find(update => update.table === nativeRunFinalizations && update.values.phase === "retryable_failure")).toBeUndefined();
+        expect(updates.find(update => update.table === nativeRunFinalizations && update.values.phase === "terminal_failure")?.values)
+          .toMatchObject({
+            phase: "terminal_failure",
+            failureCode: refusalCode,
+            nextAttemptAt: null,
+            failureDetail: {
+              nextAction: expect.stringContaining(expectedActionFragment),
+            },
+          });
+        expect(updateIssue).toHaveBeenCalledWith(current.binding.issueId, { status: "blocked" }, expect.anything());
+        expect(state.upsertRecoveryAction).toHaveBeenCalledWith(expect.objectContaining({
+          cause: refusalCode,
+          ownerType: "board",
+          wakePolicy: null,
+          nextAction: expect.stringContaining(expectedActionFragment),
+        }));
+      } finally {
+        service.mockRestore();
+      }
+    },
+  );
+
   it.each(["verified", "portable", "wrong-claim", "wrong-state", "wrong-lease"] as const)("reattaches a surviving plugin task through its owner: %s", async mode => {
     const current = scopedNativeExecution(`plugin-live-${mode}`);
     const moved = mode === "portable" || mode === "wrong-claim";
@@ -32712,6 +32766,48 @@ it("classifies all staged attachment recovery refusals permanently as runner_har
     }
   }
   expect(NATIVE_STAGED_ATTACHMENT_REFUSALS).toHaveLength(Object.keys(expectedByReason).length);
+});
+
+it("classifies attachment staging authorization and count denials permanently without retry or auto-continuation", () => {
+  const now = new Date("2026-12-21T10:00:00.000Z");
+  for (const rawCode of [
+    "paperclip_runner_attachment_staging_not_authorized",
+    "paperclip_runner_attachment_staging_count_denied",
+  ] as const) {
+    const direct = new Error(rawCode);
+    const wrappedMessage = new Error(`attachment staging failed: ${rawCode}`);
+    const wrappedCause = new Error("prepareWakeAttachmentPrompt rejected", { cause: direct });
+    const aggregate = new AggregateError([direct], "staging aggregate");
+
+    for (const err of [direct, wrappedMessage, wrappedCause, aggregate]) {
+      expect(nativeSessionFailureSourceCode(err)).toBe(rawCode);
+      expect(nativeSessionFailureSourceCode(err, true)).toBe(rawCode);
+      expect(nativeSessionFailureDisposition(1, now, rawCode)).toEqual({
+        phase: "terminal_failure",
+        failureCode: rawCode,
+        nextAttemptAt: null,
+      });
+      expect(isRestartClassFailureCode(rawCode)).toBe(false);
+      expect(continuesAutomatically({
+        status: "failed",
+        errorCode: rawCode,
+        error: direct.message,
+        retryOfRunId: null,
+        scheduledRetryReason: null,
+        contextSnapshot: null,
+        runnerProfileJson: null,
+        resultJson: null,
+      })).toBe(false);
+    }
+  }
+
+  // Transient staging failures remain retryable as native_session_interrupted.
+  const transient = nativeSessionFailureSourceCode(new Error("paperclip_runner_attachment_staging_failed"));
+  expect(transient).toBe("native_session_interrupted");
+  expect(nativeSessionFailureDisposition(1, now, transient)).toMatchObject({
+    phase: "retryable_failure",
+    failureCode: "native_session_interrupted",
+  });
 });
 
 it("classifies NativeFinalizationMissingError by dispositionRecoveryAttempted while keeping plain interruptions retryable", () => {

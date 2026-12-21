@@ -21,7 +21,9 @@ import { hasNativeExecutionStartEvidence, type NativeRestartRecoveryClaim } from
 import { isRemoteRecoveryLeaseMismatchError, NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "../native-runtime/remote-recovery-lease-mismatch.js";
 import { isSandboxProviderDiskFullError, NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
 import {
+  classifyNativeAttachmentStagingRefusal,
   hasDeterministicStagedAttachmentRefusal,
+  nativeAttachmentStagingRefusalAction,
   readNativeStagedAttachmentError,
   STAGED_ATTACHMENT_REFUSAL_ACTION,
 } from "../native-runtime/native-staged-attachment-diagnostics.js";
@@ -1486,6 +1488,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     issueId: string;
     message: string;
     err: unknown;
+    failureCode: string;
+    nextAction: string;
     identityRedactor: FailHeartbeatRunInput["identityRedactor"];
     nativeRestartRecovery?: NativeRestartRecoveryClaim;
     nativeLeaseOwner?: string;
@@ -1519,11 +1523,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const diagnostic = readNativeStagedAttachmentError(input.err);
     const detailPatch = input.identityRedactor.redact({
       message: input.message,
-      originalFailureCode: "runner_harness_state_mismatch",
+      originalFailureCode: input.failureCode,
       recoverable: false,
       ...(diagnostic ? { stagedAttachment: diagnostic } : {}),
       recoveryOwner: { kind: "board" },
-      nextAction: STAGED_ATTACHMENT_REFUSAL_ACTION,
+      nextAction: input.nextAction,
     });
     const now = new Date();
     return db.transaction(async (tx) => {
@@ -1558,7 +1562,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           nextAttemptAt: null,
           controlDeadlineAt: null,
           recoveryState: "blocked",
-          failureCode: "runner_harness_state_mismatch",
+          failureCode: input.failureCode,
           failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify(detailPatch)}::jsonb`,
           updatedAt: now,
         })
@@ -1600,18 +1604,18 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           ownerType: "board",
           ownerAgentId: null,
           returnOwnerAgentId: input.run.agentId,
-          cause: "runner_harness_state_mismatch",
+          cause: input.failureCode,
           fingerprint: createHash("sha256")
-            .update(`${input.run.id}:runner_harness_state_mismatch`)
+            .update(`${input.run.id}:${input.failureCode}`)
             .digest("hex"),
           evidence: {
             runId: input.run.id,
             coordinatorAttempt: settled.attempt,
-            sourceFailureCode: "runner_harness_state_mismatch",
+            sourceFailureCode: input.failureCode,
             ...(diagnostic ? { stagedAttachment: diagnostic } : {}),
-            recoveryDisposition: "runner_harness_state_mismatch",
+            recoveryDisposition: input.failureCode,
           },
-          nextAction: STAGED_ATTACHMENT_REFUSAL_ACTION,
+          nextAction: input.nextAction,
           wakePolicy: null,
           maxAttempts: 3,
           supersedeOnIdentityChange: true,
@@ -1677,6 +1681,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         ? nativeCoordinator.failureCode
         : null;
     const stagedAttachmentRefusal = nativeTerminalFailureCode === null && hasDeterministicStagedAttachmentRefusal(err);
+    const attachmentStagingRefusal = nativeTerminalFailureCode === null ? classifyNativeAttachmentStagingRefusal(err) : null;
     // A same-run exact-checkpoint retry can fail closed before the executor
     // claims a provider attempt, for example when the interrupted attempt left
     // its checkpoint unresumable. The refusal alone hides why the run retried,
@@ -1721,6 +1726,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       (pluginTaskResumeRefusal === "transient" ? "native_session_interrupted" : null) ??
       (portableTaskOwnershipUnverified ? PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX : null) ??
       (stagedAttachmentRefusal ? "runner_harness_state_mismatch" : null) ??
+      attachmentStagingRefusal ??
       "adapter_failed";
     // Only a `storage_unavailable` run gets a storage wait. Under any other code
     // (for example a native recovery hold that keeps the files without
@@ -1854,7 +1860,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     let failedRun = failedRunWrite.run;
     let settledStagedAttachmentCoordinator = false;
     if (
-      stagedAttachmentRefusal &&
+      (stagedAttachmentRefusal || attachmentStagingRefusal) &&
       failureOutcome === "failed" &&
       failedRunWrite.updated &&
       nativeCoordinator !== null &&
@@ -1866,6 +1872,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         issueId: nativeCoordinator.issueId,
         message,
         err,
+        failureCode: stagedAttachmentRefusal ? "runner_harness_state_mismatch" : attachmentStagingRefusal!,
+        nextAction: stagedAttachmentRefusal
+          ? STAGED_ATTACHMENT_REFUSAL_ACTION
+          : nativeAttachmentStagingRefusalAction(attachmentStagingRefusal!),
         identityRedactor,
         nativeRestartRecovery,
         nativeLeaseOwner,
@@ -2004,7 +2014,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           // exhaustion. Once its durable coordinator has classified a
           // terminal failure, generic issue recovery must not create a
           // replacement retryOfRunId chain for the same provider work.
-          suppressImmediateRecovery: nativeTerminalFailureCode !== null || settledStagedAttachmentCoordinator || storageWait?.outcome === "scheduled"
+          suppressImmediateRecovery: nativeTerminalFailureCode !== null || settledStagedAttachmentCoordinator || attachmentStagingRefusal !== null || storageWait?.outcome === "scheduled"
             || storageWait?.outcome === "retry_exhausted" || runnerRevisionWait?.outcome === "scheduled"
             || runnerRevisionWait?.outcome === "retry_exhausted"
             || workspaceStorageWait?.outcome === "scheduled" || workspaceStorageWait?.outcome === "retry_exhausted"
@@ -2225,6 +2235,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const pendingTaskWorkspaceRecoveryHold = !providerDispatchStarted
       ? findPendingTaskWorkspaceRecoveryHoldError(outerErr)
       : null;
+    const attachmentStagingRefusal = !providerDispatchStarted ? classifyNativeAttachmentStagingRefusal(outerErr) : null;
     const sandboxDiskFull = !storageUnavailable
       && (isSandboxProviderDiskFullError(outerErr) || isRemoteWorkspaceSandboxDiskFullError(outerErr));
     // A lease lost while AI selection rejected the account does not make the
@@ -2265,6 +2276,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       (isRemoteRecoveryLeaseMismatchError(outerErr) ? NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH : null) ??
       (portableTaskOwnershipUnverified ? PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX : null) ??
       pendingTaskWorkspaceRecoveryHold?.code ??
+      attachmentStagingRefusal ??
       pluginTaskFailureCode ??
       "setup_failed";
     const failureCause = GENERIC_RUN_FAILURE_CODES.has(setupFailureErrorCode) ? thrownFailureCause : null;

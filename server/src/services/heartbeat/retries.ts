@@ -99,6 +99,11 @@ import type { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION } from "../native-runtime/native-sandbox-disk-full.js";
 import { NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "../native-runtime/native-run-payload-too-large.js";
+import {
+  nativeAttachmentStagingRefusalAction,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+} from "../native-runtime/native-staged-attachment-diagnostics.js";
 import type { createHeartbeatRunState } from "./run-state.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
 import type { createRunDispatch, PostCommitEffect } from "../../modules/run-dispatch/index.js";
@@ -575,6 +580,16 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         outcome: "not_scheduled" as const,
         reason: "The run was stopped because its issue was reassigned.",
         errorCode: "issue_reassigned" as const,
+        issueId: readNonEmptyString(run.contextSnapshot?.issueId),
+      };
+    }
+    if (
+      run.errorCode === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED ||
+      run.errorCode === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED
+    ) {
+      return {
+        outcome: "not_scheduled" as const,
+        reason: nativeAttachmentStagingRefusalAction(run.errorCode),
         issueId: readNonEmptyString(run.contextSnapshot?.issueId),
       };
     }

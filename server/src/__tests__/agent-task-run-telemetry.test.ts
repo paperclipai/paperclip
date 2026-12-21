@@ -708,6 +708,8 @@ describe("agentRunFailureCause", () => {
     [{ errorCode: "chat_control_recovery_proof_unresolved", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "agent_interaction_denied", providerFailureCategory: null }, "missing_access"],
     [{ errorCode: "setup_failed", providerFailureCategory: "rate_limit" }, "platform_error"],
+    [{ errorCode: "paperclip_runner_attachment_staging_not_authorized", providerFailureCategory: null }, "task_changed"],
+    [{ errorCode: "paperclip_runner_attachment_staging_count_denied", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "adapter_failed", providerFailureCategory: null }, "agent_error"],
     [{ errorCode: "timeout", providerFailureCategory: null }, "agent_error"],
     [{ errorCode: "some_future_code", providerFailureCategory: null }, "unknown"],
