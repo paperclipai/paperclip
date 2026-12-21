@@ -6,6 +6,57 @@ import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } fro
 import { hasNativeLocalProcessStop } from "./native-local-process-stop.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
+import { legacyControllerBootId } from "./legacy-controller-lease.js";
+
+type PriorBootLegacyRun = {
+  runtimeMode: string;
+  status: string;
+  finishedAt: Date | null;
+  processPid: number | null;
+  processGroupId: number | null;
+  controllerBootId: string | null;
+  controllerLeaseExpiresAt: Date | null;
+  resultJson: Record<string, unknown> | null;
+};
+
+/**
+ * Older cancelled non-conversation legacy runs (such as `hermes_gateway`
+ * runs stopped during issue reassignment before the adapter acknowledged
+ * `executionCancellation`) can remain in `executionStage = "dispatching"`
+ * after a server restart. Mirror `cancelled-native-startup.ts`: accept them
+ * as stopped only when the row is terminal with `finishedAt`, has no local
+ * PID/group, belongs to a different server boot whose controller lease has
+ * expired, and carries explicit control-plane stop confirmation.
+ */
+export function hasExpiredPriorBootLegacyStopProof(
+  run: PriorBootLegacyRun,
+  currentBootId: string,
+  now: Date,
+): boolean {
+  if (run.runtimeMode !== "legacy" || run.status !== "cancelled" || !run.finishedAt) {
+    return false;
+  }
+  if (run.processPid || run.processGroupId) return false;
+  if (
+    !run.controllerBootId ||
+    run.controllerBootId === currentBootId ||
+    !run.controllerLeaseExpiresAt ||
+    run.controllerLeaseExpiresAt > now
+  ) {
+    return false;
+  }
+  const result = run.resultJson;
+  if (!result || typeof result !== "object" || Array.isArray(result)) return false;
+  if (result.reassignmentStopConfirmed === true) return true;
+  const cancellation = result.cancellation;
+  return (
+    Boolean(cancellation) &&
+    typeof cancellation === "object" &&
+    !Array.isArray(cancellation) &&
+    (cancellation as Record<string, unknown>).source === "control_plane" &&
+    (cancellation as Record<string, unknown>).expected === true
+  );
+}
 
 /** Cancellation changes admission. Process and lease evidence controls cleanup. */
 export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
@@ -63,7 +114,11 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
         !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id))) return "native_stop_unproven";
     if (run.runtimeMode === "legacy" && !run.processPid && !run.processGroupId &&
         (run.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state !== "acknowledged" &&
-        !(run.executionStage === "settled" && !await runUsedConversationAdapter(db, run)) &&
+        !(
+          (run.executionStage === "settled" ||
+            hasExpiredPriorBootLegacyStopProof(run, legacyControllerBootId, now)) &&
+          !await runUsedConversationAdapter(db, run)
+        ) &&
         !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id))) return "legacy_stop_unproven";
   }
   // Release an expired owner only after its cancelled execution has stop proof.

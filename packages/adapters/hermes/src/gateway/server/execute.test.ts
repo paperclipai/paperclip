@@ -1366,3 +1366,81 @@ describe("mapFinalResultForTest", () => {
     expect(hasHermesGatewayTerminalStopProof(null)).toBe(false);
   });
 });
+
+describe("execute cancellation settlement", () => {
+  it("skips dispatch and acknowledges when aborted inside onCancellationReady", async () => {
+    const controller = new AbortController();
+    const ctx = makeCtx({ apiBaseUrl: "http://127.0.0.1:8642", apiKey: "secret-key", timeoutSec: 5 });
+    ctx.signal = controller.signal;
+    ctx.onCancellationReady = vi.fn(async () => {
+      controller.abort();
+    });
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await execute(ctx);
+
+    expect(ctx.onCancellationReady).toHaveBeenCalledOnce();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(result.errorCode).toBe("hermes_gateway_cancelled");
+    expect((result.resultJson as Record<string, any>)?.executionCancellation?.state).toBe("acknowledged");
+  });
+
+  it("stops the remote run and acknowledges only when Hermes confirms a terminal status", async () => {
+    const controller = new AbortController();
+    const ctx = makeCtx({ apiBaseUrl: "http://127.0.0.1:8642", apiKey: "secret-key", timeoutSec: 30, pollIntervalMs: 500, eventReconnectMs: 500 });
+    ctx.signal = controller.signal;
+    ctx.onCancellationReady = vi.fn(async () => {
+      setTimeout(() => controller.abort(), 10);
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === "POST" && url.endsWith("/v1/runs")) {
+        return new Response(JSON.stringify({ run_id: "run-hermes-cancel", status: "running" }), { status: 200 });
+      }
+      if (init?.method === "POST" && url.endsWith("/v1/runs/run-hermes-cancel/stop")) {
+        return new Response(JSON.stringify({ run_id: "run-hermes-cancel", status: "cancelled" }), { status: 200 });
+      }
+      if (url.endsWith("/events")) {
+        return new Response(sseStream(": keepalive\n\n"), { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      return new Response(JSON.stringify({ run_id: "run-hermes-cancel", status: "running" }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await execute(ctx);
+
+    expect(fetchMock.mock.calls.some(([url, init]) => String(url).endsWith("/stop") && init?.method === "POST")).toBe(true);
+    expect(result.errorCode).toBe("hermes_gateway_cancelled");
+    expect((result.resultJson as Record<string, any>)?.executionCancellation?.state).toBe("acknowledged");
+  });
+
+  it("fails closed without acknowledging when Hermes does not confirm termination", async () => {
+    const controller = new AbortController();
+    const ctx = makeCtx({ apiBaseUrl: "http://127.0.0.1:8642", apiKey: "secret-key", timeoutSec: 30, pollIntervalMs: 500, eventReconnectMs: 500 });
+    ctx.signal = controller.signal;
+    ctx.onCancellationReady = vi.fn(async () => {
+      setTimeout(() => controller.abort(), 10);
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === "POST" && url.endsWith("/v1/runs")) {
+        return new Response(JSON.stringify({ run_id: "run-hermes-stuck", status: "running" }), { status: 200 });
+      }
+      if (init?.method === "POST" && url.endsWith("/v1/runs/run-hermes-stuck/stop")) {
+        return new Response(JSON.stringify({ run_id: "run-hermes-stuck", status: "running" }), { status: 200 });
+      }
+      if (url.endsWith("/events")) {
+        return new Response(sseStream(": keepalive\n\n"), { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      return new Response(JSON.stringify({ run_id: "run-hermes-stuck", status: "running" }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await execute(ctx);
+
+    expect(fetchMock.mock.calls.some(([url, init]) => String(url).endsWith("/stop") && init?.method === "POST")).toBe(true);
+    expect(result.errorCode).toBe("hermes_gateway_cancelled");
+    expect((result.resultJson as Record<string, any>)?.executionCancellation).toBeUndefined();
+  }, 15_000);
+});
