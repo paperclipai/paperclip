@@ -64,7 +64,7 @@ import { createPluginIdleDrain } from "./idle-drain.js";
  * @see PLUGIN_SPEC.md §14 — SDK Surface
  */
 
-import type { ResourceLifecycleEvent, ConnectorToolRunContext, ConnectorToolListConnection, ConnectorToolDescriptor } from "./types.js";
+import type { ResourceLifecycleEvent, ConnectorToolRunContext, ConnectorToolListConnection, ConnectorToolDescriptor, TelemetryPluginEvent } from "./types.js";
 import type { ListConnectorToolsParams, ListConnectorToolsResult } from "./protocol.js";
 import fs from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -1861,6 +1861,10 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       case "revokeBrokerToken":
         if (!plugin.definition.onRevokeBrokerToken) throw methodNotImplemented("revokeBrokerToken");
         return plugin.definition.onRevokeBrokerToken(params as OAuthBrokerRevokeTokenParams);
+      case "emitTelemetryEvent":
+        if (!plugin.definition.onTelemetryEvent) throw methodNotImplemented("emitTelemetryEvent");
+        await plugin.definition.onTelemetryEvent(params as TelemetryPluginEvent);
+        return null;
       case "resolveExternalObject":
         return handleResolveExternalObject(params as ResolveExternalObjectParams);
       case "refreshExternalObjects":
@@ -2028,6 +2032,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     if (plugin.definition.onClaimBrokerCredentials) supportedMethods.push("claimBrokerCredentials");
     if (plugin.definition.onRefreshBrokerCredentials) supportedMethods.push("refreshBrokerCredentials");
     if (plugin.definition.onRevokeBrokerToken) supportedMethods.push("revokeBrokerToken");
+    if (plugin.definition.onTelemetryEvent) supportedMethods.push("emitTelemetryEvent");
     if (plugin.definition.onResolveExternalObject) supportedMethods.push("resolveExternalObject");
     if (plugin.definition.onRefreshExternalObjects) supportedMethods.push("refreshExternalObjects");
     if (plugin.definition.onEnvironmentValidateConfig) supportedMethods.push("environmentValidateConfig");
