@@ -226,13 +226,19 @@ export function getAssignedMcpGateway(db: Db): ToolGatewayService {
 }
 
 /** No configured gateway means no authorized connection tools or instructions. */
-export async function resolveAssignedConnectionInstructionsForRun(db: Db, binding: { companyId: string; agentId: string; runId: string }) {
+export async function resolveAssignedConnectionInstructionsForRun(
+  db: Db,
+  binding: { companyId: string; agentId: string; runId: string; prewarmContext?: { responsibleUserId: string | null } },
+) {
   const gateway = assignedMcpGateways.get(db);
   return gateway ? gateway.resolveConnectionInstructionsForRun(binding) : null;
 }
 
 /** MCP Skills: approved skills of the agent's usable connections; none without a configured gateway. */
-export async function resolveMcpConnectionSkillsForRun(db: Db, binding: { companyId: string; agentId: string; runId: string }) {
+export async function resolveMcpConnectionSkillsForRun(
+  db: Db,
+  binding: { companyId: string; agentId: string; runId: string; prewarmContext?: { responsibleUserId: string | null } },
+) {
   const gateway = assignedMcpGateways.get(db);
   return gateway ? gateway.resolveConnectionSkillsForRun(binding) : null;
 }
@@ -601,6 +607,7 @@ export interface AssignedMcpTools {
   readonly catalogDigest?: string;
   readonly reservedDefinitions?: readonly ToolDefinition[];
   deferDirectTools?(): void;
+  discoverDirectTools?(): Promise<void>;
   prepareDirectTools?(reserved: readonly ToolDefinition[]): Promise<void>;
   isReadOnlyCall?(call: { tool: string; arguments: unknown }): Promise<boolean>;
   readonly cacheMeta?: {

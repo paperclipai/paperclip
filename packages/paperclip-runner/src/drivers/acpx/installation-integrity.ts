@@ -1,5 +1,6 @@
 import { MAX_ACPX_RUNTIME_EXECUTABLE_BYTES, ACPX_PRIVATE_SNAPSHOT_ENV, createAcpxPrivateSnapshot, type AcpxPrivateSnapshot } from "./private-snapshot.js";
 import { createNativeAcpxDistributionSnapshot, NATIVE_ACPX_BOOTSTRAP_NAME, readNativeAcpxDistributionEntries, type NativeAcpxDistributionInput } from "./native-distribution-integrity.js";
+import { admitOpenFileOnTrustedLaunchRoot } from "./trusted-launch-root.js";
 export type { NativeAcpxDistributionInput } from "./native-distribution-integrity.js";
 import { createHash } from "node:crypto";
 import { executableDigestCache, type ExecutableFileIdentity } from "../../executable-digest-cache.js";
@@ -1306,6 +1307,11 @@ export async function openVerifiedRuntimeExecutable(
     const cachedDigest = await executableDigestCache.read(fileIdentity(before));
     let digest = cachedDigest;
     let position = 0;
+    let trustedRomAdmitted = false;
+    if (digest === null && (await admitOpenFileOnTrustedLaunchRoot(handle, before, executablePath))) {
+      trustedRomAdmitted = true;
+      digest = expectedDigest;
+    }
     if (digest === null) {
       const hash = createHash("sha256");
       const totalSize = Number(before.size);
@@ -1354,7 +1360,7 @@ export async function openVerifiedRuntimeExecutable(
       }
       digest = `sha256:${hash.digest("hex")}`;
     }
-    if (cachedDigest === null && position === Number(before.size) && digest === expectedDigest) {
+    if (cachedDigest === null && !trustedRomAdmitted && position === Number(before.size) && digest === expectedDigest) {
       await executableDigestCache.write(fileIdentity(before), digest);
     }
     const after = await handle.stat({ bigint: true });
@@ -1364,7 +1370,7 @@ export async function openVerifiedRuntimeExecutable(
     const beforeIdentity = fileIdentity(before);
     const afterIdentity = fileIdentity(after);
     if (
-      (cachedDigest === null && position !== Number(before.size)) ||
+      (cachedDigest === null && !trustedRomAdmitted && position !== Number(before.size)) ||
       lexicalAfter === null ||
       lexicalAfter.isSymbolicLink() ||
       !lexicalAfter.isFile() ||

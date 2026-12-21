@@ -57,6 +57,11 @@ import { preparePredecessorRetirementFallback } from "./heartbeat/predecessor-re
 import { prepareHeartbeatRuntimeServiceIntents, startHeartbeatRuntimeServices, recordHeartbeatAdapterRuntimeServices } from "./heartbeat/runtime-services.js";
 import { bindHeartbeatRunnerHomeMode, buildHeartbeatWorkspaceConfiguration, prepareHeartbeatExecutionConfiguration } from "./heartbeat/execution-configuration.js";
 import { prefetchHeartbeatWarmExecutionConfiguration, type WarmPrepareSpeculation } from "./heartbeat/warm-prepare-speculation.js";
+import {
+  createAgentPrewarmCoordinator,
+  type AgentPrewarmCoordinator,
+  type AgentPrewarmRequest,
+} from "./heartbeat/agent-prewarm.js";
 import { adoptsLiveRemoteRunner } from "./heartbeat/live-runner-adoption.js";
 import { createRunLogWriterAuthority } from "./heartbeat/run-log-authority.js";
 import { watchShutdownHandoff } from "./heartbeat/shutdown-handoff.js";
@@ -509,6 +514,7 @@ import {
 import {
   executionWorkspaceService,
 } from "./execution-workspaces.js";
+import { readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
 import {
   workspaceOperationService,
 } from "./workspace-operations.js";
@@ -842,6 +848,7 @@ export interface HeartbeatServiceOptions {
   }) => Promise<void>;
   pluginWorkerManager?: PluginWorkerManager;
   environmentRuntime?: HeartbeatEnvironmentRuntime;
+  agentPrewarmCoordinator?: AgentPrewarmCoordinator;
   runtimeEnv?: Record<string, string | undefined>;
   /**
    * Provider-boundary seam for persisted native-run recovery tests. Keeping
@@ -908,6 +915,11 @@ export function heartbeatService(
   options: HeartbeatServiceOptions = {},
 ) {
   const { finalizeAgentStatus } = createHeartbeatAgentStatus(db);
+  const agentPrewarm =
+    options.agentPrewarmCoordinator ??
+    createAgentPrewarmCoordinator(db, {
+      pluginWorkerManager: options.pluginWorkerManager,
+    });
   const {
     getAgent,
     resolveSessionBeforeForWakeup,
@@ -2362,7 +2374,7 @@ export function heartbeatService(
           loadWorkspaceSelection: () =>
             timePreparation("workspace_selection", async () => {
               const readiness = await readFreshWorkspaceReadiness(db, run);
-              if (issueId && canApplyTaskWorkspaceSelectionAtAdmission({ admittedInput: parseObject(run.runnerProfileJson).nativeExecutionInput, restarting: Boolean(runOptions.nativeRestartRecovery), hasLeaseOwner: Boolean(runOptions.nativeLeaseOwner) })) {
+              if (issueId && canApplyTaskWorkspaceSelectionAtAdmission({ admittedInput: parseObject(run.runnerProfileJson).nativeExecutionInput, restarting: Boolean(runOptions.nativeRestartRecovery), hasLeaseOwner: Boolean(runOptions.nativeLeaseOwner), nativeReview: Boolean(readNativeReviewAssignmentContext(context)) })) {
                 const changed = await executionWorkspacesSvc.applyPendingTaskWorkspaceSelection({ companyId: agent.companyId,
                   issueId, runId: run.id, actor: { type: "agent", agentId: agent.id, companyId: agent.companyId, source: "agent_key" } });
                 const released = run.processLossRetryCount > 0 || (readiness && readiness.mode !== "fresh_isolated_workspace") ? false
@@ -4865,6 +4877,9 @@ export function heartbeatService(
     recoverLegacyAccountingReceipt,
     stopInvocationsForAgents,
     agentInvocationStopBlocker,
+    prewarmAgent: (input: AgentPrewarmRequest) => agentPrewarm.request(input),
+    cancelAgentPrewarm: (companyId: string, userId: string, agentId: string) =>
+      agentPrewarm.cancel(companyId, userId, agentId),
     waitForRunExecutionDrain: async (
       runId: string,
       options: { timeoutMs?: number; intervalMs?: number } = {},

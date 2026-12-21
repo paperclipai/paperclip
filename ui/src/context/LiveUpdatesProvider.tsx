@@ -2583,7 +2583,7 @@ function invalidateActivityQueries(
         }
       }
     }
-    if (shouldRefreshOnboardingFirstTask(queryClient, companyId, action)) {
+    if (shouldRefreshOnboardingFirstTask(queryClient, companyId, action, entityId)) {
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.onboardingFirstTask(companyId) });
     }
     if (shouldRefreshStarPromptDone(queryClient, companyId, action)) {

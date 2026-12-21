@@ -39,22 +39,23 @@ async function fixture(requireApproval = false) {
   await db.insert(principalPermissionGrants).values({ companyId: company!.id, principalType: "user", principalId: userId, permissionKey: "agents:create" });
   return { userId, companyId: company!.id };
 }
-it("invites Dot into the managed sandbox when the default computer cannot run Dot", async () => {
+it.each(["openai_dot", "grok_bot"] as const)("invites %s into the managed sandbox when the default computer cannot run it", async provider => {
   const f = await fixture();
   const pluginKey = `test-computer-${randomUUID()}`;
   await db.insert(plugins).values({ pluginKey, packageName: pluginKey, version: "1.0.0", status: "ready",
     manifestJson: { capabilities: ["environment.drivers.register"], environmentDrivers: [
       { driverKey: "computer", supportsTasks: true, supportedAdapters: ["codex_local"] },
     ] } as never });
-  const [computer] = await db.insert(environments).values({ name: "Default invitation computer", driver: "plugin", status: "active",
+  const [computer] = await db.insert(environments).values({ name: `Default invitation computer ${provider}`, driver: "plugin", status: "active",
     config: { pluginKey, driverKey: "computer", driverConfig: {} } }).returning();
-  const [sandbox] = await db.insert(environments).values({ name: "Managed invitation sandbox", driver: "sandbox", status: "archived",
+  const [sandbox] = await db.insert(environments).values({ name: `Managed invitation sandbox ${provider}`, driver: "sandbox", status: "archived",
     metadata: { managedByPaperclip: true } }).returning();
   const settings = instanceSettingsService(db);
   const prior = (await settings.get()).defaultEnvironmentId;
   await settings.update({ defaultEnvironmentId: computer!.id });
+  if (provider === "grok_bot") await settings.updateExperimental({ enableGrokBot: true, enableNativeRunner: true });
   try {
-    const service = dotInvitationService(db);
+    const service = dotInvitationService(db, provider);
     await expect(service.create(f.companyId, f.userId)).rejects.toThrow("does not support the selected harness");
     await db.update(environments).set({ status: "active" }).where(eq(environments.id, sandbox!.id));
     const invited = await service.create(f.companyId, f.userId);
@@ -65,7 +66,9 @@ it("invites Dot into the managed sandbox when the default computer cannot run Do
     expect((await settings.get()).defaultEnvironmentId).toBe(computer!.id);
   } finally {
     await settings.update({ defaultEnvironmentId: prior });
+    if (provider === "grok_bot") await settings.updateExperimental({ enableGrokBot: false, enableNativeRunner: false });
     await db.delete(environments).where(eq(environments.id, computer!.id));
+    await db.delete(environments).where(eq(environments.id, sandbox!.id));
     await db.delete(plugins).where(eq(plugins.pluginKey, pluginKey));
   }
 });
@@ -105,7 +108,8 @@ it.each(["openai_dot", "grok_bot"] as const)("pairs %s with a single pooled conn
   const clientId = randomUUID();
   await db.insert(mcpOauthClients).values({ id: clientId, name: "External agent", redirectUris: ["https://example.test/callback"] });
   const [grant] = await db.insert(mcpOauthGrants).values({ companyId: f.companyId, userId: f.userId, clientId,
-    resource: "https://example.test/mcp/runner", purpose: "agent", scopes: ["paperclip:agent"] }).returning();
+    resource: "https://example.test/mcp/runner", purpose: "agent",
+    scopes: provider === "grok_bot" ? ["paperclip:agent", "offline_access"] : ["paperclip:agent"] }).returning();
   const pairing = await dotRunnerBroker(db).createPairing({ companyId: f.companyId, agentId: agent!.id, operatorId: f.userId, provider });
   const single = createDb(temporary.connectionString, { maxConnections: 1 });
   let deadline: ReturnType<typeof setTimeout> | undefined;

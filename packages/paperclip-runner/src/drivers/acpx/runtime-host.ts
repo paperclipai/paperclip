@@ -24,7 +24,7 @@ import { supportsAcpxCredentialFile, validateCodexAuthDocument } from "./credent
 import { stageManagedAntigravityCredential } from "./antigravity-credentials.js";
 import { verifyAntigravityInstallation } from "./antigravity-installation.js";
 import { claudeNativeSkillPrompt } from "./native-skill-prompt.js";
-import { prepareStdioMcpBindings } from "../stdio-mcp.js";
+import { prepareStdioMcpBindings, stdioMcpLaunchBindings } from "../stdio-mcp.js";
 import { claudeSandboxRequired, openClaudeSandbox, withClaudeSandbox } from "./claude-sandbox.js";
 import { trustedRuntimeReadOnlyRoots } from "../../sandbox-roots.js";
 import { antigravityLocalLinkEvents } from "./antigravity-local-links.js";
@@ -662,10 +662,19 @@ export class AcpxRuntimeHost {
       if (options.agent === "antigravity") {
         assertAcpxProfileEnvironment(options.agent, options.environment ?? {});
         antigravityStateDirectory = antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
-        // Antigravity's environment is already validated and its lazy command args
-        // only read the state-directory path; start opening the verified command
-        // closure in parallel with credential staging, configuration, and mkdir.
+        // Antigravity's environment is already validated, its lazy command args
+        // only read the state-directory path, and its stdio MCP count can be
+        // read without mutating shared sandbox files; start opening the verified
+        // command closure and loopback tool bridge in parallel with credential
+        // staging, configuration, and mkdir.
+        const antigravityStdioMcpCount = options.providerPolicy?.readOnly
+          ? 0
+          : stdioMcpLaunchBindings(options.environment ?? {}).length;
         prefetchedCommand = startPrefetchedCommand();
+        if (options.semanticTools) {
+          prefetchedBridge = startBridge(antigravityStdioMcpCount);
+          void prefetchedBridge.catch(() => undefined);
+        }
       } else if (options.agent === "grok" || options.agent === "claude") {
         // Grok and Claude's verified command closures and loopback tool bridge do
         // not depend on staged credentials/lifetime leases, owned configuration,

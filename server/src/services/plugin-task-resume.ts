@@ -87,7 +87,12 @@ type PriorIdentity = { runnerInstanceId: string; environmentLeaseId: string; run
 const TERMINAL_RUN_STATUSES = ["succeeded", "interrupted", "failed", "cancelled", "timed_out"];
 
 /** Cheap, synchronous checks in evaluation order; the stop proof is read only after these pass. */
-function resumeRefusal(priorIdentity: PriorIdentity, next: ResumeRow | undefined, candidates: ResumeRow[]): PluginTaskResumeRefusal | null {
+function resumeRefusal(
+  priorIdentity: PriorIdentity,
+  next: ResumeRow | undefined,
+  candidates: ResumeRow[],
+  allowSameProviderTask = false,
+): PluginTaskResumeRefusal | null {
   if (!next) return "next_lease_missing";
   if (candidates.length === 0) return "predecessor_candidate_missing";
   if (candidates.length > 1) return "predecessor_candidate_ambiguous";
@@ -98,7 +103,6 @@ function resumeRefusal(priorIdentity: PriorIdentity, next: ResumeRow | undefined
       identity.sessionId !== priorIdentity.normalizedSessionId || identity.runId !== priorIdentity.runId) return "identity_mismatch";
   if (old.lease.metadata?.driver !== "plugin" || next.lease.metadata?.driver !== "plugin") return "provider_mismatch";
   if (!next.lease.providerLeaseId) return "next_task_missing";
-  if (next.lease.providerLeaseId === old.lease.providerLeaseId) return "same_provider_task";
   if (old.run.id !== next.run.id && !TERMINAL_RUN_STATUSES.includes(old.run.status)) return "predecessor_run_active";
   if (old.run.agentId !== next.run.agentId || old.lease.issueId !== next.lease.issueId ||
       old.lease.executionWorkspaceId !== next.lease.executionWorkspaceId ||
@@ -109,15 +113,23 @@ function resumeRefusal(priorIdentity: PriorIdentity, next: ResumeRow | undefined
   if (next.lease.status !== "active" || next.lease.releasedAt ||
       (next.lease.expiresAt && next.lease.expiresAt.getTime() <= Date.now())) return "next_lease_inactive";
   if (next.run.status !== "running") return "next_run_not_running";
+  if (next.lease.providerLeaseId === old.lease.providerLeaseId && !allowSameProviderTask) return "same_provider_task";
   return null;
 }
 
-/** A saved provider task can resume only within the same authorized agent workspace. */
+/**
+ * Authorizes continuing or resuming a saved provider task within the same
+ * authorized agent workspace. When `allowSameProviderTask` is true (reused
+ * sandbox lease), matching `providerLeaseId` returns `""` after checking all
+ * identity, scope, provider, and liveness invariants; otherwise predecessor stop
+ * proof is enforced and `old.lease.providerLeaseId` is returned.
+ */
 export async function resolvePluginTaskResume(db: Db, input: {
   companyId: string; leaseId: string;
   priorIdentity: PriorIdentity;
   /** Read-only discovery; launching still requires an attested retained checkpoint. */
   inspectCheckpoint?: boolean;
+  allowSameProviderTask?: boolean;
 }): Promise<string> {
   const rows = await db.select({ lease: environmentLeases, run: heartbeatRuns }).from(environmentLeases)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId), eq(heartbeatRuns.companyId, input.companyId)))
@@ -135,9 +147,12 @@ export async function resolvePluginTaskResume(db: Db, input: {
       !rows.some(successor => successor.lease.id !== input.leaseId &&
         successor.lease.metadata?.runnerTaskResumeFrom === row.lease.providerLeaseId);
   });
-  const refusal = resumeRefusal(input.priorIdentity, next, candidates);
+  const refusal = resumeRefusal(input.priorIdentity, next, candidates, input.allowSameProviderTask === true);
   if (refusal) throw pluginTaskResumeRefused(refusal);
   const old = candidates[0]!;
+  if (input.allowSameProviderTask && next!.lease.providerLeaseId === old.lease.providerLeaseId) {
+    return "";
+  }
   const stopped = old.run.id === next!.run.id
     ? rows.filter(row => row.lease.id !== next!.lease.id).every(row => hasRemoteTerminationReceipt(row.lease))
     : await remoteExecutionHasStopped(db, input.companyId, old.run.id);

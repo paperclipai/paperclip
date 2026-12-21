@@ -4,6 +4,7 @@ import { agents, heartbeatRuns, projects } from "@paperclipai/db";
 import {
   LOW_TRUST_REVIEW_PRESET,
   type SchemaBlock,
+  type SourceTrustArtifactKind,
   type SourceTrustMetadata,
 } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
@@ -108,22 +109,22 @@ export function sanitizeQuarantinedCommentForHigherTrust<
 }
 
 export function buildLowTrustSourceTrust(input: {
-  issueId: string;
+  issueId?: string | null;
   runId?: string | null;
   agentId?: string | null;
 }): SourceTrustMetadata {
   return {
     preset: LOW_TRUST_REVIEW_PRESET,
     disposition: "quarantined",
-    sourceIssueId: input.issueId,
+    sourceIssueId: input.issueId ?? null,
     sourceRunId: input.runId ?? null,
     sourceAgentId: input.agentId ?? null,
   };
 }
 
 export function buildPromotedSourceTrust(input: {
-  sourceIssueId: string;
-  sourceArtifactKind: "comment" | "document" | "work_product" | "issue";
+  sourceIssueId?: string | null;
+  sourceArtifactKind: SourceTrustArtifactKind;
   sourceArtifactId: string;
   promotedByActorType: "agent" | "user" | "system";
   promotedByActorId: string;
@@ -132,11 +133,11 @@ export function buildPromotedSourceTrust(input: {
   return {
     preset: LOW_TRUST_REVIEW_PRESET,
     disposition: "promoted",
-    sourceIssueId: input.sourceIssueId,
+    sourceIssueId: input.sourceIssueId ?? null,
     promotedFrom: {
       artifactKind: input.sourceArtifactKind,
       artifactId: input.sourceArtifactId,
-      issueId: input.sourceIssueId,
+      issueId: input.sourceIssueId ?? null,
     },
     promotedByActorType: input.promotedByActorType,
     promotedByActorId: input.promotedByActorId,
