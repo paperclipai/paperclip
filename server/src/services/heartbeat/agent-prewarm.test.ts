@@ -89,12 +89,13 @@ describe("AgentPrewarmCoordinator", () => {
     }
   });
 
-  it("immediately aborts previousAgentId on switch and clears its debounce slot", async () => {
+  it("immediately aborts previousAgentId on switch without bypassing the 60s debounce window", async () => {
+    let nowMs = 10_000;
     const signals = new Map<string, AbortSignal>();
     const runner = vi.fn(async ({ agentId, signal }: { agentId: string; signal: AbortSignal }) => {
       signals.set(agentId, signal);
     });
-    const coordinator = new AgentPrewarmCoordinator({ runner });
+    const coordinator = new AgentPrewarmCoordinator({ runner, now: () => nowMs });
     try {
       coordinator.request({ companyId: "c1", userId: "u1", agentId: "a1" });
       expect(signals.get("a1")?.aborted).toBe(false);
@@ -112,17 +113,26 @@ describe("AgentPrewarmCoordinator", () => {
       expect(signals.get("a2")?.aborted).toBe(false);
       expect(coordinator.activeAgentIdsForUser("c1", "u1")).toEqual(["a2"]);
 
-      // Wait for microtask settlement of a1, then re-selecting a1 after explicit cancel is not blocked by debounce.
+      // Wait for settlement of a1: re-selecting a1 within 60s is still debounced (prevents bounce-cancel bypass).
       await Promise.resolve();
       await Promise.resolve();
-      const reselected = coordinator.request({
+      const reselectedEarly = coordinator.request({
         companyId: "c1",
         userId: "u1",
         agentId: "a1",
         previousAgentId: "a2",
       });
-      expect(reselected.status).toBe("started");
-      expect(reselected.cancelledPreviousAgentId).toBe("a2");
+      expect(reselectedEarly.status).toBe("debounced");
+      expect(reselectedEarly.cancelledPreviousAgentId).toBe("a2");
+
+      // After the 60s window expires, re-selecting a1 starts cleanly.
+      nowMs += PREWARM_DEBOUNCE_MS;
+      const reselectedAfterWindow = coordinator.request({
+        companyId: "c1",
+        userId: "u1",
+        agentId: "a1",
+      });
+      expect(reselectedAfterWindow.status).toBe("started");
     } finally {
       coordinator.dispose();
     }
@@ -153,43 +163,59 @@ describe("AgentPrewarmCoordinator", () => {
     }
   });
 
-  it("counts unsettled cancelled work against the per-user cap and coalesces in-flight toggles", async () => {
-    const resolvers = new Map<string, () => void>();
+  it("coalesces A -> B -> A while A is cancelled and restarts A once it settles, bounded by concurrency and rate limits", async () => {
+    const resolvers = new Map<string, Array<() => void>>();
     const runner = vi.fn(
       ({ agentId }: { agentId: string; signal: AbortSignal }) =>
         new Promise<void>((resolve) => {
-          resolvers.set(agentId, resolve);
+          const queue = resolvers.get(agentId) ?? [];
+          queue.push(resolve);
+          resolvers.set(agentId, queue);
         }),
     );
-    const coordinator = new AgentPrewarmCoordinator({ runner });
+    const coordinator = new AgentPrewarmCoordinator({ runner, maxStartsPerWindow: 4 });
     try {
       expect(coordinator.request({ companyId: "c1", userId: "u1", agentId: "a1" }).status).toBe("started");
       expect(
         coordinator.request({ companyId: "c1", userId: "u1", agentId: "a2", previousAgentId: "a1" }).status,
       ).toBe("started");
 
-      // a1 is still unsettled -> re-toggling to a1 coalesces as in_flight instead of spawning a duplicate
-      const retoggle = coordinator.request({ companyId: "c1", userId: "u1", agentId: "a1", previousAgentId: "a2" });
-      expect(retoggle).toMatchObject({
-        status: "debounced",
-        agentId: "a1",
-        reason: "in_flight",
-        cancelledPreviousAgentId: "a2",
-      });
-
-      // Both a1 and a2 are still unsettled -> starting a3 hits concurrency_limit
+      // Both a1 and a2 are unsettled -> starting a3 hits concurrency_limit
       const capped = coordinator.request({ companyId: "c1", userId: "u1", agentId: "a3" });
       expect(capped).toMatchObject({ status: "skipped", agentId: "a3", reason: "concurrency_limit" });
       expect(runner).toHaveBeenCalledTimes(2);
 
-      // Once a1 settles, a3 can start
-      resolvers.get("a1")?.();
+      // Switching back to a1 while its cancelled run is still settling coalesces and queues a single restart
+      const retoggle = coordinator.request({ companyId: "c1", userId: "u1", agentId: "a1", previousAgentId: "a2" });
+      expect(retoggle).toMatchObject({
+        status: "started",
+        agentId: "a1",
+        reason: "restarting_after_cancel",
+        cancelledPreviousAgentId: "a2",
+      });
+      expect(runner).toHaveBeenCalledTimes(2);
+
+      // Once a1's cancelled run settles, a1 restarts automatically once
+      resolvers.get("a1")?.shift()?.();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(runner).toHaveBeenCalledTimes(3);
+
+      // Settle remaining runs and verify per-user sliding-window rate limit (maxStartsPerWindow = 4)
+      resolvers.get("a2")?.shift()?.();
+      resolvers.get("a1")?.shift()?.();
       await Promise.resolve();
       await Promise.resolve();
       expect(coordinator.request({ companyId: "c1", userId: "u1", agentId: "a3" }).status).toBe("started");
-      expect(runner).toHaveBeenCalledTimes(3);
+      resolvers.get("a3")?.shift()?.();
+      await Promise.resolve();
+      await Promise.resolve();
+      const rateLimited = coordinator.request({ companyId: "c1", userId: "u1", agentId: "a4" });
+      expect(rateLimited).toMatchObject({ status: "skipped", agentId: "a4", reason: "rate_limited" });
     } finally {
-      for (const resolve of resolvers.values()) resolve();
+      for (const queue of resolvers.values()) {
+        for (const resolve of queue) resolve();
+      }
       coordinator.dispose();
     }
   });
@@ -475,30 +501,40 @@ const pgSupport = await getEmbeddedPostgresTestSupport();
       });
       await coordinator.getPendingPromise(companyA, userId, activeAgent2);
 
-      // Cap of 2: start activeAgent1 again (now 2 active: a2, a1), then a3 evicts a2
-      const reStartRes = await request(app).post(`/api/agents/${activeAgent1}/prewarm`).send({});
-      expect(reStartRes.status).toBe(202);
-      expect(reStartRes.body.status).toBe("started");
-
-      const thirdRes = await request(app).post(`/api/agents/${activeAgent3}/prewarm`).send({ source: "composer" });
-      expect(thirdRes.status).toBe(202);
-      expect(thirdRes.body).toMatchObject({
-        status: "started",
-        agentId: activeAgent3,
-        evictedAgentId: activeAgent2,
+      // Cap of 2: start activeAgent3 (now 2 active: a2, a3), then a4 evicts a2
+      const activeAgent4 = randomUUID();
+      await db.insert(agents).values({
+        id: activeAgent4,
+        companyId: companyA,
+        name: "Active 4",
+        status: "idle",
+        adapterType: "process",
+        adapterConfig: {},
       });
+      const thirdRes = await request(app).post(`/api/agents/${activeAgent3}/prewarm`).send({});
+      expect(thirdRes.status).toBe(202);
+      expect(thirdRes.body.status).toBe("started");
       await coordinator.getPendingPromise(companyA, userId, activeAgent3);
 
-      // Switching from activeAgent3 to a paused agent still cancels activeAgent3
+      const fourthRes = await request(app).post(`/api/agents/${activeAgent4}/prewarm`).send({ source: "composer" });
+      expect(fourthRes.status).toBe(202);
+      expect(fourthRes.body).toMatchObject({
+        status: "started",
+        agentId: activeAgent4,
+        evictedAgentId: activeAgent2,
+      });
+      await coordinator.getPendingPromise(companyA, userId, activeAgent4);
+
+      // Switching from activeAgent4 to a paused agent still cancels activeAgent4
       const skipSwitchRes = await request(app)
         .post(`/api/agents/${pausedAgent}/prewarm`)
-        .send({ source: "composer", previousAgentId: activeAgent3 });
+        .send({ source: "composer", previousAgentId: activeAgent4 });
       expect(skipSwitchRes.status).toBe(202);
       expect(skipSwitchRes.body).toEqual({
         status: "skipped",
         agentId: pausedAgent,
         reason: "agent_not_invokable",
-        cancelledPreviousAgentId: activeAgent3,
+        cancelledPreviousAgentId: activeAgent4,
       });
     } finally {
       coordinator.dispose();

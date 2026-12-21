@@ -3,7 +3,6 @@ import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, heartbeatRuns } from "@paperclipai/db";
 import {
-  DEFAULT_TRUST_PRESET,
   aiRuntimeConnectionBindingSchema,
   type PluginEnvironmentConfig,
 } from "@paperclipai/shared";
@@ -19,7 +18,7 @@ import {
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { abandonedWorkspaceFilesParked } from "../remote-workspace-abandoned-files-hold.js";
 import { secretService } from "../secrets.js";
-import type { TrustPresetResolution } from "../trust-preset-resolver.js";
+import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { prepareHeartbeatExecutionConfiguration } from "./execution-configuration.js";
 import {
   computeWarmTurnWorkspacePolicyScope,
@@ -29,6 +28,7 @@ import {
 
 export const PREWARM_DEBOUNCE_MS = 60_000;
 export const PREWARM_MAX_ACTIVE_PER_USER = 2;
+export const PREWARM_MAX_STARTS_PER_WINDOW = 10;
 export const PREWARM_IDLE_TTL_MS = 150_000;
 export const PREWARM_ENV_WAKE_TIMEOUT_MS = 10_000;
 export const PREWARM_SYNTHETIC_ISSUE_ID = "00000000-0000-4000-8000-000000000000";
@@ -69,6 +69,7 @@ export interface AgentPrewarmCoordinatorOptions {
   now?: () => number;
   debounceMs?: number;
   maxActivePerUser?: number;
+  maxStartsPerWindow?: number;
   idleTtlMs?: number;
 }
 
@@ -81,6 +82,17 @@ interface ActivePrewarmEntry {
   done: Promise<void>;
 }
 
+interface InFlightPrewarmEntry {
+  done: Promise<void>;
+  controller: AbortController;
+  pendingRestart: {
+    companyId: string;
+    userId: string;
+    agentId: string;
+    source: AgentPrewarmSource;
+  } | null;
+}
+
 export function isAgentPrewarmEligibleStatus(status: string | null | undefined): boolean {
   return typeof status === "string" && status.length > 0 && !NON_INVOKABLE_AGENT_STATUSES.has(status);
 }
@@ -90,16 +102,20 @@ export class AgentPrewarmCoordinator {
   private readonly now: () => number;
   private readonly debounceMs: number;
   private readonly maxActivePerUser: number;
+  private readonly maxStartsPerWindow: number;
   private readonly idleTtlMs: number;
   private readonly activeByUser = new Map<string, Map<string, ActivePrewarmEntry>>();
-  private readonly inFlightByUser = new Map<string, Map<string, Promise<void>>>();
+  private readonly inFlightByUser = new Map<string, Map<string, InFlightPrewarmEntry>>();
   private readonly lastTriggeredAt = new Map<string, number>();
+  private readonly recentStartsByUser = new Map<string, number[]>();
+  private disposed = false;
 
   constructor(options: AgentPrewarmCoordinatorOptions) {
     this.runner = options.runner;
     this.now = options.now ?? (() => Date.now());
     this.debounceMs = options.debounceMs ?? PREWARM_DEBOUNCE_MS;
     this.maxActivePerUser = options.maxActivePerUser ?? PREWARM_MAX_ACTIVE_PER_USER;
+    this.maxStartsPerWindow = options.maxStartsPerWindow ?? PREWARM_MAX_STARTS_PER_WINDOW;
     this.idleTtlMs = options.idleTtlMs ?? PREWARM_IDLE_TTL_MS;
   }
 
@@ -127,21 +143,56 @@ export class AgentPrewarmCoordinator {
   }
 
   private pruneStaleDebounce(nowMs: number): void {
-    if (this.lastTriggeredAt.size < 256) return;
-    for (const [key, ts] of this.lastTriggeredAt.entries()) {
-      if (nowMs - ts >= this.debounceMs) {
-        this.lastTriggeredAt.delete(key);
+    if (this.lastTriggeredAt.size >= 256) {
+      for (const [key, ts] of this.lastTriggeredAt.entries()) {
+        if (nowMs - ts >= this.debounceMs) {
+          this.lastTriggeredAt.delete(key);
+        }
+      }
+    }
+    if (this.recentStartsByUser.size >= 256) {
+      for (const [userKey, timestamps] of this.recentStartsByUser.entries()) {
+        const fresh = timestamps.filter((ts) => nowMs - ts < this.debounceMs);
+        if (fresh.length === 0) {
+          this.recentStartsByUser.delete(userKey);
+        } else {
+          this.recentStartsByUser.set(userKey, fresh);
+        }
       }
     }
   }
 
+  private isRateLimited(userKey: string, nowMs: number): boolean {
+    const timestamps = this.recentStartsByUser.get(userKey);
+    if (!timestamps) return false;
+    const fresh = timestamps.filter((ts) => nowMs - ts < this.debounceMs);
+    if (fresh.length === 0) {
+      this.recentStartsByUser.delete(userKey);
+      return false;
+    }
+    this.recentStartsByUser.set(userKey, fresh);
+    return fresh.length >= this.maxStartsPerWindow;
+  }
+
+  private recordStart(userKey: string, nowMs: number): void {
+    const existing = this.recentStartsByUser.get(userKey) ?? [];
+    const fresh = existing.filter((ts) => nowMs - ts < this.debounceMs);
+    fresh.push(nowMs);
+    this.recentStartsByUser.set(userKey, fresh);
+  }
+
   cancel(companyId: string, userId: string, agentId: string): boolean {
     const userKey = this.userScopeKey(companyId, userId);
+    const inFlightEntry = this.inFlightByUser.get(userKey)?.get(agentId);
+    let cancelled = false;
+    if (inFlightEntry?.pendingRestart) {
+      inFlightEntry.pendingRestart = null;
+      cancelled = true;
+    }
     const userMap = this.activeByUser.get(userKey);
-    this.lastTriggeredAt.delete(this.debounceKey(companyId, userId, agentId));
-    if (!userMap) return false;
+    if (!userMap) return cancelled;
     const existing = userMap.get(agentId);
-    if (!existing) return false;
+    if (!existing) return cancelled;
     clearTimeout(existing.idleTimer);
     existing.controller.abort();
     userMap.delete(agentId);
@@ -151,39 +202,21 @@ export class AgentPrewarmCoordinator {
     return true;
   }
 
-  request(input: AgentPrewarmRequest): AgentPrewarmResult {
-    const nowMs = this.now();
+  private startPrewarmEntry(input: {
+    companyId: string;
+    userId: string;
+    agentId: string;
+    source: AgentPrewarmSource;
+    nowMs: number;
+    cancelledPreviousAgentId: string | null;
+  }): AgentPrewarmResult {
     const userKey = this.userScopeKey(input.companyId, input.userId);
-    const source: AgentPrewarmSource = input.source ?? "composer";
-
-    this.pruneExpired(userKey, nowMs);
-    this.pruneStaleDebounce(nowMs);
-
-    let cancelledPreviousAgentId: string | null = null;
-    if (input.previousAgentId && input.previousAgentId !== input.agentId) {
-      if (this.cancel(input.companyId, input.userId, input.previousAgentId)) {
-        cancelledPreviousAgentId = input.previousAgentId;
-      }
-    }
-
-    const inFlightMap = this.inFlightByUser.get(userKey);
-    if (inFlightMap?.has(input.agentId)) {
+    if (this.isRateLimited(userKey, input.nowMs)) {
       return {
-        status: "debounced",
+        status: "skipped",
         agentId: input.agentId,
-        reason: "in_flight",
-        cancelledPreviousAgentId,
-      };
-    }
-
-    const dKey = this.debounceKey(input.companyId, input.userId, input.agentId);
-    const previousTs = this.lastTriggeredAt.get(dKey);
-    if (previousTs !== undefined && nowMs - previousTs < this.debounceMs) {
-      return {
-        status: "debounced",
-        agentId: input.agentId,
-        reason: "debounced",
-        cancelledPreviousAgentId,
+        reason: "rate_limited",
+        cancelledPreviousAgentId: input.cancelledPreviousAgentId,
       };
     }
 
@@ -210,7 +243,6 @@ export class AgentPrewarmCoordinator {
         oldest.controller.abort();
       }
       userMap.delete(oldestAgentId);
-      this.lastTriggeredAt.delete(this.debounceKey(input.companyId, input.userId, oldestAgentId));
       evictedAgentId = oldestAgentId;
     }
 
@@ -219,7 +251,7 @@ export class AgentPrewarmCoordinator {
         status: "skipped",
         agentId: input.agentId,
         reason: "concurrency_limit",
-        cancelledPreviousAgentId,
+        cancelledPreviousAgentId: input.cancelledPreviousAgentId,
         evictedAgentId,
       };
     }
@@ -238,7 +270,8 @@ export class AgentPrewarmCoordinator {
     }, this.idleTtlMs);
     idleTimer.unref?.();
 
-    this.lastTriggeredAt.set(dKey, nowMs);
+    this.lastTriggeredAt.set(this.debounceKey(input.companyId, input.userId, input.agentId), input.nowMs);
+    this.recordStart(userKey, input.nowMs);
 
     let runPromise: Promise<void>;
     try {
@@ -247,7 +280,7 @@ export class AgentPrewarmCoordinator {
           companyId: input.companyId,
           userId: input.userId,
           agentId: input.agentId,
-          source,
+          source: input.source,
           signal: controller.signal,
         }),
       );
@@ -261,31 +294,47 @@ export class AgentPrewarmCoordinator {
       this.inFlightByUser.set(userKey, userInFlight);
     }
 
+    const inFlightEntry: InFlightPrewarmEntry = {
+      done: Promise.resolve(),
+      controller,
+      pendingRestart: null,
+    };
+
     const done = runPromise
       .catch((err) => {
         if (!controller.signal.aborted) {
           logger.debug(
-            { err, companyId: input.companyId, agentId: input.agentId, source },
+            { err, companyId: input.companyId, agentId: input.agentId, source: input.source },
             "agent prewarm background task failed",
           );
         }
       })
       .finally(() => {
         const currentInFlight = this.inFlightByUser.get(userKey);
-        if (currentInFlight?.get(input.agentId) === done) {
+        if (currentInFlight?.get(input.agentId) === inFlightEntry) {
           currentInFlight.delete(input.agentId);
           if (currentInFlight.size === 0) {
             this.inFlightByUser.delete(userKey);
           }
+          const restart = inFlightEntry.pendingRestart;
+          inFlightEntry.pendingRestart = null;
+          if (restart && !this.disposed) {
+            this.startPrewarmEntry({
+              ...restart,
+              nowMs: this.now(),
+              cancelledPreviousAgentId: null,
+            });
+          }
         }
       });
 
-    userInFlight.set(input.agentId, done);
+    inFlightEntry.done = done;
+    userInFlight.set(input.agentId, inFlightEntry);
 
     userMap.set(input.agentId, {
       agentId: input.agentId,
-      startedAtMs: nowMs,
-      expiresAtMs: nowMs + this.idleTtlMs,
+      startedAtMs: input.nowMs,
+      expiresAtMs: input.nowMs + this.idleTtlMs,
       controller,
       idleTimer,
       done,
@@ -294,9 +343,69 @@ export class AgentPrewarmCoordinator {
     return {
       status: "started",
       agentId: input.agentId,
-      cancelledPreviousAgentId,
+      cancelledPreviousAgentId: input.cancelledPreviousAgentId,
       evictedAgentId,
     };
+  }
+
+  request(input: AgentPrewarmRequest): AgentPrewarmResult {
+    const nowMs = this.now();
+    const userKey = this.userScopeKey(input.companyId, input.userId);
+    const source: AgentPrewarmSource = input.source ?? "composer";
+
+    this.pruneExpired(userKey, nowMs);
+    this.pruneStaleDebounce(nowMs);
+
+    let cancelledPreviousAgentId: string | null = null;
+    if (input.previousAgentId && input.previousAgentId !== input.agentId) {
+      if (this.cancel(input.companyId, input.userId, input.previousAgentId)) {
+        cancelledPreviousAgentId = input.previousAgentId;
+      }
+    }
+
+    const inFlightEntry = this.inFlightByUser.get(userKey)?.get(input.agentId);
+    if (inFlightEntry) {
+      if (inFlightEntry.controller.signal.aborted && !this.isRateLimited(userKey, nowMs)) {
+        inFlightEntry.pendingRestart = {
+          companyId: input.companyId,
+          userId: input.userId,
+          agentId: input.agentId,
+          source,
+        };
+        return {
+          status: "started",
+          agentId: input.agentId,
+          reason: "restarting_after_cancel",
+          cancelledPreviousAgentId,
+        };
+      }
+      return {
+        status: "debounced",
+        agentId: input.agentId,
+        reason: "in_flight",
+        cancelledPreviousAgentId,
+      };
+    }
+
+    const dKey = this.debounceKey(input.companyId, input.userId, input.agentId);
+    const previousTs = this.lastTriggeredAt.get(dKey);
+    if (previousTs !== undefined && nowMs - previousTs < this.debounceMs) {
+      return {
+        status: "debounced",
+        agentId: input.agentId,
+        reason: "debounced",
+        cancelledPreviousAgentId,
+      };
+    }
+
+    return this.startPrewarmEntry({
+      companyId: input.companyId,
+      userId: input.userId,
+      agentId: input.agentId,
+      source,
+      nowMs,
+      cancelledPreviousAgentId,
+    });
   }
 
   activeCountForUser(companyId: string, userId: string): number {
@@ -312,19 +421,31 @@ export class AgentPrewarmCoordinator {
   }
 
   getPendingPromise(companyId: string, userId: string, agentId: string): Promise<void> | undefined {
-    return this.activeByUser.get(this.userScopeKey(companyId, userId))?.get(agentId)?.done;
+    const userKey = this.userScopeKey(companyId, userId);
+    return (
+      this.activeByUser.get(userKey)?.get(agentId)?.done ??
+      this.inFlightByUser.get(userKey)?.get(agentId)?.done
+    );
   }
 
   dispose(): void {
+    this.disposed = true;
     for (const userMap of this.activeByUser.values()) {
       for (const entry of userMap.values()) {
         clearTimeout(entry.idleTimer);
         entry.controller.abort();
       }
     }
+    for (const inFlightMap of this.inFlightByUser.values()) {
+      for (const entry of inFlightMap.values()) {
+        entry.pendingRestart = null;
+        entry.controller.abort();
+      }
+    }
     this.activeByUser.clear();
     this.inFlightByUser.clear();
     this.lastTriggeredAt.clear();
+    this.recentStartsByUser.clear();
   }
 }
 
@@ -403,12 +524,13 @@ export async function runAgentPrewarmWork(
   const selectedEnvironmentId = selectedEnvironmentForConfig ? rawSelectedEnvironmentId : null;
   if (input.signal.aborted) return;
 
-  const trustPreset: TrustPresetResolution = {
-    kind: "standard",
-    preset: DEFAULT_TRUST_PRESET,
-    boundary: null,
-    sourcePresets: {},
-  };
+  const trustPreset = resolveCoreTrustPreset({
+    companyId: agent.companyId,
+    agent: {
+      companyId: agent.companyId,
+      permissions: agent.permissions,
+    },
+  });
   const agentSnapshotKey = {
     companyId: agent.companyId,
     agentId: agent.id,
@@ -427,7 +549,7 @@ export async function runAgentPrewarmWork(
 
   const tasks: Array<Promise<unknown>> = [];
 
-  if (!warmCache.hasAgentSnapshot(agentSnapshotKey)) {
+  if (trustPreset.kind === "standard" && !warmCache.hasAgentSnapshot(agentSnapshotKey)) {
     tasks.push(
       (async () => {
         if (input.signal.aborted) return;
