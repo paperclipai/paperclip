@@ -127,6 +127,12 @@ struct Receipt {
     outcome: Value,
 }
 
+impl Receipt {
+    fn is_api_search(&self) -> bool {
+        self.operation.action == "tool" && self.operation.input["name"] == "search_api"
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RuntimeInput {
@@ -160,6 +166,32 @@ struct State {
 
 fn invalid(message: impl Into<String>) -> DurableRunnerError {
     DurableRunnerError::invalid(message)
+}
+
+fn redact_api_search_documents(result: &mut Value) {
+    if let Some(entries) = result.get_mut("results").and_then(Value::as_array_mut) {
+        for entry in entries {
+            for key in ["parameters", "requestBody", "responses"] {
+                if let Some(document) = entry.get_mut(key) {
+                    *document = crate::durable::sanitize_value(document);
+                }
+            }
+        }
+    }
+}
+
+fn redact_api_search_result(result: &mut ToolResult) {
+    if result.operation_id == "search_api" && !result.is_error {
+        redact_api_search_documents(&mut result.result);
+    }
+}
+
+fn redact_api_search_outcome(outcome: &mut Value) {
+    if outcome["status"] == "completed" && outcome["isError"] == false {
+        if let Some(result) = outcome.get_mut("result") {
+            redact_api_search_documents(result);
+        }
+    }
 }
 
 fn bounded_id(value: &str) -> bool {
@@ -411,6 +443,30 @@ impl State {
             json!({"binding":self.binding(),"requestId":id,"outcome":outcome}),
         )
     }
+
+    fn redact_restored_api_searches(&mut self) -> Result<(), DurableRunnerError> {
+        self.tools
+            .update_retained_results(redact_api_search_result)
+            .map_err(|e| invalid(e.to_string()))?;
+        for receipt in self.operations.values_mut() {
+            if receipt.is_api_search() {
+                redact_api_search_outcome(&mut receipt.outcome);
+            }
+        }
+        for event in &mut self.events {
+            if event.event_type == "external_provider.operation_settled"
+                && event.payload["requestId"]
+                    .as_str()
+                    .and_then(|id| self.operations.get(id))
+                    .is_some_and(Receipt::is_api_search)
+            {
+                if let Some(outcome) = event.payload.get_mut("outcome") {
+                    redact_api_search_outcome(outcome);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub struct ExternalCommandExecutor {
@@ -466,7 +522,7 @@ impl ExternalCommandExecutor {
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)
                 .map_err(|_| invalid("Dot state cannot be read"))?;
-            let state: State =
+            let mut state: State =
                 serde_json::from_slice(&bytes).map_err(|_| invalid("Dot state is malformed"))?;
             state.validate(&self.config)?;
             let saved_codec = state.codec()?;
@@ -479,6 +535,7 @@ impl ExternalCommandExecutor {
             {
                 return Err(invalid("external checkpoint provider mismatch"));
             }
+            state.redact_restored_api_searches()?;
             self.codec = saved_codec;
             self.state = Some(state);
         }
@@ -754,21 +811,7 @@ impl ExternalCommandExecutor {
     fn apply_tool_result(&mut self, payload: &Value) -> Result<Value, DurableRunnerError> {
         let mut result: ToolResult = serde_json::from_value(payload.clone())
             .map_err(|_| invalid("Dot semantic result is invalid"))?;
-        if result.operation_id == "search_api" && !result.is_error {
-            if let Some(entries) = result
-                .result
-                .get_mut("results")
-                .and_then(Value::as_array_mut)
-            {
-                for entry in entries {
-                    for key in ["parameters", "requestBody", "responses"] {
-                        if let Some(document) = entry.get_mut(key) {
-                            *document = crate::durable::sanitize_value(document);
-                        }
-                    }
-                }
-            }
-        }
+        redact_api_search_result(&mut result);
         let state = self
             .state
             .as_mut()
@@ -1240,6 +1283,19 @@ mod tests {
         );
     }
 
+    fn catalog_search_result() -> Value {
+        json!({
+            "callId":"search-1","operationId":"search_api","isError":false,
+            "result":{"results":[{
+                "operationId":"POST /api/issues/{id}/interactions",
+                "requestBody":{"content":{"application/json":{"schema":{"properties":{
+                    "projectGitAuthorization":{"type":"object","example":"private-example"},
+                    "label":{"type":"string"}
+                }}}}}
+            }]}
+        })
+    }
+
     #[test]
     fn grok_catalog_search_settles_once_with_redacted_openapi_schema() {
         let dir = TestDirectory::new();
@@ -1251,16 +1307,7 @@ mod tests {
             json!({"name":"search_api","arguments":{"query":"POST create issue","limit":10}}),
         );
         call(&mut executor, "external_provider.operation", search.clone());
-        let result = json!({
-            "callId":"search-1","operationId":"search_api","isError":false,
-            "result":{"results":[{
-                "operationId":"POST /api/issues/{id}/interactions",
-                "requestBody":{"content":{"application/json":{"schema":{"properties":{
-                    "projectGitAuthorization":{"type":"object","example":"private-example"},
-                    "label":{"type":"string"}
-                }}}}}
-            }]}
-        });
+        let result = catalog_search_result();
         call(&mut executor, "semantic_tool.result", result.clone());
         call(&mut executor, "semantic_tool.result", result);
         let events = executor.poll_events().unwrap();
@@ -1288,6 +1335,59 @@ mod tests {
         assert_eq!(properties["label"]["type"], "string");
         assert_eq!(properties["projectGitAuthorization"], "[REDACTED]");
         assert!(!event.payload.to_string().contains("private-example"));
+    }
+
+    #[test]
+    fn grok_catalog_search_recovers_legacy_result_and_queued_receipt() {
+        let dir = TestDirectory::new();
+        let config = config(dir.path());
+        let mut executor = prepared_codec(dir.path(), ExternalProviderCodec::Grok);
+        accept(&mut executor);
+        let search = operation(
+            "search-1",
+            "tool",
+            json!({"name":"search_api","arguments":{"query":"POST create issue","limit":10}}),
+        );
+        call(&mut executor, "external_provider.operation", search.clone());
+        let result = catalog_search_result();
+        let state = executor.state.as_mut().unwrap();
+        state
+            .tools
+            .apply_result(serde_json::from_value(result.clone()).unwrap())
+            .unwrap();
+        state
+            .settle(
+                "search-1",
+                json!({"status":"completed","isError":false,"result":result["result"]}),
+            )
+            .unwrap();
+        executor.save().unwrap();
+        drop(executor);
+
+        let mut recovered =
+            ExternalCommandExecutor::with_codec(dir.path(), &config, ExternalProviderCodec::Grok);
+        let events = recovered.poll_events().unwrap();
+        let event = events
+            .iter()
+            .find(|event| {
+                event.event_type == "external_provider.operation_settled"
+                    && event.payload["requestId"] == "search-1"
+            })
+            .unwrap();
+        let mut durable = crate::durable::DurableState::new(&config);
+        durable
+            .enqueue_event(
+                &config,
+                &event.event_type,
+                EventPriority::P0,
+                event.payload.clone(),
+            )
+            .unwrap();
+        call(&mut recovered, "semantic_tool.result", result);
+        assert_eq!(recovered.poll_events().unwrap(), events);
+        let replay = call(&mut recovered, "external_provider.operation", search);
+        assert_eq!(replay, event.payload["outcome"]);
+        assert!(!replay.to_string().contains("private-example"));
     }
 
     #[test]
