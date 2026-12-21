@@ -69,7 +69,8 @@ const LINK_SLOT_CLOSE = "\uE001";
 const LINK_SLOT_CHARS_RE = /[\uE000\uE001]/g;
 const LINK_SLOT_RE = /\uE000(\d+)\uE001/g;
 const LINK_SLOT_TAIL_RE = /\uE000(\d+)\uE001([^\s\uE000\uE001]*)/g;
-const PLAIN_HTTP_URL_RE = /https?:\/\/[^\s<>"'`\uE000\uE001]+/gi;
+const PLAIN_HTTP_URL_RE = /https?:\/\/[^\s<>"'`]+/gi;
+const CHAT_PLAIN_HTTP_URL_RE = /https?:\/\/[^\s<>"'`\uE000\uE001]+/gi;
 const UNSAFE_SCHEME_RE =
   /\b(?:javascript|data|file|vbscript|ssh):[^\s<>"'`)\]]+/gi;
 const HTML_UNSAFE_SCHEME_RE =
@@ -248,7 +249,7 @@ function sanitizeUrls(input: string): string {
       return match.slice(0, match.length - tail.length + cut);
     },
   );
-  output = output.replace(PLAIN_HTTP_URL_RE, (href) => {
+  output = output.replace(CHAT_PLAIN_HTTP_URL_RE, (href) => {
     const trailing = href.match(/[.,;:!?]+$/)?.[0] ?? "";
     const candidate = trailing ? href.slice(0, -trailing.length) : href;
     return `${sanitizeExternalChatUrl(candidate) ?? "[link removed]"}${trailing}`;

@@ -3,6 +3,7 @@ import {
   UnsafeChatPublicationError,
   projectSafeChatPublication,
   projectSafeChatPublicationText,
+  projectSafeHtmlArtifactPublication,
   sanitizeExternalChatUrl,
 } from "./chat-publication-projection.js";
 
@@ -259,5 +260,13 @@ describe("chat publication projection", () => {
     expect(() => projectSafeChatPublicationText("a".repeat(1_000_001))).toThrow(
       UnsafeChatPublicationError,
     );
+  });
+
+  it("strips query and fragment from HTML URLs that contain private-use characters", () => {
+    const output = projectSafeHtmlArtifactPublication(
+      '<a href="https://example.com/a\uE000?sig=canary">one</a> <a href="https://example.com/b\uE001#sig=canary">two</a> https://example.com/c\uE000?sig=canary',
+    );
+
+    expect(output).not.toContain("canary");
   });
 });
