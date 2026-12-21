@@ -30,6 +30,12 @@ describe("normalizeRepositoryIdentity", () => {
     });
   });
 
+  it("allows single-segment and nested paths on other hosts", () => {
+    expect(normalizeRepositoryIdentity("ssh://git@git.example.com/project.git")?.canonicalUrl).toBe("https://git.example.com/project");
+    expect(normalizeRepositoryIdentity("git@git.example.com:project.git")?.path).toBe("project");
+    expect(normalizeRepositoryIdentity("https://gitlab.com/group/sub/repo")?.path).toBe("group/sub/repo");
+  });
+
   it("takes the host ID only from Core metadata and only for GitHub", () => {
     expect(normalizeRepositoryIdentity("https://github.com/abc/def", "123")?.hostRepoId).toBe("123");
     expect(normalizeRepositoryIdentity("https://github.com/abc/def", 123)?.hostRepoId).toBe("123");
@@ -51,6 +57,8 @@ describe("normalizeRepositoryIdentity", () => {
     "file:///srv/abc/def.git",
     "http://github.com/abc/def",
     "https://github.com/abc",
+    "https://github.com/abc/def/tree/main",
+    "git@github.com:project.git",
     "https://github.com/abc/def?x=1",
     "https://github.com/abc/def#main",
     "https://github.com/abc/../def",

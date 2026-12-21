@@ -9,7 +9,7 @@
 export interface RepositoryIdentity {
   /** Lowercase host name, with a non-default port when present (`github.com`, `git.example.com:8443`). */
   host: string;
-  /** Repository path without leading/trailing slashes or `.git`. Lowercased for github.com. */
+  /** Repository path without leading/trailing slashes or `.git`. Exactly `<owner>/<repo>` and lowercased for github.com. */
   path: string;
   /** `https://<host>/<path>` without credentials, query, fragment or `.git`. */
   canonicalUrl: string;
@@ -30,7 +30,7 @@ function cleanPath(raw: string): string | null {
   }
   path = path.replace(/^\/+/, "").replace(/\/+$/, "").replace(/\.git$/i, "").replace(/\/+$/, "");
   const parts = path.split("/");
-  if (parts.length < 2 || parts.some((part) => !part || part === "." || part === ".." || /[\s\\?#]/.test(part))) return null;
+  if (!parts.length || parts.some((part) => !part || part === "." || part === ".." || /[\s\\?#]/.test(part))) return null;
   return parts.join("/");
 }
 
@@ -79,6 +79,8 @@ export function normalizeRepositoryIdentity(
   if (host.startsWith("www.") && host.slice(4) === "github.com") host = "github.com";
   let path = cleanPath(rawPath);
   if (!path) return null;
+  // A GitHub repository is exactly `<owner>/<repo>`; other Git hosts allow any depth, including one segment.
+  if (host === "github.com" && path.split("/").length !== 2) return null;
   if (CASE_INSENSITIVE_HOSTS.has(host)) path = path.toLowerCase();
   return {
     host,
