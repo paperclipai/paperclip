@@ -1,5 +1,13 @@
 import { classifyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/workspace-restore-merge";
-import { REMOTE_WORKSPACE_SANDBOX_DISK_FULL_CODE } from "../remote-workspace-transport.js";
+import {
+  REMOTE_WORKSPACE_SANDBOX_DISK_FULL_CODE,
+  remoteWorkspaceFailureCause,
+  sandboxProviderFailureLabel,
+} from "../remote-workspace-transport.js";
+import { findWorkspaceProviderFailure } from "../workspace-provider-failure.js";
+import { HttpError } from "../../errors.js";
+import { isPluginWorkspaceFinalizationError } from "./native-plugin-workspace-finalization.js";
+import { isRemoteRecoveryLeaseMismatchError } from "./remote-recovery-lease-mismatch.js";
 
 export type NativeWorkspaceFailureCode =
   | "workspace_sync_out_failed"
@@ -58,4 +66,75 @@ export function classifyNativeWorkspaceFailure(error: unknown): {
         ? "workspace_sync_out_unsafe_archive"
         : "workspace_sync_out_failed";
   return { code, failureCode: `native_${code}`, permanent: code !== "workspace_sync_out_failed" };
+}
+
+const SAFE_INTERNAL_WORKSPACE_CAUSE_RE = /^(?:remote_workspace|native_workspace)_[a-z_]{1,80}$/;
+const SAFE_RECOVERY_LEASE_MISMATCH_RE = /^native_remote_recovery_lease_mismatch(?:: stage=[a-z_]+ field=[a-z_]+)?$/;
+
+function readDetailsCode(details: unknown): string | null {
+  if (!details || typeof details !== "object" || Array.isArray(details)) return null;
+  const code = (details as Record<string, unknown>).code;
+  return typeof code === "string" && /^[a-z][a-z0-9_]{1,63}$/.test(code) ? code : null;
+}
+
+export function boundedRemoteWorkspaceCause(
+  error: unknown,
+  fallbackPrefix: "remote_workspace_save_failed" | "native_workspace_sync_failed" | "remote_workspace_target_failed",
+): string {
+  const remoteCause = remoteWorkspaceFailureCause(error);
+  if (remoteCause) return remoteCause;
+  const message = error instanceof Error ? error.message.trim() : "";
+  if (isRemoteRecoveryLeaseMismatchError(error) && SAFE_RECOVERY_LEASE_MISMATCH_RE.test(message)) {
+    return message;
+  }
+  if (SAFE_INTERNAL_WORKSPACE_CAUSE_RE.test(message)) return message;
+  if (message === "workspace_sync_out_unrecoverable") {
+    return fallbackPrefix === "remote_workspace_save_failed"
+      ? "remote_workspace_sync_unrecoverable"
+      : "native_workspace_sync_unrecoverable";
+  }
+  const { label, code, status } = sandboxProviderFailureLabel(error);
+  return `${fallbackPrefix}: transport=${label}${code ? ` code=${code}` : ""}${status !== null ? ` status=${status}` : ""}`;
+}
+
+export function pluginWorkspaceFailureCause(
+  code: "plugin_workspace_inspection_failed" | "plugin_workspace_branch_mismatch" | "plugin_workspace_owner_mismatch",
+  error: unknown,
+): string {
+  if (isPluginWorkspaceFinalizationError(error)) return error.code;
+  const providerFailure = findWorkspaceProviderFailure(error);
+  if (providerFailure) {
+    return `${code}: kind=${providerFailure.kind}${providerFailure.reason ? ` reason=${providerFailure.reason}` : ""}`;
+  }
+  if (error instanceof HttpError) {
+    const detailCode = readDetailsCode(error.details);
+    return `${code}: status=${error.status}${detailCode ? ` reason=${detailCode}` : ""}`;
+  }
+  const { label, code: errCode, status } = sandboxProviderFailureLabel(error);
+  return `${code}: transport=${label}${errCode ? ` code=${errCode}` : ""}${status !== null ? ` status=${status}` : ""}`;
+}
+
+export function workspaceFinalizationFailureCause(
+  error: unknown,
+  options: {
+    usesPluginWorkspaceFinalization?: boolean;
+    remoteWorkspaceAuthority?: boolean;
+    pluginFailureCode?: "plugin_workspace_branch_mismatch" | "plugin_workspace_owner_mismatch";
+  } = {},
+): string {
+  if (options.pluginFailureCode || isPluginWorkspaceFinalizationError(error)) {
+    return pluginWorkspaceFailureCause(
+      options.pluginFailureCode ?? (isPluginWorkspaceFinalizationError(error) ? error.code : "plugin_workspace_inspection_failed"),
+      error,
+    );
+  }
+  const remoteCause = remoteWorkspaceFailureCause(error);
+  if (remoteCause) return remoteCause;
+  if (options.usesPluginWorkspaceFinalization && !options.remoteWorkspaceAuthority) {
+    return pluginWorkspaceFailureCause("plugin_workspace_inspection_failed", error);
+  }
+  return boundedRemoteWorkspaceCause(
+    error,
+    options.remoteWorkspaceAuthority ? "remote_workspace_save_failed" : "native_workspace_sync_failed",
+  );
 }

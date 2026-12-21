@@ -1,9 +1,9 @@
-import { classifyNativeWorkspaceFailure } from "./native-workspace-failure.js";
+import {
+  boundedRemoteWorkspaceCause,
+  classifyNativeWorkspaceFailure,
+  pluginWorkspaceFailureCause,
+} from "./native-workspace-failure.js";
 import { readRemoteWorkspaceAuthority, saveRemoteWorkspace } from "../remote-workspaces.js";
-import { remoteWorkspaceFailureCause, sandboxProviderFailureLabel } from "../remote-workspace-transport.js";
-import { findWorkspaceProviderFailure } from "../workspace-provider-failure.js";
-import { HttpError } from "../../errors.js";
-import { isRemoteRecoveryLeaseMismatchError } from "./remote-recovery-lease-mismatch.js";
 import { recordNativeFinalizationFailure } from "./native-run-finalizer.js";
 import { inspectPluginWorkspaceForFinalization, isPluginWorkspaceFinalizationError } from "./native-plugin-workspace-finalization.js";
 import { resolvePluginWorkspaceFinalization, type WorkspaceWorkers } from "../plugin-workspaces.js";
@@ -55,49 +55,6 @@ function workspaceSyncFailure(
     stderr: cause ? `${code}\n${cause}\n` : `${code}\n`,
     metadata: { workspaceSync: cause ? { code, cause } : { code } },
   };
-}
-
-const SAFE_INTERNAL_WORKSPACE_CAUSE_RE = /^(?:remote_workspace|native_workspace)_[a-z_]{1,80}$/;
-const SAFE_RECOVERY_LEASE_MISMATCH_RE = /^native_remote_recovery_lease_mismatch(?:: stage=[a-z_]+ field=[a-z_]+)?$/;
-
-function boundedRemoteWorkspaceCause(
-  error: unknown,
-  fallbackPrefix: "remote_workspace_save_failed" | "native_workspace_sync_failed" | "remote_workspace_target_failed",
-): string {
-  const remoteCause = remoteWorkspaceFailureCause(error);
-  if (remoteCause) return remoteCause;
-  const message = error instanceof Error ? error.message.trim() : "";
-  if (isRemoteRecoveryLeaseMismatchError(error) && SAFE_RECOVERY_LEASE_MISMATCH_RE.test(message)) {
-    return message;
-  }
-  if (SAFE_INTERNAL_WORKSPACE_CAUSE_RE.test(message)) return message;
-  if (message === "workspace_sync_out_unrecoverable") {
-    return fallbackPrefix === "remote_workspace_save_failed"
-      ? "remote_workspace_sync_unrecoverable"
-      : "native_workspace_sync_unrecoverable";
-  }
-  const { label, code, status } = sandboxProviderFailureLabel(error);
-  return `${fallbackPrefix}: transport=${label}${code ? ` code=${code}` : ""}${status !== null ? ` status=${status}` : ""}`;
-}
-
-function pluginWorkspaceFailureCause(
-  code: "plugin_workspace_inspection_failed" | "plugin_workspace_branch_mismatch" | "plugin_workspace_owner_mismatch",
-  error: unknown,
-): string {
-  if (isPluginWorkspaceFinalizationError(error)) return error.code;
-  const providerFailure = findWorkspaceProviderFailure(error);
-  if (providerFailure) {
-    return `${code}: kind=${providerFailure.kind}${providerFailure.reason ? ` reason=${providerFailure.reason}` : ""}`;
-  }
-  if (error instanceof HttpError) {
-    const rawDetailCode = record(error.details).code;
-    const detailCode = typeof rawDetailCode === "string" && /^[a-z][a-z0-9_]{1,63}$/.test(rawDetailCode)
-      ? rawDetailCode
-      : null;
-    return `${code}: status=${error.status}${detailCode ? ` reason=${detailCode}` : ""}`;
-  }
-  const { label, code: errCode, status } = sandboxProviderFailureLabel(error);
-  return `${code}: transport=${label}${errCode ? ` code=${errCode}` : ""}${status !== null ? ` status=${status}` : ""}`;
 }
 
 async function resolveFinalizationExecutionTarget(input: {
