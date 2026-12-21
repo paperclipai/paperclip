@@ -334,7 +334,7 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
                   aria-pressed={active}
                   disabled={updateGeneralMutation.isPending || signOutMutation.isPending}
                   className={cn(
-                    "rounded-lg border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60",
+                    "rounded-md border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60",
                     active
                       ? "border-foreground bg-accent text-foreground"
                       : "border-border bg-background hover:bg-accent/50",
