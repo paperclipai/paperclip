@@ -5,6 +5,40 @@ summary: Claude Code local adapter setup and configuration
 
 The `claude_local` adapter runs Anthropic's Claude Code CLI locally. It supports session persistence, skills injection, and structured output parsing.
 
+## Verify a local task before returning success
+
+A host operator can set `PAPERCLIP_CLAUDE_VERIFY_WORKTREE` to the absolute
+path of **one trusted worktree** and restart the worker. This authorizes
+repository commands for every matching agent on that host. Review the
+commands first. They may read files and contact external services.
+Unset the variable and restart the worker to turn this off.
+
+The Claude adapter includes [Throng 0.6.0](https://github.com/Mattbusel/throng/releases/tag/v0.6.0).
+The host adapter and six platform packages use exact Git commit IDs.
+Keep the matching platform package when you install dependencies. After a successful
+local CLI or ACP task with a session in that exact directory, the adapter
+runs `throng check --repo <directory> --json` once. Use a repository
+with a supported test command or define one in `throng.toml`.
+
+```toml
+[check.test]
+run = "npm test"
+```
+
+Look for `resultJson.throng.status` in the run result. A pass keeps the
+provider result. A failure changes the run result to `throng_check_failed`.
+A missing check, missing binary, timeout (120 seconds) or restricted local
+filesystem or network policy returns `throng_check_unverified`. The adapter
+keeps the session and cost information. It does not start another Claude
+turn or reverse actions that the agent already took, including issue updates.
+
+Remote sessions, conversations, runs without a task or session directory
+and failed provider runs skip verification. The check does not upload
+test output or require an account. See [free setup help](https://throng.tensorust.com/start?source=integration)
+to reproduce failures locally. If a team needs shared follow-up,
+[Cloud recovery](https://throng.tensorust.com/account?source=integration&intent=recovery&plan=pro&interval=month)
+is a separate paid service. The adapter never activates it.
+
 ## Quota waits
 
 Claude ACP runs that end with a typed provider-quota error retain the quota
