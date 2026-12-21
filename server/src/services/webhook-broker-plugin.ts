@@ -28,6 +28,7 @@ import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import {
   normalizeWebhookBrokerError,
+  payloadContainsOperatorSecret,
   redactWebhookBrokerRpcPayload,
 } from "./webhook-broker-errors.js";
 import { verifyPluginLeasedEventAuthenticity } from "./webhook-broker-event-auth.js";
@@ -151,7 +152,6 @@ export interface WebhookBrokerConnector {
 
 const VALID_ENVIRONMENTS = new Set<CloudStackEnvironment>(["development", "test", "staging", "production"]);
 const VALID_EVENT_PROVIDERS = new Set(["github", "slack", "imessage-photon"]);
-const OPERATOR_SECRET_FIELD_KEYS = new Set(["signingSecret", "botToken", "webhookSecret"]);
 
 export function isOperatorTrustedWebhookBrokerPlugin(
   pluginKey: string,
@@ -162,16 +162,6 @@ export function isOperatorTrustedWebhookBrokerPlugin(
   } catch {
     return false;
   }
-}
-
-function payloadContainsOperatorSecret(value: unknown, depth = 0): boolean {
-  if (depth > 6 || !value || typeof value !== "object") return false;
-  if (Array.isArray(value)) return value.some((item) => payloadContainsOperatorSecret(item, depth + 1));
-  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-    if (OPERATOR_SECRET_FIELD_KEYS.has(key) && child !== undefined && child !== null) return true;
-    if (payloadContainsOperatorSecret(child, depth + 1)) return true;
-  }
-  return false;
 }
 
 function assertOperatorTrustedForSecretOperation(
@@ -607,6 +597,7 @@ export function createWebhookBrokerConnectorFromPlugin(
       return trackedEventWakeVersion;
     },
     async setWebhookBinding(values): Promise<void> {
+      assertOperatorTrustedForSecretOperation(plugin, "webhook-bind", values);
       if (values.active && !values.accessToken) {
         throw new PaperclipCloudConnectorError(
           "GitHub access token is required to authorize a webhook binding",
@@ -861,6 +852,7 @@ export function createWebhookBrokerConnectorFromPlugin(
       return parseAvailabilityResult(raw);
     },
     async photonReceiverOperation(values): Promise<unknown> {
+      assertOperatorTrustedForSecretOperation(plugin, "photon-receiver", values.operation);
       const raw = await callBrokerWithTimeout(
         plugin,
         "runChannelBrokerOperation",

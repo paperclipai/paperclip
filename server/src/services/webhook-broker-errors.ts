@@ -7,7 +7,30 @@ import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.
 const REDACTED_MARKER = "[REDACTED]";
 
 const SENSITIVE_RPC_KEY_PATTERN =
-  /^(?:access[-_]?token|refresh[-_]?token|signing[-_]?secret|webhook[-_]?secret|bot[-_]?token|client[-_]?secret|private[-_]?key|raw[-_]?body|signature|receipt[-_]?jws|ack[-_]?receipt[-_]?jws|broker[-_]?event[-_]?jws|authorization|sealed|ct|iv|epk|cipher|ciphertext|proof|code)$/i;
+  /^(?:access[-_]?token|refresh[-_]?token|signing[-_]?secret|webhook[-_]?secret|project[-_]?secret|bot[-_]?token|client[-_]?secret|private[-_]?key|raw[-_]?body|signature|receipt[-_]?jws|ack[-_]?receipt[-_]?jws|broker[-_]?event[-_]?jws|authorization|sealed|ct|iv|epk|cipher|ciphertext|proof|code)$/i;
+
+const OPERATOR_SECRET_FIELD_KEYS = new Set([
+  "signingSecret",
+  "botToken",
+  "webhookSecret",
+  "accessToken",
+  "refreshToken",
+  "projectSecret",
+  "clientSecret",
+  "privateKey",
+  "apiSecret",
+  "apiKey",
+]);
+
+export function payloadContainsOperatorSecret(value: unknown, depth = 0): boolean {
+  if (depth > 6 || !value || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some((item) => payloadContainsOperatorSecret(item, depth + 1));
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    if (OPERATOR_SECRET_FIELD_KEYS.has(key) && child !== undefined && child !== null) return true;
+    if (payloadContainsOperatorSecret(child, depth + 1)) return true;
+  }
+  return false;
+}
 
 const ALLOWED_CONNECTOR_ERROR_CODES = new Set([
   "CONNECTOR_UNAVAILABLE",

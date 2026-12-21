@@ -1,5 +1,6 @@
 /** Process-local hints and negotiation joins; Cloud retains durable delivery until ACK. */
-type Enrollment = { canRun(): boolean; join(signal: AbortSignal): Promise<void> };
+export type ConnectionEventWakeJoinOptions = { companyId?: string };
+type Enrollment = { canRun(): boolean; join(signal: AbortSignal, options?: ConnectionEventWakeJoinOptions): Promise<void> };
 type Receiver = { wake(): void; enrollment?: Enrollment; abort: AbortController;
   closed: Promise<never>; rejectClosed(error: Error): void; pending: Map<Promise<void>, Promise<void>>; stop(): void };
 const receivers = new WeakMap<object, Receiver>();
@@ -24,12 +25,15 @@ export function wakeConnectionEvents(owner: object): boolean {
 }
 
 /** Join only the registered owner's actual signed negotiation, never its event drain. */
-export function joinConnectionEventWakeEnrollment(owner: object): Promise<void> {
+export function joinConnectionEventWakeEnrollment(
+  owner: object,
+  options?: ConnectionEventWakeJoinOptions,
+): Promise<void> {
   const receiver = receivers.get(owner), enrollment = receiver?.enrollment;
   if (!receiver || !enrollment || receiver.abort.signal.aborted || !enrollment.canRun())
     return Promise.reject(new Error("Connection event enrollment owner is unavailable"));
   let source: Promise<void>;
-  try { source = enrollment.join(receiver.abort.signal); }
+  try { source = enrollment.join(receiver.abort.signal, options); }
   catch (error) { return Promise.reject(error); }
   const pending = receiver.pending.get(source); if (pending) return pending;
   const joined = Promise.race([source, receiver.closed]).then(() => {

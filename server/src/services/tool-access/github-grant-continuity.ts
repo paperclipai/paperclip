@@ -265,6 +265,7 @@ export function createGitHubGrantContinuity(db: Db, { now, currentCloudConnector
     if (!initialGrant.providerTenant?.github?.bindingSync) return initialGrant;
     const cloudConnector = (await resolveCompanyWebhookBrokerConnector(db, connection.companyId, {
       method: "setWebhookBinding",
+      requireOperatorTrusted: true,
     })) ?? currentCloudConnector();
     if (!cloudConnector) throw unprocessable("GitHub webhook delivery is not configured");
     const grant = accessToken || initialGrant.providerTenant.github.installationIds.length === 0 ? initialGrant : await refreshOAuthGrantCredentials({

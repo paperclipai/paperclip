@@ -17,8 +17,8 @@ export function registerGitHubConnectionEventWork(db: Db, coordinator: Coordinat
     run: () => service.pollOnce({ forDelivery: true }),
     next: async () => service.nextPollAt(),
   });
-  const stops = [registerConnectionEventWake(db, worker.wake, { canRun, join: signal => {
-    const joined = service.joinEventWakeEnrollment(signal);
+  const stops = [registerConnectionEventWake(db, worker.wake, { canRun, join: (signal, options) => {
+    const joined = service.joinEventWakeEnrollment(signal, options);
     worker.wake();
     return joined;
   } })];

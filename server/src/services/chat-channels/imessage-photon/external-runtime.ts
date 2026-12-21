@@ -57,12 +57,14 @@ export function createPhotonConnectorAccess(
             method: "runChannelBrokerOperation",
             workerManager: options.workerManager,
             env: options.env,
+            requireOperatorTrusted: true,
           })
         : await resolveInstanceWebhookBrokerConnector(db, {
             channel: "photon-receiver",
             method: "runChannelBrokerOperation",
             workerManager: options.workerManager,
             env: options.env,
+            requireOperatorTrusted: true,
           });
       if (pluginBroker) {
         let pluginIdentity: WebhookBrokerIdentity | null = null;
@@ -78,6 +80,7 @@ export function createPhotonConnectorAccess(
                 method: "runChannelBrokerOperation",
                 workerManager: options.workerManager,
                 env: options.env,
+                requireOperatorTrusted: true,
               });
               if (!activeCompanyBroker) {
                 throw new Error("Photon Cloud receiver connector is unavailable");
@@ -132,11 +135,18 @@ async function* photonExternalRows(db: Db, scope?: PhotonReceiverScope) {
     after = rows[rows.length - 1].id;
   }
 }
-export async function readPhotonRetainedConsumer(db: Db, identity: { instanceId: string; environment: string }) {
+export async function readPhotonRetainedConsumer(
+  db: Db,
+  identity: { instanceId: string; environment: string },
+  options?: { companyId?: string; isCompanyAllowed?: (companyId: string) => boolean },
+) {
   // Settled history never hides an unfinished tail behind a LIMIT-before-filter.
   const attention: string[] = [];
   let owner: { subject: string; companyId: string } | null = null;
-  for await (const row of photonExternalRows(db)) {
+  const scope = options?.companyId ? { kind: "company" as const, id: options.companyId } : undefined;
+  for await (const row of photonExternalRows(db, scope)) {
+    if (options?.companyId && row.companyId !== options.companyId) continue;
+    if (options?.isCompanyAllowed && !options.isCompanyAllowed(row.companyId)) continue;
     try {
       const retained = readPhotonExternalState(row.value);
       if (!retained || retained.identity.companyId !== row.companyId || retained.identity.endpointId !== row.endpointId
@@ -263,7 +273,7 @@ export function createPhotonExternalRuntimeOwner(db: Db, options: {
         const owner = createPhotonExternalOwner({ store, broker, resources, notify: value => options.notify(value.endpointId) });
         const input = { identity, lease, config, localResourceId: prior.localResourceId };
         const prepared = await owner.prepare(input);
-        if (prepared.phase === "enrolling") await joinConnectionEventWakeEnrollment(db);
+        if (prepared.phase === "enrolling") await joinConnectionEventWakeEnrollment(db, { companyId: record.endpoint.companyId });
         await owner.reconcile(input);
         if (!await selected(record)) throw conflict("Photon recovered handoff has no current external authority");
         await store.current(identity, lease, async (_state, current) => {
@@ -450,7 +460,7 @@ export function createPhotonExternalRuntimeOwner(db: Db, options: {
           const owner = createPhotonExternalOwner({ store, broker, resources, notify: value => options.notify(value.endpointId) });
           const input = { identity, lease, config: optionsConfig, localResourceId: originalResourceId, expected };
           const prepared = await owner.prepare(input);
-          if (prepared.phase === "enrolling") await joinConnectionEventWakeEnrollment(db);
+          if (prepared.phase === "enrolling") await joinConnectionEventWakeEnrollment(db, { companyId: record.endpoint.companyId });
           return owner.reconcile(input);
         });
         return;
@@ -571,7 +581,7 @@ export function createPhotonExternalRuntimeOwner(db: Db, options: {
       const localResource: PhotonResourceDescriptor = { id: resourceId, controller, leaseDigest: photonHash(lease.token), closed: false };
       const input = { identity: currentIdentity, lease, config, localResourceId: resourceId, localResource, expected };
       const prepared = await owner.prepare(input);
-      if (prepared.phase === "enrolling") await joinConnectionEventWakeEnrollment(db);
+      if (prepared.phase === "enrolling") await joinConnectionEventWakeEnrollment(db, { companyId: record.endpoint.companyId });
       await owner.reconcile(input);
       await options.removeRuntime(id);
       await options.release(lease);

@@ -147,6 +147,7 @@ export function githubChatWizardService(
     const pluginBroker = await resolveCompanyWebhookBrokerConnector(db, companyId, {
       channel: "github-app",
       method: "runChannelBrokerOperation",
+      requireOperatorTrusted: true,
     });
     return pluginBroker ?? connector();
   }

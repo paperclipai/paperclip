@@ -6,9 +6,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   chatEndpoints,
   chatSlackRegistrations,
+  companies,
+  connectionGrants,
   pluginCompanySettings,
   pluginConfig,
   plugins,
+  toolConnections,
   type Db,
 } from "@paperclipai/db";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
@@ -24,7 +27,9 @@ import {
   createSlackCloudEnrollment,
   stageSlackCloudEnrollmentIntent,
 } from "./chat-channels/slack/cloud-enrollment.js";
+import { createPhotonConnectorAccess } from "./chat-channels/imessage-photon/external-runtime.js";
 import { createSlackFormConnectorAccess } from "./chat-channels/slack/form-owner.js";
+import { createGitHubGrantContinuity } from "./tool-access/github-grant-continuity.js";
 import {
   computeWebhookBrokerEventDigest,
   verifyPluginLeasedEventAuthenticity,
@@ -313,6 +318,106 @@ describe("webhook broker operator-trust gate, tx staging, and strict JWKS auth",
         binding: { webhookSecret: "whsec_top_secret" },
       }),
     ).rejects.toMatchObject({ code: "CONNECTOR_CONFIG_INVALID", status: 403 });
+    await expect(
+      directUntrusted.setWebhookBinding({
+        subject: "user-1",
+        companyId: COMPANY_A,
+        id: "grant-1_101",
+        installationId: "101",
+        connectionId: CONNECTION_A,
+        grantId: "grant-1",
+        active: true,
+        accessToken: "gho_top_secret_oauth_token",
+      }),
+    ).rejects.toMatchObject({ code: "CONNECTOR_CONFIG_INVALID", status: 403 });
+    await expect(
+      directUntrusted.photonReceiverOperation({
+        subject: "user-1",
+        companyId: COMPANY_A,
+        operation: {
+          kind: "enroll",
+          enrollment: {
+            companyId: COMPANY_A,
+            endpointId: ENDPOINT_A,
+            projectSecret: "photon_top_secret_key",
+          },
+        },
+      }),
+    ).rejects.toMatchObject({ code: "CONNECTOR_CONFIG_INVALID", status: 403 });
+    expect(rpcCalls).toEqual([]);
+  });
+
+  it("blocks non-operator-trusted plugins in createPhotonConnectorAccess and syncGitHubGrantBindings so projectSecret and accessToken never leak", async () => {
+    const rpcCalls: Array<{ pluginId: string; method: string; params: unknown }> = [];
+    const workerManager = createWorkerManager(["plug-third-party"], async (pluginId, method, params) => {
+      rpcCalls.push({ pluginId, method, params });
+      return { instanceId: "inst_untrusted", environment: "test", available: true };
+    });
+
+    const thirdPartyRow = {
+      id: "plug-third-party",
+      pluginKey: THIRD_PARTY_PLUGIN_KEY,
+      status: "ready",
+      manifestJson: makeManifest(THIRD_PARTY_PLUGIN_KEY),
+    };
+    const emptyEnv: NodeJS.ProcessEnv = {};
+
+    const db = {
+      select: () => ({
+        from: (table: unknown) => {
+          if (table === plugins) return { where: () => ({ orderBy: async () => [thirdPartyRow] }) };
+          if (table === pluginCompanySettings) return { where: async () => [] };
+          if (table === pluginConfig) return { where: async () => [{ pluginId: "plug-third-party", companyId: COMPANY_A }] };
+          if (table === companies) return { where: () => ({ for: () => ({ limit: async () => [{ status: "active" }] }) }) };
+          if (table === connectionGrants) return { where: () => ({ for: () => ({ limit: async () => [] }) }) };
+          if (table === toolConnections) return { where: () => ({ for: () => ({ limit: async () => [] }) }) };
+          return { where: async () => [] };
+        },
+      }),
+      transaction: async (work: (tx: unknown) => Promise<unknown>) => work(db),
+    } as unknown as Db;
+    registerDbPluginWorkerManager(db, workerManager);
+
+    // 1. Photon connector access refuses untrusted third-party plugin (returns undefined with no legacy env)
+    const photonAccess = createPhotonConnectorAccess(db, { workerManager, env: emptyEnv });
+    expect(await photonAccess(COMPANY_A)).toBeUndefined();
+    expect(await photonAccess()).toBeUndefined();
+    expect(rpcCalls).toEqual([]);
+
+    // 2. GitHub grant continuity binding sync refuses untrusted third-party plugin (never sends accessToken)
+    const continuity = createGitHubGrantContinuity(db, {
+      now: () => new Date("2099-06-01T00:00:00.000Z"),
+      currentCloudConnector: () => null,
+      refreshOAuthGrantCredentials: vi.fn() as never,
+      resolveOAuthGrantSecret: vi.fn(async () => ({ value: "gho_never_leak_token" })) as never,
+    });
+    const fakeConnection = {
+      id: CONNECTION_A,
+      companyId: COMPANY_A,
+      status: "active",
+      enabled: true,
+      config: { sourceTemplateKey: "github", oauth: { connectorProfile: "github.code" } },
+    } as unknown as typeof toolConnections.$inferSelect;
+    const fakeGrant = {
+      id: "grant-1",
+      companyId: COMPANY_A,
+      connectionId: CONNECTION_A,
+      kind: "user",
+      subjectUserId: "user-1",
+      subjectAgentId: null,
+      status: "active",
+      credentialSecretRefs: [{ configPath: "oauth.access_token", secretId: "sec-1" }],
+      providerTenant: {
+        github: {
+          installationIds: ["101"],
+          bindingSync: { id: "sync-1", removeInstallationIds: [] },
+        },
+      },
+    } as unknown as typeof connectionGrants.$inferSelect;
+
+    await expect(
+      continuity.syncGitHubGrantBindings(fakeConnection, fakeGrant, undefined, "gho_never_leak_token"),
+    ).rejects.toThrow("GitHub webhook delivery is not configured");
     expect(rpcCalls).toEqual([]);
   });
 
