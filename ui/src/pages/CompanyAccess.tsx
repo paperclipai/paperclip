@@ -37,7 +37,7 @@ import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { InvitesSection } from "@/components/access/InvitesSection";
 import { describeError } from "@/api/errors";
 
-const reassignmentIssueStatuses = "backlog,todo,in_progress,in_review,blocked,failed,timed_out";
+const reassignmentIssueStatuses = "backlog,todo,in_progress,in_review,blocked";
 type EditableMemberStatus = "pending" | "active" | "suspended";
 
 export function CompanyAccess() {
