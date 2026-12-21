@@ -217,3 +217,10 @@ it("keeps weekday and minute precision through local midnight and DST", () => {
   expect(format("resets 3pm (UTC)", "invalid")).toBe("resets 7:00 AM PST");
   expect(format("resets 3pm (EST) · 1pm (UTC)")).toBe("resets 3pm (EST) · 1pm (UTC)");
 });
+
+it("uses the next local weekday and the viewer's 24-hour clock in Tokyo", () => {
+  const now = new Date("2026-12-21T12:00:00Z");
+  const message = "Weekly limit · resets 3pm (UTC)";
+  const result = localizeResetTime({ message }, now, "Asia/Tokyo", "en-GB");
+  expect(result).toMatch(/Weekly limit · resets Tue,? 00:00/);
+});
