@@ -3,7 +3,7 @@ import { MemoryRouter } from "react-router-dom";
 import { expect, it, vi } from "vitest";
 import type { ProviderFailure, TaskInterruptionPresentation } from "@paperclipai/shared";
 import { ExecutionBlockerNotice } from "./ExecutionBlockerNotice";
-import { ProviderFailureNotice } from "./ProviderFailureNotice";
+import { localizeResetTime, ProviderFailureNotice } from "./ProviderFailureNotice";
 
 vi.mock("@/lib/router", async () => ({ Link: (await import("react-router-dom")).Link }));
 
@@ -188,4 +188,32 @@ it("renders plain-language skill/configuration limit guidance with a Manage agen
   expect(instructionsOnly).toContain("1 MiB provider limit");
   expect(instructionsOnly).not.toContain("Manage agent skills");
   expect(instructionsOnly).toContain("Retry");
+});
+
+it("shows the provider's UTC reset in the browser's local time", () => {
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-12-21T12:00:00Z"));
+    const html = render({ schema: "paperclip.provider-failure.v1", provider: "anthropic", phase: "turn",
+      category: "quota_exhausted", message: "Weekly limit · resets 3pm (UTC)", retryability: "unknown" });
+    const reset = new Date("2026-12-21T15:00:00Z");
+    const local = new Intl.DateTimeFormat(undefined, {
+      weekday: reset.getDay() === reset.getUTCDay() ? undefined : "short",
+      hour: "numeric", minute: "2-digit", timeZoneName: "short",
+    }).format(reset);
+    expect(html).toContain(`Weekly limit · resets ${local}`);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("keeps weekday and minute precision through local midnight and DST", () => {
+  const now = new Date("2026-12-21T12:00:00Z");
+  const format = (message: string, retryAt?: string) =>
+    localizeResetTime({ message, retryAt }, now, "America/Los_Angeles", "en-US");
+  expect(format("resets Mon 4am (UTC)")).toBe("resets Sun, 8:00 PM PST");
+  expect(format("resets 12:30am (UTC)")).toBe("resets Mon, 4:30 PM PST");
+  expect(format("resets 12pm (UTC)", "2026-07-01T12:00:00Z")).toBe("resets 5:00 AM PDT");
+  expect(format("resets 3pm (UTC)", "invalid")).toBe("resets 7:00 AM PST");
+  expect(format("resets 3pm (EST) · 1pm (UTC)")).toBe("resets 3pm (EST) · 1pm (UTC)");
 });
