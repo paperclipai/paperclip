@@ -195,6 +195,8 @@ describe("paperclip_connector_runtime_update trigger lock mode on agents", () =>
     ).finally(() => {
       tx2Settled = true;
     });
+    tx1.catch(() => markFirstInserted());
+    const bothSettled = Promise.allSettled([tx1, tx2]);
 
     try {
       await firstInserted;
@@ -221,6 +223,7 @@ describe("paperclip_connector_runtime_update trigger lock mode on agents", () =>
       expect(visibleWhileFirstOpen).toEqual([]);
     } finally {
       allowFirstCommit();
+      await bothSettled;
     }
 
     const [firstEventId, secondTxEventIds] = await Promise.all([tx1, tx2]);
