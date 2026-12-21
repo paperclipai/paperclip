@@ -1651,6 +1651,13 @@ export const PLUGIN_CAPABILITIES = [
   "events.emit",
   "jobs.schedule",
   "webhooks.receive",
+  /**
+   * Provide an untrusted transport/crypto broker for outbound webhook bindings,
+   * leased event batches, acknowledgements, and channel broker operations.
+   * Core always performs canonical provider byte/signature verification, DB
+   * delivery idempotency, and DB-only idle-wake checks.
+   */
+  "webhooks.broker.provide",
   "api.routes.register",
   "http.outbound",
   "secrets.read-ref",
@@ -1661,6 +1668,7 @@ export const PLUGIN_CAPABILITIES = [
   "agent.tools.register",
   // Connectors
   "connectors.provide",
+  "oauth.broker.provide",
   // UI
   "instance.settings.register",
   "ui.sidebar.register",
@@ -1671,6 +1679,15 @@ export const PLUGIN_CAPABILITIES = [
   "ui.action.register",
 ] as const;
 export type PluginCapability = (typeof PLUGIN_CAPABILITIES)[number];
+
+/** Generic channel identifiers supported by `webhooks.broker.provide` plugins. */
+export const WEBHOOK_BROKER_CHANNELS = [
+  "slack-events",
+  "slack-forms",
+  "github-app",
+  "photon-receiver",
+] as const;
+export type WebhookBrokerChannel = (typeof WEBHOOK_BROKER_CHANNELS)[number];
 
 export const PLUGIN_DATABASE_NAMESPACE_MODES = ["schema"] as const;
 export type PluginDatabaseNamespaceMode = (typeof PLUGIN_DATABASE_NAMESPACE_MODES)[number];

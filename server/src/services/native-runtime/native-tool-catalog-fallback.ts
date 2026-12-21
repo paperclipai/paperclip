@@ -116,7 +116,7 @@ export async function openWithNativeToolCatalog<T>(db: Db, input: NativeBootstra
   spawnedProcess(): Startup["rejectedProcess"];
   archiveUnsent(): void;
   archiveSubmitted?(): Promise<void>;
-  launchFresh(reserved: readonly Tool[]): Promise<T>;
+  launchFresh(): Promise<T>;
 }): Promise<T> {
   try {
     return await input.open();
@@ -152,9 +152,10 @@ export async function openWithNativeToolCatalog<T>(db: Db, input: NativeBootstra
         }
         return "retired";
       },
-      launchFresh: (_execution, tools) => {
+      launchFresh: () => {
+        // Rebuild from the current authority. A replacement task can have different workspace tools.
         defer();
-        return input.launchFresh(tools);
+        return input.launchFresh();
       },
     });
   }

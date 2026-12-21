@@ -11,7 +11,7 @@ import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "..
 import { conflict, forbidden } from "../../errors.js";
 import { externalOperationDigest, digestPaperclipSemanticContent, parsePaperclipQuestionSet, type ExternalProviderOperation, type ExternalProviderPort, type DotBindingSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { consumeDotHistoryReceipt } from "../../services/dot-assignment-follow-up.js";
-import { grokRoutineService, lockGrokRoutineAcceptance } from "../../services/grok-bot/routine.js";
+import { grokRoutineService, isGrokProactiveRequest, lockGrokRoutineAcceptance } from "../../services/grok-bot/routine.js";
 import { authorizeExternalBotOperator } from "../../services/external-bot-authority.js";
 import { inspectMuseConnectionCredential } from "../../services/muse-identity.js";
 import { consumeMuseHistoryReceipt } from "../../services/muse-assignment-follow-up.js";
@@ -286,8 +286,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
           await tx.execute(sql`insert into ${mailboxTable} (company_id,binding_id,binding_generation,assignment_id,kind,source_event_id,"references") values (${a.companyId}::uuid,${a.bindingId}::uuid,${a.bindingGeneration},${a.id}::uuid,'assignment',${event.sourceEventId},${JSON.stringify({assignmentId:a.id,runId,revision:a.revision})}::jsonb) on conflict do nothing`);
           if(binding.providerKind==="grok_bot"){
             const [run]=await tx.select({contextSnapshot:heartbeatRuns.contextSnapshot}).from(heartbeatRuns).where(eq(heartbeatRuns.id,runId));
-            const proactive=run?.contextSnapshot?.grokProactiveRequest as Record<string,unknown>|undefined;
-            if(!(proactive?.bindingId===binding.id&&proactive.bindingGeneration===binding.generation))await grokRoutineService(tx as unknown as Db).reserve({companyId:binding.companyId,agentId:binding.agentId,bindingId:binding.id,assignmentId:a.id,sourceEventId:event.sourceEventId,kind:"mailbox_updated"});
+            if(!isGrokProactiveRequest(run?.contextSnapshot,binding))await grokRoutineService(tx as unknown as Db).reserve({companyId:binding.companyId,agentId:binding.agentId,bindingId:binding.id,assignmentId:a.id,sourceEventId:event.sourceEventId,kind:"mailbox_updated"});
           }
         }));
       },

@@ -46,7 +46,7 @@ Use `--background` for the work area, `--sidebar` for the rail and `--border` fo
 
 **Interaction highlights.** In both themes, use `--selected` with `--foreground` for the highlighted command, menu option, picker item, tab or row. This token follows the warm gray `--muted-highlight`. When hover and selection can coexist, use `--muted` for hover or keep a distinct selection marker. The current checklist step uses a stronger gray. Use `--selection` for text ranges and search matches so they remain visible inside highlighted rows. Reserve `--info-surface` for informational content.
 
-**The Ownership Rule.** Only the viewer's messages get a solid `--liveness-blue` bubble with white text. That blue stays fixed across themes. Use `--ring` for carets and focus rings. It follows `--foreground` in both themes. Place the composer focus ring directly over its border. Use `--info` for small blue text and links.
+**The Ownership Rule.** Only the viewer's messages get a solid `--liveness-blue` bubble with white text. That blue stays fixed across themes. Use `--ring` for carets and focus rings. It follows `--foreground` in both themes. Place the composer focus ring directly over its border. In New task, show the ring only when the user tabs into the editor. Keep it above the project bar. Use `--info` for small blue text and links.
 
 Use [status-colors.ts](ui/src/lib/status-colors.ts) for labels, badges and glyphs. Pair color with text or a distinct shape.
 

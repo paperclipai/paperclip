@@ -5,7 +5,7 @@ import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
 import { invalidateCommentInputFacts } from "../lib/issue-chat-history-queries";
-import { isLiveReconciledQuery } from "../lib/live-reconcile";
+import { isLiveReconciledQuery, isVisibilityReconciledQuery } from "../lib/live-reconcile";
 import { isRestoredSavedRead } from "../lib/persisted-query-cache";
 import {
   applyAgentStatusToList,
@@ -2583,7 +2583,7 @@ function invalidateActivityQueries(
         }
       }
     }
-    if (shouldRefreshOnboardingFirstTask(queryClient, companyId, action)) {
+    if (shouldRefreshOnboardingFirstTask(queryClient, companyId, action, entityId)) {
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.onboardingFirstTask(companyId) });
     }
     if (shouldRefreshStarPromptDone(queryClient, companyId, action)) {
@@ -3453,10 +3453,10 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       return;
     }
     if (!canConnectSocket || !liveCompanyId) return;
-    if (wasHidden.current) {
+    let visibilityReopen = wasHidden.current;
+    if (visibilityReopen) {
       wasHidden.current = false;
-      // Reconcile events missed while hidden, including completed runs/issues.
-      void queryClient.invalidateQueries({ type: "active", predicate: isLiveReconciledQuery }, { cancelRefetch: false });
+      void queryClient.invalidateQueries({ type: "active", predicate: isVisibilityReconciledQuery }, { cancelRefetch: false });
     }
 
     let closed = false;
@@ -3536,14 +3536,11 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         // baseline so mount reads are not immediately doubled 1 second later.
         const initialHealthyOpen = !openedSocketScopesRef.current.has(socketScopeKey) && !hasNeededSocketRecovery.current;
         openedSocketScopesRef.current.add(socketScopeKey);
-        // Browser lists stop polling on an empty result. A reconcile that joins
-        // an older read needs one more read after it. Scan before reconciling,
-        // so the reconcile's own reads are not followed up again.
         refreshPendingTaskBrowserReads(queryClient);
         const openAt = Date.now();
-        if (initialHealthyOpen) {
-          invalidationBatcher.markBaseline(openAt);
-        }
+        if (initialHealthyOpen) invalidationBatcher.markBaseline(openAt);
+        const reconcilePredicate = visibilityReopen && reconnectAttempt === 0 ? isVisibilityReconciledQuery : isLiveReconciledQuery;
+        visibilityReopen = false;
         void queryClient.invalidateQueries({
           type: "active",
           predicate: initialHealthyOpen
@@ -3552,7 +3549,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
               isRestoredSavedRead: isRestoredSavedRead(queryClient, query.queryKey),
               onAttentionSurface: isAttentionSurfaceLocation(pathnameRef.current, searchRef.current),
             })
-            : isLiveReconciledQuery,
+            : reconcilePredicate,
         }, { cancelRefetch: false });
         reconnectAttempt = 0;
       };

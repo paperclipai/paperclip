@@ -280,12 +280,22 @@ describe("AppDefinition catalog", () => {
   it("validates all Wave 1 definitions", () =>
     expect(() => appDefinitionsSchema.parse(APP_DEFINITIONS)).not.toThrow());
   it("lists model providers as regular tagged catalog entries", () => {
-    const slugs = ["openai", "anthropic", "openrouter", "boundless", "xai", "antigravity", "github-copilot", "bedrock", "responses-api", "messages-api", "chat-completions-api", "local"];
+    const slugs = ["openai", "anthropic", "openrouter", "boundless", "youcom-inference", "xai", "antigravity", "github-copilot", "bedrock", "responses-api", "messages-api", "chat-completions-api", "local"];
     expect(APP_STORE_DEFINITIONS.filter(app => app.tags?.includes("model-provider")).map(app => app.slug).sort()).toEqual(slugs.sort());
     for (const slug of slugs) {
       const app = APP_STORE_DEFINITIONS.find(app => app.slug === slug)!;
       expect(app.methods.some(method => method.purpose === "ai" && method.transport === "runtime_auth")).toBe(true);
     }
+  });
+
+  it("keeps You.com inference separate from the hosted MCP tools", () => {
+    const slug = "youcom-inference";
+    expect(getAppStoreDefinition(slug)?.methods).toMatchObject([
+      { purpose: "ai", transport: "runtime_auth", auth: "api_key", keyPlacement: { name: "YDC_API_KEY" } },
+    ]);
+    expect(getAppStoreDefinition("youcom")?.methods.some(m => m.transport === "mcp_remote")).toBe(true);
+    expect(aiProviderSetupPreset(slug)).toEqual({ provider: slug });
+    expect(aiConnectionCatalogSlug("openai", { kind: slug, protocol: "chat" })).toBe(slug);
   });
 
   it("offers Boundless as a first-class AI connector with light/dark artwork and routing preset", () => {
@@ -994,7 +1004,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(332);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(333);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );

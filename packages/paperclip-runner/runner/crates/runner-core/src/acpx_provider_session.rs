@@ -385,6 +385,7 @@ pub struct AcpxProviderSession {
     reserved_tool_bridge: ProviderToolBridge,
     identity: AcpxProviderSessionIdentity,
     turn_controls: AcpxTurnControlCapabilities,
+    initial_goal: Option<Value>,
     catalog_revision: u64,
     working_directory: PathBuf,
     closed: bool,
@@ -440,7 +441,7 @@ impl AcpxProviderSession {
         let mut transport =
             AcpxSidecarTransport::start_for_agent(&config.transport, &config.agent)?;
         let bootstrap = bootstrap(&mut transport, config);
-        let (identity, state, turn_controls) = match bootstrap {
+        let (identity, state, turn_controls, initial_goal) = match bootstrap {
             Ok(value) => value,
             Err(error) => {
                 let cleanup = transport.shutdown();
@@ -455,6 +456,7 @@ impl AcpxProviderSession {
             reserved_tool_bridge,
             identity,
             turn_controls,
+            initial_goal,
             catalog_revision: config.catalog_revision,
             working_directory: config.working_directory.clone(),
             closed: false,
@@ -494,6 +496,10 @@ impl AcpxProviderSession {
 
     pub fn turn_control_capabilities(&self) -> AcpxTurnControlCapabilities {
         self.turn_controls
+    }
+
+    pub fn take_initial_goal(&mut self) -> Option<Value> {
+        self.initial_goal.take()
     }
 
     pub fn state(&self) -> &AcpxProviderState {
@@ -643,6 +649,7 @@ impl AcpxProviderSession {
         command: GeneratedAcpxSidecarCommand,
         payload: Value,
     ) -> Result<Value, LocalRunnerError> {
+        self.initial_goal = None;
         self.ensure_open()?;
         if !matches!(
             command,
@@ -675,6 +682,7 @@ impl AcpxProviderSession {
         working_directory: &Path,
         performance: bool,
     ) -> Result<Value, LocalRunnerError> {
+        self.initial_goal = None;
         self.rejected_start_resumable = false;
         self.ensure_open()?;
         if self.runtime_retired {
@@ -1552,7 +1560,7 @@ impl AcpxProviderSession {
             &restart_config.agent,
         )?;
         replacement.bound_requests_by(deadline);
-        let (replacement_identity, _, turn_controls) =
+        let (replacement_identity, _, turn_controls, _initial_goal) =
             match bootstrap(&mut replacement, &restart_config) {
                 Ok(value) => value,
                 Err(error) => {
@@ -1569,6 +1577,7 @@ impl AcpxProviderSession {
         }
         self.transport = replacement;
         self.turn_controls = turn_controls;
+        self.initial_goal = None;
         self.transport_terminated = false;
         self.generation_has_run_turn = false;
         self.quiet_turn_observed = false;
@@ -1944,6 +1953,7 @@ fn bootstrap(
         AcpxProviderSessionIdentity,
         AcpxProviderState,
         AcpxTurnControlCapabilities,
+        Option<Value>,
     ),
     LocalRunnerError,
 > {
@@ -1960,6 +1970,13 @@ fn bootstrap(
     )?;
     let identity = verify_open_response(&opened, transport.process_id(), config)?;
     let turn_controls = verified_turn_controls(opened.get("turnControls"), &config.agent)?;
+    let initial_goal = opened
+        .get("goal")
+        .filter(|value| {
+            value.get("schema").and_then(Value::as_str)
+                == Some("paperclip.session_goal.snapshot.v1")
+        })
+        .cloned();
 
     let attached = transport.request(
         GeneratedAcpxSidecarCommand::RunAttach,
@@ -1980,6 +1997,7 @@ fn bootstrap(
         identity,
         AcpxProviderState::new(&config.run_id)?,
         turn_controls,
+        initial_goal,
     ))
 }
 
@@ -2245,6 +2263,7 @@ impl AcpxProviderSession {
             tool_bridge,
             reserved_tool_bridge: reserved_terminal_tool_bridge().unwrap(),
             turn_controls: AcpxTurnControlCapabilities::default(),
+            initial_goal: None,
             catalog_revision: config.catalog_revision,
             working_directory: config.working_directory.clone(),
             config,
@@ -2603,6 +2622,7 @@ mod mode_tests {
             tool_bridge: ProviderToolBridge::default(),
             reserved_tool_bridge: ProviderToolBridge::default(),
             turn_controls: AcpxTurnControlCapabilities::default(),
+            initial_goal: None,
             catalog_revision: cfg.catalog_revision,
             working_directory: cfg.working_directory.clone(),
             config: cfg,

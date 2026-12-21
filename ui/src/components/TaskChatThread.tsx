@@ -17,11 +17,12 @@ import {
   useScheduleIssueDetailContentPaint,
 } from "@/lib/issue-detail-performance";
 import { markAgentChatPainted } from "@/hooks/useChatInitialLoadSettled";
-import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
+import { aiConnectionRouterBindingSchema, hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { workspaceRestoreMarkerDetail } from "@/lib/workspace-restore-marker";
 import { credentialAccessNotice } from "@/lib/credential-access-notice";
 import type { ActivityEvent, Issue, IssueQueuedCommentQueue, TaskBrowser } from "@paperclipai/shared";
 import type { TranscriptEntry } from "@/adapters";
+import { usePaperclipRunnerTaskCommentPresentation } from "@/adapters/paperclip-runner/task-comment-presentation";
 import { useSettledLegacyRunTranscriptCache } from "@/lib/issueDetailCache";
 import { useProjectCreatedItems } from "@/hooks/useProjectCreatedItems";
 import { useRecordActivityItems } from "@/hooks/useRecordActivityItems";
@@ -195,7 +196,9 @@ import { useSidebar } from "@/context/SidebarContext";
 import { useStreamlinedUiEnabled } from "@/hooks/useStreamlinedUiEnabled";
 import { useDismissedTaskQuestions } from "@/hooks/useDismissedTaskQuestions";
 import { uiRefresh } from "@/lib/ui-refresh";
-import { cn } from "@/lib/utils";
+import { agentRouteRef, cn } from "@/lib/utils";
+import { Link } from "@/lib/router";
+import { agentDetailHref } from "@/pages/agent-detail-navigation";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { Button } from "@/components/ui/button";
 import { useIssuePlanDocument } from "@/hooks/useIssuePlanDocument";
@@ -319,13 +322,13 @@ function isRunnerResponseComment(params: {
   runId: string;
   runStartedAtMs: number | null;
   finalText: string | null;
+  requireMatchingFinalText?: boolean;
 }): boolean {
-  const { comment, runId, runStartedAtMs, finalText } = params;
+  const { comment, runId, runStartedAtMs, finalText, requireMatchingFinalText } = params;
   if (comment.deletedAt || comment.authorType === "user" || comment.origin === "fast_response") return false;
-  if (comment.runId === runId) return true;
-  if (comment.runId || !finalText) return false;
-  const commentAtMs = toMs(comment.createdAt);
-  if (runStartedAtMs != null && commentAtMs < runStartedAtMs - 5_000)
+  if (comment.runId === runId && !requireMatchingFinalText) return true;
+  if (!finalText || (comment.runId && comment.runId !== runId)) return false;
+  if (!comment.runId && runStartedAtMs != null && toMs(comment.createdAt) < runStartedAtMs - 5_000)
     return false;
   return (
     normalizedMessageText(comment.body) === normalizedMessageText(finalText)
@@ -1280,21 +1283,19 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const heldPaperclipRunnerRunId = tailOwner && isNativePaperclipRunnerRun(tailOwner) && (liveRun || tailHasTranscript)
     ? tailOwner.id : null;
   const tailOwnerStartedAtMs = tailOwner ? toMs(tailOwner.startedAt ?? tailOwner.createdAt) : null;
-  const heldPaperclipRunnerFinalText = useMemo(() => {
-    if (!heldPaperclipRunnerRunId) return null;
-    const entries = transcriptByRun.get(heldPaperclipRunnerRunId) ?? [];
-    for (let index = entries.length - 1; index >= 0; index -= 1) {
-      const entry = entries[index];
-      if (
-        entry.kind === "assistant" &&
-        entry.channel === "final" &&
-        entry.text.trim()
-      ) {
-        return entry.text;
-      }
-    }
-    return null;
-  }, [heldPaperclipRunnerRunId, transcriptByRun]);
+  const heldRunnerResult = heldPaperclipRunnerRunId ? linkedRunMetaById.get(heldPaperclipRunnerRunId)?.resultJson : null;
+  const heldRunnerAwaitingContinuation = Boolean(heldPaperclipRunnerRunId && (
+    acceptedSemanticResultDisposition(heldRunnerResult) === "yielded" ||
+    interactions?.some((interaction) => interaction.sourceRunId === heldPaperclipRunnerRunId && interaction.status === "pending")
+  ));
+  const heldRunnerWaitSummary = acceptedSemanticResultSummary(heldRunnerResult);
+  const { finalText: finalTextForCommentDedup, requireMatchingFinalText } = usePaperclipRunnerTaskCommentPresentation({
+    runId: heldPaperclipRunnerRunId,
+    provider: tailOwner ? agentMap?.get(tailOwner.agentId)?.adapterConfig?.provider : undefined,
+    entries: heldPaperclipRunnerRunId ? transcriptByRun.get(heldPaperclipRunnerRunId) : undefined,
+    awaitingContinuation: heldRunnerAwaitingContinuation,
+    waitSummary: heldRunnerWaitSummary,
+  });
 
   // Runs observed non-terminal while mounted: their turns ANIMATE the fold when
   // they settle. Runs already terminal at mount collapse instantly.
@@ -1482,7 +1483,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           comment,
           runId: heldPaperclipRunnerRunId,
           runStartedAtMs: tailOwnerStartedAtMs,
-          finalText: heldPaperclipRunnerFinalText,
+          finalText: finalTextForCommentDedup,
+          requireMatchingFinalText,
         })
       )
         return;
@@ -1712,8 +1714,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     planDocument,
     planDocumentSourceRunId,
     heldPaperclipRunnerRunId,
+    requireMatchingFinalText,
     tailOwnerStartedAtMs,
-    heldPaperclipRunnerFinalText,
+    finalTextForCommentDedup,
     queuedCommentIds,
   ]);
 
@@ -2633,18 +2636,23 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     settlingRun != null && isNativePaperclipRunnerRun(settlingRunSource);
   // A stopped turn posts no reply, so its settled turn is already complete.
   const settlingRunStopped = settlingRunSource?.status === "cancelled";
+  const settlingCanonicalCommentId = requireMatchingFinalText && settlingRun
+    ? presentationDecisionCommentId(linkedRunMetaById.get(settlingRun.id)?.resultJson)
+    : null;
   const settlingHasComment =
     settlingRun != null &&
-    comments.some((comment) =>
-      settlingIsPaperclipRunner
-        ? isRunnerResponseComment({
-            comment,
-            runId: settlingRun.id,
-            runStartedAtMs: tailOwnerStartedAtMs,
-            finalText: heldPaperclipRunnerFinalText,
-          })
-        : comment.runId === settlingRun.id && !comment.deletedAt,
-    );
+    (Boolean(settlingCanonicalCommentId && visibleAgentCommentIdsByRun.get(settlingRun.id)?.includes(settlingCanonicalCommentId)) ||
+      comments.some((comment) =>
+        settlingIsPaperclipRunner
+          ? isRunnerResponseComment({
+              comment,
+              runId: settlingRun.id,
+              runStartedAtMs: tailOwnerStartedAtMs,
+              finalText: finalTextForCommentDedup,
+              requireMatchingFinalText,
+            })
+          : comment.runId === settlingRun.id && !comment.deletedAt,
+      ));
   const settlingHasDurableInteraction =
     settlingRun != null &&
     (interactions ?? []).some(
@@ -2706,17 +2714,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     ? runs.find((run) => run.id === tailRunId)
     : undefined;
   const paperclipRunnerTail = isNativePaperclipRunnerRun(tailRunSource);
-  const paperclipRunnerTailAwaitingContinuation = Boolean(
-    paperclipRunnerTail &&
-    (acceptedSemanticResultDisposition(
-      tailRunId ? linkedRunMetaById.get(tailRunId)?.resultJson : null,
-    ) === "yielded" ||
-      (interactions ?? []).some(
-        (interaction) =>
-          interaction.sourceRunId === tailRunId &&
-          interaction.status === "pending",
-      )),
-  );
   const tailAllEntries = tailRunId
     ? (transcriptByRun.get(tailRunId) ?? [])
     : [];
@@ -2844,6 +2841,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const runAgentId = tailOwner?.agentId ?? linkedRunMetaById.get(tailRunId ?? "")?.agentId;
   const tailAgentId = runAgentId ?? submissionAgentId ?? issueAssigneeAgentId;
   const tailAgent = tailAgentId ? agentMap?.get(tailAgentId) : undefined;
+  const queueWaitAction = conversationMode && tailStatus === "queued"
+    && tailAgent?.adapterType === "paperclip_runner" && tailAgent.adapterConfig?.provider === "grok_bot"
+    && !aiConnectionRouterBindingSchema.safeParse(tailAgent.runtimeConfig?.aiConnection).success
+    ? <Link to={agentDetailHref(agentRouteRef(tailAgent), "runtime")} className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
+        Check Grok Bot connection
+      </Link>
+    : null;
   const visibleTailAgentName = tailAgentName ?? tailAgent?.name ?? null;
   const visibleTailAgentIcon = tailAgent?.icon ?? null;
   const { items: displayedItems, tailOpening } = useMemo(() => {
@@ -3926,6 +3930,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                     status={optimisticRunnerStartup ? "queued" : tailStatus}
                                     execution={liveRun?.id === tailRunId ? liveRun.execution : null}
                                     preparationLabel={optimisticRunnerStartup && submissionTakingLonger ? "Taking longer than usual…" : undefined}
+                                    queueWaitAction={queueWaitAction}
                                     startedAtMs={tailStartedAtMs}
                                     finishedAtMs={tailFinishedAtMs}
                                     continuedAfterSteering={paperclipRunnerTail && tailTimelineAnchors.length > 0}
@@ -3954,6 +3959,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                       } : undefined}
                                       items={tailItems}
                                       preparationLabel={optimisticRunnerStartup && submissionTakingLonger ? "Taking longer than usual…" : undefined}
+                                      queueWaitAction={queueWaitAction}
                                       startupStage={liveRun?.id === tailRunId ? liveRun.startupStage : null}
                                       startupSessionResumed={liveRun?.id === tailRunId && liveRun.startupSessionResumed === true}
                                       allowSummaryFallback={!paperclipRunnerTail ||
@@ -3967,12 +3973,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                       startedAtMs={tailStartedAtMs}
                                       finishedAtMs={tailFinishedAtMs}
                                       activityUnavailable={tailActivityUnavailable}
-                                      awaitingContinuation={
-                                        paperclipRunnerTailAwaitingContinuation
-                                      }
-                                      waitSummary={acceptedSemanticResultSummary(
-                                        tailRunId ? linkedRunMetaById.get(tailRunId)?.resultJson : null,
-                                      )}
+                                      awaitingContinuation={paperclipRunnerTail && heldRunnerAwaitingContinuation}
+                                      waitSummary={heldRunnerWaitSummary}
                                       continuedAfterSteering={
                                         paperclipRunnerTail &&
                                         tailTimelineAnchors.length > 0
