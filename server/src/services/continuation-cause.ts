@@ -94,6 +94,7 @@ export const DEDICATED_WAIT_RETRY_FAILURE_CODES = [
   WORKSPACE_STORAGE_PENDING_CODE,
   WORKSPACE_STORAGE_INCOMPLETE_CODE,
   WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
+  PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE,
 ] as const;
 
 export function isWaitRetryFailureCode(code: string | null | undefined): boolean {
@@ -142,7 +143,6 @@ const TRANSIENT_SETUP_FAILURE_CODES = [
   "managed_project_auth_check_unavailable", "workspace_repository_busy", "workspace_repository_not_writable",
   PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE, "provider_transport_failed", PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE,
   REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE,
-  PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE,
 ] as const;
 
 export const SETUP_FAILURE_CODES = ["setup_failed", ...TRANSIENT_SETUP_FAILURE_CODES] as const;

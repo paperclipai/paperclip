@@ -46,6 +46,7 @@ import { agentRunFailureCause } from "../agent-task-run-telemetry.js";
 import { logger } from "../../middleware/logger.js";
 import { conflict, forbidden, unprocessable } from "../../errors.js";
 import { continuesAutomatically, continuesAutomaticallySql, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
+import { sourceRunPersonOwnedReason } from "../fresh-continuation-fallback.js";
 import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "../trust-preset-resolver.js";
 import { ACCOUNTING_CONTENTION_MESSAGE, AccountingContentionError } from "../accounting-transaction.js";
 import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "./run-lifecycle.js";
@@ -4073,11 +4074,14 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       errorCode: expectedCode,
     });
     expect(agentRunFailureCause({ errorCode: failed.errorCode, providerFailureCategory: null })).toBe("platform_error");
-    expect(continuesAutomatically(failed)).toBe(retryExpected);
+    expect(continuesAutomatically(failed)).toBe(false);
     if (retryExpected) {
       expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledTimes(1);
     } else {
       expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+    }
+    if (mode === "settling") {
+      expect(sourceRunPersonOwnedReason(failed)).toBe(expectedCode);
     }
     const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, issue.id));
     expect(updatedIssue.workspacePendingSelection).not.toBeNull();
