@@ -46,7 +46,7 @@ export async function detectLocalOpenCodeCliGeneration(input: {
   cwd: string;
   env: Record<string, string>;
 }): Promise<OpenCodeCliGeneration> {
-  const key = `${input.command}\n${input.env.PATH ?? process.env.PATH ?? ""}`;
+  const key = `${input.command}\n${input.cwd}\n${input.env.PATH ?? process.env.PATH ?? ""}`;
   const now = Date.now();
   const cached = versionCache.get(key);
   if (cached && cached.expiresAt > now) return cached.generation;
