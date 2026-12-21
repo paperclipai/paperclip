@@ -36,7 +36,7 @@ import {
 } from "./warm-turn-prepare-cache.js";
 
 describe("AgentPrewarmCoordinator", () => {
-  it("debounces repeated prewarm requests within 60s and resumes after the window", () => {
+  it("debounces repeated prewarm requests within 60s and resumes after the window", async () => {
     let nowMs = 10_000;
     const runner = vi.fn(async () => undefined);
     const coordinator = new AgentPrewarmCoordinator({
@@ -73,6 +73,8 @@ describe("AgentPrewarmCoordinator", () => {
       expect(otherUser.status).toBe("started");
       expect(runner).toHaveBeenCalledTimes(2);
 
+      await Promise.resolve();
+      await Promise.resolve();
       nowMs += 1;
       const afterWindow = coordinator.request({
         companyId: "c1",
@@ -87,7 +89,7 @@ describe("AgentPrewarmCoordinator", () => {
     }
   });
 
-  it("immediately aborts previousAgentId on switch and clears its debounce slot", () => {
+  it("immediately aborts previousAgentId on switch and clears its debounce slot", async () => {
     const signals = new Map<string, AbortSignal>();
     const runner = vi.fn(async ({ agentId, signal }: { agentId: string; signal: AbortSignal }) => {
       signals.set(agentId, signal);
@@ -110,7 +112,9 @@ describe("AgentPrewarmCoordinator", () => {
       expect(signals.get("a2")?.aborted).toBe(false);
       expect(coordinator.activeAgentIdsForUser("c1", "u1")).toEqual(["a2"]);
 
-      // Re-selecting a1 after explicit cancel is not blocked by debounce.
+      // Wait for microtask settlement of a1, then re-selecting a1 after explicit cancel is not blocked by debounce.
+      await Promise.resolve();
+      await Promise.resolve();
       const reselected = coordinator.request({
         companyId: "c1",
         userId: "u1",
@@ -124,7 +128,7 @@ describe("AgentPrewarmCoordinator", () => {
     }
   });
 
-  it("enforces per-user cap of 2 active prewarms by evicting and aborting the oldest", () => {
+  it("enforces per-user cap of 2 active prewarms by evicting and aborting the oldest", async () => {
     const signals = new Map<string, AbortSignal>();
     const runner = vi.fn(async ({ agentId, signal }: { agentId: string; signal: AbortSignal }) => {
       signals.set(agentId, signal);
@@ -135,6 +139,8 @@ describe("AgentPrewarmCoordinator", () => {
       coordinator.request({ companyId: "c1", userId: "u1", agentId: "a2" });
       expect(coordinator.activeCountForUser("c1", "u1")).toBe(2);
 
+      await Promise.resolve();
+      await Promise.resolve();
       const third = coordinator.request({ companyId: "c1", userId: "u1", agentId: "a3" });
       expect(third.status).toBe("started");
       expect(third.evictedAgentId).toBe("a1");
@@ -145,6 +151,120 @@ describe("AgentPrewarmCoordinator", () => {
     } finally {
       coordinator.dispose();
     }
+  });
+
+  it("counts unsettled cancelled work against the per-user cap and coalesces in-flight toggles", async () => {
+    const resolvers = new Map<string, () => void>();
+    const runner = vi.fn(
+      ({ agentId }: { agentId: string; signal: AbortSignal }) =>
+        new Promise<void>((resolve) => {
+          resolvers.set(agentId, resolve);
+        }),
+    );
+    const coordinator = new AgentPrewarmCoordinator({ runner });
+    try {
+      expect(coordinator.request({ companyId: "c1", userId: "u1", agentId: "a1" }).status).toBe("started");
+      expect(
+        coordinator.request({ companyId: "c1", userId: "u1", agentId: "a2", previousAgentId: "a1" }).status,
+      ).toBe("started");
+
+      // a1 is still unsettled -> re-toggling to a1 coalesces as in_flight instead of spawning a duplicate
+      const retoggle = coordinator.request({ companyId: "c1", userId: "u1", agentId: "a1", previousAgentId: "a2" });
+      expect(retoggle).toMatchObject({
+        status: "debounced",
+        agentId: "a1",
+        reason: "in_flight",
+        cancelledPreviousAgentId: "a2",
+      });
+
+      // Both a1 and a2 are still unsettled -> starting a3 hits concurrency_limit
+      const capped = coordinator.request({ companyId: "c1", userId: "u1", agentId: "a3" });
+      expect(capped).toMatchObject({ status: "skipped", agentId: "a3", reason: "concurrency_limit" });
+      expect(runner).toHaveBeenCalledTimes(2);
+
+      // Once a1 settles, a3 can start
+      resolvers.get("a1")?.();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(coordinator.request({ companyId: "c1", userId: "u1", agentId: "a3" }).status).toBe("started");
+      expect(runner).toHaveBeenCalledTimes(3);
+    } finally {
+      for (const resolve of resolvers.values()) resolve();
+      coordinator.dispose();
+    }
+  });
+
+  it("treats expired agent snapshots as stale in WarmTurnPrepareCache.hasAgentSnapshot", () => {
+    let nowMs = 10_000;
+    const cache = new WarmTurnPrepareCache({ now: () => nowMs, ttlMs: 1_000 });
+    const agentKey = {
+      companyId: "c1",
+      agentId: "a1",
+      actingUserId: "u1",
+      adapterType: "process",
+      workspacePolicyScope: "scope-1",
+    };
+    cache.set(
+      { companyId: "c1", agentId: "a1", issueId: "00000000-0000-4000-8000-000000000000" },
+      "digest-1",
+      {
+        agentConfigDigest: "d",
+        agentConfigRev: "1",
+        skillsRev: "1",
+        skillPoliciesRev: "1",
+        skillSourcesRev: "1",
+        projectAccessRev: "1",
+        secretsRev: "1",
+        toolConnectionsRev: "1",
+        connectionGrantsRev: "1",
+        connectionGrantAccessRev: "1",
+        toolProfileBindingsRev: "1",
+        toolAuthPoliciesRev: "1",
+        toolMcpSkillsRev: "1",
+        companyMembershipsRev: "1",
+        chatEndpointsRev: "1",
+        instructionHeadRev: "1",
+        instanceSettingsRev: "1",
+        issueConfigRev: "",
+        observabilityRev: "1",
+        mcpAppViewsRev: "0:",
+        environmentRev: "1",
+        pluginSettingsRev: "1",
+      },
+      {
+        mergedConfig: {},
+        configSnapshot: {},
+        runScopedMentionedSkillKeys: [],
+        githubSelection: { mode: "none", reason: "unconfigured" } as never,
+        useHostGitHub: false,
+        resolvedConfig: {},
+        configuredTaskEnvironment: {},
+        secretKeys: [],
+        secretManifest: [],
+        runtimeSkillEntries: [],
+        runtimeConfig: {},
+        agentIdentity: undefined,
+        observabilityCache: { mode: "disabled", observability: undefined },
+        connectionInstructions: null,
+        connectorSkillInstructions: null,
+        mcpAppContext: null,
+        skillSnapshotPatch: null,
+        resolvedSkillVersions: {},
+        shadowedSkills: [],
+        identityRedactorValues: [],
+        hasAiBinding: false,
+      },
+      undefined,
+      {
+        agentKey,
+        agentSnapshotEligible: true,
+        agentScopedIssueConfigRev: ":standard:a1:manual:d41d8cd98f00b204e9800998ecf8427e",
+        agentOnly: true,
+      },
+    );
+    expect(cache.hasAgentSnapshot(agentKey)).toBe(true);
+    nowMs += 1_001;
+    expect(cache.hasAgentSnapshot(agentKey)).toBe(false);
   });
 
   it("auto-expires idle prewarms after the idle TTL", () => {
@@ -368,6 +488,18 @@ const pgSupport = await getEmbeddedPostgresTestSupport();
         evictedAgentId: activeAgent2,
       });
       await coordinator.getPendingPromise(companyA, userId, activeAgent3);
+
+      // Switching from activeAgent3 to a paused agent still cancels activeAgent3
+      const skipSwitchRes = await request(app)
+        .post(`/api/agents/${pausedAgent}/prewarm`)
+        .send({ source: "composer", previousAgentId: activeAgent3 });
+      expect(skipSwitchRes.status).toBe(202);
+      expect(skipSwitchRes.body).toEqual({
+        status: "skipped",
+        agentId: pausedAgent,
+        reason: "agent_not_invokable",
+        cancelledPreviousAgentId: activeAgent3,
+      });
     } finally {
       coordinator.dispose();
       await database.cleanup();
@@ -428,15 +560,27 @@ const pgSupport = await getEmbeddedPostgresTestSupport();
           defaultEnvironmentId: envWithoutLeaseId,
         },
       ]);
-      await db.insert(environmentLeases).values({
-        companyId,
-        environmentId: envWithLeaseId,
-        leasePolicy: "reuse_by_environment",
-        status: "suspended",
-        providerLeaseId: "uk-vm-123",
-        metadata: { region: "fra0" },
-        lastUsedAt: new Date(),
-      });
+      await db.insert(environmentLeases).values([
+        {
+          companyId,
+          environmentId: envWithLeaseId,
+          leasePolicy: "reuse_by_environment",
+          status: "retained",
+          providerLeaseId: "uk-vm-123",
+          metadata: { agentId: agentWithLeaseId, region: "fra0" },
+          lastUsedAt: new Date(),
+        },
+        {
+          // Active lease belonging to another agent must never be touched by agentWithoutLeaseId
+          companyId,
+          environmentId: envWithoutLeaseId,
+          leasePolicy: "reuse_by_environment",
+          status: "active",
+          providerLeaseId: "uk-vm-other-active",
+          metadata: { agentId: agentWithLeaseId, region: "fra0" },
+          lastUsedAt: new Date(),
+        },
+      ]);
 
       const resumeMock = vi.fn(async () => ({}) as never);
       const probeMock = vi.fn(async () => ({}) as never);

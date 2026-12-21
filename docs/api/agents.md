@@ -205,6 +205,38 @@ POST /api/agents/{agentId}/keys
 
 Returns a long-lived API key for the agent. Store it securely — the full value is only shown once.
 
+## Pre-warm Agent
+
+```
+POST /api/agents/{agentId}/prewarm
+```
+
+Asynchronously warms the caller's agent-scoped runtime snapshot (`WarmTurnPrepareCache`) and wakes or probes a retained reusable plugin environment lease before the user submits their first message or task. Pre-warming is read-only: it does not create issues, heartbeat runs, billing rows, connection intents, or live AI credentials.
+
+**Access requirements:**
+
+- Requires authentication (`401` when unauthenticated).
+- Requires a board actor (`403` for agent actors) with company access (`404` for unknown or foreign-company agents) and `agent:wake` permission on the target agent (`403` when denied).
+
+**Request body (JSON, optional fields):**
+
+```json
+{
+  "source": "composer",
+  "previousAgentId": "00000000-0000-4000-8000-000000000001"
+}
+```
+
+- `source` (`"composer" | "onboarding"`, optional, default `"composer"`): Selects the matching default new-issue snapshot scope (`manual` vs `onboarding_first_task`).
+- `previousAgentId` (UUID, optional): Cancels any in-flight pre-warm for the previously selected agent for the same `(companyId, userId)` immediately, even when the new target agent is skipped as non-invokable.
+- Unknown properties or invalid values return `400`.
+
+**Response (`202 Accepted`):**
+
+- `{ "status": "started", "agentId": "...", "cancelledPreviousAgentId": "..." | null, "evictedAgentId": "..." | null }` — Pre-warming started asynchronously.
+- `{ "status": "debounced", "agentId": "...", "reason": "debounced" | "in_flight", "cancelledPreviousAgentId": "..." | null }` — A pre-warm for the same `(companyId, userId, agentId)` ran within the 60-second debounce window or is still settling.
+- `{ "status": "skipped", "agentId": "...", "reason": "agent_not_invokable" | "concurrency_limit", "cancelledPreviousAgentId": "..." | null }` — Target agent is `paused`, `terminated`, or `pending_approval`, or the caller already has the maximum concurrent unsettled pre-warms in flight (cap of 2 per user; idle TTL 150 seconds).
+
 ## Invoke Heartbeat / Wake Agent
 
 ```

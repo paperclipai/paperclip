@@ -329,7 +329,14 @@ export class WarmTurnPrepareCache {
   }
 
   hasAgentSnapshot(agentKey: WarmTurnAgentSnapshotKey): boolean {
-    return this.agentEntries.has(formatWarmTurnAgentSnapshotKey(agentKey));
+    const formatted = formatWarmTurnAgentSnapshotKey(agentKey);
+    const entry = this.agentEntries.get(formatted);
+    if (!entry) return false;
+    if (this.now() - entry.cachedAtMs > this.ttlMs) {
+      this.agentEntries.delete(formatted);
+      return false;
+    }
+    return true;
   }
 
   peekCandidate(

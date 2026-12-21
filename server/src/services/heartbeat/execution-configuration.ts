@@ -109,7 +109,7 @@ export interface HeartbeatExecutionConfigurationInput {
     /** Restart recovery is reconnecting to this run's live remote Runner. */
     adoptingLiveRunner?: boolean;
     /** Pre-warming an agent-scoped runtime snapshot before any issue exists. */
-    prewarmSyntheticIssue?: { originKind: "manual" | "onboarding_first_task" } | null;
+    prewarmSyntheticIssue?: { originKind: "manual" | "onboarding_first_task"; signal?: AbortSignal } | null;
   };
   config: {
     sourceWorkspaceConfig: Record<string, unknown>;
@@ -237,6 +237,10 @@ async function prepareHeartbeatExecutionConfigurationInner(
   const executionRunConfig =
     stripWorkspaceRuntimeFromExecutionRunConfig(mergedConfig);
   const isSyntheticPrewarm = Boolean(input.task.prewarmSyntheticIssue);
+  const prewarmSignal = input.task.prewarmSyntheticIssue?.signal;
+  if (prewarmSignal?.aborted) {
+    return { prepared: false as const };
+  }
   const warmCacheKey: WarmTurnPrepareCacheKey | null = issueId
     ? { companyId: agent.companyId, agentId: agent.id, issueId }
     : null;
@@ -738,7 +742,12 @@ async function prepareHeartbeatExecutionConfigurationInner(
           : time(reuseAdmittedSkills ? "configuration_skills_adopted" : "configuration_skills", prepareSkills))
           .finally(() => { skillsPrepareEndedAtMs = Date.now(); });
         const mcpSkillsPreparation = preconfiguredHome ? Promise.resolve(null)
-          : time("configuration_mcp_skills", () => resolveMcpConnectionSkillsForRun(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id }))
+          : time("configuration_mcp_skills", () => resolveMcpConnectionSkillsForRun(db, {
+              companyId: agent.companyId,
+              agentId: agent.id,
+              runId: run.id,
+              ...(isSyntheticPrewarm ? { prewarmContext: { responsibleUserId } } : {}),
+            }))
             .catch((error) => {
               logger.warn({ err: error, runId: run.id }, "Skills from connected apps could not be prepared; the run continues without them");
               return null;
@@ -751,7 +760,12 @@ async function prepareHeartbeatExecutionConfigurationInner(
           aiRuntimePreparation,
           skillsPreparation,
           assignmentsPreparation,
-          assignmentsPreparation.then(() => time("configuration_connection_instructions", () => resolveAssignedConnectionInstructionsForRun(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id }))),
+          assignmentsPreparation.then(() => time("configuration_connection_instructions", () => resolveAssignedConnectionInstructionsForRun(db, {
+            companyId: agent.companyId,
+            agentId: agent.id,
+            runId: run.id,
+            ...(isSyntheticPrewarm ? { prewarmContext: { responsibleUserId } } : {}),
+          }))),
           agentIdentityPreparation,
           mcpSkillsPreparation,
           prepareMcpAppContext(),
@@ -928,6 +942,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
   };
   const canStoreWarmCache = Boolean(
     warmEligible &&
+    !prewarmSignal?.aborted &&
     !hasStoredVersions &&
     warmCacheKey &&
     preAiResolvedConfig &&
@@ -985,6 +1000,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
       ? diffFingerprints(beforeFp.fingerprint, afterFp.fingerprint)
       : undefined;
     if (
+      !prewarmSignal?.aborted &&
       beforeFp?.ok &&
       afterFp?.ok &&
       afterFp.wakeCommentSkillMentions === 0 &&

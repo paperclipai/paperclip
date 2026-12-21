@@ -7065,18 +7065,26 @@ function inlineAgentFileMimeType(filename: string): string | null {
       return;
     }
 
+    const userId = req.actor.userId ?? (req.actor.source === "local_implicit" ? "local-board" : null);
+    if (!userId) {
+      res.status(401).json({ error: "Authentication required" });
+      return;
+    }
+
     if (!isAgentPrewarmEligibleStatus(agent.status)) {
+      const previousAgentId = parsedBody.data.previousAgentId;
+      const cancelledPreviousAgentId =
+        previousAgentId &&
+        previousAgentId !== agent.id &&
+        heartbeat.cancelAgentPrewarm(agent.companyId, userId, previousAgentId)
+          ? previousAgentId
+          : null;
       res.status(202).json({
         status: "skipped",
         agentId: agent.id,
         reason: "agent_not_invokable",
+        ...(cancelledPreviousAgentId ? { cancelledPreviousAgentId } : {}),
       });
-      return;
-    }
-
-    const userId = req.actor.userId ?? (req.actor.source === "local_implicit" ? "local-board" : null);
-    if (!userId) {
-      res.status(401).json({ error: "Authentication required" });
       return;
     }
 
