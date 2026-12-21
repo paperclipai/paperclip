@@ -449,32 +449,6 @@ export class AgentPrewarmCoordinator {
   }
 }
 
-async function raceWithAbortAndTimeout<T>(
-  operation: () => Promise<T>,
-  signal: AbortSignal,
-  timeoutMs: number,
-): Promise<T | undefined> {
-  if (signal.aborted) return undefined;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let onAbort: (() => void) | undefined;
-  const opPromise = Promise.resolve().then(operation);
-  void opPromise.catch(() => undefined);
-  try {
-    return await Promise.race([
-      opPromise,
-      new Promise<undefined>((resolve) => {
-        onAbort = () => resolve(undefined);
-        signal.addEventListener("abort", onAbort, { once: true });
-        timer = setTimeout(() => resolve(undefined), timeoutMs);
-        timer.unref?.();
-      }),
-    ]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-    if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
-  }
-}
-
 export interface AgentPrewarmRuntimeDeps {
   pluginWorkerManager?: PluginWorkerManager;
   warmPrepareCache?: WarmTurnPrepareCache;
@@ -673,30 +647,36 @@ export async function runAgentPrewarmWork(
     const envId = selectedEnvironmentForConfig.id;
     const timeoutMs = deps.envWakeTimeoutMs ?? PREWARM_ENV_WAKE_TIMEOUT_MS;
     tasks.push(
-      raceWithAbortAndTimeout(
-        async () => {
-          if (input.signal.aborted) return;
-          const candidateLeases = await environmentsSvc.listLeases(envId, {
-            companyId: agent.companyId,
-            leasePolicy: "reuse_by_environment",
-            agentId: agent.id,
-            excludeKeptAfterReplacement: true,
-          });
-          const reusableLease =
-            candidateLeases.find(
-              (lease) =>
-                lease.status === "retained" &&
-                lease.leasePolicy === "reuse_by_environment" &&
-                lease.metadata?.agentId === agent.id &&
-                Boolean(lease.providerLeaseId) &&
-                !abandonedWorkspaceFilesParked(lease),
-            ) ?? null;
+      (async () => {
+        if (input.signal.aborted) return;
+        const candidateLeases = await environmentsSvc.listLeases(envId, {
+          companyId: agent.companyId,
+          leasePolicy: "reuse_by_environment",
+          agentId: agent.id,
+          excludeKeptAfterReplacement: true,
+        });
+        const reusableLease =
+          candidateLeases.find(
+            (lease) =>
+              lease.status === "retained" &&
+              lease.leasePolicy === "reuse_by_environment" &&
+              lease.metadata?.agentId === agent.id &&
+              Boolean(lease.providerLeaseId) &&
+              !abandonedWorkspaceFilesParked(lease),
+          ) ?? null;
 
-          if (input.signal.aborted) return;
+        if (input.signal.aborted) return;
+        if (reusableLease?.providerLeaseId) {
+          const useRealDriver = !deps.resumePluginEnvironmentLease;
           const resumeLease = deps.resumePluginEnvironmentLease ?? resumePluginEnvironmentLease;
-          const probeDriver = deps.probePluginEnvironmentDriver ?? probePluginEnvironmentDriver;
-          if (reusableLease?.providerLeaseId) {
-            await resumeLease({
+          let resolveWorkerSettled: (() => void) | undefined;
+          const workerSettled = useRealDriver
+            ? new Promise<void>((resolve) => {
+                resolveWorkerSettled = resolve;
+              })
+            : Promise.resolve();
+          await Promise.allSettled([
+            resumeLease({
               db,
               workerManager,
               companyId: agent.companyId,
@@ -704,20 +684,34 @@ export async function runAgentPrewarmWork(
               config: envConfig,
               providerLeaseId: reusableLease.providerLeaseId,
               leaseMetadata: parseObject(reusableLease.metadata),
-            });
-          } else {
-            await probeDriver({
+              timeoutMs,
+              onWorkerSettled: resolveWorkerSettled,
+            }),
+            workerSettled,
+          ]);
+        } else {
+          const useRealDriver = !deps.probePluginEnvironmentDriver;
+          const probeDriver = deps.probePluginEnvironmentDriver ?? probePluginEnvironmentDriver;
+          let resolveWorkerSettled: (() => void) | undefined;
+          const workerSettled = useRealDriver
+            ? new Promise<void>((resolve) => {
+                resolveWorkerSettled = resolve;
+              })
+            : Promise.resolve();
+          await Promise.allSettled([
+            probeDriver({
               db,
               workerManager,
               companyId: agent.companyId,
               environmentId: envId,
               config: envConfig,
-            });
-          }
-        },
-        input.signal,
-        timeoutMs,
-      ),
+              timeoutMs,
+              onWorkerSettled: resolveWorkerSettled,
+            }),
+            workerSettled,
+          ]);
+        }
+      })(),
     );
   }
 
