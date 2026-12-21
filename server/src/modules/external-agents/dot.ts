@@ -708,7 +708,9 @@ function createBroker(db: Db) {
       }));
       await Promise.all(active.map(async runId => {
         await nativeBroker.revokeRun(runId);
-        await (await admissionHeartbeat(db)).cancelRun(runId, "Paperclip work stopped; Grok execution unconfirmed");
+        await (await admissionHeartbeat(db)).cancelRun(runId, "Paperclip work stopped; Grok execution unconfirmed", {
+          resultJson: { cancelledByActorType: "user", cancelledByUserId: operatorId },
+        });
       }));
       return { stopped: true, remoteTerminationConfirmed: false };
     },
