@@ -3562,11 +3562,6 @@ export function createPluginWorkerHandle(
                 .map((entry) => entry.companyId)
                 .filter((id): id is string => typeof id === "string" && id.trim().length > 0),
             );
-            appliedConfigs.clear();
-            for (const entry of replayList) {
-              const scopeKey = typeof entry.companyId === "string" ? entry.companyId : "";
-              appliedConfigs.set(scopeKey, { seq: ++nextConfigSequence, params: structuredClone(entry) });
-            }
           } catch (loadErr) {
             log.warn(
               { pluginId, err: loadErr instanceof Error ? loadErr.message : String(loadErr) },
@@ -3574,11 +3569,17 @@ export function createPluginWorkerHandle(
             );
             if (preSpawnStoredConfigs) {
               replayList = preSpawnStoredConfigs.map((entry) => structuredClone(entry));
-              appliedConfigs.clear();
-              for (const entry of replayList) {
-                const scopeKey = typeof entry.companyId === "string" ? entry.companyId : "";
-                appliedConfigs.set(scopeKey, { seq: ++nextConfigSequence, params: structuredClone(entry) });
-              }
+            }
+          }
+          if (replayList) {
+            // Prune deleted company scopes from the accepted-config fallback
+            // cache without pre-seeding unaccepted rows before configChanged
+            // succeeds.
+            const liveScopes = new Set(
+              replayList.map((entry) => (typeof entry.companyId === "string" ? entry.companyId : "")),
+            );
+            for (const key of appliedConfigs.keys()) {
+              if (!liveScopes.has(key)) appliedConfigs.delete(key);
             }
           }
         }
@@ -3622,6 +3623,8 @@ export function createPluginWorkerHandle(
               err: configErr instanceof Error ? configErr.message : String(configErr),
             };
             if (code === PLUGIN_RPC_ERROR_CODES.CROSS_TENANT_CONFIG) {
+              const rejectedScope = typeof savedConfig.companyId === "string" ? savedConfig.companyId : "";
+              appliedConfigs.delete(rejectedScope);
               log.warn(
                 details,
                 "worker restart config replay rejected — single-tenant plugin configured for multiple companies",
