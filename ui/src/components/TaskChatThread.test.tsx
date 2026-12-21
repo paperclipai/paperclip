@@ -2065,7 +2065,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(connectionLink()).toBeNull();
   });
 
-  it.each(["echo", "different answer"] as const)("keeps a saved Grok comment live and settled with %s", (mode) => {
+  it.each(["echo", "different answer", "yielded wait"] as const)("keeps a saved Grok comment visible with %s", (mode) => {
     const run = { ...nativeRunningRun(), agentName: "Grok Bot" };
     const agent: Agent = {
       id: run.agentId, companyId: "company", name: "Grok Bot", urlKey: "my-grok",
@@ -2075,8 +2075,8 @@ describe("TaskChatThread runtime transcript selection", () => {
       permissions: { canCreateAgents: false }, lastHeartbeatAt: null, metadata: null,
       createdAt: new Date(), updatedAt: new Date(),
     };
-    const body = "The checkpoint comment is saved.";
-    const reply = mode === "echo" ? body : "The Grok task is done.";
+    const body = mode === "yielded wait" ? "Waiting for the review." : "The checkpoint comment is saved.";
+    const reply = mode === "different answer" ? "The Grok task is done." : body;
     const commentAt = "2026-08-25T18:00:02.000Z";
     const finalAt = "2026-08-25T18:00:05.000Z";
     const comment = {
@@ -2099,6 +2099,19 @@ describe("TaskChatThread runtime transcript selection", () => {
 
     renderThread({ ...props, comments: [comment] });
     expect(occurrences(body)).toBe(1);
+
+    if (mode === "yielded wait") {
+      nativeTranscriptState.transcriptByRun.set(run.id, [
+        progress, assistantEntry(finalAt, reply, "final"),
+        {
+          kind: "run_result", ts: "2026-08-25T18:00:06.000Z", disposition: "yielded",
+          summary: body, objectiveSatisfied: false, verification: [], remainingWork: [], blocker: null, artifacts: [],
+        },
+      ]);
+      renderThread({ ...props, comments: [comment] });
+      expect(occurrences(body)).toBe(1);
+      return;
+    }
 
     nativeTranscriptState.transcriptByRun.set(run.id, [progress, assistantEntry(finalAt, reply, "final")]);
     renderThread({ ...props, comments: [comment] });
@@ -2129,6 +2142,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     });
     expect(occurrences(body)).toBe(1);
     expect(occurrences(reply)).toBe(1);
+    expect(container.querySelector('[data-testid="task-chat-live-transcript"]')).toBeNull();
   });
 
   it.each([false, true].flatMap(mobile => ["streamed", "late", "absent"].map(reply => ({ mobile, reply }))))(

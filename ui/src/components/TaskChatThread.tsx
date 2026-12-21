@@ -22,6 +22,7 @@ import { workspaceRestoreMarkerDetail } from "@/lib/workspace-restore-marker";
 import { credentialAccessNotice } from "@/lib/credential-access-notice";
 import type { ActivityEvent, Issue, IssueQueuedCommentQueue, TaskBrowser } from "@paperclipai/shared";
 import type { TranscriptEntry } from "@/adapters";
+import { usePaperclipRunnerTaskCommentPresentation } from "@/adapters/paperclip-runner/task-comment-presentation";
 import { useSettledLegacyRunTranscriptCache } from "@/lib/issueDetailCache";
 import { useProjectCreatedItems } from "@/hooks/useProjectCreatedItems";
 import { useRecordActivityItems } from "@/hooks/useRecordActivityItems";
@@ -1281,7 +1282,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const tailHasTranscript = tailOwner != null && (transcriptByRun.get(tailOwner.id)?.length ?? 0) > 0;
   const heldPaperclipRunnerRunId = tailOwner && isNativePaperclipRunnerRun(tailOwner) && (liveRun || tailHasTranscript)
     ? tailOwner.id : null;
-  const tailOwnerIsGrokBot = Boolean(tailOwner && agentMap?.get(tailOwner.agentId)?.adapterConfig?.provider === "grok_bot");
   const tailOwnerStartedAtMs = tailOwner ? toMs(tailOwner.startedAt ?? tailOwner.createdAt) : null;
   const heldPaperclipRunnerFinalText = useMemo(() => {
     if (!heldPaperclipRunnerRunId) return null;
@@ -1299,22 +1299,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return null;
   }, [heldPaperclipRunnerRunId, transcriptByRun]);
 
-  const lastGrokFinal = useRef<{ runId: string; text: string } | null>(null);
-  const canRetainGrokFinal = Boolean(
-    heldPaperclipRunnerRunId && tailOwnerIsGrokBot &&
-    acceptedSemanticResultDisposition(linkedRunMetaById.get(heldPaperclipRunnerRunId)?.resultJson) !== "yielded" &&
-    !transcriptByRun.get(heldPaperclipRunnerRunId)?.some(entry => entry.kind === "run_result" && entry.disposition === "yielded") &&
-    !interactions?.some(interaction => interaction.sourceRunId === heldPaperclipRunnerRunId && interaction.status === "pending"),
-  );
-  const previousGrokFinal = canRetainGrokFinal && lastGrokFinal.current?.runId === heldPaperclipRunnerRunId
-    ? lastGrokFinal.current.text : null;
-  const finalTextForCommentDedup = previousGrokFinal && previousGrokFinal.length > (heldPaperclipRunnerFinalText?.length ?? 0)
-    ? previousGrokFinal : heldPaperclipRunnerFinalText;
-  useLayoutEffect(() => {
-    lastGrokFinal.current = canRetainGrokFinal && heldPaperclipRunnerRunId && finalTextForCommentDedup
-      ? { runId: heldPaperclipRunnerRunId, text: finalTextForCommentDedup }
-      : null;
-  }, [canRetainGrokFinal, finalTextForCommentDedup, heldPaperclipRunnerRunId]);
+  const heldRunnerResult = heldPaperclipRunnerRunId ? linkedRunMetaById.get(heldPaperclipRunnerRunId)?.resultJson : null;
+  const heldRunnerAwaitingContinuation = Boolean(heldPaperclipRunnerRunId && (
+    acceptedSemanticResultDisposition(heldRunnerResult) === "yielded" ||
+    interactions?.some((interaction) => interaction.sourceRunId === heldPaperclipRunnerRunId && interaction.status === "pending")
+  ));
+  const heldRunnerWaitSummary = acceptedSemanticResultSummary(heldRunnerResult);
+  const { finalText: finalTextForCommentDedup, requireMatchingFinalText } = usePaperclipRunnerTaskCommentPresentation({
+    runId: heldPaperclipRunnerRunId,
+    provider: tailOwner ? agentMap?.get(tailOwner.agentId)?.adapterConfig?.provider : undefined,
+    entries: heldPaperclipRunnerRunId ? transcriptByRun.get(heldPaperclipRunnerRunId) : undefined,
+    finalText: heldPaperclipRunnerFinalText,
+    awaitingContinuation: heldRunnerAwaitingContinuation,
+    waitSummary: heldRunnerWaitSummary,
+  });
 
   // Runs observed non-terminal while mounted: their turns ANIMATE the fold when
   // they settle. Runs already terminal at mount collapse instantly.
@@ -1503,7 +1501,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           runId: heldPaperclipRunnerRunId,
           runStartedAtMs: tailOwnerStartedAtMs,
           finalText: finalTextForCommentDedup,
-          requireMatchingFinalText: tailOwnerIsGrokBot,
+          requireMatchingFinalText,
         })
       )
         return;
@@ -1733,7 +1731,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     planDocument,
     planDocumentSourceRunId,
     heldPaperclipRunnerRunId,
-    tailOwnerIsGrokBot,
+    requireMatchingFinalText,
     tailOwnerStartedAtMs,
     finalTextForCommentDedup,
     queuedCommentIds,
@@ -2728,17 +2726,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     ? runs.find((run) => run.id === tailRunId)
     : undefined;
   const paperclipRunnerTail = isNativePaperclipRunnerRun(tailRunSource);
-  const paperclipRunnerTailAwaitingContinuation = Boolean(
-    paperclipRunnerTail &&
-    (acceptedSemanticResultDisposition(
-      tailRunId ? linkedRunMetaById.get(tailRunId)?.resultJson : null,
-    ) === "yielded" ||
-      (interactions ?? []).some(
-        (interaction) =>
-          interaction.sourceRunId === tailRunId &&
-          interaction.status === "pending",
-      )),
-  );
   const tailAllEntries = tailRunId
     ? (transcriptByRun.get(tailRunId) ?? [])
     : [];
@@ -3998,12 +3985,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                       startedAtMs={tailStartedAtMs}
                                       finishedAtMs={tailFinishedAtMs}
                                       activityUnavailable={tailActivityUnavailable}
-                                      awaitingContinuation={
-                                        paperclipRunnerTailAwaitingContinuation
-                                      }
-                                      waitSummary={acceptedSemanticResultSummary(
-                                        tailRunId ? linkedRunMetaById.get(tailRunId)?.resultJson : null,
-                                      )}
+                                      awaitingContinuation={paperclipRunnerTail && heldRunnerAwaitingContinuation}
+                                      waitSummary={heldRunnerWaitSummary}
                                       continuedAfterSteering={
                                         paperclipRunnerTail &&
                                         tailTimelineAnchors.length > 0
