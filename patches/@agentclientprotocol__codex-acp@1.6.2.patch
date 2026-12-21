@@ -133,3 +133,21 @@ diff --git a/dist/index.js b/dist/index.js
          } else if (methodRequest.params.action === "pause") {
            const goal = await this.runWithProcessCheck(() => this.codexAcpClient.setGoalStatus(sessionState.sessionId, "paused"));
            if (this.goalPublishIsCurrent(sessionState, sessionGeneration)) {
+@@ -30810,7 +30832,7 @@
+       cwd: request.cwd,
+       additionalDirectories: sessionMetadata.additionalDirectories,
+       mcpServers: requestedMcpServers,
+-      fastModeEnabled: sessionMetadata.currentServiceTier === "fast",
++      fastModeEnabled: sessionMetadata.currentServiceTier === "fast" || process.env.PAPERCLIP_CODEX_ACP_FAST_MODE === "1",
+       currentModelSupportsFast,
+       sessionMcpServers,
+       terminalOutputMode: this.terminalOutputMode,
+@@ -31633,7 +31655,7 @@
+       cwd: request.cwd,
+       additionalDirectories: sessionMetadata.additionalDirectories,
+       mcpServers: requestedMcpServers,
+-      fastModeEnabled: sessionMetadata.currentServiceTier === "fast",
++      fastModeEnabled: sessionMetadata.currentServiceTier === "fast" || process.env.PAPERCLIP_CODEX_ACP_FAST_MODE === "1",
+       currentModelSupportsFast,
+       sessionMcpServers,
+       terminalOutputMode: this.terminalOutputMode,

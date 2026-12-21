@@ -2192,6 +2192,10 @@ async function buildRuntime(input: {
       );
     }
     if (codexStartupConfig.value) env.CODEX_CONFIG = codexStartupConfig.value;
+    if (fastMode) {
+      env.PAPERCLIP_CODEX_ACP_FAST_MODE = "1";
+      await input.ctx.onLog("stdout", "[paperclip] Codex fast mode via PAPERCLIP_CODEX_ACP_FAST_MODE=1\n");
+    }
   }
 
   let skillPromptInstructions = "";
@@ -5305,7 +5309,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
                   ]
                 : []),
               ...(prepared.requestedThinkingEffort ? [`Requested ACPX thinking effort: ${prepared.requestedThinkingEffort}.`] : []),
-              ...(prepared.fastMode ? ["Requested ACPX Codex fast mode."] : []),
+              ...(prepared.fastMode ? ["Requested ACPX Codex fast mode (PAPERCLIP_CODEX_ACP_FAST_MODE=1)."] : []),
               ...(Array.isArray(prepared.skillsIdentity.commandNotes)
                 ? prepared.skillsIdentity.commandNotes.filter((note): note is string => typeof note === "string")
                 : []),

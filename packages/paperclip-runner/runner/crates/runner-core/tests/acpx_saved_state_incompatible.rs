@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 const PROFILE_DIGEST: &str =
-    "sha256:443491f4e814501a5dc47347e4510e84faeec9c9382e2d4e53bfe69386d5aabc";
+    "sha256:3f3125d75e3aa8e5f205d3019037291748c89e6fb5ebbe5c7385c0bc2a264fc9";
 const INCOMPATIBLE: &str = "ANTIGRAVITY_SAVED_STATE_INCOMPATIBLE";
 
 struct Fixture {
