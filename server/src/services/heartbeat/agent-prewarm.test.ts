@@ -201,6 +201,11 @@ describe("AgentPrewarmCoordinator", () => {
       await Promise.resolve();
       expect(runner).toHaveBeenCalledTimes(3);
 
+      // A second cancel + bounce back to a1 within the same 60s window cannot bypass per-agent debounce
+      coordinator.cancel("c1", "u1", "a1");
+      const secondBounce = coordinator.request({ companyId: "c1", userId: "u1", agentId: "a1" });
+      expect(secondBounce).toMatchObject({ status: "debounced", agentId: "a1", reason: "in_flight" });
+
       // Settle remaining runs and verify per-user sliding-window rate limit (maxStartsPerWindow = 4)
       resolvers.get("a2")?.shift()?.();
       resolvers.get("a1")?.shift()?.();

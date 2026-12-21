@@ -107,6 +107,7 @@ export class AgentPrewarmCoordinator {
   private readonly activeByUser = new Map<string, Map<string, ActivePrewarmEntry>>();
   private readonly inFlightByUser = new Map<string, Map<string, InFlightPrewarmEntry>>();
   private readonly lastTriggeredAt = new Map<string, number>();
+  private readonly lastRestartedAt = new Map<string, number>();
   private readonly recentStartsByUser = new Map<string, number[]>();
   private disposed = false;
 
@@ -147,6 +148,13 @@ export class AgentPrewarmCoordinator {
       for (const [key, ts] of this.lastTriggeredAt.entries()) {
         if (nowMs - ts >= this.debounceMs) {
           this.lastTriggeredAt.delete(key);
+        }
+      }
+    }
+    if (this.lastRestartedAt.size >= 256) {
+      for (const [key, ts] of this.lastRestartedAt.entries()) {
+        if (nowMs - ts >= this.debounceMs) {
+          this.lastRestartedAt.delete(key);
         }
       }
     }
@@ -363,9 +371,13 @@ export class AgentPrewarmCoordinator {
       }
     }
 
+    const dKey = this.debounceKey(input.companyId, input.userId, input.agentId);
     const inFlightEntry = this.inFlightByUser.get(userKey)?.get(input.agentId);
     if (inFlightEntry) {
-      if (inFlightEntry.controller.signal.aborted && !this.isRateLimited(userKey, nowMs)) {
+      const lastRestartTs = this.lastRestartedAt.get(dKey);
+      const restartAllowed = lastRestartTs === undefined || nowMs - lastRestartTs >= this.debounceMs;
+      if (inFlightEntry.controller.signal.aborted && restartAllowed && !this.isRateLimited(userKey, nowMs)) {
+        this.lastRestartedAt.set(dKey, nowMs);
         inFlightEntry.pendingRestart = {
           companyId: input.companyId,
           userId: input.userId,
@@ -387,7 +399,6 @@ export class AgentPrewarmCoordinator {
       };
     }
 
-    const dKey = this.debounceKey(input.companyId, input.userId, input.agentId);
     const previousTs = this.lastTriggeredAt.get(dKey);
     if (previousTs !== undefined && nowMs - previousTs < this.debounceMs) {
       return {
@@ -445,6 +456,7 @@ export class AgentPrewarmCoordinator {
     this.activeByUser.clear();
     this.inFlightByUser.clear();
     this.lastTriggeredAt.clear();
+    this.lastRestartedAt.clear();
     this.recentStartsByUser.clear();
   }
 }
