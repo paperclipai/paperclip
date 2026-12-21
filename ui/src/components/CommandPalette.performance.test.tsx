@@ -250,7 +250,6 @@ describe("CommandPalette query bounds and search debouncing", () => {
     expect(api.listCompactIssues).not.toHaveBeenCalled();
     expect(api.listIssues).not.toHaveBeenCalled();
 
-    // The palette waits the same 250 ms as the issue list search box.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(200);
     });
