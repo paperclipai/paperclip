@@ -2067,10 +2067,14 @@ describe("TaskChatThread runtime transcript selection", () => {
 
   it.each(["echo", "different answer"] as const)("keeps a saved Grok comment live and settled with %s", (mode) => {
     const run = { ...nativeRunningRun(), agentName: "Grok Bot" };
-    const agent = {
+    const agent: Agent = {
       id: run.agentId, companyId: "company", name: "Grok Bot", urlKey: "my-grok",
+      role: "general", title: null, icon: null, status: "active", reportsTo: null, capabilities: null,
       adapterType: "paperclip_runner", adapterConfig: { provider: "grok_bot" }, runtimeConfig: {},
-    } as Agent;
+      budgetMonthlyCents: 0, spentMonthlyCents: 0, pauseReason: null, pausedAt: null,
+      permissions: { canCreateAgents: false }, lastHeartbeatAt: null, metadata: null,
+      createdAt: new Date(), updatedAt: new Date(),
+    };
     const body = "The checkpoint comment is saved.";
     const reply = mode === "echo" ? body : "The Grok task is done.";
     const commentAt = "2026-08-25T18:00:02.000Z";
