@@ -7473,6 +7473,9 @@ async function rollBackUnconnectedContinuationRotation(input: {
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
 }): Promise<boolean> {
   const { root, execution } = input;
+  let diskEpoch: string | null = null;
+  let localTarget = true;
+  let recovered: Awaited<ReturnType<typeof resolveNativeControllerRecovery>> | null = null;
   try {
     if (!existsSync(root) || !isSafeNativeStateDirectory(root)) return false;
     if (existsSync(resolve(root, "runner", "runner-state.json"))) return false;
@@ -7502,11 +7505,11 @@ async function rollBackUnconnectedContinuationRotation(input: {
       return false;
     }
 
-    const localTarget = !input.runnerExecutionTarget || input.runnerExecutionTarget.kind === "local";
-    const diskEpoch = latestArchivedEpoch(root, prior => prior.runId !== identity.runId
+    localTarget = !input.runnerExecutionTarget || input.runnerExecutionTarget.kind === "local";
+    diskEpoch = latestArchivedEpoch(root, prior => prior.runId !== identity.runId
       && ["runnerInstanceId", "environmentLeaseId", "normalizedSessionId"].every(key => prior[key] === identity[key]),
     { requireRunnerState: localTarget });
-    const recovered = diskEpoch
+    recovered = diskEpoch
       ? null
       : await resolveNativeControllerRecovery(input.db, {
           ...execution.binding,
@@ -7523,36 +7526,69 @@ async function rollBackUnconnectedContinuationRotation(input: {
       runnerInstanceId: expectedIdentity.runnerInstanceId,
     });
     if (!admitted) return false;
+  } catch {
+    return false;
+  }
+
+  // Stage restored control-plane files before touching the live root so a
+  // copy/restore error cannot leave the live root missing control-plane/.
+  let stageRoot: string | null = null;
+  let stagedControlPlane: string | null = null;
+  try {
+    if (diskEpoch) {
+      if (localTarget) {
+        const runnerStats = lstatSync(resolve(diskEpoch, "runner-state.json"));
+        if (runnerStats.isSymbolicLink() || !runnerStats.isFile()) {
+          throw new Error("runner_state_directory_unsafe");
+        }
+      } else {
+        stageRoot = resolve(root, `.rollback-stage-${randomUUID()}`);
+        mkdirSync(stageRoot, { recursive: true, mode: 0o700 });
+        stagedControlPlane = resolve(stageRoot, "control-plane");
+        copySafeDirectoryFiles(resolve(diskEpoch, "control-plane"), stagedControlPlane);
+      }
+    } else if (recovered?.kind === "recoverable") {
+      stageRoot = resolve(root, `.rollback-stage-${randomUUID()}`);
+      mkdirSync(stageRoot, { recursive: true, mode: 0o700 });
+      recovered.checkpoint.restoreSessionDirectory(stageRoot);
+      stagedControlPlane = resolve(stageRoot, "control-plane");
+    }
 
     const archivedAt = Date.now();
     noteNativeRunnerEvidence(archivedAt);
     const breakRoot = resolve(root, "continuity-breaks", `${archivedAt}-${randomUUID()}`);
     mkdirSync(breakRoot, { recursive: true, mode: 0o700 });
-    renameSync(resolve(root, "control-plane"), resolve(breakRoot, "control-plane"));
-    if (diskEpoch) {
-      if (localTarget) {
+    const archivedControlPlane = resolve(breakRoot, "control-plane");
+    const liveControlPlane = resolve(root, "control-plane");
+    renameSync(liveControlPlane, archivedControlPlane);
+    try {
+      if (diskEpoch && localTarget) {
         mkdirSync(resolve(root, "runner"), { recursive: true, mode: 0o700 });
         renameSync(resolve(diskEpoch, "runner-state.json"), resolve(root, "runner", "runner-state.json"));
-        renameSync(resolve(diskEpoch, "control-plane"), resolve(root, "control-plane"));
-        rmdirSync(diskEpoch);
-        if (readdirSync(resolve(root, "authority-epochs")).length === 0) {
-          rmdirSync(resolve(root, "authority-epochs"));
-        }
-      } else {
-        // Keep epoch-<P>/control-plane intact on remote so the next rotation
+        renameSync(resolve(diskEpoch, "control-plane"), liveControlPlane);
+        if (readdirSync(diskEpoch).length === 0) rmdirSync(diskEpoch);
+        const archives = resolve(root, "authority-epochs");
+        if (existsSync(archives) && readdirSync(archives).length === 0) rmdirSync(archives);
+      } else if (stagedControlPlane) {
+        // On remote keep epoch-<P>/control-plane intact so the next rotation
         // takes the idempotent archived-control-plane path instead of expecting
         // live runner-state.json to still be outside authority-epochs on sandbox.
-        copySafeDirectoryFiles(resolve(diskEpoch, "control-plane"), resolve(root, "control-plane"));
+        renameSync(stagedControlPlane, liveControlPlane);
       }
-    } else if (recovered?.kind === "recoverable") {
-      recovered.checkpoint.restoreSessionDirectory(root);
+    } catch (swapError) {
+      if (!existsSync(liveControlPlane) && existsSync(archivedControlPlane)) {
+        renameSync(archivedControlPlane, liveControlPlane);
+      }
+      throw swapError;
     }
-    await input.onLog?.("stdout",
-      `[paperclip-runner] Run ${execution.binding.runId} stopped before any runner connected; resuming from the previous turn.\n`);
-    return true;
-  } catch {
-    return false;
+  } finally {
+    if (stageRoot && existsSync(stageRoot)) {
+      rmSync(stageRoot, { recursive: true, force: true });
+    }
   }
+  await input.onLog?.("stdout",
+    `[paperclip-runner] Run ${execution.binding.runId} stopped before any runner connected; resuming from the previous turn.\n`);
+  return true;
 }
 
 function interruptedRotationSource(root: string, execution: NativeExecutionInput): string | null {
@@ -23605,13 +23641,26 @@ async function createRunnerdBackendWithinSessionClaim(
             runnerStateDirectory: remoteStateDirectory,
             readRunnerState:
               remoteStateDirectory && remoteCommandRunner
-                ? () =>
-                    readRemoteRunnerState({
-                      runner: remoteCommandRunner,
-                      stateDirectory: archivedRotationRunnerStatePath
-                        ? posix.dirname(archivedRotationRunnerStatePath)
-                        : remoteStateDirectory,
-                    })
+                ? async () => {
+                    try {
+                      return await readRemoteRunnerState({
+                        runner: remoteCommandRunner,
+                        stateDirectory: remoteStateDirectory,
+                      });
+                    } catch (error) {
+                      const fallback = archivedRotationRunnerStatePath;
+                      // Consult the archived predecessor snapshot only before
+                      // controller authority rotates to the current run; once
+                      // rotated, close/suspension checks must read live state.
+                      if (!fallback || readRunnerdDurableIdentity(root)?.runId === input.execution.binding.runId) {
+                        throw error;
+                      }
+                      return readRemoteRunnerState({
+                        runner: remoteCommandRunner,
+                        stateDirectory: posix.dirname(fallback),
+                      });
+                    }
+                  }
                 : undefined,
             prepareExternalRunnerState,
             archiveExternalRunnerState,

@@ -536,6 +536,7 @@ describeEmbeddedPostgres("same-run retry of continuation whose inherited runner 
 
     return {
       companyId,
+      agentId,
       issueId,
       sessionId,
       priorRunId,
@@ -626,7 +627,7 @@ describeEmbeddedPostgres("same-run retry of continuation whose inherited runner 
       schema: "paperclip.runner.codex-provider-state.v1",
       lifecycle: "prepared",
       threadId: "provider-thread",
-      providerSessionId: "provider-thread",
+      providerSessionId: null,
       activeProviderTurnId: null,
       config: { provider: "codex", driver: "codex_app_server" },
     };
@@ -639,6 +640,24 @@ describeEmbeddedPostgres("same-run retry of continuation whose inherited runner 
           const osName = process.platform === "darwin" ? "Darwin" : "Linux";
           const archName = process.arch === "arm64" ? "arm64" : "x86_64";
           return { exitCode: 0, timedOut: false, stdout: `${osName}\n${archName}\n`, stderr: "" };
+        }
+        if (script.includes("--build-metadata")) {
+          return {
+            exitCode: 0,
+            timedOut: false,
+            stderr: "",
+            stdout: JSON.stringify({
+              schema: "paperclip-runner/runnerd-build-metadata/v1",
+              binaryName: "paperclip-runnerd",
+              packageName: "@paperclipai/paperclip-runner",
+              binaryContractVersion: 2,
+              durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"],
+              prpTransportModes: ["dial_ws_loopback", "dial_wss", "listen_ws"],
+            }),
+          };
+        }
+        if (script.includes("--version")) {
+          return { exitCode: 0, timedOut: false, stdout: "codex-cli 0.177.4", stderr: "" };
         }
         // Simulate live runner-state.json absent (moved in Attempt 1), while archived epoch-<P>/runner-state.json exists.
         if (script.includes(`authority-epochs/epoch-${f.priorDigest}/runner-state.json`)) {
@@ -655,10 +674,7 @@ describeEmbeddedPostgres("same-run retry of continuation whose inherited runner 
         if (script.includes("codex-provider-state.json")) {
           return { exitCode: 0, timedOut: false, stdout: Buffer.from(JSON.stringify(priorProviderState)).toString("base64"), stderr: "" };
         }
-        if (script.includes("test -d") || script.includes("mkdir")) {
-          return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
-        }
-        return { exitCode: 1, timedOut: false, stdout: "", stderr: "" };
+        return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
       }),
     };
     const apiServer = createServer((_req, res) => { res.statusCode = 404; res.end(); });
@@ -683,6 +699,8 @@ describeEmbeddedPostgres("same-run retry of continuation whose inherited runner 
         runnerInstanceId: f.runnerInstanceId,
         runnerRemoteBinaryPath: process.execPath,
         runnerRemoteCodexPath: process.execPath,
+        runnerIngressAuthorized: true,
+        runnerPublicUrl: "wss://controller.example",
         runnerExecutionTarget: {
           kind: "remote",
           transport: "sandbox",
@@ -691,31 +709,53 @@ describeEmbeddedPostgres("same-run retry of continuation whose inherited runner 
           leaseId: f.leaseId,
           providerKey: "daytona",
           reusableLeaseConfigured: true,
+          effectiveCapabilities: { runnerWebSocketIngress: true },
           runner: remoteRunner as never,
           sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: `sandbox-${f.leaseId}` },
         } as never,
       });
-      // Opening/recovering the session calls RunnerdCodexTransport.#resume(), which calls prepareExternalRunnerState ->
-      // ensureRemoteRunner("none") -> inspectRemoteHarnessState("host_preparation"), finding archived epoch-<P>/runner-state.json.
-      await expect(
-        backend.recoverSession!(
-          {
-            backendKind: "runner",
-            driverKind: "codex_app_server",
-            sessionId: "provider-thread",
-            providerSessionId: "provider-thread",
-            cursor: "2",
-            activeTurnId: null,
-            terminal: null,
-            pendingRuntimeRequests: [],
-            goal: null,
-          } as never,
-          { signal: new AbortController().signal },
-        ),
-      ).rejects.not.toThrow(/resumed_unavailable|runner_remote_provider_archive_invalid|native_runner_authority_rotation_state_unavailable/);
+      // Opening/recovering the session calls RunnerdCodexTransport.#resume(), which runs prepareExternalRunnerState ->
+      // ensureRemoteRunner("none") -> inspectRemoteHarnessState("host_preparation"), finds archived
+      // epoch-<P>/runner-state.json, reads it via readRunnerState, archives P into authority-epochs, and
+      // rotates control-plane-state.json to currentRunId before remote launch/registration exits.
+      const recovery = await backend.recoverSession!(
+        {
+          backendKind: "runner",
+          driverKind: "codex_app_server",
+          sessionId: f.sessionId,
+          identity: {
+            companyId: f.companyId,
+            agentId: f.agentId,
+            issueId: f.issueId,
+            runId: f.currentRunId,
+            sessionId: f.sessionId,
+          },
+          providerSessionId: "provider-thread",
+          cursor: "2",
+          activeTurnId: null,
+          terminal: null,
+          pendingRuntimeRequests: [],
+          goal: null,
+        } as never,
+        { signal: new AbortController().signal },
+      );
+      expect(recovery).toMatchObject({
+        recovered: false,
+        reason: expect.stringContaining("runner_ingress_unavailable"),
+      });
+      expect(await f.ownerOnDisk()).toBe(f.currentRunId);
+      expect(existsSync(join(f.epochDir, "control-plane/control-plane-state.json"))).toBe(true);
       expect(remoteCmds.some((c) => c.includes(`authority-epochs/epoch-${f.priorDigest}/runner-state.json`))).toBe(true);
     } finally {
       await new Promise<void>((resolveClose) => apiServer.close(() => resolveClose()));
     }
+  });
+
+  it("keeps live control-plane untouched and propagates error if staging a remote rollback fails", async () => {
+    const f = await setupContinuationRetry({ target: "remote_sandbox", shape: "overlap_empty" });
+    await mkdir(join(f.epochDir, "control-plane/nested-bad-dir"), { recursive: true, mode: 0o700 });
+    await expect(f.migrate()).rejects.toThrow(/runner_state_directory_unsafe/);
+    expect(await f.ownerOnDisk()).toBe(f.currentRunId);
+    expect(existsSync(join(f.root, "control-plane/control-plane-state.json"))).toBe(true);
   });
 });
