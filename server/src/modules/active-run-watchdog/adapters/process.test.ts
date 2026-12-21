@@ -49,6 +49,19 @@ describe("adapters", () => {
       expect(outcome).toEqual({ attempted: false, outcome: "no_process_metadata", adapterType: "codex_local" });
     });
 
+    it("tracks vibe_local as a sessioned local adapter", async () => {
+      const adapter = createProcessAdapter();
+
+      const outcome = await adapter.cleanupRunProcess({
+        runId: "run-1",
+        adapterType: "vibe_local",
+        fallbackPid: null,
+        fallbackProcessGroupId: null,
+      });
+
+      expect(outcome).toEqual({ attempted: false, outcome: "no_process_metadata", adapterType: "vibe_local" });
+    });
+
     it("reports not_running when the process is dead", async () => {
       mockedIsPidAlive.mockReturnValue(false);
       mockedIsProcessGroupAlive.mockReturnValue(false);

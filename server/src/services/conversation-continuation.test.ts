@@ -148,6 +148,10 @@ describePostgres("execution identity query contracts", () => {
     expect(stillPending?.executionStatusDeliveryId).toBeTruthy();
   });
 
+  it("treats vibe_local as a conversation adapter", () => {
+    expect(isConversationAdapter("vibe_local")).toBe(true);
+  });
+
   it("treats hermes_gateway as a conversation adapter and lets Retry and board comments clear timed-out or cancelled holds", async () => {
     expect(isConversationAdapter("hermes_gateway")).toBe(true);
 
