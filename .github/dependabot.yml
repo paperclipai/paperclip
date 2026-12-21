@@ -50,11 +50,18 @@ updates:
   # Dependabot does not expand a workspace glob that starts with ../, so that
   # workspace lists each provider by its full path. A test checks the list.
   #
-  # Providers are published libraries, so Dependabot's default versioning
-  # strategy keeps a range when a new version fits it. It widens the range when a
-  # release falls outside it, for example zod 3 to zod 4.
+  # Providers are published libraries, so their declared version ranges should
+  # stay unchanged when a new release already fits the range and only increase
+  # when a release falls outside it (for example zod 3 to zod 4). Because the
+  # wrapper manifest in scripts/typecheck-sandbox-providers/package.json sets
+  # `"private": true`, Dependabot's default `auto` strategy treats this
+  # workspace as an application (`increase`) and rewrites `^24.0.0` to
+  # `^24.x.y` in every provider manifest, which fails
+  # `scripts/check-node-version-policy.mjs`. Setting `increase-if-necessary`
+  # keeps compatible ranges intact while still updating the shared lockfile.
   - package-ecosystem: npm
     directory: "/scripts/typecheck-sandbox-providers"
+    versioning-strategy: increase-if-necessary
     schedule:
       interval: weekly
       day: monday
