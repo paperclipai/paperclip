@@ -635,6 +635,30 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     expect(laterWakes[0]).toMatchObject({ runId: null, payload: { issueId, commentId: laterComment!.id } });
   });
 
+  it.each([
+    { label: "a person's comment starts it now", actorType: "user" as const, stillWaiting: false },
+    { label: "an agent's wake leaves it waiting", actorType: "agent" as const, stillWaiting: true },
+  ])("a wake that joins a scheduled retry: $label", async ({ actorType, stillWaiting }) => {
+    const { companyId, agentId, issueId, runId } = await seedMaxTurnFixture();
+    const scheduled = await heartbeat.scheduleBoundedRetry(runId, { now: new Date(), random: () => 0 });
+    expect(scheduled.outcome).toBe("scheduled");
+    const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId));
+    expect(retry).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "transient_failure" });
+    expect(retry!.scheduledRetryAt!.getTime()).toBeGreaterThan(Date.now());
+    const actorId = actorType === "user" ? "responsible-user" : agentId;
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId, body: "Any news?",
+      ...(actorType === "user" ? { authorType: "user", authorUserId: actorId } : { authorType: "agent", authorAgentId: agentId }) }).returning();
+    await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      payload: { issueId, commentId: comment!.id }, requestedByActorType: actorType, requestedByActorId: actorId,
+      contextSnapshot: { issueId, taskId: issueId, source: "issue.comment", wakeCommentId: comment!.id, wakeCommentIds: [comment!.id] } });
+    const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, retry!.id));
+    if (stillWaiting) {
+      expect(after).toMatchObject({ status: "scheduled_retry", scheduledRetryAt: retry!.scheduledRetryAt });
+    } else {
+      expect(after!.status).not.toBe("scheduled_retry");
+    }
+  });
+
   it("bounds interrupted conversations across restarts and concurrent scheduling", async () => {
     const { companyId, issueId, runId, now } = await seedMaxTurnFixture();
     const resultJson = { conversationContinuation: "continue_conversation_v1" };

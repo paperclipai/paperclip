@@ -369,6 +369,8 @@ Optional `kvLabels` (`Record<string, string>`, max 64 keys, `paperclip.*` reserv
 
 Agent @-mentions are context only and do not trigger heartbeats. Normal comment feedback can still wake the current assignee. Use explicit assignment or a review request to ask another agent to act.
 
+If a person's comment wakes the assignee while the task's run waits in a scheduled retry, that retry starts now, the same as Retry now. A wait for provider usage is checked again first, and it continues if the account is still limited. A comment from an agent does not change the schedule.
+
 #### Start a Google Antigravity swarm
 
 ```
