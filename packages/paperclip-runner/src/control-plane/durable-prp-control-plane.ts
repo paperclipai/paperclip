@@ -4080,21 +4080,86 @@ export class DurablePrpControlPlane {
     this.#store.save();
   }
 
+  replaceUnclaimedBootstrapAttachTemplate(runAttachTemplate: Record<string, unknown>): void {
+    this.#store.assertWritable();
+    if (!isRecord(runAttachTemplate.provider)) {
+      throw new Error("Durable PRP run attachment template is invalid.");
+    }
+    if (
+      this.activeRunnerConnectionCount() !== 0 ||
+      !isUnclaimedBootstrapState(this.#store.state, this.#identity)
+    ) {
+      throw new Error("Durable PRP run attachment template conflicts.");
+    }
+    const prepareCommand = this.#store.state.commands[0]!;
+    const existing = this.#store.state.runAttachTemplate;
+    if (
+      existing !== undefined &&
+      existing !== null &&
+      controllerJson(existing) === controllerJson(runAttachTemplate) &&
+      controllerJson(prepareCommand.payload) === controllerJson(runAttachTemplate)
+    ) {
+      return;
+    }
+    const nextTemplate = structuredClone(runAttachTemplate);
+    const nextCommand: DurableRecoveryCoreCommand = {
+      ...prepareCommand,
+      payload: structuredClone(nextTemplate),
+    };
+    const commandBytes = Buffer.byteLength(JSON.stringify(nextCommand));
+    if (commandBytes > maxCommandBytes) {
+      const error = new CommandJournalLimitError("command_payload_too_large");
+      const catalog = nextCommand.payload.authorizedTools;
+      if (nextCommand.controllerSeq === 1 && isRecord(catalog) && typeof catalog.catalogDigest === "string") {
+        const { runId, runnerInstanceId, normalizedSessionId } = this.#identity;
+        initialCatalogRejections.set(error, {
+          runId,
+          runnerInstanceId,
+          normalizedSessionId,
+          commandId: nextCommand.commandId,
+          catalogDigest: catalog.catalogDigest,
+          requiredReduction: commandBytes - maxCommandBytes,
+        });
+      }
+      throw error;
+    }
+    this.#store.state.runAttachTemplate = nextTemplate;
+    this.#store.state.commands[0] = nextCommand;
+    this.#store.save({ eventsUnchanged: true });
+  }
+
   preparedLaunchConfigurationId(identity: DurableRecoveryIdentity): string | undefined {
     return this.#store.state.preparedLaunchConfigurations?.find(binding =>
       canonicalJson(binding.identity) === canonicalJson(identity))?.configurationId;
   }
 
   /** Called only after the environment has validated a prepared launch. */
-  persistPreparedLaunchConfiguration(identity: DurableRecoveryIdentity, configurationId: string): void {
+  persistPreparedLaunchConfiguration(
+    identity: DurableRecoveryIdentity,
+    configurationId: string,
+    options?: { replaceUnclaimedBootstrap?: boolean },
+  ): void {
     this.#store.assertWritable();
     if (!exactIdentity(identity) || typeof configurationId !== "string" || !configurationId.trim() || configurationId.length > 1024) {
       throw new Error("runner_prepared_launch_configuration_invalid");
     }
     const existing = this.preparedLaunchConfigurationId(identity);
     if (existing !== undefined) {
-      if (existing !== configurationId) throw new Error("runner_prepared_launch_configuration_changed");
-      return;
+      if (existing === configurationId) return;
+      if (
+        options?.replaceUnclaimedBootstrap === true &&
+        this.activeRunnerConnectionCount() === 0 &&
+        isUnclaimedBootstrapState(this.#store.state, this.#identity) &&
+        canonicalJson(identity) === canonicalJson(this.#identity)
+      ) {
+        const current = this.#store.state.preparedLaunchConfigurations?.filter(binding =>
+          canonicalJson(binding.identity) === canonicalJson(this.#identity) &&
+          canonicalJson(binding.identity) !== canonicalJson(identity)) ?? [];
+        this.#store.state.preparedLaunchConfigurations = [...current, { identity: structuredClone(identity), configurationId }];
+        this.#store.save({ eventsUnchanged: true, commandsUnchanged: true });
+        return;
+      }
+      throw new Error("runner_prepared_launch_configuration_changed");
     }
     const current = this.#store.state.preparedLaunchConfigurations?.filter(binding =>
       canonicalJson(binding.identity) === canonicalJson(this.#identity)) ?? [];

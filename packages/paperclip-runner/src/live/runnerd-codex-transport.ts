@@ -6851,8 +6851,18 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const sourceLaunch = this.options.recoveryLaunch
       && recoveryIdentityMatches(identity, this.options.recoveryLaunch.requirements.identity);
     if (!sourceLaunch) {
-      new RunnerLaunchPreparationStore(this.#root).save(requirements, prepared, this.#core!.store.state.identity);
-      this.#core!.persistPreparedLaunchConfiguration(identity, prepared.configurationId);
+      const replaceUnclaimedBootstrap = Boolean(this.#core?.unclaimedBootstrapCheckpoint());
+      new RunnerLaunchPreparationStore(this.#root).save(
+        requirements,
+        prepared,
+        this.#core!.store.state.identity,
+        { replaceExisting: replaceUnclaimedBootstrap },
+      );
+      this.#core!.persistPreparedLaunchConfiguration(
+        identity,
+        prepared.configurationId,
+        { replaceUnclaimedBootstrap },
+      );
     }
     return prepared;
   }
@@ -6916,8 +6926,18 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       validatePreparedRunnerLaunch(requirements, prepared);
       this.#recordPreparedWorkingDirectory(prepared);
       this.#assertStartupOpen();
-      new RunnerLaunchPreparationStore(this.#root).save(requirements, prepared, this.#core!.store.state.identity);
-      this.#core!.persistPreparedLaunchConfiguration(identity, prepared.configurationId);
+      const replaceUnclaimedBootstrap = Boolean(this.#core?.unclaimedBootstrapCheckpoint());
+      new RunnerLaunchPreparationStore(this.#root).save(
+        requirements,
+        prepared,
+        this.#core!.store.state.identity,
+        { replaceExisting: replaceUnclaimedBootstrap },
+      );
+      this.#core!.persistPreparedLaunchConfiguration(
+        identity,
+        prepared.configurationId,
+        { replaceUnclaimedBootstrap },
+      );
       const completionContract = record(params.completionContract);
       return {
         runAttachTemplate: { observeCredentials: this.options.observeCredentials !== false,
@@ -7252,8 +7272,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // of bounded command history. The in-memory copy serves a live warm
     // continuation; the control-plane copy serves a controller/runner resume.
     this.#runAttachTemplate = structuredClone(runAttachTemplate);
-    core.persistRunAttachTemplate(runAttachTemplate);
-    if (!unclaimedBootstrap) {
+    if (unclaimedBootstrap) {
+      core.replaceUnclaimedBootstrapAttachTemplate(runAttachTemplate);
+      this.#openingCommandId = core.store.state.commands[1]?.commandId ?? null;
+    } else {
+      core.persistRunAttachTemplate(runAttachTemplate);
       core.queueCommand("run.prepare", runAttachTemplate);
       const opening: { commandId?: string } | undefined = core.queueCommand("session.open", { reuse: "same_session" });
       this.#openingCommandId = opening?.commandId ?? null;
