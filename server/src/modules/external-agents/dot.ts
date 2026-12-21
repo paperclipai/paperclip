@@ -78,11 +78,22 @@ const dotActiveAssignmentStatement = preparedStatement((db) =>
     .prepare("dot_active_assignment_for_binding"),
 );
 
+const GROK_INTAKE_HANDOFF_INSTRUCTIONS =
+  "When the request only asks you to create or assign a task, limit the intake prompt to the creation goal, title, and intended assignee. " +
+  "When you create the task, put the full work instructions and any file requirements for that task in the new task's description. " +
+  "Include any work or files the user expects you to deliver during this turn in the intake prompt.";
+
+const GROK_BLOCKED_COMPLETION_INSTRUCTIONS =
+  "Resolve the rejection before retrying paperclip_finish. " +
+  "If you cannot fulfill a required deliverable, use paperclip_grok_tool to call paperclip_block and submit the exact accepted blocked report to paperclip_grok_finish. " +
+  "End the assignment through paperclip_grok_finish before returning your final reply.";
+
 function completionInstructions(toolPrefix: "paperclip_dot" | "paperclip_grok") {
   return (
     `Use ${toolPrefix}_tool to call paperclip_finish or paperclip_block for every accepted assignment, including a short chat reply. ` +
     `Then pass the exact accepted report as result to ${toolPrefix}_finish. A visible chat reply or progress update leaves the assignment open. ` +
-    `If either operation is pending, check ${toolPrefix}_operation_status with the same request ID before continuing.`
+    `If either operation is pending, check ${toolPrefix}_operation_status with the same request ID before continuing.` +
+    (toolPrefix === "paperclip_grok" ? ` ${GROK_BLOCKED_COMPLETION_INSTRUCTIONS}` : "")
   );
 }
 
@@ -476,7 +487,7 @@ function createBroker(db: Db) {
         assignment: state?.assignment ?? null,
         idle: { read: [tool("capabilities"), tool("tasks"), tool("inbox")],
           profile: tool("set_avatar"),
-          start: tool("request_turn"), instruction: grok ? "Start work without an existing task using paperclip_grok_request_turn with a stable UUID. Read and accept the admitted assignment, use its catalog through paperclip_grok_tool, and use your own tools for the work. Retry the same request when admission is pending. This always acts as the named agent." : "You can start work without an existing task. Call paperclip_dot_request_turn with the user's request and a stable UUID. Drain the inbox, read and accept the assignment, then use its catalog for Paperclip operations through paperclip_dot_tool and your own tools for the work. Task tools run as this agent under normal permissions, never as the owner." },
+          start: tool("request_turn"), instruction: grok ? `Start work without an existing task using paperclip_grok_request_turn with a stable UUID. Read and accept the admitted assignment, use its catalog through paperclip_grok_tool, and use your own tools for the work. Retry the same request when admission is pending. This always acts as the named agent. ${GROK_INTAKE_HANDOFF_INSTRUCTIONS}` : "You can start work without an existing task. Call paperclip_dot_request_turn with the user's request and a stable UUID. Drain the inbox, read and accept the assignment, then use its catalog for Paperclip operations through paperclip_dot_tool and your own tools for the work. Task tools run as this agent under normal permissions, never as the owner." },
         runtime: { skills: "pinned_read", mcp: grok ? "first_party" : "assigned_gateway", taskAttachments: grok ? "accepted_work_session_file_grants" : agent!.adapterConfig?.dotAttachmentAccess === true ? "assigned_task_read" : "disabled",
           attachmentPrerequisite: grok ? "Use paperclip_grok_get_download_url for one attachment of the accepted current task, or paperclip_grok_get_upload_url to publish exact file bytes. Use Grok’s own file/HTTP tools; no Paperclip filesystem is exposed." : "Enable task attachment reading on this Dot agent to send verified contents of its current assigned task files to OpenAI. This does not enable workspace commands.", workspace: !grok && agent!.adapterConfig?.dotWorkspaceAccess === true ? "sandboxed_tool_bridge" : "disabled",
           workspacePrerequisite: grok ? "Paperclip workspace and shell access are unavailable for Grok Bot." : "Enable workspace access on the Dot agent to read/write files and run sandboxed commands in its assigned workspace.",
@@ -789,10 +800,13 @@ export function createDotRunnerMcpTools(db: Db, heartbeat?: DotHeartbeat, transf
     const [binding] = await db.select({ provider: bindings.providerKind }).from(bindings).where(and(eq(bindings.grantId, principal.grant.id), eq(bindings.companyId, principal.grant.companyId), isNull(bindings.revokedAt)));
     return binding?.provider ?? "openai_dot";
   }
-  const grokDefinitions = definitions.filter(d => d.name !== "paperclip_dot_confirm_event").map(d => ({ ...d,
-    name: d.name.replace("paperclip_dot_", "paperclip_grok_"),
-    description: d.description.replaceAll("Dot", "Grok Bot").replaceAll("event", "routine wake"),
-  }));
+  const grokDefinitions = definitions.filter(d => d.name !== "paperclip_dot_confirm_event").map(d => {
+    const name = d.name.replace("paperclip_dot_", "paperclip_grok_");
+    let description = d.description.replaceAll("Dot", "Grok Bot").replaceAll("event", "routine wake");
+    if (name === "paperclip_grok_request_turn") description += ` ${GROK_INTAKE_HANDOFF_INSTRUCTIONS}`;
+    if (name === "paperclip_grok_finish") description += ` ${GROK_BLOCKED_COMPLETION_INSTRUCTIONS}`;
+    return { ...d, name, description };
+  });
   grokDefinitions.push({ name: "paperclip_grok_ack_wake", description: "Acknowledge an exact routine wake through this fixed agent connection. Echo its correlationId, bindingId and generation; for verification also echo its challenge. For a current offer, read the returned assignmentId with paperclip_grok_read before accepting. This records contact only. Never repeat accepted, settled or fenced work.", schema: grokWakeAcknowledgementSchema });
   if (transfers) grokDefinitions.push(
     { name: "paperclip_grok_get_upload_url", description: "Get a bounded ten-minute grant to attach exact file bytes to this accepted work session's task. Use your own HTTP/file tools, not a Paperclip filesystem. Compute SHA-256 and size, PUT those bytes, and cite the returned publication.evidenceRef in your completion report. Keep requestId stable after a lost response. Revocation, pause, expiry and reassignment invalidate the grant.", schema: uploadSchema.omit({ companyId: true }).extend({ assignmentId: z.uuid() }) },
