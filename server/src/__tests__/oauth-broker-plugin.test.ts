@@ -6,10 +6,18 @@ import {
   type HostToWorkerMethodName,
 } from "@paperclipai/plugin-sdk";
 import {
+  LEGACY_OAUTH_BROKER_ID,
+  pluginOAuthBrokerId,
   resolveOAuthBrokerCapabilities,
   resolveOAuthBrokerConnector,
   resolveOAuthBrokerMcpRelayConfig,
 } from "../services/oauth-broker-plugin.js";
+import {
+  decodeCloudConnectorBrokerId,
+  decodeOAuthStateCodeVerifier,
+  encodeCloudConnectorCodeVerifier,
+  encodeRelayedOAuthCodeVerifier,
+} from "../services/tool-access/oauth/relay-state.js";
 import {
   GMAIL_CONNECTOR_SCOPES,
   PaperclipCloudConnectorError,
@@ -380,8 +388,13 @@ describe("oauth-broker-plugin resolution and adapter", () => {
     expect(start).toEqual({
       authorizationUrl: "https://accounts.google.com/o/oauth2/v2/auth?plugin=1",
       expiresAt: "2099-01-01T00:10:00.000Z",
-      handoff: { kind: "paperclip_cloud", session: "plugin_handoff_session_1234567890" },
+      handoff: {
+        kind: "tenant_background",
+        session: "plugin_handoff_session_1234567890",
+        handoffPath: "/cloud/handoff",
+      },
     });
+    expect(connector!.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
 
     const relaySession = await connector!.mcpOAuthRelay!.startSession({
       subject: "user-1",
@@ -715,5 +728,264 @@ describe("oauth-broker-plugin resolution and adapter", () => {
     });
 
     vi.restoreAllMocks();
+  });
+
+  it("preserves custom same-origin handoffPath/reauthPath and custom MCP relay URLs alongside brokerBaseUrl", async () => {
+    const customBrokerBase = "https://broker.example";
+    const customCallbackUrl = `${customBrokerBase}/oauth/callback`;
+    const customMetadataUrl = `${customBrokerBase}/oauth/client-metadata`;
+    const db = createFakeDb({
+      plugins: [{
+        id: PLUGIN_ID,
+        pluginKey: PLUGIN_KEY,
+        status: "ready",
+        installOrder: 1,
+        installedAt: new Date("2026-01-01T00:00:00.000Z"),
+        manifestJson: { capabilities: ["oauth.broker.provide"] },
+      }],
+      companySettings: [],
+      configs: [{ id: "cfg-1", pluginId: PLUGIN_ID, companyId: COMPANY_A }],
+    });
+
+    const customWorker = createFakeWorkerManager(PLUGIN_ID, async (method, params) => {
+      if (method === "getOAuthBrokerStatus") {
+        return {
+          configured: true,
+          status: "active",
+          confirmed: true,
+          brokerBaseUrl: customBrokerBase,
+          capabilities: ["gmail.draft"],
+          mcpOAuthRelay: {
+            version: 1,
+            callbackUrl: customCallbackUrl,
+            clientMetadataUrl: customMetadataUrl,
+          },
+        };
+      }
+      if (method === "startBrokerAuthorization") {
+        return {
+          authorizationUrl: "https://accounts.google.com/o/oauth2/v2/auth?custom=1",
+          expiresAt: "2099-01-01T00:10:00.000Z",
+          handoff: {
+            kind: "tenant_background",
+            session: "custom_handoff_session_1234567890",
+            handoffPath: "/plugin/oauth/handoff",
+            reauthPath: "/plugin/oauth/reauth",
+          },
+        };
+      }
+      if (method === "startMcpOAuthRelaySession") {
+        return {
+          state: "custom_relay_state_1234567890",
+          callbackUrl: customCallbackUrl,
+          expiresAt: "2099-01-01T00:10:00.000Z",
+        };
+      }
+      if (method === "claimBrokerCredentials") {
+        const input = params as { subject: string; companyId: string };
+        return {
+          kind: "mcp_oauth_callback",
+          v: 1,
+          redirectUri: customCallbackUrl,
+          code: "custom-relay-code",
+          subject: input.subject,
+          companyId: input.companyId,
+          instanceId: "inst-custom",
+          environment: "production",
+          provider: "mcp",
+          profile: "mcp.oauth_relay",
+          scopes: [],
+        };
+      }
+      throw new Error(`Unexpected RPC ${method}`);
+    });
+
+    const connector = await resolveOAuthBrokerConnector(db, {
+      companyId: COMPANY_A,
+      pluginWorkerManager: customWorker.manager,
+      legacyConnector: null,
+      env: {},
+    });
+    expect(connector).not.toBeNull();
+
+    const started = await connector!.startAuthorization({
+      subject: "user-1",
+      companyId: COMPANY_A,
+      profile: "gmail.draft",
+      returnUri: "https://tenant.example/api/tools/oauth/cloud-connector/callback",
+      returnState: "state-custom",
+    });
+    expect(started.handoff).toEqual({
+      kind: "tenant_background",
+      session: "custom_handoff_session_1234567890",
+      handoffPath: "/plugin/oauth/handoff",
+      reauthPath: "/plugin/oauth/reauth",
+    });
+
+    expect(await connector!.mcpOAuthRelay!.getConfig()).toEqual({
+      version: 1,
+      callbackUrl: customCallbackUrl,
+      clientMetadataUrl: customMetadataUrl,
+    });
+    const relaySession = await connector!.mcpOAuthRelay!.startSession({
+      subject: "user-1",
+      companyId: COMPANY_A,
+      returnUri: "https://tenant.example/api/tools/oauth/callback",
+      returnState: "state-relay",
+    });
+    expect(relaySession.callbackUrl).toBe(customCallbackUrl);
+
+    const relayClaim = await connector!.mcpOAuthRelay!.claim({
+      subject: "user-1",
+      companyId: COMPANY_A,
+      claimId: "claim-custom",
+      redemptionId: "state-relay",
+    });
+    expect(relayClaim.redirectUri).toBe(customCallbackUrl);
+    expect(relayClaim.code).toBe("custom-relay-code");
+  });
+
+  it("pins saved OAuth callbacks, refreshes, and revocations to the originating broker and fails closed when its worker is down", async () => {
+    const secondPluginId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const secondPluginKey = "other.oauth-broker";
+    const db = createFakeDb({
+      plugins: [
+        {
+          id: PLUGIN_ID,
+          pluginKey: PLUGIN_KEY,
+          status: "ready",
+          installOrder: 1,
+          installedAt: new Date("2026-01-01T00:00:00.000Z"),
+          manifestJson: { capabilities: ["oauth.broker.provide"] },
+        },
+        {
+          id: secondPluginId,
+          pluginKey: secondPluginKey,
+          status: "ready",
+          installOrder: 2,
+          installedAt: new Date("2026-01-02T00:00:00.000Z"),
+          manifestJson: { capabilities: ["oauth.broker.provide"] },
+        },
+      ],
+      companySettings: [],
+      configs: [
+        { id: "cfg-1", pluginId: PLUGIN_ID, companyId: COMPANY_A },
+        { id: "cfg-2", pluginId: secondPluginId, companyId: COMPANY_A },
+      ],
+    });
+
+    let primaryRunning = true;
+    const secondaryCalls: string[] = [];
+    const manager = {
+      isRunning: (id: string) => (id === PLUGIN_ID ? primaryRunning : id === secondPluginId),
+      getWorker: () => ({
+        supportedMethods: [
+          "getOAuthBrokerStatus",
+          "startBrokerAuthorization",
+          "startMcpOAuthRelaySession",
+          "claimBrokerCredentials",
+          "refreshBrokerCredentials",
+          "revokeBrokerToken",
+        ],
+      }),
+      call: async (id: string, method: HostToWorkerMethodName, params: unknown) => {
+        if (id === secondPluginId) {
+          secondaryCalls.push(method);
+          return defaultBrokerHandler(method, params);
+        }
+        return defaultBrokerHandler(method, params);
+      },
+    } as unknown as PluginWorkerManager;
+    const legacy = createLegacySpyConnector();
+
+    // 1. Primary plugin starts OAuth and pins its brokerId into saved state
+    const initial = await resolveOAuthBrokerConnector(db, {
+      companyId: COMPANY_A,
+      pluginWorkerManager: manager,
+      legacyConnector: legacy.connector,
+      env: {},
+    });
+    expect(initial?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
+    const encodedState = encodeCloudConnectorCodeVerifier(initial?.brokerId);
+    const pinnedBrokerId = decodeCloudConnectorBrokerId(encodedState);
+    expect(pinnedBrokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
+    expect(decodeOAuthStateCodeVerifier(encodedState)).toEqual({ mode: "non_direct" });
+
+    const encodedRelay = encodeRelayedOAuthCodeVerifier({
+      codeVerifier: "pkce-verifier",
+      redirectUri: `${BROKER_BASE_URL}/v1/connector/oauth/mcp/callback`,
+      brokerId: initial?.brokerId,
+    });
+    expect(decodeOAuthStateCodeVerifier(encodedRelay)).toEqual({
+      mode: "cloud_relay",
+      codeVerifier: "pkce-verifier",
+      redirectUri: `${BROKER_BASE_URL}/v1/connector/oauth/mcp/callback`,
+      brokerId: pluginOAuthBrokerId(PLUGIN_KEY),
+    });
+
+    // 2. Primary plugin worker stops/restarts before callback, refresh, and revoke
+    primaryRunning = false;
+
+    for (const op of ["callback", "refresh", "revoke"] as const) {
+      await expect(
+        resolveOAuthBrokerConnector(db, {
+          companyId: COMPANY_A,
+          pinnedBrokerId,
+          pluginWorkerManager: manager,
+          legacyConnector: legacy.connector,
+          env: {},
+        }),
+        `pinned ${op} must fail closed when originating worker is stopped`,
+      ).rejects.toMatchObject({ code: "CONNECTOR_UNAVAILABLE" });
+    }
+
+    // Unpinned resolution must also refuse to silently switch to secondary plugin or legacy
+    const unpinnedWhileDown = await resolveOAuthBrokerConnector(db, {
+      companyId: COMPANY_A,
+      pluginWorkerManager: manager,
+      legacyConnector: legacy.connector,
+      env: {},
+    });
+    expect(unpinnedWhileDown?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
+    await expect(
+      unpinnedWhileDown!.claim({
+        subject: "user-1",
+        companyId: COMPANY_A,
+        profile: "gmail.draft",
+        claimId: "claim-1",
+        redemptionId: "state-1",
+      }),
+    ).rejects.toMatchObject({ code: "CONNECTOR_UNAVAILABLE" });
+    await expect(
+      unpinnedWhileDown!.refresh({
+        subject: "user-1",
+        companyId: COMPANY_A,
+        profile: "gmail.draft",
+        refreshToken: "ref",
+      }),
+    ).rejects.toMatchObject({ code: "CONNECTOR_UNAVAILABLE" });
+    await expect(
+      unpinnedWhileDown!.revoke({
+        subject: "user-1",
+        companyId: COMPANY_A,
+        profile: "gmail.draft",
+        token: "ref",
+      }),
+    ).rejects.toMatchObject({ code: "CONNECTOR_UNAVAILABLE" });
+
+    expect(secondaryCalls).toEqual([]);
+    expect(legacy.called).toEqual([]);
+
+    // 3. A grant pinned to "legacy" continues routing to legacy even when primary plugin recovers
+    primaryRunning = true;
+    const pinnedLegacy = await resolveOAuthBrokerConnector(db, {
+      companyId: COMPANY_A,
+      pinnedBrokerId: LEGACY_OAUTH_BROKER_ID,
+      pluginWorkerManager: manager,
+      legacyConnector: legacy.connector,
+      env: {},
+    });
+    expect(pinnedLegacy).toBe(legacy.connector);
+    expect(secondaryCalls).toEqual([]);
   });
 });

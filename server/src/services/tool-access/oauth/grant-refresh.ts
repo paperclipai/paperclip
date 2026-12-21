@@ -34,7 +34,7 @@ type GrantRefreshDependencies = {
   now: () => Date;
   store: Pick<OAuthCredentialStore, "getOAuthGrantRow" | "resolveOAuthGrantSecret" | "createOrRotateOAuthSecret" | "oauthClientForConnection" | "syncCredentialBindings">;
   leases: Pick<OAuthRefreshLeases, "acquireOAuthGrantRefreshLease" | "clearOAuthGrantRefreshLease">;
-  currentCloudConnector: (companyId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
+  currentCloudConnector: (companyId?: string, pinnedBrokerId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
   getConnectionRow(idOrUid: string, companyId?: string): Promise<typeof toolConnections.$inferSelect>;
   exchangeOAuthToken: ReturnType<typeof createOAuthClientProtocol>["exchangeOAuthToken"];
   /** Absent only in narrow test harnesses that never use machine sign-in. */
@@ -140,7 +140,10 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
                 ? oauth.connectorProfile
                 : undefined,
             );
-            const cloudConnector = await currentCloudConnector(connection.companyId);
+            const pinnedBrokerId = typeof oauthGrantConfig(grant).brokerId === "string"
+              ? (oauthGrantConfig(grant).brokerId as string)
+              : undefined;
+            const cloudConnector = await currentCloudConnector(connection.companyId, pinnedBrokerId);
             const connectorSubject = managedConnectorSubject(grant, oauth);
             const accessRef = grant.credentialSecretRefs.find(
               (ref) => ref.configPath === "oauth.access_token",

@@ -92,4 +92,52 @@ describe("Paperclip Cloud OAuth handoff", () => {
       authorizationUrl: "https://provider.example.test/authorize",
     })).resolves.toMatchObject({ kind: "authorization", host: "provider.example.test" });
   });
+
+  it("honors validated custom same-origin handoffPath and reauthPath from broker plugins", async () => {
+    const request = vi.fn()
+      .mockResolvedValueOnce(Response.json({
+        error: "RECENT_LOGIN_REQUIRED",
+        reauthenticationUrl: `${window.location.origin}/plugin/oauth/reauth?session=${SESSION}`,
+      }, { status: 401 }))
+      .mockResolvedValueOnce(Response.json({
+        authorizationUrl: "https://provider.example.test/authorize?state=custom",
+      }));
+
+    const customHandoff = {
+      kind: "tenant_background" as const,
+      session: SESSION,
+      handoffPath: "/plugin/oauth/handoff",
+      reauthPath: "/plugin/oauth/reauth",
+    };
+
+    const reauthTarget = await prepareOAuthNavigation({
+      authorizationUrl: "https://broker.example.test/connections/confirm",
+      handoff: customHandoff,
+    }, { request: request as typeof fetch });
+    expect(request).toHaveBeenNthCalledWith(1, "/plugin/oauth/handoff", expect.objectContaining({
+      method: "POST",
+      credentials: "include",
+      body: JSON.stringify({ session: SESSION }),
+    }));
+    expect(reauthTarget).toMatchObject({
+      kind: "reauthentication",
+      url: `${window.location.origin}/plugin/oauth/reauth?session=${SESSION}`,
+    });
+
+    savePendingCloudHandoff(customHandoff);
+    expect(readPendingCloudHandoff()).toEqual(customHandoff);
+
+    const authTarget = await prepareOAuthNavigation({
+      authorizationUrl: "",
+      handoff: readPendingCloudHandoff()!,
+    }, { request: request as typeof fetch });
+    expect(request).toHaveBeenNthCalledWith(2, "/plugin/oauth/handoff", expect.anything());
+    expect(authTarget).toMatchObject({ kind: "authorization", host: "provider.example.test" });
+
+    // Reject unsafe custom handoff paths
+    await expect(prepareOAuthNavigation({
+      authorizationUrl: "https://provider.example.test/authorize",
+      handoff: { kind: "tenant_background", session: SESSION, handoffPath: "//evil.example/steal" },
+    }, { request: request as typeof fetch })).rejects.toBeInstanceOf(OAuthHandoffError);
+  });
 });

@@ -14,12 +14,12 @@ import {
 import { startWorkerRpcHost } from "../src/worker-rpc-host.js";
 
 function createRpcHarness(plugin: ReturnType<typeof definePlugin>) {
-  const input = new PassThrough();
-  const output = new PassThrough();
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
   const pending = new Map<string | number, (response: JsonRpcResponse) => void>();
   let nextId = 1;
 
-  const rl = createInterface({ input: output });
+  const rl = createInterface({ input: stdout });
   rl.on("line", (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
@@ -33,7 +33,7 @@ function createRpcHarness(plugin: ReturnType<typeof definePlugin>) {
     }
   });
 
-  const host = startWorkerRpcHost({ plugin, input, output });
+  const host = startWorkerRpcHost({ plugin, stdin, stdout });
 
   async function call<M extends HostToWorkerMethodName>(
     method: M,
@@ -43,7 +43,7 @@ function createRpcHarness(plugin: ReturnType<typeof definePlugin>) {
     const responsePromise = new Promise<JsonRpcResponse>((resolve) => {
       pending.set(id, resolve);
     });
-    input.write(serializeMessage(createRequest(method, params, id)));
+    stdin.write(serializeMessage(createRequest(method, params, id)));
     return responsePromise;
   }
 
@@ -64,7 +64,7 @@ function createRpcHarness(plugin: ReturnType<typeof definePlugin>) {
       instanceInfo: { instanceId: "inst-1", hostVersion: "1.0.0" },
       apiVersion: 1,
     });
-    if ("error" in response) throw new Error(response.error.message);
+    if ("error" in response && response.error) throw new Error(response.error.message);
     return response.result as { ok: boolean; supportedMethods?: string[] };
   }
 
@@ -74,8 +74,8 @@ function createRpcHarness(plugin: ReturnType<typeof definePlugin>) {
     stop() {
       rl.close();
       host.stop();
-      input.end();
-      output.end();
+      stdin.end();
+      stdout.end();
     },
   };
 }
@@ -285,7 +285,7 @@ describe("worker-rpc-host OAuth broker handlers", () => {
         "revokeBrokerToken",
       ] as const) {
         const res = await harness.call(method, {});
-        expect("error" in res && res.error.code).toBe(PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED);
+        expect("error" in res && res.error?.code).toBe(PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED);
       }
     } finally {
       harness.stop();
@@ -321,7 +321,7 @@ describe("worker-rpc-host OAuth broker handlers", () => {
       expect("error" in refreshRes).toBe(true);
       const serializedRefresh = JSON.stringify(refreshRes);
       expect(serializedRefresh).not.toContain(leakedToken);
-      if ("error" in refreshRes) {
+      if ("error" in refreshRes && refreshRes.error) {
         expect(refreshRes.error.message).toBe("OAuth broker error (REAUTHORIZATION_REQUIRED)");
         expect(refreshRes.error.data).toEqual({
           oauthBrokerError: true,
@@ -338,7 +338,8 @@ describe("worker-rpc-host OAuth broker handlers", () => {
         token: leakedToken,
       });
       expect(JSON.stringify(revokeRes)).not.toContain(leakedToken);
-      if ("error" in revokeRes) {
+      expect("error" in revokeRes && Boolean(revokeRes.error)).toBe(true);
+      if ("error" in revokeRes && revokeRes.error) {
         expect(revokeRes.error.message).toBe("OAuth broker operation failed");
         expect(revokeRes.error.data).toBeUndefined();
       }

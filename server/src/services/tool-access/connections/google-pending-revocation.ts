@@ -416,7 +416,7 @@ export async function queueMemberGoogleRevocations(tx: Db, input: {
 }
 
 export function createGooglePendingRevocation(db: Db, deps: {
-  currentCloudConnector: (companyId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
+  currentCloudConnector: (companyId?: string, pinnedBrokerId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
   now?: () => number;
   timeoutMs?: number;
 }) {
@@ -503,9 +503,24 @@ export function createGooglePendingRevocation(db: Db, deps: {
     if (isDirectGoogleRevocationProfile(row.profile)) {
       outcome = await revokeDirectGoogleToken(token, timeoutMs);
     } else {
+      let pinnedBrokerId: string | undefined;
+      if (row.grantId) {
+        try {
+          const [grant] = await db
+            .select({ providerTenant: connectionGrants.providerTenant })
+            .from(connectionGrants)
+            .where(and(eq(connectionGrants.id, row.grantId), eq(connectionGrants.companyId, row.companyId)))
+            .limit(1);
+          if (typeof grant?.providerTenant?.oauth?.brokerId === "string") {
+            pinnedBrokerId = grant.providerTenant.oauth.brokerId;
+          }
+        } catch {
+          pinnedBrokerId = undefined;
+        }
+      }
       let connector: PaperclipCloudConnector | null = null;
       try {
-        connector = await deps.currentCloudConnector(row.companyId);
+        connector = await deps.currentCloudConnector(row.companyId, pinnedBrokerId);
       } catch {
         connector = null;
       }

@@ -29,7 +29,7 @@ type RemovedGrant = Pick<typeof connectionGrants.$inferSelect,
   "id" | "companyId" | "connectionId" | "status" | "kind" | "subjectUserId" | "subjectAgentId" | "credentialSecretRefs" | "providerTenant">;
 
 type PreparedRevocation =
-  | { kind: "call"; subject: string; token: string; grantId: string; secretId: string; version: number }
+  | { kind: "call"; subject: string; token: string; grantId: string; secretId: string; version: number; brokerId?: string }
   | { kind: "skip"; outcome: ManagedGoogleRevocationOutcome };
 
 export type PreparedGoogleAccessRemoval = {
@@ -63,7 +63,7 @@ export function summarizeManagedGoogleAccess(outcomes: ManagedGoogleRevocationOu
 }
 
 export function createManagedGoogleAccessRemoval(db: Db, deps: {
-  currentCloudConnector: (companyId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
+  currentCloudConnector: (companyId?: string, pinnedBrokerId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
   timeoutMs?: number;
   now?: () => number;
 }) {
@@ -78,13 +78,20 @@ export function createManagedGoogleAccessRemoval(db: Db, deps: {
   ): Promise<{ outcomes: ManagedGoogleRevocationOutcome[]; retrying: Array<{ id: string; secretId: string }> }> {
     const outcomes: ManagedGoogleRevocationOutcome[] = [];
     const retrying: Array<{ id: string; secretId: string }> = [];
-    let connector: PaperclipCloudConnector | null = null;
-    let connectorUnavailable = false;
-    if (target.mode === "managed") {
+    const connectorsByBroker = new Map<string, { connector: PaperclipCloudConnector | null; unavailable: boolean }>();
+    async function resolveConnectorFor(brokerId: string | undefined) {
+      const key = brokerId ?? "";
+      const cached = connectorsByBroker.get(key);
+      if (cached) return cached;
       try {
-        connector = await deps.currentCloudConnector(connection.companyId);
+        const connector = await deps.currentCloudConnector(connection.companyId, brokerId);
+        const entry = { connector, unavailable: false };
+        connectorsByBroker.set(key, entry);
+        return entry;
       } catch {
-        connectorUnavailable = true;
+        const entry = { connector: null, unavailable: true };
+        connectorsByBroker.set(key, entry);
+        return entry;
       }
     }
     const deadline = now() + timeoutMs;
@@ -109,19 +116,22 @@ export function createManagedGoogleAccessRemoval(db: Db, deps: {
       let outcome: ManagedGoogleRevocationOutcome;
       if (target.mode === "direct") {
         outcome = await revokeDirectGoogleToken(revocation.token, remaining);
-      } else if (connectorUnavailable || !connector || remaining <= 0) {
-        outcome = "broker_unavailable";
       } else {
-        try {
-          outcome = (await connector.revoke({
-            subject: revocation.subject,
-            companyId: connection.companyId,
-            profile: target.profile as Parameters<PaperclipCloudConnector["revoke"]>[0]["profile"],
-            token: revocation.token,
-            timeoutMs: remaining,
-          })).outcome ?? "broker_error";
-        } catch (error) {
-          outcome = googleRevocationOutcomeForError(error);
+        const resolved = await resolveConnectorFor(revocation.brokerId);
+        if (resolved.unavailable || !resolved.connector || remaining <= 0) {
+          outcome = "broker_unavailable";
+        } else {
+          try {
+            outcome = (await resolved.connector.revoke({
+              subject: revocation.subject,
+              companyId: connection.companyId,
+              profile: target.profile as Parameters<PaperclipCloudConnector["revoke"]>[0]["profile"],
+              token: revocation.token,
+              timeoutMs: remaining,
+            })).outcome ?? "broker_error";
+          } catch (error) {
+            outcome = googleRevocationOutcomeForError(error);
+          }
         }
       }
       outcomes.push(outcome);
@@ -267,7 +277,18 @@ export function createManagedGoogleAccessRemoval(db: Db, deps: {
             actorId: actor?.actorId ?? null,
           }, "provider");
           const sentVersion = typeof tokenRef.versionSelector === "number" ? tokenRef.versionSelector : latestVersion;
-          revocations.push({ kind: "call", subject, token: value, grantId: grant.id, secretId, version: sentVersion });
+          const brokerId = typeof grant.providerTenant?.oauth?.brokerId === "string"
+            ? grant.providerTenant.oauth.brokerId
+            : undefined;
+          revocations.push({
+            kind: "call",
+            subject,
+            token: value,
+            grantId: grant.id,
+            secretId,
+            version: sentVersion,
+            ...(brokerId ? { brokerId } : {}),
+          });
           sentSecrets.push({ secretId, version: latestVersion });
         } catch {
           revocations.push({ kind: "skip", outcome: "credential_unavailable" });

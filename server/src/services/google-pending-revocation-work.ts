@@ -13,7 +13,7 @@ export function registerGooglePendingRevocationWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
   canRun: () => boolean,
   options: {
-    currentCloudConnector?: (companyId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
+    currentCloudConnector?: (companyId?: string, pinnedBrokerId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
     pluginWorkerManager?: PluginWorkerManager;
   } = {},
 ) {
@@ -24,9 +24,10 @@ export function registerGooglePendingRevocationWork(
     cached = config ? createPaperclipCloudConnector({ config }) : null;
     return cached;
   };
-  const currentCloudConnector = options.currentCloudConnector ?? ((companyId?: string) =>
+  const currentCloudConnector = options.currentCloudConnector ?? ((companyId?: string, pinnedBrokerId?: string) =>
     resolveOAuthBrokerConnector(db, {
       companyId,
+      pinnedBrokerId,
       pluginWorkerManager: options.pluginWorkerManager,
       legacyConnector: legacyCloudConnector(),
     })

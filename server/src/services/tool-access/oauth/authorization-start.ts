@@ -7,7 +7,7 @@ import type { ActorInfo } from "../types.js";
 import { createOAuthEndpointPolicy } from "./endpoint-policy.js";
 import { createOAuthDiscovery } from "./discovery.js";
 import { asRecord, isSmokeLabOAuthFixture, oauthConfig, normalizeOauthScopes, originOf } from "./metadata.js";
-import { encodeRelayedOAuthCodeVerifier } from "./relay-state.js";
+import { encodeCloudConnectorCodeVerifier, encodeRelayedOAuthCodeVerifier } from "./relay-state.js";
 import { connectionMethodForConnection } from "../connection-methods.js";
 import { GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE, googleWorkspaceDraftRequestedScopes, googleWorkspaceSelectedScopes, type GoogleWorkspaceServiceSelection, isGoogleWorkspaceScopeGrant, isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
 import { paperclipGoogleSignInAvailable } from "../../google-sign-in-availability.js";
@@ -33,7 +33,7 @@ type Dependencies = {
   getConnectionRow(idOrUid: string, companyId?: string): Promise<typeof toolConnections.$inferSelect>;
   setupPolicy: ConnectionSetupPolicy;
   fixedPersonalIdentityForReconnect: ReturnType<typeof createPersonalConnectionIdentity>;
-  currentCloudConnector: (companyId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
+  currentCloudConnector: (companyId?: string, pinnedBrokerId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
   currentMcpOAuthRelay?: (companyId?: string) => Promise<PaperclipCloudMcpOAuthRelayConfig | null>;
   vercelConnect: VercelConnectClient | null;
   ensureOAuthClient: ReturnType<typeof createOAuthClientRegistration>;
@@ -485,8 +485,9 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
         companyId,
         connectionId: connection.id,
         // Paperclip Cloud owns PKCE for this flow. The local state row remains the
-        // single-use browser correlator and never stores broker token material.
-        codeVerifier: "paperclip-cloud-connector",
+        // single-use browser correlator, pins the originating broker, and never
+        // stores broker token material.
+        codeVerifier: encodeCloudConnectorCodeVerifier(cloudConnector.brokerId),
         createdByActorType: binding.actorType,
         createdByActorId: binding.actorId,
         createdBySessionId: binding.sessionId,
@@ -521,26 +522,35 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
       (typeof storedOAuth.clientRedirectUri === "string" &&
         storedOAuth.clientRedirectUri !== input.redirectUri);
     let advertisedRelay: PaperclipCloudMcpOAuthRelayConfig | null = null;
+    let relayConnector: PaperclipCloudConnector | null = null;
     if (!galleryEntry && !isSmokeLabOAuthFixture(connection) && manualEligibleForRelay) {
       try {
-        advertisedRelay = currentMcpOAuthRelay
-          ? await currentMcpOAuthRelay(companyId)
-          : ((await (await currentCloudConnector(companyId))?.mcpOAuthRelay?.getConfig()) ?? null);
+        if (currentMcpOAuthRelay) {
+          advertisedRelay = await currentMcpOAuthRelay(companyId);
+        } else {
+          relayConnector = await currentCloudConnector(companyId);
+          advertisedRelay = (await relayConnector?.mcpOAuthRelay?.getConfig()) ?? null;
+        }
       } catch (error) {
         if (!(error instanceof PaperclipCloudConnectorError)) throw error;
         advertisedRelay = null;
       }
     }
+    if (
+      !relayConnector
+      && advertisedRelay
+      && (!manualClient || storedOAuth.clientRedirectUri === advertisedRelay.callbackUrl)
+    ) {
+      try {
+        relayConnector = await currentCloudConnector(companyId);
+      } catch (error) {
+        if (!(error instanceof PaperclipCloudConnectorError)) throw error;
+        relayConnector = null;
+      }
+    }
     const relayClient =
       advertisedRelay && (!manualClient || storedOAuth.clientRedirectUri === advertisedRelay.callbackUrl)
-        ? await (async () => {
-            try {
-              return (await currentCloudConnector(companyId))?.mcpOAuthRelay ?? null;
-            } catch (error) {
-              if (error instanceof PaperclipCloudConnectorError) return null;
-              throw error;
-            }
-          })()
+        ? (relayConnector?.mcpOAuthRelay ?? null)
         : null;
     const mcpOAuthRelay = relayClient ? advertisedRelay : null;
     const effectiveRedirectUri = mcpOAuthRelay?.callbackUrl ?? input.redirectUri;
@@ -621,6 +631,7 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
       storedCodeVerifier = encodeRelayedOAuthCodeVerifier({
         codeVerifier,
         redirectUri: relaySession.callbackUrl,
+        brokerId: relayConnector?.brokerId,
       });
     }
     await db.insert(toolOauthStates).values({

@@ -2048,10 +2048,19 @@ export function createToolGatewayService(
       : null;
     return cachedCloudConnector;
   };
-  const currentCloudConnector = (companyId?: string): PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null> => {
-    if (connectorWasProvided) return cachedCloudConnector;
+  const currentCloudConnector = (
+    companyId?: string,
+    pinnedBrokerId?: string,
+  ): PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null> => {
+    if (connectorWasProvided) {
+      if (pinnedBrokerId && cachedCloudConnector?.brokerId && cachedCloudConnector.brokerId !== pinnedBrokerId) {
+        throw new PaperclipCloudConnectorError("Pinned OAuth broker is unavailable", "CONNECTOR_UNAVAILABLE");
+      }
+      return cachedCloudConnector;
+    }
     return resolveOAuthBrokerConnector(db, {
       companyId,
+      pinnedBrokerId,
       pluginWorkerManager: options.pluginWorkerManager,
       legacyConnector: legacyCloudConnector(),
       now: options.now,
@@ -5924,7 +5933,10 @@ export function createToolGatewayService(
     const existingFlight = gmailRefreshFlights.get(grant.id);
     if (existingFlight) return existingFlight;
     const refresh = (async () => {
-      const cloudConnector = await currentCloudConnector(connection.companyId);
+      const pinnedBrokerId = typeof grant.providerTenant?.oauth?.brokerId === "string"
+        ? grant.providerTenant.oauth.brokerId
+        : undefined;
+      const cloudConnector = await currentCloudConnector(connection.companyId, pinnedBrokerId);
       if (!cloudConnector || !connectorSubject) {
         await db
           .update(connectionGrants)

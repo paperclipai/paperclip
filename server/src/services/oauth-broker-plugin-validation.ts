@@ -14,6 +14,7 @@ import {
   isGoogleWorkspaceConnectorProfileId,
   isGoogleWorkspaceScopeGrant,
   isLinkedInConnectorProfileId,
+  type ToolOAuthHandoff,
 } from "@paperclipai/shared";
 import {
   JsonRpcCallError,
@@ -30,14 +31,10 @@ import {
   type PaperclipCloudConnectorProvider,
   type SealedConnectorCredentials,
 } from "./paperclip-cloud-connector.js";
-import {
-  expectedMcpOAuthRelayCallbackUrl,
-  parseMcpOAuthRelayConfig,
-  parseMcpOAuthRelaySessionResponse,
-  parseSealedMcpOAuthRelayCallback,
-  type PaperclipCloudMcpOAuthRelayConfig,
-  type PaperclipCloudMcpOAuthRelaySession,
-  type SealedMcpOAuthRelayCallback,
+import type {
+  PaperclipCloudMcpOAuthRelayConfig,
+  PaperclipCloudMcpOAuthRelaySession,
+  SealedMcpOAuthRelayCallback,
 } from "./paperclip-cloud-mcp-oauth-relay.js";
 
 const VALID_ENVIRONMENTS = new Set<PaperclipCloudConnectorEnvironment>([
@@ -244,20 +241,25 @@ export function normalizeStatusResult(raw: unknown): NormalizedBrokerStatus {
 
   let mcpOAuthRelay: PaperclipCloudMcpOAuthRelayConfig | null = null;
   if (raw.mcpOAuthRelay !== undefined && raw.mcpOAuthRelay !== null) {
-    if (brokerOrigin) {
-      mcpOAuthRelay = parseMcpOAuthRelayConfig(
-        isSafeRecord(raw.mcpOAuthRelay) ? { version: 1, ...raw.mcpOAuthRelay } : raw.mcpOAuthRelay,
-        brokerOrigin,
-      );
-    } else if (isSafeRecord(raw.mcpOAuthRelay) && typeof raw.mcpOAuthRelay.callbackUrl === "string") {
-      const callbackUrl = validateCleanHttpsUrl(raw.mcpOAuthRelay.callbackUrl);
-      if (!callbackUrl.search) {
-        let clientMetadataUrl: string | null = null;
-        if (typeof raw.mcpOAuthRelay.clientMetadataUrl === "string") {
-          const metadataUrl = validateCleanHttpsUrl(raw.mcpOAuthRelay.clientMetadataUrl);
-          if (!metadataUrl.search) clientMetadataUrl = metadataUrl.toString();
+    if (
+      isSafeRecord(raw.mcpOAuthRelay)
+      && (raw.mcpOAuthRelay.version === undefined || raw.mcpOAuthRelay.version === 1)
+      && typeof raw.mcpOAuthRelay.callbackUrl === "string"
+    ) {
+      try {
+        const callbackUrl = validateCleanHttpsUrl(raw.mcpOAuthRelay.callbackUrl, brokerOrigin);
+        if (!callbackUrl.search && (!brokerOrigin || callbackUrl.origin === brokerOrigin)) {
+          let clientMetadataUrl: string | null = null;
+          if (typeof raw.mcpOAuthRelay.clientMetadataUrl === "string") {
+            const metadataUrl = validateCleanHttpsUrl(raw.mcpOAuthRelay.clientMetadataUrl, brokerOrigin);
+            if (!metadataUrl.search && (!brokerOrigin || metadataUrl.origin === brokerOrigin)) {
+              clientMetadataUrl = metadataUrl.toString();
+            }
+          }
+          mcpOAuthRelay = { version: 1, callbackUrl: callbackUrl.toString(), clientMetadataUrl };
         }
-        mcpOAuthRelay = { version: 1, callbackUrl: callbackUrl.toString(), clientMetadataUrl };
+      } catch {
+        mcpOAuthRelay = null;
       }
     }
   }
@@ -302,7 +304,7 @@ export function normalizeStartAuthorizationResult(
   raw: unknown,
   profile: PaperclipCloudConnectorProfileId,
   brokerOrigin: string | null,
-): { authorizationUrl: string; expiresAt: string; handoff?: { kind: "paperclip_cloud"; session: string } } {
+): { authorizationUrl: string; expiresAt: string; handoff?: ToolOAuthHandoff } {
   if (!isSafeRecord(raw) || typeof raw.authorizationUrl !== "string" || typeof raw.expiresAt !== "string") {
     throw new PaperclipCloudConnectorError("OAuth broker plugin returned an invalid authorization session", "CONNECTOR_BAD_RESPONSE");
   }
@@ -316,7 +318,7 @@ export function normalizeStartAuthorizationResult(
     throw new PaperclipCloudConnectorError("OAuth broker plugin returned an invalid authorization URL", "CONNECTOR_BAD_RESPONSE");
   }
 
-  let handoff: { kind: "paperclip_cloud"; session: string } | undefined;
+  let handoff: ToolOAuthHandoff | undefined;
   if (raw.handoff !== undefined) {
     if (!isSafeRecord(raw.handoff)) {
       throw new PaperclipCloudConnectorError("OAuth broker plugin returned an invalid handoff", "CONNECTOR_BAD_RESPONSE");
@@ -332,9 +334,14 @@ export function normalizeStartAuthorizationResult(
     ) {
       throw new PaperclipCloudConnectorError("OAuth broker plugin returned an invalid handoff", "CONNECTOR_BAD_RESPONSE");
     }
-    validateSameOriginRelativePath(raw.handoff.handoffPath);
-    validateSameOriginRelativePath(raw.handoff.reauthPath);
-    handoff = { kind: "paperclip_cloud", session };
+    const handoffPath = validateSameOriginRelativePath(raw.handoff.handoffPath);
+    const reauthPath = validateSameOriginRelativePath(raw.handoff.reauthPath);
+    handoff = {
+      kind,
+      session,
+      ...(handoffPath !== undefined ? { handoffPath } : {}),
+      ...(reauthPath !== undefined ? { reauthPath } : {}),
+    };
   }
 
   return {
@@ -346,17 +353,13 @@ export function normalizeStartAuthorizationResult(
 
 export function normalizeMcpRelaySessionResult(
   raw: unknown,
-  brokerOrigin: string | null,
+  expected: {
+    brokerOrigin: string | null;
+    expectedCallbackUrl?: string | null;
+  },
 ): PaperclipCloudMcpOAuthRelaySession {
   if (!isSafeRecord(raw)) {
     throw new PaperclipCloudConnectorError("OAuth broker plugin returned an invalid OAuth relay session", "CONNECTOR_BAD_RESPONSE");
-  }
-  if (brokerOrigin) {
-    const parsed = parseMcpOAuthRelaySessionResponse(raw, brokerOrigin);
-    if (!parsed || !Number.isFinite(Date.parse(parsed.expiresAt))) {
-      throw new PaperclipCloudConnectorError("OAuth broker plugin returned an invalid OAuth relay session", "CONNECTOR_BAD_RESPONSE");
-    }
-    return parsed;
   }
   if (
     typeof raw.state !== "string"
@@ -368,8 +371,14 @@ export function normalizeMcpRelaySessionResult(
   ) {
     throw new PaperclipCloudConnectorError("OAuth broker plugin returned an invalid OAuth relay session", "CONNECTOR_BAD_RESPONSE");
   }
-  const callbackUrl = validateCleanHttpsUrl(raw.callbackUrl);
+  const callbackUrl = validateCleanHttpsUrl(raw.callbackUrl, expected.brokerOrigin);
   if (callbackUrl.search) {
+    throw new PaperclipCloudConnectorError("OAuth broker plugin returned an invalid OAuth relay session", "CONNECTOR_BAD_RESPONSE");
+  }
+  if (expected.expectedCallbackUrl && callbackUrl.toString() !== expected.expectedCallbackUrl) {
+    throw new PaperclipCloudConnectorError("OAuth broker plugin returned an invalid OAuth relay session", "CONNECTOR_BAD_RESPONSE");
+  }
+  if (expected.brokerOrigin && callbackUrl.origin !== expected.brokerOrigin) {
     throw new PaperclipCloudConnectorError("OAuth broker plugin returned an invalid OAuth relay session", "CONNECTOR_BAD_RESPONSE");
   }
   return {
@@ -475,6 +484,7 @@ export function normalizeMcpRelayCallbackPayload(
     subject: string;
     companyId: string;
     brokerOrigin: string | null;
+    expectedCallbackUrl?: string | null;
   },
 ): SealedMcpOAuthRelayCallback {
   if (!isSafeRecord(raw)) {
@@ -489,36 +499,11 @@ export function normalizeMcpRelayCallbackPayload(
   ) {
     throw new PaperclipCloudConnectorError("OAuth broker plugin returned an invalid relay callback", "CONNECTOR_BAD_RESPONSE");
   }
-  if (expected.brokerOrigin) {
-    const parsed = parseSealedMcpOAuthRelayCallback(raw, {
-      instanceId: candidate.instanceId,
-      environment: candidate.environment,
-      subject: expected.subject,
-      companyId: expected.companyId,
-      brokerOrigin: expected.brokerOrigin,
-    });
-    if (!parsed) {
-      throw new PaperclipCloudConnectorError("OAuth broker plugin returned an invalid relay callback", "CONNECTOR_BAD_RESPONSE");
-    }
-    return {
-      v: 1,
-      kind: "mcp_oauth_callback",
-      redirectUri: expectedMcpOAuthRelayCallbackUrl(expected.brokerOrigin),
-      ...(parsed.code !== undefined ? { code: parsed.code } : {}),
-      ...(parsed.error !== undefined ? { error: parsed.error } : {}),
-      ...(parsed.iss !== undefined ? { iss: parsed.iss } : {}),
-      subject: parsed.subject,
-      companyId: parsed.companyId,
-      instanceId: parsed.instanceId,
-      environment: parsed.environment,
-      provider: "mcp",
-      profile: "mcp.oauth_relay",
-      scopes: [],
-    };
-  }
-  const redirectUrl = validateCleanHttpsUrl(candidate.redirectUri);
+  const redirectUrl = validateCleanHttpsUrl(candidate.redirectUri, expected.brokerOrigin);
   if (
     redirectUrl.search
+    || (expected.expectedCallbackUrl && redirectUrl.toString() !== expected.expectedCallbackUrl)
+    || (expected.brokerOrigin && redirectUrl.origin !== expected.brokerOrigin)
     || candidate.v !== 1
     || candidate.kind !== "mcp_oauth_callback"
     || candidate.subject !== expected.subject

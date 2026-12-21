@@ -42,7 +42,7 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
       return null;
     }
   }
-  async function resolveBroker(companyId?: string): Promise<SlackManagerClient | null> {
+  async function resolveBroker(companyId?: string, pinnedBrokerId?: string): Promise<SlackManagerClient | null> {
     if (options.managed) return options.managed.enabled ? options.managed.broker : null;
     const isCloud = Boolean(getCloudRuntimeIdentity()) || isCloudManagedInstance();
     if (!isCloud) {
@@ -53,9 +53,11 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
     try {
       return await resolveOAuthBrokerConnector(db, {
         companyId,
+        pinnedBrokerId,
         legacyConnector: broker() as ReturnType<typeof createPaperclipCloudConnector> | null,
       });
-    } catch {
+    } catch (error) {
+      if (pinnedBrokerId) throw error;
       return broker();
     }
   }
@@ -65,15 +67,22 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
   }
   // Deployment intent is stable across broker outages and preview rollbacks.
   // A missing live profile pauses managed setup; it must not select token entry.
-  function defaultMethod(): "managed" | "automatic" { return broker() ? "managed" : "automatic"; }
+  async function defaultMethod(companyId?: string): Promise<"managed" | "automatic"> {
+    return (await resolveBroker(companyId)) || broker() ? "managed" : "automatic";
+  }
   async function available(companyId?: string) {
     const client = await resolveBroker(companyId);
     if (!client || !(await instanceSettingsService(db).getExperimental()).enableChatConnectors) return false;
     try { origin(options.publicOrigin()); origin(options.webhookOrigin()); return Boolean(await client.getSlackManagerAppId()); }
     catch { return false; }
   }
-  async function requiredBroker(companyId?: string) {
-    const client = await resolveBroker(companyId);
+  async function requiredBroker(companyId?: string, pinnedBrokerId?: string) {
+    let client: SlackManagerClient | null = null;
+    try {
+      client = await resolveBroker(companyId, pinnedBrokerId);
+    } catch {
+      throw providerFailure("slack_managed_unavailable");
+    }
     if (!client || !(await instanceSettingsService(db).getExperimental()).enableChatConnectors) throw providerFailure("slack_managed_unavailable");
     try { origin(options.publicOrigin()); origin(options.webhookOrigin()); if (!await client.getSlackManagerAppId()) throw providerFailure("slack_managed_unavailable"); }
     catch { throw providerFailure("slack_managed_unavailable"); }
@@ -100,7 +109,7 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
       const expiresAt = new Date(Date.now() + 10 * 60_000);
       await lease.assertOwned();
       await db.insert(toolOauthStates).values({ state, companyId: current.endpoint.companyId, connectionId: current.connection.id,
-        codeVerifier: JSON.stringify({ endpointId, revisions, authorizationMode: client.authorizationMode ?? "claim", requestId: row?.requestId ?? null, callbackUri: callbackUri(), webhookOrigin: origin(options.webhookOrigin()), runtimeGeneration: object(current.endpoint.setup).runtimeGeneration ?? 0 }),
+        codeVerifier: JSON.stringify({ endpointId, revisions, authorizationMode: client.authorizationMode ?? "claim", ...(client.brokerId ? { brokerId: client.brokerId } : {}), requestId: row?.requestId ?? null, callbackUri: callbackUri(), webhookOrigin: origin(options.webhookOrigin()), runtimeGeneration: object(current.endpoint.setup).runtimeGeneration ?? 0 }),
         createdByActorType: "user", createdByActorId: actor.userId, createdBySessionId: actor.sessionId, requestedScopes: [...SLACK_MANAGER_SCOPES], expiresAt });
       try { return await client.startAuthorization({ profile: "slack.manager", subject: actor.userId, companyId: current.endpoint.companyId, returnUri: callbackUri(), returnState: state }); }
       catch { await db.delete(toolOauthStates).where(eq(toolOauthStates.state, state)); throw providerFailure("slack_manager_reauthorize"); }
@@ -113,9 +122,16 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
     const binding = object(JSON.parse(attempt.codeVerifier));
     const current = await endpoint(String(binding.endpointId), actor);
     const row = await store.registration(current.endpoint.id);
+    const pinnedBrokerId = typeof binding.brokerId === "string" ? binding.brokerId : undefined;
+    let currentAuthorizationMode: string = "claim";
+    try {
+      currentAuthorizationMode = (await resolveBroker(current.endpoint.companyId, pinnedBrokerId))?.authorizationMode ?? "claim";
+    } catch {
+      currentAuthorizationMode = broker()?.authorizationMode ?? "claim";
+    }
     if (current.endpoint.setup.slackSetupMethod !== "managed" || current.connection.id !== attempt.connectionId || current.endpoint.companyId !== attempt.companyId
       || ["paused", "revoked"].includes(current.endpoint.status) || row?.status === "removed"
-      || (binding.authorizationMode ?? "claim") !== (broker()?.authorizationMode ?? "claim")
+      || (binding.authorizationMode ?? "claim") !== currentAuthorizationMode
       || (row?.requestId ?? null) !== binding.requestId || binding.callbackUri !== callbackUri() || binding.webhookOrigin !== origin(options.webhookOrigin())
       || binding.runtimeGeneration !== (object(current.endpoint.setup).runtimeGeneration ?? 0)) throw conflict("Slack setup changed. Resume authorization.");
     return { attempt, current, row, binding };
@@ -133,7 +149,8 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
   }
   async function complete(state: string, claimId: string | null, error: string | null, actor: SlackSetupActor, authorizationCode: string | null = null) {
     const before = await pending(state, actor);
-    const client = await requiredBroker(before.current.endpoint.companyId);
+    const pinnedBrokerId = typeof before.binding.brokerId === "string" ? before.binding.brokerId : undefined;
+    const client = await requiredBroker(before.current.endpoint.companyId, pinnedBrokerId);
     claimId = client.authorizationMode === "code" ? authorizationCode : claimId;
     return options.withLock(before.current.endpoint.id, async lease => {
       const { current, row, binding } = await pending(state, actor);

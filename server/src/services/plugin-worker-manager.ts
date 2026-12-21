@@ -330,7 +330,7 @@ export const SENSITIVE_PLUGIN_RPC_METHODS: ReadonlySet<string> = new Set([
   "revokeBrokerToken",
 ]);
 
-const SENSITIVE_RAW_LINE_PATTERN = /"(?:accessToken|refreshToken|token|code|returnState|session|claimId)"\s*:/i;
+const SENSITIVE_RAW_LINE_PATTERN = /"(?:accessToken|refreshToken|token|code|state|returnState|redemptionId|session|claimId)"\s*:/i;
 
 export function isSensitivePluginRpcMethod(method: string): boolean {
   return SENSITIVE_PLUGIN_RPC_METHODS.has(method);

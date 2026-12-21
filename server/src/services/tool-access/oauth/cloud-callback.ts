@@ -23,6 +23,7 @@ import { secretService } from "../../secrets.js";
 import { isPaperclipCloudConnectorStrategy, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
 
 import type { OAuthStateStore } from "./state.js";
+import { decodeCloudConnectorBrokerId } from "./relay-state.js";
 import type { OAuthCredentialStore } from "./credential-store.js";
 import type { OAuthCatalogCompletion } from "./catalog-completion.js";
 import type { RefreshConnectionCatalog } from "../catalog/contracts.js";
@@ -37,7 +38,7 @@ type Dependencies = {
   refreshCatalog: RefreshConnectionCatalog;
   finishOAuthCatalogWithRecommendedDefaults: OAuthCatalogCompletion;
   store: Pick<OAuthCredentialStore, "createOrRotateOAuthSecret" | "syncCredentialBindings">;
-  currentCloudConnector: (companyId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
+  currentCloudConnector: (companyId?: string, pinnedBrokerId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
   syncGitHubGrantBindings: ReturnType<typeof createGitHubGrantContinuity>["syncGitHubGrantBindings"];
 };
 
@@ -99,7 +100,8 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
       throw badRequest(
         `${providerName} callback is missing a claim identifier`,
       );
-    const cloudConnector = await currentCloudConnector(stateRow.companyId);
+    const pinnedBrokerId = decodeCloudConnectorBrokerId(stateRow.codeVerifier);
+    const cloudConnector = await currentCloudConnector(stateRow.companyId, pinnedBrokerId);
     if (!cloudConnector) {
       throw unprocessable(
         `${providerName} connections through Paperclip are not available on this instance yet`,
@@ -314,6 +316,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
           externalId: credentials.subject,
           oauth: {
             strategy: "paperclip_cloud_connector",
+            ...(cloudConnector.brokerId ? { brokerId: cloudConnector.brokerId } : {}),
             accessTokenExpiresAt: credentials.accessTokenExpiresAt,
             scopes: credentials.scopes,
             requestedScopes: stateRow.requestedScopes ?? undefined,
