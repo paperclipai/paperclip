@@ -7244,88 +7244,47 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       });
     }
     const unclaimedBootstrap = core.unclaimedBootstrapCheckpoint();
-    const canOverlapStartRegistration = Boolean(this.options.prepareLaunch)
-      && Boolean(this.options.controlPlaneRegistration);
-    if (canOverlapStartRegistration && this.options.acpxCandidateAdmission) {
-      const candidate = this.options.acpxCandidateAdmission;
-      parseAcpxCandidateAdmission(candidate, { companyId: candidate.companyId, agent: this.options.acpxAgent ?? "", model: String(params.model ?? "") });
-    }
     this.#startupSteps?.begin("runner.runtime.stage");
-    const startPrepared = await (async () => {
-      if (canOverlapStartRegistration) {
-        const [prepareResult, registrationResult] = await Promise.allSettled([
-          this.#prepareLaunch(params, identity, dynamicTools),
-          this.#registerControlPlane(core),
-        ]);
-        this.#startupSteps?.end();
-        if (prepareResult.status === "rejected") {
-          if (registrationResult.status === "fulfilled") {
-            await Promise.resolve().then(() => registrationResult.value.release()).catch(() => undefined);
-          }
-          throw prepareResult.reason;
-        }
-        if (registrationResult.status === "rejected") {
-          throw registrationResult.reason;
-        }
-        const overlappedRegistration = registrationResult.value;
-        this.#controlPlaneCheckpoint = overlappedRegistration.checkpoint ?? null;
-        this.#controlPlaneRelease = overlappedRegistration.release;
-        return { prepared: prepareResult.value, registration: overlappedRegistration as ControlPlaneRegistration | null };
-      }
-      const preparedLaunchResult = await this.#prepareLaunch(params, identity, dynamicTools);
-      this.#startupSteps?.end();
-      return { prepared: preparedLaunchResult, registration: null as ControlPlaneRegistration | null };
-    })();
-    const { prepared } = startPrepared;
-    let registration = startPrepared.registration;
+    const prepared = await this.#prepareLaunch(params, identity, dynamicTools);
+    this.#startupSteps?.end();
     const { runAttachTemplate, preparedLaunch } = prepared;
-    try {
-      this.#runAttachTemplate = structuredClone(runAttachTemplate);
-      if (unclaimedBootstrap) {
-        core.replaceUnclaimedBootstrapAttachTemplate(
-          runAttachTemplate,
-          preparedLaunch
-            ? { identity, configurationId: preparedLaunch.prepared.configurationId }
-            : undefined,
+    this.#runAttachTemplate = structuredClone(runAttachTemplate);
+    if (unclaimedBootstrap) {
+      core.replaceUnclaimedBootstrapAttachTemplate(
+        runAttachTemplate,
+        preparedLaunch
+          ? { identity, configurationId: preparedLaunch.prepared.configurationId }
+          : undefined,
+      );
+      if (preparedLaunch) {
+        new RunnerLaunchPreparationStore(this.#root).save(
+          preparedLaunch.requirements,
+          preparedLaunch.prepared,
+          core.store.state.identity,
+          { replaceExisting: true },
         );
-        if (preparedLaunch) {
-          new RunnerLaunchPreparationStore(this.#root).save(
-            preparedLaunch.requirements,
-            preparedLaunch.prepared,
-            core.store.state.identity,
-            { replaceExisting: true },
-          );
-        }
-        this.#openingCommandId = core.store.state.commands[1]?.commandId ?? null;
-      } else {
-        if (preparedLaunch) {
-          new RunnerLaunchPreparationStore(this.#root).save(
-            preparedLaunch.requirements,
-            preparedLaunch.prepared,
-            core.store.state.identity,
-          );
-          core.persistPreparedLaunchConfiguration(
-            identity,
-            preparedLaunch.prepared.configurationId,
-          );
-        }
-        core.persistRunAttachTemplate(runAttachTemplate);
-        core.queueCommand("run.prepare", runAttachTemplate);
-        const opening: { commandId?: string } | undefined = core.queueCommand("session.open", { reuse: "same_session" });
-        this.#openingCommandId = opening?.commandId ?? null;
       }
-    } catch (error) {
-      if (registration !== null) {
-        const release = this.#controlPlaneRelease;
-        this.#controlPlaneRelease = null;
-        this.#controlPlaneCheckpoint = null;
-        await Promise.resolve().then(() => release?.()).catch(() => undefined);
+      this.#openingCommandId = core.store.state.commands[1]?.commandId ?? null;
+    } else {
+      if (preparedLaunch) {
+        new RunnerLaunchPreparationStore(this.#root).save(
+          preparedLaunch.requirements,
+          preparedLaunch.prepared,
+          core.store.state.identity,
+        );
+        core.persistPreparedLaunchConfiguration(
+          identity,
+          preparedLaunch.prepared.configurationId,
+        );
       }
-      throw error;
+      core.persistRunAttachTemplate(runAttachTemplate);
+      core.queueCommand("run.prepare", runAttachTemplate);
+      const opening: { commandId?: string } | undefined = core.queueCommand("session.open", { reuse: "same_session" });
+      this.#openingCommandId = opening?.commandId ?? null;
     }
-    if (!canOverlapStartRegistration && this.options.controlPlaneRegistration) {
-      registration = await this.#registerControlPlane(core);
-    }
+    const registration = this.options.controlPlaneRegistration
+      ? await this.#registerControlPlane(core)
+      : null;
     this.#startupFailureCode =
       registration?.startupFailureCode ?? "runner_local_connect_failed";
     if (registration === null) await core.start();
