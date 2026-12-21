@@ -35,7 +35,7 @@ import { createUuid } from "../lib/uuid";
 import { isIssueWorkMode, nextWorkMode } from "../lib/work-mode-meta";
 import { useToastActions } from "../context/ToastContext";
 import { assigneeValueFromSelection, currentUserAssigneeOption, parseAssigneeValue } from "../lib/assignees";
-import { useAgentPrewarm } from "../hooks/useAgentPrewarm";
+import { useAgentPrewarm, useMentionedSkillKeys } from "../hooks/useAgentPrewarm";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Paperclip, FileText, Flag, PauseCircle, ListTree, X, ShieldAlert, Folder, ChevronDown, Lock } from "lucide-react";
@@ -601,10 +601,13 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   const selectedAssignee = useMemo(() => parseAssigneeValue(assigneeValue), [assigneeValue]);
   const selectedAssigneeAgentId = selectedAssignee.assigneeAgentId;
   const selectedAssigneeUserId = selectedAssignee.assigneeUserId;
+  const mentionedSkillKeys = useMentionedSkillKeys([title, description], effectiveCompanyId);
 
   useAgentPrewarm({
     agentId: selectedAssigneeAgentId,
     companyId: effectiveCompanyId,
+    projectId: projectId || null,
+    mentionedSkillKeys,
     source: "composer",
     enabled: newIssueOpen,
   });

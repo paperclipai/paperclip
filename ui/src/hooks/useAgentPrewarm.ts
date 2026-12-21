@@ -1,24 +1,107 @@
-import { useEffect, useRef } from "react";
-import { agentsApi, type AgentPrewarmSource } from "../api/agents";
+import { useContext, useEffect, useMemo, useRef } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
+import { extractSkillMentionIds } from "@paperclipai/shared";
+import { agentsApi, type AgentPrewarmRequest, type AgentPrewarmSource } from "../api/agents";
+import {
+  companySkillsAutocompleteQueryOptions,
+  type CompanySkillAutocompleteItem,
+} from "../lib/companySkillsAutocompleteQuery";
+
+export const DEFAULT_PREWARM_SKILL_DEBOUNCE_MS = 400;
+const MAX_PREWARM_MENTIONED_SKILL_KEYS = 20;
 
 export interface UseAgentPrewarmOptions {
   agentId: string | null | undefined;
   companyId?: string | null;
+  projectId?: string | null;
+  mentionedSkillKeys?: readonly string[] | null;
   source: AgentPrewarmSource;
   enabled?: boolean;
+  skillDebounceMs?: number;
+}
+
+export function normalizeMentionedSkillKeys(
+  keys: readonly string[] | null | undefined,
+): string[] {
+  if (!keys || keys.length === 0) return [];
+  const unique = new Set<string>();
+  for (const key of keys) {
+    if (typeof key !== "string") continue;
+    const trimmed = key.trim();
+    if (trimmed) unique.add(trimmed);
+  }
+  return Array.from(unique).sort().slice(0, MAX_PREWARM_MENTIONED_SKILL_KEYS);
+}
+
+export function extractMentionedSkillKeys(
+  sources: ReadonlyArray<string | null | undefined>,
+  skillLookup?: ReadonlyArray<{ id: string; key: string }>,
+): string[] {
+  let hasSkillScheme = false;
+  for (const source of sources) {
+    if (typeof source === "string" && source.includes("skill://")) {
+      hasSkillScheme = true;
+      break;
+    }
+  }
+  if (!hasSkillScheme) return [];
+
+  const byId =
+    skillLookup && skillLookup.length > 0
+      ? new Map(skillLookup.map((skill) => [skill.id, skill.key]))
+      : null;
+  const extracted: string[] = [];
+  for (const source of sources) {
+    if (typeof source !== "string" || !source.includes("skill://")) continue;
+    for (const skillId of extractSkillMentionIds(source)) {
+      extracted.push(byId?.get(skillId) ?? skillId);
+    }
+  }
+  return normalizeMentionedSkillKeys(extracted);
+}
+
+export function useMentionedSkillKeys(
+  sources: ReadonlyArray<string | null | undefined>,
+  companyId?: string | null,
+): string[] {
+  const queryClient = useContext(QueryClientContext);
+  const sourcesKey = sources.map((value) => value ?? "").join("\u001f");
+  return useMemo(() => {
+    const cachedSkills = companyId
+      ? queryClient?.getQueryData<CompanySkillAutocompleteItem[]>(
+          companySkillsAutocompleteQueryOptions(companyId).queryKey,
+        )
+      : undefined;
+    return extractMentionedSkillKeys(sources, cachedSkills);
+  }, [sourcesKey, companyId, queryClient]);
 }
 
 export function useAgentPrewarm({
   agentId,
   companyId,
+  projectId,
+  mentionedSkillKeys,
   source,
   enabled = true,
+  skillDebounceMs = DEFAULT_PREWARM_SKILL_DEBOUNCE_MS,
 }: UseAgentPrewarmOptions): void {
-  const lastPrewarmedRef = useRef<{ agentId: string; companyId: string | undefined } | null>(null);
+  const lastPrewarmedRef = useRef<{
+    agentId: string;
+    companyId: string | undefined;
+    projectId: string | undefined;
+    skillsSignature: string;
+  } | null>(null);
+
+  const normalizedSkills = useMemo(
+    () => normalizeMentionedSkillKeys(mentionedSkillKeys),
+    [mentionedSkillKeys],
+  );
+  const skillsSignature = normalizedSkills.join("\0");
 
   useEffect(() => {
     const trimmedAgentId = agentId?.trim() ?? "";
     const normalizedCompanyId = companyId?.trim() || undefined;
+    const normalizedProjectId = projectId?.trim() || undefined;
     if (!enabled || !trimmedAgentId) {
       lastPrewarmedRef.current = null;
       return;
@@ -28,29 +111,51 @@ export function useAgentPrewarm({
     if (
       previous !== null &&
       previous.agentId === trimmedAgentId &&
-      previous.companyId === normalizedCompanyId
+      previous.companyId === normalizedCompanyId &&
+      previous.projectId === normalizedProjectId &&
+      previous.skillsSignature === skillsSignature
     ) {
       return;
     }
 
-    const previousAgentId =
+    const isSkillOnlyChange =
       previous !== null &&
-      previous.agentId !== trimmedAgentId &&
-      previous.companyId === normalizedCompanyId
-        ? previous.agentId
-        : undefined;
+      previous.agentId === trimmedAgentId &&
+      previous.companyId === normalizedCompanyId &&
+      previous.projectId === normalizedProjectId &&
+      previous.skillsSignature !== skillsSignature;
 
-    lastPrewarmedRef.current = {
-      agentId: trimmedAgentId,
-      companyId: normalizedCompanyId,
+    const firePrewarm = () => {
+      const currentPrev = lastPrewarmedRef.current;
+      const previousAgentId =
+        currentPrev !== null &&
+        currentPrev.agentId !== trimmedAgentId &&
+        currentPrev.companyId === normalizedCompanyId
+          ? currentPrev.agentId
+          : undefined;
+
+      lastPrewarmedRef.current = {
+        agentId: trimmedAgentId,
+        companyId: normalizedCompanyId,
+        projectId: normalizedProjectId,
+        skillsSignature,
+      };
+
+      const body: AgentPrewarmRequest = { source };
+      if (previousAgentId) body.previousAgentId = previousAgentId;
+      if (normalizedProjectId) body.projectId = normalizedProjectId;
+      if (normalizedSkills.length > 0) body.mentionedSkillKeys = normalizedSkills;
+
+      void Promise.resolve(
+        agentsApi.prewarm?.(trimmedAgentId, body, normalizedCompanyId),
+      ).catch(() => undefined);
     };
 
-    void Promise.resolve(
-      agentsApi.prewarm?.(
-        trimmedAgentId,
-        previousAgentId ? { source, previousAgentId } : { source },
-        normalizedCompanyId,
-      ),
-    ).catch(() => undefined);
-  }, [agentId, companyId, source, enabled]);
+    if (isSkillOnlyChange && skillDebounceMs > 0) {
+      const timer = window.setTimeout(firePrewarm, skillDebounceMs);
+      return () => window.clearTimeout(timer);
+    }
+
+    firePrewarm();
+  }, [agentId, companyId, projectId, skillsSignature, source, enabled, skillDebounceMs]);
 }

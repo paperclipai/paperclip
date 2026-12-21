@@ -20,6 +20,7 @@ import { cn } from "@/lib/utils";
 import { taskChatComposerSurfaceClasses } from "./composer-surface";
 import { useComposerStop } from "@/hooks/useComposerStop";
 import { useComposerSubmitKey } from "@/hooks/useComposerSubmitKey";
+import { useAgentPrewarm, useMentionedSkillKeys } from "@/hooks/useAgentPrewarm";
 import { isSelectionInsideList } from "@/lib/list-selection";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import {
@@ -644,6 +645,14 @@ export function TaskChatComposer({
   const assigneeAgentId = assigneeValue.startsWith("agent:")
     ? assigneeValue.slice("agent:".length)
     : null;
+  const mentionedSkillKeys = useMentionedSkillKeys([body], companyId);
+  useAgentPrewarm({
+    agentId: assigneeAgentId,
+    companyId,
+    mentionedSkillKeys,
+    source: "composer",
+    enabled: !creation && !disabled && mentionedSkillKeys.length > 0,
+  });
   const assigneeAgentName = assigneeAgentId
     ? (agentMap?.get(assigneeAgentId)?.name ?? modelAgents?.get(assigneeAgentId)?.name)
     : undefined;

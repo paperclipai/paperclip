@@ -110,6 +110,8 @@ export type AgentPrewarmSource = "composer" | "onboarding";
 export interface AgentPrewarmRequest {
   source?: AgentPrewarmSource;
   previousAgentId?: string;
+  projectId?: string | null;
+  mentionedSkillKeys?: string[];
 }
 
 export interface AgentPrewarmResponse {
