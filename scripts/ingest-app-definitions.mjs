@@ -2057,6 +2057,7 @@ const aiCatalogEntries = [
   { slug: "responses-api", name: "Responses API", provider: "openai", envKey: "OPENAI_API_KEY", description: "Connect any compatible harness to an OpenAI Responses-compatible provider or gateway, including Emissary." },
   { slug: "messages-api", name: "Messages API", provider: "anthropic", envKey: "ANTHROPIC_API_KEY", description: "Connect any compatible harness to an Anthropic Messages-compatible provider or gateway." },
   { slug: "chat-completions-api", name: "Chat Completions API", provider: "openai", envKey: "OPENAI_API_KEY", description: "Connect any compatible harness to a Chat Completions-compatible provider or gateway." },
+  { slug: "youcom-inference", name: "You.com Inference Router", provider: "openai", envKey: "YDC_API_KEY", url: "https://api.you.com/v1/*", description: "Run models available to your You.com account through the Inference Router." },
   { slug: "local", name: "Local endpoint", provider: "openai", envKey: "OPENAI_API_KEY", description: "Use a local model server in the agent’s execution environment." },
 ];
 for (const { slug, name, provider, subscription, envKey, url, description } of aiCatalogEntries) {
