@@ -4323,12 +4323,32 @@ impl CodexProvider {
 fn verified_opencode_launch(
     profile: &OpenCodeLaunchProfile,
 ) -> Result<VerifiedProcessLaunch, LocalRunnerError> {
-    let command = verify_launch_artifact(&profile.command, "OpenCode proxy command")
-        .map_err(|error| LocalRunnerError::invalid(error.to_string()))?;
-    let proxy = verify_launch_artifact(&profile.proxy_script, "OpenCode proxy script")
-        .map_err(|error| LocalRunnerError::invalid(error.to_string()))?;
-    let executable = verify_launch_artifact(&profile.executable, "OpenCode provider executable")
-        .map_err(|error| LocalRunnerError::invalid(error.to_string()))?;
+    let (command, proxy, executable) = std::thread::scope(|scope| {
+        let proxy_handle = scope.spawn(|| {
+            verify_launch_artifact(&profile.proxy_script, "OpenCode proxy script")
+                .map_err(|error| LocalRunnerError::invalid(error.to_string()))
+        });
+        let executable_handle = scope.spawn(|| {
+            verify_launch_artifact(&profile.executable, "OpenCode provider executable")
+                .map_err(|error| LocalRunnerError::invalid(error.to_string()))
+        });
+        let command = verify_launch_artifact(&profile.command, "OpenCode proxy command")
+            .map_err(|error| LocalRunnerError::invalid(error.to_string()));
+        let proxy = proxy_handle.join().unwrap_or_else(|_| {
+            Err(LocalRunnerError::invalid(
+                "OpenCode proxy script verification panicked",
+            ))
+        });
+        let executable = executable_handle.join().unwrap_or_else(|_| {
+            Err(LocalRunnerError::invalid(
+                "OpenCode provider executable verification panicked",
+            ))
+        });
+        (command, proxy, executable)
+    });
+    let command = command?;
+    let proxy = proxy?;
+    let executable = executable?;
     let proxy = if is_node_interpreter(&profile.command.path) {
         VerifiedProcessArgument::CommonJsArtifact(proxy)
     } else {

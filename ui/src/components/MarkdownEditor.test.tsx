@@ -440,6 +440,28 @@ describe("MarkdownEditor", () => {
     await act(() => root.unmount());
   });
 
+  it("uses the latest change handler without rendering the rich editor again for a local echo", async () => {
+    const root = createRoot(container);
+    const first = vi.fn();
+    const latest = vi.fn();
+    await act(async () => root.render(<MarkdownEditor value="hello" onChange={first} />));
+    await flush();
+    const input = container.querySelector('[contenteditable="true"]')!;
+    const type = (text: string) => act(() => {
+      input.textContent = text;
+      input.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    });
+    await type("hello!");
+    await flush();
+    expect(first).toHaveBeenCalledWith("hello!");
+    const renderCount = mdxEditorMockState.markdownValues.length;
+    await act(async () => root.render(<MarkdownEditor value="hello!" onChange={latest} />));
+    expect(mdxEditorMockState.markdownValues).toHaveLength(renderCount);
+    await type("hello!!");
+    expect(latest).toHaveBeenCalledWith("hello!!");
+    await act(() => root.unmount());
+  });
+
   it("applies async external value updates once the editor ref becomes ready", async () => {
     const root = createRoot(container);
 

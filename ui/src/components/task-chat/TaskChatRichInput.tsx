@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { Loader2, Plus } from "lucide-react";
 import {
-  MarkdownEditor,
+  LazyMarkdownEditor,
   type MarkdownEditorRef,
   type MentionOption,
-} from "@/components/MarkdownEditor";
+} from "@/components/LazyMarkdownEditor";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
@@ -186,7 +186,7 @@ export function TaskChatRichInput({
       }}
     >
       {editorMounted ? (
-        <MarkdownEditor
+        <LazyMarkdownEditor
           ref={editorRef}
           value={value}
           onChange={onChange}

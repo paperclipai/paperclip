@@ -17,6 +17,7 @@ import {
 } from "@paperclipai/db";
 import { companySkillService } from "../../services/company-skills.js";
 import { prepareHeartbeatExecutionConfiguration } from "../../services/heartbeat/execution-configuration.js";
+import type { WarmPrepareSpeculation } from "../../services/heartbeat/warm-prepare-speculation.js";
 import type { WarmTurnPrepareCache } from "../../services/heartbeat/warm-turn-prepare-cache.js";
 import { instanceSettingsService } from "../../services/instance-settings.js";
 import { secretService } from "../../services/secrets.js";
@@ -41,6 +42,9 @@ export type WarmTurnPrepareOverrides = {
   onIdentityRedactorPrepared?: (redactor: { values: string[] }) => void;
   routineEnvContext?: Parameters<typeof prepareHeartbeatExecutionConfiguration>[1]["task"]["routineEnvContext"];
   persistedNativeExecutionInput?: Parameters<typeof prepareHeartbeatExecutionConfiguration>[1]["environment"]["persistedNativeExecutionInput"];
+  pinnedSkillTest?: { key: string; versionId: string } | null;
+  onManagedAiRuntimeAcquired?: Parameters<typeof prepareHeartbeatExecutionConfiguration>[1]["onManagedAiRuntimeAcquired"];
+  prefetchedWarm?: WarmPrepareSpeculation | null;
 };
 
 export async function createWarmTurnPrepareTestHarness(prefix: string) {
@@ -127,7 +131,7 @@ export async function createWarmTurnPrepareTestHarness(prefix: string) {
         acceptedPlanWakeRoutingDecision: null,
         taskProjectContext: null,
         routineEnvContext: overrides?.routineEnvContext ?? { routineId: null, env: null, responsibleUserId: null },
-        pinnedSkillTest: null,
+        pinnedSkillTest: overrides?.pinnedSkillTest ?? null,
       },
       config: {
         sourceWorkspaceConfig: overrides?.sourceWorkspaceConfig ?? (agent!.adapterConfig as Record<string, unknown>),
@@ -154,8 +158,9 @@ export async function createWarmTurnPrepareTestHarness(prefix: string) {
         warmPrepareCache,
       },
       onFailureSecretsResolved: overrides?.onFailureSecretsResolved ?? vi.fn(),
-      onManagedAiRuntimeAcquired: vi.fn(),
+      onManagedAiRuntimeAcquired: overrides?.onManagedAiRuntimeAcquired ?? vi.fn(),
       onIdentityRedactorPrepared: (overrides?.onIdentityRedactorPrepared ?? vi.fn()) as never,
+      prefetchedWarm: overrides?.prefetchedWarm,
     });
     const elapsedMs = performance.now() - startedAt;
     return { prepared, run: run!, context, elapsedMs };

@@ -2,23 +2,35 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import { forwardRef } from "react";
+import { act, forwardRef } from "react";
+import { loadMarkdownEditor } from "@/components/LazyMarkdownEditor";
 import type { ActionCommandOption } from "@/context/EditorAutocompleteContext";
 import { TaskChatComposer } from "./TaskChatComposer";
 
 const capturedProps = vi.hoisted(() => ({
+  render: vi.fn(),
+  change: (_value: string) => {},
   placeholders: [] as Array<string | undefined>,
   actionCommands: [] as Array<ActionCommandOption[] | undefined>,
+}));
+
+vi.mock("@/hooks/useComposerSubmitKey", () => ({
+  useComposerSubmitKey: () => {
+    capturedProps.render();
+    return "enter";
+  },
 }));
 
 vi.mock("@/components/MarkdownEditor", () => ({
   MarkdownEditor: forwardRef(function MockMarkdownEditor(
     props: {
+      onChange: (value: string) => void;
       placeholder?: string;
       actionCommands?: ActionCommandOption[];
     },
     _ref,
   ) {
+    capturedProps.change = props.onChange;
     capturedProps.placeholders.push(props.placeholder);
     capturedProps.actionCommands.push(props.actionCommands);
     return (
@@ -48,7 +60,7 @@ describe("TaskChatComposer immediate conversation placeholder and editor prop st
     capturedProps.actionCommands = [];
   });
 
-  it("renders the agent name in the placeholder immediately from agentMap before reassignOptions loads and keeps actionCommands referentially stable", () => {
+  it("renders the agent name in the placeholder immediately from agentMap before reassignOptions loads and keeps actionCommands referentially stable", async () => {
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -73,6 +85,15 @@ describe("TaskChatComposer immediate conversation placeholder and editor prop st
       });
     };
 
+    // Frame 0: instant interactive textarea shell shows the agent name immediately.
+    renderComposer();
+    const fallback = container.querySelector<HTMLTextAreaElement>('[data-testid="lazy-markdown-editor-fallback"]');
+    expect(fallback?.placeholder).toBe("Work with Helper");
+
+    // Once MarkdownEditor loads, it preserves the placeholder and keeps actionCommands referentially stable.
+    await act(async () => {
+      await loadMarkdownEditor();
+    });
     renderComposer();
 
     const editor = container.querySelector('[role="textbox"][aria-label="editable markdown"]');
@@ -83,5 +104,23 @@ describe("TaskChatComposer immediate conversation placeholder and editor prop st
     renderComposer();
     expect(capturedProps.actionCommands.length).toBeGreaterThanOrEqual(2);
     expect(capturedProps.actionCommands[1]).toBe(capturedProps.actionCommands[0]);
+  });
+
+  it("keeps ordinary edits local while saving the last letter on unmount", async () => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => { await loadMarkdownEditor(); });
+    flushSync(() => root!.render(<TaskChatComposer workMode="standard" draftKey="perf-test" onAdd={vi.fn()} />));
+    capturedProps.render.mockClear();
+    flushSync(() => capturedProps.change("hello"));
+    expect(capturedProps.render).toHaveBeenCalled();
+    capturedProps.render.mockClear();
+    flushSync(() => capturedProps.change("hello!"));
+    expect(capturedProps.render).not.toHaveBeenCalled();
+    flushSync(() => root!.unmount());
+    root = null;
+    expect(localStorage.getItem("perf-test")).toBe("hello!");
+    localStorage.removeItem("perf-test");
   });
 });

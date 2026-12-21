@@ -120,8 +120,19 @@ export function mentionChipInlineStyle(mention: ParsedMentionChip): CSSPropertie
   return Object.keys(style).length > 0 ? (style as CSSProperties) : undefined;
 }
 
+// Compare the resolved decoration, including avatar and project colors. A
+// repeated contenteditable write can invalidate layout for the entire editor.
+const decorations = new WeakMap<HTMLElement, string>();
+
 export function applyMentionChipDecoration(element: HTMLElement, mention: ParsedMentionChip) {
+  const style = mentionChipInlineStyle(mention);
+  const signature = JSON.stringify([mention.kind, style]);
+  if (decorations.get(element) === signature &&
+      element.dataset.mentionKind === mention.kind &&
+      element.getAttribute("contenteditable") === "false" &&
+      element.classList.contains("paperclip-mention-chip")) return;
   clearMentionChipDecoration(element);
+  decorations.set(element, signature);
   element.dataset.mentionKind = mention.kind;
   element.setAttribute("contenteditable", "false");
   element.classList.add("paperclip-mention-chip", `paperclip-mention-chip--${mention.kind}`);
@@ -129,7 +140,6 @@ export function applyMentionChipDecoration(element: HTMLElement, mention: Parsed
     element.classList.add("paperclip-project-mention-chip");
   }
 
-  const style = mentionChipInlineStyle(mention);
   if (!style) return;
   for (const [key, value] of Object.entries(style)) {
     if (typeof value === "string") {
@@ -143,6 +153,7 @@ export function applyMentionChipDecoration(element: HTMLElement, mention: Parsed
 }
 
 export function clearMentionChipDecoration(element: HTMLElement) {
+  decorations.delete(element);
   delete element.dataset.mentionKind;
   element.classList.remove(
     "paperclip-mention-chip",

@@ -6,6 +6,7 @@ import { createRunnerProviderLaunch, runnerLaunchRequirementsDigest, type Runner
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { environmentService } from "../services/environments.js";
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
+import { assertAttachedPortableTask } from "../services/plugin-task-ownership.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -102,6 +103,13 @@ databaseSuite("reusable lease resume authority", () => {
       approvalPolicy: "never", readOnly: false, preparedConversation: false, includeCollaborationModeInstructions: false,
     } as const satisfies RunnerProviderLaunchRequirements;
     return { runner, requirements, configurationId: `launch-${runId}` };
+  }
+
+  function attachedIdentity(runner: ReturnType<typeof makeLaunchArgs>["runner"]) {
+    return {
+      runnerInstanceId: runner.runnerId, environmentLeaseId: runner.leaseId, runId: runner.runId,
+      normalizedSessionId: runner.sessionId, turnId: runner.turnId, itemId: runner.itemId,
+    };
   }
 
   it("resumes across a reusable lease replacement whose successor failed before prepare", async () => {
@@ -212,6 +220,10 @@ databaseSuite("reusable lease resume authority", () => {
     await expect(runtime.task({
       companyId, leaseId: lease4.id, operation: { kind: "submit", preparedLaunchId: configurationId, projectIds: [], bootstrapTicket: "ticket-4", runner, resumeFrom: "task-1" },
     })).resolves.toMatchObject({ kind: "accepted", taskId: "task-2" });
+    const attachLease4 = () => assertAttachedPortableTask(db, {
+      companyId, leaseId: lease4.id, taskId: "task-2", runId: run4Id, identity: attachedIdentity(runner),
+    });
+    await expect(attachLease4()).resolves.toBeUndefined();
 
     const rogueLeaseId = randomUUID();
     await db.insert(environmentLeases).values({
@@ -226,6 +238,7 @@ databaseSuite("reusable lease resume authority", () => {
     await expect(runtime.task({
       companyId, leaseId: lease4.id, operation: { kind: "prepare", requirements, projectIds: [], resumeFrom: "task-1" },
     })).rejects.toThrow("Plugin Runner resume identity mismatch");
+    await expect(attachLease4()).rejects.toThrow("native_portable_task_ownership_unverified (reason: resumed_lineage_unverified)");
   });
 
   it("resumes chained reusable owners after describe replaces the newest lease task in place", async () => {
@@ -283,6 +296,9 @@ databaseSuite("reusable lease resume authority", () => {
     await expect(runtime.task({
       companyId, leaseId: lease3.id, operation: { kind: "submit", preparedLaunchId: configurationId, projectIds: [], bootstrapTicket: "ticket-3", runner, resumeFrom: "task-a" },
     })).resolves.toMatchObject({ kind: "accepted", taskId: "task-b" });
+    await expect(assertAttachedPortableTask(db, {
+      companyId, leaseId: lease3.id, taskId: "task-b", runId: run3Id, identity: attachedIdentity(runner),
+    })).resolves.toBeUndefined();
   });
 
   it("propagates in-place describe stop proof to the original checkpoint owner when an intermediate reusable lease failed before prepare", async () => {

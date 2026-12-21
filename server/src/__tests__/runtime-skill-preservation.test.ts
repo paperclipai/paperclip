@@ -396,7 +396,12 @@ describe("admitted unversioned runtime skill preservation", () => {
     expect(await fs.readFile(path.join(multiBundle.rootPath, "notes", "context.md"), "utf8")).toBe("Connector reference notes.\n");
   });
 
-  it("rehydrates pinned instruction assets via prepareRuntimeContextSource before staging and repairs partial bundle dirs", async () => {
+  it.each([
+    { mode: "local", deferUntilStaged: false, remoteLaunch: false, archives: false },
+    { mode: "resume", deferUntilStaged: true, remoteLaunch: false, archives: false },
+    { mode: "remote directory", deferUntilStaged: false, remoteLaunch: true, archives: false },
+    { mode: "remote archive", deferUntilStaged: false, remoteLaunch: true, archives: true },
+  ])("repairs partial pinned instructions for $mode staging", async ({ deferUntilStaged, remoteLaunch, archives }) => {
     const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Staging rehydration", issuePrefix: `S${companyId.slice(0, 6)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "StagingAgent" });
@@ -428,8 +433,9 @@ describe("admitted unversioned runtime skill preservation", () => {
     await removeRuntimeAssetTree(bundle.rootPath);
     await fs.mkdir(bundle.rootPath, { recursive: true });
 
-    const prepared = await prepareRuntimeContextSource(db, { companyId, runId, agentId }, context, { deferUntilStaged: true });
-    const staged = await prepared.forStaging();
+    const prepared = await prepareRuntimeContextSource(db, { companyId, runId, agentId }, context, { deferUntilStaged, remoteLaunch });
+    expect(await fs.readdir(bundle.rootPath)).toEqual(deferUntilStaged || remoteLaunch ? [] : ["AGENTS.md"]);
+    const staged = await prepared.forStaging(archives ? new Map() : undefined);
     expect(staged.instructions.bundle).toEqual(bundle);
     expect(await fs.readFile(path.join(bundle.rootPath, "AGENTS.md"), "utf8")).toBe("# Staged instruction bundle\n");
   });
@@ -662,6 +668,105 @@ describe("admitted unversioned runtime skill preservation", () => {
       expect(otherCompanyGetSpy).toHaveBeenCalled();
     } finally {
       otherCompanyGetSpy.mockRestore();
+    }
+  });
+
+  it("batches verified-cache snapshot durability checks into one query for multi-skill warm runs and fails closed when one snapshot loses durability", async () => {
+    const base = await fixture("# multi-skill alpha\n");
+    if (!("runtimeContext" in base.execution)) throw new Error("expected v2 runtimeContext");
+    const extraBundles = await Promise.all([
+      materializeAsset([{ path: "SKILL.md", content: Buffer.from("# multi-skill beta\n"), mode: 0o444 }]),
+      materializeAsset([{ path: "SKILL.md", content: Buffer.from("# multi-skill gamma\n"), mode: 0o444 }]),
+    ]);
+    const multiSkills = [
+      ...base.execution.runtimeContext.skills,
+      { key: "local/beta", runtimeName: "beta", versionId: null, bundle: extraBundles[0]! },
+      { key: "local/gamma", runtimeName: "gamma", versionId: null, bundle: extraBundles[1]! },
+    ];
+    const multiContext = {
+      ...base.execution.runtimeContext,
+      skills: multiSkills,
+    };
+    const multiContextWithDigest = {
+      ...multiContext,
+      aggregateDigest: canonicalNativeRuntimeContextDigest(multiContext),
+    };
+    const firstMultiExecution = parseNativeExecutionInput({
+      ...base.execution,
+      runtimeContext: multiContextWithDigest,
+    });
+    const secondRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: secondRunId,
+      companyId: base.companyId,
+      agentId: base.agentId,
+      nativeIssueId: base.issueId,
+      runtimeMode: "native",
+      status: "running",
+      runnerProfileJson: {},
+    });
+    const secondMultiExecution = parseNativeExecutionInput({
+      ...firstMultiExecution,
+      binding: { ...firstMultiExecution.binding, runId: secondRunId },
+    });
+
+    // Cold turn populates verified cache for all 3 skills.
+    const coldStaged = await stageNativeRuntimeSkillAssets(db, {
+      companyId: base.companyId,
+      agentId: base.agentId,
+      runId: base.runId,
+      issueId: base.issueId,
+      execution: firstMultiExecution,
+    }, storage);
+    expect(coldStaged?.receipt.assets).toHaveLength(3);
+
+    // Warm turn with 3 cached skills: 1 batched skill_package_snapshots SELECT (plus 1 heartbeat_runs SELECT = 2 total) and 0 S3 downloads.
+    const warmSelectSpy = vi.spyOn(db, "select");
+    const warmGetSpy = vi.spyOn(storage, "getObject");
+    try {
+      const warmStaged = await stageNativeRuntimeSkillAssets(db, {
+        companyId: base.companyId,
+        agentId: base.agentId,
+        runId: secondRunId,
+        issueId: base.issueId,
+        execution: secondMultiExecution,
+      }, storage);
+      expect(warmStaged?.receipt.assets.map((asset) => asset.packageSnapshotId)).toEqual(
+        coldStaged!.receipt.assets.map((asset) => asset.packageSnapshotId),
+      );
+      expect(warmSelectSpy).toHaveBeenCalledTimes(2);
+      expect(warmGetSpy).not.toHaveBeenCalled();
+    } finally {
+      warmSelectSpy.mockRestore();
+      warmGetSpy.mockRestore();
+    }
+
+    // Invalidate durability on 1 of the 3 snapshots: only that skill re-verifies from S3,
+    // while the other 2 skills remain cached with zero object-store reads.
+    const targetSnapshotId = coldStaged!.receipt.assets[1]!.packageSnapshotId;
+    const cachedSnapshotIds = [
+      coldStaged!.receipt.assets[0]!.packageSnapshotId,
+      coldStaged!.receipt.assets[2]!.packageSnapshotId,
+    ];
+    const [targetRow] = await db.select().from(snapshots).where(eq(snapshots.id, targetSnapshotId));
+    await db.update(snapshots).set({ storage: { ...targetRow!.storage!, durable: false } }).where(eq(snapshots.id, targetSnapshotId));
+    const partialGetSpy = vi.spyOn(storage, "getObject");
+    try {
+      const restaged = await stageNativeRuntimeSkillAssets(db, {
+        companyId: base.companyId,
+        agentId: base.agentId,
+        runId: secondRunId,
+        issueId: base.issueId,
+        execution: secondMultiExecution,
+      }, storage);
+      expect(restaged?.receipt.assets).toHaveLength(3);
+      expect(partialGetSpy).toHaveBeenCalled();
+      const fetchedKeys = partialGetSpy.mock.calls.map(([, objectKey]) => objectKey);
+      for (const cachedId of cachedSnapshotIds) {
+        expect(fetchedKeys.every((key) => !key.includes(cachedId))).toBe(true);
+      }
+    } finally {
+      partialGetSpy.mockRestore();
     }
   });
 });

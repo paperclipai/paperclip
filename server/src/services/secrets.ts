@@ -1946,12 +1946,35 @@ function createSecretService(db: Db | DbTransaction) {
     let secret: typeof companySecrets.$inferSelect | null;
     let joinedVersion: typeof companySecretVersions.$inferSelect | null = null;
     let joinedVersionLoaded = false;
+    let prefetchedBindingResult: PromiseSettledResult<typeof companySecretBindings.$inferSelect | null> | null = null;
+    const shouldPrefetchBinding = Boolean(
+      !preloaded?.bindingLoaded
+      && bindingContext?.configPath
+      && !preloaded?.secretLoaded
+      && !(preloaded?.secret && normalizeUuidKey(preloaded.secret.id) === normalizeUuidKey(secretId)),
+    );
     if (preloaded?.secretLoaded) {
       secret = preloaded.secret && normalizeUuidKey(preloaded.secret.id) === normalizeUuidKey(secretId)
         ? preloaded.secret
         : null;
     } else if (preloaded?.secret && normalizeUuidKey(preloaded.secret.id) === normalizeUuidKey(secretId)) {
       secret = preloaded.secret;
+    } else if (shouldPrefetchBinding) {
+      const [loadedResult, bindingResult] = await Promise.allSettled([
+        getSecretWithVersion(secretId, version),
+        getBinding({
+          companyId,
+          secretId,
+          consumerType: bindingContext!.consumerType,
+          consumerId: bindingContext!.consumerId,
+          configPath: bindingContext!.configPath!,
+        }),
+      ]);
+      if (loadedResult.status === "rejected") throw loadedResult.reason;
+      secret = loadedResult.value?.secret ?? null;
+      joinedVersion = loadedResult.value?.version ?? null;
+      joinedVersionLoaded = true;
+      prefetchedBindingResult = bindingResult;
     } else {
       const loaded = await getSecretWithVersion(secretId, version);
       secret = loaded?.secret ?? null;
@@ -1987,11 +2010,18 @@ function createSecretService(db: Db | DbTransaction) {
       }
       const trustPreloaded = secret.provider === "local_encrypted" && !secret.providerConfigId;
       await assertNoContextFreeConnectionTokenRead(companyId, secret, bindingContext, accessContext);
+      let preloadedBindingForCheck: { loaded: boolean; binding: typeof companySecretBindings.$inferSelect | null } | undefined;
+      if (prefetchedBindingResult && normalizeUuidKey(secret.id) === normalizeUuidKey(secretId)) {
+        if (prefetchedBindingResult.status === "rejected") throw prefetchedBindingResult.reason;
+        preloadedBindingForCheck = { loaded: true, binding: prefetchedBindingResult.value };
+      } else if (trustPreloaded && preloaded?.bindingLoaded) {
+        preloadedBindingForCheck = { loaded: true, binding: preloaded.binding ?? null };
+      }
       const binding = await assertBindingContext(
         companyId,
         secret.id,
         bindingContext,
-        trustPreloaded && preloaded?.bindingLoaded ? { loaded: true, binding: preloaded.binding ?? null } : undefined,
+        preloadedBindingForCheck,
       );
       if (!readOnlyEnvironmentInspection) await labelUnlabelledConnectionToken(companyId, secret, accessContext);
       const versionRow = joinedVersionLoaded

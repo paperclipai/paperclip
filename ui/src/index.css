@@ -1233,28 +1233,23 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   --tc-mobile-interaction-card-max-h: calc(var(--mobile-chat-viewport-height) * 0.5);
 }
 
-html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]),
-html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]) body,
-html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell]),
-html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell]) body {
+html[data-fixed-task-viewport],
+html[data-fixed-task-viewport] body {
   position: fixed;
   inset: 0;
   width: 100%;
 }
 
-html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]),
-html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]) body,
-html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]) #root,
-html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell]),
-html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell]) body,
-html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell]) #root {
+html[data-fixed-task-viewport],
+html[data-fixed-task-viewport] body,
+html[data-fixed-task-viewport] #root {
   height: 100%;
   overflow: hidden !important;
   overscroll-behavior: none;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]):has([data-task-chat-shell]),
-.paperclip-app-shell[data-keyboard-open="true"]:has([data-classic-task-shell]) {
+.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"])[data-layout-chat],
+.paperclip-app-shell[data-keyboard-open="true"][data-layout-classic] {
   position: fixed;
   inset: 0;
   display: flex;
@@ -1264,37 +1259,37 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   overflow: hidden;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]):has([data-task-chat-shell]) :is(.app-main-row, .app-content-row),
-.paperclip-app-shell[data-keyboard-open="true"]:has([data-classic-task-shell]) :is(.app-main-row, .app-content-row) {
+.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"])[data-layout-chat] :is(.app-main-row, .app-content-row),
+.paperclip-app-shell[data-keyboard-open="true"][data-layout-classic] :is(.app-main-row, .app-content-row) {
   display: flex;
   flex: 1;
   min-height: 0;
   overflow: hidden;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]):has([data-task-chat-shell]) .app-content-column,
-.paperclip-app-shell[data-keyboard-open="true"]:has([data-classic-task-shell]) .app-content-column {
+.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"])[data-layout-chat] .app-content-column,
+.paperclip-app-shell[data-keyboard-open="true"][data-layout-classic] .app-content-column {
   flex: 1;
   min-height: 0;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]):has([data-task-chat-shell]) .app-breadcrumb,
-.paperclip-app-shell[data-keyboard-open="true"]:has([data-classic-task-shell]) .app-breadcrumb {
+.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"])[data-layout-chat] .app-breadcrumb,
+.paperclip-app-shell[data-keyboard-open="true"][data-layout-classic] .app-breadcrumb {
   flex-shrink: 0;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]):has([data-task-chat-shell]) #main-content {
+.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"])[data-layout-chat] #main-content {
   display: flex;
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
 }
 
-.paperclip-app-shell[data-mobile="true"]:has([data-task-chat-shell]) #main-content {
+.paperclip-app-shell[data-mobile="true"][data-layout-chat] #main-content {
   padding-bottom: var(--tc-composer-visible-nav-offset);
 }
 
-.paperclip-app-shell[data-keyboard-open="true"]:has([data-classic-task-shell]) #main-content {
+.paperclip-app-shell[data-keyboard-open="true"][data-layout-classic] #main-content {
   min-height: 0;
   overflow-y: auto;
 }
@@ -1303,7 +1298,7 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   bottom: 0;
 }
 
-.paperclip-app-shell[data-mobile="true"][data-keyboard-open="true"]:has([data-task-chat-shell]) #main-content {
+.paperclip-app-shell[data-mobile="true"][data-keyboard-open="true"][data-layout-chat] #main-content {
   padding-bottom: 0;
 }
 
@@ -1311,7 +1306,7 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
    the auto-hiding bottom nav so the thread takes the full height; heading back
    toward the latest message brings both back. The shell clips the dock as it
    slides below the main column. Typing (keyboard open) never collapses it. */
-.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]):has([data-task-chat-shell]) #main-content {
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"])[data-layout-chat] #main-content {
   transition: padding-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
 }
 
@@ -1321,7 +1316,7 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
     visibility 0s;
 }
 
-.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]):has([data-task-chat-shell]) #main-content[data-mobile-nav="hidden"] {
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"])[data-layout-chat] #main-content[data-mobile-nav="hidden"] {
   padding-bottom: 0;
 }
 
@@ -1381,7 +1376,7 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   bottom: calc(var(--task-composer-dock-height, 0px) + var(--spacing) * 3);
 }
 
-.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]):has([data-takeover-scroll-scrub="true"]) #main-content[data-mobile-nav="hidden"] {
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"])[data-layout-scrub] #main-content[data-mobile-nav="hidden"] {
   padding-bottom: var(--tc-composer-visible-nav-offset);
 }
 
@@ -4938,7 +4933,7 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
 /* Proposal typography is shared by Storybook and the opt-in sandbox. Aliases
    migrate existing production-component recipes without restyling the ordinary
    app or stories outside the proposal theme. */
-html:has(.design-proposal-theme) {
+html[data-design-proposal] {
   --font-mono: var(--font-paper-mono);
   --default-mono-font-family: var(--font-paper-mono);
   --font-weight-medium: var(--font-weight-normal);
@@ -4948,19 +4943,19 @@ html:has(.design-proposal-theme) {
 }
 /* Legacy micro utilities get the full xs size/leading recipe. New proposal
    code uses text-xs directly; shared component defaults stay compatible. */
-html:has(.design-proposal-theme) [class~="text-(length:--text-micro)"] {
+html[data-design-proposal] [class~="text-(length:--text-micro)"] {
   font-size: var(--text-xs);
   line-height: var(--text-xs--line-height);
 }
 /* Tailwind prose and preflight also contain literal medium/bolder weights.
    Preserve explicit strong-heading rules and compact reasoning inheritance. */
-html:has(.design-proposal-theme) :where(b, strong) { font-weight: var(--font-weight-semibold); }
-html:has(.design-proposal-theme) .paperclip-markdown :where(a, code, blockquote) { font-weight: var(--font-weight-normal); }
+html[data-design-proposal] :where(b, strong) { font-weight: var(--font-weight-semibold); }
+html[data-design-proposal] .paperclip-markdown :where(a, code, blockquote) { font-weight: var(--font-weight-normal); }
 
 /* Conversation proposal: two size/leading recipes, shared by saved threads,
    synthetic previews and the composer. Page headers and other prose are outside
    these explicit regions. Removing the proposal theme restores ordinary UI. */
-html:has(.design-proposal-theme) [data-conversation-typography] {
+html[data-design-proposal] [data-conversation-typography] {
   --conversation-human-foreground: #fff;
   --conversation-body-size: var(--text-sm);
   --conversation-body-leading: calc(var(--text-sm) * var(--text-sm--line-height));
@@ -4972,10 +4967,10 @@ html:has(.design-proposal-theme) [data-conversation-typography] {
 }
 /* Collapse inherited contrast tiers without changing semantic status colors,
    SVG icons, action-button variants or keyboard-focus treatments. */
-html:has(.design-proposal-theme) [data-conversation-typography] :where([class*="text-muted-foreground"], [class*="text-foreground"]):where(:not(svg, [data-slot="button"])) {
+html[data-design-proposal] [data-conversation-typography] :where([class*="text-muted-foreground"], [class*="text-foreground"]):where(:not(svg, [data-slot="button"])) {
   color: inherit;
 }
-html:has(.design-proposal-theme) [data-conversation-typography] :is(
+html[data-design-proposal] [data-conversation-typography] :is(
   [data-conversation-meta], [data-conversation-message], [data-testid="task-chat-agent-identity"],
   [data-testid="task-chat-turn-summary"], [data-testid="task-chat-activity-phase"],
   [data-testid="task-chat-tool-card"], [data-testid="task-chat-protocol-activity-row"],
@@ -4988,18 +4983,18 @@ html:has(.design-proposal-theme) [data-conversation-typography] :is(
   line-height: var(--conversation-meta-leading);
   color: var(--muted-foreground);
 }
-html:has(.design-proposal-theme) [data-conversation-typography] :is(
+html[data-design-proposal] [data-conversation-typography] :is(
   [data-testid="task-chat-agent-identity"], [data-testid="task-chat-human-identity"]
 ) { font-weight: var(--font-weight-normal); }
 /* Nested text utilities and tool output share their owning role's rhythm. */
-html:has(.design-proposal-theme) [data-conversation-typography] :where(
+html[data-design-proposal] [data-conversation-typography] :where(
   [class~="text-xs"], [class~="text-sm"], [class~="text-(length:--text-micro)"],
   [class~="leading-relaxed"], [class~="leading-4"], [class~="leading-none"]
 ):where(:not([data-slot="button"])) {
   font-size: inherit;
   line-height: inherit;
 }
-html:has(.design-proposal-theme) [data-conversation-typography] :where(
+html[data-design-proposal] [data-conversation-typography] :where(
   [data-conversation-text], [data-testid="task-chat-thinking"] .paperclip-markdown,
   [data-testid="task-chat-composer-input"],
   [data-testid="task-chat-live-run-pill"] > span:first-child,
@@ -5009,30 +5004,30 @@ html:has(.design-proposal-theme) [data-conversation-typography] :where(
   line-height: var(--conversation-body-leading);
   color: var(--muted-foreground);
 }
-html:has(.design-proposal-theme) [data-conversation-typography] [data-conversation-text="final"] { color: var(--foreground); }
-html:has(.design-proposal-theme) [data-conversation-typography] [data-conversation-text="human"] { color: var(--conversation-human-foreground); }
-html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown {
+html[data-design-proposal] [data-conversation-typography] [data-conversation-text="final"] { color: var(--foreground); }
+html[data-design-proposal] [data-conversation-typography] [data-conversation-text="human"] { color: var(--conversation-human-foreground); }
+html[data-design-proposal] [data-conversation-typography] .paperclip-markdown {
   font-size: inherit;
   line-height: inherit;
   color: inherit;
 }
-html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown :is(h1, h2, h3, h4, h5, h6, p, ul, ol, li, blockquote, a, code, strong, b, em, th, td) {
+html[data-design-proposal] [data-conversation-typography] .paperclip-markdown :is(h1, h2, h3, h4, h5, h6, p, ul, ol, li, blockquote, a, code, strong, b, em, th, td) {
   font-size: inherit;
   line-height: inherit;
   color: inherit;
   letter-spacing: normal;
 }
-html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown :is(h1, h2, h3, h4, h5, h6) { font-weight: var(--font-weight-normal); }
-html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown :is(strong, b) { font-weight: var(--font-weight-semibold); }
+html[data-design-proposal] [data-conversation-typography] .paperclip-markdown :is(h1, h2, h3, h4, h5, h6) { font-weight: var(--font-weight-normal); }
+html[data-design-proposal] [data-conversation-typography] .paperclip-markdown :is(strong, b) { font-weight: var(--font-weight-semibold); }
 /* Existing shared code-block rules use !important; retain their layout while
    allowing authored message and diagnostic roles to own size and contrast. */
-html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown pre {
+html[data-design-proposal] [data-conversation-typography] .paperclip-markdown pre {
   font-size: inherit !important;
   line-height: inherit;
   color: inherit !important;
 }
-html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown :is(a, a:hover, a:focus-visible) { color: inherit; }
-html:has(.design-proposal-theme) [data-conversation-typography] .shimmer-text {
+html[data-design-proposal] [data-conversation-typography] .paperclip-markdown :is(a, a:hover, a:focus-visible) { color: inherit; }
+html[data-design-proposal] [data-conversation-typography] .shimmer-text {
   --shimmer-base: var(--foreground);
   --shimmer-highlight: color-mix(in oklch, var(--foreground) 35%, transparent);
   /* Two identical waves make the endpoints coincide without a blank dwell. */
@@ -5042,7 +5037,7 @@ html:has(.design-proposal-theme) [data-conversation-typography] .shimmer-text {
 /* One text-clipped background spans both Inter and Paper Mono. Descendants
    inherit its text fill, rather than starting a separate sweep for each font.
    Removing the lifecycle hook restores ordinary muted metadata and hover. */
-html:has(.design-proposal-theme) [data-conversation-typography] [data-conversation-tool-running="true"] {
+html[data-design-proposal] [data-conversation-typography] [data-conversation-tool-running="true"] {
   color: var(--foreground);
   --shimmer-base: var(--foreground);
   --shimmer-highlight: color-mix(in oklch, var(--foreground) 35%, transparent);
@@ -5053,7 +5048,7 @@ html:has(.design-proposal-theme) [data-conversation-typography] [data-conversati
   -webkit-text-fill-color: transparent;
   animation: shimmer-text-slide var(--motion-conversation-tool-shimmer) linear infinite;
 }
-html:has(.design-proposal-theme) [data-conversation-typography] [data-conversation-tool-running="true"] > span {
+html[data-design-proposal] [data-conversation-typography] [data-conversation-tool-running="true"] > span {
   background: none;
   animation: none;
   -webkit-text-fill-color: inherit;
@@ -5061,7 +5056,7 @@ html:has(.design-proposal-theme) [data-conversation-typography] [data-conversati
 
 
 /* Agent identity uses the body size with foreground semibold emphasis. */
-html:has(.design-proposal-theme) [data-conversation-typography] :is([data-testid="task-chat-agent-identity"], [data-testid="task-chat-agent-identity"] > span:last-child) {
+html[data-design-proposal] [data-conversation-typography] :is([data-testid="task-chat-agent-identity"], [data-testid="task-chat-agent-identity"] > span:last-child) {
   font-size: var(--conversation-body-size);
   line-height: var(--conversation-body-leading);
   font-weight: var(--font-weight-semibold);
@@ -5069,7 +5064,7 @@ html:has(.design-proposal-theme) [data-conversation-typography] :is([data-testid
 }
 /* Restore the neutral interactive metadata treatment suppressed by contrast
    normalization. Preserve semantic status accents and action-button variants. */
-html:has(.design-proposal-theme) [data-conversation-typography] :is(
+html[data-design-proposal] [data-conversation-typography] :is(
   button[data-testid="task-chat-turn-summary"],
   button[data-testid="task-chat-activity-phase-toggle"],
   [data-activity-item-id] > button,
@@ -5108,7 +5103,7 @@ html:has(.design-proposal-theme) [data-conversation-typography] :is(
   .conversation-handoff-activity { transition: none; }
   [data-handoff-state="settled"] [data-testid="task-chat-bubble-attached-turn"] { animation: none; }
   .conversation-stream-word { animation: none; }
-  html:has(.design-proposal-theme) [data-conversation-typography] [data-conversation-tool-running="true"] {
+  html[data-design-proposal] [data-conversation-typography] [data-conversation-tool-running="true"] {
     animation: none;
     background-image: none;
     -webkit-text-fill-color: currentColor;
@@ -5119,7 +5114,7 @@ html:has(.design-proposal-theme) [data-conversation-typography] :is(
    colors already match Paper's dark tokens in .dark above. Scope at html so
    Radix portals inherit the same values; removing the story marker restores
    the existing production theme. Source: Paper Dark mode frame 3LXU-2. */
-html.dark:has(.design-proposal-theme) {
+html.dark[data-design-proposal] {
   --background: #1a1a1a;
   --muted-alt: #202020;
   --card: var(--background);
@@ -5136,42 +5131,42 @@ html.dark:has(.design-proposal-theme) {
 }
 /* Light proposals inherit production semantic colors. Proposal-only surface
    names alias existing production tokens rather than introducing a palette. */
-html:not(.dark):has(.design-proposal-theme) {
+html:not(.dark)[data-design-proposal] {
   --muted-alt: var(--secondary);
   --design-sidebar-surface: var(--primary-sidebar-background);
   --design-sidebar-item-foreground: color-mix(in oklab, var(--foreground) 80%, transparent);
   --design-sidebar-item-highlight: var(--sidebar-accent);
   --design-sidebar-item-active-foreground: var(--sidebar-accent-foreground);
 }
-html:where([data-ui-refresh]):not(.dark):has(.design-proposal-theme) {
+html:where([data-ui-refresh]):not(.dark)[data-design-proposal] {
   --design-sidebar-surface: var(--sidebar);
   --design-sidebar-item-foreground: var(--connect-apps-foreground);
 }
 .design-proposal-theme { color: var(--muted-foreground); }
-html.dark:has(.design-proposal-theme) .pane-resize-handle { --ring: var(--pane-resize-highlight); }
+html.dark[data-design-proposal] .pane-resize-handle { --ring: var(--pane-resize-highlight); }
 :where([data-ui-refresh]) .pane-resize-handle:not(:focus-visible) { --ring: var(--input); }
-html:has(.design-proposal-theme) :is(body, #storybook-root) { background: var(--background); }
-html:has(.design-proposal-theme) [data-slot="input"] { background: var(--background-alt); border-color: var(--border); color: var(--muted-foreground); }
-html:has(.design-proposal-theme) [data-slot="input"]:focus-visible { border-color: var(--ring); }
+html[data-design-proposal] :is(body, #storybook-root) { background: var(--background); }
+html[data-design-proposal] [data-slot="input"] { background: var(--background-alt); border-color: var(--border); color: var(--muted-foreground); }
+html[data-design-proposal] [data-slot="input"]:focus-visible { border-color: var(--ring); }
 /* Bright edge with a softer outer halo, matching the production focus treatment.
    Trigger wrappers replace Button's slot, so include those identities too.
    Resize controls keep their separate neutral interaction color. */
-html:has(.design-proposal-theme) :where([data-slot="input"], [data-slot="textarea"], [data-slot="button"], [data-slot="tooltip-trigger"], [data-slot="dropdown-menu-trigger"], [data-slot="popover-trigger"], [data-slot="select-trigger"], [data-slot="checkbox"], [data-slot="tabs-trigger"], [role="tab"], select):focus-visible:where(:not([aria-invalid="true"], [data-variant="destructive"], .pane-resize-handle, .pane-resize-handle *, .design-task-search input)) {
+html[data-design-proposal] :where([data-slot="input"], [data-slot="textarea"], [data-slot="button"], [data-slot="tooltip-trigger"], [data-slot="dropdown-menu-trigger"], [data-slot="popover-trigger"], [data-slot="select-trigger"], [data-slot="checkbox"], [data-slot="tabs-trigger"], [role="tab"], select):focus-visible:where(:not([aria-invalid="true"], [data-variant="destructive"], .pane-resize-handle, .pane-resize-handle *, .design-task-search input)) {
   --tw-ring-color: var(--focus-ring-halo);
   --tw-ring-shadow: var(--focus-ring-shadow);
   outline: var(--focus-ring-stroke-width) solid var(--ring);
   outline-offset: calc(-1 * var(--focus-ring-stroke-width));
   box-shadow: var(--focus-ring-shadow);
 }
-html:has(.design-proposal-theme) :where(.task-row-link, .task-row-status-link, .cell-marquee, .activity-row-refreshed, .task-list-sort-button, .design-page-content, .design-sidebar-recent-list, .design-sidebar a, .task-filter-search input):focus-visible {
+html[data-design-proposal] :where(.task-row-link, .task-row-status-link, .cell-marquee, .activity-row-refreshed, .task-list-sort-button, .design-page-content, .design-sidebar-recent-list, .design-sidebar a, .task-filter-search input):focus-visible {
   outline: var(--focus-ring-stroke-width) solid var(--ring);
   outline-offset: calc(-1 * var(--focus-ring-stroke-width));
   box-shadow: var(--focus-ring-shadow);
 }
-html:has(.design-proposal-theme) [data-slot="card"] { border-color: var(--border); }
-html:has(.design-proposal-theme) [data-slot="card"][data-elevation="middle"] { background: var(--muted-alt); }
-html:has(.design-proposal-theme) [data-slot="card"][data-elevation="high"] { background: var(--muted); }
-html:has(.design-proposal-theme) [data-slot="card-title"] { color: var(--foreground); }
+html[data-design-proposal] [data-slot="card"] { border-color: var(--border); }
+html[data-design-proposal] [data-slot="card"][data-elevation="middle"] { background: var(--muted-alt); }
+html[data-design-proposal] [data-slot="card"][data-elevation="high"] { background: var(--muted); }
+html[data-design-proposal] [data-slot="card-title"] { color: var(--foreground); }
 .task-list-columns-scroll { overflow-x: auto; isolation: isolate; }
 .task-list-viewport,
 .horizontal-scroll-viewport { position: relative; min-width: 0; background: var(--task-list-surface); }
@@ -5569,10 +5564,10 @@ html:has(.design-proposal-theme) [data-slot="card-title"] { color: var(--foregro
 .design-sidebar-navigation [class~="group/sidebar-section"] > div { min-height: 0; }
 /* Navigation and streamlined properties intentionally share this exact label
    recipe: sans, nano, normal, uppercase, 150% leading and 0.1em tracking. */
-html:has(.design-proposal-theme) :is([data-slot="sidebar-group-label"], [data-slot="property-section-label"][data-streamlined="true"]),
+html[data-design-proposal] :is([data-slot="sidebar-group-label"], [data-slot="property-section-label"][data-streamlined="true"]),
 .coordinator-sidebar [data-slot="sidebar-group-label"],
 :where([data-ui-refresh]) [data-slot="property-section-label"][data-streamlined="true"],
-html:has(.design-proposal-theme) .design-navigation-group-label {
+html[data-design-proposal] .design-navigation-group-label {
   font-family: var(--font-sans);
   font-size: var(--text-nano);
   font-weight: var(--font-weight-normal);
@@ -6124,9 +6119,14 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 :where([data-ui-refresh]) .paperclip-task-chat-composer {
   background-color: var(--composer-surface);
 }
-:where([data-ui-refresh]) .paperclip-task-chat-composer:has([contenteditable]:focus-visible) {
+:where([data-ui-refresh]) .paperclip-task-chat-composer:not([data-new-issue-body] *):has([contenteditable]:focus-visible),
+:where([data-ui-refresh]) [data-new-issue-body][data-editor-tab-focus] .paperclip-task-chat-composer {
   outline: var(--focus-ring-stroke-width) solid var(--ring);
   outline-offset: calc(-1 * var(--focus-ring-stroke-width));
+}
+:where([data-ui-refresh]) [data-new-issue-body][data-editor-tab-focus] .paperclip-task-chat-composer {
+  position: relative;
+  z-index: 1;
 }
 .coordinator-workspace [cmdk-root] { height: auto; flex: none; }
 .coordinator-workspace [cmdk-list] { flex: none; }
@@ -6809,7 +6809,7 @@ span.paperclip-patch-line { display: block; }
   --agent-save-dot-unsaved: var(--color-amber-500);
 }
 .agent-markdown-name-field { background: var(--background-alt); }
-html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
+html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
 .agent-markdown-name-field [data-slot="input"] { background: transparent; }
 .agent-instruction-file-row { margin-block: var(--spacing); border-radius: var(--flyout-option-radius); background: transparent; }
 .agent-instruction-file-row:hover { background: var(--muted-highlight); color: var(--foreground); }
@@ -7094,10 +7094,10 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 @media (width < 48rem) {
   .agents-org-toolbar { padding: calc(var(--spacing) * 4); }
   .agents-org-controls-reveal:not([data-visible="true"]) { display: none; }
-  .paperclip-app-shell:has(.agents-org-surface) { display: flex; flex-direction: column; height: 100dvh; min-height: 0; overflow: hidden; }
-  .paperclip-app-shell:has(.agents-org-surface) :is(.app-main-row, .app-content-row) { display: flex; flex: 1; min-height: 0; overflow: hidden; }
-  .paperclip-app-shell:has(.agents-org-surface) .app-content-column { flex: 1; min-height: 0; }
-  .paperclip-app-shell:has(.agents-org-surface) .app-breadcrumb { flex-shrink: 0; }
+  .paperclip-app-shell[data-layout-org] { display: flex; flex-direction: column; height: 100dvh; min-height: 0; overflow: hidden; }
+  .paperclip-app-shell[data-layout-org] :is(.app-main-row, .app-content-row) { display: flex; flex: 1; min-height: 0; overflow: hidden; }
+  .paperclip-app-shell[data-layout-org] .app-content-column { flex: 1; min-height: 0; }
+  .paperclip-app-shell[data-layout-org] .app-breadcrumb { flex-shrink: 0; }
   #main-content:has(.agents-org-surface) { min-height: 0; padding-bottom: var(--tc-composer-visible-nav-offset); }
   .agents-org-toolbar [data-toolbar-search] { flex: 1; min-width: 0; }
   .agents-org-toolbar .design-toolbar-actions { width: 100%; justify-content: flex-end; gap: var(--spacing); }

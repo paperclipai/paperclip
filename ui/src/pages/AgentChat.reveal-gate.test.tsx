@@ -397,7 +397,7 @@ describe("AgentChat hard-load reveal gates", () => {
     expect(content).not.toBeNull();
     expect(content?.className).not.toContain("invisible");
     expect(main.textContent).toContain("Ready to review your release checklist.");
-    expect(main.querySelector('[data-testid="chat-composer-input"]')).not.toBeNull();
+    expect(main.querySelector('[data-testid="task-chat-composer-input"] textarea')).not.toBeNull();
   });
 
   it("reveals conversation messages and composer on hard load even when session is settled and coordinator overlay endpoints stay pending", async () => {
@@ -436,7 +436,7 @@ describe("AgentChat hard-load reveal gates", () => {
     const main = container.querySelector("main")!;
     expect(main.querySelector('[data-testid="task-chat-history-loading"]')).toBeNull();
     expect(main.textContent).toContain("Ready to review your release checklist.");
-    expect(main.querySelector('[data-testid="chat-composer-input"]')).not.toBeNull();
+    expect(main.querySelector('[data-testid="task-chat-composer-input"] textarea')).not.toBeNull();
   });
 
   it("reveals the chat visibly through CloudAccessGate and ShellConfigurationGate when streamlined UI is enabled, even while session and workspace preferences are pending", async () => {
@@ -484,7 +484,7 @@ describe("AgentChat hard-load reveal gates", () => {
     expect(outlet?.hasAttribute("inert")).toBe(false);
     expect(container.querySelector('[data-testid="task-chat-history-loading"]')).toBeNull();
     expect(container.textContent).toContain("Ready to review your release checklist.");
-    expect(container.querySelector('[data-testid="chat-composer-input"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-composer-input"] textarea')).not.toBeNull();
   });
 
   it("keeps the outlet prepared-but-hidden in ShellConfigurationGate on /:companyPrefix/chats/:agentRef when classic streamlined UI is disabled", async () => {

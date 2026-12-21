@@ -330,8 +330,10 @@ impl AcpxProviderDescriptor {
     }
 
     fn supports_host_parking(&self) -> bool {
-        matches!(self.agent.as_str(), "codex" | "claude" | "antigravity")
-            && self.names_qualified_release()
+        matches!(
+            self.agent.as_str(),
+            "codex" | "claude" | "antigravity" | "grok"
+        ) && self.names_qualified_release()
             && crate::acpx_candidate_admission::release_profile(&self.agent)
                 .is_some_and(|profile| !profile.qualification_pending)
     }
@@ -2180,8 +2182,19 @@ impl AcpxCommandExecutor {
         state.turn_controls = turn_controls;
         let payload =
             session_event_payload(&state.descriptor, &identity, process_id, turn_controls);
-        let goal = self.goal_control("session.goal.get", &json!({}))?;
-        self.save_state()?;
+        // Reuse the goal projection returned inline by session.open when
+        // available to avoid an extra sidecar IPC round-trip. Both paths call
+        // accept_goal_projection, which persists the updated durable state once.
+        let initial_goal = self
+            .session
+            .as_mut()
+            .and_then(AcpxProviderSession::take_initial_goal);
+        let goal = match initial_goal {
+            Some(projection) => {
+                self.accept_goal_projection("session.goal.get", &json!({}), projection)?
+            }
+            None => self.goal_control("session.goal.get", &json!({}))?,
+        };
         let mut result = json!({
             "status": if resumed { "resumed" } else { "started" },
             "provider": "acpx",
@@ -5375,6 +5388,12 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn antigravity_attachment_rotates_only_authenticated_asset_paths() {
+        authenticated_run_grant_attachment("antigravity");
+    }
+
+    #[cfg(unix)]
     fn authenticated_run_grant_attachment(agent: &str) {
         let directory = temporary_directory(&format!("{agent}-cross-run-attach"));
         let runtime = directory.join("runtime");
@@ -5423,7 +5442,7 @@ mod tests {
             "mcp": {"assignmentSetId": "assignment-1", "digest": "e".repeat(64), "bindingId": "old-run-binding"},
             "futurePolicy": {"companyId": "company-1"},
         });
-        if matches!(agent, "claude" | "grok" | "codex") {
+        if matches!(agent, "claude" | "grok" | "codex" | "antigravity") {
             descriptor_value["instructions"] = json!(format!(
                 "Pinned prompt. Custom entry mentioning /old-bundle.\n\n{}",
                 registered_asset_suffix(&descriptor_value["runtimeContext"]).unwrap()
@@ -5560,7 +5579,7 @@ mod tests {
             json!("/new-bundle");
         descriptor_value["runtimeContext"]["skills"][0]["bundle"]["rootPath"] = json!("/new-skill");
         descriptor_value["runtimeContext"]["mcp"]["bindingId"] = json!("new-run-binding");
-        if matches!(agent, "claude" | "grok" | "codex") {
+        if matches!(agent, "claude" | "grok" | "codex" | "antigravity") {
             descriptor_value["instructions"] = json!(format!(
                 "Pinned prompt. Custom entry mentioning /old-bundle.\n\n{}",
                 registered_asset_suffix(&descriptor_value["runtimeContext"]).unwrap()
@@ -7707,7 +7726,7 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    // The previous release bundled Agent SDK 0.3.286 and Codex 0.160.0 behind
+    // The previous release bundled Agent SDK 0.3.328 and Codex 0.160.0 behind
     // the same bridge command digests. A runner that bundles a newer runtime
     // cannot restore a session that runtime saved, whether the session was
     // settled or a deploy landed mid-turn. Restore refuses it by name, opens no
@@ -7717,14 +7736,14 @@ mod tests {
     #[test]
     fn a_session_saved_by_the_previous_agent_runtime_is_refused_by_name() {
         let mut cases = Vec::new();
-        for (agent, runtime) in [("claude", "0.3.286"), ("codex", "0.160.0")] {
+        for (agent, runtime) in [("claude", "0.3.328"), ("codex", "0.160.0")] {
             let (directory, config, _, _) =
                 settled_session_after_runner_upgrade(&format!("previous-runtime-{agent}"), agent);
             cases.push((agent, runtime, directory, config));
         }
         let (directory, config, _) =
             interrupted_turn_after_runner_upgrade("previous-runtime-mid-turn");
-        cases.push(("claude mid-turn", "0.3.286", directory, config));
+        cases.push(("claude mid-turn", "0.3.328", directory, config));
         for (label, runtime, directory, config) in cases {
             let state_path = directory.join(ACPX_PROVIDER_STATE_FILE);
             let mut prior: AcpxDurableState =

@@ -5,7 +5,7 @@ import {
   type PreparedRunnerProviderLaunch,
   type RunnerProviderLaunchRequirements,
 } from "./runner-provider-launch.js";
-import { coldAdmissionTimeoutMs, describeRunnerCommandStall, revertUnattachedRelaunchRotation, RUNNER_MAX_STOPPED_CREDIT_MS, RUNNER_POST_STOP_GRACE_MS, RunnerStallLedger, waitForRunnerCommand } from "./runnerd-codex-transport.js";
+import { coldAdmissionTimeoutMs, describeRunnerCommandStall, releasedResumeAdmissionTimeoutMs, revertUnattachedRelaunchRotation, RUNNER_MAX_STOPPED_CREDIT_MS, RUNNER_POST_STOP_GRACE_MS, RunnerStallLedger, waitForRunnerCommand } from "./runnerd-codex-transport.js";
 import { runnerRecoveryFailureClass } from "../contracts/harness-driver.js";
 import { configuredEnvironmentProjection } from "../configured-environment.js";
 import { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, truncate, writeFile } from "node:fs/promises";
@@ -3733,7 +3733,11 @@ it.each(["reuse", "large-instructions", "rotated-recovery", "removed-context", "
         await authority.start();
         registered.add(authority);
       }
-      return { release: releaseRoute, checkpoint };
+      return {
+        release: releaseRoute,
+        checkpoint,
+        activate: () => { configuration = authority.store.state.runAttachTemplate; },
+      };
     },
     runnerProcessLauncher: spec => {
       const child = spawn(binary, [...spec.args], { env: spec.environment, stdio: "ignore" });
@@ -6696,5 +6700,16 @@ describe("a Runner command that gets no answer", () => {
     expect(describeRunnerCommandStall({ now, connectedRunners: 0, disconnectedForMs: 125_400, commandId: "command-1",
       commands: [command(1, "session.snapshot", "pending", "2026-11-12T07:13:00.000Z")], committedEvents: [] }))
       .toBe("runner disconnected 125s; pending ahead 0; last runner event none");
+  });
+});
+
+describe("releasedResumeAdmissionTimeoutMs", () => {
+  it("combines bootstrap ticket TTL with cold provider admission while keeping live warm attach at 30s", () => {
+    expect(releasedResumeAdmissionTimeoutMs("codex", undefined)).toBe(90_000);
+    expect(releasedResumeAdmissionTimeoutMs("acpx", "claude")).toBe(120_000);
+    expect(releasedResumeAdmissionTimeoutMs("acpx", "antigravity")).toBe(120_000);
+    expect(releasedResumeAdmissionTimeoutMs("acpx", "pi")).toBe(120_000);
+    expect(releasedResumeAdmissionTimeoutMs("opencode", undefined)).toBe(120_000);
+    expect(coldAdmissionTimeoutMs("codex", undefined, false)).toBe(30_000);
   });
 });

@@ -49,12 +49,9 @@ updates:
   #
   # Dependabot does not expand a workspace glob that starts with ../, so that
   # workspace lists each provider by its full path. A test checks the list.
-  #
-  # Providers are published libraries, so Dependabot's default versioning
-  # strategy keeps a range when a new version fits it. It widens the range when a
-  # release falls outside it, for example zod 3 to zod 4.
   - package-ecosystem: npm
     directory: "/scripts/typecheck-sandbox-providers"
+    versioning-strategy: increase-if-necessary
     schedule:
       interval: weekly
       day: monday
