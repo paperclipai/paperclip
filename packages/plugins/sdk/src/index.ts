@@ -324,6 +324,7 @@ export type {
   ConnectorToolRunContext,
   PluginMetricsClient,
   PluginTelemetryClient,
+  TelemetryPluginEvent,
   PluginLogger,
   PluginTracer,
   PluginSpan,

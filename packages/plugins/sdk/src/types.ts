@@ -1283,6 +1283,20 @@ export interface PluginTelemetryClient {
 }
 
 /**
+ * Sanitized server-side telemetry event delivered to plugins subscribing via
+ * the `telemetry.events.subscribe` capability and `onTelemetryEvent` hook.
+ */
+export interface TelemetryPluginEvent {
+  event: string;
+  distinctId: string;
+  /** Authorized company scope for company-scoped telemetry events; omitted for instance-wide events. */
+  companyId?: string;
+  properties?: Record<string, string | number | boolean | null>;
+  groups?: Record<string, string>;
+  occurredAt?: string;
+}
+
+/**
  * `ctx.companies` — read company metadata.
  *
  * Requires `companies.read` capability.

@@ -1,6 +1,6 @@
 import type { PluginWorkspaceParams, PluginWorkspacePrepareParams, PluginWorkspacePrepareResult, PluginWorkspaceResult } from "./workspace-provider.js";
 import type { PluginEnvironmentTaskParams, PluginEnvironmentTaskResult } from "./environment-tasks.js";
-import type { PluginAgentRuntimeState, PluginAgentRuntimeIdentity } from "./types.js";
+import type { PluginAgentRuntimeState, PluginAgentRuntimeIdentity, TelemetryPluginEvent } from "./types.js";
 import type { AgentLifecycleRequest, AgentLifecycleResult, RunStartupStage } from "@paperclipai/shared";
 import type {
   AiConnectionRouterRequest,
@@ -1624,6 +1624,7 @@ export interface HostToWorkerMethods {
   getAiProviderCatalog: [params: Record<string, never>, result: AiProviderCatalogResult];
   prepareAiProviderRuntime: [params: AiProviderRuntimeRequest, result: AiProviderRuntimeResult];
   revokeAiProviderRuntime: [params: AiProviderRevokeRequest, result: void];
+  emitTelemetryEvent: [params: TelemetryPluginEvent, result: null];
   resolveExternalObject: [
     params: ResolveExternalObjectParams,
     result: PluginExternalObjectResolveResult,
@@ -1790,6 +1791,7 @@ const optionalWorkerMethods = [
   "getAiProviderCatalog",
   "prepareAiProviderRuntime",
   "revokeAiProviderRuntime",
+  "emitTelemetryEvent",
   "resolveExternalObject",
   "refreshExternalObjects",
   "environmentValidateConfig",
