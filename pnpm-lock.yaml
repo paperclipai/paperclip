@@ -86,8 +86,8 @@ importers:
         specifier: ^1.62.1
         version: 1.62.1
       agentmail:
-        specifier: ^0.5.31
-        version: 0.5.31
+        specifier: ^0.5.61
+        version: 0.5.61
       cross-env:
         specifier: ^10.1.0
         version: 10.1.0
@@ -6072,8 +6072,8 @@ packages:
     resolution: {integrity: sha512-MnA+YT8fwfJPgBx3m60MNqakm30XOkyIoH1y6huTQvC0PwZG7ki8NacLBcrPbNoo8vEZy7Jpuk7+jMO+CUovTQ==}
     engines: {node: '>= 14'}
 
-  agentmail@0.5.31:
-    resolution: {integrity: sha512-wBH5xwO2bIS8mhV+S/4ciwIhH0XFnrvfAubircTfWInCGSo/DP/i6/IZ+cYA4aZTStMEDecGxwhIkIAgzwKjpA==}
+  agentmail@0.5.61:
+    resolution: {integrity: sha512-NL96+XmPyUI3L8hktVeYXsQp5mHl1PqczZKKLzLhWvVmm3rgEj4Pr86lsGRdvZpXgFlPOby9th41XZQJuSEOiw==}
     engines: {node: '>=18.0.0'}
     peerDependencies:
       '@x402/fetch': ^2
@@ -14333,7 +14333,7 @@ snapshots:
 
   agent-base@7.1.4: {}
 
-  agentmail@0.5.31:
+  agentmail@0.5.61:
     dependencies:
       ws: 8.23.1
     transitivePeerDependencies:
