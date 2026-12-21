@@ -2134,6 +2134,11 @@ describe("TaskChatThread runtime transcript selection", () => {
         commentId: finalComment.id,
       } },
     };
+    if (mode === "different answer") {
+      renderThread({ ...props, linkedRuns: [{ ...linkedRun, resultJson: null }], comments: [comment] });
+      expect(occurrences(body)).toBe(1);
+      expect(occurrences(reply)).toBe(1);
+    }
     nativeTranscriptState.transcriptByRun.set(run.id, [progress, assistantEntry(finalAt, reply, "final")]);
     nativeTranscriptState.terminalHydratedRunIds = new Set([run.id]);
     renderThread({

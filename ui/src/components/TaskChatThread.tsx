@@ -1283,22 +1283,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const heldPaperclipRunnerRunId = tailOwner && isNativePaperclipRunnerRun(tailOwner) && (liveRun || tailHasTranscript)
     ? tailOwner.id : null;
   const tailOwnerStartedAtMs = tailOwner ? toMs(tailOwner.startedAt ?? tailOwner.createdAt) : null;
-  const heldPaperclipRunnerFinalText = useMemo(() => {
-    if (!heldPaperclipRunnerRunId) return null;
-    const entries = transcriptByRun.get(heldPaperclipRunnerRunId) ?? [];
-    for (let index = entries.length - 1; index >= 0; index -= 1) {
-      const entry = entries[index];
-      if (
-        entry.kind === "assistant" &&
-        entry.channel === "final" &&
-        entry.text.trim()
-      ) {
-        return entry.text;
-      }
-    }
-    return null;
-  }, [heldPaperclipRunnerRunId, transcriptByRun]);
-
   const heldRunnerResult = heldPaperclipRunnerRunId ? linkedRunMetaById.get(heldPaperclipRunnerRunId)?.resultJson : null;
   const heldRunnerAwaitingContinuation = Boolean(heldPaperclipRunnerRunId && (
     acceptedSemanticResultDisposition(heldRunnerResult) === "yielded" ||
@@ -1309,7 +1293,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     runId: heldPaperclipRunnerRunId,
     provider: tailOwner ? agentMap?.get(tailOwner.agentId)?.adapterConfig?.provider : undefined,
     entries: heldPaperclipRunnerRunId ? transcriptByRun.get(heldPaperclipRunnerRunId) : undefined,
-    finalText: heldPaperclipRunnerFinalText,
     awaitingContinuation: heldRunnerAwaitingContinuation,
     waitSummary: heldRunnerWaitSummary,
   });
@@ -2653,18 +2636,23 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     settlingRun != null && isNativePaperclipRunnerRun(settlingRunSource);
   // A stopped turn posts no reply, so its settled turn is already complete.
   const settlingRunStopped = settlingRunSource?.status === "cancelled";
+  const settlingCanonicalCommentId = requireMatchingFinalText && settlingRun
+    ? presentationDecisionCommentId(linkedRunMetaById.get(settlingRun.id)?.resultJson)
+    : null;
   const settlingHasComment =
     settlingRun != null &&
-    comments.some((comment) =>
-      settlingIsPaperclipRunner
-        ? isRunnerResponseComment({
-            comment,
-            runId: settlingRun.id,
-            runStartedAtMs: tailOwnerStartedAtMs,
-            finalText: heldPaperclipRunnerFinalText,
-          })
-        : comment.runId === settlingRun.id && !comment.deletedAt,
-    );
+    (Boolean(settlingCanonicalCommentId && visibleAgentCommentIdsByRun.get(settlingRun.id)?.includes(settlingCanonicalCommentId)) ||
+      comments.some((comment) =>
+        settlingIsPaperclipRunner
+          ? isRunnerResponseComment({
+              comment,
+              runId: settlingRun.id,
+              runStartedAtMs: tailOwnerStartedAtMs,
+              finalText: finalTextForCommentDedup,
+              requireMatchingFinalText,
+            })
+          : comment.runId === settlingRun.id && !comment.deletedAt,
+      ));
   const settlingHasDurableInteraction =
     settlingRun != null &&
     (interactions ?? []).some(
