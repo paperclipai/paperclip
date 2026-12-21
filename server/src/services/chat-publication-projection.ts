@@ -67,6 +67,7 @@ const LINK_SLOT_OPEN = "\uE000";
 const LINK_SLOT_CLOSE = "\uE001";
 const LINK_SLOT_CHARS_RE = /[\uE000\uE001]/g;
 const LINK_SLOT_RE = /\uE000(\d+)\uE001/g;
+const LINK_SLOT_TAIL_RE = /\uE000(\d+)\uE001([^\s<>"'`\uE000\uE001]*)/g;
 const PLAIN_HTTP_URL_RE = /https?:\/\/[^\s<>"'`\uE000\uE001]+/gi;
 const UNSAFE_SCHEME_RE =
   /\b(?:javascript|data|file|vbscript|ssh):[^\s<>"'`)\]]+/gi;
@@ -220,21 +221,31 @@ export function sanitizeExternalChatUrl(input: string): string | null {
 }
 
 function sanitizeUrls(input: string): string {
-  const projectedLinks: string[] = [];
-  const setAside = (link: string) =>
-    `${LINK_SLOT_OPEN}${projectedLinks.push(link) - 1}${LINK_SLOT_CLOSE}`;
+  const projectedLinks: { text: string; markdown: boolean }[] = [];
+  const setAside = (text: string, markdown: boolean) =>
+    `${LINK_SLOT_OPEN}${projectedLinks.push({ text, markdown }) - 1}${LINK_SLOT_CLOSE}`;
   let output = input.replace(LINK_SLOT_CHARS_RE, "");
   output = output.replace(
     MARKDOWN_LINK_RE,
     (_match, label: string, href: string) => {
       const safeUrl = sanitizeExternalChatUrl(href);
-      return safeUrl ? setAside(`[${label}](${safeUrl})`) : label;
+      return safeUrl
+        ? `${setAside("[", false)}${label}${setAside(`](${safeUrl})`, true)}`
+        : label;
     },
   );
   output = output.replace(AUTOLINK_RE, (_match, href: string) => {
     const safeUrl = sanitizeExternalChatUrl(href);
-    return safeUrl ? setAside(`<${safeUrl}>`) : "[link removed]";
+    return safeUrl ? setAside(`<${safeUrl}>`, false) : "[link removed]";
   });
+  output = output.replace(
+    LINK_SLOT_TAIL_RE,
+    (match, index: string, tail: string) => {
+      if (!projectedLinks[Number(index)]?.markdown) return match;
+      const cut = tail.search(/[?#]/);
+      return cut < 0 ? match : match.slice(0, match.length - tail.length + cut);
+    },
+  );
   output = output.replace(PLAIN_HTTP_URL_RE, (href) => {
     const trailing = href.match(/[.,;:!?]+$/)?.[0] ?? "";
     const candidate = trailing ? href.slice(0, -trailing.length) : href;
@@ -242,7 +253,7 @@ function sanitizeUrls(input: string): string {
   });
   output = output.replace(
     LINK_SLOT_RE,
-    (_match, index: string) => projectedLinks[Number(index)] ?? "",
+    (_match, index: string) => projectedLinks[Number(index)]?.text ?? "",
   );
   return output.replace(UNSAFE_SCHEME_RE, "[link removed]");
 }

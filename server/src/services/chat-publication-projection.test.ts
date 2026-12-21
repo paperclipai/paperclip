@@ -81,6 +81,19 @@ describe("chat publication projection", () => {
     ).toBe("A0B [C](https://example.com/c)");
   });
 
+  it("still sanitizes URLs in link labels and after an early link close", () => {
+    expect(
+      projectSafeChatPublicationText(
+        "[https://example.com/a?token=secret](https://example.com/a)",
+      ),
+    ).toBe("[https://example.com/a](https://example.com/a)");
+    expect(
+      projectSafeChatPublicationText(
+        "[A](https://example.com/p_(x)?sig=secret) and [B](https://example.com/p_(y)/z#frag)",
+      ),
+    ).toBe("[A](https://example.com/p_(x) and [B](https://example.com/p_(y)/z");
+  });
+
   it("accepts only public HTTPS display links", () => {
     expect(sanitizeExternalChatUrl("https://example.com/path?q=secret#part")).toBe(
       "https://example.com/path",
