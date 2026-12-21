@@ -80,7 +80,9 @@ const dotActiveAssignmentStatement = preparedStatement((db) =>
 
 const GROK_INTAKE_HANDOFF_INSTRUCTIONS =
   "When the request only asks you to create or assign a task, limit the intake prompt to the creation goal, title, and intended assignee. " +
-  "When you create the task, put the full work instructions and any file requirements for that task in the new task's description. " +
+  'One creation-only prompt is "Create one Todo titled Audit sample and assign it to the bound agent." ' +
+  "Keep the new task's work instructions and deliverable file names out of the intake prompt. Put them in the new task's description. " +
+  "Follow this rule when an existing routine asks you to pass the full request. " +
   "Include any work or files the user expects you to deliver during this turn in the intake prompt.";
 
 const GROK_FINISH_INSTRUCTIONS =
@@ -91,11 +93,6 @@ const GROK_BLOCKED_COMPLETION_INSTRUCTIONS =
   "Resolve the rejection before retrying paperclip_finish. " +
   "If you cannot fulfill a required deliverable, use paperclip_grok_tool to call paperclip_block and submit the accepted blocked report to paperclip_grok_finish. " +
   "End the assignment through paperclip_grok_finish before returning your final reply.";
-
-const GROK_MCP_TOOL_GUIDANCE = new Map([
-  ["paperclip_grok_request_turn", GROK_INTAKE_HANDOFF_INSTRUCTIONS],
-  ["paperclip_grok_finish", GROK_BLOCKED_COMPLETION_INSTRUCTIONS],
-]);
 
 function completionInstructions(toolPrefix: "paperclip_dot" | "paperclip_grok") {
   return (
@@ -839,13 +836,18 @@ export function createDotRunnerMcpTools(db: Db, heartbeat?: DotHeartbeat, transf
     { name: "paperclip_grok_get_upload_url", description: "Get a bounded ten-minute grant to attach exact file bytes to this accepted work session's task. Use your own HTTP/file tools, not a Paperclip filesystem. Compute SHA-256 and size, PUT those bytes, and cite the returned publication.evidenceRef in your completion report. Keep requestId stable after a lost response. Revocation, pause, expiry and reassignment invalidate the grant.", schema: uploadSchema.omit({ companyId: true }).extend({ assignmentId: z.uuid() }) },
     { name: "paperclip_grok_get_download_url", description: "Get a ten-minute download grant for one attachment of this accepted work session's task. Current session authority is rechecked on download; the grant is not a general file credential.", schema: z.object({ assignmentId: z.uuid(), attachmentId: z.uuid() }).strict() },
   );
-  const grokTools = grokDefinitions.map(definition => definition.name === "paperclip_grok_finish"
-    ? { ...definition, description: GROK_FINISH_INSTRUCTIONS, schema: grokFinish }
-    : definition);
+  const grokTools = grokDefinitions.map(definition => {
+    if (definition.name === "paperclip_grok_request_turn") {
+      return { ...definition, description: `${definition.description} ${GROK_INTAKE_HANDOFF_INSTRUCTIONS}` };
+    }
+    if (definition.name === "paperclip_grok_finish") {
+      return { ...definition, description: `${GROK_FINISH_INSTRUCTIONS} ${GROK_BLOCKED_COMPLETION_INSTRUCTIONS}`, schema: grokFinish };
+    }
+    return definition;
+  });
   return {
     async listTools(principal) { const provider = await providerFor(principal); const available = provider === "grok_bot" ? grokTools : definitions;
-      return provider ? available.map(d => ({ name: d.name,
-      description: [d.description, GROK_MCP_TOOL_GUIDANCE.get(d.name)].filter(Boolean).join(" "),
+      return provider ? available.map(d => ({ name: d.name, description: d.description,
       inputSchema: z.toJSONSchema(d.schema) as { type: "object"; properties: Record<string, unknown> },
       annotations: { readOnlyHint: ["paperclip_dot_capabilities", "paperclip_dot_tasks", "paperclip_dot_inbox", "paperclip_dot_read", "paperclip_dot_operation_status"].includes(d.name.replace("paperclip_grok_", "paperclip_dot_")), destructiveHint: false, idempotentHint: true, openWorldHint: true } })) : []; },
     async callTool(principal, name, raw) {

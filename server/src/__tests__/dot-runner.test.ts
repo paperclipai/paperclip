@@ -734,8 +734,9 @@ describe("durable Dot Runner integration", () => {
       const finishTool = definitions.find(tool => tool.name === `${toolPrefix}_finish`);
       const capabilities = await f.broker.capabilities(f.principal);
       if (provider === "grok_bot") {
+        expect(requestTool?.description).toContain(prompt);
         expect(requestTool?.description).toContain("new task's description");
-        expect(capabilities.idle.instruction).toContain("new task's description");
+        expect(capabilities.idle.instruction).toContain("when an existing routine asks you to pass the full request");
         expect(finishTool?.description).toContain("accepted blocked report");
         expect(finishTool?.inputSchema.properties).toHaveProperty("reportRequestId");
         expect(explicitlyRequestsFileOutput(prompt)).toBe(false);
