@@ -7506,9 +7506,14 @@ async function rollBackUnconnectedContinuationRotation(input: {
     }
 
     localTarget = !input.runnerExecutionTarget || input.runnerExecutionTarget.kind === "local";
+    if (localTarget && lstatSync(resolve(root, "runner"), { throwIfNoEntry: false })
+      && !isSafeNativeStateDirectory(resolve(root, "runner"))) {
+      return false;
+    }
     diskEpoch = latestArchivedEpoch(root, prior => prior.runId !== identity.runId
       && ["runnerInstanceId", "environmentLeaseId", "normalizedSessionId"].every(key => prior[key] === identity[key]),
     { requireRunnerState: localTarget });
+    if (!diskEpoch && localTarget) return false;
     recovered = diskEpoch
       ? null
       : await resolveNativeControllerRecovery(input.db, {
@@ -7560,11 +7565,14 @@ async function rollBackUnconnectedContinuationRotation(input: {
     mkdirSync(breakRoot, { recursive: true, mode: 0o700 });
     const archivedControlPlane = resolve(breakRoot, "control-plane");
     const liveControlPlane = resolve(root, "control-plane");
+    const liveRunnerState = resolve(root, "runner", "runner-state.json");
+    let movedLocalRunnerState = false;
     renameSync(liveControlPlane, archivedControlPlane);
     try {
       if (diskEpoch && localTarget) {
         mkdirSync(resolve(root, "runner"), { recursive: true, mode: 0o700 });
-        renameSync(resolve(diskEpoch, "runner-state.json"), resolve(root, "runner", "runner-state.json"));
+        renameSync(resolve(diskEpoch, "runner-state.json"), liveRunnerState);
+        movedLocalRunnerState = true;
         renameSync(resolve(diskEpoch, "control-plane"), liveControlPlane);
         if (readdirSync(diskEpoch).length === 0) rmdirSync(diskEpoch);
         const archives = resolve(root, "authority-epochs");
@@ -7576,6 +7584,9 @@ async function rollBackUnconnectedContinuationRotation(input: {
         renameSync(stagedControlPlane, liveControlPlane);
       }
     } catch (swapError) {
+      if (movedLocalRunnerState && diskEpoch && existsSync(liveRunnerState) && !existsSync(resolve(diskEpoch, "runner-state.json"))) {
+        renameSync(liveRunnerState, resolve(diskEpoch, "runner-state.json"));
+      }
       if (!existsSync(liveControlPlane) && existsSync(archivedControlPlane)) {
         renameSync(archivedControlPlane, liveControlPlane);
       }
@@ -23652,7 +23663,7 @@ async function createRunnerdBackendWithinSessionClaim(
                       // Consult the archived predecessor snapshot only before
                       // controller authority rotates to the current run; once
                       // rotated, close/suspension checks must read live state.
-                      if (!fallback || readRunnerdDurableIdentity(root)?.runId === input.execution.binding.runId) {
+                      if (!fallback || readRunnerdDurableIdentity(root, true)?.runId === input.execution.binding.runId) {
                         throw error;
                       }
                       return readRemoteRunnerState({

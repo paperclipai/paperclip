@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
@@ -757,5 +757,18 @@ describeEmbeddedPostgres("same-run retry of continuation whose inherited runner 
     await expect(f.migrate()).rejects.toThrow(/runner_state_directory_unsafe/);
     expect(await f.ownerOnDisk()).toBe(f.currentRunId);
     expect(existsSync(join(f.root, "control-plane/control-plane-state.json"))).toBe(true);
+  });
+
+  it("fails closed when local runner directory is a symlink or when local disk epoch is absent", async () => {
+    const sym = await setupContinuationRetry({ target: "local", shape: "pending_run_attach" });
+    await rm(join(sym.root, "runner"), { recursive: true, force: true });
+    const outsideDir = await mkdtemp(join(tmpdir(), "sym-runner-outside-"));
+    roots.push(outsideDir);
+    await symlink(outsideDir, join(sym.root, "runner"));
+    await expect(sym.migrate()).rejects.toThrow(/runner_state_identity_mismatch: authority_indeterminate/);
+    expect(existsSync(join(outsideDir, "runner-state.json"))).toBe(false);
+
+    const noEpoch = await setupContinuationRetry({ target: "local", shape: "pending_run_attach", withDiskEpoch: false });
+    await expect(noEpoch.migrate()).rejects.toThrow(/runner_state_identity_mismatch: authority_indeterminate/);
   });
 });
